@@ -130,8 +130,8 @@ fn parse_workers(value: []const u8, cpu_count: u32, opts: *CliOptions) ParseErro
 }
 
 fn parse_tier(value: []const u8) ParseError!types.TierMode {
+    comptime assert(@typeInfo(types.TierMode).@"enum".fields.len == 4);
     assert(value.len < std.math.maxInt(u32));
-    assert(@typeInfo(types.TierMode).@"enum".fields.len == 4);
     if (std.mem.eql(u8, value, "auto")) return .auto;
     if (std.mem.eql(u8, value, "general")) return .force_general;
     if (std.mem.eql(u8, value, "bitpack")) return .force_bitpack;
@@ -177,6 +177,7 @@ fn apply_valued(
     assert(arg.len > 0);
     assert(cpu_count >= 1);
     if (std.mem.eql(u8, arg, "-config")) {
+        if (value.len == 0) return error.MissingValue;
         opts.config = value;
     } else if (std.mem.eql(u8, arg, "-workers")) {
         try parse_workers(value, cpu_count, opts);
@@ -223,6 +224,7 @@ pub fn parse_args(
             diag.* = .{ .arg = first, .other = arg };
             return error.MultipleSpecs;
         } else {
+            if (arg.len == 0) return error.MissingSpec;
             opts.spec = arg;
         }
     }
@@ -403,7 +405,7 @@ fn pipeline_run(
         request.config_path,
         request.options,
     );
-    assert(@intFromEnum(out.status) <= @intFromEnum(types.CheckStatus.runtime_error));
+    assert(out.distinct <= out.generated or out.generated == 0);
 }
 
 // ---- TLC text output ----
@@ -501,7 +503,6 @@ pub fn format_timestamp(buf: *[19]u8, epoch_seconds: u64) []const u8 {
 pub fn write_duration(w: *std.Io.Writer, elapsed_ms: u64, tool: bool) std.Io.Writer.Error!void {
     assert(elapsed_ms < 1 << 50);
     const s = elapsed_ms / 1000;
-    assert(s <= elapsed_ms);
     if (tool) return w.print("{d}ms", .{elapsed_ms});
     if (s < 60) return w.print("{d:0>2}s", .{s});
     if (s < 3600) return w.print("{d:0>2}min {d:0>2}s", .{ s / 60, s % 60 });
@@ -644,7 +645,7 @@ pub fn write_report(
     timestamp: []const u8,
 ) std.Io.Writer.Error!void {
     assert(timestamp.len > 0);
-    assert(@intFromEnum(res.status) <= @intFromEnum(types.CheckStatus.runtime_error));
+    assert(res.distinct <= res.generated or res.generated == 0);
     const name = res.violated_name orelse "undefined";
     const message = res.message orelse "";
     switch (res.status) {
@@ -695,7 +696,7 @@ pub fn write_json_string(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!v
 /// harness (`tlc-runner.mjs`) reads.
 pub fn write_json(w: *std.Io.Writer, res: *const types.CheckResult) std.Io.Writer.Error!void {
     assert(res.outdegree.min <= res.outdegree.max);
-    assert(@intFromEnum(res.status) <= @intFromEnum(types.CheckStatus.runtime_error));
+    assert(res.distinct <= res.generated or res.generated == 0);
     try w.writeAll("{\"status\":");
     try write_json_string(w, res.status.label());
     if (res.violated_name) |n| {
@@ -731,7 +732,7 @@ pub const RunEnv = struct {
 fn now_timestamp(io: std.Io, buf: *[19]u8) []const u8 {
     const secs = std.Io.Timestamp.now(io, .real).toSeconds();
     assert(secs >= 0);
-    assert(buf.len == 19);
+    assert(secs < 1 << 40);
     return format_timestamp(buf, @intCast(secs));
 }
 
@@ -1091,17 +1092,18 @@ test "format helpers: commas, probability, timestamp, duration" {
 }
 
 fn test_env(io: std.Io) RunEnv {
-    assert(@sizeOf(RunEnv) > 0);
-    assert(version.len > 0);
-    return .{ .io = io, .cpu_count = 4, .prog_name = "tiger-tla" };
+    const env: RunEnv = .{ .io = io, .cpu_count = 4, .prog_name = "tiger-tla" };
+    assert(env.cpu_count >= 1);
+    assert(env.prog_name.len > 0);
+    return env;
 }
 
 const FakeEngine = struct {
     result: types.CheckResult,
 
     fn runner(self: *FakeEngine) EngineRunner {
-        assert(@intFromPtr(self) != 0);
         assert(self.result.violated_name == null);
+        assert(self.result.distinct <= self.result.generated or self.result.generated == 0);
         return .{ .ctx = self, .run_fn = run };
     }
 

@@ -81,7 +81,7 @@ fn copy_cstr(dst: []u8, src: []const u8) void {
 }
 
 fn mode_from_flags(mode_flags: u32) ?types.TierMode {
-    assert(mode_mask == 0xff);
+    comptime assert(mode_mask == 0xff);
     if (mode_flags & ~mode_mask != 0) return null;
     const mode = mode_flags & mode_mask;
     if (mode > @intFromEnum(types.TierMode.compare_tiers)) return null;
@@ -91,12 +91,13 @@ fn mode_from_flags(mode_flags: u32) ?types.TierMode {
 }
 
 fn buffer(ptr: ?[*]const u8, len: usize, required: bool) ?[]const u8 {
-    assert(buffer_len_max > 0);
+    comptime assert(buffer_len_max > 0);
     if (len > buffer_len_max) return null;
     const p = ptr orelse return if (len == 0 and !required) "" else null;
     if (required and len == 0) return null;
     const slice = p[0..len];
-    assert(slice.len == len);
+    assert(slice.len <= buffer_len_max);
+    assert(!required or slice.len > 0);
     return slice;
 }
 
@@ -109,8 +110,8 @@ pub fn validate(
     mode_flags: u32,
     workers: u32,
 ) union(enum) { ok: Request, rejected: Rejection } {
-    assert(buffer_len_max > 0);
-    assert(workers_max > 0);
+    comptime assert(buffer_len_max > 0);
+    comptime assert(workers_max > 0);
     const tla = buffer(tla_ptr, tla_len, true) orelse return .{ .rejected = .{
         .code = rc_bad_buffer,
         .message = "invalid TLA+ buffer: null, empty, or larger than 1 GiB",
@@ -148,8 +149,8 @@ fn reject(out: *TigerTlaCResult, rejection: Rejection) c_int {
 
 /// Copies a `CheckResult` into the C result struct.
 pub fn fill_result(out: *TigerTlaCResult, res: *const types.CheckResult) void {
-    assert(@intFromEnum(res.status) <= @intFromEnum(types.CheckStatus.runtime_error));
     assert(res.distinct <= res.generated or res.generated == 0);
+    assert(res.init_distinct <= res.init_generated or res.init_generated == 0);
     out.* = std.mem.zeroes(TigerTlaCResult);
     out.status = @intFromEnum(res.status);
     out.exit_code = res.exit_code();
@@ -194,12 +195,13 @@ export fn tiger_tla_check_buffers(
     out_result: ?*TigerTlaCResult,
 ) c_int {
     const out = out_result orelse return rc_null_result;
-    assert(@intFromPtr(out) != 0);
-    assert(@sizeOf(TigerTlaCResult) == 424);
-    switch (validate(tla_ptr, tla_len, cfg_ptr, cfg_len, mode_flags, workers)) {
-        .rejected => |r| return reject(out, r),
-        .ok => |request| return run_engine(&request, out),
-    }
+    const rc = switch (validate(tla_ptr, tla_len, cfg_ptr, cfg_len, mode_flags, workers)) {
+        .rejected => |r| reject(out, r),
+        .ok => |request| run_engine(&request, out),
+    };
+    assert(out.error_message[out.error_message.len - 1] == 0);
+    assert(out.violated_name[out.violated_name.len - 1] == 0);
+    return rc;
 }
 
 // ---- tests ----

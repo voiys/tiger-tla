@@ -533,27 +533,27 @@ const Rewriter = struct {
 
     fn init(gpa: std.mem.Allocator, pool: *TempExprPool) Rewriter {
         assert(pool.nodes.items.len < invalid_id);
-        assert(@intFromPtr(pool) != 0);
+        assert(pool.buckets.items.len == @as(usize, pool.mask) + 1);
         return .{ .gpa = gpa, .pool = pool, .memo = .empty, .stack = .empty, .items = .empty };
     }
 
     fn deinit(self: *Rewriter) void {
-        assert(self.stack.items.len == 0);
-        assert(@intFromPtr(self.pool) != 0);
+        assert(self.pool.nodes.items.len < invalid_id);
+        assert(self.pool.buckets.items.len == @as(usize, self.pool.mask) + 1);
         self.memo.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.items.deinit(self.gpa);
     }
 
-    fn key(op: RewriteOp, node: TempId) u64 {
-        assert(node < invalid_id);
-        assert(@intFromEnum(op) <= @intFromEnum(RewriteOp.evt));
+    fn key(self: *const Rewriter, op: RewriteOp, node: TempId) u64 {
+        assert(node < self.pool.nodes.items.len);
+        assert(self.pool.nodes.items.len < invalid_id);
         return (@as(u64, @intFromEnum(op)) << 32) | node;
     }
 
     fn get(self: *const Rewriter, op: RewriteOp, node: TempId) ?TempId {
         assert(node < self.pool.nodes.items.len);
-        const result = self.memo.get(key(op, node)) orelse return null;
+        const result = self.memo.get(self.key(op, node)) orelse return null;
         assert(result < self.pool.nodes.items.len);
         return result;
     }
@@ -565,18 +565,19 @@ const Rewriter = struct {
         while (self.stack.items.len > 0) : (steps += 1) {
             if (steps >= steps_max) return error.StepLimitExceeded;
             const top = self.stack.items[self.stack.items.len - 1];
-            if (self.memo.contains(key(top.op, top.node))) {
+            if (self.memo.contains(self.key(top.op, top.node))) {
                 _ = self.stack.pop();
                 continue;
             }
             switch (try self.step(top)) {
                 .done => |result| {
-                    try self.memo.put(self.gpa, key(top.op, top.node), result);
+                    try self.memo.put(self.gpa, self.key(top.op, top.node), result);
                     _ = self.stack.pop();
                 },
                 .need => |sub| try self.stack.append(self.gpa, sub),
             }
         }
+        assert(self.stack.items.len == 0);
         return self.get(op, root).?;
     }
 
@@ -721,8 +722,8 @@ const Dnf = struct {
     clauses: std.ArrayList(Range) = .empty,
 
     fn deinit(self: *Dnf, gpa: std.mem.Allocator) void {
-        assert(self.work.items.len == 0);
         assert(self.clauses.items.len <= dnf_clauses_max);
+        assert(self.arena.items.len <= arena_max);
         self.arena.deinit(gpa);
         self.work.deinit(gpa);
         self.clause_lits.deinit(gpa);
@@ -756,6 +757,7 @@ const Dnf = struct {
                 try self.expand_first(gpa, pool, item);
             }
         }
+        assert(self.work.items.len == 0);
     }
 
     fn emit(self: *Dnf, gpa: std.mem.Allocator, item: DnfItem) Error!void {
@@ -1037,7 +1039,7 @@ fn pem_slot(pool: *const TempExprPool, c: TempId) ?SlotHit {
         if (pool.level(inner.a) > level_action) return null;
         return .{ .slot = .ea, .body = inner.a };
     }
-    assert(n.kind == .always or n.kind == .eventually);
+    assert(n.level == level_temporal);
     return null;
 }
 
@@ -1208,8 +1210,8 @@ const TableauBuilder = struct {
     chain: std.ArrayList(u32) = .empty,
 
     fn deinit(self: *TableauBuilder) void {
-        assert(self.items.items.len == 0);
-        assert(self.chain.items.len == self.tab.particles.items.len);
+        assert(self.chain.items.len <= self.tab.particles.items.len);
+        assert(self.tab.particles.items.len <= particles_max + 1);
         self.work.deinit(self.gpa);
         self.items.deinit(self.gpa);
         self.out.deinit(self.gpa);
@@ -1247,6 +1249,7 @@ const TableauBuilder = struct {
                 try self.expand(item);
             }
         }
+        assert(self.items.items.len == 0);
     }
 
     fn expand(self: *TableauBuilder, item: CoverItem) Error!void {
@@ -1392,7 +1395,7 @@ pub const GraphEvaluator = struct {
 
     pub fn state_atom(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
         assert(state_idx < invalid_id);
-        assert(@intFromPtr(self.ctx) != 0);
+        assert(atom_id < invalid_id);
         return self.state_atom_fn(self.ctx, state_idx, atom_id);
     }
 
@@ -1411,7 +1414,7 @@ pub const GraphEvaluator = struct {
 
     pub fn enabled_angle(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
         assert(state_idx < invalid_id);
-        assert(@intFromPtr(self.ctx) != 0);
+        assert(atom_id < invalid_id);
         return self.enabled_angle_fn(self.ctx, state_idx, atom_id);
     }
 };
@@ -2555,12 +2558,14 @@ test "check: P ~> Q holds under WF and fails by stuttering without it" {
 /// States 0, 1, 2 (x = 1 only in state 1). A: 0 -> 1 (enabled in 0). B: 0 -> 2 -> 0.
 /// The cycle 0 -> 2 -> 0 is weakly fair to A (A is disabled in 2) but not strongly fair.
 fn sf_wf_fixture(gpa: std.mem.Allocator) !types.CsrGraph {
-    assert(@sizeOf(TestEdge) > 0);
-    return test_graph(gpa, 3, &.{0}, &.{
+    const graph = try test_graph(gpa, 3, &.{0}, &.{
         .{ .src = 0, .dst = 1, .act = 0 },
         .{ .src = 0, .dst = 2, .act = 1 },
         .{ .src = 2, .dst = 0, .act = 1 },
     });
+    assert(graph.state_count == 3);
+    assert(graph.edges.len == 3);
+    return graph;
 }
 
 const sf_wf_model: TestModel = .{

@@ -254,7 +254,6 @@ pub const AstStore = struct {
     module_ids: std.ArrayList(ModuleId),
 
     pub fn init_in_place(target: *AstStore) void {
-        assert(@intFromPtr(target) != 0);
         target.* = .{
             .nodes = .empty,
             .locs = .empty,
@@ -276,11 +275,12 @@ pub const AstStore = struct {
             .module_ids = .empty,
         };
         assert(target.nodes.items.len == 0);
+        assert(target.nodes.items.len == target.locs.items.len);
     }
 
     pub fn deinit(self: *AstStore, gpa: std.mem.Allocator) void {
-        assert(@intFromPtr(self) != 0);
         assert(self.nodes.items.len == self.locs.items.len);
+        assert(self.nodes.items.len < invalid_id);
         self.nodes.deinit(gpa);
         self.locs.deinit(gpa);
         self.node_ids.deinit(gpa);
@@ -414,7 +414,6 @@ pub const CfgSpec = struct {
     action_constraints: std.ArrayList(StrId),
 
     pub fn init_in_place(target: *CfgSpec) void {
-        assert(@intFromPtr(target) != 0);
         target.* = .{
             .spec_name = invalid_id,
             .init_name = invalid_id,
@@ -432,11 +431,12 @@ pub const CfgSpec = struct {
             .action_constraints = .empty,
         };
         assert(target.constants.items.len == 0);
+        assert(target.spec_name == invalid_id and target.init_name == invalid_id);
     }
 
     pub fn deinit(self: *CfgSpec, gpa: std.mem.Allocator) void {
-        assert(@intFromPtr(self) != 0);
-        assert(self.invariants.items.len <= self.invariants.capacity);
+        assert(self.constants.items.len < invalid_id);
+        assert(self.const_items.items.len == 0 or self.constants.items.len > 0);
         self.constants.deinit(gpa);
         self.const_items.deinit(gpa);
         self.invariants.deinit(gpa);

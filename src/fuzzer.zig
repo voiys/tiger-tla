@@ -140,7 +140,7 @@ const Var = struct {
 
 fn bit_width(max_code: u64) u32 {
     const width: u32 = 64 - @as(u32, @clz(max_code));
-    assert(width <= 64);
+    assert((width == 0) == (max_code == 0));
     assert(width == 0 or (max_code >> @intCast(width - 1)) == 1);
     return width;
 }
@@ -463,8 +463,8 @@ fn pick_family(rng: Random) Family {
         .liveness
     else
         .negative;
-    assert(roll < 20);
-    assert(@intFromEnum(family) < family_count);
+    assert((family == .small) == (roll < 7));
+    assert((family == .negative) == (roll >= 17));
     return family;
 }
 
@@ -1359,6 +1359,7 @@ pub fn parse_config(argv: []const []const u8) ConfigError!Config {
             config.seed = std.fmt.parseUnsigned(u64, value, 0) catch return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--iters")) {
             config.iters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+            if (config.iters >= 1 << 31) return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--tlc-max")) {
             config.tlc_max = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--family")) {

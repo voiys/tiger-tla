@@ -12,7 +12,6 @@ pub fn parse(
     target: *ast.CfgSpec,
 ) !void {
     assert(!pool.read_only);
-    assert(@intFromPtr(target) != 0);
     ast.CfgSpec.init_in_place(target);
     errdefer {
         target.deinit(gpa);
@@ -45,6 +44,7 @@ pub fn parse(
             },
         }
     }
+    assert(parser.peek().kind == .eof);
 }
 
 const Section = enum {
@@ -197,16 +197,16 @@ const Parser = struct {
         assert(self.pos > start);
     }
 
+    /// TLC's configuration grammar (`tlc2.tool.impl.ModelConfig.parseValue`) accepts only
+    /// unsigned integer tokens, strings, booleans, model values, and sets thereof.
     fn scalar(self: *Parser) !ast.CfgConstVal {
-        const negative = self.eat("-");
         const token = self.peek();
         assert(token.line > 0);
         assert(token.col > 0);
         if (token.kind == .integer) {
             self.pos += 1;
-            return .{ .int_val = try lexer.signed_integer(token, negative) };
+            return .{ .int_val = try lexer.signed_integer(token, false) };
         }
-        if (negative) return error.ExpectedInteger;
         if (token.kind == .string) {
             self.pos += 1;
             return .{ .str_val = try lexer.decode_string(self.gpa, self.pool, token) };
@@ -297,7 +297,7 @@ test "qualified overrides, nested values, and strict booleans" {
     defer pool.deinit(gpa);
     var cfg: ast.CfgSpec = undefined;
     try parse(gpa, &pool,
-        \\CONSTANTS C <- [Inner] Alias!Op D = {{"a\n"}, -9223372036854775808, TRUE, mv}
+        \\CONSTANTS C <- [Inner] Alias!Op D = {{"a\n"}, 2147483647, TRUE, mv}
         \\CHECK_DEADLOCK FALSE
         \\ACTION_CONSTRAINT Act WF_Act
         \\POSTCONDITION Finish
@@ -309,7 +309,7 @@ test "qualified overrides, nested values, and strict booleans" {
     const set = ast.AstStore.get_slice(ast.CfgConstVal, &cfg.const_items, constants[1].items);
     const nested = ast.AstStore.get_slice(ast.CfgConstVal, &cfg.const_items, set[0].set_vals);
     try std.testing.expectEqualStrings("a\n", pool.get(nested[0].str_val));
-    try std.testing.expectEqual(std.math.minInt(i64), set[1].int_val);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i32)), set[1].int_val);
     try std.testing.expect(set[2].bool_val);
     try std.testing.expectEqualStrings("mv", pool.get(set[3].model_val));
     try std.testing.expectEqual(false, cfg.check_deadlock.?);
@@ -318,5 +318,13 @@ test "qualified overrides, nested values, and strict booleans" {
     try std.testing.expectError(
         error.ExpectedBoolean,
         parse(gpa, &pool, "CHECK_DEADLOCK Maybe", &invalid),
+    );
+    try std.testing.expectError(
+        error.ExpectedConfigName,
+        parse(gpa, &pool, "CONSTANTS NULL = -1", &invalid),
+    );
+    try std.testing.expectError(
+        error.ExpectedConfigName,
+        parse(gpa, &pool, "CONSTANTS S = {-1, 1}", &invalid),
     );
 }

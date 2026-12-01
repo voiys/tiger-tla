@@ -34,8 +34,10 @@ pub const Imports = struct {
     names: std.ArrayList(ast.StrId) = .empty,
 
     pub fn deinit(self: *Imports) void {
-        assert(self.modules.items.len <= self.modules.capacity);
-        assert(self.names.items.len <= self.names.capacity);
+        for (self.modules.items) |r| {
+            assert(r.start <= self.names.items.len);
+            assert(r.len <= self.names.items.len - r.start);
+        }
         self.modules.deinit(self.allocator);
         self.names.deinit(self.allocator);
     }

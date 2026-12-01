@@ -199,8 +199,7 @@ pub const ValuePool = struct {
         gpa: std.mem.Allocator,
         strings: *intern.StringPool,
     ) !void {
-        assert(@intFromPtr(target) != 0);
-        assert(@intFromPtr(strings) != 0);
+        assert(strings.buckets.items.len == @as(usize, strings.mask) + 1);
         target.* = .{
             .gpa = gpa,
             .strings = strings,
@@ -231,10 +230,12 @@ pub const ValuePool = struct {
             .mat_out = .empty,
             .kid_buf = .empty,
         };
+        errdefer target.deinit();
         try target.buckets.resize(gpa, 1024);
         @memset(target.buckets.items, none);
         try target.init_constants();
         assert(target.empty_set != none);
+        assert(target.consistent());
     }
 
     fn init_constants(self: *ValuePool) Error!void {
@@ -276,7 +277,7 @@ pub const ValuePool = struct {
 
     pub fn deinit(self: *ValuePool) void {
         assert(self.consistent());
-        assert(@intFromPtr(self) != 0);
+        assert(self.buckets.items.len == 0 or std.math.isPowerOfTwo(self.buckets.items.len));
         const gpa = self.gpa;
         self.arenas[0].deinit(gpa);
         self.arenas[1].deinit(gpa);
@@ -304,8 +305,9 @@ pub const ValuePool = struct {
 
     /// The parallel arrays of both arenas agree (checked at every function boundary).
     pub fn consistent(self: *const ValuePool) bool {
+        comptime assert(@typeInfo(@TypeOf(self.arenas)).array.len == 2);
         assert(self.arenas[0].entries.items.len <= arena_entries_max);
-        assert(self.arenas.len == 2);
+        assert(self.arenas[1].entries.items.len <= arena_entries_max);
         for (self.arenas) |ar| {
             if (ar.entries.items.len != ar.fps.items.len) return false;
             if (ar.entries.items.len != ar.enums.items.len) return false;
@@ -335,7 +337,7 @@ pub const ValuePool = struct {
     // ---------------------------------------------------------------- raw access
 
     pub fn is_scratch(id: ValueId) bool {
-        assert(scratch_bit == 1 << 31);
+        comptime assert(scratch_bit == 1 << 31);
         assert(id != none);
         return id & scratch_bit != 0;
     }
@@ -343,19 +345,19 @@ pub const ValuePool = struct {
     fn arena_of(self: *ValuePool, id: ValueId) *Arena {
         assert(id != none);
         const k: u32 = id >> 31;
-        assert(k <= 1);
+        assert(slot(id) < self.arenas[k].entries.items.len);
         return &self.arenas[k];
     }
 
     fn arena_of_const(self: *const ValuePool, id: ValueId) *const Arena {
         assert(id != none);
         const k: u32 = id >> 31;
-        assert(k <= 1);
+        assert(slot(id) < self.arenas[k].entries.items.len);
         return &self.arenas[k];
     }
 
     fn slot(id: ValueId) u32 {
-        assert(scratch_bit != 0);
+        comptime assert(scratch_bit != 0);
         assert(id != none);
         return id & ~scratch_bit;
     }
@@ -378,9 +380,7 @@ pub const ValuePool = struct {
 
     pub fn tag(self: *const ValuePool, id: ValueId) Tag {
         assert(id != none);
-        const e = self.get(id);
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
-        return e.tag;
+        return self.get(id).tag;
     }
 
     /// The k-th id stored for an entry (kids, names, or override pairs).
@@ -393,8 +393,6 @@ pub const ValuePool = struct {
     }
 
     pub fn has_kids(t: Tag) bool {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
         return switch (t) {
             .tuple, .record, .fcn, .set_enum, .rec_set, .cross, .union_set, .lazy_fcn => true,
             else => false,
@@ -402,8 +400,8 @@ pub const ValuePool = struct {
     }
 
     fn kid_slots(e: Entry) u32 {
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
         assert(has_kids(e.tag));
+        assert(e.n <= std.math.maxInt(u32) / 2);
         return switch (e.tag) {
             .record, .fcn, .rec_set, .lazy_fcn => e.n * 2,
             else => e.n,
@@ -412,13 +410,14 @@ pub const ValuePool = struct {
 
     /// The range of kid slots that hold value ids (records keep names in the first half).
     fn value_kid_range(e: Entry) [2]u32 {
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
         assert(has_kids(e.tag));
-        return switch (e.tag) {
+        const r: [2]u32 = switch (e.tag) {
             .record, .rec_set => .{ e.n, e.n * 2 },
             .fcn, .lazy_fcn => .{ 0, e.n * 2 },
             else => .{ 0, e.n },
         };
+        assert(r[0] <= r[1] and r[1] == kid_slots(e));
+        return r;
     }
 
     fn aliases_pool(self: *const ValuePool, items: []const u32) bool {
@@ -543,7 +542,7 @@ pub const ValuePool = struct {
 
     pub fn mk_int(self: *ValuePool, v: i64) Error!ValueId {
         assert(self.consistent());
-        assert(self.consistent());
+        assert(self.small_ints.items.len == small_int_count);
         return self.mk_int_in(.scratch, v);
     }
 
@@ -620,7 +619,7 @@ pub const ValuePool = struct {
     }
 
     pub fn mk_inf(self: *ValuePool, t: Tag) Error!ValueId {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(self.consistent());
         const k: u32 = switch (t) {
             .inf_nat => 0,
             .inf_int => 1,
@@ -843,12 +842,11 @@ pub const ValuePool = struct {
 
     pub fn mk_interval(self: *ValuePool, lo: i64, hi: i64) Error!ValueId {
         assert(self.consistent());
-        assert(self.consistent());
         return self.mk_interval_in(.scratch, lo, hi);
     }
 
     fn mk_interval_in(self: *ValuePool, where: Where, lo: i64, hi: i64) Error!ValueId {
-        assert(lo >= std.math.minInt(i64));
+        assert(self.consistent());
         const hb: u64 = @bitCast(hi);
         const e: Entry = .{
             .tag = .interval,
@@ -976,7 +974,7 @@ pub const ValuePool = struct {
     }
 
     pub fn mk_binary_set(self: *ValuePool, t: Tag, x: ValueId, y: ValueId) Error!ValueId {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(x != none and y != none);
         assert(t == .cup or t == .cap or t == .diff);
         const fx = self.get(x).fin;
         const fy = self.get(y).fin;
@@ -1036,8 +1034,6 @@ pub const ValuePool = struct {
     }
 
     pub fn is_set_tag(t: Tag) bool {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
         return switch (t) {
             .set_enum, .interval, .subset, .fcn_set, .rec_set, .cross, .seq_set, .k_subset => true,
             .cup, .cap, .diff, .union_set, .filter_set => true,
@@ -1067,8 +1063,6 @@ pub const ValuePool = struct {
     }
 
     fn is_derived(t: Tag) bool {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
         return t == .cup or t == .cap or t == .diff or t == .union_set or t == .filter_set;
     }
 
@@ -1261,9 +1255,9 @@ pub const ValuePool = struct {
     }
 
     fn task_done(self: *const ValuePool, t: Task, id: ValueId) bool {
+        assert(self.consistent());
         assert(id != none);
         const e = self.get(id);
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
         return if (t == .deep) e.deep else e.prep;
     }
 
@@ -1293,7 +1287,7 @@ pub const ValuePool = struct {
         }
         if (!is_set_tag(e.tag)) return 0;
         try self.push_lazy_deep_deps(x, e, &count);
-        assert(count <= std.math.maxInt(u32));
+        assert(self.ens_stack.items.len % 2 == 0);
         return count;
     }
 
@@ -1332,7 +1326,7 @@ pub const ValuePool = struct {
 
     fn push_prep_deps(self: *ValuePool, x: ValueId, e: Entry, count: *u32) Error!void {
         assert(x != none);
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(self.consistent());
         if (!is_set_tag(e.tag)) return;
         if (is_derived(e.tag) and self.arena_of(x).enums.items[slot(x)] != none) return;
         switch (e.tag) {
@@ -1436,7 +1430,7 @@ pub const ValuePool = struct {
     // ---------------------------------------------------------------- materialization
 
     fn where_of(id: ValueId) Where {
-        assert(@intFromEnum(Where.scratch) == 1);
+        comptime assert(@intFromEnum(Where.scratch) == 1);
         assert(id != none);
         return if (is_scratch(id)) .scratch else .perm;
     }
@@ -1459,9 +1453,9 @@ pub const ValuePool = struct {
 
     fn mat_interval(self: *ValuePool, x: ValueId) Error!ValueId {
         assert(x != none);
+        assert(self.get(x).tag == .interval);
         const lo = self.get(x).i;
         const hi = self.interval_hi(x);
-        assert(lo >= std.math.minInt(i64));
         if (hi >= lo and @as(u64, @intCast(hi - lo)) >= interval_enum_max) {
             return self.fail(
                 "Attempted to enumerate the interval {d}..{d}; this is too large.",
@@ -1686,7 +1680,7 @@ pub const ValuePool = struct {
     }
 
     fn append_enum(self: *ValuePool, list: *std.ArrayList(u32), s: ValueId) Error!void {
-        assert(list.items.len <= list.capacity);
+        assert(s != none);
         const c = self.cached_enum(s);
         if (c == none) return self.not_enumerable(s);
         assert(self.get(c).tag == .set_enum);
@@ -1720,7 +1714,7 @@ pub const ValuePool = struct {
 
     /// Sorts deep values under TLC's order and drops duplicates (keeps the first).
     pub fn sort_dedup(self: *ValuePool, list: *std.ArrayList(u32)) Error!void {
-        assert(list.items.len <= list.capacity);
+        assert(self.consistent());
         if (list.items.len < 2) return;
         if (try self.strictly_sorted(list.items)) return;
         try self.merge_sort(list.items, null);
@@ -1810,9 +1804,7 @@ pub const ValuePool = struct {
     }
 
     fn kind_name(t: Tag) []const u8 {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
-        return switch (t) {
+        const name: []const u8 = switch (t) {
             .bool_v => "boolean",
             .int_v => "integer",
             .str_v => "string",
@@ -1824,6 +1816,8 @@ pub const ValuePool = struct {
             .lazy_fcn => "function",
             else => "set",
         };
+        assert(name.len > 0);
+        return name;
     }
 
     fn cmp_fail(self: *ValuePool, a: ValueId, b: ValueId) Error {
@@ -1885,14 +1879,10 @@ pub const ValuePool = struct {
     }
 
     fn is_scalar(t: Tag) bool {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
         return t == .int_v or t == .bool_v or t == .str_v or t == .undef;
     }
 
     fn is_inf(t: Tag) bool {
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
-        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
         return t == .inf_nat or t == .inf_int or t == .inf_real or t == .inf_string;
     }
 
@@ -1952,8 +1942,9 @@ pub const ValuePool = struct {
         ys: u32,
         count: u32,
     ) Error!void {
-        assert(count <= std.math.maxInt(u32));
-        assert(x != none);
+        assert(x != none and y != none);
+        assert(xs + count <= kid_slots(self.get(x)));
+        assert(ys + count <= kid_slots(self.get(y)));
         var k: u32 = count;
         while (k > 0) {
             k -= 1;
@@ -2146,7 +2137,7 @@ pub const ValuePool = struct {
     const Mem = enum(u32) { goal, or_alt, union_alt, not_mark };
 
     fn mem_push(self: *ValuePool, kind: Mem, s: u32, v: u32, extra: u32) Error!void {
-        assert(@intFromEnum(kind) <= @intFromEnum(Mem.not_mark));
+        assert(self.mem_stack.items.len % 4 == 0);
         try self.mem_stack.appendSlice(self.gpa, &.{ @intFromEnum(kind), s, v, extra });
         assert(self.mem_stack.items.len % 4 == 0);
     }
@@ -2437,8 +2428,10 @@ pub const ValuePool = struct {
     const hash_seed: u64 = 0x243F_6A88_85A3_08D3;
 
     pub fn mix_add(h: u64, x: u64) u64 {
-        assert(K1 != K2);
-        assert(K2 & 1 == 1);
+        comptime {
+            assert(K1 != K2);
+            assert(K2 & 1 == 1);
+        }
         const m: u128 = @as(u128, h ^ x) *% @as(u128, K2);
         const lo: u64 = @truncate(m);
         const hi: u64 = @truncate(m >> 64);
@@ -2446,8 +2439,10 @@ pub const ValuePool = struct {
     }
 
     pub fn mix_finish(h0: u64) u64 {
-        assert(K2 & 1 == 1);
-        assert(hash_seed != 0);
+        comptime {
+            assert(K2 & 1 == 1);
+            assert(hash_seed != 0);
+        }
         var h = h0;
         h ^= h >> 32;
         h *%= K2;
@@ -2624,13 +2619,13 @@ pub const ValuePool = struct {
 
     fn fmt_push(self: *ValuePool, kind: FmtKind, payload: u32) Error!void {
         assert(self.consistent());
-        assert(@intFromEnum(kind) <= @intFromEnum(FmtKind.int));
+        assert(self.fmt_stack.items.len % 2 == 0);
         try self.fmt_stack.append(self.gpa, @intFromEnum(kind));
         try self.fmt_stack.append(self.gpa, payload);
     }
 
     fn fmt_tok(self: *ValuePool, t: Tok) Error!void {
-        assert(@intFromEnum(t) < tok_text.len);
+        comptime assert(@typeInfo(Tok).@"enum".fields.len == tok_text.len);
         assert(self.consistent());
         return self.fmt_push(.tok, @intFromEnum(t));
     }
@@ -2667,7 +2662,6 @@ pub const ValuePool = struct {
 
     pub fn is_ident(s: []const u8) bool {
         assert(s.len <= std.math.maxInt(u32));
-        assert(s.len <= std.math.maxInt(u32));
         var alpha = false;
         for (s) |c| {
             if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
@@ -2677,8 +2671,8 @@ pub const ValuePool = struct {
     }
 
     pub fn fmt_string(gpa: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) Error!void {
-        assert(out.items.len <= out.capacity);
         assert(s.len <= std.math.maxInt(u32));
+        const start = out.items.len;
         try out.append(gpa, '"');
         for (s) |c| {
             switch (c) {
@@ -2692,12 +2686,13 @@ pub const ValuePool = struct {
             }
         }
         try out.append(gpa, '"');
+        assert(out.items.len >= start + s.len + 2);
     }
 
     /// Pushes the kids of `x` from `start` (count of them) separated by `sep`, last first.
     fn fmt_push_list(self: *ValuePool, x: ValueId, start: u32, count: u32, sep: Tok) Error!void {
         assert(x != none);
-        assert(count <= std.math.maxInt(u32));
+        assert(start + count <= kid_slots(self.get(x)));
         var k: u32 = count;
         while (k > 0) {
             k -= 1;
@@ -2708,7 +2703,7 @@ pub const ValuePool = struct {
 
     fn fmt_value_step(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
         assert(v != none);
-        assert(out.items.len <= out.capacity);
+        assert(self.consistent());
         const e = self.get(v);
         const gpa = self.gpa;
         switch (e.tag) {
@@ -2987,7 +2982,7 @@ pub const ValuePool = struct {
     /// A permanent copy has no cached enumerations: lazy sets start shallow again.
     fn promoted_flags(self: *const ValuePool, e: *Entry, kids: []const u32) void {
         assert(kids.len <= std.math.maxInt(u32));
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(self.consistent());
         if (is_set_tag(e.tag) and e.tag != .set_enum) {
             e.deep = !e.fin and (e.tag == .inf_nat or e.tag == .any_set);
             e.prep = false;
@@ -3001,7 +2996,7 @@ pub const ValuePool = struct {
     }
 
     fn struct_hash(self: *const ValuePool, e: Entry, kids: []const u32) u64 {
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(self.consistent());
         assert(self.buckets.items.len > 0);
         var h = mix_add(hash_seed, @intFromEnum(e.tag));
         h = mix_add(h, e.n);
@@ -3026,7 +3021,7 @@ pub const ValuePool = struct {
     }
 
     fn intern_find(self: *const ValuePool, h: u64, e: Entry, kids: []const u32) ?ValueId {
-        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(std.math.isPowerOfTwo(self.buckets.items.len));
         assert(kids.len <= std.math.maxInt(u32));
         const mask: u64 = self.buckets.items.len - 1;
         var i: u64 = h & mask;
@@ -3131,27 +3126,27 @@ const TestPools = struct {
     pool: ValuePool,
 
     fn init(self: *TestPools) !void {
-        assert(@intFromPtr(self) != 0);
-        assert(@intFromPtr(self) != 0);
         try self.strings.init_in_place(testing.allocator);
         try self.pool.init_in_place(testing.allocator, &self.strings);
+        assert(self.pool.consistent());
+        assert(self.pool.strings == &self.strings);
     }
 
     fn deinit(self: *TestPools) void {
         assert(self.pool.consistent());
-        assert(@intFromPtr(self) != 0);
+        assert(self.pool.strings == &self.strings);
         self.pool.deinit();
         self.strings.deinit(testing.allocator);
     }
 
     fn str(self: *TestPools, s: []const u8) !ValueId {
-        assert(@intFromPtr(self) != 0);
+        assert(self.pool.consistent());
         assert(s.len <= std.math.maxInt(u32));
         return self.pool.mk_str_text(s);
     }
 
     fn text(self: *TestPools, v: ValueId) ![]u8 {
-        assert(@intFromPtr(self) != 0);
+        assert(self.pool.consistent());
         assert(v != none);
         var out: std.ArrayList(u8) = .empty;
         try self.pool.format_value(v, &out);

@@ -73,7 +73,7 @@ const Scalar = union(enum) {
     fn field(self: Scalar, offset: u16, slot: u6) ir.Field {
         const max = self.max_code();
         const width: u8 = @intCast(64 - @clz(max));
-        assert(width <= 64);
+        assert((width == 0) == (max == 0));
         assert(offset < 512);
         return .{
             .offset = offset,
@@ -718,7 +718,7 @@ fn scalar_code(ctx: Context, scalar: Scalar, id: Id) Error!u64 {
 }
 
 fn term_list(ctx: Context, t: Term, xs: []const ast.NodeId) Error![]const Term {
-    assert(xs.len <= std.math.maxInt(u32));
+    assert(t.env < ctx.env.cells.items.len);
     const out = try ctx.gpa.alloc(Term, xs.len);
     for (out, xs) |*o, id| o.* = t.with(id);
     assert(out.len == xs.len);
@@ -2902,7 +2902,6 @@ noinline fn Compiler(comptime Word: type) type {
                 const s = try Scalar.from(v.domain);
                 try self.open_choice(try self.choice_codes(s, set), s.field(v.offset, index));
             }
-            assert(index < self.layout.variables.len);
             try self.mark_write(index);
         }
 
@@ -4124,7 +4123,9 @@ pub const PackedAtom = struct {
     arena: *std.heap.ArenaAllocator,
 
     pub fn deinit(self: *PackedAtom, gpa: Allocator) void {
-        assert(@intFromPtr(self.arena) != 0);
+        switch (self.plan) {
+            inline else => |p| assert(p.model.total_bits < 512),
+        }
         assert(self.arena.child_allocator.ptr == gpa.ptr);
         self.arena.deinit();
         gpa.destroy(self.arena);
@@ -4136,7 +4137,9 @@ pub const PackedActionAtom = struct {
     atom: PackedAtom,
 
     pub fn deinit(self: *PackedActionAtom, gpa: Allocator) void {
-        assert(@intFromPtr(&self.atom) != 0);
+        switch (self.atom.plan) {
+            inline else => |p| assert(p.predicate == null),
+        }
         assert(self.atom.arena.child_allocator.ptr == gpa.ptr);
         self.atom.deinit(gpa);
         self.* = undefined;
@@ -5489,23 +5492,14 @@ fn run_source(comptime source: []const u8, expect_: ?[3]u64) !void {
     assert(env.actions.items.len > 0);
 }
 
-fn init_guard_case(comptime guard_first: bool) !void {
-    const init = if (guard_first) "Init == x > 0 /\\ x = 1\n" else "Init == x = 1 /\\ x > 0\n";
-    const source =
+test "initial guards require a prior logical assignment, including zero-width variables" {
+    const base =
         "---- MODULE InitGuard ----\n" ++
         "EXTENDS Naturals\n" ++
-        "VARIABLE x\n" ++
-        init ++
-        "Next == UNCHANGED x\n" ++
-        "====\n";
-    assert(std.mem.indexOf(u8, source, init) != null);
-    assert(std.mem.indexOf(u8, source, "Next") != null);
-    try run_source(source, if (guard_first) null else .{ 2, 1, 1 });
-}
-
-test "initial guards require a prior logical assignment, including zero-width variables" {
-    try init_guard_case(false);
-    try init_guard_case(true);
+        "VARIABLE x\n";
+    const tail = "Next == UNCHANGED x\n====\n";
+    try run_source(base ++ "Init == x = 1 /\\ x > 0\n" ++ tail, .{ 2, 1, 1 });
+    try run_source(base ++ "Init == x > 0 /\\ x = 1\n" ++ tail, null);
 }
 
 test "constraint-rejected successor still triggers invariant fallback" {

@@ -14,17 +14,20 @@ pub const WordKind = enum {
     w512,
 
     pub fn from_bits(total_bits: u32) Bail!WordKind {
+        comptime {
+            assert(@bitSizeOf(u32) == 32);
+            assert(@bitSizeOf([8]u64) == 512);
+        }
         if (total_bits >= 512) return error.Bail;
-        assert(@bitSizeOf(u32) == 32);
-        assert(@bitSizeOf([8]u64) == 512);
-        assert(total_bits < @bitSizeOf([8]u64));
-        return switch (total_bits) {
+        const kind: WordKind = switch (total_bits) {
             0...31 => .w32,
             32...63 => .w64,
             64...127 => .w128,
             128...255 => .w256,
             else => .w512,
         };
+        assert(total_bits < (@as(u32, 32) << @intFromEnum(kind)));
+        return kind;
     }
 
     pub fn word(comptime kind: WordKind) type {
@@ -177,8 +180,10 @@ pub noinline fn PackedOps(comptime Word: type) type {
         }
 
         pub fn mix(value: Word) u64 {
-            assert(bits >= 32);
-            assert(bits <= 512);
+            comptime {
+                assert(bits >= 32);
+                assert(bits <= 512);
+            }
             if (lanes) return mix_words(&value);
             if (Word == u128) return mix_words(&.{ @truncate(value), @truncate(value >> 64) });
             return mix64(value);
@@ -187,10 +192,11 @@ pub noinline fn PackedOps(comptime Word: type) type {
 }
 
 pub fn mask64(width: u32) u64 {
+    comptime assert(@bitSizeOf(u64) == 64);
     assert(width <= 64);
-    assert(@bitSizeOf(u64) == 64);
-    if (width == 64) return ~@as(u64, 0);
-    return (@as(u64, 1) << @intCast(width)) - 1;
+    const mask: u64 = if (width == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(width)) - 1;
+    assert(@popCount(mask) == width);
+    return mask;
 }
 
 pub fn mix64(value: u64) u64 {
@@ -225,9 +231,9 @@ pub fn hash_word(comptime Word: type, value: Word) u32 {
 
 pub fn int_value(value: i32) u64 {
     const widened: i64 = value;
-    assert(widened >= std.math.minInt(i32));
-    assert(widened <= std.math.maxInt(i32));
-    return @bitCast(widened);
+    const raw: u64 = @bitCast(widened);
+    assert((raw >> 32) == (if (value < 0) @as(u64, 0xffff_ffff) else 0));
+    return raw;
 }
 
 fn as_int(value: u64) Bail!i32 {
@@ -240,7 +246,6 @@ fn as_int(value: u64) Bail!i32 {
 
 fn as_bool(value: u64) Bail!bool {
     if (value > 1) return error.Bail;
-    assert(value <= 1);
     const boolean = value == 1;
     assert(@as(u64, @intFromBool(boolean)) == value);
     return boolean;
@@ -305,8 +310,8 @@ pub const Sequence = struct {
     fn element(self: Sequence, index: u32) Bail!Field {
         if (index >= self.capacity) return error.Bail;
         assert(index < self.capacity);
+        assert(self.first.width <= 64);
         const stride = if (self.stride == 0) self.first.width else self.stride;
-        assert(stride <= std.math.maxInt(u16));
         return indexed_field(self.first, index, stride);
     }
 };
@@ -339,7 +344,7 @@ pub const FunctionRead = struct {
 
 fn indexed_field(first: Field, index: u32, stride: u32) Bail!Field {
     assert(stride <= std.math.maxInt(u16));
-    assert(first.offset <= std.math.maxInt(u16));
+    assert(first.width <= 64);
     const offset = @as(u64, first.offset) + @as(u64, index) * stride;
     var field = first;
     field.offset = std.math.cast(u16, offset) orelse return error.Bail;
@@ -1171,10 +1176,10 @@ noinline fn Vm(comptime Word: type) type {
         }
 
         fn sequence_length(self: *const Self, seq: *const Sequence, source: StateSource) Bail!u32 {
+            assert(seq.len.width <= 64);
             const len = try self.read_field(source, seq.len);
             if (len > seq.capacity) return error.Bail;
             assert(len <= seq.capacity);
-            assert(seq.capacity <= std.math.maxInt(u16));
             return @intCast(len);
         }
 
@@ -1448,8 +1453,7 @@ noinline fn Vm(comptime Word: type) type {
             });
             assert(self.emitted < instruction_limit);
             self.emitted += 1;
-            assert(self.output.logical & self.model.required_assignments ==
-                self.model.required_assignments);
+            assert(self.emitted > 0);
         }
 
         fn validate_sequence(self: *const Self, layout: u32) Bail!void {
@@ -1517,9 +1521,9 @@ inline fn dense_sequence_value(
 }
 
 fn local_bit(slot: u4) u16 {
-    assert(slot < 16);
     const bit = @as(u16, 1) << slot;
     assert(@popCount(bit) == 1);
+    assert(@ctz(bit) == slot);
     return bit;
 }
 
@@ -1751,7 +1755,7 @@ pub fn initial_states(
     }
     if (model.init_product) |product| try enumerate_product(Word, product, context, emit);
     if (model.init_ops) |range| {
-        assert(no_action > std.math.maxInt(i32));
+        comptime assert(no_action > std.math.maxInt(i32));
         try run_action(Word, model, PackedOps(Word).zero, .{
             .ops = range,
             .action_id = no_action,
@@ -1954,7 +1958,7 @@ fn rule_simd(
     context: anytype,
     comptime emit: anytype,
 ) Bail!void {
-    assert(Word == u32 or Word == u64);
+    comptime assert(Word == u32 or Word == u64);
     assert(rules.guard_masks.len % 4 == 0 and rules.len <= rules.guard_masks.len);
     var base: u32 = 0;
     if (Word == u32) {

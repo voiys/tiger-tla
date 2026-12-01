@@ -21,8 +21,10 @@ pub const Loaded = struct {
     builtins: std.ArrayList(ast.StrId) = .empty,
 
     pub fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
-        assert(self.modules.items.len <= self.modules.capacity);
-        assert(self.builtins.items.len <= self.builtins.capacity);
+        if (self.root != none) {
+            assert(self.modules.items.len > 0);
+            assert(self.modules.items[self.modules.items.len - 1] == self.root);
+        }
         self.modules.deinit(gpa);
         self.builtins.deinit(gpa);
         self.* = .{};

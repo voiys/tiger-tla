@@ -17,8 +17,7 @@ pub const CheckStatus = enum(u8) {
     runtime_error,
 
     pub fn exit_code(self: CheckStatus) u8 {
-        assert(@intFromEnum(self) <= @intFromEnum(CheckStatus.runtime_error));
-        return switch (self) {
+        const code: u8 = switch (self) {
             .ok => 0,
             .assumption => 10,
             .deadlock => 11,
@@ -28,11 +27,12 @@ pub const CheckStatus = enum(u8) {
             .config_error => 151,
             .runtime_error => 255,
         };
+        assert(code == 0 or code >= 10);
+        return code;
     }
 
     pub fn label(self: CheckStatus) []const u8 {
-        assert(@intFromEnum(self) <= @intFromEnum(CheckStatus.runtime_error));
-        return switch (self) {
+        const name: []const u8 = switch (self) {
             .ok => "ok",
             .invariant => "invariant",
             .deadlock => "deadlock",
@@ -44,6 +44,8 @@ pub const CheckStatus = enum(u8) {
             .config_error => "config_error",
             .runtime_error => "runtime_error",
         };
+        assert(name.len > 0);
+        return name;
     }
 };
 
@@ -112,7 +114,7 @@ pub const CheckResult = struct {
     }
 
     pub fn deinit(self: *CheckResult, gpa: std.mem.Allocator) void {
-        assert(@intFromPtr(self) != 0);
+        assert(self.distinct <= self.generated or self.generated == 0);
         if (self.violated_name) |s| gpa.free(s);
         if (self.message) |s| gpa.free(s);
         if (self.trace_text) |s| gpa.free(s);
@@ -135,9 +137,7 @@ pub const CsrGraph = struct {
     pub fn init_empty() CsrGraph {
         const empty_u32: []u32 = &.{};
         const empty_i32: []i32 = &.{};
-        assert(empty_u32.len == 0);
-        assert(empty_i32.len == 0);
-        return .{
+        const graph: CsrGraph = .{
             .state_count = 0,
             .init_indices = empty_u32,
             .offsets = empty_u32,
@@ -147,12 +147,14 @@ pub const CsrGraph = struct {
             .level = empty_u32,
             .in_act = empty_i32,
         };
+        graph.validate();
+        assert(graph.state_count == 0);
+        return graph;
     }
 
     pub fn deinit(self: *CsrGraph, gpa: std.mem.Allocator) void {
-        assert(@intFromPtr(self) != 0);
+        self.validate();
         if (self.state_count == 0) {
-            assert(self.offsets.len == 0);
             self.* = init_empty();
             return;
         }

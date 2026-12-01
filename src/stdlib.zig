@@ -158,8 +158,8 @@ pub const Info = struct {
 const Entry = struct { name: []const u8, info: Info };
 
 fn e(name: []const u8, id: Fn, arity: u8, ops: u8, kind: Kind) Entry {
-    assert(name.len <= std.math.maxInt(u32));
-    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    assert(name.len > 0);
+    assert(arity <= 5);
     return .{ .name = name, .info = .{ .id = id, .arity = arity, .ops = ops, .kind = kind } };
 }
 
@@ -284,7 +284,7 @@ comptime {
 }
 
 pub fn find(name: []const u8) ?Info {
-    assert(table.len > 0);
+    comptime assert(table.len > 0);
     assert(name.len <= std.math.maxInt(u32));
     for (table) |x| {
         if (std.mem.eql(u8, x.name, name)) return x.info;
@@ -379,7 +379,7 @@ pub fn std_symbol_count(name: []const u8) ?u32 {
 }
 
 pub fn is_std_module(name: []const u8) bool {
-    assert(std_modules.len == 10);
+    comptime assert(std_modules.len == 10);
     assert(name.len <= std.math.maxInt(u32));
     for (std_modules) |m| {
         if (std.mem.eql(u8, m, name)) return true;
@@ -388,7 +388,7 @@ pub fn is_std_module(name: []const u8) bool {
 }
 
 pub fn is_community_module(name: []const u8) bool {
-    assert(community_modules.len == 5);
+    comptime assert(community_modules.len == 5);
     assert(name.len <= std.math.maxInt(u32));
     for (community_modules) |m| {
         if (std.mem.eql(u8, m, name)) return true;
@@ -426,7 +426,7 @@ pub const Ctx = struct {
     stop_requested: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, pool: *ValuePool) Ctx {
-        assert(@intFromPtr(pool) != 0);
+        assert(pool.consistent());
         const c: Ctx = .{ .gpa = gpa, .pool = pool };
         assert(c.reg_keys.items.len == 0);
         return c;
@@ -545,7 +545,7 @@ fn fcn_vals(p: *ValuePool, f: ValueId, out: *std.ArrayList(ValueId)) Error!void 
 
 pub fn arith(p: *ValuePool, id: Fn, a: ValueId, b: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    assert(a != none and b != none);
     const name = arith_name(id);
     const x = try int_arg(p, a, name, 0);
     const y = try int_arg(p, b, name, 1);
@@ -571,9 +571,7 @@ pub fn arith(p: *ValuePool, id: Fn, a: ValueId, b: ValueId) Error!ValueId {
 }
 
 fn arith_name(id: Fn) []const u8 {
-    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
-    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
-    return switch (id) {
+    const name: []const u8 = switch (id) {
         .plus => "+",
         .minus => "-",
         .times => "*",
@@ -588,6 +586,8 @@ fn arith_name(id: Fn) []const u8 {
         .dot_dot => "..",
         else => unreachable,
     };
+    assert(name.len > 0);
+    return name;
 }
 
 /// Floor division (TLC's \div rounds toward negative infinity).
@@ -626,13 +626,13 @@ fn mod_euclid(p: *ValuePool, x: i64, y: i64) Error!ValueId {
 
 fn power(p: *ValuePool, b: i64, x: i64) Error!ValueId {
     assert(p.consistent());
-    assert(p.consistent());
     if (x < 0) {
         return p.fail(
             "The second argument of ^ should be a natural number, but instead it is:\n{d}",
             .{x},
         );
     }
+    assert(x >= 0);
     var r: i64 = 1;
     var k: i64 = 0;
     while (k < x) : (k += 1) {
@@ -870,12 +870,12 @@ fn call_modules(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
 
 fn len(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
+    assert(s != none);
     if (p.tag(s) == .str_v) {
         const n = std.unicode.utf8CountCodepoints(p.text_of(s)) catch p.text_of(s).len;
         return p.mk_int(@intCast(n));
     }
     const n = try seq_arg(p, s, "Len", 0);
-    assert(n <= std.math.maxInt(u32));
     return p.mk_int(n);
 }
 
@@ -1092,11 +1092,11 @@ fn log_values(ctx: *Ctx, a: ValueId, b: ValueId) Error!void {
 
 fn assert_builtin(ctx: *Ctx, c: ValueId, msg: ValueId) Error!ValueId {
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    assert(c != none and msg != none);
     const p = ctx.pool;
     if (p.tag(c) != .bool_v) return arg_err(p, 0, "Assert", "boolean", c);
     if (p.bool_of(c)) return p.mk_bool(true);
     ctx.assert_failed = true;
-    assert(ctx.assert_failed);
     return p.fail_value(
         "The first argument of Assert evaluated to FALSE; the second argument was:\n",
         msg,
@@ -1236,7 +1236,7 @@ fn bag_pairs(
 
 fn call_bags(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
-    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    assert(args.len >= 1 and args.len <= 5);
     const p = ctx.pool;
     return switch (id) {
         .is_a_bag => is_a_bag(p, args[0]),
@@ -2061,8 +2061,8 @@ fn ho_map(p: *ValuePool, st: *HoState, args: []const ValueId) Error!HoStep {
 
 fn result_bool(p: *ValuePool, st: *const HoState, k: u32) Error!bool {
     assert(p.consistent());
-    const r = st.results.items[k];
     assert(k < st.results.items.len);
+    const r = st.results.items[k];
     if (p.tag(r) != .bool_v) {
         return p.fail_value(
             "The operator argument of a higher-order builtin must return a boolean, " ++
@@ -2250,16 +2250,16 @@ const T = struct {
     ctx: Ctx,
 
     fn init(self: *T) !void {
-        assert(@intFromPtr(self) != 0);
-        assert(@intFromPtr(self) != 0);
         try self.strings.init_in_place(testing.allocator);
         try self.pool.init_in_place(testing.allocator, &self.strings);
         self.ctx = Ctx.init(testing.allocator, &self.pool);
+        assert(self.pool.consistent());
+        assert(self.ctx.pool == &self.pool);
     }
 
     fn deinit(self: *T) void {
         assert(self.pool.consistent());
-        assert(@intFromPtr(self) != 0);
+        assert(self.ctx.pool == &self.pool);
         self.ctx.deinit();
         self.pool.deinit();
         self.strings.deinit(testing.allocator);
@@ -2267,22 +2267,22 @@ const T = struct {
 
     fn int(self: *T, x: i64) !ValueId {
         assert(self.pool.consistent());
-        assert(@intFromPtr(self) != 0);
+        assert(self.ctx.pool == &self.pool);
         return self.pool.mk_int(x);
     }
 
     fn seq(self: *T, xs: []const i64) !ValueId {
-        assert(@intFromPtr(self) != 0);
-        assert(xs.len <= std.math.maxInt(u32));
         var buf: [16]ValueId = undefined;
+        assert(self.pool.consistent());
+        assert(xs.len <= buf.len);
         for (xs, 0..) |x, k| buf[k] = try self.pool.mk_int(x);
         return self.pool.mk_tuple(buf[0..xs.len]);
     }
 
     fn set(self: *T, xs: []const i64) !ValueId {
-        assert(@intFromPtr(self) != 0);
-        assert(xs.len <= std.math.maxInt(u32));
         var buf: [16]ValueId = undefined;
+        assert(self.pool.consistent());
+        assert(xs.len <= buf.len);
         for (xs, 0..) |x, k| buf[k] = try self.pool.mk_int(x);
         return self.pool.mk_set(buf[0..xs.len]);
     }

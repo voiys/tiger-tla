@@ -119,13 +119,17 @@ pub const FpSet = struct {
 // ==================================================================== state fingerprints
 
 fn mix64(x0: u64) u64 {
-    assert(@sizeOf(@TypeOf(x0)) == 8);
-    assert(0xBF58_476D_1CE4_E5B9 & 1 == 1);
+    const mult_a: u64 = 0xBF58_476D_1CE4_E5B9;
+    const mult_b: u64 = 0x94D0_49BB_1331_11EB;
+    comptime {
+        assert(mult_a & 1 == 1);
+        assert(mult_b & 1 == 1);
+    }
     var x = x0;
     x ^= x >> 30;
-    x *%= 0xBF58_476D_1CE4_E5B9;
+    x *%= mult_a;
     x ^= x >> 27;
-    x *%= 0x94D0_49BB_1331_11EB;
+    x *%= mult_b;
     return x ^ (x >> 31);
 }
 
@@ -136,10 +140,9 @@ fn var_term(i: u32, word: u64) u64 {
 }
 
 fn fp_finish(sum: u64) u64 {
-    assert(@sizeOf(@TypeOf(sum)) == 8);
-    const r = mix64(sum ^ 0x243F_6A88_85A3_08D3);
-    assert(r == mix64(sum ^ 0x243F_6A88_85A3_08D3));
-    return r;
+    const salt: u64 = 0x243F_6A88_85A3_08D3;
+    comptime assert(salt != 0);
+    return mix64(sum ^ salt);
 }
 
 // ==================================================================== the checker
@@ -254,20 +257,21 @@ const Checker = struct {
 
     fn sync_stats(self: *Checker, lvl: u32) void {
         assert(self.parent.items.len == self.level.items.len);
+        const total = self.count();
+        assert(self.head <= total);
         const st = &self.env.ctx.stats;
         st.level = lvl;
-        st.distinct = self.count();
+        st.distinct = total;
         st.generated = @intCast(self.generated);
-        st.queue = self.count() - @min(self.head, self.count());
+        st.queue = total - self.head;
         st.diameter = self.depth;
-        assert(st.queue >= 0);
     }
 
     // ---------------------------------------------------------------- symmetry
 
     fn perm_key(gpa: std.mem.Allocator, m: *const PermMap) error{OutOfMemory}![]u8 {
         assert(m.count() > 0);
-        assert(m.count() <= std.math.maxInt(u32));
+        assert(m.count() < invalid);
         var pairs: std.ArrayList(u64) = .empty;
         defer pairs.deinit(gpa);
         try pairs.ensureTotalCapacity(gpa, m.count());
@@ -783,6 +787,7 @@ const Checker = struct {
             const r = self.rows.items[k * n .. (k + 1) * n];
             self.generated += 1;
             self.init_generated += 1;
+            if (self.depth == 0) self.depth = 1;
             self.sync_stats(1);
             if (try self.initial_one(r)) |f| return f;
         }
@@ -862,13 +867,6 @@ const Checker = struct {
         };
         const msg = try std.fmt.allocPrint(self.gpa, "{s} {s} is violated.", .{ what, name });
         assert(msg.len > 0);
-        if (id != no_parent and act < 0) return .{
-            .status = status,
-            .name = name,
-            .message = msg,
-            .trace_to = id,
-            .queue_adjust = adjust,
-        };
         if (id != no_parent) return .{
             .status = status,
             .name = name,
@@ -1111,7 +1109,8 @@ const Checker = struct {
         r: []const ValueId,
         nxt: ?[]const ValueId,
     ) BfsError!void {
-        assert(out.items.len <= out.capacity);
+        assert(num >= 1);
+        assert(r.len == self.n);
         const env = self.env;
         if (num > 1) try out.append(self.gpa, '\n');
         try out.print(self.gpa, "State {d}: ", .{num});
@@ -1145,7 +1144,7 @@ const Checker = struct {
         r: []const ValueId,
         nxt: ?[]const ValueId,
     ) value.Error!void {
-        assert(out.items.len <= out.capacity);
+        assert(r.len == self.n);
         const env = self.env;
         const rec = try env.eval_value(al, r, nxt orelse r);
         const p = &env.pool;
@@ -1168,15 +1167,28 @@ const Checker = struct {
             return;
         }
         const e: u32 = @intCast(self.edge_to.items.len);
+        const init_indices = try self.gpa.dupe(u32, self.inits.items);
+        errdefer self.gpa.free(init_indices);
+        const offsets = try self.gpa.alloc(u32, n + 1);
+        errdefer self.gpa.free(offsets);
+        const edges = try self.gpa.dupe(u32, self.edge_to.items);
+        errdefer self.gpa.free(edges);
+        const edge_acts = try self.gpa.dupe(i32, self.edge_act.items);
+        errdefer self.gpa.free(edge_acts);
+        const parent = try self.gpa.dupe(u32, self.parent.items);
+        errdefer self.gpa.free(parent);
+        const level = try self.gpa.dupe(u32, self.level.items);
+        errdefer self.gpa.free(level);
+        const in_act = try self.gpa.dupe(i32, self.act.items);
         var graph: types.CsrGraph = .{
             .state_count = n,
-            .init_indices = try self.gpa.dupe(u32, self.inits.items),
-            .offsets = try self.gpa.alloc(u32, n + 1),
-            .edges = try self.gpa.dupe(u32, self.edge_to.items),
-            .edge_acts = try self.gpa.dupe(i32, self.edge_act.items),
-            .parent = try self.gpa.dupe(u32, self.parent.items),
-            .level = try self.gpa.dupe(u32, self.level.items),
-            .in_act = try self.gpa.dupe(i32, self.act.items),
+            .init_indices = init_indices,
+            .offsets = offsets,
+            .edges = edges,
+            .edge_acts = edge_acts,
+            .parent = parent,
+            .level = level,
+            .in_act = in_act,
         };
         @memset(graph.offsets, 0);
         for (self.edge_from.items) |from| graph.offsets[from + 1] += 1;
@@ -1197,7 +1209,7 @@ pub fn run_general_bfs(
     opts: types.CheckOptions,
     graph: ?*types.CsrGraph,
 ) BfsError!types.CheckResult {
-    assert(@intFromPtr(env) != 0);
+    assert(env.frozen);
     assert(opts.workers >= 1);
     return run_general_bfs_with_rows(gpa, env, opts, graph, null);
 }
@@ -1212,7 +1224,7 @@ pub fn run_general_bfs_with_rows(
     graph: ?*types.CsrGraph,
     out_rows: ?*std.ArrayList(ValueId),
 ) BfsError!types.CheckResult {
-    assert(@intFromPtr(env) != 0);
+    assert(env.frozen);
     if (out_rows) |rows| assert(rows.items.len == 0);
     var ck = try Checker.init(gpa, env, opts, opts.record_graph or graph != null);
     defer ck.deinit();
@@ -1246,18 +1258,18 @@ const Model = struct {
     started: bool,
 
     fn init(self: *Model) !TestBuilder {
-        assert(@intFromPtr(self) != 0);
-        assert(@intFromPtr(self) != 0);
         try self.strings.init_in_place(testing.allocator);
         ast.AstStore.init_in_place(&self.store);
         ast.CfgSpec.init_in_place(&self.cfg);
         self.started = false;
+        assert(!self.strings.read_only);
+        assert(self.store.nodes.items.len == 0);
         return .{ .gpa = testing.allocator, .strings = &self.strings, .store = &self.store };
     }
 
     fn start(self: *Model, root: ast.ModuleId) !void {
         assert(root < self.store.modules.items.len);
-        assert(@intFromPtr(self) != 0);
+        assert(!self.started);
         self.env.init_in_place(
             testing.allocator,
             &self.strings,
@@ -1273,8 +1285,10 @@ const Model = struct {
 
     fn deinit(self: *Model) void {
         assert(self.store.nodes.items.len == self.store.locs.items.len);
-        assert(@intFromPtr(self) != 0);
-        if (self.started) self.env.deinit();
+        if (self.started) {
+            assert(self.env.frozen);
+            self.env.deinit();
+        }
         self.cfg.deinit(testing.allocator);
         self.store.deinit(testing.allocator);
         self.strings.deinit(testing.allocator);
@@ -1282,7 +1296,7 @@ const Model = struct {
 
     fn check(self: *Model, opts: types.CheckOptions) !types.CheckResult {
         assert(self.started);
-        assert(@intFromPtr(self) != 0);
+        assert(self.env.frozen);
         return run_general_bfs(testing.allocator, &self.env, opts, null);
     }
 };

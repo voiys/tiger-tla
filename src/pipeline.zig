@@ -123,8 +123,8 @@ fn elapsed_since(io: std.Io, start: std.Io.Timestamp) u64 {
 }
 
 fn out_of_memory(gpa: Allocator) Outcome {
+    comptime assert(types.CheckStatus.runtime_error.exit_code() == 255);
     const message = gpa.dupe(u8, "Out of memory.") catch null;
-    assert(types.CheckStatus.runtime_error.exit_code() == 255);
     if (message) |m| assert(m.len > 0);
     return .{ .result = .{ .status = .runtime_error, .message = message } };
 }
@@ -888,7 +888,7 @@ const Lowerer = struct {
 
     fn deinit(self: *Lowerer) void {
         assert(self.atoms.items.len < invalid);
-        assert(self.results.items.len <= self.results.capacity);
+        assert(self.env.frozen);
         self.atoms.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.results.deinit(self.gpa);
@@ -1335,8 +1335,8 @@ const LiveCtx = struct {
     }
 
     fn failed(self: *const LiveCtx, err: eval.Error) liveness.EvalError {
-        assert(@intFromPtr(self.err_text) != 0);
-        assert(err == error.EvalFailed or err == error.OutOfMemory);
+        assert(self.n == self.env.var_count());
+        assert(self.env.frozen);
         if (err == error.OutOfMemory) return error.OutOfMemory;
         self.err_text.clearRetainingCapacity();
         self.err_text.appendSlice(self.gpa, self.env.error_text()) catch return error.OutOfMemory;
@@ -1928,4 +1928,39 @@ test "pipeline: a function over lo..hi (lo /= 1) is in [lo..hi -> S] on the gene
     defer r.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r.status);
     try expect_counts(&r, 2, 1, 1);
+}
+
+test "pipeline: depth is 1 when CONSTRAINT drops all initial states and 0 when Init is empty" {
+    const tla =
+        \\---- MODULE M ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\EmptyInit == x \in {}
+        \\Next == x' = x
+        \\Cons == x > 0
+        \\Inv == x > 0
+        \\====
+    ;
+    var ok = check_text(tla, "INIT Init\nNEXT Next\nCONSTRAINT Cons\n", .{
+        .check_deadlock = false,
+        .tier_mode = .compare_tiers,
+    });
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try expect_counts(&ok, 1, 0, 1);
+    var bad = check_text(tla, "INIT Init\nNEXT Next\nCONSTRAINT Cons\nINVARIANT Inv\n", .{
+        .check_deadlock = false,
+        .tier_mode = .compare_tiers,
+    });
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, bad.status);
+    try expect_counts(&bad, 1, 0, 1);
+    var empty = check_text(tla, "INIT EmptyInit\nNEXT Next\n", .{
+        .check_deadlock = false,
+        .tier_mode = .compare_tiers,
+    });
+    defer empty.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, empty.status);
+    try expect_counts(&empty, 0, 0, 0);
 }

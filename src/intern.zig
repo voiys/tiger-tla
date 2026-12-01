@@ -21,9 +21,8 @@ pub const StringPool = struct {
     read_only: bool,
 
     pub fn init_in_place(target: *StringPool, gpa: std.mem.Allocator) !void {
-        assert(@intFromPtr(target) != 0);
         const initial_buckets: u32 = 256;
-        assert(std.math.isPowerOfTwo(initial_buckets));
+        comptime assert(std.math.isPowerOfTwo(initial_buckets));
 
         var buckets: std.ArrayList(u32) = .empty;
         try buckets.resize(gpa, initial_buckets);
@@ -37,10 +36,12 @@ pub const StringPool = struct {
             .read_only = false,
         };
         assert(target.buckets.items.len == initial_buckets);
+        assert(target.mask == initial_buckets - 1);
     }
 
     pub fn deinit(self: *StringPool, gpa: std.mem.Allocator) void {
-        assert(@intFromPtr(self) != 0);
+        assert(self.buckets.items.len == @as(usize, self.mask) + 1);
+        assert(std.math.isPowerOfTwo(self.buckets.items.len));
         self.buckets.deinit(gpa);
         self.spans.deinit(gpa);
         self.bytes.deinit(gpa);
@@ -134,7 +135,6 @@ pub const StringPool = struct {
 
 pub fn hash_bytes(bytes: []const u8) u32 {
     assert(bytes.len <= std.math.maxInt(u32));
-    assert(@intFromPtr(bytes.ptr) != 0 or bytes.len == 0);
     var h: u64 = 0xCBF2_9CE4_8422_2325;
     for (bytes) |b| {
         h ^= b;

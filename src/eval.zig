@@ -309,7 +309,7 @@ pub const ModelEnv = struct {
         cfg: *const ast.CfgSpec,
     ) SetupError!void {
         assert(root_module < store.modules.items.len);
-        assert(@intFromPtr(strings) != 0);
+        assert(!strings.read_only);
         return init_in_place_diag(target, gpa, strings, store, root_module, cfg, null);
     }
 
@@ -345,8 +345,8 @@ pub const ModelEnv = struct {
         root_module: ModuleId,
         cfg: *const ast.CfgSpec,
     ) ModelEnv {
-        assert(@intFromPtr(store) != 0);
-        assert(@intFromPtr(cfg) != 0);
+        assert(root_module < store.modules.items.len);
+        assert(store.nodes.items.len == store.locs.items.len);
         return .{
             .gpa = gpa,
             .strings = strings,
@@ -360,8 +360,8 @@ pub const ModelEnv = struct {
 
     pub fn deinit(self: *ModelEnv) void {
         assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.scopes.items.len >= self.scopes_frozen);
         const gpa = self.gpa;
-        assert(@intFromPtr(self) != 0);
         for (self.mod_syms.items) |*t| t.deinit(gpa);
         self.mod_syms.deinit(gpa);
         for (self.hos.items) |*h| h.deinit(gpa);
@@ -450,7 +450,7 @@ pub const ModelEnv = struct {
 
     fn fail(self: *ModelEnv, comptime fmt: []const u8, args: anytype) Error {
         assert(fmt.len > 0);
-        assert(@intFromPtr(self) != 0);
+        assert(self.pool.consistent());
         return self.pool.fail(fmt, args);
     }
 
@@ -770,7 +770,7 @@ pub const ModelEnv = struct {
             const gop = try table.getOrPut(self.gpa, c.name);
             if (!gop.found_existing) gop.value_ptr.* = .{ .kind = .constant, .id = c.name };
         }
-        assert(table.count() >= 0);
+        assert(table.count() <= self.strings.count());
     }
 
     fn inst_key(inst: InstId, env: u32) u64 {
@@ -1013,8 +1013,6 @@ pub const ModelEnv = struct {
     }
 
     fn is_impure(id: stdlib.Fn) bool {
-        assert(@intFromEnum(id) <= @intFromEnum(stdlib.Fn.shift_r));
-        assert(@intFromEnum(id) <= @intFromEnum(stdlib.Fn.shift_r));
         return switch (id) {
             .tlc_get, .tlc_set, .random_element, .java_time, .print, .print_t => true,
             else => false,
@@ -1029,13 +1027,6 @@ pub const ModelEnv = struct {
         @memset(self.def_level.items, 0);
         try self.def_impure.resize(self.gpa, n);
         @memset(self.def_impure.items, false);
-        for (self.store.nodes.items, 0..) |nd, k| {
-            if (nd != .apply) continue;
-            const text = self.strings.get(nd.apply.op_name);
-            if (stdlib.find(text)) |bi| {
-                if (is_impure(bi.id)) _ = k;
-            }
-        }
         var round: u32 = 0;
         var changed = true;
         while (changed and round < level_rounds_max) : (round += 1) {
@@ -1119,7 +1110,8 @@ pub const ModelEnv = struct {
     }
 
     fn declared_vars(self: *ModelEnv, out: *std.ArrayList(StrId)) SetupError!void {
-        assert(out.items.len <= out.capacity);
+        assert(self.root_module < self.store.modules.items.len);
+        assert(out.items.len == 0);
         var work: std.ArrayList(ModuleId) = .empty;
         defer work.deinit(self.gpa);
         try work.append(self.gpa, self.root_module);
@@ -1815,7 +1807,7 @@ pub const ModelEnv = struct {
     }
 
     fn builtin_index(text: []const u8) ?u32 {
-        assert(stdlib.table.len > 0);
+        comptime assert(stdlib.table.len > 0);
         assert(text.len <= std.math.maxInt(u32));
         for (stdlib.table, 0..) |entry, k| {
             if (std.mem.eql(u8, entry.name, text)) return @intCast(k);
@@ -1970,7 +1962,7 @@ pub const ModelEnv = struct {
         }
         var c = first;
         while (c < self.cells.items.len) : (c += 1) self.cells.items[c].b = head;
-        assert(head >= env or head == env);
+        assert(head >= env);
         return head;
     }
 
@@ -2101,7 +2093,7 @@ pub const ModelEnv = struct {
 
     fn push_op(self: *ModelEnv, op: Op, lazy: bool, a: u32, b: u32) Error!void {
         assert(op != .eval);
-        assert(self.frames.items.len < frames_max);
+        assert(self.frames.items.len <= frames_max);
         try self.push(.{
             .op = op,
             .lazy = lazy,
@@ -2256,7 +2248,7 @@ pub const ModelEnv = struct {
 
     fn args_slice(self: *ModelEnv, f: Frame) []const ValueId {
         assert(f.vbase <= self.vstack.items.len);
-        assert(self.vstack.items.len >= f.vbase);
+        assert(f.abase <= self.aux.items.len);
         return self.vstack.items[f.vbase..];
     }
 
@@ -2719,8 +2711,8 @@ pub const ModelEnv = struct {
     }
 
     fn op_values(self: *ModelEnv, kind: ast.OpKind, xs: []const ValueId) Error!ValueId {
-        assert(@intFromEnum(kind) <= @intFromEnum(ast.OpKind.guarantee));
         const p = &self.pool;
+        assert(p.consistent());
         assert(xs.len > 0 or kind == .set_enum or kind == .tuple);
         return switch (kind) {
             .add => stdlib.arith(p, .plus, xs[0], xs[1]),
@@ -2888,11 +2880,11 @@ pub const ModelEnv = struct {
 
     fn save_ctx(self: *ModelEnv) void {
         assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.frames.items.len > 0);
         const t = self.top();
         t.a = self.cur;
         t.b = self.nxt;
         t.c = @intFromBool(self.init_mode);
-        assert(t.c <= 1);
     }
 
     fn restore_ctx(self: *ModelEnv, f: Frame) void {
@@ -3728,7 +3720,7 @@ pub const ModelEnv = struct {
     /// Starts enumerating the satisfying assignments of the goal list `goals`: initial states
     /// (init), successor states (next), or just whether one exists (enabled).
     fn start_driver_goals(self: *ModelEnv, mode: Mode, goals: u32, action: u32) Error!void {
-        assert(@intFromEnum(mode) <= @intFromEnum(Mode.enabled));
+        assert(self.frozen);
         const nv = self.var_count();
         const mark: u32 = @intCast(self.state_mem.items.len);
         var target: u32 = undefined;
@@ -3763,7 +3755,7 @@ pub const ModelEnv = struct {
     }
 
     fn start_driver(self: *ModelEnv, mode: Mode, n: NodeId, env: u32, action: u32) Error!void {
-        assert(@intFromEnum(mode) <= @intFromEnum(Mode.enabled));
+        assert(n < self.store.nodes.items.len);
         const g = try self.cons_goal(.expr, n, env, invalid);
         assert(g < self.goals.items.len);
         try self.start_driver_goals(mode, g, action);
@@ -3837,7 +3829,7 @@ pub const ModelEnv = struct {
     fn cp_here(self: *ModelEnv, di: u32, kind: CpKind) Cp {
         assert(di < self.drivers.items.len);
         const d = self.drv(di);
-        assert(d.mode == .init or d.mode == .next or d.mode == .enabled);
+        assert(d.trail_base <= self.trail.items.len);
         return .{
             .kind = kind,
             .goals = d.goals,
@@ -4417,11 +4409,10 @@ pub const ModelEnv = struct {
     }
 
     fn drv_done(self: *ModelEnv, di: u32) Error!void {
-        const mode = self.drv(di).mode;
         self.drv_cleanup(di);
+        assert(self.drivers.items.len == di);
         assert(self.top().op == .driver);
         try self.finish(self.pool.mk_bool(false));
-        assert(mode == .init or mode == .next or mode == .enabled);
     }
 
     fn drv_cleanup(self: *ModelEnv, di: u32) void {
@@ -4473,7 +4464,8 @@ pub const ModelEnv = struct {
     /// Appends every initial state (in TLC's enumeration order, duplicates included) to `rows`,
     /// `var_count()` values per state.
     pub fn eval_init(self: *ModelEnv, rows: *std.ArrayList(ValueId)) Error!void {
-        assert(rows.items.len <= rows.capacity);
+        assert(self.frozen);
+        assert(self.frames.items.len == 0);
         if (self.init_preds.items.len == 0) return;
         self.begin_eval(null, null);
         self.init_mode = true;
@@ -4593,7 +4585,7 @@ pub const ModelEnv = struct {
 
     /// "line L, col C to line L2, col C2 of module M" for a node.
     pub fn loc_text(self: *const ModelEnv, n: NodeId, out: *std.ArrayList(u8)) Error!void {
-        assert(out.items.len <= out.capacity);
+        assert(self.root_module < self.store.modules.items.len);
         if (n == invalid or n >= self.store.locs.items.len) return;
         const l = self.store.loc_of(n);
         const m = if (l.module_name != invalid)
@@ -4667,7 +4659,7 @@ pub const TestBuilder = struct {
 
     pub fn op(b: TestBuilder, kind: ast.OpKind, args: []const NodeId) NodeId {
         assert(b.store.nodes.items.len == b.store.locs.items.len);
-        assert(@intFromEnum(kind) <= @intFromEnum(ast.OpKind.guarantee));
+        assert(args.len <= std.math.maxInt(u32));
         return b.n(.{ .op = .{ .kind = kind, .args = b.nodes(args) } });
     }
 
@@ -4812,17 +4804,17 @@ const TestModel = struct {
     env: ModelEnv,
 
     fn init(self: *TestModel) !TestBuilder {
-        assert(@intFromPtr(self) != 0);
-        assert(@intFromPtr(self) != 0);
         try self.strings.init_in_place(testing.allocator);
         AstStore.init_in_place(&self.store);
         ast.CfgSpec.init_in_place(&self.cfg);
+        assert(!self.strings.read_only);
+        assert(self.store.nodes.items.len == 0);
         return .{ .gpa = testing.allocator, .strings = &self.strings, .store = &self.store };
     }
 
     fn start(self: *TestModel, root: ModuleId) !void {
         assert(root < self.store.modules.items.len);
-        assert(@intFromPtr(self) != 0);
+        assert(!self.strings.read_only);
         self.env.init_in_place(
             testing.allocator,
             &self.strings,
@@ -4840,15 +4832,17 @@ const TestModel = struct {
 
     fn deinit(self: *TestModel, started: bool) void {
         assert(self.store.nodes.items.len == self.store.locs.items.len);
-        assert(@intFromPtr(self) != 0);
-        if (started) self.env.deinit();
+        if (started) {
+            assert(self.env.frozen);
+            self.env.deinit();
+        }
         self.cfg.deinit(testing.allocator);
         self.store.deinit(testing.allocator);
         self.strings.deinit(testing.allocator);
     }
 
     fn eval_text(self: *TestModel, n: NodeId) ![]u8 {
-        assert(@intFromPtr(self) != 0);
+        assert(self.env.frozen);
         assert(n != invalid);
         const v = try self.env.eval_value(
             .{ .name = invalid, .node = n, .env = self.env.root_env() },

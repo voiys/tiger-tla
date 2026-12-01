@@ -139,8 +139,7 @@ const PagedBitSet = struct {
         entry: *?*T,
         lock: ?*std.atomic.Mutex,
     ) Allocator.Error!*T {
-        assert(T == Group or T == Page);
-        assert(@intFromPtr(entry) % @alignOf(?*T) == 0);
+        comptime assert(T == Group or T == Page);
         const cached = if (lock != null) @atomicLoad(?*T, entry, .acquire) else entry.*;
         return cached orelse try create(T, gpa, entry, lock);
     }
@@ -151,8 +150,7 @@ const PagedBitSet = struct {
         entry: *?*T,
         lock: ?*std.atomic.Mutex,
     ) Allocator.Error!*T {
-        assert(T == Group or T == Page);
-        assert(@intFromPtr(entry) % @alignOf(?*T) == 0);
+        comptime assert(T == Group or T == Page);
         if (lock) |mutex| {
             while (!mutex.tryLock()) std.atomic.spinLoopHint();
             if (@atomicLoad(?*T, entry, .monotonic)) |ptr| {
@@ -173,7 +171,6 @@ const PagedBitSet = struct {
 };
 
 inline fn visit_bucket(bucket: *u64, bit: u64, parallel: bool) bool {
-    assert(@intFromPtr(bucket) % @alignOf(u64) == 0);
     assert(@popCount(bit) == 1);
     if (parallel) {
         if (@atomicLoad(u64, bucket, .monotonic) & bit != 0) return false;
@@ -895,6 +892,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 }
                 self.fill_dense();
             }
+            if (self.state_count == 0 and self.generated > 0) self.depth = 1;
             var level_start: u32 = 0;
             while (level_start < self.state_count) {
                 const level_end = self.state_count;
