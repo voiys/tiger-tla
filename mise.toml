@@ -1,0 +1,22 @@
+[tools]
+zig = "0.16.0"
+
+[tasks.build]
+description = "Build tiger-tla CLI and static C library (ReleaseSafe)"
+run = "zig build"
+
+[tasks.test]
+description = "Run all unit, CLI, C-ABI, and fuzzer tests"
+run = "zig build test --summary all"
+
+[tasks.style]
+description = "Run TigerStyle formatting, line-length, function-length, and assertion checks"
+run = "zig build style-check"
+
+[tasks.fmt]
+description = "Format all Zig sources"
+run = "zig fmt src/ tools/ build.zig"
+
+[tasks.check]
+description = "Run full local verification (style-check + tests + build)"
+depends = ["style", "test", "build"]
