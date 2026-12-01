@@ -1,9 +1,4958 @@
+//! Model resolver and evaluator of the general TLA+ engine.
+//!
+//! `ModelEnv` turns a parsed module tree (`ast.AstStore`) and a configuration (`ast.CfgSpec`) into
+//! a checkable model: variables in TLC's order, CONSTANT bindings and overrides, the initial
+//! predicate, the next-state relation split into actions, invariants, constraints, properties,
+//! VIEW / ALIAS / SYMMETRY.
+//!
+//! Evaluation runs on one explicit machine: a stack of frames plus a value stack. Expressions,
+//! operator calls (call-by-name, LET, RECURSIVE, INSTANCE), CHOOSE, EXCEPT with `@`, lazy and
+//! recursive functions, ENABLED and the enumeration of initial states and successor states are all
+//! frames on that stack. Action enumeration is a backtracking search (goal lists, choice points and
+//! a trail of assignments) driven by a `driver` frame. A top-level driver yields after each
+//! complete state, so the model checker pulls states out of the machine one at a time. No function
+//! in this file calls itself, directly or through another.
+//!
+//! AST contract assumed from `ast.zig` (the parser fills it this way):
+//! - `ModuleAst.extends`, `.variables` and `Bound.names` slice `str_ids`; `.constants` slices
+//!   `params`; `.defs` and `let_in.defs` slice `def_ids`; `.insts` and `let_in.insts` slice
+//!   `inst_ids`; `.assumes` slices `assumes`.
+//! - argument lists slice `node_ids`; `quant` / `set_map` / `fcn_def` bounds slice `bounds`.
+//! - `case_expr.other`, `Bound.set_node`, `fcn_def.rec_name` and module aliases are `invalid_id`
+//!   when absent. `op.box_act` / `op.angle_act` take `[A, v]`.
+//! - a named instance `I == INSTANCE M ...` is a `DefNode` whose `inst_id` is set.
 const std = @import("std");
 const assert = std.debug.assert;
+const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const value = @import("value.zig");
+const stdlib = @import("stdlib.zig");
 
-pub fn placeholder(store: *const ast.AstStore) bool {
-    assert(@intFromPtr(store) != 0);
-    assert(store.defs.items.len <= std.math.maxInt(u32));
-    return true;
+pub const ValueId = value.ValueId;
+pub const ValuePool = value.ValuePool;
+pub const Error = value.Error;
+pub const SetupError = error{ ConfigFailed, EvalFailed, OutOfMemory };
+
+const StrId = intern.StrId;
+const NodeId = ast.NodeId;
+const DefId = ast.DefId;
+const InstId = ast.InstId;
+const ModuleId = ast.ModuleId;
+const RangeSlice = ast.RangeSlice;
+const AstStore = ast.AstStore;
+const invalid = intern.invalid_id;
+const none = value.none;
+
+pub const frames_max: u32 = 1 << 20;
+const at_name: StrId = invalid - 1;
+const hops_max: u32 = 128;
+const binder_width: u32 = 5;
+const level_rounds_max: u32 = 64;
+
+comptime {
+    assert(at_name != invalid);
+    assert(frames_max < invalid);
+    assert(binder_width == 5);
+}
+
+// ==================================================================== model types
+
+const SymKind = enum(u8) { def, variable, constant, builtin };
+
+const Sym = struct {
+    kind: SymKind,
+    /// DefId, builtin table index, or the name for variables and constants
+    id: u32,
+    /// scope to evaluate a definition in (defs imported by an unnamed INSTANCE); invalid = the
+    /// scope of the lookup
+    scope: u32 = invalid,
+};
+
+const SymTable = std.AutoHashMapUnmanaged(StrId, Sym);
+
+const Override = struct {
+    val: ValueId = none,
+    def: DefId = invalid,
+};
+
+pub const Pred = struct {
+    name: StrId,
+    node: NodeId,
+    env: u32,
+};
+
+pub const Action = struct {
+    name: StrId,
+    /// "(v1,v2)" for an action that is a parameterized definition, else empty
+    params_start: u32,
+    params_len: u32,
+    node: NodeId,
+    env: u32,
+};
+
+pub const AssumeFailure = struct {
+    index: u32,
+    /// the body of the failing ASSUME
+    node: NodeId,
+    /// false: the assumption evaluated to FALSE; true: evaluating it failed (see error_text)
+    errored: bool,
+};
+
+const CellKind = enum(u8) {
+    root,
+    val,
+    thunk,
+    let_val,
+    op_def,
+    op_let,
+    op_lambda,
+    op_builtin,
+    inst_def,
+};
+
+/// One binding of an environment. An environment is the index of its innermost cell; every chain
+/// ends in a `root` cell that names the scope (module or instance) the expression belongs to.
+const Cell = struct {
+    kind: CellKind,
+    name: StrId,
+    next: u32,
+    scope: u32,
+    a: u32 = 0,
+    b: u32 = 0,
+    cache: ValueId = none,
+    epoch: u32 = 0,
+};
+
+const Scope = struct {
+    module: ModuleId,
+    inst: InstId,
+    /// environment the substitutions of the instance are evaluated in
+    subst_env: u32,
+    root: u32,
+};
+
+const LazyFn = struct {
+    node: NodeId,
+    env: u32,
+};
+
+const MemoKey = struct { handle: u32, fp: u64 };
+const MemoVal = struct { arg: ValueId, result: ValueId };
+
+const Op = enum(u8) { eval, force, apply_lazy, call_op, ho, driver, unch };
+
+const Frame = struct {
+    op: Op,
+    lazy: bool = false,
+    node: NodeId = invalid,
+    env: u32 = invalid,
+    step: u32 = 0,
+    vbase: u32,
+    abase: u32,
+    a: u32 = 0,
+    b: u32 = 0,
+    c: u32 = 0,
+    d: u32 = 0,
+    x: u64 = 0,
+    y: u64 = 0,
+};
+
+pub const Mode = enum(u8) { init, next, enabled };
+
+const Pending = enum(u8) {
+    none,
+    test_true,
+    assign,
+    in_assign,
+    subset_assign,
+    if_cond,
+    imp_ante,
+    case_guard,
+    bound_set,
+    unch_cur,
+    unch_nxt,
+};
+
+const GoalKind = enum(u8) { expr, unchanged, not_unchanged };
+
+const Goal = struct {
+    kind: GoalKind,
+    node: NodeId,
+    env: u32,
+    next: u32,
+};
+
+const CpKind = enum(u8) { disj, elems, exists, alt_goal };
+
+const Cp = struct {
+    kind: CpKind,
+    goals: u32,
+    trail: u32,
+    n_assigned: u32,
+    node: NodeId = invalid,
+    env: u32 = invalid,
+    idx: u32 = 0,
+    count: u32 = 0,
+    set: ValueId = none,
+    var_idx: u32 = invalid,
+    aux_base: u32 = 0,
+    binders: u32 = 0,
+    alt_kind: GoalKind = .expr,
+};
+
+const Driver = struct {
+    mode: Mode,
+    goals: u32 = invalid,
+    cp_base: u32,
+    trail_base: u32,
+    n_assigned: u32 = 0,
+    target: u32,
+    saved_cur: u32,
+    saved_nxt: u32,
+    saved_init: bool,
+    saved_prime: u32,
+    state_mark: u32,
+    pending: Pending = .none,
+    pg_kind: GoalKind = .expr,
+    pg_node: NodeId = invalid,
+    pg_env: u32 = invalid,
+    pg_a: u32 = 0,
+    pg_b: u32 = 0,
+    pg_c: u32 = 0,
+    action: u32 = invalid,
+    backtrack: bool = false,
+};
+
+pub const RunResult = enum { done, solution };
+
+// ==================================================================== ModelEnv
+
+pub const ModelEnv = struct {
+    gpa: std.mem.Allocator,
+    strings: *intern.StringPool,
+    store: *const AstStore,
+    cfg: *const ast.CfgSpec,
+    root_module: ModuleId,
+    pool: ValuePool,
+    ctx: stdlib.Ctx,
+
+    mod_by_name: std.AutoHashMapUnmanaged(StrId, ModuleId) = .empty,
+    mod_syms: std.ArrayList(SymTable) = .empty,
+    mod_ready: std.ArrayList(bool) = .empty,
+    def_module: std.ArrayList(ModuleId) = .empty,
+    builtin_names: std.AutoHashMapUnmanaged(StrId, u32) = .empty,
+    std_used: std.ArrayList(StrId) = .empty,
+    def_level: std.ArrayList(u8) = .empty,
+    def_impure: std.ArrayList(bool) = .empty,
+    def_cache: std.AutoHashMapUnmanaged(u64, ValueId) = .empty,
+    def_over: std.AutoHashMapUnmanaged(DefId, Override) = .empty,
+    const_vals: std.AutoHashMapUnmanaged(StrId, Override) = .empty,
+    inst_scopes: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+
+    vars: std.ArrayList(StrId) = .empty,
+    var_index: std.AutoHashMapUnmanaged(StrId, u32) = .empty,
+    init_preds: std.ArrayList(Pred) = .empty,
+    actions: std.ArrayList(Action) = .empty,
+    invariants: std.ArrayList(Pred) = .empty,
+    constraints: std.ArrayList(Pred) = .empty,
+    action_constraints: std.ArrayList(Pred) = .empty,
+    implied_inits: std.ArrayList(Pred) = .empty,
+    implied_actions: std.ArrayList(Pred) = .empty,
+    live_props: std.ArrayList(Pred) = .empty,
+    fairness: std.ArrayList(Pred) = .empty,
+    view: ?Pred = null,
+    alias: ?Pred = null,
+    symmetry: ?Pred = null,
+    check_deadlock: bool = true,
+    has_next: bool = false,
+    texts: std.ArrayList(u8) = .empty,
+
+    cells: std.ArrayList(Cell) = .empty,
+    scopes: std.ArrayList(Scope) = .empty,
+    lazy_fns: std.ArrayList(LazyFn) = .empty,
+    lazy_index: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    memo: std.AutoHashMapUnmanaged(MemoKey, MemoVal) = .empty,
+    frames: std.ArrayList(Frame) = .empty,
+    vstack: std.ArrayList(ValueId) = .empty,
+    aux: std.ArrayList(u32) = .empty,
+    drivers: std.ArrayList(Driver) = .empty,
+    goals: std.ArrayList(Goal) = .empty,
+    cps: std.ArrayList(Cp) = .empty,
+    trail: std.ArrayList(u32) = .empty,
+    state_mem: std.ArrayList(ValueId) = .empty,
+    hos: std.ArrayList(stdlib.HoState) = .empty,
+    scratch_list: std.ArrayList(u32) = .empty,
+
+    cells_frozen: u32 = 0,
+    scopes_frozen: u32 = 0,
+    lazy_frozen: u32 = 0,
+    frozen: bool = false,
+    epoch: u32 = 1,
+    reads_cur: u64 = 0,
+    reads_nxt: u64 = 0,
+    cur: u32 = invalid,
+    nxt: u32 = invalid,
+    init_mode: bool = false,
+    prime_depth: u32 = 0,
+    yielded: bool = false,
+    root_scope: u32 = invalid,
+    /// node of the frame that raised the last evaluation error
+    err_node: NodeId = invalid,
+
+    pub fn init_in_place(
+        target: *ModelEnv,
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+        store: *const AstStore,
+        root_module: ModuleId,
+        cfg: *const ast.CfgSpec,
+    ) SetupError!void {
+        assert(root_module < store.modules.items.len);
+        assert(@intFromPtr(strings) != 0);
+        target.* = blank(gpa, strings, store, root_module, cfg);
+        try target.pool.init_in_place(gpa, strings);
+        target.ctx = stdlib.Ctx.init(gpa, &target.pool);
+        errdefer target.deinit();
+        try target.setup();
+        assert(target.frozen);
+    }
+
+    fn blank(
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+        store: *const AstStore,
+        root_module: ModuleId,
+        cfg: *const ast.CfgSpec,
+    ) ModelEnv {
+        assert(@intFromPtr(store) != 0);
+        assert(@intFromPtr(cfg) != 0);
+        return .{
+            .gpa = gpa,
+            .strings = strings,
+            .store = store,
+            .cfg = cfg,
+            .root_module = root_module,
+            .pool = undefined,
+            .ctx = undefined,
+        };
+    }
+
+    pub fn deinit(self: *ModelEnv) void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const gpa = self.gpa;
+        assert(@intFromPtr(self) != 0);
+        for (self.mod_syms.items) |*t| t.deinit(gpa);
+        self.mod_syms.deinit(gpa);
+        for (self.hos.items) |*h| h.deinit(gpa);
+        inline for (.{
+            &self.mod_ready,       &self.def_module,  &self.std_used,           &self.def_level,
+            &self.def_impure,      &self.vars,        &self.init_preds,         &self.actions,
+            &self.invariants,      &self.constraints, &self.action_constraints, &self.implied_inits,
+            &self.implied_actions, &self.live_props,  &self.fairness,           &self.texts,
+            &self.cells,           &self.scopes,      &self.lazy_fns,           &self.frames,
+            &self.vstack,          &self.aux,         &self.drivers,            &self.goals,
+            &self.cps,             &self.trail,       &self.state_mem,          &self.hos,
+            &self.scratch_list,
+        }) |list| list.deinit(gpa);
+        inline for (.{
+            &self.mod_by_name, &self.builtin_names, &self.def_cache, &self.def_over,
+            &self.const_vals,  &self.inst_scopes,   &self.var_index, &self.lazy_index,
+            &self.memo,
+        }) |map| map.deinit(gpa);
+        self.ctx.deinit();
+        self.pool.deinit();
+    }
+
+    // ================================================================ small helpers
+
+    pub fn error_text(self: *const ModelEnv) []const u8 {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.pool.err_msg.items.len <= std.math.maxInt(u32));
+        return self.pool.error_text();
+    }
+
+    pub fn var_count(self: *const ModelEnv) u32 {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.vars.items.len <= std.math.maxInt(u16));
+        return @intCast(self.vars.items.len);
+    }
+
+    pub fn name_text(self: *const ModelEnv, s: StrId) []const u8 {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(s != invalid);
+        if (s == at_name) return "@";
+        return self.strings.get(s);
+    }
+
+    pub fn action_params(self: *const ModelEnv, a: Action) []const u8 {
+        assert(a.params_start + a.params_len <= self.texts.items.len);
+        assert(a.node != invalid);
+        return self.texts.items[a.params_start .. a.params_start + a.params_len];
+    }
+
+    fn node(self: *const ModelEnv, id: NodeId) ast.Expr {
+        assert(id != invalid);
+        assert(id < self.store.nodes.items.len);
+        return self.store.node(id);
+    }
+
+    fn node_ids(self: *const ModelEnv, r: RangeSlice) []const NodeId {
+        assert(@as(u64, r.start) + r.len <= std.math.maxInt(u32));
+        assert(r.start <= self.store.node_ids.items.len);
+        return AstStore.get_slice(NodeId, &self.store.node_ids, r);
+    }
+
+    fn str_ids(self: *const ModelEnv, r: RangeSlice) []const StrId {
+        assert(@as(u64, r.start) + r.len <= std.math.maxInt(u32));
+        assert(r.start <= self.store.str_ids.items.len);
+        return AstStore.get_slice(StrId, &self.store.str_ids, r);
+    }
+
+    fn def_of(self: *const ModelEnv, d: DefId) ast.DefNode {
+        assert(d != invalid);
+        assert(d < self.store.defs.items.len);
+        return self.store.defs.items[d];
+    }
+
+    fn def_params(self: *const ModelEnv, d: DefId) []const ast.Param {
+        assert(d < self.store.defs.items.len);
+        const def = self.def_of(d);
+        assert(def.params.start <= self.store.params.items.len);
+        return AstStore.get_slice(ast.Param, &self.store.params, def.params);
+    }
+
+    fn bound_at(self: *const ModelEnv, idx: u32) ast.Bound {
+        assert(idx < self.store.bounds.items.len);
+        assert(idx != invalid);
+        return self.store.bounds.items[idx];
+    }
+
+    fn fail(self: *ModelEnv, comptime fmt: []const u8, args: anytype) Error {
+        assert(fmt.len > 0);
+        assert(@intFromPtr(self) != 0);
+        return self.pool.fail(fmt, args);
+    }
+
+    fn config_fail(self: *ModelEnv, comptime fmt: []const u8, args: anytype) SetupError {
+        assert(fmt.len <= std.math.maxInt(u32));
+        assert(fmt.len > 0);
+        const e = self.pool.fail(fmt, args);
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        return error.ConfigFailed;
+    }
+
+    fn undefined_ident(self: *ModelEnv, name: StrId) Error {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(name != invalid);
+        return self.fail(
+            "In evaluation, the identifier {s} is either undefined or not an operator.",
+            .{self.name_text(name)},
+        );
+    }
+
+    fn not_bool(self: *ModelEnv, what: []const u8, v: ValueId) Error {
+        assert(what.len <= std.math.maxInt(u32));
+        assert(v != none);
+        self.pool.msg_reset();
+        try self.pool.msg_print(
+            "A non-boolean expression ({s}) was evaluated where a boolean was expected:\n",
+            .{what},
+        );
+        try self.pool.msg_val(v);
+        return error.EvalFailed;
+    }
+
+    fn want_bool(self: *ModelEnv, v: ValueId, what: []const u8) Error!bool {
+        assert(what.len <= std.math.maxInt(u32));
+        assert(v != none);
+        if (self.pool.tag(v) != .bool_v) return self.not_bool(what, v);
+        return self.pool.bool_of(v);
+    }
+
+    fn mod_name(self: *const ModelEnv, m: ModuleId) []const u8 {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(m < self.store.modules.items.len);
+        const n = self.store.modules.items[m].name;
+        return if (n == invalid) "?" else self.strings.get(n);
+    }
+
+    // ================================================================ cells and scopes
+
+    fn new_cell(self: *ModelEnv, c: Cell) Error!u32 {
+        assert(c.scope < self.scopes.items.len);
+        if (self.cells.items.len >= invalid - 8) return self.fail(
+            "Too many environment bindings.",
+            .{},
+        );
+        const id: u32 = @intCast(self.cells.items.len);
+        try self.cells.append(self.gpa, c);
+        assert(self.cells.items[id].name == c.name);
+        return id;
+    }
+
+    fn bind(self: *ModelEnv, env: u32, kind: CellKind, name: StrId, a: u32, b: u32) Error!u32 {
+        assert(env < self.cells.items.len);
+        assert(name != invalid);
+        const scope = self.cells.items[env].scope;
+        return self.new_cell(
+            .{ .kind = kind, .name = name, .next = env, .scope = scope, .a = a, .b = b },
+        );
+    }
+
+    fn bind_val(self: *ModelEnv, env: u32, name: StrId, v: ValueId) Error!u32 {
+        assert(v != none);
+        assert(name != invalid);
+        return self.bind(env, .val, name, v, 0);
+    }
+
+    fn new_scope(self: *ModelEnv, module: ModuleId, inst: InstId, subst_env: u32) Error!u32 {
+        assert(module < self.store.modules.items.len);
+        const sid: u32 = @intCast(self.scopes.items.len);
+        try self.scopes.append(
+            self.gpa,
+            .{ .module = module, .inst = inst, .subst_env = subst_env, .root = invalid },
+        );
+        const root = try self.new_cell(
+            .{ .kind = .root, .name = invalid - 2, .next = invalid, .scope = sid },
+        );
+        self.scopes.items[sid].root = root;
+        assert(self.cells.items[root].scope == sid);
+        return sid;
+    }
+
+    fn scope_of(self: *const ModelEnv, env: u32) u32 {
+        assert(env < self.cells.items.len);
+        const s = self.cells.items[env].scope;
+        assert(s < self.scopes.items.len);
+        return s;
+    }
+
+    pub fn root_env(self: *const ModelEnv) u32 {
+        assert(self.root_scope != invalid);
+        const r = self.scopes.items[self.root_scope].root;
+        assert(self.cells.items[r].kind == .root);
+        return r;
+    }
+
+    fn lookup_local(self: *const ModelEnv, env: u32, name: StrId) ?u32 {
+        assert(env < self.cells.items.len);
+        var c = env;
+        var guard: u32 = 0;
+        while (c != invalid) : (guard += 1) {
+            assert(guard <= self.cells.items.len);
+            const cell = self.cells.items[c];
+            if (cell.kind == .root) return null;
+            if (cell.name == name) return c;
+            c = cell.next;
+        }
+        return null;
+    }
+
+    fn scope_sym(self: *const ModelEnv, scope: u32, name: StrId) ?Sym {
+        assert(scope < self.scopes.items.len);
+        const m = self.scopes.items[scope].module;
+        assert(m < self.mod_syms.items.len);
+        return self.mod_syms.items[m].get(name);
+    }
+
+    // ================================================================ setup
+
+    fn setup(self: *ModelEnv) SetupError!void {
+        assert(!self.frozen);
+        try self.setup_modules();
+        self.root_scope = try self.new_scope(self.root_module, invalid, invalid);
+        try self.setup_builtins();
+        try self.build_all_syms();
+        try self.setup_inst_scopes();
+        try self.setup_levels();
+        try self.setup_vars();
+        try self.state_mem.resize(self.gpa, 2 * @as(usize, self.var_count()));
+        @memset(self.state_mem.items, none);
+        self.cur = 0;
+        try self.setup_constants();
+        try self.setup_spec();
+        try self.setup_named_preds();
+        try self.setup_properties();
+        try self.freeze();
+        assert(self.frozen);
+    }
+
+    fn setup_modules(self: *ModelEnv) SetupError!void {
+        const n = self.store.modules.items.len;
+        assert(n > 0);
+        try self.mod_syms.resize(self.gpa, n);
+        for (self.mod_syms.items) |*t| t.* = .empty;
+        try self.mod_ready.resize(self.gpa, n);
+        @memset(self.mod_ready.items, false);
+        for (self.store.modules.items, 0..) |m, k| {
+            if (m.name == invalid) continue;
+            const gop = try self.mod_by_name.getOrPut(self.gpa, m.name);
+            if (!gop.found_existing) gop.value_ptr.* = @intCast(k);
+        }
+        try self.def_module.resize(self.gpa, self.store.defs.items.len);
+        @memset(self.def_module.items, invalid);
+        for (self.store.modules.items, 0..) |m, k| {
+            for (AstStore.get_slice(DefId, &self.store.def_ids, m.defs)) |d| {
+                if (self.def_module.items[d] == invalid) self.def_module.items[d] = @intCast(k);
+            }
+        }
+        assert(self.def_module.items.len == self.store.defs.items.len);
+    }
+
+    fn setup_builtins(self: *ModelEnv) SetupError!void {
+        assert(self.builtin_names.count() == 0);
+        for (stdlib.table, 0..) |entry, k| {
+            const sid = self.strings.lookup(entry.name) orelse continue;
+            const gop = try self.builtin_names.getOrPut(self.gpa, sid);
+            if (!gop.found_existing) gop.value_ptr.* = @intCast(k);
+        }
+        assert(self.builtin_names.count() <= stdlib.table.len);
+    }
+
+    fn module_by_name(self: *const ModelEnv, name: StrId) ?ModuleId {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(name != invalid);
+        return self.mod_by_name.get(name);
+    }
+
+    fn build_all_syms(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        var m: u32 = 0;
+        while (m < self.store.modules.items.len) : (m += 1) try self.build_syms(m);
+        assert(self.mod_ready.items[self.root_module]);
+    }
+
+    /// The symbol table of a module: its own declarations and definitions plus those of every
+    /// module it extends (transitively), with standard-module operators left to the builtins.
+    fn build_syms(self: *ModelEnv, mid: ModuleId) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        if (self.mod_ready.items[mid]) return;
+        var work: std.ArrayList(ModuleId) = .empty;
+        defer work.deinit(self.gpa);
+        var seen: std.AutoHashMapUnmanaged(ModuleId, void) = .empty;
+        defer seen.deinit(self.gpa);
+        try work.append(self.gpa, mid);
+        try seen.put(self.gpa, mid, {});
+        var k: usize = 0;
+        while (k < work.items.len) : (k += 1) {
+            const m = work.items[k];
+            try self.add_own_syms(mid, m);
+            for (self.str_ids(self.store.modules.items[m].extends)) |ext| {
+                const text = self.strings.get(ext);
+                if (stdlib.is_std_module(text)) {
+                    if (mid == self.root_module) try self.note_std(ext);
+                    continue;
+                }
+                const em = self.module_by_name(ext) orelse {
+                    if (stdlib.is_community_module(text)) continue;
+                    return self.config_fail("Cannot find source file for module {s}.", .{text});
+                };
+                if ((try seen.getOrPut(self.gpa, em)).found_existing) continue;
+                try work.append(self.gpa, em);
+            }
+        }
+        self.mod_ready.items[mid] = true;
+        assert(work.items.len >= 1);
+    }
+
+    fn note_std(self: *ModelEnv, name: StrId) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(name != invalid);
+        for (self.std_used.items) |x| {
+            if (x == name) return;
+        }
+        try self.std_used.append(self.gpa, name);
+    }
+
+    fn add_own_syms(self: *ModelEnv, into: ModuleId, m: ModuleId) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const mod = self.store.modules.items[m];
+        const table = &self.mod_syms.items[into];
+        const community = stdlib.is_community_module(self.mod_name(m));
+        for (AstStore.get_slice(DefId, &self.store.def_ids, mod.defs)) |d| {
+            const name = self.def_of(d).name;
+            var sym: Sym = .{ .kind = .def, .id = d };
+            if (community) {
+                if (self.builtin_names.get(name)) |bi| sym = .{ .kind = .builtin, .id = bi };
+            }
+            const gop = try table.getOrPut(self.gpa, name);
+            if (!gop.found_existing) gop.value_ptr.* = sym;
+        }
+        for (self.str_ids(mod.variables)) |v| {
+            const gop = try table.getOrPut(self.gpa, v);
+            if (!gop.found_existing) gop.value_ptr.* = .{ .kind = .variable, .id = v };
+        }
+        for (AstStore.get_slice(ast.Param, &self.store.params, mod.constants)) |c| {
+            const gop = try table.getOrPut(self.gpa, c.name);
+            if (!gop.found_existing) gop.value_ptr.* = .{ .kind = .constant, .id = c.name };
+        }
+        assert(table.count() >= 0);
+    }
+
+    fn inst_key(inst: InstId, env: u32) u64 {
+        assert(inst != invalid);
+        assert(env != invalid);
+        return (@as(u64, inst) << 32) | env;
+    }
+
+    /// Scopes for the instances every module declares at the top level, and the definitions an
+    /// unnamed `INSTANCE M` brings into the root module.
+    fn setup_inst_scopes(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const renv = self.root_env();
+        const mod = self.store.modules.items[self.root_module];
+        for (AstStore.get_slice(InstId, &self.store.inst_ids, mod.insts)) |i| {
+            const sid = try self.inst_scope(i, renv);
+            const m = self.scopes.items[sid].module;
+            try self.build_syms(m);
+            var it = self.mod_syms.items[m].iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.kind != .def) continue;
+                const gop = try self.mod_syms.items[self.root_module].getOrPut(
+                    self.gpa,
+                    entry.key_ptr.*,
+                );
+                if (gop.found_existing) continue;
+                gop.value_ptr.* = .{ .kind = .def, .id = entry.value_ptr.id, .scope = sid };
+            }
+        }
+        assert(self.root_scope != invalid);
+    }
+
+    /// The scope of `INSTANCE M WITH ...` whose substitutions are evaluated in `env`.
+    fn inst_scope(self: *ModelEnv, inst: InstId, env: u32) Error!u32 {
+        assert(inst < self.store.insts.items.len);
+        const key = inst_key(inst, env);
+        if (self.inst_scopes.get(key)) |s| return s;
+        const in = self.store.insts.items[inst];
+        const m = self.module_by_name(in.module_name) orelse {
+            return self.fail(
+                "Cannot find source file for module {s}.",
+                .{self.name_text(in.module_name)},
+            );
+        };
+        const sid = try self.new_scope(m, inst, env);
+        if (!self.frozen) try self.inst_scopes.put(self.gpa, key, sid);
+        assert(self.scopes.items[sid].inst == inst);
+        return sid;
+    }
+
+    // ---------------------------------------------------------------- static levels
+
+    /// Every node directly inside `n` (for the static walks).
+    fn node_children(self: *const ModelEnv, n: NodeId, out: *std.ArrayList(NodeId)) Error!void {
+        assert(n != invalid);
+        const s = self.store;
+        const gpa = self.gpa;
+        switch (self.node(n)) {
+            .op => |o| try out.appendSlice(gpa, self.node_ids(o.args)),
+            .apply => |a| try out.appendSlice(gpa, self.node_ids(a.args)),
+            .apply_expr => |a| {
+                try out.append(gpa, a.callee);
+                try out.appendSlice(gpa, self.node_ids(a.args));
+            },
+            .fcn_apply => |a| {
+                try out.append(gpa, a.fcn);
+                try out.appendSlice(gpa, self.node_ids(a.args));
+            },
+            .field_access => |f| try out.append(gpa, f.rec),
+            .if_expr => |i| try out.appendSlice(gpa, &.{ i.cond, i.then_br, i.else_br }),
+            .case_expr => |c| {
+                for (AstStore.get_slice(ast.CaseArm, &s.case_arms, c.arms)) |arm| {
+                    try out.appendSlice(gpa, &.{ arm.guard, arm.body });
+                }
+                if (c.other != invalid) try out.append(gpa, c.other);
+            },
+            .let_in => |l| {
+                for (AstStore.get_slice(DefId, &s.def_ids, l.defs)) |d| {
+                    if (self.def_of(d).body != invalid) try out.append(gpa, self.def_of(d).body);
+                }
+                try out.append(gpa, l.body);
+            },
+            .quant => |q| try self.bounds_children(q.bounds, q.body, out),
+            .set_map => |q| try self.bounds_children(q.bounds, q.elem, out),
+            .fcn_def => |q| try self.bounds_children(q.bounds, q.body, out),
+            .choose => |c| try self.bound_children(c.bound, c.body, out),
+            .set_filter => |c| try self.bound_children(c.bound, c.pred, out),
+            else => try self.node_children_rest(n, out),
+        }
+        assert(out.items.len <= s.nodes.items.len * 4 + 16);
+    }
+
+    fn node_children_rest(
+        self: *const ModelEnv,
+        n: NodeId,
+        out: *std.ArrayList(NodeId),
+    ) Error!void {
+        assert(n != invalid);
+        const s = self.store;
+        const gpa = self.gpa;
+        switch (self.node(n)) {
+            .record, .record_set => |r| {
+                for (AstStore.get_slice(
+                    ast.FieldNode,
+                    &s.field_nodes,
+                    r,
+                )) |f| try out.append(gpa, f.node);
+            },
+            .except => |x| {
+                try out.append(gpa, x.base);
+                for (AstStore.get_slice(ast.ExceptUpdate, &s.except_updates, x.updates)) |u| {
+                    for (AstStore.get_slice(ast.ExceptPathElem, &s.except_paths, u.path)) |p| {
+                        if (!p.is_field) try out.append(gpa, p.key_node);
+                    }
+                    try out.append(gpa, u.value);
+                }
+            },
+            .lambda => |l| try out.append(gpa, l.body),
+            .temporal_quant => |t| try out.append(gpa, t.body),
+            else => {},
+        }
+        assert(out.items.len <= std.math.maxInt(u32));
+    }
+
+    fn bounds_children(
+        self: *const ModelEnv,
+        r: RangeSlice,
+        body: NodeId,
+        out: *std.ArrayList(NodeId),
+    ) Error!void {
+        assert(@as(u64, r.start) + r.len <= std.math.maxInt(u32));
+        assert(body != invalid);
+        for (AstStore.get_slice(ast.Bound, &self.store.bounds, r)) |b| {
+            if (b.set_node != invalid) try out.append(self.gpa, b.set_node);
+        }
+        try out.append(self.gpa, body);
+    }
+
+    fn bound_children(
+        self: *const ModelEnv,
+        b: ast.Bound,
+        body: NodeId,
+        out: *std.ArrayList(NodeId),
+    ) Error!void {
+        assert(b.names.len > 0);
+        assert(body != invalid);
+        if (b.set_node != invalid) try out.append(self.gpa, b.set_node);
+        try out.append(self.gpa, body);
+    }
+
+    const LevelInfo = struct { level: u8, impure: bool };
+
+    /// TLA+ level of an expression (0 constant, 1 state, 2 action, 3 temporal), from the names it
+    /// uses in module `m` and the levels known so far for definitions. Also reports whether it
+    /// calls a builtin whose result depends on more than its arguments.
+    fn static_level(self: *ModelEnv, root: NodeId, m: ModuleId) Error!LevelInfo {
+        assert(root != invalid);
+        assert(m < self.mod_syms.items.len);
+        var stack: std.ArrayList(NodeId) = .empty;
+        defer stack.deinit(self.gpa);
+        try stack.append(self.gpa, root);
+        var info: LevelInfo = .{ .level = 0, .impure = false };
+        var visits: u64 = 0;
+        while (stack.pop()) |n| : (visits += 1) {
+            assert(visits <= 1 << 32);
+            const here = try self.node_level_here(n, m, &info);
+            info.level = @max(info.level, here);
+            try self.node_children(n, &stack);
+        }
+        return info;
+    }
+
+    fn node_level_here(self: *ModelEnv, n: NodeId, m: ModuleId, info: *LevelInfo) Error!u8 {
+        assert(n != invalid);
+        assert(m < self.mod_syms.items.len);
+        return switch (self.node(n)) {
+            .ident => |i| self.name_level(i.name, i.module_alias, m, info),
+            .apply => |a| self.name_level(a.op_name, a.module_alias, m, info),
+            .temporal_quant => 3,
+            .op => |o| switch (o.kind) {
+                .prime, .unchanged, .box_act, .angle_act, .cdot => 2,
+                .always, .eventually, .leads_to, .wf, .sf, .guarantee => 3,
+                .enabled => 1,
+                else => 0,
+            },
+            else => 0,
+        };
+    }
+
+    fn name_level(
+        self: *ModelEnv,
+        name: StrId,
+        alias: StrId,
+        m: ModuleId,
+        info: *LevelInfo,
+    ) Error!u8 {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(name != invalid);
+        var mod = m;
+        if (alias != invalid) {
+            const s = self.mod_syms.items[m].get(alias) orelse return 0;
+            if (s.kind != .def) return 0;
+            const inst = self.def_of(s.id).inst_id;
+            if (inst == invalid) return 0;
+            mod = self.module_by_name(self.store.insts.items[inst].module_name) orelse return 0;
+        }
+        const s = self.mod_syms.items[mod].get(name) orelse return 0;
+        return switch (s.kind) {
+            .variable => 1,
+            .constant => 0,
+            .builtin => blk: {
+                const id = stdlib.table[s.id].info.id;
+                if (is_impure(id)) info.impure = true;
+                break :blk 0;
+            },
+            .def => blk: {
+                if (self.def_impure.items[s.id]) info.impure = true;
+                break :blk self.def_level.items[s.id];
+            },
+        };
+    }
+
+    fn is_impure(id: stdlib.Fn) bool {
+        assert(@intFromEnum(id) <= @intFromEnum(stdlib.Fn.shift_r));
+        assert(@intFromEnum(id) <= @intFromEnum(stdlib.Fn.shift_r));
+        return switch (id) {
+            .tlc_get, .tlc_set, .random_element, .java_time, .print, .print_t => true,
+            else => false,
+        };
+    }
+
+    /// Levels of all definitions, by iterating to a fixed point (definitions may be recursive).
+    fn setup_levels(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const n = self.store.defs.items.len;
+        try self.def_level.resize(self.gpa, n);
+        @memset(self.def_level.items, 0);
+        try self.def_impure.resize(self.gpa, n);
+        @memset(self.def_impure.items, false);
+        for (self.store.nodes.items, 0..) |nd, k| {
+            if (nd != .apply) continue;
+            const text = self.strings.get(nd.apply.op_name);
+            if (stdlib.find(text)) |bi| {
+                if (is_impure(bi.id)) _ = k;
+            }
+        }
+        var round: u32 = 0;
+        var changed = true;
+        while (changed and round < level_rounds_max) : (round += 1) {
+            changed = false;
+            var d: u32 = 0;
+            while (d < n) : (d += 1) {
+                const m = self.def_module.items[d];
+                const body = self.def_of(d).body;
+                if (m == invalid or body == invalid) continue;
+                const li = try self.static_level(body, m);
+                if (li.level > self.def_level.items[d]) {
+                    self.def_level.items[d] = li.level;
+                    changed = true;
+                }
+                if (li.impure and !self.def_impure.items[d]) {
+                    self.def_impure.items[d] = true;
+                    changed = true;
+                }
+            }
+        }
+        assert(round <= level_rounds_max);
+    }
+
+    fn level_of(self: *ModelEnv, n: NodeId, env: u32) Error!u8 {
+        assert(n != invalid);
+        const m = self.scopes.items[self.scope_of(env)].module;
+        const li = try self.static_level(n, m);
+        assert(li.level <= 3);
+        return li.level;
+    }
+
+    // ---------------------------------------------------------------- variables
+
+    fn java_hash(s: []const u8) i64 {
+        assert(s.len <= std.math.maxInt(u32));
+        var h: i32 = 0;
+        for (s) |c| h = h *% 31 +% @as(i32, c);
+        const r: i64 = @intCast(h & 0x7fff_ffff);
+        assert(r >= 0);
+        return r;
+    }
+
+    /// TLC's variable order: SANY's symbol table hashes names into a table sized from the number
+    /// of symbols in the root module, and TLC numbers variables in bucket order.
+    fn setup_vars(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const table = &self.mod_syms.items[self.root_module];
+        var count: u64 = 72 + table.count();
+        for (self.std_used.items) |sname| count += stdlib.std_symbol_count(
+            self.strings.get(sname),
+        ) orelse 0;
+        var cap: u64 = 11;
+        while (count > cap * 3 / 4) cap = cap * 2 + 1;
+        var decl: std.ArrayList(StrId) = .empty;
+        defer decl.deinit(self.gpa);
+        try self.declared_vars(&decl);
+        var keys: std.ArrayList(i64) = .empty;
+        defer keys.deinit(self.gpa);
+        for (decl.items) |v| try keys.append(
+            self.gpa,
+            @mod(java_hash(self.strings.get(v)), @as(i64, @intCast(cap))),
+        );
+        var order: std.ArrayList(u32) = .empty;
+        defer order.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < decl.items.len) : (k += 1) try order.append(self.gpa, k);
+        var i: usize = 1;
+        while (i < order.items.len) : (i += 1) {
+            const x = order.items[i];
+            var j = i;
+            while (j > 0 and keys.items[order.items[j - 1]] > keys.items[x]) : (j -= 1) {
+                order.items[j] = order.items[j - 1];
+            }
+            order.items[j] = x;
+        }
+        for (order.items, 0..) |o, idx| {
+            try self.vars.append(self.gpa, decl.items[o]);
+            try self.var_index.put(self.gpa, decl.items[o], @intCast(idx));
+        }
+        assert(self.vars.items.len == decl.items.len);
+    }
+
+    fn declared_vars(self: *ModelEnv, out: *std.ArrayList(StrId)) SetupError!void {
+        assert(out.items.len <= out.capacity);
+        var work: std.ArrayList(ModuleId) = .empty;
+        defer work.deinit(self.gpa);
+        try work.append(self.gpa, self.root_module);
+        var k: usize = 0;
+        while (k < work.items.len) : (k += 1) {
+            const mod = self.store.modules.items[work.items[k]];
+            for (self.str_ids(mod.variables)) |v| {
+                if (std.mem.indexOfScalar(StrId, out.items, v) == null) try out.append(self.gpa, v);
+            }
+            for (self.str_ids(mod.extends)) |ext| {
+                const em = self.module_by_name(ext) orelse continue;
+                if (std.mem.indexOfScalar(
+                    ModuleId,
+                    work.items,
+                    em,
+                ) == null) try work.append(self.gpa, em);
+            }
+        }
+        assert(out.items.len <= std.math.maxInt(u16));
+    }
+
+    // ---------------------------------------------------------------- constants
+
+    fn setup_constants(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        for (self.cfg.constants.items) |c| try self.apply_cfg_constant(c);
+        const table = &self.mod_syms.items[self.root_module];
+        var it = table.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.kind != .constant) continue;
+            if (self.const_vals.contains(entry.key_ptr.*)) continue;
+            return self.config_fail(
+                "The constant parameter {s} is not assigned a value by the configuration file.",
+                .{self.name_text(entry.key_ptr.*)},
+            );
+        }
+        assert(self.const_vals.count() <= table.count());
+    }
+
+    fn apply_cfg_constant(self: *ModelEnv, c: ast.CfgConst) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        var mid = self.root_module;
+        if (c.module_name != invalid) {
+            mid = self.module_by_name(c.module_name) orelse {
+                return self.config_fail(
+                    "The configuration names the unknown module {s}.",
+                    .{self.name_text(c.module_name)},
+                );
+            };
+        }
+        const sym = self.mod_syms.items[mid].get(c.name) orelse {
+            if (c.kind == .override_op) {
+                return self.config_fail(
+                    "The constant parameter {s} is not a constant or operator of the " ++
+                        "specification.",
+                    .{self.name_text(c.name)},
+                );
+            }
+            return;
+        };
+        var ov: Override = .{};
+        if (c.kind == .override_op) {
+            const target = self.mod_syms.items[self.root_module].get(c.override_name) orelse {
+                return self.config_fail(
+                    "The configuration file substitutes for {s} with the undefined identifier {s}.",
+                    .{ self.name_text(c.name), self.name_text(c.override_name) },
+                );
+            };
+            if (target.kind != .def) return self.config_fail(
+                "The substitution for {s} is not an operator.",
+                .{self.name_text(c.name)},
+            );
+            ov.def = target.id;
+        } else {
+            ov.val = try self.cfg_value(c);
+        }
+        switch (sym.kind) {
+            .constant => try self.const_vals.put(self.gpa, c.name, ov),
+            .def => try self.def_over.put(self.gpa, sym.id, ov),
+            .variable => return self.config_fail(
+                "The configuration assigns a value to the variable {s}.",
+                .{self.name_text(c.name)},
+            ),
+            .builtin => return self.config_fail(
+                "The configuration overrides the builtin operator {s}.",
+                .{self.name_text(c.name)},
+            ),
+        }
+        assert(ov.val != none or ov.def != invalid);
+    }
+
+    /// The permanent value of a configuration constant (nested sets built bottom-up).
+    fn cfg_value(self: *ModelEnv, c: ast.CfgConst) SetupError!ValueId {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const p = &self.pool;
+        const v = switch (c.kind) {
+            .int_val => try p.mk_int(c.int_val),
+            .bool_val => p.mk_bool(c.bool_val),
+            .str_val => try p.mk_str(c.str_val),
+            .model_val => try p.mk_model(c.str_val),
+            .set_vals, .model_set_typed => try self.cfg_set(c.items),
+            .override_op => unreachable,
+        };
+        const kept = try p.promote(v);
+        assert(!ValuePool.is_scratch(kept));
+        return kept;
+    }
+
+    fn cfg_set(self: *ModelEnv, outer: RangeSlice) SetupError!ValueId {
+        assert(@as(u64, outer.start) + outer.len <= std.math.maxInt(u32));
+        const items = &self.cfg.const_items;
+        var stack: std.ArrayList(u32) = .empty;
+        defer stack.deinit(self.gpa);
+        var vals: std.ArrayList(ValueId) = .empty;
+        defer vals.deinit(self.gpa);
+        try stack.appendSlice(self.gpa, &.{ outer.start, outer.len, 0, @intCast(vals.items.len) });
+        var guard: u32 = 0;
+        while (stack.items.len > 0) : (guard += 1) {
+            if (guard > 1 << 24) return self.config_fail(
+                "The configuration value is too large.",
+                .{},
+            );
+            const len = stack.items.len;
+            const start = stack.items[len - 4];
+            const count = stack.items[len - 3];
+            const k = stack.items[len - 2];
+            const vbase = stack.items[len - 1];
+            if (k == count) {
+                const set = try self.pool.mk_set(vals.items[vbase..]);
+                vals.shrinkRetainingCapacity(vbase);
+                try vals.append(self.gpa, set);
+                stack.shrinkRetainingCapacity(len - 4);
+                continue;
+            }
+            stack.items[len - 2] = k + 1;
+            const item = items.items[start + k];
+            switch (item) {
+                .int_val => |x| try vals.append(self.gpa, try self.pool.mk_int(x)),
+                .bool_val => |x| try vals.append(self.gpa, self.pool.mk_bool(x)),
+                .str_val => |x| try vals.append(self.gpa, try self.pool.mk_str(x)),
+                .model_val => |x| try vals.append(self.gpa, try self.pool.mk_model(x)),
+                .set_vals => |r| try stack.appendSlice(
+                    self.gpa,
+                    &.{ r.start, r.len, 0, @intCast(vals.items.len) },
+                ),
+            }
+        }
+        assert(vals.items.len == 1);
+        return vals.items[0];
+    }
+
+    // ---------------------------------------------------------------- spec
+
+    fn root_def(self: *ModelEnv, name: StrId, what: []const u8) SetupError!DefId {
+        assert(name != invalid);
+        const sym = self.mod_syms.items[self.root_module].get(name) orelse {
+            return self.config_fail(
+                "The {s} {s} specified in the configuration file\nis not defined in t" ++
+                    "he specification.",
+                .{ what, self.name_text(name) },
+            );
+        };
+        if (sym.kind != .def) {
+            return self.config_fail(
+                "The {s} {s} specified in the configuration file\nis not a defined operator.",
+                .{ what, self.name_text(name) },
+            );
+        }
+        assert(sym.id != invalid);
+        return sym.id;
+    }
+
+    fn def_env(self: *ModelEnv, d: DefId, sym_scope: u32) u32 {
+        assert(d != invalid);
+        const sc = if (sym_scope != invalid) sym_scope else self.root_scope;
+        const r = self.scopes.items[sc].root;
+        assert(self.cells.items[r].kind == .root);
+        return r;
+    }
+
+    fn setup_spec(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const cfg = self.cfg;
+        if (cfg.check_deadlock) |cd| self.check_deadlock = cd;
+        if (cfg.spec_name != invalid) {
+            const d = try self.root_def(cfg.spec_name, "specification");
+            try self.process_spec(self.def_of(d).body, self.root_env(), cfg.spec_name);
+        } else {
+            if (cfg.init_name != invalid) {
+                const d = try self.root_def(cfg.init_name, "initial predicate");
+                try self.init_preds.append(
+                    self.gpa,
+                    .{ .name = cfg.init_name, .node = self.def_of(d).body, .env = self.root_env() },
+                );
+            }
+            if (cfg.next_name != invalid) {
+                const d = try self.root_def(cfg.next_name, "next-state relation");
+                try self.split_next(self.def_of(d).body, self.root_env(), cfg.next_name);
+            }
+        }
+        const wants_init = cfg.spec_name != invalid or cfg.init_name != invalid;
+        if (self.init_preds.items.len == 0 and wants_init) {
+            return self.config_fail("The specification has no initial predicate.", .{});
+        }
+        assert(self.root_scope != invalid);
+    }
+
+    /// Splits a SPECIFICATION formula into initial predicates, the next-state relation and
+    /// fairness conditions (an explicit worklist: definitions are expanded in place).
+    fn process_spec(self: *ModelEnv, root: NodeId, env0: u32, name0: StrId) SetupError!void {
+        assert(root != invalid);
+        var work: std.ArrayList(u32) = .empty;
+        defer work.deinit(self.gpa);
+        try work.appendSlice(self.gpa, &.{ root, env0, name0 });
+        var next_seen = false;
+        var guard: u32 = 0;
+        while (work.items.len > 0) : (guard += 1) {
+            if (guard > 1 << 20) return self.config_fail(
+                "The specification is too deeply nested.",
+                .{},
+            );
+            const name = work.pop().?;
+            const env = work.pop().?;
+            const n = work.pop().?;
+            switch (self.node(n)) {
+                .let_in => |l| try work.appendSlice(
+                    self.gpa,
+                    &.{ l.body, try self.bind_let(l.defs, l.insts, env), name },
+                ),
+                .ident, .apply => {
+                    if (try self.expand_def(n, env)) |exp| {
+                        const lvl = try self.level_of(exp.node, exp.env);
+                        if (lvl <= 1) {
+                            try self.init_preds.append(
+                                self.gpa,
+                                .{ .name = exp.name, .node = exp.node, .env = exp.env },
+                            );
+                        } else try work.appendSlice(self.gpa, &.{ exp.node, exp.env, exp.name });
+                        continue;
+                    }
+                    try self.spec_conjunct(n, env, name, &next_seen);
+                },
+                .op => |o| {
+                    if (o.kind == .and_op or o.kind == .conj_list) {
+                        const args = self.node_ids(o.args);
+                        var k = args.len;
+                        while (k > 0) {
+                            k -= 1;
+                            try work.appendSlice(self.gpa, &.{ args[k], env, name });
+                        }
+                        continue;
+                    }
+                    try self.spec_conjunct(n, env, name, &next_seen);
+                },
+                else => try self.spec_conjunct(n, env, name, &next_seen),
+            }
+        }
+        assert(work.items.len == 0);
+    }
+
+    fn spec_conjunct(
+        self: *ModelEnv,
+        n: NodeId,
+        env: u32,
+        name: StrId,
+        next_seen: *bool,
+    ) SetupError!void {
+        assert(n != invalid);
+        const e = self.node(n);
+        if (e == .op and e.op.kind == .always) {
+            const arg = self.node_ids(e.op.args)[0];
+            const ae = self.node(arg);
+            if (ae == .op and ae.op.kind == .box_act) {
+                if (next_seen.*) return self.config_fail(
+                    "TLC cannot handle a specification with more than one next-state " ++
+                        "relation ([][Next]_v conjunct).",
+                    .{},
+                );
+                next_seen.* = true;
+                const next_node = self.node_ids(ae.op.args)[0];
+                const ne = self.node(next_node);
+                const nn = if (ne == .ident) ne.ident.name else name;
+                return self.split_next(next_node, env, nn);
+            }
+        }
+        const lvl = try self.level_of(n, env);
+        if (lvl <= 1) return self.init_preds.append(
+            self.gpa,
+            .{ .name = name, .node = n, .env = env },
+        );
+        if (lvl == 3) return self.fairness.append(
+            self.gpa,
+            .{ .name = name, .node = n, .env = env },
+        );
+        assert(lvl == 2);
+        return self.config_fail(
+            "TLC cannot handle a conjunct of the specification that is an action form" ++
+                "ula outside [][...]_v.",
+            .{},
+        );
+    }
+
+    const Expansion = struct { node: NodeId, env: u32, name: StrId, def: DefId };
+
+    /// A use of a user definition (with its arguments bound) as the definition's body, or null.
+    fn expand_def(self: *ModelEnv, n: NodeId, env: u32) Error!?Expansion {
+        assert(n != invalid);
+        const e = self.node(n);
+        const name, const alias, const args = switch (e) {
+            .ident => |i| .{ i.name, i.module_alias, RangeSlice{} },
+            .apply => |a| .{ a.op_name, a.module_alias, a.args },
+            else => return null,
+        };
+        const res = try self.resolve(name, alias, env);
+        if (res.kind != .sym or res.sym.kind != .def) return null;
+        const d = res.sym.id;
+        if (self.def_over.contains(d)) return null;
+        const def = self.def_of(d);
+        if (def.inst_id != invalid or def.body == invalid) return null;
+        if (self.def_params(d).len != args.len) return null;
+        const denv = try self.bind_args(d, self.def_env(d, res.scope), self.node_ids(args), env);
+        assert(denv < self.cells.items.len);
+        return .{ .node = def.body, .env = denv, .name = name, .def = d };
+    }
+
+    /// Splits the next-state relation into actions (disjuncts, \E over constant sets, and
+    /// definitions applied to constant arguments), in TLC's order.
+    fn split_next(self: *ModelEnv, root: NodeId, env0: u32, name0: StrId) SetupError!void {
+        assert(root != invalid);
+        self.has_next = true;
+        var work: std.ArrayList(u32) = .empty;
+        defer work.deinit(self.gpa);
+        try work.appendSlice(self.gpa, &.{ root, env0, name0, invalid });
+        var guard: u32 = 0;
+        while (work.items.len > 0) : (guard += 1) {
+            if (guard > 1 << 22) return self.config_fail(
+                "The next-state relation is too large to split.",
+                .{},
+            );
+            const def = work.pop().?;
+            const name = work.pop().?;
+            const env = work.pop().?;
+            const n = work.pop().?;
+            if (try self.split_one(n, env, name, &work)) continue;
+            try self.add_action(n, env, name, def);
+        }
+        assert(work.items.len == 0);
+    }
+
+    fn split_one(
+        self: *ModelEnv,
+        n: NodeId,
+        env: u32,
+        name: StrId,
+        work: *std.ArrayList(u32),
+    ) SetupError!bool {
+        assert(n != invalid);
+        assert(env < self.cells.items.len);
+        switch (self.node(n)) {
+            .let_in => |l| {
+                try work.appendSlice(
+                    self.gpa,
+                    &.{ l.body, try self.bind_let(l.defs, l.insts, env), name, invalid },
+                );
+                return true;
+            },
+            .ident, .apply => {
+                const ne = self.node(n);
+                const args: RangeSlice = if (ne == .apply) ne.apply.args else .{};
+                for (self.node_ids(args)) |a| {
+                    if (try self.level_of(a, env) != 0) return false;
+                }
+                const exp = (self.expand_def(n, env) catch return false) orelse return false;
+                try work.appendSlice(self.gpa, &.{ exp.node, exp.env, exp.name, exp.def });
+                return true;
+            },
+            .op => |o| {
+                if (o.kind != .or_op and o.kind != .disj_list) return false;
+                const args = self.node_ids(o.args);
+                var k = args.len;
+                while (k > 0) {
+                    k -= 1;
+                    try work.appendSlice(self.gpa, &.{ args[k], env, name, invalid });
+                }
+                return true;
+            },
+            .quant => |q| {
+                if (q.is_forall) return false;
+                return self.split_exists(q.bounds, q.body, env, name, work);
+            },
+            else => return false,
+        }
+    }
+
+    fn split_exists(
+        self: *ModelEnv,
+        bounds: RangeSlice,
+        body: NodeId,
+        env: u32,
+        name: StrId,
+        work: *std.ArrayList(u32),
+    ) SetupError!bool {
+        assert(@as(u64, bounds.start) + bounds.len <= std.math.maxInt(u32));
+        var envs: std.ArrayList(u32) = .empty;
+        defer envs.deinit(self.gpa);
+        self.all_bindings(bounds, env, &envs) catch |err| switch (err) {
+            error.EvalFailed => {
+                self.abort();
+                return false;
+            },
+            else => |x| return x,
+        };
+        if (envs.items.len == 0) return false;
+        var k = envs.items.len;
+        while (k > 0) {
+            k -= 1;
+            try work.appendSlice(self.gpa, &.{ body, envs.items[k], name, invalid });
+        }
+        assert(envs.items.len > 0);
+        return true;
+    }
+
+    /// The environments of every binding of `bounds` (first bound variable fastest).
+    fn all_bindings(
+        self: *ModelEnv,
+        bounds: RangeSlice,
+        env: u32,
+        out: *std.ArrayList(u32),
+    ) Error!void {
+        assert(@as(u64, bounds.start) + bounds.len <= std.math.maxInt(u32));
+        const base: u32 = @intCast(self.aux.items.len);
+        defer self.aux.shrinkRetainingCapacity(base);
+        for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds), 0..) |b, k| {
+            if (b.set_node == invalid) return self.fail(
+                "TLC cannot handle unbounded quantification.",
+                .{},
+            );
+            const s = try self.eval(b.set_node, env);
+            try self.add_binders(bounds.start + @as(u32, @intCast(k)), s);
+        }
+        const count: u32 = (@as(u32, @intCast(self.aux.items.len)) - base) / binder_width;
+        if (!self.binders_start(base, count)) return;
+        var guard: u64 = 0;
+        while (true) : (guard += 1) {
+            assert(guard < 1 << 40);
+            try out.append(self.gpa, try self.binders_env(base, count, env));
+            if (!self.binders_next(base, count, true)) break;
+        }
+    }
+
+    fn add_action(self: *ModelEnv, n: NodeId, env: u32, name: StrId, def: DefId) SetupError!void {
+        assert(n != invalid);
+        const start: u32 = @intCast(self.texts.items.len);
+        if (def != invalid and self.def_params(def).len > 0) {
+            try self.texts.append(self.gpa, '(');
+            for (self.def_params(def), 0..) |prm, k| {
+                if (k > 0) try self.texts.append(self.gpa, ',');
+                try self.param_text(env, prm.name);
+            }
+            try self.texts.append(self.gpa, ')');
+        }
+        const len: u32 = @as(u32, @intCast(self.texts.items.len)) - start;
+        try self.actions.append(
+            self.gpa,
+            .{ .name = name, .params_start = start, .params_len = len, .node = n, .env = env },
+        );
+        assert(self.actions.items.len > 0);
+    }
+
+    fn param_text(self: *ModelEnv, env: u32, name: StrId) SetupError!void {
+        assert(env < self.cells.items.len);
+        const c = self.lookup_local(env, name) orelse return self.texts.append(self.gpa, '?');
+        const cell = self.cells.items[c];
+        var v: ValueId = none;
+        if (cell.kind == .val) v = cell.a;
+        if (cell.kind == .thunk) {
+            v = self.eval(cell.a, cell.b) catch |err| switch (err) {
+                error.EvalFailed => blk: {
+                    self.abort();
+                    break :blk none;
+                },
+                else => |x| return x,
+            };
+        }
+        if (v == none) return self.texts.append(self.gpa, '?');
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.gpa);
+        try self.pool.format_value(v, &buf);
+        try self.texts.appendSlice(self.gpa, buf.items);
+        assert(buf.items.len > 0);
+    }
+
+    fn named_pred(self: *ModelEnv, name: StrId, what: []const u8, max_level: u8) SetupError!Pred {
+        assert(name != invalid);
+        const d = try self.root_def(name, what);
+        if (self.def_params(d).len > 0) return self.config_fail(
+            "The {s} {s} cannot take arguments.",
+            .{ what, self.name_text(name) },
+        );
+        if (self.def_level.items[d] > max_level) {
+            return self.config_fail(
+                "The {s} {s} is not a state predicate (it has primed variables or tem" ++
+                    "poral operators).",
+                .{ what, self.name_text(name) },
+            );
+        }
+        const sym = self.mod_syms.items[self.root_module].get(name).?;
+        assert(sym.kind == .def);
+        return .{ .name = name, .node = self.def_of(d).body, .env = self.def_env(d, sym.scope) };
+    }
+
+    fn setup_named_preds(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const cfg = self.cfg;
+        for (cfg.invariants.items) |n| try self.invariants.append(
+            self.gpa,
+            try self.named_pred(n, "invariant", 1),
+        );
+        for (cfg.constraints.items) |n| try self.constraints.append(
+            self.gpa,
+            try self.named_pred(n, "constraint", 1),
+        );
+        for (cfg.action_constraints.items) |n| {
+            try self.action_constraints.append(
+                self.gpa,
+                try self.named_pred(n, "action constraint", 2),
+            );
+        }
+        if (cfg.view != invalid) self.view = try self.named_pred(cfg.view, "view", 1);
+        if (cfg.alias != invalid) self.alias = try self.named_pred(cfg.alias, "alias", 2);
+        if (cfg.symmetry != invalid) self.symmetry = try self.named_pred(
+            cfg.symmetry,
+            "symmetry",
+            0,
+        );
+        assert(self.invariants.items.len == cfg.invariants.items.len);
+    }
+
+    /// PROPERTIES: [][A]_v becomes an action property, []P an invariant, a state predicate an
+    /// implied initial condition, anything temporal a liveness property.
+    fn setup_properties(self: *ModelEnv) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        var work: std.ArrayList(u32) = .empty;
+        defer work.deinit(self.gpa);
+        for (self.cfg.properties.items) |pname| {
+            const d = try self.root_def(pname, "property");
+            try work.appendSlice(self.gpa, &.{ self.def_of(d).body, self.root_env(), pname });
+            var guard: u32 = 0;
+            while (work.items.len > 0) : (guard += 1) {
+                if (guard > 1 << 20) return self.config_fail(
+                    "The property {s} is too large.",
+                    .{self.name_text(pname)},
+                );
+                const name = work.pop().?;
+                const env = work.pop().?;
+                const n = work.pop().?;
+                try self.property_part(n, env, name, &work);
+            }
+        }
+        assert(work.items.len == 0);
+    }
+
+    fn property_part(
+        self: *ModelEnv,
+        n: NodeId,
+        env: u32,
+        name: StrId,
+        work: *std.ArrayList(u32),
+    ) SetupError!void {
+        assert(n != invalid);
+        const e = self.node(n);
+        switch (e) {
+            .let_in => |l| return work.appendSlice(
+                self.gpa,
+                &.{ l.body, try self.bind_let(l.defs, l.insts, env), name },
+            ),
+            .ident, .apply => if (try self.expand_def(n, env)) |exp| {
+                return work.appendSlice(self.gpa, &.{ exp.node, exp.env, exp.name });
+            },
+            .op => |o| if (o.kind == .and_op or o.kind == .conj_list) {
+                for (self.node_ids(o.args)) |a| try work.appendSlice(self.gpa, &.{ a, env, name });
+                return;
+            } else if (o.kind == .always) {
+                const arg = self.node_ids(o.args)[0];
+                const ae = self.node(arg);
+                if (ae == .op and ae.op.kind == .box_act) return self.implied_actions.append(
+                    self.gpa,
+                    .{ .name = name, .node = arg, .env = env },
+                );
+                if (try self.level_of(arg, env) < 2) {
+                    const nm = if (ae == .ident) ae.ident.name else name;
+                    return self.invariants.append(
+                        self.gpa,
+                        .{ .name = nm, .node = arg, .env = env },
+                    );
+                }
+                return self.live_props.append(self.gpa, .{ .name = name, .node = n, .env = env });
+            },
+            else => {},
+        }
+        const lvl = try self.level_of(n, env);
+        if (lvl <= 1) return self.implied_inits.append(
+            self.gpa,
+            .{ .name = name, .node = n, .env = env },
+        );
+        if (lvl == 3) return self.live_props.append(
+            self.gpa,
+            .{ .name = name, .node = n, .env = env },
+        );
+        assert(lvl == 2);
+        return self.config_fail(
+            "The property {s} is an action-level formula; TLC can only check action p" ++
+                "roperties of the form [][A]_v.",
+            .{self.name_text(name)},
+        );
+    }
+
+    /// Ends setup: every value a persistent binding refers to moves to the permanent arena, and
+    /// the cells, scopes and lazy functions built so far are kept across `reset_scratch`.
+    fn freeze(self: *ModelEnv) SetupError!void {
+        assert(!self.frozen);
+        for (self.cells.items) |*c| {
+            if (c.kind == .val) c.a = try self.pool.promote(c.a);
+            c.cache = none;
+        }
+        self.cells_frozen = @intCast(self.cells.items.len);
+        self.scopes_frozen = @intCast(self.scopes.items.len);
+        self.lazy_frozen = @intCast(self.lazy_fns.items.len);
+        self.frozen = true;
+        self.reset_scratch();
+        assert(self.frames.items.len == 0);
+    }
+
+    /// Forgets every value and binding made since setup (call between state expansions).
+    pub fn reset_scratch(self: *ModelEnv) void {
+        assert(self.frozen);
+        assert(self.drivers.items.len == 0);
+        self.abort();
+        self.cells.shrinkRetainingCapacity(self.cells_frozen);
+        self.scopes.shrinkRetainingCapacity(self.scopes_frozen);
+        self.lazy_fns.shrinkRetainingCapacity(self.lazy_frozen);
+        self.lazy_index.clearRetainingCapacity();
+        self.memo.clearRetainingCapacity();
+        self.goals.clearRetainingCapacity();
+        self.pool.reset_scratch();
+    }
+
+    /// Drops whatever the machine was doing (after an error).
+    pub fn abort(self: *ModelEnv) void {
+        assert(self.state_mem.items.len >= 2 * @as(usize, self.var_count()));
+        for (self.hos.items) |*h| h.deinit(self.gpa);
+        self.hos.clearRetainingCapacity();
+        self.frames.clearRetainingCapacity();
+        self.vstack.clearRetainingCapacity();
+        self.aux.clearRetainingCapacity();
+        self.drivers.clearRetainingCapacity();
+        self.cps.clearRetainingCapacity();
+        self.trail.clearRetainingCapacity();
+        self.state_mem.shrinkRetainingCapacity(2 * @as(usize, self.var_count()));
+        self.cur = 0;
+        self.nxt = invalid;
+        self.init_mode = false;
+        self.prime_depth = 0;
+        self.yielded = false;
+        assert(self.frames.items.len == 0);
+    }
+
+    // ================================================================ name resolution
+
+    const ResKind = enum { local, sym, builtin, missing };
+
+    const Res = struct {
+        kind: ResKind,
+        cell: u32 = invalid,
+        sym: Sym = .{ .kind = .constant, .id = invalid },
+        scope: u32 = invalid,
+        builtin: u32 = invalid,
+    };
+
+    fn resolve(self: *ModelEnv, name: StrId, alias: StrId, env: u32) Error!Res {
+        assert(name != invalid);
+        assert(env < self.cells.items.len);
+        if (alias != invalid) return self.resolve_alias(name, alias, env);
+        if (self.lookup_local(env, name)) |c| return .{ .kind = .local, .cell = c };
+        const sc = self.scope_of(env);
+        if (self.scope_sym(sc, name)) |s| {
+            if (s.kind == .builtin) return .{ .kind = .builtin, .builtin = s.id };
+            return .{ .kind = .sym, .sym = s, .scope = if (s.scope != invalid) s.scope else sc };
+        }
+        if (self.builtin_names.get(name)) |b| return .{ .kind = .builtin, .builtin = b };
+        if (builtin_index(self.name_text(name))) |b| return .{ .kind = .builtin, .builtin = b };
+        return .{ .kind = .missing };
+    }
+
+    fn builtin_index(text: []const u8) ?u32 {
+        assert(stdlib.table.len > 0);
+        assert(text.len <= std.math.maxInt(u32));
+        for (stdlib.table, 0..) |entry, k| {
+            if (std.mem.eql(u8, entry.name, text)) return @intCast(k);
+        }
+        return null;
+    }
+
+    /// `A!B!Op`: walk the instance chain, then look `name` up in the last instance's module.
+    fn resolve_alias(self: *ModelEnv, name: StrId, alias: StrId, env: u32) Error!Res {
+        assert(name != invalid);
+        const text = self.name_text(alias);
+        var it = std.mem.splitScalar(u8, text, '!');
+        var cur_env = env;
+        var first = true;
+        while (it.next()) |part| {
+            const pid = self.strings.lookup(part) orelse return self.undefined_ident(alias);
+            const sc = try self.alias_scope(pid, cur_env, first);
+            cur_env = self.scopes.items[sc].root;
+            first = false;
+        }
+        const sc = self.scope_of(cur_env);
+        const s = self.scope_sym(sc, name) orelse return .{ .kind = .missing };
+        assert(!first);
+        if (s.kind == .builtin) return .{ .kind = .builtin, .builtin = s.id };
+        return .{ .kind = .sym, .sym = s, .scope = if (s.scope != invalid) s.scope else sc };
+    }
+
+    fn alias_scope(self: *ModelEnv, part: StrId, env: u32, first: bool) Error!u32 {
+        assert(env < self.cells.items.len);
+        assert(part != invalid);
+        if (first) {
+            if (self.lookup_local(env, part)) |c| {
+                const cell = self.cells.items[c];
+                if (cell.kind != .inst_def) return self.undefined_ident(part);
+                return self.inst_scope(cell.a, cell.b);
+            }
+        }
+        const sc = self.scope_of(env);
+        const s = self.scope_sym(sc, part) orelse return self.undefined_ident(part);
+        if (s.kind != .def) return self.undefined_ident(part);
+        const def = self.def_of(s.id);
+        if (def.inst_id == invalid) return self.undefined_ident(part);
+        if (self.def_params(s.id).len > 0) {
+            return self.fail(
+                "TLC does not support referring to the parameterized instance {s} here.",
+                .{self.name_text(part)},
+            );
+        }
+        const owner = if (s.scope != invalid) s.scope else sc;
+        return self.inst_scope(def.inst_id, self.scopes.items[owner].root);
+    }
+
+    /// The substitution of instance scope `sc` for `name`, or null for an implicit one.
+    fn subst_of(self: *const ModelEnv, sc: u32, name: StrId) ?NodeId {
+        assert(name != invalid);
+        const scope = self.scopes.items[sc];
+        assert(scope.inst != invalid);
+        const inst = self.store.insts.items[scope.inst];
+        for (AstStore.get_slice(ast.Subst, &self.store.substs, inst.substs)) |s| {
+            if (s.target == name) return s.expr;
+        }
+        return null;
+    }
+
+    // ================================================================ binding helpers
+
+    /// Binds the parameters of definition `d` (in `denv`) to the argument expressions `args`
+    /// (evaluated lazily in `caller`).
+    fn bind_args(
+        self: *ModelEnv,
+        d: DefId,
+        denv: u32,
+        args: []const NodeId,
+        caller: u32,
+    ) Error!u32 {
+        const params = self.def_params(d);
+        assert(params.len == args.len);
+        var env = denv;
+        for (params, args) |prm, a| env = try self.bind_arg(env, prm, a, caller);
+        assert(env < self.cells.items.len);
+        return env;
+    }
+
+    fn bind_arg(self: *ModelEnv, env: u32, prm: ast.Param, a: NodeId, caller: u32) Error!u32 {
+        assert(env < self.cells.items.len);
+        assert(prm.name != invalid);
+        if (prm.arity > 0) return self.bind_op_arg(env, prm.name, a, caller);
+        switch (self.node(a)) {
+            .int_lit => |x| return self.bind_val(env, prm.name, try self.pool.mk_int(x)),
+            .bool_lit => |x| return self.bind_val(env, prm.name, self.pool.mk_bool(x)),
+            .str_lit => |x| return self.bind_val(env, prm.name, try self.pool.mk_str(x)),
+            .ident => |i| if (i.module_alias == invalid) {
+                if (self.lookup_local(caller, i.name)) |c| {
+                    if (self.cells.items[c].kind == .val) return self.bind_val(
+                        env,
+                        prm.name,
+                        self.cells.items[c].a,
+                    );
+                }
+            },
+            else => {},
+        }
+        return self.bind(env, .thunk, prm.name, a, caller);
+    }
+
+    /// An operator argument: a name of an operator, a LAMBDA, or a builtin.
+    fn bind_op_arg(self: *ModelEnv, env: u32, name: StrId, a: NodeId, caller: u32) Error!u32 {
+        assert(env < self.cells.items.len);
+        assert(name != invalid);
+        const e = self.node(a);
+        if (e == .lambda) return self.bind(env, .op_lambda, name, a, caller);
+        const nm, const alias = switch (e) {
+            .ident => |i| .{ i.name, i.module_alias },
+            .apply => |ap| .{ ap.op_name, ap.module_alias },
+            else => return self.fail(
+                "An operator argument must be the name of an operator or a LAMBDA.",
+                .{},
+            ),
+        };
+        const res = try self.resolve(nm, alias, caller);
+        switch (res.kind) {
+            .local => {
+                const c = self.cells.items[res.cell];
+                return self.bind(env, c.kind, name, c.a, c.b);
+            },
+            .sym => if (res.sym.kind == .def) {
+                return self.bind(env, .op_def, name, res.sym.id, self.scopes.items[res.scope].root);
+            },
+            .builtin => return self.bind(env, .op_builtin, name, res.builtin, 0),
+            .missing => {},
+        }
+        return self.undefined_ident(nm);
+    }
+
+    /// LET definitions: zero-arity ones are evaluated lazily (and cached), the others are
+    /// operators. All of them see the whole LET group.
+    fn bind_let(self: *ModelEnv, defs: RangeSlice, insts: RangeSlice, env: u32) Error!u32 {
+        assert(@as(u64, defs.start) + defs.len <= std.math.maxInt(u32));
+        var head = env;
+        const first: u32 = @intCast(self.cells.items.len);
+        for (AstStore.get_slice(DefId, &self.store.def_ids, defs)) |d| {
+            const def = self.def_of(d);
+            if (def.inst_id != invalid) {
+                head = try self.bind(head, .inst_def, def.name, def.inst_id, 0);
+                continue;
+            }
+            const kind: CellKind = if (self.def_params(d).len == 0) .let_val else .op_let;
+            head = try self.bind(head, kind, def.name, d, 0);
+        }
+        for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
+            head = try self.bind(head, .inst_def, self.store.insts.items[i].alias, i, 0);
+        }
+        var c = first;
+        while (c < self.cells.items.len) : (c += 1) self.cells.items[c].b = head;
+        assert(head >= env or head == env);
+        return head;
+    }
+
+    /// Adds one binder per bound variable of bound `bidx` ranging over set `s`.
+    fn add_binders(self: *ModelEnv, bidx: u32, s: ValueId) Error!void {
+        assert(s != none);
+        const b = self.bound_at(bidx);
+        if (!self.pool.is_set(s)) return self.pool.fail_value(
+            "Attempted to quantify over the non-set value ",
+            s,
+            "",
+        );
+        const c = try self.pool.elems(s);
+        const n = self.pool.elem_count(c);
+        if (b.is_tuple) {
+            try self.aux.appendSlice(self.gpa, &.{ bidx, invalid, c, 0, n });
+            return;
+        }
+        var k: u32 = 0;
+        while (k < b.names.len) : (k += 1) try self.aux.appendSlice(
+            self.gpa,
+            &.{ bidx, k, c, 0, n },
+        );
+        assert(b.names.len > 0);
+    }
+
+    /// Resets the odometer; false when some binder ranges over the empty set.
+    fn binders_start(self: *ModelEnv, base: u32, count: u32) bool {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(base + count * binder_width <= self.aux.items.len);
+        var k: u32 = 0;
+        var any_empty = false;
+        while (k < count) : (k += 1) {
+            const o = base + k * binder_width;
+            self.aux.items[o + 3] = 0;
+            if (self.aux.items[o + 4] == 0) any_empty = true;
+        }
+        return !any_empty;
+    }
+
+    /// Advances the odometer: the first binder fastest (`first_fastest`) or the last one.
+    fn binders_next(self: *ModelEnv, base: u32, count: u32, first_fastest: bool) bool {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(base + count * binder_width <= self.aux.items.len);
+        var j: u32 = 0;
+        while (j < count) : (j += 1) {
+            const k = if (first_fastest) j else count - 1 - j;
+            const o = base + k * binder_width;
+            self.aux.items[o + 3] += 1;
+            if (self.aux.items[o + 3] < self.aux.items[o + 4]) return true;
+            self.aux.items[o + 3] = 0;
+        }
+        return false;
+    }
+
+    fn binder_value(self: *const ModelEnv, base: u32, k: u32) ValueId {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const o = base + k * binder_width;
+        assert(o + 4 < self.aux.items.len);
+        return self.pool.elem_at(self.aux.items[o + 2], self.aux.items[o + 3]);
+    }
+
+    fn binders_env(self: *ModelEnv, base: u32, count: u32, env: u32) Error!u32 {
+        assert(env < self.cells.items.len);
+        var e = env;
+        var k: u32 = 0;
+        while (k < count) : (k += 1) {
+            const o = base + k * binder_width;
+            const b = self.bound_at(self.aux.items[o]);
+            const v = self.binder_value(base, k);
+            if (self.aux.items[o + 1] == invalid) {
+                e = try self.bind_tuple(e, b.names, v);
+            } else {
+                e = try self.bind_val(e, self.str_ids(b.names)[self.aux.items[o + 1]], v);
+            }
+        }
+        assert(e < self.cells.items.len);
+        return e;
+    }
+
+    fn bind_tuple(self: *ModelEnv, env: u32, names_r: RangeSlice, v: ValueId) Error!u32 {
+        assert(env < self.cells.items.len);
+        const names = self.str_ids(names_r);
+        const p = &self.pool;
+        if (p.tag(v) != .tuple or p.fcn_len(v) != names.len) {
+            p.msg_reset();
+            try p.msg_text("Attempted to match the tuple pattern <<");
+            for (names, 0..) |n, k| {
+                if (k > 0) try p.msg_text(", ");
+                try p.msg_text(self.name_text(n));
+            }
+            try p.msg_text(">> against the value ");
+            try p.msg_val(v);
+            return error.EvalFailed;
+        }
+        var e = env;
+        for (names, 0..) |n, k| e = try self.bind_val(e, n, p.kid(v, @intCast(k)));
+        assert(e < self.cells.items.len);
+        return e;
+    }
+
+    // ================================================================ the machine
+
+    fn push(self: *ModelEnv, f: Frame) Error!void {
+        if (self.frames.items.len >= frames_max) {
+            return self.fail(
+                "Stack overflow while evaluating the specification (recursion too deep).",
+                .{},
+            );
+        }
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase == self.aux.items.len);
+        try self.frames.append(self.gpa, f);
+    }
+
+    fn push_eval(self: *ModelEnv, n: NodeId, env: u32, lazy: bool) Error!void {
+        assert(n != invalid);
+        assert(env < self.cells.items.len);
+        try self.push(.{
+            .op = .eval,
+            .lazy = lazy,
+            .node = n,
+            .env = env,
+            .vbase = @intCast(self.vstack.items.len),
+            .abase = @intCast(self.aux.items.len),
+        });
+    }
+
+    fn push_op(self: *ModelEnv, op: Op, lazy: bool, a: u32, b: u32) Error!void {
+        assert(op != .eval);
+        assert(self.frames.items.len < frames_max);
+        try self.push(.{
+            .op = op,
+            .lazy = lazy,
+            .vbase = @intCast(self.vstack.items.len),
+            .abase = @intCast(self.aux.items.len),
+            .a = a,
+            .b = b,
+        });
+    }
+
+    fn top(self: *ModelEnv) *Frame {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.frames.items.len > 0);
+        return &self.frames.items[self.frames.items.len - 1];
+    }
+
+    /// The result of the child frame that just finished.
+    fn take(self: *ModelEnv) ValueId {
+        assert(self.vstack.items.len > self.top().vbase);
+        const v = self.vstack.pop().?;
+        assert(v != none);
+        return v;
+    }
+
+    /// Ends the top frame with result `v`. A lazy function that its consumer cannot use lazily
+    /// is forced first (the frame turns into a `force` frame).
+    fn finish(self: *ModelEnv, v: ValueId) Error!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(v != none);
+        const f = self.top();
+        self.vstack.shrinkRetainingCapacity(f.vbase);
+        self.aux.shrinkRetainingCapacity(f.abase);
+        if (!f.lazy and f.op != .force and self.pool.tag(v) == .lazy_fcn) {
+            f.* = .{ .op = .force, .vbase = f.vbase, .abase = f.abase, .a = v };
+            return;
+        }
+        _ = self.frames.pop();
+        try self.vstack.append(self.gpa, v);
+    }
+
+    /// Runs until the frame stack is back to `depth` frames, or a top-level driver yields.
+    pub fn run(self: *ModelEnv, depth: usize) Error!RunResult {
+        assert(self.frames.items.len >= depth);
+        var steps: u64 = 0;
+        while (self.frames.items.len > depth) : (steps += 1) {
+            assert(steps < std.math.maxInt(u64));
+            const fi = self.frames.items.len - 1;
+            self.step(fi) catch |err| {
+                if (self.frames.items.len > fi) self.err_node = self.frames.items[fi].node;
+                return err;
+            };
+            if (self.yielded) {
+                self.yielded = false;
+                return .solution;
+            }
+        }
+        return .done;
+    }
+
+    fn step(self: *ModelEnv, fi: usize) Error!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const f = self.frames.items[fi];
+        assert(fi == self.frames.items.len - 1);
+        switch (f.op) {
+            .eval => try self.step_eval(f),
+            .force => try self.step_force(f),
+            .apply_lazy => try self.step_apply_lazy(f),
+            .call_op => try self.step_call_op(f),
+            .ho => try self.step_ho(f),
+            .driver => try self.step_driver(f),
+            .unch => try self.step_unch(f),
+        }
+    }
+
+    /// Evaluates `n` in `env` to completion.
+    pub fn eval(self: *ModelEnv, n: NodeId, env: u32) Error!ValueId {
+        const depth = self.frames.items.len;
+        const vlen = self.vstack.items.len;
+        try self.push_eval(n, env, false);
+        const r = try self.run(depth);
+        assert(r == .done);
+        assert(self.vstack.items.len == vlen + 1);
+        return self.vstack.pop().?;
+    }
+
+    // ================================================================ expression frames
+
+    fn step_eval(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.op == .eval);
+        switch (self.node(f.node)) {
+            .bool_lit => |b| try self.finish(self.pool.mk_bool(b)),
+            .int_lit => |x| try self.finish(try self.pool.mk_int(x)),
+            .str_lit => |s| try self.finish(try self.pool.mk_str(s)),
+            .ident => |i| try self.ev_name(f, i.name, i.module_alias, .{}),
+            .apply => |a| try self.ev_name(f, a.op_name, a.module_alias, a.args),
+            .at_val => {
+                const c = self.lookup_local(f.env, at_name) orelse return self.fail(
+                    "@ used outside an EXCEPT.",
+                    .{},
+                );
+                try self.finish(self.cells.items[c].a);
+            },
+            .op => |o| try self.ev_op(f, o.kind, self.node_ids(o.args)),
+            .apply_expr => |a| try self.ev_apply_expr(f, a.callee, a.args),
+            .fcn_apply => |a| try self.ev_fcn_apply(f, a.fcn, self.node_ids(a.args)),
+            .field_access => |fa| try self.ev_field(f, fa.rec, fa.field),
+            .if_expr => |i| try self.ev_if(f, i.cond, i.then_br, i.else_br),
+            .case_expr => |c| try self.ev_case(f, c.arms, c.other),
+            .let_in => |l| {
+                if (f.step == 1) return self.finish(self.take());
+                self.top().step = 1;
+                try self.push_eval(l.body, try self.bind_let(l.defs, l.insts, f.env), f.lazy);
+            },
+            .quant => |q| try self.ev_quant(f, q.is_forall, q.bounds, q.body),
+            .choose => |c| try self.ev_choose(f, c.bound, c.body),
+            .set_filter => |sf| try self.ev_set_filter(f, sf.bound, sf.pred),
+            .set_map => |sm| try self.ev_set_map(f, sm.elem, sm.bounds),
+            .fcn_def => |fd| try self.ev_fcn_def(f, fd.bounds, fd.body, fd.rec_name),
+            .record => |r| try self.ev_record(f, r),
+            .record_set => |r| try self.ev_record_set(f, r),
+            .except => |x| try self.ev_except(f, x.base, x.updates),
+            .lambda => return self.fail(
+                "A LAMBDA expression can only be an argument of an operator.",
+                .{},
+            ),
+            .temporal_quant => return self.temporal_error(),
+        }
+    }
+
+    fn temporal_error(self: *ModelEnv) Error {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.frames.items.len > 0);
+        return self.fail(
+            "TLC attempted to evaluate a temporal formula where a state or action-lev" ++
+                "el expression was expected.",
+            .{},
+        );
+    }
+
+    /// Evaluates child `k` of a frame that collects its children's values (all on the stack).
+    fn collect(self: *ModelEnv, f: Frame, kids: []const NodeId) Error!bool {
+        assert(f.step <= kids.len);
+        if (f.step < kids.len) {
+            self.top().step = f.step + 1;
+            try self.push_eval(kids[f.step], f.env, false);
+            return false;
+        }
+        assert(self.vstack.items.len == f.vbase + kids.len);
+        return true;
+    }
+
+    fn args_slice(self: *ModelEnv, f: Frame) []const ValueId {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(self.vstack.items.len >= f.vbase);
+        return self.vstack.items[f.vbase..];
+    }
+
+    // ---------------------------------------------------------------- names and calls
+
+    /// An identifier or an operator application.
+    fn ev_name(
+        self: *ModelEnv,
+        f: Frame,
+        name: StrId,
+        alias: StrId,
+        args_r: RangeSlice,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step >= 100) return self.ev_name_done(f);
+        const args = self.node_ids(args_r);
+        const res = try self.resolve(name, alias, f.env);
+        switch (res.kind) {
+            .local => try self.ev_local(f, res.cell, args),
+            .sym => switch (res.sym.kind) {
+                .def => try self.ev_def_call(f, res.sym.id, res.scope, args),
+                .variable => try self.ev_variable(f, name, res.scope),
+                .constant => try self.ev_constant(f, name, res.scope),
+                .builtin => unreachable,
+            },
+            .builtin => try self.ev_builtin(f, res.builtin, args),
+            .missing => return self.undefined_ident(name),
+        }
+    }
+
+    /// Step >= 100: the body (or argument) pushed by `ev_name` has finished.
+    fn ev_name_done(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.step >= 100);
+        const v = self.take();
+        if (f.step == 101) try self.store_cell_cache(f, v);
+        if (f.step == 102) try self.store_def_cache(f, v);
+        try self.finish(v);
+    }
+
+    fn cache_valid(self: *const ModelEnv, c: Cell) bool {
+        assert(c.scope < self.scopes.items.len);
+        assert(c.kind == .thunk or c.kind == .let_val);
+        return c.cache != none and c.epoch == self.epoch;
+    }
+
+    fn store_cell_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.a < self.cells.items.len);
+        if (f.a < self.cells_frozen) return;
+        if (self.reads_nxt != f.x) return;
+        if (self.init_mode and self.reads_cur != f.y) return;
+        if (self.pool.tag(v) == .lazy_fcn or self.pool.tag(v) == .filter_set) return;
+        const c = &self.cells.items[f.a];
+        c.cache = v;
+        c.epoch = self.epoch;
+    }
+
+    fn store_def_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
+        assert(f.a != invalid);
+        if (self.reads_nxt != f.x or self.reads_cur != f.y) return;
+        const kept = self.pool.promote(v) catch |err| switch (err) {
+            error.EvalFailed => return,
+            else => |e| return e,
+        };
+        try self.def_cache.put(self.gpa, (@as(u64, f.a) << 32) | f.b, kept);
+        assert(!ValuePool.is_scratch(kept));
+    }
+
+    /// Pushes `n` in `env` as the body of the current frame; `mode` 100 plain, 101 cache into cell
+    /// `a`, 102 cache as definition `a` in scope `b`.
+    fn push_body(
+        self: *ModelEnv,
+        f: Frame,
+        n: NodeId,
+        env: u32,
+        mode: u32,
+        a: u32,
+        b: u32,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(mode >= 100 and mode <= 102);
+        const t = self.top();
+        t.step = mode;
+        t.a = a;
+        t.b = b;
+        t.x = self.reads_nxt;
+        t.y = self.reads_cur;
+        try self.push_eval(n, env, f.lazy);
+    }
+
+    fn ev_local(self: *ModelEnv, f: Frame, cell_id: u32, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        const c = self.cells.items[cell_id];
+        switch (c.kind) {
+            .val => {
+                if (args.len > 0) return self.fail(
+                    "The value {s} is not an operator.",
+                    .{self.name_text(c.name)},
+                );
+                try self.finish(c.a);
+            },
+            .thunk => {
+                if (args.len > 0) return self.fail(
+                    "The parameter {s} is not an operator.",
+                    .{self.name_text(c.name)},
+                );
+                if (self.cache_valid(c)) return self.finish(c.cache);
+                try self.push_body(f, c.a, c.b, 101, cell_id, 0);
+            },
+            .let_val => {
+                if (args.len > 0) return self.fail(
+                    "The definition {s} takes no arguments.",
+                    .{self.name_text(c.name)},
+                );
+                if (self.cache_valid(c)) return self.finish(c.cache);
+                try self.push_body(f, self.def_of(c.a).body, c.b, 101, cell_id, 0);
+            },
+            .op_let, .op_def => try self.call_user_def(f, c.a, c.b, args),
+            .op_lambda => try self.call_lambda(f, c.a, c.b, args),
+            .op_builtin => try self.ev_builtin(f, c.a, args),
+            .inst_def => return self.fail(
+                "The instance {s} is not a value.",
+                .{self.name_text(c.name)},
+            ),
+            .root => unreachable,
+        }
+    }
+
+    fn call_user_def(
+        self: *ModelEnv,
+        f: Frame,
+        d: DefId,
+        denv: u32,
+        args: []const NodeId,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        if (self.def_params(d).len != args.len) {
+            return self.fail(
+                "The operator {s} requires {d} arguments, but is applied to {d}.",
+                .{ self.name_text(self.def_of(d).name), self.def_params(d).len, args.len },
+            );
+        }
+        if (self.def_of(d).body == invalid) return self.fail(
+            "The operator {s} has no definition.",
+            .{self.name_text(self.def_of(d).name)},
+        );
+        const env = try self.bind_args(d, denv, args, f.env);
+        assert(env < self.cells.items.len);
+        try self.push_body(f, self.def_of(d).body, env, 100, 0, 0);
+    }
+
+    fn call_lambda(
+        self: *ModelEnv,
+        f: Frame,
+        lam: NodeId,
+        lenv: u32,
+        args: []const NodeId,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const l = self.node(lam).lambda;
+        const params = AstStore.get_slice(ast.Param, &self.store.params, l.params);
+        if (params.len != args.len) return self.fail(
+            "A LAMBDA with {d} parameters is applied to {d} arguments.",
+            .{ params.len, args.len },
+        );
+        var env = lenv;
+        for (params, args) |prm, a| env = try self.bind_arg(env, prm, a, f.env);
+        assert(env < self.cells.items.len);
+        try self.push_body(f, l.body, env, 100, 0, 0);
+    }
+
+    fn ev_def_call(
+        self: *ModelEnv,
+        f: Frame,
+        d: DefId,
+        scope: u32,
+        args: []const NodeId,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (self.def_over.get(d)) |ov| {
+            if (ov.val != none) return self.finish(ov.val);
+            return self.call_user_def(f, ov.def, self.root_env(), args);
+        }
+        const def = self.def_of(d);
+        if (def.inst_id != invalid) return self.fail(
+            "The instance {s} is not a value.",
+            .{self.name_text(def.name)},
+        );
+        const denv = self.scopes.items[scope].root;
+        if (args.len == 0 and self.def_params(d).len == 0) {
+            const key = (@as(u64, d) << 32) | scope;
+            if (self.def_cache.get(key)) |v| return self.finish(v);
+            const constant = self.def_level.items[d] == 0 and !self.def_impure.items[d];
+            const cacheable = scope < self.scopes_frozen and constant;
+            if (def.body == invalid) return self.fail(
+                "The operator {s} has no definition.",
+                .{self.name_text(def.name)},
+            );
+            if (cacheable) {
+                return self.push_body(f, def.body, denv, 102, d, scope);
+            }
+        }
+        try self.call_user_def(f, d, denv, args);
+    }
+
+    fn read_var(self: *ModelEnv, name: StrId) Error!ValueId {
+        assert(name != invalid);
+        const idx = self.var_index.get(name) orelse return self.undefined_ident(name);
+        assert(idx < self.var_count());
+        if (self.cur == invalid) return self.fail(
+            "Attempted to read the variable {s} where no state is available.",
+            .{self.name_text(name)},
+        );
+        const v = self.state_mem.items[self.cur + idx];
+        if (v == none) return self.undefined_ident(name);
+        if (self.prime_depth > 0) self.reads_nxt += 1 else self.reads_cur += 1;
+        return v;
+    }
+
+    fn ev_variable(self: *ModelEnv, f: Frame, name: StrId, scope: u32) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        const sc = self.scopes.items[scope];
+        if (sc.inst == invalid) return self.finish(try self.read_var(name));
+        return self.ev_substituted(f, name, scope);
+    }
+
+    /// A declaration of an instanced module: its substitution, or the same name where the module
+    /// was instantiated.
+    fn ev_substituted(self: *ModelEnv, f: Frame, name: StrId, scope: u32) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const sc = self.scopes.items[scope];
+        assert(sc.inst != invalid);
+        if (f.d > hops_max) return self.fail(
+            "The substitutions for {s} do not end.",
+            .{self.name_text(name)},
+        );
+        if (self.subst_of(scope, name)) |expr| return self.push_body(
+            f,
+            expr,
+            sc.subst_env,
+            100,
+            0,
+            0,
+        );
+        const t = self.top();
+        t.env = sc.subst_env;
+        t.d = f.d + 1;
+    }
+
+    fn ev_constant(self: *ModelEnv, f: Frame, name: StrId, scope: u32) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const sc = self.scopes.items[scope];
+        if (sc.inst != invalid) return self.ev_substituted(f, name, scope);
+        const ov = self.const_vals.get(name) orelse return self.undefined_ident(name);
+        if (ov.val != none) return self.finish(ov.val);
+        assert(ov.def != invalid);
+        try self.call_user_def(f, ov.def, self.root_env(), &.{});
+    }
+
+    // ---------------------------------------------------------------- builtins
+
+    fn ev_builtin(self: *ModelEnv, f: Frame, bi: u32, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(bi < stdlib.table.len);
+        const info = stdlib.table[bi].info;
+        if (info.kind == .constant) {
+            if (args.len > 0) return self.fail("{s} takes no arguments.", .{stdlib.table[bi].name});
+            return self.finish(try stdlib.call(&self.ctx, info.id, &.{}));
+        }
+        if (args.len != info.arity) {
+            return self.fail(
+                "The operator {s} requires {d} arguments, but is applied to {d}.",
+                .{ stdlib.table[bi].name, info.arity, args.len },
+            );
+        }
+        if (info.kind == .higher_order) return self.start_ho(f, info, args);
+        if (!try self.collect(f, args)) return;
+        const v = try self.call_builtin(info.id, self.args_slice(f));
+        try self.finish(v);
+    }
+
+    fn call_builtin(self: *ModelEnv, id: stdlib.Fn, args: []const ValueId) Error!ValueId {
+        assert(args.len <= 5);
+        var copy: [5]ValueId = undefined;
+        @memcpy(copy[0..args.len], args);
+        self.ctx.assert_failed = false;
+        const v = try stdlib.call(&self.ctx, id, copy[0..args.len]);
+        assert(v != none);
+        return v;
+    }
+
+    /// A higher-order builtin: operator arguments become op cells, the others are evaluated;
+    /// then the frame turns into an `ho` frame that drives `stdlib.ho_step`.
+    fn start_ho(self: *ModelEnv, f: Frame, info: stdlib.Info, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        var k: u32 = f.step;
+        while (k < args.len and (info.ops >> @intCast(k)) & 1 == 1) : (k += 1) {
+            const cell = try self.bind_op_arg(f.env, invalid - 3, args[k], f.env);
+            try self.vstack.append(self.gpa, cell);
+        }
+        if (k < args.len) {
+            self.top().step = k + 1;
+            return self.push_eval(args[k], f.env, false);
+        }
+        assert(self.vstack.items.len == f.vbase + args.len);
+        const hi: u32 = @intCast(self.hos.items.len);
+        try self.hos.append(self.gpa, .{ .id = info.id });
+        const t = self.top();
+        t.op = .ho;
+        t.a = hi;
+        t.b = info.ops;
+        t.c = @intCast(args.len);
+        t.step = 0;
+    }
+
+    fn step_ho(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const argc = f.c;
+        assert(f.a == self.hos.items.len - 1);
+        var last_v: ValueId = none;
+        if (f.step == 1) last_v = self.take();
+        var vals: [5]ValueId = undefined;
+        var k: u32 = 0;
+        while (k < argc) : (k += 1) {
+            const op_pos = (f.b >> @intCast(k)) & 1 == 1;
+            vals[k] = if (op_pos) none else self.vstack.items[f.vbase + k];
+        }
+        const r = try stdlib.ho_step(&self.ctx, &self.hos.items[f.a], vals[0..argc], last_v);
+        switch (r) {
+            .done => |v| {
+                var h = self.hos.pop().?;
+                h.deinit(self.gpa);
+                try self.finish(v);
+            },
+            .call => |c| {
+                self.top().step = 1;
+                const cell = self.vstack.items[f.vbase + c.op];
+                try self.vstack.appendSlice(self.gpa, c.argv[0..c.argc]);
+                try self.push(.{
+                    .op = .call_op,
+                    .vbase = @intCast(self.vstack.items.len - c.argc),
+                    .abase = @intCast(self.aux.items.len),
+                    .a = cell,
+                    .b = c.argc,
+                });
+            },
+        }
+    }
+
+    /// Applies op cell `a` to the `b` values on the stack.
+    fn step_call_op(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        if (f.step == 1) return self.finish(self.take());
+        const c = self.cells.items[f.a];
+        const vals = self.args_slice(f);
+        assert(vals.len == f.b);
+        switch (c.kind) {
+            .op_builtin => {
+                const info = stdlib.table[c.a].info;
+                if (info.kind == .higher_order) return self.fail(
+                    "A higher-order builtin cannot be passed as an operator argument here.",
+                    .{},
+                );
+                return self.finish(try self.call_builtin(info.id, vals));
+            },
+            .op_def, .op_let => {
+                const params = self.def_params(c.a);
+                if (params.len != vals.len) return self.fail(
+                    "The operator argument expects {d} arguments, but is applied to {d}.",
+                    .{ params.len, vals.len },
+                );
+                var env = c.b;
+                for (params, vals) |prm, v| env = try self.bind_val(env, prm.name, v);
+                self.top().step = 1;
+                return self.push_eval(self.def_of(c.a).body, env, false);
+            },
+            .op_lambda => {
+                const l = self.node(c.a).lambda;
+                const params = AstStore.get_slice(ast.Param, &self.store.params, l.params);
+                if (params.len != vals.len) return self.fail(
+                    "A LAMBDA with {d} parameters is applied to {d} arguments.",
+                    .{ params.len, vals.len },
+                );
+                var env = c.b;
+                for (params, vals) |prm, v| env = try self.bind_val(env, prm.name, v);
+                self.top().step = 1;
+                return self.push_eval(l.body, env, false);
+            },
+            else => return self.fail(
+                "The argument {s} is not an operator.",
+                .{self.name_text(c.name)},
+            ),
+        }
+    }
+
+    fn ev_apply_expr(self: *ModelEnv, f: Frame, callee: NodeId, args_r: RangeSlice) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        if (f.step >= 100) return self.ev_name_done(f);
+        const e = self.node(callee);
+        if (e != .lambda) return self.fail(
+            "Only a LAMBDA expression can be applied to arguments here.",
+            .{},
+        );
+        assert(callee != invalid);
+        try self.call_lambda(f, callee, f.env, self.node_ids(args_r));
+    }
+
+    // ---------------------------------------------------------------- operators
+
+    fn ev_op(self: *ModelEnv, f: Frame, kind: ast.OpKind, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        switch (kind) {
+            .and_op, .conj_list, .or_op, .disj_list => return self.ev_junction(f, kind, args),
+            .not_op => {
+                if (!try self.collect(f, args)) return;
+                return self.finish(
+                    self.pool.mk_bool(!try self.want_bool(self.args_slice(f)[0], "~")),
+                );
+            },
+            .imp => return self.ev_implies(f, args),
+            .eqv => {
+                if (!try self.collect(f, args)) return;
+                const a = try self.want_bool(self.args_slice(f)[0], "<=>");
+                const b = try self.want_bool(self.args_slice(f)[1], "<=>");
+                return self.finish(self.pool.mk_bool(a == b));
+            },
+            .eq, .ne => {
+                if (!try self.collect(f, args)) return;
+                const xs = self.args_slice(f);
+                const eq = try self.pool.value_eq(xs[0], xs[1]);
+                return self.finish(self.pool.mk_bool(eq == (kind == .eq)));
+            },
+            .in_set, .not_in_set => return self.ev_membership(f, kind == .in_set, args),
+            .prime => return self.ev_prime(f, args[0]),
+            .unchanged => {
+                if (f.step == 1) return self.finish(self.take());
+                self.top().step = 1;
+                return self.push_unch(args[0], f.env, false);
+            },
+            .enabled => return self.ev_enabled(f, args[0]),
+            .box_act, .angle_act => return self.ev_act(f, kind, args),
+            .always, .eventually, .leads_to, .wf, .sf, .guarantee => return self.temporal_error(),
+            .cdot => return self.fail(
+                "The current version of TLC does not support action composition.",
+                .{},
+            ),
+            .domain => return self.ev_domain(f, args[0]),
+            else => {
+                if (!try self.collect(f, args)) return;
+                const v = try self.op_values(kind, self.args_slice(f));
+                return self.finish(v);
+            },
+        }
+    }
+
+    fn op_values(self: *ModelEnv, kind: ast.OpKind, xs: []const ValueId) Error!ValueId {
+        assert(@intFromEnum(kind) <= @intFromEnum(ast.OpKind.guarantee));
+        const p = &self.pool;
+        assert(xs.len > 0 or kind == .set_enum or kind == .tuple);
+        return switch (kind) {
+            .add => stdlib.arith(p, .plus, xs[0], xs[1]),
+            .sub => stdlib.arith(p, .minus, xs[0], xs[1]),
+            .mul => stdlib.arith(p, .times, xs[0], xs[1]),
+            .div_floor => stdlib.arith(p, .div_floor, xs[0], xs[1]),
+            .div_real => stdlib.arith(p, .div_real, xs[0], xs[1]),
+            .mod_op => stdlib.arith(p, .mod_op, xs[0], xs[1]),
+            .pow_op => stdlib.arith(p, .pow_op, xs[0], xs[1]),
+            .lt => stdlib.arith(p, .lt, xs[0], xs[1]),
+            .le => stdlib.arith(p, .le, xs[0], xs[1]),
+            .gt => stdlib.arith(p, .gt, xs[0], xs[1]),
+            .ge => stdlib.arith(p, .ge, xs[0], xs[1]),
+            .dot_dot => stdlib.arith(p, .dot_dot, xs[0], xs[1]),
+            .neg => stdlib.negate(p, xs[0]),
+            .subseteq => stdlib.subseteq(p, xs[0], xs[1]),
+            .cup => stdlib.set_union(p, xs[0], xs[1]),
+            .cap => stdlib.set_intersect(p, xs[0], xs[1]),
+            .set_diff => stdlib.set_difference(p, xs[0], xs[1]),
+            .powerset => self.set_op1(xs[0], .subset),
+            .big_union => stdlib.big_union(p, xs[0]),
+            .set_enum => p.mk_set(try self.copy_vals(xs)),
+            .tuple => p.mk_tuple(try self.copy_vals(xs)),
+            .cross => self.cross(xs),
+            .fcn_set => self.fcn_set(xs[0], xs[1]),
+            .seq_cat => stdlib.seq_concat(p, xs[0], xs[1]),
+            .fcn_combine => stdlib.at_at(p, xs[0], xs[1]),
+            .fcn_single => stdlib.colon_gt(p, xs[0], xs[1]),
+            else => self.fail("Internal error: unexpected operator {s}.", .{@tagName(kind)}),
+        };
+    }
+
+    /// Copies values off the value stack (the pool must not read its own buffers).
+    fn copy_vals(self: *ModelEnv, xs: []const ValueId) Error![]const ValueId {
+        assert(xs.len <= std.math.maxInt(u32));
+        self.scratch_list.clearRetainingCapacity();
+        try self.scratch_list.appendSlice(self.gpa, xs);
+        assert(self.scratch_list.items.len == xs.len);
+        return self.scratch_list.items;
+    }
+
+    fn set_op1(self: *ModelEnv, s: ValueId, t: value.Tag) Error!ValueId {
+        assert(s != none);
+        assert(t == .subset);
+        if (!self.pool.is_set(s)) return self.pool.fail_value(
+            "Attempted to compute SUBSET of the non-set value ",
+            s,
+            "",
+        );
+        return self.pool.mk_subset(s);
+    }
+
+    fn cross(self: *ModelEnv, xs: []const ValueId) Error!ValueId {
+        assert(xs.len <= std.math.maxInt(u32));
+        for (xs) |s| {
+            if (!self.pool.is_set(s)) return self.pool.fail_value(
+                "Attempted to compute the cartesian product with the non-set value ",
+                s,
+                "",
+            );
+        }
+        assert(xs.len >= 2);
+        return self.pool.mk_cross(try self.copy_vals(xs));
+    }
+
+    fn fcn_set(self: *ModelEnv, d: ValueId, r: ValueId) Error!ValueId {
+        assert(r != none);
+        if (!self.pool.is_set(d)) return self.pool.fail_value(
+            "Attempted to form a set of functions from the non-set value ",
+            d,
+            "",
+        );
+        if (!self.pool.is_set(r)) return self.pool.fail_value(
+            "Attempted to form a set of functions to the non-set value ",
+            r,
+            "",
+        );
+        assert(d != none);
+        return self.pool.mk_fcn_set(d, r);
+    }
+
+    /// /\ and \/ (n-ary), short-circuiting left to right: untaken operands are never evaluated.
+    fn ev_junction(self: *ModelEnv, f: Frame, kind: ast.OpKind, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const is_and = kind == .and_op or kind == .conj_list;
+        if (f.step > 0) {
+            const b = try self.want_bool(self.take(), if (is_and) "/\\" else "\\/");
+            if (b != is_and) return self.finish(self.pool.mk_bool(b));
+        }
+        if (f.step == args.len) return self.finish(self.pool.mk_bool(is_and));
+        assert(f.step < args.len);
+        self.top().step = f.step + 1;
+        try self.push_eval(args[f.step], f.env, false);
+    }
+
+    fn ev_implies(self: *ModelEnv, f: Frame, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(args.len == 2);
+        switch (f.step) {
+            0 => {
+                self.top().step = 1;
+                try self.push_eval(args[0], f.env, false);
+            },
+            1 => {
+                if (!try self.want_bool(self.take(), "=>")) return self.finish(
+                    self.pool.mk_bool(true),
+                );
+                self.top().step = 2;
+                try self.push_eval(args[1], f.env, false);
+            },
+            else => try self.finish(self.pool.mk_bool(try self.want_bool(self.take(), "=>"))),
+        }
+    }
+
+    fn ev_membership(self: *ModelEnv, f: Frame, in: bool, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 3) {
+            const r = try self.want_bool(self.take(), "set filter predicate");
+            return self.finish(self.pool.mk_bool(r == in));
+        }
+        if (!try self.collect(f, args)) return;
+        const xs = self.args_slice(f);
+        const x = xs[0];
+        const s = xs[1];
+        if (!self.pool.is_set(s)) return self.pool.fail_value(
+            "Attempted to check membership in the non-set value\n",
+            s,
+            "",
+        );
+        if (self.pool.tag(s) != .filter_set) return self.finish(
+            self.pool.mk_bool((try self.pool.contains(s, x)) == in),
+        );
+        const base = self.pool.get(s).a;
+        if (!try self.pool.contains(base, x)) return self.finish(self.pool.mk_bool(!in));
+        const lf = self.lazy_fns.items[self.pool.get(s).b];
+        const sf = self.node(lf.node).set_filter;
+        const env = try self.bind_bound(lf.env, sf.bound, x);
+        self.top().step = 3;
+        try self.push_eval(sf.pred, env, false);
+    }
+
+    fn bind_bound(self: *ModelEnv, env: u32, b: ast.Bound, v: ValueId) Error!u32 {
+        assert(v != none);
+        if (b.is_tuple) return self.bind_tuple(env, b.names, v);
+        assert(b.names.len >= 1);
+        return self.bind_val(env, self.str_ids(b.names)[0], v);
+    }
+
+    fn save_ctx(self: *ModelEnv) void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const t = self.top();
+        t.a = self.cur;
+        t.b = self.nxt;
+        t.c = @intFromBool(self.init_mode);
+        assert(t.c <= 1);
+    }
+
+    fn restore_ctx(self: *ModelEnv, f: Frame) void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.c <= 1);
+        self.cur = f.a;
+        self.nxt = f.b;
+        self.init_mode = f.c == 1;
+        self.prime_depth -= 1;
+    }
+
+    fn enter_primed(self: *ModelEnv) Error!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        if (self.nxt == invalid) {
+            return self.fail(
+                "Attempted to evaluate a primed expression where no next state is ava" ++
+                    "ilable (the expression is not a state-level expression).",
+                .{},
+            );
+        }
+        self.save_ctx();
+        self.cur = self.nxt;
+        self.nxt = invalid;
+        self.init_mode = false;
+        self.prime_depth += 1;
+        assert(self.cur != invalid);
+    }
+
+    fn ev_prime(self: *ModelEnv, f: Frame, arg: NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 1) {
+            self.restore_ctx(f);
+            return self.finish(self.take());
+        }
+        try self.enter_primed();
+        self.top().step = 1;
+        try self.push_eval(arg, f.env, false);
+    }
+
+    /// UNCHANGED e (or, with `negate`, its negation) as a child frame.
+    fn push_unch(self: *ModelEnv, n: NodeId, env: u32, negate: bool) Error!void {
+        assert(n != invalid);
+        assert(env < self.cells.items.len);
+        try self.push(.{
+            .op = .unch,
+            .node = n,
+            .env = env,
+            .vbase = @intCast(self.vstack.items.len),
+            .abase = @intCast(self.aux.items.len),
+            .x = @intFromBool(negate),
+        });
+    }
+
+    /// e in this state, then e in the next state, then compare.
+    fn step_unch(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.op == .unch);
+        switch (f.step) {
+            0 => {
+                if (self.nxt == invalid) return self.fail(
+                    "Attempted to evaluate UNCHANGED where no next state is available.",
+                    .{},
+                );
+                self.top().step = 1;
+                try self.push_eval(f.node, f.env, false);
+            },
+            1 => {
+                self.top().d = self.take();
+                try self.enter_primed();
+                self.top().step = 2;
+                try self.push_eval(f.node, f.env, false);
+            },
+            else => {
+                const v1 = self.take();
+                self.restore_ctx(f);
+                const same = try self.pool.value_eq(f.d, v1);
+                try self.finish(self.pool.mk_bool(same != (f.x == 1)));
+            },
+        }
+    }
+
+    /// [A]_v and <<A>>_v as predicates on a pair of states.
+    fn ev_act(self: *ModelEnv, f: Frame, kind: ast.OpKind, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(args.len == 2);
+        if (f.step == 0) {
+            self.top().step = 1;
+            return self.push_eval(args[0], f.env, false);
+        }
+        if (f.step == 1) {
+            const a = try self.want_bool(self.take(), "action");
+            if (kind == .box_act and a) return self.finish(self.pool.mk_bool(true));
+            if (kind == .angle_act and !a) return self.finish(self.pool.mk_bool(false));
+            self.top().step = 2;
+            return self.push_unch(args[1], f.env, kind == .angle_act);
+        }
+        try self.finish(self.take());
+    }
+
+    fn ev_enabled(self: *ModelEnv, f: Frame, arg: NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        if (f.step == 1) return self.finish(self.take());
+        self.top().step = 1;
+        try self.start_driver(.enabled, arg, f.env, invalid);
+        assert(self.top().op == .driver);
+    }
+
+    fn ev_domain(self: *ModelEnv, f: Frame, arg: NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            self.top().step = 1;
+            return self.push_eval(arg, f.env, true);
+        }
+        if (f.step == 2) return self.finish(self.take());
+        const v = self.take();
+        if (self.pool.tag(v) != .lazy_fcn) return self.finish(try self.pool.domain(v));
+        self.top().step = 2;
+        try self.push_op(.force, true, v, 1);
+    }
+
+    // ---------------------------------------------------------------- functions and records
+
+    fn ev_fcn_apply(self: *ModelEnv, f: Frame, fcn: NodeId, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            self.top().step = 1;
+            return self.push_eval(fcn, f.env, true);
+        }
+        if (f.step == 100) return self.finish(self.take());
+        if (f.step <= args.len) {
+            self.top().step = f.step + 1;
+            return self.push_eval(args[f.step - 1], f.env, false);
+        }
+        const xs = self.args_slice(f);
+        const fv = xs[0];
+        const arg = if (args.len == 1) xs[1] else try self.pool.mk_tuple(
+            try self.copy_vals(xs[1..]),
+        );
+        if (self.pool.tag(fv) == .lazy_fcn) {
+            self.top().step = 100;
+            return self.push_apply_lazy(fv, arg, f.lazy);
+        }
+        if (!self.pool.is_fcn_like(fv)) {
+            if (self.pool.is_set(fv) or self.pool.tag(fv) == .int_v) return self.pool.fail_value(
+                "A non-function (",
+                fv,
+                ") was applied as a function.",
+            );
+        }
+        try self.finish(try self.pool.fcn_apply(fv, arg));
+    }
+
+    fn push_apply_lazy(self: *ModelEnv, fv: ValueId, arg: ValueId, lazy: bool) Error!void {
+        assert(self.pool.tag(fv) == .lazy_fcn);
+        assert(arg != none);
+        try self.push_op(.apply_lazy, lazy, fv, arg);
+    }
+
+    fn ev_field(self: *ModelEnv, f: Frame, rec: NodeId, field: StrId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            self.top().step = 1;
+            return self.push_eval(rec, f.env, false);
+        }
+        const r = self.take();
+        const p = &self.pool;
+        if (p.tag(r) == .record) {
+            var k: u32 = 0;
+            while (k < p.fcn_len(r)) : (k += 1) {
+                if (p.kid(r, k) == field) return self.finish(p.fcn_val_at(r, k));
+            }
+            p.msg_reset();
+            try p.msg_print(
+                "Attempted to access nonexistent field '{s}' of record\n",
+                .{self.name_text(field)},
+            );
+            try p.msg_val(r);
+            return error.EvalFailed;
+        }
+        p.msg_reset();
+        try p.msg_print(
+            "Attempted to select field '{s}' from the non-record value ",
+            .{self.name_text(field)},
+        );
+        try p.msg_val(r);
+        return error.EvalFailed;
+    }
+
+    fn ev_if(self: *ModelEnv, f: Frame, c: NodeId, t: NodeId, e: NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        switch (f.step) {
+            0 => {
+                self.top().step = 1;
+                try self.push_eval(c, f.env, false);
+            },
+            1 => {
+                const b = try self.want_bool(self.take(), "IF condition");
+                self.top().step = 2;
+                try self.push_eval(if (b) t else e, f.env, f.lazy);
+            },
+            else => try self.finish(self.take()),
+        }
+    }
+
+    fn ev_case(self: *ModelEnv, f: Frame, arms_r: RangeSlice, other: NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        const arms = AstStore.get_slice(ast.CaseArm, &self.store.case_arms, arms_r);
+        if (f.step == 1000) return self.finish(self.take());
+        if (f.step > 0) {
+            if (try self.want_bool(self.take(), "CASE guard")) {
+                self.top().step = 1000;
+                return self.push_eval(arms[f.step - 1].body, f.env, f.lazy);
+            }
+        }
+        if (f.step < arms.len) {
+            self.top().step = f.step + 1;
+            return self.push_eval(arms[f.step].guard, f.env, false);
+        }
+        if (other == invalid) return self.fail(
+            "Attempted to evaluate a CASE expression in which none of the conditions were true.",
+            .{},
+        );
+        self.top().step = 1000;
+        try self.push_eval(other, f.env, f.lazy);
+    }
+
+    fn ev_record(self: *ModelEnv, f: Frame, r: RangeSlice) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const fields = AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, r);
+        if (f.step < fields.len) {
+            self.top().step = f.step + 1;
+            return self.push_eval(fields[f.step].node, f.env, false);
+        }
+        var names: std.ArrayList(StrId) = .empty;
+        defer names.deinit(self.gpa);
+        for (fields) |fd| try names.append(self.gpa, fd.name);
+        const vals = try self.copy_vals(self.args_slice(f));
+        assert(vals.len == names.items.len);
+        try self.finish(try self.pool.mk_record(names.items, vals));
+    }
+
+    fn ev_record_set(self: *ModelEnv, f: Frame, r: RangeSlice) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        const fields = AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, r);
+        if (f.step < fields.len) {
+            self.top().step = f.step + 1;
+            return self.push_eval(fields[f.step].node, f.env, false);
+        }
+        const xs = self.args_slice(f);
+        var order: std.ArrayList(u32) = .empty;
+        defer order.deinit(self.gpa);
+        for (fields, 0..) |fd, k| {
+            if (!self.pool.is_set(xs[k])) return self.pool.fail_value(
+                "A record set component is not a set: ",
+                xs[k],
+                "",
+            );
+            var j = order.items.len;
+            try order.append(self.gpa, @intCast(k));
+            while (j > 0 and fields[order.items[j - 1]].name > fd.name) : (j -= 1) {
+                order.items[j] = order.items[j - 1];
+            }
+            order.items[j] = @intCast(k);
+        }
+        var names: std.ArrayList(StrId) = .empty;
+        defer names.deinit(self.gpa);
+        var sets: std.ArrayList(ValueId) = .empty;
+        defer sets.deinit(self.gpa);
+        for (order.items) |o| {
+            try names.append(self.gpa, fields[o].name);
+            try sets.append(self.gpa, xs[o]);
+        }
+        try self.finish(try self.pool.mk_rec_set(names.items, sets.items));
+    }
+
+    // ---------------------------------------------------------------- binders
+
+    /// Evaluates the sets of `bounds` one per step (frame field `c` counts them); returns the
+    /// number of binders once all are in the aux stack, or null while still evaluating.
+    fn eval_bound_sets(self: *ModelEnv, f: Frame, bounds: RangeSlice, lazy_ok: bool) Error!?u32 {
+        assert(f.vbase <= self.vstack.items.len);
+        if (f.c > 0) {
+            const s = self.take();
+            if (lazy_ok and self.pool.is_set(s) and !self.pool.enumerable(s)) {
+                self.top().x = 1;
+            } else try self.add_binders(bounds.start + f.c - 1, s);
+        }
+        if (f.c < bounds.len) {
+            const b = self.bound_at(bounds.start + f.c);
+            if (b.set_node == invalid) return self.fail(
+                "TLC cannot handle unbounded quantification.",
+                .{},
+            );
+            self.top().c = f.c + 1;
+            try self.push_eval(b.set_node, f.env, false);
+            return null;
+        }
+        const count: u32 = (@as(u32, @intCast(self.aux.items.len)) - f.abase) / binder_width;
+        assert((self.aux.items.len - f.abase) % binder_width == 0);
+        return count;
+    }
+
+    fn ev_quant(
+        self: *ModelEnv,
+        f: Frame,
+        forall: bool,
+        bounds: RangeSlice,
+        body: NodeId,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            const count = try self.eval_bound_sets(f, bounds, false) orelse return;
+            if (!self.binders_start(f.abase, count)) return self.finish(self.pool.mk_bool(forall));
+            const t = self.top();
+            t.step = 1;
+            t.d = count;
+            return self.push_eval(body, try self.binders_env(f.abase, count, f.env), false);
+        }
+        const b = try self.want_bool(self.take(), if (forall) "\\A" else "\\E");
+        if (b != forall) return self.finish(self.pool.mk_bool(b));
+        if (!self.binders_next(f.abase, f.d, true)) return self.finish(self.pool.mk_bool(forall));
+        try self.push_eval(body, try self.binders_env(f.abase, f.d, f.env), false);
+    }
+
+    fn ev_choose(self: *ModelEnv, f: Frame, bound: ast.Bound, body: NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            if (bound.set_node == invalid) return self.fail(
+                "TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the e" ++
+                    "xpression is of form CHOOSE x \\in S: P(x).",
+                .{},
+            );
+            self.top().step = 1;
+            return self.push_eval(bound.set_node, f.env, false);
+        }
+        if (f.step == 1) {
+            const s = self.take();
+            if (!self.pool.is_set(s)) return self.pool.fail_value(
+                "Attempted to CHOOSE from the non-set value ",
+                s,
+                "",
+            );
+            const t = self.top();
+            t.a = try self.pool.elems(s);
+            t.b = 0;
+            t.step = 2;
+        } else {
+            if (try self.want_bool(
+                self.take(),
+                "CHOOSE predicate",
+            )) return self.finish(self.pool.elem_at(f.a, f.b - 1));
+        }
+        const t = self.top();
+        if (t.b >= self.pool.elem_count(t.a)) {
+            return self.fail(
+                "Attempted to compute the value of an expression of form\nCHOOSE x \\" ++
+                    "in S: P, but no element of S satisfied P.",
+                .{},
+            );
+        }
+        const x = self.pool.elem_at(t.a, t.b);
+        t.b += 1;
+        try self.push_eval(body, try self.bind_bound(f.env, bound, x), false);
+    }
+
+    fn ev_set_filter(self: *ModelEnv, f: Frame, bound: ast.Bound, pred: NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            if (bound.set_node == invalid) return self.fail(
+                "TLC cannot handle unbounded set comprehension.",
+                .{},
+            );
+            self.top().step = 1;
+            return self.push_eval(bound.set_node, f.env, false);
+        }
+        if (f.step == 1) {
+            const s = self.take();
+            if (!self.pool.is_set(s)) return self.pool.fail_value(
+                "Attempted to filter the non-set value ",
+                s,
+                "",
+            );
+            if (!self.pool.enumerable(s)) return self.finish(
+                try self.pool.mk_filter_set(s, try self.lazy_handle(f.node, f.env)),
+            );
+            const t = self.top();
+            t.a = try self.pool.elems(s);
+            t.b = 0;
+            t.step = 2;
+        } else {
+            const keep = try self.want_bool(self.take(), "set filter predicate");
+            if (keep) try self.aux.append(self.gpa, self.pool.elem_at(f.a, f.b - 1));
+        }
+        const t = self.top();
+        if (t.b >= self.pool.elem_count(t.a)) {
+            const kept = try self.copy_vals(self.aux.items[t.abase..]);
+            return self.finish(try self.pool.mk_set_sorted(.scratch, kept));
+        }
+        const x = self.pool.elem_at(t.a, t.b);
+        t.b += 1;
+        try self.push_eval(pred, try self.bind_bound(f.env, bound, x), false);
+    }
+
+    fn ev_set_map(self: *ModelEnv, f: Frame, elem: NodeId, bounds: RangeSlice) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            const count = try self.eval_bound_sets(f, bounds, false) orelse return;
+            if (!self.binders_start(f.abase, count)) return self.finish(self.pool.empty_set);
+            const t = self.top();
+            t.step = 1;
+            t.d = count;
+            return self.push_eval(elem, try self.binders_env(f.abase, count, f.env), false);
+        }
+        if (self.binders_next(f.abase, f.d, true)) {
+            return self.push_eval(elem, try self.binders_env(f.abase, f.d, f.env), false);
+        }
+        const vals = try self.copy_vals(self.args_slice(f));
+        try self.finish(try self.pool.mk_set(vals));
+    }
+
+    fn lazy_handle(self: *ModelEnv, n: NodeId, env: u32) Error!u32 {
+        assert(n != invalid);
+        const key = (@as(u64, n) << 32) | env;
+        if (self.lazy_index.get(key)) |h| return h;
+        const h: u32 = @intCast(self.lazy_fns.items.len);
+        try self.lazy_fns.append(self.gpa, .{ .node = n, .env = env });
+        try self.lazy_index.put(self.gpa, key, h);
+        assert(self.lazy_fns.items[h].node == n);
+        return h;
+    }
+
+    /// [x \in S |-> e]: explicit when every domain set is enumerable and the function is not
+    /// recursive; otherwise a lazy function.
+    fn ev_fcn_def(
+        self: *ModelEnv,
+        f: Frame,
+        bounds: RangeSlice,
+        body: NodeId,
+        rec_name: StrId,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        if (f.step == 0) {
+            if (rec_name != invalid) return self.finish(
+                try self.pool.mk_lazy_fcn(try self.lazy_handle(f.node, f.env), &.{}, &.{}),
+            );
+            const count = try self.eval_bound_sets(f, bounds, true) orelse return;
+            if (self.top().x == 1) {
+                return self.finish(
+                    try self.pool.mk_lazy_fcn(try self.lazy_handle(f.node, f.env), &.{}, &.{}),
+                );
+            }
+            if (!self.binders_start(f.abase, count)) return self.finish(self.pool.empty_tuple);
+            const t = self.top();
+            t.step = 1;
+            t.d = count;
+            return self.push_eval(body, try self.binders_env(f.abase, count, f.env), false);
+        }
+        try self.aux.append(self.gpa, try self.binders_key(f.abase, f.d));
+        if (self.binders_next(f.abase, f.d, false)) {
+            return self.push_eval(body, try self.binders_env(f.abase, f.d, f.env), false);
+        }
+        const keys = self.aux.items[f.abase + f.d * binder_width ..];
+        var dom: std.ArrayList(ValueId) = .empty;
+        defer dom.deinit(self.gpa);
+        try dom.appendSlice(self.gpa, keys);
+        const vals = try self.copy_vals(self.args_slice(f));
+        assert(dom.items.len == vals.len);
+        try self.finish(try self.pool.mk_fcn_pairs(dom.items, vals));
+    }
+
+    /// The domain point of the current binding: the value itself for one binder, else a tuple.
+    fn binders_key(self: *ModelEnv, base: u32, count: u32) Error!ValueId {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(count > 0);
+        if (count == 1) return self.binder_value(base, 0);
+        var xs: std.ArrayList(ValueId) = .empty;
+        defer xs.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < count) : (k += 1) try xs.append(self.gpa, self.binder_value(base, k));
+        return self.pool.mk_tuple(xs.items);
+    }
+
+    // ---------------------------------------------------------------- EXCEPT
+
+    /// [f EXCEPT !p1 = e1, !p2 = e2]. Frame fields: a = the function so far, b = update index,
+    /// c = path keys evaluated, d = phase (0 keys, 1 waiting for a lazy old value, 2 waiting for
+    /// the new value). Path keys live on the value stack, the functions along the path in aux as
+    /// (function, position) pairs.
+    fn ev_except(self: *ModelEnv, f0: Frame, base: NodeId, updates_r: RangeSlice) Error!void {
+        assert(f0.vbase <= self.vstack.items.len);
+        const ups = AstStore.get_slice(ast.ExceptUpdate, &self.store.except_updates, updates_r);
+        if (f0.step == 0) {
+            self.top().step = 1;
+            return self.push_eval(base, f0.env, false);
+        }
+        if (f0.step == 1) {
+            const t = self.top();
+            t.a = self.take();
+            t.b = 0;
+            t.c = 0;
+            t.d = 0;
+            t.step = 2;
+        }
+        const f = self.top().*;
+        if (f.d == 2) return self.except_rebuild(f, self.take());
+        if (f.d == 1) return self.except_value(f, ups[f.b], self.take());
+        if (f.b == ups.len) return self.finish(f.a);
+        const path = AstStore.get_slice(
+            ast.ExceptPathElem,
+            &self.store.except_paths,
+            ups[f.b].path,
+        );
+        assert(path.len > 0);
+        if (f.c < path.len) {
+            const elem = path[f.c];
+            self.top().c = f.c + 1;
+            if (elem.is_field) return self.vstack.append(
+                self.gpa,
+                try self.pool.mk_str(elem.field_name),
+            );
+            return self.push_eval(elem.key_node, f.env, false);
+        }
+        try self.except_descend(f, @intCast(path.len), ups[f.b]);
+    }
+
+    /// Walks the path down to the point being replaced and asks for the new value.
+    fn except_descend(self: *ModelEnv, f: Frame, m: u32, up: ast.ExceptUpdate) Error!void {
+        assert(m > 0);
+        assert(self.vstack.items.len == f.vbase + m);
+        var v = f.a;
+        var k: u32 = 0;
+        while (k < m) : (k += 1) {
+            const key = self.vstack.items[f.vbase + k];
+            if (self.pool.tag(v) == .lazy_fcn) {
+                if (k != 0 or m != 1) return self.fail(
+                    "EXCEPT below a lazily evaluated function is not supported.",
+                    .{},
+                );
+                try self.aux.appendSlice(self.gpa, &.{ v, invalid });
+                self.top().d = 1;
+                return self.push_apply_lazy(v, key, false);
+            }
+            if (!self.pool.is_fcn_like(v)) return self.pool.fail_value(
+                "Attempted to apply EXCEPT to the non-function value\n",
+                v,
+                "",
+            );
+            const pos = try self.pool.fcn_find(v, key) orelse return self.except_skip(f);
+            try self.aux.appendSlice(self.gpa, &.{ v, pos });
+            v = self.pool.fcn_val_at(v, pos);
+        }
+        try self.except_value(f, up, v);
+    }
+
+    /// A key outside the domain leaves the function unchanged (the new value is not evaluated).
+    fn except_skip(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.op == .eval);
+        self.vstack.shrinkRetainingCapacity(f.vbase);
+        self.aux.shrinkRetainingCapacity(f.abase);
+        const t = self.top();
+        t.b = f.b + 1;
+        t.c = 0;
+        t.d = 0;
+    }
+
+    fn except_value(self: *ModelEnv, f: Frame, up: ast.ExceptUpdate, old: ValueId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(old != none);
+        const env = try self.bind_val(f.env, at_name, old);
+        self.top().d = 2;
+        try self.push_eval(up.value, env, false);
+    }
+
+    fn except_rebuild(self: *ModelEnv, f: Frame, new_v: ValueId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const pairs = self.aux.items[f.abase..];
+        assert(pairs.len % 2 == 0);
+        var v = new_v;
+        var k: usize = pairs.len / 2;
+        while (k > 0) {
+            k -= 1;
+            const g = pairs[2 * k];
+            const pos = pairs[2 * k + 1];
+            if (pos == invalid) {
+                v = try self.lazy_override(g, self.vstack.items[f.vbase], v);
+            } else v = try self.pool.fcn_replace(g, pos, v);
+        }
+        self.vstack.shrinkRetainingCapacity(f.vbase);
+        self.aux.shrinkRetainingCapacity(f.abase);
+        const t = self.top();
+        t.a = v;
+        t.b = f.b + 1;
+        t.c = 0;
+        t.d = 0;
+    }
+
+    fn lazy_override(self: *ModelEnv, lf: ValueId, key: ValueId, v: ValueId) Error!ValueId {
+        const e = self.pool.get(lf);
+        assert(e.tag == .lazy_fcn);
+        var keys: std.ArrayList(ValueId) = .empty;
+        defer keys.deinit(self.gpa);
+        var vals: std.ArrayList(ValueId) = .empty;
+        defer vals.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < e.n) : (k += 1) {
+            try keys.append(self.gpa, self.pool.kid(lf, k));
+            try vals.append(self.gpa, self.pool.kid(lf, e.n + k));
+        }
+        try keys.append(self.gpa, key);
+        try vals.append(self.gpa, v);
+        assert(keys.items.len == e.n + 1);
+        return self.pool.mk_lazy_fcn(e.b, keys.items, vals.items);
+    }
+
+    // ---------------------------------------------------------------- lazy functions
+
+    fn lazy_parts(
+        self: *const ModelEnv,
+        lf: ValueId,
+    ) struct { lfn: LazyFn, bounds: RangeSlice, body: NodeId, rec: StrId } {
+        assert(lf != none);
+        const h = self.pool.get(lf).b;
+        assert(h < self.lazy_fns.items.len);
+        const lfn = self.lazy_fns.items[h];
+        const fd = self.node(lfn.node).fcn_def;
+        return .{ .lfn = lfn, .bounds = fd.bounds, .body = fd.body, .rec = fd.rec_name };
+    }
+
+    /// Evaluates the domain sets of a lazy function one per step (on the value stack after the
+    /// frame's own entries); true once all are there.
+    fn lazy_sets(
+        self: *ModelEnv,
+        f: Frame,
+        lfn: LazyFn,
+        bounds: RangeSlice,
+        first: u32,
+    ) Error!bool {
+        assert(f.vbase <= self.vstack.items.len);
+        const have: u32 = @as(u32, @intCast(self.vstack.items.len)) - f.vbase - first;
+        assert(have <= bounds.len);
+        if (have == bounds.len) return true;
+        const b = self.bound_at(bounds.start + have);
+        if (b.set_node == invalid) return self.fail(
+            "TLC cannot handle a function over an unbounded domain.",
+            .{},
+        );
+        var env = lfn.env;
+        const rec = self.node(lfn.node).fcn_def.rec_name;
+        if (rec != invalid) env = try self.bind_val(env, rec, f.a);
+        try self.push_eval(b.set_node, env, false);
+        return false;
+    }
+
+    /// The sets each argument position ranges over (one per bound variable or tuple pattern).
+    fn lazy_positions(
+        self: *ModelEnv,
+        bounds: RangeSlice,
+        sets: []const ValueId,
+        out: *std.ArrayList(ValueId),
+    ) Error!void {
+        assert(sets.len == bounds.len);
+        for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds), 0..) |b, k| {
+            if (b.is_tuple) {
+                try out.append(self.gpa, sets[k]);
+                continue;
+            }
+            var j: u32 = 0;
+            while (j < b.names.len) : (j += 1) try out.append(self.gpa, sets[k]);
+        }
+        assert(out.items.len >= sets.len);
+    }
+
+    /// Forces a lazy function (`b` = 1: only its DOMAIN is wanted). Stays lazy when the domain
+    /// cannot be enumerated.
+    fn step_force(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const parts = self.lazy_parts(f.a);
+        if (f.step == 0) {
+            if (!try self.lazy_sets(f, parts.lfn, parts.bounds, 0)) return;
+            var pos: std.ArrayList(ValueId) = .empty;
+            defer pos.deinit(self.gpa);
+            try self.lazy_positions(parts.bounds, self.args_slice(f), &pos);
+            const dom = if (pos.items.len == 1) pos.items[0] else try self.pool.mk_cross(pos.items);
+            if (f.b == 1) return self.finish(dom);
+            if (!self.pool.enumerable(dom)) return self.finish(f.a);
+            self.vstack.shrinkRetainingCapacity(f.vbase);
+            const t = self.top();
+            t.c = try self.pool.elems(dom);
+            t.d = 0;
+            t.step = 1;
+        }
+        const t = self.top();
+        const n = self.pool.elem_count(t.c);
+        if (t.d < n) {
+            const x = self.pool.elem_at(t.c, t.d);
+            t.d += 1;
+            return self.push_apply_lazy(f.a, x, false);
+        }
+        var dom: std.ArrayList(ValueId) = .empty;
+        defer dom.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < n) : (k += 1) try dom.append(self.gpa, self.pool.elem_at(t.c, k));
+        const vals = try self.copy_vals(self.args_slice(f));
+        assert(vals.len == n);
+        try self.finish(try self.pool.mk_fcn_sorted(.scratch, dom.items, vals));
+    }
+
+    /// f[arg] for a lazy function: overrides, the memo of recursive functions, then the body.
+    fn step_apply_lazy(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        const parts = self.lazy_parts(f.a);
+        if (f.step == 2) {
+            const v = self.take();
+            const pure = self.reads_cur == f.y and self.reads_nxt == f.x;
+            if (parts.rec != invalid and pure) try self.memo_put(f, v);
+            return self.finish(v);
+        }
+        if (f.step == 0) {
+            if (try self.lazy_lookup(f.a, f.b)) |v| return self.finish(v);
+            self.top().step = 1;
+        }
+        if (!try self.lazy_sets(f, parts.lfn, parts.bounds, 0)) return;
+        var env = parts.lfn.env;
+        if (parts.rec != invalid) env = try self.bind_val(env, parts.rec, f.a);
+        env = try self.lazy_bind(env, parts.bounds, self.args_slice(f), f.b);
+        self.vstack.shrinkRetainingCapacity(f.vbase);
+        const t = self.top();
+        t.step = 2;
+        t.x = self.reads_nxt;
+        t.y = self.reads_cur;
+        try self.push_eval(parts.body, env, f.lazy);
+    }
+
+    fn lazy_lookup(self: *ModelEnv, lf: ValueId, arg: ValueId) Error!?ValueId {
+        assert(lf != none);
+        const e = self.pool.get(lf);
+        assert(e.tag == .lazy_fcn);
+        var k: u32 = e.n;
+        while (k > 0) {
+            k -= 1;
+            if (try self.pool.value_eq(
+                self.pool.kid(lf, k),
+                arg,
+            )) return self.pool.kid(lf, e.n + k);
+        }
+        if (self.lazy_parts(lf).rec == invalid) return null;
+        const fp = self.pool.value_fp(arg) catch return null;
+        const hit = self.memo.get(.{ .handle = e.b, .fp = fp }) orelse return null;
+        if (!try self.pool.value_eq(hit.arg, arg)) return null;
+        return hit.result;
+    }
+
+    fn memo_put(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.op == .apply_lazy);
+        const fp = self.pool.value_fp(f.b) catch return;
+        const h = self.pool.get(f.a).b;
+        try self.memo.put(self.gpa, .{ .handle = h, .fp = fp }, .{ .arg = f.b, .result = v });
+    }
+
+    fn lazy_bind(
+        self: *ModelEnv,
+        env0: u32,
+        bounds: RangeSlice,
+        sets: []const ValueId,
+        arg: ValueId,
+    ) Error!u32 {
+        assert(env0 < self.cells.items.len);
+        var pos: std.ArrayList(ValueId) = .empty;
+        defer pos.deinit(self.gpa);
+        try self.lazy_positions(bounds, sets, &pos);
+        const p = &self.pool;
+        if (pos.items.len == 1) {
+            if (!try p.contains(pos.items[0], arg)) return self.not_in_domain(arg);
+            return self.bind_bound(env0, self.bound_at(bounds.start), arg);
+        }
+        if (p.tag(arg) != .tuple or p.fcn_len(arg) != pos.items.len) return self.not_in_domain(arg);
+        var env = env0;
+        var i: u32 = 0;
+        for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds)) |b| {
+            const cnt: u32 = if (b.is_tuple) 1 else b.names.len;
+            var j: u32 = 0;
+            while (j < cnt) : (j += 1) {
+                const x = p.kid(arg, i);
+                if (!try p.contains(pos.items[i], x)) return self.not_in_domain(arg);
+                env = if (b.is_tuple) try self.bind_tuple(env, b.names, x) else try self.bind_val(
+                    env,
+                    self.str_ids(b.names)[j],
+                    x,
+                );
+                i += 1;
+            }
+        }
+        assert(i == pos.items.len);
+        return env;
+    }
+
+    fn not_in_domain(self: *ModelEnv, arg: ValueId) Error {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(arg != none);
+        return self.pool.fail_value(
+            "Attempted to apply function to argument ",
+            arg,
+            ", which is not in the domain of the function.",
+        );
+    }
+
+    // ================================================================ enumeration drivers
+
+    fn cons_goal(self: *ModelEnv, kind: GoalKind, n: NodeId, env: u32, next: u32) Error!u32 {
+        assert(n != invalid);
+        assert(env < self.cells.items.len);
+        const id: u32 = @intCast(self.goals.items.len);
+        try self.goals.append(self.gpa, .{ .kind = kind, .node = n, .env = env, .next = next });
+        return id;
+    }
+
+    /// Starts enumerating the satisfying assignments of the goal list `goals`: initial states
+    /// (init), successor states (next), or just whether one exists (enabled).
+    fn start_driver_goals(self: *ModelEnv, mode: Mode, goals: u32, action: u32) Error!void {
+        assert(@intFromEnum(mode) <= @intFromEnum(Mode.enabled));
+        const nv = self.var_count();
+        const mark: u32 = @intCast(self.state_mem.items.len);
+        var target: u32 = undefined;
+        switch (mode) {
+            .init => target = self.cur,
+            .next => target = self.nxt,
+            .enabled => {
+                target = mark;
+                try self.state_mem.appendNTimes(self.gpa, none, nv);
+            },
+        }
+        assert(target != invalid);
+        const di: u32 = @intCast(self.drivers.items.len);
+        try self.drivers.append(self.gpa, .{
+            .mode = mode,
+            .goals = goals,
+            .cp_base = @intCast(self.cps.items.len),
+            .trail_base = @intCast(self.trail.items.len),
+            .target = target,
+            .saved_cur = self.cur,
+            .saved_nxt = self.nxt,
+            .saved_init = self.init_mode,
+            .saved_prime = self.prime_depth,
+            .state_mark = mark,
+            .action = action,
+        });
+        if (mode == .enabled) {
+            self.nxt = target;
+            self.init_mode = false;
+        }
+        try self.push_op(.driver, false, di, 0);
+    }
+
+    fn start_driver(self: *ModelEnv, mode: Mode, n: NodeId, env: u32, action: u32) Error!void {
+        assert(@intFromEnum(mode) <= @intFromEnum(Mode.enabled));
+        const g = try self.cons_goal(.expr, n, env, invalid);
+        assert(g < self.goals.items.len);
+        try self.start_driver_goals(mode, g, action);
+    }
+
+    fn drv(self: *ModelEnv, di: u32) *Driver {
+        assert(di < self.drivers.items.len);
+        assert(di == self.drivers.items.len - 1);
+        return &self.drivers.items[di];
+    }
+
+    fn step_driver(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        const d = self.drv(f.a).*;
+        assert(f.op == .driver);
+        if (d.pending != .none) return self.drv_pending(f.a, d);
+        if (d.backtrack) return self.drv_backtrack(f.a);
+        if (d.goals == invalid) return self.drv_solution(f.a);
+        const g = self.goals.items[d.goals];
+        self.drv(f.a).goals = g.next;
+        switch (g.kind) {
+            .expr => try self.drv_goal(f.a, g),
+            .unchanged => try self.drv_unchanged(f.a, g),
+            .not_unchanged => {
+                self.drv_wait(f.a, .test_true);
+                try self.push_unch(g.node, g.env, true);
+            },
+        }
+    }
+
+    fn drv_wait(self: *ModelEnv, di: u32, p: Pending) void {
+        assert(p != .none);
+        const d = self.drv(di);
+        assert(d.pending == .none);
+        d.pending = p;
+    }
+
+    fn drv_test(self: *ModelEnv, di: u32, g: Goal) Error!void {
+        assert(di < self.drivers.items.len);
+        assert(g.kind == .expr);
+        self.drv_wait(di, .test_true);
+        try self.push_eval(g.node, g.env, false);
+    }
+
+    fn drv_prepend(self: *ModelEnv, di: u32, kind: GoalKind, n: NodeId, env: u32) Error!void {
+        assert(di < self.drivers.items.len);
+        const d = self.drv(di);
+        const rest = d.goals;
+        const g = try self.cons_goal(kind, n, env, rest);
+        self.drv(di).goals = g;
+        assert(self.goals.items[g].next == rest);
+    }
+
+    fn drv_prepend_all(self: *ModelEnv, di: u32, nodes: []const NodeId, env: u32) Error!void {
+        assert(di < self.drivers.items.len);
+        var k = nodes.len;
+        while (k > 0) {
+            k -= 1;
+            try self.drv_prepend(di, .expr, nodes[k], env);
+        }
+        assert(self.drv(di).goals != invalid or nodes.len == 0);
+    }
+
+    fn new_cp(self: *ModelEnv, di: u32, cp: Cp) Error!void {
+        const d = self.drv(di);
+        assert(cp.trail == self.trail.items.len);
+        assert(cp.n_assigned == d.n_assigned);
+        try self.cps.append(self.gpa, cp);
+    }
+
+    fn cp_here(self: *ModelEnv, di: u32, kind: CpKind) Cp {
+        assert(di < self.drivers.items.len);
+        const d = self.drv(di);
+        assert(d.mode == .init or d.mode == .next or d.mode == .enabled);
+        return .{
+            .kind = kind,
+            .goals = d.goals,
+            .trail = @intCast(self.trail.items.len),
+            .n_assigned = d.n_assigned,
+            .aux_base = @intCast(self.aux.items.len),
+        };
+    }
+
+    fn drv_goal(self: *ModelEnv, di: u32, g: Goal) Error!void {
+        assert(di < self.drivers.items.len);
+        assert(g.node != invalid);
+        const d = self.drv(di).*;
+        const all = d.mode != .enabled and d.n_assigned == self.var_count();
+        if (all) return self.drv_test(di, g);
+        switch (self.node(g.node)) {
+            .op => |o| try self.drv_op(di, g, o.kind, self.node_ids(o.args)),
+            .if_expr => |i| {
+                self.drv_wait(di, .if_cond);
+                self.drv_pend(di, g, i.then_br, i.else_br);
+                try self.push_eval(i.cond, g.env, false);
+            },
+            .case_expr => |c| try self.drv_case(di, g, c.arms, 0),
+            .let_in => |l| try self.drv_prepend(
+                di,
+                .expr,
+                l.body,
+                try self.bind_let(l.defs, l.insts, g.env),
+            ),
+            .quant => |q| {
+                self.drv_wait(di, .bound_set);
+                self.drv_pend(di, g, 0, @intCast(self.aux.items.len));
+                self.drv(di).pg_c = @intFromBool(q.is_forall);
+                try self.drv_next_bound(di, q.bounds, g.env, 0);
+            },
+            .ident, .apply => {
+                if (try self.expand_goal(g.node, g.env)) |exp| return self.drv_prepend(
+                    di,
+                    .expr,
+                    exp.node,
+                    exp.env,
+                );
+                try self.drv_test(di, g);
+            },
+            else => try self.drv_test(di, g),
+        }
+    }
+
+    fn drv_pend(self: *ModelEnv, di: u32, g: Goal, a: u32, b: u32) void {
+        assert(di < self.drivers.items.len);
+        const d = self.drv(di);
+        d.pg_node = g.node;
+        d.pg_env = g.env;
+        d.pg_a = a;
+        d.pg_b = b;
+        assert(d.pending != .none);
+    }
+
+    fn drv_op(
+        self: *ModelEnv,
+        di: u32,
+        g: Goal,
+        kind: ast.OpKind,
+        args: []const NodeId,
+    ) Error!void {
+        assert(di < self.drivers.items.len);
+        assert(g.node != invalid);
+        const mode = self.drv(di).mode;
+        switch (kind) {
+            .and_op, .conj_list => return self.drv_prepend_all(di, args, g.env),
+            .or_op, .disj_list => {
+                if (args.len == 0) return self.drv_fail(di);
+                if (args.len > 1) {
+                    var cp = self.cp_here(di, .disj);
+                    cp.node = g.node;
+                    cp.env = g.env;
+                    cp.idx = 1;
+                    cp.count = @intCast(args.len);
+                    try self.new_cp(di, cp);
+                }
+                return self.drv_prepend(di, .expr, args[0], g.env);
+            },
+            .imp => {
+                self.drv_wait(di, .imp_ante);
+                self.drv_pend(di, g, args[1], 0);
+                return self.push_eval(args[0], g.env, false);
+            },
+            .eq, .in_set, .subseteq => if (try self.target_var(di, args[0], g.env)) |v| {
+                const p: Pending = switch (kind) {
+                    .eq => .assign,
+                    .in_set => .in_assign,
+                    else => .subset_assign,
+                };
+                self.drv_wait(di, p);
+                self.drv_pend(di, g, v, 0);
+                return self.push_eval(args[1], g.env, false);
+            },
+            .unchanged => if (mode != .init) return self.drv_prepend(
+                di,
+                .unchanged,
+                args[0],
+                g.env,
+            ),
+            .box_act => if (mode != .init) {
+                var cp = self.cp_here(di, .alt_goal);
+                cp.node = args[1];
+                cp.env = g.env;
+                cp.alt_kind = .unchanged;
+                try self.new_cp(di, cp);
+                return self.drv_prepend(di, .expr, args[0], g.env);
+            },
+            .angle_act => if (mode != .init) {
+                try self.drv_prepend(di, .not_unchanged, args[1], g.env);
+                return self.drv_prepend(di, .expr, args[0], g.env);
+            },
+            else => {},
+        }
+        try self.drv_test(di, g);
+    }
+
+    fn drv_fail(self: *ModelEnv, di: u32) Error!void {
+        assert(di < self.drivers.items.len);
+        const d = self.drv(di);
+        assert(d.pending == .none);
+        d.backtrack = true;
+    }
+
+    fn drv_case(self: *ModelEnv, di: u32, g: Goal, arms_r: RangeSlice, k: u32) Error!void {
+        assert(di < self.drivers.items.len);
+        const arms = AstStore.get_slice(ast.CaseArm, &self.store.case_arms, arms_r);
+        if (k < arms.len) {
+            self.drv_wait(di, .case_guard);
+            self.drv_pend(di, g, k, 0);
+            return self.push_eval(arms[k].guard, g.env, false);
+        }
+        const other = self.node(g.node).case_expr.other;
+        if (other == invalid) return self.fail(
+            "Attempted to evaluate a CASE expression in which none of the conditions were true.",
+            .{},
+        );
+        assert(other != invalid);
+        try self.drv_prepend(di, .expr, other, g.env);
+    }
+
+    fn drv_next_bound(self: *ModelEnv, di: u32, bounds: RangeSlice, env: u32, k: u32) Error!void {
+        assert(k < bounds.len);
+        assert(self.drv(di).pending == .bound_set);
+        const b = self.bound_at(bounds.start + k);
+        if (b.set_node == invalid) return self.fail(
+            "TLC cannot handle unbounded quantification.",
+            .{},
+        );
+        try self.push_eval(b.set_node, env, false);
+    }
+
+    /// A use of a definition, LET definition, operator argument or substitution, expanded to its
+    /// body (TLC enumerates inside definitions), or null for builtins and plain values.
+    fn expand_goal(self: *ModelEnv, n: NodeId, env: u32) Error!?Expansion {
+        assert(n != invalid);
+        const name, const alias, const args_r = switch (self.node(n)) {
+            .ident => |i| .{ i.name, i.module_alias, RangeSlice{} },
+            .apply => |a| .{ a.op_name, a.module_alias, a.args },
+            else => return null,
+        };
+        const args = self.node_ids(args_r);
+        const res = try self.resolve(name, alias, env);
+        if (res.kind == .sym) return self.expand_def(n, env);
+        if (res.kind != .local) return null;
+        const c = self.cells.items[res.cell];
+        switch (c.kind) {
+            .thunk => if (args.len == 0) return .{
+                .node = c.a,
+                .env = c.b,
+                .name = name,
+                .def = invalid,
+            },
+            .let_val => if (args.len == 0) return .{
+                .node = self.def_of(c.a).body,
+                .env = c.b,
+                .name = name,
+                .def = invalid,
+            },
+            .op_let, .op_def => if (self.def_params(c.a).len == args.len) {
+                const e2 = try self.bind_args(c.a, c.b, args, env);
+                return .{ .node = self.def_of(c.a).body, .env = e2, .name = name, .def = c.a };
+            },
+            else => {},
+        }
+        assert(res.cell != invalid);
+        return null;
+    }
+
+    fn drv_pending(self: *ModelEnv, di: u32, d: Driver) Error!void {
+        assert(di < self.drivers.items.len);
+        assert(self.cells.items.len >= self.cells_frozen);
+        const v = self.take();
+        self.drv(di).pending = .none;
+        switch (d.pending) {
+            .test_true => if (!try self.want_bool(v, "action conjunct")) return self.drv_fail(di),
+            .assign => try self.drv_assign(di, d.pg_a, v),
+            .in_assign => try self.drv_choose_elem(di, d.pg_a, v),
+            .subset_assign => {
+                if (!self.pool.is_set(v)) return self.pool.fail_value(
+                    "Attempted to compute SUBSET of the non-set value ",
+                    v,
+                    "",
+                );
+                try self.drv_choose_elem(di, d.pg_a, try self.pool.mk_subset(v));
+            },
+            .if_cond => {
+                const b = try self.want_bool(v, "IF condition");
+                try self.drv_prepend(di, .expr, if (b) d.pg_a else d.pg_b, d.pg_env);
+            },
+            .imp_ante => if (try self.want_bool(v, "=>")) try self.drv_prepend(
+                di,
+                .expr,
+                d.pg_a,
+                d.pg_env,
+            ),
+            .case_guard => {
+                const ce = self.node(d.pg_node).case_expr;
+                const arms = AstStore.get_slice(ast.CaseArm, &self.store.case_arms, ce.arms);
+                if (try self.want_bool(v, "CASE guard")) return self.drv_prepend(
+                    di,
+                    .expr,
+                    arms[d.pg_a].body,
+                    d.pg_env,
+                );
+                try self.drv_case(
+                    di,
+                    .{ .kind = .expr, .node = d.pg_node, .env = d.pg_env, .next = invalid },
+                    ce.arms,
+                    d.pg_a + 1,
+                );
+            },
+            .bound_set => try self.drv_bound_done(di, d, v),
+            .none, .unch_cur, .unch_nxt => unreachable,
+        }
+    }
+
+    fn drv_assign(self: *ModelEnv, di: u32, var_idx: u32, v: ValueId) Error!void {
+        const d = self.drv(di);
+        assert(var_idx < self.var_count());
+        assert(self.state_mem.items[d.target + var_idx] == none);
+        self.state_mem.items[d.target + var_idx] = v;
+        d.n_assigned += 1;
+        try self.trail.append(self.gpa, var_idx);
+    }
+
+    /// x' \in S: one choice point over the elements of S.
+    fn drv_choose_elem(self: *ModelEnv, di: u32, var_idx: u32, s: ValueId) Error!void {
+        assert(di < self.drivers.items.len);
+        assert(s != none);
+        if (!self.pool.is_set(s)) return self.pool.fail_value(
+            "Attempted to enumerate the non-set value ",
+            s,
+            "",
+        );
+        const c = try self.pool.elems(s);
+        const n = self.pool.elem_count(c);
+        if (n == 0) return self.drv_fail(di);
+        if (n > 1) {
+            var cp = self.cp_here(di, .elems);
+            cp.set = c;
+            cp.idx = 1;
+            cp.count = n;
+            cp.var_idx = var_idx;
+            try self.new_cp(di, cp);
+        }
+        try self.drv_assign(di, var_idx, self.pool.elem_at(c, 0));
+    }
+
+    fn drv_bound_done(self: *ModelEnv, di: u32, d: Driver, s: ValueId) Error!void {
+        const q = self.node(d.pg_node).quant;
+        const bidx = d.pg_a;
+        assert(bidx < q.bounds.len);
+        assert(d.pending == .bound_set);
+        try self.add_binders(q.bounds.start + bidx, s);
+        if (bidx + 1 < q.bounds.len) {
+            const dd = self.drv(di);
+            dd.pending = .bound_set;
+            dd.pg_a = bidx + 1;
+            return self.drv_next_bound(di, q.bounds, d.pg_env, bidx + 1);
+        }
+        const base = d.pg_b;
+        const count: u32 = (@as(u32, @intCast(self.aux.items.len)) - base) / binder_width;
+        if (d.pg_c == 1) return self.drv_forall(di, base, count, q.body, d.pg_env);
+        if (!self.binders_start(base, count)) {
+            self.aux.shrinkRetainingCapacity(base);
+            return self.drv_fail(di);
+        }
+        var cp = self.cp_here(di, .exists);
+        cp.node = q.body;
+        cp.env = d.pg_env;
+        cp.aux_base = base;
+        cp.binders = count;
+        try self.new_cp(di, cp);
+        try self.drv_prepend(di, .expr, q.body, try self.binders_env(base, count, d.pg_env));
+    }
+
+    /// \A in an action: a conjunction over all bindings, in TLC's order.
+    fn drv_forall(
+        self: *ModelEnv,
+        di: u32,
+        base: u32,
+        count: u32,
+        body: NodeId,
+        env: u32,
+    ) Error!void {
+        assert(di < self.drivers.items.len);
+        var envs: std.ArrayList(u32) = .empty;
+        defer envs.deinit(self.gpa);
+        if (self.binders_start(base, count)) {
+            var guard: u64 = 0;
+            while (true) : (guard += 1) {
+                assert(guard < 1 << 40);
+                try envs.append(self.gpa, try self.binders_env(base, count, env));
+                if (!self.binders_next(base, count, true)) break;
+            }
+        }
+        self.aux.shrinkRetainingCapacity(base);
+        var k = envs.items.len;
+        while (k > 0) {
+            k -= 1;
+            try self.drv_prepend(di, .expr, body, envs.items[k]);
+        }
+    }
+
+    /// UNCHANGED e: a variable is assigned its current value (or compared with it), a tuple is
+    /// split, a definition expanded; anything else is compared as a value.
+    fn drv_unchanged(self: *ModelEnv, di: u32, g: Goal) Error!void {
+        assert(di < self.drivers.items.len);
+        assert(g.node != invalid);
+        const e = self.node(g.node);
+        if (e == .op and e.op.kind == .tuple) {
+            const items = self.node_ids(e.op.args);
+            var k = items.len;
+            while (k > 0) {
+                k -= 1;
+                try self.drv_prepend(di, .unchanged, items[k], g.env);
+            }
+            return;
+        }
+        if (try self.as_var(g.node, g.env)) |idx| {
+            const d = self.drv(di).*;
+            const old = self.state_mem.items[self.cur + idx];
+            if (old == none) return self.undefined_ident(self.vars.items[idx]);
+            self.reads_cur += 1;
+            const now = self.state_mem.items[d.target + idx];
+            if (now == none) return self.drv_assign(di, idx, old);
+            if (!try self.pool.value_eq(now, old)) return self.drv_fail(di);
+            return;
+        }
+        if (try self.expand_goal(g.node, g.env)) |exp| return self.drv_prepend(
+            di,
+            .unchanged,
+            exp.node,
+            exp.env,
+        );
+        self.drv_wait(di, .test_true);
+        try self.push_unch(g.node, g.env, false);
+    }
+
+    /// The variable `lhs` assigns: `x'` in an action, `x` in an initial predicate (also through
+    /// definitions, LET and operator arguments). Null when it is not an unassigned variable.
+    fn target_var(self: *ModelEnv, di: u32, lhs: NodeId, env: u32) Error!?u32 {
+        assert(di < self.drivers.items.len);
+        const d = self.drv(di).*;
+        var idx: ?u32 = null;
+        if (d.mode == .init) {
+            idx = try self.as_var(lhs, env);
+        } else if (self.prime_depth == 0) {
+            idx = try self.primed_var(lhs, env);
+        }
+        const i = idx orelse return null;
+        assert(i < self.var_count());
+        if (self.state_mem.items[d.target + i] != none) return null;
+        return i;
+    }
+
+    fn primed_var(self: *ModelEnv, lhs: NodeId, env0: u32) Error!?u32 {
+        assert(lhs != invalid);
+        var n = lhs;
+        var env = env0;
+        var hops: u32 = 0;
+        while (hops < hops_max) : (hops += 1) {
+            switch (self.node(n)) {
+                .op => |o| {
+                    if (o.kind != .prime) return null;
+                    return self.as_var(self.node_ids(o.args)[0], env);
+                },
+                .let_in => |l| {
+                    env = try self.bind_let(l.defs, l.insts, env);
+                    n = l.body;
+                },
+                .ident, .apply => {
+                    const exp = try self.expand_goal(n, env) orelse return null;
+                    n = exp.node;
+                    env = exp.env;
+                },
+                else => return null,
+            }
+        }
+        assert(hops == hops_max);
+        return null;
+    }
+
+    /// The index of the state variable `n` denotes, looking through definitions, LET, operator
+    /// arguments and instance substitutions; null for anything else.
+    fn as_var(self: *ModelEnv, n0: NodeId, env0: u32) Error!?u32 {
+        assert(n0 != invalid);
+        var n = n0;
+        var env = env0;
+        var hops: u32 = 0;
+        while (hops < hops_max) : (hops += 1) {
+            const e = self.node(n);
+            if (e == .let_in) {
+                env = try self.bind_let(e.let_in.defs, e.let_in.insts, env);
+                n = e.let_in.body;
+                continue;
+            }
+            const name, const alias = switch (e) {
+                .ident => |i| .{ i.name, i.module_alias },
+                .apply => |a| if (a.args.len == 0) .{ a.op_name, a.module_alias } else return null,
+                else => return null,
+            };
+            const res = try self.resolve(name, alias, env);
+            if (res.kind == .sym and res.sym.kind == .variable) {
+                const sc = self.scopes.items[res.scope];
+                if (sc.inst == invalid) return self.var_index.get(name);
+                if (self.subst_of(res.scope, name)) |x| n = x;
+                env = sc.subst_env;
+                continue;
+            }
+            const exp = try self.expand_goal(n, env) orelse return null;
+            n = exp.node;
+            env = exp.env;
+        }
+        assert(hops == hops_max);
+        return null;
+    }
+
+    fn drv_solution(self: *ModelEnv, di: u32) Error!void {
+        assert(di < self.drivers.items.len);
+        const d = self.drv(di).*;
+        if (d.mode == .enabled) {
+            self.drv_cleanup(di);
+            return self.finish(self.pool.mk_bool(true));
+        }
+        if (d.n_assigned != self.var_count()) return self.incomplete(d);
+        assert(d.mode == .init or d.mode == .next);
+        self.drv(di).backtrack = true;
+        self.yielded = true;
+    }
+
+    fn incomplete(self: *ModelEnv, d: Driver) Error {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.scopes.items.len >= self.scopes_frozen);
+        var missing: std.ArrayList([]const u8) = .empty;
+        defer missing.deinit(self.gpa);
+        for (self.vars.items, 0..) |v, k| {
+            if (self.state_mem.items[d.target + k] == none) try missing.append(
+                self.gpa,
+                self.name_text(v),
+            );
+        }
+        std.mem.sort([]const u8, missing.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        const p = &self.pool;
+        p.msg_reset();
+        const many = missing.items.len > 1;
+        if (d.mode == .init) {
+            try p.msg_print(
+                "current state is not a legal state\nWhile working on the initial sta" ++
+                    "te:\nThe variable{s} ",
+                .{if (many) "s" else ""},
+            );
+        } else if (self.actions.items.len == 1) {
+            try p.msg_text(
+                "Successor state is not completely specified by the next-state action. ",
+            );
+        } else {
+            const a = self.actions.items[d.action];
+            try p.msg_print(
+                "Successor state is not completely specified by action {s} of the nex" ++
+                    "t-state relation. ",
+                .{self.name_text(a.name)},
+            );
+        }
+        if (d.mode != .init) try p.msg_print(
+            "The following variable{s} not defined: ",
+            .{if (many) "s are" else " is"},
+        );
+        for (missing.items, 0..) |m, k| {
+            if (k > 0) try p.msg_text(", ");
+            try p.msg_text(m);
+        }
+        if (d.mode != .init) {
+            try p.msg_text(".");
+        } else {
+            try p.msg_text(if (many) " are" else " is");
+            try p.msg_text(" not assigned a value by the initial predicate.");
+        }
+        return error.EvalFailed;
+    }
+
+    fn undo_trail(self: *ModelEnv, d: *Driver, to: u32) void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(to <= self.trail.items.len);
+        while (self.trail.items.len > to) {
+            const v = self.trail.pop().?;
+            self.state_mem.items[d.target + v] = none;
+            d.n_assigned -= 1;
+        }
+    }
+
+    fn drv_backtrack(self: *ModelEnv, di: u32) Error!void {
+        var guard: u32 = 0;
+        while (true) : (guard += 1) {
+            assert(guard <= self.cps.items.len + 1);
+            const d = self.drv(di);
+            d.backtrack = false;
+            if (self.cps.items.len == d.cp_base) return self.drv_done(di);
+            const ci = self.cps.items.len - 1;
+            const cp = self.cps.items[ci];
+            self.undo_trail(d, cp.trail);
+            assert(d.n_assigned == cp.n_assigned);
+            d.goals = cp.goals;
+            if (try self.drv_resume_cp(di, ci, cp)) return;
+        }
+    }
+
+    /// Takes the next alternative of choice point `ci`; false when it had none left.
+    fn drv_resume_cp(self: *ModelEnv, di: u32, ci: usize, cp: Cp) Error!bool {
+        assert(di < self.drivers.items.len);
+        assert(cp.goals == invalid or cp.goals < self.goals.items.len);
+        const last = cp.idx + 1 >= cp.count;
+        switch (cp.kind) {
+            .disj => {
+                const alt = self.node_ids(self.node(cp.node).op.args)[cp.idx];
+                if (last) _ = self.cps.pop() else self.cps.items[ci].idx += 1;
+                self.aux.shrinkRetainingCapacity(cp.aux_base);
+                try self.drv_prepend(di, .expr, alt, cp.env);
+            },
+            .elems => {
+                const x = self.pool.elem_at(cp.set, cp.idx);
+                if (last) _ = self.cps.pop() else self.cps.items[ci].idx += 1;
+                self.aux.shrinkRetainingCapacity(cp.aux_base);
+                try self.drv_assign(di, cp.var_idx, x);
+            },
+            .exists => {
+                self.aux.shrinkRetainingCapacity(cp.aux_base + cp.binders * binder_width);
+                if (!self.binders_next(cp.aux_base, cp.binders, true)) {
+                    _ = self.cps.pop();
+                    self.aux.shrinkRetainingCapacity(cp.aux_base);
+                    return false;
+                }
+                try self.drv_prepend(
+                    di,
+                    .expr,
+                    cp.node,
+                    try self.binders_env(cp.aux_base, cp.binders, cp.env),
+                );
+            },
+            .alt_goal => {
+                _ = self.cps.pop();
+                self.aux.shrinkRetainingCapacity(cp.aux_base);
+                try self.drv_prepend(di, cp.alt_kind, cp.node, cp.env);
+            },
+        }
+        return true;
+    }
+
+    fn drv_done(self: *ModelEnv, di: u32) Error!void {
+        const mode = self.drv(di).mode;
+        self.drv_cleanup(di);
+        assert(self.top().op == .driver);
+        try self.finish(self.pool.mk_bool(false));
+        assert(mode == .init or mode == .next or mode == .enabled);
+    }
+
+    fn drv_cleanup(self: *ModelEnv, di: u32) void {
+        assert(di < self.drivers.items.len);
+        const d = self.drv(di);
+        self.undo_trail(d, d.trail_base);
+        self.cps.shrinkRetainingCapacity(d.cp_base);
+        const dd = d.*;
+        if (dd.mode == .enabled) {
+            self.cur = dd.saved_cur;
+            self.nxt = dd.saved_nxt;
+            self.init_mode = dd.saved_init;
+            self.prime_depth = dd.saved_prime;
+            self.state_mem.shrinkRetainingCapacity(dd.state_mark);
+        }
+        _ = self.drivers.pop();
+        assert(self.drivers.items.len == di);
+    }
+
+    // ================================================================ public entry points
+
+    fn load_state(self: *ModelEnv, offset: u32, vals: ?[]const ValueId) void {
+        const n = self.var_count();
+        assert(offset + n <= self.state_mem.items.len);
+        const dst = self.state_mem.items[offset .. offset + n];
+        if (vals) |v| {
+            assert(v.len == n);
+            @memcpy(dst, v);
+        } else @memset(dst, none);
+    }
+
+    fn begin_eval(self: *ModelEnv, cur: ?[]const ValueId, nxt: ?[]const ValueId) void {
+        assert(self.frames.items.len == 0);
+        assert(self.drivers.items.len == 0);
+        self.load_state(0, cur);
+        self.cur = 0;
+        if (nxt) |n| {
+            self.load_state(self.var_count(), n);
+            self.nxt = self.var_count();
+        } else self.nxt = invalid;
+        self.init_mode = false;
+        self.prime_depth = 0;
+        self.ctx.assert_failed = false;
+        self.err_node = invalid;
+        self.epoch +%= 1;
+        if (self.epoch == 0) self.epoch = 1;
+    }
+
+    /// Appends every initial state (in TLC's enumeration order, duplicates included) to `rows`,
+    /// `var_count()` values per state.
+    pub fn eval_init(self: *ModelEnv, rows: *std.ArrayList(ValueId)) Error!void {
+        assert(rows.items.len <= rows.capacity);
+        if (self.init_preds.items.len == 0) return;
+        self.begin_eval(null, null);
+        self.init_mode = true;
+        errdefer self.abort();
+        var goals: u32 = invalid;
+        var k = self.init_preds.items.len;
+        while (k > 0) {
+            k -= 1;
+            const p = self.init_preds.items[k];
+            goals = try self.cons_goal(.expr, p.node, p.env, goals);
+        }
+        try self.start_driver_goals(.init, goals, invalid);
+        try self.collect_solutions(0, rows, null, invalid);
+        self.init_mode = false;
+        assert(self.frames.items.len == 0);
+    }
+
+    /// Appends every successor of `state` to `rows` and its action index to `acts`, in action
+    /// order and TLC's enumeration order within an action.
+    pub fn eval_next(
+        self: *ModelEnv,
+        state: []const ValueId,
+        rows: *std.ArrayList(ValueId),
+        acts: *std.ArrayList(u32),
+    ) Error!void {
+        assert(state.len == self.var_count());
+        errdefer self.abort();
+        for (self.actions.items, 0..) |a, ai| {
+            self.begin_eval(state, null);
+            self.nxt = self.var_count();
+            self.load_state(self.nxt, null);
+            try self.start_driver(.next, a.node, a.env, @intCast(ai));
+            try self.collect_solutions(self.nxt, rows, acts, @intCast(ai));
+        }
+        assert(self.frames.items.len == 0);
+    }
+
+    fn collect_solutions(
+        self: *ModelEnv,
+        target: u32,
+        rows: *std.ArrayList(ValueId),
+        acts: ?*std.ArrayList(u32),
+        ai: u32,
+    ) Error!void {
+        const n = self.var_count();
+        var guard: u64 = 0;
+        while (true) : (guard += 1) {
+            assert(guard < std.math.maxInt(u64));
+            const r = try self.run(0);
+            if (r == .done) break;
+            try rows.appendSlice(self.gpa, self.state_mem.items[target .. target + n]);
+            if (acts) |list| try list.append(self.gpa, ai);
+        }
+        _ = self.vstack.pop();
+        assert(self.vstack.items.len == 0);
+    }
+
+    /// A state (or action) predicate on `cur` (and `nxt`).
+    pub fn eval_pred(
+        self: *ModelEnv,
+        p: Pred,
+        cur: ?[]const ValueId,
+        nxt: ?[]const ValueId,
+    ) Error!bool {
+        assert(p.node != invalid);
+        assert(self.cells.items.len >= self.cells_frozen);
+        const v = try self.eval_value(p, cur, nxt);
+        return self.want_bool(v, self.name_text(p.name));
+    }
+
+    pub fn eval_value(
+        self: *ModelEnv,
+        p: Pred,
+        cur: ?[]const ValueId,
+        nxt: ?[]const ValueId,
+    ) Error!ValueId {
+        self.begin_eval(cur, nxt);
+        errdefer self.abort();
+        const v = try self.eval(p.node, p.env);
+        assert(self.frames.items.len == 0);
+        assert(v != none);
+        return v;
+    }
+
+    /// Evaluates the ASSUME declarations of the root module (and the modules it extends).
+    pub fn check_assumptions(self: *ModelEnv) Error!?AssumeFailure {
+        assert(self.cells.items.len >= self.cells_frozen);
+        const mod = self.store.modules.items[self.root_module];
+        const decls = AstStore.get_slice(ast.AssumeDecl, &self.store.assumes, mod.assumes);
+        for (decls, 0..) |a, k| {
+            if (a.is_axiom) continue;
+            const v = self.eval_value(
+                .{ .name = a.name, .node = a.body, .env = self.root_env() },
+                null,
+                null,
+            ) catch |err| switch (err) {
+                error.EvalFailed => return .{
+                    .index = @intCast(k),
+                    .node = a.body,
+                    .errored = true,
+                },
+                else => |x| return x,
+            };
+            if (self.pool.tag(v) != .bool_v) {
+                _ = self.fail("The assumption at index {d} was not a boolean.", .{k}) catch {};
+                return .{ .index = @intCast(k), .node = a.body, .errored = true };
+            }
+            if (!self.pool.bool_of(v)) return .{
+                .index = @intCast(k),
+                .node = a.body,
+                .errored = false,
+            };
+        }
+        assert(self.frames.items.len == 0);
+        return null;
+    }
+
+    /// "line L, col C to line L2, col C2 of module M" for a node.
+    pub fn loc_text(self: *const ModelEnv, n: NodeId, out: *std.ArrayList(u8)) Error!void {
+        assert(out.items.len <= out.capacity);
+        if (n == invalid or n >= self.store.locs.items.len) return;
+        const l = self.store.loc_of(n);
+        const m = if (l.module_name != invalid)
+            self.strings.get(l.module_name)
+        else
+            self.mod_name(self.root_module);
+        try out.print(
+            self.gpa,
+            "line {d}, col {d} to line {d}, col {d} of module {s}",
+            .{ l.line_start, l.col_start, l.line_end, l.col_end, m },
+        );
+        assert(out.items.len > 0);
+    }
+};
+
+// ==================================================================== test support
+
+/// Builds `AstStore` modules by hand (tests here and in general_bfs.zig).
+pub const TestBuilder = struct {
+    gpa: std.mem.Allocator,
+    strings: *intern.StringPool,
+    store: *AstStore,
+
+    pub fn s(b: TestBuilder, text: []const u8) StrId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(text.len <= std.math.maxInt(u32));
+        return b.strings.intern(b.gpa, text) catch unreachable;
+    }
+
+    pub fn n(b: TestBuilder, e: ast.Expr) NodeId {
+        assert(b.store.nodes.items.len < invalid);
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        return b.store.add_node(b.gpa, e, .{}) catch unreachable;
+    }
+
+    pub fn int(b: TestBuilder, x: i64) NodeId {
+        assert(b.store.nodes.items.len < invalid);
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        return b.n(.{ .int_lit = x });
+    }
+
+    pub fn str(b: TestBuilder, text: []const u8) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(text.len <= std.math.maxInt(u32));
+        return b.n(.{ .str_lit = b.s(text) });
+    }
+
+    pub fn boolean(b: TestBuilder, v: bool) NodeId {
+        assert(b.store.nodes.items.len < invalid);
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        return b.n(.{ .bool_lit = v });
+    }
+
+    pub fn id(b: TestBuilder, name: []const u8) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(name.len <= std.math.maxInt(u32));
+        return b.n(.{ .ident = .{ .name = b.s(name), .module_alias = invalid } });
+    }
+
+    pub fn qid(b: TestBuilder, alias: []const u8, name: []const u8) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(alias.len <= std.math.maxInt(u32));
+        return b.n(.{ .ident = .{ .name = b.s(name), .module_alias = b.s(alias) } });
+    }
+
+    pub fn nodes(b: TestBuilder, xs: []const NodeId) RangeSlice {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(xs.len <= std.math.maxInt(u32));
+        return AstStore.add_slice(NodeId, &b.store.node_ids, b.gpa, xs) catch unreachable;
+    }
+
+    pub fn op(b: TestBuilder, kind: ast.OpKind, args: []const NodeId) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(@intFromEnum(kind) <= @intFromEnum(ast.OpKind.guarantee));
+        return b.n(.{ .op = .{ .kind = kind, .args = b.nodes(args) } });
+    }
+
+    pub fn app(b: TestBuilder, name: []const u8, args: []const NodeId) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(name.len <= std.math.maxInt(u32));
+        return b.n(
+            .{ .apply = .{ .op_name = b.s(name), .module_alias = invalid, .args = b.nodes(args) } },
+        );
+    }
+
+    pub fn primed(b: TestBuilder, name: []const u8) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(name.len <= std.math.maxInt(u32));
+        return b.op(.prime, &.{b.id(name)});
+    }
+
+    pub fn names(b: TestBuilder, xs: []const []const u8) RangeSlice {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(xs.len <= std.math.maxInt(u32));
+        const start: u32 = @intCast(b.store.str_ids.items.len);
+        for (xs) |x| b.store.str_ids.append(b.gpa, b.s(x)) catch unreachable;
+        return .{ .start = start, .len = @intCast(xs.len) };
+    }
+
+    pub fn bound(b: TestBuilder, xs: []const []const u8, set: NodeId) ast.Bound {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(xs.len <= std.math.maxInt(u32));
+        return .{ .names = b.names(xs), .is_tuple = false, .set_node = set };
+    }
+
+    pub fn bounds(b: TestBuilder, bs: []const ast.Bound) RangeSlice {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(bs.len <= std.math.maxInt(u32));
+        return AstStore.add_slice(ast.Bound, &b.store.bounds, b.gpa, bs) catch unreachable;
+    }
+
+    pub fn quant(
+        b: TestBuilder,
+        forall: bool,
+        var_name: []const u8,
+        set: NodeId,
+        body: NodeId,
+    ) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(var_name.len <= std.math.maxInt(u32));
+        const bs = b.bounds(&.{b.bound(&.{var_name}, set)});
+        return b.n(.{ .quant = .{ .is_forall = forall, .bounds = bs, .body = body } });
+    }
+
+    pub fn fcn(b: TestBuilder, var_name: []const u8, set: NodeId, body: NodeId) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(var_name.len <= std.math.maxInt(u32));
+        const bs = b.bounds(&.{b.bound(&.{var_name}, set)});
+        return b.n(.{ .fcn_def = .{ .bounds = bs, .body = body, .rec_name = invalid } });
+    }
+
+    pub fn except1(b: TestBuilder, base: NodeId, keys: []const NodeId, val: NodeId) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(base != invalid);
+        const start: u32 = @intCast(b.store.except_paths.items.len);
+        for (keys) |k| b.store.except_paths.append(
+            b.gpa,
+            .{ .is_field = false, .key_node = k, .field_name = invalid },
+        ) catch unreachable;
+        const path: RangeSlice = .{ .start = start, .len = @intCast(keys.len) };
+        const ups = AstStore.add_slice(
+            ast.ExceptUpdate,
+            &b.store.except_updates,
+            b.gpa,
+            &.{.{ .path = path, .value = val }},
+        ) catch unreachable;
+        return b.n(.{ .except = .{ .base = base, .updates = ups } });
+    }
+
+    pub fn params(b: TestBuilder, xs: []const []const u8) RangeSlice {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(xs.len <= std.math.maxInt(u32));
+        const start: u32 = @intCast(b.store.params.items.len);
+        for (xs) |x| b.store.params.append(
+            b.gpa,
+            .{ .name = b.s(x), .arity = 0 },
+        ) catch unreachable;
+        return .{ .start = start, .len = @intCast(xs.len) };
+    }
+
+    pub fn def(b: TestBuilder, name: []const u8, ps: []const []const u8, body: NodeId) DefId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(name.len <= std.math.maxInt(u32));
+        return b.store.add_def(b.gpa, .{
+            .name = b.s(name),
+            .params = b.params(ps),
+            .body = body,
+            .is_local = false,
+            .is_recursive = false,
+            .inst_id = invalid,
+            .loc = .{},
+        }) catch unreachable;
+    }
+
+    pub fn defs(b: TestBuilder, ds: []const DefId) RangeSlice {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(ds.len <= std.math.maxInt(u32));
+        return AstStore.add_slice(DefId, &b.store.def_ids, b.gpa, ds) catch unreachable;
+    }
+
+    pub fn let_in(b: TestBuilder, ds: []const DefId, body: NodeId) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(ds.len <= std.math.maxInt(u32));
+        return b.n(.{ .let_in = .{ .defs = b.defs(ds), .insts = .{}, .body = body } });
+    }
+
+    pub fn module(
+        b: TestBuilder,
+        name: []const u8,
+        extends: []const []const u8,
+        vars: []const []const u8,
+        consts: []const []const u8,
+        ds: []const DefId,
+    ) ModuleId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(name.len <= std.math.maxInt(u32));
+        return b.store.add_module(b.gpa, .{
+            .name = b.s(name),
+            .extends = b.names(extends),
+            .variables = b.names(vars),
+            .constants = b.params(consts),
+            .defs = b.defs(ds),
+            .insts = .{},
+            .assumes = .{},
+            .submodules = .{},
+        }) catch unreachable;
+    }
+};
+
+const testing = std.testing;
+
+const TestModel = struct {
+    strings: intern.StringPool,
+    store: AstStore,
+    cfg: ast.CfgSpec,
+    env: ModelEnv,
+
+    fn init(self: *TestModel) !TestBuilder {
+        assert(@intFromPtr(self) != 0);
+        assert(@intFromPtr(self) != 0);
+        try self.strings.init_in_place(testing.allocator);
+        AstStore.init_in_place(&self.store);
+        ast.CfgSpec.init_in_place(&self.cfg);
+        return .{ .gpa = testing.allocator, .strings = &self.strings, .store = &self.store };
+    }
+
+    fn start(self: *TestModel, root: ModuleId) !void {
+        assert(root < self.store.modules.items.len);
+        assert(@intFromPtr(self) != 0);
+        self.env.init_in_place(
+            testing.allocator,
+            &self.strings,
+            &self.store,
+            root,
+            &self.cfg,
+        ) catch |err| {
+            std.debug.print("setup failed: {s}\n", .{self.env.pool.error_text()});
+            self.cfg.deinit(testing.allocator);
+            self.store.deinit(testing.allocator);
+            self.strings.deinit(testing.allocator);
+            return err;
+        };
+    }
+
+    fn deinit(self: *TestModel, started: bool) void {
+        assert(self.store.nodes.items.len == self.store.locs.items.len);
+        assert(@intFromPtr(self) != 0);
+        if (started) self.env.deinit();
+        self.cfg.deinit(testing.allocator);
+        self.store.deinit(testing.allocator);
+        self.strings.deinit(testing.allocator);
+    }
+
+    fn eval_text(self: *TestModel, n: NodeId) ![]u8 {
+        assert(@intFromPtr(self) != 0);
+        assert(n != invalid);
+        const v = try self.env.eval_value(
+            .{ .name = invalid, .node = n, .env = self.env.root_env() },
+            null,
+            null,
+        );
+        var out: std.ArrayList(u8) = .empty;
+        try self.env.pool.format_value(v, &out);
+        return out.toOwnedSlice(testing.allocator);
+    }
+
+    fn expect(self: *TestModel, n: NodeId, want: []const u8) !void {
+        assert(n != invalid);
+        assert(want.len <= std.math.maxInt(u32));
+        const got = self.eval_text(n) catch |err| {
+            std.debug.print("eval failed: {s}\n", .{self.env.error_text()});
+            return err;
+        };
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+
+    fn expect_error(self: *TestModel, n: NodeId, needle: []const u8) !void {
+        assert(n != invalid);
+        assert(needle.len <= std.math.maxInt(u32));
+        try testing.expectError(error.EvalFailed, self.eval_text(n));
+        if (std.mem.indexOf(u8, self.env.error_text(), needle) == null) {
+            std.debug.print("unexpected error text: {s}\n", .{self.env.error_text()});
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+test "expressions: arithmetic, sets, short-circuit, IF, CHOOSE, LET, quantifiers" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const m = b.module("M", &.{"Naturals"}, &.{}, &.{}, &.{});
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.op(.add, &.{ b.int(2), b.op(.mul, &.{ b.int(3), b.int(4) }) }), "14");
+    try t.expect(b.op(.div_floor, &.{ b.int(-7), b.int(2) }), "-4");
+    try t.expect(b.op(.mod_op, &.{ b.int(-7), b.int(2) }), "1");
+    const boom = b.op(.eq, &.{ b.op(.div_floor, &.{ b.int(1), b.int(0) }), b.int(1) });
+    try t.expect(b.op(.and_op, &.{ b.boolean(false), boom }), "FALSE");
+    try t.expect(b.op(.or_op, &.{ b.boolean(true), boom }), "TRUE");
+    try t.expect(b.op(.imp, &.{ b.boolean(false), boom }), "TRUE");
+    try t.expect(
+        b.n(.{ .if_expr = .{ .cond = b.boolean(true), .then_br = b.int(1), .else_br = boom } }),
+        "1",
+    );
+    try t.expect_error(boom, "The second argument of \\div is 0.");
+    const s = b.op(.dot_dot, &.{ b.int(1), b.int(5) });
+    const gt2 = b.op(.gt, &.{ b.id("x"), b.int(2) });
+    const ch = b.n(.{ .choose = .{ .bound = b.bound(&.{"x"}, s), .body = gt2 } });
+    try t.expect(ch, "3");
+    try t.expect(b.quant(true, "x", s, b.op(.ge, &.{ b.id("x"), b.int(1) })), "TRUE");
+    try t.expect(b.quant(false, "x", s, b.op(.gt, &.{ b.id("x"), b.int(9) })), "FALSE");
+    const d = b.def("y", &.{}, b.op(.mul, &.{ b.int(6), b.int(7) }));
+    try t.expect(b.let_in(&.{d}, b.op(.add, &.{ b.id("y"), b.int(0) })), "42");
+    const sm = b.n(
+        .{
+            .set_map = .{
+                .elem = b.op(.mod_op, &.{ b.id("x"), b.int(2) }),
+                .bounds = b.bounds(&.{b.bound(&.{"x"}, s)}),
+            },
+        },
+    );
+    try t.expect(sm, "{0, 1}");
+    const sf = b.n(.{ .set_filter = .{ .bound = b.bound(&.{"x"}, s), .pred = gt2 } });
+    try t.expect(sf, "{3, 4, 5}");
+    try t.expect(b.op(.in_set, &.{ b.int(7), b.id("Nat") }), "TRUE");
+    try t.expect(b.app("Cardinality", &.{b.op(.powerset, &.{s})}), "32");
+}
+
+test "EXCEPT with nested paths and @, records, functions" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const m = b.module("M", &.{"Naturals"}, &.{}, &.{}, &.{});
+    try t.start(m);
+    defer t.deinit(true);
+    const inner = b.fcn("j", b.op(.dot_dot, &.{ b.int(1), b.int(2) }), b.int(0));
+    const f = b.fcn("i", b.op(.set_enum, &.{ b.str("a"), b.str("b") }), inner);
+    try t.expect(f, "[a |-> <<0, 0>>, b |-> <<0, 0>>]");
+    const upd = b.except1(f, &.{ b.str("b"), b.int(2) }, b.op(.add, &.{ b.n(.at_val), b.int(5) }));
+    try t.expect(upd, "[a |-> <<0, 0>>, b |-> <<0, 5>>]");
+    const miss = b.except1(f, &.{b.str("zz")}, b.op(.div_floor, &.{ b.int(1), b.int(0) }));
+    try t.expect(miss, "[a |-> <<0, 0>>, b |-> <<0, 0>>]");
+    const fa = b.n(.{ .fcn_apply = .{ .fcn = upd, .args = b.nodes(&.{b.str("b")}) } });
+    try t.expect(fa, "<<0, 5>>");
+    try t.expect(b.op(.domain, &.{f}), "{\"a\", \"b\"}");
+}
+
+test "recursive operators, recursive functions, higher-order builtins" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const n_le_0 = b.op(.le, &.{ b.id("n"), b.int(0) });
+    const fact_body = b.n(.{ .if_expr = .{
+        .cond = n_le_0,
+        .then_br = b.int(1),
+        .else_br = b.op(
+            .mul,
+            &.{ b.id("n"), b.app("Fact", &.{b.op(.sub, &.{ b.id("n"), b.int(1) })}) },
+        ),
+    } });
+    const fact = b.def("Fact", &.{"n"}, fact_body);
+    const fib_rec = b.n(.{ .if_expr = .{
+        .cond = b.op(.le, &.{ b.id("n"), b.int(1) }),
+        .then_br = b.id("n"),
+        .else_br = b.op(.add, &.{
+            b.n(
+                .{
+                    .fcn_apply = .{
+                        .fcn = b.id("fib"),
+                        .args = b.nodes(&.{b.op(.sub, &.{ b.id("n"), b.int(1) })}),
+                    },
+                },
+            ),
+            b.n(
+                .{
+                    .fcn_apply = .{
+                        .fcn = b.id("fib"),
+                        .args = b.nodes(&.{b.op(.sub, &.{ b.id("n"), b.int(2) })}),
+                    },
+                },
+            ),
+        }),
+    } });
+    const fib_bounds = b.bounds(&.{b.bound(&.{"n"}, b.id("Nat"))});
+    const fib = b.def(
+        "fib",
+        &.{},
+        b.n(.{ .fcn_def = .{ .bounds = fib_bounds, .body = fib_rec, .rec_name = b.s("fib") } }),
+    );
+    const plus = b.def("Plus", &.{ "a", "c" }, b.op(.add, &.{ b.id("a"), b.id("c") }));
+    const m = b.module("M", &.{ "Naturals", "FiniteSetsExt" }, &.{}, &.{}, &.{ fact, fib, plus });
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.app("Fact", &.{b.int(10)}), "3628800");
+    try t.expect(
+        b.n(.{ .fcn_apply = .{ .fcn = b.id("fib"), .args = b.nodes(&.{b.int(40)}) } }),
+        "102334155",
+    );
+    const set = b.op(.dot_dot, &.{ b.int(1), b.int(4) });
+    try t.expect(b.app("FoldSet", &.{ b.id("Plus"), b.int(0), set }), "10");
+    const deep = b.app("Fact", &.{b.int(5000)});
+    try t.expect_error(deep, "Overflow");
+}
+
+test "INSTANCE WITH substitution and named instances" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const inner_def = b.def("Twice", &.{}, b.op(.mul, &.{ b.id("K"), b.int(2) }));
+    _ = b.module("Inner", &.{"Naturals"}, &.{}, &.{"K"}, &.{inner_def});
+    const subst = AstStore.add_slice(
+        ast.Subst,
+        &t.store.substs,
+        testing.allocator,
+        &.{.{ .target = b.s("K"), .expr = b.int(21) }},
+    ) catch unreachable;
+    const inst = t.store.add_inst(
+        testing.allocator,
+        .{
+            .alias = b.s("I"),
+            .module_name = b.s("Inner"),
+            .params = .{},
+            .substs = subst,
+            .is_local = false,
+            .loc = .{},
+        },
+    ) catch unreachable;
+    const idef = t.store.add_def(
+        testing.allocator,
+        .{
+            .name = b.s("I"),
+            .params = .{},
+            .body = invalid,
+            .is_local = false,
+            .is_recursive = false,
+            .inst_id = inst,
+            .loc = .{},
+        },
+    ) catch unreachable;
+    const m = b.module("M", &.{"Naturals"}, &.{}, &.{}, &.{idef});
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.qid("I", "Twice"), "42");
+}
+
+test "init and next enumeration, UNCHANGED, ENABLED, incomplete successors" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const init = b.def(
+        "Init",
+        &.{},
+        b.op(.in_set, &.{ b.id("x"), b.op(.dot_dot, &.{ b.int(1), b.int(3) }) }),
+    );
+    const inc = b.op(
+        .and_op,
+        &.{
+            b.op(.lt, &.{ b.id("x"), b.int(3) }),
+            b.op(.eq, &.{ b.primed("x"), b.op(.add, &.{ b.id("x"), b.int(1) }) }),
+        },
+    );
+    const next = b.def("Next", &.{}, b.op(.or_op, &.{ inc, b.op(.unchanged, &.{b.id("x")}) }));
+    const en = b.def("CanInc", &.{}, b.op(.enabled, &.{inc}));
+    const m = b.module("M", &.{"Naturals"}, &.{"x"}, &.{}, &.{ init, next, en });
+    t.cfg.init_name = b.s("Init");
+    t.cfg.next_name = b.s("Next");
+    try t.start(m);
+    defer t.deinit(true);
+    const env = &t.env;
+    try testing.expectEqual(@as(usize, 2), env.actions.items.len);
+    var rows: std.ArrayList(ValueId) = .empty;
+    defer rows.deinit(testing.allocator);
+    try env.eval_init(&rows);
+    try testing.expectEqual(@as(usize, 3), rows.items.len);
+    var succ: std.ArrayList(ValueId) = .empty;
+    defer succ.deinit(testing.allocator);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(testing.allocator);
+    try env.eval_next(rows.items[0..1], &succ, &acts);
+    try testing.expectEqual(@as(usize, 2), succ.items.len);
+    try testing.expectEqual(@as(i64, 2), env.pool.int_of(succ.items[0]));
+    try testing.expectEqual(@as(i64, 1), env.pool.int_of(succ.items[1]));
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, acts.items);
+    const can_body = t.store.defs.items[en].body;
+    const can = Pred{ .name = b.s("CanInc"), .node = can_body, .env = env.root_env() };
+    try testing.expect(try env.eval_pred(can, rows.items[0..1], null));
+    try testing.expect(!try env.eval_pred(can, rows.items[2..3], null));
 }

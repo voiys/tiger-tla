@@ -1,11 +1,3327 @@
+//! Flat value arenas for the general TLA+ engine.
+//!
+//! Every value lives in one of two append-only arenas and is named by a 32-bit `ValueId`:
+//! - the permanent arena (bit 31 clear) holds constants, stored states and their parts.
+//!   Values copied in through `promote` are hash-consed, so stored states share their
+//!   unchanged parts.
+//! - the scratch arena (bit 31 set) holds everything built while one state is expanded. It is reset
+//!   as a whole (`reset_scratch`), so evaluation never frees individual values.
+//! A permanent value never refers to a scratch value.
+//!
+//! Functions are kept canonical (domain 1..n is a tuple, a non-empty all-string domain is a record,
+//! anything else a sorted `fcn`). Enumerated sets are sorted and duplicate-free under TLC's total
+//! order (`value_cmp`). Lazy sets keep their structure and are enumerated on demand by the
+//! iterative `ensure` driver, which caches the enumeration next to the lazy entry.
+//!
+//! No function in this file recurses: every walk over a value uses an explicit stack.
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
 
+pub const StrId = intern.StrId;
 pub const ValueId = u32;
+pub const none: ValueId = intern.invalid_id;
+pub const scratch_bit: u32 = 1 << 31;
+pub const arena_entries_max: u32 = scratch_bit - 2;
+pub const tlc_int_min: i64 = -2147483648;
+pub const tlc_int_max: i64 = 2147483647;
+pub const small_int_min: i64 = -1024;
+pub const small_int_max: i64 = 1024;
+pub const subset_enum_max: u32 = 26;
+pub const fcn_set_enum_max: u64 = 50_000_000;
+pub const product_enum_max: u64 = 50_000_000;
+pub const interval_enum_max: u64 = 50_000_000;
 
-pub fn placeholder(pool: *const intern.StringPool) bool {
-    assert(@intFromPtr(pool) != 0);
-    assert(pool.count() < intern.invalid_id);
-    return true;
+const small_int_count: u32 = @intCast(small_int_max - small_int_min + 1);
+
+comptime {
+    assert(small_int_min < 0);
+    assert(small_int_max > 0);
+    assert(scratch_bit == 0x8000_0000);
+    assert(@sizeOf(Entry) <= 24);
+}
+
+pub const Error = error{ EvalFailed, OutOfMemory };
+
+pub const Tag = enum(u8) {
+    undef,
+    bool_v,
+    int_v,
+    str_v,
+    model_v,
+    tuple,
+    record,
+    fcn,
+    set_enum,
+    interval,
+    subset,
+    fcn_set,
+    rec_set,
+    cross,
+    seq_set,
+    k_subset,
+    cup,
+    cap,
+    diff,
+    union_set,
+    filter_set,
+    inf_nat,
+    inf_int,
+    inf_real,
+    inf_string,
+    any_set,
+    lazy_fcn,
+};
+
+/// One arena slot. Field meaning depends on the tag:
+/// bool/int: `i`. str/model: `a` = StrId. tuple/set_enum/cross/union_set: `n` kids at `a`.
+/// record: `n` names then `n` values at `a`. fcn: `n` domain values then `n` values at `a`.
+/// rec_set: `n` names then `n` sets at `a`. interval: `i` = lo, `a`/`b` = hi (low/high halves).
+/// subset/seq_set: `a` = base. fcn_set: `a` = domain, `b` = range. k_subset: `a` = base, `b` = k.
+/// cup/cap/diff: `a`, `b`. filter_set: `a` = base, `b` = evaluator handle.
+/// lazy_fcn: `n` override keys then `n` values at `a`, `b` = evaluator handle.
+/// Structured lazy sets keep their known size in `i` (-1 when unknown).
+pub const Entry = struct {
+    tag: Tag,
+    /// Every enumerable lazy set reachable from this value has a cached enumeration.
+    deep: bool = false,
+    /// Membership tests against this set need no further preparation.
+    prep: bool = false,
+    /// The set is enumerable (always true for non-sets).
+    fin: bool = true,
+    n: u32 = 0,
+    a: u32 = 0,
+    b: u32 = 0,
+    i: i64 = 0,
+};
+
+pub const Where = enum(u1) { perm = 0, scratch = 1 };
+
+const Arena = struct {
+    entries: std.ArrayList(Entry) = .empty,
+    ids: std.ArrayList(u32) = .empty,
+    fps: std.ArrayList(u64) = .empty,
+    enums: std.ArrayList(ValueId) = .empty,
+
+    fn deinit(self: *Arena, gpa: std.mem.Allocator) void {
+        assert(self.entries.items.len == self.fps.items.len);
+        assert(self.entries.items.len == self.enums.items.len);
+        self.entries.deinit(gpa);
+        self.ids.deinit(gpa);
+        self.fps.deinit(gpa);
+        self.enums.deinit(gpa);
+    }
+
+    fn reset(self: *Arena) void {
+        assert(self.entries.items.len == self.fps.items.len);
+        assert(self.entries.items.len == self.enums.items.len);
+        self.entries.clearRetainingCapacity();
+        self.ids.clearRetainingCapacity();
+        self.fps.clearRetainingCapacity();
+        self.enums.clearRetainingCapacity();
+    }
+};
+
+pub const Task = enum(u32) { deep, prep };
+
+const Tok = enum(u32) {
+    lbrace,
+    rbrace,
+    comma,
+    ltup,
+    rtup,
+    lbrack,
+    rbrack,
+    maps,
+    lparen,
+    rparen,
+    atat,
+    colon_gt,
+    arrow,
+    subset_kw,
+    seq_kw,
+    times,
+    colon,
+    ksubset_kw,
+    cup_kw,
+    cap_kw,
+    diff_kw,
+    union_kw,
+    filter_kw,
+    lazy_kw,
+};
+
+const tok_text = [_][]const u8{
+    "{",      "}",        ", ",              "<<",       ">>",      "[",       "]",
+    " |-> ",  "(",        ")",               " @@ ",     " :> ",    " -> ",    "SUBSET ",
+    "Seq(",   " \\X ",    ": ",              "kSubset(", " \\cup ", " \\cap ", " \\ ",
+    "UNION ", "{x \\in ", "<lazy function>",
+};
+
+comptime {
+    assert(tok_text.len == @typeInfo(Tok).@"enum".fields.len);
+}
+
+const FmtKind = enum(u32) { val, tok, field, int };
+
+pub const ValuePool = struct {
+    gpa: std.mem.Allocator,
+    strings: *intern.StringPool,
+    arenas: [2]Arena,
+    buckets: std.ArrayList(u32),
+    bucket_used: u32,
+    small_ints: std.ArrayList(ValueId),
+    str_vals: std.ArrayList(ValueId),
+    model_vals: std.ArrayList(ValueId),
+    str_hashes: std.ArrayList(u64),
+    bool_ids: [2]ValueId,
+    inf_ids: [5]ValueId,
+    empty_tuple: ValueId,
+    empty_set: ValueId,
+    err_msg: std.ArrayList(u8),
+    cmp_stack: std.ArrayList(u32),
+    eq_stack: std.ArrayList(u32),
+    mem_stack: std.ArrayList(u32),
+    ens_stack: std.ArrayList(u32),
+    fp_stack: std.ArrayList(u32),
+    fmt_stack: std.ArrayList(u32),
+    pro_stack: std.ArrayList(u32),
+    pro_map: std.AutoHashMapUnmanaged(u32, u32),
+    sort_tmp: std.ArrayList(u32),
+    sort_buf: std.ArrayList(u32),
+    gen_idx: std.ArrayList(u32),
+    gen_kids: std.ArrayList(u32),
+    mat_out: std.ArrayList(u32),
+    kid_buf: std.ArrayList(u32),
+
+    pub fn init_in_place(
+        target: *ValuePool,
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+    ) !void {
+        assert(@intFromPtr(target) != 0);
+        assert(@intFromPtr(strings) != 0);
+        target.* = .{
+            .gpa = gpa,
+            .strings = strings,
+            .arenas = .{ .{}, .{} },
+            .buckets = .empty,
+            .bucket_used = 0,
+            .small_ints = .empty,
+            .str_vals = .empty,
+            .model_vals = .empty,
+            .str_hashes = .empty,
+            .bool_ids = .{ none, none },
+            .inf_ids = .{ none, none, none, none, none },
+            .empty_tuple = none,
+            .empty_set = none,
+            .err_msg = .empty,
+            .cmp_stack = .empty,
+            .eq_stack = .empty,
+            .mem_stack = .empty,
+            .ens_stack = .empty,
+            .fp_stack = .empty,
+            .fmt_stack = .empty,
+            .pro_stack = .empty,
+            .pro_map = .empty,
+            .sort_tmp = .empty,
+            .sort_buf = .empty,
+            .gen_idx = .empty,
+            .gen_kids = .empty,
+            .mat_out = .empty,
+            .kid_buf = .empty,
+        };
+        try target.buckets.resize(gpa, 1024);
+        @memset(target.buckets.items, none);
+        try target.init_constants();
+        assert(target.empty_set != none);
+    }
+
+    fn init_constants(self: *ValuePool) Error!void {
+        assert(self.arenas[0].entries.items.len == 0);
+        const t: Entry = .{ .tag = .bool_v, .deep = true, .prep = true };
+        self.bool_ids[0] = try self.alloc(.perm, t, &.{});
+        self.bool_ids[1] = try self.alloc(
+            .perm,
+            .{ .tag = .bool_v, .i = 1, .deep = true, .prep = true },
+            &.{},
+        );
+        self.empty_tuple = try self.alloc(
+            .perm,
+            .{ .tag = .tuple, .deep = true, .prep = true },
+            &.{},
+        );
+        self.empty_set = try self.alloc(
+            .perm,
+            .{ .tag = .set_enum, .deep = true, .prep = true },
+            &.{},
+        );
+        for (&self.inf_ids, 0..) |*slot_id, k| {
+            const tags = [_]Tag{ .inf_nat, .inf_int, .inf_real, .inf_string, .any_set };
+            slot_id.* = try self.alloc(
+                .perm,
+                .{ .tag = tags[k], .fin = false, .deep = true, .prep = true },
+                &.{},
+            );
+        }
+        try self.small_ints.resize(self.gpa, small_int_count);
+        var k: u32 = 0;
+        while (k < small_int_count) : (k += 1) {
+            const v: i64 = small_int_min + @as(i64, k);
+            const e: Entry = .{ .tag = .int_v, .i = v, .deep = true, .prep = true };
+            self.small_ints.items[k] = try self.alloc(.perm, e, &.{});
+        }
+        assert(self.small_ints.items.len == small_int_count);
+    }
+
+    pub fn deinit(self: *ValuePool) void {
+        assert(self.consistent());
+        assert(@intFromPtr(self) != 0);
+        const gpa = self.gpa;
+        self.arenas[0].deinit(gpa);
+        self.arenas[1].deinit(gpa);
+        self.buckets.deinit(gpa);
+        self.small_ints.deinit(gpa);
+        self.str_vals.deinit(gpa);
+        self.model_vals.deinit(gpa);
+        self.str_hashes.deinit(gpa);
+        self.err_msg.deinit(gpa);
+        self.cmp_stack.deinit(gpa);
+        self.eq_stack.deinit(gpa);
+        self.mem_stack.deinit(gpa);
+        self.ens_stack.deinit(gpa);
+        self.fp_stack.deinit(gpa);
+        self.fmt_stack.deinit(gpa);
+        self.pro_stack.deinit(gpa);
+        self.pro_map.deinit(gpa);
+        self.sort_tmp.deinit(gpa);
+        self.sort_buf.deinit(gpa);
+        self.gen_idx.deinit(gpa);
+        self.gen_kids.deinit(gpa);
+        self.mat_out.deinit(gpa);
+        self.kid_buf.deinit(gpa);
+    }
+
+    /// The parallel arrays of both arenas agree (checked at every function boundary).
+    pub fn consistent(self: *const ValuePool) bool {
+        assert(self.arenas[0].entries.items.len <= arena_entries_max);
+        assert(self.arenas.len == 2);
+        for (self.arenas) |ar| {
+            if (ar.entries.items.len != ar.fps.items.len) return false;
+            if (ar.entries.items.len != ar.enums.items.len) return false;
+        }
+        return self.err_msg.items.len <= std.math.maxInt(u32);
+    }
+
+    /// Forgets every scratch value. Ids of scratch values become invalid.
+    pub fn reset_scratch(self: *ValuePool) void {
+        assert(self.cmp_stack.items.len == 0);
+        assert(self.ens_stack.items.len == 0);
+        self.arenas[1].reset();
+    }
+
+    pub fn scratch_count(self: *const ValuePool) u32 {
+        assert(self.arenas[1].entries.items.len <= arena_entries_max);
+        assert(self.arenas[1].entries.items.len == self.arenas[1].fps.items.len);
+        return @intCast(self.arenas[1].entries.items.len);
+    }
+
+    pub fn perm_count(self: *const ValuePool) u32 {
+        assert(self.arenas[0].entries.items.len <= arena_entries_max);
+        assert(self.arenas[0].entries.items.len >= 4);
+        return @intCast(self.arenas[0].entries.items.len);
+    }
+
+    // ---------------------------------------------------------------- raw access
+
+    pub fn is_scratch(id: ValueId) bool {
+        assert(scratch_bit == 1 << 31);
+        assert(id != none);
+        return id & scratch_bit != 0;
+    }
+
+    fn arena_of(self: *ValuePool, id: ValueId) *Arena {
+        assert(id != none);
+        const k: u32 = id >> 31;
+        assert(k <= 1);
+        return &self.arenas[k];
+    }
+
+    fn arena_of_const(self: *const ValuePool, id: ValueId) *const Arena {
+        assert(id != none);
+        const k: u32 = id >> 31;
+        assert(k <= 1);
+        return &self.arenas[k];
+    }
+
+    fn slot(id: ValueId) u32 {
+        assert(scratch_bit != 0);
+        assert(id != none);
+        return id & ~scratch_bit;
+    }
+
+    pub fn get(self: *const ValuePool, id: ValueId) Entry {
+        assert(id != none);
+        const ar = self.arena_of_const(id);
+        const s = slot(id);
+        assert(s < ar.entries.items.len);
+        return ar.entries.items[s];
+    }
+
+    fn entry_ptr(self: *ValuePool, id: ValueId) *Entry {
+        assert(id != none);
+        const ar = self.arena_of(id);
+        const s = slot(id);
+        assert(s < ar.entries.items.len);
+        return &ar.entries.items[s];
+    }
+
+    pub fn tag(self: *const ValuePool, id: ValueId) Tag {
+        assert(id != none);
+        const e = self.get(id);
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        return e.tag;
+    }
+
+    /// The k-th id stored for an entry (kids, names, or override pairs).
+    pub fn kid(self: *const ValuePool, id: ValueId, k: u32) u32 {
+        const e = self.get(id);
+        assert(has_kids(e.tag));
+        assert(k < kid_slots(e));
+        const ar = self.arena_of_const(id);
+        return ar.ids.items[e.a + k];
+    }
+
+    pub fn has_kids(t: Tag) bool {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        return switch (t) {
+            .tuple, .record, .fcn, .set_enum, .rec_set, .cross, .union_set, .lazy_fcn => true,
+            else => false,
+        };
+    }
+
+    fn kid_slots(e: Entry) u32 {
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(has_kids(e.tag));
+        return switch (e.tag) {
+            .record, .fcn, .rec_set, .lazy_fcn => e.n * 2,
+            else => e.n,
+        };
+    }
+
+    /// The range of kid slots that hold value ids (records keep names in the first half).
+    fn value_kid_range(e: Entry) [2]u32 {
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(has_kids(e.tag));
+        return switch (e.tag) {
+            .record, .rec_set => .{ e.n, e.n * 2 },
+            .fcn, .lazy_fcn => .{ 0, e.n * 2 },
+            else => .{ 0, e.n },
+        };
+    }
+
+    fn aliases_pool(self: *const ValuePool, items: []const u32) bool {
+        assert(items.len <= std.math.maxInt(u32));
+        assert(self.consistent());
+        if (items.len == 0) return false;
+        const p = @intFromPtr(items.ptr);
+        for (self.arenas) |ar| {
+            const lo = @intFromPtr(ar.ids.items.ptr);
+            const hi = lo + ar.ids.items.len * @sizeOf(u32);
+            if (p >= lo and p < hi) return true;
+        }
+        return false;
+    }
+
+    fn alloc(self: *ValuePool, where: Where, e: Entry, kids: []const u32) Error!ValueId {
+        assert(!self.aliases_pool(kids));
+        const ar = &self.arenas[@intFromEnum(where)];
+        if (ar.entries.items.len >= arena_entries_max) {
+            return self.fail("The value arena is full ({d} values).", .{ar.entries.items.len});
+        }
+        var entry = e;
+        // reserve everything first: the parallel arrays never disagree, even on OutOfMemory
+        try ar.ids.ensureUnusedCapacity(self.gpa, kids.len);
+        try ar.entries.ensureUnusedCapacity(self.gpa, 1);
+        try ar.fps.ensureUnusedCapacity(self.gpa, 1);
+        try ar.enums.ensureUnusedCapacity(self.gpa, 1);
+        if (has_kids(e.tag)) {
+            assert(kids.len == kid_slots(e));
+            assert(ar.ids.items.len + kids.len < std.math.maxInt(u32));
+            entry.a = @intCast(ar.ids.items.len);
+            ar.ids.appendSliceAssumeCapacity(kids);
+        } else {
+            assert(kids.len == 0);
+        }
+        const s: u32 = @intCast(ar.entries.items.len);
+        ar.entries.appendAssumeCapacity(entry);
+        ar.fps.appendAssumeCapacity(0);
+        ar.enums.appendAssumeCapacity(none);
+        const id: ValueId = if (where == .scratch) s | scratch_bit else s;
+        if (where == .perm) self.assert_perm_kids(id);
+        return id;
+    }
+
+    fn assert_perm_kids(self: *const ValuePool, id: ValueId) void {
+        const e = self.get(id);
+        assert(!is_scratch(id));
+        if (has_kids(e.tag)) {
+            const r = value_kid_range(e);
+            var k = r[0];
+            while (k < r[1]) : (k += 1) assert(!is_scratch(self.kid(id, k)));
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset, .filter_set => assert(!is_scratch(e.a)),
+            .fcn_set, .cup, .cap, .diff => {
+                assert(!is_scratch(e.a));
+                assert(!is_scratch(e.b));
+            },
+            else => {},
+        }
+    }
+
+    pub fn fail(self: *ValuePool, comptime fmt: []const u8, args: anytype) Error {
+        assert(fmt.len > 0);
+        self.err_msg.clearRetainingCapacity();
+        try self.err_msg.print(self.gpa, fmt, args);
+        assert(self.err_msg.items.len > 0);
+        return error.EvalFailed;
+    }
+
+    /// `prefix`, the value printed in TLC format, then `suffix`, as the current error.
+    pub fn fail_value(self: *ValuePool, prefix: []const u8, v: ValueId, suffix: []const u8) Error {
+        assert(v != none);
+        self.msg_reset();
+        try self.msg_text(prefix);
+        try self.msg_val(v);
+        try self.msg_text(suffix);
+        assert(self.err_msg.items.len >= prefix.len);
+        return error.EvalFailed;
+    }
+
+    pub fn msg_reset(self: *ValuePool) void {
+        assert(self.consistent());
+        assert(self.err_msg.items.len <= std.math.maxInt(u32));
+        self.err_msg.clearRetainingCapacity();
+    }
+
+    pub fn msg_text(self: *ValuePool, text: []const u8) Error!void {
+        assert(self.consistent());
+        assert(text.len <= std.math.maxInt(u32));
+        try self.err_msg.appendSlice(self.gpa, text);
+    }
+
+    pub fn msg_print(self: *ValuePool, comptime fmt: []const u8, args: anytype) Error!void {
+        assert(fmt.len <= std.math.maxInt(u32));
+        assert(fmt.len > 0);
+        try self.err_msg.print(self.gpa, fmt, args);
+    }
+
+    pub fn msg_val(self: *ValuePool, v: ValueId) Error!void {
+        assert(self.consistent());
+        assert(v != none);
+        var tmp: std.ArrayList(u8) = .empty;
+        defer tmp.deinit(self.gpa);
+        try self.format_value(v, &tmp);
+        try self.err_msg.appendSlice(self.gpa, tmp.items);
+    }
+
+    pub fn error_text(self: *const ValuePool) []const u8 {
+        assert(self.consistent());
+        assert(self.err_msg.items.len <= std.math.maxInt(u32));
+        return self.err_msg.items;
+    }
+
+    // ---------------------------------------------------------------- scalars
+
+    pub fn mk_bool(self: *const ValuePool, b: bool) ValueId {
+        assert(self.bool_ids[0] != none);
+        assert(self.bool_ids[1] != none);
+        return self.bool_ids[@intFromBool(b)];
+    }
+
+    pub fn mk_int(self: *ValuePool, v: i64) Error!ValueId {
+        assert(self.consistent());
+        assert(self.consistent());
+        return self.mk_int_in(.scratch, v);
+    }
+
+    pub fn mk_int_in(self: *ValuePool, where: Where, v: i64) Error!ValueId {
+        assert(self.small_ints.items.len == small_int_count);
+        if (v >= small_int_min and v <= small_int_max) {
+            const k: u32 = @intCast(v - small_int_min);
+            return self.small_ints.items[k];
+        }
+        const id = try self.alloc(
+            where,
+            .{ .tag = .int_v, .i = v, .deep = true, .prep = true },
+            &.{},
+        );
+        assert(self.get(id).i == v);
+        return id;
+    }
+
+    /// TLC integers are 32-bit: a result outside that range is an overflow error.
+    pub fn check_int(
+        self: *ValuePool,
+        v: i64,
+        comptime what: []const u8,
+        args: anytype,
+    ) Error!ValueId {
+        assert(what.len > 0);
+        if (v > tlc_int_max or v < tlc_int_min) {
+            return self.fail("Overflow when computing " ++ what, args);
+        }
+        assert(v >= tlc_int_min);
+        return self.mk_int(v);
+    }
+
+    pub fn mk_str(self: *ValuePool, s: StrId) Error!ValueId {
+        assert(s != intern.invalid_id);
+        assert(self.consistent());
+        return self.mk_named(&self.str_vals, .str_v, s);
+    }
+
+    pub fn mk_model(self: *ValuePool, s: StrId) Error!ValueId {
+        assert(s != intern.invalid_id);
+        assert(self.consistent());
+        return self.mk_named(&self.model_vals, .model_v, s);
+    }
+
+    fn mk_named(self: *ValuePool, cache: *std.ArrayList(ValueId), t: Tag, s: StrId) Error!ValueId {
+        assert(s != intern.invalid_id);
+        assert(t == .str_v or t == .model_v);
+        if (cache.items.len <= s) {
+            const old = cache.items.len;
+            try cache.resize(self.gpa, @as(usize, s) + 1);
+            @memset(cache.items[old..], none);
+        }
+        if (cache.items[s] == none) {
+            const e: Entry = .{ .tag = t, .a = s, .deep = true, .prep = true };
+            cache.items[s] = try self.alloc(.perm, e, &.{});
+        }
+        return cache.items[s];
+    }
+
+    pub fn mk_str_text(self: *ValuePool, text: []const u8) Error!ValueId {
+        assert(self.consistent());
+        assert(text.len <= std.math.maxInt(u32));
+        const sid = self.strings.lookup(text) orelse blk: {
+            if (self.strings.read_only) {
+                return self.fail(
+                    "Cannot create the new string \"{s}\": the string pool is frozen.",
+                    .{text},
+                );
+            }
+            break :blk try self.strings.intern(self.gpa, text);
+        };
+        return self.mk_str(sid);
+    }
+
+    pub fn mk_inf(self: *ValuePool, t: Tag) Error!ValueId {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        const k: u32 = switch (t) {
+            .inf_nat => 0,
+            .inf_int => 1,
+            .inf_real => 2,
+            .inf_string => 3,
+            .any_set => 4,
+            else => unreachable,
+        };
+        const id = self.inf_ids[k];
+        assert(!self.get(id).fin);
+        return id;
+    }
+
+    pub fn int_of(self: *const ValuePool, id: ValueId) i64 {
+        assert(id != none);
+        const e = self.get(id);
+        assert(e.tag == .int_v);
+        return e.i;
+    }
+
+    pub fn bool_of(self: *const ValuePool, id: ValueId) bool {
+        assert(id != none);
+        const e = self.get(id);
+        assert(e.tag == .bool_v);
+        return e.i != 0;
+    }
+
+    pub fn str_of(self: *const ValuePool, id: ValueId) StrId {
+        assert(id != none);
+        const e = self.get(id);
+        assert(e.tag == .str_v or e.tag == .model_v);
+        return e.a;
+    }
+
+    pub fn text_of(self: *const ValuePool, id: ValueId) []const u8 {
+        assert(id != none);
+        const s = self.str_of(id);
+        assert(s < self.strings.count());
+        return self.strings.get(s);
+    }
+
+    // ---------------------------------------------------------------- composites
+
+    fn all_deep(self: *const ValuePool, items: []const u32) bool {
+        assert(self.consistent());
+        assert(items.len <= std.math.maxInt(u32));
+        for (items) |x| {
+            if (!self.get(x).deep) return false;
+        }
+        return true;
+    }
+
+    pub fn mk_tuple(self: *ValuePool, items: []const ValueId) Error!ValueId {
+        assert(items.len <= std.math.maxInt(u32));
+        assert(self.consistent());
+        return self.mk_tuple_in(.scratch, items);
+    }
+
+    pub fn mk_tuple_in(self: *ValuePool, where: Where, items: []const ValueId) Error!ValueId {
+        assert(items.len <= std.math.maxInt(u32));
+        if (items.len == 0) return self.empty_tuple;
+        const deep = self.all_deep(items);
+        const e: Entry = .{ .tag = .tuple, .n = @intCast(items.len), .deep = deep, .prep = true };
+        const id = try self.alloc(where, e, items);
+        assert(self.get(id).n == items.len);
+        return id;
+    }
+
+    /// A record whose field names are already sorted by string id (and distinct).
+    pub fn mk_record_sorted(
+        self: *ValuePool,
+        where: Where,
+        names: []const StrId,
+        vals: []const ValueId,
+    ) Error!ValueId {
+        assert(names.len == vals.len);
+        assert(names.len > 0);
+        var k: usize = 1;
+        while (k < names.len) : (k += 1) assert(names[k - 1] < names[k]);
+        const n: u32 = @intCast(names.len);
+        try self.kid_buf.resize(self.gpa, 0);
+        try self.kid_buf.appendSlice(self.gpa, names);
+        try self.kid_buf.appendSlice(self.gpa, vals);
+        const deep = self.all_deep(vals);
+        const e: Entry = .{ .tag = .record, .n = n, .deep = deep, .prep = true };
+        return self.alloc_from_kid_buf(where, e);
+    }
+
+    fn alloc_from_kid_buf(self: *ValuePool, where: Where, e: Entry) Error!ValueId {
+        assert(self.kid_buf.items.len == kid_slots(e));
+        const id = try self.alloc(where, e, self.kid_buf.items);
+        self.kid_buf.clearRetainingCapacity();
+        assert(self.get(id).tag == e.tag);
+        return id;
+    }
+
+    /// A record from fields in any order (names must be distinct).
+    pub fn mk_record(self: *ValuePool, names: []const StrId, vals: []const ValueId) Error!ValueId {
+        assert(names.len == vals.len);
+        assert(names.len > 0);
+        var order: std.ArrayList(u32) = .empty;
+        defer order.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < names.len) : (k += 1) try order.append(self.gpa, k);
+        insertion_sort_by_key(order.items, names);
+        var sn: std.ArrayList(StrId) = .empty;
+        defer sn.deinit(self.gpa);
+        var sv: std.ArrayList(ValueId) = .empty;
+        defer sv.deinit(self.gpa);
+        for (order.items) |o| {
+            try sn.append(self.gpa, names[o]);
+            try sv.append(self.gpa, vals[o]);
+        }
+        return self.mk_record_sorted(.scratch, sn.items, sv.items);
+    }
+
+    /// A function from a sorted, duplicate-free domain, in canonical form.
+    pub fn mk_fcn_sorted(
+        self: *ValuePool,
+        where: Where,
+        dom: []const ValueId,
+        vals: []const ValueId,
+    ) Error!ValueId {
+        assert(dom.len == vals.len);
+        assert(dom.len <= std.math.maxInt(u32));
+        if (dom.len == 0) return self.empty_tuple;
+        if (self.is_one_to_n(dom)) return self.mk_tuple_in(where, vals);
+        if (self.all_strings(dom)) {
+            var names: std.ArrayList(StrId) = .empty;
+            defer names.deinit(self.gpa);
+            for (dom) |d| try names.append(self.gpa, self.get(d).a);
+            return self.mk_record_sorted(where, names.items, vals);
+        }
+        try self.kid_buf.resize(self.gpa, 0);
+        try self.kid_buf.appendSlice(self.gpa, dom);
+        try self.kid_buf.appendSlice(self.gpa, vals);
+        const deep = self.all_deep(dom) and self.all_deep(vals);
+        const e: Entry = .{ .tag = .fcn, .n = @intCast(dom.len), .deep = deep, .prep = true };
+        return self.alloc_from_kid_buf(where, e);
+    }
+
+    fn is_one_to_n(self: *const ValuePool, dom: []const ValueId) bool {
+        assert(dom.len <= std.math.maxInt(u32));
+        assert(dom.len > 0);
+        for (dom, 0..) |d, k| {
+            const e = self.get(d);
+            if (e.tag != .int_v) return false;
+            if (e.i != @as(i64, @intCast(k)) + 1) return false;
+        }
+        return true;
+    }
+
+    fn all_strings(self: *const ValuePool, dom: []const ValueId) bool {
+        assert(dom.len <= std.math.maxInt(u32));
+        assert(dom.len > 0);
+        for (dom) |d| {
+            if (self.get(d).tag != .str_v) return false;
+        }
+        return true;
+    }
+
+    /// A function from unsorted (key, value) pairs; of equal keys the first one wins.
+    pub fn mk_fcn_pairs(
+        self: *ValuePool,
+        keys: []const ValueId,
+        vals: []const ValueId,
+    ) Error!ValueId {
+        assert(keys.len == vals.len);
+        assert(!self.aliases_pool(keys));
+        for (keys) |k| try self.ensure(.deep, k);
+        var order: std.ArrayList(u32) = .empty;
+        defer order.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < keys.len) : (k += 1) try order.append(self.gpa, k);
+        try self.merge_sort(order.items, keys);
+        var dom: std.ArrayList(ValueId) = .empty;
+        defer dom.deinit(self.gpa);
+        var out: std.ArrayList(ValueId) = .empty;
+        defer out.deinit(self.gpa);
+        for (order.items) |o| {
+            if (dom.items.len > 0) {
+                const last = dom.items[dom.items.len - 1];
+                if (try self.core_cmp(last, keys[o]) == .eq) continue;
+            }
+            try dom.append(self.gpa, keys[o]);
+            try out.append(self.gpa, vals[o]);
+        }
+        return self.mk_fcn_sorted(.scratch, dom.items, out.items);
+    }
+
+    /// A set from elements in any order: sorted and deduplicated under TLC's order.
+    pub fn mk_set(self: *ValuePool, items: []const ValueId) Error!ValueId {
+        assert(!self.aliases_pool(items));
+        assert(items.len <= std.math.maxInt(u32));
+        for (items) |x| try self.ensure(.deep, x);
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(self.gpa);
+        try list.appendSlice(self.gpa, items);
+        try self.sort_dedup(&list);
+        return self.mk_set_sorted(.scratch, list.items);
+    }
+
+    /// A set from elements that are already sorted, distinct and deep.
+    pub fn mk_set_sorted(self: *ValuePool, where: Where, items: []const ValueId) Error!ValueId {
+        assert(items.len <= std.math.maxInt(u32));
+        if (items.len == 0) return self.empty_set;
+        assert(self.all_deep(items));
+        const e: Entry = .{
+            .tag = .set_enum,
+            .n = @intCast(items.len),
+            .deep = true,
+            .prep = true,
+        };
+        const id = try self.alloc(where, e, items);
+        assert(self.get(id).n == items.len);
+        return id;
+    }
+
+    // ---------------------------------------------------------------- lazy sets
+
+    pub fn mk_interval(self: *ValuePool, lo: i64, hi: i64) Error!ValueId {
+        assert(self.consistent());
+        assert(self.consistent());
+        return self.mk_interval_in(.scratch, lo, hi);
+    }
+
+    fn mk_interval_in(self: *ValuePool, where: Where, lo: i64, hi: i64) Error!ValueId {
+        assert(lo >= std.math.minInt(i64));
+        const hb: u64 = @bitCast(hi);
+        const e: Entry = .{
+            .tag = .interval,
+            .i = lo,
+            .a = @truncate(hb),
+            .b = @truncate(hb >> 32),
+            .deep = false,
+            .prep = true,
+        };
+        const id = try self.alloc(where, e, &.{});
+        assert(self.interval_hi(id) == hi);
+        return id;
+    }
+
+    pub fn interval_hi(self: *const ValuePool, id: ValueId) i64 {
+        assert(id != none);
+        const e = self.get(id);
+        assert(e.tag == .interval);
+        const hb: u64 = @as(u64, e.a) | (@as(u64, e.b) << 32);
+        return @bitCast(hb);
+    }
+
+    fn known_size(self: *const ValuePool, s: ValueId) i64 {
+        assert(s != none);
+        const e = self.get(s);
+        assert(is_set_tag(e.tag));
+        return switch (e.tag) {
+            .set_enum => e.n,
+            .interval => @max(0, self.interval_hi(s) - e.i + 1),
+            .subset, .fcn_set, .rec_set, .cross, .k_subset => e.i,
+            else => blk: {
+                const ar = self.arena_of_const(s);
+                const c = ar.enums.items[slot(s)];
+                break :blk if (c == none) -1 else self.get(c).n;
+            },
+        };
+    }
+
+    pub fn mk_subset(self: *ValuePool, base: ValueId) Error!ValueId {
+        const b = self.get(base);
+        assert(is_set_tag(b.tag));
+        const n = self.known_size(base);
+        const size: i64 = if (n < 0)
+            -1
+        else if (n >= 62)
+            std.math.maxInt(i64)
+        else
+            @as(i64, 1) << @intCast(n);
+        const id = try self.alloc(
+            .scratch,
+            .{ .tag = .subset, .a = base, .fin = b.fin, .i = size },
+            &.{},
+        );
+        assert(self.get(id).a == base);
+        return id;
+    }
+
+    pub fn mk_fcn_set(self: *ValuePool, dom: ValueId, rng: ValueId) Error!ValueId {
+        const d = self.get(dom);
+        const r = self.get(rng);
+        assert(is_set_tag(d.tag));
+        assert(is_set_tag(r.tag));
+        const dn = self.known_size(dom);
+        const rn = self.known_size(rng);
+        var size: i64 = -1;
+        if (dn >= 0 and rn >= 0) size = sat_pow(rn, dn);
+        const e: Entry = .{
+            .tag = .fcn_set,
+            .a = dom,
+            .b = rng,
+            .fin = d.fin and r.fin,
+            .i = size,
+        };
+        return self.alloc(.scratch, e, &.{});
+    }
+
+    /// A record set from names sorted by string id and their component sets.
+    pub fn mk_rec_set(self: *ValuePool, names: []const StrId, sets: []const ValueId) Error!ValueId {
+        assert(names.len == sets.len);
+        assert(names.len > 0);
+        var fin = true;
+        var size: i64 = 1;
+        for (sets) |s| {
+            fin = fin and self.get(s).fin;
+            const k = self.known_size(s);
+            size = if (k < 0 or size < 0) -1 else sat_mul(size, k);
+        }
+        try self.kid_buf.resize(self.gpa, 0);
+        try self.kid_buf.appendSlice(self.gpa, names);
+        try self.kid_buf.appendSlice(self.gpa, sets);
+        const e: Entry = .{ .tag = .rec_set, .n = @intCast(names.len), .fin = fin, .i = size };
+        return self.alloc_from_kid_buf(.scratch, e);
+    }
+
+    pub fn mk_cross(self: *ValuePool, sets: []const ValueId) Error!ValueId {
+        assert(sets.len > 0);
+        assert(!self.aliases_pool(sets));
+        var fin = true;
+        var size: i64 = 1;
+        for (sets) |s| {
+            assert(is_set_tag(self.get(s).tag));
+            fin = fin and self.get(s).fin;
+            const k = self.known_size(s);
+            size = if (k < 0 or size < 0) -1 else sat_mul(size, k);
+        }
+        const e: Entry = .{ .tag = .cross, .n = @intCast(sets.len), .fin = fin, .i = size };
+        return self.alloc(.scratch, e, sets);
+    }
+
+    pub fn mk_seq_set(self: *ValuePool, base: ValueId) Error!ValueId {
+        assert(is_set_tag(self.get(base).tag));
+        const id = try self.alloc(.scratch, .{ .tag = .seq_set, .a = base, .fin = false }, &.{});
+        assert(!self.get(id).fin);
+        return id;
+    }
+
+    /// kSubset(k, S). Like fasttlc, only kSubset(0, S) is enumerable.
+    pub fn mk_k_subset(self: *ValuePool, k: u32, base: ValueId) Error!ValueId {
+        assert(base != none);
+        assert(is_set_tag(self.get(base).tag));
+        const n = self.known_size(base);
+        const size: i64 = if (n < 0) -1 else binomial(n, k);
+        const e: Entry = .{ .tag = .k_subset, .a = base, .b = k, .fin = k == 0, .i = size };
+        return self.alloc(.scratch, e, &.{});
+    }
+
+    pub fn mk_binary_set(self: *ValuePool, t: Tag, x: ValueId, y: ValueId) Error!ValueId {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(t == .cup or t == .cap or t == .diff);
+        const fx = self.get(x).fin;
+        const fy = self.get(y).fin;
+        const fin = switch (t) {
+            .cup => fx and fy,
+            .cap => fx or fy,
+            else => fx,
+        };
+        return self.alloc(.scratch, .{ .tag = t, .a = x, .b = y, .fin = fin, .i = -1 }, &.{});
+    }
+
+    pub fn mk_union_set(self: *ValuePool, sets: []const ValueId) Error!ValueId {
+        assert(!self.aliases_pool(sets));
+        assert(sets.len <= std.math.maxInt(u32));
+        var fin = true;
+        for (sets) |s| fin = fin and self.get(s).fin;
+        const e: Entry = .{ .tag = .union_set, .n = @intCast(sets.len), .fin = fin, .i = -1 };
+        return self.alloc(.scratch, e, sets);
+    }
+
+    /// {x \in base : P} kept lazy because `base` cannot be enumerated; `handle` names the
+    /// predicate and its context in the evaluator.
+    pub fn mk_filter_set(self: *ValuePool, base: ValueId, handle: u32) Error!ValueId {
+        assert(!self.get(base).fin);
+        assert(handle != none);
+        const e: Entry = .{
+            .tag = .filter_set,
+            .a = base,
+            .b = handle,
+            .fin = false,
+            .deep = true,
+        };
+        return self.alloc(.scratch, e, &.{});
+    }
+
+    /// A lazily evaluated function (recursive or over a non-enumerable domain), with overrides
+    /// from EXCEPT (later pairs win).
+    pub fn mk_lazy_fcn(
+        self: *ValuePool,
+        handle: u32,
+        keys: []const ValueId,
+        vals: []const ValueId,
+    ) Error!ValueId {
+        assert(keys.len == vals.len);
+        assert(handle != none);
+        try self.kid_buf.resize(self.gpa, 0);
+        try self.kid_buf.appendSlice(self.gpa, keys);
+        try self.kid_buf.appendSlice(self.gpa, vals);
+        const e: Entry = .{
+            .tag = .lazy_fcn,
+            .n = @intCast(keys.len),
+            .b = handle,
+            .deep = true,
+            .prep = true,
+        };
+        return self.alloc_from_kid_buf(.scratch, e);
+    }
+
+    pub fn is_set_tag(t: Tag) bool {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        return switch (t) {
+            .set_enum, .interval, .subset, .fcn_set, .rec_set, .cross, .seq_set, .k_subset => true,
+            .cup, .cap, .diff, .union_set, .filter_set => true,
+            .inf_nat, .inf_int, .inf_real, .inf_string, .any_set => true,
+            else => false,
+        };
+    }
+
+    pub fn is_set(self: *const ValuePool, id: ValueId) bool {
+        assert(self.consistent());
+        assert(id != none);
+        return is_set_tag(self.get(id).tag);
+    }
+
+    pub fn is_fcn_like(self: *const ValuePool, id: ValueId) bool {
+        assert(self.consistent());
+        assert(id != none);
+        const t = self.get(id).tag;
+        return t == .tuple or t == .record or t == .fcn;
+    }
+
+    pub fn enumerable(self: *const ValuePool, id: ValueId) bool {
+        assert(id != none);
+        const e = self.get(id);
+        assert(is_set_tag(e.tag));
+        return e.fin;
+    }
+
+    fn is_derived(t: Tag) bool {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        return t == .cup or t == .cap or t == .diff or t == .union_set or t == .filter_set;
+    }
+
+    // ---------------------------------------------------------------- function access
+
+    /// Number of points of a tuple, record or function.
+    pub fn fcn_len(self: *const ValuePool, f: ValueId) u32 {
+        assert(f != none);
+        const e = self.get(f);
+        assert(e.tag == .tuple or e.tag == .record or e.tag == .fcn);
+        return e.n;
+    }
+
+    /// The k-th domain element (0-based, sorted order) of a tuple, record or function.
+    pub fn fcn_dom_at(self: *ValuePool, f: ValueId, k: u32) Error!ValueId {
+        assert(f != none);
+        const e = self.get(f);
+        assert(k < e.n);
+        return switch (e.tag) {
+            .tuple => self.mk_int(@as(i64, k) + 1),
+            .record => self.mk_str(self.kid(f, k)),
+            .fcn => self.kid(f, k),
+            else => unreachable,
+        };
+    }
+
+    /// The k-th value (0-based, domain order) of a tuple, record or function.
+    pub fn fcn_val_at(self: *const ValuePool, f: ValueId, k: u32) ValueId {
+        assert(f != none);
+        const e = self.get(f);
+        assert(k < e.n);
+        return switch (e.tag) {
+            .tuple => self.kid(f, k),
+            .record, .fcn => self.kid(f, e.n + k),
+            else => unreachable,
+        };
+    }
+
+    /// The position of `arg` in the domain of `f`, or null.
+    pub fn fcn_find(self: *ValuePool, f: ValueId, arg: ValueId) Error!?u32 {
+        assert(f != none);
+        assert(arg != none);
+        const e = self.get(f);
+        const ea = self.get(arg);
+        switch (e.tag) {
+            .tuple => {
+                if (ea.tag != .int_v) return null;
+                if (ea.i < 1 or ea.i > e.n) return null;
+                return @intCast(ea.i - 1);
+            },
+            .record => {
+                if (ea.tag != .str_v) return null;
+                var k: u32 = 0;
+                while (k < e.n) : (k += 1) {
+                    if (self.kid(f, k) == ea.a) return k;
+                }
+                return null;
+            },
+            .fcn => return self.bsearch_kids(f, 0, e.n, arg),
+            else => unreachable,
+        }
+    }
+
+    /// Applies a tuple, record or function, with TLC's error messages.
+    pub fn fcn_apply(self: *ValuePool, f: ValueId, arg: ValueId) Error!ValueId {
+        assert(f != none);
+        assert(arg != none);
+        const e = self.get(f);
+        if (e.tag != .tuple and e.tag != .record and e.tag != .fcn) {
+            return self.fail_value("A non-function (", f, ") was applied as a function.");
+        }
+        if (try self.fcn_find(f, arg)) |k| return self.fcn_val_at(f, k);
+        self.msg_reset();
+        if (e.tag == .tuple) {
+            try self.msg_text("Attempted to apply tuple\n");
+            try self.msg_val(f);
+            if (self.get(arg).tag == .int_v) {
+                try self.msg_text("\nto integer ");
+                try self.msg_val(arg);
+                try self.msg_text(" which is out of domain.");
+            } else {
+                try self.msg_text("\nto non-integer argument ");
+                try self.msg_val(arg);
+            }
+            return error.EvalFailed;
+        }
+        try self.msg_text("Attempted to apply function:\n");
+        try self.msg_val(f);
+        try self.msg_text("\nto argument ");
+        try self.msg_val(arg);
+        try self.msg_text(", which is not in the domain of the function.");
+        return error.EvalFailed;
+    }
+
+    /// A copy of the tuple, record or function `f` whose k-th value (domain order) is `v`.
+    pub fn fcn_replace(self: *ValuePool, f: ValueId, k: u32, v: ValueId) Error!ValueId {
+        const e = self.get(f);
+        assert(e.tag == .tuple or e.tag == .record or e.tag == .fcn);
+        assert(k < e.n);
+        if (self.fcn_val_at(f, k) == v) return f;
+        var kids: std.ArrayList(u32) = .empty;
+        defer kids.deinit(self.gpa);
+        var j: u32 = 0;
+        while (j < kid_slots(e)) : (j += 1) try kids.append(self.gpa, self.kid(f, j));
+        const at: u32 = if (e.tag == .tuple) k else e.n + k;
+        kids.items[at] = v;
+        const r = value_kid_range(e);
+        var copy = e;
+        copy.deep = self.all_deep(kids.items[r[0]..r[1]]);
+        copy.prep = true;
+        const id = try self.alloc(.scratch, copy, kids.items);
+        assert(self.fcn_val_at(id, k) == v);
+        return id;
+    }
+
+    /// DOMAIN of a tuple, record or function as a set value.
+    pub fn domain(self: *ValuePool, f: ValueId) Error!ValueId {
+        assert(f != none);
+        assert(self.consistent());
+        const e = self.get(f);
+        switch (e.tag) {
+            .tuple => return self.mk_interval(1, e.n),
+            .record, .fcn => {
+                var out: std.ArrayList(u32) = .empty;
+                defer out.deinit(self.gpa);
+                var k: u32 = 0;
+                while (k < e.n) : (k += 1) try out.append(self.gpa, try self.fcn_dom_at(f, k));
+                for (out.items) |x| try self.ensure(.deep, x);
+                return self.mk_set_sorted(.scratch, out.items);
+            },
+            else => return self.fail_value(
+                "Attempted to apply the operator DOMAIN to the non-function value\n",
+                f,
+                "",
+            ),
+        }
+    }
+
+    fn bsearch_kids(
+        self: *ValuePool,
+        owner: ValueId,
+        start: u32,
+        count: u32,
+        v: ValueId,
+    ) Error!?u32 {
+        assert(start <= kid_slots(self.get(owner)));
+        assert(start + count <= kid_slots(self.get(owner)));
+        var lo: u32 = 0;
+        var hi: u32 = count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const c = try self.core_cmp(self.kid(owner, start + mid), v);
+            switch (c) {
+                .eq => return mid,
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- the ensure driver
+
+    /// Makes `id` deep (every reachable enumerable lazy set enumerated and cached) or prepared for
+    /// membership tests. Works bottom-up with an explicit stack of (task, id) pairs.
+    pub fn ensure(self: *ValuePool, task: Task, id: ValueId) Error!void {
+        assert(id != none);
+        if (self.task_done(task, id)) return;
+        const base = self.ens_stack.items.len;
+        defer self.ens_stack.shrinkRetainingCapacity(base);
+        try self.ens_stack.append(self.gpa, @intFromEnum(task));
+        try self.ens_stack.append(self.gpa, id);
+        var steps: u64 = 0;
+        while (self.ens_stack.items.len > base) : (steps += 1) {
+            assert(steps < std.math.maxInt(u64));
+            const len = self.ens_stack.items.len;
+            const t: Task = @enumFromInt(self.ens_stack.items[len - 2]);
+            const x = self.ens_stack.items[len - 1];
+            if (self.task_done(t, x)) {
+                self.ens_stack.shrinkRetainingCapacity(len - 2);
+                continue;
+            }
+            const pushed = try self.push_deps(t, x);
+            if (pushed > 0) continue;
+            try self.finish_task(t, x);
+            assert(self.task_done(t, x));
+            self.ens_stack.shrinkRetainingCapacity(len - 2);
+        }
+        assert(self.task_done(task, id));
+    }
+
+    fn task_done(self: *const ValuePool, t: Task, id: ValueId) bool {
+        assert(id != none);
+        const e = self.get(id);
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        return if (t == .deep) e.deep else e.prep;
+    }
+
+    fn push_dep(self: *ValuePool, t: Task, id: ValueId, count: *u32) Error!void {
+        assert(self.consistent());
+        assert(id != none);
+        if (self.task_done(t, id)) return;
+        try self.ens_stack.append(self.gpa, @intFromEnum(t));
+        try self.ens_stack.append(self.gpa, id);
+        count.* += 1;
+    }
+
+    fn push_deps(self: *ValuePool, t: Task, x: ValueId) Error!u32 {
+        assert(x != none);
+        const e = self.get(x);
+        var count: u32 = 0;
+        if (t == .prep) {
+            try self.push_prep_deps(x, e, &count);
+            return count;
+        }
+        if ((has_kids(e.tag) and !is_set_tag(e.tag)) or e.tag == .set_enum) {
+            if (e.tag == .lazy_fcn) return 0;
+            const r = value_kid_range(e);
+            var k = r[0];
+            while (k < r[1]) : (k += 1) try self.push_dep(.deep, self.kid(x, k), &count);
+            return count;
+        }
+        if (!is_set_tag(e.tag)) return 0;
+        try self.push_lazy_deep_deps(x, e, &count);
+        assert(count <= std.math.maxInt(u32));
+        return count;
+    }
+
+    fn push_lazy_deep_deps(self: *ValuePool, x: ValueId, e: Entry, count: *u32) Error!void {
+        assert(x != none);
+        assert(is_set_tag(e.tag));
+        switch (e.tag) {
+            .subset, .seq_set => try self.push_dep(.deep, e.a, count),
+            .k_subset => if (e.b > 0) try self.push_dep(.deep, e.a, count),
+            .fcn_set => {
+                try self.push_dep(.deep, e.a, count);
+                try self.push_dep(.deep, e.b, count);
+            },
+            .rec_set, .cross, .union_set => {
+                const r = value_kid_range(e);
+                var k = r[0];
+                while (k < r[1]) : (k += 1) try self.push_dep(.deep, self.kid(x, k), count);
+            },
+            .cup => {
+                try self.push_dep(.deep, e.a, count);
+                try self.push_dep(.deep, e.b, count);
+            },
+            .cap, .diff => {
+                const fa = self.get(e.a).fin;
+                if (e.tag == .cap and !fa) {
+                    try self.push_dep(.deep, e.b, count);
+                    try self.push_dep(.prep, e.a, count);
+                } else {
+                    try self.push_dep(.deep, e.a, count);
+                    try self.push_dep(.prep, e.b, count);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn push_prep_deps(self: *ValuePool, x: ValueId, e: Entry, count: *u32) Error!void {
+        assert(x != none);
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        if (!is_set_tag(e.tag)) return;
+        if (is_derived(e.tag) and self.arena_of(x).enums.items[slot(x)] != none) return;
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset, .filter_set => try self.push_dep(.prep, e.a, count),
+            .fcn_set => {
+                try self.push_dep(.deep, e.a, count);
+                try self.push_dep(.prep, e.b, count);
+            },
+            .rec_set, .cross, .union_set => {
+                const r = value_kid_range(e);
+                var k = r[0];
+                while (k < r[1]) : (k += 1) try self.push_dep(.prep, self.kid(x, k), count);
+            },
+            .cup, .cap, .diff => {
+                try self.push_dep(.prep, e.a, count);
+                try self.push_dep(.prep, e.b, count);
+            },
+            else => {},
+        }
+    }
+
+    fn finish_task(self: *ValuePool, t: Task, x: ValueId) Error!void {
+        assert(x != none);
+        const e = self.get(x);
+        if (t == .prep) {
+            self.entry_ptr(x).prep = true;
+            return;
+        }
+        if (is_set_tag(e.tag) and e.tag != .set_enum and e.fin) {
+            const c = try self.materialize(x);
+            assert(self.get(c).tag == .set_enum);
+            self.arena_of(x).enums.items[slot(x)] = c;
+        }
+        const p = self.entry_ptr(x);
+        p.deep = true;
+        if (!is_set_tag(e.tag) or e.tag == .set_enum) p.prep = true;
+    }
+
+    /// The enumeration of a set as a `set_enum` id (fails for non-enumerable sets).
+    pub fn elems(self: *ValuePool, s: ValueId) Error!ValueId {
+        const e = self.get(s);
+        if (!is_set_tag(e.tag)) return self.fail_value(
+            "Attempted to enumerate the non-set value\n",
+            s,
+            "",
+        );
+        if (e.tag == .set_enum) return s;
+        if (!e.fin) return self.not_enumerable(s);
+        try self.ensure(.deep, s);
+        const c = self.arena_of(s).enums.items[slot(s)];
+        assert(c != none);
+        assert(self.get(c).tag == .set_enum);
+        return c;
+    }
+
+    fn not_enumerable(self: *ValuePool, s: ValueId) Error {
+        assert(s != none);
+        const e = self.get(s);
+        assert(is_set_tag(e.tag));
+        if (e.tag == .seq_set) {
+            return self.fail_value("Attempted to enumerate the non-enumerable set Seq(", e.a, ").");
+        }
+        return self.fail_value("Attempted to enumerate a non-enumerable set (", s, ").");
+    }
+
+    /// The enumeration if one is cached (or the set is enumerated already), else `none`.
+    fn cached_enum(self: *const ValuePool, s: ValueId) ValueId {
+        assert(s != none);
+        const e = self.get(s);
+        assert(is_set_tag(e.tag));
+        if (e.tag == .set_enum) return s;
+        return self.arena_of_const(s).enums.items[slot(s)];
+    }
+
+    pub fn elem_count(self: *const ValuePool, enum_set: ValueId) u32 {
+        assert(enum_set != none);
+        const e = self.get(enum_set);
+        assert(e.tag == .set_enum);
+        return e.n;
+    }
+
+    pub fn elem_at(self: *const ValuePool, enum_set: ValueId, k: u32) ValueId {
+        assert(enum_set != none);
+        const e = self.get(enum_set);
+        assert(e.tag == .set_enum);
+        return self.kid(enum_set, k);
+    }
+
+    /// Number of elements of an enumerable set (saturates at maxInt(i64)).
+    pub fn set_size(self: *ValuePool, s: ValueId) Error!i64 {
+        assert(s != none);
+        const e = self.get(s);
+        assert(is_set_tag(e.tag));
+        if (!e.fin) return self.not_enumerable(s);
+        const k = self.known_size(s);
+        if (k >= 0) return k;
+        const c = try self.elems(s);
+        return self.get(c).n;
+    }
+
+    // ---------------------------------------------------------------- materialization
+
+    fn where_of(id: ValueId) Where {
+        assert(@intFromEnum(Where.scratch) == 1);
+        assert(id != none);
+        return if (is_scratch(id)) .scratch else .perm;
+    }
+
+    fn materialize(self: *ValuePool, x: ValueId) Error!ValueId {
+        const e = self.get(x);
+        assert(e.fin);
+        assert(is_set_tag(e.tag));
+        return switch (e.tag) {
+            .interval => self.mat_interval(x),
+            .subset => self.mat_subset(x),
+            .fcn_set => self.mat_fcn_set(x),
+            .rec_set, .cross => self.mat_product(x),
+            .k_subset => self.mk_set_sorted(where_of(x), &.{self.empty_set}),
+            .cup, .union_set => self.mat_union(x),
+            .cap, .diff => self.mat_filter_binary(x),
+            else => self.not_enumerable(x),
+        };
+    }
+
+    fn mat_interval(self: *ValuePool, x: ValueId) Error!ValueId {
+        assert(x != none);
+        const lo = self.get(x).i;
+        const hi = self.interval_hi(x);
+        assert(lo >= std.math.minInt(i64));
+        if (hi >= lo and @as(u64, @intCast(hi - lo)) >= interval_enum_max) {
+            return self.fail(
+                "Attempted to enumerate the interval {d}..{d}; this is too large.",
+                .{ lo, hi },
+            );
+        }
+        self.mat_out.clearRetainingCapacity();
+        var v = lo;
+        while (v <= hi) : (v += 1) try self.mat_out.append(
+            self.gpa,
+            try self.mk_int_in(where_of(x), v),
+        );
+        return self.set_from_mat_out(where_of(x));
+    }
+
+    fn set_from_mat_out(self: *ValuePool, where: Where) Error!ValueId {
+        assert(self.consistent());
+        assert(self.mat_out.items.len <= std.math.maxInt(u32));
+        var copy: std.ArrayList(u32) = .empty;
+        defer copy.deinit(self.gpa);
+        try copy.appendSlice(self.gpa, self.mat_out.items);
+        self.mat_out.clearRetainingCapacity();
+        return self.mk_set_sorted(where, copy.items);
+    }
+
+    /// SUBSET B in TLC's normalized order: by size, then lexicographically.
+    fn mat_subset(self: *ValuePool, x: ValueId) Error!ValueId {
+        const b = self.cached_enum(self.get(x).a);
+        assert(b != none);
+        const n = self.get(b).n;
+        if (n > subset_enum_max) {
+            return self.fail(
+                "Attempted to enumerate SUBSET of a set with {d} elements; this is too large.",
+                .{n},
+            );
+        }
+        self.mat_out.clearRetainingCapacity();
+        var k: u32 = 0;
+        while (k <= n) : (k += 1) try self.mat_combinations(where_of(x), b, n, k);
+        assert(self.mat_out.items.len == @as(usize, 1) << @intCast(n));
+        return self.set_from_mat_out(where_of(x));
+    }
+
+    fn mat_combinations(self: *ValuePool, where: Where, b: ValueId, n: u32, k: u32) Error!void {
+        assert(k <= n);
+        try self.gen_idx.resize(self.gpa, k);
+        var j: u32 = 0;
+        while (j < k) : (j += 1) self.gen_idx.items[j] = j;
+        var guard: u64 = 0;
+        while (true) : (guard += 1) {
+            assert(guard <= (@as(u64, 1) << @intCast(n)));
+            self.gen_kids.clearRetainingCapacity();
+            for (self.gen_idx.items) |ix| try self.gen_kids.append(self.gpa, self.kid(b, ix));
+            try self.mat_out.append(self.gpa, try self.set_from_gen_kids(where));
+            var i: u32 = k;
+            while (i > 0) {
+                i -= 1;
+                if (self.gen_idx.items[i] < n - k + i) break;
+            } else return;
+            if (self.gen_idx.items[i] >= n - k + i) return;
+            self.gen_idx.items[i] += 1;
+            var m = i + 1;
+            while (m < k) : (m += 1) self.gen_idx.items[m] = self.gen_idx.items[m - 1] + 1;
+        }
+    }
+
+    fn set_from_gen_kids(self: *ValuePool, where: Where) Error!ValueId {
+        assert(self.consistent());
+        assert(self.gen_kids.items.len <= std.math.maxInt(u32));
+        if (self.gen_kids.items.len == 0) return self.empty_set;
+        var copy: std.ArrayList(u32) = .empty;
+        defer copy.deinit(self.gpa);
+        try copy.appendSlice(self.gpa, self.gen_kids.items);
+        return self.mk_set_sorted(where, copy.items);
+    }
+
+    /// [D -> R] by an odometer over the range (last domain point fastest): normalized order.
+    fn mat_fcn_set(self: *ValuePool, x: ValueId) Error!ValueId {
+        const e = self.get(x);
+        const d = self.cached_enum(e.a);
+        const r = self.cached_enum(e.b);
+        assert(d != none);
+        assert(r != none);
+        const n = self.get(d).n;
+        const m = self.get(r).n;
+        const where = where_of(x);
+        if (m == 0) {
+            if (n == 0) return self.mk_set_sorted(where, &.{self.empty_tuple});
+            return self.empty_set;
+        }
+        const total = sat_pow(m, n);
+        if (total < 0 or @as(u64, @intCast(total)) > fcn_set_enum_max) {
+            return self.fail(
+                "Attempted to enumerate a set of functions with {d}^{d} elements; thi" ++
+                    "s is too large.",
+                .{ m, n },
+            );
+        }
+        var dom: std.ArrayList(u32) = .empty;
+        defer dom.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < n) : (k += 1) try dom.append(self.gpa, self.kid(d, k));
+        self.mat_out.clearRetainingCapacity();
+        try self.gen_idx.resize(self.gpa, n);
+        @memset(self.gen_idx.items, 0);
+        var vals: std.ArrayList(u32) = .empty;
+        defer vals.deinit(self.gpa);
+        while (true) {
+            vals.clearRetainingCapacity();
+            for (self.gen_idx.items) |ix| try vals.append(self.gpa, self.kid(r, ix));
+            try self.mat_out.append(self.gpa, try self.mk_fcn_sorted(where, dom.items, vals.items));
+            if (!odometer_step(self.gen_idx.items, m)) break;
+        }
+        return self.set_from_mat_out(where);
+    }
+
+    fn odometer_step(idx: []u32, m: u32) bool {
+        assert(idx.len <= std.math.maxInt(u32));
+        assert(m > 0);
+        var k: usize = idx.len;
+        while (k > 0) {
+            k -= 1;
+            idx[k] += 1;
+            if (idx[k] < m) return true;
+            idx[k] = 0;
+        }
+        return false;
+    }
+
+    fn odometer_step_sizes(idx: []u32, sizes: []const u32) bool {
+        assert(idx.len <= std.math.maxInt(u32));
+        assert(idx.len == sizes.len);
+        var k: usize = idx.len;
+        while (k > 0) {
+            k -= 1;
+            idx[k] += 1;
+            if (idx[k] < sizes[k]) return true;
+            idx[k] = 0;
+        }
+        return false;
+    }
+
+    /// Record sets and cartesian products by an odometer (last component fastest).
+    fn mat_product(self: *ValuePool, x: ValueId) Error!ValueId {
+        assert(x != none);
+        const e = self.get(x);
+        const where = where_of(x);
+        const comps = e.n;
+        const off: u32 = if (e.tag == .rec_set) e.n else 0;
+        var sets: std.ArrayList(u32) = .empty;
+        defer sets.deinit(self.gpa);
+        var sizes: std.ArrayList(u32) = .empty;
+        defer sizes.deinit(self.gpa);
+        var total: u64 = 1;
+        var k: u32 = 0;
+        while (k < comps) : (k += 1) {
+            const c = self.cached_enum(self.kid(x, off + k));
+            assert(c != none);
+            try sets.append(self.gpa, c);
+            try sizes.append(self.gpa, self.get(c).n);
+            total = std.math.mul(u64, total, self.get(c).n) catch std.math.maxInt(u64);
+        }
+        if (total == 0) return self.empty_set;
+        if (total > product_enum_max) {
+            return self.fail(
+                "Attempted to enumerate a product set with {d} elements; this is too large.",
+                .{total},
+            );
+        }
+        self.mat_out.clearRetainingCapacity();
+        try self.gen_idx.resize(self.gpa, comps);
+        @memset(self.gen_idx.items, 0);
+        var names: std.ArrayList(u32) = .empty;
+        defer names.deinit(self.gpa);
+        if (e.tag == .rec_set) {
+            k = 0;
+            while (k < e.n) : (k += 1) try names.append(self.gpa, self.kid(x, k));
+        }
+        try self.product_loop(where, e.tag, sets.items, sizes.items, names.items);
+        return self.set_from_mat_out(where);
+    }
+
+    fn product_loop(
+        self: *ValuePool,
+        where: Where,
+        t: Tag,
+        sets: []const u32,
+        sizes: []const u32,
+        names: []const u32,
+    ) Error!void {
+        assert(sets.len == sizes.len);
+        assert(t == .rec_set or t == .cross);
+        var row: std.ArrayList(u32) = .empty;
+        defer row.deinit(self.gpa);
+        while (true) {
+            row.clearRetainingCapacity();
+            for (self.gen_idx.items, 0..) |ix, c| try row.append(self.gpa, self.kid(sets[c], ix));
+            const v = if (t == .rec_set)
+                try self.mk_record_sorted(where, names, row.items)
+            else
+                try self.mk_tuple_in(where, row.items);
+            try self.mat_out.append(self.gpa, v);
+            if (!odometer_step_sizes(self.gen_idx.items, sizes)) break;
+        }
+    }
+
+    fn mat_union(self: *ValuePool, x: ValueId) Error!ValueId {
+        assert(x != none);
+        const e = self.get(x);
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(self.gpa);
+        if (e.tag == .cup) {
+            try self.append_enum(&list, e.a);
+            try self.append_enum(&list, e.b);
+        } else {
+            var k: u32 = 0;
+            while (k < e.n) : (k += 1) try self.append_enum(&list, self.kid(x, k));
+        }
+        try self.sort_dedup(&list);
+        assert(list.items.len <= std.math.maxInt(u32));
+        return self.mk_set_sorted(where_of(x), list.items);
+    }
+
+    fn append_enum(self: *ValuePool, list: *std.ArrayList(u32), s: ValueId) Error!void {
+        assert(list.items.len <= list.capacity);
+        const c = self.cached_enum(s);
+        if (c == none) return self.not_enumerable(s);
+        assert(self.get(c).tag == .set_enum);
+        var k: u32 = 0;
+        while (k < self.get(c).n) : (k += 1) try list.append(self.gpa, self.kid(c, k));
+    }
+
+    fn mat_filter_binary(self: *ValuePool, x: ValueId) Error!ValueId {
+        assert(x != none);
+        const e = self.get(x);
+        var src = e.a;
+        var other = e.b;
+        if (e.tag == .cap and !self.get(e.a).fin) {
+            src = e.b;
+            other = e.a;
+        }
+        const c = self.cached_enum(src);
+        assert(c != none);
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(self.gpa);
+        var k: u32 = 0;
+        while (k < self.get(c).n) : (k += 1) {
+            const v = self.kid(c, k);
+            const in = try self.core_contains(other, v);
+            if (in == (e.tag == .cap)) try list.append(self.gpa, v);
+        }
+        return self.mk_set_sorted(where_of(x), list.items);
+    }
+
+    // ---------------------------------------------------------------- sorting
+
+    /// Sorts deep values under TLC's order and drops duplicates (keeps the first).
+    pub fn sort_dedup(self: *ValuePool, list: *std.ArrayList(u32)) Error!void {
+        assert(list.items.len <= list.capacity);
+        if (list.items.len < 2) return;
+        if (try self.strictly_sorted(list.items)) return;
+        try self.merge_sort(list.items, null);
+        var w: usize = 1;
+        var r: usize = 1;
+        while (r < list.items.len) : (r += 1) {
+            if (try self.core_cmp(list.items[w - 1], list.items[r]) == .eq) continue;
+            list.items[w] = list.items[r];
+            w += 1;
+        }
+        list.shrinkRetainingCapacity(w);
+        assert(w >= 1);
+    }
+
+    fn strictly_sorted(self: *ValuePool, items: []const u32) Error!bool {
+        assert(items.len <= std.math.maxInt(u32));
+        assert(items.len >= 2);
+        var k: usize = 1;
+        while (k < items.len) : (k += 1) {
+            if (try self.core_cmp(items[k - 1], items[k]) != .lt) return false;
+        }
+        return true;
+    }
+
+    /// Stable bottom-up merge sort. With `keys`, `items` are indices into `keys`.
+    fn merge_sort(self: *ValuePool, items: []u32, keys: ?[]const u32) Error!void {
+        assert(items.len <= std.math.maxInt(u32));
+        const n = items.len;
+        if (n < 2) return;
+        try self.sort_tmp.resize(self.gpa, n);
+        var width: usize = 1;
+        while (width < n) : (width *= 2) {
+            var lo: usize = 0;
+            while (lo < n) : (lo += 2 * width) {
+                const mid = @min(lo + width, n);
+                const hi = @min(lo + 2 * width, n);
+                try self.merge_run(items, keys, lo, mid, hi);
+            }
+            @memcpy(items, self.sort_tmp.items[0..n]);
+        }
+        assert(width >= n);
+    }
+
+    fn merge_run(
+        self: *ValuePool,
+        items: []u32,
+        keys: ?[]const u32,
+        lo: usize,
+        mid: usize,
+        hi: usize,
+    ) Error!void {
+        assert(lo <= mid);
+        assert(mid <= hi);
+        var i = lo;
+        var j = mid;
+        var o = lo;
+        while (i < mid and j < hi) : (o += 1) {
+            const ki = if (keys) |ks| ks[items[i]] else items[i];
+            const kj = if (keys) |ks| ks[items[j]] else items[j];
+            if (try self.core_cmp(kj, ki) == .lt) {
+                self.sort_tmp.items[o] = items[j];
+                j += 1;
+            } else {
+                self.sort_tmp.items[o] = items[i];
+                i += 1;
+            }
+        }
+        while (i < mid) : (i += 1) {
+            self.sort_tmp.items[o] = items[i];
+            o += 1;
+        }
+        while (j < hi) : (j += 1) {
+            self.sort_tmp.items[o] = items[j];
+            o += 1;
+        }
+    }
+
+    // ---------------------------------------------------------------- comparison
+
+    /// TLC's total order (used for set normalization). Fails for incomparable values.
+    pub fn value_cmp(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
+        assert(a != none);
+        assert(b != none);
+        try self.ensure(.deep, a);
+        try self.ensure(.deep, b);
+        return self.core_cmp(a, b);
+    }
+
+    fn kind_name(t: Tag) []const u8 {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        return switch (t) {
+            .bool_v => "boolean",
+            .int_v => "integer",
+            .str_v => "string",
+            .model_v => "model value",
+            .tuple => "tuple",
+            .record => "record",
+            .fcn => "function",
+            .undef => "undefined value",
+            .lazy_fcn => "function",
+            else => "set",
+        };
+    }
+
+    fn cmp_fail(self: *ValuePool, a: ValueId, b: ValueId) Error {
+        assert(a != none);
+        assert(b != none);
+        const ta = self.get(a).tag;
+        const tb = self.get(b).tag;
+        self.msg_reset();
+        try self.msg_print("Attempted to compare the {s} ", .{kind_name(ta)});
+        try self.msg_val(a);
+        try self.msg_print(" with the {s} ", .{kind_name(tb)});
+        try self.msg_val(b);
+        return error.EvalFailed;
+    }
+
+    /// Order on deep values; pairs still to compare live on `cmp_stack` (lexicographic: the first
+    /// unequal pair decides).
+    fn core_cmp(self: *ValuePool, a0: ValueId, b0: ValueId) Error!std.math.Order {
+        assert(a0 != none);
+        assert(b0 != none);
+        if (a0 == b0) return .eq;
+        const base = self.cmp_stack.items.len;
+        defer self.cmp_stack.shrinkRetainingCapacity(base);
+        try self.cmp_stack.append(self.gpa, a0);
+        try self.cmp_stack.append(self.gpa, b0);
+        while (self.cmp_stack.items.len > base) {
+            const len = self.cmp_stack.items.len;
+            const a = self.cmp_stack.items[len - 2];
+            const b = self.cmp_stack.items[len - 1];
+            self.cmp_stack.shrinkRetainingCapacity(len - 2);
+            if (a == b) continue;
+            const o = try self.cmp_step(a, b);
+            if (o != .eq) return o;
+        }
+        return .eq;
+    }
+
+    fn cmp_step(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
+        assert(a != none);
+        assert(b != none);
+        const ea = self.get(a);
+        const eb = self.get(b);
+        if (ea.tag == eb.tag) {
+            switch (ea.tag) {
+                .int_v, .bool_v => return std.math.order(ea.i, eb.i),
+                .str_v, .model_v => return std.math.order(ea.a, eb.a),
+                else => {},
+            }
+        }
+        if (ea.tag == .model_v) return .lt;
+        if (eb.tag == .model_v) return .gt;
+        if (is_scalar(ea.tag) or is_scalar(eb.tag)) return self.cmp_fail(a, b);
+        const sa = is_set_tag(ea.tag);
+        const sb = is_set_tag(eb.tag);
+        if (sa and sb) return self.cmp_sets(a, b);
+        if (sa or sb) return self.cmp_fail(a, b);
+        if (!self.is_fcn_like(a) or !self.is_fcn_like(b)) return self.cmp_fail(a, b);
+        return self.cmp_fcns(a, b);
+    }
+
+    fn is_scalar(t: Tag) bool {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        return t == .int_v or t == .bool_v or t == .str_v or t == .undef;
+    }
+
+    fn is_inf(t: Tag) bool {
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        assert(@intFromEnum(t) <= @intFromEnum(Tag.lazy_fcn));
+        return t == .inf_nat or t == .inf_int or t == .inf_real or t == .inf_string;
+    }
+
+    fn cmp_sets(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
+        assert(a != none);
+        assert(b != none);
+        const ea = self.get(a);
+        const eb = self.get(b);
+        if (is_inf(ea.tag) and is_inf(eb.tag)) return std.math.order(
+            @intFromEnum(ea.tag),
+            @intFromEnum(eb.tag),
+        );
+        if (is_inf(ea.tag) or is_inf(eb.tag)) {
+            const u = if (is_inf(ea.tag)) a else b;
+            const o = if (is_inf(ea.tag)) b else a;
+            self.msg_reset();
+            try self.msg_text("Attempted to compare overridden value ");
+            try self.msg_val(u);
+            try self.msg_text(" with non-overridden value:\n");
+            try self.msg_val(o);
+            return error.EvalFailed;
+        }
+        if (ea.tag == .k_subset and eb.tag == .k_subset) {
+            const ia = self.get(ea.a).tag;
+            const same_base = is_inf(ia) and ia == self.get(eb.a).tag;
+            if (same_base and ea.b != eb.b) return std.math.order(ea.b, eb.b);
+        }
+        const ca = try self.enum_for_core(a);
+        const cb = try self.enum_for_core(b);
+        const na = self.get(ca).n;
+        const nb = self.get(cb).n;
+        if (na != nb) return std.math.order(na, nb);
+        try self.push_pairs_rev(&self.cmp_stack, ca, 0, cb, 0, na);
+        return .eq;
+    }
+
+    fn enum_for_core(self: *ValuePool, s: ValueId) Error!ValueId {
+        assert(s != none);
+        const e = self.get(s);
+        assert(is_set_tag(e.tag));
+        if (!e.fin) return self.not_enumerable(s);
+        const c = self.cached_enum(s);
+        if (c == none) return self.fail(
+            "Internal error: a lazy set was used before it was enumerated.",
+            .{},
+        );
+        return c;
+    }
+
+    /// Pushes (x[xs+k], y[ys+k]) for k = count-1 .. 0, so that pair 0 is popped first.
+    fn push_pairs_rev(
+        self: *ValuePool,
+        stack: *std.ArrayList(u32),
+        x: ValueId,
+        xs: u32,
+        y: ValueId,
+        ys: u32,
+        count: u32,
+    ) Error!void {
+        assert(count <= std.math.maxInt(u32));
+        assert(x != none);
+        var k: u32 = count;
+        while (k > 0) {
+            k -= 1;
+            try stack.append(self.gpa, self.kid(x, xs + k));
+            try stack.append(self.gpa, self.kid(y, ys + k));
+        }
+    }
+
+    fn cmp_fcns(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
+        assert(a != none);
+        assert(b != none);
+        const ea = self.get(a);
+        const eb = self.get(b);
+        if (ea.tag == .tuple and eb.tag == .tuple) {
+            if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
+            try self.push_pairs_rev(&self.cmp_stack, a, 0, b, 0, ea.n);
+            return .eq;
+        }
+        if (ea.tag == .record and eb.tag == .record) {
+            if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
+            var k: u32 = 0;
+            while (k < ea.n) : (k += 1) {
+                const o = std.math.order(self.kid(a, k), self.kid(b, k));
+                if (o != .eq) return o;
+            }
+            try self.push_pairs_rev(&self.cmp_stack, a, ea.n, b, eb.n, ea.n);
+            return .eq;
+        }
+        if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
+        var k: u32 = ea.n;
+        while (k > 0) {
+            k -= 1;
+            try self.cmp_stack.append(self.gpa, self.fcn_val_at(a, k));
+            try self.cmp_stack.append(self.gpa, self.fcn_val_at(b, k));
+        }
+        k = ea.n;
+        while (k > 0) {
+            k -= 1;
+            try self.cmp_stack.append(self.gpa, try self.fcn_dom_at(a, k));
+            try self.cmp_stack.append(self.gpa, try self.fcn_dom_at(b, k));
+        }
+        return .eq;
+    }
+
+    // ---------------------------------------------------------------- equality
+
+    /// TLA+ equality with TLC's errors for values of different kinds.
+    pub fn value_eq(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
+        assert(a != none);
+        assert(b != none);
+        if (a == b) return true;
+        try self.ensure(.deep, a);
+        try self.ensure(.deep, b);
+        return self.core_eq(a, b);
+    }
+
+    fn eq_fail(self: *ValuePool, a: ValueId, b: ValueId) Error {
+        assert(a != none);
+        assert(b != none);
+        const ta = self.get(a).tag;
+        const tb = self.get(b).tag;
+        self.msg_reset();
+        try self.msg_print("Attempted to check equality of the {s} ", .{kind_name(ta)});
+        try self.msg_val(a);
+        try self.msg_print(" with the {s} ", .{kind_name(tb)});
+        try self.msg_val(b);
+        return error.EvalFailed;
+    }
+
+    fn core_eq(self: *ValuePool, a0: ValueId, b0: ValueId) Error!bool {
+        assert(a0 != none);
+        assert(b0 != none);
+        const base = self.eq_stack.items.len;
+        defer self.eq_stack.shrinkRetainingCapacity(base);
+        try self.eq_stack.append(self.gpa, a0);
+        try self.eq_stack.append(self.gpa, b0);
+        while (self.eq_stack.items.len > base) {
+            const len = self.eq_stack.items.len;
+            const a = self.eq_stack.items[len - 2];
+            const b = self.eq_stack.items[len - 1];
+            self.eq_stack.shrinkRetainingCapacity(len - 2);
+            if (a == b) continue;
+            if (!try self.eq_step(a, b)) return false;
+        }
+        return true;
+    }
+
+    fn eq_step(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
+        assert(a != none);
+        assert(b != none);
+        const ea = self.get(a);
+        const eb = self.get(b);
+        if (ea.tag == eb.tag) {
+            switch (ea.tag) {
+                .int_v, .bool_v => return ea.i == eb.i,
+                .str_v, .model_v => return ea.a == eb.a,
+                else => {},
+            }
+        }
+        if (ea.tag == .model_v or eb.tag == .model_v) return false;
+        if (is_scalar(ea.tag) or is_scalar(eb.tag)) return self.eq_fail(a, b);
+        const sa = is_set_tag(ea.tag);
+        const sb = is_set_tag(eb.tag);
+        if (sa and sb) return self.eq_sets(a, b);
+        if (sa or sb) return self.eq_fail(a, b);
+        if (!self.is_fcn_like(a) or !self.is_fcn_like(b)) {
+            const both_lazy = ea.tag == .lazy_fcn and eb.tag == .lazy_fcn;
+            if (both_lazy and ea.b == eb.b and ea.n == 0 and eb.n == 0) return true;
+            return self.eq_fail(a, b);
+        }
+        if (ea.tag != eb.tag) return false;
+        if (ea.n != eb.n) return false;
+        if (ea.tag == .record) {
+            var k: u32 = 0;
+            while (k < ea.n) : (k += 1) {
+                if (self.kid(a, k) != self.kid(b, k)) return false;
+            }
+            try self.push_pairs_rev(&self.eq_stack, a, ea.n, b, eb.n, ea.n);
+            return true;
+        }
+        try self.push_pairs_rev(&self.eq_stack, a, 0, b, 0, kid_slots(ea));
+        return true;
+    }
+
+    fn eq_sets(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
+        assert(a != none);
+        assert(b != none);
+        const ea = self.get(a);
+        const eb = self.get(b);
+        if (ea.tag == .interval and eb.tag == .interval) {
+            const s1 = @max(0, self.interval_hi(a) - ea.i + 1);
+            const s2 = @max(0, self.interval_hi(b) - eb.i + 1);
+            return s1 == s2 and (s1 == 0 or ea.i == eb.i);
+        }
+        if (!ea.fin or !eb.fin) return self.eq_lazy_sets(a, b);
+        const ca = try self.enum_for_core(a);
+        const cb = try self.enum_for_core(b);
+        if (self.get(ca).n != self.get(cb).n) return false;
+        try self.push_pairs_rev(&self.eq_stack, ca, 0, cb, 0, self.get(ca).n);
+        return true;
+    }
+
+    fn eq_lazy_sets(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
+        assert(a != none);
+        const ea = self.get(a);
+        const eb = self.get(b);
+        assert(!ea.fin or !eb.fin);
+        if (is_inf(ea.tag) and is_inf(eb.tag)) return ea.tag == eb.tag;
+        if (ea.tag == .any_set and eb.tag == .any_set) return true;
+        if (ea.tag == .k_subset and eb.tag == .k_subset and ea.b > 0 and eb.b > 0) {
+            if (ea.b != eb.b) return false;
+            try self.eq_stack.append(self.gpa, ea.a);
+            try self.eq_stack.append(self.gpa, eb.a);
+            return true;
+        }
+        if (ea.tag == eb.tag and (ea.tag == .seq_set or ea.tag == .subset)) {
+            try self.eq_stack.append(self.gpa, ea.a);
+            try self.eq_stack.append(self.gpa, eb.a);
+            return true;
+        }
+        if (ea.tag == .rec_set and eb.tag == .rec_set and ea.n == eb.n) {
+            var k: u32 = 0;
+            while (k < ea.n) : (k += 1) {
+                if (self.kid(a, k) != self.kid(b, k)) return false;
+            }
+            try self.push_pairs_rev(&self.eq_stack, a, ea.n, b, eb.n, ea.n);
+            return true;
+        }
+        if (ea.fin != eb.fin) return false;
+        return self.fail("Attempted to check equality of two non-enumerable sets.", .{});
+    }
+
+    // ---------------------------------------------------------------- membership
+
+    /// v \in s. Membership goals live on `mem_stack` as (kind, set, value, extra) quadruples;
+    /// `or_alt` and `not_mark` entries implement \cup, UNION and \ by backtracking.
+    pub fn contains(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        assert(v != none);
+        if (!self.is_set(s)) return self.fail_value(
+            "Attempted to check membership in the non-set value\n",
+            s,
+            "",
+        );
+        try self.ensure(.deep, v);
+        try self.ensure(.prep, s);
+        return self.core_contains(s, v);
+    }
+
+    const Mem = enum(u32) { goal, or_alt, union_alt, not_mark };
+
+    fn mem_push(self: *ValuePool, kind: Mem, s: u32, v: u32, extra: u32) Error!void {
+        assert(@intFromEnum(kind) <= @intFromEnum(Mem.not_mark));
+        try self.mem_stack.appendSlice(self.gpa, &.{ @intFromEnum(kind), s, v, extra });
+        assert(self.mem_stack.items.len % 4 == 0);
+    }
+
+    fn core_contains(self: *ValuePool, s0: ValueId, v0: ValueId) Error!bool {
+        assert(s0 != none);
+        assert(v0 != none);
+        const base = self.mem_stack.items.len;
+        defer self.mem_stack.shrinkRetainingCapacity(base);
+        try self.mem_push(.goal, s0, v0, 0);
+        while (self.mem_stack.items.len > base) {
+            const len = self.mem_stack.items.len;
+            const kind: Mem = @enumFromInt(self.mem_stack.items[len - 4]);
+            const s = self.mem_stack.items[len - 3];
+            const v = self.mem_stack.items[len - 2];
+            self.mem_stack.shrinkRetainingCapacity(len - 4);
+            const ok = switch (kind) {
+                .goal => try self.mem_goal(s, v),
+                .or_alt, .union_alt => true,
+                .not_mark => false,
+            };
+            if (ok) continue;
+            if (!try self.mem_backtrack(base)) return false;
+        }
+        return true;
+    }
+
+    /// After a failed goal: resume at the nearest alternative. Returns false when none is left.
+    fn mem_backtrack(self: *ValuePool, base: usize) Error!bool {
+        assert(self.consistent());
+        assert(self.mem_stack.items.len >= base);
+        while (self.mem_stack.items.len > base) {
+            const len = self.mem_stack.items.len;
+            const kind: Mem = @enumFromInt(self.mem_stack.items[len - 4]);
+            const s = self.mem_stack.items[len - 3];
+            const v = self.mem_stack.items[len - 2];
+            const extra = self.mem_stack.items[len - 1];
+            self.mem_stack.shrinkRetainingCapacity(len - 4);
+            switch (kind) {
+                .goal => {},
+                .or_alt => {
+                    try self.mem_push(.goal, s, v, 0);
+                    return true;
+                },
+                .union_alt => {
+                    const n = self.get(s).n;
+                    if (extra + 1 < n) try self.mem_push(.union_alt, s, v, extra + 1);
+                    try self.mem_push(.goal, self.kid(s, extra), v, 0);
+                    return true;
+                },
+                .not_mark => return true,
+            }
+        }
+        return false;
+    }
+
+    /// Checks one goal, pushing sub-goals (all of which must hold). Returns false on failure.
+    fn mem_goal(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        assert(v != none);
+        const e = self.get(s);
+        const c = if (is_derived(e.tag)) self.cached_enum(s) else none;
+        if (c != none) return (try self.bsearch_kids(c, 0, self.get(c).n, v)) != null;
+        return switch (e.tag) {
+            .set_enum => (try self.bsearch_kids(s, 0, e.n, v)) != null,
+            .interval => self.mem_interval(s, v),
+            .subset, .k_subset => self.mem_subset(s, v),
+            .fcn_set => self.mem_fcn_set(s, v),
+            .rec_set => self.mem_rec_set(s, v),
+            .cross => self.mem_cross(s, v),
+            .seq_set => self.mem_seq(s, v),
+            .inf_nat, .inf_int, .inf_real, .inf_string => self.mem_inf(s, v),
+            .any_set => true,
+            .cup => blk: {
+                try self.mem_push(.or_alt, e.b, v, 0);
+                try self.mem_push(.goal, e.a, v, 0);
+                break :blk true;
+            },
+            .cap => blk: {
+                try self.mem_push(.goal, e.b, v, 0);
+                try self.mem_push(.goal, e.a, v, 0);
+                break :blk true;
+            },
+            .diff => self.mem_diff(s, v),
+            .union_set => self.mem_union(s, v),
+            .filter_set => self.fail(
+                "TLC cannot check membership in a lazily filtered set nested inside a" ++
+                    "nother set here.",
+                .{},
+            ),
+            else => self.fail_value("Attempted to check membership in the non-set value\n", s, ""),
+        };
+    }
+
+    fn mem_diff(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        const e = self.get(s);
+        assert(e.tag == .diff);
+        // v \in a, then NOT (v \in b): the goal on b runs above a not_mark. If it succeeds the
+        // mark turns that into a failure; if it fails, backtracking stops at the mark and resumes.
+        try self.mem_push(.goal, e.a, v, 0);
+        try self.mem_push(.not_mark, 0, 0, 0);
+        try self.mem_push(.goal, e.b, v, 0);
+        return true;
+    }
+
+    fn mem_union(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        const e = self.get(s);
+        assert(e.tag == .union_set);
+        if (e.n == 0) return false;
+        if (e.n > 1) try self.mem_push(.union_alt, s, v, 1);
+        try self.mem_push(.goal, self.kid(s, 0), v, 0);
+        return true;
+    }
+
+    fn mem_interval(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        assert(v != none);
+        const e = self.get(s);
+        const ev = self.get(v);
+        const hi = self.interval_hi(s);
+        if (ev.tag == .int_v) return ev.i >= e.i and ev.i <= hi;
+        if (hi < e.i or ev.tag == .model_v) return false;
+        self.msg_reset();
+        try self.msg_text("Attempted to check if the value:\n");
+        try self.msg_val(v);
+        try self.msg_text("\nis in the integer interval ");
+        try self.msg_val(s);
+        return error.EvalFailed;
+    }
+
+    fn mem_subset(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        assert(v != none);
+        const e = self.get(s);
+        const ev = self.get(v);
+        if (!is_set_tag(ev.tag)) {
+            self.msg_reset();
+            try self.msg_text("Attempted to check if the non-set value:\n");
+            try self.msg_val(v);
+            try self.msg_text("\nis in ");
+            try self.msg_val(s);
+            return error.EvalFailed;
+        }
+        if (!ev.fin) {
+            if (e.tag == .k_subset) return false;
+            return self.fail(
+                "Attempted to check if a non-enumerable set is an element of SUBSET",
+                .{},
+            );
+        }
+        const c = try self.enum_for_core(v);
+        const n = self.get(c).n;
+        if (e.tag == .k_subset and n != e.b) return false;
+        var k: u32 = n;
+        while (k > 0) {
+            k -= 1;
+            try self.mem_push(.goal, e.a, self.kid(c, k), 0);
+        }
+        return true;
+    }
+
+    fn mem_fcn_set(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        assert(v != none);
+        const e = self.get(s);
+        const ev = self.get(v);
+        if (!self.is_fcn_like(v)) {
+            if (ev.tag == .model_v or ev.tag == .lazy_fcn) return false;
+            self.msg_reset();
+            try self.msg_text("Attempted to check if \n");
+            try self.msg_val(v);
+            try self.msg_text("\nwhich is not a TLC function value, is in the set of functions:\n");
+            try self.msg_val(s);
+            return error.EvalFailed;
+        }
+        if (!try self.same_domain(v, e.a)) return false;
+        var k: u32 = ev.n;
+        while (k > 0) {
+            k -= 1;
+            try self.mem_push(.goal, e.b, self.fcn_val_at(v, k), 0);
+        }
+        return true;
+    }
+
+    fn same_domain(self: *ValuePool, f: ValueId, dom: ValueId) Error!bool {
+        assert(f != none);
+        const ef = self.get(f);
+        const ed = self.get(dom);
+        assert(self.is_fcn_like(f));
+        if (ed.tag == .interval) {
+            const lo = ed.i;
+            const hi = self.interval_hi(dom);
+            const size: i64 = @max(0, hi - lo + 1);
+            if (size != ef.n) return false;
+            if (size == 0) return true;
+            return ef.tag == .tuple and lo == 1;
+        }
+        const c = try self.enum_for_core(dom);
+        if (self.get(c).n != ef.n) return false;
+        var k: u32 = 0;
+        while (k < ef.n) : (k += 1) {
+            if (!try self.core_eq(try self.fcn_dom_at(f, k), self.kid(c, k))) return false;
+        }
+        return true;
+    }
+
+    fn mem_rec_set(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        assert(v != none);
+        const e = self.get(s);
+        const ev = self.get(v);
+        if (ev.tag != .record or ev.n != e.n) return false;
+        var k: u32 = 0;
+        while (k < e.n) : (k += 1) {
+            if (self.kid(s, k) != self.kid(v, k)) return false;
+        }
+        k = e.n;
+        while (k > 0) {
+            k -= 1;
+            try self.mem_push(.goal, self.kid(s, e.n + k), self.kid(v, e.n + k), 0);
+        }
+        return true;
+    }
+
+    fn mem_cross(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        const e = self.get(s);
+        const ev = self.get(v);
+        if (ev.tag != .tuple or ev.n != e.n) return false;
+        assert(e.n > 0);
+        var k: u32 = e.n;
+        while (k > 0) {
+            k -= 1;
+            try self.mem_push(.goal, self.kid(s, k), self.kid(v, k), 0);
+        }
+        return true;
+    }
+
+    fn mem_seq(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        const e = self.get(s);
+        const ev = self.get(v);
+        assert(e.tag == .seq_set);
+        if (ev.tag != .tuple) return false;
+        var k: u32 = ev.n;
+        while (k > 0) {
+            k -= 1;
+            try self.mem_push(.goal, e.a, self.kid(v, k), 0);
+        }
+        return true;
+    }
+
+    fn mem_inf(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
+        assert(s != none);
+        const t = self.get(s).tag;
+        const ev = self.get(v);
+        assert(is_inf(t));
+        switch (t) {
+            .inf_nat => if (ev.tag == .int_v) return ev.i >= 0,
+            .inf_int, .inf_real => if (ev.tag == .int_v) return true,
+            .inf_string => if (ev.tag == .str_v) return true,
+            else => unreachable,
+        }
+        if (ev.tag == .model_v) return false;
+        self.msg_reset();
+        try self.msg_text("Attempted to check if the value:\n");
+        try self.msg_val(v);
+        try self.msg_text("\nis in ");
+        try self.msg_val(s);
+        try self.msg_text(".");
+        return error.EvalFailed;
+    }
+
+    // ---------------------------------------------------------------- fingerprints
+
+    const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K2: u64 = 0xD6E8_FEB8_6659_FD93;
+    const hash_seed: u64 = 0x243F_6A88_85A3_08D3;
+
+    pub fn mix_add(h: u64, x: u64) u64 {
+        assert(K1 != K2);
+        assert(K2 & 1 == 1);
+        const m: u128 = @as(u128, h ^ x) *% @as(u128, K2);
+        const lo: u64 = @truncate(m);
+        const hi: u64 = @truncate(m >> 64);
+        return (lo ^ hi) +% K1;
+    }
+
+    pub fn mix_finish(h0: u64) u64 {
+        assert(K2 & 1 == 1);
+        assert(hash_seed != 0);
+        var h = h0;
+        h ^= h >> 32;
+        h *%= K2;
+        h ^= h >> 32;
+        h *%= K2;
+        h ^= h >> 32;
+        return h;
+    }
+
+    fn str_hash(self: *ValuePool, s: StrId) Error!u64 {
+        assert(s != intern.invalid_id);
+        assert(s < self.strings.count());
+        if (self.str_hashes.items.len <= s) {
+            const old = self.str_hashes.items.len;
+            try self.str_hashes.resize(self.gpa, @as(usize, s) + 1);
+            @memset(self.str_hashes.items[old..], 0);
+        }
+        if (self.str_hashes.items[s] == 0) {
+            var h: u64 = 0xCBF2_9CE4_8422_2325;
+            for (self.strings.get(s)) |c| {
+                h ^= c;
+                h *%= 0x0100_0000_01B3;
+            }
+            self.str_hashes.items[s] = mix_finish(h) | 1;
+        }
+        return self.str_hashes.items[s];
+    }
+
+    /// The 64-bit content word of a value: equal values (`value_eq`) have equal words.
+    pub fn value_fp(self: *ValuePool, v: ValueId) Error!u64 {
+        try self.ensure(.deep, v);
+        const base = self.fp_stack.items.len;
+        defer self.fp_stack.shrinkRetainingCapacity(base);
+        try self.fp_stack.append(self.gpa, v);
+        while (self.fp_stack.items.len > base) {
+            const x = self.fp_stack.items[self.fp_stack.items.len - 1];
+            if (self.fp_cached(x) != 0) {
+                _ = self.fp_stack.pop();
+                continue;
+            }
+            const pushed = try self.fp_push_kids(x);
+            if (pushed) continue;
+            const w = try self.fp_compute(x);
+            assert(w != 0);
+            self.arena_of(x).fps.items[slot(x)] = w;
+            _ = self.fp_stack.pop();
+        }
+        const w = self.fp_cached(v);
+        assert(w != 0);
+        return w;
+    }
+
+    fn fp_cached(self: *const ValuePool, x: ValueId) u64 {
+        assert(x != none);
+        const ar = self.arena_of_const(x);
+        assert(slot(x) < ar.fps.items.len);
+        return ar.fps.items[slot(x)];
+    }
+
+    fn fp_target(self: *ValuePool, x: ValueId) Error!ValueId {
+        assert(x != none);
+        assert(self.consistent());
+        const e = self.get(x);
+        if (!is_set_tag(e.tag) or e.tag == .set_enum or e.tag == .interval) return x;
+        if (!e.fin) {
+            return self.fail_value(
+                "Attempted to compute the fingerprint of the non-enumerable set ",
+                x,
+                ".",
+            );
+        }
+        return self.enum_for_core(x);
+    }
+
+    fn fp_push_kids(self: *ValuePool, x: ValueId) Error!bool {
+        assert(x != none);
+        assert(self.consistent());
+        const t = try self.fp_target(x);
+        const e = self.get(t);
+        if (t != x) {
+            if (self.fp_cached(t) != 0) return false;
+            try self.fp_stack.append(self.gpa, t);
+            return true;
+        }
+        if (e.tag == .lazy_fcn or e.tag == .filter_set) return false;
+        if (!has_kids(e.tag)) return false;
+        const r = value_kid_range(e);
+        var pushed = false;
+        var k = r[0];
+        while (k < r[1]) : (k += 1) {
+            const c = self.kid(t, k);
+            if (self.fp_cached(c) == 0) {
+                try self.fp_stack.append(self.gpa, c);
+                pushed = true;
+            }
+        }
+        return pushed;
+    }
+
+    fn fp_compute(self: *ValuePool, x: ValueId) Error!u64 {
+        assert(x != none);
+        assert(self.consistent());
+        const t = try self.fp_target(x);
+        if (t != x) return self.fp_cached(t);
+        const e = self.get(x);
+        return switch (e.tag) {
+            .int_v => 1 ^ (@as(u64, @bitCast(e.i)) << 4),
+            .bool_v => if (e.i != 0) 3 else 2,
+            .str_v => std.math.rotl(u64, try self.str_hash(e.a), 5) ^ 4,
+            .model_v => std.math.rotl(u64, try self.str_hash(e.a), 11) ^ 9,
+            .tuple => self.fp_seq(x, 5, 0, e.n),
+            .set_enum => self.fp_seq(x, 7, 0, e.n),
+            .fcn => self.fp_seq(x, 8, 0, e.n * 2),
+            .record => self.fp_record(x),
+            .interval => self.fp_interval(x),
+            .undef => self.fail("Attempted to compute the fingerprint of an undefined value.", .{}),
+            else => self.fail(
+                "Attempted to fingerprint a non-value (operator or lazy function).",
+                .{},
+            ),
+        };
+    }
+
+    fn fp_seq(self: *ValuePool, x: ValueId, tag_word: u64, start: u32, count: u32) Error!u64 {
+        assert(x != none);
+        const e = self.get(x);
+        assert(start + count <= kid_slots(e));
+        var h = mix_add(hash_seed, tag_word ^ (@as(u64, e.n) << 4));
+        if (e.tag == .fcn) {
+            var k: u32 = 0;
+            while (k < e.n) : (k += 1) {
+                h = mix_add(h, self.fp_cached(self.kid(x, k)));
+                h = mix_add(h, self.fp_cached(self.kid(x, e.n + k)));
+            }
+        } else {
+            var k: u32 = start;
+            while (k < start + count) : (k += 1) h = mix_add(h, self.fp_cached(self.kid(x, k)));
+        }
+        return mix_finish(h) | 1;
+    }
+
+    fn fp_record(self: *ValuePool, x: ValueId) Error!u64 {
+        assert(x != none);
+        const e = self.get(x);
+        assert(e.tag == .record);
+        var h = mix_add(hash_seed, 6 ^ (@as(u64, e.n) << 4));
+        var k: u32 = 0;
+        while (k < e.n) : (k += 1) {
+            h = mix_add(h, try self.str_hash(self.kid(x, k)));
+            h = mix_add(h, self.fp_cached(self.kid(x, e.n + k)));
+        }
+        return mix_finish(h) | 1;
+    }
+
+    fn fp_interval(self: *ValuePool, x: ValueId) Error!u64 {
+        assert(x != none);
+        assert(self.consistent());
+        const lo = self.get(x).i;
+        const hi = self.interval_hi(x);
+        const n: i64 = @max(0, hi - lo + 1);
+        if (@as(u64, @intCast(n)) > interval_enum_max) {
+            return self.fail(
+                "Attempted to fingerprint the interval {d}..{d}; this is too large.",
+                .{ lo, hi },
+            );
+        }
+        var h = mix_add(hash_seed, 7 ^ (@as(u64, @intCast(n)) << 4));
+        var v = lo;
+        while (v <= hi) : (v += 1) h = mix_add(h, 1 ^ (@as(u64, @bitCast(v)) << 4));
+        return mix_finish(h) | 1;
+    }
+
+    // ---------------------------------------------------------------- printing
+
+    fn fmt_push(self: *ValuePool, kind: FmtKind, payload: u32) Error!void {
+        assert(self.consistent());
+        assert(@intFromEnum(kind) <= @intFromEnum(FmtKind.int));
+        try self.fmt_stack.append(self.gpa, @intFromEnum(kind));
+        try self.fmt_stack.append(self.gpa, payload);
+    }
+
+    fn fmt_tok(self: *ValuePool, t: Tok) Error!void {
+        assert(@intFromEnum(t) < tok_text.len);
+        assert(self.consistent());
+        return self.fmt_push(.tok, @intFromEnum(t));
+    }
+
+    /// Appends `v` in TLC's print format. Lazy sets print in their lazy form; a derived set
+    /// (\cup, \cap, \, UNION) prints its elements when they have been enumerated already.
+    pub fn format_value(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
+        assert(v != none);
+        const base = self.fmt_stack.items.len;
+        defer self.fmt_stack.shrinkRetainingCapacity(base);
+        try self.fmt_push(.val, v);
+        while (self.fmt_stack.items.len > base) {
+            const len = self.fmt_stack.items.len;
+            const kind: FmtKind = @enumFromInt(self.fmt_stack.items[len - 2]);
+            const p = self.fmt_stack.items[len - 1];
+            self.fmt_stack.shrinkRetainingCapacity(len - 2);
+            switch (kind) {
+                .tok => try out.appendSlice(self.gpa, tok_text[p]),
+                .field => try self.fmt_field(p, out),
+                .int => try out.print(self.gpa, "{d}", .{p}),
+                .val => try self.fmt_value_step(p, out),
+            }
+        }
+        assert(self.fmt_stack.items.len == base);
+    }
+
+    fn fmt_field(self: *ValuePool, s: StrId, out: *std.ArrayList(u8)) Error!void {
+        assert(s != intern.invalid_id);
+        const text = self.strings.get(s);
+        assert(text.len <= std.math.maxInt(u32));
+        if (is_ident(text)) return out.appendSlice(self.gpa, text);
+        try fmt_string(self.gpa, text, out);
+    }
+
+    pub fn is_ident(s: []const u8) bool {
+        assert(s.len <= std.math.maxInt(u32));
+        assert(s.len <= std.math.maxInt(u32));
+        var alpha = false;
+        for (s) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+            if (std.ascii.isAlphabetic(c)) alpha = true;
+        }
+        return alpha;
+    }
+
+    pub fn fmt_string(gpa: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) Error!void {
+        assert(out.items.len <= out.capacity);
+        assert(s.len <= std.math.maxInt(u32));
+        try out.append(gpa, '"');
+        for (s) |c| {
+            switch (c) {
+                '\\' => try out.appendSlice(gpa, "\\\\"),
+                '"' => try out.appendSlice(gpa, "\\\""),
+                '\n' => try out.appendSlice(gpa, "\\n"),
+                '\t' => try out.appendSlice(gpa, "\\t"),
+                '\r' => try out.appendSlice(gpa, "\\r"),
+                0x0c => try out.appendSlice(gpa, "\\f"),
+                else => try out.append(gpa, c),
+            }
+        }
+        try out.append(gpa, '"');
+    }
+
+    /// Pushes the kids of `x` from `start` (count of them) separated by `sep`, last first.
+    fn fmt_push_list(self: *ValuePool, x: ValueId, start: u32, count: u32, sep: Tok) Error!void {
+        assert(x != none);
+        assert(count <= std.math.maxInt(u32));
+        var k: u32 = count;
+        while (k > 0) {
+            k -= 1;
+            try self.fmt_push(.val, self.kid(x, start + k));
+            if (k > 0) try self.fmt_tok(sep);
+        }
+    }
+
+    fn fmt_value_step(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
+        assert(v != none);
+        assert(out.items.len <= out.capacity);
+        const e = self.get(v);
+        const gpa = self.gpa;
+        switch (e.tag) {
+            .undef => try out.appendSlice(gpa, "<undefined>"),
+            .int_v => try out.print(gpa, "{d}", .{e.i}),
+            .bool_v => try out.appendSlice(gpa, if (e.i != 0) "TRUE" else "FALSE"),
+            .str_v => try fmt_string(gpa, self.strings.get(e.a), out),
+            .model_v => try out.appendSlice(gpa, self.strings.get(e.a)),
+            .tuple => {
+                try self.fmt_tok(.rtup);
+                try self.fmt_push_list(v, 0, e.n, .comma);
+                try self.fmt_tok(.ltup);
+            },
+            .record => try self.fmt_record(v),
+            .fcn => try self.fmt_fcn(v),
+            .lazy_fcn => try out.appendSlice(gpa, "<lazy function>"),
+            else => try self.fmt_set(v, out),
+        }
+    }
+
+    fn fmt_record(self: *ValuePool, v: ValueId) Error!void {
+        assert(v != none);
+        const e = self.get(v);
+        assert(e.tag == .record);
+        try self.fmt_tok(.rbrack);
+        var k: u32 = e.n;
+        while (k > 0) {
+            k -= 1;
+            try self.fmt_push(.val, self.kid(v, e.n + k));
+            try self.fmt_tok(.maps);
+            try self.fmt_push(.field, self.kid(v, k));
+            if (k > 0) try self.fmt_tok(.comma);
+        }
+        try self.fmt_tok(.lbrack);
+    }
+
+    fn fmt_fcn(self: *ValuePool, v: ValueId) Error!void {
+        assert(v != none);
+        const e = self.get(v);
+        assert(e.tag == .fcn);
+        try self.fmt_tok(.rparen);
+        var k: u32 = e.n;
+        while (k > 0) {
+            k -= 1;
+            try self.fmt_push(.val, self.kid(v, e.n + k));
+            try self.fmt_tok(.colon_gt);
+            try self.fmt_push(.val, self.kid(v, k));
+            if (k > 0) try self.fmt_tok(.atat);
+        }
+        try self.fmt_tok(.lparen);
+    }
+
+    fn fmt_set(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
+        assert(v != none);
+        const e = self.get(v);
+        assert(is_set_tag(e.tag));
+        const gpa = self.gpa;
+        switch (e.tag) {
+            .set_enum => try self.fmt_enum(v),
+            .interval => try out.print(gpa, "{d}..{d}", .{ e.i, self.interval_hi(v) }),
+            .subset => {
+                try self.fmt_push(.val, e.a);
+                try self.fmt_tok(.subset_kw);
+            },
+            .fcn_set => {
+                try self.fmt_tok(.rbrack);
+                try self.fmt_push(.val, e.b);
+                try self.fmt_tok(.arrow);
+                try self.fmt_push(.val, e.a);
+                try self.fmt_tok(.lbrack);
+            },
+            .rec_set => try self.fmt_rec_set(v),
+            .cross => {
+                try self.fmt_tok(.rparen);
+                try self.fmt_push_list(v, 0, e.n, .times);
+                try self.fmt_tok(.lparen);
+            },
+            .seq_set => {
+                try self.fmt_tok(.rparen);
+                try self.fmt_push(.val, e.a);
+                try self.fmt_tok(.seq_kw);
+            },
+            .k_subset => try self.fmt_k_subset(v, out),
+            .inf_nat => try out.appendSlice(gpa, "Nat"),
+            .inf_int => try out.appendSlice(gpa, "Int"),
+            .inf_real => try out.appendSlice(gpa, "Real"),
+            .inf_string => try out.appendSlice(gpa, "STRING"),
+            .any_set => try out.appendSlice(gpa, "Any"),
+            else => try self.fmt_derived(v),
+        }
+    }
+
+    fn fmt_enum(self: *ValuePool, v: ValueId) Error!void {
+        assert(v != none);
+        const e = self.get(v);
+        assert(e.tag == .set_enum);
+        try self.fmt_tok(.rbrace);
+        try self.fmt_push_list(v, 0, e.n, .comma);
+        try self.fmt_tok(.lbrace);
+    }
+
+    fn fmt_rec_set(self: *ValuePool, v: ValueId) Error!void {
+        assert(v != none);
+        const e = self.get(v);
+        assert(e.tag == .rec_set);
+        try self.fmt_tok(.rbrack);
+        var k: u32 = e.n;
+        while (k > 0) {
+            k -= 1;
+            try self.fmt_push(.val, self.kid(v, e.n + k));
+            try self.fmt_tok(.colon);
+            try self.fmt_push(.field, self.kid(v, k));
+            if (k > 0) try self.fmt_tok(.comma);
+        }
+        try self.fmt_tok(.lbrack);
+    }
+
+    fn fmt_k_subset(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
+        assert(v != none);
+        const e = self.get(v);
+        assert(e.tag == .k_subset);
+        if (e.b == 0) return out.appendSlice(self.gpa, "{{}}");
+        try self.fmt_tok(.rparen);
+        try self.fmt_push(.val, e.a);
+        try self.fmt_tok(.comma);
+        try self.fmt_push(.int, e.b);
+        try self.fmt_tok(.ksubset_kw);
+    }
+
+    fn fmt_derived(self: *ValuePool, v: ValueId) Error!void {
+        assert(v != none);
+        const e = self.get(v);
+        assert(is_derived(e.tag));
+        const c = self.cached_enum(v);
+        if (c != none) return self.fmt_enum(c);
+        switch (e.tag) {
+            .cup, .cap, .diff => {
+                const t: Tok = switch (e.tag) {
+                    .cup => .cup_kw,
+                    .cap => .cap_kw,
+                    else => .diff_kw,
+                };
+                try self.fmt_push(.val, e.b);
+                try self.fmt_tok(t);
+                try self.fmt_push(.val, e.a);
+            },
+            .union_set => {
+                try self.fmt_tok(.rbrace);
+                try self.fmt_push_list(v, 0, e.n, .comma);
+                try self.fmt_tok(.lbrace);
+                try self.fmt_tok(.union_kw);
+            },
+            else => {
+                try self.fmt_tok(.rbrace);
+                try self.fmt_push(.val, e.a);
+                try self.fmt_tok(.filter_kw);
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------- promotion
+
+    /// Copies a scratch value (and everything it refers to) into the permanent arena, sharing
+    /// structurally equal permanent values. Derived lazy sets are stored as their enumeration.
+    /// Lazy functions and filtered sets cannot be stored.
+    pub fn promote(self: *ValuePool, v: ValueId) Error!ValueId {
+        assert(v != none);
+        if (!is_scratch(v)) return v;
+        self.pro_map.clearRetainingCapacity();
+        const base = self.pro_stack.items.len;
+        defer self.pro_stack.shrinkRetainingCapacity(base);
+        try self.pro_stack.append(self.gpa, v);
+        while (self.pro_stack.items.len > base) {
+            const x = self.pro_stack.items[self.pro_stack.items.len - 1];
+            if (!is_scratch(x) or self.pro_map.contains(x)) {
+                _ = self.pro_stack.pop();
+                continue;
+            }
+            const src = try self.promote_source(x);
+            if (try self.promote_push_kids(src)) continue;
+            const p = try self.promote_build(x, src);
+            assert(!is_scratch(p));
+            try self.pro_map.put(self.gpa, x, p);
+            _ = self.pro_stack.pop();
+        }
+        return self.promoted(v);
+    }
+
+    fn promoted(self: *const ValuePool, x: ValueId) ValueId {
+        assert(x != none);
+        if (!is_scratch(x)) return x;
+        const p = self.pro_map.get(x) orelse unreachable;
+        assert(!is_scratch(p));
+        return p;
+    }
+
+    fn promote_source(self: *ValuePool, x: ValueId) Error!ValueId {
+        assert(x != none);
+        assert(self.consistent());
+        const e = self.get(x);
+        if (e.tag == .lazy_fcn or e.tag == .filter_set) {
+            return self.fail(
+                "Attempted to fingerprint a non-value (operator or lazy function).",
+                .{},
+            );
+        }
+        if (is_derived(e.tag) and e.fin) return self.elems(x);
+        return x;
+    }
+
+    fn promote_children(self: *ValuePool, src: ValueId, list: *std.ArrayList(u32)) Error!void {
+        assert(src != none);
+        const e = self.get(src);
+        list.clearRetainingCapacity();
+        if (has_kids(e.tag)) {
+            const r = value_kid_range(e);
+            var k = r[0];
+            while (k < r[1]) : (k += 1) try list.append(self.gpa, self.kid(src, k));
+            return;
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset => try list.append(self.gpa, e.a),
+            .fcn_set, .cup, .cap, .diff => try list.appendSlice(self.gpa, &.{ e.a, e.b }),
+            else => {},
+        }
+        assert(list.items.len <= 2);
+    }
+
+    fn promote_push_kids(self: *ValuePool, src: ValueId) Error!bool {
+        assert(src != none);
+        assert(self.consistent());
+        var kids: std.ArrayList(u32) = .empty;
+        defer kids.deinit(self.gpa);
+        try self.promote_children(src, &kids);
+        var pushed = false;
+        for (kids.items) |c| {
+            if (is_scratch(c) and !self.pro_map.contains(c)) {
+                try self.pro_stack.append(self.gpa, c);
+                pushed = true;
+            }
+        }
+        return pushed;
+    }
+
+    fn promote_build(self: *ValuePool, x: ValueId, src: ValueId) Error!ValueId {
+        assert(x != none);
+        assert(src != none);
+        if (!is_scratch(src)) return src;
+        var e = self.get(src);
+        var kids: std.ArrayList(u32) = .empty;
+        defer kids.deinit(self.gpa);
+        if (has_kids(e.tag)) {
+            var k: u32 = 0;
+            while (k < kid_slots(e)) : (k += 1) try kids.append(self.gpa, self.kid(src, k));
+            const r = value_kid_range(e);
+            k = r[0];
+            while (k < r[1]) : (k += 1) kids.items[k] = self.promoted(kids.items[k]);
+        } else switch (e.tag) {
+            .subset, .seq_set, .k_subset => e.a = self.promoted(e.a),
+            .fcn_set, .cup, .cap, .diff => {
+                e.a = self.promoted(e.a);
+                e.b = self.promoted(e.b);
+            },
+            else => {},
+        }
+        self.promoted_flags(&e, kids.items);
+        const h = self.struct_hash(e, kids.items);
+        if (self.intern_find(h, e, kids.items)) |found| return found;
+        const fp = if (self.fp_cached(src) != 0) self.fp_cached(src) else self.fp_cached(x);
+        const id = try self.alloc(.perm, e, kids.items);
+        self.arenas[0].fps.items[slot(id)] = fp;
+        try self.intern_insert(h, id);
+        return id;
+    }
+
+    /// A permanent copy has no cached enumerations: lazy sets start shallow again.
+    fn promoted_flags(self: *const ValuePool, e: *Entry, kids: []const u32) void {
+        assert(kids.len <= std.math.maxInt(u32));
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        if (is_set_tag(e.tag) and e.tag != .set_enum) {
+            e.deep = !e.fin and (e.tag == .inf_nat or e.tag == .any_set);
+            e.prep = false;
+            return;
+        }
+        if (has_kids(e.tag)) {
+            const r = value_kid_range(e.*);
+            e.deep = self.all_deep(kids[r[0]..r[1]]);
+            e.prep = true;
+        }
+    }
+
+    fn struct_hash(self: *const ValuePool, e: Entry, kids: []const u32) u64 {
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(self.buckets.items.len > 0);
+        var h = mix_add(hash_seed, @intFromEnum(e.tag));
+        h = mix_add(h, e.n);
+        if (!has_kids(e.tag)) h = mix_add(h, e.a);
+        h = mix_add(h, e.b);
+        h = mix_add(h, @bitCast(e.i));
+        for (kids) |k| h = mix_add(h, k);
+        return mix_finish(h);
+    }
+
+    fn same_struct(self: *const ValuePool, id: ValueId, e: Entry, kids: []const u32) bool {
+        assert(id != none);
+        const f = self.get(id);
+        if (f.tag != e.tag or f.n != e.n or f.b != e.b or f.i != e.i) return false;
+        if (!has_kids(e.tag)) return f.a == e.a;
+        assert(kids.len == kid_slots(f));
+        var k: u32 = 0;
+        while (k < kids.len) : (k += 1) {
+            if (self.kid(id, k) != kids[k]) return false;
+        }
+        return true;
+    }
+
+    fn intern_find(self: *const ValuePool, h: u64, e: Entry, kids: []const u32) ?ValueId {
+        assert(@intFromEnum(e.tag) <= @intFromEnum(Tag.lazy_fcn));
+        assert(kids.len <= std.math.maxInt(u32));
+        const mask: u64 = self.buckets.items.len - 1;
+        var i: u64 = h & mask;
+        var probes: u64 = 0;
+        while (probes <= mask) : (probes += 1) {
+            const c = self.buckets.items[@intCast(i)];
+            if (c == none) return null;
+            if (self.same_struct(c, e, kids)) return c;
+            i = (i + 1) & mask;
+        }
+        return null;
+    }
+
+    fn intern_insert(self: *ValuePool, h: u64, id: ValueId) Error!void {
+        assert(id != none);
+        assert(!is_scratch(id));
+        if ((self.bucket_used + 1) * 2 >= self.buckets.items.len) try self.intern_grow();
+        const mask: u64 = self.buckets.items.len - 1;
+        var i: u64 = h & mask;
+        while (self.buckets.items[@intCast(i)] != none) i = (i + 1) & mask;
+        self.buckets.items[@intCast(i)] = id;
+        self.bucket_used += 1;
+    }
+
+    fn intern_grow(self: *ValuePool) Error!void {
+        assert(self.consistent());
+        var old: std.ArrayList(u32) = .empty;
+        defer old.deinit(self.gpa);
+        try old.appendSlice(self.gpa, self.buckets.items);
+        const cap = self.buckets.items.len * 2;
+        assert(std.math.isPowerOfTwo(cap));
+        try self.buckets.resize(self.gpa, cap);
+        @memset(self.buckets.items, none);
+        const mask: u64 = cap - 1;
+        for (old.items) |id| {
+            if (id == none) continue;
+            const e = self.get(id);
+            var kids: std.ArrayList(u32) = .empty;
+            defer kids.deinit(self.gpa);
+            if (has_kids(e.tag)) {
+                var k: u32 = 0;
+                while (k < kid_slots(e)) : (k += 1) try kids.append(self.gpa, self.kid(id, k));
+            }
+            var i: u64 = self.struct_hash(e, kids.items) & mask;
+            while (self.buckets.items[@intCast(i)] != none) i = (i + 1) & mask;
+            self.buckets.items[@intCast(i)] = id;
+        }
+    }
+};
+
+fn insertion_sort_by_key(order: []u32, keys: []const u32) void {
+    assert(order.len <= std.math.maxInt(u32));
+    assert(order.len == keys.len);
+    var i: usize = 1;
+    while (i < order.len) : (i += 1) {
+        const x = order[i];
+        var j = i;
+        while (j > 0 and keys[order[j - 1]] > keys[x]) : (j -= 1) order[j] = order[j - 1];
+        order[j] = x;
+    }
+}
+
+pub fn sat_mul(a: i64, b: i64) i64 {
+    assert(a >= 0);
+    assert(b >= 0);
+    return std.math.mul(i64, a, b) catch std.math.maxInt(i64);
+}
+
+pub fn sat_pow(base: i64, exp: i64) i64 {
+    assert(base >= 0);
+    assert(exp >= 0);
+    var r: i64 = 1;
+    var k: i64 = 0;
+    while (k < exp) : (k += 1) {
+        r = sat_mul(r, base);
+        if (r == std.math.maxInt(i64) or r == 0) return r;
+    }
+    return r;
+}
+
+/// n choose k through the short side of Pascal's triangle (saturating).
+pub fn binomial(n: i64, k0: u32) i64 {
+    assert(n >= 0);
+    const k: i64 = @min(@as(i64, k0), n - @as(i64, k0));
+    if (k < 0) return 0;
+    var c: i128 = 1;
+    var i: i64 = 0;
+    while (i < k) : (i += 1) {
+        c = @divTrunc(c * (n - i), i + 1);
+        if (c > std.math.maxInt(i64)) return std.math.maxInt(i64);
+    }
+    assert(c >= 0);
+    return @intCast(c);
+}
+
+// ==================================================================== tests
+
+const testing = std.testing;
+
+const TestPools = struct {
+    strings: intern.StringPool,
+    pool: ValuePool,
+
+    fn init(self: *TestPools) !void {
+        assert(@intFromPtr(self) != 0);
+        assert(@intFromPtr(self) != 0);
+        try self.strings.init_in_place(testing.allocator);
+        try self.pool.init_in_place(testing.allocator, &self.strings);
+    }
+
+    fn deinit(self: *TestPools) void {
+        assert(self.pool.consistent());
+        assert(@intFromPtr(self) != 0);
+        self.pool.deinit();
+        self.strings.deinit(testing.allocator);
+    }
+
+    fn str(self: *TestPools, s: []const u8) !ValueId {
+        assert(@intFromPtr(self) != 0);
+        assert(s.len <= std.math.maxInt(u32));
+        return self.pool.mk_str_text(s);
+    }
+
+    fn text(self: *TestPools, v: ValueId) ![]u8 {
+        assert(@intFromPtr(self) != 0);
+        assert(v != none);
+        var out: std.ArrayList(u8) = .empty;
+        try self.pool.format_value(v, &out);
+        return out.toOwnedSlice(testing.allocator);
+    }
+
+    fn expect_text(self: *TestPools, v: ValueId, want: []const u8) !void {
+        assert(v != none);
+        assert(want.len <= std.math.maxInt(u32));
+        const got = try self.text(v);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+};
+
+fn ints(p: *ValuePool, xs: []const i64, buf: []ValueId) ![]ValueId {
+    assert(p.consistent());
+    assert(xs.len <= std.math.maxInt(u32));
+    for (xs, 0..) |x, k| buf[k] = try p.mk_int(x);
+    return buf[0..xs.len];
+}
+
+test "sets are sorted and deduplicated; functions canonicalize" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    var buf: [8]ValueId = undefined;
+    const s = try p.mk_set(try ints(p, &.{ 3, 1, 2, 3, 1 }, &buf));
+    try t.expect_text(s, "{1, 2, 3}");
+    var dom: [3]ValueId = undefined;
+    var vals: [3]ValueId = undefined;
+    _ = try ints(p, &.{ 1, 2, 3 }, &dom);
+    _ = try ints(p, &.{ 7, 8, 9 }, &vals);
+    const f = try p.mk_fcn_sorted(.scratch, &dom, &vals);
+    try testing.expectEqual(Tag.tuple, p.tag(f));
+    try t.expect_text(f, "<<7, 8, 9>>");
+    const a = try t.str("a");
+    const b = try t.str("b");
+    const r = try p.mk_fcn_pairs(&.{ b, a }, &.{ vals[0], vals[1] });
+    try testing.expectEqual(Tag.record, p.tag(r));
+    try t.expect_text(r, "[a |-> 8, b |-> 7]");
+    const g = try p.mk_fcn_pairs(
+        &.{ try p.mk_int(5), dom[1], dom[1] },
+        &.{ vals[0], vals[1], vals[2] },
+    );
+    try testing.expectEqual(Tag.fcn, p.tag(g));
+    try t.expect_text(g, "(2 :> 8 @@ 5 :> 7)");
+    try testing.expectError(
+        error.EvalFailed,
+        p.mk_fcn_pairs(&.{ dom[1], a }, &.{ vals[0], vals[1] }),
+    );
+    const empty = try p.mk_fcn_sorted(.scratch, &.{}, &.{});
+    try testing.expectEqual(p.empty_tuple, empty);
+}
+
+test "TLC order: sizes first, model values smallest, incomparable kinds fail" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    var buf: [4]ValueId = undefined;
+    const one = try p.mk_set(try ints(p, &.{5}, &buf));
+    const two = try p.mk_set(try ints(p, &.{ 1, 2 }, &buf));
+    try testing.expectEqual(std.math.Order.lt, try p.value_cmp(one, two));
+    const m = try p.mk_model(try t.strings.intern(testing.allocator, "m1"));
+    try testing.expectEqual(std.math.Order.lt, try p.value_cmp(m, try p.mk_int(0)));
+    const x = try p.mk_int(1);
+    const s = try t.str("s");
+    try testing.expectError(error.EvalFailed, p.value_cmp(x, s));
+    try testing.expect(
+        std.mem.indexOf(u8, p.error_text(), "Attempted to compare the integer 1") != null,
+    );
+    try testing.expectError(error.EvalFailed, p.value_eq(x, s));
+    try testing.expect(!try p.value_eq(m, x));
+    const big = try p.check_int(tlc_int_max, "{d}+1", .{tlc_int_max});
+    try testing.expectEqual(tlc_int_max, p.int_of(big));
+    try testing.expectError(error.EvalFailed, p.check_int(tlc_int_max + 1, "x", .{}));
+}
+
+test "lazy sets: intervals, SUBSET, function sets, products, membership" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    var buf: [4]ValueId = undefined;
+    const iv = try p.mk_interval(1, 3);
+    const en = try p.mk_set(try ints(p, &.{ 3, 2, 1 }, &buf));
+    try testing.expect(try p.value_eq(iv, en));
+    try testing.expectEqual(try p.value_fp(iv), try p.value_fp(en));
+    try t.expect_text(iv, "1..3");
+    const ps = try p.mk_subset(try p.mk_interval(1, 2));
+    try testing.expectEqual(@as(i64, 4), try p.set_size(ps));
+    try t.expect_text(try p.elems(ps), "{{}, {1}, {2}, {1, 2}}");
+    const bools = try p.mk_set(&.{ p.mk_bool(true), p.mk_bool(false) });
+    const fs = try p.mk_fcn_set(try p.mk_interval(1, 2), bools);
+    try t.expect_text(
+        try p.elems(fs),
+        "{<<FALSE, FALSE>>, <<FALSE, TRUE>>, <<TRUE, FALSE>>, <<TRUE, TRUE>>}",
+    );
+    const pair = try p.mk_tuple(&.{ p.mk_bool(true), p.mk_bool(false) });
+    try testing.expect(try p.contains(fs, pair));
+    try testing.expect(!try p.contains(fs, try p.mk_tuple(&.{p.mk_bool(true)})));
+    const cr = try p.mk_cross(&.{ try p.mk_interval(1, 2), bools });
+    try testing.expectEqual(@as(i64, 4), try p.set_size(cr));
+    try testing.expect(try p.contains(cr, try p.mk_tuple(&.{ try p.mk_int(1), p.mk_bool(false) })));
+    const nat = try p.mk_inf(.inf_nat);
+    try testing.expect(try p.contains(nat, try p.mk_int(7)));
+    try testing.expect(!try p.contains(nat, try p.mk_int(-7)));
+    try testing.expectError(error.EvalFailed, p.elems(nat));
+    const seq = try p.mk_seq_set(nat);
+    try testing.expectError(error.EvalFailed, p.contains(seq, pair));
+    try testing.expect(!try p.contains(seq, try p.mk_tuple(&.{try p.mk_int(-2)})));
+    try testing.expect(try p.contains(seq, try p.mk_tuple(&.{buf[0]})));
+}
+
+test "derived sets: cup, cap, diff, UNION stay lazy over infinite operands" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    var buf: [4]ValueId = undefined;
+    const nat = try p.mk_inf(.inf_nat);
+    const small = try p.mk_set(try ints(p, &.{ -1, 2 }, &buf));
+    const cup = try p.mk_binary_set(.cup, nat, small);
+    try testing.expect(!p.enumerable(cup));
+    try testing.expect(try p.contains(cup, try p.mk_int(-1)));
+    try testing.expect(try p.contains(cup, try p.mk_int(9)));
+    try testing.expect(!try p.contains(cup, try p.mk_int(-5)));
+    const cap = try p.mk_binary_set(.cap, nat, small);
+    try t.expect_text(try p.elems(cap), "{2}");
+    const diff = try p.mk_binary_set(.diff, small, nat);
+    try testing.expect(try p.contains(diff, try p.mk_int(-1)));
+    try testing.expect(!try p.contains(diff, try p.mk_int(2)));
+    try t.expect_text(try p.elems(diff), "{-1}");
+    const u = try p.mk_union_set(&.{ small, try p.mk_interval(2, 3) });
+    try t.expect_text(try p.elems(u), "{-1, 2, 3}");
+    const ksub = try p.mk_k_subset(0, nat);
+    try t.expect_text(try p.elems(ksub), "{{}}");
+}
+
+test "promotion hash-conses and survives a scratch reset" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const a = try t.str("a");
+    const big = try p.mk_int(5000);
+    const r1 = try p.mk_record(&.{p.str_of(a)}, &.{big});
+    const tup = try p.mk_tuple(&.{ r1, try p.mk_set(&.{big}) });
+    const fp = try p.value_fp(tup);
+    const k1 = try p.promote(tup);
+    const k2 = try p.promote(try p.mk_tuple(&.{ r1, try p.mk_set(&.{big}) }));
+    try testing.expectEqual(k1, k2);
+    try testing.expect(!ValuePool.is_scratch(k1));
+    p.reset_scratch();
+    try testing.expectEqual(@as(u32, 0), p.scratch_count());
+    try testing.expectEqual(fp, try p.value_fp(k1));
+    try t.expect_text(k1, "<<[a |-> 5000], {5000}>>");
+    const ksub = try p.mk_k_subset(2, try p.mk_inf(.inf_nat));
+    try testing.expect(!p.enumerable(ksub));
+}
+
+test "deep nesting is handled without recursion" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    var v = try p.mk_int(0);
+    var w = try p.mk_int(0);
+    var k: u32 = 0;
+    while (k < 20_000) : (k += 1) {
+        v = try p.mk_tuple(&.{v});
+        w = try p.mk_tuple(&.{w});
+    }
+    try testing.expect(try p.value_eq(v, w));
+    try testing.expectEqual(std.math.Order.eq, try p.value_cmp(v, w));
+    try testing.expectEqual(try p.value_fp(v), try p.value_fp(w));
+    const kept = try p.promote(v);
+    try testing.expectEqual(try p.value_fp(v), try p.value_fp(kept));
 }

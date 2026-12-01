@@ -1,8 +1,2219 @@
+//! Native implementations of the TLA+ standard modules (Naturals, Integers, Reals, Sequences,
+//! FiniteSets, TLC, Bags) and of the core community modules (FiniteSetsExt, SequencesExt,
+//! Functions, Folds, Bitwise).
+//!
+//! Builtins that take operator arguments (SelectSeq, FoldSet, SortSeq, ...) never call back into
+//! the evaluator. They are written as small coroutines (`ho_step`): each step either asks the
+//! evaluator to apply one of the operator arguments to some values, or returns the result. The
+//! evaluator drives them from its explicit frame stack, so no call chain ever recurses.
 const std = @import("std");
 const assert = std.debug.assert;
+const ast = @import("ast.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
-pub fn placeholder(x: u32) u32 {
-    assert(x < std.math.maxInt(u32));
-    assert(x + 1 > x);
-    return x + 1;
+const ValuePool = value.ValuePool;
+const ValueId = value.ValueId;
+const Error = value.Error;
+const none = value.none;
+const StrId = intern.StrId;
+
+pub const Fn = enum(u16) {
+    // constants
+    nat,
+    int_set,
+    real_set,
+    boolean_set,
+    string_set,
+    any_set,
+    empty_bag,
+    infinity,
+    // operators that are also written as symbols
+    plus,
+    minus,
+    times,
+    lt,
+    le,
+    gt,
+    ge,
+    div_floor,
+    div_real,
+    mod_op,
+    pow_op,
+    dot_dot,
+    uminus,
+    cup,
+    cap,
+    set_minus,
+    concat,
+    colon_gt,
+    at_at,
+    // Sequences
+    seq,
+    len,
+    append,
+    head,
+    tail,
+    sub_seq,
+    select_seq,
+    // FiniteSets
+    is_finite_set,
+    cardinality,
+    // TLC
+    print,
+    print_t,
+    assert_op,
+    java_time,
+    tlc_get,
+    tlc_set,
+    permutations,
+    sort_seq,
+    random_element,
+    to_string,
+    tlc_eval,
+    assert_eq,
+    // Bags
+    is_a_bag,
+    bag_to_set,
+    set_to_bag,
+    bag_in,
+    bag_plus,
+    bag_minus,
+    bag_union,
+    sq_subseteq,
+    sub_bag,
+    bag_of_all,
+    bag_cardinality,
+    copies_in,
+    // FiniteSetsExt
+    fold_set,
+    quantify,
+    sum_set,
+    product_set,
+    max,
+    min,
+    k_subset,
+    // Functions
+    range,
+    is_injective,
+    anti_function,
+    restrict,
+    restrict_domain,
+    restrict_values,
+    fold_function,
+    fold_function_on_set,
+    // Folds
+    map_then_fold_set,
+    // SequencesExt
+    fold_seq,
+    fold_left,
+    fold_right,
+    to_set,
+    reverse,
+    cons,
+    front,
+    last,
+    is_prefix,
+    is_suffix,
+    contains,
+    set_to_seq,
+    remove_first,
+    insert_at,
+    remove_at,
+    replace_at,
+    select_in_seq,
+    select_last_in_seq,
+    set_to_sort_seq,
+    // Bitwise
+    bit_and,
+    bit_or,
+    bit_xor,
+    bit_not,
+    shift_r,
+};
+
+pub const Kind = enum(u8) {
+    /// zero-arity value (Nat, BOOLEAN, ...)
+    constant,
+    /// all arguments are values; the result depends only on them
+    pure,
+    /// reads or writes evaluator state (Print, TLCGet, RandomElement, ...)
+    impure,
+    /// takes operator arguments: run through `ho_step`
+    higher_order,
+};
+
+pub const Info = struct {
+    id: Fn,
+    arity: u8,
+    /// bit k set: parameter k is an operator
+    ops: u8,
+    kind: Kind,
+};
+
+const Entry = struct { name: []const u8, info: Info };
+
+fn e(name: []const u8, id: Fn, arity: u8, ops: u8, kind: Kind) Entry {
+    assert(name.len <= std.math.maxInt(u32));
+    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    return .{ .name = name, .info = .{ .id = id, .arity = arity, .ops = ops, .kind = kind } };
+}
+
+/// Every builtin with the names TLA+ source can use for it.
+pub const table = [_]Entry{
+    e("Nat", .nat, 0, 0, .constant),
+    e("Int", .int_set, 0, 0, .constant),
+    e("Real", .real_set, 0, 0, .constant),
+    e("BOOLEAN", .boolean_set, 0, 0, .constant),
+    e("STRING", .string_set, 0, 0, .constant),
+    e("Any", .any_set, 0, 0, .constant),
+    e("EmptyBag", .empty_bag, 0, 0, .constant),
+    e("Infinity", .infinity, 0, 0, .constant),
+    e("+", .plus, 2, 0, .pure),
+    e("-", .minus, 2, 0, .pure),
+    e("*", .times, 2, 0, .pure),
+    e("<", .lt, 2, 0, .pure),
+    e("<=", .le, 2, 0, .pure),
+    e("=<", .le, 2, 0, .pure),
+    e("\\leq", .le, 2, 0, .pure),
+    e(">", .gt, 2, 0, .pure),
+    e(">=", .ge, 2, 0, .pure),
+    e("\\geq", .ge, 2, 0, .pure),
+    e("\\div", .div_floor, 2, 0, .pure),
+    e("/", .div_real, 2, 0, .pure),
+    e("%", .mod_op, 2, 0, .pure),
+    e("^", .pow_op, 2, 0, .pure),
+    e("..", .dot_dot, 2, 0, .pure),
+    e("-.", .uminus, 1, 0, .pure),
+    e("\\cup", .cup, 2, 0, .pure),
+    e("\\union", .cup, 2, 0, .pure),
+    e("\\cap", .cap, 2, 0, .pure),
+    e("\\intersect", .cap, 2, 0, .pure),
+    e("\\", .set_minus, 2, 0, .pure),
+    e("\\o", .concat, 2, 0, .pure),
+    e("\\circ", .concat, 2, 0, .pure),
+    e(":>", .colon_gt, 2, 0, .pure),
+    e("@@", .at_at, 2, 0, .pure),
+    e("Seq", .seq, 1, 0, .pure),
+    e("Len", .len, 1, 0, .pure),
+    e("Append", .append, 2, 0, .pure),
+    e("Head", .head, 1, 0, .pure),
+    e("Tail", .tail, 1, 0, .pure),
+    e("SubSeq", .sub_seq, 3, 0, .pure),
+    e("SelectSeq", .select_seq, 2, 0b10, .higher_order),
+    e("IsFiniteSet", .is_finite_set, 1, 0, .pure),
+    e("Cardinality", .cardinality, 1, 0, .pure),
+    e("Print", .print, 2, 0, .impure),
+    e("PrintT", .print_t, 1, 0, .impure),
+    e("Assert", .assert_op, 2, 0, .impure),
+    e("JavaTime", .java_time, 0, 0, .impure),
+    e("TLCGet", .tlc_get, 1, 0, .impure),
+    e("TLCSet", .tlc_set, 2, 0, .impure),
+    e("Permutations", .permutations, 1, 0, .pure),
+    e("SortSeq", .sort_seq, 2, 0b10, .higher_order),
+    e("RandomElement", .random_element, 1, 0, .impure),
+    e("ToString", .to_string, 1, 0, .pure),
+    e("TLCEval", .tlc_eval, 1, 0, .pure),
+    e("AssertEq", .assert_eq, 2, 0, .impure),
+    e("IsABag", .is_a_bag, 1, 0, .pure),
+    e("BagToSet", .bag_to_set, 1, 0, .pure),
+    e("SetToBag", .set_to_bag, 1, 0, .pure),
+    e("BagIn", .bag_in, 2, 0, .pure),
+    e("\\oplus", .bag_plus, 2, 0, .pure),
+    e("(+)", .bag_plus, 2, 0, .pure),
+    e("\\ominus", .bag_minus, 2, 0, .pure),
+    e("(-)", .bag_minus, 2, 0, .pure),
+    e("BagUnion", .bag_union, 1, 0, .pure),
+    e("\\sqsubseteq", .sq_subseteq, 2, 0, .pure),
+    e("SubBag", .sub_bag, 1, 0, .pure),
+    e("BagOfAll", .bag_of_all, 2, 0b01, .higher_order),
+    e("BagCardinality", .bag_cardinality, 1, 0, .pure),
+    e("CopiesIn", .copies_in, 2, 0, .pure),
+    e("FoldSet", .fold_set, 3, 0b001, .higher_order),
+    e("Quantify", .quantify, 2, 0b10, .higher_order),
+    e("SumSet", .sum_set, 1, 0, .pure),
+    e("ProductSet", .product_set, 1, 0, .pure),
+    e("Max", .max, 1, 0, .pure),
+    e("Min", .min, 1, 0, .pure),
+    e("kSubset", .k_subset, 2, 0, .pure),
+    e("Range", .range, 1, 0, .pure),
+    e("IsInjective", .is_injective, 1, 0, .pure),
+    e("AntiFunction", .anti_function, 1, 0, .pure),
+    e("Restrict", .restrict, 2, 0, .pure),
+    e("RestrictDomain", .restrict_domain, 2, 0b10, .higher_order),
+    e("RestrictValues", .restrict_values, 2, 0b10, .higher_order),
+    e("FoldFunction", .fold_function, 3, 0b001, .higher_order),
+    e("FoldFunctionOnSet", .fold_function_on_set, 4, 0b0001, .higher_order),
+    e("MapThenFoldSet", .map_then_fold_set, 5, 0b01101, .higher_order),
+    e("FoldSeq", .fold_seq, 3, 0b001, .higher_order),
+    e("FoldLeft", .fold_left, 3, 0b001, .higher_order),
+    e("FoldRight", .fold_right, 3, 0b001, .higher_order),
+    e("ToSet", .to_set, 1, 0, .pure),
+    e("Reverse", .reverse, 1, 0, .pure),
+    e("Cons", .cons, 2, 0, .pure),
+    e("Front", .front, 1, 0, .pure),
+    e("Last", .last, 1, 0, .pure),
+    e("IsPrefix", .is_prefix, 2, 0, .pure),
+    e("IsSuffix", .is_suffix, 2, 0, .pure),
+    e("Contains", .contains, 2, 0, .pure),
+    e("SetToSeq", .set_to_seq, 1, 0, .pure),
+    e("RemoveFirst", .remove_first, 2, 0, .pure),
+    e("InsertAt", .insert_at, 3, 0, .pure),
+    e("RemoveAt", .remove_at, 2, 0, .pure),
+    e("ReplaceAt", .replace_at, 3, 0, .pure),
+    e("SelectInSeq", .select_in_seq, 2, 0b10, .higher_order),
+    e("SelectLastInSeq", .select_last_in_seq, 2, 0b10, .higher_order),
+    e("SetToSortSeq", .set_to_sort_seq, 2, 0b10, .higher_order),
+    e("&", .bit_and, 2, 0, .pure),
+    e("|", .bit_or, 2, 0, .pure),
+    e("^^", .bit_xor, 2, 0, .pure),
+    e("Not", .bit_not, 1, 0, .pure),
+    e("shiftR", .shift_r, 2, 0, .pure),
+};
+
+comptime {
+    assert(table.len < 256);
+    for (table) |x| assert(x.info.arity <= 5);
+}
+
+pub fn find(name: []const u8) ?Info {
+    assert(table.len > 0);
+    assert(name.len <= std.math.maxInt(u32));
+    for (table) |x| {
+        if (std.mem.eql(u8, x.name, name)) return x.info;
+    }
+    return null;
+}
+
+/// Standard modules whose source is replaced entirely by the builtins above.
+pub const std_modules = [_][]const u8{
+    "Naturals", "Integers", "Reals",  "Sequences",     "FiniteSets",
+    "TLC",      "Bags",     "TLCExt", "Randomization",
+};
+
+/// Community modules whose operators listed above override their TLA+ definitions.
+pub const community_modules = [_][]const u8{
+    "FiniteSetsExt", "SequencesExt", "Functions", "Folds", "Bitwise",
+};
+
+/// Symbols SANY puts in the context for each standard module (used for TLC's variable order).
+pub fn std_symbol_count(name: []const u8) ?u32 {
+    assert(name.len <= std.math.maxInt(u32));
+    const names = [_][]const u8{
+        "Naturals", "Integers", "Reals",  "Sequences",     "FiniteSets",
+        "TLC",      "Bags",     "TLCExt", "Randomization",
+    };
+    const counts = [_]u32{ 12, 2, 3, 8, 2, 14, 12, 14, 4 };
+    comptime assert(names.len == counts.len);
+    for (names, counts) |n, c| {
+        if (std.mem.eql(u8, n, name)) return c;
+    }
+    return null;
+}
+
+pub fn is_std_module(name: []const u8) bool {
+    assert(std_modules.len == 9);
+    assert(name.len <= std.math.maxInt(u32));
+    for (std_modules) |m| {
+        if (std.mem.eql(u8, m, name)) return true;
+    }
+    return false;
+}
+
+pub fn is_community_module(name: []const u8) bool {
+    assert(community_modules.len == 5);
+    assert(name.len <= std.math.maxInt(u32));
+    for (community_modules) |m| {
+        if (std.mem.eql(u8, m, name)) return true;
+    }
+    return false;
+}
+
+// ==================================================================== context
+
+/// Search statistics that TLCGet reports; the model checker keeps them current.
+pub const Stats = struct {
+    level: i64 = 0,
+    distinct: i64 = 0,
+    generated: i64 = 0,
+    queue: i64 = 0,
+    diameter: i64 = 0,
+};
+
+/// Evaluator state the impure builtins read or write.
+pub const Ctx = struct {
+    gpa: std.mem.Allocator,
+    pool: *ValuePool,
+    print_log: std.ArrayList(u8) = .empty,
+    /// also write Print output to stderr
+    echo: bool = false,
+    reg_keys: std.ArrayList(ValueId) = .empty,
+    reg_vals: std.ArrayList(ValueId) = .empty,
+    rng: u64 = 0x9E37_79B9_7F4A_7C15,
+    /// seconds since the epoch reported by JavaTime (set by the host; 0 by default)
+    java_time: i64 = 0,
+    stats: Stats = .{},
+    /// set when the last failure came from Assert (TLC reports those as assertion failures)
+    assert_failed: bool = false,
+    /// set by TLCSet("exit", TRUE)
+    stop_requested: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, pool: *ValuePool) Ctx {
+        assert(@intFromPtr(pool) != 0);
+        const c: Ctx = .{ .gpa = gpa, .pool = pool };
+        assert(c.reg_keys.items.len == 0);
+        return c;
+    }
+
+    pub fn deinit(self: *Ctx) void {
+        assert(self.pool.consistent());
+        assert(self.reg_keys.items.len == self.reg_vals.items.len);
+        self.print_log.deinit(self.gpa);
+        self.reg_keys.deinit(self.gpa);
+        self.reg_vals.deinit(self.gpa);
+    }
+
+    fn random(self: *Ctx) u64 {
+        assert(self.rng != 0);
+        var x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        assert(self.rng != 0);
+        return x *% 0x2545_F491_4F6C_DD1D;
+    }
+};
+
+// ==================================================================== argument helpers
+
+const ord_names = [_][]const u8{ "first", "second", "third", "fourth", "fifth" };
+
+fn arg_err(p: *ValuePool, i: u32, op: []const u8, what: []const u8, v: ValueId) Error {
+    assert(i < ord_names.len);
+    assert(v != none);
+    p.msg_reset();
+    try p.msg_print(
+        "The {s} argument of {s} should be a {s}, but instead it is:\n",
+        .{ ord_names[i], op, what },
+    );
+    try p.msg_val(v);
+    return error.EvalFailed;
+}
+
+fn one_arg_err(p: *ValuePool, op: []const u8, what: []const u8, v: ValueId) Error {
+    assert(op.len > 0);
+    assert(v != none);
+    p.msg_reset();
+    try p.msg_print("The argument of {s} should be a {s}, but instead it is:\n", .{ op, what });
+    try p.msg_val(v);
+    return error.EvalFailed;
+}
+
+fn int_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!i64 {
+    assert(p.consistent());
+    assert(v != none);
+    if (p.tag(v) != .int_v) return arg_err(p, i, op, "integer", v);
+    return p.int_of(v);
+}
+
+fn seq_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!u32 {
+    assert(p.consistent());
+    assert(v != none);
+    if (p.tag(v) != .tuple) return arg_err(p, i, op, "sequence", v);
+    return p.fcn_len(v);
+}
+
+fn set_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!ValueId {
+    assert(p.consistent());
+    assert(v != none);
+    if (!p.is_set(v)) return arg_err(p, i, op, "set", v);
+    return v;
+}
+
+fn bool_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!bool {
+    assert(p.consistent());
+    assert(v != none);
+    if (p.tag(v) != .bool_v) return arg_err(p, i, op, "boolean", v);
+    return p.bool_of(v);
+}
+
+fn tuple_of(p: *ValuePool, items: []const ValueId) Error!ValueId {
+    assert(items.len <= std.math.maxInt(u32));
+    const t = try p.mk_tuple(items);
+    assert(p.tag(t) == .tuple);
+    return t;
+}
+
+/// The elements of tuple `t` from `lo` (inclusive) to `hi` (exclusive) into `out`.
+fn tuple_slice(
+    p: *ValuePool,
+    t: ValueId,
+    lo: u32,
+    hi: u32,
+    out: *std.ArrayList(ValueId),
+) Error!void {
+    assert(lo <= hi);
+    assert(hi <= p.fcn_len(t));
+    var k = lo;
+    while (k < hi) : (k += 1) try out.append(p.gpa, p.kid(t, k));
+}
+
+fn set_elems(p: *ValuePool, s: ValueId, out: *std.ArrayList(ValueId)) Error!void {
+    assert(p.consistent());
+    const c = try p.elems(s);
+    assert(p.tag(c) == .set_enum);
+    var k: u32 = 0;
+    while (k < p.elem_count(c)) : (k += 1) try out.append(p.gpa, p.elem_at(c, k));
+}
+
+fn fcn_vals(p: *ValuePool, f: ValueId, out: *std.ArrayList(ValueId)) Error!void {
+    assert(p.is_fcn_like(f));
+    var k: u32 = 0;
+    while (k < p.fcn_len(f)) : (k += 1) try out.append(p.gpa, p.fcn_val_at(f, k));
+    assert(out.items.len >= p.fcn_len(f));
+}
+
+// ==================================================================== arithmetic and sets
+
+pub fn arith(p: *ValuePool, id: Fn, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    const name = arith_name(id);
+    const x = try int_arg(p, a, name, 0);
+    const y = try int_arg(p, b, name, 1);
+    return switch (id) {
+        .plus => p.check_int(x + y, "{d}+{d}", .{ x, y }),
+        .minus => p.check_int(x - y, "{d}-{d}", .{ x, y }),
+        .times => p.check_int(
+            std.math.mul(i64, x, y) catch std.math.maxInt(i64),
+            "{d}*{d}",
+            .{ x, y },
+        ),
+        .lt => p.mk_bool(x < y),
+        .le => p.mk_bool(x <= y),
+        .gt => p.mk_bool(x > y),
+        .ge => p.mk_bool(x >= y),
+        .div_floor => div_floor(p, x, y),
+        .div_real => div_real(p, x, y),
+        .mod_op => mod_euclid(p, x, y),
+        .pow_op => power(p, x, y),
+        .dot_dot => p.mk_interval(x, y),
+        else => unreachable,
+    };
+}
+
+fn arith_name(id: Fn) []const u8 {
+    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    return switch (id) {
+        .plus => "+",
+        .minus => "-",
+        .times => "*",
+        .lt => "<",
+        .le => "<=",
+        .gt => ">",
+        .ge => ">=",
+        .div_floor => "\\div",
+        .div_real => "/",
+        .mod_op => "%",
+        .pow_op => "^",
+        .dot_dot => "..",
+        else => unreachable,
+    };
+}
+
+/// Floor division (TLC's \div rounds toward negative infinity).
+fn div_floor(p: *ValuePool, x: i64, y: i64) Error!ValueId {
+    assert(p.consistent());
+    if (y == 0) return p.fail("The second argument of \\div is 0.", .{});
+    const q = @divFloor(x, y);
+    assert(q * y <= x or y < 0);
+    return p.check_int(q, "{d} \\div {d}", .{ x, y });
+}
+
+fn div_real(p: *ValuePool, x: i64, y: i64) Error!ValueId {
+    assert(p.consistent());
+    if (y == 0) return p.fail("The second argument of / is 0.", .{});
+    if (@rem(x, y) != 0) return p.fail(
+        "TLC cannot handle real numbers that are not integers.",
+        .{},
+    );
+    assert(@rem(x, y) == 0);
+    return p.check_int(@divTrunc(x, y), "{d}/{d}", .{ x, y });
+}
+
+/// Euclidean remainder: the result is in 0..y-1 for a positive divisor.
+fn mod_euclid(p: *ValuePool, x: i64, y: i64) Error!ValueId {
+    if (y <= 0) {
+        return p.fail(
+            "The second argument of % should be a positive number, but instead it is:\n{d}",
+            .{y},
+        );
+    }
+    const r = @mod(x, y);
+    assert(r >= 0);
+    assert(r < y);
+    return p.mk_int(r);
+}
+
+fn power(p: *ValuePool, b: i64, x: i64) Error!ValueId {
+    assert(p.consistent());
+    assert(p.consistent());
+    if (x < 0) {
+        return p.fail(
+            "The second argument of ^ should be a natural number, but instead it is:\n{d}",
+            .{x},
+        );
+    }
+    var r: i64 = 1;
+    var k: i64 = 0;
+    while (k < x) : (k += 1) {
+        r = std.math.mul(i64, r, b) catch return p.fail(
+            "Overflow when computing {d}^{d}",
+            .{ b, x },
+        );
+        if (r > value.tlc_int_max or r < value.tlc_int_min) return p.fail(
+            "Overflow when computing {d}^{d}",
+            .{ b, x },
+        );
+        if (r == 0 or r == 1) break;
+    }
+    if (r == 1 and b == -1 and @mod(x, 2) == 1) r = -1;
+    return p.check_int(r, "{d}^{d}", .{ b, x });
+}
+
+pub fn negate(p: *ValuePool, a: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const x = try int_arg(p, a, "-.", 0);
+    assert(x >= std.math.minInt(i64) + 1);
+    return p.check_int(-x, "-{d}", .{x});
+}
+
+/// S \cup T: explicit when both sides are enumerated sets or intervals, lazy otherwise.
+pub fn set_union(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(a != none);
+    _ = try set_arg(p, a, "\\cup", 0);
+    _ = try set_arg(p, b, "\\cup", 1);
+    if (!reducible(p, a) or !reducible(p, b)) return p.mk_binary_set(.cup, a, b);
+    var list: std.ArrayList(ValueId) = .empty;
+    defer list.deinit(p.gpa);
+    try set_elems(p, a, &list);
+    try set_elems(p, b, &list);
+    return p.mk_set(list.items);
+}
+
+fn reducible(p: *const ValuePool, s: ValueId) bool {
+    assert(p.consistent());
+    const t = p.tag(s);
+    assert(ValuePool.is_set_tag(t));
+    return t == .set_enum or t == .interval;
+}
+
+pub fn set_intersect(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(a != none);
+    _ = try set_arg(p, a, "\\cap", 0);
+    _ = try set_arg(p, b, "\\cap", 1);
+    if (!reducible(p, a) or !reducible(p, b)) return p.mk_binary_set(.cap, a, b);
+    return filter_by(p, a, b, true);
+}
+
+pub fn set_difference(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(a != none);
+    _ = try set_arg(p, a, "\\", 0);
+    _ = try set_arg(p, b, "\\", 1);
+    if (!reducible(p, a)) return p.mk_binary_set(.diff, a, b);
+    return filter_by(p, a, b, false);
+}
+
+fn filter_by(p: *ValuePool, a: ValueId, b: ValueId, keep_in: bool) Error!ValueId {
+    assert(p.consistent());
+    var src: std.ArrayList(ValueId) = .empty;
+    defer src.deinit(p.gpa);
+    try set_elems(p, a, &src);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    for (src.items) |x| {
+        if (try p.contains(b, x) == keep_in) try out.append(p.gpa, x);
+    }
+    assert(out.items.len <= src.items.len);
+    return p.mk_set(out.items);
+}
+
+/// S \subseteq T (SUBSET A \subseteq SUBSET B iff A \subseteq B).
+pub fn subseteq(p: *ValuePool, a0: ValueId, b0: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(a0 != none);
+    var a = try set_arg(p, a0, "\\subseteq", 0);
+    var b = try set_arg(p, b0, "\\subseteq", 1);
+    while (p.tag(a) == .subset and p.tag(b) == .subset) {
+        a = p.get(a).a;
+        b = p.get(b).a;
+    }
+    if (!p.enumerable(a)) {
+        p.msg_reset();
+        try p.msg_text("Attempted to check if the non-enumerable set ");
+        try p.msg_val(a);
+        try p.msg_text(" is a subset of ");
+        try p.msg_val(b);
+        return error.EvalFailed;
+    }
+    if (p.tag(a) == .interval and p.tag(b) == .interval) {
+        const l1 = p.get(a).i;
+        const h1 = p.interval_hi(a);
+        return p.mk_bool(h1 < l1 or (l1 >= p.get(b).i and h1 <= p.interval_hi(b)));
+    }
+    var src: std.ArrayList(ValueId) = .empty;
+    defer src.deinit(p.gpa);
+    try set_elems(p, a, &src);
+    for (src.items) |x| {
+        if (!try p.contains(b, x)) return p.mk_bool(false);
+    }
+    return p.mk_bool(true);
+}
+
+/// UNION S: lazy unless every element is an enumerated set.
+pub fn big_union(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(s != none);
+    _ = try set_arg(p, s, "UNION", 0);
+    var parts: std.ArrayList(ValueId) = .empty;
+    defer parts.deinit(p.gpa);
+    try set_elems(p, s, &parts);
+    var all_enum = true;
+    for (parts.items) |x| {
+        if (!p.is_set(x)) return p.fail_value(
+            "Attempted to apply UNION to a set containing the non-set value ",
+            x,
+            "",
+        );
+        if (p.tag(x) != .set_enum) all_enum = false;
+    }
+    if (!all_enum) return p.mk_union_set(parts.items);
+    var all: std.ArrayList(ValueId) = .empty;
+    defer all.deinit(p.gpa);
+    for (parts.items) |x| try set_elems(p, x, &all);
+    return p.mk_set(all.items);
+}
+
+pub fn seq_concat(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(a != none);
+    if (p.tag(a) == .str_v and p.tag(b) == .str_v) {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(p.gpa);
+        try buf.appendSlice(p.gpa, p.text_of(a));
+        try buf.appendSlice(p.gpa, p.text_of(b));
+        return p.mk_str_text(buf.items);
+    }
+    const n = try seq_arg(p, a, "\\o", 0);
+    const m = try seq_arg(p, b, "\\o", 1);
+    if (n == 0) return b;
+    if (m == 0) return a;
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, a, 0, n, &out);
+    try tuple_slice(p, b, 0, m, &out);
+    return tuple_of(p, out.items);
+}
+
+pub fn colon_gt(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    try p.ensure(.deep, a);
+    const f = try p.mk_fcn_sorted(.scratch, &.{a}, &.{b});
+    assert(p.is_fcn_like(f));
+    return f;
+}
+
+/// f @@ g: the first function wins on common points.
+pub fn at_at(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(a != none);
+    if (!p.is_fcn_like(a)) return arg_err(p, 0, "@@", "function", a);
+    if (!p.is_fcn_like(b)) return arg_err(p, 1, "@@", "function", b);
+    if (p.fcn_len(b) == 0) return a;
+    if (p.fcn_len(a) == 0) return b;
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    for ([_]ValueId{ a, b }) |f| {
+        var k: u32 = 0;
+        while (k < p.fcn_len(f)) : (k += 1) {
+            try keys.append(p.gpa, try p.fcn_dom_at(f, k));
+            try vals.append(p.gpa, p.fcn_val_at(f, k));
+        }
+    }
+    return p.mk_fcn_pairs(keys.items, vals.items);
+}
+
+// ==================================================================== pure dispatch
+
+/// Calls a constant, pure or impure builtin. Higher-order builtins go through `ho_step`.
+pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    for (args) |a| assert(a != none);
+    return switch (id) {
+        .nat => p.mk_inf(.inf_nat),
+        .int_set => p.mk_inf(.inf_int),
+        .real_set => p.mk_inf(.inf_real),
+        .string_set => p.mk_inf(.inf_string),
+        .any_set => p.mk_inf(.any_set),
+        .boolean_set => p.mk_set(&.{ p.mk_bool(false), p.mk_bool(true) }),
+        .empty_bag => p.empty_tuple,
+        .infinity => p.fail("TLC cannot evaluate Infinity.", .{}),
+        .plus, .minus, .times, .lt, .le, .gt, .ge => arith(p, id, args[0], args[1]),
+        .div_floor, .div_real, .mod_op, .pow_op, .dot_dot => arith(p, id, args[0], args[1]),
+        .uminus => negate(p, args[0]),
+        .cup => set_union(p, args[0], args[1]),
+        .cap => set_intersect(p, args[0], args[1]),
+        .set_minus => set_difference(p, args[0], args[1]),
+        .concat => seq_concat(p, args[0], args[1]),
+        .colon_gt => colon_gt(p, args[0], args[1]),
+        .at_at => at_at(p, args[0], args[1]),
+        else => call_modules(ctx, id, args),
+    };
+}
+
+fn call_modules(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    assert(args.len <= 5);
+    return switch (id) {
+        .seq => p.mk_seq_set(try set_arg(p, args[0], "Seq", 0)),
+        .len => len(p, args[0]),
+        .append => append(p, args[0], args[1]),
+        .head => head(p, args[0]),
+        .tail => tail(p, args[0]),
+        .sub_seq => sub_seq(p, args[0], args[1], args[2]),
+        .is_finite_set => p.mk_bool(p.enumerable(try set_arg(p, args[0], "IsFiniteSet", 0))),
+        .cardinality => cardinality(p, args[0]),
+        .print, .print_t, .assert_op, .java_time, .tlc_get, .tlc_set => call_tlc(ctx, id, args),
+        .random_element, .assert_eq => call_tlc(ctx, id, args),
+        .permutations => permutations(p, args[0]),
+        .to_string => to_string(p, args[0]),
+        .tlc_eval => args[0],
+        else => call_bags(ctx, id, args),
+    };
+}
+
+fn len(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (p.tag(s) == .str_v) {
+        const n = std.unicode.utf8CountCodepoints(p.text_of(s)) catch p.text_of(s).len;
+        return p.mk_int(@intCast(n));
+    }
+    const n = try seq_arg(p, s, "Len", 0);
+    assert(n <= std.math.maxInt(u32));
+    return p.mk_int(n);
+}
+
+fn append(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "Append", 0);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, s, 0, n, &out);
+    try out.append(p.gpa, x);
+    assert(out.items.len == n + 1);
+    return tuple_of(p, out.items);
+}
+
+fn head(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "Head", 0);
+    if (n == 0) return p.fail("Attempted to apply Head to the empty sequence.", .{});
+    assert(n > 0);
+    return p.kid(s, 0);
+}
+
+fn tail(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "Tail", 0);
+    if (n == 0) return p.fail("Attempted to apply Tail to the empty sequence.", .{});
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, s, 1, n, &out);
+    assert(out.items.len + 1 == n);
+    return tuple_of(p, out.items);
+}
+
+fn sub_seq(p: *ValuePool, s: ValueId, mv: ValueId, nv: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(s != none);
+    const m = try int_arg(p, mv, "SubSeq", 1);
+    const n = try int_arg(p, nv, "SubSeq", 2);
+    if (p.tag(s) == .str_v) {
+        const text = p.text_of(s);
+        const lo: usize = @intCast(std.math.clamp(m - 1, 0, @as(i64, @intCast(text.len))));
+        const hi: usize = @intCast(std.math.clamp(n, 0, @as(i64, @intCast(text.len))));
+        if (lo >= hi) return p.mk_str_text("");
+        var copy: std.ArrayList(u8) = .empty;
+        defer copy.deinit(p.gpa);
+        try copy.appendSlice(p.gpa, text[lo..hi]);
+        return p.mk_str_text(copy.items);
+    }
+    const len_s = try seq_arg(p, s, "SubSeq", 0);
+    if (m > n) return p.empty_tuple;
+    if (m < 1 or n > len_s) {
+        p.msg_reset();
+        const which: []const u8 = if (m < 1) "second" else "third";
+        try p.msg_print(
+            "The {s} argument of SubSeq must be in the domain of its first argument:\n",
+            .{which},
+        );
+        try p.msg_val(s);
+        try p.msg_print("\n, but instead it is\n{d}", .{if (m < 1) m else n});
+        return error.EvalFailed;
+    }
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, s, @intCast(m - 1), @intCast(n), &out);
+    return tuple_of(p, out.items);
+}
+
+/// A product, record set or function set that an empty component makes empty although another
+/// component is infinite.
+fn empty_product(p: *const ValuePool, s: ValueId) bool {
+    assert(p.consistent());
+    const x = p.get(s);
+    assert(ValuePool.is_set_tag(x.tag));
+    return switch (x.tag) {
+        .cross, .rec_set => blk: {
+            const off: u32 = if (x.tag == .rec_set) x.n else 0;
+            var k: u32 = 0;
+            while (k < x.n) : (k += 1) {
+                if (known_empty(p, p.kid(s, off + k))) break :blk true;
+            }
+            break :blk false;
+        },
+        .fcn_set => known_empty(p, x.b) and !known_empty(p, x.a),
+        else => false,
+    };
+}
+
+fn known_empty(p: *const ValuePool, s: ValueId) bool {
+    assert(p.consistent());
+    const x = p.get(s);
+    assert(ValuePool.is_set_tag(x.tag));
+    return switch (x.tag) {
+        .set_enum => x.n == 0,
+        .interval => p.interval_hi(s) < x.i,
+        else => false,
+    };
+}
+
+fn cardinality(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    _ = try set_arg(p, s, "Cardinality", 0);
+    if (!p.enumerable(s)) {
+        if (empty_product(p, s)) return p.mk_int(0);
+        return p.fail_value("Attempted to compute the cardinality of the infinite set ", s, "");
+    }
+    const n = try p.set_size(s);
+    if (n > value.tlc_int_max) {
+        return p.fail_value("Overflow when computing the number of elements in:\n", s, "");
+    }
+    assert(n >= 0);
+    return p.mk_int(n);
+}
+
+fn to_string(p: *ValuePool, v: ValueId) Error!ValueId {
+    assert(p.consistent());
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(p.gpa);
+    try p.format_value(v, &buf);
+    assert(buf.items.len > 0);
+    return p.mk_str_text(buf.items);
+}
+
+/// Permutations(S): every bijection S -> S, in normalized set order.
+fn permutations(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    var elems: std.ArrayList(ValueId) = .empty;
+    defer elems.deinit(p.gpa);
+    try set_elems(p, try set_arg(p, s, "Permutations", 0), &elems);
+    const n = elems.items.len;
+    if (n > 10) return p.fail(
+        "Attempted to compute Permutations of a set with {d} elements; this is too large.",
+        .{n},
+    );
+    var idx: std.ArrayList(u32) = .empty;
+    defer idx.deinit(p.gpa);
+    var k: u32 = 0;
+    while (k < n) : (k += 1) try idx.append(p.gpa, k);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    while (true) {
+        vals.clearRetainingCapacity();
+        for (idx.items) |ix| try vals.append(p.gpa, elems.items[ix]);
+        try out.append(p.gpa, try p.mk_fcn_sorted(.scratch, elems.items, vals.items));
+        if (!next_permutation(idx.items)) break;
+    }
+    assert(out.items.len >= 1);
+    return p.mk_set(out.items);
+}
+
+/// Lexicographic successor of an index permutation; false after the last one.
+fn next_permutation(a: []u32) bool {
+    assert(a.len <= std.math.maxInt(u32));
+    if (a.len < 2) return false;
+    var i: usize = a.len - 1;
+    while (i > 0 and a[i - 1] >= a[i]) i -= 1;
+    if (i == 0) return false;
+    var j: usize = a.len - 1;
+    while (a[j] <= a[i - 1]) j -= 1;
+    std.mem.swap(u32, &a[i - 1], &a[j]);
+    std.mem.reverse(u32, a[i..]);
+    assert(i >= 1);
+    return true;
+}
+
+// ==================================================================== TLC module
+
+fn call_tlc(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    assert(args.len <= 2);
+    return switch (id) {
+        .print => blk: {
+            try log_values(ctx, args[0], args[1]);
+            break :blk args[1];
+        },
+        .print_t => blk: {
+            try log_values(ctx, args[0], none);
+            break :blk p.mk_bool(true);
+        },
+        .assert_op => assert_builtin(ctx, args[0], args[1]),
+        .java_time => p.mk_int(@mod(ctx.java_time, value.tlc_int_max + 1)),
+        .tlc_get => tlc_get(ctx, args[0]),
+        .tlc_set => tlc_set(ctx, args[0], args[1]),
+        .random_element => random_element(ctx, args[0]),
+        .assert_eq => blk: {
+            const eq = try p.value_eq(args[0], args[1]);
+            if (!eq) {
+                try ctx.print_log.appendSlice(ctx.gpa, "\nAssertion failed:\n");
+                try p.format_value(args[0], &ctx.print_log);
+                try ctx.print_log.appendSlice(ctx.gpa, "\n!=\n");
+                try p.format_value(args[1], &ctx.print_log);
+                try ctx.print_log.appendSlice(ctx.gpa, "\n");
+            }
+            break :blk p.mk_bool(eq);
+        },
+        else => unreachable,
+    };
+}
+
+fn log_values(ctx: *Ctx, a: ValueId, b: ValueId) Error!void {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const start = ctx.print_log.items.len;
+    try ctx.pool.format_value(a, &ctx.print_log);
+    if (b != none) {
+        try ctx.print_log.appendSlice(ctx.gpa, "  ");
+        try ctx.pool.format_value(b, &ctx.print_log);
+    }
+    try ctx.print_log.append(ctx.gpa, '\n');
+    assert(ctx.print_log.items.len > start);
+    if (ctx.echo) std.debug.print("{s}", .{ctx.print_log.items[start..]});
+}
+
+fn assert_builtin(ctx: *Ctx, c: ValueId, msg: ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    if (p.tag(c) != .bool_v) return arg_err(p, 0, "Assert", "boolean", c);
+    if (p.bool_of(c)) return p.mk_bool(true);
+    ctx.assert_failed = true;
+    assert(ctx.assert_failed);
+    return p.fail_value(
+        "The first argument of Assert evaluated to FALSE; the second argument was:\n",
+        msg,
+        "",
+    );
+}
+
+fn register_index(ctx: *Ctx, key: ValueId) Error!?usize {
+    assert(key != none);
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    for (ctx.reg_keys.items, 0..) |k, i| {
+        if (ctx.pool.tag(k) == ctx.pool.tag(key) and try ctx.pool.value_eq(k, key)) return i;
+    }
+    return null;
+}
+
+fn tlc_get(ctx: *Ctx, key: ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    assert(key != none);
+    const p = ctx.pool;
+    if (p.tag(key) == .str_v) {
+        const k = p.text_of(key);
+        const st = ctx.stats;
+        if (std.mem.eql(u8, k, "level")) return p.mk_int(st.level);
+        if (std.mem.eql(u8, k, "distinct")) return p.mk_int(st.distinct);
+        if (std.mem.eql(u8, k, "generated")) return p.mk_int(st.generated);
+        if (std.mem.eql(u8, k, "queue")) return p.mk_int(st.queue);
+        if (std.mem.eql(u8, k, "diameter")) return p.mk_int(st.diameter);
+        if (std.mem.eql(u8, k, "duration")) return p.mk_int(0);
+        if (!std.mem.startsWith(u8, k, "s:")) return p.fail_value(
+            "TLCGet(",
+            key,
+            ") is not supported.",
+        );
+    } else _ = try int_arg(p, key, "TLCGet", 0);
+    if (try register_index(ctx, key)) |i| return ctx.reg_vals.items[i];
+    return p.fail_value("TLCGet(", key, ") was undefined.");
+}
+
+fn tlc_set(ctx: *Ctx, key: ValueId, v: ValueId) Error!ValueId {
+    assert(key != none);
+    const p = ctx.pool;
+    if (p.tag(key) == .str_v) {
+        const k = p.text_of(key);
+        if (std.mem.eql(u8, k, "exit")) {
+            if (p.tag(v) == .bool_v and p.bool_of(v)) ctx.stop_requested = true;
+            return p.mk_bool(true);
+        }
+        if (!std.mem.startsWith(u8, k, "s:")) return p.mk_bool(true);
+    } else _ = try int_arg(p, key, "TLCSet", 0);
+    const kept = try p.promote(v);
+    if (try register_index(ctx, key)) |i| {
+        ctx.reg_vals.items[i] = kept;
+    } else {
+        try ctx.reg_keys.append(ctx.gpa, try p.promote(key));
+        try ctx.reg_vals.append(ctx.gpa, kept);
+    }
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    return p.mk_bool(true);
+}
+
+fn random_element(ctx: *Ctx, s: ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    const c = try p.elems(try set_arg(p, s, "RandomElement", 0));
+    const n = p.elem_count(c);
+    if (n == 0) return p.fail("Attempted to apply RandomElement to the empty set.", .{});
+    const k: u32 = @intCast(ctx.random() % n);
+    assert(k < n);
+    return p.elem_at(c, k);
+}
+
+// ==================================================================== Bags
+
+fn bag_arg(p: *ValuePool, b: ValueId, op: []const u8) Error!void {
+    assert(p.consistent());
+    assert(op.len > 0);
+    if (!p.is_fcn_like(b)) return p.fail_value(
+        "Attempted to apply the bag operator to the non-bag value:\n",
+        b,
+        "",
+    );
+}
+
+fn bag_count(p: *const ValuePool, v: ValueId) i64 {
+    assert(p.consistent());
+    assert(v != none);
+    return if (p.tag(v) == .int_v) p.int_of(v) else 0;
+}
+
+/// A bag from (element, count) pairs; elements with a count of zero or less are dropped and
+/// equal elements are added up.
+fn mk_bag(p: *ValuePool, keys: []const ValueId, counts: []const i64) Error!ValueId {
+    assert(p.consistent());
+    assert(keys.len == counts.len);
+    var ks: std.ArrayList(ValueId) = .empty;
+    defer ks.deinit(p.gpa);
+    var cs: std.ArrayList(i64) = .empty;
+    defer cs.deinit(p.gpa);
+    outer: for (keys, counts) |k, c| {
+        for (ks.items, 0..) |x, i| {
+            if (try p.value_eq(x, k)) {
+                cs.items[i] += c;
+                continue :outer;
+            }
+        }
+        try ks.append(p.gpa, k);
+        try cs.append(p.gpa, c);
+    }
+    var fk: std.ArrayList(ValueId) = .empty;
+    defer fk.deinit(p.gpa);
+    var fv: std.ArrayList(ValueId) = .empty;
+    defer fv.deinit(p.gpa);
+    for (ks.items, cs.items) |k, c| {
+        if (c <= 0) continue;
+        try fk.append(p.gpa, k);
+        try fv.append(p.gpa, try p.check_int(c, "a bag count {d}", .{c}));
+    }
+    return p.mk_fcn_pairs(fk.items, fv.items);
+}
+
+fn bag_pairs(
+    p: *ValuePool,
+    b: ValueId,
+    keys: *std.ArrayList(ValueId),
+    counts: *std.ArrayList(i64),
+) Error!void {
+    assert(p.consistent());
+    try bag_arg(p, b, "bag");
+    var k: u32 = 0;
+    while (k < p.fcn_len(b)) : (k += 1) {
+        try keys.append(p.gpa, try p.fcn_dom_at(b, k));
+        try counts.append(p.gpa, bag_count(p, p.fcn_val_at(b, k)));
+    }
+    assert(keys.items.len == counts.items.len);
+}
+
+fn call_bags(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    assert(@intFromEnum(id) <= @intFromEnum(Fn.shift_r));
+    const p = ctx.pool;
+    return switch (id) {
+        .is_a_bag => is_a_bag(p, args[0]),
+        .bag_to_set => p.domain(blk: {
+            try bag_arg(p, args[0], "BagToSet");
+            break :blk args[0];
+        }),
+        .set_to_bag => set_to_bag(p, args[0]),
+        .bag_in => blk: {
+            try bag_arg(p, args[1], "BagIn");
+            break :blk p.mk_bool((try p.fcn_find(args[1], args[0])) != null);
+        },
+        .bag_plus, .bag_minus => bag_arith(p, args[0], args[1], id == .bag_plus),
+        .bag_union => bag_union(p, args[0]),
+        .sq_subseteq => sq_subseteq(p, args[0], args[1]),
+        .sub_bag => sub_bag(p, args[0]),
+        .bag_cardinality => bag_cardinality(p, args[0]),
+        .copies_in => blk: {
+            try bag_arg(p, args[1], "CopiesIn");
+            const k = try p.fcn_find(args[1], args[0]);
+            break :blk if (k) |i| p.fcn_val_at(args[1], i) else p.mk_int(0);
+        },
+        else => call_ext(ctx, id, args),
+    };
+}
+
+fn is_a_bag(p: *ValuePool, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (!p.is_fcn_like(b)) return p.mk_bool(false);
+    var k: u32 = 0;
+    while (k < p.fcn_len(b)) : (k += 1) {
+        const v = p.fcn_val_at(b, k);
+        if (p.tag(v) != .int_v or p.int_of(v) <= 0) return p.mk_bool(false);
+    }
+    assert(k == p.fcn_len(b));
+    return p.mk_bool(true);
+}
+
+fn set_to_bag(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    try set_elems(p, try set_arg(p, s, "SetToBag", 0), &keys);
+    var ones: std.ArrayList(ValueId) = .empty;
+    defer ones.deinit(p.gpa);
+    for (keys.items) |_| try ones.append(p.gpa, try p.mk_int(1));
+    assert(ones.items.len == keys.items.len);
+    return p.mk_fcn_sorted(.scratch, keys.items, ones.items);
+}
+
+fn bag_arith(p: *ValuePool, a: ValueId, b: ValueId, plus: bool) Error!ValueId {
+    assert(p.consistent());
+    var ka: std.ArrayList(ValueId) = .empty;
+    defer ka.deinit(p.gpa);
+    var ca: std.ArrayList(i64) = .empty;
+    defer ca.deinit(p.gpa);
+    try bag_pairs(p, a, &ka, &ca);
+    var kb: std.ArrayList(ValueId) = .empty;
+    defer kb.deinit(p.gpa);
+    var cb: std.ArrayList(i64) = .empty;
+    defer cb.deinit(p.gpa);
+    try bag_pairs(p, b, &kb, &cb);
+    if (!plus) {
+        for (ka.items, 0..) |k, i| {
+            if (try p.fcn_find(b, k)) |j| ca.items[i] -= cb.items[j];
+        }
+        return mk_bag(p, ka.items, ca.items);
+    }
+    try ka.appendSlice(p.gpa, kb.items);
+    try ca.appendSlice(p.gpa, cb.items);
+    assert(ka.items.len == ca.items.len);
+    return mk_bag(p, ka.items, ca.items);
+}
+
+fn bag_union(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    var bags: std.ArrayList(ValueId) = .empty;
+    defer bags.deinit(p.gpa);
+    try set_elems(p, try set_arg(p, s, "BagUnion", 0), &bags);
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    var counts: std.ArrayList(i64) = .empty;
+    defer counts.deinit(p.gpa);
+    for (bags.items) |b| try bag_pairs(p, b, &keys, &counts);
+    assert(keys.items.len == counts.items.len);
+    return mk_bag(p, keys.items, counts.items);
+}
+
+fn sq_subseteq(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(a != none);
+    try bag_arg(p, a, "\\sqsubseteq");
+    try bag_arg(p, b, "\\sqsubseteq");
+    var k: u32 = 0;
+    while (k < p.fcn_len(a)) : (k += 1) {
+        const key = try p.fcn_dom_at(a, k);
+        const j = try p.fcn_find(b, key) orelse return p.mk_bool(false);
+        if (bag_count(
+            p,
+            p.fcn_val_at(a, k),
+        ) > bag_count(p, p.fcn_val_at(b, j))) return p.mk_bool(false);
+    }
+    return p.mk_bool(true);
+}
+
+/// SubBag(B): every bag below B, by an odometer over the counts of its elements.
+fn sub_bag(p: *ValuePool, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    var counts: std.ArrayList(i64) = .empty;
+    defer counts.deinit(p.gpa);
+    try bag_pairs(p, b, &keys, &counts);
+    var cur: std.ArrayList(i64) = .empty;
+    defer cur.deinit(p.gpa);
+    try cur.resize(p.gpa, keys.items.len);
+    @memset(cur.items, 0);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    var guard: u64 = 0;
+    while (true) : (guard += 1) {
+        if (guard > 1_000_000) return p.fail(
+            "Attempted to enumerate SubBag of a bag that is too large.",
+            .{},
+        );
+        try out.append(p.gpa, try mk_bag(p, keys.items, cur.items));
+        var k: usize = cur.items.len;
+        while (k > 0) {
+            k -= 1;
+            cur.items[k] += 1;
+            if (cur.items[k] <= counts.items[k]) break;
+            cur.items[k] = 0;
+        } else break;
+    }
+    assert(out.items.len >= 1);
+    return p.mk_set(out.items);
+}
+
+fn bag_cardinality(p: *ValuePool, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    try bag_arg(p, b, "BagCardinality");
+    var total: i64 = 0;
+    var k: u32 = 0;
+    while (k < p.fcn_len(b)) : (k += 1) {
+        total += bag_count(p, p.fcn_val_at(b, k));
+        if (total > value.tlc_int_max) return p.fail(
+            "Overflow when computing BagCardinality.",
+            .{},
+        );
+    }
+    assert(total >= value.tlc_int_min);
+    return p.mk_int(total);
+}
+
+// ==================================================================== community modules
+
+fn call_ext(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    assert(args.len <= 5);
+    return switch (id) {
+        .sum_set, .product_set => sum_product(p, args[0], id == .sum_set),
+        .max, .min => max_min(p, args[0], id == .max),
+        .k_subset => k_subset(p, args[0], args[1]),
+        .range => range(p, args[0]),
+        .is_injective => is_injective(p, args[0]),
+        .anti_function => anti_function(p, args[0]),
+        .restrict => restrict(p, args[0], args[1]),
+        .to_set => range(p, args[0]),
+        .reverse => reverse(p, args[0]),
+        .cons => insert_at(p, args[1], 1, args[0], "Cons"),
+        .front => front(p, args[0]),
+        .last => last(p, args[0]),
+        .is_prefix, .is_suffix => is_prefix(p, args[0], args[1], id == .is_suffix),
+        .contains => seq_contains(p, args[0], args[1]),
+        .set_to_seq => set_to_seq(p, args[0]),
+        .remove_first => remove_first(p, args[0], args[1]),
+        .insert_at => insert_at(
+            p,
+            args[0],
+            try int_arg(p, args[1], "InsertAt", 1),
+            args[2],
+            "InsertAt",
+        ),
+        .remove_at => remove_at(p, args[0], args[1]),
+        .replace_at => replace_at(p, args[0], args[1], args[2]),
+        .bit_and, .bit_or, .bit_xor, .shift_r => bitwise(p, id, args[0], args[1]),
+        .bit_not => blk: {
+            const x = try int_arg(p, args[0], "Not", 0);
+            break :blk p.mk_int(~x & value.tlc_int_max);
+        },
+        else => p.fail("Internal error: builtin {s} is not a plain function.", .{@tagName(id)}),
+    };
+}
+
+fn sum_product(p: *ValuePool, s: ValueId, sum: bool) Error!ValueId {
+    assert(p.consistent());
+    var xs: std.ArrayList(ValueId) = .empty;
+    defer xs.deinit(p.gpa);
+    try set_elems(p, try set_arg(p, s, if (sum) "SumSet" else "ProductSet", 0), &xs);
+    var acc: i64 = if (sum) 0 else 1;
+    for (xs.items) |x| {
+        const y = try int_arg(p, x, if (sum) "+" else "*", 0);
+        acc = if (sum) acc + y else std.math.mul(i64, acc, y) catch std.math.maxInt(i64);
+        if (acc > value.tlc_int_max or acc < value.tlc_int_min) {
+            return p.fail("Overflow when computing {s}", .{if (sum) "SumSet" else "ProductSet"});
+        }
+    }
+    assert(acc <= value.tlc_int_max);
+    return p.mk_int(acc);
+}
+
+const no_choice = "Attempted to compute the value of an expression of form\n" ++
+    "CHOOSE x \\in S: P, but no " ++
+    "element of S satisfied P.";
+
+fn max_min(p: *ValuePool, s: ValueId, is_max: bool) Error!ValueId {
+    assert(p.consistent());
+    var xs: std.ArrayList(ValueId) = .empty;
+    defer xs.deinit(p.gpa);
+    try set_elems(p, try set_arg(p, s, if (is_max) "Max" else "Min", 0), &xs);
+    if (xs.items.len == 0) return p.fail(no_choice, .{});
+    var best = try int_arg(p, xs.items[0], if (is_max) ">=" else "=<", 0);
+    for (xs.items) |x| {
+        const y = try int_arg(p, x, if (is_max) ">=" else "=<", 0);
+        best = if (is_max) @max(best, y) else @min(best, y);
+    }
+    assert(xs.items.len > 0);
+    return p.mk_int(best);
+}
+
+fn k_subset(p: *ValuePool, kv: ValueId, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const k = try int_arg(p, kv, "kSubset", 0);
+    _ = try set_arg(p, s, "kSubset", 1);
+    if (k < 0) return p.empty_set;
+    if (k == 0 and p.enumerable(s)) return p.mk_set_sorted(.scratch, &.{p.empty_set});
+    if (!p.enumerable(s) or k > std.math.maxInt(u32)) return p.mk_k_subset(
+        @intCast(@min(k, std.math.maxInt(u32))),
+        s,
+    );
+    const c = try p.elems(s);
+    const n = p.elem_count(c);
+    if (k > n) return p.empty_set;
+    const count = value.binomial(n, @intCast(k));
+    const too_many = count > 4_000_000 or value.sat_mul(count, k) > 4_000_000;
+    if (too_many) return p.mk_k_subset(@intCast(k), s);
+    const all = try p.elems(try p.mk_subset(s));
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    var j: u32 = 0;
+    while (j < p.elem_count(all)) : (j += 1) {
+        const x = p.elem_at(all, j);
+        if (p.elem_count(x) == k) try out.append(p.gpa, x);
+    }
+    assert(out.items.len == count);
+    return p.mk_set_sorted(.scratch, out.items);
+}
+
+fn range(p: *ValuePool, f: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (!p.is_fcn_like(f)) return one_arg_err(p, "Range", "function", f);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    try fcn_vals(p, f, &vals);
+    assert(vals.items.len == p.fcn_len(f));
+    return p.mk_set(vals.items);
+}
+
+fn is_injective(p: *ValuePool, f: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (!p.is_fcn_like(f)) return one_arg_err(p, "IsInjective", "function", f);
+    const n = p.fcn_len(f);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        var j = i + 1;
+        while (j < n) : (j += 1) {
+            if (try p.value_eq(p.fcn_val_at(f, i), p.fcn_val_at(f, j))) return p.mk_bool(false);
+        }
+    }
+    assert(i == n);
+    return p.mk_bool(true);
+}
+
+fn anti_function(p: *ValuePool, f: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (!p.is_fcn_like(f)) return one_arg_err(p, "AntiFunction", "functions", f);
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    var k: u32 = 0;
+    while (k < p.fcn_len(f)) : (k += 1) {
+        try keys.append(p.gpa, p.fcn_val_at(f, k));
+        try vals.append(p.gpa, try p.fcn_dom_at(f, k));
+    }
+    assert(keys.items.len == vals.items.len);
+    return p.mk_fcn_pairs(keys.items, vals.items);
+}
+
+/// Restrict(f, S) == [x \in S |-> f[x]]
+fn restrict(p: *ValuePool, f: ValueId, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (!p.is_fcn_like(f)) return arg_err(p, 0, "Restrict", "function", f);
+    var dom: std.ArrayList(ValueId) = .empty;
+    defer dom.deinit(p.gpa);
+    try set_elems(p, try set_arg(p, s, "Restrict", 1), &dom);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    for (dom.items) |x| try vals.append(p.gpa, try p.fcn_apply(f, x));
+    assert(vals.items.len == dom.items.len);
+    return p.mk_fcn_sorted(.scratch, dom.items, vals.items);
+}
+
+fn reverse(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "Reverse", 0);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, s, 0, n, &out);
+    std.mem.reverse(ValueId, out.items);
+    assert(out.items.len == n);
+    return tuple_of(p, out.items);
+}
+
+fn front(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (p.tag(s) == .str_v) {
+        const t = p.text_of(s);
+        if (t.len == 0) return s;
+        var copy: std.ArrayList(u8) = .empty;
+        defer copy.deinit(p.gpa);
+        try copy.appendSlice(p.gpa, t[0 .. t.len - 1]);
+        return p.mk_str_text(copy.items);
+    }
+    const n = try seq_arg(p, s, "Front", 0);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    if (n > 0) try tuple_slice(p, s, 0, n - 1, &out);
+    assert(out.items.len + 1 >= n);
+    return tuple_of(p, out.items);
+}
+
+fn last(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "Last", 0);
+    if (n == 0) return p.fcn_apply(s, try p.mk_int(0));
+    assert(n > 0);
+    return p.kid(s, n - 1);
+}
+
+fn is_prefix(p: *ValuePool, a: ValueId, b: ValueId, suffix: bool) Error!ValueId {
+    assert(p.consistent());
+    const op: []const u8 = if (suffix) "IsSuffix" else "IsPrefix";
+    if (!suffix and p.tag(a) == .str_v and p.tag(b) == .str_v) {
+        return p.mk_bool(std.mem.startsWith(u8, p.text_of(b), p.text_of(a)));
+    }
+    const n = try seq_arg(p, a, op, 0);
+    const m = try seq_arg(p, b, op, 1);
+    if (n > m) return p.mk_bool(false);
+    const off: u32 = if (suffix) m - n else 0;
+    var k: u32 = 0;
+    while (k < n) : (k += 1) {
+        if (!try p.value_eq(p.kid(a, k), p.kid(b, off + k))) return p.mk_bool(false);
+    }
+    assert(off + n <= m);
+    return p.mk_bool(true);
+}
+
+fn seq_contains(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
+    assert(p.consistent());
+    if (p.tag(s) != .tuple) return one_arg_err(p, "Contains", "sequence", s);
+    var k: u32 = 0;
+    while (k < p.fcn_len(s)) : (k += 1) {
+        if (try p.value_eq(p.kid(s, k), x)) return p.mk_bool(true);
+    }
+    assert(k == p.fcn_len(s));
+    return p.mk_bool(false);
+}
+
+fn set_to_seq(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    var xs: std.ArrayList(ValueId) = .empty;
+    defer xs.deinit(p.gpa);
+    try set_elems(p, try set_arg(p, s, "SetToSeq", 0), &xs);
+    assert(xs.items.len <= std.math.maxInt(u32));
+    return tuple_of(p, xs.items);
+}
+
+fn remove_first(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "RemoveFirst", 0);
+    var k: u32 = 0;
+    while (k < n) : (k += 1) {
+        if (!try p.value_eq(p.kid(s, k), x)) continue;
+        var out: std.ArrayList(ValueId) = .empty;
+        defer out.deinit(p.gpa);
+        try tuple_slice(p, s, 0, k, &out);
+        try tuple_slice(p, s, k + 1, n, &out);
+        return tuple_of(p, out.items);
+    }
+    assert(k == n);
+    return s;
+}
+
+fn insert_at(p: *ValuePool, s: ValueId, i: i64, x: ValueId, op: []const u8) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, op, 0);
+    if (i < 1 or i > @as(i64, n) + 1) {
+        return p.fail(
+            "The second argument of {s} must be in the domain of its first argument (" ++
+                "or Len + 1), but instead it is {d}",
+            .{ op, i },
+        );
+    }
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    const at: u32 = @intCast(i - 1);
+    try tuple_slice(p, s, 0, at, &out);
+    try out.append(p.gpa, x);
+    try tuple_slice(p, s, at, n, &out);
+    assert(out.items.len == n + 1);
+    return tuple_of(p, out.items);
+}
+
+fn remove_at(p: *ValuePool, s: ValueId, iv: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "RemoveAt", 0);
+    const i = try int_arg(p, iv, "RemoveAt", 1);
+    if (i < 1 or i > n) {
+        p.msg_reset();
+        try p.msg_text(
+            "The second argument of RemoveAt must be in the domain of its first argument:\n",
+        );
+        try p.msg_val(s);
+        try p.msg_print("\n, but instead it is\n{d}", .{i});
+        return error.EvalFailed;
+    }
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, s, 0, @intCast(i - 1), &out);
+    try tuple_slice(p, s, @intCast(i), n, &out);
+    assert(out.items.len + 1 == n);
+    return tuple_of(p, out.items);
+}
+
+fn replace_at(p: *ValuePool, s: ValueId, iv: ValueId, x: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const n = try seq_arg(p, s, "ReplaceAt", 0);
+    const i = try int_arg(p, iv, "ReplaceAt", 1);
+    if (i < 1 or i > n) return p.fail(
+        "The second argument of ReplaceAt is out of the domain: {d}",
+        .{i},
+    );
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, s, 0, n, &out);
+    out.items[@intCast(i - 1)] = x;
+    assert(out.items.len == n);
+    return tuple_of(p, out.items);
+}
+
+fn bitwise(p: *ValuePool, id: Fn, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const name: []const u8 = switch (id) {
+        .bit_and => "&",
+        .bit_or => "|",
+        .bit_xor => "^^",
+        else => "shiftR",
+    };
+    const x = try int_arg(p, a, name, 0);
+    const y = try int_arg(p, b, name, 1);
+    if (x < 0 or y < 0) return p.fail("The arguments of {s} must be natural numbers.", .{name});
+    const r: i64 = switch (id) {
+        .bit_and => x & y,
+        .bit_or => x | y,
+        .bit_xor => x ^ y,
+        else => if (y >= 63) 0 else x >> @intCast(y),
+    };
+    assert(r >= 0);
+    return p.mk_int(r);
+}
+
+// ==================================================================== higher-order builtins
+
+/// Progress of one higher-order builtin call. The evaluator owns it and hands it back to
+/// `ho_step` with the result of the last operator application.
+pub const HoState = struct {
+    id: Fn,
+    phase: u32 = 0,
+    k: u32 = 0,
+    n: u32 = 0,
+    items: ValueId = none,
+    acc: ValueId = none,
+    count: i64 = 0,
+    results: std.ArrayList(ValueId) = .empty,
+    picked: std.ArrayList(ValueId) = .empty,
+
+    pub fn deinit(self: *HoState, gpa: std.mem.Allocator) void {
+        assert(self.picked.items.len <= std.math.maxInt(u32));
+        assert(self.results.items.len <= std.math.maxInt(u32));
+        self.results.deinit(gpa);
+        self.picked.deinit(gpa);
+    }
+};
+
+/// Apply argument `op` (the position of an operator parameter) to `argc` values.
+pub const HoCall = struct {
+    op: u8,
+    argc: u8,
+    argv: [2]ValueId,
+};
+
+pub const HoStep = union(enum) {
+    call: HoCall,
+    done: ValueId,
+};
+
+fn ho_call1(op: u8, x: ValueId) HoStep {
+    assert(x != none);
+    assert(op < 5);
+    return .{ .call = .{ .op = op, .argc = 1, .argv = .{ x, none } } };
+}
+
+fn ho_call2(op: u8, x: ValueId, y: ValueId) HoStep {
+    assert(x != none);
+    assert(y != none);
+    return .{ .call = .{ .op = op, .argc = 2, .argv = .{ x, y } } };
+}
+
+/// One step of a higher-order builtin. `last` is the result of the previous call (none on the
+/// first step). Operator positions of `args` hold `none`.
+pub fn ho_step(ctx: *Ctx, st: *HoState, args: []const ValueId, last_v: ValueId) Error!HoStep {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    assert(args.len >= 2);
+    if (st.phase == 0) {
+        try ho_begin(p, st, args);
+        st.phase = 1;
+    } else if (last_v != none) {
+        try st.results.append(p.gpa, last_v);
+    }
+    return switch (st.id) {
+        .select_seq, .quantify, .restrict_domain, .restrict_values => ho_map(p, st, args),
+        .bag_of_all, .select_in_seq, .select_last_in_seq => ho_map(p, st, args),
+        .sort_seq, .set_to_sort_seq => ho_sort(p, st),
+        .fold_set, .fold_function, .fold_seq, .fold_left, .fold_right => ho_fold(p, st, args),
+        .fold_function_on_set => ho_fold(p, st, args),
+        .map_then_fold_set => ho_map_then_fold(p, st, args),
+        else => p.fail("Internal error: {s} is not a higher-order builtin.", .{@tagName(st.id)}),
+    };
+}
+
+/// Sets `items` (a tuple or enumerated set to walk) and the initial accumulator.
+fn ho_begin(p: *ValuePool, st: *HoState, args: []const ValueId) Error!void {
+    assert(st.results.items.len == 0);
+    switch (st.id) {
+        .select_seq, .select_in_seq, .select_last_in_seq, .sort_seq => {
+            const name = @tagName(st.id);
+            _ = try seq_arg(p, args[0], name, 0);
+            st.items = args[0];
+        },
+        .quantify, .set_to_sort_seq => st.items = try p.elems(
+            try set_arg(p, args[0], @tagName(st.id), 0),
+        ),
+        .restrict_domain, .restrict_values => {
+            if (!p.is_fcn_like(args[0])) return arg_err(p, 0, @tagName(st.id), "function", args[0]);
+            st.items = args[0];
+        },
+        .bag_of_all => {
+            try bag_arg(p, args[1], "BagOfAll");
+            st.items = args[1];
+        },
+        .fold_set, .fold_function_on_set => {
+            const pos: u32 = if (st.id == .fold_set) 2 else 3;
+            st.items = try p.elems(try set_arg(p, args[pos], @tagName(st.id), pos));
+            st.acc = args[1];
+        },
+        .fold_function, .fold_seq, .fold_left => {
+            if (!p.is_fcn_like(args[2])) return arg_err(p, 2, @tagName(st.id), "function", args[2]);
+            st.items = args[2];
+            st.acc = args[1];
+        },
+        .fold_right => {
+            _ = try seq_arg(p, args[1], "FoldRight", 1);
+            st.items = args[1];
+            st.acc = args[2];
+        },
+        .map_then_fold_set => {
+            st.items = try p.elems(try set_arg(p, args[4], "MapThenFoldSet", 4));
+            st.acc = args[1];
+        },
+        else => unreachable,
+    }
+    st.n = item_count(p, st.items);
+    assert(st.items != none);
+}
+
+fn item_count(p: *const ValuePool, items: ValueId) u32 {
+    assert(p.consistent());
+    const t = p.tag(items);
+    assert(t == .set_enum or t == .tuple or t == .record or t == .fcn);
+    return if (t == .set_enum) p.elem_count(items) else p.fcn_len(items);
+}
+
+fn item_at(p: *const ValuePool, items: ValueId, k: u32) ValueId {
+    assert(p.consistent());
+    const t = p.tag(items);
+    assert(k < item_count(p, items));
+    return if (t == .set_enum) p.elem_at(items, k) else p.fcn_val_at(items, k);
+}
+
+/// Builtins that apply their operator to each item independently, then combine.
+fn ho_map(p: *ValuePool, st: *HoState, args: []const ValueId) Error!HoStep {
+    assert(p.consistent());
+    assert(st.items != none);
+    const k: u32 = @intCast(st.results.items.len);
+    const op: u8 = if (st.id == .bag_of_all) 0 else 1;
+    if (k < st.n) {
+        const x = switch (st.id) {
+            .restrict_domain, .bag_of_all => try p.fcn_dom_at(st.items, k),
+            .select_last_in_seq => item_at(p, st.items, st.n - 1 - k),
+            else => item_at(p, st.items, k),
+        };
+        return ho_call1(op, x);
+    }
+    return .{ .done = try ho_map_finish(p, st, args) };
+}
+
+fn result_bool(p: *ValuePool, st: *const HoState, k: u32) Error!bool {
+    assert(p.consistent());
+    const r = st.results.items[k];
+    assert(k < st.results.items.len);
+    if (p.tag(r) != .bool_v) {
+        return p.fail_value(
+            "The operator argument of a higher-order builtin must return a boolean, " ++
+                "but it returned:\n",
+            r,
+            "",
+        );
+    }
+    return p.bool_of(r);
+}
+
+fn ho_map_finish(p: *ValuePool, st: *HoState, args: []const ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(st.results.items.len == st.n);
+    var keep: std.ArrayList(ValueId) = .empty;
+    defer keep.deinit(p.gpa);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    var k: u32 = 0;
+    switch (st.id) {
+        .select_seq => {
+            while (k < st.n) : (k += 1) {
+                if (try result_bool(p, st, k)) try keep.append(p.gpa, item_at(p, st.items, k));
+            }
+            return tuple_of(p, keep.items);
+        },
+        .quantify => {
+            var c: i64 = 0;
+            while (k < st.n) : (k += 1) c += @intFromBool(try result_bool(p, st, k));
+            return p.mk_int(c);
+        },
+        .select_in_seq, .select_last_in_seq => {
+            while (k < st.n) : (k += 1) {
+                if (!try result_bool(p, st, k)) continue;
+                const pos: i64 = if (st.id == .select_in_seq) k + 1 else st.n - k;
+                return p.mk_int(pos);
+            }
+            return p.mk_int(0);
+        },
+        .bag_of_all => return bag_of_all_finish(p, st, args),
+        else => {
+            while (k < st.n) : (k += 1) {
+                if (!try result_bool(p, st, k)) continue;
+                try keep.append(p.gpa, try p.fcn_dom_at(st.items, k));
+                try vals.append(p.gpa, p.fcn_val_at(st.items, k));
+            }
+            return p.mk_fcn_sorted(.scratch, keep.items, vals.items);
+        },
+    }
+}
+
+fn bag_of_all_finish(p: *ValuePool, st: *HoState, args: []const ValueId) Error!ValueId {
+    assert(args.len == 2);
+    assert(st.results.items.len == st.n);
+    var counts: std.ArrayList(i64) = .empty;
+    defer counts.deinit(p.gpa);
+    var k: u32 = 0;
+    while (k < st.n) : (k += 1) try counts.append(p.gpa, bag_count(p, p.fcn_val_at(st.items, k)));
+    return mk_bag(p, st.results.items, counts.items);
+}
+
+/// SortSeq / SetToSortSeq: ask for Op(x, y) on every ordered pair, then sort with that table.
+fn ho_sort(p: *ValuePool, st: *HoState) Error!HoStep {
+    assert(p.consistent());
+    const n = st.n;
+    assert(st.items != none);
+    const k: u32 = @intCast(st.results.items.len);
+    if (k < n * n) {
+        const i = k / n;
+        const j = k % n;
+        return ho_call2(1, item_at(p, st.items, i), item_at(p, st.items, j));
+    }
+    var order: std.ArrayList(u32) = .empty;
+    defer order.deinit(p.gpa);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) try order.append(p.gpa, i);
+    var x: usize = 1;
+    while (x < order.items.len) : (x += 1) {
+        const cur = order.items[x];
+        var y = x;
+        while (y > 0 and try pair_less(
+            p,
+            st,
+            cur,
+            order.items[y - 1],
+        )) : (y -= 1) order.items[y] = order.items[y - 1];
+        order.items[y] = cur;
+    }
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    for (order.items) |o| try out.append(p.gpa, item_at(p, st.items, o));
+    return .{ .done = try tuple_of(p, out.items) };
+}
+
+/// x < y under the user's ordering: Op(x, y) and not Op(y, x) decides; neither means equal.
+fn pair_less(p: *ValuePool, st: *const HoState, x: u32, y: u32) Error!bool {
+    assert(x < st.n);
+    assert(y < st.n);
+    if (try result_bool(p, st, x * st.n + y)) return true;
+    return false;
+}
+
+fn ho_fold(p: *ValuePool, st: *HoState, args: []const ValueId) Error!HoStep {
+    assert(p.consistent());
+    assert(st.items != none);
+    if (st.results.items.len > 0) st.acc = st.results.items[st.results.items.len - 1];
+    const k = st.k;
+    if (k >= st.n) return .{ .done = st.acc };
+    st.k += 1;
+    return switch (st.id) {
+        .fold_left => ho_call2(0, st.acc, item_at(p, st.items, k)),
+        .fold_right => ho_call2(0, item_at(p, st.items, st.n - 1 - k), st.acc),
+        .fold_function_on_set => ho_call2(
+            0,
+            try p.fcn_apply(args[2], item_at(p, st.items, k)),
+            st.acc,
+        ),
+        else => ho_call2(0, item_at(p, st.items, k), st.acc),
+    };
+}
+
+/// MapThenFoldSet(op, base, f, choose, S): pick elements with `choose` until S is used up, then
+/// fold op(f(x), acc) from the element picked last.
+fn ho_map_then_fold(p: *ValuePool, st: *HoState, args: []const ValueId) Error!HoStep {
+    assert(p.consistent());
+    assert(args.len == 5);
+    if (st.phase == 1) {
+        if (st.results.items.len > 0) {
+            const x = st.results.items[0];
+            st.results.clearRetainingCapacity();
+            try ho_remove_pick(p, st, x);
+        }
+        if (item_count(p, st.items) > 0) return ho_call1(3, st.items);
+        st.phase = 2;
+        st.k = @intCast(st.picked.items.len);
+    }
+    if (st.phase == 3) {
+        st.acc = st.results.items[st.results.items.len - 1];
+        st.results.clearRetainingCapacity();
+        st.phase = 2;
+    }
+    if (st.phase == 4) {
+        const y = st.results.items[st.results.items.len - 1];
+        st.results.clearRetainingCapacity();
+        st.phase = 3;
+        return ho_call2(0, y, st.acc);
+    }
+    if (st.k == 0) return .{ .done = st.acc };
+    st.k -= 1;
+    st.phase = 4;
+    return ho_call1(2, st.picked.items[st.k]);
+}
+
+fn ho_remove_pick(p: *ValuePool, st: *HoState, x: ValueId) Error!void {
+    assert(p.consistent());
+    var rest: std.ArrayList(ValueId) = .empty;
+    defer rest.deinit(p.gpa);
+    var found = false;
+    var k: u32 = 0;
+    while (k < item_count(p, st.items)) : (k += 1) {
+        const y = item_at(p, st.items, k);
+        if (!found and try p.value_eq(x, y)) {
+            found = true;
+        } else try rest.append(p.gpa, y);
+    }
+    if (!found) {
+        return p.fail_value(
+            "The choose operator of MapThenFoldSet returned\n",
+            x,
+            "\nwhich is not an element of the set it was applied to.",
+        );
+    }
+    try st.picked.append(p.gpa, x);
+    st.items = try p.mk_set_sorted(.scratch, rest.items);
+    assert(found);
+}
+
+// ==================================================================== tests
+
+const testing = std.testing;
+
+const T = struct {
+    strings: intern.StringPool,
+    pool: ValuePool,
+    ctx: Ctx,
+
+    fn init(self: *T) !void {
+        assert(@intFromPtr(self) != 0);
+        assert(@intFromPtr(self) != 0);
+        try self.strings.init_in_place(testing.allocator);
+        try self.pool.init_in_place(testing.allocator, &self.strings);
+        self.ctx = Ctx.init(testing.allocator, &self.pool);
+    }
+
+    fn deinit(self: *T) void {
+        assert(self.pool.consistent());
+        assert(@intFromPtr(self) != 0);
+        self.ctx.deinit();
+        self.pool.deinit();
+        self.strings.deinit(testing.allocator);
+    }
+
+    fn int(self: *T, x: i64) !ValueId {
+        assert(self.pool.consistent());
+        assert(@intFromPtr(self) != 0);
+        return self.pool.mk_int(x);
+    }
+
+    fn seq(self: *T, xs: []const i64) !ValueId {
+        assert(@intFromPtr(self) != 0);
+        assert(xs.len <= std.math.maxInt(u32));
+        var buf: [16]ValueId = undefined;
+        for (xs, 0..) |x, k| buf[k] = try self.pool.mk_int(x);
+        return self.pool.mk_tuple(buf[0..xs.len]);
+    }
+
+    fn set(self: *T, xs: []const i64) !ValueId {
+        assert(@intFromPtr(self) != 0);
+        assert(xs.len <= std.math.maxInt(u32));
+        var buf: [16]ValueId = undefined;
+        for (xs, 0..) |x, k| buf[k] = try self.pool.mk_int(x);
+        return self.pool.mk_set(buf[0..xs.len]);
+    }
+
+    fn callb(self: *T, name: []const u8, args: []const ValueId) !ValueId {
+        assert(name.len <= std.math.maxInt(u32));
+        assert(args.len <= std.math.maxInt(u32));
+        const info = find(name) orelse return error.TestUnexpectedResult;
+        return call(&self.ctx, info.id, args);
+    }
+
+    fn expect(self: *T, v: ValueId, want: []const u8) !void {
+        assert(v != none);
+        assert(want.len <= std.math.maxInt(u32));
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try self.pool.format_value(v, &out);
+        try testing.expectEqualStrings(want, out.items);
+    }
+
+    /// Runs a higher-order builtin, answering its operator calls with `op`.
+    fn run_ho(
+        self: *T,
+        name: []const u8,
+        args: []const ValueId,
+        op: *const fn (*T, HoCall) anyerror!ValueId,
+    ) !ValueId {
+        assert(name.len <= std.math.maxInt(u32));
+        assert(args.len <= std.math.maxInt(u32));
+        const info = find(name) orelse return error.TestUnexpectedResult;
+        var st: HoState = .{ .id = info.id };
+        defer st.deinit(testing.allocator);
+        var last_v: ValueId = none;
+        var guard: u32 = 0;
+        while (guard < 10_000) : (guard += 1) {
+            switch (try ho_step(&self.ctx, &st, args, last_v)) {
+                .done => |v| return v,
+                .call => |c| last_v = try op(self, c),
+            }
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+fn op_is_even(t: *T, c: HoCall) anyerror!ValueId {
+    assert(c.argc >= 1);
+    assert(c.argc <= 2);
+    return t.pool.mk_bool(@mod(t.pool.int_of(c.argv[0]), 2) == 0);
+}
+
+fn op_plus(t: *T, c: HoCall) anyerror!ValueId {
+    assert(c.argc >= 1);
+    assert(c.argc <= 2);
+    return arith(&t.pool, .plus, c.argv[0], c.argv[1]);
+}
+
+fn op_minus(t: *T, c: HoCall) anyerror!ValueId {
+    assert(c.argc >= 1);
+    assert(c.argc <= 2);
+    return arith(&t.pool, .minus, c.argv[0], c.argv[1]);
+}
+
+fn op_greater(t: *T, c: HoCall) anyerror!ValueId {
+    assert(c.argc >= 1);
+    assert(c.argc <= 2);
+    return arith(&t.pool, .gt, c.argv[0], c.argv[1]);
+}
+
+test "Naturals and Integers: floor division, Euclidean modulus, 32-bit overflow" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    try testing.expectEqual(
+        @as(i64, -4),
+        p.int_of(try arith(p, .div_floor, try t.int(-7), try t.int(2))),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        p.int_of(try arith(p, .mod_op, try t.int(-7), try t.int(2))),
+    );
+    try testing.expectEqual(
+        @as(i64, 3),
+        p.int_of(try arith(p, .mod_op, try t.int(7), try t.int(4))),
+    );
+    try testing.expectError(error.EvalFailed, arith(p, .mod_op, try t.int(7), try t.int(0)));
+    try testing.expectError(error.EvalFailed, arith(p, .div_floor, try t.int(7), try t.int(0)));
+    const big = try t.int(value.tlc_int_max);
+    try testing.expectError(error.EvalFailed, arith(p, .plus, big, try t.int(1)));
+    try testing.expect(std.mem.indexOf(u8, p.error_text(), "Overflow") != null);
+    try testing.expectEqual(
+        @as(i64, 1024),
+        p.int_of(try arith(p, .pow_op, try t.int(2), try t.int(10))),
+    );
+    try testing.expectError(error.EvalFailed, arith(p, .pow_op, try t.int(2), try t.int(40)));
+    try t.expect(try arith(p, .dot_dot, try t.int(2), try t.int(4)), "2..4");
+    try testing.expectEqual(@as(i64, -5), p.int_of(try negate(p, try t.int(5))));
+}
+
+test "Sequences: Len, Append, Head, Tail, SubSeq, \\o, errors" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const s = try t.seq(&.{ 1, 2, 3 });
+    try testing.expectEqual(@as(i64, 3), t.pool.int_of(try t.callb("Len", &.{s})));
+    try t.expect(try t.callb("Append", &.{ s, try t.int(4) }), "<<1, 2, 3, 4>>");
+    try testing.expectEqual(@as(i64, 1), t.pool.int_of(try t.callb("Head", &.{s})));
+    try t.expect(try t.callb("Tail", &.{s}), "<<2, 3>>");
+    try t.expect(try t.callb("SubSeq", &.{ s, try t.int(2), try t.int(3) }), "<<2, 3>>");
+    try t.expect(try t.callb("SubSeq", &.{ s, try t.int(3), try t.int(2) }), "<<>>");
+    try testing.expectError(
+        error.EvalFailed,
+        t.callb("SubSeq", &.{ s, try t.int(0), try t.int(2) }),
+    );
+    try t.expect(try seq_concat(&t.pool, s, try t.seq(&.{9})), "<<1, 2, 3, 9>>");
+    try testing.expectError(error.EvalFailed, t.callb("Head", &.{t.pool.empty_tuple}));
+    const ab = try seq_concat(&t.pool, try t.pool.mk_str_text("ab"), try t.pool.mk_str_text("cd"));
+    try t.expect(ab, "\"abcd\"");
+    try testing.expectEqual(@as(i64, 4), t.pool.int_of(try t.callb("Len", &.{ab})));
+    const nat = try t.callb("Nat", &.{});
+    try testing.expect(try t.pool.contains(try t.callb("Seq", &.{nat}), s));
+}
+
+test "FiniteSets, TLC, Bags, FiniteSetsExt, SequencesExt, Functions, Bitwise" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const s = try t.set(&.{ 3, 1, 2 });
+    try testing.expectEqual(@as(i64, 3), p.int_of(try t.callb("Cardinality", &.{s})));
+    try testing.expectError(error.EvalFailed, t.callb("Cardinality", &.{try t.callb("Nat", &.{})}));
+    try testing.expectEqual(
+        @as(i64, 6),
+        p.int_of(try t.callb("Cardinality", &.{try t.callb("Permutations", &.{s})})),
+    );
+    try testing.expectEqual(@as(i64, 6), p.int_of(try t.callb("SumSet", &.{s})));
+    try testing.expectEqual(@as(i64, 3), p.int_of(try t.callb("Max", &.{s})));
+    try t.expect(try t.callb("kSubset", &.{ try t.int(2), s }), "{{1, 2}, {1, 3}, {2, 3}}");
+    const bag = try t.callb("SetToBag", &.{s});
+    const two = try t.callb("(+)", &.{ bag, bag });
+    try t.expect(two, "<<2, 2, 2>>");
+    try testing.expectEqual(@as(i64, 6), p.int_of(try t.callb("BagCardinality", &.{two})));
+    try t.expect(try t.callb("(-)", &.{ two, bag }), "<<1, 1, 1>>");
+    const q = try t.seq(&.{ 1, 2, 3 });
+    try t.expect(try t.callb("Reverse", &.{q}), "<<3, 2, 1>>");
+    try t.expect(try t.callb("Cons", &.{ try t.int(0), q }), "<<0, 1, 2, 3>>");
+    try t.expect(try t.callb("InsertAt", &.{ q, try t.int(2), try t.int(9) }), "<<1, 9, 2, 3>>");
+    try t.expect(try t.callb("Range", &.{q}), "{1, 2, 3}");
+    try t.expect(try t.callb("Print", &.{ q, try t.int(5) }), "5");
+    try testing.expectEqualStrings("<<1, 2, 3>>  5\n", t.ctx.print_log.items);
+    try testing.expectError(error.EvalFailed, t.callb("Assert", &.{ p.mk_bool(false), q }));
+    try testing.expect(t.ctx.assert_failed);
+    try testing.expectEqual(
+        @as(i64, 4),
+        p.int_of(try t.callb("&", &.{ try t.int(12), try t.int(6) })),
+    );
+    _ = try t.callb("TLCSet", &.{ try t.int(1), q });
+    try t.expect(try t.callb("TLCGet", &.{try t.int(1)}), "<<1, 2, 3>>");
+    try t.expect(
+        try at_at(p, try colon_gt(p, try t.int(1), q), try colon_gt(p, try t.int(2), q)),
+        "<<<<1, 2, 3>>, <<1, 2, 3>>>>",
+    );
+}
+
+test "higher-order builtins run as coroutines" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const q = try t.seq(&.{ 1, 2, 3, 4 });
+    try t.expect(try t.run_ho("SelectSeq", &.{ q, none }, &op_is_even), "<<2, 4>>");
+    try t.expect(
+        try t.run_ho("Quantify", &.{ try t.set(&.{ 1, 2, 3, 4 }), none }, &op_is_even),
+        "2",
+    );
+    try t.expect(
+        try t.run_ho("FoldSet", &.{ none, try t.int(0), try t.set(&.{ 1, 2, 3 }) }, &op_plus),
+        "6",
+    );
+    // FoldLeft(-, 10, <<1,2>>) = (10 - 1) - 2; FoldRight(-, <<1,2>>, 10) = 1 - (2 - 10)
+    try t.expect(
+        try t.run_ho("FoldLeft", &.{ none, try t.int(10), try t.seq(&.{ 1, 2 }) }, &op_minus),
+        "7",
+    );
+    try t.expect(
+        try t.run_ho("FoldRight", &.{ none, try t.seq(&.{ 1, 2 }), try t.int(10) }, &op_minus),
+        "9",
+    );
+    try t.expect(
+        try t.run_ho("SortSeq", &.{ try t.seq(&.{ 2, 3, 1 }), none }, &op_greater),
+        "<<3, 2, 1>>",
+    );
+    try t.expect(try t.run_ho("SelectInSeq", &.{ q, none }, &op_is_even), "2");
+    try t.expect(try t.run_ho("SelectLastInSeq", &.{ q, none }, &op_is_even), "4");
 }

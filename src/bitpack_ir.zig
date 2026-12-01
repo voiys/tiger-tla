@@ -1,8 +1,1656 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const ast = @import("ast.zig");
 
-pub fn placeholder(bits: u32) bool {
-    assert(bits <= 512);
-    assert(bits != std.math.maxInt(u32));
-    return true;
+pub const Bail = error{Bail};
+pub const Range = ast.RangeSlice;
+
+pub const WordKind = enum {
+    w32,
+    w64,
+    w128,
+    w256,
+    w512,
+
+    pub fn from_bits(total_bits: u32) Bail!WordKind {
+        if (total_bits >= 512) return error.Bail;
+        assert(@bitSizeOf(u32) == 32);
+        assert(@bitSizeOf([8]u64) == 512);
+        assert(total_bits < @bitSizeOf([8]u64));
+        return switch (total_bits) {
+            0...31 => .w32,
+            32...63 => .w64,
+            64...127 => .w128,
+            128...255 => .w256,
+            else => .w512,
+        };
+    }
+
+    pub fn word(comptime kind: WordKind) type {
+        const Word = switch (kind) {
+            .w32 => u32,
+            .w64 => u64,
+            .w128 => u128,
+            .w256 => [4]u64,
+            .w512 => [8]u64,
+        };
+        comptime {
+            assert(@bitSizeOf(Word) == @as(u32, 32) << @intFromEnum(kind));
+            assert(@bitSizeOf(Word) >= @bitSizeOf(u32));
+        }
+        return Word;
+    }
+};
+
+// The factory is comptime-only. Keep its nested methods visible to the line-based style checker.
+pub noinline fn PackedOps(comptime Word: type) type {
+    return struct {
+        pub const bits: u32 = @bitSizeOf(Word);
+        const lanes = @typeInfo(Word) == .array;
+        const Int = if (lanes) u64 else Word;
+        pub const zero: Word = if (lanes) @splat(0) else 0;
+        pub const empty: Word = if (lanes) @splat(std.math.maxInt(u64)) else std.math.maxInt(Word);
+
+        comptime {
+            assert(Word == u32 or Word == u64 or Word == u128 or
+                Word == [4]u64 or Word == [8]u64);
+            assert(eql(zero, bit_not(empty)));
+            assert(eql(empty, bit_not(zero)));
+            assert(eql(bit_and(empty, zero), zero));
+            assert(eql(bit_or(empty, zero), empty));
+            assert(eql(low_mask(bits), empty));
+            assert(popcount(empty, low_mask(bits - 1)) == bits - 1);
+            assert(get_field(set_bit(zero, bits - 1), bits - 1, 1) == 1);
+            assert(eql(clear_bit(empty, bits - 1), low_mask(bits - 1)));
+        }
+
+        pub fn eql(a: Word, b: Word) bool {
+            if (!lanes) return a == b;
+            return std.mem.eql(u64, &a, &b);
+        }
+
+        pub fn bit_and(a: Word, b: Word) Word {
+            if (!lanes) return a & b;
+            var result: Word = undefined;
+            inline for (0..bits / 64) |lane| result[lane] = a[lane] & b[lane];
+            return result;
+        }
+
+        pub fn bit_or(a: Word, b: Word) Word {
+            if (!lanes) return a | b;
+            var result: Word = undefined;
+            inline for (0..bits / 64) |lane| result[lane] = a[lane] | b[lane];
+            return result;
+        }
+
+        pub fn bit_not(a: Word) Word {
+            if (!lanes) return ~a;
+            var result: Word = undefined;
+            inline for (0..bits / 64) |lane| result[lane] = ~a[lane];
+            return result;
+        }
+
+        pub fn get_field(value: Word, offset: u32, width: u32) u64 {
+            assert(width <= 64);
+            assert(offset <= bits and width <= bits - offset);
+            if (width == 0) return 0;
+            if (!lanes) {
+                const shifted = value >> @intCast(offset);
+                return @intCast(shifted & @as(Int, @intCast(mask64(width))));
+            }
+            const lane = offset / 64;
+            const shift: u6 = @truncate(offset);
+            var raw = value[lane] >> shift;
+            if (@as(u32, shift) + width > 64) {
+                raw |= value[lane + 1] << @intCast(64 - @as(u32, shift));
+            }
+            return raw & mask64(width);
+        }
+
+        pub fn set_field(value: Word, offset: u32, width: u32, raw: u64) Word {
+            assert(width <= 64);
+            assert(offset <= bits and width <= bits - offset);
+            assert(raw & ~mask64(width) == 0);
+            if (width == 0) return value;
+            if (!lanes) {
+                const shift: std.math.Log2Int(Int) = @intCast(offset);
+                const mask = @as(Int, @intCast(mask64(width))) << shift;
+                return (value & ~mask) | (@as(Int, @intCast(raw)) << shift);
+            }
+            var next = value;
+            const lane = offset / 64;
+            const shift: u6 = @truncate(offset);
+            next[lane] = (value[lane] & ~(mask64(width) << shift)) | (raw << shift);
+            if (@as(u32, shift) + width > 64) {
+                const remaining: u6 = @intCast(64 - @as(u32, shift));
+                const high_mask = mask64(width - remaining);
+                next[lane + 1] = (value[lane + 1] & ~high_mask) | (raw >> remaining);
+            }
+            return next;
+        }
+
+        pub fn test_bit(value: Word, bit: u32) bool {
+            assert(bit < bits);
+            const raw = get_field(value, bit, 1);
+            assert(raw <= 1);
+            return raw != 0;
+        }
+
+        pub fn set_bit(value: Word, bit: u32) Word {
+            assert(bit < bits);
+            const result = set_field(value, bit, 1, 1);
+            assert(test_bit(result, bit));
+            return result;
+        }
+
+        pub fn clear_bit(value: Word, bit: u32) Word {
+            assert(bit < bits);
+            const result = set_field(value, bit, 1, 0);
+            assert(!test_bit(result, bit));
+            return result;
+        }
+
+        pub fn low_mask(width: u32) Word {
+            assert(width <= bits);
+            if (!lanes) {
+                if (width == bits) return empty;
+                return (@as(Word, 1) << @intCast(width)) - 1;
+            }
+            var result = zero;
+            var offset: u32 = 0;
+            while (offset < width) : (offset += 64) {
+                const chunk = @min(width - offset, 64);
+                result[offset / 64] = mask64(chunk);
+            }
+            assert(width != bits or eql(result, empty));
+            return result;
+        }
+
+        pub fn popcount(value: Word, mask: Word) u32 {
+            const masked = bit_and(value, mask);
+            if (!lanes) return @popCount(masked);
+            var count: u32 = 0;
+            for (masked) |lane| count += @popCount(lane);
+            assert(count <= bits);
+            return count;
+        }
+
+        pub fn mix(value: Word) u64 {
+            assert(bits >= 32);
+            assert(bits <= 512);
+            if (lanes) return mix_words(&value);
+            if (Word == u128) return mix_words(&.{ @truncate(value), @truncate(value >> 64) });
+            return mix64(value);
+        }
+    };
+}
+
+pub fn mask64(width: u32) u64 {
+    assert(width <= 64);
+    assert(@bitSizeOf(u64) == 64);
+    if (width == 64) return ~@as(u64, 0);
+    return (@as(u64, 1) << @intCast(width)) - 1;
+}
+
+pub fn mix64(value: u64) u64 {
+    const multiplier_low: u64 = 0xbf58_476d_1ce4_e5b9;
+    const multiplier_high: u64 = 0x94d0_49bb_1331_11eb;
+    comptime {
+        // Odd multipliers preserve the bijection over 64-bit words.
+        assert(multiplier_low & 1 == 1);
+        assert(multiplier_high & 1 == 1);
+    }
+    const low = (value ^ (value >> 30)) *% multiplier_low;
+    const high = (low ^ (low >> 27)) *% multiplier_high;
+    return high ^ (high >> 31);
+}
+
+pub fn mix_words(words: []const u64) u64 {
+    assert(words.len > 0);
+    assert(words.len <= 8);
+    var hash: u64 = 0x9e37_79b9_7f4a_7c15;
+    for (words) |lane| hash = mix64(hash ^ lane);
+    return hash;
+}
+
+pub fn hash_word(comptime Word: type, value: Word) u32 {
+    comptime {
+        assert(@bitSizeOf(Word) >= 32);
+        assert(@bitSizeOf(u64) == 2 * @bitSizeOf(u32));
+    }
+    const mixed = PackedOps(Word).mix(value);
+    return @truncate(mixed ^ (mixed >> 32));
+}
+
+pub fn int_value(value: i32) u64 {
+    const widened: i64 = value;
+    assert(widened >= std.math.minInt(i32));
+    assert(widened <= std.math.maxInt(i32));
+    return @bitCast(widened);
+}
+
+fn as_int(value: u64) Bail!i32 {
+    const signed: i64 = @bitCast(value);
+    const narrow = std.math.cast(i32, signed) orelse return error.Bail;
+    assert(@as(i64, narrow) == signed);
+    assert(int_value(narrow) == value);
+    return narrow;
+}
+
+fn as_bool(value: u64) Bail!bool {
+    if (value > 1) return error.Bail;
+    assert(value <= 1);
+    const boolean = value == 1;
+    assert(@as(u64, @intFromBool(boolean)) == value);
+    return boolean;
+}
+
+fn pool_slice(comptime T: type, pool: []const T, range: Range) Bail![]const T {
+    if (range.start > pool.len or range.len > pool.len - range.start) return error.Bail;
+    assert(range.start <= pool.len);
+    const suffix = pool[range.start..];
+    assert(range.len <= suffix.len);
+    return suffix[0..range.len];
+}
+
+pub const Field = struct {
+    offset: u16,
+    width: u8,
+    /// Maximum inclusive raw code. A value beyond the width leaves the full field usable.
+    max_code: u64 = std.math.maxInt(u64),
+    /// A signed integer is encoded as its nonnegative distance from this lower bound.
+    int_base: ?i32 = null,
+    /// Optional logical assignment bit, including for singleton, zero-width variables.
+    assignment: ?u6 = null,
+
+    fn decode(self: Field, raw: u64) Bail!u64 {
+        assert(self.width <= 64);
+        assert(raw <= mask64(self.width));
+        if (raw > self.max_code) return error.Bail;
+        const base = self.int_base orelse return raw;
+        if (raw > std.math.maxInt(u32)) return error.Bail;
+        const value = std.math.cast(i32, @as(i64, base) + @as(i64, @intCast(raw))) orelse
+            return error.Bail;
+        return int_value(value);
+    }
+
+    fn encode(self: Field, value: u64) Bail!u64 {
+        assert(self.width <= 64);
+        const raw = if (self.int_base) |base| code: {
+            const distance = @as(i64, try as_int(value)) - base;
+            if (distance < 0) return error.Bail;
+            break :code @as(u64, @intCast(distance));
+        } else value;
+        if (raw > self.max_code or raw > mask64(self.width)) return error.Bail;
+        assert(raw <= self.max_code and raw <= mask64(self.width));
+        return raw;
+    }
+};
+
+pub const StateSource = enum { current, next };
+
+pub const FieldRead = struct {
+    field: Field,
+    source: StateSource = .current,
+};
+
+pub const Sequence = struct {
+    len: Field,
+    first: Field,
+    capacity: u16,
+    /// Stride in bits between elements. Zero means the element width.
+    stride: u16 = 0,
+
+    fn element(self: Sequence, index: u32) Bail!Field {
+        if (index >= self.capacity) return error.Bail;
+        assert(index < self.capacity);
+        const stride = if (self.stride == 0) self.first.width else self.stride;
+        assert(stride <= std.math.maxInt(u16));
+        return indexed_field(self.first, index, stride);
+    }
+};
+
+pub const SequenceRead = struct {
+    layout: u32,
+    source: StateSource = .current,
+};
+
+pub const SequenceWrite = struct {
+    from: SequenceRead,
+    to: u32,
+    patch: bool = false,
+};
+
+pub const Function = struct {
+    first: Field,
+    count: u32,
+    /// Use a slice of codes when keys are not a dense integer interval starting at key_base.
+    keys: ?Range = null,
+    key_base: i32 = 0,
+    /// Stride in bits between entries. Zero means the entry width.
+    stride: u16 = 0,
+};
+
+pub const FunctionRead = struct {
+    layout: u32,
+    source: StateSource = .current,
+};
+
+fn indexed_field(first: Field, index: u32, stride: u32) Bail!Field {
+    assert(stride <= std.math.maxInt(u16));
+    assert(first.offset <= std.math.maxInt(u16));
+    const offset = @as(u64, first.offset) + @as(u64, index) * stride;
+    var field = first;
+    field.offset = std.math.cast(u16, offset) orelse return error.Bail;
+    return field;
+}
+
+pub const IntRange = struct { lo: i32, hi: i32 };
+pub const IntMask = struct { base: i32, mask: u64 };
+pub const IntCmp = enum { eq, ne, lt, le, gt, ge };
+pub const LoopMode = enum { all, any, emit };
+
+/// loop_int consumes lo and hi. loop_set_bit consumes a mask. loop_idx reads the value pool.
+/// end points past the matching loop_end instruction. Loop end consumes a predicate for all/any.
+pub const Loop = struct {
+    mode: LoopMode,
+    slot: u4,
+    end: u32,
+};
+
+pub const LoopIdx = struct {
+    loop: Loop,
+    values: Range,
+};
+
+pub const LoopSetBit = struct {
+    loop: Loop,
+    base: i32 = 0,
+};
+
+pub fn PopRule(comptime Word: type) type {
+    return struct {
+        self_bit: u16,
+        nbr_mask: Word,
+        alive_lut: u64,
+        dead_lut: u64,
+    };
+}
+
+pub fn PopGridCell(comptime Word: type) type {
+    return struct {
+        output_bit: u16,
+        rule: PopRule(Word),
+    };
+}
+
+pub noinline fn BytecodeOp(comptime Word: type) type {
+    return union(enum) {
+        push: u64,
+        drop,
+        dup,
+        load_local: u4,
+        store_local: u4,
+        read_bit: u16,
+        read_field: FieldRead,
+        pop_count: Word,
+        pop_rule: PopRule(Word),
+        bool_pop_grid: Range,
+        eq,
+        bool_not,
+        int_cmp: IntCmp,
+        int_add,
+        int_sub,
+        int_mul,
+        int_div_floor,
+        int_mod,
+        int_neg,
+        int_in_range: IntRange,
+        int_in_bit_mask: IntMask,
+        int_in_slice: Range,
+        set_union,
+        set_inter,
+        set_diff,
+        set_card,
+        set_subseteq,
+        set_bit_test: IntRange,
+        set_add_int: IntRange,
+        set_rem_int: IntRange,
+        seq_len: SequenceRead,
+        seq_head: SequenceRead,
+        seq_index: SequenceRead,
+        seq_tail: SequenceWrite,
+        seq_append: SequenceWrite,
+        fcn_index: FunctionRead,
+        /// Patch an entry of a function already copied or constructed in the output.
+        except_update: u32,
+        /// Load the value captured by save_at. The compiler can save it in a local for nesting.
+        at,
+        save_at,
+        /// Jump and loop offsets are relative to the beginning of the current tape slice.
+        jump: u32,
+        jump_if_false: u32,
+        jump_if_true: u32,
+        loop_int: Loop,
+        loop_idx: LoopIdx,
+        loop_set_bit: LoopSetBit,
+        loop_end,
+        /// A false guard skips this action or the current nondeterministic loop iteration.
+        guard_bail_if_false,
+        assign_field: Field,
+        patch_field: Field,
+        or_bit: u16,
+        clear_bit: u16,
+        unchanged: Word,
+        mark_assigned: u6,
+        emit_state,
+        bail,
+    };
+}
+
+pub const DetOp = BytecodeOp;
+
+pub fn BitRule(comptime Word: type) type {
+    return struct {
+        guard_mask: Word,
+        guard_val: Word,
+        write_keep: Word,
+        write_set: Word,
+        check_inv_mask: u64,
+        action_id: u32,
+    };
+}
+
+pub fn BitRules(comptime Word: type) type {
+    return struct {
+        len: u32 = 0,
+        guard_masks: []const Word = &.{},
+        guard_vals: []const Word = &.{},
+        write_keeps: []const Word = &.{},
+        write_sets: []const Word = &.{},
+        action_ids: []const u32 = &.{},
+        inv_masks: []const u64 = &.{},
+    };
+}
+
+pub const DetAction = struct {
+    ops: Range,
+    action_id: u32,
+};
+
+pub fn CompiledModel(comptime Word: type) type {
+    return struct {
+        total_bits: u32,
+        init_states: ?[]const Word = null,
+        init_ops: ?Range = null,
+        ops: []const BytecodeOp(Word) = &.{},
+        /// Each rule is responsible for a complete successor, including singleton variables.
+        bit_rules: BitRules(Word) = .{},
+        det_actions: []const DetAction = &.{},
+        constraints: ?Range = null,
+        invariants: []const Range = &.{},
+        /// Empty checks every conjunct. Otherwise indexed by action ID into inv_indices.
+        action_inv_indices: []const Range = &.{},
+        inv_indices: []const u32 = &.{},
+        implied_inits: []const Range = &.{},
+        values: []const u64 = &.{},
+        pop_grid_cells: []const PopGridCell(Word) = &.{},
+        sequences: []const Sequence = &.{},
+        functions: []const Function = &.{},
+        /// Validate encoded domains on every candidate, including literal and SIMD states.
+        state_fields: []const Field = &.{},
+        state_sequences: []const u32 = &.{},
+        state_domain: ?Range = null,
+        required_assignments: u64 = 0,
+    };
+}
+
+pub const all_invariants: u64 = std.math.maxInt(u64);
+
+pub fn Transition(comptime Word: type) type {
+    return struct {
+        state: Word,
+        action_id: u32,
+        inv_mask: u64 = all_invariants,
+    };
+}
+
+const Stack = struct {
+    values: [64]u64 = undefined,
+    len: u32 = 0,
+    floor: u32 = 0,
+
+    fn push(self: *Stack, value: u64) Bail!void {
+        assert(self.len <= self.values.len);
+        if (self.len == self.values.len) return error.Bail;
+        self.values[self.len] = value;
+        self.len += 1;
+        assert(self.len <= self.values.len);
+    }
+
+    fn pop(self: *Stack) Bail!u64 {
+        assert(self.len <= self.values.len);
+        assert(self.floor <= self.len);
+        if (self.len == self.floor) return error.Bail;
+        self.len -= 1;
+        assert(self.len < self.values.len);
+        return self.values[self.len];
+    }
+};
+
+const LoopValues = union(enum) {
+    ints: struct { next: i64, last: i32 },
+    indices: []const u64,
+    set: struct { bits: u64, base: i32 },
+
+    fn next_value(self: *LoopValues) Bail!?u64 {
+        return switch (self.*) {
+            .ints => |*ints| value: {
+                if (ints.next > ints.last) break :value null;
+                assert(ints.next >= std.math.minInt(i32));
+                const current = int_value(@intCast(ints.next));
+                ints.next += 1;
+                assert(ints.next <= @as(i64, ints.last) + 1);
+                break :value current;
+            },
+            .indices => |*indices| value: {
+                if (indices.len == 0) break :value null;
+                const current = indices.*[0];
+                indices.* = indices.*[1..];
+                break :value current;
+            },
+            .set => |*set| value: {
+                if (set.bits == 0) break :value null;
+                const bit = @ctz(set.bits);
+                assert(bit < 64);
+                set.bits &= set.bits - 1;
+                const raw = @as(i64, set.base) + bit;
+                break :value int_value(std.math.cast(i32, raw) orelse return error.Bail);
+            },
+        };
+    }
+};
+
+fn int_compare(op: IntCmp, lhs: i32, rhs: i32) bool {
+    return switch (op) {
+        .eq => lhs == rhs,
+        .ne => lhs != rhs,
+        .lt => lhs < rhs,
+        .le => lhs <= rhs,
+        .gt => lhs > rhs,
+        .ge => lhs >= rhs,
+    };
+}
+
+const Arithmetic = enum { add, sub, mul, div_floor, mod, neg };
+
+fn arithmetic(stack: *Stack, op: Arithmetic) Bail!void {
+    const rhs: i64 = try as_int(try stack.pop());
+    const lhs: i64 = if (op == .neg) 0 else try as_int(try stack.pop());
+    assert(rhs >= std.math.minInt(i32) and rhs <= std.math.maxInt(i32));
+    assert(lhs >= std.math.minInt(i32) and lhs <= std.math.maxInt(i32));
+    const result = switch (op) {
+        .add => lhs + rhs,
+        .sub, .neg => lhs - rhs,
+        .mul => lhs * rhs,
+        .div_floor => if (rhs == 0) return error.Bail else @divFloor(lhs, rhs),
+        .mod => if (rhs <= 0) return error.Bail else @mod(lhs, rhs),
+    };
+    try stack.push(int_value(std.math.cast(i32, result) orelse return error.Bail));
+}
+
+fn set_member_bit(value: i32, base: i32) u64 {
+    const bit = @as(i64, value) - base;
+    if (bit < 0 or bit >= 64) return 0;
+    assert(bit >= 0);
+    assert(bit < 64);
+    return @as(u64, 1) << @intCast(bit);
+}
+
+const SetOp = enum { union_bits, inter, diff, subseteq };
+const SetElementOp = enum { test_bit, add, remove };
+
+fn set_binary(stack: *Stack, op: SetOp) Bail!void {
+    const rhs = try stack.pop();
+    const lhs = try stack.pop();
+    assert(stack.len <= stack.values.len - 2);
+    const result = switch (op) {
+        .union_bits => lhs | rhs,
+        .inter => lhs & rhs,
+        .diff => lhs & ~rhs,
+        .subseteq => @intFromBool(lhs & ~rhs == 0),
+    };
+    try stack.push(result);
+    assert(stack.len < stack.values.len);
+}
+
+fn set_element(stack: *Stack, op: SetElementOp, domain: IntRange) Bail!void {
+    const value = try as_int(try stack.pop());
+    const set = try stack.pop();
+    if (@as(i64, domain.hi) - domain.lo >= 64 or domain.lo > domain.hi) return error.Bail;
+    assert(domain.lo <= domain.hi);
+    const bit = if (value <= domain.hi) set_member_bit(value, domain.lo) else 0;
+    assert(@popCount(bit) <= 1);
+    const result = switch (op) {
+        .test_bit => @intFromBool(set & bit != 0),
+        .add => if (bit == 0) return error.Bail else set | bit,
+        .remove => set & ~bit,
+    };
+    try stack.push(result);
+}
+
+const no_action: u32 = std.math.maxInt(u32);
+const instruction_limit: u32 = 1 << 20;
+
+noinline fn Vm(comptime Word: type) type {
+    return struct {
+        const Self = @This();
+        const Ops = PackedOps(Word);
+        const Op = BytecodeOp(Word);
+        const Model = CompiledModel(Word);
+
+        const Output = struct {
+            state: Word = Ops.zero,
+            assigned: Word = Ops.zero,
+            logical: u64 = 0,
+        };
+
+        const LoopFrame = struct {
+            loop: Loop,
+            values: LoopValues,
+            body: u32,
+            stack_len: u32,
+            stack_floor: u32,
+            locals: [16]u64,
+            local_mask: u16,
+            at_value: ?u64,
+            output: Output,
+            emitted_before: u32,
+        };
+
+        model: *const Model,
+        tape: []const Op,
+        current: Word,
+        state_mask: Word,
+        action_id: ?u32 = null,
+        output: Output = .{},
+        stack: Stack = .{},
+        locals: [16]u64 = undefined,
+        local_mask: u16 = 0,
+        loops: [16]LoopFrame = undefined,
+        loop_count: u32 = 0,
+        pc: u32 = 0,
+        at_value: ?u64 = null,
+        emitted: u32 = 0,
+        disabled: bool = false,
+
+        fn run(self: *Self, context: anytype, comptime emit: anytype) Bail!void {
+            assert(self.tape.len <= std.math.maxInt(u32));
+            assert(self.pc == 0);
+            var remaining: u32 = instruction_limit;
+            while (self.pc < self.tape.len and !self.disabled) {
+                if (remaining == 0) return error.Bail;
+                remaining -= 1;
+                const op = self.tape[self.pc];
+                self.pc += 1;
+                switch (op) {
+                    .jump => |target| try self.jump(target),
+                    .jump_if_false, .jump_if_true => |target| {
+                        if (try as_bool(try self.stack.pop()) == (op == .jump_if_true)) {
+                            try self.jump(target);
+                        }
+                    },
+                    .loop_int => |loop| {
+                        const hi = try as_int(try self.stack.pop());
+                        const lo = try as_int(try self.stack.pop());
+                        try self.begin_loop(loop, .{ .ints = .{ .next = lo, .last = hi } });
+                    },
+                    .loop_idx => |spec| {
+                        const values = try pool_slice(u64, self.model.values, spec.values);
+                        try self.begin_loop(spec.loop, .{ .indices = values });
+                    },
+                    .loop_set_bit => |spec| {
+                        const bits = try self.stack.pop();
+                        const values: LoopValues = .{ .set = .{ .bits = bits, .base = spec.base } };
+                        try self.begin_loop(spec.loop, values);
+                    },
+                    .loop_end => try self.end_loop(false),
+                    .guard_bail_if_false => {
+                        if (!try as_bool(try self.stack.pop())) try self.disable_branch();
+                    },
+                    .emit_state => try self.emit_state(context, emit),
+                    .bail => return error.Bail,
+                    else => try self.eval_op(op),
+                }
+            }
+            if (!self.disabled and self.loop_count != 0) return error.Bail;
+            assert(self.pc <= self.tape.len);
+            assert(self.loop_count <= self.loops.len);
+        }
+
+        fn eval_op(self: *Self, op: Op) Bail!void {
+            assert(self.stack.len <= self.stack.values.len);
+            assert(self.pc > 0);
+            switch (op) {
+                .push => |value| try self.stack.push(value),
+                .drop => _ = try self.stack.pop(),
+                .dup => {
+                    const value = try self.stack.pop();
+                    try self.stack.push(value);
+                    try self.stack.push(value);
+                },
+                .load_local => |slot| {
+                    if (self.local_mask & local_bit(slot) == 0) return error.Bail;
+                    try self.stack.push(self.locals[slot]);
+                },
+                .store_local => |slot| {
+                    self.locals[slot] = try self.stack.pop();
+                    self.local_mask |= local_bit(slot);
+                },
+                .read_bit => |bit| {
+                    const field: Field = .{ .offset = bit, .width = 1 };
+                    try self.stack.push(try self.read_field(.current, field));
+                },
+                .read_field => |read| {
+                    try self.stack.push(try self.read_field(read.source, read.field));
+                },
+                .pop_count => |mask| {
+                    const word = try self.read_word(.current);
+                    try self.check_mask(mask);
+                    try self.stack.push(Ops.popcount(word, mask));
+                },
+                .pop_rule => |rule| {
+                    const word = try self.read_word(.current);
+                    try self.stack.push(@intFromBool(try self.pop_rule(word, &rule)));
+                },
+                .bool_pop_grid => |range| try self.pop_grid(range),
+                .eq => {
+                    const rhs = try self.stack.pop();
+                    try self.stack.push(@intFromBool((try self.stack.pop()) == rhs));
+                },
+                .bool_not => try self.stack.push(@intFromBool(!try as_bool(try self.stack.pop()))),
+                .assign_field => |field| try self.assign_field(field, try self.stack.pop(), false),
+                .patch_field => |field| try self.assign_field(field, try self.stack.pop(), true),
+                .or_bit, .clear_bit => |bit| {
+                    const field: Field = .{ .offset = bit, .width = 1 };
+                    try self.assign_field(field, @intFromBool(op == .or_bit), false);
+                },
+                .unchanged => |mask| try self.write_mask(
+                    try self.read_word(.current),
+                    mask,
+                    false,
+                ),
+                .mark_assigned => |slot| {
+                    if (!self.can_emit()) return error.Bail;
+                    self.output.logical |= @as(u64, 1) << slot;
+                },
+                .at => try self.stack.push(self.at_value orelse return error.Bail),
+                .save_at => self.at_value = try self.stack.pop(),
+                else => try self.eval_value(op),
+            }
+        }
+
+        fn eval_value(self: *Self, op: Op) Bail!void {
+            const stack = &self.stack;
+            assert(stack.len <= stack.values.len);
+            assert(self.pc > 0);
+            switch (op) {
+                .int_cmp => |cmp| {
+                    const rhs = try as_int(try stack.pop());
+                    const lhs = try as_int(try stack.pop());
+                    try stack.push(@intFromBool(int_compare(cmp, lhs, rhs)));
+                },
+                .int_add => try arithmetic(stack, .add),
+                .int_sub => try arithmetic(stack, .sub),
+                .int_mul => try arithmetic(stack, .mul),
+                .int_div_floor => try arithmetic(stack, .div_floor),
+                .int_mod => try arithmetic(stack, .mod),
+                .int_neg => try arithmetic(stack, .neg),
+                .int_in_range => |range| {
+                    const value = try as_int(try stack.pop());
+                    try stack.push(@intFromBool(value >= range.lo and value <= range.hi));
+                },
+                .int_in_bit_mask => |spec| {
+                    const value = try as_int(try stack.pop());
+                    try stack.push(@intFromBool(set_member_bit(value, spec.base) & spec.mask != 0));
+                },
+                .int_in_slice => |range| try self.int_in_slice(range),
+                .set_union => try set_binary(stack, .union_bits),
+                .set_inter => try set_binary(stack, .inter),
+                .set_diff => try set_binary(stack, .diff),
+                .set_subseteq => try set_binary(stack, .subseteq),
+                .set_card => try stack.push(@popCount(try stack.pop())),
+                .set_bit_test => |domain| try set_element(stack, .test_bit, domain),
+                .set_add_int => |domain| try set_element(stack, .add, domain),
+                .set_rem_int => |domain| try set_element(stack, .remove, domain),
+                .seq_len, .seq_head, .seq_index => |read| try self.sequence_read(op, read),
+                .seq_tail, .seq_append => |write| try self.sequence_write(op, write),
+                .fcn_index => |read| {
+                    const field = try self.function_field(read.layout, try stack.pop());
+                    try stack.push(try self.read_field(read.source, field));
+                },
+                .except_update => |layout| {
+                    const value = try stack.pop();
+                    const field = try self.function_field(layout, try stack.pop());
+                    try self.assign_field(field, value, true);
+                },
+                else => unreachable,
+            }
+        }
+
+        fn int_in_slice(self: *Self, range: Range) Bail!void {
+            const value = try as_int(try self.stack.pop());
+            const codes = try pool_slice(u64, self.model.values, range);
+            assert(codes.len == range.len);
+            for (codes) |code| {
+                if (value == try as_int(code)) return self.stack.push(1);
+            }
+            assert(self.stack.len < self.stack.values.len);
+            try self.stack.push(0);
+        }
+
+        fn pop_rule(self: *const Self, word: Word, rule: *const PopRule(Word)) Bail!bool {
+            if (rule.self_bit >= self.model.total_bits) return error.Bail;
+            try self.check_mask(rule.nbr_mask);
+            const n = Ops.popcount(word, rule.nbr_mask);
+            assert(n <= self.model.total_bits);
+            if (n >= 64) return error.Bail;
+            assert(rule.self_bit < Ops.bits);
+            const lut = if (Ops.test_bit(word, rule.self_bit)) rule.alive_lut else rule.dead_lut;
+            return lut & (@as(u64, 1) << @intCast(n)) != 0;
+        }
+
+        fn pop_grid(self: *Self, range: Range) Bail!void {
+            const cells = try pool_slice(PopGridCell(Word), self.model.pop_grid_cells, range);
+            assert(cells.len == range.len);
+            const word = try self.read_word(.current);
+            for (cells) |*cell| {
+                const field: Field = .{ .offset = cell.output_bit, .width = 1 };
+                const alive = try self.pop_rule(word, &cell.rule);
+                try self.assign_field(field, @intFromBool(alive), false);
+            }
+            assert(self.pc > 0);
+        }
+
+        fn field_mask(self: *const Self, field: Field) Bail!Word {
+            if (field.width > 64 or field.offset > self.model.total_bits or
+                field.width > self.model.total_bits - field.offset) return error.Bail;
+            assert(field.offset <= self.model.total_bits);
+            assert(self.model.total_bits < Ops.bits);
+            return Ops.set_field(Ops.zero, field.offset, field.width, mask64(field.width));
+        }
+
+        fn check_mask(self: *const Self, mask: Word) Bail!void {
+            assert(self.model.total_bits < Ops.bits);
+            assert(!Ops.eql(self.state_mask, Ops.empty));
+            if (!Ops.eql(Ops.bit_and(mask, self.state_mask), mask)) return error.Bail;
+        }
+
+        fn read_word(self: *const Self, source: StateSource) Bail!Word {
+            assert(self.model.total_bits < Ops.bits);
+            assert(!Ops.eql(self.current, Ops.empty));
+            if (source == .next) return self.output.state;
+            if (self.action_id == no_action) return error.Bail;
+            return self.current;
+        }
+
+        fn read_field(self: *const Self, source: StateSource, field: Field) Bail!u64 {
+            const mask = try self.field_mask(field);
+            if (source == .next and !Ops.eql(Ops.bit_and(self.output.assigned, mask), mask)) {
+                return error.Bail;
+            }
+            if (source == .next and field.width == 0) {
+                if (field.assignment) |slot| {
+                    if (self.output.logical & (@as(u64, 1) << slot) == 0) return error.Bail;
+                }
+            }
+            const state = try self.read_word(source);
+            assert(field.width <= 64);
+            assert(field.offset <= self.model.total_bits);
+            return field.decode(Ops.get_field(state, field.offset, field.width));
+        }
+
+        fn assign_field(self: *Self, field: Field, value: u64, patch: bool) Bail!void {
+            const mask = try self.field_mask(field);
+            const raw = try field.encode(value);
+            assert(field.width <= 64);
+            assert(raw <= mask64(field.width));
+            const state = Ops.set_field(Ops.zero, field.offset, field.width, raw);
+            try self.write_mask(state, mask, patch);
+            if (field.assignment) |slot| self.output.logical |= @as(u64, 1) << slot;
+        }
+
+        fn write_mask(self: *Self, value: Word, mask: Word, patch: bool) Bail!void {
+            if (!self.can_emit()) return error.Bail;
+            try self.check_mask(mask);
+            assert(self.model.total_bits < Ops.bits);
+            const overlap = Ops.bit_and(self.output.assigned, mask);
+            if (patch) {
+                if (!Ops.eql(overlap, mask)) return error.Bail;
+            } else {
+                const expected = Ops.bit_and(overlap, value);
+                const assigned = Ops.bit_and(overlap, self.output.state);
+                if (!Ops.eql(expected, assigned)) return error.Bail;
+            }
+            const keep = Ops.bit_and(self.output.state, Ops.bit_not(mask));
+            self.output.state = Ops.bit_or(keep, Ops.bit_and(value, mask));
+            self.output.assigned = Ops.bit_or(self.output.assigned, mask);
+            assert(Ops.eql(Ops.bit_and(self.output.assigned, mask), mask));
+            assert(Ops.eql(Ops.bit_and(self.output.state, mask), Ops.bit_and(value, mask)));
+        }
+
+        fn sequence_length(self: *const Self, seq: *const Sequence, source: StateSource) Bail!u32 {
+            const len = try self.read_field(source, seq.len);
+            if (len > seq.capacity) return error.Bail;
+            assert(len <= seq.capacity);
+            assert(seq.capacity <= std.math.maxInt(u16));
+            return @intCast(len);
+        }
+
+        fn sequence_read(self: *Self, op: Op, read: SequenceRead) Bail!void {
+            if (read.layout >= self.model.sequences.len) return error.Bail;
+            assert(read.layout < self.model.sequences.len);
+            assert(op == .seq_len or op == .seq_head or op == .seq_index);
+            const seq = &self.model.sequences[read.layout];
+            const len = try self.sequence_length(seq, read.source);
+            if (op == .seq_len) return self.stack.push(len);
+            const index = if (op == .seq_index) try as_int(try self.stack.pop()) else 1;
+            if (index < 1 or index > len) return error.Bail;
+            assert(index > 0);
+            const field = try seq.element(@intCast(index - 1));
+            try self.stack.push(try self.read_field(read.source, field));
+        }
+
+        fn sequence_write(self: *Self, op: Op, write: SequenceWrite) Bail!void {
+            if (write.to >= self.model.sequences.len or
+                write.from.layout >= self.model.sequences.len) return error.Bail;
+            const source = &self.model.sequences[write.from.layout];
+            const dest = &self.model.sequences[write.to];
+            const len = try self.sequence_length(source, write.from.source);
+            if (op == .seq_tail and len == 0) return error.Bail;
+            assert(op == .seq_tail or op == .seq_append);
+            const append = op == .seq_append;
+            const next_len = if (append) len + 1 else len - 1;
+            if (next_len > dest.capacity) return error.Bail;
+            assert(next_len <= dest.capacity);
+            const appended = if (append) try self.stack.pop() else 0;
+            // Build from the original output before assigning any fields, including in-place tail.
+            var result = Ops.zero;
+            for (0..next_len) |index_usize| {
+                const index: u32 = @intCast(index_usize);
+                const value = if (append and index == len)
+                    appended
+                else
+                    try self.read_field(
+                        write.from.source,
+                        try source.element(if (append) index else index + 1),
+                    );
+                const field = try dest.element(index);
+                _ = try self.field_mask(field);
+                result = Ops.set_field(result, field.offset, field.width, try field.encode(value));
+            }
+            try self.assign_field(dest.len, next_len, write.patch);
+            var index: u32 = 0;
+            while (index < dest.capacity) : (index += 1) {
+                const field = try dest.element(index);
+                const mask = try self.field_mask(field);
+                try self.write_mask(result, mask, write.patch);
+                if (field.assignment) |slot| self.output.logical |= @as(u64, 1) << slot;
+            }
+            assert(index == dest.capacity);
+        }
+
+        fn function_field(self: *const Self, layout: u32, key: u64) Bail!Field {
+            if (layout >= self.model.functions.len) return error.Bail;
+            assert(layout < self.model.functions.len);
+            const fcn = &self.model.functions[layout];
+            const index = if (fcn.keys) |range| index: {
+                const keys = try pool_slice(u64, self.model.values, range);
+                if (keys.len != fcn.count) return error.Bail;
+                const index = std.mem.indexOfScalar(u64, keys, key) orelse return error.Bail;
+                assert(keys[index] == key);
+                break :index @as(u32, @intCast(index));
+            } else index: {
+                const distance = @as(i64, try as_int(key)) - fcn.key_base;
+                if (distance < 0 or distance >= fcn.count) return error.Bail;
+                break :index @as(u32, @intCast(distance));
+            };
+            assert(index < fcn.count);
+            const stride = if (fcn.stride == 0) fcn.first.width else fcn.stride;
+            return indexed_field(fcn.first, index, stride);
+        }
+
+        fn jump(self: *Self, target: u32) Bail!void {
+            if (target < self.pc or target > self.tape.len) return error.Bail;
+            assert(self.pc > 0);
+            if (self.loop_count > 0 and target >= self.loops[self.loop_count - 1].loop.end) {
+                return error.Bail;
+            }
+            self.pc = target;
+            assert(self.pc <= self.tape.len);
+        }
+
+        fn begin_loop(self: *Self, loop: Loop, values: LoopValues) Bail!void {
+            if (loop.end <= self.pc or loop.end > self.tape.len) return error.Bail;
+            if (self.tape[loop.end - 1] != .loop_end or self.loop_count == self.loops.len) {
+                return error.Bail;
+            }
+            if (self.loop_count > 0 and loop.end >= self.loops[self.loop_count - 1].loop.end) {
+                return error.Bail;
+            }
+            if (loop.mode == .emit and !self.can_emit()) return error.Bail;
+            assert(self.loop_count < self.loops.len);
+            assert(self.stack.floor <= self.stack.len);
+            var pending = values;
+            const first = (try pending.next_value()) orelse {
+                self.pc = loop.end;
+                if (loop.mode != .emit) try self.stack.push(@intFromBool(loop.mode == .all));
+                return;
+            };
+            self.loops[self.loop_count] = .{
+                .loop = loop,
+                .values = pending,
+                .body = self.pc,
+                .stack_len = self.stack.len,
+                .stack_floor = self.stack.floor,
+                .locals = self.locals,
+                .local_mask = self.local_mask,
+                .at_value = self.at_value,
+                .output = self.output,
+                .emitted_before = self.emitted,
+            };
+            self.loop_count += 1;
+            assert(self.loop_count <= self.loops.len);
+            self.stack.floor = self.stack.len;
+            self.locals[loop.slot] = first;
+            self.local_mask |= local_bit(loop.slot);
+        }
+
+        fn end_loop(self: *Self, disabled: bool) Bail!void {
+            if (self.loop_count == 0) return error.Bail;
+            assert(self.loop_count <= self.loops.len);
+            const frame = &self.loops[self.loop_count - 1];
+            assert(frame.body < frame.loop.end);
+            assert(frame.stack_floor <= frame.stack_len);
+            if (self.pc != frame.loop.end) return error.Bail;
+            assert(self.pc <= self.tape.len);
+            const predicate = switch (frame.loop.mode) {
+                .all, .any => try as_bool(try self.stack.pop()),
+                .emit => false,
+            };
+            if (!disabled and self.stack.len != frame.stack_len) return error.Bail;
+            assert(self.stack.floor == frame.stack_len);
+            if (!disabled and frame.loop.mode == .emit and self.emitted == frame.emitted_before) {
+                if (!Ops.eql(self.output.assigned, frame.output.assigned) or
+                    !Ops.eql(self.output.state, frame.output.state) or
+                    self.output.logical != frame.output.logical) return error.Bail;
+            }
+            self.stack.len = frame.stack_len;
+            self.locals = frame.locals;
+            self.local_mask = frame.local_mask;
+            self.at_value = frame.at_value;
+            self.output = frame.output;
+
+            const existential = frame.loop.mode == .any;
+            const short_circuit = frame.loop.mode != .emit and predicate == existential;
+            if (!short_circuit) {
+                if (try frame.values.next_value()) |value| {
+                    self.locals[frame.loop.slot] = value;
+                    self.local_mask |= local_bit(frame.loop.slot);
+                    self.pc = frame.body;
+                    frame.emitted_before = self.emitted;
+                    return;
+                }
+            }
+            self.loop_count -= 1;
+            self.stack.floor = frame.stack_floor;
+            if (frame.loop.mode != .emit) {
+                const answer = if (short_circuit) predicate else !existential;
+                try self.stack.push(@intFromBool(answer));
+            }
+        }
+
+        fn disable_branch(self: *Self) Bail!void {
+            if (!self.can_emit()) return error.Bail;
+            assert(self.loop_count <= self.loops.len);
+            if (self.loop_count == 0) {
+                assert(self.stack.floor == 0);
+                self.disabled = true;
+                return;
+            }
+            const frame = &self.loops[self.loop_count - 1];
+            assert(frame.loop.mode == .emit);
+            self.pc = frame.loop.end;
+            try self.end_loop(true);
+        }
+
+        fn can_emit(self: *const Self) bool {
+            assert(self.loop_count <= self.loops.len);
+            assert(self.stack.floor <= self.stack.len);
+            return self.action_id != null and
+                (self.loop_count == 0 or self.loops[self.loop_count - 1].loop.mode == .emit);
+        }
+
+        fn emit_state(self: *Self, context: anytype, comptime emit: anytype) Bail!void {
+            if (!self.can_emit()) return error.Bail;
+            if (!Ops.eql(self.output.assigned, self.state_mask)) return error.Bail;
+            if (self.output.logical & self.model.required_assignments !=
+                self.model.required_assignments) return error.Bail;
+            assert(self.action_id != null);
+            assert(!Ops.eql(self.output.state, Ops.empty));
+            try emit(context, Transition(Word){
+                .state = self.output.state,
+                .action_id = self.action_id.?,
+            });
+            assert(self.emitted < instruction_limit);
+            self.emitted += 1;
+            assert(self.output.logical & self.model.required_assignments ==
+                self.model.required_assignments);
+        }
+
+        fn validate_sequence(self: *const Self, layout: u32) Bail!void {
+            if (layout >= self.model.sequences.len) return error.Bail;
+            assert(layout < self.model.sequences.len);
+            const seq = &self.model.sequences[layout];
+            const len = try self.sequence_length(seq, .current);
+            assert(len <= seq.capacity);
+            var index: u32 = 0;
+            while (index < seq.capacity) : (index += 1) {
+                const field = try seq.element(index);
+                _ = try self.field_mask(field);
+                if (index < len) {
+                    _ = try self.read_field(.current, field);
+                } else if (Ops.get_field(self.current, field.offset, field.width) != 0) {
+                    return error.Bail;
+                }
+            }
+            assert(index == seq.capacity);
+        }
+    };
+}
+
+fn local_bit(slot: u4) u16 {
+    assert(slot < 16);
+    const bit = @as(u16, 1) << slot;
+    assert(@popCount(bit) == 1);
+    return bit;
+}
+
+/// Check table shape before calling initial_states or successors.
+pub fn validate_model(comptime Word: type, model: *const CompiledModel(Word)) Bail!void {
+    const Ops = PackedOps(Word);
+    if (model.total_bits >= Ops.bits or model.ops.len > std.math.maxInt(u32)) return error.Bail;
+    if (model.invariants.len > std.math.maxInt(u32)) return error.Bail;
+    if (model.init_states == null and model.init_ops == null) return error.Bail;
+    assert(model.total_bits < Ops.bits);
+    const rules = &model.bit_rules;
+    const padded: u64 = (@as(u64, rules.len) + 3) & ~@as(u64, 3);
+    if (padded > std.math.maxInt(u32)) return error.Bail;
+    assert(padded >= rules.len and padded - rules.len < 4);
+    if (rules.guard_masks.len != padded or rules.guard_vals.len != padded or
+        rules.write_keeps.len != padded or rules.write_sets.len != padded or
+        rules.action_ids.len != padded or rules.inv_masks.len != padded) return error.Bail;
+    const mask = Ops.low_mask(model.total_bits);
+    for (0..rules.len) |index| {
+        if (rules.action_ids[index] > std.math.maxInt(i32)) return error.Bail;
+        const guard_val = rules.guard_vals[index];
+        if (!Ops.eql(Ops.bit_and(rules.guard_masks[index], guard_val), guard_val)) {
+            return error.Bail;
+        }
+        const used = Ops.bit_or(rules.guard_masks[index], rules.write_sets[index]);
+        if (!Ops.eql(Ops.bit_and(mask, used), used)) return error.Bail;
+    }
+    for (model.det_actions) |action| {
+        if (action.action_id > std.math.maxInt(i32)) return error.Bail;
+        _ = try pool_slice(BytecodeOp(Word), model.ops, action.ops);
+    }
+    assert(padded % 4 == 0);
+}
+
+pub fn eval_predicate(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    range: Range,
+) Bail!bool {
+    const Ops = PackedOps(Word);
+    if (model.total_bits >= Ops.bits) return error.Bail;
+    const mask = Ops.low_mask(model.total_bits);
+    if (!Ops.eql(Ops.bit_and(state, mask), state)) return error.Bail;
+    assert(!Ops.eql(state, Ops.empty));
+    var vm: Vm(Word) = .{
+        .model = model,
+        .tape = try pool_slice(BytecodeOp(Word), model.ops, range),
+        .current = state,
+        .state_mask = mask,
+    };
+    try vm.run({}, reject_emit);
+    if (vm.stack.len != 1) return error.Bail;
+    assert(vm.emitted == 0 and !vm.disabled);
+    return as_bool(try vm.stack.pop());
+}
+
+fn reject_emit(_: void, _: anytype) Bail!void {
+    unreachable;
+}
+
+pub fn validate_state(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+) Bail!void {
+    const Ops = PackedOps(Word);
+    assert(model.total_bits < Ops.bits);
+    const mask = Ops.low_mask(model.total_bits);
+    if (!Ops.eql(Ops.bit_and(state, mask), state)) return error.Bail;
+    assert(!Ops.eql(state, Ops.empty));
+    const vm: Vm(Word) = .{ .model = model, .tape = &.{}, .current = state, .state_mask = mask };
+    for (model.state_fields) |field| _ = try vm.read_field(.current, field);
+    for (model.state_sequences) |layout| try vm.validate_sequence(layout);
+    if (model.state_domain) |range| {
+        if (!try eval_predicate(Word, model, state, range)) return error.Bail;
+    }
+}
+
+pub fn check_initial(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+) Bail!void {
+    assert(model.total_bits < PackedOps(Word).bits);
+    assert(!PackedOps(Word).eql(state, PackedOps(Word).empty));
+    for (model.invariants) |range| {
+        if (!try eval_predicate(Word, model, state, range)) return error.Bail;
+    }
+    for (model.implied_inits) |range| {
+        if (!try eval_predicate(Word, model, state, range)) return error.Bail;
+    }
+}
+
+pub fn check_successor(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    transition: Transition(Word),
+) Bail!void {
+    assert(transition.action_id <= std.math.maxInt(i32));
+    assert(model.total_bits < PackedOps(Word).bits);
+    if (transition.inv_mask == 0) return;
+    if (model.action_inv_indices.len > 0) {
+        if (transition.action_id >= model.action_inv_indices.len) return error.Bail;
+        const range = model.action_inv_indices[transition.action_id];
+        assert(transition.action_id < model.action_inv_indices.len);
+        for (try pool_slice(u32, model.inv_indices, range)) |index| {
+            try check_conjunct(Word, model, transition, index);
+        }
+        return;
+    }
+    for (0..model.invariants.len) |index| {
+        try check_conjunct(Word, model, transition, @intCast(index));
+    }
+}
+
+fn check_conjunct(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    transition: Transition(Word),
+    index: u32,
+) Bail!void {
+    if (index >= model.invariants.len) return error.Bail;
+    assert(index < model.invariants.len);
+    const mask = transition.inv_mask;
+    if (mask != all_invariants) {
+        if (index >= 64) return error.Bail;
+        assert(index < 64);
+        if (mask & (@as(u64, 1) << @intCast(index)) == 0) return;
+    }
+    if (!try eval_predicate(Word, model, transition.state, model.invariants[index])) {
+        return error.Bail;
+    }
+}
+
+pub fn initial_states(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    assert(model.total_bits < PackedOps(Word).bits);
+    assert(model.init_states != null or model.init_ops != null);
+    if (model.init_states) |states| {
+        for (states) |state| {
+            try emit(context, Transition(Word){ .state = state, .action_id = no_action });
+        }
+    }
+    if (model.init_ops) |range| {
+        assert(no_action > std.math.maxInt(i32));
+        try run_action(Word, model, PackedOps(Word).zero, .{
+            .ops = range,
+            .action_id = no_action,
+        }, context, emit);
+    }
+}
+
+pub fn successors(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    assert(!PackedOps(Word).eql(state, PackedOps(Word).empty));
+    assert(model.total_bits < PackedOps(Word).bits);
+    if (Word == u32 or Word == u64) {
+        try rule_simd(Word, &model.bit_rules, state, context, emit);
+    } else {
+        const Ops = PackedOps(Word);
+        const rules = &model.bit_rules;
+        for (0..rules.len) |index| {
+            if (!Ops.eql(Ops.bit_and(state, rules.guard_masks[index]), rules.guard_vals[index])) {
+                continue;
+            }
+            const retained = Ops.bit_and(state, rules.write_keeps[index]);
+            const next = Ops.bit_or(retained, rules.write_sets[index]);
+            try emit(context, Transition(Word){
+                .state = next,
+                .action_id = rules.action_ids[index],
+                .inv_mask = rules.inv_masks[index],
+            });
+        }
+    }
+    for (model.det_actions) |action| try run_action(Word, model, state, action, context, emit);
+}
+
+fn rule_simd(
+    comptime Word: type,
+    rules: *const BitRules(Word),
+    state: Word,
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    const Vec = @Vector(4, Word);
+    const current: Vec = @splat(state);
+    assert(Word == u32 or Word == u64);
+    assert(rules.guard_masks.len % 4 == 0);
+    assert(rules.len <= rules.guard_masks.len);
+    var base: u32 = 0;
+    while (base < rules.len) : (base += 4) {
+        assert(base % 4 == 0);
+        assert(base + 3 < rules.guard_masks.len);
+        const masks: Vec = rules.guard_masks[base..][0..4].*;
+        const vals: Vec = rules.guard_vals[base..][0..4].*;
+        const enabled = (current & masks) == vals;
+        if (!@reduce(.Or, enabled)) continue;
+        const keeps: Vec = rules.write_keeps[base..][0..4].*;
+        const sets: Vec = rules.write_sets[base..][0..4].*;
+        const states = (current & keeps) | sets;
+        inline for (0..4) |lane| {
+            if (base + lane < rules.len and enabled[lane]) {
+                try emit(context, Transition(Word){
+                    .state = states[lane],
+                    .action_id = rules.action_ids[base + lane],
+                    .inv_mask = rules.inv_masks[base + lane],
+                });
+            }
+        }
+    }
+}
+
+fn run_action(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    action: DetAction,
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    assert(model.total_bits < PackedOps(Word).bits);
+    assert(action.action_id == no_action or action.action_id <= std.math.maxInt(i32));
+    var vm: Vm(Word) = .{
+        .model = model,
+        .tape = try pool_slice(BytecodeOp(Word), model.ops, action.ops),
+        .current = state,
+        .state_mask = PackedOps(Word).low_mask(model.total_bits),
+        .action_id = action.action_id,
+    };
+    try vm.run(context, emit);
+    const Ops = PackedOps(Word);
+    const assigned = !Ops.eql(vm.output.assigned, Ops.zero) or vm.output.logical != 0;
+    if (!vm.disabled and (vm.stack.len != 0 or (vm.emitted == 0 and assigned))) return error.Bail;
+    assert(vm.loop_count == 0);
+}
+
+test "packed fields, bits and hashes across all word widths" {
+    const testing = std.testing;
+    inline for (.{ u32, u64, u128, [4]u64, [8]u64 }) |Word| {
+        const Ops = PackedOps(Word);
+        const offset = if (Word == u32) 13 else if (Word == u64) 31 else 60;
+        const width = if (Word == u32 or Word == u64) 17 else 64;
+        const code = mask64(width) ^ 0b1010;
+        var word = Ops.set_field(Ops.zero, offset, width, code);
+        try testing.expectEqual(code, Ops.get_field(word, offset, width));
+        const bit = Ops.bits - 2;
+        const before = word;
+        word = Ops.set_bit(word, bit);
+        try testing.expect(Ops.test_bit(word, bit));
+        try testing.expect(Ops.eql(before, Ops.clear_bit(word, bit)));
+        try testing.expectEqual(@as(u32, @popCount(code) + 1), Ops.popcount(word, Ops.empty));
+        try testing.expectEqual(@as(u32, bit + 1), Ops.popcount(Ops.low_mask(bit + 1), Ops.empty));
+        try testing.expect(!Ops.eql(word, Ops.empty));
+        try testing.expectEqual(hash_word(Word, before), hash_word(Word, Ops.clear_bit(word, bit)));
+    }
+    try testing.expectEqual(WordKind.w32, try WordKind.from_bits(31));
+    try testing.expectEqual(WordKind.w64, try WordKind.from_bits(32));
+    try testing.expectEqual(WordKind.w128, try WordKind.from_bits(64));
+    try testing.expectEqual(WordKind.w256, try WordKind.from_bits(128));
+    try testing.expect(WordKind.w256.word() == [4]u64);
+    try testing.expectEqual(WordKind.w512, try WordKind.from_bits(511));
+    try testing.expectError(error.Bail, WordKind.from_bits(512));
+}
+
+test "signed arithmetic, sets and short circuit" {
+    const ops = [_]BytecodeOp(u64){
+        .{ .push = int_value(-9) },
+        .{ .push = 2 },
+        .int_div_floor,
+        .{ .push = int_value(-5) },
+        .{ .int_cmp = .eq },
+        .{ .jump_if_false = 20 },
+        .{ .push = int_value(-9) },
+        .{ .push = 2 },
+        .int_mod,
+        .{ .int_in_bit_mask = .{ .base = 0, .mask = 2 } },
+        .{ .jump_if_false = 20 },
+        .{ .push = 1 },
+        .{ .push = 2 },
+        .{ .set_add_int = .{ .lo = 0, .hi = 4 } },
+        .{ .push = 1 },
+        .set_diff,
+        .set_card,
+        .{ .int_in_range = .{ .lo = 1, .hi = 1 } },
+        .{ .jump = 21 },
+        .bail,
+        .{ .push = 0 },
+        .{ .push = std.math.maxInt(i32) },
+        .{ .push = 1 },
+        .int_add,
+        .{ .push = int_value(std.math.minInt(i32)) },
+        .int_neg,
+        .{ .push = 1 },
+        .{ .push = int_value(-1) },
+        .int_mod,
+    };
+    const model: CompiledModel(u64) = .{ .total_bits = 1, .ops = &ops };
+    try std.testing.expect(try eval_predicate(u64, &model, 0, .{ .len = 21 }));
+    try std.testing.expectError(error.Bail, eval_predicate(u64, &model, 0, .{
+        .start = 21,
+        .len = 3,
+    }));
+    try std.testing.expectError(error.Bail, eval_predicate(u64, &model, 0, .{
+        .start = 24,
+        .len = 2,
+    }));
+    try std.testing.expectError(error.Bail, eval_predicate(u64, &model, 0, .{
+        .start = 26,
+        .len = 3,
+    }));
+}
+
+test "nested all and any loops preserve the outer binding and short circuit" {
+    const ops = [_]BytecodeOp(u32){
+        .{ .push = int_value(-1) },
+        .{ .push = 1 },
+        .{ .loop_int = .{ .mode = .all, .slot = 0, .end = 10 } },
+        .{ .push = 0b110 },
+        .{ .loop_set_bit = .{ .base = -1, .loop = .{ .mode = .any, .slot = 1, .end = 9 } } },
+        .{ .load_local = 0 },
+        .{ .load_local = 1 },
+        .{ .int_cmp = .le },
+        .loop_end,
+        .loop_end,
+        .{ .loop_idx = .{ .values = .{}, .loop = .{ .mode = .any, .slot = 0, .end = 3 } } },
+        .bail,
+        .loop_end,
+    };
+    const model: CompiledModel(u32) = .{ .total_bits = 1, .ops = &ops };
+    try std.testing.expect(try eval_predicate(u32, &model, 0, .{ .len = 10 }));
+    const empty = try eval_predicate(u32, &model, 0, .{ .start = 10, .len = 3 });
+    try std.testing.expect(!empty);
+}
+
+fn TestEmissions(comptime Word: type) type {
+    return struct {
+        values: [8]Transition(Word) = undefined,
+        count: u32 = 0,
+
+        fn emit(self: *@This(), transition: Transition(Word)) Bail!void {
+            assert(self.count <= self.values.len);
+            if (self.count == self.values.len) return error.Bail;
+            self.values[self.count] = transition;
+            self.count += 1;
+            assert(self.count <= self.values.len);
+        }
+    };
+}
+
+test "wide sequences and function EXCEPT use the packed base and old value" {
+    const Word = [4]u64;
+    const Ops = PackedOps(Word);
+    const op = BytecodeOp(Word);
+    const total_bits = 74;
+    const keep = Ops.bit_and(Ops.low_mask(total_bits), Ops.bit_not(Ops.low_mask(14)));
+    const ops = [_]op{
+        .{ .seq_len = .{ .layout = 0 } },
+        .{ .push = 2 },
+        .eq,
+        .guard_bail_if_false,
+        .{ .seq_head = .{ .layout = 0 } },
+        .{ .push = 5 },
+        .eq,
+        .guard_bail_if_false,
+        .{ .push = 2 },
+        .{ .seq_index = .{ .layout = 0 } },
+        .{ .push = 8 },
+        .eq,
+        .guard_bail_if_false,
+        .{ .seq_tail = .{ .from = .{ .layout = 0 }, .to = 0 } },
+        .{ .push = 9 },
+        .{ .seq_append = .{ .from = .{ .layout = 0, .source = .next }, .to = 0, .patch = true } },
+        .{ .unchanged = keep },
+        .{ .push = 7 },
+        .dup,
+        .{ .fcn_index = .{ .layout = 0, .source = .next } },
+        .save_at,
+        .at,
+        .{ .push = 1 },
+        .int_add,
+        .{ .except_update = 0 },
+        .emit_state,
+    };
+    const model: CompiledModel(Word) = .{
+        .total_bits = total_bits,
+        .init_states = &.{},
+        .ops = &ops,
+        .values = &.{ 7, 9 },
+        .sequences = &.{.{
+            .len = .{ .offset = 0, .width = 2 },
+            .first = .{ .offset = 2, .width = 4 },
+            .capacity = 3,
+        }},
+        .state_sequences = &.{0},
+        .functions = &.{.{
+            .first = .{ .offset = 62, .width = 6 },
+            .count = 2,
+            .keys = .{ .len = 2 },
+        }},
+        .det_actions = &.{.{ .ops = .{ .len = ops.len }, .action_id = 7 }},
+    };
+    var input = Ops.set_field(Ops.zero, 0, 14, 2 | (5 << 2) | (8 << 6));
+    input = Ops.set_field(input, 62, 6, 20);
+    input = Ops.set_field(input, 68, 6, 3);
+    var emissions: TestEmissions(Word) = .{};
+    try validate_model(Word, &model);
+    try successors(Word, &model, input, &emissions, TestEmissions(Word).emit);
+    try std.testing.expectEqual(@as(u32, 1), emissions.count);
+    const output = emissions.values[0].state;
+    try validate_state(Word, &model, output);
+    try std.testing.expectEqual(@as(u64, 2 | (8 << 2) | (9 << 6)), Ops.get_field(output, 0, 14));
+    try std.testing.expectEqual(@as(u64, 21), Ops.get_field(output, 62, 6));
+    try std.testing.expectEqual(@as(u64, 3), Ops.get_field(output, 68, 6));
+}
+
+test "mixed SIMD rules and boolean population grid with nondeterministic emit loop" {
+    const Word = u32;
+    const ops = [_]BytecodeOp(Word){
+        .{ .bool_pop_grid = .{ .len = 2 } },
+        .{ .loop_idx = .{
+            .values = .{ .len = 3 },
+            .loop = .{ .mode = .emit, .slot = 0, .end = 10 },
+        } },
+        .{ .load_local = 0 },
+        .{ .push = 1 },
+        .{ .int_cmp = .le },
+        .guard_bail_if_false,
+        .{ .load_local = 0 },
+        .{ .assign_field = .{ .offset = 2, .width = 1 } },
+        .emit_state,
+        .loop_end,
+    };
+    const model: CompiledModel(Word) = .{
+        .total_bits = 3,
+        .init_states = &.{2},
+        .ops = &ops,
+        .values = &.{ 0, 1, 2 },
+        .bit_rules = .{
+            .len = 1,
+            .guard_masks = &.{ 2, 0, 0, 0 },
+            .guard_vals = &.{ 2, 0, 0, 0 },
+            .write_keeps = &.{ 7, 0, 0, 0 },
+            .write_sets = &.{ 4, 0, 0, 0 },
+            .action_ids = &.{ 1, 0, 0, 0 },
+            .inv_masks = &.{ all_invariants, 0, 0, 0 },
+        },
+        .pop_grid_cells = &.{
+            .{ .output_bit = 0, .rule = .{
+                .self_bit = 0,
+                .nbr_mask = 2,
+                .alive_lut = 0,
+                .dead_lut = 2,
+            } },
+            .{ .output_bit = 1, .rule = .{
+                .self_bit = 1,
+                .nbr_mask = 1,
+                .alive_lut = 0,
+                .dead_lut = 0,
+            } },
+        },
+        .det_actions = &.{.{ .ops = .{ .len = ops.len }, .action_id = 2 }},
+    };
+    var emissions: TestEmissions(Word) = .{};
+    try validate_model(Word, &model);
+    try successors(Word, &model, 2, &emissions, TestEmissions(Word).emit);
+    try std.testing.expectEqual(@as(u32, 3), emissions.count);
+    try std.testing.expectEqual(@as(u32, 6), emissions.values[0].state);
+    try std.testing.expectEqual(@as(u32, 1), emissions.values[1].state);
+    try std.testing.expectEqual(@as(u32, 5), emissions.values[2].state);
+    try std.testing.expectEqual(@as(u32, 2), emissions.values[2].action_id);
 }

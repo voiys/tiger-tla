@@ -1,9 +1,2642 @@
+//! CSR liveness checking for TLA+ temporal properties.
+//!
+//! A hash-consed flat `TempExprPool` holds temporal formulas (structurally equal formulas share one
+//! `TempId`). `normalize_temporal` pushes negation inward, simplifies, expands into DNF and splits
+//! every disjunct into a Possible Error Model (PEM: `ae_state`, `ae_action` and `ea` constraints)
+//! plus a residual formula that is compiled into a particle tableau. `check_liveness` searches the
+//! product of a `types.CsrGraph` (plus implicit stuttering steps) and each tableau with an
+//! iterative Tarjan SCC, and reconstructs a shortest stem plus cycle lasso for a fair violating
+//! component.
+//!
+//! There is no recursion anywhere: every tree or graph walk uses an explicit, bounded stack.
+//! Formula atoms are evaluated through the `GraphEvaluator` interface, so this module works
+//! identically over general and bitpacked state graphs without importing either backend.
+
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("types.zig");
 
-pub fn placeholder(g: *const types.CsrGraph) bool {
-    assert(@intFromPtr(g) != 0);
-    g.validate();
-    return true;
+pub const TempId = u32;
+pub const invalid_id: u32 = types.invalid_id;
+
+pub const level_constant: u8 = 0;
+pub const level_state: u8 = 1;
+pub const level_action: u8 = 2;
+pub const level_temporal: u8 = 3;
+
+const steps_max: u32 = 1 << 26;
+const dnf_clauses_max: u32 = 100_000;
+const particles_max: u32 = 20_000;
+const arena_max: u32 = 1 << 28;
+const product_max: u64 = 1 << 31;
+const buckets_initial: u32 = 256;
+const unvisited: i64 = -2;
+const path_root: i64 = -1;
+
+comptime {
+    assert(level_constant < level_state);
+    assert(level_state < level_action);
+    assert(level_action < level_temporal);
+    assert(std.math.isPowerOfTwo(buckets_initial));
+    assert(dnf_clauses_max < steps_max);
+    assert(product_max < invalid_id);
+}
+
+/// Errors a `GraphEvaluator` callback may report.
+pub const EvalError = error{ EvalFailed, OutOfMemory };
+
+pub const Error = error{
+    OutOfMemory,
+    EvalFailed,
+    /// TLC cannot handle the temporal formula: an action appears outside a []<> or <>[] context.
+    ActionOutsideFairness,
+    /// An action-level atom was evaluated where only a state is available.
+    ActionInStatePosition,
+    /// DNF blow-up of the temporal formula.
+    FormulaTooLarge,
+    /// Particle tableau blow-up.
+    TableauTooLarge,
+    /// The (state, particle) product graph exceeds the index space.
+    ProductTooLarge,
+    StepLimitExceeded,
+    /// Internal invariant: a path inside a fair SCC must always exist.
+    InternalNoPath,
+};
+
+pub const Range = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+};
+
+pub const TempKind = enum(u8) {
+    bool_const,
+    atom,
+    not_op,
+    and_op,
+    or_op,
+    always,
+    eventually,
+};
+
+pub const TempNode = struct {
+    kind: TempKind,
+    level: u8,
+    /// The boolean value (0/1), the atom index, or the only child of not/always/eventually.
+    a: u32,
+    kids_start: u32,
+    kids_len: u32,
+};
+
+/// What a formula atom denotes; decides which `GraphEvaluator` callback evaluates it.
+pub const AtomKind = enum(u8) {
+    /// A state predicate (constant-level predicates are atoms of this kind too).
+    state_pred,
+    /// An action predicate such as `<<A>>_v`, `[A]_v` parts or `v' = v`.
+    action_pred,
+    /// `ENABLED <<A>>_v`, a state-level atom evaluated by `enabled_angle`.
+    enabled_angle,
+};
+
+pub const AtomInfo = struct {
+    kind: AtomKind,
+    ext_id: u32,
+};
+
+/// Flat hash-consed arena of temporal formulas. No reference counting: nodes live until `deinit`.
+pub const TempExprPool = struct {
+    nodes: std.ArrayList(TempNode),
+    kids: std.ArrayList(TempId),
+    atoms: std.ArrayList(AtomInfo),
+    buckets: std.ArrayList(u32),
+    scratch: std.ArrayList(TempId),
+    mask: u32,
+
+    pub fn init(gpa: std.mem.Allocator) Error!TempExprPool {
+        var buckets: std.ArrayList(u32) = .empty;
+        try buckets.resize(gpa, buckets_initial);
+        @memset(buckets.items, invalid_id);
+        assert(buckets.items.len == buckets_initial);
+        assert(std.math.isPowerOfTwo(buckets.items.len));
+        return .{
+            .nodes = .empty,
+            .kids = .empty,
+            .atoms = .empty,
+            .buckets = buckets,
+            .scratch = .empty,
+            .mask = buckets_initial - 1,
+        };
+    }
+
+    pub fn deinit(self: *TempExprPool, gpa: std.mem.Allocator) void {
+        assert(self.buckets.items.len == @as(usize, self.mask) + 1);
+        assert(self.nodes.items.len < invalid_id);
+        self.nodes.deinit(gpa);
+        self.kids.deinit(gpa);
+        self.atoms.deinit(gpa);
+        self.buckets.deinit(gpa);
+        self.scratch.deinit(gpa);
+        self.* = undefined;
+    }
+
+    pub fn count(self: *const TempExprPool) u32 {
+        assert(self.nodes.items.len < invalid_id);
+        assert(self.buckets.items.len > self.nodes.items.len);
+        return @intCast(self.nodes.items.len);
+    }
+
+    pub fn node(self: *const TempExprPool, id: TempId) TempNode {
+        assert(id < self.nodes.items.len);
+        const n = self.nodes.items[id];
+        assert(n.level <= level_temporal);
+        return n;
+    }
+
+    pub fn level(self: *const TempExprPool, id: TempId) u8 {
+        const lvl = self.node(id).level;
+        assert(lvl <= level_temporal);
+        return lvl;
+    }
+
+    pub fn kids_of(self: *const TempExprPool, id: TempId) []const TempId {
+        const n = self.node(id);
+        const end: u32 = n.kids_start + n.kids_len;
+        assert(end <= self.kids.items.len);
+        if (n.kids_len > 0) assert(n.kind == .and_op or n.kind == .or_op);
+        return self.kids.items[n.kids_start..end];
+    }
+
+    pub fn atom_info(self: *const TempExprPool, id: TempId) AtomInfo {
+        const n = self.node(id);
+        assert(n.kind == .atom);
+        assert(n.a < self.atoms.items.len);
+        return self.atoms.items[n.a];
+    }
+
+    pub fn bool_const(self: *TempExprPool, gpa: std.mem.Allocator, value: bool) Error!TempId {
+        const id = try self.leaf(gpa, .bool_const, level_constant, @intFromBool(value));
+        assert(self.node(id).kind == .bool_const);
+        assert((self.node(id).a == 1) == value);
+        return id;
+    }
+
+    /// Registers (or finds) the atom `(kind, ext_id)` and returns its formula node.
+    pub fn add_atom(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        kind: AtomKind,
+        ext_id: u32,
+    ) Error!TempId {
+        var index: u32 = 0;
+        while (index < self.atoms.items.len) : (index += 1) {
+            const info = self.atoms.items[index];
+            if (info.kind == kind and info.ext_id == ext_id) break;
+        }
+        if (index == self.atoms.items.len) {
+            try self.atoms.append(gpa, .{ .kind = kind, .ext_id = ext_id });
+        }
+        assert(index < self.atoms.items.len);
+        const lvl: u8 = if (kind == .action_pred) level_action else level_state;
+        return self.atom(gpa, index, lvl);
+    }
+
+    /// The formula node of registered atom `atom_index` at `lvl` (at least state level).
+    pub fn atom(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        atom_index: u32,
+        lvl: u8,
+    ) Error!TempId {
+        assert(atom_index < self.atoms.items.len);
+        assert(lvl <= level_action);
+        return self.leaf(gpa, .atom, @max(lvl, level_state), atom_index);
+    }
+
+    pub fn negate(self: *TempExprPool, gpa: std.mem.Allocator, x: TempId) Error!TempId {
+        const n = self.node(x);
+        assert(n.kind != .not_op or n.a < self.nodes.items.len);
+        if (n.kind == .bool_const) return self.bool_const(gpa, n.a == 0);
+        if (n.kind == .not_op) return n.a;
+        return self.unary(gpa, .not_op, n.level, x);
+    }
+
+    pub fn always(self: *TempExprPool, gpa: std.mem.Allocator, x: TempId) Error!TempId {
+        const n = self.node(x);
+        assert(n.level <= level_temporal);
+        if (n.kind == .bool_const) return x;
+        return self.unary(gpa, .always, level_temporal, x);
+    }
+
+    pub fn eventually(self: *TempExprPool, gpa: std.mem.Allocator, x: TempId) Error!TempId {
+        const n = self.node(x);
+        assert(n.level <= level_temporal);
+        if (n.kind == .bool_const) return x;
+        return self.unary(gpa, .eventually, level_temporal, x);
+    }
+
+    /// Conjunction (`is_and`) or disjunction with constant folding and flattening.
+    /// `items` must not alias the pool's scratch buffer.
+    pub fn junction(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        is_and: bool,
+        items: []const TempId,
+    ) Error!TempId {
+        assert(!aliases(self.scratch.items, items));
+        self.scratch.clearRetainingCapacity();
+        const flat_kind: TempKind = if (is_and) .and_op else .or_op;
+        for (items) |x| {
+            const n = self.node(x);
+            if (n.kind == .bool_const) {
+                if ((n.a == 1) != is_and) return x;
+            } else if (n.kind == flat_kind) {
+                try self.scratch.appendSlice(gpa, self.kids_of(x));
+            } else {
+                try self.scratch.append(gpa, x);
+            }
+        }
+        if (self.scratch.items.len == 0) return self.bool_const(gpa, is_and);
+        if (self.scratch.items.len == 1) return self.scratch.items[0];
+        var lvl: u8 = level_constant;
+        for (self.scratch.items) |x| lvl = @max(lvl, self.level(x));
+        const start: u32 = @intCast(self.kids.items.len);
+        try self.kids.appendSlice(gpa, self.scratch.items);
+        assert(self.kids.items.len - start == self.scratch.items.len);
+        return self.intern(gpa, .{
+            .kind = flat_kind,
+            .level = lvl,
+            .a = 0,
+            .kids_start = start,
+            .kids_len = @intCast(self.scratch.items.len),
+        });
+    }
+
+    pub fn conj2(self: *TempExprPool, gpa: std.mem.Allocator, x: TempId, y: TempId) Error!TempId {
+        assert(x < self.nodes.items.len);
+        assert(y < self.nodes.items.len);
+        const pair = [2]TempId{ x, y };
+        return self.junction(gpa, true, &pair);
+    }
+
+    pub fn disj2(self: *TempExprPool, gpa: std.mem.Allocator, x: TempId, y: TempId) Error!TempId {
+        assert(x < self.nodes.items.len);
+        assert(y < self.nodes.items.len);
+        const pair = [2]TempId{ x, y };
+        return self.junction(gpa, false, &pair);
+    }
+
+    pub fn implies(self: *TempExprPool, gpa: std.mem.Allocator, x: TempId, y: TempId) Error!TempId {
+        assert(x < self.nodes.items.len);
+        assert(y < self.nodes.items.len);
+        return self.disj2(gpa, try self.negate(gpa, x), y);
+    }
+
+    pub fn equiv(self: *TempExprPool, gpa: std.mem.Allocator, x: TempId, y: TempId) Error!TempId {
+        assert(x < self.nodes.items.len);
+        assert(y < self.nodes.items.len);
+        const both = try self.conj2(gpa, x, y);
+        const neither = try self.conj2(gpa, try self.negate(gpa, x), try self.negate(gpa, y));
+        return self.disj2(gpa, both, neither);
+    }
+
+    /// `P ~> Q` == `[](~P \/ <>Q)`.
+    pub fn leads_to(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        p: TempId,
+        q: TempId,
+    ) Error!TempId {
+        assert(p < self.nodes.items.len);
+        assert(q < self.nodes.items.len);
+        const later = try self.eventually(gpa, q);
+        return self.always(gpa, try self.disj2(gpa, try self.negate(gpa, p), later));
+    }
+
+    /// `WF_v(A)` == `[]<>(~ENABLED <<A>>_v \/ <<A>>_v)`.
+    pub fn weak_fair(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        enabled: TempId,
+        angle: TempId,
+    ) Error!TempId {
+        assert(self.level(enabled) <= level_state);
+        assert(self.level(angle) <= level_action);
+        const body = try self.disj2(gpa, try self.negate(gpa, enabled), angle);
+        return self.always(gpa, try self.eventually(gpa, body));
+    }
+
+    /// `SF_v(A)` == `<>[]~ENABLED <<A>>_v \/ []<><<A>>_v`.
+    pub fn strong_fair(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        enabled: TempId,
+        angle: TempId,
+    ) Error!TempId {
+        assert(self.level(enabled) <= level_state);
+        assert(self.level(angle) <= level_action);
+        const off = try self.eventually(gpa, try self.always(gpa, try self.negate(gpa, enabled)));
+        const taken = try self.always(gpa, try self.eventually(gpa, angle));
+        return self.disj2(gpa, off, taken);
+    }
+
+    /// `[A]_v` == `A \/ v' = v`; `unchanged` is the action atom for `v' = v`.
+    pub fn box_action(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        act: TempId,
+        unchanged: TempId,
+    ) Error!TempId {
+        assert(self.level(act) <= level_action);
+        assert(self.level(unchanged) <= level_action);
+        return self.disj2(gpa, act, unchanged);
+    }
+
+    /// `<<A>>_v` == `A /\ v' # v`; `unchanged` is the action atom for `v' = v`.
+    pub fn angle_action(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        act: TempId,
+        unchanged: TempId,
+    ) Error!TempId {
+        assert(self.level(act) <= level_action);
+        assert(self.level(unchanged) <= level_action);
+        return self.conj2(gpa, act, try self.negate(gpa, unchanged));
+    }
+
+    fn leaf(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        kind: TempKind,
+        lvl: u8,
+        a: u32,
+    ) Error!TempId {
+        assert(kind == .bool_const or kind == .atom);
+        assert(lvl <= level_action);
+        return self.intern(gpa, .{
+            .kind = kind,
+            .level = lvl,
+            .a = a,
+            .kids_start = @intCast(self.kids.items.len),
+            .kids_len = 0,
+        });
+    }
+
+    fn unary(
+        self: *TempExprPool,
+        gpa: std.mem.Allocator,
+        kind: TempKind,
+        lvl: u8,
+        kid: TempId,
+    ) Error!TempId {
+        assert(kind == .not_op or kind == .always or kind == .eventually);
+        assert(kid < self.nodes.items.len);
+        return self.intern(gpa, .{
+            .kind = kind,
+            .level = lvl,
+            .a = kid,
+            .kids_start = @intCast(self.kids.items.len),
+            .kids_len = 0,
+        });
+    }
+
+    /// Returns the existing node equal to `proto`, or appends it. `proto`'s kids are the tail of
+    /// `kids` and are dropped again when an equal node already exists.
+    fn intern(self: *TempExprPool, gpa: std.mem.Allocator, proto: TempNode) Error!TempId {
+        assert(proto.kids_start + proto.kids_len == self.kids.items.len);
+        assert(proto.level <= level_temporal);
+        const h = self.hash_node(proto);
+        var slot: u32 = h & self.mask;
+        var probes: u32 = 0;
+        while (probes <= self.mask) : (probes += 1) {
+            const candidate = self.buckets.items[slot];
+            if (candidate == invalid_id) break;
+            if (self.same_node(candidate, proto)) {
+                self.kids.shrinkRetainingCapacity(proto.kids_start);
+                return candidate;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        assert(probes <= self.mask);
+        if ((self.nodes.items.len + 1) * 4 >= self.buckets.items.len * 3) {
+            try self.grow(gpa);
+        }
+        const id: TempId = @intCast(self.nodes.items.len);
+        assert(id < invalid_id);
+        try self.nodes.append(gpa, proto);
+        self.insert_bucket(id, h);
+        return id;
+    }
+
+    fn hash_node(self: *const TempExprPool, proto: TempNode) u32 {
+        const end = proto.kids_start + proto.kids_len;
+        assert(end <= self.kids.items.len);
+        assert(proto.level <= level_temporal);
+        const prime: u64 = 0x9E37_79B9_7F4A_7C15;
+        const head = [_]u64{ @intFromEnum(proto.kind), proto.level, proto.a, proto.kids_len };
+        var h: u64 = 0xCBF2_9CE4_8422_2325;
+        for (head) |x| {
+            h = (h ^ x) *% prime;
+            h ^= h >> 29;
+        }
+        for (self.kids.items[proto.kids_start..end]) |x| {
+            h = (h ^ x) *% prime;
+            h ^= h >> 29;
+        }
+        return @truncate(h ^ (h >> 32));
+    }
+
+    fn same_node(self: *const TempExprPool, candidate: TempId, proto: TempNode) bool {
+        assert(candidate < self.nodes.items.len);
+        const c = self.nodes.items[candidate];
+        assert(c.kids_start + c.kids_len <= self.kids.items.len);
+        if (c.kind != proto.kind) return false;
+        if (c.level != proto.level) return false;
+        if (c.a != proto.a) return false;
+        if (c.kids_len != proto.kids_len) return false;
+        const lhs = self.kids.items[c.kids_start..][0..c.kids_len];
+        const rhs = self.kids.items[proto.kids_start..][0..proto.kids_len];
+        return std.mem.eql(TempId, lhs, rhs);
+    }
+
+    fn insert_bucket(self: *TempExprPool, id: TempId, h: u32) void {
+        assert(id < self.nodes.items.len);
+        assert(std.math.isPowerOfTwo(self.buckets.items.len));
+        var slot: u32 = h & self.mask;
+        var probes: u32 = 0;
+        while (probes <= self.mask) : (probes += 1) {
+            if (self.buckets.items[slot] == invalid_id) {
+                self.buckets.items[slot] = id;
+                return;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        unreachable;
+    }
+
+    fn grow(self: *TempExprPool, gpa: std.mem.Allocator) Error!void {
+        const new_cap: usize = self.buckets.items.len * 2;
+        assert(std.math.isPowerOfTwo(new_cap));
+        assert(new_cap <= 1 << 30);
+        try self.buckets.resize(gpa, new_cap);
+        @memset(self.buckets.items, invalid_id);
+        self.mask = @intCast(new_cap - 1);
+        var id: u32 = 0;
+        while (id < self.nodes.items.len) : (id += 1) {
+            self.insert_bucket(id, self.hash_node(self.nodes.items[id]));
+        }
+    }
+};
+
+fn aliases(buffer: []const TempId, items: []const TempId) bool {
+    assert(buffer.len < invalid_id);
+    assert(items.len < invalid_id);
+    if (buffer.len == 0 or items.len == 0) return false;
+    const b_lo = @intFromPtr(buffer.ptr);
+    const b_hi = b_lo + buffer.len * @sizeOf(TempId);
+    const i_lo = @intFromPtr(items.ptr);
+    return i_lo >= b_lo and i_lo < b_hi;
+}
+
+// ---- normalisation: negation normal form and temporal simplification ----
+
+const RewriteOp = enum(u8) {
+    /// Negation normal form of the node.
+    pos,
+    /// Negation normal form of the negated node.
+    neg,
+    /// Temporal simplification of a node in negation normal form.
+    simp,
+    /// `simp([]x)` for an already simplified `x`.
+    alw,
+    /// `simp(<>x)` for an already simplified `x`.
+    evt,
+};
+
+const Task = struct {
+    op: RewriteOp,
+    node: TempId,
+};
+
+const Step = union(enum) {
+    done: TempId,
+    need: Task,
+};
+
+/// Memoised, dependency-driven rewriting with an explicit task stack instead of recursion.
+/// A task either completes from memoised sub-results or names one missing sub-task, which is
+/// pushed and solved first; the task is then retried.
+const Rewriter = struct {
+    gpa: std.mem.Allocator,
+    pool: *TempExprPool,
+    memo: std.AutoHashMapUnmanaged(u64, TempId),
+    stack: std.ArrayList(Task),
+    items: std.ArrayList(TempId),
+
+    fn init(gpa: std.mem.Allocator, pool: *TempExprPool) Rewriter {
+        assert(pool.nodes.items.len < invalid_id);
+        assert(@intFromPtr(pool) != 0);
+        return .{ .gpa = gpa, .pool = pool, .memo = .empty, .stack = .empty, .items = .empty };
+    }
+
+    fn deinit(self: *Rewriter) void {
+        assert(self.stack.items.len == 0);
+        assert(@intFromPtr(self.pool) != 0);
+        self.memo.deinit(self.gpa);
+        self.stack.deinit(self.gpa);
+        self.items.deinit(self.gpa);
+    }
+
+    fn key(op: RewriteOp, node: TempId) u64 {
+        assert(node < invalid_id);
+        assert(@intFromEnum(op) <= @intFromEnum(RewriteOp.evt));
+        return (@as(u64, @intFromEnum(op)) << 32) | node;
+    }
+
+    fn get(self: *const Rewriter, op: RewriteOp, node: TempId) ?TempId {
+        assert(node < self.pool.nodes.items.len);
+        const result = self.memo.get(key(op, node)) orelse return null;
+        assert(result < self.pool.nodes.items.len);
+        return result;
+    }
+
+    fn run(self: *Rewriter, op: RewriteOp, root: TempId) Error!TempId {
+        assert(self.stack.items.len == 0);
+        try self.stack.append(self.gpa, .{ .op = op, .node = root });
+        var steps: u32 = 0;
+        while (self.stack.items.len > 0) : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            const top = self.stack.items[self.stack.items.len - 1];
+            if (self.memo.contains(key(top.op, top.node))) {
+                _ = self.stack.pop();
+                continue;
+            }
+            switch (try self.step(top)) {
+                .done => |result| {
+                    try self.memo.put(self.gpa, key(top.op, top.node), result);
+                    _ = self.stack.pop();
+                },
+                .need => |sub| try self.stack.append(self.gpa, sub),
+            }
+        }
+        return self.get(op, root).?;
+    }
+
+    fn step(self: *Rewriter, t: Task) Error!Step {
+        assert(t.node < self.pool.nodes.items.len);
+        assert(self.stack.items.len > 0);
+        return switch (t.op) {
+            .pos, .neg => self.step_negation(t),
+            .simp => self.step_simp(t.node),
+            .alw => self.step_always(t.node),
+            .evt => self.step_eventually(t.node),
+        };
+    }
+
+    /// Maps the kids of `x` through `first` (then `second`, when given) into `items`;
+    /// returns the first missing sub-task instead when a result is not memoised yet.
+    fn map_kids(self: *Rewriter, x: TempId, first: RewriteOp, second: ?RewriteOp) Error!?Task {
+        assert(x < self.pool.nodes.items.len);
+        assert(self.pool.node(x).kind == .and_op or self.pool.node(x).kind == .or_op);
+        self.items.clearRetainingCapacity();
+        for (self.pool.kids_of(x)) |kid| {
+            const mid = self.get(first, kid) orelse return .{ .op = first, .node = kid };
+            var result = mid;
+            if (second) |op2| {
+                result = self.get(op2, mid) orelse return .{ .op = op2, .node = mid };
+            }
+            try self.items.append(self.gpa, result);
+        }
+        return null;
+    }
+
+    fn step_negation(self: *Rewriter, t: Task) Error!Step {
+        const pool = self.pool;
+        const neg = t.op == .neg;
+        const n = pool.node(t.node);
+        assert(t.op == .pos or t.op == .neg);
+        if (n.level <= level_action) {
+            return .{ .done = if (neg) try pool.negate(self.gpa, t.node) else t.node };
+        }
+        switch (n.kind) {
+            .not_op => {
+                const flip: RewriteOp = if (neg) .pos else .neg;
+                const r = self.get(flip, n.a) orelse
+                    return .{ .need = .{ .op = flip, .node = n.a } };
+                return .{ .done = r };
+            },
+            .and_op, .or_op => {
+                if (try self.map_kids(t.node, t.op, null)) |sub| return .{ .need = sub };
+                const is_and = (n.kind == .and_op) != neg;
+                return .{ .done = try pool.junction(self.gpa, is_and, self.items.items) };
+            },
+            .always, .eventually => {
+                const r = self.get(t.op, n.a) orelse
+                    return .{ .need = .{ .op = t.op, .node = n.a } };
+                if ((n.kind == .always) != neg) return .{ .done = try pool.always(self.gpa, r) };
+                return .{ .done = try pool.eventually(self.gpa, r) };
+            },
+            .bool_const, .atom => unreachable,
+        }
+    }
+
+    fn step_simp(self: *Rewriter, x: TempId) Error!Step {
+        const n = self.pool.node(x);
+        assert(n.kind != .not_op or n.level <= level_action);
+        if (n.level <= level_action) return .{ .done = x };
+        switch (n.kind) {
+            .and_op, .or_op => {
+                if (try self.map_kids(x, .simp, null)) |sub| return .{ .need = sub };
+                const is_and = n.kind == .and_op;
+                return .{ .done = try self.pool.junction(self.gpa, is_and, self.items.items) };
+            },
+            .always, .eventually => {
+                const a = self.get(.simp, n.a) orelse
+                    return .{ .need = .{ .op = .simp, .node = n.a } };
+                const op: RewriteOp = if (n.kind == .always) .alw else .evt;
+                const r = self.get(op, a) orelse return .{ .need = .{ .op = op, .node = a } };
+                return .{ .done = r };
+            },
+            .bool_const, .atom, .not_op => return .{ .done = x },
+        }
+    }
+
+    /// `simp([]a)`: `[][]p = []p`, `[](p /\ q) = []p /\ []q`, `[]<>[]p = <>[]p`,
+    /// `[]<>(p \/ q) = []<>p \/ []<>q` (temporal-level junctions only).
+    fn step_always(self: *Rewriter, a: TempId) Error!Step {
+        const pool = self.pool;
+        const n = pool.node(a);
+        assert(n.kind != .not_op or n.level <= level_action);
+        if (n.kind == .always) return .{ .done = a };
+        if (n.kind == .and_op and n.level == level_temporal) {
+            if (try self.map_kids(a, .alw, null)) |sub| return .{ .need = sub };
+            return .{ .done = try pool.junction(self.gpa, true, self.items.items) };
+        }
+        if (n.kind == .eventually) {
+            const b = pool.node(n.a);
+            if (b.kind == .always) return .{ .done = a };
+            if (b.kind == .or_op and b.level == level_temporal) {
+                if (try self.map_kids(n.a, .evt, .alw)) |sub| return .{ .need = sub };
+                return .{ .done = try pool.junction(self.gpa, false, self.items.items) };
+            }
+        }
+        return .{ .done = try pool.always(self.gpa, a) };
+    }
+
+    /// `simp(<>a)`: the dual of `step_always`.
+    fn step_eventually(self: *Rewriter, a: TempId) Error!Step {
+        const pool = self.pool;
+        const n = pool.node(a);
+        assert(n.kind != .not_op or n.level <= level_action);
+        if (n.kind == .eventually) return .{ .done = a };
+        if (n.kind == .or_op and n.level == level_temporal) {
+            if (try self.map_kids(a, .evt, null)) |sub| return .{ .need = sub };
+            return .{ .done = try pool.junction(self.gpa, false, self.items.items) };
+        }
+        if (n.kind == .always) {
+            const b = pool.node(n.a);
+            if (b.kind == .eventually) return .{ .done = a };
+            if (b.kind == .and_op and b.level == level_temporal) {
+                if (try self.map_kids(n.a, .alw, .evt)) |sub| return .{ .need = sub };
+                return .{ .done = try pool.junction(self.gpa, true, self.items.items) };
+            }
+        }
+        return .{ .done = try pool.eventually(self.gpa, a) };
+    }
+};
+
+// ---- disjunctive normal form ----
+
+const DnfItem = struct {
+    start: u32,
+    lits: u32,
+    pending: u32,
+};
+
+/// Iterative DNF expansion over temporal-level junctions. Each work item is a partial clause:
+/// settled literals followed by pending formulas; the first pending formula is expanded.
+/// LIFO order with reversed disjunct pushes emits clauses in left-to-right lexicographic order.
+const Dnf = struct {
+    arena: std.ArrayList(TempId) = .empty,
+    work: std.ArrayList(DnfItem) = .empty,
+    clause_lits: std.ArrayList(TempId) = .empty,
+    clauses: std.ArrayList(Range) = .empty,
+
+    fn deinit(self: *Dnf, gpa: std.mem.Allocator) void {
+        assert(self.work.items.len == 0);
+        assert(self.clauses.items.len <= dnf_clauses_max);
+        self.arena.deinit(gpa);
+        self.work.deinit(gpa);
+        self.clause_lits.deinit(gpa);
+        self.clauses.deinit(gpa);
+    }
+
+    fn clause(self: *const Dnf, index: u32) []const TempId {
+        assert(index < self.clauses.items.len);
+        const r = self.clauses.items[index];
+        assert(r.start + r.len <= self.clause_lits.items.len);
+        return self.clause_lits.items[r.start..][0..r.len];
+    }
+
+    fn expand(
+        self: *Dnf,
+        gpa: std.mem.Allocator,
+        pool: *const TempExprPool,
+        root: TempId,
+    ) Error!void {
+        assert(root < pool.nodes.items.len);
+        assert(self.work.items.len == 0);
+        try self.arena.append(gpa, root);
+        try self.work.append(gpa, .{ .start = 0, .lits = 0, .pending = 1 });
+        var steps: u32 = 0;
+        while (self.work.pop()) |item| : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            if (self.arena.items.len >= arena_max) return error.FormulaTooLarge;
+            if (item.pending == 0) {
+                try self.emit(gpa, item);
+            } else {
+                try self.expand_first(gpa, pool, item);
+            }
+        }
+    }
+
+    fn emit(self: *Dnf, gpa: std.mem.Allocator, item: DnfItem) Error!void {
+        assert(item.pending == 0);
+        assert(item.start + item.lits <= self.arena.items.len);
+        if (self.clauses.items.len >= dnf_clauses_max) return error.FormulaTooLarge;
+        const start: u32 = @intCast(self.clause_lits.items.len);
+        try self.clause_lits.appendSlice(gpa, self.arena.items[item.start..][0..item.lits]);
+        try self.clauses.append(gpa, .{ .start = start, .len = item.lits });
+    }
+
+    fn expand_first(
+        self: *Dnf,
+        gpa: std.mem.Allocator,
+        pool: *const TempExprPool,
+        item: DnfItem,
+    ) Error!void {
+        assert(item.pending > 0);
+        assert(item.start + item.lits + item.pending <= self.arena.items.len);
+        const f = self.arena.items[item.start + item.lits];
+        const n = pool.node(f);
+        if (n.kind == .bool_const) {
+            if (n.a == 1) try self.push_replaced(gpa, item, &.{});
+            return;
+        }
+        if (n.level == level_temporal and n.kind == .or_op) {
+            const kids = pool.kids_of(f);
+            var k: usize = kids.len;
+            while (k > 0) {
+                k -= 1;
+                try self.push_replaced(gpa, item, kids[k..][0..1]);
+            }
+            return;
+        }
+        if (n.level == level_temporal and n.kind == .and_op) {
+            try self.push_replaced(gpa, item, pool.kids_of(f));
+            return;
+        }
+        try self.work.append(gpa, .{
+            .start = item.start,
+            .lits = item.lits + 1,
+            .pending = item.pending - 1,
+        });
+    }
+
+    /// Pushes a copy of `item` with its first pending formula replaced by `repl`.
+    /// `repl` must not alias the arena.
+    fn push_replaced(
+        self: *Dnf,
+        gpa: std.mem.Allocator,
+        item: DnfItem,
+        repl: []const TempId,
+    ) Error!void {
+        assert(item.pending > 0);
+        assert(!aliases(self.arena.items, repl));
+        const rest = item.pending - 1;
+        const total: u32 = item.lits + @as(u32, @intCast(repl.len)) + rest;
+        try self.arena.ensureUnusedCapacity(gpa, total);
+        const start: u32 = @intCast(self.arena.items.len);
+        const src = self.arena.items;
+        self.arena.appendSliceAssumeCapacity(src[item.start..][0..item.lits]);
+        self.arena.appendSliceAssumeCapacity(repl);
+        self.arena.appendSliceAssumeCapacity(src[item.start + item.lits + 1 ..][0..rest]);
+        assert(self.arena.items.len == start + total);
+        try self.work.append(gpa, .{
+            .start = start,
+            .lits = item.lits,
+            .pending = total - item.lits,
+        });
+    }
+};
+
+// ---- possible error models and tableau ----
+
+/// One disjunct of the negated property: a fair, violating behaviour must satisfy every
+/// `[]<>` state constraint (`ae_state`), every `[]<>` action constraint (`ae_action`) and every
+/// `<>[]` constraint (`ea`, sorted) in a cycle, plus the group's tableau formula.
+pub const Pem = struct {
+    group: u32,
+    ae_state: Range,
+    ae_action: Range,
+    ea: Range,
+};
+
+pub const FormKind = enum(u8) {
+    pred,
+    and_op,
+    or_op,
+    always,
+    eventually,
+};
+
+pub const Particle = struct {
+    /// Non-temporal formulas (TempIds in `Tableau.pred_ids`) that the state must satisfy.
+    preds: Range,
+    /// Formulas (indices in `Tableau.next_forms`) that the next particle must satisfy.
+    next: Range,
+    /// Successor particle indices (in `Tableau.succ_ids`).
+    succ: Range,
+    /// Offset of this particle's `2 * words` bitset words in `Tableau.bits` (set ++ next).
+    bits: u32,
+};
+
+pub const Tableau = struct {
+    form_ids: std.ArrayList(TempId) = .empty,
+    form_kinds: std.ArrayList(FormKind) = .empty,
+    form_kid_ranges: std.ArrayList(Range) = .empty,
+    form_kids: std.ArrayList(u32) = .empty,
+    /// (eventually form, body form) pairs: a fair cycle must fulfil every promise.
+    promises: std.ArrayList([2]u32) = .empty,
+    init: std.ArrayList(u32) = .empty,
+    particles: std.ArrayList(Particle) = .empty,
+    pred_ids: std.ArrayList(TempId) = .empty,
+    next_forms: std.ArrayList(u32) = .empty,
+    succ_ids: std.ArrayList(u32) = .empty,
+    bits: std.ArrayList(u64) = .empty,
+    words: u32 = 0,
+
+    pub fn deinit(self: *Tableau, gpa: std.mem.Allocator) void {
+        assert(self.form_ids.items.len == self.form_kinds.items.len);
+        assert(self.particles.items.len <= particles_max + 1);
+        self.form_ids.deinit(gpa);
+        self.form_kinds.deinit(gpa);
+        self.form_kid_ranges.deinit(gpa);
+        self.form_kids.deinit(gpa);
+        self.promises.deinit(gpa);
+        self.init.deinit(gpa);
+        self.particles.deinit(gpa);
+        self.pred_ids.deinit(gpa);
+        self.next_forms.deinit(gpa);
+        self.succ_ids.deinit(gpa);
+        self.bits.deinit(gpa);
+    }
+
+    pub fn particle_count(self: *const Tableau) u32 {
+        assert(self.particles.items.len <= particles_max + 1);
+        assert(self.form_ids.items.len > 0);
+        return @intCast(self.particles.items.len);
+    }
+
+    pub fn has_form(self: *const Tableau, particle: u32, form: u32) bool {
+        assert(particle < self.particles.items.len);
+        assert(form < self.form_ids.items.len);
+        const base = self.particles.items[particle].bits;
+        const word = self.bits.items[base + form / 64];
+        return (word >> @intCast(form % 64)) & 1 == 1;
+    }
+
+    pub fn preds_of(self: *const Tableau, particle: u32) []const TempId {
+        assert(particle < self.particles.items.len);
+        const r = self.particles.items[particle].preds;
+        assert(r.start + r.len <= self.pred_ids.items.len);
+        return self.pred_ids.items[r.start..][0..r.len];
+    }
+
+    pub fn succ_of(self: *const Tableau, particle: u32) []const u32 {
+        assert(particle < self.particles.items.len);
+        const r = self.particles.items[particle].succ;
+        assert(r.start + r.len <= self.succ_ids.items.len);
+        return self.succ_ids.items[r.start..][0..r.len];
+    }
+
+    fn kids_of_form(self: *const Tableau, form: u32) []const u32 {
+        assert(form < self.form_kid_ranges.items.len);
+        const r = self.form_kid_ranges.items[form];
+        assert(r.start + r.len <= self.form_kids.items.len);
+        return self.form_kids.items[r.start..][0..r.len];
+    }
+};
+
+pub const Group = struct {
+    tf: TempId,
+    tableau: Tableau,
+};
+
+/// Result of `normalize_temporal`: tableau groups (one per distinct residual formula) and PEMs.
+pub const Normalized = struct {
+    root: TempId = invalid_id,
+    lits: std.ArrayList(TempId) = .empty,
+    pems: std.ArrayList(Pem) = .empty,
+    groups: std.ArrayList(Group) = .empty,
+
+    pub fn deinit(self: *Normalized, gpa: std.mem.Allocator) void {
+        assert(self.lits.items.len < invalid_id);
+        assert(self.pems.items.len >= self.groups.items.len);
+        for (self.groups.items) |*g| g.tableau.deinit(gpa);
+        self.lits.deinit(gpa);
+        self.pems.deinit(gpa);
+        self.groups.deinit(gpa);
+    }
+
+    /// Number of tableau branches (0 = nothing to check).
+    pub fn branch_count(self: *const Normalized) u32 {
+        assert(self.groups.items.len <= self.pems.items.len);
+        assert(self.groups.items.len < invalid_id);
+        return @intCast(self.groups.items.len);
+    }
+
+    pub fn range_lits(self: *const Normalized, r: Range) []const TempId {
+        assert(r.start + r.len <= self.lits.items.len);
+        assert(r.len < invalid_id);
+        return self.lits.items[r.start..][0..r.len];
+    }
+};
+
+/// Normalises `fairness /\ ~(properties)` into PEMs and tableau groups.
+/// Returns an empty result (zero branches) when there are no properties.
+pub fn normalize_temporal(
+    gpa: std.mem.Allocator,
+    pool: *TempExprPool,
+    fairness: []const TempId,
+    properties: []const TempId,
+) Error!Normalized {
+    assert(!aliases(pool.scratch.items, fairness));
+    assert(!aliases(pool.scratch.items, properties));
+    var norm: Normalized = .{};
+    errdefer norm.deinit(gpa);
+    if (properties.len == 0) return norm;
+
+    const whole = try whole_formula(gpa, pool, fairness, properties);
+    var rw = Rewriter.init(gpa, pool);
+    defer rw.deinit();
+    const nnf = try rw.run(.pos, whole);
+    norm.root = try rw.run(.simp, nnf);
+
+    var dnf: Dnf = .{};
+    defer dnf.deinit(gpa);
+    try dnf.expand(gpa, pool, norm.root);
+
+    var scratch: std.ArrayList(TempId) = .empty;
+    defer scratch.deinit(gpa);
+    var index: u32 = 0;
+    while (index < dnf.clauses.items.len) : (index += 1) {
+        try add_clause(gpa, pool, &norm, dnf.clause(index), &scratch);
+    }
+    for (norm.groups.items) |*g| {
+        g.tableau = try build_tableau(gpa, pool, g.tf);
+    }
+    assert(norm.pems.items.len == dnf.clauses.items.len);
+    return norm;
+}
+
+fn whole_formula(
+    gpa: std.mem.Allocator,
+    pool: *TempExprPool,
+    fairness: []const TempId,
+    properties: []const TempId,
+) Error!TempId {
+    assert(properties.len > 0);
+    assert(properties.len < invalid_id);
+    var negs: std.ArrayList(TempId) = .empty;
+    defer negs.deinit(gpa);
+    for (properties) |p| try negs.append(gpa, try pool.negate(gpa, p));
+    const violated = try pool.junction(gpa, false, negs.items);
+    const fair = try pool.junction(gpa, true, fairness);
+    return pool.conj2(gpa, fair, violated);
+}
+
+const PemSlot = enum(u8) { ae_state, ae_action, ea };
+
+const SlotHit = struct {
+    slot: PemSlot,
+    body: TempId,
+};
+
+/// Classifies a DNF literal as a `[]<>p`/`<>[]p` constraint over a non-temporal `p`.
+fn pem_slot(pool: *const TempExprPool, c: TempId) ?SlotHit {
+    const n = pool.node(c);
+    assert(n.level <= level_temporal);
+    if (n.kind != .always and n.kind != .eventually) return null;
+    const inner = pool.node(n.a);
+    if (n.kind == .always and inner.kind == .eventually) {
+        const lvl = pool.level(inner.a);
+        if (lvl > level_action) return null;
+        const slot: PemSlot = if (lvl <= level_state) .ae_state else .ae_action;
+        return .{ .slot = slot, .body = inner.a };
+    }
+    if (n.kind == .eventually and inner.kind == .always) {
+        if (pool.level(inner.a) > level_action) return null;
+        return .{ .slot = .ea, .body = inner.a };
+    }
+    assert(n.kind == .always or n.kind == .eventually);
+    return null;
+}
+
+fn collect_slot(
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    norm: *Normalized,
+    lits: []const TempId,
+    slot: PemSlot,
+) Error!Range {
+    assert(lits.len < invalid_id);
+    assert(norm.lits.items.len < invalid_id);
+    const start: u32 = @intCast(norm.lits.items.len);
+    for (lits) |c| {
+        const hit = pem_slot(pool, c) orelse continue;
+        if (hit.slot == slot) try norm.lits.append(gpa, hit.body);
+    }
+    const len: u32 = @intCast(norm.lits.items.len - start);
+    if (slot == .ea) {
+        std.mem.sort(TempId, norm.lits.items[start..][0..len], {}, std.sort.asc(TempId));
+    }
+    return .{ .start = start, .len = len };
+}
+
+fn add_clause(
+    gpa: std.mem.Allocator,
+    pool: *TempExprPool,
+    norm: *Normalized,
+    lits: []const TempId,
+    tfs: *std.ArrayList(TempId),
+) Error!void {
+    assert(!aliases(pool.scratch.items, lits));
+    assert(!aliases(tfs.items, lits));
+    var pem: Pem = .{ .group = 0, .ae_state = .{}, .ae_action = .{}, .ea = .{} };
+    pem.ae_state = try collect_slot(gpa, pool, norm, lits, .ae_state);
+    pem.ae_action = try collect_slot(gpa, pool, norm, lits, .ae_action);
+    pem.ea = try collect_slot(gpa, pool, norm, lits, .ea);
+    tfs.clearRetainingCapacity();
+    for (lits) |c| {
+        if (pem_slot(pool, c) != null) continue;
+        if (try has_action(gpa, pool, c)) return error.ActionOutsideFairness;
+        try tfs.append(gpa, c);
+    }
+    const tf = try pool.junction(gpa, true, tfs.items);
+    var group: u32 = 0;
+    while (group < norm.groups.items.len) : (group += 1) {
+        if (norm.groups.items[group].tf == tf) break;
+    }
+    if (group == norm.groups.items.len) {
+        try norm.groups.append(gpa, .{ .tf = tf, .tableau = .{} });
+    }
+    pem.group = group;
+    try norm.pems.append(gpa, pem);
+}
+
+fn has_action(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) Error!bool {
+    assert(root < pool.nodes.items.len);
+    var stack: std.ArrayList(TempId) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, root);
+    var steps: u32 = 0;
+    while (stack.pop()) |x| : (steps += 1) {
+        if (steps >= steps_max) return error.StepLimitExceeded;
+        const n = pool.node(x);
+        switch (n.kind) {
+            .atom => if (n.level == level_action) return true,
+            .not_op, .always, .eventually => try stack.append(gpa, n.a),
+            .and_op, .or_op => try stack.appendSlice(gpa, pool.kids_of(x)),
+            .bool_const => {},
+        }
+    }
+    assert(stack.items.len == 0);
+    return false;
+}
+
+fn build_tableau(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) Error!Tableau {
+    assert(root < pool.nodes.items.len);
+    var tab: Tableau = .{};
+    errdefer tab.deinit(gpa);
+    try collect_forms(gpa, pool, &tab, root);
+    var builder: TableauBuilder = .{ .gpa = gpa, .tab = &tab };
+    defer builder.deinit();
+    try builder.cover(&[_]u32{0});
+    try tab.init.appendSlice(gpa, builder.out.items);
+    var i: u32 = 0;
+    while (i < tab.particles.items.len) : (i += 1) {
+        const r = tab.particles.items[i].next;
+        try builder.cover(tab.next_forms.items[r.start..][0..r.len]);
+        const start: u32 = @intCast(tab.succ_ids.items.len);
+        try tab.succ_ids.appendSlice(gpa, builder.out.items);
+        tab.particles.items[i].succ = .{ .start = start, .len = @intCast(builder.out.items.len) };
+    }
+    assert(tab.init.items.len > 0 or tab.particles.items.len == 0);
+    return tab;
+}
+
+/// Collects the temporal closure of `root` in recursive pre-order (with an explicit stack) and
+/// records each form's kind, kids and the tableau's promises.
+fn collect_forms(
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    tab: *Tableau,
+    root: TempId,
+) Error!void {
+    assert(tab.form_ids.items.len == 0);
+    var index_of: std.AutoHashMapUnmanaged(TempId, u32) = .empty;
+    defer index_of.deinit(gpa);
+    var stack: std.ArrayList(TempId) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, root);
+    while (stack.pop()) |x| {
+        if (index_of.contains(x)) continue;
+        try index_of.put(gpa, x, @intCast(tab.form_ids.items.len));
+        try tab.form_ids.append(gpa, x);
+        const n = pool.node(x);
+        if (n.level != level_temporal) continue;
+        if (n.kind == .always or n.kind == .eventually) try stack.append(gpa, n.a);
+        if (n.kind == .and_op or n.kind == .or_op) {
+            const kids = pool.kids_of(x);
+            var k: usize = kids.len;
+            while (k > 0) {
+                k -= 1;
+                try stack.append(gpa, kids[k]);
+            }
+        }
+    }
+    for (tab.form_ids.items, 0..) |x, form| {
+        const n = pool.node(x);
+        assert(n.kind != .not_op or n.level <= level_action);
+        const kind: FormKind = if (n.level != level_temporal) .pred else switch (n.kind) {
+            .and_op => .and_op,
+            .or_op => .or_op,
+            .always => .always,
+            .eventually => .eventually,
+            .bool_const, .atom, .not_op => .pred,
+        };
+        try tab.form_kinds.append(gpa, kind);
+        const start: u32 = @intCast(tab.form_kids.items.len);
+        if (kind == .and_op or kind == .or_op) {
+            for (pool.kids_of(x)) |kid| try tab.form_kids.append(gpa, index_of.get(kid).?);
+        }
+        if (kind == .always or kind == .eventually) {
+            const body = index_of.get(n.a).?;
+            try tab.form_kids.append(gpa, body);
+            if (kind == .eventually) try tab.promises.append(gpa, .{ @intCast(form), body });
+        }
+        const len: u32 = @intCast(tab.form_kids.items.len - start);
+        try tab.form_kid_ranges.append(gpa, .{ .start = start, .len = len });
+    }
+    tab.words = @intCast((tab.form_ids.items.len + 63) / 64);
+}
+
+const CoverItem = struct {
+    todo: Range,
+    set: Range,
+    next: Range,
+};
+
+/// Builds particles: closed sets of forms plus the forms required of the next particle.
+const TableauBuilder = struct {
+    gpa: std.mem.Allocator,
+    tab: *Tableau,
+    work: std.ArrayList(u32) = .empty,
+    items: std.ArrayList(CoverItem) = .empty,
+    out: std.ArrayList(u32) = .empty,
+    key: std.ArrayList(u64) = .empty,
+    heads: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    chain: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *TableauBuilder) void {
+        assert(self.items.items.len == 0);
+        assert(self.chain.items.len == self.tab.particles.items.len);
+        self.work.deinit(self.gpa);
+        self.items.deinit(self.gpa);
+        self.out.deinit(self.gpa);
+        self.key.deinit(self.gpa);
+        self.heads.deinit(self.gpa);
+        self.chain.deinit(self.gpa);
+    }
+
+    fn slice(self: *const TableauBuilder, r: Range) []const u32 {
+        assert(r.start + r.len <= self.work.items.len);
+        assert(r.len < invalid_id);
+        return self.work.items[r.start..][0..r.len];
+    }
+
+    /// Expands `start` (consumed from its end) into the particles that satisfy it; their
+    /// de-duplicated indices land in `out` in expansion order.
+    fn cover(self: *TableauBuilder, start: []const u32) Error!void {
+        assert(self.items.items.len == 0);
+        assert(start.len < invalid_id);
+        self.work.clearRetainingCapacity();
+        self.out.clearRetainingCapacity();
+        try self.work.appendSlice(self.gpa, start);
+        const todo: Range = .{ .start = 0, .len = @intCast(start.len) };
+        try self.items.append(self.gpa, .{ .todo = todo, .set = .{}, .next = .{} });
+        var steps: u32 = 0;
+        while (self.items.pop()) |item| : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            if (self.work.items.len >= arena_max) return error.TableauTooLarge;
+            if (item.todo.len == 0) {
+                const id = try self.add_particle(item);
+                if (std.mem.indexOfScalar(u32, self.out.items, id) == null) {
+                    try self.out.append(self.gpa, id);
+                }
+            } else {
+                try self.expand(item);
+            }
+        }
+    }
+
+    fn expand(self: *TableauBuilder, item: CoverItem) Error!void {
+        assert(item.todo.len > 0);
+        const f = self.work.items[item.todo.start + item.todo.len - 1];
+        const rest: Range = .{ .start = item.todo.start, .len = item.todo.len - 1 };
+        if (std.mem.indexOfScalar(u32, self.slice(item.set), f) != null) {
+            try self.items.append(self.gpa, .{ .todo = rest, .set = item.set, .next = item.next });
+            return;
+        }
+        const kids = self.tab.kids_of_form(f);
+        switch (self.tab.form_kinds.items[f]) {
+            .pred => try self.push(rest, &.{}, item, f, null),
+            .and_op => try self.push(rest, kids, item, f, null),
+            .or_op => {
+                var k: usize = kids.len;
+                while (k > 0) {
+                    k -= 1;
+                    try self.push(rest, kids[k..][0..1], item, f, null);
+                }
+            },
+            .always => try self.push(rest, kids, item, f, f),
+            .eventually => {
+                try self.push(rest, &.{}, item, f, f);
+                try self.push(rest, kids, item, f, null);
+            },
+        }
+    }
+
+    /// Pushes `(rest ++ extra, set + f, next [+ promise])`. `extra` lives in the tableau.
+    fn push(
+        self: *TableauBuilder,
+        rest: Range,
+        extra: []const u32,
+        item: CoverItem,
+        f: u32,
+        promise: ?u32,
+    ) Error!void {
+        assert(f < self.tab.form_ids.items.len);
+        assert(!std.mem.containsAtLeastScalar(u32, self.slice(item.set), 1, f));
+        const extra_len: u32 = @intCast(extra.len);
+        const total = rest.len + extra_len + item.set.len + 1 + item.next.len + 1;
+        try self.work.ensureUnusedCapacity(self.gpa, total);
+        const src = self.work.items;
+        const todo_start: u32 = @intCast(self.work.items.len);
+        self.work.appendSliceAssumeCapacity(src[rest.start..][0..rest.len]);
+        self.work.appendSliceAssumeCapacity(extra);
+        const set_start: u32 = @intCast(self.work.items.len);
+        self.work.appendSliceAssumeCapacity(src[item.set.start..][0..item.set.len]);
+        self.work.appendAssumeCapacity(f);
+        const next_start: u32 = @intCast(self.work.items.len);
+        const next_src = src[item.next.start..][0..item.next.len];
+        self.work.appendSliceAssumeCapacity(next_src);
+        var next_len = item.next.len;
+        if (promise) |p| {
+            if (std.mem.indexOfScalar(u32, next_src, p) == null) {
+                self.work.appendAssumeCapacity(p);
+                next_len += 1;
+            }
+        }
+        try self.items.append(self.gpa, .{
+            .todo = .{ .start = todo_start, .len = rest.len + extra_len },
+            .set = .{ .start = set_start, .len = item.set.len + 1 },
+            .next = .{ .start = next_start, .len = next_len },
+        });
+    }
+
+    fn add_particle(self: *TableauBuilder, item: CoverItem) Error!u32 {
+        const tab = self.tab;
+        const words = tab.words;
+        assert(words > 0);
+        assert(item.todo.len == 0);
+        try self.key.resize(self.gpa, words * 2);
+        @memset(self.key.items, 0);
+        const one: u64 = 1;
+        for (self.slice(item.set)) |f| self.key.items[f / 64] |= one << @intCast(f % 64);
+        for (self.slice(item.next)) |f| {
+            self.key.items[words + f / 64] |= one << @intCast(f % 64);
+        }
+        var h: u64 = 0xCBF2_9CE4_8422_2325;
+        for (self.key.items) |w| {
+            h = (h ^ w) *% 0x0100_0000_01B3;
+            h ^= h >> 31;
+        }
+        var cand: u32 = self.heads.get(h) orelse invalid_id;
+        while (cand != invalid_id) : (cand = self.chain.items[cand]) {
+            const base = tab.particles.items[cand].bits;
+            const bits = tab.bits.items[base..][0 .. words * 2];
+            if (std.mem.eql(u64, bits, self.key.items)) return cand;
+        }
+        if (tab.particles.items.len >= particles_max) return error.TableauTooLarge;
+        return self.append_particle(item, h);
+    }
+
+    fn append_particle(self: *TableauBuilder, item: CoverItem, h: u64) Error!u32 {
+        const tab = self.tab;
+        const gpa = self.gpa;
+        const id: u32 = @intCast(tab.particles.items.len);
+        assert(self.chain.items.len == id);
+        assert(self.key.items.len == tab.words * 2);
+        const bits: u32 = @intCast(tab.bits.items.len);
+        try tab.bits.appendSlice(gpa, self.key.items);
+        const preds_start: u32 = @intCast(tab.pred_ids.items.len);
+        for (self.slice(item.set)) |f| {
+            if (tab.form_kinds.items[f] != .pred) continue;
+            try tab.pred_ids.append(gpa, tab.form_ids.items[f]);
+        }
+        const next_start: u32 = @intCast(tab.next_forms.items.len);
+        try tab.next_forms.appendSlice(gpa, self.slice(item.next));
+        const preds_len: u32 = @intCast(tab.pred_ids.items.len - preds_start);
+        try tab.particles.append(gpa, .{
+            .preds = .{ .start = preds_start, .len = preds_len },
+            .next = .{ .start = next_start, .len = item.next.len },
+            .succ = .{},
+            .bits = bits,
+        });
+        try self.chain.append(gpa, self.heads.get(h) orelse invalid_id);
+        try self.heads.put(gpa, h, id);
+        return id;
+    }
+};
+
+// ---- graph evaluation interface ----
+
+/// Evaluates formula atoms against the states of a `types.CsrGraph`. `atom_id` is the `ext_id`
+/// the atom was registered with in the `TempExprPool`. `act_id` is the graph's action index for
+/// the edge, or -1 for an implicit stuttering step (then `src_idx == dst_idx`).
+pub const GraphEvaluator = struct {
+    ctx: *const anyopaque,
+    state_atom_fn: *const fn (ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool,
+    action_atom_fn: *const fn (
+        ctx: *const anyopaque,
+        src_idx: u32,
+        dst_idx: u32,
+        act_id: i32,
+        atom_id: u32,
+    ) EvalError!bool,
+    enabled_angle_fn: *const fn (
+        ctx: *const anyopaque,
+        state_idx: u32,
+        atom_id: u32,
+    ) EvalError!bool,
+
+    pub fn state_atom(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
+        assert(state_idx < invalid_id);
+        assert(@intFromPtr(self.ctx) != 0);
+        return self.state_atom_fn(self.ctx, state_idx, atom_id);
+    }
+
+    pub fn action_atom(
+        self: GraphEvaluator,
+        src: u32,
+        dst: u32,
+        act_id: i32,
+        atom_id: u32,
+    ) EvalError!bool {
+        assert(src < invalid_id);
+        assert(dst < invalid_id);
+        if (act_id < 0) assert(src == dst);
+        return self.action_atom_fn(self.ctx, src, dst, act_id, atom_id);
+    }
+
+    pub fn enabled_angle(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
+        assert(state_idx < invalid_id);
+        assert(@intFromPtr(self.ctx) != 0);
+        return self.enabled_angle_fn(self.ctx, state_idx, atom_id);
+    }
+};
+
+/// The state graph seen by liveness: de-duplicated successors plus a stuttering self-loop
+/// (action -1) on every state that has no real self-loop.
+pub const LiveGraph = struct {
+    state_count: u32,
+    edge_start: []u32,
+    edge_to: []u32,
+    edge_act: []i32,
+
+    pub fn build(gpa: std.mem.Allocator, csr: *const types.CsrGraph) Error!LiveGraph {
+        csr.validate();
+        const n = csr.state_count;
+        assert(n < invalid_id);
+        const mark = try gpa.alloc(u32, n);
+        defer gpa.free(mark);
+        @memset(mark, invalid_id);
+        const edge_start = try gpa.alloc(u32, @as(usize, n) + 1);
+        errdefer gpa.free(edge_start);
+        var to: std.ArrayList(u32) = .empty;
+        errdefer to.deinit(gpa);
+        var act: std.ArrayList(i32) = .empty;
+        errdefer act.deinit(gpa);
+        try to.ensureTotalCapacity(gpa, csr.edges.len + n);
+        try act.ensureTotalCapacity(gpa, csr.edges.len + n);
+        var s: u32 = 0;
+        while (s < n) : (s += 1) {
+            edge_start[s] = @intCast(to.items.len);
+            var e: u32 = csr.offsets[s];
+            while (e < csr.offsets[s + 1]) : (e += 1) {
+                const t = csr.edges[e];
+                assert(t < n);
+                if (mark[t] == s) continue;
+                mark[t] = s;
+                to.appendAssumeCapacity(t);
+                act.appendAssumeCapacity(csr.edge_acts[e]);
+            }
+            if (mark[s] != s) {
+                to.appendAssumeCapacity(s);
+                act.appendAssumeCapacity(-1);
+            }
+        }
+        edge_start[n] = @intCast(to.items.len);
+        const edge_to = try to.toOwnedSlice(gpa);
+        errdefer gpa.free(edge_to);
+        return .{
+            .state_count = n,
+            .edge_start = edge_start,
+            .edge_to = edge_to,
+            .edge_act = try act.toOwnedSlice(gpa),
+        };
+    }
+
+    pub fn deinit(self: *LiveGraph, gpa: std.mem.Allocator) void {
+        assert(self.edge_start.len == @as(usize, self.state_count) + 1);
+        assert(self.edge_to.len == self.edge_act.len);
+        gpa.free(self.edge_start);
+        gpa.free(self.edge_to);
+        gpa.free(self.edge_act);
+        self.* = undefined;
+    }
+
+    pub fn edge_count(self: *const LiveGraph) u32 {
+        assert(self.edge_to.len == self.edge_act.len);
+        assert(self.edge_to.len < invalid_id);
+        return @intCast(self.edge_to.len);
+    }
+};
+
+/// A lasso-shaped counterexample over graph state indices.
+pub const Counterexample = struct {
+    states: []u32,
+    /// The action leading into `states[i]`; -1 for the initial state or a stuttering step.
+    actions: []i32,
+    /// 0-based index of the state the cycle returns to, or -1 for "stuttering" at the last state.
+    loop_to: i64,
+    /// The action that closes the cycle back to `states[loop_to]`, or -1.
+    loop_action: i32,
+
+    pub fn deinit(self: *Counterexample, gpa: std.mem.Allocator) void {
+        assert(self.states.len == self.actions.len);
+        assert(self.loop_to < @as(i64, @intCast(self.states.len)));
+        gpa.free(self.states);
+        gpa.free(self.actions);
+        self.* = undefined;
+    }
+};
+
+pub const Verdict = union(enum) {
+    satisfied,
+    violated: Counterexample,
+};
+
+/// Checks the normalised temporal formula against `csr`; the first violating fair cycle wins.
+pub fn check_liveness(
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    norm: *const Normalized,
+    csr: *const types.CsrGraph,
+    evaluator: GraphEvaluator,
+) Error!Verdict {
+    csr.validate();
+    assert(norm.groups.items.len <= norm.pems.items.len);
+    if (norm.groups.items.len == 0) return .satisfied;
+    var chk = try Checker.init(gpa, pool, csr, evaluator);
+    defer chk.deinit();
+    try chk.precheck_enabled();
+    var group: u32 = 0;
+    while (group < norm.groups.items.len) : (group += 1) {
+        if (try check_group(&chk, norm, group)) |cx| {
+            assert(cx.states.len == cx.actions.len);
+            assert(cx.states[0] < csr.state_count);
+            return .{ .violated = cx };
+        }
+    }
+    return .satisfied;
+}
+
+const EvalFrame = struct {
+    node: TempId,
+    next_kid: u32,
+};
+
+const Checker = struct {
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    csr: *const types.CsrGraph,
+    evaluator: GraphEvaluator,
+    live: LiveGraph,
+    state_cache: []std.ArrayList(u8),
+    edge_cache: []std.ArrayList(u8),
+    eval_stack: std.ArrayList(EvalFrame),
+
+    fn init(
+        gpa: std.mem.Allocator,
+        pool: *const TempExprPool,
+        csr: *const types.CsrGraph,
+        evaluator: GraphEvaluator,
+    ) Error!Checker {
+        assert(pool.atoms.items.len < invalid_id);
+        assert(csr.state_count < invalid_id);
+        var live = try LiveGraph.build(gpa, csr);
+        errdefer live.deinit(gpa);
+        const atom_count = pool.atoms.items.len;
+        const state_cache = try gpa.alloc(std.ArrayList(u8), atom_count);
+        errdefer gpa.free(state_cache);
+        const edge_cache = try gpa.alloc(std.ArrayList(u8), atom_count);
+        @memset(state_cache, .empty);
+        @memset(edge_cache, .empty);
+        return .{
+            .gpa = gpa,
+            .pool = pool,
+            .csr = csr,
+            .evaluator = evaluator,
+            .live = live,
+            .state_cache = state_cache,
+            .edge_cache = edge_cache,
+            .eval_stack = .empty,
+        };
+    }
+
+    fn deinit(self: *Checker) void {
+        assert(self.state_cache.len == self.edge_cache.len);
+        assert(self.state_cache.len == self.pool.atoms.items.len);
+        for (self.state_cache) |*c| c.deinit(self.gpa);
+        for (self.edge_cache) |*c| c.deinit(self.gpa);
+        self.gpa.free(self.state_cache);
+        self.gpa.free(self.edge_cache);
+        self.eval_stack.deinit(self.gpa);
+        self.live.deinit(self.gpa);
+    }
+
+    /// Evaluates every fairness `ENABLED <<A>>_v` atom on every state up front (TLC's order).
+    fn precheck_enabled(self: *Checker) Error!void {
+        assert(self.state_cache.len == self.pool.atoms.items.len);
+        assert(self.live.state_count == self.csr.state_count);
+        for (self.pool.atoms.items, 0..) |info, index| {
+            if (info.kind != .enabled_angle) continue;
+            var s: u32 = 0;
+            while (s < self.live.state_count) : (s += 1) {
+                _ = try self.eval_state_atom(@intCast(index), info, s);
+            }
+        }
+    }
+
+    fn eval_atom(self: *Checker, atom_index: u32, state: u32, edge: ?u32) Error!bool {
+        assert(atom_index < self.pool.atoms.items.len);
+        assert(state < self.live.state_count);
+        const info = self.pool.atoms.items[atom_index];
+        if (info.kind == .action_pred) {
+            const e = edge orelse return error.ActionInStatePosition;
+            return self.eval_edge_atom(atom_index, info, state, e);
+        }
+        return self.eval_state_atom(atom_index, info, state);
+    }
+
+    fn eval_state_atom(self: *Checker, atom_index: u32, info: AtomInfo, state: u32) Error!bool {
+        assert(info.kind != .action_pred);
+        assert(state < self.live.state_count);
+        const cache = &self.state_cache[atom_index];
+        if (cache.items.len == 0) {
+            try cache.resize(self.gpa, self.live.state_count);
+            @memset(cache.items, 0);
+        }
+        const hit = cache.items[state];
+        if (hit != 0) return hit == 2;
+        const value = switch (info.kind) {
+            .state_pred => try self.evaluator.state_atom(state, info.ext_id),
+            .enabled_angle => try self.evaluator.enabled_angle(state, info.ext_id),
+            .action_pred => unreachable,
+        };
+        cache.items[state] = if (value) 2 else 1;
+        return value;
+    }
+
+    fn eval_edge_atom(
+        self: *Checker,
+        atom_index: u32,
+        info: AtomInfo,
+        state: u32,
+        edge: u32,
+    ) Error!bool {
+        assert(info.kind == .action_pred);
+        assert(edge >= self.live.edge_start[state]);
+        assert(edge < self.live.edge_start[state + 1]);
+        const cache = &self.edge_cache[atom_index];
+        if (cache.items.len == 0) {
+            try cache.resize(self.gpa, self.live.edge_count());
+            @memset(cache.items, 0);
+        }
+        const hit = cache.items[edge];
+        if (hit != 0) return hit == 2;
+        const dst = self.live.edge_to[edge];
+        const act = self.live.edge_act[edge];
+        const value = try self.evaluator.action_atom(state, dst, act, info.ext_id);
+        cache.items[edge] = if (value) 2 else 1;
+        return value;
+    }
+
+    /// Evaluates a non-temporal formula at `state` (and along `edge` for action atoms), with
+    /// short-circuiting junctions and an explicit frame stack.
+    fn eval_pred(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
+        assert(self.pool.level(root) <= level_action);
+        assert(state < self.live.state_count);
+        self.eval_stack.clearRetainingCapacity();
+        try self.eval_stack.append(self.gpa, .{ .node = root, .next_kid = 0 });
+        var last: bool = false;
+        var steps: u32 = 0;
+        while (self.eval_stack.items.len > 0) : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            const top = &self.eval_stack.items[self.eval_stack.items.len - 1];
+            const n = self.pool.node(top.node);
+            switch (n.kind) {
+                .bool_const => {
+                    last = n.a == 1;
+                    _ = self.eval_stack.pop();
+                },
+                .atom => {
+                    last = try self.eval_atom(n.a, state, edge);
+                    _ = self.eval_stack.pop();
+                },
+                .not_op => if (top.next_kid == 0) {
+                    top.next_kid = 1;
+                    try self.eval_stack.append(self.gpa, .{ .node = n.a, .next_kid = 0 });
+                } else {
+                    last = !last;
+                    _ = self.eval_stack.pop();
+                },
+                .and_op, .or_op => {
+                    assert(n.kids_len >= 2);
+                    const is_and = n.kind == .and_op;
+                    const settled = top.next_kid > 0 and last != is_and;
+                    if (settled or top.next_kid == n.kids_len) {
+                        _ = self.eval_stack.pop();
+                    } else {
+                        const kid = self.pool.kids.items[n.kids_start + top.next_kid];
+                        top.next_kid += 1;
+                        try self.eval_stack.append(self.gpa, .{ .node = kid, .next_kid = 0 });
+                    }
+                },
+                .always, .eventually => unreachable,
+            }
+        }
+        return last;
+    }
+};
+
+/// Reachable (state, particle) pairs, with CSR adjacency built in BFS order.
+const Product = struct {
+    p_count: u32,
+    node_of: []u32,
+    cons: []u8,
+    n_state: std.ArrayList(u32) = .empty,
+    n_part: std.ArrayList(u32) = .empty,
+    adj_start: std.ArrayList(u32) = .empty,
+    adj_to: std.ArrayList(u32) = .empty,
+    adj_edge: std.ArrayList(u32) = .empty,
+    init_nodes: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *Product, gpa: std.mem.Allocator) void {
+        assert(self.node_of.len == self.cons.len);
+        assert(self.adj_to.items.len == self.adj_edge.items.len);
+        gpa.free(self.node_of);
+        gpa.free(self.cons);
+        self.n_state.deinit(gpa);
+        self.n_part.deinit(gpa);
+        self.adj_start.deinit(gpa);
+        self.adj_to.deinit(gpa);
+        self.adj_edge.deinit(gpa);
+        self.init_nodes.deinit(gpa);
+    }
+
+    fn node_count(self: *const Product) u32 {
+        assert(self.n_state.items.len == self.n_part.items.len);
+        assert(self.n_state.items.len < invalid_id);
+        return @intCast(self.n_state.items.len);
+    }
+};
+
+fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
+    const p_count = tab.particle_count();
+    const cells: u64 = @as(u64, chk.live.state_count) * p_count;
+    assert(p_count > 0);
+    if (cells >= product_max) return error.ProductTooLarge;
+    const node_of = try chk.gpa.alloc(u32, @intCast(cells));
+    errdefer chk.gpa.free(node_of);
+    const cons = try chk.gpa.alloc(u8, @intCast(cells));
+    @memset(node_of, invalid_id);
+    @memset(cons, 0);
+    var prod: Product = .{ .p_count = p_count, .node_of = node_of, .cons = cons };
+    errdefer prod.deinit(chk.gpa);
+    for (chk.csr.init_indices) |s| {
+        for (tab.init.items) |p| {
+            if (!try product_cons(chk, &prod, tab, s, p)) continue;
+            try prod.init_nodes.append(chk.gpa, try product_node(chk.gpa, &prod, s, p));
+        }
+    }
+    var n: u32 = 0;
+    while (n < prod.n_state.items.len) : (n += 1) {
+        try prod.adj_start.append(chk.gpa, @intCast(prod.adj_to.items.len));
+        const s = prod.n_state.items[n];
+        const p = prod.n_part.items[n];
+        var e: u32 = chk.live.edge_start[s];
+        while (e < chk.live.edge_start[s + 1]) : (e += 1) {
+            const t = chk.live.edge_to[e];
+            for (tab.succ_of(p)) |q| {
+                if (!try product_cons(chk, &prod, tab, t, q)) continue;
+                const id = try product_node(chk.gpa, &prod, t, q);
+                try prod.adj_to.append(chk.gpa, id);
+                try prod.adj_edge.append(chk.gpa, e);
+            }
+        }
+    }
+    try prod.adj_start.append(chk.gpa, @intCast(prod.adj_to.items.len));
+    assert(prod.adj_start.items.len == prod.n_state.items.len + 1);
+    return prod;
+}
+
+fn product_node(gpa: std.mem.Allocator, prod: *Product, s: u32, p: u32) Error!u32 {
+    const cell = @as(usize, s) * prod.p_count + p;
+    assert(p < prod.p_count);
+    assert(cell < prod.node_of.len);
+    if (prod.node_of[cell] != invalid_id) return prod.node_of[cell];
+    const id: u32 = @intCast(prod.n_state.items.len);
+    prod.node_of[cell] = id;
+    try prod.n_state.append(gpa, s);
+    try prod.n_part.append(gpa, p);
+    return id;
+}
+
+/// Whether state `s` satisfies every predicate of particle `p` (cached).
+fn product_cons(chk: *Checker, prod: *Product, tab: *const Tableau, s: u32, p: u32) Error!bool {
+    const cell = @as(usize, s) * prod.p_count + p;
+    assert(p < prod.p_count);
+    assert(cell < prod.cons.len);
+    if (prod.cons[cell] == 0) {
+        var ok = true;
+        for (tab.preds_of(p)) |pred| {
+            if (!try chk.eval_pred(pred, s, null)) {
+                ok = false;
+                break;
+            }
+        }
+        prod.cons[cell] = if (ok) 2 else 1;
+    }
+    return prod.cons[cell] == 2;
+}
+
+fn check_group(chk: *Checker, norm: *const Normalized, group: u32) Error!?Counterexample {
+    assert(group < norm.groups.items.len);
+    const tab = &norm.groups.items[group].tableau;
+    assert(tab.form_ids.items.len > 0);
+    var prod = try build_product(chk, tab);
+    defer prod.deinit(chk.gpa);
+    var class: std.ArrayList(u32) = .empty;
+    defer class.deinit(chk.gpa);
+    for (norm.pems.items, 0..) |leader, li| {
+        if (leader.group != group) continue;
+        const ea = norm.range_lits(leader.ea);
+        if (ea_seen_before(norm, group, @intCast(li))) continue;
+        class.clearRetainingCapacity();
+        for (norm.pems.items[li..], li..) |pem, pi| {
+            if (pem.group != group) continue;
+            if (!std.mem.eql(TempId, norm.range_lits(pem.ea), ea)) continue;
+            try class.append(chk.gpa, @intCast(pi));
+        }
+        var search = try Search.init(chk, norm, tab, &prod, ea, class.items);
+        defer search.deinit();
+        if (try search.run()) |cx| return cx;
+    }
+    return null;
+}
+
+fn ea_seen_before(norm: *const Normalized, group: u32, index: u32) bool {
+    assert(index < norm.pems.items.len);
+    assert(norm.pems.items[index].group == group);
+    const ea = norm.range_lits(norm.pems.items[index].ea);
+    for (norm.pems.items[0..index]) |pem| {
+        if (pem.group != group) continue;
+        if (std.mem.eql(TempId, norm.range_lits(pem.ea), ea)) return true;
+    }
+    return false;
+}
+
+const Target = struct {
+    node: u32,
+    /// Adjacency index of the edge to take from `node`, or `invalid_id` for none.
+    adj: u32,
+};
+
+const Goal = union(enum) {
+    component: u32,
+    node: u32,
+};
+
+/// Iterative Tarjan SCC over the product graph restricted to edges satisfying the `ea` class,
+/// fair-component filtering, and lasso reconstruction.
+const Search = struct {
+    chk: *Checker,
+    norm: *const Normalized,
+    tab: *const Tableau,
+    prod: *const Product,
+    ea: []const TempId,
+    class: []const u32,
+    ok_cache: []u8,
+    index: []u32,
+    low: []u32,
+    comp: []u32,
+    on_stack: []bool,
+    prev: []i64,
+    prev_e: []u32,
+    next_index: u32 = 0,
+    comp_count: u32 = 0,
+    stack: std.ArrayList(u32) = .empty,
+    call_n: std.ArrayList(u32) = .empty,
+    call_j: std.ArrayList(u32) = .empty,
+    queue: std.ArrayList(u32) = .empty,
+    targets: std.ArrayList(Target) = .empty,
+    path_nodes: std.ArrayList(u32) = .empty,
+    path_edges: std.ArrayList(u32) = .empty,
+    pre_nodes: std.ArrayList(u32) = .empty,
+    pre_edges: std.ArrayList(u32) = .empty,
+    cyc_nodes: std.ArrayList(u32) = .empty,
+    cyc_edges: std.ArrayList(u32) = .empty,
+
+    fn init(
+        chk: *Checker,
+        norm: *const Normalized,
+        tab: *const Tableau,
+        prod: *const Product,
+        ea: []const TempId,
+        class: []const u32,
+    ) Error!Search {
+        assert(class.len > 0);
+        assert(prod.adj_start.items.len == prod.n_state.items.len + 1);
+        const gpa = chk.gpa;
+        const n = prod.node_count();
+        const ok_cache = try gpa.alloc(u8, prod.adj_to.items.len);
+        errdefer gpa.free(ok_cache);
+        const index = try gpa.alloc(u32, n);
+        errdefer gpa.free(index);
+        const low = try gpa.alloc(u32, n);
+        errdefer gpa.free(low);
+        const comp = try gpa.alloc(u32, n);
+        errdefer gpa.free(comp);
+        const on_stack = try gpa.alloc(bool, n);
+        errdefer gpa.free(on_stack);
+        const prev = try gpa.alloc(i64, n);
+        errdefer gpa.free(prev);
+        const prev_e = try gpa.alloc(u32, n);
+        @memset(ok_cache, 0);
+        @memset(index, invalid_id);
+        @memset(comp, invalid_id);
+        @memset(on_stack, false);
+        return .{
+            .chk = chk,
+            .norm = norm,
+            .tab = tab,
+            .prod = prod,
+            .ea = ea,
+            .class = class,
+            .ok_cache = ok_cache,
+            .index = index,
+            .low = low,
+            .comp = comp,
+            .on_stack = on_stack,
+            .prev = prev,
+            .prev_e = prev_e,
+        };
+    }
+
+    fn deinit(self: *Search) void {
+        const gpa = self.chk.gpa;
+        assert(self.index.len == self.low.len);
+        assert(self.ok_cache.len == self.prod.adj_to.items.len);
+        gpa.free(self.ok_cache);
+        gpa.free(self.index);
+        gpa.free(self.low);
+        gpa.free(self.comp);
+        gpa.free(self.on_stack);
+        gpa.free(self.prev);
+        gpa.free(self.prev_e);
+        self.stack.deinit(gpa);
+        self.call_n.deinit(gpa);
+        self.call_j.deinit(gpa);
+        self.queue.deinit(gpa);
+        self.targets.deinit(gpa);
+        self.path_nodes.deinit(gpa);
+        self.path_edges.deinit(gpa);
+        self.pre_nodes.deinit(gpa);
+        self.pre_edges.deinit(gpa);
+        self.cyc_nodes.deinit(gpa);
+        self.cyc_edges.deinit(gpa);
+    }
+
+    /// Whether product edge `j` (leaving node `n`) satisfies every `<>[]` constraint (cached).
+    fn edge_ok(self: *Search, n: u32, j: u32) Error!bool {
+        assert(j >= self.prod.adj_start.items[n]);
+        assert(j < self.prod.adj_start.items[n + 1]);
+        if (self.ok_cache[j] == 0) {
+            var ok = true;
+            const s = self.prod.n_state.items[n];
+            const e = self.prod.adj_edge.items[j];
+            for (self.ea) |x| {
+                if (!try self.chk.eval_pred(x, s, e)) {
+                    ok = false;
+                    break;
+                }
+            }
+            self.ok_cache[j] = if (ok) 2 else 1;
+        }
+        return self.ok_cache[j] == 2;
+    }
+
+    fn internal(self: *Search, n: u32, j: u32, cid: u32) Error!bool {
+        assert(cid < self.comp_count + 1);
+        assert(j < self.prod.adj_to.items.len);
+        if (self.comp[self.prod.adj_to.items[j]] != cid) return false;
+        return self.edge_ok(n, j);
+    }
+
+    fn run(self: *Search) Error!?Counterexample {
+        const n = self.prod.node_count();
+        assert(self.index.len == n);
+        assert(self.stack.items.len == 0);
+        var root: u32 = 0;
+        while (root < n) : (root += 1) {
+            if (self.index[root] != invalid_id) continue;
+            if (try self.visit(root)) |cx| return cx;
+        }
+        return null;
+    }
+
+    fn open(self: *Search, n: u32) Error!void {
+        assert(self.index[n] == invalid_id);
+        assert(!self.on_stack[n]);
+        self.index[n] = self.next_index;
+        self.low[n] = self.next_index;
+        self.next_index += 1;
+        try self.stack.append(self.chk.gpa, n);
+        self.on_stack[n] = true;
+        try self.call_n.append(self.chk.gpa, n);
+        try self.call_j.append(self.chk.gpa, self.prod.adj_start.items[n]);
+    }
+
+    fn visit(self: *Search, root: u32) Error!?Counterexample {
+        assert(self.call_n.items.len == 0);
+        try self.open(root);
+        var steps: u32 = 0;
+        while (self.call_n.items.len > 0) : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            const n = self.call_n.items[self.call_n.items.len - 1];
+            if (try self.advance(n)) |w| {
+                try self.open(w);
+                continue;
+            }
+            _ = self.call_n.pop();
+            _ = self.call_j.pop();
+            if (self.call_n.items.len > 0) {
+                const parent = self.call_n.items[self.call_n.items.len - 1];
+                self.low[parent] = @min(self.low[parent], self.low[n]);
+            }
+            if (self.low[n] == self.index[n]) {
+                if (try self.close_component(n)) |cx| return cx;
+            }
+        }
+        assert(self.call_j.items.len == 0);
+        return null;
+    }
+
+    /// Scans the remaining edges of the top frame; returns an unvisited successor to descend into.
+    fn advance(self: *Search, n: u32) Error!?u32 {
+        const frame = self.call_j.items.len - 1;
+        assert(self.call_n.items[frame] == n);
+        const end = self.prod.adj_start.items[n + 1];
+        var j = self.call_j.items[frame];
+        assert(j <= end);
+        while (j < end) : (j += 1) {
+            if (!try self.edge_ok(n, j)) continue;
+            const w = self.prod.adj_to.items[j];
+            if (self.index[w] == invalid_id) {
+                self.call_j.items[frame] = j + 1;
+                return w;
+            }
+            if (self.on_stack[w]) self.low[n] = @min(self.low[n], self.index[w]);
+        }
+        self.call_j.items[frame] = end;
+        return null;
+    }
+
+    fn close_component(self: *Search, n: u32) Error!?Counterexample {
+        assert(self.on_stack[n]);
+        var start: usize = self.stack.items.len;
+        while (start > 0) {
+            start -= 1;
+            if (self.stack.items[start] == n) break;
+        }
+        assert(self.stack.items[start] == n);
+        const cid = self.comp_count;
+        for (self.stack.items[start..]) |w| {
+            self.on_stack[w] = false;
+            self.comp[w] = cid;
+        }
+        self.comp_count += 1;
+        const cx = try self.check_component(self.stack.items[start..], cid);
+        self.stack.shrinkRetainingCapacity(start);
+        return cx;
+    }
+
+    fn check_component(self: *Search, members: []const u32, cid: u32) Error!?Counterexample {
+        assert(members.len > 0);
+        assert(self.comp[members[0]] == cid);
+        if (try self.find_edge(members, cid, null) == null) return null;
+        self.targets.clearRetainingCapacity();
+        for (self.tab.promises.items) |promise| {
+            const m = self.find_promise(members, promise) orelse return null;
+            try self.targets.append(self.chk.gpa, .{ .node = m, .adj = invalid_id });
+        }
+        const base = self.targets.items.len;
+        for (self.class) |pi| {
+            self.targets.shrinkRetainingCapacity(base);
+            if (!try self.collect_pem_targets(members, cid, self.norm.pems.items[pi])) continue;
+            return try self.counterexample(cid);
+        }
+        return null;
+    }
+
+    fn find_promise(self: *const Search, members: []const u32, promise: [2]u32) ?u32 {
+        assert(promise[0] < self.tab.form_ids.items.len);
+        assert(self.tab.form_kinds.items[promise[0]] == .eventually);
+        for (members) |m| {
+            const p = self.prod.n_part.items[m];
+            if (!self.tab.has_form(p, promise[0])) return m;
+            if (self.tab.has_form(p, promise[1])) return m;
+        }
+        return null;
+    }
+
+    /// Finds an internal edge (optionally satisfying action formula `action`) in the component.
+    fn find_edge(self: *Search, members: []const u32, cid: u32, action: ?TempId) Error!?Target {
+        assert(members.len > 0);
+        if (action) |x| assert(self.chk.pool.level(x) <= level_action);
+        for (members) |m| {
+            var j = self.prod.adj_start.items[m];
+            while (j < self.prod.adj_start.items[m + 1]) : (j += 1) {
+                if (!try self.internal(m, j, cid)) continue;
+                if (action) |x| {
+                    const s = self.prod.n_state.items[m];
+                    if (!try self.chk.eval_pred(x, s, self.prod.adj_edge.items[j])) continue;
+                }
+                return .{ .node = m, .adj = j };
+            }
+        }
+        return null;
+    }
+
+    fn collect_pem_targets(self: *Search, members: []const u32, cid: u32, pem: Pem) Error!bool {
+        assert(members.len > 0);
+        assert(pem.group < self.norm.groups.items.len);
+        for (self.norm.range_lits(pem.ae_state)) |x| {
+            var found: ?u32 = null;
+            for (members) |m| {
+                if (try self.chk.eval_pred(x, self.prod.n_state.items[m], null)) {
+                    found = m;
+                    break;
+                }
+            }
+            const m = found orelse return false;
+            try self.targets.append(self.chk.gpa, .{ .node = m, .adj = invalid_id });
+        }
+        for (self.norm.range_lits(pem.ae_action)) |x| {
+            const t = try self.find_edge(members, cid, x) orelse return false;
+            try self.targets.append(self.chk.gpa, t);
+        }
+        return true;
+    }
+
+    fn goal_reached(self: *const Search, goal: Goal, n: u32) bool {
+        assert(n < self.comp.len);
+        assert(self.comp.len == self.index.len);
+        return switch (goal) {
+            .component => |cid| self.comp[n] == cid,
+            .node => |target| n == target,
+        };
+    }
+
+    /// Breadth-first shortest path into `path_nodes`/`path_edges` (live-graph edge indices).
+    /// `inside` restricts the walk to `ea`-respecting edges of component `cid`; `min_one`
+    /// requires a path of at least one edge.
+    fn bfs(self: *Search, from: []const u32, goal: Goal, cid: ?u32, min_one: bool) Error!bool {
+        assert(from.len > 0);
+        assert(self.prev.len == self.prod.node_count());
+        @memset(self.prev, unvisited);
+        self.queue.clearRetainingCapacity();
+        for (from) |f| {
+            if (!min_one) {
+                if (self.prev[f] == unvisited) {
+                    self.prev[f] = path_root;
+                    try self.queue.append(self.chk.gpa, f);
+                }
+            } else {
+                try self.bfs_expand(f, -3 - @as(i64, f), cid);
+            }
+        }
+        var head: usize = 0;
+        while (head < self.queue.items.len) : (head += 1) {
+            const n = self.queue.items[head];
+            if (self.goal_reached(goal, n)) {
+                try self.bfs_path(n);
+                return true;
+            }
+            try self.bfs_expand(n, n, cid);
+        }
+        return false;
+    }
+
+    fn bfs_expand(self: *Search, n: u32, link: i64, cid: ?u32) Error!void {
+        assert(n < self.prev.len);
+        assert(link != unvisited);
+        var j = self.prod.adj_start.items[n];
+        while (j < self.prod.adj_start.items[n + 1]) : (j += 1) {
+            if (cid) |c| {
+                if (!try self.internal(n, j, c)) continue;
+            }
+            const w = self.prod.adj_to.items[j];
+            if (self.prev[w] != unvisited) continue;
+            self.prev[w] = link;
+            self.prev_e[w] = self.prod.adj_edge.items[j];
+            try self.queue.append(self.chk.gpa, w);
+        }
+    }
+
+    fn bfs_path(self: *Search, goal: u32) Error!void {
+        assert(self.prev[goal] != unvisited);
+        const gpa = self.chk.gpa;
+        self.path_nodes.clearRetainingCapacity();
+        self.path_edges.clearRetainingCapacity();
+        var x = goal;
+        var steps: u32 = 0;
+        while (steps < self.prev.len + 1) : (steps += 1) {
+            try self.path_nodes.append(gpa, x);
+            const p = self.prev[x];
+            if (p == path_root) break;
+            try self.path_edges.append(gpa, self.prev_e[x]);
+            if (p <= -3) {
+                try self.path_nodes.append(gpa, @intCast(-3 - p));
+                break;
+            }
+            x = @intCast(p);
+        }
+        assert(self.path_nodes.items.len == self.path_edges.items.len + 1);
+        std.mem.reverse(u32, self.path_nodes.items);
+        std.mem.reverse(u32, self.path_edges.items);
+    }
+
+    fn append_path(self: *Search) Error!void {
+        assert(self.path_nodes.items.len == self.path_edges.items.len + 1);
+        assert(self.cyc_nodes.items.len > 0);
+        try self.cyc_nodes.appendSlice(self.chk.gpa, self.path_nodes.items[1..]);
+        try self.cyc_edges.appendSlice(self.chk.gpa, self.path_edges.items);
+    }
+
+    fn counterexample(self: *Search, cid: u32) Error!Counterexample {
+        const gpa = self.chk.gpa;
+        assert(self.prod.init_nodes.items.len > 0);
+        if (!try self.bfs(self.prod.init_nodes.items, .{ .component = cid }, null, false)) {
+            return error.InternalNoPath;
+        }
+        self.pre_nodes.clearRetainingCapacity();
+        self.pre_edges.clearRetainingCapacity();
+        try self.pre_nodes.appendSlice(gpa, self.path_nodes.items);
+        try self.pre_edges.appendSlice(gpa, self.path_edges.items);
+        const entry = self.pre_nodes.items[self.pre_nodes.items.len - 1];
+        self.cyc_nodes.clearRetainingCapacity();
+        self.cyc_edges.clearRetainingCapacity();
+        try self.cyc_nodes.append(gpa, entry);
+        var cur = entry;
+        for (self.targets.items) |t| {
+            if (cur != t.node) {
+                const from = [1]u32{cur};
+                const found = try self.bfs(&from, .{ .node = t.node }, cid, false);
+                if (!found) return error.InternalNoPath;
+                try self.append_path();
+                cur = t.node;
+            }
+            if (t.adj != invalid_id) {
+                cur = self.prod.adj_to.items[t.adj];
+                try self.cyc_nodes.append(gpa, cur);
+                try self.cyc_edges.append(gpa, self.prod.adj_edge.items[t.adj]);
+            }
+        }
+        if (cur != entry or self.cyc_edges.items.len == 0) {
+            const from = [1]u32{cur};
+            const found = try self.bfs(&from, .{ .node = entry }, cid, cur == entry);
+            if (!found) return error.InternalNoPath;
+            try self.append_path();
+        }
+        assert(self.cyc_nodes.items.len == self.cyc_edges.items.len + 1);
+        return self.project();
+    }
+
+    /// Projects the product lasso onto graph states, collapsing repeated (stuttering) states.
+    fn project(self: *Search) Error!Counterexample {
+        const gpa = self.chk.gpa;
+        const live = &self.chk.live;
+        const n_state = self.prod.n_state.items;
+        var states: std.ArrayList(u32) = .empty;
+        errdefer states.deinit(gpa);
+        var actions: std.ArrayList(i32) = .empty;
+        errdefer actions.deinit(gpa);
+        var last: u32 = invalid_id;
+        for (self.pre_nodes.items, 0..) |n, i| {
+            if (n_state[n] == last) continue;
+            last = n_state[n];
+            try states.append(gpa, last);
+            try actions.append(gpa, if (i == 0) -1 else live.edge_act[self.pre_edges.items[i - 1]]);
+        }
+        const loop_start = states.items.len - 1;
+        var loop_action: i32 = -1;
+        const cyc = self.cyc_nodes.items;
+        for (cyc[1..], 1..) |n, i| {
+            if (n_state[n] == last) continue;
+            const act = live.edge_act[self.cyc_edges.items[i - 1]];
+            if (i == cyc.len - 1) {
+                loop_action = act;
+                break;
+            }
+            last = n_state[n];
+            try states.append(gpa, last);
+            try actions.append(gpa, act);
+        }
+        const tail = states.items.len - 1;
+        const closes = states.items[tail] == states.items[loop_start];
+        if (loop_action < 0 and tail > loop_start and closes) {
+            loop_action = actions.pop().?;
+            _ = states.pop();
+        }
+        const stutter = states.items.len - 1 == loop_start and loop_action < 0;
+        assert(states.items.len == actions.items.len);
+        const actions_owned = try actions.toOwnedSlice(gpa);
+        errdefer gpa.free(actions_owned);
+        return .{
+            .states = try states.toOwnedSlice(gpa),
+            .actions = actions_owned,
+            .loop_to = if (stutter) -1 else @intCast(loop_start),
+            .loop_action = loop_action,
+        };
+    }
+};
+
+// ---- tests ----
+
+const testing = std.testing;
+
+const TestEdge = struct {
+    src: u32,
+    dst: u32,
+    act: i32,
+};
+
+fn test_graph(
+    gpa: std.mem.Allocator,
+    state_count: u32,
+    inits: []const u32,
+    edges: []const TestEdge,
+) !types.CsrGraph {
+    assert(state_count > 0);
+    assert(inits.len > 0);
+    const offsets = try gpa.alloc(u32, state_count + 1);
+    @memset(offsets, 0);
+    for (edges) |e| offsets[e.src + 1] += 1;
+    var s: u32 = 0;
+    while (s < state_count) : (s += 1) offsets[s + 1] += offsets[s];
+    const dst = try gpa.alloc(u32, edges.len);
+    const acts = try gpa.alloc(i32, edges.len);
+    const fill = try gpa.alloc(u32, state_count);
+    defer gpa.free(fill);
+    @memcpy(fill, offsets[0..state_count]);
+    for (edges) |e| {
+        dst[fill[e.src]] = e.dst;
+        acts[fill[e.src]] = e.act;
+        fill[e.src] += 1;
+    }
+    const level = try gpa.alloc(u32, state_count);
+    @memset(level, 0);
+    const parent = try gpa.alloc(u32, state_count);
+    @memset(parent, invalid_id);
+    const in_act = try gpa.alloc(i32, state_count);
+    @memset(in_act, -1);
+    const graph: types.CsrGraph = .{
+        .state_count = state_count,
+        .init_indices = try gpa.dupe(u32, inits),
+        .offsets = offsets,
+        .edges = dst,
+        .edge_acts = acts,
+        .parent = parent,
+        .level = level,
+        .in_act = in_act,
+    };
+    graph.validate();
+    return graph;
+}
+
+/// Synthetic model: state predicates and ENABLED atoms are bitmasks over state indices; an action
+/// atom `<<A>>` holds on an edge labelled with its action that changes the state.
+const TestModel = struct {
+    state_truth: []const u32,
+    enabled_truth: []const u32,
+    angle_act: []const i32,
+
+    fn evaluator(self: *const TestModel) GraphEvaluator {
+        assert(self.state_truth.len < 32);
+        assert(self.angle_act.len < 32);
+        return .{
+            .ctx = self,
+            .state_atom_fn = state_atom,
+            .action_atom_fn = action_atom,
+            .enabled_angle_fn = enabled_angle,
+        };
+    }
+
+    fn state_atom(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
+        const self: *const TestModel = @ptrCast(@alignCast(ctx));
+        assert(atom_id < self.state_truth.len);
+        assert(state_idx < 32);
+        return (self.state_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
+    }
+
+    fn enabled_angle(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
+        const self: *const TestModel = @ptrCast(@alignCast(ctx));
+        assert(atom_id < self.enabled_truth.len);
+        assert(state_idx < 32);
+        return (self.enabled_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
+    }
+
+    fn action_atom(
+        ctx: *const anyopaque,
+        src: u32,
+        dst: u32,
+        act_id: i32,
+        atom_id: u32,
+    ) EvalError!bool {
+        const self: *const TestModel = @ptrCast(@alignCast(ctx));
+        assert(atom_id < self.angle_act.len);
+        assert(src < 32);
+        return act_id == self.angle_act[atom_id] and src != dst;
+    }
+};
+
+fn expect_violation(verdict: Verdict) !Counterexample {
+    switch (verdict) {
+        .violated => |cx| {
+            assert(cx.states.len == cx.actions.len);
+            assert(cx.states.len > 0);
+            return cx;
+        },
+        .satisfied => return error.TestExpectedViolation,
+    }
+}
+
+test "pool hash-conses, folds constants and flattens junctions" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const p = try pool.add_atom(gpa, .state_pred, 7);
+    const q = try pool.add_atom(gpa, .state_pred, 8);
+    const p_again = try pool.add_atom(gpa, .state_pred, 7);
+    try testing.expectEqual(p, p_again);
+    try testing.expectEqual(p, try pool.negate(gpa, try pool.negate(gpa, p)));
+    const t = try pool.bool_const(gpa, true);
+    try testing.expectEqual(t, try pool.disj2(gpa, p, t));
+    try testing.expectEqual(p, try pool.conj2(gpa, p, t));
+    const pq = try pool.conj2(gpa, p, q);
+    const pq_again = try pool.conj2(gpa, p, q);
+    try testing.expectEqual(pq, pq_again);
+    const nested = try pool.conj2(gpa, pq, try pool.add_atom(gpa, .state_pred, 9));
+    try testing.expectEqual(@as(usize, 3), pool.kids_of(nested).len);
+    try testing.expectEqual(t, try pool.always(gpa, t));
+    const act = try pool.add_atom(gpa, .action_pred, 1);
+    try testing.expectEqual(level_action, pool.level(try pool.disj2(gpa, p, act)));
+    try testing.expectEqual(level_temporal, pool.level(try pool.eventually(gpa, p)));
+    for (0..600) |i| _ = try pool.add_atom(gpa, .state_pred, @intCast(100 + i));
+    try testing.expectEqual(p, try pool.add_atom(gpa, .state_pred, 7));
+}
+
+test "normalize: []<> and <>[] become PEM constraints" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const q = try pool.add_atom(gpa, .state_pred, 1);
+    const ae = try pool.always(gpa, try pool.eventually(gpa, p));
+    const ea = try pool.eventually(gpa, try pool.always(gpa, q));
+    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{ ae, ea });
+    defer norm.deinit(gpa);
+    // ~([]<>p /\ <>[]q) = <>[]~p \/ []<>~q: two PEMs sharing the trivial tableau.
+    try testing.expectEqual(@as(usize, 2), norm.pems.items.len);
+    try testing.expectEqual(@as(u32, 1), norm.branch_count());
+    const first = norm.pems.items[0];
+    try testing.expectEqual(@as(u32, 1), first.ea.len);
+    try testing.expectEqual(try pool.negate(gpa, p), norm.range_lits(first.ea)[0]);
+    const second = norm.pems.items[1];
+    try testing.expectEqual(@as(u32, 1), second.ae_state.len);
+    try testing.expectEqual(try pool.negate(gpa, q), norm.range_lits(second.ae_state)[0]);
+    try testing.expectEqual(try pool.bool_const(gpa, true), norm.groups.items[0].tf);
+}
+
+test "normalize: WF and SF fairness split into action constraints" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const en = try pool.add_atom(gpa, .enabled_angle, 0);
+    const ang = try pool.add_atom(gpa, .action_pred, 0);
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const wf = try pool.weak_fair(gpa, en, ang);
+    const sf = try pool.strong_fair(gpa, en, ang);
+    const prop = try pool.always(gpa, try pool.eventually(gpa, p));
+    var weak = try normalize_temporal(gpa, &pool, &.{wf}, &.{prop});
+    defer weak.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), weak.pems.items.len);
+    try testing.expectEqual(@as(u32, 1), weak.pems.items[0].ae_action.len);
+    try testing.expectEqual(@as(u32, 1), weak.pems.items[0].ea.len);
+    var strong = try normalize_temporal(gpa, &pool, &.{sf}, &.{prop});
+    defer strong.deinit(gpa);
+    // SF = <>[]~en \/ []<>ang: one PEM per disjunct, both with the same tableau.
+    try testing.expectEqual(@as(usize, 2), strong.pems.items.len);
+    try testing.expectEqual(@as(u32, 1), strong.branch_count());
+    try testing.expectEqual(@as(u32, 2), strong.pems.items[0].ea.len);
+    try testing.expectEqual(@as(u32, 1), strong.pems.items[1].ae_action.len);
+    const bare = try pool.always(gpa, ang);
+    const outcome = normalize_temporal(gpa, &pool, &.{}, &.{bare});
+    try testing.expectError(error.ActionOutsideFairness, outcome);
+}
+
+test "normalize: ~> builds a tableau with a promise" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const q = try pool.add_atom(gpa, .state_pred, 1);
+    const lt = try pool.leads_to(gpa, p, q);
+    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{lt});
+    defer norm.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), norm.branch_count());
+    const tab = &norm.groups.items[0].tableau;
+    try testing.expectEqual(@as(usize, 1), tab.promises.items.len);
+    try testing.expectEqual(@as(usize, 2), tab.init.items.len);
+    try testing.expectEqual(@as(u32, 3), tab.particle_count());
+    try testing.expectEqual(FormKind.eventually, tab.form_kinds.items[0]);
+    var empty = try normalize_temporal(gpa, &pool, &.{}, &.{});
+    defer empty.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), empty.branch_count());
+}
+
+test "check: stuttering violation of <>Q without fairness" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const q = try pool.add_atom(gpa, .state_pred, 0);
+    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{try pool.eventually(gpa, q)});
+    defer norm.deinit(gpa);
+    var graph = try test_graph(gpa, 2, &.{0}, &.{.{ .src = 0, .dst = 1, .act = 0 }});
+    defer graph.deinit(gpa);
+    const model: TestModel = .{ .state_truth = &.{0b10}, .enabled_truth = &.{}, .angle_act = &.{} };
+    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()));
+    defer cx.deinit(gpa);
+    try testing.expectEqualSlices(u32, &.{0}, cx.states);
+    try testing.expectEqual(@as(i64, -1), cx.loop_to);
+}
+
+test "check: P ~> Q holds under WF and fails by stuttering without it" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const q = try pool.add_atom(gpa, .state_pred, 1);
+    const en = try pool.add_atom(gpa, .enabled_angle, 0);
+    const wf = try pool.weak_fair(gpa, en, try pool.add_atom(gpa, .action_pred, 0));
+    const lt = try pool.leads_to(gpa, p, q);
+    var graph = try test_graph(gpa, 2, &.{0}, &.{.{ .src = 0, .dst = 1, .act = 0 }});
+    defer graph.deinit(gpa);
+    const model: TestModel = .{
+        .state_truth = &.{ 0b01, 0b10 },
+        .enabled_truth = &.{0b01},
+        .angle_act = &.{0},
+    };
+    const ev = model.evaluator();
+    var fair = try normalize_temporal(gpa, &pool, &.{wf}, &.{lt});
+    defer fair.deinit(gpa);
+    try testing.expect(try check_liveness(gpa, &pool, &fair, &graph, ev) == .satisfied);
+    var unfair = try normalize_temporal(gpa, &pool, &.{}, &.{lt});
+    defer unfair.deinit(gpa);
+    var cx = try expect_violation(try check_liveness(gpa, &pool, &unfair, &graph, ev));
+    defer cx.deinit(gpa);
+    try testing.expectEqualSlices(u32, &.{0}, cx.states);
+    try testing.expectEqual(@as(i64, -1), cx.loop_to);
+}
+
+/// States 0, 1, 2 (x = 1 only in state 1). A: 0 -> 1 (enabled in 0). B: 0 -> 2 -> 0.
+/// The cycle 0 -> 2 -> 0 is weakly fair to A (A is disabled in 2) but not strongly fair.
+fn sf_wf_fixture(gpa: std.mem.Allocator) !types.CsrGraph {
+    assert(@sizeOf(TestEdge) > 0);
+    return test_graph(gpa, 3, &.{0}, &.{
+        .{ .src = 0, .dst = 1, .act = 0 },
+        .{ .src = 0, .dst = 2, .act = 1 },
+        .{ .src = 2, .dst = 0, .act = 1 },
+    });
+}
+
+const sf_wf_model: TestModel = .{
+    .state_truth = &.{0b010},
+    .enabled_truth = &.{ 0b001, 0b101 },
+    .angle_act = &.{ 0, 1 },
+};
+
+test "check: SF passes where WF leaves a fair lasso violation" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const x1 = try pool.add_atom(gpa, .state_pred, 0);
+    const en_a = try pool.add_atom(gpa, .enabled_angle, 0);
+    const en_b = try pool.add_atom(gpa, .enabled_angle, 1);
+    const ang_a = try pool.add_atom(gpa, .action_pred, 0);
+    const ang_b = try pool.add_atom(gpa, .action_pred, 1);
+    const wf_b = try pool.weak_fair(gpa, en_b, ang_b);
+    const prop = try pool.always(gpa, try pool.eventually(gpa, x1));
+    var graph = try sf_wf_fixture(gpa);
+    defer graph.deinit(gpa);
+    const ev = sf_wf_model.evaluator();
+
+    const sf_a = try pool.strong_fair(gpa, en_a, ang_a);
+    var strong = try normalize_temporal(gpa, &pool, &.{ sf_a, wf_b }, &.{prop});
+    defer strong.deinit(gpa);
+    try testing.expect(try check_liveness(gpa, &pool, &strong, &graph, ev) == .satisfied);
+
+    const wf_a = try pool.weak_fair(gpa, en_a, ang_a);
+    var weak = try normalize_temporal(gpa, &pool, &.{ wf_a, wf_b }, &.{prop});
+    defer weak.deinit(gpa);
+    var cx = try expect_violation(try check_liveness(gpa, &pool, &weak, &graph, ev));
+    defer cx.deinit(gpa);
+    // A valid lasso alternates 0 and 2 via B and never visits state 1 (x = 1).
+    try testing.expect(cx.states.len >= 3);
+    for (cx.states, 0..) |s, i| try testing.expectEqual(@as(u32, if (i % 2 == 0) 0 else 2), s);
+    try testing.expectEqual(@as(i32, -1), cx.actions[0]);
+    for (cx.actions[1..]) |a| try testing.expectEqual(@as(i32, 1), a);
+    try testing.expectEqual(@as(i64, 1), cx.loop_to);
+    try testing.expectEqual(@as(i32, 1), cx.loop_action);
+}
+
+test "check: WF on B alone lets the 0-2 cycle violate []<>x" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const x1 = try pool.add_atom(gpa, .state_pred, 0);
+    const en_b = try pool.add_atom(gpa, .enabled_angle, 1);
+    const ang_b = try pool.add_atom(gpa, .action_pred, 1);
+    const prop = try pool.always(gpa, try pool.eventually(gpa, x1));
+    var graph = try sf_wf_fixture(gpa);
+    defer graph.deinit(gpa);
+    const wf_b = try pool.weak_fair(gpa, en_b, ang_b);
+    var norm = try normalize_temporal(gpa, &pool, &.{wf_b}, &.{prop});
+    defer norm.deinit(gpa);
+    const ev = sf_wf_model.evaluator();
+    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, ev));
+    defer cx.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), cx.states[0]);
+    try testing.expect(cx.loop_to >= 0);
+    for (cx.states) |s| try testing.expect(s != 1);
+}
+
+test "check: action atom in state position fails loudly" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    var graph = try test_graph(gpa, 1, &.{0}, &.{});
+    defer graph.deinit(gpa);
+    const model: TestModel = .{ .state_truth = &.{}, .enabled_truth = &.{}, .angle_act = &.{0} };
+    _ = try pool.add_atom(gpa, .action_pred, 0);
+    var chk = try Checker.init(gpa, &pool, &graph, model.evaluator());
+    defer chk.deinit();
+    const act = try pool.atom(gpa, 0, level_action);
+    try testing.expectError(error.ActionInStatePosition, chk.eval_pred(act, 0, null));
+    try testing.expectEqual(false, try chk.eval_pred(act, 0, 0));
+    try testing.expectEqual(@as(u32, 1), chk.live.edge_count());
+    try testing.expectEqual(@as(i32, -1), chk.live.edge_act[0]);
 }
