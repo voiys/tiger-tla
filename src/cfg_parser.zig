@@ -143,16 +143,19 @@ const Parser = struct {
         return self.pool.intern(self.gpa, path.items);
     }
 
+    /// Java TLC accepts list sections with zero entries, e.g. a bare `PROPERTIES` header.
     fn names(self: *Parser, list: *std.ArrayList(ast.StrId)) !void {
         const start = self.pos;
+        const count_start = list.items.len;
         assert(start < self.tokens.len);
         while (self.peek().kind != .eof and self.section() == null) {
             try list.append(self.gpa, try self.name(false));
         }
-        if (self.pos == start) return error.ExpectedConfigName;
-        assert(self.pos > start);
+        assert(self.pos >= start);
+        assert((self.pos == start) == (list.items.len == count_start));
     }
 
+    /// Zero entries are accepted, matching TLC's tolerance for an empty `CONSTANTS` header.
     fn constants(self: *Parser, target: *ast.CfgSpec) !void {
         const start = self.pos;
         assert(start < self.tokens.len);
@@ -193,8 +196,8 @@ const Parser = struct {
             assert(constant.name != ast.invalid_id);
             try target.constants.append(self.gpa, constant);
         }
-        if (self.pos == start) return error.ExpectedConfigName;
-        assert(self.pos > start);
+        assert(self.pos >= start);
+        assert(self.peek().kind == .eof or self.section() != null);
     }
 
     /// TLC's configuration grammar (`tlc2.tool.impl.ModelConfig.parseValue`) accepts only
@@ -328,5 +331,49 @@ test "qualified overrides, nested values, and strict booleans" {
     try std.testing.expectError(
         error.ExpectedConfigName,
         parse(gpa, &pool, "CONSTANTS S = {-1, 1}", &invalid),
+    );
+}
+
+test "empty list sections parse and single-value sections stay strict" {
+    const gpa = std.testing.allocator;
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var cfg: ast.CfgSpec = undefined;
+    try parse(gpa, &pool,
+        \\CONSTANTS
+        \\INVARIANTS
+        \\CONSTRAINTS
+        \\ACTION_CONSTRAINTS
+        \\SPECIFICATION Spec
+        \\PROPERTIES
+    , &cfg);
+    defer cfg.deinit(gpa);
+    try std.testing.expectEqualStrings("Spec", pool.get(cfg.spec_name));
+    try std.testing.expectEqual(@as(usize, 0), cfg.constants.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.invariants.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.properties.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.constraints.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.action_constraints.items.len);
+    var mixed: ast.CfgSpec = undefined;
+    try parse(gpa, &pool, "PROPERTIES\nINVARIANT Inv\nCONSTANT N = 3", &mixed);
+    defer mixed.deinit(gpa);
+    try std.testing.expectEqualStrings("Inv", pool.get(mixed.invariants.items[0]));
+    try std.testing.expectEqual(@as(i64, 3), mixed.constants.items[0].int_val);
+    const strict = [_][]const u8{
+        "INIT",             "NEXT\nINVARIANT I", "SPECIFICATION", "SYMMETRY",
+        "VIEW\nPROPERTY P", "ALIAS",             "POSTCONDITION",
+    };
+    for (strict) |source| {
+        var invalid: ast.CfgSpec = undefined;
+        try std.testing.expectError(
+            error.ExpectedConfigName,
+            parse(gpa, &pool, source, &invalid),
+        );
+    }
+    var invalid: ast.CfgSpec = undefined;
+    try std.testing.expectError(
+        error.ExpectedBoolean,
+        parse(gpa, &pool, "CHECK_DEADLOCK\nINVARIANT I", &invalid),
     );
 }

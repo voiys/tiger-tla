@@ -1745,6 +1745,20 @@ const Parser = struct {
             .instance => |id| {
                 assert(id < self.store.insts.items.len);
                 try insts.append(self.scratch, id);
+                const inst = self.store.insts.items[id];
+                if (inst.alias == none) return;
+                // A named instance is also a definition so `I!Op` resolves through scope.
+                const def_id = try self.store.add_def(self.gpa, .{
+                    .name = inst.alias,
+                    .params = inst.params,
+                    .body = none,
+                    .is_local = inst.is_local,
+                    .is_recursive = false,
+                    .inst_id = id,
+                    .loc = inst.loc,
+                });
+                assert(self.store.defs.items[def_id].inst_id == id);
+                try defs.append(self.scratch, def_id);
             },
             else => unreachable,
         }
@@ -1858,16 +1872,13 @@ const Parser = struct {
             try self.expect("==");
             break :blk id;
         } else none;
-        const body = (try self.run(.{ .expr = .{} })).node;
-        if (!theorem) {
-            try active.assumes.append(self.scratch, .{
-                .name = name_id,
-                .body = body,
-                .is_axiom = token.is("AXIOM"),
-                .loc = self.loc(start),
-            });
+        if (theorem and self.peek(0).is("ASSUME")) {
+            self.skip_sequent_theorem();
             return;
         }
+        const body = (try self.run(.{ .expr = .{} })).node;
+        assert(body < self.store.nodes.items.len);
+        // Named assumptions and theorems are 0-arity definitions later expressions may cite.
         if (name_id != none) {
             const id = try self.store.add_def(self.gpa, .{
                 .name = name_id,
@@ -1880,12 +1891,47 @@ const Parser = struct {
             });
             try active.defs.append(self.scratch, id);
         }
+        if (!theorem) {
+            try active.assumes.append(self.scratch, .{
+                .name = name_id,
+                .body = body,
+                .is_axiom = token.is("AXIOM"),
+                .loc = self.loc(start),
+            });
+            return;
+        }
         const proof = self.peek(0);
         if (proof.kind == .step or proof.is("PROOF") or proof.is("BY") or
             proof.is("OBVIOUS") or proof.is("OMITTED"))
         {
             self.skip_proof();
         }
+    }
+
+    /// Skips `ASSUME ... PROVE ... [proof]` in TLAPS-style theorems; TLC ignores theorems.
+    fn skip_sequent_theorem(self: *Parser) void {
+        assert(self.frames.items.len == 0);
+        assert(self.peek(0).is("ASSUME"));
+        var depth: u32 = 0;
+        while (true) {
+            const token = self.peek(0);
+            if (token.kind == .eof or token.kind == .end or token.kind == .sep) return;
+            if (token.is("ASSUME")) {
+                _ = self.next();
+                depth += 1;
+            } else if (token.is("PROVE")) {
+                _ = self.next();
+                assert(depth > 0);
+                depth -= 1;
+                if (depth == 0) break;
+            } else if (self.pairs[self.pos] != none) {
+                self.pos = self.pairs[self.pos] + 1;
+            } else {
+                _ = self.next();
+            }
+        }
+        assert(depth == 0);
+        self.skip_proof();
     }
 
     fn skip_proof(self: *Parser) void {
@@ -2215,7 +2261,12 @@ test "EXCEPT paths, local instances, operator parameters and action forms" {
     const inst = store.insts.items[store.inst_ids.items[let_expr.insts.start]];
     try std.testing.expect(inst.is_local);
     try std.testing.expectEqualStrings("Other", pool.get(inst.module_name));
-    const h = store.defs.items[store.def_ids.items[let_expr.defs.start]];
+    try std.testing.expectEqual(@as(u32, 2), let_expr.defs.len);
+    const m = store.defs.items[store.def_ids.items[let_expr.defs.start]];
+    try std.testing.expectEqualStrings("M", pool.get(m.name));
+    try std.testing.expectEqual(store.inst_ids.items[let_expr.insts.start], m.inst_id);
+    const h = store.defs.items[store.def_ids.items[let_expr.defs.start + 1]];
+    try std.testing.expectEqualStrings("H", pool.get(h.name));
     try std.testing.expectEqual(@as(u8, 1), store.params.items[h.params.start].arity);
     const call = store.node(let_expr.body).apply;
     const values = ast.AstStore.get_slice(NodeId, &store.node_ids, call.args);
@@ -2255,4 +2306,117 @@ test "deep expressions use the explicit stack and syntax errors preserve existin
     try std.testing.expectError(error.UnexpectedToken, parse_module(gpa, &pool, &store, invalid));
     const after = StoreCheckpoint.init(&store);
     try std.testing.expectEqual(before.lengths, after.lengths);
+}
+
+test "named instances and named assumptions also become definitions" {
+    const gpa = std.testing.allocator;
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const module_id = try parse_module(gpa, &pool, &store,
+        \\---- MODULE Named ----
+        \\VARIABLE v
+        \\I == INSTANCE Inner WITH x <- v
+        \\J(a) == INSTANCE Inner
+        \\LOCAL K == INSTANCE Inner
+        \\INSTANCE Plain
+        \\ASSUME A1 == TRUE
+        \\ASSUMPTION A2 == A1
+        \\AXIOM A3 == A2 /\ A1
+        \\ASSUME TRUE
+        \\Q == LET L == INSTANCE Inner IN L!Op
+        \\====
+    );
+    const module_ast = store.modules.items[module_id];
+    const insts = ast.AstStore.get_slice(ast.InstId, &store.inst_ids, module_ast.insts);
+    try std.testing.expectEqual(@as(usize, 4), insts.len);
+    try std.testing.expectEqual(none, store.insts.items[insts[3]].alias);
+    const aliases = [_][]const u8{ "I", "J", "K" };
+    for (aliases, insts[0..3], [_]u32{ 0, 1, 0 }, [_]bool{ false, false, true }) |
+        alias,
+        inst_id,
+        arity,
+        local,
+    | {
+        const def = try definition_named(&store, &pool, module_id, alias);
+        try std.testing.expectEqual(inst_id, def.inst_id);
+        try std.testing.expectEqual(none, def.body);
+        try std.testing.expectEqual(arity, def.params.len);
+        try std.testing.expectEqual(local, def.is_local);
+    }
+    const assumes = ast.AstStore.get_slice(ast.AssumeDecl, &store.assumes, module_ast.assumes);
+    try std.testing.expectEqual(@as(usize, 4), assumes.len);
+    for ([_][]const u8{ "A1", "A2", "A3" }, assumes[0..3]) |name_text, assume| {
+        const def = try definition_named(&store, &pool, module_id, name_text);
+        try std.testing.expectEqual(assume.body, def.body);
+        try std.testing.expectEqual(none, def.inst_id);
+        try std.testing.expectEqual(@as(u32, 0), def.params.len);
+    }
+    const a2 = try definition_named(&store, &pool, module_id, "A2");
+    try std.testing.expectEqualStrings("A1", pool.get(store.node(a2.body).ident.name));
+    try std.testing.expectEqual(none, assumes[3].name);
+
+    const q = try definition_named(&store, &pool, module_id, "Q");
+    const let_expr = store.node(q.body).let_in;
+    try std.testing.expectEqual(@as(u32, 1), let_expr.insts.len);
+    try std.testing.expectEqual(@as(u32, 1), let_expr.defs.len);
+    const let_def = store.defs.items[store.def_ids.items[let_expr.defs.start]];
+    try std.testing.expectEqual(store.inst_ids.items[let_expr.insts.start], let_def.inst_id);
+    try std.testing.expectEqualStrings("L", pool.get(let_def.name));
+}
+
+test "fairness subscripts accept chained module qualifiers" {
+    const gpa = std.testing.allocator;
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const module_id = try parse_module(gpa, &pool, &store,
+        \\---- MODULE Fairness ----
+        \\I == INSTANCE Inner
+        \\Fair == WF_I!v(I!Next) /\ SF_I!J!w(I!J!Step(1))
+        \\THEOREM Spec => R!Init /\ [][R!Next]_R!vars
+        \\THEOREM Spec => WF_R!vars(R!Next)
+        \\====
+    );
+    const fair = try definition_named(&store, &pool, module_id, "Fair");
+    const both = try args_for(&store, fair.body, .and_op);
+    const weak = try args_for(&store, both[0], .wf);
+    try std.testing.expectEqualStrings("v", pool.get(store.node(weak[0]).ident.name));
+    try std.testing.expectEqualStrings("I", pool.get(store.node(weak[0]).ident.module_alias));
+    try std.testing.expectEqualStrings("Next", pool.get(store.node(weak[1]).ident.name));
+    const strong = try args_for(&store, both[1], .sf);
+    try std.testing.expectEqualStrings("w", pool.get(store.node(strong[0]).ident.name));
+    try std.testing.expectEqualStrings("I!J", pool.get(store.node(strong[0]).ident.module_alias));
+    const step = store.node(strong[1]).apply;
+    try std.testing.expectEqualStrings("Step", pool.get(step.op_name));
+    try std.testing.expectEqualStrings("I!J", pool.get(step.module_alias));
+    try std.testing.expectEqual(@as(u32, 1), step.args.len);
+}
+
+test "sequent THEOREM ASSUME ... PROVE ... is skipped cleanly before subsequent defs" {
+    const gpa = std.testing.allocator;
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const module_id = try parse_module(gpa, &pool, &store,
+        \\---- MODULE Sequent ----
+        \\THEOREM ASSUME IsFiniteSet(S)
+        \\        PROVE  Spec => <>(pc = "Done")
+        \\<1>1. QED OBVIOUS
+        \\THEOREM T2 == ASSUME x \in S, ASSUME y \in S PROVE P(y)
+        \\              PROVE Q(x)
+        \\Done == TRUE
+        \\====
+    );
+    const done = try definition_named(&store, &pool, module_id, "Done");
+    try std.testing.expect(store.node(done.body).bool_lit);
 }

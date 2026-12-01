@@ -124,6 +124,7 @@ pub const Fn = enum(u16) {
     select_in_seq,
     select_last_in_seq,
     set_to_sort_seq,
+    longest_common_prefix,
     // Json
     to_json,
     to_json_array,
@@ -268,6 +269,7 @@ pub const table = [_]Entry{
     e("SelectInSeq", .select_in_seq, 2, 0b10, .higher_order),
     e("SelectLastInSeq", .select_last_in_seq, 2, 0b10, .higher_order),
     e("SetToSortSeq", .set_to_sort_seq, 2, 0b10, .higher_order),
+    e("LongestCommonPrefix", .longest_common_prefix, 1, 0, .pure),
     e("ToJson", .to_json, 1, 0, .pure),
     e("ToJsonArray", .to_json_array, 1, 0, .pure),
     e("ToJsonObject", .to_json_object, 1, 0, .pure),
@@ -407,6 +409,17 @@ pub const Stats = struct {
     diameter: i64 = 0,
 };
 
+/// What `TLCGet("config")` reports, as TLC v1.8.0's `ModelChecker.createConfig` builds it in
+/// breadth-first mode. The host sets the fields it knows; `seed` and `fingerprint` vary per TLC
+/// run, and `install` names TLC's jar, so no fixed value can match TLC byte for byte.
+pub const Config = struct {
+    deadlock: bool = true,
+    workers: i64 = 1,
+    seed: i64 = 0,
+    fingerprint: i64 = 0,
+    install: []const u8 = "",
+};
+
 /// Evaluator state the impure builtins read or write.
 pub const Ctx = struct {
     gpa: std.mem.Allocator,
@@ -420,6 +433,7 @@ pub const Ctx = struct {
     /// seconds since the epoch reported by JavaTime (set by the host; 0 by default)
     java_time: i64 = 0,
     stats: Stats = .{},
+    config: Config = .{},
     /// set when the last failure came from Assert (TLC reports those as assertion failures)
     assert_failed: bool = false,
     /// set by TLCSet("exit", TRUE)
@@ -1126,6 +1140,10 @@ fn tlc_get(ctx: *Ctx, key: ValueId) Error!ValueId {
         if (std.mem.eql(u8, k, "queue")) return p.mk_int(st.queue);
         if (std.mem.eql(u8, k, "diameter")) return p.mk_int(st.diameter);
         if (std.mem.eql(u8, k, "duration")) return p.mk_int(0);
+        if (std.mem.eql(u8, k, "config")) return tlc_config(ctx);
+        // TLC answers `-Dkey` with `System.getProperty(key, "-Dkey")`. No JVM property is ever
+        // set here, so the answer is always the default: the argument itself.
+        if (std.mem.startsWith(u8, k, "-D")) return key;
         if (!std.mem.startsWith(u8, k, "s:")) return p.fail_value(
             "TLCGet(",
             key,
@@ -1134,6 +1152,30 @@ fn tlc_get(ctx: *Ctx, key: ValueId) Error!ValueId {
     } else _ = try int_arg(p, key, "TLCGet", 0);
     if (try register_index(ctx, key)) |i| return ctx.reg_vals.items[i];
     return p.fail_value("TLCGet(", key, ") was undefined.");
+}
+
+fn tlc_config(ctx: *Ctx) Error!ValueId {
+    const p = ctx.pool;
+    const c = ctx.config;
+    assert(p.consistent());
+    assert(c.workers > 0);
+    var digits: [2][24]u8 = undefined;
+    const seed = std.fmt.bufPrint(&digits[0], "{d}", .{c.seed}) catch unreachable;
+    const fingerprint = std.fmt.bufPrint(&digits[1], "{d}", .{c.fingerprint}) catch unreachable;
+    const names = [_][]const u8{ "mode", "deadlock", "worker", "seed", "fingerprint", "install" };
+    const vals = [names.len]ValueId{
+        try p.mk_str_text("bfs"),
+        p.mk_bool(c.deadlock),
+        try p.mk_int(c.workers),
+        try p.mk_str_text(seed),
+        try p.mk_str_text(fingerprint),
+        try p.mk_str_text(c.install),
+    };
+    var ids: [names.len]StrId = undefined;
+    for (names, &ids) |name, *id| id.* = p.str_of(try p.mk_str_text(name));
+    const record = try p.mk_record(&ids, &vals);
+    assert(p.fcn_len(record) == names.len);
+    return record;
 }
 
 fn tlc_set(ctx: *Ctx, key: ValueId, v: ValueId) Error!ValueId {
@@ -1423,6 +1465,7 @@ fn call_ext(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         ),
         .remove_at => remove_at(p, args[0], args[1]),
         .replace_at => replace_at(p, args[0], args[1], args[2]),
+        .longest_common_prefix => longest_common_prefix(p, args[0]),
         .to_json, .to_json_array, .to_json_object => to_json(p, args[0], id),
         .bit_and, .bit_or, .bit_xor, .shift_r => bitwise(p, id, args[0], args[1]),
         .bit_not => blk: {
@@ -1797,6 +1840,54 @@ fn is_prefix(p: *ValuePool, a: ValueId, b: ValueId, suffix: bool) Error!ValueId 
     }
     assert(off + n <= m);
     return p.mk_bool(true);
+}
+
+/// `LongestCommonPrefix(S)` as TLC's override (`tlc2.overrides.SequencesExt`) computes it: the
+/// longest sequence (or string, for a set of strings) that is a prefix of every element of S.
+fn longest_common_prefix(p: *ValuePool, s: ValueId) Error!ValueId {
+    const op = "LongestCommonPrefix";
+    assert(p.consistent());
+    assert(s != none);
+    if (!p.is_set(s) or !p.enumerable(s)) return one_arg_err(p, op, "non-empty set", s);
+    var xs: std.ArrayList(ValueId) = .empty;
+    defer xs.deinit(p.gpa);
+    try set_elems(p, s, &xs);
+    if (xs.items.len == 0) return one_arg_err(p, op, "non-empty set", s);
+    const first = xs.items[0];
+    if (p.tag(first) == .str_v) return common_text_prefix(p, s, xs.items);
+    if (p.tag(first) != .tuple) return one_arg_err(p, op, "sequence", s);
+    var n = p.fcn_len(first);
+    for (xs.items[1..]) |x| {
+        if (p.tag(x) != .tuple) return one_arg_err(p, op, "sequence", s);
+        n = @min(n, p.fcn_len(x));
+        var k: u32 = 0;
+        while (k < n and try p.value_eq(p.kid(first, k), p.kid(x, k))) k += 1;
+        n = k;
+    }
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try tuple_slice(p, first, 0, n, &out);
+    assert(out.items.len == n);
+    return tuple_of(p, out.items);
+}
+
+fn common_text_prefix(p: *ValuePool, s: ValueId, xs: []const ValueId) Error!ValueId {
+    assert(xs.len > 0);
+    assert(p.tag(xs[0]) == .str_v);
+    var n: usize = p.text_of(xs[0]).len;
+    for (xs[1..]) |x| {
+        if (p.tag(x) != .str_v) return one_arg_err(p, "LongestCommonPrefix", "sequence", s);
+        const a = p.text_of(xs[0]);
+        const b = p.text_of(x);
+        n = @min(n, b.len);
+        n = std.mem.indexOfDiff(u8, a[0..n], b[0..n]) orelse n;
+    }
+    // Copy first: interning the result may move the bytes `text_of` points into.
+    var copy: std.ArrayList(u8) = .empty;
+    defer copy.deinit(p.gpa);
+    try copy.appendSlice(p.gpa, p.text_of(xs[0])[0..n]);
+    assert(copy.items.len == n);
+    return p.mk_str_text(copy.items);
 }
 
 fn seq_contains(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
@@ -2476,4 +2567,42 @@ test "higher-order builtins run as coroutines" {
     );
     try t.expect(try t.run_ho("SelectInSeq", &.{ q, none }, &op_is_even), "2");
     try t.expect(try t.run_ho("SelectLastInSeq", &.{ q, none }, &op_is_even), "4");
+}
+
+test "TLCGet config and -D properties, LongestCommonPrefix" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const cdot = try p.mk_str_text("-Dtlc2.tool.impl.Tool.cdot");
+    try testing.expectEqual(cdot, try t.callb("TLCGet", &.{cdot}));
+    try testing.expectError(error.EvalFailed, t.callb("TLCGet", &.{try p.mk_str_text("D")}));
+    t.ctx.config.deadlock = false;
+    t.ctx.config.seed = -7;
+    try t.expect(
+        try t.callb("TLCGet", &.{try p.mk_str_text("config")}),
+        "[mode |-> \"bfs\", deadlock |-> FALSE, worker |-> 1, seed |-> \"-7\", " ++
+            "fingerprint |-> \"0\", install |-> \"\"]",
+    );
+    var seqs = [_]ValueId{
+        try t.seq(&.{ 1, 2, 3 }), try t.seq(&.{ 1, 2 }), try t.seq(&.{ 1, 2, 4 }),
+    };
+    try t.expect(try t.callb("LongestCommonPrefix", &.{try p.mk_set(&seqs)}), "<<1, 2>>");
+    try t.expect(try t.callb("LongestCommonPrefix", &.{try p.mk_set(seqs[0..1])}), "<<1, 2, 3>>");
+    seqs[1] = p.empty_tuple;
+    try t.expect(try t.callb("LongestCommonPrefix", &.{try p.mk_set(seqs[0..2])}), "<<>>");
+    seqs[1] = try t.seq(&.{2});
+    try t.expect(try t.callb("LongestCommonPrefix", &.{try p.mk_set(seqs[0..2])}), "<<>>");
+    var words = [_]ValueId{
+        try p.mk_str_text("abc"), try p.mk_str_text("abd"), try p.mk_str_text("ab"),
+    };
+    try t.expect(try t.callb("LongestCommonPrefix", &.{try p.mk_set(&words)}), "\"ab\"");
+    words[1] = try p.mk_str_text("x");
+    try t.expect(try t.callb("LongestCommonPrefix", &.{try p.mk_set(words[0..2])}), "\"\"");
+    const ints = try t.set(&.{ 1, 2 });
+    try testing.expectError(error.EvalFailed, t.callb("LongestCommonPrefix", &.{ints}));
+    const empty = try p.mk_set(&.{});
+    try testing.expectError(error.EvalFailed, t.callb("LongestCommonPrefix", &.{empty}));
+    const nat = try t.callb("Nat", &.{});
+    try testing.expectError(error.EvalFailed, t.callb("LongestCommonPrefix", &.{nat}));
 }
