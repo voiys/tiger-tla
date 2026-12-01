@@ -379,7 +379,7 @@ const Module = struct {
     name: ast.StrId,
     extends: Range,
     variables: std.ArrayList(ast.StrId) = .empty,
-    constants: std.ArrayList(ast.StrId) = .empty,
+    constants: std.ArrayList(ast.Param) = .empty,
     defs: std.ArrayList(ast.DefId) = .empty,
     insts: std.ArrayList(ast.InstId) = .empty,
     assumes: std.ArrayList(ast.AssumeDecl) = .empty,
@@ -1719,6 +1719,16 @@ const Parser = struct {
         }
     }
 
+    fn constant_declarations(self: *Parser, into: *std.ArrayList(ast.Param)) !void {
+        assert(self.pos < self.tokens.len);
+        assert(!self.pool.read_only);
+        while (true) {
+            const param = try self.parameter(true);
+            try into.append(self.scratch, param);
+            if (!self.eat(",")) break;
+        }
+    }
+
     fn add_unit(
         self: *Parser,
         defs: *std.ArrayList(ast.DefId),
@@ -1817,10 +1827,12 @@ const Parser = struct {
         if (token.is("VARIABLE") or token.is("VARIABLES")) {
             _ = self.next();
             try self.collect_names(&active.variables, true);
-        } else if (token.is("CONSTANT") or token.is("CONSTANTS") or token.is("RECURSIVE")) {
+        } else if (token.is("RECURSIVE")) {
             _ = self.next();
-            const names = if (token.is("RECURSIVE")) &active.recursive else &active.constants;
-            try self.declarations(names);
+            try self.declarations(&active.recursive);
+        } else if (token.is("CONSTANT") or token.is("CONSTANTS")) {
+            _ = self.next();
+            try self.constant_declarations(&active.constants);
         } else if (token.is("ASSUME") or token.is("ASSUMPTION") or token.is("AXIOM") or
             is_theorem(token))
         {
@@ -1916,7 +1928,7 @@ const Parser = struct {
             .name = active.name,
             .extends = active.extends,
             .variables = try self.slice(ast.StrId, &self.store.str_ids, active.variables.items),
-            .constants = try self.slice(ast.StrId, &self.store.str_ids, active.constants.items),
+            .constants = try self.slice(ast.Param, &self.store.params, active.constants.items),
             .defs = try self.slice(ast.DefId, &self.store.def_ids, active.defs.items),
             .insts = try self.slice(ast.InstId, &self.store.inst_ids, active.insts.items),
             .assumes = try self.slice(ast.AssumeDecl, &self.store.assumes, active.assumes.items),
@@ -2149,6 +2161,10 @@ test "definitions wire recursive bounds, CASE and assumptions into the store" {
     try std.testing.expectEqual(.set_map, std.meta.activeTag(store.node(mapped.body)));
 
     const module_ast = store.modules.items[module_id];
+    const constants = ast.AstStore.get_slice(ast.Param, &store.params, module_ast.constants);
+    try std.testing.expectEqual(@as(usize, 1), constants.len);
+    try std.testing.expectEqualStrings("K", pool.get(constants[0].name));
+    try std.testing.expectEqual(@as(u8, 0), constants[0].arity);
     const assumptions = ast.AstStore.get_slice(ast.AssumeDecl, &store.assumes, module_ast.assumes);
     try std.testing.expectEqual(@as(u32, 2), assumptions.len);
     try std.testing.expect(assumptions[0].is_axiom);

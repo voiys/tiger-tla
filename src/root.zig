@@ -13,6 +13,7 @@ pub const bitpack_ir = @import("bitpack_ir.zig");
 pub const bitpack_bfs = @import("bitpack_bfs.zig");
 pub const bitpack_infer = @import("bitpack_infer.zig");
 pub const liveness = @import("liveness.zig");
+pub const pipeline = @import("pipeline.zig");
 
 test {
     _ = intern;
@@ -30,4 +31,5 @@ test {
     _ = bitpack_bfs;
     _ = bitpack_infer;
     _ = liveness;
+    _ = pipeline;
 }

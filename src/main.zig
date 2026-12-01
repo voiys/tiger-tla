@@ -384,14 +384,11 @@ pub const EngineRunner = struct {
     }
 };
 
-pub const placeholder_message =
-    "tiger-tla: the checking pipeline (frontend, evaluator, BFS tiers) is not wired yet; " ++
-    "no states were explored";
+/// The checking pipeline (`tiger_tla.pipeline.check_file`): loads the spec and its config,
+/// runs the safety search and the temporal check, and never fails (errors become results).
+pub const pipeline_runner: EngineRunner = .{ .ctx = null, .run_fn = pipeline_run };
 
-/// Wave 1 stand-in: reports a runtime error instead of pretending to have checked anything.
-pub const placeholder_runner: EngineRunner = .{ .ctx = null, .run_fn = placeholder_run };
-
-fn placeholder_run(
+fn pipeline_run(
     ctx: ?*anyopaque,
     gpa: std.mem.Allocator,
     request: *const EngineRequest,
@@ -399,7 +396,14 @@ fn placeholder_run(
 ) EngineError!void {
     assert(ctx == null);
     assert(request.options.workers >= 1);
-    out.* = .{ .status = .runtime_error, .message = try gpa.dupe(u8, placeholder_message) };
+    out.* = tiger_tla.pipeline.check_file(
+        gpa,
+        request.io,
+        request.spec_path,
+        request.config_path,
+        request.options,
+    );
+    assert(@intFromEnum(out.status) <= @intFromEnum(types.CheckStatus.runtime_error));
 }
 
 // ---- TLC text output ----
@@ -820,7 +824,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var stdout = std.Io.File.stdout().writer(io, &buf);
     const env: RunEnv = .{ .io = io, .cpu_count = cpu_count, .prog_name = args[0] };
     const gpa = std.heap.smp_allocator;
-    const code = try run_cli(gpa, env, argv, placeholder_runner, &stdout.interface);
+    const code = try run_cli(gpa, env, argv, pipeline_runner, &stdout.interface);
     try stdout.interface.flush();
     std.process.exit(code);
 }
@@ -1127,15 +1131,36 @@ test "run_cli: exit codes and end-to-end output through the engine hook" {
     try testing.expect(has(text, "\nFinished in 00s at ("));
 
     aw.clearRetainingCapacity();
-    const stub = placeholder_runner;
-    const placeholder = try run_cli(gpa, env, &.{ "-json", "Spec" }, stub, &aw.writer);
-    try testing.expectEqual(@as(u8, 255), placeholder);
-    try testing.expect(std.mem.startsWith(u8, aw.written(), "{\"status\":\"runtime_error\""));
+    const real = pipeline_runner;
+    const missing = try run_cli(gpa, env, &.{ "-json", "NoSuchSpec" }, real, &aw.writer);
+    try testing.expectEqual(@as(u8, 150), missing);
+    try testing.expect(std.mem.startsWith(u8, aw.written(), "{\"status\":\"parse_error\""));
 
     aw.clearRetainingCapacity();
-    const usage_code = try run_cli(gpa, env, &.{ "-workers", "0", "S" }, stub, &aw.writer);
+    const usage_code = try run_cli(gpa, env, &.{ "-workers", "0", "S" }, real, &aw.writer);
     try testing.expectEqual(exit_usage, usage_code);
     aw.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 0), try run_cli(gpa, env, &.{"--help"}, stub, &aw.writer));
+    try testing.expectEqual(@as(u8, 0), try run_cli(gpa, env, &.{"--help"}, real, &aw.writer));
     try testing.expect(has(aw.written(), "--tier auto|general|bitpack|compare"));
+}
+
+test "run_cli: the real pipeline on Store.tla reports the lost update (exit 12)" {
+    const gpa = testing.allocator;
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const env = test_env(io_threaded.io());
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const spec = "../formal-verification/models/Store/Store";
+    const code = try run_cli(gpa, env, &.{ "-workers", "1", spec }, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 12), code);
+    const text = aw.written();
+    try testing.expect(has(text, "Error: Invariant NoLostUpdates is violated.\n"));
+    try testing.expect(has(text, "13 states generated, 12 distinct states found, 3 states left"));
+    try testing.expect(has(text, "The depth of the complete state graph search is 5.\n"));
+    aw.clearRetainingCapacity();
+    const json = try run_cli(gpa, env, &.{ "-json", spec }, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 12), json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 12), parsed.value.object.get("distinct").?.integer);
 }

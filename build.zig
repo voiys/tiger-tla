@@ -61,9 +61,15 @@ pub fn build(b: *std.Build) void {
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
+    const c_tests = b.addTest(.{
+        .root_module = c_lib.root_module,
+    });
+    const run_c_tests = b.addRunArtifact(c_tests);
+
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_c_tests.step);
 
     const style_exe = b.addExecutable(.{
         .name = "style_check",

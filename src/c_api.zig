@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla");
 const types = tiger_tla.types;
+const pipeline = tiger_tla.pipeline;
 
 /// Mirrors `tiger_tla_c_result_t`.
 pub const TigerTlaCResult = extern struct {
@@ -45,8 +46,6 @@ pub const rc_bad_buffer: c_int = -2;
 pub const rc_bad_mode: c_int = -3;
 /// `workers` exceeds `workers_max` (0 means one worker per core).
 pub const rc_bad_workers: c_int = -4;
-/// The checking pipeline is not available in this build.
-pub const rc_engine_unavailable: c_int = -5;
 
 pub const buffer_len_max: usize = 1 << 30;
 pub const workers_max: u32 = 1024;
@@ -164,14 +163,25 @@ pub fn fill_result(out: *TigerTlaCResult, res: *const types.CheckResult) void {
     copy_cstr(&out.error_message, res.message orelse "");
 }
 
-pub const engine_unavailable_message =
-    "tiger-tla: the checking pipeline (frontend, evaluator, BFS tiers) is not wired yet";
-
-/// Wave 1 stand-in for the checking pipeline: reports that nothing was checked.
+/// Runs the checking pipeline. Returns `rc_ok` whenever the check ran, whatever the spec's
+/// outcome (a violation, a parse or config error and a runtime error are all results).
 fn run_engine(request: *const Request, out: *TigerTlaCResult) c_int {
     assert(request.tla.len > 0);
     assert(request.workers >= 1);
-    return reject(out, .{ .code = rc_engine_unavailable, .message = engine_unavailable_message });
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const gpa = std.heap.smp_allocator;
+    const opts: types.CheckOptions = .{
+        .workers = request.workers,
+        .auto_workers = request.auto_workers,
+        .tier_mode = request.mode,
+    };
+    const cfg: ?[]const u8 = if (request.cfg.len == 0) null else request.cfg;
+    var outcome = pipeline.check_buffers_outcome(gpa, io_threaded.io(), request.tla, cfg, opts);
+    defer outcome.result.deinit(gpa);
+    fill_result(out, &outcome.result);
+    out.tier_mismatch = @intFromBool(outcome.tier_mismatch);
+    if (outcome.tier_mismatch) assert(outcome.result.status == .runtime_error);
+    return rc_ok;
 }
 
 export fn tiger_tla_check_buffers(
@@ -244,9 +254,11 @@ test "c_api: buffer boundary checks" {
     const null_cfg = call(spec_text, spec_text.len, null, 4, 0, 1);
     try testing.expectEqual(rc_bad_buffer, null_cfg.rc);
     try testing.expect(std.mem.startsWith(u8, message_of(&null_cfg.out), "invalid config buffer"));
-    // A null config with zero length is a valid "no config" request.
+    // A null config with zero length is a valid request; the check then reports TLC's config error.
     const no_cfg = call(spec_text, spec_text.len, null, 0, 0, 1);
-    try testing.expectEqual(rc_engine_unavailable, no_cfg.rc);
+    try testing.expectEqual(rc_ok, no_cfg.rc);
+    try testing.expectEqual(@as(u8, 151), no_cfg.out.exit_code);
+    try testing.expect(message_of(&no_cfg.out).len > 0);
 }
 
 test "c_api: mode and worker validation" {
@@ -257,7 +269,8 @@ test "c_api: mode and worker validation" {
     try testing.expectEqual(rc_bad_workers, call(tla, n, cfg_text, cfg_text.len, 0, 1025).rc);
     for ([_]u32{ 0, 1, 2, 3 }) |mode| {
         const r = call(tla, n, cfg_text, cfg_text.len, mode, 0);
-        try testing.expectEqual(rc_engine_unavailable, r.rc);
+        try testing.expectEqual(rc_ok, r.rc);
+        try testing.expectEqual(@as(u8, 0), r.out.tier_mismatch);
     }
     switch (validate(tla, n, cfg_text, cfg_text.len, 3, 0)) {
         .ok => |r| {
@@ -269,12 +282,30 @@ test "c_api: mode and worker validation" {
     }
 }
 
-test "c_api: valid arguments report the unwired pipeline loudly" {
-    const r = call(spec_text, spec_text.len, cfg_text, cfg_text.len, 0, 4);
-    try testing.expectEqual(rc_engine_unavailable, r.rc);
-    try testing.expectEqual(@intFromEnum(types.CheckStatus.runtime_error), r.out.status);
-    try testing.expectEqualStrings(engine_unavailable_message, message_of(&r.out));
+test "c_api: valid arguments run the real pipeline" {
+    const r = call(spec_text, spec_text.len, cfg_text, cfg_text.len, 1, 4);
+    try testing.expectEqual(rc_ok, r.rc);
+    try testing.expectEqual(@intFromEnum(types.CheckStatus.ok), r.out.status);
+    try testing.expectEqual(@as(u8, 0), r.out.exit_code);
+    try testing.expectEqual(@as(u64, 2), r.out.generated);
+    try testing.expectEqual(@as(u64, 1), r.out.distinct);
+    try testing.expectEqual(@as(u64, 1), r.out.init_distinct);
+    try testing.expectEqual(@as(u32, 1), r.out.depth);
     try testing.expectEqual(@as(u8, 0), r.out.violated_name[0]);
+}
+
+test "c_api: a violated invariant is a result, not a failure (rc 0, exit 12)" {
+    const tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n" ++
+        "Next == x < 3 /\\ x' = x + 1\nSmall == x < 2\n====\n";
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Small\n";
+    const r = call(tla, tla.len, cfg, cfg.len, 0, 1);
+    try testing.expectEqual(rc_ok, r.rc);
+    try testing.expectEqual(@as(u8, 12), r.out.exit_code);
+    try testing.expectEqualStrings("Small", std.mem.sliceTo(&r.out.violated_name, 0));
+    try testing.expectEqual(@as(u64, 3), r.out.distinct);
+    const bad = call("garbage", 7, cfg, cfg.len, 0, 1);
+    try testing.expectEqual(rc_ok, bad.rc);
+    try testing.expectEqual(@as(u8, 150), bad.out.exit_code);
 }
 
 test "c_api: fill_result copies counts and truncates strings" {
