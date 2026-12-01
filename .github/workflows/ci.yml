@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Zig 0.16.0)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Check formatting
+        run: zig fmt --check src/ build.zig tools/
+      - name: Check TigerStyle rules
+        run: zig build style-check
+      - name: Build ReleaseSafe
+        run: zig build -Doptimize=ReleaseSafe
+      - name: Run unit tests
+        run: zig build test --summary all
+      - name: Run VOPR fuzzer smoke test
+        run: zig build fuzz -- --seed 1 --iters 25

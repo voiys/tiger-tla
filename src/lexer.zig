@@ -452,6 +452,8 @@ pub const fixtures = [_][]const u8{
 
 test "lex all official and adversarial modules" {
     const gpa = std.testing.allocator;
+    const probe = fixtures[0] ++ ".tla";
+    std.Io.Dir.cwd().access(std.testing.io, probe, .{}) catch return error.SkipZigTest;
     inline for (fixtures) |base| {
         const source = try std.Io.Dir.cwd().readFileAlloc(
             std.testing.io,

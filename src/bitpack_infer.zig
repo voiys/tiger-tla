@@ -5027,6 +5027,8 @@ const Fixture = struct {
     fn load(self: *Fixture, comptime dir: []const u8, comptime model: []const u8) !void {
         const gpa = testing.allocator;
         const io = testing.io;
+        const spec_path = dir ++ "/" ++ model ++ ".tla";
+        std.Io.Dir.cwd().access(io, spec_path, .{}) catch return error.SkipZigTest;
         try intern.StringPool.init_in_place(&self.strings, gpa);
         errdefer self.strings.deinit(gpa);
         ast.AstStore.init_in_place(&self.store);

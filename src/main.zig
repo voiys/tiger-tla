@@ -1159,6 +1159,9 @@ test "run_cli: the real pipeline on Store.tla reports the lost update (exit 12)"
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
     const spec = "../formal-verification/models/Store/Store";
+    std.Io.Dir.cwd().access(io_threaded.io(), spec ++ ".tla", .{}) catch {
+        return error.SkipZigTest;
+    };
     const code = try run_cli(gpa, env, &.{ "-workers", "1", spec }, pipeline_runner, &aw.writer);
     try testing.expectEqual(@as(u8, 12), code);
     const text = aw.written();

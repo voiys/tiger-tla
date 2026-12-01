@@ -1636,6 +1636,12 @@ const testing = std.testing;
 const models = "../formal-verification/models/";
 const adversarial = "../formal-verification/bench/adversarial/";
 
+fn require_file(path: []const u8) !void {
+    assert(path.len > 0);
+    assert(std.mem.endsWith(u8, path, ".tla"));
+    std.Io.Dir.cwd().access(testing.io, path, .{}) catch return error.SkipZigTest;
+}
+
 fn check_path(path: []const u8, opts: types.CheckOptions) types.CheckResult {
     assert(std.mem.endsWith(u8, path, ".tla"));
     assert(opts.workers >= 1);
@@ -1652,6 +1658,7 @@ fn expect_counts(r: *const types.CheckResult, generated: u64, distinct: u64, dep
 }
 
 test "pipeline: Store.tla violates NoLostUpdates (13 / 12 / depth 5, exit 12)" {
+    try require_file(models ++ "Store/Store.tla");
     var r = check_path(models ++ "Store/Store.tla", .{});
     defer r.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.invariant, r.status);
@@ -1662,6 +1669,7 @@ test "pipeline: Store.tla violates NoLostUpdates (13 / 12 / depth 5, exit 12)" {
 }
 
 test "pipeline: Queue.tla passes (87,361 / 44,044 / depth 15)" {
+    try require_file(models ++ "Queue/Queue.tla");
     var r = check_path(models ++ "Queue/Queue.tla", .{});
     defer r.deinit(testing.allocator);
     try expect_counts(&r, 87_361, 44_044, 15);
@@ -1669,6 +1677,7 @@ test "pipeline: Queue.tla passes (87,361 / 44,044 / depth 15)" {
 }
 
 test "pipeline: Pipeline36.tla passes safety and liveness (18,605 / 4,209 / depth 28)" {
+    try require_file(models ++ "Pipeline36/Pipeline36.tla");
     var r = check_path(models ++ "Pipeline36/Pipeline36.tla", .{});
     defer r.deinit(testing.allocator);
     try expect_counts(&r, 18_605, 4_209, 28);
@@ -1677,6 +1686,7 @@ test "pipeline: Pipeline36.tla passes safety and liveness (18,605 / 4,209 / dept
 }
 
 test "pipeline: AdvLivenessFairness stalls without WF(Retry) (exit 13, stuttering)" {
+    try require_file(adversarial ++ "AdvLivenessFairness.tla");
     var r = check_path(adversarial ++ "AdvLivenessFairness.tla", .{});
     defer r.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.property, r.status);
@@ -1690,6 +1700,7 @@ test "pipeline: AdvLivenessFairness stalls without WF(Retry) (exit 13, stutterin
 }
 
 test "pipeline: AdvPackedLiveFairness holds under SF(To2) (8 / 5 / depth 4)" {
+    try require_file(adversarial ++ "AdvPackedLiveFairness.tla");
     var r = check_path(adversarial ++ "AdvPackedLiveFairness.tla", .{});
     defer r.deinit(testing.allocator);
     try expect_counts(&r, 8, 5, 4);
@@ -1766,6 +1777,7 @@ test "pipeline: setup failures map to TLC exit codes 150 and 151" {
 
 test "pipeline: tier modes agree on Store (compare) and force_bitpack fails loudly or matches" {
     const path = models ++ "Store/Store.tla";
+    try require_file(path);
     const gpa = testing.allocator;
     var cmp = check_file_outcome(gpa, testing.io, path, null, .{ .tier_mode = .compare_tiers });
     defer cmp.result.deinit(gpa);
@@ -1780,17 +1792,6 @@ test "pipeline: tier modes agree on Store (compare) and force_bitpack fails loud
 }
 
 test "pipeline: invariant evaluation errors exit 76 (TLC EC 2111), 75 outside the model" {
-    var except = check_path(adversarial ++ "AdvExceptOutOfDomain.tla", .{});
-    defer except.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, except.status);
-    try testing.expectEqual(@as(u8, 76), except.exit_code());
-    const head = "Evaluating invariant Inv failed.\n";
-    try testing.expect(std.mem.startsWith(u8, except.message.?, head));
-    try expect_counts(&except, 3, 3, 3);
-    try testing.expectEqual(@as(u64, 0), except.queue);
-    var subset = check_path(adversarial ++ "AdvSubsetIdentity.tla", .{});
-    defer subset.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 76), subset.exit_code());
     const tla =
         \\---- MODULE M ----
         \\EXTENDS Naturals
@@ -1806,9 +1807,22 @@ test "pipeline: invariant evaluation errors exit 76 (TLC EC 2111), 75 outside th
     defer nested.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 75), nested.exit_code());
     try testing.expect(nested.eval_nested);
+    try require_file(adversarial ++ "AdvExceptOutOfDomain.tla");
+    var except = check_path(adversarial ++ "AdvExceptOutOfDomain.tla", .{});
+    defer except.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, except.status);
+    try testing.expectEqual(@as(u8, 76), except.exit_code());
+    const head = "Evaluating invariant Inv failed.\n";
+    try testing.expect(std.mem.startsWith(u8, except.message.?, head));
+    try expect_counts(&except, 3, 3, 3);
+    try testing.expectEqual(@as(u64, 0), except.queue);
+    var subset = check_path(adversarial ++ "AdvSubsetIdentity.tla", .{});
+    defer subset.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 76), subset.exit_code());
 }
 
 test "pipeline: membership in a filtered set checks the base set first (exit 76)" {
+    try require_file(adversarial ++ "AdvFilterMembership.tla");
     var r = check_path(adversarial ++ "AdvFilterMembership.tla", .{});
     defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 76), r.exit_code());
@@ -1900,17 +1914,18 @@ test "pipeline: setup failures keep the evaluator's error text" {
 }
 
 test "pipeline: auto runs Pipeline36 on the bitpack tier with packed liveness" {
-    var r = check_path(models ++ "Pipeline36/Pipeline36.tla", .{ .tier_mode = .auto });
-    defer r.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r.status);
-    try expect_counts(&r, 18_605, 4_209, 28);
-    try testing.expect(r.used_bitpack);
     const spec = "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Toggle) /\\ WF_vars(Win)\n====\n";
     var lasso = check_text(fairness_spec_head ++ spec, fairness_cfg, .{});
     defer lasso.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.property, lasso.status);
     try testing.expect(lasso.used_bitpack);
     try testing.expect(std.mem.indexOf(u8, lasso.trace_text.?, "\nBack to state ") != null);
+    try require_file(models ++ "Pipeline36/Pipeline36.tla");
+    var r = check_path(models ++ "Pipeline36/Pipeline36.tla", .{ .tier_mode = .auto });
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try expect_counts(&r, 18_605, 4_209, 28);
+    try testing.expect(r.used_bitpack);
 }
 
 test "pipeline: a function over lo..hi (lo /= 1) is in [lo..hi -> S] on the general tier" {

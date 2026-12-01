@@ -258,6 +258,8 @@ const Loader = struct {
 
 test "load all official and adversarial module graphs" {
     const gpa = std.testing.allocator;
+    const probe = lexer.fixtures[0] ++ ".tla";
+    std.Io.Dir.cwd().access(std.testing.io, probe, .{}) catch return error.SkipZigTest;
     inline for (lexer.fixtures) |base| {
         var pool: intern.StringPool = undefined;
         try pool.init_in_place(gpa);

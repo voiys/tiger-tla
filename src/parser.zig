@@ -1998,6 +1998,8 @@ fn subscript_context(context: Context) Context {
 
 test "parse all official and adversarial module ASTs" {
     const gpa = std.testing.allocator;
+    const probe = lexer.fixtures[0] ++ ".tla";
+    std.Io.Dir.cwd().access(std.testing.io, probe, .{}) catch return error.SkipZigTest;
     inline for (lexer.fixtures) |base| {
         const source = try std.Io.Dir.cwd().readFileAlloc(
             std.testing.io,

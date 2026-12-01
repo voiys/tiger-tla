@@ -267,6 +267,8 @@ fn is_operator(text: []const u8) bool {
 
 test "parse all official and adversarial configurations" {
     const gpa = std.testing.allocator;
+    const probe = lexer.fixtures[0] ++ ".cfg";
+    std.Io.Dir.cwd().access(std.testing.io, probe, .{}) catch return error.SkipZigTest;
     inline for (lexer.fixtures) |base| {
         const source = try std.Io.Dir.cwd().readFileAlloc(
             std.testing.io,
