@@ -49,6 +49,7 @@ const at_name: StrId = invalid - 1;
 const hops_max: u32 = 128;
 const binder_width: u32 = 5;
 const level_rounds_max: u32 = 64;
+const setup_scopes_max: u32 = 1 << 16;
 
 comptime {
     assert(at_name != invalid);
@@ -58,15 +59,22 @@ comptime {
 
 // ==================================================================== model types
 
-const SymKind = enum(u8) { def, variable, constant, builtin };
+/// `inst`: a named instance that has no definition node (only an `InstNode` with an alias).
+const SymKind = enum(u8) { def, variable, constant, builtin, inst };
 
 const Sym = struct {
     kind: SymKind,
-    /// DefId, builtin table index, or the name for variables and constants
+    /// DefId, builtin table index, InstId (`inst`), or the name for variables and constants
     id: u32,
-    /// scope to evaluate a definition in (defs imported by an unnamed INSTANCE); invalid = the
-    /// scope of the lookup
+    /// the unnamed `INSTANCE` (an InstId) the symbol is imported through, seen from the scope of
+    /// the lookup; invalid for the module's own symbols and those of the modules it extends
     scope: u32 = invalid,
+    /// LOCAL in the module whose table holds it: never exported to extending or instancing
+    /// modules
+    local: bool = false,
+    /// a LOCAL member of an extended module (or what its LOCAL instance imports): kept in the
+    /// table for passes that read it directly, but not visible to name resolution here
+    hidden: bool = false,
 };
 
 const SymTable = std.AutoHashMapUnmanaged(StrId, Sym);
@@ -74,6 +82,8 @@ const SymTable = std.AutoHashMapUnmanaged(StrId, Sym);
 const Override = struct {
     val: ValueId = none,
     def: DefId = invalid,
+    /// scope the overriding definition is evaluated in (invalid: the root scope)
+    scope: u32 = invalid,
 };
 
 pub const Pred = struct {
@@ -109,7 +119,13 @@ const CellKind = enum(u8) {
     op_lambda,
     op_builtin,
     inst_def,
+    /// an unnamed `LET INSTANCE M`: `a` the InstId, `b` the environment of its substitutions;
+    /// its name is `open_name` and it matches every name module `M` exports
+    inst_open,
 };
+
+const open_name: StrId = invalid - 4;
+const param_name: StrId = invalid - 3;
 
 /// One binding of an environment. An environment is the index of its innermost cell; every chain
 /// ends in a `root` cell that names the scope (module or instance) the expression belongs to.
@@ -130,6 +146,9 @@ const Scope = struct {
     /// environment the substitutions of the instance are evaluated in
     subst_env: u32,
     root: u32,
+    /// the scope this one shares its instance with: itself, or (for the definitions of a module
+    /// with LOCAL definitions that the module of `base` EXTENDS) the extending scope
+    base: u32,
 };
 
 const LazyFn = struct {
@@ -248,7 +267,16 @@ pub const ModelEnv = struct {
     def_cache: std.AutoHashMapUnmanaged(u64, ValueId) = .empty,
     def_over: std.AutoHashMapUnmanaged(DefId, Override) = .empty,
     const_vals: std.AutoHashMapUnmanaged(StrId, Override) = .empty,
-    inst_scopes: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// `.cfg` overrides of builtin operators (`Nat <- MCNat`), by builtin table index
+    builtin_over: std.AutoHashMapUnmanaged(u32, Override) = .empty,
+    /// module that declares each instance at the top level (invalid for LET instances)
+    inst_module: std.ArrayList(ModuleId) = .empty,
+    /// whether a module has LOCAL definitions or instances
+    mod_local: std.ArrayList(bool) = .empty,
+    /// instance and extension scopes of persistent environments (see `scope_key`)
+    scope_cache: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// the same for scratch environments (cleared by `reset_scratch`)
+    scope_tmp: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 
     vars: std.ArrayList(StrId) = .empty,
     var_index: std.AutoHashMapUnmanaged(StrId, u32) = .empty,
@@ -373,12 +401,12 @@ pub const ModelEnv = struct {
             &self.cells,           &self.scopes,      &self.lazy_fns,           &self.frames,
             &self.vstack,          &self.aux,         &self.drivers,            &self.goals,
             &self.cps,             &self.trail,       &self.state_mem,          &self.hos,
-            &self.scratch_list,
+            &self.scratch_list,    &self.inst_module, &self.mod_local,
         }) |list| list.deinit(gpa);
         inline for (.{
-            &self.mod_by_name, &self.builtin_names, &self.def_cache, &self.def_over,
-            &self.const_vals,  &self.inst_scopes,   &self.var_index, &self.lazy_index,
-            &self.memo,
+            &self.mod_by_name, &self.builtin_names, &self.def_cache,    &self.def_over,
+            &self.const_vals,  &self.scope_cache,   &self.scope_tmp,    &self.var_index,
+            &self.lazy_index,  &self.memo,          &self.builtin_over,
         }) |map| map.deinit(gpa);
         self.ctx.deinit();
         self.pool.deinit();
@@ -529,10 +557,13 @@ pub const ModelEnv = struct {
     fn new_scope(self: *ModelEnv, module: ModuleId, inst: InstId, subst_env: u32) Error!u32 {
         assert(module < self.store.modules.items.len);
         const sid: u32 = @intCast(self.scopes.items.len);
-        try self.scopes.append(
-            self.gpa,
-            .{ .module = module, .inst = inst, .subst_env = subst_env, .root = invalid },
-        );
+        try self.scopes.append(self.gpa, .{
+            .module = module,
+            .inst = inst,
+            .subst_env = subst_env,
+            .root = invalid,
+            .base = sid,
+        });
         const root = try self.new_cell(
             .{ .kind = .root, .name = invalid - 2, .next = invalid, .scope = sid },
         );
@@ -555,6 +586,8 @@ pub const ModelEnv = struct {
         return r;
     }
 
+    /// The innermost cell of `env` that binds `name` (an unnamed LET instance binds every name
+    /// its module exports), or null.
     fn lookup_local(self: *const ModelEnv, env: u32, name: StrId) ?u32 {
         assert(env < self.cells.items.len);
         var c = env;
@@ -563,10 +596,23 @@ pub const ModelEnv = struct {
             assert(guard <= self.cells.items.len);
             const cell = self.cells.items[c];
             if (cell.kind == .root) return null;
-            if (cell.name == name) return c;
+            if (cell.kind == .inst_open) {
+                if (self.inst_exports(cell.a, name)) return c;
+            } else if (cell.name == name) return c;
             c = cell.next;
         }
         return null;
+    }
+
+    /// Whether the module of instance `inst` exports a definition named `name`.
+    fn inst_exports(self: *const ModelEnv, inst: InstId, name: StrId) bool {
+        assert(inst < self.store.insts.items.len);
+        assert(name != invalid);
+        const mname = self.store.insts.items[inst].module_name;
+        const m = self.mod_by_name.get(mname) orelse return false;
+        if (!self.mod_ready.items[m]) return false;
+        const s = self.mod_syms.items[m].get(name) orelse return false;
+        return !s.local and s.kind != .variable and s.kind != .constant;
     }
 
     fn scope_sym(self: *const ModelEnv, scope: u32, name: StrId) ?Sym {
@@ -617,7 +663,33 @@ pub const ModelEnv = struct {
                 if (self.def_module.items[d] == invalid) self.def_module.items[d] = @intCast(k);
             }
         }
+        try self.setup_owners();
         assert(self.def_module.items.len == self.store.defs.items.len);
+    }
+
+    /// The module that declares each top-level instance (named ones may be definitions too), and
+    /// which modules have LOCAL members.
+    fn setup_owners(self: *ModelEnv) SetupError!void {
+        assert(self.def_module.items.len == self.store.defs.items.len);
+        try self.inst_module.resize(self.gpa, self.store.insts.items.len);
+        @memset(self.inst_module.items, invalid);
+        try self.mod_local.resize(self.gpa, self.store.modules.items.len);
+        @memset(self.mod_local.items, false);
+        const owners = self.inst_module.items;
+        for (self.store.modules.items, 0..) |m, k| {
+            for (AstStore.get_slice(DefId, &self.store.def_ids, m.defs)) |d| {
+                const def = self.def_of(d);
+                if (def.is_local) self.mod_local.items[k] = true;
+                if (def.inst_id != invalid and owners[def.inst_id] == invalid) {
+                    owners[def.inst_id] = @intCast(k);
+                }
+            }
+            for (AstStore.get_slice(InstId, &self.store.inst_ids, m.insts)) |i| {
+                if (self.store.insts.items[i].is_local) self.mod_local.items[k] = true;
+                if (owners[i] == invalid) owners[i] = @intCast(k);
+            }
+        }
+        assert(self.mod_local.items.len == self.store.modules.items.len);
     }
 
     fn setup_builtins(self: *ModelEnv) SetupError!void {
@@ -636,31 +708,50 @@ pub const ModelEnv = struct {
         return self.mod_by_name.get(name);
     }
 
+    /// Every module's symbol table, each one after the tables of the modules it instances without
+    /// a name (whose definitions it imports).
     fn build_all_syms(self: *ModelEnv) SetupError!void {
-        assert(self.cells.items.len >= self.cells_frozen);
-        var m: u32 = 0;
-        while (m < self.store.modules.items.len) : (m += 1) try self.build_syms(m);
+        const n: u32 = @intCast(self.store.modules.items.len);
+        assert(n > 0);
+        var left = n;
+        var round: u32 = 0;
+        while (left > 0) : (round += 1) {
+            assert(round < n);
+            var progress = false;
+            var stuck: ModuleId = invalid;
+            var m: u32 = 0;
+            while (m < n) : (m += 1) {
+                if (self.mod_ready.items[m]) continue;
+                if (!try self.imports_ready(m)) {
+                    stuck = m;
+                    continue;
+                }
+                try self.build_syms(m);
+                progress = true;
+                left -= 1;
+            }
+            if (!progress) return self.config_fail(
+                "Circular dependency among the modules that module {s} instances.",
+                .{self.mod_name(stuck)},
+            );
+        }
         assert(self.mod_ready.items[self.root_module]);
     }
 
-    /// The symbol table of a module: its own declarations and definitions plus those of every
-    /// module it extends (transitively), with standard-module operators left to the builtins.
-    fn build_syms(self: *ModelEnv, mid: ModuleId) SetupError!void {
-        assert(self.cells.items.len >= self.cells_frozen);
-        if (self.mod_ready.items[mid]) return;
-        var work: std.ArrayList(ModuleId) = .empty;
-        defer work.deinit(self.gpa);
-        var seen: std.AutoHashMapUnmanaged(ModuleId, void) = .empty;
-        defer seen.deinit(self.gpa);
+    /// `mid` and the user modules it extends (transitively) in `work`, `mid` first; the standard
+    /// modules among the extended ones in `stds`.
+    fn ext_closure(
+        self: *ModelEnv,
+        mid: ModuleId,
+        work: *std.ArrayList(ModuleId),
+        stds: *std.ArrayList(StrId),
+    ) SetupError!void {
+        assert(work.items.len == 0);
+        assert(mid < self.store.modules.items.len);
         try work.append(self.gpa, mid);
-        try seen.put(self.gpa, mid, {});
-        var stds: std.ArrayList(StrId) = .empty;
-        defer stds.deinit(self.gpa);
         var k: usize = 0;
         while (k < work.items.len) : (k += 1) {
-            const m = work.items[k];
-            try self.add_own_syms(mid, m);
-            for (self.str_ids(self.store.modules.items[m].extends)) |ext| {
+            for (self.str_ids(self.store.modules.items[work.items[k]].extends)) |ext| {
                 const text = self.strings.get(ext);
                 if (stdlib.is_std_module(text)) {
                     if (mid == self.root_module) try self.note_std(ext);
@@ -673,10 +764,65 @@ pub const ModelEnv = struct {
                     if (stdlib.is_community_module(text)) continue;
                     return self.config_fail("Cannot find source file for module {s}.", .{text});
                 };
-                if ((try seen.getOrPut(self.gpa, em)).found_existing) continue;
-                try work.append(self.gpa, em);
+                if (std.mem.indexOfScalar(ModuleId, work.items, em) == null) {
+                    try work.append(self.gpa, em);
+                }
             }
         }
+        assert(work.items[0] == mid);
+    }
+
+    /// The module an instance instantiates; null for a standard module (its operators are
+    /// builtins).
+    fn inst_target(self: *ModelEnv, inst: InstId) SetupError!?ModuleId {
+        assert(inst < self.store.insts.items.len);
+        const name = self.store.insts.items[inst].module_name;
+        assert(name != invalid);
+        if (self.module_by_name(name)) |m| return m;
+        const text = self.strings.get(name);
+        if (stdlib.is_std_module(text) or stdlib.is_community_module(text)) return null;
+        return self.config_fail("Cannot find source file for module {s}.", .{text});
+    }
+
+    /// Whether every module that `m` (or a module it extends) instances without a name already
+    /// has its symbol table.
+    fn imports_ready(self: *ModelEnv, m: ModuleId) SetupError!bool {
+        assert(m < self.store.modules.items.len);
+        assert(!self.mod_ready.items[m]);
+        var work: std.ArrayList(ModuleId) = .empty;
+        defer work.deinit(self.gpa);
+        var stds: std.ArrayList(StrId) = .empty;
+        defer stds.deinit(self.gpa);
+        try self.ext_closure(m, &work, &stds);
+        for (work.items) |c| {
+            const insts = self.store.modules.items[c].insts;
+            for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
+                const in = self.store.insts.items[i];
+                if (in.alias != invalid) continue;
+                const t = try self.inst_target(i) orelse continue;
+                if (t == m) return self.config_fail(
+                    "Module {s} instances itself.",
+                    .{self.mod_name(m)},
+                );
+                if (!self.mod_ready.items[t]) return false;
+            }
+        }
+        return true;
+    }
+
+    /// The symbol table of a module: its own declarations and definitions, the non-LOCAL ones of
+    /// every module it extends (transitively), and the definitions its unnamed instances import;
+    /// standard-module operators are left to the builtins.
+    fn build_syms(self: *ModelEnv, mid: ModuleId) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(!self.mod_ready.items[mid]);
+        var work: std.ArrayList(ModuleId) = .empty;
+        defer work.deinit(self.gpa);
+        var stds: std.ArrayList(StrId) = .empty;
+        defer stds.deinit(self.gpa);
+        try self.ext_closure(mid, &work, &stds);
+        for (work.items, 0..) |m, k| try self.add_own_syms(mid, m, k == 0);
+        for (work.items, 0..) |m, k| try self.add_inst_imports(mid, m, k == 0);
         try self.check_redefinitions(mid, work.items[1..], stds.items);
         self.mod_ready.items[mid] = true;
         assert(work.items.len >= 1);
@@ -748,66 +894,174 @@ pub const ModelEnv = struct {
         try self.std_used.append(self.gpa, name);
     }
 
-    fn add_own_syms(self: *ModelEnv, into: ModuleId, m: ModuleId) SetupError!void {
+    fn put_new(self: *ModelEnv, into: ModuleId, name: StrId, sym: Sym) SetupError!void {
+        assert(into < self.mod_syms.items.len);
+        assert(name != invalid);
+        const gop = try self.mod_syms.items[into].getOrPut(self.gpa, name);
+        if (!gop.found_existing or (gop.value_ptr.hidden and !sym.hidden)) gop.value_ptr.* = sym;
+    }
+
+    /// The declarations of module `m` in the table of `into` (`own`: `m` is `into`; otherwise
+    /// `into` extends `m` and LOCAL members are hidden).
+    fn add_own_syms(self: *ModelEnv, into: ModuleId, m: ModuleId, own: bool) SetupError!void {
         assert(self.cells.items.len >= self.cells_frozen);
+        assert(own == (into == m));
         const mod = self.store.modules.items[m];
-        const table = &self.mod_syms.items[into];
         const community = stdlib.is_community_module(self.mod_name(m));
         for (AstStore.get_slice(DefId, &self.store.def_ids, mod.defs)) |d| {
-            const name = self.def_of(d).name;
-            var sym: Sym = .{ .kind = .def, .id = d };
+            const def = self.def_of(d);
+            const hidden = def.is_local and !own;
+            var sym: Sym = .{ .kind = .def, .id = d, .local = def.is_local, .hidden = hidden };
             if (community) {
-                if (self.builtin_names.get(name)) |bi| sym = .{ .kind = .builtin, .id = bi };
+                if (self.builtin_names.get(def.name)) |bi| {
+                    sym = .{ .kind = .builtin, .id = bi, .local = def.is_local, .hidden = hidden };
+                }
             }
-            const gop = try table.getOrPut(self.gpa, name);
-            if (!gop.found_existing) gop.value_ptr.* = sym;
+            try self.put_new(into, def.name, sym);
         }
         for (self.str_ids(mod.variables)) |v| {
-            const gop = try table.getOrPut(self.gpa, v);
-            if (!gop.found_existing) gop.value_ptr.* = .{ .kind = .variable, .id = v };
+            try self.put_new(into, v, .{ .kind = .variable, .id = v });
         }
         for (AstStore.get_slice(ast.Param, &self.store.params, mod.constants)) |c| {
-            const gop = try table.getOrPut(self.gpa, c.name);
-            if (!gop.found_existing) gop.value_ptr.* = .{ .kind = .constant, .id = c.name };
+            try self.put_new(into, c.name, .{ .kind = .constant, .id = c.name });
         }
-        assert(table.count() <= self.strings.count());
-    }
-
-    fn inst_key(inst: InstId, env: u32) u64 {
-        assert(inst != invalid);
-        assert(env != invalid);
-        return (@as(u64, inst) << 32) | env;
-    }
-
-    /// Scopes for the instances every module declares at the top level, and the definitions an
-    /// unnamed `INSTANCE M` brings into the root module.
-    fn setup_inst_scopes(self: *ModelEnv) SetupError!void {
-        assert(self.cells.items.len >= self.cells_frozen);
-        const renv = self.root_env();
-        const mod = self.store.modules.items[self.root_module];
         for (AstStore.get_slice(InstId, &self.store.inst_ids, mod.insts)) |i| {
-            const sid = try self.inst_scope(i, renv);
-            const m = self.scopes.items[sid].module;
-            try self.build_syms(m);
-            var it = self.mod_syms.items[m].iterator();
-            while (it.next()) |entry| {
-                if (entry.value_ptr.kind != .def) continue;
-                const gop = try self.mod_syms.items[self.root_module].getOrPut(
-                    self.gpa,
-                    entry.key_ptr.*,
-                );
-                if (gop.found_existing) continue;
-                gop.value_ptr.* = .{ .kind = .def, .id = entry.value_ptr.id, .scope = sid };
+            const in = self.store.insts.items[i];
+            if (in.alias == invalid) continue;
+            try self.put_new(into, in.alias, .{
+                .kind = .inst,
+                .id = i,
+                .local = in.is_local,
+                .hidden = in.is_local and !own,
+            });
+        }
+        assert(self.mod_syms.items[into].count() <= self.strings.count());
+    }
+
+    /// The definitions that the unnamed instances of module `m` bring into the table of `into`
+    /// (`own`: `m` is `into`; otherwise `into` extends `m`, and LOCAL instances are hidden).
+    fn add_inst_imports(self: *ModelEnv, into: ModuleId, m: ModuleId, own: bool) SetupError!void {
+        assert(own == (into == m));
+        assert(into < self.mod_syms.items.len);
+        const insts = self.store.modules.items[m].insts;
+        for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
+            const in = self.store.insts.items[i];
+            if (in.alias != invalid) continue;
+            const hidden = in.is_local and !own;
+            const t = try self.inst_target(i) orelse continue;
+            assert(self.mod_ready.items[t] and t != into);
+            var it = self.mod_syms.items[t].iterator();
+            while (it.next()) |e| {
+                const s = e.value_ptr.*;
+                if (s.local or s.kind == .variable or s.kind == .constant) continue;
+                var imp: Sym = .{
+                    .kind = s.kind,
+                    .id = s.id,
+                    .scope = i,
+                    .local = in.is_local,
+                    .hidden = hidden,
+                };
+                if (s.kind == .builtin) imp.scope = invalid;
+                try self.put_new(into, e.key_ptr.*, imp);
             }
         }
+    }
+
+    /// Key of the scope cache: an instance scope (`inst`, substitution env) or an extension
+    /// scope (`ext`: module, base scope).
+    fn scope_key(ext: bool, a: u32, b: u32) u64 {
+        assert(a < 1 << 31);
+        assert(b != invalid);
+        return (@as(u64, @intFromBool(ext)) << 63) | (@as(u64, a) << 32) | b;
+    }
+
+    fn scope_find(self: *const ModelEnv, key: u64) ?u32 {
+        assert(self.scopes.items.len >= self.scopes_frozen);
+        const s = self.scope_cache.get(key) orelse self.scope_tmp.get(key) orelse return null;
+        assert(s < self.scopes.items.len);
+        return s;
+    }
+
+    fn scope_keep(self: *ModelEnv, key: u64, sid: u32) Error!void {
+        assert(sid < self.scopes.items.len);
+        assert(self.scope_find(key) == null);
+        if (self.frozen and sid >= self.scopes_frozen) {
+            try self.scope_tmp.put(self.gpa, key, sid);
+        } else try self.scope_cache.put(self.gpa, key, sid);
+    }
+
+    /// Builds (ahead of evaluation, so that they persist and cache) the scopes of the instances
+    /// and LOCAL-hiding extended modules reachable from the root scope.
+    fn setup_inst_scopes(self: *ModelEnv) SetupError!void {
         assert(self.root_scope != invalid);
+        assert(self.scopes.items.len == self.root_scope + 1);
+        var k: u32 = self.root_scope;
+        while (k < self.scopes.items.len) : (k += 1) {
+            if (self.scopes.items.len > setup_scopes_max) return self.config_fail(
+                "The specification instances too many modules.",
+                .{},
+            );
+            try self.open_scope(k);
+        }
+        assert(k == self.scopes.items.len);
+    }
+
+    fn open_scope(self: *ModelEnv, sc: u32) SetupError!void {
+        assert(sc < self.scopes.items.len);
+        const m = self.scopes.items[sc].module;
+        assert(self.mod_ready.items[m]);
+        var it = self.mod_syms.items[m].iterator();
+        while (it.next()) |e| {
+            const s = e.value_ptr.*;
+            if (s.scope != invalid) {
+                _ = try self.import_scope(s.scope, sc);
+                continue;
+            }
+            const inst = self.sym_inst(s) orelse {
+                if (s.kind == .def) _ = try self.home_scope(self.def_module.items[s.id], sc);
+                continue;
+            };
+            if (self.store.insts.items[inst].params.len > 0) continue;
+            if (try self.inst_target(inst) == null) continue;
+            const owner = try self.home_scope(self.inst_module.items[inst], sc);
+            _ = try self.inst_scope(inst, self.scopes.items[owner].root);
+        }
+    }
+
+    /// The instance a symbol names (a named instance), or null.
+    fn sym_inst(self: *const ModelEnv, s: Sym) ?InstId {
+        assert(s.id != invalid);
+        assert(s.kind != .def or s.id < self.store.defs.items.len);
+        return switch (s.kind) {
+            .def => if (self.def_of(s.id).inst_id != invalid) self.def_of(s.id).inst_id else null,
+            .inst => s.id,
+            else => null,
+        };
+    }
+
+    /// The scope to evaluate the definitions of module `m` in, reached from scope `sc`: the base
+    /// of `sc`, or (when `m` has LOCAL members that the base's module cannot see) a scope of `m`
+    /// that shares the base's instance and substitutions.
+    fn home_scope(self: *ModelEnv, m: ModuleId, sc: u32) Error!u32 {
+        assert(m < self.store.modules.items.len);
+        const base = self.scopes.items[sc].base;
+        const b = self.scopes.items[base];
+        assert(b.base == base);
+        if (b.module == m or !self.mod_local.items[m]) return base;
+        const key = scope_key(true, m, base);
+        if (self.scope_find(key)) |s| return s;
+        const sid = try self.new_scope(m, b.inst, b.subst_env);
+        self.scopes.items[sid].base = base;
+        try self.scope_keep(key, sid);
+        return sid;
     }
 
     /// The scope of `INSTANCE M WITH ...` whose substitutions are evaluated in `env`.
     fn inst_scope(self: *ModelEnv, inst: InstId, env: u32) Error!u32 {
         assert(inst < self.store.insts.items.len);
-        const key = inst_key(inst, env);
-        if (self.inst_scopes.get(key)) |s| return s;
+        assert(env < self.cells.items.len);
+        const key = scope_key(false, inst, env);
+        if (self.scope_find(key)) |s| return s;
         const in = self.store.insts.items[inst];
         const m = self.module_by_name(in.module_name) orelse {
             return self.fail(
@@ -816,9 +1070,19 @@ pub const ModelEnv = struct {
             );
         };
         const sid = try self.new_scope(m, inst, env);
-        if (!self.frozen) try self.inst_scopes.put(self.gpa, key, sid);
+        try self.scope_keep(key, sid);
         assert(self.scopes.items[sid].inst == inst);
         return sid;
+    }
+
+    /// The scope of the top-level unnamed instance `inst`, seen from scope `sc` (whose module
+    /// or one it extends declares it).
+    fn import_scope(self: *ModelEnv, inst: InstId, sc: u32) Error!u32 {
+        assert(inst < self.inst_module.items.len);
+        const owner_mod = self.inst_module.items[inst];
+        assert(owner_mod != invalid);
+        const owner = try self.home_scope(owner_mod, sc);
+        return self.inst_scope(inst, self.scopes.items[owner].root);
     }
 
     // ---------------------------------------------------------------- static levels
@@ -988,18 +1252,11 @@ pub const ModelEnv = struct {
     ) Error!u8 {
         assert(self.cells.items.len >= self.cells_frozen);
         assert(name != invalid);
-        var mod = m;
-        if (alias != invalid) {
-            const s = self.mod_syms.items[m].get(alias) orelse return 0;
-            if (s.kind != .def) return 0;
-            const inst = self.def_of(s.id).inst_id;
-            if (inst == invalid) return 0;
-            mod = self.module_by_name(self.store.insts.items[inst].module_name) orelse return 0;
-        }
+        const mod = if (alias != invalid) (self.alias_module(alias, m) orelse return 0) else m;
         const s = self.mod_syms.items[mod].get(name) orelse return 0;
         return switch (s.kind) {
             .variable => 1,
-            .constant => 0,
+            .constant, .inst => 0,
             .builtin => blk: {
                 const id = stdlib.table[s.id].info.id;
                 if (is_impure(id)) info.impure = true;
@@ -1010,6 +1267,22 @@ pub const ModelEnv = struct {
                 break :blk self.def_level.items[s.id];
             },
         };
+    }
+
+    /// The module that the (possibly chained, `A!B`) instance alias names from module `m`, or
+    /// null when it does not name a user module.
+    fn alias_module(self: *const ModelEnv, alias: StrId, m: ModuleId) ?ModuleId {
+        assert(alias != invalid);
+        assert(m < self.mod_syms.items.len);
+        var mod = m;
+        var it = std.mem.splitScalar(u8, self.name_text(alias), '!');
+        while (it.next()) |part| {
+            const pid = self.strings.lookup(part) orelse return null;
+            const s = self.mod_syms.items[mod].get(pid) orelse return null;
+            const inst = self.sym_inst(s) orelse return null;
+            mod = self.mod_by_name.get(self.store.insts.items[inst].module_name) orelse return null;
+        }
+        return mod;
     }
 
     fn is_impure(id: stdlib.Fn) bool {
@@ -1050,12 +1323,113 @@ pub const ModelEnv = struct {
         assert(round <= level_rounds_max);
     }
 
+    const LevelItem = struct { node: NodeId, env: u32, under: bool };
+
+    /// Level of `n` evaluated in `env`. Unlike `static_level`, it follows instance substitutions
+    /// (a constant of an instanced module substituted by a state expression is state level) and
+    /// walks the bodies of the definitions it reaches inside instances.
     fn level_of(self: *ModelEnv, n: NodeId, env: u32) Error!u8 {
         assert(n != invalid);
-        const m = self.scopes.items[self.scope_of(env)].module;
-        const li = try self.static_level(n, m);
-        assert(li.level <= 3);
-        return li.level;
+        assert(env < self.cells.items.len);
+        var work: std.ArrayList(LevelItem) = .empty;
+        defer work.deinit(self.gpa);
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(self.gpa);
+        var kids: std.ArrayList(NodeId) = .empty;
+        defer kids.deinit(self.gpa);
+        try work.append(self.gpa, .{ .node = n, .env = env, .under = false });
+        var info: LevelInfo = .{ .level = 0, .impure = false };
+        var visits: u64 = 0;
+        while (work.pop()) |it| : (visits += 1) {
+            assert(visits <= 1 << 32);
+            const here = try self.scoped_level_here(it, &info, &work, &seen);
+            const clamped: u8 = if (it.under and here == 2) 1 else here;
+            info.level = @max(info.level, clamped);
+            kids.clearRetainingCapacity();
+            try self.node_children(it.node, &kids);
+            const marks = it.under or self.is_enabled_node(it.node);
+            for (kids.items) |k| try work.append(
+                self.gpa,
+                .{ .node = k, .env = it.env, .under = marks },
+            );
+        }
+        assert(info.level <= 3);
+        return info.level;
+    }
+
+    fn scoped_level_here(
+        self: *ModelEnv,
+        it: LevelItem,
+        info: *LevelInfo,
+        work: *std.ArrayList(LevelItem),
+        seen: *std.AutoHashMapUnmanaged(u64, void),
+    ) Error!u8 {
+        assert(it.node != invalid);
+        assert(it.env < self.cells.items.len);
+        const name, const alias, const args_r = switch (self.node(it.node)) {
+            .ident => |i| .{ i.name, i.module_alias, RangeSlice{} },
+            .apply => |a| .{ a.op_name, a.module_alias, a.args },
+            else => {
+                const m = self.scopes.items[self.scope_of(it.env)].module;
+                return self.node_level_here(it.node, m, info);
+            },
+        };
+        const args = self.node_ids(args_r);
+        const res = self.resolve_ref(name, alias, it.env, args) catch |err| switch (err) {
+            // A name that does not resolve here has no level of its own (as in `static_level`).
+            error.EvalFailed => return 0,
+            else => |e| return e,
+        };
+        var next: ?LevelItem = null;
+        switch (res.kind) {
+            .sym => switch (res.sym.kind) {
+                .variable => return 1,
+                .constant, .inst, .builtin => return 0,
+                .def => {
+                    const d = res.sym.id;
+                    if (self.def_impure.items[d]) info.impure = true;
+                    const body = self.def_of(d).body;
+                    if (!self.in_instance(res.scope) or body == invalid) {
+                        return self.def_level.items[d];
+                    }
+                    const denv = self.scopes.items[res.scope].root;
+                    next = .{ .node = body, .env = denv, .under = it.under };
+                },
+            },
+            .builtin => if (is_impure(stdlib.table[res.builtin].info.id)) {
+                info.impure = true;
+            },
+            .expr, .lambda => next = .{ .node = res.node, .env = res.env, .under = it.under },
+            .local => if (res.followed) {
+                const c = self.cells.items[res.cell];
+                if (c.kind == .thunk) next = .{ .node = c.a, .env = c.b, .under = it.under };
+            },
+            .value, .missing => {},
+        }
+        const p = next orelse return 0;
+        const key = (@as(u64, p.node) << 32) | p.env;
+        if ((try seen.getOrPut(self.gpa, key)).found_existing) return 0;
+        try work.append(self.gpa, p);
+        return 0;
+    }
+
+    fn in_instance(self: *const ModelEnv, sc: u32) bool {
+        assert(sc < self.scopes.items.len);
+        assert(self.scopes.items[sc].base < self.scopes.items.len);
+        return self.scopes.items[sc].inst != invalid;
+    }
+
+    /// The level of definition `d` whose body is evaluated in `env` (a definition inside an
+    /// instance can take the level of its substitutions).
+    fn def_level_in(self: *ModelEnv, d: DefId, env: u32) Error!u8 {
+        assert(d < self.def_level.items.len);
+        assert(env < self.cells.items.len);
+        const body = self.def_of(d).body;
+        if (body == invalid) return self.def_level.items[d];
+        if (self.def_module.items[d] != invalid and !self.in_instance(self.scope_of(env))) {
+            return self.def_level.items[d];
+        }
+        return @max(self.def_level.items[d], try self.level_of(body, env));
     }
 
     // ---------------------------------------------------------------- variables
@@ -1162,8 +1536,10 @@ pub const ModelEnv = struct {
                 );
             };
         }
-        const sym = self.mod_syms.items[mid].get(c.name) orelse {
+        const sym = self.mod_syms.items[mid].get(c.name) orelse blk: {
+            const bi = self.builtin_names.get(c.name) orelse builtin_index(self.name_text(c.name));
             if (c.kind == .override_op) {
+                if (bi) |b| break :blk Sym{ .kind = .builtin, .id = b };
                 return self.config_fail(
                     "The constant parameter {s} is not a constant or operator of the " ++
                         "specification.",
@@ -1174,33 +1550,43 @@ pub const ModelEnv = struct {
         };
         var ov: Override = .{};
         if (c.kind == .override_op) {
-            const target = self.mod_syms.items[self.root_module].get(c.override_name) orelse {
-                return self.config_fail(
-                    "The configuration file substitutes for {s} with the undefined identifier {s}.",
-                    .{ self.name_text(c.name), self.name_text(c.override_name) },
-                );
-            };
-            if (target.kind != .def) return self.config_fail(
-                "The substitution for {s} is not an operator.",
-                .{self.name_text(c.name)},
-            );
-            ov.def = target.id;
+            ov = try self.cfg_override_target(c);
         } else {
             ov.val = try self.cfg_value(c);
         }
         switch (sym.kind) {
             .constant => try self.const_vals.put(self.gpa, c.name, ov),
             .def => try self.def_over.put(self.gpa, sym.id, ov),
+            .builtin => try self.builtin_over.put(self.gpa, sym.id, ov),
             .variable => return self.config_fail(
                 "The configuration assigns a value to the variable {s}.",
                 .{self.name_text(c.name)},
             ),
-            .builtin => return self.config_fail(
-                "The configuration overrides the builtin operator {s}.",
+            .inst => return self.config_fail(
+                "The configuration assigns a value to the instance {s}.",
                 .{self.name_text(c.name)},
             ),
         }
         assert(ov.val != none or ov.def != invalid);
+    }
+
+    /// The definition (and its scope) that `c.name <- c.override_name` substitutes.
+    fn cfg_override_target(self: *ModelEnv, c: ast.CfgConst) SetupError!Override {
+        assert(c.kind == .override_op);
+        assert(c.override_name != invalid);
+        const r0: Res = .{ .kind = .missing, .name = c.override_name };
+        const r = try self.scope_res(r0, self.root_scope);
+        if (r.kind == .missing) return self.config_fail(
+            "The configuration file substitutes for {s} with the undefined identifier {s}.",
+            .{ self.name_text(c.name), self.name_text(c.override_name) },
+        );
+        if (r.kind != .sym or r.sym.kind != .def or self.def_of(r.sym.id).inst_id != invalid) {
+            return self.config_fail(
+                "The substitution for {s} is not an operator.",
+                .{self.name_text(c.name)},
+            );
+        }
+        return .{ .def = r.sym.id, .scope = r.scope };
     }
 
     /// The permanent value of a configuration constant (nested sets built bottom-up).
@@ -1265,31 +1651,27 @@ pub const ModelEnv = struct {
 
     // ---------------------------------------------------------------- spec
 
-    fn root_def(self: *ModelEnv, name: StrId, what: []const u8) SetupError!DefId {
+    const RootDef = struct { def: DefId, env: u32 };
+
+    /// The definition the configuration names, and the environment of its body.
+    fn root_def(self: *ModelEnv, name: StrId, what: []const u8) SetupError!RootDef {
         assert(name != invalid);
-        const sym = self.mod_syms.items[self.root_module].get(name) orelse {
+        assert(self.root_scope != invalid);
+        const r = try self.scope_res(.{ .kind = .missing, .name = name }, self.root_scope);
+        if (r.kind == .missing) {
             return self.config_fail(
                 "The {s} {s} specified in the configuration file\nis not defined in t" ++
                     "he specification.",
                 .{ what, self.name_text(name) },
             );
-        };
-        if (sym.kind != .def) {
+        }
+        if (r.kind != .sym or r.sym.kind != .def or self.def_of(r.sym.id).inst_id != invalid) {
             return self.config_fail(
                 "The {s} {s} specified in the configuration file\nis not a defined operator.",
                 .{ what, self.name_text(name) },
             );
         }
-        assert(sym.id != invalid);
-        return sym.id;
-    }
-
-    fn def_env(self: *ModelEnv, d: DefId, sym_scope: u32) u32 {
-        assert(d != invalid);
-        const sc = if (sym_scope != invalid) sym_scope else self.root_scope;
-        const r = self.scopes.items[sc].root;
-        assert(self.cells.items[r].kind == .root);
-        return r;
+        return .{ .def = r.sym.id, .env = self.scopes.items[r.scope].root };
     }
 
     fn setup_spec(self: *ModelEnv) SetupError!void {
@@ -1298,18 +1680,18 @@ pub const ModelEnv = struct {
         if (cfg.check_deadlock) |cd| self.check_deadlock = cd;
         if (cfg.spec_name != invalid) {
             const d = try self.root_def(cfg.spec_name, "specification");
-            try self.process_spec(self.def_of(d).body, self.root_env(), cfg.spec_name);
+            try self.process_spec(self.def_of(d.def).body, d.env, cfg.spec_name);
         } else {
             if (cfg.init_name != invalid) {
                 const d = try self.root_def(cfg.init_name, "initial predicate");
                 try self.init_preds.append(
                     self.gpa,
-                    .{ .name = cfg.init_name, .node = self.def_of(d).body, .env = self.root_env() },
+                    .{ .name = cfg.init_name, .node = self.def_of(d.def).body, .env = d.env },
                 );
             }
             if (cfg.next_name != invalid) {
                 const d = try self.root_def(cfg.next_name, "next-state relation");
-                try self.split_next(self.def_of(d).body, self.root_env(), cfg.next_name);
+                try self.split_next(self.def_of(d.def).body, d.env, cfg.next_name);
             }
         }
         const wants_init = cfg.spec_name != invalid or cfg.init_name != invalid;
@@ -1417,24 +1799,34 @@ pub const ModelEnv = struct {
     const Expansion = struct { node: NodeId, env: u32, name: StrId, def: DefId };
 
     /// A use of a user definition (with its arguments bound) as the definition's body, or null.
+    /// Configuration overrides by an operator expand to the overriding definition.
     fn expand_def(self: *ModelEnv, n: NodeId, env: u32) Error!?Expansion {
         assert(n != invalid);
-        const e = self.node(n);
-        const name, const alias, const args = switch (e) {
+        const name, const alias, const args_r = switch (self.node(n)) {
             .ident => |i| .{ i.name, i.module_alias, RangeSlice{} },
             .apply => |a| .{ a.op_name, a.module_alias, a.args },
             else => return null,
         };
-        const res = try self.resolve(name, alias, env);
-        if (res.kind != .sym or res.sym.kind != .def) return null;
-        const d = res.sym.id;
-        if (self.def_over.contains(d)) return null;
+        const all = self.node_ids(args_r);
+        const res = try self.resolve_ref(name, alias, env, all);
+        if (res.kind != .sym) return null;
+        const args = all[res.skip..];
+        var d: DefId = invalid;
+        var denv: u32 = invalid;
+        if (self.res_override(res)) |ov| {
+            if (ov.def == invalid) return null;
+            d = ov.def;
+            denv = self.over_env(ov);
+        } else if (res.sym.kind == .def) {
+            d = res.sym.id;
+            denv = self.scopes.items[res.scope].root;
+        } else return null;
         const def = self.def_of(d);
         if (def.inst_id != invalid or def.body == invalid) return null;
         if (self.def_params(d).len != args.len) return null;
-        const denv = try self.bind_args(d, self.def_env(d, res.scope), self.node_ids(args), env);
-        assert(denv < self.cells.items.len);
-        return .{ .node = def.body, .env = denv, .name = name, .def = d };
+        const benv = try self.bind_args(d, denv, args, env);
+        assert(benv < self.cells.items.len);
+        return .{ .node = def.body, .env = benv, .name = name, .def = d };
     }
 
     /// Splits the next-state relation into actions (disjuncts, \E over constant sets, and
@@ -1606,21 +1998,21 @@ pub const ModelEnv = struct {
 
     fn named_pred(self: *ModelEnv, name: StrId, what: []const u8, max_level: u8) SetupError!Pred {
         assert(name != invalid);
-        const d = try self.root_def(name, what);
+        const rd = try self.root_def(name, what);
+        const d = rd.def;
         if (self.def_params(d).len > 0) return self.config_fail(
             "The {s} {s} cannot take arguments.",
             .{ what, self.name_text(name) },
         );
-        if (self.def_level.items[d] > max_level) {
+        if (try self.def_level_in(d, rd.env) > max_level) {
             return self.config_fail(
                 "The {s} {s} is not a state predicate (it has primed variables or tem" ++
                     "poral operators).",
                 .{ what, self.name_text(name) },
             );
         }
-        const sym = self.mod_syms.items[self.root_module].get(name).?;
-        assert(sym.kind == .def);
-        return .{ .name = name, .node = self.def_of(d).body, .env = self.def_env(d, sym.scope) };
+        assert(self.def_of(d).body != invalid);
+        return .{ .name = name, .node = self.def_of(d).body, .env = rd.env };
     }
 
     fn setup_named_preds(self: *ModelEnv) SetupError!void {
@@ -1658,7 +2050,7 @@ pub const ModelEnv = struct {
         defer work.deinit(self.gpa);
         for (self.cfg.properties.items) |pname| {
             const d = try self.root_def(pname, "property");
-            try work.appendSlice(self.gpa, &.{ self.def_of(d).body, self.root_env(), pname });
+            try work.appendSlice(self.gpa, &.{ self.def_of(d.def).body, d.env, pname });
             var guard: u32 = 0;
             while (work.items.len > 0) : (guard += 1) {
                 if (guard > 1 << 20) return self.config_fail(
@@ -1756,6 +2148,7 @@ pub const ModelEnv = struct {
         self.lazy_index.clearRetainingCapacity();
         self.memo.clearRetainingCapacity();
         self.goals.clearRetainingCapacity();
+        self.scope_tmp.clearRetainingCapacity();
         self.pool.reset_scratch();
     }
 
@@ -1781,29 +2174,176 @@ pub const ModelEnv = struct {
 
     // ================================================================ name resolution
 
-    const ResKind = enum { local, sym, builtin, missing };
+    /// What a name denotes. `expr` / `lambda`: an instance substitution (`node` in `env`);
+    /// `value`: a configuration value overriding a builtin (`node` holds the ValueId).
+    const ResKind = enum { local, sym, builtin, missing, expr, lambda, value };
 
     const Res = struct {
         kind: ResKind,
+        /// the name looked up last (after following substitutions)
+        name: StrId,
         cell: u32 = invalid,
         sym: Sym = .{ .kind = .constant, .id = invalid },
         scope: u32 = invalid,
         builtin: u32 = invalid,
+        node: u32 = invalid,
+        env: u32 = invalid,
+        /// leading arguments taken by the parameters of the instances of the alias
+        skip: u32 = 0,
+        /// an instance substitution was followed
+        followed: bool = false,
     };
 
-    fn resolve(self: *ModelEnv, name: StrId, alias: StrId, env: u32) Error!Res {
+    /// What `alias!name` (or a plain `name`) denotes in `env`. `args` are the arguments of the
+    /// use: parameterized instances of the alias take theirs from the front (`Res.skip`).
+    fn resolve(
+        self: *ModelEnv,
+        name: StrId,
+        alias: StrId,
+        env: u32,
+        args: []const NodeId,
+    ) Error!Res {
         assert(name != invalid);
         assert(env < self.cells.items.len);
-        if (alias != invalid) return self.resolve_alias(name, alias, env);
-        if (self.lookup_local(env, name)) |c| return .{ .kind = .local, .cell = c };
-        const sc = self.scope_of(env);
-        if (self.scope_sym(sc, name)) |s| {
-            if (s.kind == .builtin) return .{ .kind = .builtin, .builtin = s.id };
-            return .{ .kind = .sym, .sym = s, .scope = if (s.scope != invalid) s.scope else sc };
+        var r: Res = .{ .kind = .missing, .name = name };
+        if (alias != invalid) {
+            const at = try self.alias_target(alias, env, args);
+            r.skip = at.skip;
+            if (at.scope != invalid) r = try self.scope_res(r, at.scope);
+        } else if (self.lookup_local(env, name)) |c| {
+            const cell = self.cells.items[c];
+            if (cell.kind != .inst_open) return .{ .kind = .local, .name = name, .cell = c };
+            r = try self.scope_res(r, try self.inst_scope(cell.a, cell.b));
+        } else {
+            r = try self.scope_res(r, self.scope_of(env));
         }
-        if (self.builtin_names.get(name)) |b| return .{ .kind = .builtin, .builtin = b };
-        if (builtin_index(self.name_text(name))) |b| return .{ .kind = .builtin, .builtin = b };
-        return .{ .kind = .missing };
+        if (r.kind == .missing) {
+            const b = self.builtin_names.get(name) orelse builtin_index(self.name_text(name));
+            if (b) |bi| {
+                r.kind = .builtin;
+                r.builtin = bi;
+            }
+        }
+        if (r.kind == .builtin) return self.builtin_res(r);
+        return r;
+    }
+
+    /// `r.name` in the table of scope `sc`, followed through the unnamed instances that import
+    /// it to the scope its definition is evaluated in.
+    fn scope_res(self: *ModelEnv, r0: Res, sc0: u32) Error!Res {
+        assert(r0.kind == .missing);
+        assert(sc0 < self.scopes.items.len);
+        var r = r0;
+        var sc = sc0;
+        var s = self.scope_sym(sc, r.name) orelse return r;
+        if (s.hidden) return r;
+        var hops: u32 = 0;
+        while (s.scope != invalid) : (hops += 1) {
+            if (hops >= hops_max) return self.fail(
+                "The instances importing {s} do not end.",
+                .{self.name_text(r.name)},
+            );
+            sc = try self.import_scope(s.scope, sc);
+            s = self.scope_sym(sc, r.name) orelse return r;
+        }
+        switch (s.kind) {
+            .builtin => {
+                r.kind = .builtin;
+                r.builtin = s.id;
+                return r;
+            },
+            .def => sc = try self.home_scope(self.def_module.items[s.id], sc),
+            .inst => sc = try self.home_scope(self.inst_module.items[s.id], sc),
+            .variable, .constant => {},
+        }
+        r.kind = .sym;
+        r.sym = s;
+        r.scope = sc;
+        return r;
+    }
+
+    /// A builtin, or what the configuration overrides it with.
+    fn builtin_res(self: *const ModelEnv, r0: Res) Res {
+        assert(r0.kind == .builtin);
+        assert(r0.builtin < stdlib.table.len);
+        var r = r0;
+        if (self.builtin_over.count() == 0) return r;
+        const ov = self.builtin_over.get(r.builtin) orelse return r;
+        if (ov.val != none) {
+            r.kind = .value;
+            r.node = ov.val;
+            return r;
+        }
+        r.kind = .sym;
+        r.sym = .{ .kind = .def, .id = ov.def };
+        r.scope = self.over_scope(ov);
+        return r;
+    }
+
+    fn over_scope(self: *const ModelEnv, ov: Override) u32 {
+        assert(ov.def != invalid);
+        assert(self.root_scope != invalid);
+        return if (ov.scope != invalid) ov.scope else self.root_scope;
+    }
+
+    fn over_env(self: *const ModelEnv, ov: Override) u32 {
+        assert(ov.def != invalid);
+        const r = self.scopes.items[self.over_scope(ov)].root;
+        assert(self.cells.items[r].kind == .root);
+        return r;
+    }
+
+    /// `resolve`, then through instance substitutions: a constant or variable of an instanced
+    /// module denotes what its substitution (explicit, or else the same name where the module is
+    /// instanced) denotes there.
+    fn resolve_ref(
+        self: *ModelEnv,
+        name: StrId,
+        alias: StrId,
+        env: u32,
+        args: []const NodeId,
+    ) Error!Res {
+        assert(name != invalid);
+        var r = try self.resolve(name, alias, env, args);
+        const skip = r.skip;
+        var hops: u32 = 0;
+        while (r.kind == .sym and (r.sym.kind == .constant or r.sym.kind == .variable)) {
+            const sc = self.scopes.items[r.scope];
+            if (sc.inst == invalid) break;
+            hops += 1;
+            if (hops > hops_max) return self.fail(
+                "The substitutions for {s} do not end.",
+                .{self.name_text(name)},
+            );
+            r = try self.subst_res(r, sc);
+            r.skip = skip;
+            r.followed = true;
+        }
+        assert(r.skip <= args.len);
+        return r;
+    }
+
+    /// What the substitution of instance scope `r.scope` (= `sc`) for `r.name` denotes.
+    fn subst_res(self: *ModelEnv, r: Res, sc: Scope) Error!Res {
+        assert(r.kind == .sym);
+        assert(sc.inst != invalid);
+        const expr = self.subst_of(r.scope, r.name) orelse {
+            return self.resolve(r.name, invalid, sc.subst_env, &.{});
+        };
+        switch (self.node(expr)) {
+            .ident => |i| return self.resolve(i.name, i.module_alias, sc.subst_env, &.{}),
+            .apply => |a| if (a.args.len == 0) {
+                return self.resolve(a.op_name, a.module_alias, sc.subst_env, &.{});
+            },
+            .lambda => return .{
+                .kind = .lambda,
+                .name = r.name,
+                .node = expr,
+                .env = sc.subst_env,
+            },
+            else => {},
+        }
+        return .{ .kind = .expr, .name = r.name, .node = expr, .env = sc.subst_env };
     }
 
     fn builtin_index(text: []const u8) ?u32 {
@@ -1815,49 +2355,83 @@ pub const ModelEnv = struct {
         return null;
     }
 
-    /// `A!B!Op`: walk the instance chain, then look `name` up in the last instance's module.
-    fn resolve_alias(self: *ModelEnv, name: StrId, alias: StrId, env: u32) Error!Res {
-        assert(name != invalid);
-        const text = self.name_text(alias);
-        var it = std.mem.splitScalar(u8, text, '!');
-        var cur_env = env;
+    const AliasTarget = struct { scope: u32, skip: u32 };
+
+    /// The scope that the instance chain `A!B!...` names from `env` (invalid: a standard module,
+    /// whose operators are builtins). Parameterized instances take their arguments from the
+    /// front of `args`, evaluated in `env`.
+    fn alias_target(
+        self: *ModelEnv,
+        alias: StrId,
+        env: u32,
+        args: []const NodeId,
+    ) Error!AliasTarget {
+        assert(alias != invalid);
+        assert(env < self.cells.items.len);
+        var it = std.mem.splitScalar(u8, self.name_text(alias), '!');
+        var cur = env;
         var first = true;
-        while (it.next()) |part| {
+        var skip: u32 = 0;
+        var sc: u32 = invalid;
+        while (it.next()) |part| : (first = false) {
+            if (!first and sc == invalid) return self.undefined_ident(alias);
             const pid = self.strings.lookup(part) orelse return self.undefined_ident(alias);
-            const sc = try self.alias_scope(pid, cur_env, first);
-            cur_env = self.scopes.items[sc].root;
-            first = false;
+            const ni = try self.named_inst(pid, cur, first);
+            const in = self.store.insts.items[ni.inst];
+            const params = AstStore.get_slice(ast.Param, &self.store.params, in.params);
+            if (skip + params.len > args.len) return self.fail(
+                "The instance {s} requires {d} arguments.",
+                .{ part, params.len },
+            );
+            var penv = ni.env;
+            for (params, args[skip..][0..params.len]) |prm, a| {
+                if (prm.arity > 0) return self.fail(
+                    "TLC does not support the operator parameter {s} of instance {s}.",
+                    .{ self.name_text(prm.name), part },
+                );
+                penv = try self.bind_value_arg(penv, prm.name, a, env);
+            }
+            skip += @intCast(params.len);
+            sc = invalid;
+            if (self.module_by_name(in.module_name) != null) {
+                sc = try self.inst_scope(ni.inst, penv);
+                cur = self.scopes.items[sc].root;
+            } else if (!stdlib.is_std_module(self.name_text(in.module_name))) {
+                return self.fail(
+                    "Cannot find source file for module {s}.",
+                    .{self.name_text(in.module_name)},
+                );
+            }
         }
-        const sc = self.scope_of(cur_env);
-        const s = self.scope_sym(sc, name) orelse return .{ .kind = .missing };
         assert(!first);
-        if (s.kind == .builtin) return .{ .kind = .builtin, .builtin = s.id };
-        return .{ .kind = .sym, .sym = s, .scope = if (s.scope != invalid) s.scope else sc };
+        return .{ .scope = sc, .skip = skip };
     }
 
-    fn alias_scope(self: *ModelEnv, part: StrId, env: u32, first: bool) Error!u32 {
+    const NamedInst = struct { inst: InstId, env: u32 };
+
+    /// The named instance `part` of an alias seen from `env`, and the environment its
+    /// substitutions are evaluated in.
+    fn named_inst(self: *ModelEnv, part: StrId, env: u32, first: bool) Error!NamedInst {
         assert(env < self.cells.items.len);
         assert(part != invalid);
         if (first) {
             if (self.lookup_local(env, part)) |c| {
                 const cell = self.cells.items[c];
-                if (cell.kind != .inst_def) return self.undefined_ident(part);
-                return self.inst_scope(cell.a, cell.b);
+                if (cell.kind == .inst_def) return .{ .inst = cell.a, .env = cell.b };
+                if (cell.kind != .inst_open) return self.undefined_ident(part);
+                return self.scope_inst(part, try self.inst_scope(cell.a, cell.b));
             }
         }
-        const sc = self.scope_of(env);
-        const s = self.scope_sym(sc, part) orelse return self.undefined_ident(part);
-        if (s.kind != .def) return self.undefined_ident(part);
-        const def = self.def_of(s.id);
-        if (def.inst_id == invalid) return self.undefined_ident(part);
-        if (self.def_params(s.id).len > 0) {
-            return self.fail(
-                "TLC does not support referring to the parameterized instance {s} here.",
-                .{self.name_text(part)},
-            );
-        }
-        const owner = if (s.scope != invalid) s.scope else sc;
-        return self.inst_scope(def.inst_id, self.scopes.items[owner].root);
+        return self.scope_inst(part, self.scope_of(env));
+    }
+
+    fn scope_inst(self: *ModelEnv, part: StrId, sc: u32) Error!NamedInst {
+        assert(sc < self.scopes.items.len);
+        assert(part != invalid);
+        const r = try self.scope_res(.{ .kind = .missing, .name = part }, sc);
+        if (r.kind != .sym) return self.undefined_ident(part);
+        const inst = self.sym_inst(r.sym) orelse return self.undefined_ident(part);
+        return .{ .inst = inst, .env = self.scopes.items[r.scope].root };
     }
 
     /// The substitution of instance scope `sc` for `name`, or null for an implicit one.
@@ -1895,60 +2469,89 @@ pub const ModelEnv = struct {
         assert(env < self.cells.items.len);
         assert(prm.name != invalid);
         if (prm.arity > 0) return self.bind_op_arg(env, prm.name, a, caller);
+        return self.bind_value_arg(env, prm.name, a, caller);
+    }
+
+    /// A value parameter: literals and bound values directly, anything else as a thunk.
+    fn bind_value_arg(self: *ModelEnv, env: u32, name: StrId, a: NodeId, caller: u32) Error!u32 {
+        assert(env < self.cells.items.len);
+        assert(caller < self.cells.items.len);
         switch (self.node(a)) {
-            .int_lit => |x| return self.bind_val(env, prm.name, try self.pool.mk_int(x)),
-            .bool_lit => |x| return self.bind_val(env, prm.name, self.pool.mk_bool(x)),
-            .str_lit => |x| return self.bind_val(env, prm.name, try self.pool.mk_str(x)),
+            .int_lit => |x| return self.bind_val(env, name, try self.pool.mk_int(x)),
+            .bool_lit => |x| return self.bind_val(env, name, self.pool.mk_bool(x)),
+            .str_lit => |x| return self.bind_val(env, name, try self.pool.mk_str(x)),
             .ident => |i| if (i.module_alias == invalid) {
                 if (self.lookup_local(caller, i.name)) |c| {
-                    if (self.cells.items[c].kind == .val) return self.bind_val(
-                        env,
-                        prm.name,
-                        self.cells.items[c].a,
-                    );
+                    const cell = self.cells.items[c];
+                    if (cell.kind == .val) return self.bind_val(env, name, cell.a);
                 }
             },
             else => {},
         }
-        return self.bind(env, .thunk, prm.name, a, caller);
+        return self.bind(env, .thunk, name, a, caller);
     }
 
-    /// An operator argument: a name of an operator, a LAMBDA, or a builtin.
+    /// An operator argument: a name of an operator (also through instances, substitutions and
+    /// configuration overrides), a LAMBDA, or a builtin.
     fn bind_op_arg(self: *ModelEnv, env: u32, name: StrId, a: NodeId, caller: u32) Error!u32 {
         assert(env < self.cells.items.len);
         assert(name != invalid);
         const e = self.node(a);
         if (e == .lambda) return self.bind(env, .op_lambda, name, a, caller);
-        const nm, const alias = switch (e) {
-            .ident => |i| .{ i.name, i.module_alias },
-            .apply => |ap| .{ ap.op_name, ap.module_alias },
+        const nm, const alias, const args_r = switch (e) {
+            .ident => |i| .{ i.name, i.module_alias, RangeSlice{} },
+            .apply => |ap| .{ ap.op_name, ap.module_alias, ap.args },
             else => return self.fail(
                 "An operator argument must be the name of an operator or a LAMBDA.",
                 .{},
             ),
         };
-        const res = try self.resolve(nm, alias, caller);
+        const args: []const NodeId = if (alias != invalid) self.node_ids(args_r) else &.{};
+        const res = try self.resolve_ref(nm, alias, caller, args);
+        if (res.skip != args.len) return self.fail(
+            "An operator argument must be the name of an operator or a LAMBDA.",
+            .{},
+        );
         switch (res.kind) {
             .local => {
                 const c = self.cells.items[res.cell];
                 return self.bind(env, c.kind, name, c.a, c.b);
             },
-            .sym => if (res.sym.kind == .def) {
+            .sym => if (self.res_override(res)) |ov| {
+                if (ov.def != invalid) {
+                    return self.bind(env, .op_def, name, ov.def, self.over_env(ov));
+                }
+            } else if (res.sym.kind == .def and self.def_of(res.sym.id).inst_id == invalid) {
                 return self.bind(env, .op_def, name, res.sym.id, self.scopes.items[res.scope].root);
             },
             .builtin => return self.bind(env, .op_builtin, name, res.builtin, 0),
-            .missing => {},
+            .lambda => return self.bind(env, .op_lambda, name, res.node, res.env),
+            .expr, .value, .missing => {},
         }
         return self.undefined_ident(nm);
     }
 
+    /// The configuration override of a resolved definition or constant, or null.
+    fn res_override(self: *const ModelEnv, res: Res) ?Override {
+        assert(res.kind == .sym);
+        assert(res.sym.id != invalid);
+        return switch (res.sym.kind) {
+            .def => self.def_over.get(res.sym.id),
+            .constant => self.const_vals.get(res.name),
+            else => null,
+        };
+    }
+
     /// LET definitions: zero-arity ones are evaluated lazily (and cached), the others are
-    /// operators. All of them see the whole LET group.
+    /// operators; named instances become instance cells, unnamed ones open their module's
+    /// definitions. All of them see the whole LET group.
     fn bind_let(self: *ModelEnv, defs: RangeSlice, insts: RangeSlice, env: u32) Error!u32 {
         assert(@as(u64, defs.start) + defs.len <= std.math.maxInt(u32));
+        assert(env < self.cells.items.len);
         var head = env;
         const first: u32 = @intCast(self.cells.items.len);
-        for (AstStore.get_slice(DefId, &self.store.def_ids, defs)) |d| {
+        const def_list = AstStore.get_slice(DefId, &self.store.def_ids, defs);
+        for (def_list) |d| {
             const def = self.def_of(d);
             if (def.inst_id != invalid) {
                 head = try self.bind(head, .inst_def, def.name, def.inst_id, 0);
@@ -1958,12 +2561,26 @@ pub const ModelEnv = struct {
             head = try self.bind(head, kind, def.name, d, 0);
         }
         for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
-            head = try self.bind(head, .inst_def, self.store.insts.items[i].alias, i, 0);
+            const alias = self.store.insts.items[i].alias;
+            if (alias == invalid) {
+                head = try self.bind(head, .inst_open, open_name, i, 0);
+            } else if (!self.let_def_inst(def_list, i)) {
+                head = try self.bind(head, .inst_def, alias, i, 0);
+            }
         }
         var c = first;
         while (c < self.cells.items.len) : (c += 1) self.cells.items[c].b = head;
         assert(head >= env);
         return head;
+    }
+
+    fn let_def_inst(self: *const ModelEnv, defs: []const DefId, inst: InstId) bool {
+        assert(inst < self.store.insts.items.len);
+        assert(defs.len <= self.store.defs.items.len);
+        for (defs) |d| {
+            if (self.def_of(d).inst_id == inst) return true;
+        }
+        return false;
     }
 
     /// Adds one binder per bound variable of bound `bidx` ranging over set `s`.
@@ -2266,18 +2883,47 @@ pub const ModelEnv = struct {
         assert(f.abase <= self.aux.items.len);
         if (f.step >= 100) return self.ev_name_done(f);
         const args = self.node_ids(args_r);
-        const res = try self.resolve(name, alias, f.env);
+        const res = try self.resolve_ref(name, alias, f.env, args);
+        try self.ev_res(f, res, args[res.skip..]);
+    }
+
+    /// Evaluates what a name resolved to, applied to `args` (evaluated lazily in `f.env`).
+    fn ev_res(self: *ModelEnv, f: Frame, res: Res, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(res.name != invalid);
         switch (res.kind) {
             .local => try self.ev_local(f, res.cell, args),
             .sym => switch (res.sym.kind) {
                 .def => try self.ev_def_call(f, res.sym.id, res.scope, args),
-                .variable => try self.ev_variable(f, name, res.scope),
-                .constant => try self.ev_constant(f, name, res.scope),
+                .variable => try self.ev_variable(f, res.name, args),
+                .constant => try self.ev_constant(f, res.name, args),
+                .inst => return self.fail(
+                    "The instance {s} is not a value.",
+                    .{self.name_text(res.name)},
+                ),
                 .builtin => unreachable,
             },
             .builtin => try self.ev_builtin(f, res.builtin, args),
-            .missing => return self.undefined_ident(name),
+            .expr => {
+                if (args.len > 0) return self.not_operator(res.name);
+                try self.push_body(f, res.node, res.env, 100, 0, 0);
+            },
+            .lambda => try self.call_lambda(f, res.node, res.env, args),
+            .value => {
+                if (args.len > 0) return self.not_operator(res.name);
+                try self.finish(res.node);
+            },
+            .missing => return self.undefined_ident(res.name),
         }
+    }
+
+    fn not_operator(self: *ModelEnv, name: StrId) Error {
+        assert(name != invalid);
+        assert(self.frames.items.len > 0);
+        return self.fail(
+            "The substitution or value of {s} is not an operator, but is applied to arguments.",
+            .{self.name_text(name)},
+        );
     }
 
     /// Step >= 100: the body (or argument) pushed by `ev_name` has finished.
@@ -2372,7 +3018,7 @@ pub const ModelEnv = struct {
             .op_let, .op_def => try self.call_user_def(f, c.a, c.b, args),
             .op_lambda => try self.call_lambda(f, c.a, c.b, args),
             .op_builtin => try self.ev_builtin(f, c.a, args),
-            .inst_def => return self.fail(
+            .inst_def, .inst_open => return self.fail(
                 "The instance {s} is not a value.",
                 .{self.name_text(c.name)},
             ),
@@ -2432,10 +3078,7 @@ pub const ModelEnv = struct {
     ) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.abase <= self.aux.items.len);
-        if (self.def_over.get(d)) |ov| {
-            if (ov.val != none) return self.finish(ov.val);
-            return self.call_user_def(f, ov.def, self.root_env(), args);
-        }
+        if (self.def_over.get(d)) |ov| return self.ev_override(f, ov, self.def_of(d).name, args);
         const def = self.def_of(d);
         if (def.inst_id != invalid) return self.fail(
             "The instance {s} is not a value.",
@@ -2458,6 +3101,23 @@ pub const ModelEnv = struct {
         try self.call_user_def(f, d, denv, args);
     }
 
+    /// A use of `name` that the configuration overrides with a value or an operator.
+    fn ev_override(
+        self: *ModelEnv,
+        f: Frame,
+        ov: Override,
+        name: StrId,
+        args: []const NodeId,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(ov.val != none or ov.def != invalid);
+        if (ov.val != none) {
+            if (args.len > 0) return self.not_operator(name);
+            return self.finish(ov.val);
+        }
+        try self.call_user_def(f, ov.def, self.over_env(ov), args);
+    }
+
     fn read_var(self: *ModelEnv, name: StrId) Error!ValueId {
         assert(name != invalid);
         const idx = self.var_index.get(name) orelse return self.undefined_ident(name);
@@ -2472,45 +3132,24 @@ pub const ModelEnv = struct {
         return v;
     }
 
-    fn ev_variable(self: *ModelEnv, f: Frame, name: StrId, scope: u32) Error!void {
+    /// A state variable (substitutions were already followed by `resolve_ref`).
+    fn ev_variable(self: *ModelEnv, f: Frame, name: StrId, args: []const NodeId) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.abase <= self.aux.items.len);
-        const sc = self.scopes.items[scope];
-        if (sc.inst == invalid) return self.finish(try self.read_var(name));
-        return self.ev_substituted(f, name, scope);
-    }
-
-    /// A declaration of an instanced module: its substitution, or the same name where the module
-    /// was instantiated.
-    fn ev_substituted(self: *ModelEnv, f: Frame, name: StrId, scope: u32) Error!void {
-        assert(f.vbase <= self.vstack.items.len);
-        const sc = self.scopes.items[scope];
-        assert(sc.inst != invalid);
-        if (f.d > hops_max) return self.fail(
-            "The substitutions for {s} do not end.",
+        if (args.len > 0) return self.fail(
+            "The variable {s} is not an operator.",
             .{self.name_text(name)},
         );
-        if (self.subst_of(scope, name)) |expr| return self.push_body(
-            f,
-            expr,
-            sc.subst_env,
-            100,
-            0,
-            0,
-        );
-        const t = self.top();
-        t.env = sc.subst_env;
-        t.d = f.d + 1;
+        return self.finish(try self.read_var(name));
     }
 
-    fn ev_constant(self: *ModelEnv, f: Frame, name: StrId, scope: u32) Error!void {
+    /// A CONSTANT of the specification: its configuration value, or the operator the
+    /// configuration substitutes for it, applied to `args`.
+    fn ev_constant(self: *ModelEnv, f: Frame, name: StrId, args: []const NodeId) Error!void {
         assert(f.vbase <= self.vstack.items.len);
-        const sc = self.scopes.items[scope];
-        if (sc.inst != invalid) return self.ev_substituted(f, name, scope);
+        assert(name != invalid);
         const ov = self.const_vals.get(name) orelse return self.undefined_ident(name);
-        if (ov.val != none) return self.finish(ov.val);
-        assert(ov.def != invalid);
-        try self.call_user_def(f, ov.def, self.root_env(), &.{});
+        try self.ev_override(f, ov, name, args);
     }
 
     // ---------------------------------------------------------------- builtins
@@ -2518,6 +3157,16 @@ pub const ModelEnv = struct {
     fn ev_builtin(self: *ModelEnv, f: Frame, bi: u32, args: []const NodeId) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(bi < stdlib.table.len);
+        if (f.step == 0 and self.builtin_over.count() > 0) {
+            if (self.builtin_over.get(bi)) |ov| {
+                if (ov.val == none) return self.call_user_def(f, ov.def, self.over_env(ov), args);
+                if (args.len > 0) return self.fail(
+                    "The configuration value of {s} is not an operator.",
+                    .{stdlib.table[bi].name},
+                );
+                return self.finish(ov.val);
+            }
+        }
         const info = stdlib.table[bi].info;
         if (info.kind == .constant) {
             if (args.len > 0) return self.fail("{s} takes no arguments.", .{stdlib.table[bi].name});
@@ -2551,7 +3200,7 @@ pub const ModelEnv = struct {
         assert(f.vbase <= self.vstack.items.len);
         var k: u32 = f.step;
         while (k < args.len and (info.ops >> @intCast(k)) & 1 == 1) : (k += 1) {
-            const cell = try self.bind_op_arg(f.env, invalid - 3, args[k], f.env);
+            const cell = try self.bind_op_arg(f.env, param_name, args[k], f.env);
             try self.vstack.append(self.gpa, cell);
         }
         if (k < args.len) {
@@ -3994,32 +4643,65 @@ pub const ModelEnv = struct {
             .apply => |a| .{ a.op_name, a.module_alias, a.args },
             else => return null,
         };
-        const args = self.node_ids(args_r);
-        const res = try self.resolve(name, alias, env);
-        if (res.kind == .sym) return self.expand_def(n, env);
-        if (res.kind != .local) return null;
-        const c = self.cells.items[res.cell];
-        switch (c.kind) {
-            .thunk => if (args.len == 0) return .{
-                .node = c.a,
-                .env = c.b,
-                .name = name,
-                .def = invalid,
+        const all = self.node_ids(args_r);
+        const res = try self.resolve_ref(name, alias, env, all);
+        assert(res.skip <= all.len);
+        const args = all[res.skip..];
+        switch (res.kind) {
+            .sym => return self.expand_def(n, env),
+            .expr => if (args.len == 0) {
+                return .{ .node = res.node, .env = res.env, .name = name, .def = invalid };
             },
-            .let_val => if (args.len == 0) return .{
-                .node = self.def_of(c.a).body,
-                .env = c.b,
-                .name = name,
-                .def = invalid,
+            .lambda => return self.expand_lambda(res.node, res.env, args, env, name),
+            .local => return self.expand_local(res.cell, args, env, name),
+            else => {},
+        }
+        return null;
+    }
+
+    fn expand_local(
+        self: *ModelEnv,
+        cell: u32,
+        args: []const NodeId,
+        env: u32,
+        name: StrId,
+    ) Error!?Expansion {
+        assert(cell < self.cells.items.len);
+        assert(env < self.cells.items.len);
+        const c = self.cells.items[cell];
+        switch (c.kind) {
+            .thunk => if (args.len == 0) {
+                return .{ .node = c.a, .env = c.b, .name = name, .def = invalid };
+            },
+            .let_val => if (args.len == 0) {
+                return .{ .node = self.def_of(c.a).body, .env = c.b, .name = name, .def = invalid };
             },
             .op_let, .op_def => if (self.def_params(c.a).len == args.len) {
                 const e2 = try self.bind_args(c.a, c.b, args, env);
                 return .{ .node = self.def_of(c.a).body, .env = e2, .name = name, .def = c.a };
             },
+            .op_lambda => return self.expand_lambda(c.a, c.b, args, env, name),
             else => {},
         }
-        assert(res.cell != invalid);
         return null;
+    }
+
+    fn expand_lambda(
+        self: *ModelEnv,
+        lam: NodeId,
+        lenv: u32,
+        args: []const NodeId,
+        env: u32,
+        name: StrId,
+    ) Error!?Expansion {
+        assert(lenv < self.cells.items.len);
+        assert(env < self.cells.items.len);
+        const l = self.node(lam).lambda;
+        const params = AstStore.get_slice(ast.Param, &self.store.params, l.params);
+        if (params.len != args.len) return null;
+        var e = lenv;
+        for (params, args) |prm, a| e = try self.bind_arg(e, prm, a, env);
+        return .{ .node = l.body, .env = e, .name = name, .def = invalid };
     }
 
     fn drv_pending(self: *ModelEnv, di: u32, d: Driver) Error!void {
@@ -4251,17 +4933,20 @@ pub const ModelEnv = struct {
                 n = e.let_in.body;
                 continue;
             }
-            const name, const alias = switch (e) {
-                .ident => |i| .{ i.name, i.module_alias },
-                .apply => |a| if (a.args.len == 0) .{ a.op_name, a.module_alias } else return null,
+            const name, const alias, const args_r = switch (e) {
+                .ident => |i| .{ i.name, i.module_alias, RangeSlice{} },
+                .apply => |a| .{ a.op_name, a.module_alias, a.args },
                 else => return null,
             };
-            const res = try self.resolve(name, alias, env);
+            const args = self.node_ids(args_r);
+            const res = try self.resolve_ref(name, alias, env, args);
             if (res.kind == .sym and res.sym.kind == .variable) {
-                const sc = self.scopes.items[res.scope];
-                if (sc.inst == invalid) return self.var_index.get(name);
-                if (self.subst_of(res.scope, name)) |x| n = x;
-                env = sc.subst_env;
+                if (res.skip != args.len) return null;
+                return self.var_index.get(res.name);
+            }
+            if (res.kind == .expr and res.skip == args.len) {
+                n = res.node;
+                env = res.env;
                 continue;
             }
             const exp = try self.expand_goal(n, env) orelse return null;
@@ -4550,37 +5235,230 @@ pub const ModelEnv = struct {
         return v;
     }
 
-    /// Evaluates the ASSUME declarations of the root module (and the modules it extends).
+    /// Evaluates the ASSUME declarations of the root module and the modules it extends (those of
+    /// an extended module first, as SANY orders them). AXIOMs are not checked. `index` counts
+    /// the checked assumptions in that order.
     pub fn check_assumptions(self: *ModelEnv) Error!?AssumeFailure {
         assert(self.cells.items.len >= self.cells_frozen);
-        const mod = self.store.modules.items[self.root_module];
-        const decls = AstStore.get_slice(ast.AssumeDecl, &self.store.assumes, mod.assumes);
-        for (decls, 0..) |a, k| {
-            if (a.is_axiom) continue;
-            const v = self.eval_value(
-                .{ .name = a.name, .node = a.body, .env = self.root_env() },
-                null,
-                null,
-            ) catch |err| switch (err) {
-                error.EvalFailed => return .{
-                    .index = @intCast(k),
-                    .node = a.body,
-                    .errored = true,
-                },
-                else => |x| return x,
-            };
-            if (self.pool.tag(v) != .bool_v) {
-                _ = self.fail("The assumption at index {d} was not a boolean.", .{k}) catch {};
-                return .{ .index = @intCast(k), .node = a.body, .errored = true };
+        assert(self.frames.items.len == 0);
+        var order: std.ArrayList(ModuleId) = .empty;
+        defer order.deinit(self.gpa);
+        try self.assume_modules(&order);
+        var index: u32 = 0;
+        for (order.items) |m| {
+            const env = self.scopes.items[try self.home_scope(m, self.root_scope)].root;
+            const assumes = self.store.modules.items[m].assumes;
+            for (AstStore.get_slice(ast.AssumeDecl, &self.store.assumes, assumes)) |a| {
+                if (a.is_axiom) continue;
+                if (try self.check_assumption(a, env, index)) |fa| return fa;
+                index += 1;
             }
-            if (!self.pool.bool_of(v)) return .{
-                .index = @intCast(k),
-                .node = a.body,
-                .errored = false,
-            };
         }
         assert(self.frames.items.len == 0);
         return null;
+    }
+
+    fn check_assumption(
+        self: *ModelEnv,
+        a: ast.AssumeDecl,
+        env: u32,
+        index: u32,
+    ) Error!?AssumeFailure {
+        assert(a.body != invalid);
+        assert(!a.is_axiom);
+        const fa: AssumeFailure = .{ .index = index, .node = a.body, .errored = true };
+        const pred: Pred = .{ .name = a.name, .node = a.body, .env = env };
+        const v = self.eval_value(pred, null, null) catch |err| switch (err) {
+            error.EvalFailed => return fa,
+            else => |x| return x,
+        };
+        if (self.pool.tag(v) != .bool_v) {
+            const e = self.fail("The assumption at index {d} was not a boolean.", .{index});
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            return fa;
+        }
+        if (self.pool.bool_of(v)) return null;
+        return .{ .index = index, .node = a.body, .errored = false };
+    }
+
+    /// The root module and the user modules it extends, each after the modules it extends
+    /// (depth first, in EXTENDS order; an explicit stack of (module, next extend) pairs).
+    fn assume_modules(self: *ModelEnv, out: *std.ArrayList(ModuleId)) Error!void {
+        assert(out.items.len == 0);
+        assert(self.root_module < self.store.modules.items.len);
+        var stack: std.ArrayList([2]u32) = .empty;
+        defer stack.deinit(self.gpa);
+        try stack.append(self.gpa, .{ self.root_module, 0 });
+        var visits: u32 = 0;
+        while (stack.items.len > 0) : (visits += 1) {
+            assert(visits < 1 << 24);
+            const top_item = &stack.items[stack.items.len - 1];
+            const exts = self.str_ids(self.store.modules.items[top_item[0]].extends);
+            if (top_item[1] == exts.len) {
+                try out.append(self.gpa, top_item[0]);
+                _ = stack.pop();
+                continue;
+            }
+            const ext = exts[top_item[1]];
+            top_item[1] += 1;
+            const em = self.mod_by_name.get(ext) orelse continue;
+            if (std.mem.indexOfScalar(ModuleId, out.items, em) != null) continue;
+            var on_stack = false;
+            for (stack.items) |e| on_stack = on_stack or e[0] == em;
+            if (!on_stack) try stack.append(self.gpa, .{ em, 0 });
+        }
+        assert(out.items[out.items.len - 1] == self.root_module);
+    }
+
+    // ---------------------------------------------------------------- persistent bindings
+    //
+    // Helpers for lowering temporal formulas outside the machine. Each takes persistent
+    // environments only (made during setup or by these helpers), drops whatever scratch state is
+    // left, and keeps the cells and scopes it makes across `reset_scratch`.
+
+    /// A definition, the environment its body is evaluated in (before its parameters are
+    /// bound), and its level there.
+    pub const ResolvedDef = struct { def: DefId, env: u32, level: u8 };
+
+    /// `parent` extended with `name` bound to the value `v` (promoted to the permanent arena).
+    pub fn bind_const(self: *ModelEnv, parent: u32, name: StrId, v: ValueId) Error!u32 {
+        assert(name != invalid);
+        assert(v != none);
+        const kept = try self.pool.promote(v);
+        self.begin_persistent(parent);
+        const env = try self.bind_val(parent, name, kept);
+        try self.end_persistent();
+        assert(env < self.cells_frozen);
+        return env;
+    }
+
+    /// `parent` extended with the LET definitions `defs` and instances `insts`.
+    pub fn bind_let_defs(
+        self: *ModelEnv,
+        parent: u32,
+        defs: RangeSlice,
+        insts: RangeSlice,
+    ) Error!u32 {
+        assert(@as(u64, defs.start) + defs.len <= self.store.def_ids.items.len);
+        assert(@as(u64, insts.start) + insts.len <= self.store.inst_ids.items.len);
+        self.begin_persistent(parent);
+        const env = try self.bind_let(defs, insts, parent);
+        try self.end_persistent();
+        assert(env < self.cells_frozen);
+        return env;
+    }
+
+    /// The definition `alias!name` (chains `A!B!name`; `alias` invalid for a bare name) denotes
+    /// in `env`, through LET, EXTENDS, unnamed and named instances, instance substitutions and
+    /// configuration overrides; null when it is not a user definition (a variable, constant,
+    /// builtin or value), or names a parameterized instance.
+    pub fn resolve_def_in_env(
+        self: *ModelEnv,
+        env: u32,
+        alias: StrId,
+        name: StrId,
+    ) Error!?ResolvedDef {
+        assert(name != invalid);
+        self.begin_persistent(env);
+        const res = try self.resolve_ref(name, alias, env, &.{});
+        var out: ?ResolvedDef = null;
+        switch (res.kind) {
+            .local => {
+                const c = self.cells.items[res.cell];
+                switch (c.kind) {
+                    .let_val, .op_let, .op_def => out = .{ .def = c.a, .env = c.b, .level = 0 },
+                    else => {},
+                }
+            },
+            .sym => if (self.res_override(res)) |ov| {
+                if (ov.def != invalid) {
+                    out = .{ .def = ov.def, .env = self.over_env(ov), .level = 0 };
+                }
+            } else if (res.sym.kind == .def and self.def_of(res.sym.id).inst_id == invalid) {
+                out = .{ .def = res.sym.id, .env = self.scopes.items[res.scope].root, .level = 0 };
+            },
+            else => {},
+        }
+        if (out) |*o| o.level = try self.def_level_in(o.def, o.env);
+        try self.end_persistent();
+        assert(out == null or out.?.env < self.cells_frozen);
+        return out;
+    }
+
+    /// `callee_env` with the parameters of `def` bound to `args` (evaluated lazily in
+    /// `call_env`).
+    pub fn bind_call_args(
+        self: *ModelEnv,
+        callee_env: u32,
+        def: DefId,
+        call_env: u32,
+        args: []const NodeId,
+    ) Error!u32 {
+        assert(def < self.store.defs.items.len);
+        assert(call_env < self.cells_frozen);
+        if (self.def_params(def).len != args.len) return self.fail(
+            "The operator {s} requires {d} arguments, but is applied to {d}.",
+            .{ self.name_text(self.def_of(def).name), self.def_params(def).len, args.len },
+        );
+        self.begin_persistent(callee_env);
+        const env = try self.bind_args(def, callee_env, args, call_env);
+        try self.end_persistent();
+        assert(env < self.cells_frozen);
+        return env;
+    }
+
+    /// Appends the elements of the constant-level set `set_node` (evaluated in `env`), promoted
+    /// to the permanent arena, to `out`; scratch state is reset afterwards.
+    pub fn eval_set_elements(
+        self: *ModelEnv,
+        set_node: NodeId,
+        env: u32,
+        out: *std.ArrayList(ValueId),
+    ) Error!void {
+        assert(set_node != invalid);
+        self.begin_persistent(env);
+        defer self.reset_scratch();
+        self.begin_eval(null, null);
+        errdefer self.abort();
+        const s = try self.eval(set_node, env);
+        if (!self.pool.is_set(s)) return self.pool.fail_value(
+            "Attempted to enumerate the non-set value ",
+            s,
+            "",
+        );
+        const c = try self.pool.elems(s);
+        const n = self.pool.elem_count(c);
+        try out.ensureUnusedCapacity(self.gpa, n);
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            out.appendAssumeCapacity(try self.pool.promote(self.pool.elem_at(c, k)));
+        }
+        assert(self.frames.items.len == 0);
+    }
+
+    /// Starts making persistent bindings on top of the persistent environment `env`.
+    fn begin_persistent(self: *ModelEnv, env: u32) void {
+        assert(self.frozen);
+        assert(env < self.cells_frozen);
+        if (self.cells.items.len > self.cells_frozen or
+            self.scopes.items.len > self.scopes_frozen) self.reset_scratch();
+        assert(self.frames.items.len == 0);
+    }
+
+    /// Keeps every cell and scope made since `begin_persistent` (their values promoted).
+    fn end_persistent(self: *ModelEnv) Error!void {
+        assert(self.frozen);
+        assert(self.frames.items.len == 0);
+        for (self.cells.items[self.cells_frozen..]) |*c| {
+            if (c.kind == .val) c.a = try self.pool.promote(c.a);
+            c.cache = none;
+        }
+        self.cells_frozen = @max(self.cells_frozen, @as(u32, @intCast(self.cells.items.len)));
+        self.scopes_frozen = @max(self.scopes_frozen, @as(u32, @intCast(self.scopes.items.len)));
+        var it = self.scope_tmp.iterator();
+        while (it.next()) |e| try self.scope_cache.put(self.gpa, e.key_ptr.*, e.value_ptr.*);
+        self.scope_tmp.clearRetainingCapacity();
+        assert(self.cells_frozen == self.cells.items.len);
     }
 
     /// "line L, col C to line L2, col C2 of module M" for a node.
@@ -4782,16 +5660,113 @@ pub const TestBuilder = struct {
     ) ModuleId {
         assert(b.store.nodes.items.len == b.store.locs.items.len);
         assert(name.len <= std.math.maxInt(u32));
-        return b.store.add_module(b.gpa, .{
+        return b.module_with(
+            name,
+            .{ .extends = extends, .vars = vars, .consts = consts, .defs = ds },
+        );
+    }
+
+    pub const Parts = struct {
+        extends: []const []const u8 = &.{},
+        vars: []const []const u8 = &.{},
+        consts: []const []const u8 = &.{},
+        /// arity of each constant (all zero when empty)
+        arities: []const u8 = &.{},
+        defs: []const DefId = &.{},
+        insts: []const InstId = &.{},
+        assumes: []const ast.AssumeDecl = &.{},
+    };
+
+    pub fn module_with(b: TestBuilder, name: []const u8, parts: Parts) ModuleId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(parts.arities.len == 0 or parts.arities.len == parts.consts.len);
+        const consts = b.params(parts.consts);
+        for (parts.arities, 0..) |a, k| b.store.params.items[consts.start + k].arity = a;
+        const st = b.store;
+        return st.add_module(b.gpa, .{
             .name = b.s(name),
-            .extends = b.names(extends),
-            .variables = b.names(vars),
-            .constants = b.params(consts),
-            .defs = b.defs(ds),
-            .insts = .{},
-            .assumes = .{},
+            .extends = b.names(parts.extends),
+            .variables = b.names(parts.vars),
+            .constants = consts,
+            .defs = b.defs(parts.defs),
+            .insts = AstStore.add_slice(InstId, &st.inst_ids, b.gpa, parts.insts) catch unreachable,
+            .assumes = AstStore.add_slice(
+                ast.AssumeDecl,
+                &st.assumes,
+                b.gpa,
+                parts.assumes,
+            ) catch unreachable,
             .submodules = .{},
         }) catch unreachable;
+    }
+
+    /// `alias(ps) == INSTANCE module WITH substs` (`alias` empty: an unnamed instance).
+    pub fn inst(
+        b: TestBuilder,
+        alias: []const u8,
+        module_name: []const u8,
+        ps: []const []const u8,
+        substs: []const ast.Subst,
+        is_local: bool,
+    ) InstId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(module_name.len > 0);
+        const sl = AstStore.add_slice(ast.Subst, &b.store.substs, b.gpa, substs) catch unreachable;
+        return b.store.add_inst(b.gpa, .{
+            .alias = if (alias.len == 0) invalid else b.s(alias),
+            .module_name = b.s(module_name),
+            .params = b.params(ps),
+            .substs = sl,
+            .is_local = is_local,
+            .loc = .{},
+        }) catch unreachable;
+    }
+
+    /// The definition node of a named instance (with the instance's parameters).
+    pub fn inst_def(b: TestBuilder, i: InstId) DefId {
+        assert(i < b.store.insts.items.len);
+        const in = b.store.insts.items[i];
+        assert(in.alias != invalid);
+        return b.store.add_def(b.gpa, .{
+            .name = in.alias,
+            .params = in.params,
+            .body = invalid,
+            .is_local = in.is_local,
+            .is_recursive = false,
+            .inst_id = i,
+            .loc = .{},
+        }) catch unreachable;
+    }
+
+    pub fn local_def(b: TestBuilder, name: []const u8, ps: []const []const u8, body: NodeId) DefId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(body != invalid);
+        const d = b.def(name, ps, body);
+        b.store.defs.items[d].is_local = true;
+        return d;
+    }
+
+    pub fn subst(b: TestBuilder, target: []const u8, expr: NodeId) ast.Subst {
+        assert(expr < b.store.nodes.items.len);
+        assert(target.len > 0);
+        return .{ .target = b.s(target), .expr = expr };
+    }
+
+    /// `alias(args)!name(more)` as the parser builds it (all arguments in one list).
+    pub fn qapp(b: TestBuilder, alias: []const u8, name: []const u8, args: []const NodeId) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(alias.len > 0);
+        return b.n(.{ .apply = .{
+            .op_name = b.s(name),
+            .module_alias = b.s(alias),
+            .args = b.nodes(args),
+        } });
+    }
+
+    pub fn lambda(b: TestBuilder, ps: []const []const u8, body: NodeId) NodeId {
+        assert(b.store.nodes.items.len == b.store.locs.items.len);
+        assert(body != invalid);
+        return b.n(.{ .lambda = .{ .params = b.params(ps), .body = body } });
     }
 };
 
@@ -4873,6 +5848,34 @@ const TestModel = struct {
             std.debug.print("unexpected error text: {s}\n", .{self.env.error_text()});
             return error.TestUnexpectedResult;
         }
+    }
+
+    fn eval_in(self: *TestModel, n: NodeId, env: u32) !ValueId {
+        assert(self.env.frozen);
+        assert(n != invalid);
+        const pred: Pred = .{ .name = invalid, .node = n, .env = env };
+        return self.env.eval_value(pred, null, null) catch |err| {
+            std.debug.print("eval failed: {s}\n", .{self.env.error_text()});
+            return err;
+        };
+    }
+
+    fn expect_int_in(self: *TestModel, n: NodeId, env: u32, want: i64) !void {
+        assert(n != invalid);
+        assert(env < self.env.cells.items.len);
+        const v = try self.eval_in(n, env);
+        try testing.expectEqual(want, self.env.pool.int_of(v));
+    }
+
+    fn cfg_override(self: *TestModel, b: TestBuilder, name: []const u8, target: []const u8) !void {
+        assert(name.len > 0);
+        assert(target.len > 0);
+        try self.cfg.constants.append(testing.allocator, .{
+            .name = b.s(name),
+            .module_name = invalid,
+            .kind = .override_op,
+            .override_name = b.s(target),
+        });
     }
 };
 
@@ -5102,4 +6105,369 @@ test "nested choice points exhaust back-to-back during drv_backtrack" {
     try t.env.eval_next(rows.items[0..1], &succ, &acts);
     try testing.expectEqual(@as(usize, 1), succ.items.len);
     try testing.expectEqual(@as(i64, 1), t.env.pool.int_of(succ.items[0]));
+}
+
+test "INSTANCE: LOCAL hiding, unnamed imports, named chains, no unqualified leaks" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const hidden = b.local_def("Hidden", &.{}, b.op(.mul, &.{ b.id("K"), b.int(10) }));
+    const leaf_op = b.def("LeafOp", &.{}, b.op(.add, &.{ b.id("Hidden"), b.int(1) }));
+    _ = b.module_with("Leaf", .{
+        .extends = &.{"Naturals"},
+        .consts = &.{"K"},
+        .defs = &.{ hidden, leaf_op },
+    });
+    const mid_open = b.inst("", "Leaf", &.{}, &.{b.subst("K", b.id("C"))}, false);
+    const mid_l = b.inst("L", "Leaf", &.{}, &.{
+        b.subst("K", b.op(.add, &.{ b.id("C"), b.int(1) })),
+    }, false);
+    const mid_op = b.def("MidOp", &.{}, b.op(.add, &.{ b.id("LeafOp"), b.qid("L", "LeafOp") }));
+    _ = b.module_with("Mid", .{
+        .extends = &.{"Naturals"},
+        .consts = &.{"C"},
+        .defs = &.{ b.inst_def(mid_l), mid_op },
+        .insts = &.{ mid_open, mid_l },
+    });
+    const secret = b.local_def("Secret", &.{}, b.int(7));
+    const pub_def = b.def("Pub", &.{}, b.op(.mul, &.{ b.id("Secret"), b.int(2) }));
+    const base_leaf = b.def("BaseLeaf", &.{}, b.id("LeafOp"));
+    const base_open = b.inst("", "Leaf", &.{}, &.{b.subst("K", b.int(5))}, true);
+    _ = b.module_with("Base", .{
+        .extends = &.{"Naturals"},
+        .defs = &.{ secret, pub_def, base_leaf },
+        .insts = &.{base_open},
+    });
+    const a = b.inst("A", "Mid", &.{}, &.{b.subst("C", b.int(2))}, false);
+    // B is only an InstNode (no definition node), as older parsers emit it.
+    const bi = b.inst("B", "Mid", &.{}, &.{b.subst("C", b.int(3))}, false);
+    const own_hidden = b.def("Hidden", &.{}, b.int(99));
+    const m = b.module_with("M", .{
+        .extends = &.{ "Base", "Naturals" },
+        .defs = &.{ b.inst_def(a), own_hidden },
+        .insts = &.{ a, bi },
+    });
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.id("Pub"), "14");
+    try t.expect(b.id("BaseLeaf"), "51");
+    try t.expect(b.id("Hidden"), "99");
+    try t.expect(b.qid("A", "MidOp"), "52");
+    try t.expect(b.qid("B", "MidOp"), "72");
+    try t.expect(b.qid("A!L", "LeafOp"), "31");
+    try t.expect(b.qid("A", "LeafOp"), "21");
+    try t.expect_error(b.id("Secret"), "Secret");
+    try t.expect_error(b.id("LeafOp"), "LeafOp");
+    try t.expect_error(b.id("MidOp"), "MidOp");
+    try t.expect_error(b.qid("A", "Hidden"), "Hidden");
+    try t.expect_error(b.id("A"), "instance A is not a value");
+}
+
+test "INSTANCE: parameterized instances, LET instances (named and unnamed)" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const scaled = b.def("Scaled", &.{"x"}, b.op(.mul, &.{ b.id("N"), b.id("x") }));
+    const val = b.def("Val", &.{}, b.id("N"));
+    const p_defs: []const DefId = &.{ scaled, val };
+    _ = b.module_with("P", .{ .extends = &.{"Naturals"}, .consts = &.{"N"}, .defs = p_defs });
+    const i = b.inst("I", "P", &.{"a"}, &.{
+        b.subst("N", b.op(.add, &.{ b.id("a"), b.int(1) })),
+    }, false);
+    const m = b.module_with("M", .{
+        .extends = &.{"Naturals"},
+        .defs = &.{b.inst_def(i)},
+        .insts = &.{i},
+    });
+    const j = b.inst("J", "P", &.{}, &.{b.subst("N", b.int(7))}, false);
+    const jdef = b.inst_def(j);
+    const let_named = b.n(.{ .let_in = .{
+        .defs = b.defs(&.{jdef}),
+        .insts = AstStore.add_slice(InstId, &t.store.inst_ids, testing.allocator, &.{j}) catch
+            unreachable,
+        .body = b.op(.add, &.{ b.qid("J", "Val"), b.int(0) }),
+    } });
+    const open = b.inst("", "P", &.{}, &.{b.subst("N", b.int(9))}, false);
+    const let_open = b.n(.{ .let_in = .{
+        .defs = .{},
+        .insts = AstStore.add_slice(InstId, &t.store.inst_ids, testing.allocator, &.{open}) catch
+            unreachable,
+        .body = b.app("Scaled", &.{b.int(2)}),
+    } });
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.qapp("I", "Val", &.{b.int(4)}), "5");
+    try t.expect(b.qapp("I", "Scaled", &.{ b.int(4), b.int(3) }), "15");
+    const two = b.op(.add, &.{ b.int(1), b.int(1) });
+    try t.expect(b.qapp("I", "Scaled", &.{ two, b.int(10) }), "30");
+    try t.expect_error(b.qid("I", "Val"), "requires 1 arguments");
+    try t.expect(let_named, "7");
+    try t.expect(let_open, "18");
+}
+
+test "operator CONSTANTS and INSTANCE substitutions applied to arguments" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const p_plus = b.op(.add, &.{ b.id("p"), b.int(1) });
+    const use = b.def("Use", &.{"p"}, b.app("Send", &.{ b.id("p"), p_plus }));
+    const imp = b.def("Imp", &.{}, b.app("Send", &.{ b.int(1), b.int(2) }));
+    _ = b.module_with("Q", .{
+        .extends = &.{"Naturals"},
+        .consts = &.{"Send"},
+        .arities = &.{2},
+        .defs = &.{ use, imp },
+    });
+    const add = b.def("Add", &.{ "x", "y" }, b.op(.add, &.{ b.id("x"), b.id("y") }));
+    const mul = b.def("Mul", &.{ "x", "y" }, b.op(.mul, &.{ b.id("x"), b.id("y") }));
+    const apply2 = b.def("Apply2", &.{ "F", "z" }, b.app("F", &.{ b.id("z"), b.id("z") }));
+    t.store.params.items[t.store.defs.items[apply2].params.start].arity = 2;
+    const si = b.inst("S", "Q", &.{}, &.{b.subst("Send", b.id("Mul"))}, false);
+    const ti = b.inst("T", "Q", &.{}, &.{}, false);
+    const lam = b.lambda(&.{ "a", "c" }, b.op(.sub, &.{ b.id("a"), b.id("c") }));
+    const ui = b.inst("U", "Q", &.{}, &.{b.subst("Send", lam)}, false);
+    const m = b.module_with("M", .{
+        .extends = &.{"Naturals"},
+        .consts = &.{"Send"},
+        .arities = &.{2},
+        .defs = &.{ add, mul, apply2, b.inst_def(si), b.inst_def(ti), b.inst_def(ui) },
+        .insts = &.{ si, ti, ui },
+    });
+    try t.cfg_override(b, "Send", "Add");
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.app("Send", &.{ b.int(2), b.int(5) }), "7");
+    try t.expect(b.qapp("S", "Use", &.{b.int(3)}), "12");
+    try t.expect(b.qapp("T", "Use", &.{b.int(3)}), "7");
+    try t.expect(b.qid("T", "Imp"), "3");
+    try t.expect(b.qapp("U", "Use", &.{b.int(5)}), "-1");
+    try t.expect(b.app("Apply2", &.{ b.id("Send"), b.int(4) }), "8");
+    try t.expect(b.app("Apply2", &.{ b.id("Mul"), b.int(4) }), "16");
+}
+
+test "INSTANCE substitutions drive action enumeration (variables and operator constants)" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const r_init = b.def("RInit", &.{}, b.op(.eq, &.{ b.id("v"), b.int(0) }));
+    const step = b.def("Step", &.{}, b.op(.eq, &.{ b.primed("v"), b.app("Bump", &.{b.id("v")}) }));
+    _ = b.module_with("R", .{
+        .vars = &.{"v"},
+        .consts = &.{"Bump"},
+        .arities = &.{1},
+        .defs = &.{ r_init, step },
+    });
+    const inc = b.def("Inc1", &.{"z"}, b.op(.add, &.{ b.id("z"), b.int(1) }));
+    const ri_substs: []const ast.Subst = &.{
+        b.subst("v", b.id("y")),
+        b.subst("Bump", b.id("Inc1")),
+    };
+    const ri = b.inst("RI", "R", &.{}, ri_substs, false);
+    const init = b.def("Init", &.{}, b.qid("RI", "RInit"));
+    const next = b.def("Next", &.{}, b.qid("RI", "Step"));
+    const m = b.module_with("M", .{
+        .extends = &.{"Naturals"},
+        .vars = &.{"y"},
+        .defs = &.{ inc, b.inst_def(ri), init, next },
+        .insts = &.{ri},
+    });
+    t.cfg.init_name = b.s("Init");
+    t.cfg.next_name = b.s("Next");
+    try t.start(m);
+    defer t.deinit(true);
+    var rows: std.ArrayList(ValueId) = .empty;
+    defer rows.deinit(testing.allocator);
+    try t.env.eval_init(&rows);
+    try testing.expectEqual(@as(usize, 1), rows.items.len);
+    try testing.expectEqual(@as(i64, 0), t.env.pool.int_of(rows.items[0]));
+    var succ: std.ArrayList(ValueId) = .empty;
+    defer succ.deinit(testing.allocator);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(testing.allocator);
+    try t.env.eval_next(rows.items[0..1], &succ, &acts);
+    try testing.expectEqual(@as(usize, 1), succ.items.len);
+    try testing.expectEqual(@as(i64, 1), t.env.pool.int_of(succ.items[0]));
+    const lvl = try t.env.level_of(b.qid("RI", "Step"), t.env.root_env());
+    try testing.expectEqual(@as(u8, 2), lvl);
+}
+
+test ".cfg overrides of builtin operators: Nat <- MCNat, Seq <- BoundedSeq" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const mc_nat = b.def("MCNat", &.{}, b.op(.dot_dot, &.{ b.int(0), b.int(3) }));
+    const singles = b.n(.{ .set_map = .{
+        .elem = b.op(.tuple, &.{b.id("e")}),
+        .bounds = b.bounds(&.{b.bound(&.{"e"}, b.id("S"))}),
+    } });
+    const empty_seq = b.op(.set_enum, &.{b.op(.tuple, &.{})});
+    const bseq = b.def("BoundedSeq", &.{"S"}, b.op(.cup, &.{ empty_seq, singles }));
+    const m = b.module_with("M", .{
+        .extends = &.{ "Naturals", "Sequences", "FiniteSets" },
+        .defs = &.{ mc_nat, bseq },
+    });
+    try t.cfg_override(b, "Nat", "MCNat");
+    try t.cfg_override(b, "Seq", "BoundedSeq");
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.app("Cardinality", &.{b.id("Nat")}), "4");
+    try t.expect(b.op(.in_set, &.{ b.int(5), b.id("Nat") }), "FALSE");
+    try t.expect(b.quant(true, "n", b.id("Nat"), b.op(.lt, &.{ b.id("n"), b.int(4) })), "TRUE");
+    const pair = b.op(.set_enum, &.{ b.int(1), b.int(2) });
+    try t.expect(b.app("Cardinality", &.{b.app("Seq", &.{pair})}), "3");
+    try t.expect(b.app("Len", &.{b.op(.tuple, &.{ b.int(1), b.int(2) })}), "2");
+}
+
+test "a .cfg override of an unknown operator is a configuration error" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const m = b.module_with("M", .{ .extends = &.{"Naturals"} });
+    try t.cfg_override(b, "NoSuchOp", "Nat");
+    try testing.expectError(error.ConfigFailed, t.env.init_in_place(
+        testing.allocator,
+        &t.strings,
+        &t.store,
+        m,
+        &t.cfg,
+    ));
+    t.deinit(false);
+}
+
+test "ModelEnv persistent helpers survive reset_scratch" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const val = b.def("Val", &.{}, b.id("N"));
+    const scaled = b.def("Scaled", &.{"x"}, b.op(.mul, &.{ b.id("N"), b.id("x") }));
+    const p_defs: []const DefId = &.{ val, scaled };
+    _ = b.module_with("P", .{ .extends = &.{"Naturals"}, .consts = &.{"N"}, .defs = p_defs });
+    const j = b.inst("J", "P", &.{}, &.{b.subst("N", b.int(4))}, false);
+    _ = b.module_with("Mid", .{ .defs = &.{b.inst_def(j)}, .insts = &.{j} });
+    const double = b.def("Double", &.{"n"}, b.op(.mul, &.{ b.id("n"), b.int(2) }));
+    const set = b.def("S", &.{}, b.op(.set_enum, &.{ b.int(3), b.int(1), b.int(2) }));
+    const live = b.def("Live", &.{}, b.op(.always, &.{b.op(.gt, &.{ b.id("x"), b.int(0) })}));
+    const step = b.def("Inc", &.{}, b.op(.eq, &.{ b.primed("x"), b.int(1) }));
+    const i = b.inst("I", "P", &.{}, &.{b.subst("N", b.int(3))}, false);
+    const ix = b.inst("IX", "P", &.{}, &.{b.subst("N", b.id("x"))}, false);
+    const a = b.inst("A", "Mid", &.{}, &.{}, false);
+    const m = b.module_with("M", .{
+        .extends = &.{"Naturals"},
+        .vars = &.{"x"},
+        .defs = &.{ double, set, live, step, b.inst_def(i), b.inst_def(ix), b.inst_def(a) },
+        .insts = &.{ i, ix, a },
+    });
+    const k_plus = b.op(.add, &.{ b.id("k"), b.int(1) });
+    const pair = b.op(.set_enum, &.{ b.id("k"), b.int(10) });
+    const y_def = b.def("y", &.{}, b.int(6));
+    const y_times = b.op(.mul, &.{ b.id("y"), b.int(7) });
+    try t.start(m);
+    defer t.deinit(true);
+    const env = &t.env;
+    const root = env.root_env();
+    const rd = (try env.resolve_def_in_env(root, invalid, b.s("Double"))).?;
+    try testing.expectEqual(double, rd.def);
+    try testing.expectEqual(@as(u8, 0), rd.level);
+    const call = try env.bind_call_args(rd.env, rd.def, root, &.{b.int(21)});
+    env.reset_scratch();
+    try t.expect_int_in(t.store.defs.items[double].body, call, 42);
+    const rs = (try env.resolve_def_in_env(root, b.s("I"), b.s("Scaled"))).?;
+    const call2 = try env.bind_call_args(rs.env, rs.def, root, &.{b.int(5)});
+    env.reset_scratch();
+    try t.expect_int_in(t.store.defs.items[scaled].body, call2, 15);
+    const rv = (try env.resolve_def_in_env(root, b.s("A!J"), b.s("Val"))).?;
+    env.reset_scratch();
+    try t.expect_int_in(t.store.defs.items[val].body, rv.env, 4);
+    const levels = [_]struct { alias: StrId, name: []const u8, level: u8 }{
+        .{ .alias = invalid, .name = "Live", .level = 3 },
+        .{ .alias = invalid, .name = "Inc", .level = 2 },
+        .{ .alias = b.s("IX"), .name = "Val", .level = 1 },
+        .{ .alias = b.s("I"), .name = "Val", .level = 0 },
+    };
+    for (levels) |l| {
+        const r = (try env.resolve_def_in_env(root, l.alias, b.s(l.name))).?;
+        try testing.expectEqual(l.level, r.level);
+    }
+    try testing.expect(try env.resolve_def_in_env(root, invalid, b.s("x")) == null);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(testing.allocator);
+    try env.eval_set_elements(b.id("S"), root, &out);
+    try testing.expectEqual(@as(usize, 3), out.items.len);
+    try testing.expectEqual(@as(i64, 1), env.pool.int_of(out.items[0]));
+    try testing.expectEqual(@as(i64, 3), env.pool.int_of(out.items[2]));
+    const kenv = try env.bind_const(root, b.s("k"), out.items[1]);
+    env.reset_scratch();
+    try t.expect_int_in(k_plus, kenv, 3);
+    out.clearRetainingCapacity();
+    try env.eval_set_elements(pair, kenv, &out);
+    try testing.expectEqual(@as(usize, 2), out.items.len);
+    const lenv = try env.bind_let_defs(root, b.defs(&.{y_def}), .{});
+    env.reset_scratch();
+    try t.expect_int_in(y_times, lenv, 42);
+    const ry = (try env.resolve_def_in_env(lenv, invalid, b.s("y"))).?;
+    try testing.expectEqual(y_def, ry.def);
+    try testing.expect(ry.env < env.cells_frozen);
+}
+
+test "check_assumptions covers extended modules and reports FALSE" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const helper = b.local_def("Two", &.{}, b.int(2));
+    const base_ok: ast.AssumeDecl = .{
+        .name = invalid,
+        .body = b.op(.eq, &.{ b.op(.add, &.{ b.id("Two"), b.int(1) }), b.int(3) }),
+        .is_axiom = false,
+        .loc = .{},
+    };
+    const axiom: ast.AssumeDecl = .{
+        .name = invalid,
+        .body = b.boolean(false),
+        .is_axiom = true,
+        .loc = .{},
+    };
+    _ = b.module_with("Base", .{
+        .extends = &.{"Naturals"},
+        .defs = &.{helper},
+        .assumes = &.{ base_ok, axiom },
+    });
+    const bad_body = b.op(.lt, &.{ b.id("C"), b.int(0) });
+    const bad: ast.AssumeDecl = .{
+        .name = invalid,
+        .body = bad_body,
+        .is_axiom = false,
+        .loc = .{},
+    };
+    const good: ast.AssumeDecl = .{
+        .name = invalid,
+        .body = b.boolean(true),
+        .is_axiom = false,
+        .loc = .{},
+    };
+    const m = b.module_with("M", .{
+        .extends = &.{"Base"},
+        .consts = &.{"C"},
+        .assumes = &.{ good, bad },
+    });
+    try t.cfg.constants.append(testing.allocator, .{
+        .name = b.s("C"),
+        .module_name = invalid,
+        .kind = .int_val,
+        .int_val = 5,
+    });
+    try t.start(m);
+    defer t.deinit(true);
+    const fa = (try t.env.check_assumptions()).?;
+    try testing.expectEqual(bad_body, fa.node);
+    try testing.expect(!fa.errored);
+    try testing.expectEqual(@as(u32, 2), fa.index);
+}
+
+test "EXTENDS: a LOCAL member of one module does not shadow another module's export" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const w1_x = b.local_def("X", &.{}, b.int(1));
+    const w1_use = b.def("UseX1", &.{}, b.op(.add, &.{ b.id("X"), b.int(100) }));
+    _ = b.module_with("W1", .{ .extends = &.{"Naturals"}, .defs = &.{ w1_x, w1_use } });
+    const w2_x = b.def("X", &.{}, b.int(2));
+    _ = b.module_with("W2", .{ .defs = &.{w2_x} });
+    const m = b.module_with("M", .{ .extends = &.{ "W1", "W2", "Naturals" } });
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.id("X"), "2");
+    try t.expect(b.id("UseX1"), "101");
+    const sym = t.env.mod_syms.items[m].get(b.s("X")).?;
+    try testing.expect(!sym.hidden and sym.id == w2_x);
 }
