@@ -1,12 +1,14 @@
 # tiger-tla
 
+![A state graph torn open by a counterexample path](assets/state-space-rupture.png)
+
 [![CI](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml/badge.svg)](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml)
 
-**A fast, zero-dependency, drop-in replacement for Java's TLA+ model checker (`tlc`), written in Zig.**
+**Find the state that breaks everything. Fast.** A native TLA+ model checker in Zig, built to tear through state spaces.
 
-If you write [TLA+](https://lamport.azurewebsites.net/tla/tla.html) specs to catch race conditions, deadlocks, and protocol bugs before writing code, `tiger-tla` runs your existing `.tla` and `.cfg` files natively — no JVM, no startup lag, and dramatically lower memory usage.
+Catch race conditions, deadlocks, and protocol bugs before they ship. `tiger-tla` runs supported [TLA+](https://lamport.azurewebsites.net/tla/tla.html) `.tla` and `.cfg` files natively: no JVM, no external dependencies, and no patience for slow model checking.
 
-- **200×–1,800× faster than Java TLC** (and **~1.5× faster with 1.77× less RAM** than Rust's `fasttlc 0.5.0`).
+- **47.2 ms vs 13.5 seconds:** On the five-model Apple M4 Max benchmark, `tiger-tla` (`-workers auto`) ran 286× faster than single-worker Java TLC. [See the measurements and methodology](#performance-at-a-glance).
 - **Drop-in CLI + C library:** Uses the same flags, exit codes, and counterexample traces as TLC, plus `-json` output and a static C API ([`include/tiger_tla.h`](include/tiger_tla.h)).
 - **Audited correctness:** **0 wrong answers and 0 crashes** across all `206` official `tlaplus/Examples` specs compared against Java TLC v1.8.0.
 - **Built with [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md):** Zero runtime recursion, explicit bounded stacks, explicit allocators, and CI-enforced invariants (`zig build style-check`).
