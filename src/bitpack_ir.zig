@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 
@@ -452,6 +453,7 @@ pub noinline fn BytecodeOp(comptime Word: type) type {
         or_bit: u16,
         clear_bit: u16,
         unchanged: Word,
+        copy_unchanged: struct { mask: Word, logical: u64 },
         mark_assigned: u6,
         emit_state,
         bail,
@@ -480,6 +482,69 @@ pub fn BitRules(comptime Word: type) type {
         write_sets: []const Word = &.{},
         action_ids: []const u32 = &.{},
         inv_masks: []const u64 = &.{},
+    };
+}
+
+pub fn MaskTest(comptime Word: type) type {
+    return struct {
+        mask: Word,
+        value: Word,
+        negate: bool = false,
+
+        pub inline fn matches(self: @This(), state: Word) bool {
+            const Ops = PackedOps(Word);
+            assert(Ops.eql(Ops.bit_and(self.mask, self.value), self.value));
+            assert(!Ops.eql(state, Ops.empty));
+            return Ops.eql(Ops.bit_and(state, self.mask), self.value) != self.negate;
+        }
+    };
+}
+
+pub const UpdateValue = union(enum) {
+    keep,
+    constant: u64,
+    copy: Field,
+    delta: struct { source: Field, step: i8 },
+};
+
+pub fn FieldUpdate(comptime Word: type) type {
+    return struct {
+        field: Field,
+        condition: ?FastPred(Word) = null,
+        yes: UpdateValue,
+        no: UpdateValue = .keep,
+    };
+}
+
+pub const SequenceUpdate = struct {
+    write: SequenceWrite,
+    operation: union(enum) { tail, append_constant: u64, append_head: u32 },
+};
+
+pub fn ConditionalWrite(comptime Word: type) type {
+    return struct {
+        condition: FastPred(Word),
+        mask: Word,
+        yes_keep: Word,
+        yes_set: Word,
+        no_keep: Word,
+        no_set: Word,
+    };
+}
+
+pub fn RuleUpdate(comptime Word: type) type {
+    return union(enum) {
+        field: FieldUpdate(Word),
+        sequence: SequenceUpdate,
+        conditional: ConditionalWrite(Word),
+    };
+}
+
+pub fn DeltaRule(comptime Word: type) type {
+    return struct {
+        rule: BitRule(Word),
+        updates: Range,
+        guards: Range = .{},
     };
 }
 
@@ -513,6 +578,118 @@ pub const TruthTable = struct {
     rejects: []const u64,
 };
 
+pub const FieldLimit = struct {
+    field: Field,
+    cutoff: u64,
+    lower: bool,
+};
+
+pub const FieldRelation = struct { lhs: Field, rhs: Field, cmp: IntCmp };
+pub const FieldMembership = struct { field: Field, codes: u64, negate: bool = false };
+
+pub fn PredicateTest(comptime Word: type) type {
+    return union(enum) {
+        mask: MaskTest(Word),
+        limit: FieldLimit,
+        relation: FieldRelation,
+        membership: FieldMembership,
+
+        pub inline fn matches(self: *const @This(), state: Word) bool {
+            const Ops = PackedOps(Word);
+            assert(!Ops.eql(state, Ops.empty));
+            return switch (self.*) {
+                .mask => |test_| test_.matches(state),
+                .limit => |limit| result: {
+                    const field = limit.field;
+                    assert(limit.cutoff <= field.max_code);
+                    const raw = Ops.get_field(state, field.offset, field.width);
+                    break :result (raw < limit.cutoff) == limit.lower;
+                },
+                .relation => |relation| result: {
+                    const a = relation.lhs;
+                    const b = relation.rhs;
+                    assert((a.int_base == null) == (b.int_base == null));
+                    const raw_a = Ops.get_field(state, a.offset, a.width);
+                    const raw_b = Ops.get_field(state, b.offset, b.width);
+                    if (a.int_base) |base_a| {
+                        assert(a.width <= 32 and b.width <= 32);
+                        const lhs = @as(i64, @intCast(raw_a)) + base_a;
+                        const rhs = @as(i64, @intCast(raw_b)) + b.int_base.?;
+                        break :result int_compare(relation.cmp, lhs, rhs);
+                    }
+                    break :result int_compare(relation.cmp, raw_a, raw_b);
+                },
+                .membership => |members| result: {
+                    const f = members.field;
+                    assert(f.max_code < 64);
+                    const raw = Ops.get_field(state, f.offset, f.width);
+                    const contains = members.codes & (@as(u64, 1) << @as(u6, @intCast(raw))) != 0;
+                    break :result contains != members.negate;
+                },
+            };
+        }
+    };
+}
+
+pub fn PredOp(comptime Word: type) type {
+    return union(enum) { test_: PredicateTest(Word), constant: bool, not, and_, or_, implies };
+}
+
+pub fn FastPred(comptime Word: type) type {
+    return union(enum) {
+        constant: bool,
+        test_: PredicateTest(Word),
+        program: []const PredOp(Word),
+        reject_patterns: Range,
+        reject_table: TruthTable,
+
+        pub fn eval(
+            self: *const @This(),
+            model: *const CompiledModel(Word),
+            state: Word,
+        ) Bail!bool {
+            const Ops = PackedOps(Word);
+            assert(!Ops.eql(state, Ops.empty));
+            assert(model.total_bits < Ops.bits);
+            return switch (self.*) {
+                .constant => |result| result,
+                .test_ => |*test_| test_.matches(state),
+                .program => |tape| eval_pred_program(Word, state, tape),
+                .reject_patterns => |range| !matches_pattern(
+                    Word,
+                    state,
+                    try pool_slice(Word, model.pattern_masks, range),
+                    try pool_slice(Word, model.pattern_values, range),
+                ),
+                .reject_table => |table| result: {
+                    const raw = Ops.get_field(state, table.offset, table.width);
+                    const bit = @as(u64, 1) << @as(u6, @truncate(raw));
+                    break :result table.rejects[raw / 64] & bit == 0;
+                },
+            };
+        }
+    };
+}
+
+fn eval_pred_program(comptime Word: type, state: Word, tape: []const PredOp(Word)) bool {
+    assert(tape.len > 0);
+    assert(!PackedOps(Word).eql(state, PackedOps(Word).empty));
+    // The compiler verifies the maximum stack depth before publishing a program.
+    var stack: u64 = 0;
+    for (tape) |*op| {
+        switch (op.*) {
+            .test_ => |*test_| stack = (stack << 1) | @intFromBool(test_.matches(state)),
+            .constant => |value_| stack = (stack << 1) | @intFromBool(value_),
+            .not => stack ^= 1,
+            .and_ => stack = (stack >> 1) & (stack | ~@as(u64, 1)),
+            .or_ => stack = (stack >> 1) | (stack & 1),
+            .implies => stack = ((stack >> 1) ^ 1) | (stack & 1),
+        }
+    }
+    assert(stack <= 1);
+    return stack != 0;
+}
+
 pub fn CompiledModel(comptime Word: type) type {
     return struct {
         total_bits: u32,
@@ -522,11 +699,14 @@ pub fn CompiledModel(comptime Word: type) type {
         ops: []const BytecodeOp(Word) = &.{},
         /// Each rule is responsible for a complete successor, including singleton variables.
         bit_rules: BitRules(Word) = .{},
+        delta_rules: []const DeltaRule(Word) = &.{},
+        rule_updates: []const RuleUpdate(Word) = &.{},
+        rule_guards: []const FastPred(Word) = &.{},
         det_actions: []const DetAction = &.{},
         constraints: ?Range = null,
+        constraints_fast: ?FastPred(Word) = null,
         invariants: []const Range = &.{},
-        invariant_patterns: []const ?Range = &.{},
-        invariant_tables: []const ?TruthTable = &.{},
+        invariants_fast: []const ?FastPred(Word) = &.{},
         pattern_masks: []const Word = &.{},
         pattern_values: []const Word = &.{},
         action_masks: []const Word = &.{},
@@ -564,7 +744,7 @@ const Stack = struct {
     len: u32 = 0,
     floor: u32 = 0,
 
-    fn push(self: *Stack, value: u64) Bail!void {
+    inline fn push(self: *Stack, value: u64) Bail!void {
         assert(self.len <= self.values.len);
         if (self.len == self.values.len) return error.Bail;
         self.values[self.len] = value;
@@ -572,7 +752,7 @@ const Stack = struct {
         assert(self.len <= self.values.len);
     }
 
-    fn pop(self: *Stack) Bail!u64 {
+    inline fn pop(self: *Stack) Bail!u64 {
         assert(self.len <= self.values.len);
         assert(self.floor <= self.len);
         if (self.len == self.floor) return error.Bail;
@@ -615,7 +795,7 @@ const LoopValues = union(enum) {
     }
 };
 
-fn int_compare(op: IntCmp, lhs: i32, rhs: i32) bool {
+fn int_compare(op: IntCmp, lhs: anytype, rhs: @TypeOf(lhs)) bool {
     return switch (op) {
         .eq => lhs == rhs,
         .ne => lhs != rhs,
@@ -705,8 +885,11 @@ noinline fn Vm(comptime Word: type) type {
             body: u32,
             stack_len: u32,
             stack_floor: u32,
-            locals: [16]u64,
-            local_mask: u16,
+            prev_local: u64,
+            prev_had: bool,
+            // Explicit stores are rare. Save only the slots they actually overwrite.
+            stored: u16 = 0,
+            stored_present: u16 = 0,
             at_value: ?u64,
             output: Output,
             emitted_before: u32,
@@ -722,6 +905,7 @@ noinline fn Vm(comptime Word: type) type {
         locals: [16]u64 = undefined,
         local_mask: u16 = 0,
         loops: [16]LoopFrame = undefined,
+        stored_locals: [16][16]u64 = undefined,
         loop_count: u32 = 0,
         pc: u32 = 0,
         at_value: ?u64 = null,
@@ -788,8 +972,7 @@ noinline fn Vm(comptime Word: type) type {
                     try self.stack.push(self.locals[slot]);
                 },
                 .store_local => |slot| {
-                    self.locals[slot] = try self.stack.pop();
-                    self.local_mask |= local_bit(slot);
+                    self.store_local(slot, try self.stack.pop());
                 },
                 .read_bit => |bit| {
                     const field: Field = .{ .offset = bit, .width = 1 };
@@ -824,6 +1007,10 @@ noinline fn Vm(comptime Word: type) type {
                     mask,
                     false,
                 ),
+                .copy_unchanged => |copy| {
+                    try self.write_mask(try self.read_word(.current), copy.mask, false);
+                    self.output.logical |= copy.logical;
+                },
                 .mark_assigned => |slot| {
                     if (!self.can_emit()) return error.Bail;
                     self.output.logical |= @as(u64, 1) << slot;
@@ -938,7 +1125,7 @@ noinline fn Vm(comptime Word: type) type {
             return self.current;
         }
 
-        fn read_field(self: *const Self, source: StateSource, field: Field) Bail!u64 {
+        inline fn read_field(self: *const Self, source: StateSource, field: Field) Bail!u64 {
             const mask = try self.field_mask(field);
             if (source == .next and !Ops.eql(Ops.bit_and(self.output.assigned, mask), mask)) {
                 return error.Bail;
@@ -954,7 +1141,7 @@ noinline fn Vm(comptime Word: type) type {
             return field.decode(Ops.get_field(state, field.offset, field.width));
         }
 
-        fn assign_field(self: *Self, field: Field, value: u64, patch: bool) Bail!void {
+        inline fn assign_field(self: *Self, field: Field, value: u64, patch: bool) Bail!void {
             const mask = try self.field_mask(field);
             const raw = try field.encode(value);
             assert(field.width <= 64);
@@ -1058,28 +1245,17 @@ noinline fn Vm(comptime Word: type) type {
             append: bool,
             patch: bool,
         ) Bail!bool {
-            const elem = source.first.width;
-            const size = @as(u32, dest.len.width) + @as(u32, dest.capacity) * dest.first.width;
             assert(len <= source.capacity);
             assert(append or len != 0);
-            if (size > 64 or source.stride != 0 or dest.stride != 0 or
-                elem != dest.first.width or source.first.int_base != dest.first.int_base or
-                source.first.max_code > dest.first.max_code or
-                dest.first.offset != dest.len.offset + dest.len.width) return false;
-            const kept = if (append) len else len - 1;
-            const source_bits = kept * elem;
-            if (source_bits > 64) return false;
-            const start = @as(u32, source.first.offset) + if (append) @as(u32, 0) else elem;
-            const payload = Ops.get_field(self.current, start, source_bits);
-            const next_len = if (append) len + 1 else kept;
-            var raw = try dest.len.encode(next_len);
-            if (source_bits != 0) raw |= payload << @intCast(dest.len.width);
-            if (append and elem != 0) {
-                const code = try dest.first.encode(appended);
-                raw |= code << @intCast(@as(u32, dest.len.width) + source_bits);
-            } else if (append) {
-                _ = try dest.first.encode(appended);
-            }
+            const size = dense_sequence_width(source, dest) orelse return false;
+            const raw = try dense_sequence_value(
+                Word,
+                self.current,
+                source,
+                dest,
+                len,
+                if (append) appended else null,
+            );
             const mask = Ops.set_field(Ops.zero, dest.len.offset, size, mask64(size));
             const bits = Ops.set_field(Ops.zero, dest.len.offset, size, raw);
             try self.write_mask(bits, mask, patch);
@@ -1117,6 +1293,39 @@ noinline fn Vm(comptime Word: type) type {
             assert(self.pc <= self.tape.len);
         }
 
+        fn store_local(self: *Self, slot: u4, value: u64) void {
+            assert(self.loop_count <= self.loops.len);
+            const bit = local_bit(slot);
+            if (self.loop_count > 0) {
+                const frame = &self.loops[self.loop_count - 1];
+                if (slot != frame.loop.slot and frame.stored & bit == 0) {
+                    frame.stored |= bit;
+                    if (self.local_mask & bit != 0) {
+                        frame.stored_present |= bit;
+                        self.stored_locals[self.loop_count - 1][slot] = self.locals[slot];
+                    }
+                }
+                assert(frame.stored_present & ~frame.stored == 0);
+            }
+            self.locals[slot] = value;
+            self.local_mask |= bit;
+        }
+
+        fn restore_stores(self: *Self, frame: *LoopFrame) void {
+            assert(self.loop_count > 0 and self.loop_count <= self.loops.len);
+            assert(frame.stored & local_bit(frame.loop.slot) == 0);
+            assert(frame.stored_present & ~frame.stored == 0);
+            self.local_mask &= ~frame.stored;
+            self.local_mask |= frame.stored_present;
+            var present = frame.stored_present;
+            while (present != 0) : (present &= present - 1) {
+                const index = @ctz(present);
+                self.locals[index] = self.stored_locals[self.loop_count - 1][index];
+            }
+            frame.stored = 0;
+            frame.stored_present = 0;
+        }
+
         fn begin_loop(self: *Self, loop: Loop, values: LoopValues) Bail!void {
             if (loop.end <= self.pc or loop.end > self.tape.len) return error.Bail;
             if (self.tape[loop.end - 1] != .loop_end or self.loop_count == self.loops.len) {
@@ -1134,18 +1343,21 @@ noinline fn Vm(comptime Word: type) type {
                 if (loop.mode != .emit) try self.stack.push(@intFromBool(loop.mode == .all));
                 return;
             };
-            self.loops[self.loop_count] = .{
+            const had_local = self.local_mask & local_bit(loop.slot) != 0;
+            const frame = &self.loops[self.loop_count];
+            frame.* = .{
                 .loop = loop,
                 .values = pending,
                 .body = self.pc,
                 .stack_len = self.stack.len,
                 .stack_floor = self.stack.floor,
-                .locals = self.locals,
-                .local_mask = self.local_mask,
+                .prev_local = if (had_local) self.locals[loop.slot] else undefined,
+                .prev_had = had_local,
                 .at_value = self.at_value,
-                .output = self.output,
+                .output = undefined,
                 .emitted_before = self.emitted,
             };
+            if (loop.mode == .emit) frame.output = self.output;
             self.loop_count += 1;
             assert(self.loop_count <= self.loops.len);
             self.stack.floor = self.stack.len;
@@ -1173,23 +1385,28 @@ noinline fn Vm(comptime Word: type) type {
                     self.output.logical != frame.output.logical) return error.Bail;
             }
             self.stack.len = frame.stack_len;
-            self.locals = frame.locals;
-            self.local_mask = frame.local_mask;
+            if (frame.stored != 0) self.restore_stores(frame);
             self.at_value = frame.at_value;
-            self.output = frame.output;
+            if (frame.loop.mode == .emit) self.output = frame.output;
 
             const existential = frame.loop.mode == .any;
             const short_circuit = frame.loop.mode != .emit and predicate == existential;
             if (!short_circuit) {
                 if (try frame.values.next_value()) |value| {
+                    assert(self.local_mask & local_bit(frame.loop.slot) != 0);
                     self.locals[frame.loop.slot] = value;
-                    self.local_mask |= local_bit(frame.loop.slot);
                     self.pc = frame.body;
                     frame.emitted_before = self.emitted;
                     return;
                 }
             }
             self.loop_count -= 1;
+            const slot = frame.loop.slot;
+            if (frame.prev_had) {
+                self.locals[slot] = frame.prev_local;
+            } else {
+                self.local_mask &= ~local_bit(slot);
+            }
             self.stack.floor = frame.stack_floor;
             if (frame.loop.mode != .emit) {
                 const answer = if (short_circuit) predicate else !existential;
@@ -1256,6 +1473,49 @@ noinline fn Vm(comptime Word: type) type {
     };
 }
 
+pub fn dense_sequence_width(source: *const Sequence, dest: *const Sequence) ?u32 {
+    const elem = source.first.width;
+    const size = @as(u32, dest.len.width) + @as(u32, dest.capacity) * dest.first.width;
+    assert(source.len.width <= 64 and dest.len.width <= 64);
+    assert(elem <= 64 and dest.first.width <= 64);
+    if (size > 64 or source.stride != 0 or dest.stride != 0 or
+        elem != dest.first.width or source.first.int_base != dest.first.int_base or
+        source.first.max_code > dest.first.max_code or
+        dest.first.offset != @as(u32, dest.len.offset) + dest.len.width) return null;
+    return size;
+}
+
+inline fn dense_sequence_value(
+    comptime Word: type,
+    word: Word,
+    source: *const Sequence,
+    dest: *const Sequence,
+    len: u32,
+    appended: ?u64,
+) Bail!u64 {
+    const Ops = PackedOps(Word);
+    const elem = source.first.width;
+    const append = appended != null;
+    assert(len <= source.capacity);
+    if (!append and len == 0) return error.Bail;
+    const next_len = if (append) len + 1 else len - 1;
+    if (next_len > dest.capacity) return error.Bail;
+    const kept = if (append) len else next_len;
+    const source_bits = kept * elem;
+    assert(@as(u32, dest.len.width) + next_len * elem <= 64);
+    const start = @as(u32, source.first.offset) + if (appended == null) @as(u32, elem) else 0;
+    var raw = try dest.len.encode(next_len);
+    if (source_bits != 0) {
+        const payload = Ops.get_field(word, start, source_bits);
+        raw |= payload << @intCast(dest.len.width);
+    }
+    if (appended) |value_| {
+        const code = try dest.first.encode(value_);
+        if (elem != 0) raw |= code << @intCast(@as(u32, dest.len.width) + source_bits);
+    }
+    return raw;
+}
+
 fn local_bit(slot: u4) u16 {
     assert(slot < 16);
     const bit = @as(u16, 1) << slot;
@@ -1297,7 +1557,33 @@ pub fn validate_model(comptime Word: type, model: *const CompiledModel(Word)) Ba
         if (action.guard) |index| if (index >= model.action_masks.len) return error.Bail;
         _ = try pool_slice(BytecodeOp(Word), model.ops, action.ops);
     }
+    if (model.invariants_fast.len != 0 and model.invariants_fast.len != model.invariants.len) {
+        return error.Bail;
+    }
+    try validate_delta_rules(Word, model, mask);
     assert(padded % 4 == 0);
+}
+
+fn validate_delta_rules(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    mask: Word,
+) Bail!void {
+    const Ops = PackedOps(Word);
+    assert(model.total_bits < Ops.bits);
+    assert(Ops.eql(mask, Ops.low_mask(model.total_bits)));
+    for (model.delta_rules) |*delta| {
+        if (delta.updates.len == 0 and delta.guards.len == 0) return error.Bail;
+        _ = try pool_slice(RuleUpdate(Word), model.rule_updates, delta.updates);
+        _ = try pool_slice(FastPred(Word), model.rule_guards, delta.guards);
+        const rule = &delta.rule;
+        if (rule.action_id > std.math.maxInt(i32)) return error.Bail;
+        if (!Ops.eql(Ops.bit_and(rule.guard_mask, rule.guard_val), rule.guard_val)) {
+            return error.Bail;
+        }
+        const used = Ops.bit_or(rule.guard_mask, rule.write_set);
+        if (!Ops.eql(Ops.bit_and(mask, used), used)) return error.Bail;
+    }
 }
 
 pub fn eval_predicate(
@@ -1418,20 +1704,9 @@ fn eval_invariant(
     index: u32,
 ) Bail!bool {
     assert(index < model.invariants.len);
-    assert(model.invariant_patterns.len == 0 or index < model.invariant_patterns.len);
-    if (model.invariant_tables.len != 0) {
-        if (model.invariant_tables[index]) |table| {
-            const raw = PackedOps(Word).get_field(state, table.offset, table.width);
-            const bit = @as(u64, 1) << @as(u6, @truncate(raw));
-            return table.rejects[raw / 64] & bit == 0;
-        }
-    }
-    if (model.invariant_patterns.len != 0) {
-        if (model.invariant_patterns[index]) |range| {
-            const masks = try pool_slice(Word, model.pattern_masks, range);
-            const values = try pool_slice(Word, model.pattern_values, range);
-            return !matches_pattern(Word, state, masks, values);
-        }
+    assert(model.invariants_fast.len == 0 or index < model.invariants_fast.len);
+    if (model.invariants_fast.len != 0) {
+        if (model.invariants_fast[index]) |*fast| return fast.eval(model, state);
     }
     return eval_predicate(Word, model, state, model.invariants[index]);
 }
@@ -1549,6 +1824,15 @@ pub fn successors(
             });
         }
     }
+    for (model.delta_rules) |*delta| {
+        if (try delta_successor(Word, model, state, delta)) |next| {
+            try emit(context, Transition(Word){
+                .state = next,
+                .action_id = delta.rule.action_id,
+                .inv_mask = delta.rule.check_inv_mask,
+            });
+        }
+    }
     for (model.det_actions) |action| {
         if (action.guard) |i| {
             const Ops = PackedOps(Word);
@@ -1560,6 +1844,109 @@ pub fn successors(
     }
 }
 
+pub inline fn delta_successor(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    delta: *const DeltaRule(Word),
+) Bail!?Word {
+    const Ops = PackedOps(Word);
+    const rule = &delta.rule;
+    assert(!Ops.eql(state, Ops.empty));
+    assert(delta.updates.len > 0 or delta.guards.len > 0);
+    if (!Ops.eql(Ops.bit_and(state, rule.guard_mask), rule.guard_val)) return null;
+    for (model.rule_guards[delta.guards.start..][0..delta.guards.len]) |*guard| {
+        if (!try guard.eval(model, state)) return null;
+    }
+    var next = Ops.bit_or(Ops.bit_and(state, rule.write_keep), rule.write_set);
+    for (model.rule_updates[delta.updates.start..][0..delta.updates.len]) |*update| {
+        next = switch (update.*) {
+            .field => try update_field(Word, model, state, next, &update.field),
+            .sequence => try update_sequence(Word, model, state, next, &update.sequence),
+            .conditional => try update_conditional(Word, model, state, next, &update.conditional),
+        };
+    }
+    return next;
+}
+
+inline fn update_conditional(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    next: Word,
+    update: *const ConditionalWrite(Word),
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    assert(!Ops.eql(state, Ops.empty));
+    assert(!Ops.eql(next, Ops.empty));
+    const yes = try update.condition.eval(model, state);
+    const keep = if (yes) update.yes_keep else update.no_keep;
+    const set = if (yes) update.yes_set else update.no_set;
+    const retained = Ops.bit_and(next, Ops.bit_not(update.mask));
+    return Ops.bit_or(retained, Ops.bit_or(Ops.bit_and(state, keep), set));
+}
+
+inline fn update_field(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    next: Word,
+    update: *const FieldUpdate(Word),
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    const field = update.field;
+    assert(field.width > 0);
+    assert(field.max_code <= mask64(field.width));
+    const value = if (update.condition) |*test_|
+        (if (try test_.eval(model, state)) update.yes else update.no)
+    else
+        update.yes;
+    const raw: u64 = switch (value) {
+        .keep => return next,
+        .constant => |code| code,
+        .copy => |source| try field.encode(try source.decode(
+            Ops.get_field(state, source.offset, source.width),
+        )),
+        .delta => |delta| raw: {
+            const source = delta.source;
+            const before = Ops.get_field(state, source.offset, source.width);
+            const logical = @as(i64, @intCast(before)) + source.int_base.? + delta.step;
+            const code = logical - field.int_base.?;
+            if (code < 0 or code > field.max_code) return error.Bail;
+            break :raw @intCast(code);
+        },
+    };
+    return Ops.set_field(next, field.offset, field.width, raw);
+}
+
+inline fn update_sequence(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    next: Word,
+    update: *const SequenceUpdate,
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    const source = &model.sequences[update.write.from.layout];
+    const dest = &model.sequences[update.write.to];
+    assert(update.write.from.source == .current);
+    assert(model.trusted_domains);
+    const size = dense_sequence_width(source, dest) orelse unreachable;
+    const len: u32 = @intCast(Ops.get_field(state, source.len.offset, source.len.width));
+    const appended: ?u64 = switch (update.operation) {
+        .tail => null,
+        .append_constant => |code| code,
+        .append_head => |layout| head: {
+            const seq = &model.sequences[layout];
+            if (Ops.get_field(state, seq.len.offset, seq.len.width) == 0) return error.Bail;
+            const f = seq.first;
+            break :head try f.decode(Ops.get_field(state, f.offset, f.width));
+        },
+    };
+    const raw = try dense_sequence_value(Word, state, source, dest, len, appended);
+    return Ops.set_field(next, dest.len.offset, size, raw);
+}
+
 fn rule_simd(
     comptime Word: type,
     rules: *const BitRules(Word),
@@ -1567,31 +1954,51 @@ fn rule_simd(
     context: anytype,
     comptime emit: anytype,
 ) Bail!void {
-    const Vec = @Vector(4, Word);
-    const current: Vec = @splat(state);
     assert(Word == u32 or Word == u64);
-    assert(rules.guard_masks.len % 4 == 0);
-    assert(rules.len <= rules.guard_masks.len);
+    assert(rules.guard_masks.len % 4 == 0 and rules.len <= rules.guard_masks.len);
     var base: u32 = 0;
-    while (base < rules.len) : (base += 4) {
-        assert(base % 4 == 0);
-        assert(base + 3 < rules.guard_masks.len);
-        const masks: Vec = rules.guard_masks[base..][0..4].*;
-        const vals: Vec = rules.guard_vals[base..][0..4].*;
-        const enabled = (current & masks) == vals;
-        if (!@reduce(.Or, enabled)) continue;
-        const keeps: Vec = rules.write_keeps[base..][0..4].*;
-        const sets: Vec = rules.write_sets[base..][0..4].*;
-        const states = (current & keeps) | sets;
-        inline for (0..4) |lane| {
-            if (base + lane < rules.len and enabled[lane]) {
-                try emit(context, Transition(Word){
-                    .state = states[lane],
-                    .action_id = rules.action_ids[base + lane],
-                    .inv_mask = rules.inv_masks[base + lane],
-                });
-            }
+    if (Word == u32) {
+        while (base < rules.len and rules.guard_masks.len - base >= 8) : (base += 8) {
+            try rule_block(Word, 8, rules, state, base, context, emit);
         }
+    }
+    while (base < rules.len) : (base += 4) {
+        try rule_block(Word, 4, rules, state, base, context, emit);
+    }
+}
+
+inline fn rule_block(
+    comptime Word: type,
+    comptime lanes: u32,
+    rules: *const BitRules(Word),
+    state: Word,
+    base: u32,
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    const Vec = @Vector(lanes, Word);
+    const Mask = std.meta.Int(.unsigned, lanes);
+    assert(base < rules.len);
+    assert(base + lanes <= rules.guard_masks.len);
+    const current: Vec = @splat(state);
+    const masks: Vec = rules.guard_masks[base..][0..lanes].*;
+    const vals: Vec = rules.guard_vals[base..][0..lanes].*;
+    const enabled = (current & masks) == vals;
+    var active: Mask = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        active = @bitCast(enabled);
+    } else {
+        inline for (0..lanes) |lane| active |= @as(Mask, @intFromBool(enabled[lane])) << lane;
+    }
+    const count = rules.len - base;
+    if (count < lanes) active &= @intCast(mask64(count));
+    while (active != 0) : (active &= active - 1) {
+        const index = base + @ctz(active);
+        try emit(context, Transition(Word){
+            .state = (state & rules.write_keeps[index]) | rules.write_sets[index],
+            .action_id = rules.action_ids[index],
+            .inv_mask = rules.inv_masks[index],
+        });
     }
 }
 
@@ -1781,6 +2188,53 @@ test "nested all and any loops preserve the outer binding and short circuit" {
     try std.testing.expect(try eval_predicate(u32, &model, 0, .{ .len = 10 }));
     const empty = try eval_predicate(u32, &model, 0, .{ .start = 10, .len = 3 });
     try std.testing.expect(!empty);
+}
+
+test "explicit loop stores restore callers' other locals" {
+    const ops = [_]BytecodeOp(u32){
+        .{ .push = 7 },
+        .{ .store_local = 1 },
+        .{ .loop_idx = .{ .values = .{ .len = 2 }, .loop = .{
+            .mode = .all,
+            .slot = 0,
+            .end = 7,
+        } } },
+        .{ .push = 9 },
+        .{ .store_local = 1 },
+        .{ .push = 1 },
+        .loop_end,
+        .drop,
+        .{ .load_local = 1 },
+        .{ .push = 7 },
+        .eq,
+    };
+    const model: CompiledModel(u32) = .{ .total_bits = 1, .ops = &ops, .values = &.{ 1, 2 } };
+    try std.testing.expect(try eval_predicate(u32, &model, 0, .{ .len = ops.len }));
+}
+
+test "conditional delta preserves bounds and uses the source integer base" {
+    const f: Field = .{ .offset = 0, .width = 2, .max_code = 2, .int_base = -2 };
+    const delta: DeltaRule(u32) = .{
+        .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 3,
+            .write_set = 0,
+            .check_inv_mask = 0,
+            .action_id = 0,
+        },
+        .updates = .{ .len = 1 },
+    };
+    var update: RuleUpdate(u32) = .{ .field = .{
+        .field = f,
+        .condition = .{ .test_ = .{ .limit = .{ .field = f, .cutoff = 2, .lower = true } } },
+        .yes = .{ .delta = .{ .source = f, .step = 1 } },
+    } };
+    const model: CompiledModel(u32) = .{ .total_bits = 2, .rule_updates = (&update)[0..1] };
+    try std.testing.expectEqual(@as(?u32, 1), try delta_successor(u32, &model, 0, &delta));
+    try std.testing.expectEqual(@as(?u32, 2), try delta_successor(u32, &model, 2, &delta));
+    update.field.condition = null;
+    try std.testing.expectError(error.Bail, delta_successor(u32, &model, 2, &delta));
 }
 
 fn TestEmissions(comptime Word: type) type {

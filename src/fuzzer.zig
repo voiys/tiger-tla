@@ -1,0 +1,1605 @@
+//! Deterministic differential fuzzer for tiger-tla, in the style of TigerBeetle's VOPR.
+//!
+//! One case seed drives one PRNG that generates a bounded TLA+ module and its configuration from
+//! one of four families: small finite-domain specs, wide specs whose packed layout needs up to 511
+//! bits (past the 127 bits fasttlc packs), fairness/liveness specs, and adversarial specs with a
+//! known verdict (reachable invariant violations, certain deadlocks, CONSTRAINT traps and
+//! out-of-domain EXCEPT no-ops).
+//!
+//! Every case runs with `tier_mode = .compare_tiers` at 1 and 4 workers (the general and bitpack
+//! tiers must agree exactly) and with `.auto` at 1 worker (the bitpack tier with packed liveness
+//! when it accepts the model), each under a leak-checking allocator. With `--tlc`, sampled cases
+//! also run on Java TLC and must match its exit code, generated and distinct counts and depth.
+//!
+//! Case `i` of a run with `--seed S` uses the case seed `S + i`, so `--seed <case seed> --iters 1`
+//! replays one case. Nothing here recurses: generation and checking are straight-line loops.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const tiger_tla = @import("tiger_tla");
+const types = tiger_tla.types;
+const pipeline = tiger_tla.pipeline;
+
+const Allocator = std.mem.Allocator;
+const Random = std.Random;
+const Writer = std.Io.Writer;
+const CheckStatus = types.CheckStatus;
+
+const tla_capacity: usize = 96 * 1024;
+const cfg_capacity: usize = 1024;
+/// The bitpack tier packs at most 64 variables; the wide family stays a few below.
+const vars_max: u32 = 60;
+/// The bitpack layout must stay below 512 bits.
+const packed_bits_max: u32 = 511;
+/// The first width fasttlc cannot pack.
+const wide_bits_min: u32 = 128;
+/// Upper bounds on the estimated state space, so each case finishes in milliseconds.
+const states_small_max: u64 = 2000;
+const states_live_max: u64 = 300;
+const message_capacity: usize = 240;
+const tlc_output_max: usize = 64 << 20;
+const tlc_timeout_s: i64 = 600;
+const module_name = "FuzzSpec";
+const status_count = @typeInfo(CheckStatus).@"enum".fields.len;
+
+comptime {
+    assert(vars_max < 64);
+    assert(packed_bits_max < 512);
+    assert(wide_bits_min > 127);
+    assert(states_live_max < states_small_max);
+    assert(tla_capacity > @as(usize, vars_max) * vars_max * 8);
+}
+
+// ==================================================================== spec model
+
+pub const Family = enum(u8) {
+    small,
+    wide,
+    liveness,
+    negative,
+};
+
+const family_count = @typeInfo(Family).@"enum".fields.len;
+
+const Kind = enum(u8) {
+    boolean,
+    integer,
+    enumeration,
+    subset,
+    function,
+    sequence,
+};
+
+/// How a variable's own action changes it. `saturate` actions are monotone and stop, `cycle`
+/// actions may run forever, `except_noop` updates a function at keys outside its domain, and
+/// `budget` marks the wide family's step counter `v0` (which has no action of its own).
+const Mode = enum(u8) {
+    cycle,
+    saturate,
+    except_noop,
+    budget,
+};
+
+/// One state variable. Every kind has `lo < hi`: integers range over `lo..hi`, enumerations over
+/// `"e0".."e<hi>"`, functions map `1..len` into `lo..hi`, sequences hold at most `len` elements of
+/// `lo..hi`, and subsets are subsets of `1..len` (booleans and subsets keep `lo = 0, hi = 1`).
+const Var = struct {
+    kind: Kind,
+    mode: Mode = .cycle,
+    lo: i32 = 0,
+    hi: i32 = 1,
+    len: u8 = 0,
+
+    fn values(v: Var) u64 {
+        assert(v.lo < v.hi);
+        assert(@as(i64, v.hi) - v.lo < 1 << 16);
+        return @intCast(@as(i64, v.hi) - v.lo + 1);
+    }
+
+    /// The bits the bitpack layout gives the variable once TypeOK pins its domain.
+    fn bits(v: Var) u32 {
+        assert(v.lo < v.hi);
+        assert(v.kind == .boolean or v.kind == .integer or v.kind == .enumeration or v.len >= 1);
+        const code = bit_width(v.values() - 1);
+        return switch (v.kind) {
+            .boolean, .integer, .enumeration => code,
+            .subset => v.len,
+            .function => code * v.len,
+            .sequence => code * v.len + bit_width(v.len),
+        };
+    }
+
+    /// An upper bound on the values the variable can take (saturating).
+    fn states(v: Var) u64 {
+        assert(v.lo < v.hi);
+        assert(v.len <= 64);
+        const n = v.values();
+        return switch (v.kind) {
+            .boolean, .integer, .enumeration => n,
+            .subset => power(2, v.len),
+            .function => power(n, v.len),
+            .sequence => sequences(n, v.len),
+        };
+    }
+
+    /// An upper bound on the successors the variable's action has from one state.
+    fn branching(v: Var) u64 {
+        assert(v.lo < v.hi);
+        assert(v.mode != .budget);
+        const n = v.values();
+        return switch (v.kind) {
+            .boolean => 1,
+            .integer => 2,
+            .enumeration => n - 1,
+            .subset => @as(u64, 1) << @intCast(@min(v.len, 6)),
+            .function => v.len,
+            .sequence => n + 1,
+        };
+    }
+};
+
+fn bit_width(max_code: u64) u32 {
+    const width: u32 = 64 - @as(u32, @clz(max_code));
+    assert(width <= 64);
+    assert(width == 0 or (max_code >> @intCast(width - 1)) == 1);
+    return width;
+}
+
+fn power(base: u64, exponent: u32) u64 {
+    assert(base >= 1);
+    assert(exponent <= 64);
+    var result: u64 = 1;
+    for (0..exponent) |_| result *|= base;
+    return result;
+}
+
+/// The number of sequences of length `0..len` over `n` values (saturating).
+fn sequences(n: u64, len: u32) u64 {
+    assert(n >= 1);
+    assert(len <= 64);
+    var total: u64 = 0;
+    var term: u64 = 1;
+    for (0..len + 1) |_| {
+        total +|= term;
+        term *|= n;
+    }
+    return total;
+}
+
+const InvShape = enum(u8) { none, random, reach, domain };
+const ConsShape = enum(u8) { none, random, trap };
+const Deadlock = enum(u8) { default, on, off };
+const Twist = enum(u8) { deadlock, no_deadlock, reach, trap, except_noop };
+
+/// Everything about a case that is decided before any text is written.
+const Plan = struct {
+    family: Family,
+    vars: [vars_max]Var = undefined,
+    count: u32 = 0,
+    /// When positive, `v0` is a step counter: every action needs `v0 < budget` and bumps it.
+    budget: i32 = 0,
+    halt: bool = false,
+    live: bool = false,
+    inv: InvShape = .none,
+    cons: ConsShape = .none,
+    /// The variable `.reach`, `.trap` and `.domain` talk about.
+    target: u32 = 0,
+    deadlock: Deadlock = .default,
+    expect: ?CheckStatus = null,
+
+    fn push(plan: *Plan, v: Var) void {
+        assert(plan.count < vars_max);
+        assert(v.lo < v.hi);
+        plan.vars[plan.count] = v;
+        plan.count += 1;
+    }
+
+    fn slice(plan: *const Plan) []const Var {
+        assert(plan.count <= vars_max);
+        assert(plan.budget == 0 or plan.vars[0].mode == .budget);
+        return plan.vars[0..plan.count];
+    }
+
+    fn bits(plan: *const Plan) u32 {
+        var total: u32 = 0;
+        for (plan.slice()) |v| total += v.bits();
+        assert(total >= plan.count);
+        assert(plan.count > 0 or total == 0);
+        return total;
+    }
+
+    fn states(plan: *const Plan) u64 {
+        var total: u64 = 1;
+        for (plan.slice()) |v| total *|= v.states();
+        assert(total >= 1);
+        assert(plan.count > 0 or total == 1);
+        return total;
+    }
+
+    /// The first variable with an action of its own (the budget counter has none).
+    fn first_action(plan: *const Plan) u32 {
+        const first: u32 = if (plan.budget > 0) 1 else 0;
+        assert(first < plan.count);
+        assert(first == 0 or plan.vars[0].mode == .budget);
+        return first;
+    }
+};
+
+// ==================================================================== planning
+
+fn small_var(rng: Random) Var {
+    const kind = rng.enumValue(Kind);
+    const lo = rng.intRangeAtMost(i32, -2, 1);
+    const len = rng.intRangeAtMost(u8, 1, 3);
+    const v: Var = switch (kind) {
+        .boolean => .{ .kind = .boolean },
+        .integer => .{ .kind = .integer, .lo = lo, .hi = lo + rng.intRangeAtMost(i32, 1, 5) },
+        .enumeration => .{ .kind = .enumeration, .hi = rng.intRangeAtMost(i32, 1, 3) },
+        .subset => .{ .kind = .subset, .len = len },
+        .function => .{
+            .kind = .function,
+            .lo = @min(lo, 0),
+            .hi = rng.intRangeAtMost(i32, 1, 2),
+            .len = len,
+        },
+        .sequence => .{ .kind = .sequence, .hi = rng.intRangeAtMost(i32, 1, 2), .len = len },
+    };
+    assert(v.kind == kind);
+    assert(v.states() <= 1 << 12);
+    return v;
+}
+
+/// Adds up to `wanted` random small variables while the state bound stays within `states_max`.
+fn plan_vars(rng: Random, plan: *Plan, wanted: u32, states_max: u64) void {
+    assert(wanted >= 1 and wanted <= 8);
+    assert(states_max >= 2);
+    var attempts: u32 = 0;
+    while (plan.count < wanted and attempts < 64) : (attempts += 1) {
+        var v = small_var(rng);
+        v.mode = if (rng.uintLessThan(u8, 4) == 0) .saturate else .cycle;
+        if (plan.states() *| v.states() > states_max) continue;
+        plan.push(v);
+    }
+    if (plan.count == 0) plan.push(.{ .kind = .boolean });
+    assert(plan.count >= 1);
+    assert(plan.states() <= states_max);
+}
+
+fn plan_small(rng: Random, plan: *Plan) void {
+    assert(plan.count == 0);
+    plan_vars(rng, plan, rng.intRangeAtMost(u32, 1, 6), states_small_max);
+    plan.halt = rng.uintLessThan(u8, 3) == 0;
+    plan.inv = if (rng.boolean()) .random else .none;
+    plan.cons = if (rng.uintLessThan(u8, 4) == 0) .random else .none;
+    plan.deadlock = rng.enumValue(Deadlock);
+    assert(!plan.live);
+    assert(plan.bits() < wide_bits_min);
+}
+
+fn plan_liveness(rng: Random, plan: *Plan) void {
+    assert(plan.count == 0);
+    plan_vars(rng, plan, rng.intRangeAtMost(u32, 1, 3), states_live_max);
+    plan.live = true;
+    plan.halt = rng.uintLessThan(u8, 3) == 0;
+    plan.deadlock = if (rng.uintLessThan(u8, 4) == 0) .default else .off;
+    plan.inv = if (rng.uintLessThan(u8, 4) == 0) .random else .none;
+    assert(plan.budget == 0);
+    assert(plan.states() <= states_live_max);
+}
+
+/// Adversarial specs: most have a verdict `derive_expect` knows before any engine runs.
+fn plan_negative(rng: Random, plan: *Plan) void {
+    assert(plan.count == 0);
+    const twist = rng.enumValue(Twist);
+    plan_vars(rng, plan, rng.intRangeAtMost(u32, 1, 4), states_small_max / 32);
+    switch (twist) {
+        .deadlock, .no_deadlock => {
+            for (plan.vars[0..plan.count]) |*v| v.mode = .saturate;
+            const on: Deadlock = if (rng.boolean()) .default else .on;
+            plan.deadlock = if (twist == .deadlock) on else .off;
+        },
+        .reach, .trap => {
+            const lo = rng.intRangeAtMost(i32, -3, 1);
+            const hi = lo + rng.intRangeAtMost(i32, 2, 6);
+            plan.target = plan.count;
+            plan.push(.{ .kind = .integer, .mode = .saturate, .lo = lo, .hi = hi });
+            plan.inv = .reach;
+            plan.cons = if (twist == .trap) .trap else .none;
+            plan.deadlock = rng.enumValue(Deadlock);
+        },
+        .except_noop => {
+            const len = rng.intRangeAtMost(u8, 1, 3);
+            plan.target = plan.count;
+            plan.push(.{ .kind = .function, .mode = .except_noop, .hi = 2, .len = len });
+            plan.inv = .domain;
+            plan.deadlock = rng.enumValue(Deadlock);
+        },
+    }
+    assert(plan.count >= 1);
+    assert(plan.states() <= states_small_max);
+}
+
+/// Wide specs: a step budget `v0`, one wide function and many scalars, sized to a bit band.
+fn plan_wide(rng: Random, plan: *Plan) void {
+    assert(plan.count == 0);
+    const target: u32 = switch (rng.uintLessThan(u8, 4)) {
+        0 => rng.intRangeAtMost(u32, 96, 127),
+        1 => rng.intRangeAtMost(u32, 128, 255),
+        2 => rng.intRangeAtMost(u32, 256, 383),
+        else => rng.intRangeAtMost(u32, 384, packed_bits_max),
+    };
+    plan.push(.{ .kind = .integer, .mode = .budget, .hi = 3 });
+    const code_bits = rng.intRangeAtMost(u5, 1, 3);
+    const keys_room: u32 = (target - plan.bits()) / code_bits;
+    const keys: u8 = @intCast(@min(rng.intRangeAtMost(u32, 8, 40), keys_room));
+    const mode: Mode = if (rng.boolean()) .cycle else .saturate;
+    const hi: i32 = (@as(i32, 1) << code_bits) - 1;
+    plan.push(.{ .kind = .function, .mode = mode, .hi = hi, .len = keys });
+    plan_wide_scalars(rng, plan, target);
+    plan.budget = wide_budget(plan);
+    plan.halt = rng.boolean();
+    plan.deadlock = rng.enumValue(Deadlock);
+    plan.inv = if (rng.uintLessThan(u8, 4) == 0) .random else .none;
+    assert(plan.bits() <= target);
+    assert(plan.budget >= 1 and plan.budget <= plan.vars[0].hi);
+}
+
+fn plan_wide_scalars(rng: Random, plan: *Plan, target: u32) void {
+    assert(target <= packed_bits_max);
+    assert(plan.bits() <= target);
+    var used = plan.bits();
+    var attempts: u32 = 0;
+    while (used < target and plan.count < vars_max and attempts < 512) : (attempts += 1) {
+        const slots = vars_max - plan.count;
+        const need = std.math.divCeil(u32, target - used, slots) catch unreachable;
+        const v = wide_scalar(rng, target - used, need);
+        if (used + v.bits() > target) continue;
+        plan.push(v);
+        used += v.bits();
+    }
+    assert(used == plan.bits());
+    assert(used <= target);
+}
+
+/// A scalar of at most `room` bits; at least `need` bits when the variable slots run short.
+fn wide_scalar(rng: Random, room: u32, need: u32) Var {
+    assert(room >= 1);
+    assert(need >= 1);
+    const width: u5 = @intCast(@min(room, 8));
+    const mode: Mode = if (rng.boolean()) .cycle else .saturate;
+    if (need > 1) {
+        const w = rng.intRangeAtMost(u5, @intCast(@min(need, width)), width);
+        return .{ .kind = .integer, .mode = mode, .hi = (@as(i32, 1) << w) - 1 };
+    }
+    const w = rng.intRangeAtMost(u5, 1, width);
+    const lo: i32 = if (rng.boolean()) -(@as(i32, 1) << (w - 1)) else 0;
+    const count = @min(@as(i32, 1) << w, 6);
+    const v: Var = switch (rng.uintLessThan(u8, 4)) {
+        0 => .{ .kind = .boolean, .mode = mode },
+        1 => .{ .kind = .integer, .mode = mode, .lo = lo, .hi = lo + (@as(i32, 1) << w) - 1 },
+        2 => .{ .kind = .enumeration, .mode = mode, .hi = @max(count - 1, 1) },
+        else => .{ .kind = .subset, .mode = mode, .len = @min(w, 4) },
+    };
+    assert(v.lo < v.hi);
+    assert(v.bits() <= width);
+    return v;
+}
+
+/// The largest budget (1..3) whose estimated state count stays within `states_small_max`.
+fn wide_budget(plan: *const Plan) i32 {
+    assert(plan.count >= 2);
+    var choices: u64 = 0;
+    for (plan.slice()[1..]) |v| choices += v.branching();
+    assert(choices >= 1);
+    var budget: i32 = 3;
+    while (budget > 1 and budget_states(choices, @intCast(budget)) > states_small_max) {
+        budget -= 1;
+    }
+    assert(budget >= 1 and budget <= 3);
+    return budget;
+}
+
+/// Roughly the multisets of at most `steps` choices among `choices`: sum of c^s / s!.
+fn budget_states(choices: u64, steps: u32) u64 {
+    assert(choices >= 1);
+    assert(steps >= 1 and steps <= 3);
+    var total: u64 = 1;
+    var term: u64 = 1;
+    var s: u64 = 1;
+    while (s <= steps) : (s += 1) {
+        term = (term *| choices) / s;
+        total +|= term;
+    }
+    return total;
+}
+
+fn all_saturate(plan: *const Plan) bool {
+    assert(plan.count >= 1);
+    assert(plan.count <= vars_max);
+    for (plan.slice()) |v| {
+        if (v.mode != .saturate and v.mode != .budget) return false;
+    }
+    return true;
+}
+
+/// The verdict a case must reach, when the generator knows it.
+fn derive_expect(plan: *const Plan) ?CheckStatus {
+    assert(plan.count >= 1);
+    assert(plan.inv != .reach or plan.vars[plan.target].mode == .saturate);
+    // The target counts up by one from `lo` until `hi`, which `Inv` forbids; a deadlock needs
+    // the target at `hi`, so the violating state is generated first. A `.trap` CONSTRAINT
+    // rejects that state, but TLC checks invariants before the constraint.
+    if (plan.inv == .reach) return .invariant;
+    if (plan.live or plan.inv == .random) return null;
+    // TypeOK and `.domain` hold on every reachable state.
+    if (plan.deadlock == .off or plan.halt) return .ok;
+    if (plan.cons != .none) return null;
+    // Saturating actions all stop, and budgeted actions stop once `v0` reaches the budget.
+    if (plan.budget > 0 or all_saturate(plan)) return .deadlock;
+    return null;
+}
+
+// ==================================================================== generation
+
+pub const Buffers = struct {
+    tla: [tla_capacity]u8,
+    cfg: [cfg_capacity]u8,
+};
+
+pub const Case = struct {
+    seed: u64,
+    family: Family,
+    /// The packed layout the bitpack tier infers from TypeOK.
+    bits: u32,
+    vars: u32,
+    expect: ?CheckStatus,
+    tla: []const u8,
+    cfg: []const u8,
+};
+
+fn pick_family(rng: Random) Family {
+    const roll = rng.uintLessThan(u8, 20);
+    const family: Family = if (roll < 7) .small else if (roll < 13) .wide else if (roll < 17)
+        .liveness
+    else
+        .negative;
+    assert(roll < 20);
+    assert(@intFromEnum(family) < family_count);
+    return family;
+}
+
+/// Generates the case for `seed`; `family_opt` overrides the family the seed would pick.
+pub fn generate(bufs: *Buffers, seed: u64, family_opt: ?Family) Writer.Error!Case {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const picked = pick_family(rng);
+    var plan: Plan = .{ .family = family_opt orelse picked };
+    switch (plan.family) {
+        .small => plan_small(rng, &plan),
+        .wide => plan_wide(rng, &plan),
+        .liveness => plan_liveness(rng, &plan),
+        .negative => plan_negative(rng, &plan),
+    }
+    plan.expect = derive_expect(&plan);
+    var tla: Writer = .fixed(&bufs.tla);
+    try write_module(&tla, rng, &plan);
+    var cfg: Writer = .fixed(&bufs.cfg);
+    try write_cfg(&cfg, &plan);
+    assert(tla.end > 0 and cfg.end > 0);
+    assert(plan.bits() <= packed_bits_max);
+    return .{
+        .seed = seed,
+        .family = plan.family,
+        .bits = plan.bits(),
+        .vars = plan.count,
+        .expect = plan.expect,
+        .tla = tla.buffered(),
+        .cfg = cfg.buffered(),
+    };
+}
+
+/// An integer as TLA+ needs it inside an expression: negatives in parentheses.
+const Int = struct {
+    x: i64,
+
+    pub fn format(self: Int, w: *Writer) Writer.Error!void {
+        assert(self.x >= std.math.minInt(i32));
+        assert(self.x <= std.math.maxInt(i32));
+        if (self.x < 0) return w.print("({d})", .{self.x});
+        return w.print("{d}", .{self.x});
+    }
+};
+
+fn int(x: i64) Int {
+    assert(x >= std.math.minInt(i32));
+    assert(x <= std.math.maxInt(i32));
+    return .{ .x = x };
+}
+
+fn write_module(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
+    assert(plan.count >= 1);
+    assert(plan.count <= vars_max);
+    try w.print("---- MODULE {s} ----\nEXTENDS Integers, Sequences, FiniteSets\n\n", .{
+        module_name,
+    });
+    try write_var_list(w, plan, "VARIABLES ", "\n");
+    try write_var_list(w, plan, "vars == <<", ">>\n\n");
+    try write_typeok(w, plan);
+    try write_init(w, rng, plan);
+    try write_actions(w, rng, plan);
+    try write_next(w, plan);
+    if (plan.live) try write_spec(w, rng, plan);
+    try write_inv(w, rng, plan);
+    try write_cons(w, rng, plan);
+    if (plan.live) try write_prop(w, rng, plan);
+    try w.writeAll("====\n");
+}
+
+fn write_var_list(w: *Writer, plan: *const Plan, head: []const u8, tail: []const u8) !void {
+    assert(plan.count >= 1);
+    assert(head.len > 0 and tail.len > 0);
+    try w.writeAll(head);
+    for (0..plan.count) |i| {
+        if (i > 0) try w.writeAll(if (i % 16 == 0) ",\n    " else ", ");
+        try w.print("v{d}", .{i});
+    }
+    try w.writeAll(tail);
+}
+
+fn write_enum_set(w: *Writer, v: Var) Writer.Error!void {
+    assert(v.kind == .enumeration);
+    assert(v.lo == 0 and v.hi >= 1);
+    try w.writeAll("{");
+    var e: i32 = 0;
+    while (e <= v.hi) : (e += 1) {
+        if (e > 0) try w.writeAll(", ");
+        try w.print("\"e{d}\"", .{e});
+    }
+    try w.writeAll("}");
+}
+
+fn write_domain(w: *Writer, v: Var, i: usize) Writer.Error!void {
+    assert(v.lo < v.hi);
+    assert(i < vars_max);
+    const lo = int(v.lo);
+    const hi = int(v.hi);
+    switch (v.kind) {
+        .boolean => try w.print("v{d} \\in BOOLEAN", .{i}),
+        .integer => try w.print("v{d} \\in {f}..{f}", .{ i, lo, hi }),
+        .enumeration => {
+            try w.print("v{d} \\in ", .{i});
+            try write_enum_set(w, v);
+        },
+        .subset => try w.print("v{d} \\subseteq 1..{d}", .{ i, v.len }),
+        .function => try w.print("v{d} \\in [1..{d} -> {f}..{f}]", .{ i, v.len, lo, hi }),
+        .sequence => try w.print("v{d} \\in Seq({f}..{f}) /\\ Len(v{d}) <= {d}", .{
+            i, lo, hi, i, v.len,
+        }),
+    }
+}
+
+fn write_typeok(w: *Writer, plan: *const Plan) Writer.Error!void {
+    assert(plan.count >= 1);
+    assert(plan.bits() <= packed_bits_max);
+    try w.writeAll("TypeOK ==\n");
+    for (plan.slice(), 0..) |v, i| {
+        try w.writeAll("    /\\ ");
+        try write_domain(w, v, i);
+        try w.writeAll("\n");
+    }
+    try w.writeAll("\n");
+}
+
+/// `spread` allows several initial values; wide specs keep one initial state, since a few dozen
+/// two-valued variables would otherwise multiply into billions of initial states.
+fn write_init_value(w: *Writer, rng: Random, v: Var, i: usize, spread: bool) Writer.Error!void {
+    assert(v.lo < v.hi);
+    assert(i < vars_max);
+    const cycle = v.mode == .cycle;
+    const many = cycle and spread;
+    switch (v.kind) {
+        .boolean => if (many and rng.boolean()) {
+            try w.print("v{d} \\in BOOLEAN", .{i});
+        } else {
+            try w.print("v{d} = FALSE", .{i});
+        },
+        .integer => if (many and rng.boolean()) {
+            try w.print("v{d} \\in {f}..{f}", .{ i, int(v.lo), int(v.lo + 1) });
+        } else if (cycle) {
+            try w.print("v{d} = {f}", .{ i, int(rng.intRangeAtMost(i32, v.lo, v.hi)) });
+        } else {
+            try w.print("v{d} = {f}", .{ i, int(v.lo) });
+        },
+        .enumeration => try w.print("v{d} = \"e0\"", .{i}),
+        .subset => try w.print("v{d} = {{}}", .{i}),
+        .function => try w.print("v{d} = [k \\in 1..{d} |-> {f}]", .{ i, v.len, int(v.lo) }),
+        .sequence => try w.print("v{d} = <<>>", .{i}),
+    }
+}
+
+fn write_init(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
+    assert(plan.count >= 1);
+    assert(plan.budget == 0 or plan.vars[0].mode == .budget);
+    try w.writeAll("Init ==\n");
+    for (plan.slice(), 0..) |v, i| {
+        try w.writeAll("    /\\ ");
+        try write_init_value(w, rng, v, i, plan.budget == 0);
+        try w.writeAll("\n");
+    }
+    try w.writeAll("\n");
+}
+
+fn write_actions(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
+    assert(plan.count >= 1);
+    assert(plan.budget >= 0);
+    var i = plan.first_action();
+    while (i < plan.count) : (i += 1) {
+        try w.print("A{d} ==\n", .{i});
+        if (plan.budget > 0) try w.print("    /\\ v0 < {d} /\\ v0' = v0 + 1\n", .{plan.budget});
+        try w.writeAll("    /\\ ");
+        try write_step(w, rng, plan.vars[i], i, plan.budget > 0);
+        try w.writeAll("\n");
+        try write_unchanged(w, plan, i);
+        try w.writeAll("\n");
+    }
+}
+
+fn write_unchanged(w: *Writer, plan: *const Plan, skip: u32) Writer.Error!void {
+    assert(skip < plan.count);
+    assert(plan.budget == 0 or skip > 0);
+    const first = plan.first_action();
+    if (plan.count - first <= 1) return;
+    try w.writeAll("    /\\ UNCHANGED <<");
+    var written: u32 = 0;
+    var i = first;
+    while (i < plan.count) : (i += 1) {
+        if (i == skip) continue;
+        if (written > 0) try w.writeAll(if (written % 16 == 0) ",\n        " else ", ");
+        try w.print("v{d}", .{i});
+        written += 1;
+    }
+    try w.writeAll(">>\n");
+}
+
+fn write_next(w: *Writer, plan: *const Plan) Writer.Error!void {
+    assert(plan.count >= 1);
+    assert(plan.first_action() < plan.count);
+    if (plan.halt) try w.writeAll("Halt == UNCHANGED vars\n\n");
+    try w.writeAll("Next ==\n");
+    var i = plan.first_action();
+    while (i < plan.count) : (i += 1) try w.print("    \\/ A{d}\n", .{i});
+    if (plan.halt) try w.writeAll("    \\/ Halt\n");
+    try w.writeAll("\n");
+}
+
+fn write_spec(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
+    assert(plan.live);
+    assert(plan.budget == 0);
+    try w.writeAll("Spec ==\n    /\\ Init\n    /\\ [][Next]_vars\n");
+    var i = plan.first_action();
+    while (i < plan.count) : (i += 1) {
+        switch (rng.uintLessThan(u8, 5)) {
+            0, 1 => try w.print("    /\\ WF_vars(A{d})\n", .{i}),
+            2 => try w.print("    /\\ SF_vars(A{d})\n", .{i}),
+            else => {},
+        }
+    }
+    if (rng.uintLessThan(u8, 4) == 0) try w.writeAll("    /\\ WF_vars(Next)\n");
+    try w.writeAll("\n");
+}
+
+fn write_inv(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
+    assert(plan.target < plan.count);
+    assert(plan.inv != .domain or plan.vars[plan.target].kind == .function);
+    const t = plan.vars[plan.target];
+    switch (plan.inv) {
+        .none => return,
+        .random => {
+            try w.writeAll("Inv == ");
+            try write_pred(w, rng, plan, false);
+        },
+        .reach => try w.print("Inv == v{d} < {f}", .{ plan.target, int(t.hi) }),
+        .domain => try w.print("Inv == DOMAIN v{d} = 1..{d}", .{ plan.target, t.len }),
+    }
+    try w.writeAll("\n\n");
+}
+
+fn write_cons(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
+    assert(plan.target < plan.count);
+    assert(plan.cons != .trap or plan.inv == .reach);
+    switch (plan.cons) {
+        .none => return,
+        .random => {
+            try w.writeAll("Cons == ");
+            try write_pred(w, rng, plan, false);
+        },
+        .trap => try w.print("Cons == v{d} < {f}", .{
+            plan.target,
+            int(plan.vars[plan.target].hi),
+        }),
+    }
+    try w.writeAll("\n\n");
+}
+
+fn write_prop(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
+    assert(plan.live);
+    assert(plan.count >= 1);
+    try w.writeAll("Prop == ");
+    switch (rng.uintLessThan(u8, 5)) {
+        0 => try w.writeAll("<>"),
+        1 => try w.writeAll("[]<>"),
+        2 => {
+            try write_pred(w, rng, plan, true);
+            try w.writeAll(" ~> ");
+        },
+        3 => try w.writeAll("<>[]"),
+        else => {
+            try w.writeAll("[](");
+            try write_pred(w, rng, plan, true);
+            try w.writeAll(" => <>");
+            try write_pred(w, rng, plan, true);
+            return w.writeAll(")\n\n");
+        },
+    }
+    try write_pred(w, rng, plan, true);
+    try w.writeAll("\n\n");
+}
+
+// ==================================================================== actions and predicates
+
+/// `packable` keeps to forms the bitpack tier compiles (the wide family must reach it); otherwise
+/// some steps use forms only the general tier runs (`\E k \in DOMAIN f`, `\o`, inline `\/`).
+fn write_step(w: *Writer, rng: Random, v: Var, i: u32, packable: bool) Writer.Error!void {
+    assert(v.lo < v.hi);
+    assert(v.mode != .budget);
+    // Both random draws happen on every path, so the stream does not depend on `packable`.
+    const general_only = rng.uintLessThan(u8, 4) == 0 and !packable;
+    switch (v.kind) {
+        .boolean => try step_boolean(w, rng, v, i),
+        .integer => try step_integer(w, rng, v, i),
+        .enumeration => try step_enum(w, rng, v, i),
+        .subset => try step_subset(w, rng, v, i),
+        .function => try step_function(w, rng, v, i, general_only),
+        .sequence => try step_sequence(w, rng, v, i, general_only),
+    }
+}
+
+fn step_boolean(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
+    assert(v.kind == .boolean);
+    assert(v.lo == 0 and v.hi == 1);
+    if (v.mode == .saturate) return w.print("~v{d} /\\ v{d}' = TRUE", .{ i, i });
+    if (rng.boolean()) return w.print("v{d}' = ~v{d}", .{ i, i });
+    return w.print("v{d}' = IF v{d} THEN FALSE ELSE TRUE", .{ i, i });
+}
+
+fn step_integer(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
+    assert(v.kind == .integer);
+    assert(v.lo < v.hi);
+    const lo = int(v.lo);
+    const hi = int(v.hi);
+    if (v.mode == .saturate) return w.print("v{d} < {f} /\\ v{d}' = v{d} + 1", .{ i, hi, i, i });
+    switch (rng.uintLessThan(u8, 3)) {
+        0 => try w.print("v{d}' = IF v{d} = {f} THEN {f} ELSE v{d} + 1", .{ i, i, hi, lo, i }),
+        1 => try w.print("LET n == v{d} + {d} IN n <= {f} /\\ v{d}' = n", .{
+            i, rng.intRangeAtMost(u8, 1, 2), hi, i,
+        }),
+        else => try w.print("\\E d \\in {{-1, 1}} : v{d} + d \\in {f}..{f} /\\ v{d}' = v{d} + d", .{
+            i, lo, hi, i, i,
+        }),
+    }
+}
+
+fn step_enum(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
+    assert(v.kind == .enumeration);
+    assert(v.lo == 0 and v.hi >= 1);
+    if (v.mode == .saturate) return w.print("v{d} = \"e0\" /\\ v{d}' = \"e1\"", .{ i, i });
+    if (rng.boolean()) {
+        try w.writeAll("\\E e \\in ");
+        try write_enum_set(w, v);
+        return w.print(" : e /= v{d} /\\ v{d}' = e", .{ i, i });
+    }
+    return w.print("v{d}' = IF v{d} = \"e{d}\" THEN \"e0\" ELSE \"e{d}\"", .{ i, i, v.hi, v.hi });
+}
+
+fn step_subset(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
+    assert(v.kind == .subset);
+    assert(v.len >= 1);
+    if (v.mode == .saturate) return w.print(
+        "\\E k \\in 1..{d} : k \\notin v{d} /\\ v{d}' = v{d} \\cup {{k}}",
+        .{ v.len, i, i, i },
+    );
+    if (rng.boolean()) return w.print(
+        "\\E k \\in 1..{d} : v{d}' = IF k \\in v{d} THEN v{d} \\ {{k}} ELSE v{d} \\cup {{k}}",
+        .{ v.len, i, i, i, i },
+    );
+    return w.print(
+        "\\E s \\in SUBSET (1..{d}) : s /= v{d} /\\ Cardinality(s) <= 1 + Cardinality(v{d})" ++
+            " /\\ v{d}' = s",
+        .{ v.len, i, i, i },
+    );
+}
+
+fn step_function(w: *Writer, rng: Random, v: Var, i: u32, general: bool) Writer.Error!void {
+    assert(v.kind == .function);
+    assert(v.len >= 1);
+    const lo = int(v.lo);
+    const hi = int(v.hi);
+    switch (v.mode) {
+        .saturate => if (general) {
+            try w.print(
+                "\\E k \\in DOMAIN v{d} : v{d}[k] < {f} /\\ v{d}' = [v{d} EXCEPT ![k] = @ + 1]",
+                .{ i, i, hi, i, i },
+            );
+        } else {
+            try w.print(
+                "\\E k \\in 1..{d} : v{d}[k] < {f} /\\ v{d}' = [v{d} EXCEPT ![k] = @ + 1]",
+                .{ v.len, i, hi, i, i },
+            );
+        },
+        .except_noop => if (rng.boolean()) {
+            try w.print("v{d}' = [v{d} EXCEPT ![{d}] = @ + 1]", .{ i, i, v.len + 2 });
+        } else {
+            try w.print(
+                "v{d}' = [v{d} EXCEPT ![0] = {f}, ![1] = IF @ = {f} THEN {f} ELSE @ + 1]",
+                .{ i, i, hi, hi, lo },
+            );
+        },
+        else => try w.print(
+            "\\E k \\in 1..{d} : v{d}' = [v{d} EXCEPT ![k] = IF @ = {f} THEN {f} ELSE @ + 1]",
+            .{ v.len, i, i, hi, lo },
+        ),
+    }
+}
+
+fn step_sequence(w: *Writer, rng: Random, v: Var, i: u32, general: bool) Writer.Error!void {
+    assert(v.kind == .sequence);
+    assert(v.len >= 1);
+    const lo = int(v.lo);
+    const hi = int(v.hi);
+    if (v.mode == .saturate) return w.print("Len(v{d}) < {d} /\\ v{d}' = Append(v{d}, {f})", .{
+        i, v.len, i, i, lo,
+    });
+    if (!general) return w.print(
+        "Len(v{d}) < {d} /\\ \\E x \\in {f}..{f} : v{d}' = Append(v{d}, x)",
+        .{ i, v.len, lo, hi, i, i },
+    );
+    if (rng.boolean()) return w.print(
+        "(Len(v{d}) < {d} /\\ \\E x \\in {f}..{f} : v{d}' = Append(v{d}, x))" ++
+            " \\/ (Len(v{d}) > 0 /\\ v{d}' = Tail(v{d}))",
+        .{ i, v.len, lo, hi, i, i, i, i, i },
+    );
+    return w.print(
+        "(Len(v{d}) > 0 /\\ v{d}' = [v{d} EXCEPT ![Len(v{d})] = IF @ = {f} THEN {f} ELSE @ + 1])" ++
+            " \\/ (Len(v{d}) < {d} /\\ v{d}' = v{d} \\o <<{f}>>)",
+        .{ i, i, i, i, hi, lo, i, v.len, i, i, lo },
+    );
+}
+
+/// A random parenthesized state predicate over one or two variables. Without `bare` it is never
+/// a lone atom, so invariants and constraints usually hold on the initial states.
+fn write_pred(w: *Writer, rng: Random, plan: *const Plan, bare: bool) Writer.Error!void {
+    assert(plan.count >= 1);
+    assert(plan.count <= vars_max);
+    const a = rng.uintLessThan(u32, plan.count);
+    const b = rng.uintLessThan(u32, plan.count);
+    const shape = rng.uintLessThan(u8, 5);
+    if (shape == 0 and bare) return write_atom(w, rng, plan, a);
+    if (shape == 0) return write_pred_implies(w, rng, plan, a, b);
+    const parts = [4][3][]const u8{
+        .{ "~(", " /\\ ", ")" },
+        .{ "(", " => ", ")" },
+        .{ "(IF ", " THEN ", " ELSE " },
+        .{ "(LET p == ", " IN p \\/ ", ")" },
+    };
+    const part = parts[shape - 1];
+    try w.writeAll(part[0]);
+    try write_atom(w, rng, plan, a);
+    try w.writeAll(part[1]);
+    try write_atom(w, rng, plan, b);
+    try w.writeAll(part[2]);
+    if (shape == 3) {
+        try w.writeAll("~");
+        try write_atom(w, rng, plan, a);
+        try w.writeAll(")");
+    }
+}
+
+/// `(a => b)` with `b` over the same variable, so it often has bite but rarely fails at once.
+fn write_pred_implies(w: *Writer, rng: Random, plan: *const Plan, a: u32, b: u32) !void {
+    assert(a < plan.count);
+    assert(b < plan.count);
+    try w.writeAll("(");
+    try write_atom(w, rng, plan, b);
+    try w.writeAll(" => ");
+    try write_atom(w, rng, plan, a);
+    try w.writeAll(")");
+}
+
+fn write_atom(w: *Writer, rng: Random, plan: *const Plan, i: u32) Writer.Error!void {
+    assert(i < plan.count);
+    const v = plan.vars[i];
+    assert(v.lo < v.hi);
+    try w.writeAll("(");
+    switch (v.kind) {
+        .boolean => try w.print("{s}v{d}", .{ if (rng.boolean()) "~" else "", i }),
+        .integer => {
+            const ops = [_][]const u8{ "=", "/=", "<=", ">=" };
+            const op = ops[rng.uintLessThan(usize, ops.len)];
+            const c = int(rng.intRangeAtMost(i32, v.lo, v.hi));
+            try w.print("v{d} {s} {f}", .{ i, op, c });
+        },
+        .enumeration => try w.print("v{d} = \"e{d}\"", .{ i, rng.intRangeAtMost(i32, 0, v.hi) }),
+        .subset => if (rng.boolean()) {
+            try w.print("{d} \\in v{d}", .{ rng.intRangeAtMost(u8, 1, v.len), i });
+        } else {
+            try w.print("Cardinality(v{d}) >= {d}", .{ i, rng.intRangeAtMost(u8, 0, v.len) });
+        },
+        .function => try atom_function(w, rng, v, i),
+        .sequence => if (rng.boolean()) {
+            try w.print("Len(v{d}) = {d}", .{ i, rng.intRangeAtMost(u8, 0, v.len) });
+        } else {
+            const c = int(rng.intRangeAtMost(i32, v.lo, v.hi));
+            try w.print("Len(v{d}) > 0 /\\ Head(v{d}) = {f}", .{ i, i, c });
+        },
+    }
+    try w.writeAll(")");
+}
+
+fn atom_function(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
+    assert(v.kind == .function);
+    assert(v.len >= 1);
+    const c = int(rng.intRangeAtMost(i32, v.lo, v.hi));
+    switch (rng.uintLessThan(u8, 3)) {
+        0 => try w.print("v{d}[{d}] = {f}", .{ i, rng.intRangeAtMost(u8, 1, v.len), c }),
+        1 => try w.print("\\A k \\in 1..{d} : v{d}[k] <= {f}", .{ v.len, i, c }),
+        else => try w.print("\\E k \\in DOMAIN v{d} : v{d}[k] = {f}", .{ i, i, c }),
+    }
+}
+
+fn write_cfg(w: *Writer, plan: *const Plan) Writer.Error!void {
+    assert(plan.count >= 1);
+    assert(plan.cons != .trap or plan.inv == .reach);
+    try w.writeAll(if (plan.live) "SPECIFICATION Spec\n" else "INIT Init\nNEXT Next\n");
+    try w.writeAll("INVARIANT TypeOK\n");
+    if (plan.inv != .none) try w.writeAll("INVARIANT Inv\n");
+    if (plan.cons != .none) try w.writeAll("CONSTRAINT Cons\n");
+    if (plan.live) try w.writeAll("PROPERTY Prop\n");
+    switch (plan.deadlock) {
+        .default => {},
+        .on => try w.writeAll("CHECK_DEADLOCK TRUE\n"),
+        .off => try w.writeAll("CHECK_DEADLOCK FALSE\n"),
+    }
+}
+
+// ==================================================================== oracles
+
+/// What one engine run reported, copied out so the result can be freed at once.
+pub const Observed = struct {
+    status: CheckStatus = .ok,
+    exit_code: u8 = 0,
+    generated: u64 = 0,
+    distinct: u64 = 0,
+    depth: u32 = 0,
+    used_bitpack: bool = false,
+    tier_mismatch: bool = false,
+    message: [message_capacity]u8 = undefined,
+    message_len: usize = 0,
+
+    fn text(o: *const Observed) []const u8 {
+        assert(o.message_len <= message_capacity);
+        assert(o.status != .ok or o.distinct <= o.generated);
+        return o.message[0..o.message_len];
+    }
+};
+
+fn same_counts(a: *const Observed, b: *const Observed) bool {
+    assert(a.status == b.status);
+    assert(a.distinct <= a.generated or a.status != .ok);
+    return a.generated == b.generated and a.distinct == b.distinct and a.depth == b.depth;
+}
+
+fn observe(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const Case,
+    workers: u32,
+    tier: types.TierMode,
+) Observed {
+    assert(workers >= 1);
+    assert(case.tla.len > 0 and case.cfg.len > 0);
+    const opts: types.CheckOptions = .{ .workers = workers, .tier_mode = tier };
+    var out = pipeline.check_buffers_outcome(gpa, io, case.tla, case.cfg, opts);
+    defer out.result.deinit(gpa);
+    const r = &out.result;
+    var o: Observed = .{
+        .status = r.status,
+        .exit_code = r.exit_code(),
+        .generated = r.generated,
+        .distinct = r.distinct,
+        .depth = r.depth,
+        .used_bitpack = r.used_bitpack,
+        .tier_mismatch = out.tier_mismatch,
+    };
+    if (r.message) |m| {
+        o.message_len = @min(m.len, message_capacity);
+        @memcpy(o.message[0..o.message_len], m[0..o.message_len]);
+    }
+    return o;
+}
+
+/// Where Java TLC lives and where its sampled cases are written.
+pub const Tlc = struct {
+    path: []const u8,
+    work_dir: []const u8,
+};
+
+pub const TlcObserved = struct {
+    exit_code: u8,
+    /// TLC prints no counts when an initial state violates an invariant.
+    initial_violation: bool = false,
+    generated: ?u64 = null,
+    distinct: ?u64 = null,
+    depth: ?u32 = null,
+};
+
+pub const Verdict = struct {
+    /// Why the case failed, or null when every oracle agreed.
+    failure: ?[]const u8 = null,
+    compare_w1: Observed,
+    compare_w4: Observed,
+    auto_w1: Observed,
+    tlc: ?TlcObserved = null,
+};
+
+/// Checks one case against every oracle; errors are infrastructure failures (Java TLC).
+pub fn check_case(gpa: Allocator, io: std.Io, case: *const Case, tlc: ?*const Tlc) !Verdict {
+    assert(case.tla.len > 0);
+    assert(case.bits <= packed_bits_max);
+    var v: Verdict = .{
+        .compare_w1 = observe(gpa, io, case, 1, .compare_tiers),
+        .compare_w4 = observe(gpa, io, case, 4, .compare_tiers),
+        .auto_w1 = observe(gpa, io, case, 1, .auto),
+    };
+    v.failure = engine_failure(case, &v);
+    if (v.failure != null) return v;
+    if (tlc) |t| {
+        v.tlc = try run_tlc(gpa, io, t, case);
+        v.failure = tlc_failure(&v);
+        // A failing case keeps its directory for replay; `print_failure` names it.
+        if (v.failure == null) try delete_case_dir(io, t, case);
+    }
+    return v;
+}
+
+fn engine_failure(case: *const Case, v: *const Verdict) ?[]const u8 {
+    const a = &v.compare_w1;
+    const b = &v.compare_w4;
+    const c = &v.auto_w1;
+    assert(case.tla.len > 0);
+    assert(a.message_len <= message_capacity);
+    if (a.tier_mismatch or b.tier_mismatch) return "the bitpack and general tiers disagree";
+    switch (a.status) {
+        .ok, .invariant, .deadlock, .property => {},
+        else => return "the engine failed on a valid generated spec",
+    }
+    if (a.status != b.status) return "workers=1 and workers=4 disagree on the verdict";
+    if (a.status == .ok and !same_counts(a, b)) return "workers=1 and workers=4 disagree on counts";
+    if (a.status != c.status) return "compare and auto tiers disagree on the verdict";
+    if (!same_counts(a, c)) return "compare and auto tiers disagree on counts";
+    if (case.expect) |e| {
+        if (a.status != e) return "the verdict differs from the generator's known verdict";
+    }
+    return null;
+}
+
+fn tlc_failure(v: *const Verdict) ?[]const u8 {
+    const t = v.tlc.?;
+    const a = &v.compare_w1;
+    assert(v.failure == null);
+    assert(a.message_len <= message_capacity);
+    if (t.exit_code != a.exit_code) return "the exit code differs from Java TLC";
+    if (t.initial_violation) {
+        if (a.status != .invariant or a.depth != 1) return "Java TLC failed an initial state";
+        return null;
+    }
+    if (t.generated == null or t.distinct == null) return "Java TLC printed no state counts";
+    if (t.depth == null) return "Java TLC printed no search depth";
+    if (t.generated.? != a.generated) return "generated states differ from Java TLC";
+    if (t.distinct.? != a.distinct) return "distinct states differ from Java TLC";
+    if (t.depth.? != a.depth) return "the search depth differs from Java TLC";
+    return null;
+}
+
+fn run_tlc(gpa: Allocator, io: std.Io, tlc: *const Tlc, case: *const Case) !TlcObserved {
+    assert(std.fs.path.isAbsolute(tlc.path));
+    assert(std.fs.path.isAbsolute(tlc.work_dir));
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, case.seed });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir_path);
+    {
+        var dir = try cwd.openDir(io, dir_path, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = module_name ++ ".tla", .data = case.tla });
+        try dir.writeFile(io, .{ .sub_path = module_name ++ ".cfg", .data = case.cfg });
+    }
+    const argv = [_][]const u8{
+        tlc.path,  "-workers",            "1",                   "-cleanup", "-noGenerateSpecTE",
+        "-config", module_name ++ ".cfg", module_name ++ ".tla",
+    };
+    const run = try std.process.run(gpa, io, .{
+        .argv = &argv,
+        .cwd = .{ .path = dir_path },
+        .stdout_limit = .limited(tlc_output_max),
+        .stderr_limit = .limited(tlc_output_max),
+        .timeout = .{ .duration = .{
+            .raw = .fromSeconds(tlc_timeout_s),
+            .clock = .awake,
+        } },
+    });
+    defer gpa.free(run.stdout);
+    defer gpa.free(run.stderr);
+    const code: u8 = switch (run.term) {
+        .exited => |c| c,
+        else => return error.TlcTerminatedAbnormally,
+    };
+    var out: TlcObserved = .{ .exit_code = code };
+    parse_tlc(run.stdout, &out);
+    return out;
+}
+
+fn delete_case_dir(io: std.Io, tlc: *const Tlc, case: *const Case) !void {
+    assert(std.fs.path.isAbsolute(tlc.work_dir));
+    assert(case.tla.len > 0);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, case.seed });
+    try std.Io.Dir.cwd().deleteTree(io, dir_path);
+}
+
+const depth_prefix = "The depth of the complete state graph search is ";
+
+/// Reads the final state counts and the depth from TLC's standard output.
+fn parse_tlc(stdout: []const u8, out: *TlcObserved) void {
+    assert(out.generated == null);
+    assert(out.depth == null);
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len > 0 and std.ascii.isDigit(line[0])) parse_counts(line, out);
+        if (std.mem.indexOf(u8, line, " is violated by the initial state") != null) {
+            out.initial_violation = true;
+        }
+        if (std.mem.startsWith(u8, line, depth_prefix)) {
+            const rest = std.mem.trimEnd(u8, line[depth_prefix.len..], ".");
+            out.depth = std.fmt.parseUnsigned(u32, rest, 10) catch null;
+        }
+    }
+}
+
+/// `<generated> states generated, <distinct> distinct states found, ...`
+fn parse_counts(line: []const u8, out: *TlcObserved) void {
+    assert(line.len > 0);
+    assert(std.ascii.isDigit(line[0]));
+    const generated_tag = " states generated, ";
+    const at = std.mem.indexOf(u8, line, generated_tag) orelse return;
+    const rest = line[at + generated_tag.len ..];
+    const end = std.mem.indexOf(u8, rest, " distinct states found") orelse return;
+    out.generated = std.fmt.parseUnsigned(u64, line[0..at], 10) catch null;
+    out.distinct = std.fmt.parseUnsigned(u64, rest[0..end], 10) catch null;
+}
+
+// ==================================================================== reporting
+
+pub const Stats = struct {
+    cases: u32 = 0,
+    families: [family_count]u32 = @splat(0),
+    statuses: [status_count]u32 = @splat(0),
+    bitpack: u32 = 0,
+    wide: u32 = 0,
+    /// Bitpack-accepted cases with layouts in 128..255, 256..383 and 384..511 bits.
+    wide_packed: [3]u32 = @splat(0),
+    widest_packed: u32 = 0,
+    expected: u32 = 0,
+    live_ok: u32 = 0,
+    tlc: u32 = 0,
+    distinct: u64 = 0,
+
+    fn record(stats: *Stats, case: *const Case, v: *const Verdict) void {
+        assert(v.failure == null);
+        assert(case.bits <= packed_bits_max);
+        const a = &v.compare_w1;
+        stats.cases += 1;
+        stats.families[@intFromEnum(case.family)] += 1;
+        stats.statuses[@intFromEnum(a.status)] += 1;
+        stats.distinct += a.distinct;
+        if (case.expect != null) stats.expected += 1;
+        if (v.tlc != null) stats.tlc += 1;
+        if (case.family == .liveness and a.status == .ok) stats.live_ok += 1;
+        if (case.bits >= wide_bits_min) stats.wide += 1;
+        if (!a.used_bitpack) return;
+        stats.bitpack += 1;
+        if (case.bits < wide_bits_min) return;
+        stats.wide_packed[(case.bits - wide_bits_min) / 128] += 1;
+        stats.widest_packed = @max(stats.widest_packed, case.bits);
+    }
+
+    fn wide_packed_total(stats: *const Stats) u32 {
+        const total = stats.wide_packed[0] + stats.wide_packed[1] + stats.wide_packed[2];
+        assert(total <= stats.bitpack);
+        assert(total <= stats.wide);
+        return total;
+    }
+};
+
+fn print_observed(w: *Writer, label: []const u8, o: *const Observed) Writer.Error!void {
+    assert(label.len > 0);
+    assert(o.message_len <= message_capacity);
+    try w.print("  {s}: {s} (exit {d}), {d} generated, {d} distinct, depth {d}, bitpack {}", .{
+        label,      o.status.label(), o.exit_code,    o.generated,
+        o.distinct, o.depth,          o.used_bitpack,
+    });
+    if (o.tier_mismatch) try w.writeAll(", TIER MISMATCH");
+    try w.writeAll("\n");
+    if (o.message_len > 0) try w.print("    message: {s}\n", .{o.text()});
+}
+
+fn print_failure(w: *Writer, case: *const Case, v: *const Verdict, why: []const u8) !void {
+    assert(why.len > 0);
+    assert(case.tla.len > 0);
+    try w.print("\nFUZZ FAILURE: {s}\n", .{why});
+    try w.print("  case seed {d}, family {s}, {d} variables, {d} layout bits", .{
+        case.seed, @tagName(case.family), case.vars, case.bits,
+    });
+    if (case.expect) |e| try w.print(", expected {s}", .{e.label()});
+    try w.print("\n  replay: zig build fuzz -- --seed {d} --iters 1 --family {s}\n", .{
+        case.seed, @tagName(case.family),
+    });
+    try print_observed(w, "compare w=1", &v.compare_w1);
+    try print_observed(w, "compare w=4", &v.compare_w4);
+    try print_observed(w, "auto    w=1", &v.auto_w1);
+    if (v.tlc) |t| {
+        try w.print("  java TLC: exit {d}, {?d} generated, {?d} distinct, depth {?d}\n", .{
+            t.exit_code, t.generated, t.distinct, t.depth,
+        });
+        try w.writeAll("  java TLC input kept in the --work-dir case-<seed> directory\n");
+    }
+    try w.print("--- {s}.tla ---\n{s}--- {s}.cfg ---\n{s}---\n", .{
+        module_name, case.tla, module_name, case.cfg,
+    });
+}
+
+fn print_case(w: *Writer, case: *const Case, v: *const Verdict) Writer.Error!void {
+    const a = &v.compare_w1;
+    assert(v.failure == null);
+    assert(case.vars >= 1);
+    try w.print("case {d} {s} vars={d} bits={d}: {s} {d}/{d}/depth {d} bitpack={}{s}\n", .{
+        case.seed,
+        @tagName(case.family),
+        case.vars,
+        case.bits,
+        a.status.label(),
+        a.generated,
+        a.distinct,
+        a.depth,
+        a.used_bitpack,
+        if (v.tlc != null) " tlc=match" else "",
+    });
+}
+
+fn print_summary(w: *Writer, config: *const Config, stats: *const Stats) Writer.Error!void {
+    assert(stats.cases == config.iters);
+    assert(stats.bitpack <= stats.cases);
+    try w.print("fuzz: {d} cases from seed {d}: 0 mismatches, 0 leaks\n", .{
+        stats.cases, config.seed,
+    });
+    try w.writeAll("  families:");
+    for (stats.families, 0..) |n, f| {
+        try w.print(" {s} {d}", .{ @tagName(@as(Family, @enumFromInt(f))), n });
+    }
+    try w.writeAll("\n  verdicts:");
+    for (stats.statuses, 0..) |n, s| {
+        if (n > 0) try w.print(" {s} {d}", .{ @as(CheckStatus, @enumFromInt(s)).label(), n });
+    }
+    try w.print("\n  bitpack accepted {d} cases; {d} of {d} >127-bit layouts packed ", .{
+        stats.bitpack, stats.wide_packed_total(), stats.wide,
+    });
+    try w.print("(128-255: {d}, 256-383: {d}, 384-511: {d}), widest {d} bits\n", .{
+        stats.wide_packed[0], stats.wide_packed[1], stats.wide_packed[2], stats.widest_packed,
+    });
+    try w.print("  known verdicts confirmed: {d}; passing liveness cases: {d}; distinct {d}\n", .{
+        stats.expected, stats.live_ok, stats.distinct,
+    });
+    if (config.tlc_path) |p| try w.print("  java TLC ({s}): {d} cases matched exactly\n", .{
+        p, stats.tlc,
+    });
+}
+
+// ==================================================================== driver
+
+pub const Config = struct {
+    seed: u64 = 1,
+    iters: u32 = 100,
+    family: ?Family = null,
+    tlc_path: ?[]const u8 = null,
+    tlc_max: u32 = 15,
+    work_dir: []const u8 = "/tmp/tiger-tla-fuzz",
+    verbose: bool = false,
+    /// Print every generated module and configuration (implies `verbose`).
+    dump: bool = false,
+};
+
+pub const ConfigError = error{ MissingValue, BadNumber, BadFamily, UnknownOption, NotAbsolute };
+
+const usage =
+    \\usage: fuzzer [--seed N] [--iters N] [--family small|wide|liveness|negative]
+    \\              [--tlc /abs/path/to/tlc] [--tlc-max N] [--work-dir /abs/dir]
+    \\              [--verbose] [--dump]
+    \\
+;
+
+pub fn parse_config(argv: []const []const u8) ConfigError!Config {
+    assert(argv.len < 1 << 16);
+    var config: Config = .{};
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
+            config.verbose = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--dump")) {
+            config.verbose = true;
+            config.dump = true;
+            continue;
+        }
+        if (i + 1 >= argv.len) return error.MissingValue;
+        i += 1;
+        const value = argv[i];
+        if (std.mem.eql(u8, arg, "--seed")) {
+            config.seed = std.fmt.parseUnsigned(u64, value, 0) catch return error.BadNumber;
+        } else if (std.mem.eql(u8, arg, "--iters")) {
+            config.iters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        } else if (std.mem.eql(u8, arg, "--tlc-max")) {
+            config.tlc_max = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        } else if (std.mem.eql(u8, arg, "--family")) {
+            config.family = std.meta.stringToEnum(Family, value) orelse return error.BadFamily;
+        } else if (std.mem.eql(u8, arg, "--tlc")) {
+            if (!std.fs.path.isAbsolute(value)) return error.NotAbsolute;
+            config.tlc_path = value;
+        } else if (std.mem.eql(u8, arg, "--work-dir")) {
+            if (!std.fs.path.isAbsolute(value)) return error.NotAbsolute;
+            config.work_dir = value;
+        } else return error.UnknownOption;
+    }
+    assert(std.fs.path.isAbsolute(config.work_dir));
+    return config;
+}
+
+/// Spreads `tlc_max` Java TLC runs across the run with an odd stride (so every family shows up).
+fn tlc_sampled(config: *const Config, index: u32, done: u32) bool {
+    assert(index < config.iters);
+    assert(done <= config.tlc_max);
+    if (config.tlc_path == null or done >= config.tlc_max) return false;
+    var stride = @max(config.iters / @max(config.tlc_max, 1), 1);
+    if (stride > 1 and stride % 2 == 0) stride += 1;
+    return index % stride == 0;
+}
+
+/// Runs every case; returns false (after printing the failing case) on the first failure.
+fn fuzz(io: std.Io, config: *const Config, bufs: *Buffers, out: *Writer) !bool {
+    assert(config.iters > 0);
+    assert(config.tlc_path == null or std.fs.path.isAbsolute(config.tlc_path.?));
+    var stats: Stats = .{};
+    const tlc: Tlc = .{ .path = config.tlc_path orelse "/", .work_dir = config.work_dir };
+    var index: u32 = 0;
+    while (index < config.iters) : (index += 1) {
+        const case = try generate(bufs, config.seed +% index, config.family);
+        const sampled = tlc_sampled(config, index, stats.tlc);
+        var debug: std.heap.DebugAllocator(.{}) = .init;
+        const tlc_opt: ?*const Tlc = if (sampled) &tlc else null;
+        const verdict = check_case(debug.allocator(), io, &case, tlc_opt) catch |err| {
+            _ = debug.deinit();
+            try out.print("fuzz: case seed {d}: Java TLC failed: {s}\n", .{
+                case.seed, @errorName(err),
+            });
+            return err;
+        };
+        const leaked = debug.deinit() == .leak;
+        const why = if (leaked) "the engine leaked memory" else verdict.failure;
+        if (why) |reason| {
+            try print_failure(out, &case, &verdict, reason);
+            return false;
+        }
+        stats.record(&case, &verdict);
+        if (config.verbose) try print_case(out, &case, &verdict);
+        if (config.dump) try out.print("{s}{s}\n", .{ case.tla, case.cfg });
+    }
+    try print_summary(out, config, &stats);
+    return true;
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    // Spawning Java TLC allocates and needs the environment (the tlc script runs `env bash`).
+    var io_threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{ .environ = init.environ });
+    defer io_threaded.deinit();
+    const io = io_threaded.io();
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = try init.args.toSlice(arena);
+    assert(args.len >= 1);
+    var buf: [8192]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &buf);
+    const out = &stdout.interface;
+    const config = parse_config(args[1..]) catch |err| {
+        try out.print("fuzzer: {s}\n{s}", .{ @errorName(err), usage });
+        try out.flush();
+        std.process.exit(2);
+    };
+    assert(config.iters < 1 << 31);
+    if (config.iters == 0) return;
+    const bufs = try arena.create(Buffers);
+    const passed = fuzz(io, &config, bufs, out) catch |err| {
+        try out.flush();
+        return err;
+    };
+    try out.flush();
+    if (!passed) std.process.exit(1);
+}
+
+// ==================================================================== tests
+
+const testing = std.testing;
+
+test "fuzzer: generation is deterministic per seed and differs across seeds" {
+    const gpa = testing.allocator;
+    const a = try gpa.create(Buffers);
+    defer gpa.destroy(a);
+    const b = try gpa.create(Buffers);
+    defer gpa.destroy(b);
+    var seed: u64 = 100;
+    while (seed < 140) : (seed += 1) {
+        const first = try generate(a, seed, null);
+        const again = try generate(b, seed, null);
+        try testing.expectEqualStrings(first.tla, again.tla);
+        try testing.expectEqualStrings(first.cfg, again.cfg);
+        try testing.expectEqual(first.family, again.family);
+        const next = try generate(b, seed + 1, first.family);
+        try testing.expect(!std.mem.eql(u8, first.tla, next.tla));
+    }
+}
+
+test "fuzzer: wide plans stay packable and bounded across 400 seeds" {
+    var seen = [_]bool{false} ** 4;
+    var seed: u64 = 0;
+    while (seed < 400) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var plan: Plan = .{ .family = .wide };
+        plan_wide(prng.random(), &plan);
+        const bits = plan.bits();
+        try testing.expect(bits <= packed_bits_max);
+        try testing.expect(plan.count <= vars_max);
+        try testing.expect(plan.budget >= 1 and plan.budget <= 3);
+        try testing.expect(bits >= 64);
+        seen[@min(bits / 128, 3)] = true;
+    }
+    // Every band shows up: below 128 bits, 128..255, 256..383 and 384..511.
+    try testing.expect(seen[0] and seen[1] and seen[2] and seen[3]);
+}
+
+test "fuzzer: known verdicts follow from the plan" {
+    var plan: Plan = .{ .family = .negative };
+    plan.push(.{ .kind = .integer, .mode = .saturate, .lo = 0, .hi = 3 });
+    try testing.expectEqual(CheckStatus.deadlock, derive_expect(&plan).?);
+    plan.deadlock = .off;
+    try testing.expectEqual(CheckStatus.ok, derive_expect(&plan).?);
+    plan.inv = .reach;
+    try testing.expectEqual(CheckStatus.invariant, derive_expect(&plan).?);
+    plan.inv = .none;
+    plan.deadlock = .on;
+    plan.vars[0].mode = .cycle;
+    try testing.expectEqual(@as(?CheckStatus, null), derive_expect(&plan));
+    try testing.expectEqual(@as(u32, 2), plan.vars[0].bits());
+    try testing.expectEqual(@as(u64, 15), sequences(2, 3));
+}
+
+test "fuzzer: TLC output parsing reads the final counts and the depth" {
+    const text =
+        \\Progress(4) at 2026-12-01 13:46:38: 1,537 states generated, 444 distinct states found
+        \\Finished computing initial states: 1 distinct state generated at 2026-12-01.
+        \\1537 states generated, 444 distinct states found, 0 states left on queue.
+        \\The depth of the complete state graph search is 4.
+        \\
+    ;
+    var out: TlcObserved = .{ .exit_code = 12 };
+    parse_tlc(text, &out);
+    try testing.expectEqual(@as(?u64, 1537), out.generated);
+    try testing.expectEqual(@as(?u64, 444), out.distinct);
+    try testing.expectEqual(@as(?u32, 4), out.depth);
+    var none: TlcObserved = .{ .exit_code = 150 };
+    parse_tlc("Parse error\n", &none);
+    try testing.expectEqual(@as(?u64, null), none.generated);
+}
+
+test "fuzzer: command-line parsing" {
+    const config = try parse_config(&.{ "--seed", "0x10", "--iters", "7", "--family", "wide" });
+    try testing.expectEqual(@as(u64, 16), config.seed);
+    try testing.expectEqual(@as(u32, 7), config.iters);
+    try testing.expectEqual(Family.wide, config.family.?);
+    try testing.expectError(error.NotAbsolute, parse_config(&.{ "--tlc", "tools/tlc" }));
+    try testing.expectError(error.MissingValue, parse_config(&.{"--seed"}));
+    try testing.expectError(error.UnknownOption, parse_config(&.{ "--nope", "1" }));
+    try testing.expectError(error.BadFamily, parse_config(&.{ "--family", "huge" }));
+}
+
+test "fuzzer: 32 seeds across all families agree on every oracle without leaks" {
+    const gpa = testing.allocator;
+    const bufs = try gpa.create(Buffers);
+    defer gpa.destroy(bufs);
+    var stats: Stats = .{};
+    var i: u32 = 0;
+    while (i < 32) : (i += 1) {
+        const family: Family = @enumFromInt(i % family_count);
+        const case = try generate(bufs, 0x5eed_0000 + i, family);
+        const verdict = try check_case(gpa, testing.io, &case, null);
+        if (verdict.failure) |why| {
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            try print_failure(&aw.writer, &case, &verdict, why);
+            std.debug.print("{s}", .{aw.written()});
+            return error.TestUnexpectedResult;
+        }
+        stats.record(&case, &verdict);
+    }
+    for (stats.families) |n| try testing.expectEqual(@as(u32, 8), n);
+    try testing.expect(stats.bitpack >= 8);
+    try testing.expect(stats.wide_packed_total() >= 2);
+    try testing.expect(stats.statuses[@intFromEnum(CheckStatus.property)] >= 1);
+    try testing.expect(stats.live_ok >= 1);
+    try testing.expect(stats.expected >= 8);
+}
+
+test "fuzzer: the oracles flag every kind of disagreement" {
+    const case: Case = .{
+        .seed = 1,
+        .family = .negative,
+        .bits = 3,
+        .vars = 1,
+        .expect = .deadlock,
+        .tla = "x",
+        .cfg = "y",
+    };
+    const base: Observed = .{ .status = .deadlock, .exit_code = 11, .generated = 9, .distinct = 7 };
+    var v: Verdict = .{ .compare_w1 = base, .compare_w4 = base, .auto_w1 = base };
+    try testing.expectEqual(@as(?[]const u8, null), engine_failure(&case, &v));
+    v.compare_w4.tier_mismatch = true;
+    try testing.expect(engine_failure(&case, &v) != null);
+    v.compare_w4 = base;
+    v.auto_w1.distinct = 8;
+    try testing.expect(engine_failure(&case, &v) != null);
+    v.auto_w1 = base;
+    var unexpected = case;
+    unexpected.expect = .ok;
+    try testing.expect(engine_failure(&unexpected, &v) != null);
+    v.tlc = .{ .exit_code = 11, .generated = 9, .distinct = 7, .depth = 0 };
+    try testing.expectEqual(@as(?[]const u8, null), tlc_failure(&v));
+    v.tlc.?.generated = 10;
+    try testing.expect(tlc_failure(&v) != null);
+    v.tlc = .{ .exit_code = 12, .initial_violation = true };
+    try testing.expect(tlc_failure(&v) != null);
+}
+
+test "fuzzer: TLC initial-state violations print no counts and are recognized" {
+    var out: TlcObserved = .{ .exit_code = 12 };
+    parse_tlc("Error: Invariant Inv is violated by the initial state:\nx = 1\n", &out);
+    try testing.expect(out.initial_violation);
+    try testing.expectEqual(@as(?u64, null), out.generated);
+    const first: Observed = .{ .status = .invariant, .exit_code = 12, .generated = 1, .depth = 1 };
+    const v: Verdict = .{
+        .compare_w1 = first,
+        .compare_w4 = first,
+        .auto_w1 = first,
+        .tlc = out,
+    };
+    try testing.expectEqual(@as(?[]const u8, null), tlc_failure(&v));
+}

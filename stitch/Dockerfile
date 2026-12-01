@@ -10,4 +10,5 @@ RUN ZIG_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x86_64") \
  && rm -f /tmp/zig.tar.xz
 COPY --from=source . /src
 WORKDIR /src
-RUN zig build -Doptimize=ReleaseSafe --cache-dir /tmp/zig-stitch-cache
+RUN mkdir -p /src/zig-out/lib \
+ && zig build-lib -OReleaseSafe -lc -fPIC -fcompiler-rt --name tiger_tla --cache-dir /tmp/zig-stitch-cache --dep tiger_tla -Mroot=src/c_api.zig -Mtiger_tla=src/root.zig -femit-bin=/src/zig-out/lib/libtiger_tla.a

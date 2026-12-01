@@ -66,10 +66,37 @@ pub fn build(b: *std.Build) void {
     });
     const run_c_tests = b.addRunArtifact(c_tests);
 
+    const fuzz_exe = b.addExecutable(.{
+        .name = "fuzzer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/fuzzer.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tiger_tla", .module = lib_mod },
+            },
+        }),
+    });
+    const run_fuzz = b.addRunArtifact(fuzz_exe);
+    if (b.args) |args| {
+        run_fuzz.addArgs(args);
+    }
+    const fuzz_step = b.step(
+        "fuzz",
+        "Run the differential fuzzer (-- --seed N --iters M --tlc /abs/path/to/tlc)",
+    );
+    fuzz_step.dependOn(&run_fuzz.step);
+
+    const fuzz_tests = b.addTest(.{
+        .root_module = fuzz_exe.root_module,
+    });
+    const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
+
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_c_tests.step);
+    test_step.dependOn(&run_fuzz_tests.step);
 
     const style_exe = b.addExecutable(.{
         .name = "style_check",

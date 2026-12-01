@@ -49,21 +49,141 @@ pub const DirectBitSet = struct {
         self.* = undefined;
     }
 
-    pub fn insert(self: *DirectBitSet, key: u32, parallel: bool) Bail!bool {
+    pub inline fn insert(self: *DirectBitSet, key: u32, parallel: bool) Bail!bool {
         if (key >= self.domain_size) return error.Bail;
         assert(key / 64 < self.buckets.len);
         const bucket = &self.buckets[key / 64];
         const bit = @as(u64, 1) << @as(u6, @truncate(key));
         assert(@popCount(bit) == 1);
-        if (parallel) {
-            if (@atomicLoad(u64, bucket, .monotonic) & bit != 0) return false;
-            return @atomicRmw(u64, bucket, .Or, bit, .monotonic) & bit == 0;
-        }
-        const fresh = bucket.* & bit == 0;
-        bucket.* |= bit;
-        return fresh;
+        return visit_bucket(bucket, bit, parallel);
     }
 };
+
+// Allocate visited bits only for portions of the packed address space that are reached.
+const PagedBitSet = struct {
+    const page_bits = 13;
+    const page_slots = 1 << page_bits;
+    const group_bits = 8;
+    const group_slots = 1 << group_bits;
+    const Page = [page_slots / 64]u64;
+    const Group = [group_slots]?*Page;
+    const flat_bits_max = 31;
+    const max_bits = 35;
+
+    pages: []?*Page = &.{},
+    groups: []?*Group = &.{},
+
+    fn init(gpa: Allocator, total_bits: u32) !PagedBitSet {
+        assert(total_bits > direct_bits_max);
+        assert(total_bits <= max_bits);
+        if (total_bits <= flat_bits_max) {
+            const pages = try gpa.alloc(?*Page, @as(u32, 1) << @intCast(total_bits - page_bits));
+            @memset(pages, null);
+            return .{ .pages = pages };
+        }
+        const groups = try gpa.alloc(
+            ?*Group,
+            @as(u32, 1) << @intCast(total_bits - page_bits - group_bits),
+        );
+        @memset(groups, null);
+        return .{ .groups = groups };
+    }
+
+    fn deinit(self: *PagedBitSet, gpa: Allocator) void {
+        assert(self.pages.len == 0 or self.groups.len == 0);
+        assert(std.math.isPowerOfTwo(@max(self.pages.len, self.groups.len)));
+        free_pages(self.pages, gpa);
+        gpa.free(self.pages);
+        for (self.groups) |entry| {
+            if (entry) |group| {
+                free_pages(group, gpa);
+                gpa.destroy(group);
+            }
+        }
+        gpa.free(self.groups);
+    }
+
+    fn free_pages(pages: []const ?*Page, gpa: Allocator) void {
+        assert(pages.len == 0 or std.math.isPowerOfTwo(pages.len));
+        assert(pages.len <= @as(u32, 1) << (flat_bits_max - page_bits));
+        for (pages) |entry| {
+            if (entry) |page| gpa.destroy(page);
+        }
+    }
+
+    inline fn insert(
+        self: *PagedBitSet,
+        gpa: Allocator,
+        key: u64,
+        lock: ?*std.atomic.Mutex,
+    ) Allocator.Error!bool {
+        const index: u32 = @intCast(key >> page_bits);
+        assert(key < @as(u64, 1) << max_bits);
+        const entry = if (self.pages.len != 0) &self.pages[index] else group: {
+            const slot = index >> group_bits;
+            assert(slot < self.groups.len);
+            const group = try lookup(Group, gpa, &self.groups[slot], lock);
+            break :group &group[index & (group_slots - 1)];
+        };
+        const page = try lookup(Page, gpa, entry, lock);
+        const offset = key & (page_slots - 1);
+        assert(offset / 64 < page.len);
+        const bucket = &page[offset / 64];
+        const bit = @as(u64, 1) << @as(u6, @truncate(key));
+        return visit_bucket(bucket, bit, lock != null);
+    }
+
+    inline fn lookup(
+        comptime T: type,
+        gpa: Allocator,
+        entry: *?*T,
+        lock: ?*std.atomic.Mutex,
+    ) Allocator.Error!*T {
+        assert(T == Group or T == Page);
+        assert(@intFromPtr(entry) % @alignOf(?*T) == 0);
+        const cached = if (lock != null) @atomicLoad(?*T, entry, .acquire) else entry.*;
+        return cached orelse try create(T, gpa, entry, lock);
+    }
+
+    noinline fn create(
+        comptime T: type,
+        gpa: Allocator,
+        entry: *?*T,
+        lock: ?*std.atomic.Mutex,
+    ) Allocator.Error!*T {
+        assert(T == Group or T == Page);
+        assert(@intFromPtr(entry) % @alignOf(?*T) == 0);
+        if (lock) |mutex| {
+            while (!mutex.tryLock()) std.atomic.spinLoopHint();
+            if (@atomicLoad(?*T, entry, .monotonic)) |ptr| {
+                mutex.unlock();
+                return ptr;
+            }
+        }
+        defer if (lock) |mutex| mutex.unlock();
+        const ptr = try gpa.create(T);
+        ptr.* = std.mem.zeroes(T);
+        if (lock != null) {
+            @atomicStore(?*T, entry, ptr, .release);
+        } else {
+            entry.* = ptr;
+        }
+        return ptr;
+    }
+};
+
+inline fn visit_bucket(bucket: *u64, bit: u64, parallel: bool) bool {
+    assert(@intFromPtr(bucket) % @alignOf(u64) == 0);
+    assert(@popCount(bit) == 1);
+    if (parallel) {
+        if (@atomicLoad(u64, bucket, .monotonic) & bit != 0) return false;
+        return @atomicRmw(u64, bucket, .Or, bit, .monotonic) & bit == 0;
+    }
+    const present = bucket.*;
+    if (present & bit != 0) return false;
+    bucket.* = present | bit;
+    return true;
+}
 
 const Probe = struct { slot: u32, fresh: bool };
 
@@ -463,29 +583,16 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                     }
                 }
                 if (engine.model.constraints) |constraint| {
-                    if (!try ir.eval_predicate(Word, engine.model, transition.state, constraint)) {
+                    const allowed = if (engine.model.constraints_fast) |*fast|
+                        try fast.eval(engine.model, transition.state)
+                    else
+                        try ir.eval_predicate(Word, engine.model, transition.state, constraint);
+                    if (!allowed) {
                         return engine.check_candidate(transition, is_init);
                     }
                 }
                 if (engine.graph == null and Ops.eql(transition.state, self.current)) return;
-                if (engine.direct) |*direct| {
-                    const parallel = self.mode == .atomic;
-                    if (parallel or (self.mode == .serial and engine.graph == null)) {
-                        const key: u32 = @intCast(Ops.get_field(
-                            transition.state,
-                            0,
-                            engine.model.total_bits,
-                        ));
-                        if (!try direct.insert(key, parallel)) return;
-                        if (parallel) {
-                            try engine.check_candidate(transition, false);
-                            try engine.append_worker(chunk, transition.state);
-                        } else {
-                            try engine.append_serial(transition, self.source);
-                        }
-                        return;
-                    }
-                }
+                if (try self.accept_bitmap(transition)) return;
                 const candidate: Candidate = .{
                     .transition = transition,
                     .hash = if (engine.direct != null and self.mode == .serial)
@@ -503,11 +610,75 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 chunk.len += 1;
             }
 
+            inline fn accept_bitmap(self: *Emitter, transition: Transition) !bool {
+                const engine = self.engine;
+                if (self.mode == .scatter or engine.graph != null) return false;
+                assert(self.mode != .atomic or self.source != invalid_id);
+                assert(!Ops.eql(transition.state, Ops.empty));
+                if (engine.direct == null and engine.paged == null) return false;
+                if (self.mode == .atomic) {
+                    try self.insert_bitmap(transition, true);
+                } else {
+                    try self.insert_bitmap(transition, false);
+                }
+                return true;
+            }
+
+            inline fn insert_bitmap(
+                self: *Emitter,
+                transition: Transition,
+                comptime parallel: bool,
+            ) !void {
+                const engine = self.engine;
+                assert(engine.model.total_bits <= PagedBitSet.max_bits);
+                assert(!parallel or self.source != invalid_id);
+                const key = Ops.get_field(transition.state, 0, @min(Ops.bits, 64));
+                const fresh = if (engine.direct) |*direct|
+                    try direct.insert(@intCast(key), parallel)
+                else
+                    try engine.paged.?.insert(
+                        engine.gpa,
+                        key,
+                        if (parallel) &engine.alloc_lock else null,
+                    );
+                if (!fresh) return;
+                if (parallel) {
+                    try engine.check_candidate(transition, false);
+                    try engine.append_worker(self.chunk, transition.state);
+                } else {
+                    try engine.append_serial(transition, self.source);
+                }
+            }
+
+            fn emit_bitmap(comptime parallel: bool) type {
+                return struct {
+                    fn emit(self: *Emitter, transition: Transition) Bail!void {
+                        const engine = self.engine;
+                        assert(if (parallel) self.mode == .atomic else self.mode == .serial);
+                        assert(self.source != invalid_id and self.source < engine.state_count);
+                        assert(!engine.dense_seed);
+                        self.chunk.generated += 1;
+                        if (Ops.eql(transition.state, self.current)) return;
+                        self.insert_bitmap(transition, parallel) catch |err| switch (err) {
+                            error.Bail => return error.Bail,
+                            error.OutOfMemory => {
+                                self.out_of_memory = true;
+                                return error.Bail;
+                            },
+                        };
+                    }
+                };
+            }
+
             fn enqueue(self: *Emitter, candidate: Candidate) !void {
                 const engine = self.engine;
                 assert(self.mode == .serial);
                 assert(self.pending <= prefetch_distance);
-                if (engine.direct != null) return engine.insert_serial(candidate);
+                if (engine.direct != null or
+                    (engine.graph != null and engine.state_count <= 16384))
+                {
+                    return engine.insert_serial(candidate);
+                }
                 if (engine.graph == null) {
                     const slot = candidate.hash & (self.recent.len - 1);
                     const state = candidate.transition.state;
@@ -555,6 +726,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         dense_seed: bool = false,
         graph: ?GraphStorage = null,
         direct: ?DirectBitSet = null,
+        paged: ?PagedBitSet = null,
         direct_ids: []u32 = &.{},
         shards: [workers_max]HashSet = undefined,
         shard_count: u32 = 0,
@@ -647,7 +819,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         fn init_scatter(self: *Self) !void {
             assert(self.workers > 1);
             assert(self.candidates.len == 0 and self.radix.len == 0);
-            if (self.atomic_direct()) return;
+            if (self.atomic_bitmap()) return;
             const scratch = self.scatter_capacity;
             const candidates = try self.gpa.alloc(Candidate, self.workers * scratch);
             errdefer self.gpa.free(candidates);
@@ -660,10 +832,10 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
         }
 
-        fn atomic_direct(self: *const Self) bool {
+        fn atomic_bitmap(self: *const Self) bool {
             assert(self.workers > 0 and self.workers <= workers_max);
             assert(self.model.total_bits < Ops.bits);
-            return self.direct != null and self.graph == null;
+            return (self.direct != null or self.paged != null) and self.graph == null;
         }
 
         fn init_seen(self: *Self, gpa: Allocator, indexed: bool) !void {
@@ -672,6 +844,10 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             if (self.model.total_bits <= direct_bits_max) {
                 self.direct = try DirectBitSet.init(gpa, self.model.total_bits);
                 if (indexed) self.direct_ids = try gpa.alloc(u32, self.direct.?.domain_size);
+                return;
+            }
+            if (!indexed and self.model.total_bits <= PagedBitSet.max_bits) {
+                self.paged = try PagedBitSet.init(gpa, self.model.total_bits);
                 return;
             }
             // Power-of-two tables retain headroom for moderately uneven radix partitions.
@@ -687,6 +863,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             assert(self.direct == null or self.shard_count == 0);
             for (self.shards[0..self.shard_count]) |*shard| shard.deinit(gpa);
             if (self.direct) |*direct| direct.deinit(gpa);
+            if (self.paged) |*paged| paged.deinit(gpa);
             gpa.free(self.direct_ids);
         }
 
@@ -709,6 +886,15 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             self.dense_seed = try self.seed_dense();
             if (!self.dense_seed) try self.seed_streaming();
             self.init_generated = self.generated;
+            if (self.dense_seed) {
+                if (self.dense_successors()) |count| {
+                    self.depth = 1;
+                    self.generated += count;
+                    @memset(self.outdegree[0..self.state_count], 0);
+                    return;
+                }
+                self.fill_dense();
+            }
             var level_start: u32 = 0;
             while (level_start < self.state_count) {
                 const level_end = self.state_count;
@@ -755,13 +941,71 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             if (!Ops.eql(mask, self.state_mask)) return false;
             const count = direct.domain_size;
             try self.ensure_states(count);
-            for (self.states[0..count], 0..) |*word, key| {
-                word.* = Ops.set_field(Ops.zero, 0, self.model.total_bits, key);
-            }
-            @memset(direct.buckets, std.math.maxInt(u64));
             self.state_count = count;
             self.init_count = count;
             self.generated = count;
+            return true;
+        }
+
+        fn fill_dense(self: *Self) void {
+            assert(self.dense_seed and self.state_count == self.init_count);
+            const direct = &self.direct.?;
+            assert(self.state_count == direct.domain_size);
+            for (self.states[0..self.state_count], 0..) |*word, key| {
+                word.* = Ops.set_field(Ops.zero, 0, self.model.total_bits, key);
+            }
+            @memset(direct.buckets, std.math.maxInt(u64));
+        }
+
+        fn dense_successors(self: *const Self) ?u64 {
+            const model = self.model;
+            assert(self.dense_seed and self.state_count == self.init_count);
+            assert(model.total_bits <= direct_bits_max);
+            if (model.delta_rules.len != 0) return null;
+            var count: u64 = 0;
+            var always_enabled = false;
+            const rules = &model.bit_rules;
+            for (0..rules.len) |i| {
+                const fixed = Ops.popcount(self.state_mask, rules.guard_masks[i]);
+                count += @as(u64, self.state_count) >> @intCast(fixed);
+                always_enabled = always_enabled or fixed == 0;
+            }
+            for (model.det_actions) |action| {
+                const grid = action.pop_grid orelse return null;
+                if (action.guard != null or grid.len != model.total_bits or
+                    grid.start > model.pop_grid_cells.len or
+                    grid.len > model.pop_grid_cells.len - grid.start) return null;
+                if (!self.dense_grid(action, grid)) return null;
+                // The dense seed already contains every result of the total grid update.
+                count += self.state_count;
+                always_enabled = true;
+            }
+            if (self.check_deadlock and !always_enabled) return null;
+            return count;
+        }
+
+        fn dense_grid(self: *const Self, action: ir.DetAction, grid: ir.Range) bool {
+            const model = self.model;
+            assert(grid.start + grid.len <= model.pop_grid_cells.len);
+            assert(model.total_bits <= direct_bits_max);
+            if (Word == u32 or Word == u64) {
+                if (action.pop_blocks) |blocks| {
+                    if (blocks.len == 0 or blocks.start > model.pop_grid_blocks.len or
+                        blocks.len > model.pop_grid_blocks.len - blocks.start) return false;
+                    for (model.pop_grid_blocks[blocks.start..][0..blocks.len]) |*block| {
+                        for (block.output_bits) |bits| {
+                            if (!Ops.eql(Ops.bit_and(bits, self.state_mask), bits)) return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+            if (grid.len == 0) return false;
+            for (model.pop_grid_cells[grid.start..][0..grid.len]) |*cell| {
+                if (cell.rule.self_bit >= Ops.bits or cell.output_bit >= model.total_bits) {
+                    return false;
+                }
+            }
             return true;
         }
 
@@ -777,7 +1021,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
             const share = (end - first + self.workers - 1) / self.workers;
             var grain = @max(1024, share);
-            if (!self.atomic_direct()) grain = @min(grain, self.scatter_grain);
+            if (!self.atomic_bitmap()) grain = @min(grain, self.scatter_grain);
             var source = first;
             while (source < end) {
                 const next = self.prepare_chunks(source, end, grain);
@@ -794,6 +1038,13 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
         }
 
+        fn bitmap_fast(self: *const Self) bool {
+            assert(self.model.total_bits < Ops.bits);
+            assert(self.direct == null or self.paged == null);
+            return self.atomic_bitmap() and !self.dense_seed and self.model.trusted_domains and
+                self.model.constraints == null and self.model.state_domain == null;
+        }
+
         fn serial_level(self: *Self, first: u32, end: u32) !void {
             assert(first < end);
             assert(end <= self.state_count);
@@ -805,13 +1056,24 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 .source = first,
                 .mode = .serial,
             };
+            const fast = self.bitmap_fast();
             while (emitter.source < end) : (emitter.source += 1) {
                 const source = emitter.source;
                 const state = self.states[source];
                 emitter.current = state;
                 self.outdegree[source] = 0;
                 const generated_before = chunk.generated;
-                ir.successors(Word, self.model, state, &emitter, Emitter.emit) catch |err| {
+                const emitted = if (fast)
+                    ir.successors(
+                        Word,
+                        self.model,
+                        state,
+                        &emitter,
+                        Emitter.emit_bitmap(false).emit,
+                    )
+                else
+                    ir.successors(Word, self.model, state, &emitter, Emitter.emit);
+                emitted catch |err| {
                     return if (emitter.out_of_memory) error.OutOfMemory else err;
                 };
                 if (self.check_deadlock and chunk.generated == generated_before) return error.Bail;
@@ -895,7 +1157,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 self.chunks[id].expand_error = err;
             };
             self.expanded.wait();
-            if (self.atomic_direct()) return;
+            if (self.atomic_bitmap()) return;
             if (self.expansion_ok()) {
                 self.merge(id) catch |err| {
                     self.chunks[id].merge_error = err;
@@ -928,7 +1190,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
             if (scatter_full) return error.ScatterFull;
             for (self.chunks[0..self.workers]) |*chunk| {
-                if (self.atomic_direct()) {
+                if (self.atomic_bitmap()) {
                     try self.commit_fresh(chunk);
                 } else {
                     try self.commit(chunk);
@@ -937,7 +1199,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         }
 
         fn append_worker(self: *Self, chunk: *Chunk, state: Word) !void {
-            assert(self.atomic_direct());
+            assert(self.atomic_bitmap());
             assert(!Ops.eql(state, Ops.empty));
             const fresh = &chunk.fresh;
             if (fresh.items.len == self.state_cap) return error.Bail;
@@ -951,7 +1213,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         }
 
         fn commit_fresh(self: *Self, chunk: *const Chunk) !void {
-            assert(self.atomic_direct());
+            assert(self.atomic_bitmap());
             assert(chunk.source_end <= self.state_count);
             const end = self.state_count + @as(u32, @intCast(chunk.fresh.items.len));
             try self.ensure_states(end);
@@ -969,14 +1231,19 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 .engine = self,
                 .chunk = chunk,
                 .source = chunk.source_start,
-                .mode = if (self.atomic_direct()) .atomic else .scatter,
+                .mode = if (self.atomic_bitmap()) .atomic else .scatter,
             };
+            const fast = self.bitmap_fast();
             while (emitter.source < chunk.source_end) : (emitter.source += 1) {
                 const generated_before = chunk.generated;
                 const distinct_before = chunk.fresh.items.len;
                 const state = self.states[emitter.source];
                 emitter.current = state;
-                ir.successors(Word, self.model, state, &emitter, Emitter.emit) catch |err| {
+                const emitted = if (fast)
+                    ir.successors(Word, self.model, state, &emitter, Emitter.emit_bitmap(true).emit)
+                else
+                    ir.successors(Word, self.model, state, &emitter, Emitter.emit);
+                emitted catch |err| {
                     if (emitter.out_of_memory) return error.OutOfMemory;
                     return if (chunk.scatter_full) error.ScatterFull else err;
                 };

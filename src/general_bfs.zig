@@ -160,6 +160,9 @@ const Failure = struct {
     eval_nested: bool = false,
 };
 
+const PermMap = std.AutoHashMapUnmanaged(u32, u32);
+const sym_group_max: usize = 1 << 16;
+
 const Checker = struct {
     gpa: std.mem.Allocator,
     env: *ModelEnv,
@@ -181,7 +184,7 @@ const Checker = struct {
     edge_from: std.ArrayList(u32),
     edge_to: std.ArrayList(u32),
     edge_act: std.ArrayList(i32),
-    perms: std.ArrayList(std.AutoHashMapUnmanaged(u32, u32)),
+    perms: std.ArrayList(PermMap),
     rows: std.ArrayList(ValueId),
     acts: std.ArrayList(u32),
     canon: std.ArrayList(ValueId),
@@ -262,33 +265,131 @@ const Checker = struct {
 
     // ---------------------------------------------------------------- symmetry
 
-    /// SYMMETRY: the permutations (functions from model values to model values) as maps.
+    fn perm_key(gpa: std.mem.Allocator, m: *const PermMap) error{OutOfMemory}![]u8 {
+        assert(m.count() > 0);
+        assert(m.count() <= std.math.maxInt(u32));
+        var pairs: std.ArrayList(u64) = .empty;
+        defer pairs.deinit(gpa);
+        try pairs.ensureTotalCapacity(gpa, m.count());
+        var it = m.iterator();
+        while (it.next()) |e| {
+            const k = e.key_ptr.*;
+            const v = e.value_ptr.*;
+            assert(k != v);
+            pairs.appendAssumeCapacity((@as(u64, k) << 32) | v);
+        }
+        assert(pairs.items.len == m.count());
+        std.mem.sort(u64, pairs.items, {}, std.sort.asc(u64));
+        const bytes = try gpa.alloc(u8, pairs.items.len * 8);
+        for (pairs.items, 0..) |pair, i| {
+            std.mem.writeInt(u64, bytes[i * 8 ..][0..8], pair, .little);
+        }
+        return bytes;
+    }
+
+    fn compose_perm(
+        gpa: std.mem.Allocator,
+        p: *const PermMap,
+        g: *const PermMap,
+    ) error{OutOfMemory}!PermMap {
+        assert(p.count() > 0);
+        assert(g.count() > 0);
+        var out: PermMap = .empty;
+        errdefer out.deinit(gpa);
+        var it_p = p.iterator();
+        while (it_p.next()) |e| {
+            const a = e.key_ptr.*;
+            const b = e.value_ptr.*;
+            const t = g.get(b) orelse b;
+            if (a != t) try out.put(gpa, a, t);
+        }
+        var it_g = g.iterator();
+        while (it_g.next()) |e| {
+            const a = e.key_ptr.*;
+            const b = e.value_ptr.*;
+            if (!p.contains(a) and a != b) try out.put(gpa, a, b);
+        }
+        return out;
+    }
+
+    fn load_perm(gpa: std.mem.Allocator, env: *ModelEnv, f: ValueId) value.Error!PermMap {
+        assert(f != none);
+        if (!env.pool.is_fcn_like(f)) return env.pool.fail_value(
+            "A symmetry permutation is not a function: ",
+            f,
+            "",
+        );
+        var m: PermMap = .empty;
+        errdefer m.deinit(gpa);
+        var j: u32 = 0;
+        while (j < env.pool.fcn_len(f)) : (j += 1) {
+            const from = try env.pool.fcn_dom_at(f, j);
+            const to = env.pool.fcn_val_at(f, j);
+            if (env.pool.tag(from) != .model_v or env.pool.tag(to) != .model_v) continue;
+            const a = env.pool.str_of(from);
+            const b = env.pool.str_of(to);
+            if (a != b) try m.put(gpa, a, b);
+        }
+        assert(m.count() <= env.pool.fcn_len(f));
+        return m;
+    }
+
+    fn add_unique_perm(
+        self: *Checker,
+        seen: *std.StringHashMapUnmanaged(void),
+        m0: PermMap,
+    ) error{OutOfMemory}!void {
+        var m = m0;
+        assert(self.perms.items.len <= sym_group_max);
+        if (m.count() == 0 or self.perms.items.len >= sym_group_max) {
+            m.deinit(self.gpa);
+            return;
+        }
+        assert(m.count() > 0);
+        errdefer m.deinit(self.gpa);
+        const key = try perm_key(self.gpa, &m);
+        errdefer self.gpa.free(key);
+        const gop = try seen.getOrPut(self.gpa, key);
+        if (gop.found_existing) {
+            self.gpa.free(key);
+            m.deinit(self.gpa);
+            return;
+        }
+        try self.perms.append(self.gpa, m);
+    }
+
+    /// SYMMETRY: closes the generator permutations under composition into the symmetry group.
     fn load_symmetry(self: *Checker) value.Error!void {
         assert(self.parent.items.len == self.level.items.len);
         const p = self.env.symmetry orelse return;
         const env = self.env;
         const set = try env.eval_value(p, null, null);
         const c = try env.pool.elems(set);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var it = seen.keyIterator();
+            while (it.next()) |kp| self.gpa.free(kp.*);
+            seen.deinit(self.gpa);
+        }
         var k: u32 = 0;
         while (k < env.pool.elem_count(c)) : (k += 1) {
-            const f = env.pool.elem_at(c, k);
-            if (!env.pool.is_fcn_like(f)) return env.pool.fail_value(
-                "A symmetry permutation is not a function: ",
-                f,
-                "",
-            );
-            var m: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-            errdefer m.deinit(self.gpa);
-            var j: u32 = 0;
-            while (j < env.pool.fcn_len(f)) : (j += 1) {
-                const from = try env.pool.fcn_dom_at(f, j);
-                const to = env.pool.fcn_val_at(f, j);
-                if (env.pool.tag(from) != .model_v or env.pool.tag(to) != .model_v) continue;
-                try m.put(self.gpa, env.pool.str_of(from), env.pool.str_of(to));
-            }
-            try self.perms.append(self.gpa, m);
+            const m = try load_perm(self.gpa, env, env.pool.elem_at(c, k));
+            try self.add_unique_perm(&seen, m);
         }
-        assert(self.perms.items.len == env.pool.elem_count(c));
+        const gen_count = self.perms.items.len;
+        var i: usize = 0;
+        while (i < self.perms.items.len and self.perms.items.len < sym_group_max) : (i += 1) {
+            for (0..gen_count) |j| {
+                const comp = try compose_perm(
+                    self.gpa,
+                    &self.perms.items[i],
+                    &self.perms.items[j],
+                );
+                try self.add_unique_perm(&seen, comp);
+                if (self.perms.items.len >= sym_group_max) break;
+            }
+        }
+        assert(self.perms.items.len <= sym_group_max);
     }
 
     /// Applies a model-value permutation to a value (bottom-up with an explicit stack).
@@ -1523,4 +1624,46 @@ test "ACTION_CONSTRAINT prunes steps and ALIAS rewrites the trace" {
     try testing.expectEqual(types.CheckStatus.ok, r2.status);
     try testing.expectEqual(@as(u64, 4), r2.distinct);
     try testing.expectEqual(@as(u64, 5), r2.generated);
+}
+
+fn add_model_set(b: TestBuilder, m: *Model, cname: []const u8, vals: []const []const u8) !void {
+    assert(cname.len > 0);
+    assert(vals.len > 0);
+    const start: u32 = @intCast(m.cfg.const_items.items.len);
+    for (vals) |v| try m.cfg.const_items.append(testing.allocator, .{ .model_val = b.s(v) });
+    try m.cfg.constants.append(testing.allocator, .{
+        .name = b.s(cname),
+        .module_name = invalid,
+        .kind = .set_vals,
+        .items = .{ .start = start, .len = @intCast(vals.len) },
+    });
+}
+
+test "SYMMETRY closes Permutations(N) \\cup Permutations(D) under composition" {
+    var m: Model = undefined;
+    const b = try m.init();
+    defer m.deinit();
+    try add_model_set(b, &m, "N", &.{ "n1", "n2" });
+    try add_model_set(b, &m, "D", &.{ "d1", "d2" });
+    const init = b.def("Init", &.{}, b.op(.and_op, &.{
+        b.op(.in_set, &.{ b.id("x"), b.id("N") }),
+        b.op(.in_set, &.{ b.id("y"), b.id("D") }),
+    }));
+    const unch = b.op(.tuple, &.{ b.id("x"), b.id("y") });
+    const next = b.def("Next", &.{}, b.op(.unchanged, &.{unch}));
+    const sym = b.def("Sym", &.{}, b.op(.cup, &.{
+        b.app("Permutations", &.{b.id("N")}),
+        b.app("Permutations", &.{b.id("D")}),
+    }));
+    const ds = &.{ init, next, sym };
+    const root = b.module("SymUnion", &.{"TLC"}, &.{ "x", "y" }, &.{ "N", "D" }, ds);
+    m.cfg.init_name = b.s("Init");
+    m.cfg.next_name = b.s("Next");
+    m.cfg.symmetry = b.s("Sym");
+    try m.start(root);
+    var r = try m.check(.{ .check_deadlock = false });
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try testing.expectEqual(@as(u64, 1), r.distinct);
+    try testing.expectEqual(@as(u64, 5), r.generated);
 }

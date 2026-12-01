@@ -4358,9 +4358,11 @@ pub const ModelEnv = struct {
     }
 
     fn drv_backtrack(self: *ModelEnv, di: u32) Error!void {
+        assert(di < self.drivers.items.len);
+        const max_steps = self.cps.items.len + 1;
         var guard: u32 = 0;
         while (true) : (guard += 1) {
-            assert(guard <= self.cps.items.len + 1);
+            assert(guard <= max_steps);
             const d = self.drv(di);
             d.backtrack = false;
             if (self.cps.items.len == d.cp_base) return self.drv_done(di);
@@ -5076,4 +5078,34 @@ test "init and next enumeration, UNCHANGED, ENABLED, incomplete successors" {
     const can = Pred{ .name = b.s("CanInc"), .node = can_body, .env = env.root_env() };
     try testing.expect(try env.eval_pred(can, rows.items[0..1], null));
     try testing.expect(!try env.eval_pred(can, rows.items[2..3], null));
+}
+
+test "nested choice points exhaust back-to-back during drv_backtrack" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const init = b.def("Init", &.{}, b.op(.eq, &.{ b.id("x"), b.int(0) }));
+    const pair = b.op(.set_enum, &.{ b.int(1), b.int(2) });
+    const bad = b.op(.eq, &.{ b.op(.add, &.{ b.id("a"), b.id("c") }), b.int(99) });
+    const good = b.op(.conj_list, &.{
+        b.op(.eq, &.{ b.id("a"), b.int(2) }),
+        b.op(.eq, &.{ b.id("c"), b.int(2) }),
+        b.op(.eq, &.{ b.primed("x"), b.int(1) }),
+    });
+    const inner = b.quant(false, "c", pair, b.op(.or_op, &.{ bad, good }));
+    const next = b.def("Next", &.{}, b.quant(false, "a", pair, inner));
+    const m = b.module("M", &.{"Naturals"}, &.{"x"}, &.{}, &.{ init, next });
+    t.cfg.init_name = b.s("Init");
+    t.cfg.next_name = b.s("Next");
+    try t.start(m);
+    defer t.deinit(true);
+    var rows: std.ArrayList(ValueId) = .empty;
+    defer rows.deinit(testing.allocator);
+    try t.env.eval_init(&rows);
+    var succ: std.ArrayList(ValueId) = .empty;
+    defer succ.deinit(testing.allocator);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(testing.allocator);
+    try t.env.eval_next(rows.items[0..1], &succ, &acts);
+    try testing.expectEqual(@as(usize, 1), succ.items.len);
+    try testing.expectEqual(@as(i64, 1), t.env.pool.int_of(succ.items[0]));
 }
