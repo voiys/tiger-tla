@@ -1,0 +1,144 @@
+const std = @import("std");
+const assert = std.debug.assert;
+
+const line_len_max: u32 = 100;
+const fn_len_max: u32 = 70;
+const fn_body_cap: u32 = 2048;
+
+const FileStats = struct {
+    fn_count: u32 = 0,
+    assert_count: u32 = 0,
+    long_line_count: u32 = 0,
+    long_fn_count: u32 = 0,
+};
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const io = io_threaded.io();
+    const gpa = std.heap.page_allocator;
+    _ = init;
+
+    var dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+
+    var iter = dir.iterate();
+    var total_fns: u32 = 0;
+    var total_asserts: u32 = 0;
+    var failed = false;
+
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+
+        const src = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 * 1024 * 1024));
+        defer gpa.free(src);
+
+        const stats = analyze_file(entry.name, src, io);
+        total_fns += stats.fn_count;
+        total_asserts += stats.assert_count;
+        if (stats.long_line_count > 0 or stats.long_fn_count > 0) {
+            failed = true;
+        }
+        if (stats.fn_count > 0 and stats.assert_count < stats.fn_count) {
+            std.debug.print(
+                "STYLE WARNING {s}: low assertion density ({d} asserts / {d} fns)\n",
+                .{ entry.name, stats.assert_count, stats.fn_count },
+            );
+        }
+    }
+
+    assert(total_fns > 0);
+    if (total_asserts < total_fns * 2) {
+        std.debug.print(
+            "STYLE FAIL: global assertion density {d} < 2x {d} functions\n",
+            .{ total_asserts, total_fns },
+        );
+        failed = true;
+    }
+
+    if (failed) {
+        return error.StyleViolation;
+    }
+    var buf: [256]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    try w.interface.print(
+        "style-check PASS: {d} functions, {d} assertions (density={d}.{d:0>2}/fn)\n",
+        .{
+            total_fns,
+            total_asserts,
+            @divFloor(total_asserts, total_fns),
+            @divFloor((total_asserts % total_fns) * 100, total_fns),
+        },
+    );
+    try w.interface.flush();
+}
+
+fn analyze_file(name: []const u8, src: []const u8, _: std.Io) FileStats {
+    assert(name.len > 0);
+    assert(src.len <= 4 * 1024 * 1024);
+
+    var stats: FileStats = .{};
+    var line_no: u32 = 1;
+    var lines_iter = std.mem.splitScalar(u8, src, '\n');
+
+    var in_fn = false;
+    var brace_depth: i32 = 0;
+    var fn_start_line: u32 = 0;
+    var fn_brace_seen = false;
+
+    while (lines_iter.next()) |raw_line| : (line_no += 1) {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len > line_len_max) {
+            stats.long_line_count += 1;
+            std.debug.print(
+                "STYLE FAIL {s}:{d}: line length {d} > {d}\n",
+                .{ name, line_no, line.len, line_len_max },
+            );
+        }
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, trimmed, "test \"")) {
+            continue;
+        }
+        if (std.mem.indexOf(u8, trimmed, "assert(") != null) {
+            stats.assert_count += 1;
+        }
+        if (!in_fn and is_fn_decl(trimmed)) {
+            in_fn = true;
+            fn_start_line = line_no;
+            brace_depth = 0;
+            fn_brace_seen = false;
+            stats.fn_count += 1;
+        }
+        if (in_fn) {
+            for (trimmed) |ch| {
+                if (ch == '{') {
+                    brace_depth += 1;
+                    fn_brace_seen = true;
+                } else if (ch == '}') {
+                    brace_depth -= 1;
+                }
+            }
+            if (fn_brace_seen and brace_depth <= 0) {
+                const len = line_no - fn_start_line + 1;
+                if (len > fn_len_max and len < fn_body_cap) {
+                    stats.long_fn_count += 1;
+                    std.debug.print(
+                        "STYLE FAIL {s}:{d}: function length {d} > {d}\n",
+                        .{ name, fn_start_line, len, fn_len_max },
+                    );
+                }
+                in_fn = false;
+            }
+        }
+    }
+    return stats;
+}
+
+fn is_fn_decl(trimmed: []const u8) bool {
+    if (std.mem.startsWith(u8, trimmed, "//")) return false;
+    return std.mem.startsWith(u8, trimmed, "pub fn ") or
+        std.mem.startsWith(u8, trimmed, "fn ") or
+        std.mem.startsWith(u8, trimmed, "pub inline fn ") or
+        std.mem.startsWith(u8, trimmed, "inline fn ") or
+        std.mem.startsWith(u8, trimmed, "export fn ");
+}

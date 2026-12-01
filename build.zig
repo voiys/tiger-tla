@@ -1,0 +1,81 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.option(
+        std.builtin.OptimizeMode,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: ReleaseSafe)",
+    ) orelse .ReleaseSafe;
+
+    const lib_mod = b.addModule("tiger_tla", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "tiger-tla",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tiger_tla", .module = lib_mod },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+
+    const c_lib = b.addLibrary(.{
+        .name = "tiger_tla",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "tiger_tla", .module = lib_mod },
+            },
+        }),
+    });
+    c_lib.installHeader(b.path("include/tiger_tla.h"), "tiger_tla.h");
+    b.installArtifact(c_lib);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| {
+        run_cmd.addArgs(args);
+    }
+    const run_step = b.step("run", "Run tiger-tla");
+    run_step.dependOn(&run_cmd.step);
+
+    const lib_tests = b.addTest(.{
+        .root_module = lib_mod,
+    });
+    const run_lib_tests = b.addRunArtifact(lib_tests);
+
+    const exe_tests = b.addTest(.{
+        .root_module = exe.root_module,
+    });
+    const run_exe_tests = b.addRunArtifact(exe_tests);
+
+    const test_step = b.step("test", "Run all unit tests");
+    test_step.dependOn(&run_lib_tests.step);
+    test_step.dependOn(&run_exe_tests.step);
+
+    const style_exe = b.addExecutable(.{
+        .name = "style_check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/style_check.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_style = b.addRunArtifact(style_exe);
+    const fmt_check = b.addSystemCommand(&.{ "zig", "fmt", "--check", "src", "tools", "build.zig" });
+    const style_step = b.step("style-check", "Enforce TigerStyle formatting, line, fn, and assert rules");
+    style_step.dependOn(&fmt_check.step);
+    style_step.dependOn(&run_style.step);
+}
