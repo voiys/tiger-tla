@@ -951,7 +951,7 @@ const Local = union(enum) {
 };
 
 /// Lowers fairness conditions and properties (AST + evaluator environments) into a
-/// `TempExprPool`, registering every state/action/ENABLED atom it meets. IF, CASE, LET, bounded
+/// `TempExprPool`, registering every state/action/ENABLED atom it meets. IF, LET, bounded
 /// quantifiers and definitions around temporal formulas are expanded with persistent evaluator
 /// environments (constant conditions and sets are evaluated once, here).
 const Lowerer = struct {
@@ -1041,8 +1041,8 @@ const Lowerer = struct {
     }
 
     fn push_item(self: *Lowerer, n: NodeId, env: u32) OomError!void {
-        assert(n != invalid);
-        assert(env != invalid);
+        assert(n < self.env.store.nodes.items.len);
+        assert(env < self.env.cells.items.len);
         try self.stack.append(self.gpa, .{ .node = n, .env = env, .exit = false });
     }
 
@@ -1092,8 +1092,9 @@ const Lowerer = struct {
         }
     }
 
-    /// IF, CASE, LET or a bounded quantifier: an atom below temporal level; otherwise the branch
-    /// its constant conditions select, the body under the LET, or one body per binding.
+    /// IF, CASE, LET or a bounded quantifier: an atom below temporal level; otherwise IF selects
+    /// its constant branch, LET binds its scope, quantifiers expand over constant sets, and CASE
+    /// around a temporal formula is rejected to match TLC v1.8.0 (`Liveness.astToLiveAppl`).
     fn enter_compound(self: *Lowerer, item: Item) LowerError!void {
         assert(item.node != invalid);
         assert(!item.exit);
@@ -1106,10 +1107,7 @@ const Lowerer = struct {
                 const yes = try self.const_bool(i.cond, env);
                 return self.push_item(if (yes) i.then_br else i.else_br, env);
             },
-            .case_expr => |c| {
-                const branch = try self.case_branch(item, c.arms, c.other);
-                return self.push_item(branch, env);
-            },
+            .case_expr => return self.unsupported(item.node, "CASE around a temporal formula"),
             .let_in => |l| {
                 const inner = self.env.bind_let_defs(env, l.defs, l.insts) catch |e|
                     return self.eval_failed(e);
@@ -1122,37 +1120,16 @@ const Lowerer = struct {
 
     /// The value of the constant-level condition `n` in `env`.
     fn const_bool(self: *Lowerer, n: NodeId, env: u32) LowerError!bool {
-        assert(n != invalid);
-        assert(env != invalid);
+        assert(n < self.env.store.nodes.items.len);
+        assert(env < self.env.cells.items.len);
         if (try self.level(n, env) > liveness.level_constant) {
-            const why = "a non-constant IF or CASE condition around a temporal formula";
+            const why = "a non-constant IF condition around a temporal formula";
             return self.unsupported(n, why);
         }
         const p: eval.Pred = .{ .name = self.name, .node = n, .env = env };
         const yes = self.env.eval_pred(p, null, null) catch |e| return self.eval_failed(e);
         self.env.reset_scratch();
         return yes;
-    }
-
-    /// The body of the first CASE arm whose (constant) guard holds, else the OTHER arm.
-    fn case_branch(
-        self: *Lowerer,
-        item: Item,
-        arms_range: ast.RangeSlice,
-        other: NodeId,
-    ) LowerError!NodeId {
-        const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, arms_range);
-        assert(arms.len > 0);
-        assert(item.node != invalid);
-        for (arms) |arm| {
-            if (try self.const_bool(arm.guard, item.env)) return arm.body;
-        }
-        if (other != invalid) return other;
-        self.err_text.clearRetainingCapacity();
-        try self.err_text.appendSlice(self.gpa, "No arm of the CASE in the temporal formula at ");
-        self.env.loc_text(item.node, &self.err_text) catch return error.OutOfMemory;
-        try self.err_text.appendSlice(self.gpa, " holds, and it has no OTHER arm.");
-        return error.EvalFailed;
     }
 
     /// `\A` / `\E` over constant sets: the body once per binding, joined when they are lowered.
@@ -1452,8 +1429,8 @@ const Lowerer = struct {
     }
 
     fn level_here(self: *Lowerer, w: Walk) LowerError!u8 {
-        assert(w.node != invalid);
-        assert(self.walk.items.len < invalid);
+        assert(w.node < self.env.store.nodes.items.len);
+        assert(w.env < self.env.cells.items.len);
         switch (self.node(w.node)) {
             .op => |o| {
                 if (o.kind == .enabled) return liveness.level_state;
@@ -1509,20 +1486,23 @@ const Lowerer = struct {
     }
 
     fn push_walk(self: *Lowerer, n: NodeId, env: u32) OomError!void {
-        assert(n != invalid);
-        assert(env != invalid);
+        assert(n < self.env.store.nodes.items.len);
+        assert(env < self.env.cells.items.len);
         try self.walk.append(self.gpa, .{ .node = n, .env = env });
     }
 
     fn push_nodes(self: *Lowerer, nodes: []const NodeId, env: u32) OomError!void {
-        assert(nodes.len < invalid);
-        assert(env != invalid);
+        assert(env < self.env.cells.items.len);
         try self.walk.ensureUnusedCapacity(self.gpa, nodes.len);
-        for (nodes) |n| self.walk.appendAssumeCapacity(.{ .node = n, .env = env });
+        for (nodes) |n| {
+            assert(n < self.env.store.nodes.items.len);
+            self.walk.appendAssumeCapacity(.{ .node = n, .env = env });
+        }
     }
 
     fn push_children(self: *Lowerer, w: Walk) OomError!void {
-        assert(w.node != invalid);
+        assert(w.node < self.env.store.nodes.items.len);
+        assert(w.env < self.env.cells.items.len);
         const s = self.env.store;
         const e = w.env;
         switch (self.node(w.node)) {
@@ -1557,11 +1537,11 @@ const Lowerer = struct {
             .set_filter => |c| try self.push_bound(c.bound, c.pred, e),
             else => try self.push_children_rest(w),
         }
-        assert(self.walk.items.len < invalid);
     }
 
     fn push_children_rest(self: *Lowerer, w: Walk) OomError!void {
-        assert(w.node != invalid);
+        assert(w.node < self.env.store.nodes.items.len);
+        assert(w.env < self.env.cells.items.len);
         const s = self.env.store;
         const e = w.env;
         switch (self.node(w.node)) {
@@ -1582,12 +1562,11 @@ const Lowerer = struct {
             .lambda => |l| try self.push_walk(l.body, e),
             else => {},
         }
-        assert(self.walk.items.len < invalid);
     }
 
     fn push_bounds(self: *Lowerer, r: ast.RangeSlice, body: NodeId, env: u32) OomError!void {
-        assert(body != invalid);
-        assert(r.len < invalid);
+        assert(body < self.env.store.nodes.items.len);
+        assert(@as(u64, r.start) + r.len <= self.env.store.bounds.items.len);
         for (ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, r)) |b| {
             try self.push_bound_set(b, env);
         }
@@ -1595,7 +1574,7 @@ const Lowerer = struct {
     }
 
     fn push_bound(self: *Lowerer, b: ast.Bound, body: NodeId, env: u32) OomError!void {
-        assert(body != invalid);
+        assert(body < self.env.store.nodes.items.len);
         assert(b.names.len > 0);
         try self.push_bound_set(b, env);
         try self.push_walk(body, env);
@@ -1603,7 +1582,7 @@ const Lowerer = struct {
 
     fn push_bound_set(self: *Lowerer, b: ast.Bound, env: u32) OomError!void {
         assert(b.names.len > 0);
-        assert(self.walk.items.len < invalid);
+        assert(env < self.env.cells.items.len);
         if (b.set_node != invalid) try self.push_walk(b.set_node, env);
     }
 };
@@ -2414,8 +2393,14 @@ const quant_spec =
     \\BadTuple == \A <<a, b>> \in {<<1, 2, 3>>} : <>Done(a)
     \\IfProp == IF N = 2 THEN \A p \in Procs : Live(p) ELSE <>FALSE
     \\CaseProp == CASE N = 1 -> <>FALSE [] N = 2 -> Live(1) /\ Live(2)
-    \\CaseNone == CASE N = 1 -> <>Done(1)
+    \\CaseOther == CASE N = 1 -> <>FALSE [] OTHER -> <>Done(1)
     \\LetProp == FALSE \/ (LET Q(p) == <>Done(p) IN \A p \in Procs : Q(p))
+    \\LetBare == LET Q == <>Done(1) IN Q
+    \\LetOr == LET Q == <>Done(1) IN FALSE \/ Q
+    \\Wrap(F) == F
+    \\WrapOr(F) == FALSE \/ F
+    \\WrapProp == Wrap(<>Done(2))
+    \\WrapOrProp == WrapOr(<>Done(2))
     \\ParamProp == Ev(Done(1)) /\ []Ev(Done(2))
     \\====
 ;
@@ -2451,16 +2436,103 @@ test "pipeline: bounded quantifiers around temporal formulas (\\A, \\E, empty, t
     try testing.expect(std.mem.indexOf(u8, r.message.?, "<<1, 2, 3>>") != null);
 }
 
-test "pipeline: IF, CASE, LET and parameterized operators around temporal formulas" {
-    try expect_quant("Spec", "IfProp CaseProp LetProp ParamProp", .ok);
+test "pipeline: IF, bare LET, temporal-arg ops pass; CASE around temporal fails like TLC" {
+    try expect_quant("Spec", "IfProp LetProp LetBare LetOr WrapProp WrapOrProp ParamProp", .ok);
     try expect_quant("NoFair", "IfProp", .property);
-    try expect_quant("NoFair", "CaseProp", .property);
     try expect_quant("NoFair", "LetProp", .property);
+    try expect_quant("NoFair", "LetBare", .property);
+    try expect_quant("NoFair", "LetOr", .property);
+    try expect_quant("NoFair", "WrapProp", .property);
+    try expect_quant("NoFair", "WrapOrProp", .property);
     try expect_quant("NoFair", "ParamProp", .property);
-    try expect_quant("Spec", "CaseNone", .runtime_error);
-    var r = check_text(quant_spec, "SPECIFICATION Spec\nPROPERTY CaseNone\n", .{});
-    defer r.deinit(testing.allocator);
-    try testing.expect(std.mem.indexOf(u8, r.message.?, "No arm of the CASE") != null);
+    for ([_][]const u8{ "CaseProp", "CaseOther" }) |prop| {
+        try expect_quant("Spec", prop, .runtime_error);
+        var buf: [96]u8 = undefined;
+        const cfg = try std.fmt.bufPrint(&buf, "SPECIFICATION Spec\nPROPERTY {s}\n", .{prop});
+        var r = check_text(quant_spec, cfg, .{});
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 255), r.exit_code());
+        try testing.expect(
+            std.mem.indexOf(u8, r.message.?, "TLC cannot handle the temporal formula") != null,
+        );
+    }
+}
+
+test "pipeline: action property violation exits 13 (matching Java TLC EC 2112)" {
+    const tla =
+        \\---- MODULE ActProp ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\Prop == [][x' = x]_x
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+    for ([_]types.TierMode{ .auto, .force_general }) |mode| {
+        var r = check_text(tla, cfg, .{ .tier_mode = mode });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.action_property, r.status);
+        try testing.expectEqual(@as(u8, 13), r.exit_code());
+        try expect_counts(&r, 2, 2, 2);
+    }
+}
+
+test "pipeline: ENABLED and WF under INSTANCE expression substitutions (c \\div 2, vrootBar)" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "AbsExpr.tla", .data =
+        \\---- MODULE AbsExpr ----
+        \\EXTENDS Naturals
+        \\VARIABLE n, vroot
+        \\Init == n = 0 /\ vroot = 1
+        \\Inc == n < 2 /\ n' = n + 1 /\ UNCHANGED vroot
+        \\Swap == n' = vroot /\ vroot' = n
+        \\SelfRead == n < 2 /\ n' = n + 1 /\ n' > 0 /\ UNCHANGED vroot
+        \\Spec == Init /\ [][Inc]_<<n, vroot>> /\ WF_<<n, vroot>>(Inc)
+        \\EnInc == ENABLED <<Inc>>_<<n, vroot>>
+        \\EnSwap == ENABLED <<Swap>>_<<n, vroot>>
+        \\EnSelf == ENABLED SelfRead
+        \\====
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ImplExpr.tla", .data =
+        \\---- MODULE ImplExpr ----
+        \\EXTENDS Naturals
+        \\VARIABLE c, d
+        \\vrootBar == d - 1
+        \\Init == c = 0 /\ d = 2
+        \\Up == c < 4 /\ c' = c + 1 /\ d' = d
+        \\Next == Up \/ (c = 4 /\ UNCHANGED <<c, d>>)
+        \\Spec == Init /\ [][Next]_<<c, d>> /\ WF_<<c, d>>(Up)
+        \\Lazy == Init /\ [][Next]_<<c, d>>
+        \\M == INSTANCE AbsExpr WITH n <- c \div 2, vroot <- vrootBar
+        \\Refinement == M!Spec
+        \\Inv == /\ M!EnInc <=> (c \div 2 < 2)
+        \\       /\ M!EnSwap <=> (c \div 2 # d - 1)
+        \\       /\ M!EnSelf <=> (c \div 2 < 2)
+        \\BadOut == ENABLED M!Inc
+        \\====
+    });
+    const path = try std.fs.path.join(
+        gpa,
+        &.{ ".zig-cache", "tmp", &tmp.sub_path, "ImplExpr.tla" },
+    );
+    defer gpa.free(path);
+    const cases = [_]struct { cfg: []const u8, status: types.CheckStatus }{
+        .{ .cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Refinement\n", .status = .ok },
+        .{ .cfg = "SPECIFICATION Lazy\nPROPERTY Refinement\n", .status = .property },
+        .{ .cfg = "SPECIFICATION Spec\nINVARIANT BadOut\n", .status = .runtime_error },
+    };
+    for (cases) |tc| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "ImplExpr.cfg", .data = tc.cfg });
+        for ([_]types.TierMode{ .auto, .force_general }) |mode| {
+            var r = check_path(path, .{ .tier_mode = mode });
+            defer r.deinit(gpa);
+            try testing.expectEqual(tc.status, r.status);
+            if (tc.status != .runtime_error) try expect_counts(&r, 6, 5, 5);
+        }
+    }
 }
 
 test "pipeline: a named INSTANCE refinement property (Refinement == M!Spec)" {
@@ -2504,4 +2576,47 @@ test "pipeline: a named INSTANCE refinement property (Refinement == M!Spec)" {
             try expect_counts(&r, 5, 4, 4);
         }
     }
+}
+
+test "pipeline: nested lazy set_filter membership and SequencesExt!BoundedSeq" {
+    const tla =
+        \\---- MODULE NestedFilter ----
+        \\EXTENDS Naturals, Sequences, SequencesExt, FiniteSets
+        \\Pos == {n \in Nat : n > 0}
+        \\Small == {n \in Nat : n < 5}
+        \\SmallPos == {n \in Pos : n < 5}
+        \\BigOrSmall == {n \in Nat : n > 10} \cup {n \in Nat : n < 3}
+        \\PosNoThree == Pos \ {n \in Nat : n = 3}
+        \\NestPred == {f \in [{1} -> Nat] : f \in [{1} -> Pos]}
+        \\FPos == [x \in Pos |-> x + 10]
+        \\ASSUME [j \in {1, 2} |-> j] \in [{1, 2} -> Pos]
+        \\ASSUME ~([j \in {1, 2} |-> j - 1] \in [{1, 2} -> Pos])
+        \\ASSUME {1, 2, 3} \in SUBSET Pos
+        \\ASSUME ~({0, 1} \in SUBSET Pos)
+        \\ASSUME [a |-> 2] \in [a : Pos]
+        \\ASSUME ~([a |-> 0] \in [a : Pos])
+        \\ASSUME <<2, 3>> \in Pos \X Small
+        \\ASSUME ~(<<0, 3>> \in Pos \X Small)
+        \\ASSUME <<1, 2, 3>> \in Seq(Pos)
+        \\ASSUME ~(<<1, 0>> \in Seq(Pos))
+        \\ASSUME 3 \in SmallPos /\ ~(0 \in SmallPos) /\ ~(5 \in SmallPos)
+        \\ASSUME 2 \in BigOrSmall /\ 12 \in BigOrSmall /\ ~(5 \in BigOrSmall)
+        \\ASSUME 2 \in PosNoThree /\ ~(3 \in PosNoThree) /\ ~(0 \in PosNoThree)
+        \\ASSUME [k \in {1} |-> 2] \in NestPred /\ ~([k \in {1} |-> 0] \in NestPred)
+        \\ASSUME {1, 2} \subseteq Pos /\ ~({0, 1} \subseteq Pos)
+        \\ASSUME {[k \in {1} |-> 2]} \subseteq [{1} -> Pos]
+        \\ASSUME FPos[5] = 15
+        \\ASSUME BoundedSeq({1, 2}, 2) =
+        \\  {<<>>, <<1>>, <<2>>, <<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}
+        \\====
+    ;
+    var ok = check_text(tla, "\n", .{});
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try expect_counts(&ok, 0, 0, 0);
+    const bad = "---- MODULE BadDom ----\nEXTENDS Naturals\n" ++
+        "F == [x \\in {n \\in Nat : n > 0} |-> x + 1]\nASSUME F[0] = 1\n====\n";
+    var err = check_text(bad, "\n", .{});
+    defer err.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, err.status);
 }

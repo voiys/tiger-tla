@@ -319,6 +319,7 @@ pub const ValuePool = struct {
     pub fn reset_scratch(self: *ValuePool) void {
         assert(self.cmp_stack.items.len == 0);
         assert(self.ens_stack.items.len == 0);
+        assert(self.mem_stack.items.len == 0);
         self.arenas[1].reset();
     }
 
@@ -2119,6 +2120,13 @@ pub const ValuePool = struct {
 
     // ---------------------------------------------------------------- membership
 
+    /// Step result for resumable membership checking (`mem_begin` / `mem_step`).
+    pub const MemStep = union(enum) {
+        done: bool,
+        /// `val` passed the base set of a lazy `filter_set`; caller evaluates predicate `handle`.
+        filter: struct { handle: u32, val: ValueId },
+    };
+
     /// v \in s. Membership goals live on `mem_stack` as (kind, set, value, extra) quadruples;
     /// `or_alt` and `not_mark` entries implement \cup, UNION and \ by backtracking.
     pub fn contains(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
@@ -2134,7 +2142,59 @@ pub const ValuePool = struct {
         return self.core_contains(s, v);
     }
 
-    const Mem = enum(u32) { goal, or_alt, union_alt, not_mark };
+    /// Starts a resumable membership check `v \in s` on `mem_stack`, returning its base index.
+    pub fn mem_begin(self: *ValuePool, s: ValueId, v: ValueId) Error!usize {
+        assert(s != none);
+        assert(v != none);
+        if (!self.is_set(s)) return self.fail_value(
+            "Attempted to check membership in the non-set value\n",
+            s,
+            "",
+        );
+        try self.ensure(.deep, v);
+        try self.ensure(.prep, s);
+        const base = self.mem_stack.items.len;
+        try self.mem_push(.goal, s, v, 0);
+        return base;
+    }
+
+    /// Advances the membership check anchored at `base`; pass `filter_ok` when resuming from a
+    /// `.filter` yield (null on the initial call). On `.done` or error, restores `mem_stack` to
+    /// `base`.
+    pub fn mem_step(self: *ValuePool, base: usize, filter_ok: ?bool) Error!MemStep {
+        assert(self.consistent());
+        assert(self.mem_stack.items.len >= base);
+        errdefer self.mem_stack.shrinkRetainingCapacity(base);
+        if (filter_ok) |ok| {
+            if (!ok and !try self.mem_backtrack(base)) {
+                self.mem_stack.shrinkRetainingCapacity(base);
+                return .{ .done = false };
+            }
+        }
+        while (self.mem_stack.items.len > base) {
+            const len = self.mem_stack.items.len;
+            const kind: Mem = @enumFromInt(self.mem_stack.items[len - 4]);
+            const s = self.mem_stack.items[len - 3];
+            const v = self.mem_stack.items[len - 2];
+            self.mem_stack.shrinkRetainingCapacity(len - 4);
+            if (kind == .filter_pred) return .{ .filter = .{ .handle = s, .val = v } };
+            const ok = switch (kind) {
+                .goal => try self.mem_goal(s, v),
+                .or_alt, .union_alt => true,
+                .not_mark => false,
+                .filter_pred => unreachable,
+            };
+            if (ok) continue;
+            if (!try self.mem_backtrack(base)) {
+                self.mem_stack.shrinkRetainingCapacity(base);
+                return .{ .done = false };
+            }
+        }
+        assert(self.mem_stack.items.len == base);
+        return .{ .done = true };
+    }
+
+    const Mem = enum(u32) { goal, or_alt, union_alt, not_mark, filter_pred };
 
     fn mem_push(self: *ValuePool, kind: Mem, s: u32, v: u32, extra: u32) Error!void {
         assert(self.mem_stack.items.len % 4 == 0);
@@ -2148,21 +2208,14 @@ pub const ValuePool = struct {
         const base = self.mem_stack.items.len;
         defer self.mem_stack.shrinkRetainingCapacity(base);
         try self.mem_push(.goal, s0, v0, 0);
-        while (self.mem_stack.items.len > base) {
-            const len = self.mem_stack.items.len;
-            const kind: Mem = @enumFromInt(self.mem_stack.items[len - 4]);
-            const s = self.mem_stack.items[len - 3];
-            const v = self.mem_stack.items[len - 2];
-            self.mem_stack.shrinkRetainingCapacity(len - 4);
-            const ok = switch (kind) {
-                .goal => try self.mem_goal(s, v),
-                .or_alt, .union_alt => true,
-                .not_mark => false,
-            };
-            if (ok) continue;
-            if (!try self.mem_backtrack(base)) return false;
-        }
-        return true;
+        return switch (try self.mem_step(base, null)) {
+            .done => |yes| yes,
+            .filter => self.fail(
+                "TLC cannot check membership in a lazily filtered set nested inside a" ++
+                    "nother set here.",
+                .{},
+            ),
+        };
     }
 
     /// After a failed goal: resume at the nearest alternative. Returns false when none is left.
@@ -2177,7 +2230,7 @@ pub const ValuePool = struct {
             const extra = self.mem_stack.items[len - 1];
             self.mem_stack.shrinkRetainingCapacity(len - 4);
             switch (kind) {
-                .goal => {},
+                .goal, .filter_pred => {},
                 .or_alt => {
                     try self.mem_push(.goal, s, v, 0);
                     return true;
@@ -2223,11 +2276,11 @@ pub const ValuePool = struct {
             },
             .diff => self.mem_diff(s, v),
             .union_set => self.mem_union(s, v),
-            .filter_set => self.fail(
-                "TLC cannot check membership in a lazily filtered set nested inside a" ++
-                    "nother set here.",
-                .{},
-            ),
+            .filter_set => blk: {
+                try self.mem_push(.filter_pred, e.b, v, 0);
+                try self.mem_push(.goal, e.a, v, 0);
+                break :blk true;
+            },
             else => self.fail_value("Attempted to check membership in the non-set value\n", s, ""),
         };
     }

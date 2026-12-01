@@ -50,11 +50,13 @@ const hops_max: u32 = 128;
 const binder_width: u32 = 5;
 const level_rounds_max: u32 = 64;
 const setup_scopes_max: u32 = 1 << 16;
+const enabled_state_base: u32 = invalid - (1 << 20);
 
 comptime {
     assert(at_name != invalid);
     assert(frames_max < invalid);
     assert(binder_width == 5);
+    assert(enabled_state_base > 0 and enabled_state_base < invalid - 8);
 }
 
 // ==================================================================== model types
@@ -159,7 +161,7 @@ const LazyFn = struct {
 const MemoKey = struct { handle: u32, fp: u64 };
 const MemoVal = struct { arg: ValueId, result: ValueId };
 
-const Op = enum(u8) { eval, force, apply_lazy, call_op, ho, driver, unch };
+const Op = enum(u8) { eval, force, apply_lazy, call_op, ho, driver, unch, mem };
 
 const Frame = struct {
     op: Op,
@@ -189,8 +191,7 @@ const Pending = enum(u8) {
     imp_ante,
     case_guard,
     bound_set,
-    unch_cur,
-    unch_nxt,
+    unch_enabled,
 };
 
 const GoalKind = enum(u8) { expr, unchanged, not_unchanged };
@@ -220,6 +221,11 @@ const Cp = struct {
     alt_kind: GoalKind = .expr,
 };
 
+const EnabledBind = struct {
+    name: StrId,
+    val: ValueId,
+};
+
 const Driver = struct {
     mode: Mode,
     goals: u32 = invalid,
@@ -231,7 +237,9 @@ const Driver = struct {
     saved_nxt: u32,
     saved_init: bool,
     saved_prime: u32,
-    state_mark: u32,
+    /// Scope in which an `ENABLED` driver started; substitutions at/outside it are cut off
+    /// for primed variables (TLC's `Context.branch` barrier).
+    en_scope: u32 = invalid,
     pending: Pending = .none,
     pg_kind: GoalKind = .expr,
     pg_node: NodeId = invalid,
@@ -308,6 +316,7 @@ pub const ModelEnv = struct {
     goals: std.ArrayList(Goal) = .empty,
     cps: std.ArrayList(Cp) = .empty,
     trail: std.ArrayList(u32) = .empty,
+    enabled_binds: std.ArrayList(EnabledBind) = .empty,
     state_mem: std.ArrayList(ValueId) = .empty,
     hos: std.ArrayList(stdlib.HoState) = .empty,
     scratch_list: std.ArrayList(u32) = .empty,
@@ -401,7 +410,7 @@ pub const ModelEnv = struct {
             &self.cells,           &self.scopes,      &self.lazy_fns,           &self.frames,
             &self.vstack,          &self.aux,         &self.drivers,            &self.goals,
             &self.cps,             &self.trail,       &self.state_mem,          &self.hos,
-            &self.scratch_list,    &self.inst_module, &self.mod_local,
+            &self.scratch_list,    &self.inst_module, &self.mod_local,          &self.enabled_binds,
         }) |list| list.deinit(gpa);
         inline for (.{
             &self.mod_by_name, &self.builtin_names, &self.def_cache,    &self.def_over,
@@ -1400,9 +1409,19 @@ pub const ModelEnv = struct {
                 info.impure = true;
             },
             .expr, .lambda => next = .{ .node = res.node, .env = res.env, .under = it.under },
-            .local => if (res.followed) {
+            .local => {
                 const c = self.cells.items[res.cell];
-                if (c.kind == .thunk) next = .{ .node = c.a, .env = c.b, .under = it.under };
+                switch (c.kind) {
+                    .thunk => next = .{ .node = c.a, .env = c.b, .under = it.under },
+                    .let_val, .op_let, .op_def => {
+                        const body = self.def_of(c.a).body;
+                        if (body != invalid) {
+                            next = .{ .node = body, .env = c.b, .under = it.under };
+                        }
+                    },
+                    .op_lambda => next = .{ .node = c.a, .env = c.b, .under = it.under },
+                    else => {},
+                }
             },
             .value, .missing => {},
         }
@@ -2080,8 +2099,9 @@ pub const ModelEnv = struct {
                 self.gpa,
                 &.{ l.body, try self.bind_let(l.defs, l.insts, env), name },
             ),
-            .ident, .apply => if (try self.expand_def(n, env)) |exp| {
-                return work.appendSlice(self.gpa, &.{ exp.node, exp.env, exp.name });
+            .ident, .apply => if (try self.expand_goal(n, env)) |exp| {
+                const nm = if (exp.def != invalid) exp.name else name;
+                return work.appendSlice(self.gpa, &.{ exp.node, exp.env, nm });
             },
             .op => |o| if (o.kind == .and_op or o.kind == .conj_list) {
                 for (self.node_ids(o.args)) |a| try work.appendSlice(self.gpa, &.{ a, env, name });
@@ -2163,6 +2183,8 @@ pub const ModelEnv = struct {
         self.drivers.clearRetainingCapacity();
         self.cps.clearRetainingCapacity();
         self.trail.clearRetainingCapacity();
+        self.enabled_binds.clearRetainingCapacity();
+        self.pool.mem_stack.clearRetainingCapacity();
         self.state_mem.shrinkRetainingCapacity(2 * @as(usize, self.var_count()));
         self.cur = 0;
         self.nxt = invalid;
@@ -2304,12 +2326,31 @@ pub const ModelEnv = struct {
         args: []const NodeId,
     ) Error!Res {
         assert(name != invalid);
+        assert(env < self.cells.items.len);
+        return self.resolve_ref_cutoff(name, alias, env, args, invalid);
+    }
+
+    /// Like `resolve_ref`, except when `cutoff_di != invalid` (primed side of `ENABLED`),
+    /// variable substitutions of instance scopes at or outside that `ENABLED` driver's scope are
+    /// not followed — `ENABLED` binds those abstract primed variables (TLC `Context.branch`).
+    fn resolve_ref_cutoff(
+        self: *ModelEnv,
+        name: StrId,
+        alias: StrId,
+        env: u32,
+        args: []const NodeId,
+        cutoff_di: u32,
+    ) Error!Res {
+        assert(name != invalid);
+        assert(cutoff_di == invalid or cutoff_di < self.drivers.items.len);
         var r = try self.resolve(name, alias, env, args);
         const skip = r.skip;
         var hops: u32 = 0;
         while (r.kind == .sym and (r.sym.kind == .constant or r.sym.kind == .variable)) {
             const sc = self.scopes.items[r.scope];
             if (sc.inst == invalid) break;
+            if (cutoff_di != invalid and r.sym.kind == .variable and
+                self.is_enabled_cutoff(r.scope, cutoff_di)) break;
             hops += 1;
             if (hops > hops_max) return self.fail(
                 "The substitutions for {s} do not end.",
@@ -2321,6 +2362,49 @@ pub const ModelEnv = struct {
         }
         assert(r.skip <= args.len);
         return r;
+    }
+
+    /// Whether instance scope `sc` was already active when `ENABLED` driver `en_di` started.
+    fn is_enabled_cutoff(self: *const ModelEnv, sc: u32, en_di: u32) bool {
+        assert(sc < self.scopes.items.len);
+        assert(en_di < self.drivers.items.len);
+        const target = self.scopes.items[sc].base;
+        var cur = self.drivers.items[en_di].en_scope;
+        var hops: u32 = 0;
+        while (cur != invalid and hops <= hops_max) : (hops += 1) {
+            const b = self.scopes.items[cur].base;
+            if (b == target) return true;
+            const s = self.scopes.items[b];
+            if (s.inst == invalid) return false;
+            cur = self.scope_of(s.subst_env);
+        }
+        return false;
+    }
+
+    fn is_enabled_state(offset: u32) bool {
+        return offset >= enabled_state_base and offset != invalid;
+    }
+
+    fn enabled_cutoff_driver(self: *const ModelEnv) u32 {
+        assert(self.drivers.items.len < (1 << 20));
+        if (!is_enabled_state(self.cur)) return invalid;
+        const di = self.cur - enabled_state_base;
+        assert(di < self.drivers.items.len and self.drivers.items[di].mode == .enabled);
+        return di;
+    }
+
+    fn lookup_enabled(self: *const ModelEnv, di: u32, name: StrId) ?ValueId {
+        assert(di < self.drivers.items.len);
+        assert(name != invalid);
+        const d = self.drivers.items[di];
+        assert(d.mode == .enabled and d.trail_base <= self.enabled_binds.items.len);
+        const slice = self.enabled_binds.items[d.trail_base..];
+        var k = slice.len;
+        while (k > 0) {
+            k -= 1;
+            if (slice[k].name == name) return slice[k].val;
+        }
+        return null;
     }
 
     /// What the substitution of instance scope `r.scope` (= `sc`) for `r.name` denotes.
@@ -2782,6 +2866,7 @@ pub const ModelEnv = struct {
             .ho => try self.step_ho(f),
             .driver => try self.step_driver(f),
             .unch => try self.step_unch(f),
+            .mem => try self.step_mem(f),
         }
     }
 
@@ -2883,7 +2968,13 @@ pub const ModelEnv = struct {
         assert(f.abase <= self.aux.items.len);
         if (f.step >= 100) return self.ev_name_done(f);
         const args = self.node_ids(args_r);
-        const res = try self.resolve_ref(name, alias, f.env, args);
+        const res = try self.resolve_ref_cutoff(
+            name,
+            alias,
+            f.env,
+            args,
+            self.enabled_cutoff_driver(),
+        );
         try self.ev_res(f, res, args[res.skip..]);
     }
 
@@ -2939,7 +3030,7 @@ pub const ModelEnv = struct {
     fn cache_valid(self: *const ModelEnv, c: Cell) bool {
         assert(c.scope < self.scopes.items.len);
         assert(c.kind == .thunk or c.kind == .let_val);
-        return c.cache != none and c.epoch == self.epoch;
+        return self.prime_depth == 0 and c.cache != none and c.epoch == self.epoch;
     }
 
     fn store_cell_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
@@ -3120,6 +3211,12 @@ pub const ModelEnv = struct {
 
     fn read_var(self: *ModelEnv, name: StrId) Error!ValueId {
         assert(name != invalid);
+        if (is_enabled_state(self.cur)) {
+            const di = self.cur - enabled_state_base;
+            const v = self.lookup_enabled(di, name) orelse return self.undefined_ident(name);
+            self.reads_nxt += 1;
+            return v;
+        }
         const idx = self.var_index.get(name) orelse return self.undefined_ident(name);
         assert(idx < self.var_count());
         if (self.cur == invalid) return self.fail(
@@ -3337,6 +3434,7 @@ pub const ModelEnv = struct {
                 return self.finish(self.pool.mk_bool(eq == (kind == .eq)));
             },
             .in_set, .not_in_set => return self.ev_membership(f, kind == .in_set, args),
+            .subseteq => return self.ev_subseteq(f, args),
             .prime => return self.ev_prime(f, args[0]),
             .unchanged => {
                 if (f.step == 1) return self.finish(self.take());
@@ -3479,10 +3577,6 @@ pub const ModelEnv = struct {
     fn ev_membership(self: *ModelEnv, f: Frame, in: bool, args: []const NodeId) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.abase <= self.aux.items.len);
-        if (f.step == 3) {
-            const r = try self.want_bool(self.take(), "set filter predicate");
-            return self.finish(self.pool.mk_bool(r == in));
-        }
         if (f.step == 4) return self.pool.fail_value(
             "Attempted to check membership in the non-set value\n",
             self.take(),
@@ -3503,21 +3597,102 @@ pub const ModelEnv = struct {
             self.top().step = 4;
             return self.push_op(.force, false, s, 0);
         }
-        if (!self.pool.is_set(s)) return self.pool.fail_value(
-            "Attempted to check membership in the non-set value\n",
-            s,
-            "",
-        );
-        if (self.pool.tag(s) != .filter_set) return self.finish(
-            self.pool.mk_bool((try self.pool.contains(s, x)) == in),
-        );
-        const base = self.pool.get(s).a;
-        if (!try self.pool.contains(base, x)) return self.finish(self.pool.mk_bool(!in));
-        const lf = self.lazy_fns.items[self.pool.get(s).b];
+        const base = try self.pool.mem_begin(s, x);
+        switch (try self.pool.mem_step(base, null)) {
+            .done => |yes| return self.finish(self.pool.mk_bool(yes == in)),
+            .filter => |flt| {
+                const t = self.top();
+                t.op = .mem;
+                t.a = @intCast(base);
+                t.x = @intFromBool(!in);
+                t.step = 1;
+                return self.push_filter_pred(flt.handle, flt.val);
+            },
+        }
+    }
+
+    fn push_filter_pred(self: *ModelEnv, handle: u32, val: ValueId) Error!void {
+        assert(handle < self.lazy_fns.items.len);
+        assert(val != none);
+        const lf = self.lazy_fns.items[handle];
         const sf = self.node(lf.node).set_filter;
-        const env = try self.bind_bound(lf.env, sf.bound, x);
-        self.top().step = 3;
+        const env = try self.bind_bound(lf.env, sf.bound, val);
         try self.push_eval(sf.pred, env, false);
+    }
+
+    fn push_mem_resumed(self: *ModelEnv, base: usize, handle: u32, val: ValueId) Error!void {
+        assert(base <= self.pool.mem_stack.items.len);
+        assert(handle < self.lazy_fns.items.len and val != none);
+        try self.push(.{
+            .op = .mem,
+            .step = 1,
+            .vbase = @intCast(self.vstack.items.len),
+            .abase = @intCast(self.aux.items.len),
+            .a = @intCast(base),
+            .x = 0,
+        });
+        try self.push_filter_pred(handle, val);
+    }
+
+    fn step_mem(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.op == .mem);
+        const ok: ?bool = if (f.step == 1) try self.want_bool(
+            self.take(),
+            "set filter predicate",
+        ) else null;
+        switch (try self.pool.mem_step(f.a, ok)) {
+            .done => |yes| try self.finish(self.pool.mk_bool(yes != (f.x == 1))),
+            .filter => |flt| {
+                self.top().step = 1;
+                try self.push_filter_pred(flt.handle, flt.val);
+            },
+        }
+    }
+
+    /// A \subseteq B: handles nested lazy `filter_set`s in B via `mem_step`.
+    fn ev_subseteq(self: *ModelEnv, f: Frame, args: []const NodeId) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(args.len == 2);
+        const p = &self.pool;
+        if (f.step <= 2) {
+            if (!try self.collect(f, args)) return;
+            const xs = self.args_slice(f);
+            var a = xs[0];
+            var b = xs[1];
+            if (!p.is_set(a) or !p.is_set(b)) return self.finish(try stdlib.subseteq(p, a, b));
+            while (p.tag(a) == .subset and p.tag(b) == .subset) {
+                a = p.get(a).a;
+                b = p.get(b).a;
+            }
+            if (!p.enumerable(a) or (p.tag(a) == .interval and p.tag(b) == .interval)) {
+                return self.finish(try stdlib.subseteq(p, a, b));
+            }
+            const t = self.top();
+            t.a = try p.elems(a);
+            t.b = b;
+            t.c = 0;
+            t.step = 3;
+        } else if (f.step == 4) {
+            if (!p.bool_of(self.take())) return self.finish(p.mk_bool(false));
+            const t = self.top();
+            t.c += 1;
+            t.step = 3;
+        }
+        const t = self.top();
+        const n = p.elem_count(t.a);
+        while (t.c < n) : (t.c += 1) {
+            const x = p.elem_at(t.a, t.c);
+            const base = try p.mem_begin(t.b, x);
+            switch (try p.mem_step(base, null)) {
+                .done => |yes| if (!yes) return self.finish(p.mk_bool(false)),
+                .filter => |flt| {
+                    t.step = 4;
+                    return self.push_mem_resumed(base, flt.handle, flt.val);
+                },
+            }
+        }
+        return self.finish(p.mk_bool(true));
     }
 
     fn bind_bound(self: *ModelEnv, env: u32, b: ast.Bound, v: ValueId) Error!u32 {
@@ -4270,16 +4445,67 @@ pub const ModelEnv = struct {
             if (try self.lazy_lookup(f.a, f.b)) |v| return self.finish(v);
             self.top().step = 1;
         }
-        if (!try self.lazy_sets(f, parts.lfn, parts.bounds, 0)) return;
+        if (f.step <= 1) {
+            if (!try self.lazy_sets(f, parts.lfn, parts.bounds, 0)) return;
+            try self.lazy_prepare_dom(parts.bounds, self.args_slice(f), f.b);
+            self.vstack.shrinkRetainingCapacity(f.vbase);
+            const t = self.top();
+            t.c = 0;
+            t.step = 3;
+        } else if (f.step == 4) {
+            if (!self.pool.bool_of(self.take())) return self.not_in_domain(f.b);
+            const t = self.top();
+            t.c += 1;
+            t.step = 3;
+        }
+        if (!try self.lazy_check_dom(f.abase, f.b)) return;
         var env = parts.lfn.env;
         if (parts.rec != invalid) env = try self.bind_val(env, parts.rec, f.a);
-        env = try self.lazy_bind(env, parts.bounds, self.args_slice(f), f.b);
-        self.vstack.shrinkRetainingCapacity(f.vbase);
+        env = try self.lazy_bind(env, parts.bounds, @intCast(self.aux.items.len - f.abase), f.b);
+        self.aux.shrinkRetainingCapacity(f.abase);
         const t = self.top();
         t.step = 2;
         t.x = self.reads_nxt;
         t.y = self.reads_cur;
         try self.push_eval(parts.body, env, f.lazy);
+    }
+
+    fn lazy_prepare_dom(
+        self: *ModelEnv,
+        bounds: RangeSlice,
+        sets: []const ValueId,
+        arg: ValueId,
+    ) Error!void {
+        assert(arg != none);
+        const base = self.aux.items.len;
+        try self.lazy_positions(bounds, sets, &self.aux);
+        const n = self.aux.items.len - base;
+        assert(n > 0);
+        if (n > 1 and (self.pool.tag(arg) != .tuple or self.pool.fcn_len(arg) != n)) {
+            return self.not_in_domain(arg);
+        }
+    }
+
+    /// Checks each domain position of a lazy function call, yielding to `.mem` for `filter_set`.
+    fn lazy_check_dom(self: *ModelEnv, abase: u32, arg: ValueId) Error!bool {
+        assert(abase <= self.aux.items.len);
+        assert(arg != none);
+        const p = &self.pool;
+        const n: u32 = @intCast(self.aux.items.len - abase);
+        const t = self.top();
+        while (t.c < n) : (t.c += 1) {
+            const x = if (n == 1) arg else p.kid(arg, t.c);
+            const base = try p.mem_begin(self.aux.items[abase + t.c], x);
+            switch (try p.mem_step(base, null)) {
+                .done => |yes| if (!yes) return self.not_in_domain(arg),
+                .filter => |flt| {
+                    t.step = 4;
+                    try self.push_mem_resumed(base, flt.handle, flt.val);
+                    return false;
+                },
+            }
+        }
+        return true;
     }
 
     fn lazy_lookup(self: *ModelEnv, lf: ValueId, arg: ValueId) Error!?ValueId {
@@ -4313,27 +4539,19 @@ pub const ModelEnv = struct {
         self: *ModelEnv,
         env0: u32,
         bounds: RangeSlice,
-        sets: []const ValueId,
+        pos_len: u32,
         arg: ValueId,
     ) Error!u32 {
         assert(env0 < self.cells.items.len);
-        var pos: std.ArrayList(ValueId) = .empty;
-        defer pos.deinit(self.gpa);
-        try self.lazy_positions(bounds, sets, &pos);
-        const p = &self.pool;
-        if (pos.items.len == 1) {
-            if (!try p.contains(pos.items[0], arg)) return self.not_in_domain(arg);
-            return self.bind_bound(env0, self.bound_at(bounds.start), arg);
-        }
-        if (p.tag(arg) != .tuple or p.fcn_len(arg) != pos.items.len) return self.not_in_domain(arg);
+        assert(pos_len > 0);
+        if (pos_len == 1) return self.bind_bound(env0, self.bound_at(bounds.start), arg);
         var env = env0;
         var i: u32 = 0;
         for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds)) |b| {
             const cnt: u32 = if (b.is_tuple) 1 else b.names.len;
             var j: u32 = 0;
             while (j < cnt) : (j += 1) {
-                const x = p.kid(arg, i);
-                if (!try p.contains(pos.items[i], x)) return self.not_in_domain(arg);
+                const x = self.pool.kid(arg, i);
                 env = if (b.is_tuple) try self.bind_tuple(env, b.names, x) else try self.bind_val(
                     env,
                     self.str_ids(b.names)[j],
@@ -4342,7 +4560,7 @@ pub const ModelEnv = struct {
                 i += 1;
             }
         }
-        assert(i == pos.items.len);
+        assert(i == pos_len);
         return env;
     }
 
@@ -4366,39 +4584,48 @@ pub const ModelEnv = struct {
         return id;
     }
 
+    fn trail_len(self: *const ModelEnv, mode: Mode) u32 {
+        assert(self.frozen);
+        assert(self.drivers.items.len < (1 << 20));
+        const n = if (mode == .enabled) self.enabled_binds.items.len else self.trail.items.len;
+        return @intCast(n);
+    }
+
     /// Starts enumerating the satisfying assignments of the goal list `goals`: initial states
     /// (init), successor states (next), or just whether one exists (enabled).
     fn start_driver_goals(self: *ModelEnv, mode: Mode, goals: u32, action: u32) Error!void {
         assert(self.frozen);
-        const nv = self.var_count();
-        const mark: u32 = @intCast(self.state_mem.items.len);
+        const di: u32 = @intCast(self.drivers.items.len);
+        assert(di < (1 << 20));
         var target: u32 = undefined;
+        var en_scope: u32 = invalid;
         switch (mode) {
             .init => target = self.cur,
             .next => target = self.nxt,
             .enabled => {
-                target = mark;
-                try self.state_mem.appendNTimes(self.gpa, none, nv);
+                assert(goals != invalid and goals < self.goals.items.len);
+                target = enabled_state_base + di;
+                en_scope = self.scope_of(self.goals.items[goals].env);
             },
         }
         assert(target != invalid);
-        const di: u32 = @intCast(self.drivers.items.len);
         try self.drivers.append(self.gpa, .{
             .mode = mode,
             .goals = goals,
             .cp_base = @intCast(self.cps.items.len),
-            .trail_base = @intCast(self.trail.items.len),
+            .trail_base = self.trail_len(mode),
             .target = target,
             .saved_cur = self.cur,
             .saved_nxt = self.nxt,
             .saved_init = self.init_mode,
             .saved_prime = self.prime_depth,
-            .state_mark = mark,
+            .en_scope = en_scope,
             .action = action,
         });
         if (mode == .enabled) {
             self.nxt = target;
             self.init_mode = false;
+            self.prime_depth = 0;
         }
         try self.push_op(.driver, false, di, 0);
     }
@@ -4470,7 +4697,7 @@ pub const ModelEnv = struct {
 
     fn new_cp(self: *ModelEnv, di: u32, cp: Cp) Error!void {
         const d = self.drv(di);
-        assert(cp.trail == self.trail.items.len);
+        assert(cp.trail == self.trail_len(d.mode));
         assert(cp.n_assigned == d.n_assigned);
         try self.cps.append(self.gpa, cp);
     }
@@ -4478,11 +4705,12 @@ pub const ModelEnv = struct {
     fn cp_here(self: *ModelEnv, di: u32, kind: CpKind) Cp {
         assert(di < self.drivers.items.len);
         const d = self.drv(di);
-        assert(d.trail_base <= self.trail.items.len);
+        const tlen = self.trail_len(d.mode);
+        assert(d.trail_base <= tlen);
         return .{
             .kind = kind,
             .goals = d.goals,
-            .trail = @intCast(self.trail.items.len),
+            .trail = tlen,
             .n_assigned = d.n_assigned,
             .aux_base = @intCast(self.aux.items.len),
         };
@@ -4748,12 +4976,24 @@ pub const ModelEnv = struct {
                 );
             },
             .bound_set => try self.drv_bound_done(di, d, v),
-            .none, .unch_cur, .unch_nxt => unreachable,
+            .unch_enabled => {
+                if (self.lookup_enabled(di, d.pg_a)) |now| {
+                    if (!try self.pool.value_eq(now, v)) return self.drv_fail(di);
+                } else try self.drv_assign(di, d.pg_a, v);
+            },
+            .none => unreachable,
         }
     }
 
     fn drv_assign(self: *ModelEnv, di: u32, var_idx: u32, v: ValueId) Error!void {
         const d = self.drv(di);
+        if (d.mode == .enabled) {
+            assert(var_idx != invalid);
+            assert(self.lookup_enabled(di, var_idx) == null);
+            try self.enabled_binds.append(self.gpa, .{ .name = var_idx, .val = v });
+            d.n_assigned += 1;
+            return;
+        }
         assert(var_idx < self.var_count());
         assert(self.state_mem.items[d.target + var_idx] == none);
         self.state_mem.items[d.target + var_idx] = v;
@@ -4855,7 +5095,13 @@ pub const ModelEnv = struct {
             }
             return;
         }
-        if (try self.as_var(g.node, g.env)) |idx| {
+        if (self.drv(di).mode == .enabled) {
+            if (try self.as_var_name(g.node, g.env, di)) |name| {
+                self.drv_wait(di, .unch_enabled);
+                self.drv_pend(di, g, name, 0);
+                return self.push_eval(g.node, g.env, false);
+            }
+        } else if (try self.as_var(g.node, g.env)) |idx| {
             const d = self.drv(di).*;
             const old = self.state_mem.items[self.cur + idx];
             if (old == none) return self.undefined_ident(self.vars.items[idx]);
@@ -4876,15 +5122,24 @@ pub const ModelEnv = struct {
     }
 
     /// The variable `lhs` assigns: `x'` in an action, `x` in an initial predicate (also through
-    /// definitions, LET and operator arguments). Null when it is not an unassigned variable.
+    /// definitions, LET and operator arguments). Returns a root variable index for `.init`/`.next`,
+    /// or a variable `StrId` for `.enabled`; null when not an unassigned variable.
     fn target_var(self: *ModelEnv, di: u32, lhs: NodeId, env: u32) Error!?u32 {
         assert(di < self.drivers.items.len);
         const d = self.drv(di).*;
+        if (d.mode == .enabled) {
+            if (self.prime_depth != 0) return null;
+            const name = (try self.primed_var_name(lhs, env, di)) orelse return null;
+            if (self.lookup_enabled(di, name) != null) return null;
+            return name;
+        }
         var idx: ?u32 = null;
         if (d.mode == .init) {
             idx = try self.as_var(lhs, env);
         } else if (self.prime_depth == 0) {
-            idx = try self.primed_var(lhs, env);
+            if (try self.primed_var_name(lhs, env, invalid)) |name| {
+                idx = self.var_index.get(name);
+            }
         }
         const i = idx orelse return null;
         assert(i < self.var_count());
@@ -4892,8 +5147,9 @@ pub const ModelEnv = struct {
         return i;
     }
 
-    fn primed_var(self: *ModelEnv, lhs: NodeId, env0: u32) Error!?u32 {
+    fn primed_var_name(self: *ModelEnv, lhs: NodeId, env0: u32, cutoff_di: u32) Error!?StrId {
         assert(lhs != invalid);
+        assert(env0 < self.cells.items.len);
         var n = lhs;
         var env = env0;
         var hops: u32 = 0;
@@ -4901,7 +5157,7 @@ pub const ModelEnv = struct {
             switch (self.node(n)) {
                 .op => |o| {
                     if (o.kind != .prime) return null;
-                    return self.as_var(self.node_ids(o.args)[0], env);
+                    return self.as_var_name(self.node_ids(o.args)[0], env, cutoff_di);
                 },
                 .let_in => |l| {
                     env = try self.bind_let(l.defs, l.insts, env);
@@ -4919,10 +5175,19 @@ pub const ModelEnv = struct {
         return null;
     }
 
-    /// The index of the state variable `n` denotes, looking through definitions, LET, operator
-    /// arguments and instance substitutions; null for anything else.
     fn as_var(self: *ModelEnv, n0: NodeId, env0: u32) Error!?u32 {
         assert(n0 != invalid);
+        assert(env0 < self.cells.items.len);
+        const name = (try self.as_var_name(n0, env0, invalid)) orelse return null;
+        return self.var_index.get(name);
+    }
+
+    /// The variable name `n` denotes, looking through definitions, LET, operator arguments and
+    /// instance substitutions (stopping at `cutoff_di`'s barrier when inside `ENABLED`); null for
+    /// anything else.
+    fn as_var_name(self: *ModelEnv, n0: NodeId, env0: u32, cutoff_di: u32) Error!?StrId {
+        assert(n0 != invalid);
+        assert(env0 < self.cells.items.len);
         var n = n0;
         var env = env0;
         var hops: u32 = 0;
@@ -4939,10 +5204,10 @@ pub const ModelEnv = struct {
                 else => return null,
             };
             const args = self.node_ids(args_r);
-            const res = try self.resolve_ref(name, alias, env, args);
+            const res = try self.resolve_ref_cutoff(name, alias, env, args, cutoff_di);
             if (res.kind == .sym and res.sym.kind == .variable) {
                 if (res.skip != args.len) return null;
-                return self.var_index.get(res.name);
+                return res.name;
             }
             if (res.kind == .expr and res.skip == args.len) {
                 n = res.node;
@@ -5026,6 +5291,14 @@ pub const ModelEnv = struct {
 
     fn undo_trail(self: *ModelEnv, d: *Driver, to: u32) void {
         assert(self.cells.items.len >= self.cells_frozen);
+        if (d.mode == .enabled) {
+            assert(to <= self.enabled_binds.items.len);
+            const dropped: u32 = @intCast(self.enabled_binds.items.len - to);
+            assert(dropped <= d.n_assigned);
+            self.enabled_binds.shrinkRetainingCapacity(to);
+            d.n_assigned -= dropped;
+            return;
+        }
         assert(to <= self.trail.items.len);
         while (self.trail.items.len > to) {
             const v = self.trail.pop().?;
@@ -5111,7 +5384,6 @@ pub const ModelEnv = struct {
             self.nxt = dd.saved_nxt;
             self.init_mode = dd.saved_init;
             self.prime_depth = dd.saved_prime;
-            self.state_mem.shrinkRetainingCapacity(dd.state_mark);
         }
         _ = self.drivers.pop();
         assert(self.drivers.items.len == di);
@@ -5449,16 +5721,19 @@ pub const ModelEnv = struct {
     fn end_persistent(self: *ModelEnv) Error!void {
         assert(self.frozen);
         assert(self.frames.items.len == 0);
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.scopes.items.len >= self.scopes_frozen);
         for (self.cells.items[self.cells_frozen..]) |*c| {
             if (c.kind == .val) c.a = try self.pool.promote(c.a);
             c.cache = none;
         }
-        self.cells_frozen = @max(self.cells_frozen, @as(u32, @intCast(self.cells.items.len)));
-        self.scopes_frozen = @max(self.scopes_frozen, @as(u32, @intCast(self.scopes.items.len)));
+        try self.scope_cache.ensureUnusedCapacity(self.gpa, self.scope_tmp.count());
         var it = self.scope_tmp.iterator();
-        while (it.next()) |e| try self.scope_cache.put(self.gpa, e.key_ptr.*, e.value_ptr.*);
+        while (it.next()) |e| self.scope_cache.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
         self.scope_tmp.clearRetainingCapacity();
-        assert(self.cells_frozen == self.cells.items.len);
+        self.cells_frozen = @intCast(self.cells.items.len);
+        self.scopes_frozen = @intCast(self.scopes.items.len);
+        assert(self.scope_tmp.count() == 0);
     }
 
     /// "line L, col C to line L2, col C2 of module M" for a node.

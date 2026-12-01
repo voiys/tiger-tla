@@ -21,8 +21,8 @@ pub const CheckStatus = enum(u8) {
             .ok => 0,
             .assumption => 10,
             .deadlock => 11,
-            .invariant, .action_property, .assertion => 12,
-            .property => 13,
+            .invariant, .assertion => 12,
+            .property, .action_property => 13,
             .parse_error => 150,
             .config_error => 151,
             .runtime_error => 255,
@@ -189,6 +189,7 @@ test "CheckStatus exit codes match TLC specification" {
     try std.testing.expectEqual(@as(u8, 11), CheckStatus.deadlock.exit_code());
     try std.testing.expectEqual(@as(u8, 12), CheckStatus.invariant.exit_code());
     try std.testing.expectEqual(@as(u8, 13), CheckStatus.property.exit_code());
+    try std.testing.expectEqual(@as(u8, 13), CheckStatus.action_property.exit_code());
     try std.testing.expectEqual(@as(u8, 150), CheckStatus.parse_error.exit_code());
     try std.testing.expectEqual(@as(u8, 151), CheckStatus.config_error.exit_code());
 }

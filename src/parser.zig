@@ -1747,6 +1747,7 @@ const Parser = struct {
                 try insts.append(self.scratch, id);
                 const inst = self.store.insts.items[id];
                 if (inst.alias == none) return;
+                assert(self.pool.get(inst.alias).len > 0);
                 // A named instance is also a definition so `I!Op` resolves through scope.
                 const def_id = try self.store.add_def(self.gpa, .{
                     .name = inst.alias,
@@ -1757,7 +1758,6 @@ const Parser = struct {
                     .inst_id = id,
                     .loc = inst.loc,
                 });
-                assert(self.store.defs.items[def_id].inst_id == id);
                 try defs.append(self.scratch, def_id);
             },
             else => unreachable,

@@ -125,6 +125,8 @@ pub const Fn = enum(u16) {
     select_last_in_seq,
     set_to_sort_seq,
     longest_common_prefix,
+    bounded_seq,
+    seq_of,
     // Json
     to_json,
     to_json_array,
@@ -270,6 +272,8 @@ pub const table = [_]Entry{
     e("SelectLastInSeq", .select_last_in_seq, 2, 0b10, .higher_order),
     e("SetToSortSeq", .set_to_sort_seq, 2, 0b10, .higher_order),
     e("LongestCommonPrefix", .longest_common_prefix, 1, 0, .pure),
+    e("BoundedSeq", .bounded_seq, 2, 0, .pure),
+    e("SeqOf", .seq_of, 2, 0, .pure),
     e("ToJson", .to_json, 1, 0, .pure),
     e("ToJsonArray", .to_json_array, 1, 0, .pure),
     e("ToJsonObject", .to_json_object, 1, 0, .pure),
@@ -706,7 +710,7 @@ pub fn set_difference(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(a != none);
     _ = try set_arg(p, a, "\\", 0);
     _ = try set_arg(p, b, "\\", 1);
-    if (!reducible(p, a)) return p.mk_binary_set(.diff, a, b);
+    if (!reducible(p, a) or p.tag(b) == .filter_set) return p.mk_binary_set(.diff, a, b);
     return filter_by(p, a, b, false);
 }
 
@@ -1466,6 +1470,8 @@ fn call_ext(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .remove_at => remove_at(p, args[0], args[1]),
         .replace_at => replace_at(p, args[0], args[1], args[2]),
         .longest_common_prefix => longest_common_prefix(p, args[0]),
+        .bounded_seq => bounded_seq(p, args[0], args[1], "BoundedSeq"),
+        .seq_of => bounded_seq(p, args[0], args[1], "SeqOf"),
         .to_json, .to_json_array, .to_json_object => to_json(p, args[0], id),
         .bit_and, .bit_or, .bit_xor, .shift_r => bitwise(p, id, args[0], args[1]),
         .bit_not => blk: {
@@ -1888,6 +1894,27 @@ fn common_text_prefix(p: *ValuePool, s: ValueId, xs: []const ValueId) Error!Valu
     try copy.appendSlice(p.gpa, p.text_of(xs[0])[0..n]);
     assert(copy.items.len == n);
     return p.mk_str_text(copy.items);
+}
+
+/// `SequencesExt!BoundedSeq(S, n)` / `SeqOf(S, n)`: `UNION {[1..m -> S] : m \in 0..n}`.
+fn bounded_seq(p: *ValuePool, s: ValueId, n: ValueId, op: []const u8) Error!ValueId {
+    assert(p.consistent());
+    assert(op.len > 0);
+    _ = try set_arg(p, s, op, 0);
+    const hi = try int_arg(p, n, op, 1);
+    if (hi < 0) return p.empty_set;
+    if (hi > 1_000_000) return p.fail("{s} length bound {d} is too large.", .{ op, hi });
+    var parts: std.ArrayList(ValueId) = .empty;
+    defer parts.deinit(p.gpa);
+    const count: usize = @intCast(hi + 1);
+    try parts.ensureTotalCapacity(p.gpa, count);
+    var m: i64 = 0;
+    while (m <= hi) : (m += 1) {
+        const dom = try p.mk_interval(1, m);
+        parts.appendAssumeCapacity(try p.mk_fcn_set(dom, s));
+    }
+    assert(parts.items.len == count);
+    return p.mk_union_set(parts.items);
 }
 
 fn seq_contains(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
@@ -2605,4 +2632,30 @@ test "TLCGet config and -D properties, LongestCommonPrefix" {
     try testing.expectError(error.EvalFailed, t.callb("LongestCommonPrefix", &.{empty}));
     const nat = try t.callb("Nat", &.{});
     try testing.expectError(error.EvalFailed, t.callb("LongestCommonPrefix", &.{nat}));
+}
+
+test "SequencesExt!BoundedSeq and SeqOf match UNION {[1..m -> S] : m \\in 0..n}" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const s = try t.set(&.{ 1, 2 });
+    const empty = try p.mk_set(&.{});
+    try t.expect(try p.elems(try t.callb("BoundedSeq", &.{ s, try p.mk_int(0) })), "{<<>>}");
+    try t.expect(
+        try p.elems(try t.callb("BoundedSeq", &.{ s, try p.mk_int(1) })),
+        "{<<>>, <<1>>, <<2>>}",
+    );
+    const b2 = try t.callb("BoundedSeq", &.{ s, try p.mk_int(2) });
+    try t.expect(try p.elems(b2), "{<<>>, <<1>>, <<2>>, <<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}");
+    try testing.expect(try p.value_eq(b2, try t.callb("SeqOf", &.{ s, try p.mk_int(2) })));
+    try t.expect(try p.elems(try t.callb("BoundedSeq", &.{ empty, try p.mk_int(0) })), "{<<>>}");
+    try t.expect(try p.elems(try t.callb("BoundedSeq", &.{ empty, try p.mk_int(2) })), "{<<>>}");
+    try t.expect(try t.callb("BoundedSeq", &.{ s, try p.mk_int(-1) }), "{}");
+    const b3 = try t.callb("BoundedSeq", &.{ s, try p.mk_int(3) });
+    try t.expect(try t.callb("Cardinality", &.{b3}), "15");
+    try testing.expect(try p.contains(b2, try t.seq(&.{ 1, 2 })));
+    try testing.expect(!try p.contains(b2, try t.seq(&.{ 1, 2, 1 })));
+    try testing.expectError(error.EvalFailed, t.callb("BoundedSeq", &.{ try p.mk_int(1), s }));
+    try testing.expectError(error.EvalFailed, t.callb("BoundedSeq", &.{ s, s }));
 }
