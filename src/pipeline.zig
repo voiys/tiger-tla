@@ -40,10 +40,13 @@ const has_bitpack = @hasDecl(bitpack_infer, "try_run_bitpack") and
 const cfg_size_max: u32 = 1 << 20;
 const lower_steps_max: u32 = 1 << 22;
 const walk_steps_max: u32 = 1 << 24;
+/// Bindings a quantifier around a temporal formula may expand to.
+const quant_envs_max: u32 = 1 << 16;
 
 comptime {
     assert(cfg_size_max <= lexer.source_size_max);
     assert(lower_steps_max < walk_steps_max);
+    assert(quant_envs_max < lower_steps_max);
 }
 
 /// A check result plus what only the compare tier can report.
@@ -320,13 +323,8 @@ fn parse_cfg(gpa: Allocator, m: *Model, text: []const u8) OomError!?types.CheckR
             .{@errorName(err)},
         );
     };
-    if (m.cfg.spec_name == invalid and m.cfg.init_name == invalid) return try failure(
-        gpa,
-        .config_error,
-        "The configuration file did not specify the initial state predicate.",
-        .{},
-    );
-    assert(m.cfg.spec_name != invalid or m.cfg.init_name != invalid);
+    // A configuration without INIT or SPECIFICATION is judged once the model is set up
+    // (`constant_only`): TLC accepts it for a model without variables.
     return null;
 }
 
@@ -397,10 +395,65 @@ fn run_model(gpa: Allocator, m: *Model, opts: types.CheckOptions) OomError!Outco
     assert(opts.workers >= 1);
     try synthesize_enabled(gpa, m);
     if (try init_env(gpa, m)) |r| return .{ .result = r };
+    set_tlc_config(&m.env, opts);
+    if (m.cfg.spec_name == invalid and m.cfg.init_name == invalid) {
+        return .{ .result = try constant_only(gpa, m) };
+    }
     var check = opts;
     check.record_graph = m.env.live_props.items.len > 0;
     const run: Run = .{ .gpa = gpa, .env = &m.env, .enabled = &m.enabled, .opts = check };
     return run.search();
+}
+
+/// What `TLCGet("config")` reports: deadlock checking (off by `CHECK_DEADLOCK FALSE` or the
+/// command line) and the worker count.
+fn set_tlc_config(env: *eval.ModelEnv, opts: types.CheckOptions) void {
+    assert(env.frozen);
+    assert(opts.workers >= 1);
+    env.ctx.config.deadlock = opts.check_deadlock and env.check_deadlock;
+    env.ctx.config.workers = opts.workers;
+}
+
+/// A configuration with neither INIT nor SPECIFICATION. For a model without variables, NEXT,
+/// invariants or properties TLC v1.8.0 only checks the assumptions and reports 0 states (it does
+/// not evaluate a POSTCONDITION then); anything else is a configuration error.
+fn constant_only(gpa: Allocator, m: *Model) OomError!types.CheckResult {
+    assert(m.env_ready);
+    assert(m.cfg.spec_name == invalid and m.cfg.init_name == invalid);
+    const cfg = &m.cfg;
+    const trivial = m.env.var_count() == 0 and cfg.next_name == invalid and
+        cfg.invariants.items.len == 0 and cfg.properties.items.len == 0;
+    if (!trivial) return failure(
+        gpa,
+        .config_error,
+        "The configuration file did not specify the initial state predicate.",
+        .{},
+    );
+    if (try assumption_failure(gpa, &m.env)) |r| return r;
+    assert(m.env.init_preds.items.len == 0);
+    return .{ .status = .ok, .generated = 0, .distinct = 0, .depth = 0 };
+}
+
+/// The result for the first false (exit 10) or failing ASSUME, or null when all of them hold.
+fn assumption_failure(gpa: Allocator, env: *eval.ModelEnv) OomError!?types.CheckResult {
+    assert(env.frozen);
+    assert(env.frames.items.len == 0);
+    const got = env.check_assumptions() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return try failure(gpa, .runtime_error, "Evaluating the assumptions failed.\n{s}", .{
+            env.error_text(),
+        });
+    };
+    const fa = got orelse return null;
+    var at: std.ArrayList(u8) = .empty;
+    defer at.deinit(gpa);
+    env.loc_text(fa.node, &at) catch return error.OutOfMemory;
+    if (!fa.errored) return try failure(gpa, .assumption, "Assumption {s} is false.", .{at.items});
+    const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .runtime_error;
+    return try failure(gpa, status, "Evaluating assumption {s} failed.\n{s}", .{
+        at.items,
+        env.error_text(),
+    });
 }
 
 // ==================================================================== tiers
@@ -642,6 +695,12 @@ const BitpackTier = if (has_bitpack) struct {
                 };
                 compiled.deinit(gpa);
             }
+            // Atoms bound by a quantifier, LET, operator arguments or an instance are evaluated
+            // with the evaluator (`check_rows`): the packed compiler only knows the root module.
+            const root = r.env.root_env();
+            for (low.lw.atoms.items) |a| {
+                if (a.env != root) return false;
+            }
             for (low.lw.atoms.items) |a| {
                 const c = (try compile(r, pg, a)) orelse return false;
                 try compiled.append(gpa, c);
@@ -865,14 +924,36 @@ const Atom = struct {
 
 const LowerError = liveness.Error || error{Unsupported};
 
+/// One step of the lowering: enter `node` in `env`, or (`exit`) combine the lowered arguments
+/// of an operator, or the `count` lowered bodies of a quantifier.
 const Item = struct {
     node: NodeId,
     env: u32,
     exit: bool,
+    count: u32 = 0,
+};
+
+/// A node to visit, in the environment it is evaluated in, while computing a static level.
+const Walk = struct {
+    node: NodeId,
+    env: u32,
+};
+
+/// The innermost local binding of a name in an environment.
+const Local = union(enum) {
+    none,
+    /// a bound value (a quantifier variable, a literal argument)
+    value,
+    /// an argument evaluated lazily: its node in the caller's environment
+    thunk: Walk,
+    /// a LET definition, operator argument or instance
+    other,
 };
 
 /// Lowers fairness conditions and properties (AST + evaluator environments) into a
-/// `TempExprPool`, registering every state/action/ENABLED atom it meets.
+/// `TempExprPool`, registering every state/action/ENABLED atom it meets. IF, CASE, LET, bounded
+/// quantifiers and definitions around temporal formulas are expanded with persistent evaluator
+/// environments (constant conditions and sets are evaluated once, here).
 const Lowerer = struct {
     gpa: Allocator,
     env: *eval.ModelEnv,
@@ -881,7 +962,14 @@ const Lowerer = struct {
     atoms: std.ArrayList(Atom) = .empty,
     stack: std.ArrayList(Item) = .empty,
     results: std.ArrayList(TempId) = .empty,
-    walk: std.ArrayList(NodeId) = .empty,
+    walk: std.ArrayList(Walk) = .empty,
+    /// quantifier bindings: the environments bound so far, and the next round
+    envs: std.ArrayList(u32) = .empty,
+    envs_next: std.ArrayList(u32) = .empty,
+    /// the elements of the quantifier set being bound
+    elems: std.ArrayList(ValueId) = .empty,
+    /// the evaluator's error text when an evaluation during lowering failed
+    err_text: std.ArrayList(u8) = .empty,
     name: StrId = invalid,
     why: []const u8 = "",
     why_node: NodeId = invalid,
@@ -893,6 +981,10 @@ const Lowerer = struct {
         self.stack.deinit(self.gpa);
         self.results.deinit(self.gpa);
         self.walk.deinit(self.gpa);
+        self.envs.deinit(self.gpa);
+        self.envs_next.deinit(self.gpa);
+        self.elems.deinit(self.gpa);
+        self.err_text.deinit(self.gpa);
     }
 
     fn node(self: *const Lowerer, n: NodeId) ast.Expr {
@@ -915,12 +1007,24 @@ const Lowerer = struct {
         return error.Unsupported;
     }
 
+    /// Keeps the evaluator's error text for the report and drops its scratch state.
+    fn eval_failed(self: *Lowerer, err: eval.Error) LowerError {
+        assert(self.env.frozen);
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        self.err_text.clearRetainingCapacity();
+        self.err_text.appendSlice(self.gpa, self.env.error_text()) catch return error.OutOfMemory;
+        self.env.reset_scratch();
+        // Only the persistent bindings made before the failure are left.
+        assert(self.env.cells.items.len == self.env.cells_frozen);
+        return error.EvalFailed;
+    }
+
     fn lower(self: *Lowerer, p: eval.Pred) LowerError!TempId {
         assert(p.node != invalid);
         assert(self.stack.items.len == 0);
         self.name = p.name;
         const base = self.results.items.len;
-        try self.stack.append(self.gpa, .{ .node = p.node, .env = p.env, .exit = false });
+        try self.push_item(p.node, p.env);
         var steps: u32 = 0;
         while (self.stack.pop()) |item| : (steps += 1) {
             if (steps >= lower_steps_max) return self.unsupported(p.node, "formula too large");
@@ -936,6 +1040,12 @@ const Lowerer = struct {
         try self.results.append(self.gpa, t);
     }
 
+    fn push_item(self: *Lowerer, n: NodeId, env: u32) OomError!void {
+        assert(n != invalid);
+        assert(env != invalid);
+        try self.stack.append(self.gpa, .{ .node = n, .env = env, .exit = false });
+    }
+
     fn enter(self: *Lowerer, item: Item) LowerError!void {
         assert(item.node != invalid);
         assert(!item.exit);
@@ -943,6 +1053,7 @@ const Lowerer = struct {
             .bool_lit => |b| return self.push(try self.pool.bool_const(self.gpa, b)),
             .op => |o| return self.enter_op(item, o.kind, self.args_of(o.args)),
             .ident, .apply => return self.enter_name(item),
+            .if_expr, .case_expr, .let_in, .quant => return self.enter_compound(item),
             .temporal_quant => return self.unsupported(item.node, "temporal quantifier"),
             else => return self.enter_atom(item),
         }
@@ -961,7 +1072,7 @@ const Lowerer = struct {
             .box_act, .angle_act => return self.push(try self.subscripted(kind, args, item.env)),
             .always, .eventually, .leads_to => return self.descend(item, args),
             .not_op, .and_op, .or_op, .conj_list, .disj_list, .imp, .eqv => {
-                if (try self.level(item.node) < liveness.level_temporal) {
+                if (try self.level(item.node, item.env) < liveness.level_temporal) {
                     return self.enter_atom(item);
                 }
                 return self.descend(item, args);
@@ -977,47 +1088,243 @@ const Lowerer = struct {
         var k = args.len;
         while (k > 0) {
             k -= 1;
-            try self.stack.append(self.gpa, .{ .node = args[k], .env = item.env, .exit = false });
+            try self.push_item(args[k], item.env);
         }
     }
 
-    /// A use of a definition: a temporal root-module definition without parameters is expanded,
+    /// IF, CASE, LET or a bounded quantifier: an atom below temporal level; otherwise the branch
+    /// its constant conditions select, the body under the LET, or one body per binding.
+    fn enter_compound(self: *Lowerer, item: Item) LowerError!void {
+        assert(item.node != invalid);
+        assert(!item.exit);
+        if (try self.level(item.node, item.env) < liveness.level_temporal) {
+            return self.enter_atom(item);
+        }
+        const env = item.env;
+        switch (self.node(item.node)) {
+            .if_expr => |i| {
+                const yes = try self.const_bool(i.cond, env);
+                return self.push_item(if (yes) i.then_br else i.else_br, env);
+            },
+            .case_expr => |c| {
+                const branch = try self.case_branch(item, c.arms, c.other);
+                return self.push_item(branch, env);
+            },
+            .let_in => |l| {
+                const inner = self.env.bind_let_defs(env, l.defs, l.insts) catch |e|
+                    return self.eval_failed(e);
+                return self.push_item(l.body, inner);
+            },
+            .quant => |q| return self.enter_quant(item, q.bounds, q.body),
+            else => unreachable,
+        }
+    }
+
+    /// The value of the constant-level condition `n` in `env`.
+    fn const_bool(self: *Lowerer, n: NodeId, env: u32) LowerError!bool {
+        assert(n != invalid);
+        assert(env != invalid);
+        if (try self.level(n, env) > liveness.level_constant) {
+            const why = "a non-constant IF or CASE condition around a temporal formula";
+            return self.unsupported(n, why);
+        }
+        const p: eval.Pred = .{ .name = self.name, .node = n, .env = env };
+        const yes = self.env.eval_pred(p, null, null) catch |e| return self.eval_failed(e);
+        self.env.reset_scratch();
+        return yes;
+    }
+
+    /// The body of the first CASE arm whose (constant) guard holds, else the OTHER arm.
+    fn case_branch(
+        self: *Lowerer,
+        item: Item,
+        arms_range: ast.RangeSlice,
+        other: NodeId,
+    ) LowerError!NodeId {
+        const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, arms_range);
+        assert(arms.len > 0);
+        assert(item.node != invalid);
+        for (arms) |arm| {
+            if (try self.const_bool(arm.guard, item.env)) return arm.body;
+        }
+        if (other != invalid) return other;
+        self.err_text.clearRetainingCapacity();
+        try self.err_text.appendSlice(self.gpa, "No arm of the CASE in the temporal formula at ");
+        self.env.loc_text(item.node, &self.err_text) catch return error.OutOfMemory;
+        try self.err_text.appendSlice(self.gpa, " holds, and it has no OTHER arm.");
+        return error.EvalFailed;
+    }
+
+    /// `\A` / `\E` over constant sets: the body once per binding, joined when they are lowered.
+    fn enter_quant(
+        self: *Lowerer,
+        item: Item,
+        bounds: ast.RangeSlice,
+        body: NodeId,
+    ) LowerError!void {
+        assert(body != invalid);
+        assert(!item.exit);
+        try self.bind_bounds(item, bounds);
+        const count: u32 = @intCast(self.envs.items.len);
+        try self.stack.append(self.gpa, .{
+            .node = item.node,
+            .env = item.env,
+            .exit = true,
+            .count = count,
+        });
+        var k = count;
+        while (k > 0) {
+            k -= 1;
+            try self.push_item(body, self.envs.items[k]);
+        }
+        assert(self.stack.items.len >= count + 1);
+    }
+
+    /// Fills `envs` with one environment per binding of `bounds` (every set evaluated in
+    /// `item.env`; `x, y \in S` binds each name over `S`).
+    fn bind_bounds(self: *Lowerer, item: Item, bounds: ast.RangeSlice) LowerError!void {
+        assert(bounds.len > 0);
+        assert(item.env != invalid);
+        const store = self.env.store;
+        self.envs.clearRetainingCapacity();
+        try self.envs.append(self.gpa, item.env);
+        for (ast.AstStore.get_slice(ast.Bound, &store.bounds, bounds)) |b| {
+            if (b.set_node == invalid) {
+                const why = "an unbounded quantifier around a temporal formula";
+                return self.unsupported(item.node, why);
+            }
+            self.elems.clearRetainingCapacity();
+            self.env.eval_set_elements(b.set_node, item.env, &self.elems) catch |e|
+                return self.eval_failed(e);
+            const names = ast.AstStore.get_slice(StrId, &store.str_ids, b.names);
+            assert(names.len > 0);
+            if (b.is_tuple) {
+                try self.bind_round(item.node, names, true);
+            } else for (names) |*name| try self.bind_round(item.node, name[0..1], false);
+        }
+    }
+
+    /// Extends every environment in `envs` by each element of `elems` bound to `names` (one
+    /// name, or the components of a tuple pattern).
+    fn bind_round(self: *Lowerer, n: NodeId, names: []const StrId, tuple: bool) LowerError!void {
+        assert(names.len > 0);
+        assert(tuple or names.len == 1);
+        const total = @as(u64, self.envs.items.len) * self.elems.items.len;
+        if (total > quant_envs_max) {
+            const why = "a quantifier with too many bindings around a temporal formula";
+            return self.unsupported(n, why);
+        }
+        self.envs_next.clearRetainingCapacity();
+        for (self.envs.items) |parent| {
+            for (self.elems.items) |v| {
+                const env = if (tuple)
+                    try self.bind_tuple(parent, names, v)
+                else
+                    self.env.bind_const(parent, names[0], v) catch |e| return self.eval_failed(e);
+                try self.envs_next.append(self.gpa, env);
+            }
+        }
+        std.mem.swap(std.ArrayList(u32), &self.envs, &self.envs_next);
+        assert(self.envs.items.len == total);
+    }
+
+    /// `parent` with the tuple pattern `names` bound to the components of `v`.
+    fn bind_tuple(self: *Lowerer, parent: u32, names: []const StrId, v: ValueId) LowerError!u32 {
+        assert(names.len > 0);
+        assert(parent != invalid);
+        const p = &self.env.pool;
+        if (p.tag(v) != .tuple or p.fcn_len(v) != names.len) {
+            const e = p.fail_value("A tuple pattern of a temporal quantifier cannot match ", v, "");
+            return self.eval_failed(e);
+        }
+        var env = parent;
+        for (names, 0..) |name, k| {
+            const part = p.fcn_val_at(v, @intCast(k));
+            env = self.env.bind_const(env, name, part) catch |e| return self.eval_failed(e);
+        }
+        return env;
+    }
+
+    /// A use of a name: a temporal definition is expanded in its own environment (arguments
+    /// bound lazily in the caller's), a parameter is followed to its temporal argument, and
     /// anything below temporal level is an atom.
     fn enter_name(self: *Lowerer, item: Item) LowerError!void {
         assert(item.node != invalid);
         assert(!item.exit);
-        const name, const alias, const arg_count = switch (self.node(item.node)) {
-            .ident => |i| .{ i.name, i.module_alias, @as(u32, 0) },
-            .apply => |a| .{ a.op_name, a.module_alias, a.args.len },
+        const name, const alias, const args = switch (self.node(item.node)) {
+            .ident => |i| .{ i.name, i.module_alias, @as([]const NodeId, &.{}) },
+            .apply => |a| .{ a.op_name, a.module_alias, self.args_of(a.args) },
             else => unreachable,
         };
-        const def = if (alias == invalid) self.root_def(name) else null;
-        const d = def orelse return self.enter_atom(item);
-        if (self.env.def_level.items[d] < liveness.level_temporal) return self.enter_atom(item);
-        const dn = self.env.store.defs.items[d];
-        if (arg_count != 0 or dn.params.len != 0 or item.env != self.env.root_env()) {
-            return self.unsupported(item.node, "temporal operator with arguments or in a LET");
+        const resolved = try self.resolve(item.env, alias, name);
+        const def = resolved orelse {
+            if (alias == invalid) switch (self.local_binding(item.env, name)) {
+                .thunk => |t| if (try self.level(t.node, t.env) >= liveness.level_temporal) {
+                    return self.push_item(t.node, t.env);
+                },
+                else => {},
+            };
+            return self.enter_atom(item);
+        };
+        if (try self.level(item.node, item.env) < liveness.level_temporal) {
+            return self.enter_atom(item);
         }
-        try self.stack.append(self.gpa, .{ .node = dn.body, .env = item.env, .exit = false });
+        const dn = self.env.store.defs.items[def.def];
+        if (dn.body == invalid or dn.params.len != args.len) {
+            return self.unsupported(item.node, "a temporal operator used without its arguments");
+        }
+        var env = def.env;
+        if (args.len > 0) {
+            env = self.env.bind_call_args(def.env, def.def, item.env, args) catch |e|
+                return self.eval_failed(e);
+        }
+        try self.push_item(dn.body, env);
     }
 
-    /// The root-module definition `name` refers to (not one brought in by INSTANCE), or null.
-    fn root_def(self: *const Lowerer, name: StrId) ?ast.DefId {
+    /// The user definition `alias!name` denotes in `env`; null for a variable, constant,
+    /// parameter or builtin, or a name that does not resolve there.
+    fn resolve(
+        self: *Lowerer,
+        env: u32,
+        alias: StrId,
+        name: StrId,
+    ) LowerError!?eval.ModelEnv.ResolvedDef {
         assert(name != invalid);
-        assert(self.env.root_module < self.env.mod_syms.items.len);
-        const sym = self.env.mod_syms.items[self.env.root_module].get(name) orelse return null;
-        if (sym.kind != .def or sym.scope != invalid) return null;
-        assert(sym.id < self.env.store.defs.items.len);
-        return sym.id;
+        assert(env != invalid);
+        return self.env.resolve_def_in_env(env, alias, name) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.env.reset_scratch();
+            return null;
+        };
+    }
+
+    /// The innermost local binding of `name` in `env`, following the evaluator's cell chain to
+    /// the scope's root (an unnamed LET instance binds definitions only, which `resolve` finds).
+    fn local_binding(self: *const Lowerer, env: u32, name: StrId) Local {
+        assert(name != invalid);
+        const cells = self.env.cells.items;
+        assert(env < cells.len);
+        var c = env;
+        var guard: usize = 0;
+        while (c != invalid and guard <= cells.len) : (guard += 1) {
+            const cell = cells[c];
+            if (cell.kind == .root) return .none;
+            if (cell.kind != .inst_open and cell.name == name) return switch (cell.kind) {
+                .val => .value,
+                .thunk => .{ .thunk = .{ .node = cell.a, .env = cell.b } },
+                else => .other,
+            };
+            c = cell.next;
+        }
+        return .none;
     }
 
     fn enter_atom(self: *Lowerer, item: Item) LowerError!void {
         assert(item.node != invalid);
         assert(!item.exit);
-        const lvl = try self.level(item.node);
+        const lvl = try self.level(item.node, item.env);
         if (lvl >= liveness.level_temporal) {
-            const why = "temporal formula inside IF, CASE, LET or a quantifier";
-            return self.unsupported(item.node, why);
+            return self.unsupported(item.node, "a temporal formula in this position");
         }
         const is_state = lvl <= liveness.level_state;
         const kind: liveness.AtomKind = if (is_state) .state_pred else .action_pred;
@@ -1084,16 +1391,34 @@ const Lowerer = struct {
         return self.pool.angle_action(self.gpa, act, unchanged);
     }
 
+    /// Joins the lowered results on top of `results`: an operator's arguments, or the bodies of
+    /// a quantifier (none: `\A` is TRUE and `\E` FALSE).
     fn combine(self: *Lowerer, item: Item) LowerError!void {
         assert(item.exit);
-        const o = self.node(item.node).op;
-        const count = o.args.len;
+        const count: usize = switch (self.node(item.node)) {
+            .op => |o| o.args.len,
+            .quant => item.count,
+            else => unreachable,
+        };
         assert(self.results.items.len >= count);
         const start = self.results.items.len - count;
         const kids = self.results.items[start..];
+        const t: TempId = switch (self.node(item.node)) {
+            .op => |o| try self.combine_op(o.kind, kids),
+            .quant => |q| try self.pool.junction(self.gpa, q.is_forall, kids),
+            else => unreachable,
+        };
+        self.results.shrinkRetainingCapacity(start);
+        try self.push(t);
+    }
+
+    fn combine_op(self: *Lowerer, kind: ast.OpKind, kids: []const TempId) LowerError!TempId {
+        assert(kids.len > 0);
+        assert(kids.len >= 2 or kind == .not_op or kind == .always or kind == .eventually or
+            kind == .conj_list or kind == .disj_list);
         const gpa = self.gpa;
         const p = self.pool;
-        const t: TempId = switch (o.kind) {
+        return switch (kind) {
             .not_op => try p.negate(gpa, kids[0]),
             .and_op, .conj_list => try p.junction(gpa, true, kids),
             .or_op, .disj_list => try p.junction(gpa, false, kids),
@@ -1104,64 +1429,77 @@ const Lowerer = struct {
             .leads_to => try p.leads_to(gpa, kids[0], kids[1]),
             else => unreachable,
         };
-        self.results.shrinkRetainingCapacity(start);
-        try self.push(t);
     }
 
     // ---------------------------------------------------------------- static levels
 
-    /// TLA+ level of the expression at `root` (0 constant .. 3 temporal); `ENABLED e` is a state
-    /// formula whatever `e` is.
-    fn level(self: *Lowerer, root: NodeId) LowerError!u8 {
+    /// TLA+ level of the expression at `root` in `env` (0 constant .. 3 temporal); `ENABLED e`
+    /// is a state formula whatever `e` is. Definitions and parameters are resolved in the
+    /// environment they are used in (LET, instances, bound arguments).
+    fn level(self: *Lowerer, root: NodeId, env: u32) LowerError!u8 {
         assert(root != invalid);
+        assert(env != invalid);
         self.walk.clearRetainingCapacity();
-        try self.walk.append(self.gpa, root);
+        try self.walk.append(self.gpa, .{ .node = root, .env = env });
         var lvl: u8 = 0;
         var steps: u32 = 0;
-        while (self.walk.pop()) |n| : (steps += 1) {
+        while (self.walk.pop()) |w| : (steps += 1) {
             if (steps >= walk_steps_max) return self.unsupported(root, "formula too large");
-            lvl = @max(lvl, try self.level_here(n));
+            lvl = @max(lvl, try self.level_here(w));
         }
         assert(lvl <= liveness.level_temporal);
         return lvl;
     }
 
-    fn level_here(self: *Lowerer, n: NodeId) LowerError!u8 {
-        assert(n != invalid);
+    fn level_here(self: *Lowerer, w: Walk) LowerError!u8 {
+        assert(w.node != invalid);
         assert(self.walk.items.len < invalid);
-        switch (self.node(n)) {
+        switch (self.node(w.node)) {
             .op => |o| {
                 if (o.kind == .enabled) return liveness.level_state;
-                try self.walk.appendSlice(self.gpa, self.args_of(o.args));
+                try self.push_nodes(self.args_of(o.args), w.env);
                 return switch (o.kind) {
                     .prime, .unchanged, .box_act, .angle_act, .cdot => liveness.level_action,
                     .always, .eventually, .leads_to, .wf, .sf, .guarantee => 3,
                     else => liveness.level_constant,
                 };
             },
-            .ident => |i| return self.name_level(i.name, i.module_alias),
+            .ident => |i| return self.name_level(w.env, i.name, i.module_alias),
             .apply => |a| {
-                try self.walk.appendSlice(self.gpa, self.args_of(a.args));
-                return self.name_level(a.op_name, a.module_alias);
+                try self.push_nodes(self.args_of(a.args), w.env);
+                return self.name_level(w.env, a.op_name, a.module_alias);
             },
             .temporal_quant => |t| {
-                try self.walk.append(self.gpa, t.body);
+                try self.push_walk(t.body, w.env);
                 return liveness.level_temporal;
             },
             else => {
-                try self.push_children(n);
+                try self.push_children(w);
                 return liveness.level_constant;
             },
         }
     }
 
-    /// Variables are state level and definitions have the level the evaluator computed. A name
-    /// used through an INSTANCE alias counts as state level.
-    fn name_level(self: *const Lowerer, name: StrId, alias: StrId) u8 {
+    /// The level of a name used in `env`: a definition's as the evaluator computes it there, a
+    /// lazily bound argument's from its node (walked next), 0 for a bound value or builtin, 1
+    /// for a variable. Any other name is constant in the root module and state level elsewhere
+    /// (a substituted constant or variable of an instance).
+    fn name_level(self: *Lowerer, env: u32, name: StrId, alias: StrId) LowerError!u8 {
         assert(name != invalid);
         assert(self.env.def_level.items.len == self.env.store.defs.items.len);
+        if (alias == invalid) switch (self.local_binding(env, name)) {
+            .none, .other => {},
+            .value => return liveness.level_constant,
+            .thunk => |t| {
+                try self.walk.append(self.gpa, t);
+                return liveness.level_constant;
+            },
+        };
+        if (try self.resolve(env, alias, name)) |d| return d.level;
         if (alias != invalid) return liveness.level_state;
         if (self.env.var_index.contains(name)) return liveness.level_state;
+        if (self.env.builtin_names.contains(name)) return liveness.level_constant;
+        if (self.env.cells.items[env].scope != self.env.root_scope) return liveness.level_state;
         const sym = self.env.mod_syms.items[self.env.root_module].get(name) orelse return 0;
         return switch (sym.kind) {
             .def => self.env.def_level.items[sym.id],
@@ -1170,89 +1508,103 @@ const Lowerer = struct {
         };
     }
 
-    fn push_children(self: *Lowerer, n: NodeId) OomError!void {
+    fn push_walk(self: *Lowerer, n: NodeId, env: u32) OomError!void {
         assert(n != invalid);
-        const s = self.env.store;
-        const w = &self.walk;
-        const gpa = self.gpa;
-        switch (self.node(n)) {
-            .apply_expr => |a| {
-                try w.append(gpa, a.callee);
-                try w.appendSlice(gpa, self.args_of(a.args));
-            },
-            .fcn_apply => |a| {
-                try w.append(gpa, a.fcn);
-                try w.appendSlice(gpa, self.args_of(a.args));
-            },
-            .field_access => |f| try w.append(gpa, f.rec),
-            .if_expr => |i| try w.appendSlice(gpa, &.{ i.cond, i.then_br, i.else_br }),
-            .case_expr => |c| {
-                for (ast.AstStore.get_slice(ast.CaseArm, &s.case_arms, c.arms)) |arm| {
-                    try w.appendSlice(gpa, &.{ arm.guard, arm.body });
-                }
-                if (c.other != invalid) try w.append(gpa, c.other);
-            },
-            .let_in => |l| {
-                for (ast.AstStore.get_slice(ast.DefId, &s.def_ids, l.defs)) |d| {
-                    if (s.defs.items[d].body != invalid) try w.append(gpa, s.defs.items[d].body);
-                }
-                try w.append(gpa, l.body);
-            },
-            .quant => |q| try self.push_bounds(q.bounds, q.body),
-            .set_map => |q| try self.push_bounds(q.bounds, q.elem),
-            .fcn_def => |q| try self.push_bounds(q.bounds, q.body),
-            .choose => |c| try self.push_bound(c.bound, c.body),
-            .set_filter => |c| try self.push_bound(c.bound, c.pred),
-            else => try self.push_children_rest(n),
-        }
-        assert(w.items.len < invalid);
+        assert(env != invalid);
+        try self.walk.append(self.gpa, .{ .node = n, .env = env });
     }
 
-    fn push_children_rest(self: *Lowerer, n: NodeId) OomError!void {
-        assert(n != invalid);
+    fn push_nodes(self: *Lowerer, nodes: []const NodeId, env: u32) OomError!void {
+        assert(nodes.len < invalid);
+        assert(env != invalid);
+        try self.walk.ensureUnusedCapacity(self.gpa, nodes.len);
+        for (nodes) |n| self.walk.appendAssumeCapacity(.{ .node = n, .env = env });
+    }
+
+    fn push_children(self: *Lowerer, w: Walk) OomError!void {
+        assert(w.node != invalid);
         const s = self.env.store;
-        const w = &self.walk;
-        switch (self.node(n)) {
+        const e = w.env;
+        switch (self.node(w.node)) {
+            .apply_expr => |a| {
+                try self.push_walk(a.callee, e);
+                try self.push_nodes(self.args_of(a.args), e);
+            },
+            .fcn_apply => |a| {
+                try self.push_walk(a.fcn, e);
+                try self.push_nodes(self.args_of(a.args), e);
+            },
+            .field_access => |f| try self.push_walk(f.rec, e),
+            .if_expr => |i| try self.push_nodes(&.{ i.cond, i.then_br, i.else_br }, e),
+            .case_expr => |c| {
+                for (ast.AstStore.get_slice(ast.CaseArm, &s.case_arms, c.arms)) |arm| {
+                    try self.push_nodes(&.{ arm.guard, arm.body }, e);
+                }
+                if (c.other != invalid) try self.push_walk(c.other, e);
+            },
+            .let_in => |l| {
+                // Without binding the LET: its definitions count wherever they are used.
+                for (ast.AstStore.get_slice(ast.DefId, &s.def_ids, l.defs)) |d| {
+                    const body = s.defs.items[d].body;
+                    if (body != invalid) try self.push_walk(body, e);
+                }
+                try self.push_walk(l.body, e);
+            },
+            .quant => |q| try self.push_bounds(q.bounds, q.body, e),
+            .set_map => |q| try self.push_bounds(q.bounds, q.elem, e),
+            .fcn_def => |q| try self.push_bounds(q.bounds, q.body, e),
+            .choose => |c| try self.push_bound(c.bound, c.body, e),
+            .set_filter => |c| try self.push_bound(c.bound, c.pred, e),
+            else => try self.push_children_rest(w),
+        }
+        assert(self.walk.items.len < invalid);
+    }
+
+    fn push_children_rest(self: *Lowerer, w: Walk) OomError!void {
+        assert(w.node != invalid);
+        const s = self.env.store;
+        const e = w.env;
+        switch (self.node(w.node)) {
             .record, .record_set => |r| {
                 for (ast.AstStore.get_slice(ast.FieldNode, &s.field_nodes, r)) |f| {
-                    try w.append(self.gpa, f.node);
+                    try self.push_walk(f.node, e);
                 }
             },
             .except => |x| {
-                try w.append(self.gpa, x.base);
+                try self.push_walk(x.base, e);
                 for (ast.AstStore.get_slice(ast.ExceptUpdate, &s.except_updates, x.updates)) |u| {
                     for (ast.AstStore.get_slice(ast.ExceptPathElem, &s.except_paths, u.path)) |p| {
-                        if (!p.is_field) try w.append(self.gpa, p.key_node);
+                        if (!p.is_field) try self.push_walk(p.key_node, e);
                     }
-                    try w.append(self.gpa, u.value);
+                    try self.push_walk(u.value, e);
                 }
             },
-            .lambda => |l| try w.append(self.gpa, l.body),
+            .lambda => |l| try self.push_walk(l.body, e),
             else => {},
         }
-        assert(w.items.len < invalid);
+        assert(self.walk.items.len < invalid);
     }
 
-    fn push_bounds(self: *Lowerer, r: ast.RangeSlice, body: NodeId) OomError!void {
+    fn push_bounds(self: *Lowerer, r: ast.RangeSlice, body: NodeId, env: u32) OomError!void {
         assert(body != invalid);
         assert(r.len < invalid);
         for (ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, r)) |b| {
-            try self.push_bound_set(b);
+            try self.push_bound_set(b, env);
         }
-        try self.walk.append(self.gpa, body);
+        try self.push_walk(body, env);
     }
 
-    fn push_bound(self: *Lowerer, b: ast.Bound, body: NodeId) OomError!void {
+    fn push_bound(self: *Lowerer, b: ast.Bound, body: NodeId, env: u32) OomError!void {
         assert(body != invalid);
         assert(b.names.len > 0);
-        try self.push_bound_set(b);
-        try self.walk.append(self.gpa, body);
+        try self.push_bound_set(b, env);
+        try self.push_walk(body, env);
     }
 
-    fn push_bound_set(self: *Lowerer, b: ast.Bound) OomError!void {
+    fn push_bound_set(self: *Lowerer, b: ast.Bound, env: u32) OomError!void {
         assert(b.names.len > 0);
         assert(self.walk.items.len < invalid);
-        if (b.set_node != invalid) try self.walk.append(self.gpa, b.set_node);
+        if (b.set_node != invalid) try self.push_walk(b.set_node, env);
     }
 };
 
@@ -1466,7 +1818,7 @@ fn lower_failure(
         error.Unsupported => return unsupported_failure(run, lw, r),
         else => |e| e,
     };
-    return live_failure(run.gpa, live_err, "", r);
+    return live_failure(run.gpa, live_err, lw.err_text.items, r);
 }
 
 fn unsupported_failure(run: Run, lw: *const Lowerer, r: *types.CheckResult) OomError!void {
@@ -1978,4 +2330,178 @@ test "pipeline: depth is 1 when CONSTRAINT drops all initial states and 0 when I
     defer empty.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, empty.status);
     try expect_counts(&empty, 0, 0, 0);
+}
+
+test "pipeline: a model without variables only checks its assumptions (TLC: 0 states)" {
+    const head = "---- MODULE M ----\nEXTENDS Naturals, TLC\n";
+    var ok = check_text(head ++ "ASSUME 1 + 1 = 2\n====\n", "\n", .{});
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try testing.expectEqual(@as(u8, 0), ok.exit_code());
+    try expect_counts(&ok, 0, 0, 0);
+    var bad = check_text(head ++ "ASSUME 1 + 1 = 3\n====\n", "\n", .{});
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.assumption, bad.status);
+    try testing.expectEqual(@as(u8, 10), bad.exit_code());
+    try testing.expect(std.mem.startsWith(u8, bad.message.?, "Assumption line 3, col 8"));
+    var errored = check_text(head ++ "ASSUME 1 \\div 0 = 1\n====\n", "\n", .{});
+    defer errored.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, errored.status);
+    // With a variable (or NEXT, invariants, properties) INIT or SPECIFICATION is required.
+    var vars = check_text(head ++ "VARIABLE x\nASSUME TRUE\n====\n", "\n", .{});
+    defer vars.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.config_error, vars.status);
+    try testing.expectEqual(@as(u8, 151), vars.exit_code());
+    const want = "The configuration file did not specify the initial state predicate.";
+    try testing.expectEqualStrings(want, vars.message.?);
+    var inv = check_text(head ++ "Inv == TRUE\n====\n", "INVARIANT Inv\n", .{});
+    defer inv.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 151), inv.exit_code());
+}
+
+test "pipeline: TLCGet(\"config\").deadlock follows CHECK_DEADLOCK (invariant and ASSUME)" {
+    const tla =
+        \\---- MODULE M ----
+        \\EXTENDS TLC
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == UNCHANGED x
+        \\NoDeadlockCheck == TLCGet("config").deadlock = FALSE
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT NoDeadlockCheck\n";
+    inline for (.{ types.TierMode.auto, types.TierMode.force_general }) |mode| {
+        var off = check_text(tla, cfg ++ "CHECK_DEADLOCK FALSE\n", .{ .tier_mode = mode });
+        defer off.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.ok, off.status);
+        try expect_counts(&off, 2, 1, 1);
+        var on = check_text(tla, cfg, .{ .tier_mode = mode });
+        defer on.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.invariant, on.status);
+    }
+    const assume = "---- MODULE M ----\nEXTENDS TLC\n" ++
+        "ASSUME TLCGet(\"config\").deadlock = FALSE /\\ TLCGet(\"config\").worker = 1\n====\n";
+    var a_off = check_text(assume, "CHECK_DEADLOCK FALSE\n", .{});
+    defer a_off.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, a_off.status);
+    var a_on = check_text(assume, "\n", .{});
+    defer a_on.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 10), a_on.exit_code());
+}
+
+const quant_spec =
+    \\---- MODULE Q ----
+    \\EXTENDS Naturals
+    \\VARIABLE pc
+    \\vars == pc
+    \\Procs == {1, 2}
+    \\N == 2
+    \\Init == pc = [p \in Procs |-> 0]
+    \\Step(p) == pc[p] = 0 /\ pc' = [pc EXCEPT ![p] = 1]
+    \\Fin == (\A p \in Procs : pc[p] = 1) /\ UNCHANGED vars
+    \\Next == (\E p \in Procs : Step(p)) \/ Fin
+    \\Done(p) == pc[p] = 1
+    \\Spec == Init /\ [][Next]_vars /\ \A p \in Procs : WF_vars(Step(p))
+    \\NoFair == Init /\ [][Next]_vars
+    \\Live(p) == <>Done(p)
+    \\Ev(F) == <>F
+    \\AllDone == \A p \in Procs : <>Done(p)
+    \\SomeDone == \E p \in Procs : <>Done(p)
+    \\EmptyAll == (\A p \in {} : <>FALSE) => <>Done(1)
+    \\EmptyEx == \E p \in {} : <>Done(p)
+    \\Pairs == \A <<a, b>> \in {<<1, 2>>, <<2, 1>>} : <>(Done(a) /\ Done(b))
+    \\Multi == \A a \in Procs, b \in Procs : <>(Done(a) /\ Done(b))
+    \\BadTuple == \A <<a, b>> \in {<<1, 2, 3>>} : <>Done(a)
+    \\IfProp == IF N = 2 THEN \A p \in Procs : Live(p) ELSE <>FALSE
+    \\CaseProp == CASE N = 1 -> <>FALSE [] N = 2 -> Live(1) /\ Live(2)
+    \\CaseNone == CASE N = 1 -> <>Done(1)
+    \\LetProp == FALSE \/ (LET Q(p) == <>Done(p) IN \A p \in Procs : Q(p))
+    \\ParamProp == Ev(Done(1)) /\ []Ev(Done(2))
+    \\====
+;
+
+/// Checks `quant_spec` under `spec` with `props` on both tiers and expects `status`, with the
+/// counts TLC v1.8.0 reports (6 / 4 / depth 3).
+fn expect_quant(spec: []const u8, props: []const u8, status: types.CheckStatus) !void {
+    assert(spec.len > 0);
+    assert(props.len > 0);
+    var buf: [256]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&buf, "SPECIFICATION {s}\nPROPERTY {s}\n", .{ spec, props });
+    for ([_]types.TierMode{ .auto, .force_general }) |mode| {
+        var r = check_text(quant_spec, cfg, .{ .tier_mode = mode });
+        defer r.deinit(testing.allocator);
+        if (r.status != status) {
+            std.debug.print("{s} ({t}): {?s}\n", .{ props, mode, r.message });
+        }
+        try testing.expectEqual(status, r.status);
+        try expect_counts(&r, 6, 4, 3);
+    }
+}
+
+test "pipeline: bounded quantifiers around temporal formulas (\\A, \\E, empty, tuples)" {
+    try expect_quant("Spec", "AllDone SomeDone Pairs Multi EmptyAll", .ok);
+    try expect_quant("NoFair", "AllDone", .property);
+    try expect_quant("NoFair", "SomeDone", .property);
+    try expect_quant("NoFair", "EmptyAll", .property);
+    try expect_quant("Spec", "EmptyEx", .property);
+    try expect_quant("Spec", "BadTuple", .runtime_error);
+    var r = check_text(quant_spec, "SPECIFICATION Spec\nPROPERTY BadTuple\n", .{});
+    defer r.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, r.message.?, "tuple pattern") != null);
+    try testing.expect(std.mem.indexOf(u8, r.message.?, "<<1, 2, 3>>") != null);
+}
+
+test "pipeline: IF, CASE, LET and parameterized operators around temporal formulas" {
+    try expect_quant("Spec", "IfProp CaseProp LetProp ParamProp", .ok);
+    try expect_quant("NoFair", "IfProp", .property);
+    try expect_quant("NoFair", "CaseProp", .property);
+    try expect_quant("NoFair", "LetProp", .property);
+    try expect_quant("NoFair", "ParamProp", .property);
+    try expect_quant("Spec", "CaseNone", .runtime_error);
+    var r = check_text(quant_spec, "SPECIFICATION Spec\nPROPERTY CaseNone\n", .{});
+    defer r.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, r.message.?, "No arm of the CASE") != null);
+}
+
+test "pipeline: a named INSTANCE refinement property (Refinement == M!Spec)" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Abs.tla", .data =
+        \\---- MODULE Abs ----
+        \\EXTENDS Naturals
+        \\VARIABLE n
+        \\Init == n = 0
+        \\Next == n < 3 /\ n' = n + 1
+        \\Spec == Init /\ [][Next]_n /\ WF_n(Next)
+        \\====
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Impl.tla", .data =
+        \\---- MODULE Impl ----
+        \\EXTENDS Naturals
+        \\VARIABLE c
+        \\Init == c = 0
+        \\Up == c < 3 /\ c' = c + 1
+        \\Next == Up \/ (c = 3 /\ UNCHANGED c)
+        \\Spec == Init /\ [][Next]_c /\ WF_c(Up)
+        \\Lazy == Init /\ [][Next]_c
+        \\M == INSTANCE Abs WITH n <- c
+        \\Refinement == M!Spec
+        \\====
+    });
+    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "Impl.tla" });
+    defer gpa.free(path);
+    const specs = [_][]const u8{ "Spec", "Lazy" };
+    const want = [_]types.CheckStatus{ .ok, .property };
+    for (specs, want) |spec, status| {
+        var buf: [64]u8 = undefined;
+        const cfg = try std.fmt.bufPrint(&buf, "SPECIFICATION {s}\nPROPERTY Refinement\n", .{spec});
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "Impl.cfg", .data = cfg });
+        for ([_]types.TierMode{ .auto, .force_general }) |mode| {
+            var r = check_path(path, .{ .tier_mode = mode });
+            defer r.deinit(gpa);
+            try testing.expectEqual(status, r.status);
+            try expect_counts(&r, 5, 4, 4);
+        }
+    }
 }
