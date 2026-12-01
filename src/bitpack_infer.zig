@@ -169,7 +169,7 @@ const Context = struct {
         assert(name < self.env.strings.count());
         if (self.env.cells.items.len >= max_work) return error.Bail;
         const id: u32 = @intCast(self.env.cells.items.len);
-        try self.env.cells.append(self.gpa, .{
+        try self.env.cells.append(self.env.gpa, .{
             .kind = kind,
             .name = name,
             .next = parent,
@@ -826,8 +826,15 @@ noinline fn Compiler(comptime Word: type) type {
         values: std.ArrayList(u64) = .empty,
         fields: std.ArrayList(ir.Field) = .empty,
         grids: std.ArrayList(ir.PopGridCell(Word)) = .empty,
+        grid_blocks: std.ArrayList(ir.PopGridBlock(Word)) = .empty,
         state_sequences: std.ArrayList(u32) = .empty,
         inv_reads: std.ArrayList(u64) = .empty,
+        inv_patterns: std.ArrayList(?ir.Range) = .empty,
+        inv_tables: std.ArrayList(?ir.TruthTable) = .empty,
+        pattern_masks: std.ArrayList(Word) = .empty,
+        pattern_values: std.ArrayList(Word) = .empty,
+        action_masks: std.ArrayList(Word) = .empty,
+        action_values: std.ArrayList(Word) = .empty,
         inv_indices: std.ArrayList(u32) = .empty,
         action_invs: std.ArrayList(ast.RangeSlice) = .empty,
         reads: u64 = 0,
@@ -1211,6 +1218,7 @@ noinline fn Compiler(comptime Word: type) type {
                     .disj_list,
                     .imp,
                     => .boolean,
+                    .cup, .cap, .set_diff => try self.set_shape(t),
                     else => null,
                 },
                 .quant, .bool_lit => return .boolean,
@@ -1238,6 +1246,30 @@ noinline fn Compiler(comptime Word: type) type {
                 },
                 else => return null,
             }
+        }
+
+        fn set_shape(self: *Self, root: Term) Error!?Scalar {
+            const ctx = self.ctx;
+            assert(root.node < ctx.store.nodes.items.len);
+            assert(root.env < ctx.env.cells.items.len);
+            var pending: std.ArrayList(Term) = .empty;
+            defer pending.deinit(ctx.gpa);
+            try pending.append(ctx.gpa, root);
+            var visited: u32 = 0;
+            while (pending.pop()) |task| {
+                visited += 1;
+                if (visited > max_work) return error.Bail;
+                const t = try ctx.expand(task);
+                if (try self.read_ref(t)) |read| {
+                    const v = self.layout.variables[read.index];
+                    if (v.domain == .subset) return .{ .subset = v.domain.subset };
+                }
+                const n = ctx.expr(t);
+                if (n != .op) continue;
+                if (n.op.kind != .cap and n.op.kind != .cup and n.op.kind != .set_diff) continue;
+                for (ctx.args(n.op.args)) |child| try pending.append(ctx.gpa, t.with(child));
+            }
+            return null;
         }
 
         fn equality(self: *Self, lhs: Term, rhs: Term, kind: ast.OpKind) Error!void {
@@ -1511,94 +1543,241 @@ noinline fn Compiler(comptime Word: type) type {
             try self.push_expr(lhs, have);
         }
 
+        const FoldTest = struct { field: ir.Field, mask: u64, raw: u64, negate: bool = false };
+
         const FoldValue = union(enum) {
             constant: u64,
             field: ir.Field,
-            match: struct { field: ir.Field, raw: u64 },
+            match: FoldTest,
+            intersection: struct { field: ir.Field, mask: u64 },
+            update: struct { field: ir.Field, keep: u64, set: u64 },
         };
+
+        const FoldStack = std.ArrayList(FoldValue);
+        const FoldTests = std.ArrayList(FoldTest);
 
         fn fold_rule(self: *Self, action_id: u32) Error!bool {
             assert(self.assigned == self.layout.required());
             assert(!self.initial);
+            if (self.inv_reads.items.len > 64) return false;
+            var inv_mask: u64 = 0;
+            for (self.inv_reads.items, 0..) |reads, i| {
+                if (reads & self.writes != 0) inv_mask |= var_bit(@intCast(i));
+            }
             var rule: Rule = .{
                 .guard_mask = Ops.zero,
                 .guard_val = Ops.zero,
                 .write_keep = Ops.low_mask(self.layout.total_bits),
                 .write_set = Ops.zero,
-                .check_inv_mask = ir.all_invariants,
+                .check_inv_mask = inv_mask,
                 .action_id = action_id,
             };
-            var stack: std.ArrayList(FoldValue) = .empty;
+            var stack: FoldStack = .empty;
             defer stack.deinit(self.ctx.gpa);
+            var tests: FoldTests = .empty;
+            defer tests.deinit(self.ctx.gpa);
             for (self.ops.items[self.tape..]) |op| {
-                switch (op) {
-                    .push => |code| try stack.append(self.ctx.gpa, .{ .constant = code }),
-                    .read_field => |read| {
-                        if (read.source != .current) return false;
-                        try stack.append(self.ctx.gpa, .{ .field = read.field });
-                    },
-                    .eq => if (!try self.fold_eq(&stack)) return false,
-                    .bool_not => {
-                        const x = stack.pop() orelse return false;
-                        const y: FoldValue = switch (x) {
-                            .constant => |c| if (c <= 1) .{ .constant = c ^ 1 } else return false,
-                            .match => |m| if (m.field.width == 1) .{
-                                .match = .{ .field = m.field, .raw = m.raw ^ 1 },
-                            } else return false,
-                            .field => |f| if (f.width == 1 and f.int_base == null) .{
-                                .match = .{ .field = f, .raw = 0 },
-                            } else return false,
-                        };
-                        try stack.append(self.ctx.gpa, y);
-                    },
-                    .guard_bail_if_false => {
-                        if (!self.fold_guard(&rule, stack.pop() orelse return false)) return false;
-                    },
-                    .assign_field, .patch_field => |f| {
-                        const x = stack.pop() orelse return false;
-                        if (x != .constant) return false;
-                        const raw = field_code(f, x.constant) orelse return false;
-                        const mask = Ops.set_field(Ops.zero, f.offset, f.width, ir.mask64(f.width));
-                        rule.write_keep = Ops.bit_and(rule.write_keep, Ops.bit_not(mask));
-                        rule.write_set = Ops.set_field(rule.write_set, f.offset, f.width, raw);
-                    },
-                    .unchanged, .mark_assigned, .emit_state => {},
-                    else => return false,
-                }
+                if (!try self.fold_op(op, &stack, &rule, &tests)) return false;
             }
             if (stack.items.len != 0) return false;
-            try self.rules.append(self.ctx.gpa, rule);
-            return true;
+            return self.fold_expand(rule, tests.items);
         }
 
-        fn fold_eq(self: *Self, stack: *std.ArrayList(FoldValue)) Error!bool {
-            const b = stack.pop() orelse return false;
-            const a = stack.pop() orelse return false;
-            if (a == .field and b == .constant or b == .field and a == .constant) {
-                const f = if (a == .field) a.field else b.field;
-                const c = if (a == .constant) a.constant else b.constant;
-                const raw = field_code(f, c) orelse return false;
-                assert(raw <= f.max_code);
-                try stack.append(self.ctx.gpa, .{ .match = .{ .field = f, .raw = raw } });
-                return true;
+        fn fold_op(
+            self: *Self,
+            op: Op,
+            stack: *FoldStack,
+            rule: *Rule,
+            tests: *FoldTests,
+        ) Error!bool {
+            const gpa = self.ctx.gpa;
+            assert(!self.initial);
+            assert(stack.items.len <= self.ops.items.len - self.tape);
+            switch (op) {
+                .push => |code| try stack.append(gpa, .{ .constant = code }),
+                .read_field => |read| {
+                    if (read.source != .current) return false;
+                    try stack.append(gpa, .{ .field = read.field });
+                },
+                .eq, .set_inter, .set_union, .set_diff, .set_bit_test, .int_cmp => {
+                    const b = stack.pop() orelse return false;
+                    const a = stack.pop() orelse return false;
+                    try stack.append(gpa, fold_binary(op, a, b) orelse return false);
+                },
+                .bool_not => {
+                    const x = stack.pop() orelse return false;
+                    try stack.append(gpa, fold_not(x) orelse return false);
+                },
+                .guard_bail_if_false => {
+                    const x = stack.pop() orelse return false;
+                    if (x == .constant) return x.constant == 1;
+                    const condition = fold_match(x) orelse return false;
+                    if (condition.negate and @popCount(condition.mask) > 1) {
+                        try tests.append(gpa, condition);
+                    } else {
+                        const mask = condition.mask;
+                        const raw = if (condition.negate) condition.raw ^ mask else condition.raw;
+                        if (!self.fold_guard(rule, condition.field, mask, raw)) return false;
+                    }
+                },
+                .assign_field, .patch_field => |f| {
+                    if (!fold_write(rule, f, stack.pop() orelse return false)) return false;
+                },
+                .unchanged => |mask| {
+                    // Same-position copies preserve the current value.
+                    rule.write_keep = Ops.bit_or(rule.write_keep, mask);
+                    rule.write_set = Ops.bit_and(rule.write_set, Ops.bit_not(mask));
+                },
+                .mark_assigned, .emit_state => {},
+                else => return false,
             }
-            if (a != .constant or b != .constant) return false;
-            try stack.append(self.ctx.gpa, .{ .constant = @intFromBool(a.constant == b.constant) });
             return true;
         }
 
-        fn fold_guard(self: *Self, rule: *Rule, check: FoldValue) bool {
-            const f, const raw = switch (check) {
-                .constant => |x| return x == 1,
+        fn fold_match(x: FoldValue) ?FoldTest {
+            return switch (x) {
+                .match => |m| condition: {
+                    assert(m.raw & ~m.mask == 0);
+                    assert(m.mask <= ir.mask64(m.field.width));
+                    break :condition m;
+                },
                 .field => |f| if (f.width == 1 and f.int_base == null)
-                    .{ f, @as(u64, 1) }
+                    .{ .field = f, .mask = 1, .raw = 1 }
+                else
+                    null,
+                else => null,
+            };
+        }
+
+        fn fold_not(x: FoldValue) ?FoldValue {
+            if (x == .constant) {
+                if (x.constant > 1) return null;
+                return .{ .constant = x.constant ^ 1 };
+            }
+            var condition = fold_match(x) orelse return null;
+            assert(condition.raw <= condition.mask);
+            assert(condition.mask <= ir.mask64(condition.field.width));
+            if (condition.mask == 0) return .{ .constant = @intFromBool(condition.negate) };
+            condition.negate = !condition.negate;
+            return .{ .match = condition };
+        }
+
+        fn fold_binary(op: Op, a: FoldValue, b: FoldValue) ?FoldValue {
+            assert(op == .eq or op == .set_inter or op == .set_union or op == .set_diff or
+                op == .set_bit_test or op == .int_cmp);
+            if (op == .int_cmp) return fold_cmp(op.int_cmp, a, b);
+            if (a == .constant and b == .constant) {
+                return .{ .constant = switch (op) {
+                    .eq => @intFromBool(a.constant == b.constant),
+                    .set_inter => a.constant & b.constant,
+                    .set_union => a.constant | b.constant,
+                    .set_diff => a.constant & ~b.constant,
+                    .set_bit_test => @intFromBool(a.constant & fold_element(op, b.constant) != 0),
+                    else => unreachable,
+                } };
+            }
+            const c, const x = if (b == .constant) .{ b.constant, a } else swap: {
+                if (a != .constant or op == .set_diff or op == .set_bit_test) return null;
+                break :swap .{ a.constant, b };
+            };
+            assert(x != .constant);
+            if (op == .eq and x == .intersection) {
+                const f = x.intersection.field;
+                const mask = x.intersection.mask;
+                if (c & ~mask != 0) return .{ .constant = 0 };
+                return .{ .match = .{ .field = f, .mask = mask, .raw = c } };
+            }
+            if (x != .field) return null;
+            const f = x.field;
+            const mask = ir.mask64(f.width);
+            if (op == .eq) {
+                const raw = field_code(f, c) orelse return .{ .constant = 0 };
+                return .{ .match = .{ .field = f, .mask = mask, .raw = raw } };
+            }
+            // Set fields have a full-width bit domain. The bytecode is typed by the compiler.
+            if (f.int_base != null or f.max_code != mask) return null;
+            return switch (op) {
+                .set_inter => .{ .intersection = .{ .field = f, .mask = c & mask } },
+                .set_union => if (c & ~mask == 0)
+                    .{ .update = .{ .field = f, .keep = mask & ~c, .set = c } }
+                else
+                    null,
+                .set_diff => .{ .update = .{ .field = f, .keep = mask & ~c, .set = 0 } },
+                .set_bit_test => bit_test: {
+                    const bit = fold_element(op, c);
+                    if (bit & mask == 0) break :bit_test .{ .constant = 0 };
+                    break :bit_test .{ .match = .{ .field = f, .mask = bit, .raw = bit } };
+                },
+                else => unreachable,
+            };
+        }
+
+        fn fold_cmp(cmp: ir.IntCmp, a: FoldValue, b: FoldValue) ?FoldValue {
+            if (a != .field and b != .field) return null;
+            if (a != .constant and b != .constant) return null;
+            const field = if (a == .field) a.field else b.field;
+            const base = field.int_base orelse return null;
+            const raw_limit: i64 = @bitCast(if (a == .constant) a.constant else b.constant);
+            const limit = std.math.cast(i32, raw_limit) orelse return null;
+            const inclusive, const lower = switch (cmp) {
+                .lt => .{ b == .field, a == .field },
+                .le => .{ a == .field, a == .field },
+                .gt => .{ a == .field, b == .field },
+                .ge => .{ b == .field, b == .field },
+                else => return null,
+            };
+            // Partition the raw domain at the boundary between the two intervals.
+            const cutoff = @as(i64, limit) - base + @intFromBool(inclusive);
+            assert(field.max_code <= std.math.maxInt(u32));
+            assert(field.max_code <= ir.mask64(field.width));
+            if (cutoff <= 0) return .{ .constant = @intFromBool(!lower) };
+            if (cutoff > field.max_code) return .{ .constant = @intFromBool(lower) };
+            const split: u64 = @intCast(cutoff);
+            if (!std.math.isPowerOfTwo(split)) return null;
+            return .{ .match = .{
+                .field = field,
+                .mask = ir.mask64(field.width) & ~(split - 1),
+                .raw = 0,
+                .negate = !lower,
+            } };
+        }
+
+        fn fold_element(op: Op, code: u64) u64 {
+            assert(op == .set_bit_test);
+            const span = op.set_bit_test;
+            assert(@as(i64, span.hi) - span.lo < 64 and span.hi >= span.lo);
+            const signed: i64 = @bitCast(code);
+            if (signed < span.lo or signed > span.hi) return 0;
+            return var_bit(@intCast(signed - span.lo));
+        }
+
+        fn fold_write(rule: *Rule, f: ir.Field, value_: FoldValue) bool {
+            const width_mask = ir.mask64(f.width);
+            const keep, const raw = switch (value_) {
+                .constant => |c| .{ @as(u64, 0), field_code(f, c) orelse return false },
+                .field => |source| if (std.meta.eql(source, f))
+                    .{ width_mask, @as(u64, 0) }
                 else
                     return false,
-                .match => |m| .{ m.field, m.raw },
+                .update => |u| update: {
+                    if (!std.meta.eql(u.field, f)) return false;
+                    // Every input combination is legal for these fields, as is every output.
+                    if (f.int_base != null or f.max_code != width_mask) return false;
+                    break :update .{ u.keep, u.set };
+                },
+                else => return false,
             };
-            assert(raw <= ir.mask64(f.width));
+            assert(raw <= f.max_code);
+            assert((keep | raw) <= width_mask);
+            rule.write_keep = Ops.set_field(rule.write_keep, f.offset, f.width, keep);
+            rule.write_set = Ops.set_field(rule.write_set, f.offset, f.width, raw);
+            return true;
+        }
+
+        fn fold_guard(self: *Self, rule: anytype, f: ir.Field, raw_mask: u64, raw: u64) bool {
+            assert(raw & ~raw_mask == 0 and raw_mask <= ir.mask64(f.width));
             assert(@as(u32, f.offset) + f.width <= self.layout.total_bits);
-            const mask = Ops.set_field(Ops.zero, f.offset, f.width, ir.mask64(f.width));
+            const mask = Ops.set_field(Ops.zero, f.offset, f.width, raw_mask);
             const candidate = Ops.set_field(Ops.zero, f.offset, f.width, raw);
             const overlap = Ops.bit_and(rule.guard_mask, mask);
             if (!Ops.eql(Ops.bit_and(rule.guard_val, overlap), Ops.bit_and(candidate, overlap))) {
@@ -1606,6 +1785,43 @@ noinline fn Compiler(comptime Word: type) type {
             }
             rule.guard_mask = Ops.bit_or(rule.guard_mask, mask);
             rule.guard_val = Ops.bit_or(rule.guard_val, candidate);
+            return true;
+        }
+
+        fn fold_expand(self: *Self, rule: Rule, tests: []const FoldTest) Error!bool {
+            assert(!self.initial);
+            const start = self.rules.items.len;
+            try self.rules.append(self.ctx.gpa, rule);
+            for (tests) |condition| {
+                assert(condition.negate and @popCount(condition.mask) > 1);
+                const end = self.rules.items.len;
+                for (start..end) |i| {
+                    var prefix = self.rules.items[i];
+                    var bits = condition.mask;
+                    var first = true;
+                    // Partition inequality by the first bit which differs from the target.
+                    while (bits != 0) {
+                        const bit = var_bit(@intCast(@ctz(bits)));
+                        bits &= bits - 1;
+                        var candidate = prefix;
+                        const differs = (condition.raw ^ bit) & bit;
+                        if (self.fold_guard(&candidate, condition.field, bit, differs)) {
+                            if (first) {
+                                self.rules.items[i] = candidate;
+                                first = false;
+                            } else {
+                                try self.rules.append(self.ctx.gpa, candidate);
+                            }
+                        }
+                        const agrees = condition.raw & bit;
+                        if (!self.fold_guard(&prefix, condition.field, bit, agrees)) break;
+                    }
+                    if (first or self.rules.items.len - start > 1024) {
+                        self.rules.shrinkRetainingCapacity(start);
+                        return false;
+                    }
+                }
+            }
             return true;
         }
 
@@ -2259,6 +2475,81 @@ noinline fn Compiler(comptime Word: type) type {
             return self.range();
         }
 
+        fn init_product(self: *Self, range_: ast.RangeSlice) Error!?ir.InitProduct(Word) {
+            assert(!self.initial and range_.len > 0);
+            const tape = self.ops.items[range_.start..][0..range_.len];
+            var fixed = Ops.zero;
+            var fields: std.ArrayList(ir.InitField) = .empty;
+            var written = Ops.zero;
+            var pc_: usize = 0;
+            while (pc_ < tape.len) {
+                switch (tape[pc_]) {
+                    .mark_assigned => pc_ += 1,
+                    .push => |code| {
+                        if (tape.len - pc_ < 2 or tape[pc_ + 1] != .assign_field) return null;
+                        const f = tape[pc_ + 1].assign_field;
+                        if (!product_field(&written, f)) return null;
+                        const raw = field_code(f, code) orelse return null;
+                        fixed = Ops.set_field(fixed, f.offset, f.width, raw);
+                        pc_ += 2;
+                    },
+                    .loop_idx => |loop| {
+                        if (tape.len - pc_ < 3 or tape[pc_ + 1] != .load_local or
+                            tape[pc_ + 1].load_local != loop.loop.slot or
+                            tape[pc_ + 2] != .assign_field or loop.loop.mode != .emit or
+                            loop.loop.end != tape.len - fields.items.len) return null;
+                        const f = tape[pc_ + 2].assign_field;
+                        if (!product_field(&written, f)) return null;
+                        const values = self.values.items[loop.values.start..][0..loop.values.len];
+                        try fields.append(self.ctx.gpa, (try self.init_field(f, values)) orelse
+                            return null);
+                        pc_ += 3;
+                    },
+                    .emit_state => {
+                        const suffix = tape[pc_ + 1 ..];
+                        if (suffix.len != fields.items.len) return null;
+                        for (suffix) |op| if (op != .loop_end) return null;
+                        assert(fields.items.len <= 16);
+                        return .{ .fixed = fixed, .fields = fields.items };
+                    },
+                    else => return null,
+                }
+            }
+            return null;
+        }
+
+        fn product_field(written: *Word, f: ir.Field) bool {
+            assert(f.width <= 64);
+            assert(@as(u32, f.offset) + f.width < Ops.bits);
+            const mask = Ops.set_field(Ops.zero, f.offset, f.width, ir.mask64(f.width));
+            if (!Ops.eql(Ops.bit_and(written.*, mask), Ops.zero)) return false;
+            written.* = Ops.bit_or(written.*, mask);
+            return true;
+        }
+
+        fn init_field(self: *Self, f: ir.Field, values: []const u64) Error!?ir.InitField {
+            assert(values.len > 0 and values.len <= max_items);
+            const first = field_code(f, values[0]) orelse return null;
+            var consecutive = true;
+            for (values, 0..) |value_, i| {
+                const raw = field_code(f, value_) orelse return null;
+                if (raw < first or raw - first != i) consecutive = false;
+            }
+            var field: ir.InitField = .{
+                .offset = f.offset,
+                .width = f.width,
+                .first = first,
+                .count = @intCast(values.len),
+            };
+            assert(first <= f.max_code);
+            if (!consecutive) {
+                const raw_values = try self.ctx.gpa.alloc(u64, values.len);
+                for (raw_values, values) |*raw, code| raw.* = field_code(f, code).?;
+                field.codes = raw_values;
+            }
+            return field;
+        }
+
         fn add_branch(self: *Self, branch: Branch, action_id: u32) Error!u64 {
             assert(action_id < self.ctx.env.actions.items.len);
             self.begin_tape();
@@ -2280,9 +2571,91 @@ noinline fn Compiler(comptime Word: type) type {
             if (try self.fold_rule(action_id)) {
                 self.ops.shrinkRetainingCapacity(self.tape);
             } else {
-                try self.det.append(self.ctx.gpa, .{ .ops = self.range(), .action_id = action_id });
+                try self.det.append(self.ctx.gpa, try self.det_action(action_id));
             }
             return self.writes;
+        }
+
+        fn det_action(self: *Self, action_id: u32) Error!ir.DetAction {
+            const range_ = self.range();
+            assert(self.assigned == self.layout.required());
+            const ops = self.ops.items[self.tape..];
+            assert(ops.len == range_.len);
+            var action: ir.DetAction = .{ .ops = range_, .action_id = action_id };
+            if (ops[0] == .bool_pop_grid and ops[0].bool_pop_grid.len == self.layout.total_bits) {
+                for (ops[1..]) |op| {
+                    if (op != .mark_assigned and op != .emit_state) return action;
+                }
+                action.pop_grid = ops[0].bool_pop_grid;
+                if (Word == u32 or Word == u64) {
+                    action.pop_blocks = try self.pack_grid(action.pop_grid.?);
+                }
+                return action;
+            }
+            var stack: FoldStack = .empty;
+            defer stack.deinit(self.ctx.gpa);
+            var unused_tests: FoldTests = .empty;
+            var scratch_rule: Rule = undefined;
+            var pattern: Pattern = .{};
+            for (ops, 0..) |op, i| {
+                switch (op) {
+                    .push, .read_field, .eq, .set_inter, .set_bit_test, .bool_not, .int_cmp => {
+                        if (!try self.fold_op(op, &stack, &scratch_rule, &unused_tests)) break;
+                    },
+                    .seq_len => |read| {
+                        if (read.source != .current) break;
+                        const seq = self.sequences.items[read.layout];
+                        var field = seq.len;
+                        field.int_base = 0;
+                        try stack.append(self.ctx.gpa, .{ .field = field });
+                    },
+                    .guard_bail_if_false => {
+                        if (stack.items.len != 1) break;
+                        const comparison = fold_match(stack.pop().?) orelse break;
+                        if (comparison.negate and @popCount(comparison.mask) != 1) break;
+                        const f = comparison.field;
+                        const mask = comparison.mask;
+                        const equal = comparison.raw;
+                        const raw = if (comparison.negate) equal ^ mask else equal;
+                        if (!self.fold_guard(&pattern, f, mask, raw)) break;
+                        action.entry = @intCast(i + 1);
+                    },
+                    else => break,
+                }
+            }
+            if (action.entry != 0) {
+                action.guard = @intCast(self.action_masks.items.len);
+                try self.action_masks.append(self.ctx.gpa, pattern.guard_mask);
+                try self.action_values.append(self.ctx.gpa, pattern.guard_val);
+            }
+            return action;
+        }
+
+        fn pack_grid(self: *Self, range_: ir.Range) Allocator.Error!ir.Range {
+            comptime assert(Word == u32 or Word == u64);
+            const cells = self.grids.items[range_.start..][0..range_.len];
+            const start: u32 = @intCast(self.grid_blocks.items.len);
+            const count = (range_.len + 3) / 4;
+            assert(range_.len == self.layout.total_bits and range_.len > 0);
+            for (0..count) |group| {
+                var block: ir.PopGridBlock(Word) = .{
+                    .neighbors = @splat(0),
+                    .self_bits = @splat(0),
+                    .output_bits = @splat(0),
+                    .alive_luts = @splat(0),
+                    .dead_luts = @splat(0),
+                };
+                for (cells[group * 4 ..][0..@min(cells.len - group * 4, 4)], 0..) |cell, lane| {
+                    assert(cell.output_bit < self.layout.total_bits);
+                    block.neighbors[lane] = cell.rule.nbr_mask;
+                    block.self_bits[lane] = Ops.set_bit(0, cell.rule.self_bit);
+                    block.output_bits[lane] = Ops.set_bit(0, cell.output_bit);
+                    block.alive_luts[lane] = @truncate(cell.rule.alive_lut);
+                    block.dead_luts[lane] = @truncate(cell.rule.dead_lut);
+                }
+                try self.grid_blocks.append(self.ctx.gpa, block);
+            }
+            return .{ .start = start, .len = count };
         }
 
         fn action_branches(self: *Self, root: Term, action_id: u32) Error!u64 {
@@ -2363,6 +2736,242 @@ noinline fn Compiler(comptime Word: type) type {
             assert(d.subset.len <= 64);
         }
 
+        const Pattern = struct { guard_mask: Word = Ops.zero, guard_val: Word = Ops.zero };
+        const Condition = struct { term: Term, want: bool, next: ?*const Condition = null };
+        const PatternWork = struct { pending: ?*const Condition, pattern: Pattern = .{} };
+        const PatternPaths = std.ArrayList(PatternWork);
+
+        fn optimize_invariant(self: *Self, root: Term) Error!?ir.Range {
+            assert(!self.initial);
+            assert(self.pattern_masks.items.len == self.pattern_values.items.len);
+            var paths: PatternPaths = .empty;
+            defer paths.deinit(self.ctx.gpa);
+            const start = self.pattern_masks.items.len;
+            var completed = false;
+            defer if (!completed) {
+                self.pattern_masks.shrinkRetainingCapacity(start);
+                self.pattern_values.shrinkRetainingCapacity(start);
+            };
+            const old_reads = self.reads;
+            const old_tape = self.tape;
+            defer {
+                self.reads = old_reads;
+                self.tape = old_tape;
+            }
+            const first: Condition = .{ .term = root, .want = false };
+            try paths.append(self.ctx.gpa, .{ .pending = &first });
+            var steps: u32 = 0;
+            while (paths.pop()) |path| {
+                steps += 1;
+                if (steps > 2048 or self.pattern_masks.items.len - start > 256) return null;
+                if (path.pending) |condition| {
+                    self.pattern_step(condition, path.pattern, &paths) catch |err| switch (err) {
+                        error.Bail => return null,
+                        error.OutOfMemory => return err,
+                    };
+                } else {
+                    try self.append_pattern(path.pattern);
+                }
+            }
+            while (self.pattern_masks.items.len % 4 != 0) {
+                try self.append_pattern(.{ .guard_mask = Ops.empty, .guard_val = Ops.empty });
+            }
+            completed = true;
+            const len = self.pattern_masks.items.len - start;
+            return .{ .start = @intCast(start), .len = @intCast(len) };
+        }
+
+        fn truth_table(self: *Self, range_: ir.Range) Allocator.Error!?ir.TruthTable {
+            assert(range_.len % 4 == 0);
+            assert(self.pattern_masks.items.len == self.pattern_values.items.len);
+            const masks = self.pattern_masks.items[range_.start..][0..range_.len];
+            const values = self.pattern_values.items[range_.start..][0..range_.len];
+            var union_mask = Ops.zero;
+            for (masks) |mask| {
+                if (!Ops.eql(mask, Ops.empty)) union_mask = Ops.bit_or(union_mask, mask);
+            }
+            var low: u32 = 0;
+            var high = self.layout.total_bits;
+            while (low < high and !Ops.test_bit(union_mask, low)) low += 1;
+            while (high > low and !Ops.test_bit(union_mask, high - 1)) high -= 1;
+            const width = high - low;
+            if (width > 14 or masks.len < 12) return null;
+            const count = @as(u32, 1) << @intCast(width);
+            const rejects = try self.ctx.gpa.alloc(u64, (count + 63) / 64);
+            @memset(rejects, 0);
+            for (masks, values) |mask, target| {
+                if (Ops.eql(mask, Ops.empty)) continue;
+                const fixed: u32 = @intCast(Ops.get_field(mask, low, width));
+                const value_: u32 = @intCast(Ops.get_field(target, low, width));
+                const free = (count - 1) & ~fixed;
+                table_rejects(rejects, free, value_);
+            }
+            return .{ .offset = @intCast(low), .width = @intCast(width), .rejects = rejects };
+        }
+
+        fn table_rejects(table: []u64, free: u32, target: u32) void {
+            assert(free & target == 0);
+            assert((free | target) / 64 < table.len);
+            var cursor = free;
+            while (true) {
+                const key = cursor | target;
+                table[key / 64] |= var_bit(@truncate(key));
+                if (cursor == 0) break;
+                cursor = (cursor - 1) & free;
+            }
+        }
+
+        fn append_pattern(self: *Self, pattern: Pattern) Allocator.Error!void {
+            assert(self.pattern_masks.items.len == self.pattern_values.items.len);
+            assert(Ops.eql(Ops.bit_and(pattern.guard_mask, pattern.guard_val), pattern.guard_val));
+            try self.pattern_masks.append(self.ctx.gpa, pattern.guard_mask);
+            try self.pattern_values.append(self.ctx.gpa, pattern.guard_val);
+        }
+
+        fn push_condition(
+            self: *Self,
+            term: Term,
+            want: bool,
+            next: ?*const Condition,
+        ) Allocator.Error!*const Condition {
+            assert(term.node < self.ctx.store.nodes.items.len);
+            assert(term.env < self.ctx.env.cells.items.len);
+            const item = try self.ctx.gpa.create(Condition);
+            item.* = .{ .term = term, .want = want, .next = next };
+            return item;
+        }
+
+        fn pattern_step(
+            self: *Self,
+            condition: *const Condition,
+            pattern: Pattern,
+            paths: *PatternPaths,
+        ) Error!void {
+            const ctx = self.ctx;
+            const t = try ctx.expand(condition.term);
+            const n = ctx.expr(t);
+            const want = condition.want;
+            const next = condition.next;
+            assert(!self.initial);
+            assert(paths.items.len <= max_work);
+            if (n == .quant) {
+                const terms = try bound_terms(ctx, t.with(n.quant.body), n.quant.bounds);
+                return self.pattern_junction(paths, pattern, next, terms, want, n.quant.is_forall);
+            }
+            if (n == .op) {
+                const args = ctx.args(n.op.args);
+                switch (n.op.kind) {
+                    .not_op => {
+                        const pending = try self.push_condition(t.with(args[0]), !want, next);
+                        return paths.append(ctx.gpa, .{ .pending = pending, .pattern = pattern });
+                    },
+                    .and_op, .conj_list, .or_op, .disj_list => {
+                        const terms = try term_list(ctx, t, args);
+                        const is_all = n.op.kind == .and_op or n.op.kind == .conj_list;
+                        return self.pattern_junction(paths, pattern, next, terms, want, is_all);
+                    },
+                    .imp => {
+                        const lhs = t.with(args[0]);
+                        const rhs = t.with(args[1]);
+                        const right = try self.push_condition(rhs, want, next);
+                        if (want) {
+                            try paths.append(ctx.gpa, .{ .pending = right, .pattern = pattern });
+                        }
+                        const left = try self.push_condition(lhs, !want, if (want) next else right);
+                        return paths.append(ctx.gpa, .{ .pending = left, .pattern = pattern });
+                    },
+                    else => {},
+                }
+            }
+            const x = try self.pattern_leaf(t);
+            if (x == .constant) {
+                if (x.constant > 1) return error.Bail;
+                if ((x.constant == 1) == want) {
+                    try paths.append(ctx.gpa, .{ .pending = next, .pattern = pattern });
+                }
+                return;
+            }
+            var comparison = fold_match(x) orelse return error.Bail;
+            comparison.negate = comparison.negate != !want;
+            try self.pattern_compare(paths, .{ .pending = next, .pattern = pattern }, comparison);
+        }
+
+        fn pattern_junction(
+            self: *Self,
+            paths: *PatternPaths,
+            pattern: Pattern,
+            next: ?*const Condition,
+            terms: []const Term,
+            want: bool,
+            is_all: bool,
+        ) Error!void {
+            assert(terms.len <= max_work);
+            assert(paths.items.len <= max_work);
+            if (want == is_all) {
+                var chain = next;
+                var i = terms.len;
+                while (i != 0) {
+                    i -= 1;
+                    chain = try self.push_condition(terms[i], want, chain);
+                }
+                return paths.append(self.ctx.gpa, .{ .pending = chain, .pattern = pattern });
+            }
+            for (terms) |term| {
+                const condition = try self.push_condition(term, want, next);
+                try paths.append(self.ctx.gpa, .{ .pending = condition, .pattern = pattern });
+            }
+        }
+
+        fn pattern_leaf(self: *Self, t: Term) Error!FoldValue {
+            assert(t.node < self.ctx.store.nodes.items.len);
+            assert(self.work.items.len == 0);
+            const start = self.ops.items.len;
+            self.tape = @intCast(start);
+            defer self.ops.shrinkRetainingCapacity(start);
+            try self.compile_expr(t, .boolean);
+            var stack: FoldStack = .empty;
+            defer stack.deinit(self.ctx.gpa);
+            var unused_tests: FoldTests = .empty;
+            var unused_rule: Rule = undefined;
+            for (self.ops.items[start..]) |op| {
+                switch (op) {
+                    .push, .read_field, .eq, .set_inter, .set_bit_test, .bool_not, .int_cmp => {},
+                    else => return error.Bail,
+                }
+                if (!try self.fold_op(op, &stack, &unused_rule, &unused_tests)) return error.Bail;
+            }
+            if (stack.items.len != 1) return error.Bail;
+            return stack.items[0];
+        }
+
+        fn pattern_compare(
+            self: *Self,
+            paths: *PatternPaths,
+            path: PatternWork,
+            comparison: FoldTest,
+        ) Error!void {
+            assert(comparison.raw & ~comparison.mask == 0);
+            assert(comparison.mask <= ir.mask64(comparison.field.width));
+            var prefix = path;
+            const f = comparison.field;
+            if (!comparison.negate) {
+                if (self.fold_guard(&prefix.pattern, f, comparison.mask, comparison.raw)) {
+                    try paths.append(self.ctx.gpa, prefix);
+                }
+                return;
+            }
+            var bits = comparison.mask;
+            while (bits != 0) {
+                const bit = var_bit(@intCast(@ctz(bits)));
+                bits &= bits - 1;
+                var alternative = prefix;
+                if (self.fold_guard(&alternative.pattern, f, bit, (comparison.raw ^ bit) & bit)) {
+                    try paths.append(self.ctx.gpa, alternative);
+                }
+                if (!self.fold_guard(&prefix.pattern, f, bit, comparison.raw & bit)) break;
+            }
+        }
+
         fn compile_predicates(
             self: *Self,
             preds: []const eval.Pred,
@@ -2385,7 +2994,15 @@ noinline fn Compiler(comptime Word: type) type {
                         continue;
                     }
                     try out.append(ctx.gpa, self.range());
-                    if (inv) try self.inv_reads.append(ctx.gpa, self.reads);
+                    if (inv) {
+                        try self.inv_reads.append(ctx.gpa, self.reads);
+                        const pattern = try self.optimize_invariant(term);
+                        try self.inv_patterns.append(ctx.gpa, pattern);
+                        try self.inv_tables.append(ctx.gpa, if (pattern) |r|
+                            try self.truth_table(r)
+                        else
+                            null);
+                    }
                 }
             }
             assert(!inv or out.items.len == self.inv_reads.items.len);
@@ -2414,6 +3031,8 @@ noinline fn Compiler(comptime Word: type) type {
             const ctx = self.ctx;
             try self.setup();
             const init = try self.compile_init();
+            const product = try self.init_product(init);
+            if (product != null) self.ops.shrinkRetainingCapacity(init.start);
             const constraints = try self.compile_constraints();
             const invariants_ = try self.compile_predicates(ctx.env.invariants.items, true);
             const implied = try self.compile_predicates(ctx.env.implied_inits.items, false);
@@ -2433,19 +3052,28 @@ noinline fn Compiler(comptime Word: type) type {
             assert(self.inv_reads.items.len == invariants_.len);
             return .{
                 .total_bits = self.layout.total_bits,
-                .init_ops = init,
+                .init_ops = if (product == null) init else null,
+                .init_product = product,
                 .ops = self.ops.items,
                 .bit_rules = try self.pack_rules(),
                 .det_actions = self.det.items,
+                .action_masks = self.action_masks.items,
+                .action_values = self.action_values.items,
                 .constraints = constraints,
                 .invariants = invariants_,
+                .invariant_patterns = self.inv_patterns.items,
+                .invariant_tables = self.inv_tables.items,
+                .pattern_masks = self.pattern_masks.items,
+                .pattern_values = self.pattern_values.items,
                 .implied_inits = implied,
                 .action_inv_indices = self.action_invs.items,
                 .inv_indices = self.inv_indices.items,
                 .values = self.values.items,
                 .pop_grid_cells = self.grids.items,
+                .pop_grid_blocks = self.grid_blocks.items,
                 .sequences = self.sequences.items,
                 .functions = self.functions.items,
+                .trusted_domains = true,
                 .state_fields = self.fields.items,
                 .state_sequences = self.state_sequences.items,
                 .required_assignments = self.layout.required(),
@@ -2778,6 +3406,52 @@ pub const PackedWords = union(ir.WordKind) {
     w512: [][8]u64,
 };
 
+fn AtomPlan(comptime kind: ir.WordKind) type {
+    return struct {
+        model: ir.CompiledModel(kind.word()),
+        predicate: ?ir.Range = null,
+        changed: ?kind.word() = null,
+    };
+}
+
+const AtomWords = union(ir.WordKind) {
+    w32: AtomPlan(.w32),
+    w64: AtomPlan(.w64),
+    w128: AtomPlan(.w128),
+    w256: AtomPlan(.w256),
+    w512: AtomPlan(.w512),
+};
+
+pub const PackedAtom = struct {
+    plan: AtomWords,
+    arena: *std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *PackedAtom, gpa: Allocator) void {
+        assert(@intFromPtr(self.arena) != 0);
+        assert(self.arena.child_allocator.ptr == gpa.ptr);
+        self.arena.deinit();
+        gpa.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+pub const PackedActionAtom = struct {
+    atom: PackedAtom,
+
+    pub fn deinit(self: *PackedActionAtom, gpa: Allocator) void {
+        assert(@intFromPtr(&self.atom) != 0);
+        assert(self.atom.arena.child_allocator.ptr == gpa.ptr);
+        self.atom.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+const AtomRequest = struct {
+    term: Term,
+    generate: bool = false,
+    vars: ast.NodeId = none,
+};
+
 /// Owns the graph, packed rows, and domain metadata used to reconstruct evaluator values.
 pub const PackedGraphData = struct {
     graph: types.CsrGraph,
@@ -2798,6 +3472,175 @@ pub const PackedGraphData = struct {
         self.arena.deinit();
         gpa.destroy(self.arena);
         self.* = undefined;
+    }
+
+    pub fn try_compile_state_atom(
+        self: *const PackedGraphData,
+        gpa: Allocator,
+        env: *eval.ModelEnv,
+        node: ast.NodeId,
+        env_id: u32,
+    ) !?PackedAtom {
+        assert(self.graph.state_count == 0 or self.layout.variables.len > 0);
+        assert(env.var_count() == self.layout.variables.len);
+        return self.compile_atom(gpa, env, .{ .term = .{ .node = node, .env = env_id } });
+    }
+
+    pub fn eval_state_atom(self: *const PackedGraphData, s: u32, atom: *const PackedAtom) !bool {
+        if (s >= self.graph.state_count or
+            std.meta.activeTag(atom.plan) != std.meta.activeTag(self.words))
+        {
+            return error.Bail;
+        }
+        assert(s < self.graph.state_count);
+        switch (self.words) {
+            inline else => |words, kind| {
+                assert(words.len == self.graph.state_count);
+                const plan = &@field(atom.plan, @tagName(kind));
+                const range = plan.predicate orelse return error.Bail;
+                return ir.eval_predicate(kind.word(), &plan.model, words[s], range);
+            },
+        }
+    }
+
+    pub fn try_compile_action_atom(
+        self: *const PackedGraphData,
+        gpa: Allocator,
+        env: *eval.ModelEnv,
+        action_node: ast.NodeId,
+        var_node: ast.NodeId,
+        env_id: u32,
+    ) !?PackedActionAtom {
+        assert(self.layout.variables.len == env.var_count());
+        assert(var_node == none or var_node < env.store.nodes.items.len);
+        const atom = try self.compile_atom(gpa, env, .{
+            .term = .{ .node = action_node, .env = env_id },
+            .generate = true,
+            .vars = var_node,
+        });
+        return .{ .atom = atom orelse return null };
+    }
+
+    pub fn eval_action_atom(
+        self: *const PackedGraphData,
+        src: u32,
+        dst: u32,
+        act_id: i32,
+        atom: *const PackedActionAtom,
+    ) !bool {
+        assert(act_id >= 0 or src == dst);
+        assert(self.layout.total_bits < 512);
+        if (dst >= self.graph.state_count) return error.Bail;
+        return self.match_action(src, dst, atom);
+    }
+
+    pub fn eval_enabled_atom(
+        self: *const PackedGraphData,
+        s: u32,
+        atom: *const PackedActionAtom,
+    ) !bool {
+        assert(self.layout.variables.len > 0);
+        assert(self.layout.total_bits < 512);
+        return self.match_action(s, null, atom);
+    }
+
+    pub fn unchanged_mask(
+        self: *const PackedGraphData,
+        env: *eval.ModelEnv,
+        var_node: ast.NodeId,
+        env_id: u32,
+    ) !?[8]u64 {
+        assert(self.layout.variables.len == env.var_count());
+        assert(self.layout.total_bits < 512);
+        if (var_node >= env.store.nodes.items.len or env_id >= env.cells.items.len) return null;
+        var arena_ = std.heap.ArenaAllocator.init(env.gpa);
+        defer arena_.deinit();
+        const scratch = arena_.allocator();
+        const scope = try CompileScope.begin(scratch, env);
+        defer scope.restore(env);
+        const ctx = compile_context(scratch, env);
+        return atom_variable_mask([8]u64, ctx, self.layout, .{
+            .node = var_node,
+            .env = env_id,
+        }) catch |err| switch (err) {
+            error.Bail => null,
+            error.OutOfMemory => return err,
+        };
+    }
+
+    fn match_action(
+        self: *const PackedGraphData,
+        src: u32,
+        dst: ?u32,
+        atom: *const PackedActionAtom,
+    ) !bool {
+        assert(dst == null or dst.? < self.graph.state_count);
+        if (src >= self.graph.state_count or
+            std.meta.activeTag(atom.atom.plan) != std.meta.activeTag(self.words))
+        {
+            return error.Bail;
+        }
+        switch (self.words) {
+            inline else => |words, kind| {
+                assert(words.len == self.graph.state_count);
+                const Word = kind.word();
+                const plan = &@field(atom.atom.plan, @tagName(kind));
+                if (plan.predicate != null) return error.Bail;
+                var matcher: ActionMatch(Word) = .{
+                    .current = words[src],
+                    .target = if (dst) |id| words[id] else null,
+                    .changed = plan.changed,
+                };
+                ir.successors(
+                    Word,
+                    &plan.model,
+                    words[src],
+                    &matcher,
+                    ActionMatch(Word).emit,
+                ) catch |err| if (!matcher.matched) return err;
+                return matcher.matched;
+            },
+        }
+    }
+
+    fn compile_atom(
+        self: *const PackedGraphData,
+        gpa: Allocator,
+        env: *eval.ModelEnv,
+        request: AtomRequest,
+    ) !?PackedAtom {
+        assert(self.layout.variables.len == env.var_count());
+        assert(env.frozen);
+        if (request.term.node >= env.store.nodes.items.len or
+            request.term.env >= env.cells.items.len) return null;
+        const arena_ = try gpa.create(std.heap.ArenaAllocator);
+        var retained = false;
+        defer if (!retained) gpa.destroy(arena_);
+        arena_.* = std.heap.ArenaAllocator.init(gpa);
+        defer if (!retained) arena_.deinit();
+        const scratch = arena_.allocator();
+        const scope = try CompileScope.begin(scratch, env);
+        defer scope.restore(env);
+        const ctx = compile_context(scratch, env);
+        const plan = self.atom_plan(ctx, request) catch |err| switch (err) {
+            error.Bail => return null,
+            error.OutOfMemory => return err,
+        };
+        retained = true;
+        return .{ .plan = plan, .arena = arena_ };
+    }
+
+    fn atom_plan(self: *const PackedGraphData, ctx: Context, request: AtomRequest) Error!AtomWords {
+        assert(self.layout.variables.len == ctx.env.var_count());
+        assert(self.layout.total_bits < 512);
+        const layout = try copy_layout(ctx.gpa, self.layout, self.decode_pool, &ctx.env.pool);
+        return switch (std.meta.activeTag(self.words)) {
+            inline else => |kind| @unionInit(
+                AtomWords,
+                @tagName(kind),
+                try compile_atom_plan(kind, ctx, layout, request),
+            ),
+        };
     }
 
     /// The decoded values belong to the destination evaluator's current scratch epoch.
@@ -2829,6 +3672,103 @@ pub const PackedGraphData = struct {
         }
     }
 };
+
+fn ActionMatch(comptime Word: type) type {
+    return struct {
+        const Ops = ir.PackedOps(Word);
+        current: Word,
+        target: ?Word,
+        changed: ?Word,
+        matched: bool = false,
+
+        fn emit(self: *@This(), transition: ir.Transition(Word)) ir.Bail!void {
+            assert(!self.matched);
+            assert(!Ops.eql(transition.state, Ops.empty));
+            if (self.target) |target| if (!Ops.eql(target, transition.state)) return;
+            if (self.changed) |mask| {
+                const before = Ops.bit_and(self.current, mask);
+                const after = Ops.bit_and(transition.state, mask);
+                if (Ops.eql(before, after)) return;
+            }
+            self.matched = true;
+            return error.Bail; // Stop after the first matching successor.
+        }
+    };
+}
+
+fn atom_variable_mask(
+    comptime Word: type,
+    ctx: Context,
+    layout: StateLayout,
+    root: Term,
+) Error!Word {
+    const Ops = ir.PackedOps(Word);
+    assert(root.node != none);
+    assert(layout.total_bits < Ops.bits);
+    var work: std.ArrayList(Term) = .empty;
+    defer work.deinit(ctx.gpa);
+    try work.append(ctx.gpa, root);
+    var mask = Ops.zero;
+    var steps: u32 = 0;
+    while (work.pop()) |task| {
+        steps += 1;
+        if (steps > max_work) return error.Bail;
+        const t = try ctx.expand(task);
+        const n = ctx.expr(t);
+        if (n == .op and n.op.kind == .tuple) {
+            for (ctx.args(n.op.args)) |child| try work.append(ctx.gpa, t.with(child));
+            continue;
+        }
+        const index = ctx.variable(t) orelse return error.Bail;
+        const v = layout.variables[index];
+        const high = Ops.low_mask(@as(u32, v.offset) + v.width);
+        mask = Ops.bit_or(mask, Ops.bit_and(high, Ops.bit_not(Ops.low_mask(v.offset))));
+    }
+    return mask;
+}
+
+fn compile_atom_plan(
+    comptime kind: ir.WordKind,
+    ctx: Context,
+    layout: StateLayout,
+    request: AtomRequest,
+) Error!AtomPlan(kind) {
+    const Word = kind.word();
+    assert(layout.total_bits < ir.PackedOps(Word).bits);
+    assert(request.generate or request.vars == none);
+    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout };
+    try compiler.setup();
+    const changed = if (request.vars == none)
+        null
+    else
+        try atom_variable_mask(Word, ctx, layout, request.term.with(request.vars));
+    const predicate = if (request.generate) predicate: {
+        _ = try compiler.action_branches(request.term, 0);
+        break :predicate null;
+    } else predicate: {
+        compiler.begin_tape();
+        try compiler.compile_expr(request.term, .boolean);
+        break :predicate compiler.range();
+    };
+    return .{
+        .predicate = predicate,
+        .changed = changed,
+        .model = .{
+            .total_bits = layout.total_bits,
+            .ops = compiler.ops.items,
+            .values = compiler.values.items,
+            .pop_grid_cells = compiler.grids.items,
+            .pop_grid_blocks = compiler.grid_blocks.items,
+            .sequences = compiler.sequences.items,
+            .functions = compiler.functions.items,
+            .bit_rules = try compiler.pack_rules(),
+            .det_actions = compiler.det.items,
+            .action_masks = compiler.action_masks.items,
+            .action_values = compiler.action_values.items,
+            .required_assignments = layout.required(),
+        },
+    };
+}
 
 pub const PackedRunOutcome = struct {
     result: types.CheckResult,
@@ -3036,19 +3976,6 @@ fn eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool {
     return true;
 }
 
-fn clone_strings(gpa: Allocator, src: *const intern.StringPool) Error!*intern.StringPool {
-    const dst = try gpa.create(intern.StringPool);
-    try intern.StringPool.init_in_place(dst, gpa);
-    for (0..src.count()) |raw| {
-        const id: ast.StrId = @intCast(raw);
-        const cloned = try dst.intern(gpa, src.get(id));
-        assert(cloned == id);
-    }
-    assert(dst.count() == src.count());
-    dst.read_only = src.read_only;
-    return dst;
-}
-
 fn compile_run(
     comptime kind: ir.WordKind,
     gpa: Allocator,
@@ -3061,8 +3988,7 @@ fn compile_run(
     assert(layout.variables.len == ctx.env.var_count());
     var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout };
     const model = try compiler.compile();
-    const cap = @as(u32, 1) << @intCast(@min(layout.total_bits, 19));
-    var result = try bfs.run(Word, gpa, &model, .{ .check = opts, .state_capacity = cap });
+    var result = try bfs.run(Word, gpa, &model, .{ .check = opts });
     errdefer result.deinit(gpa);
     if (result.stats.status != .ok) return error.Bail;
     const graph = result.graph orelse {
@@ -3096,77 +4022,176 @@ fn retain_graph(
     try intern.StringPool.init_in_place(strings, scratch);
     const pool = try scratch.create(value.ValuePool);
     try value.ValuePool.init_in_place(pool, scratch, strings);
-    const vars = try scratch.dupe(Variable, layout.variables);
-    for (vars) |*v| {
-        switch (v.domain) {
-            .boolean, .integer => {},
-            .enumeration => |ids| v.domain.enumeration = try copy_ids(src, pool, ids),
-            .subset => |ids| v.domain.subset = try copy_ids(src, pool, ids),
-            .sequence => |*seq| seq.elem = try copy_scalar(src, pool, seq.elem),
-            .function => |*f| {
-                f.keys = try copy_ids(src, pool, f.keys);
-                f.elem = try copy_scalar(src, pool, f.elem);
-            },
-        }
-    }
+    const retained_layout = try copy_layout(scratch, layout, src, pool);
     strings.freeze();
     return .{
         .graph = graph,
         .words = words,
-        .layout = .{ .variables = vars, .total_bits = layout.total_bits },
+        .layout = retained_layout,
         .decode_pool = pool,
         .arena = arena,
     };
 }
 
-fn copy_ids(src: *const value.ValuePool, dst: *value.ValuePool, ids: []const Id) ![]const Id {
+fn copy_layout(
+    scratch: Allocator,
+    layout: StateLayout,
+    src: *const value.ValuePool,
+    pool: *value.ValuePool,
+) Error!StateLayout {
+    assert(src != pool);
+    assert(layout.total_bits < 512);
+    const vars = try scratch.dupe(Variable, layout.variables);
+    for (vars) |*v| {
+        switch (v.domain) {
+            .boolean, .integer => {},
+            .enumeration => |ids| v.domain.enumeration = try copy_ids(scratch, src, pool, ids),
+            .subset => |ids| v.domain.subset = try copy_ids(scratch, src, pool, ids),
+            .sequence => |*seq| seq.elem = try copy_scalar(scratch, src, pool, seq.elem),
+            .function => |*f| {
+                f.keys = try copy_ids(scratch, src, pool, f.keys);
+                f.elem = try copy_scalar(scratch, src, pool, f.elem);
+            },
+        }
+    }
+    return .{ .variables = vars, .total_bits = layout.total_bits };
+}
+
+fn copy_ids(
+    scratch: Allocator,
+    src: *const value.ValuePool,
+    dst: *value.ValuePool,
+    ids: []const Id,
+) Error![]const Id {
     assert(ids.len <= max_items);
     assert(src != dst);
-    const out = try dst.gpa.alloc(Id, ids.len);
-    for (out, ids) |*o, id| o.* = try copy_value(src, dst, id);
+    const out = try scratch.alloc(Id, ids.len);
+    for (out, ids) |*o, id| {
+        o.* = copy_value(src, dst, id) catch |err| switch (err) {
+            error.Bail, error.EvalFailed => return error.Bail,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
     return out;
 }
 
-fn copy_scalar(src: *const value.ValuePool, dst: *value.ValuePool, s: Scalar) !Scalar {
+fn copy_scalar(
+    scratch: Allocator,
+    src: *const value.ValuePool,
+    dst: *value.ValuePool,
+    s: Scalar,
+) Error!Scalar {
     assert(src != dst);
     assert(s != .enumeration or s.enumeration.len > 0);
     return switch (s) {
         .integer, .boolean => s,
-        .enumeration => |ids| .{ .enumeration = try copy_ids(src, dst, ids) },
-        .subset => |ids| .{ .subset = try copy_ids(src, dst, ids) },
+        .enumeration => |ids| .{ .enumeration = try copy_ids(scratch, src, dst, ids) },
+        .subset => |ids| .{ .subset = try copy_ids(scratch, src, dst, ids) },
     };
 }
 
-fn compile_context(scratch: Allocator, original: *const eval.ModelEnv) Error!Context {
-    assert(original.frozen);
-    // Speculative evaluation can populate caches, scratch storage, and diagnostics.
-    const env = try scratch.create(eval.ModelEnv);
-    const strings = try clone_strings(scratch, original.strings);
-    eval.ModelEnv.init_in_place(
-        env,
-        scratch,
-        strings,
-        original.store,
-        original.root_module,
-        original.cfg,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ConfigFailed, error.EvalFailed => return error.Bail,
-    };
-    assert(env.actions.items.len == original.actions.items.len);
-    assert(env.var_count() == original.var_count());
-    return .{ .gpa = scratch, .env = env, .store = original.store };
+const CompileScope = struct {
+    cell_count: usize,
+    scope_count: usize,
+    scopes_frozen: u32,
+    lazy_count: usize,
+    epoch: u32,
+    reads_cur: u64,
+    reads_nxt: u64,
+    err_node: ast.NodeId,
+    err_text: []const u8,
+    assert_failed: bool,
+    scratch_ids: usize,
+    scratch_entries: []const value.Entry,
+    scratch_enums: []const Id,
+    scratch_fps: []const u64,
+
+    fn begin(scratch: Allocator, env: *eval.ModelEnv) Allocator.Error!CompileScope {
+        assert(env.frozen and env.frames.items.len == 0);
+        assert(env.drivers.items.len == 0);
+        const pool = &env.pool.arenas[1];
+        const saved: CompileScope = .{
+            .cell_count = env.cells.items.len,
+            .scope_count = env.scopes.items.len,
+            .scopes_frozen = env.scopes_frozen,
+            .lazy_count = env.lazy_fns.items.len,
+            .epoch = env.epoch,
+            .reads_cur = env.reads_cur,
+            .reads_nxt = env.reads_nxt,
+            .err_node = env.err_node,
+            .err_text = try scratch.dupe(u8, env.pool.err_msg.items),
+            .assert_failed = env.ctx.assert_failed,
+            .scratch_ids = pool.ids.items.len,
+            .scratch_entries = try scratch.dupe(value.Entry, pool.entries.items),
+            .scratch_enums = try scratch.dupe(Id, pool.enums.items),
+            .scratch_fps = try scratch.dupe(u64, pool.fps.items),
+        };
+        // Suppress new permanent definition-cache entries during speculative evaluation.
+        env.scopes_frozen = 0;
+        return saved;
+    }
+
+    fn restore(self: CompileScope, env: *eval.ModelEnv) void {
+        assert(self.cell_count >= env.cells_frozen);
+        assert(self.scope_count >= self.scopes_frozen);
+        assert(env.scopes_frozen == 0);
+        env.scopes_frozen = self.scopes_frozen;
+        if (self.cell_count == env.cells_frozen and self.scope_count == env.scopes_frozen and
+            self.lazy_count == env.lazy_frozen and self.scratch_entries.len == 0)
+        {
+            env.reset_scratch();
+        } else {
+            env.abort();
+            env.cells.shrinkRetainingCapacity(self.cell_count);
+            env.scopes.shrinkRetainingCapacity(self.scope_count);
+            env.lazy_fns.shrinkRetainingCapacity(self.lazy_count);
+            env.lazy_index.clearRetainingCapacity();
+            env.memo.clearRetainingCapacity();
+            env.goals.clearRetainingCapacity();
+            for (env.cells.items[env.cells_frozen..]) |*cell| cell.cache = none;
+            self.restore_values(&env.pool);
+        }
+        env.epoch = self.epoch;
+        env.reads_cur = self.reads_cur;
+        env.reads_nxt = self.reads_nxt;
+        env.err_node = self.err_node;
+        env.ctx.assert_failed = self.assert_failed;
+        env.pool.err_msg.items.len = self.err_text.len;
+        @memcpy(env.pool.err_msg.items, self.err_text);
+    }
+
+    fn restore_values(self: CompileScope, values: *value.ValuePool) void {
+        const pool = &values.arenas[1];
+        assert(self.scratch_entries.len == self.scratch_fps.len);
+        assert(self.scratch_entries.len == self.scratch_enums.len);
+        pool.ids.shrinkRetainingCapacity(self.scratch_ids);
+        pool.entries.shrinkRetainingCapacity(self.scratch_entries.len);
+        pool.enums.shrinkRetainingCapacity(self.scratch_enums.len);
+        pool.fps.shrinkRetainingCapacity(self.scratch_fps.len);
+        @memcpy(pool.entries.items, self.scratch_entries);
+        @memcpy(pool.enums.items, self.scratch_enums);
+        @memcpy(pool.fps.items, self.scratch_fps);
+    }
+};
+
+fn compile_context(scratch: Allocator, env: *eval.ModelEnv) Context {
+    assert(env.frozen);
+    assert(env.root_module < env.store.modules.items.len);
+    return .{ .gpa = scratch, .env = env, .store = env.store };
 }
 
 fn attempt(
     gpa: Allocator,
-    original: *const eval.ModelEnv,
+    original: *eval.ModelEnv,
     opts: types.CheckOptions,
 ) !PackedRunOutcome {
     assert(eligible(original, opts));
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const ctx = try compile_context(arena.allocator(), original);
+    const scratch = arena.allocator();
+    const scope = try CompileScope.begin(scratch, original);
+    defer scope.restore(original);
+    const ctx = compile_context(scratch, original);
     const layout = try infer_layout(ctx);
     const kind = try ir.WordKind.from_bits(layout.total_bits);
     assert(layout.total_bits < 512);
@@ -3279,7 +4304,7 @@ fn fixture_run(
     try testing.expectEqual(original_epoch, env.epoch);
     try testing.expectEqual(expect_ != null, accepted);
     if (expect_) |counts| {
-        try testing.expectEqual(types.CheckStatus.ok, result.status);
+        try testing.expect(result.status == .ok);
         try testing.expectEqual(counts[0], result.generated);
         try testing.expectEqual(counts[1], result.distinct);
         try testing.expectEqual(counts[2], result.depth);
@@ -3387,6 +4412,124 @@ test "packed Pipeline36 and graph decoding" {
     try fixture_run(models ++ "Pipeline36", "Pipeline36", .{ 18_605, 4_209, 28 }, true);
 }
 
+test "Pipeline36 packed state, action and enabled atoms agree with the evaluator" {
+    const dir = models ++ "Pipeline36";
+    const gpa = testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.load(dir, "Pipeline36");
+    defer fixture.deinit();
+    const env = &fixture.env;
+    const fair = env.fairness.items[0];
+    const fairness = fixture.store.nodes.items[fair.node].op;
+    const args = ast.AstStore.get_slice(ast.NodeId, &fixture.store.node_ids, fairness.args);
+    const angle_args = try ast.AstStore.add_slice(
+        ast.NodeId,
+        &fixture.store.node_ids,
+        gpa,
+        &.{ args[1], args[0] },
+    );
+    const angle_node = try fixture.store.add_node(
+        gpa,
+        .{ .op = .{ .kind = .angle_act, .args = angle_args } },
+        fixture.store.loc_of(fair.node),
+    );
+    const en_args = try ast.AstStore.add_slice(
+        ast.NodeId,
+        &fixture.store.node_ids,
+        gpa,
+        &.{angle_node},
+    );
+    const en_node = try fixture.store.add_node(
+        gpa,
+        .{ .op = .{ .kind = .enabled, .args = en_args } },
+        fixture.store.loc_of(fair.node),
+    );
+    var data: PackedGraphData = undefined;
+    var result: types.CheckResult = undefined;
+    try testing.expect(try try_run_bitpack(gpa, env, .{ .record_graph = true }, &result, &data));
+    defer result.deinit(gpa);
+    defer data.deinit(gpa);
+    try verify_packed_atoms(&data, env, .{
+        .plain = .{
+            .node = angle_args_node(env, angle_args, 0),
+            .env = fair.env,
+            .name = env.vars.items[0],
+        },
+        .angle = .{ .node = angle_node, .env = fair.env, .name = env.vars.items[0] },
+        .enabled = .{ .node = en_node, .env = fair.env, .name = env.vars.items[0] },
+        .var_node = angle_args_node(env, angle_args, 1),
+    });
+}
+
+fn angle_args_node(env: *eval.ModelEnv, args: ast.RangeSlice, i: u32) ast.NodeId {
+    assert(args.len == 2);
+    assert(i < args.len);
+    return env.store.node_ids.items[args.start + i];
+}
+
+const AtomFixture = struct {
+    plain: eval.Pred,
+    angle: eval.Pred,
+    enabled: eval.Pred,
+    var_node: ast.NodeId,
+};
+
+fn verify_packed_atoms(data: *const PackedGraphData, env: *eval.ModelEnv, ps: AtomFixture) !void {
+    const gpa = testing.allocator;
+    var pred = env.invariants.items[1];
+    const implication = env.store.node(pred.node);
+    try testing.expect(implication == .op and implication.op.kind == .imp);
+    pred.node = angle_args_node(env, implication.op.args, 0);
+    const plain_node = ps.plain.node;
+    const env_id = ps.plain.env;
+    var state_atom = (try data.try_compile_state_atom(gpa, env, pred.node, pred.env)) orelse
+        return error.MissingStateAtom;
+    defer state_atom.deinit(gpa);
+    var action_atom = (try data.try_compile_action_atom(gpa, env, plain_node, none, env_id)) orelse
+        return error.MissingActionAtom;
+    defer action_atom.deinit(gpa);
+    const angle = try data.try_compile_action_atom(gpa, env, plain_node, ps.var_node, env_id);
+    var angle_atom = angle orelse return error.MissingAngleAtom;
+    defer angle_atom.deinit(gpa);
+    const mask = (try data.unchanged_mask(env, ps.var_node, env_id)) orelse
+        return error.MissingUnchangedMask;
+    try testing.expectEqual(ir.mask64(data.layout.total_bits), mask[0]);
+    try testing.expectEqualSlices(u64, &@as([7]u64, @splat(0)), mask[1..]);
+    var cur: [64]Id = undefined;
+    var nxt: [64]Id = undefined;
+    const n = env.var_count();
+    assert(n <= cur.len and data.graph.state_count > 0);
+    assert(data.layout.variables.len == n);
+    for (0..data.graph.state_count) |raw| {
+        const src: u32 = @intCast(raw);
+        env.reset_scratch();
+        try data.decode(env, src, cur[0..n]);
+        try testing.expectEqual(
+            try env.eval_pred(pred, cur[0..n], null),
+            try data.eval_state_atom(src, &state_atom),
+        );
+        try testing.expectEqual(
+            try env.eval_pred(ps.enabled, cur[0..n], null),
+            try data.eval_enabled_atom(src, &angle_atom),
+        );
+        for (data.graph.offsets[src]..data.graph.offsets[src + 1]) |edge| {
+            const dst = data.graph.edges[edge];
+            const act = data.graph.edge_acts[edge];
+            env.reset_scratch();
+            try data.decode(env, src, cur[0..n]);
+            try data.decode(env, dst, nxt[0..n]);
+            try testing.expectEqual(
+                try env.eval_pred(ps.plain, cur[0..n], nxt[0..n]),
+                try data.eval_action_atom(src, dst, act, &action_atom),
+            );
+            try testing.expectEqual(
+                try env.eval_pred(ps.angle, cur[0..n], nxt[0..n]),
+                try data.eval_action_atom(src, dst, act, &angle_atom),
+            );
+        }
+    }
+}
+
 test "Store declines and the general evaluator finds NoLostUpdates" {
     const gpa = testing.allocator;
     var fixture: Fixture = undefined;
@@ -3489,28 +4632,42 @@ fn check_plan(
     try testing.expect(eligible(env, .{}));
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const ctx = try compile_context(arena.allocator(), env);
+    const scope = try CompileScope.begin(arena.allocator(), env);
+    defer scope.restore(env);
+    const ctx = compile_context(arena.allocator(), env);
     const layout = try infer_layout(ctx);
     try testing.expectEqual(kind, try ir.WordKind.from_bits(layout.total_bits));
     var compiler: Compiler(kind.word()) = .{ .ctx = ctx, .layout = layout };
     const plan = try compiler.compile();
-    try testing.expect(plan.init_ops != null and plan.init_states == null);
+    try testing.expect(plan.init_ops != null or plan.init_product != null);
     try testing.expectEqual(grid_cells, plan.pop_grid_cells.len);
     if (mixed) {
         try testing.expect(plan.bit_rules.len > 0 and plan.det_actions.len > 0);
+        const Folded = enum { Pick, Hunger };
+        var seen = std.EnumSet(Folded).initEmpty();
         for (plan.bit_rules.action_ids[0..plan.bit_rules.len]) |aid| {
             const name = ctx.env.name_text(ctx.env.actions.items[aid].name);
-            if (std.mem.eql(u8, name, "Pick")) return;
+            if (std.meta.stringToEnum(Folded, name)) |folded| seen.insert(folded);
         }
-        return error.MissingPickRule;
+        try testing.expect(seen.contains(.Pick));
+        try testing.expect(seen.contains(.Hunger));
+    }
+    if (comptime std.mem.eql(u8, model_name, "Commit")) {
+        try testing.expect(plan.bit_rules.len > 0 and plan.det_actions.len == 0);
+    }
+    if (comptime std.mem.eql(u8, model_name, "GameOfLife")) {
+        try testing.expect(plan.init_product != null and plan.init_ops == null);
     }
     assert(plan.total_bits == layout.total_bits);
     assert(plan.required_assignments == layout.required());
 }
 
 test "packed plans use both SIMD and bytecode, pop grids, and wide words" {
+    try check_plan(models ++ "Commit", "Commit", .w32, 0, false);
     try check_plan(models ++ "Philosophers", "Philosophers", .w64, 0, true);
     try check_plan(models ++ "GameOfLife", "GameOfLife", .w32, 16, false);
+    try check_plan(models ++ "Queue", "Queue", .w64, 0, false);
+    try check_plan(models ++ "Pipeline36", "Pipeline36", .w64, 0, false);
     try check_plan(adversarial, "AdvBitpackPopGrid", .w32, 20, false);
     try check_plan(adversarial, "AdvWideDomain", .w512, 0, false);
 }
@@ -3593,6 +4750,24 @@ test "initial disjunctions can supply the finite domain as well as the states" {
         \\====
     ;
     try run_source(source, .{ 4, 2, 1 });
+}
+
+test "folded intersection guards preserve disjoint successors and subset updates" {
+    const source =
+        \\---- MODULE BitSetUpdates ----
+        \\EXTENDS Naturals
+        \\VARIABLES items, flag
+        \\Init == items \in SUBSET {1, 2, 3} /\ flag = FALSE
+        \\Hit == /\ (items \cap {1, 2}) # {}
+        \\       /\ items' = items \ {2}
+        \\       /\ flag' = TRUE
+        \\Miss == /\ (items \cap {1, 2}) = {}
+        \\        /\ items' = items \cup {3}
+        \\        /\ UNCHANGED flag
+        \\Next == Hit \/ Miss
+        \\====
+    ;
+    try run_source(source, .{ 20, 12, 2 });
 }
 
 test "impure invariant declines before executing packed evaluation" {

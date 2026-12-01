@@ -152,7 +152,7 @@ pub fn fill_result(out: *TigerTlaCResult, res: *const types.CheckResult) void {
     assert(res.distinct <= res.generated or res.generated == 0);
     out.* = std.mem.zeroes(TigerTlaCResult);
     out.status = @intFromEnum(res.status);
-    out.exit_code = res.status.exit_code();
+    out.exit_code = res.exit_code();
     out.used_bitpack = @intFromBool(res.used_bitpack);
     out.depth = res.depth;
     out.generated = res.generated;

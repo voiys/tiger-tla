@@ -124,6 +124,10 @@ pub const Fn = enum(u16) {
     select_in_seq,
     select_last_in_seq,
     set_to_sort_seq,
+    // Json
+    to_json,
+    to_json_array,
+    to_json_object,
     // Bitwise
     bit_and,
     bit_or,
@@ -264,6 +268,9 @@ pub const table = [_]Entry{
     e("SelectInSeq", .select_in_seq, 2, 0b10, .higher_order),
     e("SelectLastInSeq", .select_last_in_seq, 2, 0b10, .higher_order),
     e("SetToSortSeq", .set_to_sort_seq, 2, 0b10, .higher_order),
+    e("ToJson", .to_json, 1, 0, .pure),
+    e("ToJsonArray", .to_json_array, 1, 0, .pure),
+    e("ToJsonObject", .to_json_object, 1, 0, .pure),
     e("&", .bit_and, 2, 0, .pure),
     e("|", .bit_or, 2, 0, .pure),
     e("^^", .bit_xor, 2, 0, .pure),
@@ -288,8 +295,68 @@ pub fn find(name: []const u8) ?Info {
 /// Standard modules whose source is replaced entirely by the builtins above.
 pub const std_modules = [_][]const u8{
     "Naturals", "Integers", "Reals",  "Sequences",     "FiniteSets",
-    "TLC",      "Bags",     "TLCExt", "Randomization",
+    "TLC",      "Bags",     "TLCExt", "Randomization", "Json",
 };
+
+const naturals_exports = [_][]const u8{
+    "Nat",   "+", "-",     "*",  "^", "<", ">", "<=", "=<", "\\leq", ">=",
+    "\\geq", "%", "\\div", "..",
+};
+const integers_exports = naturals_exports ++ [_][]const u8{ "Int", "-." };
+const reals_exports = integers_exports ++ [_][]const u8{ "Real", "/", "Infinity" };
+
+/// The operators each standard module makes visible to a module that EXTENDS it (the non-LOCAL
+/// definitions of its source in tla2tools.jar, with the modules it EXTENDS).
+const std_export_table = [_]struct { module: []const u8, names: []const []const u8 }{
+    .{ .module = "Naturals", .names = &naturals_exports },
+    .{ .module = "Integers", .names = &integers_exports },
+    .{ .module = "Reals", .names = &reals_exports },
+    .{ .module = "Sequences", .names = &.{
+        "Seq", "Len", "\\o", "\\circ", "Append", "Head", "Tail", "SubSeq", "SelectSeq",
+    } },
+    .{ .module = "FiniteSets", .names = &.{ "IsFiniteSet", "Cardinality" } },
+    .{ .module = "TLC", .names = &.{
+        "Print",        "PrintT",  "Assert",        "JavaTime", "TLCGet",   "TLCSet",  ":>", "@@",
+        "Permutations", "SortSeq", "RandomElement", "Any",      "ToString", "TLCEval",
+    } },
+    .{ .module = "Bags", .names = &.{
+        "IsABag",   "BagToSet",       "SetToBag", "BagIn",    "EmptyBag",     "(+)",
+        "\\oplus",  "(-)",            "\\ominus", "BagUnion", "\\sqsubseteq", "SubBag",
+        "BagOfAll", "BagCardinality", "CopiesIn",
+    } },
+    .{ .module = "TLCExt", .names = &.{
+        "AssertEq",       "AssertError", "TLCGetOrDefault", "TLCGetAndSet",      "Trace",
+        "CounterExample", "ToTrace",     "TLCModelValue",   "TLCDefer",          "TLCNoOp",
+        "PickSuccessor",  "TLCCache",    "TLCFP",           "TLCEvalDefinition",
+    } },
+    .{ .module = "Randomization", .names = &.{
+        "RandomSubset", "RandomSetOfSubsets", "TestRandomSetOfSubsets",
+    } },
+    .{ .module = "Json", .names = &.{
+        "ToJson",          "ToJsonArray",     "ToJsonObject",      "JsonSerialize",
+        "JsonDeserialize", "ndJsonSerialize", "ndJsonDeserialize",
+    } },
+};
+
+comptime {
+    assert(std_export_table.len == std_modules.len);
+    for (std_export_table, std_modules) |x, m| assert(std.mem.eql(u8, x.module, m));
+}
+
+/// Whether the standard module `module` exports an operator named `name` (SANY rejects a module
+/// that EXTENDS it and defines the same name).
+pub fn std_module_exports(module: []const u8, name: []const u8) bool {
+    assert(module.len > 0);
+    assert(name.len > 0);
+    for (std_export_table) |x| {
+        if (!std.mem.eql(u8, x.module, module)) continue;
+        for (x.names) |n| {
+            if (std.mem.eql(u8, n, name)) return true;
+        }
+        return false;
+    }
+    return false;
+}
 
 /// Community modules whose operators listed above override their TLA+ definitions.
 pub const community_modules = [_][]const u8{
@@ -301,9 +368,9 @@ pub fn std_symbol_count(name: []const u8) ?u32 {
     assert(name.len <= std.math.maxInt(u32));
     const names = [_][]const u8{
         "Naturals", "Integers", "Reals",  "Sequences",     "FiniteSets",
-        "TLC",      "Bags",     "TLCExt", "Randomization",
+        "TLC",      "Bags",     "TLCExt", "Randomization", "Json",
     };
-    const counts = [_]u32{ 12, 2, 3, 8, 2, 14, 12, 14, 4 };
+    const counts = [_]u32{ 12, 2, 3, 8, 2, 14, 12, 14, 4, 7 };
     comptime assert(names.len == counts.len);
     for (names, counts) |n, c| {
         if (std.mem.eql(u8, n, name)) return c;
@@ -312,7 +379,7 @@ pub fn std_symbol_count(name: []const u8) ?u32 {
 }
 
 pub fn is_std_module(name: []const u8) bool {
-    assert(std_modules.len == 9);
+    assert(std_modules.len == 10);
     assert(name.len <= std.math.maxInt(u32));
     for (std_modules) |m| {
         if (std.mem.eql(u8, m, name)) return true;
@@ -1356,6 +1423,7 @@ fn call_ext(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         ),
         .remove_at => remove_at(p, args[0], args[1]),
         .replace_at => replace_at(p, args[0], args[1], args[2]),
+        .to_json, .to_json_array, .to_json_object => to_json(p, args[0], id),
         .bit_and, .bit_or, .bit_xor, .shift_r => bitwise(p, id, args[0], args[1]),
         .bit_not => blk: {
             const x = try int_arg(p, args[0], "Not", 0);
@@ -1363,6 +1431,198 @@ fn call_ext(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         },
         else => p.fail("Internal error: builtin {s} is not a plain function.", .{@tagName(id)}),
     };
+}
+
+// ==================================================================== Json
+
+/// One step of the JSON writer: literal text, a value, an object key (a domain value), or the
+/// key `"<index>"` of `ToJsonObject` on a tuple.
+const JsonJob = struct {
+    kind: enum(u8) { lit, value, key, index_key },
+    v: ValueId = none,
+    lit: []const u8 = "",
+    index: u32 = 0,
+};
+
+/// `ToJson`, `ToJsonArray` and `ToJsonObject` as TLC's Java overrides (`tlc2.overrides.Json`)
+/// compute them: compact output, sets and sequences as arrays, records and other functions as
+/// objects, `ToJsonObject` of a tuple keyed by 0-based positions. Written with an explicit job
+/// stack, so nested values never recurse.
+fn to_json(p: *ValuePool, v: ValueId, id: Fn) Error!ValueId {
+    assert(id == .to_json or id == .to_json_array or id == .to_json_object);
+    assert(v != none);
+    const t = p.tag(v);
+    const scalar = t == .bool_v or t == .int_v or t == .str_v or t == .model_v;
+    const ok = switch (id) {
+        // TLC rejects a record literal here but not a function with a string domain; both are
+        // records in the value pool, so both are accepted (and written as objects).
+        .to_json_array => !scalar,
+        .to_json_object => t == .tuple or t == .record or t == .fcn,
+        else => true,
+    };
+    if (!ok) return json_unsupported(p, v, id);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(p.gpa);
+    var jobs: std.ArrayList(JsonJob) = .empty;
+    defer jobs.deinit(p.gpa);
+    if (id == .to_json_object and t == .tuple) {
+        try json_push_fcn(p, &jobs, v, true);
+    } else {
+        try jobs.append(p.gpa, .{ .kind = .value, .v = v });
+    }
+    var steps: u64 = 0;
+    while (jobs.pop()) |job| : (steps += 1) {
+        assert(steps < 1 << 40);
+        switch (job.kind) {
+            .lit => try out.appendSlice(p.gpa, job.lit),
+            .index_key => try out.print(p.gpa, "\"{d}\":", .{job.index}),
+            .key => try json_key(p, job.v, &out),
+            .value => try json_value(p, job.v, id, &jobs, &out),
+        }
+    }
+    return p.mk_str_text(out.items);
+}
+
+/// Writes a scalar, or pushes the jobs that write a tuple, record, function or set.
+fn json_value(
+    p: *ValuePool,
+    v: ValueId,
+    id: Fn,
+    jobs: *std.ArrayList(JsonJob),
+    out: *std.ArrayList(u8),
+) Error!void {
+    assert(v != none);
+    assert(out.items.len <= std.math.maxInt(u32));
+    switch (p.tag(v)) {
+        .bool_v => try out.appendSlice(p.gpa, if (p.bool_of(v)) "true" else "false"),
+        .int_v => try out.print(p.gpa, "{d}", .{p.int_of(v)}),
+        .str_v, .model_v => try json_string(p.gpa, p.text_of(v), out),
+        .tuple, .record, .fcn => try json_push_fcn(p, jobs, v, false),
+        .lazy_fcn => return json_unsupported(p, v, id),
+        else => {
+            if (!p.is_set(v) or !p.enumerable(v)) return json_unsupported(p, v, id);
+            try json_push_set(p, jobs, try p.elems(v));
+        },
+    }
+}
+
+/// Pushes the jobs for a tuple (an array, or with `positions` an object keyed "0", "1", ...),
+/// a record or another function (an object keyed by its domain).
+fn json_push_fcn(
+    p: *ValuePool,
+    jobs: *std.ArrayList(JsonJob),
+    f: ValueId,
+    positions: bool,
+) Error!void {
+    assert(p.is_fcn_like(f));
+    const n = p.fcn_len(f);
+    const array = p.tag(f) == .tuple and !positions;
+    assert(!positions or p.tag(f) == .tuple);
+    try jobs.append(p.gpa, .{ .kind = .lit, .lit = if (array) "]" else "}" });
+    var k = n;
+    while (k > 0) {
+        k -= 1;
+        try jobs.append(p.gpa, .{ .kind = .value, .v = p.fcn_val_at(f, k) });
+        if (positions) {
+            try jobs.append(p.gpa, .{ .kind = .index_key, .index = k });
+        } else if (!array) {
+            try jobs.append(p.gpa, .{ .kind = .key, .v = try p.fcn_dom_at(f, k) });
+        }
+        if (k > 0) try jobs.append(p.gpa, .{ .kind = .lit, .lit = "," });
+    }
+    try jobs.append(p.gpa, .{ .kind = .lit, .lit = if (array) "[" else "{" });
+}
+
+/// Pushes the jobs for the elements of an enumerated set, as an array in TLC's order.
+fn json_push_set(p: *ValuePool, jobs: *std.ArrayList(JsonJob), c: ValueId) Error!void {
+    assert(p.tag(c) == .set_enum);
+    const n = p.elem_count(c);
+    try jobs.append(p.gpa, .{ .kind = .lit, .lit = "]" });
+    var k = n;
+    while (k > 0) {
+        k -= 1;
+        try jobs.append(p.gpa, .{ .kind = .value, .v = p.elem_at(c, k) });
+        if (k > 0) try jobs.append(p.gpa, .{ .kind = .lit, .lit = "," });
+    }
+    try jobs.append(p.gpa, .{ .kind = .lit, .lit = "[" });
+    assert(jobs.items.len >= 2);
+}
+
+/// An object key: a string's text, any other value as TLC prints it.
+fn json_key(p: *ValuePool, key: ValueId, out: *std.ArrayList(u8)) Error!void {
+    assert(key != none);
+    assert(out.items.len <= std.math.maxInt(u32));
+    if (p.tag(key) == .str_v) {
+        try json_string(p.gpa, p.text_of(key), out);
+    } else {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(p.gpa);
+        try p.format_value(key, &text);
+        try json_string(p.gpa, text.items, out);
+    }
+    try out.append(p.gpa, ':');
+}
+
+/// A JSON string literal with the escapes of TLC's JSON writer.
+fn json_string(gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) Error!void {
+    assert(text.len <= std.math.maxInt(u32));
+    const start = out.items.len;
+    try out.append(gpa, '"');
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        switch (c) {
+            '"' => try out.appendSlice(gpa, "\\\""),
+            '\\' => try out.appendSlice(gpa, "\\\\"),
+            '\n' => try out.appendSlice(gpa, "\\n"),
+            '\r' => try out.appendSlice(gpa, "\\r"),
+            '\t' => try out.appendSlice(gpa, "\\t"),
+            0x08 => try out.appendSlice(gpa, "\\b"),
+            0x0c => try out.appendSlice(gpa, "\\f"),
+            else => if (c < 0x20) {
+                try out.print(gpa, "\\u{x:0>4}", .{c});
+            } else if (c == 0xe2 and i + 2 < text.len and text[i + 1] == 0x80 and
+                (text[i + 2] == 0xa8 or text[i + 2] == 0xa9))
+            {
+                // U+2028 and U+2029 are escaped too.
+                try out.print(gpa, "\\u{x}", .{0x2000 + @as(u16, text[i + 2]) - 0x80});
+                i += 2;
+            } else try out.append(gpa, c),
+        }
+    }
+    try out.append(gpa, '"');
+    assert(out.items.len >= start + 2);
+}
+
+fn json_unsupported(p: *ValuePool, v: ValueId, id: Fn) Error {
+    assert(v != none);
+    assert(id == .to_json or id == .to_json_array or id == .to_json_object);
+    const method = switch (id) {
+        .to_json_array => "toJsonArray",
+        .to_json_object => "toJsonObject",
+        else => "toJson",
+    };
+    const class = switch (p.tag(v)) {
+        .bool_v => "BoolValue",
+        .int_v => "IntValue",
+        .str_v => "StringValue",
+        .model_v => "ModelValue",
+        .tuple => "TupleValue",
+        .record => "RecordValue",
+        .fcn => "FcnRcdValue",
+        .set_enum => "SetEnumValue",
+        .interval => "IntervalValue",
+        .subset => "SubsetValue",
+        .lazy_fcn => "FcnLambdaValue",
+        else => "Value",
+    };
+    return p.fail(
+        "Attempted to apply the operator overridden by the Java method\npublic static " ++
+            "tlc2.value.impl.StringValue tlc2.overrides.Json.{s}(tlc2.value.IValue) throws " ++
+            "java.io.IOException,\nbut it produced the following error:\nCannot convert value: " ++
+            "unsupported value type tlc2.value.impl.{s}",
+        .{ method, class },
+    );
 }
 
 fn sum_product(p: *ValuePool, s: ValueId, sum: bool) Error!ValueId {

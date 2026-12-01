@@ -11,6 +11,7 @@ const standard_modules = std.StaticStringMap(void).initComptime(.{
     .{"Naturals"},     .{"Integers"},  .{"Reals"}, .{"Sequences"},
     .{"FiniteSets"},   .{"TLC"},       .{"Bags"},  .{"FiniteSetsExt"},
     .{"SequencesExt"}, .{"Functions"}, .{"Folds"}, .{"Bitwise"},
+    .{"Json"},
 });
 
 pub const Loaded = struct {

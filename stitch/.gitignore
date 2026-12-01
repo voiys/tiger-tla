@@ -1,0 +1,4 @@
+.stitch/
+zig-cache/
+.zig-cache/
+zig-out/

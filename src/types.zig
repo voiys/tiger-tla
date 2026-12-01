@@ -47,6 +47,13 @@ pub const CheckStatus = enum(u8) {
     }
 };
 
+/// TLC's EC 2111: "Evaluating invariant <name> failed."
+pub const eval_code_invariant: u16 = 2111;
+/// TLC's exit code for an evaluation error reported with its nested-expression call stack.
+pub const exit_eval_nested: u8 = 75;
+/// TLC's exit code for an evaluation error while checking an invariant.
+pub const exit_eval_invariant: u8 = 76;
+
 pub const TierMode = enum(u8) {
     auto,
     force_general,
@@ -86,6 +93,23 @@ pub const CheckResult = struct {
     outdegree: OutdegreeStats = .{},
     used_bitpack: bool = false,
     elapsed_ms: u64 = 0,
+    /// TLC's error code for a runtime error, or 0: `eval_code_invariant` (EC 2111) when
+    /// evaluating an invariant failed.
+    eval_code: u16 = 0,
+    /// The evaluation error happened on a state outside the model (TLC prints the nested
+    /// expressions it was evaluating and exits 75).
+    eval_nested: bool = false,
+
+    /// The process exit code: TLC exits 75 for an evaluation error with a call stack and 76 for
+    /// one while evaluating an invariant, otherwise the status's code.
+    pub fn exit_code(self: *const CheckResult) u8 {
+        assert(!self.eval_nested or self.eval_code != 0);
+        assert(self.eval_code == 0 or self.status == .runtime_error);
+        if (self.status != .runtime_error) return self.status.exit_code();
+        if (self.eval_nested) return exit_eval_nested;
+        if (self.eval_code == eval_code_invariant) return exit_eval_invariant;
+        return self.status.exit_code();
+    }
 
     pub fn deinit(self: *CheckResult, gpa: std.mem.Allocator) void {
         assert(@intFromPtr(self) != 0);
@@ -165,4 +189,15 @@ test "CheckStatus exit codes match TLC specification" {
     try std.testing.expectEqual(@as(u8, 13), CheckStatus.property.exit_code());
     try std.testing.expectEqual(@as(u8, 150), CheckStatus.parse_error.exit_code());
     try std.testing.expectEqual(@as(u8, 151), CheckStatus.config_error.exit_code());
+}
+
+test "CheckResult exit codes: invariant evaluation errors exit 76, nested ones 75" {
+    var r: CheckResult = .{ .status = .runtime_error };
+    try std.testing.expectEqual(@as(u8, 255), r.exit_code());
+    r.eval_code = eval_code_invariant;
+    try std.testing.expectEqual(@as(u8, 76), r.exit_code());
+    r.eval_nested = true;
+    try std.testing.expectEqual(@as(u8, 75), r.exit_code());
+    const ok: CheckResult = .{ .status = .invariant };
+    try std.testing.expectEqual(@as(u8, 12), ok.exit_code());
 }

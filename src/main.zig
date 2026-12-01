@@ -620,6 +620,12 @@ fn write_runtime_error(rep: Reporter, res: *const types.CheckResult) std.Io.Writ
     assert(res.status == .runtime_error);
     const m = res.message orelse "unknown error";
     assert(m.len < std.math.maxInt(u32));
+    if (res.eval_code == types.eval_code_invariant) {
+        // EC 2111: "Evaluating invariant <name> failed." with the trace to the state.
+        try rep.msg(res.eval_code, Reporter.cls_error, "{s}", .{m});
+        try write_trace(rep, res);
+        return write_summary(rep, res);
+    }
     try rep.msg(
         1000,
         Reporter.cls_error,
@@ -796,7 +802,7 @@ fn run_check(
     };
     if (opts.json) {
         try write_json(w, &result);
-        return result.status.exit_code();
+        return result.exit_code();
     }
     const ts = now_timestamp(env.io, &ts_buf);
     try write_report(rep, &result, ts);
@@ -805,7 +811,7 @@ fn run_check(
     try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
     try rep.w.print(" at ({s})", .{ts});
     try rep.end(2186);
-    return result.status.exit_code();
+    return result.exit_code();
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {

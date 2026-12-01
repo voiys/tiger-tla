@@ -1,0 +1,17 @@
+[project]
+stitch_version = "0.2.0"
+name = "tiger_tla"
+
+[source]
+path = ".."
+
+[build]
+cflags = ["-I/src/include"]
+ldflags = ["/src/zig-out/lib/libtiger_tla.a", "-lpthread", "-ldl", "-lm"]
+sanitizers = ["address"]
+std = "c++17"
+
+[fuzz]
+timeout_ms = 2000
+max_nodes = 16
+jobs = 2

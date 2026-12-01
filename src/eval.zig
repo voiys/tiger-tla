@@ -31,7 +31,8 @@ const stdlib = @import("stdlib.zig");
 pub const ValueId = value.ValueId;
 pub const ValuePool = value.ValuePool;
 pub const Error = value.Error;
-pub const SetupError = error{ ConfigFailed, EvalFailed, OutOfMemory };
+/// `ParseFailed`: SANY's semantic analysis would reject the modules (TLC exit 150).
+pub const SetupError = error{ ConfigFailed, EvalFailed, OutOfMemory, ParseFailed };
 
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;
@@ -309,11 +310,31 @@ pub const ModelEnv = struct {
     ) SetupError!void {
         assert(root_module < store.modules.items.len);
         assert(@intFromPtr(strings) != 0);
+        return init_in_place_diag(target, gpa, strings, store, root_module, cfg, null);
+    }
+
+    /// `init_in_place`, and when setup fails, TLC's error text is appended to `err_out` (the
+    /// evaluator and its own copy are freed).
+    pub fn init_in_place_diag(
+        target: *ModelEnv,
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+        store: *const AstStore,
+        root_module: ModuleId,
+        cfg: *const ast.CfgSpec,
+        err_out: ?*std.ArrayList(u8),
+    ) SetupError!void {
+        assert(root_module < store.modules.items.len);
+        assert(store.nodes.items.len == store.locs.items.len);
         target.* = blank(gpa, strings, store, root_module, cfg);
         try target.pool.init_in_place(gpa, strings);
         target.ctx = stdlib.Ctx.init(gpa, &target.pool);
-        errdefer target.deinit();
-        try target.setup();
+        target.setup() catch |err| {
+            defer target.deinit();
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err_out) |out| try out.appendSlice(gpa, target.pool.error_text());
+            return err;
+        };
         assert(target.frozen);
     }
 
@@ -633,6 +654,8 @@ pub const ModelEnv = struct {
         defer seen.deinit(self.gpa);
         try work.append(self.gpa, mid);
         try seen.put(self.gpa, mid, {});
+        var stds: std.ArrayList(StrId) = .empty;
+        defer stds.deinit(self.gpa);
         var k: usize = 0;
         while (k < work.items.len) : (k += 1) {
             const m = work.items[k];
@@ -641,6 +664,9 @@ pub const ModelEnv = struct {
                 const text = self.strings.get(ext);
                 if (stdlib.is_std_module(text)) {
                     if (mid == self.root_module) try self.note_std(ext);
+                    if (std.mem.indexOfScalar(StrId, stds.items, ext) == null) {
+                        try stds.append(self.gpa, ext);
+                    }
                     continue;
                 }
                 const em = self.module_by_name(ext) orelse {
@@ -651,8 +677,66 @@ pub const ModelEnv = struct {
                 try work.append(self.gpa, em);
             }
         }
+        try self.check_redefinitions(mid, work.items[1..], stds.items);
         self.mod_ready.items[mid] = true;
         assert(work.items.len >= 1);
+    }
+
+    /// SANY's "Multiply-defined symbol": a module may not define an operator that a module it
+    /// EXTENDS (`extended`, user modules, or `stds`, standard modules) already exports.
+    fn check_redefinitions(
+        self: *ModelEnv,
+        mid: ModuleId,
+        extended: []const ModuleId,
+        stds: []const StrId,
+    ) SetupError!void {
+        assert(mid < self.store.modules.items.len);
+        assert(std.mem.indexOfScalar(ModuleId, extended, mid) == null);
+        if (stdlib.is_community_module(self.mod_name(mid))) return;
+        const own_defs = self.store.modules.items[mid].defs;
+        for (AstStore.get_slice(DefId, &self.store.def_ids, own_defs)) |d| {
+            const name = self.def_of(d).name;
+            const text = self.strings.get(name);
+            for (stds) |sm| {
+                const mtext = self.strings.get(sm);
+                if (stdlib.std_module_exports(mtext, text)) return self.redefined(d, mtext);
+            }
+            for (extended) |m| {
+                if (stdlib.is_community_module(self.mod_name(m))) continue;
+                if (self.exports_def(m, name)) return self.redefined(d, self.mod_name(m));
+            }
+        }
+    }
+
+    /// Whether module `m` itself has a non-LOCAL definition named `name`.
+    fn exports_def(self: *const ModelEnv, m: ModuleId, name: StrId) bool {
+        assert(m < self.store.modules.items.len);
+        assert(name != invalid);
+        const defs = self.store.modules.items[m].defs;
+        for (AstStore.get_slice(DefId, &self.store.def_ids, defs)) |d| {
+            const def = self.def_of(d);
+            if (def.name == name and !def.is_local) return true;
+        }
+        return false;
+    }
+
+    fn redefined(self: *ModelEnv, d: DefId, other: []const u8) SetupError {
+        assert(d < self.store.defs.items.len);
+        assert(other.len > 0);
+        const def = self.def_of(d);
+        const l = def.loc;
+        const m = if (l.module_name != invalid) self.strings.get(l.module_name) else "?";
+        const e = self.pool.fail(
+            "Semantic errors:\n\n*** Errors: 1\n\nline {d}, col {d} to line {d}, col {d} of " ++
+                "module {s}\n\nMultiply-defined symbol '{s}': this definition or declaration " ++
+                "conflicts \nwith the one in module {s}.\n",
+            .{
+                l.line_start, l.col_start,              l.line_end, l.col_end,
+                m,            self.name_text(def.name), other,
+            },
+        );
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        return error.ParseFailed;
     }
 
     fn note_std(self: *ModelEnv, name: StrId) SetupError!void {
@@ -842,21 +926,40 @@ pub const ModelEnv = struct {
     /// TLA+ level of an expression (0 constant, 1 state, 2 action, 3 temporal), from the names it
     /// uses in module `m` and the levels known so far for definitions. Also reports whether it
     /// calls a builtin whose result depends on more than its arguments.
+    /// `ENABLED e` is a state formula: below an ENABLED, action level (primes) counts as state
+    /// level, while temporal level and impurity still propagate.
     fn static_level(self: *ModelEnv, root: NodeId, m: ModuleId) Error!LevelInfo {
         assert(root != invalid);
         assert(m < self.mod_syms.items.len);
         var stack: std.ArrayList(NodeId) = .empty;
         defer stack.deinit(self.gpa);
+        // Parallel to `stack`: whether the node is (transitively) inside an ENABLED.
+        var under: std.ArrayList(bool) = .empty;
+        defer under.deinit(self.gpa);
         try stack.append(self.gpa, root);
+        try under.append(self.gpa, false);
         var info: LevelInfo = .{ .level = 0, .impure = false };
         var visits: u64 = 0;
         while (stack.pop()) |n| : (visits += 1) {
             assert(visits <= 1 << 32);
+            const in_enabled = under.pop().?;
             const here = try self.node_level_here(n, m, &info);
-            info.level = @max(info.level, here);
+            const clamped: u8 = if (in_enabled and here == 2) 1 else here;
+            info.level = @max(info.level, clamped);
+            const kids_start = stack.items.len;
             try self.node_children(n, &stack);
+            const marks = in_enabled or self.is_enabled_node(n);
+            try under.appendNTimes(self.gpa, marks, stack.items.len - kids_start);
+            assert(under.items.len == stack.items.len);
         }
         return info;
+    }
+
+    fn is_enabled_node(self: *const ModelEnv, n: NodeId) bool {
+        assert(n != invalid);
+        assert(n < self.store.nodes.items.len);
+        const e = self.node(n);
+        return e == .op and e.op.kind == .enabled;
     }
 
     fn node_level_here(self: *ModelEnv, n: NodeId, m: ModuleId, info: *LevelInfo) Error!u8 {
@@ -2739,10 +2842,26 @@ pub const ModelEnv = struct {
             const r = try self.want_bool(self.take(), "set filter predicate");
             return self.finish(self.pool.mk_bool(r == in));
         }
-        if (!try self.collect(f, args)) return;
+        if (f.step == 4) return self.pool.fail_value(
+            "Attempted to check membership in the non-set value\n",
+            self.take(),
+            "",
+        );
+        if (f.step < 2) {
+            // The set is evaluated lazily: a filtered set is tested element by element (TLC
+            // checks the base set first, then the predicate) instead of being enumerated.
+            self.top().step = f.step + 1;
+            return self.push_eval(args[f.step], f.env, f.step == 1);
+        }
+        assert(self.vstack.items.len == f.vbase + 2);
         const xs = self.args_slice(f);
         const x = xs[0];
         const s = xs[1];
+        if (self.pool.tag(s) == .lazy_fcn) {
+            // Not a set: force it (as an eager evaluation would) for the error message.
+            self.top().step = 4;
+            return self.push_op(.force, false, s, 0);
+        }
         if (!self.pool.is_set(s)) return self.pool.fail_value(
             "Attempted to check membership in the non-set value\n",
             s,
@@ -3166,7 +3285,9 @@ pub const ModelEnv = struct {
                 s,
                 "",
             );
-            if (!self.pool.enumerable(s)) return self.finish(
+            // Kept lazy when the set cannot be enumerated, or when the consumer only tests
+            // membership (`x \in {y \in S : P}`), as TLC does.
+            if (f.lazy or !self.pool.enumerable(s)) return self.finish(
                 try self.pool.mk_filter_set(s, try self.lazy_handle(f.node, f.env)),
             );
             const t = self.top();

@@ -1000,7 +1000,7 @@ pub const ValuePool = struct {
     /// {x \in base : P} kept lazy because `base` cannot be enumerated; `handle` names the
     /// predicate and its context in the evaluator.
     pub fn mk_filter_set(self: *ValuePool, base: ValueId, handle: u32) Error!ValueId {
-        assert(!self.get(base).fin);
+        assert(is_set_tag(self.get(base).tag));
         assert(handle != none);
         const e: Entry = .{
             .tag = .filter_set,
@@ -2344,7 +2344,15 @@ pub const ValuePool = struct {
             const size: i64 = @max(0, hi - lo + 1);
             if (size != ef.n) return false;
             if (size == 0) return true;
-            return ef.tag == .tuple and lo == 1;
+            if (ef.tag == .tuple) return lo == 1;
+            if (ef.tag != .fcn) return false;
+            // A function over lo..hi (lo /= 1) keeps its sorted integer domain explicitly.
+            var j: u32 = 0;
+            while (j < ef.n) : (j += 1) {
+                const d = self.get(self.kid(f, j));
+                if (d.tag != .int_v or d.i != lo + j) return false;
+            }
+            return true;
         }
         const c = try self.enum_for_core(dom);
         if (self.get(c).n != ef.n) return false;

@@ -384,6 +384,16 @@ pub fn PopGridCell(comptime Word: type) type {
     };
 }
 
+pub fn PopGridBlock(comptime Word: type) type {
+    return struct {
+        neighbors: [4]Word,
+        self_bits: [4]Word,
+        output_bits: [4]Word,
+        alive_luts: [4]Word,
+        dead_luts: [4]Word,
+    };
+}
+
 pub noinline fn BytecodeOp(comptime Word: type) type {
     return union(enum) {
         push: u64,
@@ -475,7 +485,32 @@ pub fn BitRules(comptime Word: type) type {
 
 pub const DetAction = struct {
     ops: Range,
+    pop_grid: ?Range = null,
+    pop_blocks: ?Range = null,
+    guard: ?u32 = null,
+    entry: u32 = 0,
     action_id: u32,
+};
+
+pub const InitField = struct {
+    offset: u16,
+    width: u8,
+    first: u64,
+    count: u32,
+    codes: ?[]const u64 = null,
+};
+
+pub fn InitProduct(comptime Word: type) type {
+    return struct {
+        fixed: Word,
+        fields: []const InitField,
+    };
+}
+
+pub const TruthTable = struct {
+    offset: u16,
+    width: u8,
+    rejects: []const u64,
 };
 
 pub fn CompiledModel(comptime Word: type) type {
@@ -483,21 +518,30 @@ pub fn CompiledModel(comptime Word: type) type {
         total_bits: u32,
         init_states: ?[]const Word = null,
         init_ops: ?Range = null,
+        init_product: ?InitProduct(Word) = null,
         ops: []const BytecodeOp(Word) = &.{},
         /// Each rule is responsible for a complete successor, including singleton variables.
         bit_rules: BitRules(Word) = .{},
         det_actions: []const DetAction = &.{},
         constraints: ?Range = null,
         invariants: []const Range = &.{},
+        invariant_patterns: []const ?Range = &.{},
+        invariant_tables: []const ?TruthTable = &.{},
+        pattern_masks: []const Word = &.{},
+        pattern_values: []const Word = &.{},
+        action_masks: []const Word = &.{},
+        action_values: []const Word = &.{},
         /// Empty checks every conjunct. Otherwise indexed by action ID into inv_indices.
         action_inv_indices: []const Range = &.{},
         inv_indices: []const u32 = &.{},
         implied_inits: []const Range = &.{},
         values: []const u64 = &.{},
         pop_grid_cells: []const PopGridCell(Word) = &.{},
+        pop_grid_blocks: []const PopGridBlock(Word) = &.{},
         sequences: []const Sequence = &.{},
         functions: []const Function = &.{},
-        /// Validate encoded domains on every candidate, including literal and SIMD states.
+        /// Field metadata for explicit validation and literal initial states.
+        trusted_domains: bool = false,
         state_fields: []const Field = &.{},
         state_sequences: []const u32 = &.{},
         state_domain: ?Range = null,
@@ -686,7 +730,7 @@ noinline fn Vm(comptime Word: type) type {
 
         fn run(self: *Self, context: anytype, comptime emit: anytype) Bail!void {
             assert(self.tape.len <= std.math.maxInt(u32));
-            assert(self.pc == 0);
+            assert(self.pc <= self.tape.len);
             var remaining: u32 = instruction_limit;
             while (self.pc < self.tape.len and !self.disabled) {
                 if (remaining == 0) return error.Bail;
@@ -974,6 +1018,11 @@ noinline fn Vm(comptime Word: type) type {
             if (next_len > dest.capacity) return error.Bail;
             assert(next_len <= dest.capacity);
             const appended = if (append) try self.stack.pop() else 0;
+            if (self.model.trusted_domains and write.from.source == .current) {
+                if (try self.sequence_dense(source, dest, len, appended, append, write.patch)) {
+                    return;
+                }
+            }
             // Build from the original output before assigning any fields, including in-place tail.
             var result = Ops.zero;
             for (0..next_len) |index_usize| {
@@ -998,6 +1047,44 @@ noinline fn Vm(comptime Word: type) type {
                 if (field.assignment) |slot| self.output.logical |= @as(u64, 1) << slot;
             }
             assert(index == dest.capacity);
+        }
+
+        fn sequence_dense(
+            self: *Self,
+            source: *const Sequence,
+            dest: *const Sequence,
+            len: u32,
+            appended: u64,
+            append: bool,
+            patch: bool,
+        ) Bail!bool {
+            const elem = source.first.width;
+            const size = @as(u32, dest.len.width) + @as(u32, dest.capacity) * dest.first.width;
+            assert(len <= source.capacity);
+            assert(append or len != 0);
+            if (size > 64 or source.stride != 0 or dest.stride != 0 or
+                elem != dest.first.width or source.first.int_base != dest.first.int_base or
+                source.first.max_code > dest.first.max_code or
+                dest.first.offset != dest.len.offset + dest.len.width) return false;
+            const kept = if (append) len else len - 1;
+            const source_bits = kept * elem;
+            if (source_bits > 64) return false;
+            const start = @as(u32, source.first.offset) + if (append) @as(u32, 0) else elem;
+            const payload = Ops.get_field(self.current, start, source_bits);
+            const next_len = if (append) len + 1 else kept;
+            var raw = try dest.len.encode(next_len);
+            if (source_bits != 0) raw |= payload << @intCast(dest.len.width);
+            if (append and elem != 0) {
+                const code = try dest.first.encode(appended);
+                raw |= code << @intCast(@as(u32, dest.len.width) + source_bits);
+            } else if (append) {
+                _ = try dest.first.encode(appended);
+            }
+            const mask = Ops.set_field(Ops.zero, dest.len.offset, size, mask64(size));
+            const bits = Ops.set_field(Ops.zero, dest.len.offset, size, raw);
+            try self.write_mask(bits, mask, patch);
+            if (dest.len.assignment) |slot| self.output.logical |= @as(u64, 1) << slot;
+            return true;
         }
 
         fn function_field(self: *const Self, layout: u32, key: u64) Bail!Field {
@@ -1181,7 +1268,9 @@ pub fn validate_model(comptime Word: type, model: *const CompiledModel(Word)) Ba
     const Ops = PackedOps(Word);
     if (model.total_bits >= Ops.bits or model.ops.len > std.math.maxInt(u32)) return error.Bail;
     if (model.invariants.len > std.math.maxInt(u32)) return error.Bail;
-    if (model.init_states == null and model.init_ops == null) return error.Bail;
+    if (model.init_states == null and model.init_ops == null and model.init_product == null) {
+        return error.Bail;
+    }
     assert(model.total_bits < Ops.bits);
     const rules = &model.bit_rules;
     const padded: u64 = (@as(u64, rules.len) + 3) & ~@as(u64, 3);
@@ -1200,8 +1289,12 @@ pub fn validate_model(comptime Word: type, model: *const CompiledModel(Word)) Ba
         const used = Ops.bit_or(rules.guard_masks[index], rules.write_sets[index]);
         if (!Ops.eql(Ops.bit_and(mask, used), used)) return error.Bail;
     }
+    if (model.action_masks.len != model.action_values.len) return error.Bail;
     for (model.det_actions) |action| {
-        if (action.action_id > std.math.maxInt(i32)) return error.Bail;
+        if (action.action_id > std.math.maxInt(i32) or action.entry > action.ops.len) {
+            return error.Bail;
+        }
+        if (action.guard) |index| if (index >= model.action_masks.len) return error.Bail;
         _ = try pool_slice(BytecodeOp(Word), model.ops, action.ops);
     }
     assert(padded % 4 == 0);
@@ -1259,8 +1352,8 @@ pub fn check_initial(
 ) Bail!void {
     assert(model.total_bits < PackedOps(Word).bits);
     assert(!PackedOps(Word).eql(state, PackedOps(Word).empty));
-    for (model.invariants) |range| {
-        if (!try eval_predicate(Word, model, state, range)) return error.Bail;
+    for (0..model.invariants.len) |index| {
+        if (!try eval_invariant(Word, model, state, @intCast(index))) return error.Bail;
     }
     for (model.implied_inits) |range| {
         if (!try eval_predicate(Word, model, state, range)) return error.Bail;
@@ -1275,6 +1368,16 @@ pub fn check_successor(
     assert(transition.action_id <= std.math.maxInt(i32));
     assert(model.total_bits < PackedOps(Word).bits);
     if (transition.inv_mask == 0) return;
+    if (model.trusted_domains and transition.inv_mask != all_invariants) {
+        var mask = transition.inv_mask;
+        while (mask != 0) {
+            const index: u32 = @ctz(mask);
+            if (index >= model.invariants.len) return error.Bail;
+            if (!try eval_invariant(Word, model, transition.state, index)) return error.Bail;
+            mask &= mask - 1;
+        }
+        return;
+    }
     if (model.action_inv_indices.len > 0) {
         if (transition.action_id >= model.action_inv_indices.len) return error.Bail;
         const range = model.action_inv_indices[transition.action_id];
@@ -1303,9 +1406,59 @@ fn check_conjunct(
         assert(index < 64);
         if (mask & (@as(u64, 1) << @intCast(index)) == 0) return;
     }
-    if (!try eval_predicate(Word, model, transition.state, model.invariants[index])) {
+    if (!try eval_invariant(Word, model, transition.state, index)) {
         return error.Bail;
     }
+}
+
+fn eval_invariant(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    index: u32,
+) Bail!bool {
+    assert(index < model.invariants.len);
+    assert(model.invariant_patterns.len == 0 or index < model.invariant_patterns.len);
+    if (model.invariant_tables.len != 0) {
+        if (model.invariant_tables[index]) |table| {
+            const raw = PackedOps(Word).get_field(state, table.offset, table.width);
+            const bit = @as(u64, 1) << @as(u6, @truncate(raw));
+            return table.rejects[raw / 64] & bit == 0;
+        }
+    }
+    if (model.invariant_patterns.len != 0) {
+        if (model.invariant_patterns[index]) |range| {
+            const masks = try pool_slice(Word, model.pattern_masks, range);
+            const values = try pool_slice(Word, model.pattern_values, range);
+            return !matches_pattern(Word, state, masks, values);
+        }
+    }
+    return eval_predicate(Word, model, state, model.invariants[index]);
+}
+
+fn matches_pattern(
+    comptime Word: type,
+    state: Word,
+    masks: []const Word,
+    values: []const Word,
+) bool {
+    const Ops = PackedOps(Word);
+    assert(masks.len == values.len and masks.len % 4 == 0);
+    assert(!Ops.eql(state, Ops.empty));
+    if (Word == u32 or Word == u64) {
+        const current: @Vector(4, Word) = @splat(state);
+        var i: usize = 0;
+        while (i < masks.len) : (i += 4) {
+            const mask: @Vector(4, Word) = masks[i..][0..4].*;
+            const target: @Vector(4, Word) = values[i..][0..4].*;
+            if (@reduce(.Or, (current & mask) == target)) return true;
+        }
+    } else {
+        for (masks, values) |mask, target| {
+            if (Ops.eql(Ops.bit_and(state, mask), target)) return true;
+        }
+    }
+    return false;
 }
 
 pub fn initial_states(
@@ -1315,12 +1468,13 @@ pub fn initial_states(
     comptime emit: anytype,
 ) Bail!void {
     assert(model.total_bits < PackedOps(Word).bits);
-    assert(model.init_states != null or model.init_ops != null);
+    assert(model.init_states != null or model.init_ops != null or model.init_product != null);
     if (model.init_states) |states| {
         for (states) |state| {
             try emit(context, Transition(Word){ .state = state, .action_id = no_action });
         }
     }
+    if (model.init_product) |product| try enumerate_product(Word, product, context, emit);
     if (model.init_ops) |range| {
         assert(no_action > std.math.maxInt(i32));
         try run_action(Word, model, PackedOps(Word).zero, .{
@@ -1328,6 +1482,44 @@ pub fn initial_states(
             .action_id = no_action,
         }, context, emit);
     }
+}
+
+fn enumerate_product(
+    comptime Word: type,
+    product: InitProduct(Word),
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    const Ops = PackedOps(Word);
+    var digits: [16]u32 = @splat(0);
+    if (product.fields.len > digits.len) return error.Bail;
+    assert(!Ops.eql(product.fixed, Ops.empty));
+    var state = product.fixed;
+    for (product.fields) |field| {
+        if (field.count == 0) return error.Bail;
+        state = Ops.set_field(state, field.offset, field.width, init_code(field, 0));
+    }
+    while (true) {
+        try emit(context, Transition(Word){ .state = state, .action_id = no_action });
+        var i = product.fields.len;
+        while (i > 0) {
+            i -= 1;
+            const field = product.fields[i];
+            assert(digits[i] < field.count);
+            digits[i] += 1;
+            const carry = digits[i] == field.count;
+            if (carry) digits[i] = 0;
+            state = Ops.set_field(state, field.offset, field.width, init_code(field, digits[i]));
+            if (!carry) break;
+        } else return;
+    }
+}
+
+fn init_code(field: InitField, digit: u32) u64 {
+    assert(digit < field.count);
+    const raw = if (field.codes) |codes| codes[digit] else field.first + digit;
+    assert(raw <= mask64(field.width));
+    return raw;
 }
 
 pub fn successors(
@@ -1357,7 +1549,15 @@ pub fn successors(
             });
         }
     }
-    for (model.det_actions) |action| try run_action(Word, model, state, action, context, emit);
+    for (model.det_actions) |action| {
+        if (action.guard) |i| {
+            const Ops = PackedOps(Word);
+            if (!Ops.eql(Ops.bit_and(state, model.action_masks[i]), model.action_values[i])) {
+                continue;
+            }
+        }
+        try run_action(Word, model, state, action, context, emit);
+    }
 }
 
 fn rule_simd(
@@ -1395,6 +1595,55 @@ fn rule_simd(
     }
 }
 
+fn grid_successor(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    range: Range,
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    const cells = try pool_slice(PopGridCell(Word), model.pop_grid_cells, range);
+    assert(range.len != 0);
+    assert(model.total_bits < Ops.bits);
+    var next = Ops.zero;
+    for (cells) |*cell| {
+        const rule = &cell.rule;
+        const count = Ops.popcount(state, rule.nbr_mask);
+        assert(count < 64 and cell.output_bit < model.total_bits);
+        const lut = if (Ops.test_bit(state, rule.self_bit)) rule.alive_lut else rule.dead_lut;
+        if (lut & (@as(u64, 1) << @intCast(count)) != 0) {
+            next = Ops.set_bit(next, cell.output_bit);
+        }
+    }
+    return next;
+}
+
+fn grid_successor_simd(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    range: Range,
+) Bail!Word {
+    comptime assert(Word == u32 or Word == u64);
+    assert(model.total_bits < @bitSizeOf(Word));
+    const blocks = try pool_slice(PopGridBlock(Word), model.pop_grid_blocks, range);
+    assert(blocks.len != 0);
+    const Vec = @Vector(4, Word);
+    const zero: Vec = @splat(0);
+    const one: Vec = @splat(1);
+    const current: Vec = @splat(state);
+    var result: Vec = zero;
+    for (blocks) |*block| {
+        const adjacent: Vec = block.neighbors;
+        const self_bits: Vec = block.self_bits;
+        const count: @Vector(4, std.math.Log2Int(Word)) = @intCast(@popCount(current & adjacent));
+        const alive = (current & self_bits) != zero;
+        const luts = @select(Word, alive, block.alive_luts, block.dead_luts);
+        result |= @select(Word, ((luts >> count) & one) != zero, block.output_bits, zero);
+    }
+    return @reduce(.Or, result);
+}
+
 fn run_action(
     comptime Word: type,
     model: *const CompiledModel(Word),
@@ -1405,9 +1654,26 @@ fn run_action(
 ) Bail!void {
     assert(model.total_bits < PackedOps(Word).bits);
     assert(action.action_id == no_action or action.action_id <= std.math.maxInt(i32));
+    if (Word == u32 or Word == u64) {
+        if (action.pop_blocks) |range| {
+            return emit(context, Transition(Word){
+                .state = try grid_successor_simd(Word, model, state, range),
+                .action_id = action.action_id,
+            });
+        }
+    }
+    if (action.pop_grid) |range| {
+        return emit(context, Transition(Word){
+            .state = try grid_successor(Word, model, state, range),
+            .action_id = action.action_id,
+        });
+    }
+    const tape = try pool_slice(BytecodeOp(Word), model.ops, action.ops);
+    if (action.entry > tape.len) return error.Bail;
     var vm: Vm(Word) = .{
         .model = model,
-        .tape = try pool_slice(BytecodeOp(Word), model.ops, action.ops),
+        .tape = tape,
+        .pc = action.entry,
         .current = state,
         .state_mask = PackedOps(Word).low_mask(model.total_bits),
         .action_id = action.action_id,

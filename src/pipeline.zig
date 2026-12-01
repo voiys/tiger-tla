@@ -5,11 +5,10 @@
 //! Every entry point returns a `types.CheckResult` (never an error): setup problems map to TLC's
 //! exit codes (150 parse error, 151 config error, 255 runtime error), violations to 11/12/13.
 //!
-//! Liveness needs the values of every reachable state, and `general_bfs.run_general_bfs` drops its
-//! stored rows when it returns. The rows are therefore rebuilt by replaying the search along the
-//! returned graph: initial states in enumeration order, and every state expanded once with its
-//! successors matched to the graph's edges (which are recorded in generation order). Assertions
-//! pin the replay to the graph, so a divergence crashes instead of checking the wrong states.
+//! Liveness evaluates its atoms on every reachable state. The general tier hands back its stored
+//! (permanent) state rows with the graph. The bitpack tier first compiles every atom against the
+//! packed rows and checks liveness without decoding any state, decoding only the counterexample;
+//! when an atom cannot be packed it decodes every state and uses the evaluator instead.
 //!
 //! No function here calls itself: temporal formulas are lowered with an explicit work stack.
 const std = @import("std");
@@ -359,30 +358,38 @@ fn synthesize_enabled(gpa: Allocator, m: *Model) OomError!void {
     assert(store.nodes.items.len == count + 2 * m.enabled.count());
 }
 
-/// Builds the evaluator; a result means the model could not be set up.
+/// Builds the evaluator; a result means the model could not be set up (with TLC's error text).
 fn init_env(gpa: Allocator, m: *Model) OomError!?types.CheckResult {
     assert(!m.env_ready);
     assert(m.root < m.store.modules.items.len);
-    eval.ModelEnv.init_in_place(&m.env, gpa, &m.strings, &m.store, m.root, &m.cfg) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // `init_in_place` frees the evaluator (and its error text) when setup fails.
-            error.ConfigFailed => return try failure(
-                gpa,
-                .config_error,
-                "The model could not be set up from the configuration (ModelEnv setup failed).",
-                .{},
-            ),
-            error.EvalFailed => return try failure(
-                gpa,
-                .runtime_error,
-                "Evaluating the constants or definitions of the model failed during setup.",
-                .{},
-            ),
-        };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const init = eval.ModelEnv.init_in_place_diag;
+    // On failure the evaluator is already freed; `text` keeps its message.
+    init(&m.env, gpa, &m.strings, &m.store, m.root, &m.cfg, &text) catch |err| {
+        return try setup_failure(gpa, err, text.items);
+    };
     m.env_ready = true;
     assert(m.env.frozen);
     return null;
+}
+
+fn setup_failure(
+    gpa: Allocator,
+    err: eval.SetupError,
+    text: []const u8,
+) OomError!types.CheckResult {
+    assert(text.len < std.math.maxInt(u32));
+    assert(err != error.OutOfMemory or text.len == 0);
+    const status: types.CheckStatus, const fallback: []const u8 = switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseFailed => .{ .parse_error, "Semantic analysis of the modules failed." },
+        error.ConfigFailed => .{ .config_error, "The model could not be set up from the " ++
+            "configuration (ModelEnv setup failed)." },
+        error.EvalFailed => .{ .runtime_error, "Evaluating the constants or definitions " ++
+            "of the model failed during setup." },
+    };
+    return failure(gpa, status, "{s}", .{if (text.len > 0) text else fallback});
 }
 
 fn run_model(gpa: Allocator, m: *Model, opts: types.CheckOptions) OomError!Outcome {
@@ -410,9 +417,7 @@ const Run = struct {
         switch (run.opts.tier_mode) {
             .force_general => return .{ .result = try run.general() },
             .auto => {
-                if (!run.opts.record_graph) {
-                    if (try BitpackTier.run(run)) |r| return .{ .result = r };
-                }
+                if (try BitpackTier.run(run)) |r| return .{ .result = r };
                 return .{ .result = try run.general() };
             },
             .force_bitpack => {
@@ -434,14 +439,33 @@ const Run = struct {
         assert(run.opts.workers >= 1);
         var graph = types.CsrGraph.init_empty();
         defer graph.deinit(run.gpa);
-        const want: ?*types.CsrGraph = if (run.opts.record_graph) &graph else null;
-        var r = try general_bfs.run_general_bfs(run.gpa, run.env, run.opts, want);
+        var rows: std.ArrayList(ValueId) = .empty;
+        defer rows.deinit(run.gpa);
+        var r = try run.general_search(&graph, &rows);
         errdefer r.deinit(run.gpa);
-        if (r.status == .ok and run.opts.record_graph) try run.general_live(&graph, &r);
+        if (r.status == .ok and run.opts.record_graph) try run.general_live(&graph, rows.items, &r);
         return r;
     }
 
-    fn general_live(run: Run, graph: *const types.CsrGraph, r: *types.CheckResult) OomError!void {
+    /// The general safety search; with temporal properties it also fills `graph` and `rows`.
+    fn general_search(
+        run: Run,
+        graph: *types.CsrGraph,
+        rows: *std.ArrayList(ValueId),
+    ) OomError!types.CheckResult {
+        assert(graph.state_count == 0);
+        assert(rows.items.len == 0);
+        const want: ?*types.CsrGraph = if (run.opts.record_graph) graph else null;
+        const want_rows: ?*std.ArrayList(ValueId) = if (run.opts.record_graph) rows else null;
+        return general_bfs.run_general_bfs_with_rows(run.gpa, run.env, run.opts, want, want_rows);
+    }
+
+    fn general_live(
+        run: Run,
+        graph: *const types.CsrGraph,
+        rows: []const ValueId,
+        r: *types.CheckResult,
+    ) OomError!void {
         assert(r.status == .ok);
         assert(graph.state_count == r.distinct);
         if (run.env.view != null or run.env.symmetry != null) return set_failure(
@@ -451,14 +475,7 @@ const Run = struct {
             "Checking temporal properties together with VIEW or SYMMETRY is not supported.",
             .{},
         );
-        var rows: std.ArrayList(ValueId) = .empty;
-        defer rows.deinit(run.gpa);
-        rebuild_rows(run.gpa, run.env, graph, &rows) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return set_failure(run.gpa, r, .runtime_error, "Rebuilding the states for the " ++
-                "temporal check failed:\n{s}", .{run.env.error_text()});
-        };
-        try check_live(run, graph, rows.items, r);
+        try check_live(run, graph, rows, r);
     }
 
     /// Runs both tiers and requires identical safety results before checking liveness.
@@ -467,8 +484,9 @@ const Run = struct {
         assert(run.env.frozen);
         var graph = types.CsrGraph.init_empty();
         defer graph.deinit(run.gpa);
-        const want: ?*types.CsrGraph = if (run.opts.record_graph) &graph else null;
-        var r = try general_bfs.run_general_bfs(run.gpa, run.env, run.opts, want);
+        var rows: std.ArrayList(ValueId) = .empty;
+        defer rows.deinit(run.gpa);
+        var r = try run.general_search(&graph, &rows);
         errdefer r.deinit(run.gpa);
         var packed_run = run;
         packed_run.opts.record_graph = false;
@@ -486,7 +504,9 @@ const Run = struct {
                 return .{ .result = r, .tier_mismatch = true };
             }
         }
-        if (r.status == .ok and run.opts.record_graph) try run.general_live(&graph, &r);
+        if (r.status == .ok and run.opts.record_graph) {
+            try run.general_live(&graph, rows.items, &r);
+        }
         return .{ .result = r };
     }
 };
@@ -501,16 +521,15 @@ fn tiers_agree(a: *const types.CheckResult, b: *const types.CheckResult) bool {
 }
 
 const BitpackTier = if (has_bitpack) struct {
+    const PackedGraphData = bitpack_infer.PackedGraphData;
+
     /// The bitpack result, or null when the tier declines the model (it only reports successes).
     fn run(r: Run) OomError!?types.CheckResult {
         assert(r.env.frozen);
         assert(r.opts.workers >= 1);
         var result: types.CheckResult = undefined;
-        var packed_graph: bitpack_infer.PackedGraphData = undefined;
-        const want: ?*bitpack_infer.PackedGraphData = if (r.opts.record_graph)
-            &packed_graph
-        else
-            null;
+        var packed_graph: PackedGraphData = undefined;
+        const want: ?*PackedGraphData = if (r.opts.record_graph) &packed_graph else null;
         const attempt = bitpack_infer.try_run_bitpack(r.gpa, r.env, r.opts, &result, want);
         const accepted = attempt catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -523,37 +542,300 @@ const BitpackTier = if (has_bitpack) struct {
         if (want == null) return result;
         defer packed_graph.deinit(r.gpa);
         errdefer result.deinit(r.gpa);
-        try packed_live(r, &packed_graph, &result);
+        if (result.status == .ok) try packed_live(r, &packed_graph, &result);
         return result;
     }
 
     fn packed_live(
         r: Run,
-        pg: *const bitpack_infer.PackedGraphData,
+        pg: *const PackedGraphData,
         result: *types.CheckResult,
     ) OomError!void {
         assert(result.status == .ok);
         assert(pg.graph.state_count == result.distinct);
-        const n = r.env.var_count();
+        var low: Lowered = undefined;
+        if (!try low.init_in_place(r, result)) return;
+        defer low.deinit(r.gpa);
+        if (PackedLive.available) {
+            if (try PackedLive.check(r, pg, &low, result)) return;
+        }
         var rows: std.ArrayList(ValueId) = .empty;
         defer rows.deinit(r.gpa);
-        try rows.resize(r.gpa, @as(usize, n) * pg.graph.state_count);
-        var s: u32 = 0;
-        while (s < pg.graph.state_count) : (s += 1) {
-            const slot = rows.items[@as(usize, s) * n ..][0..n];
+        const all = try r.gpa.alloc(u32, pg.graph.state_count);
+        defer r.gpa.free(all);
+        for (all, 0..) |*s, k| s.* = @intCast(k);
+        if (!try decode_rows(r, pg, all, &rows, result)) return;
+        try check_rows(r, &low, &pg.graph, rows.items, result);
+    }
+
+    /// Decodes the packed `states` into permanent rows (`rows[k]` is `states[k]`); false (with
+    /// `result` filled) when a state cannot be decoded.
+    fn decode_rows(
+        r: Run,
+        pg: *const PackedGraphData,
+        states: []const u32,
+        rows: *std.ArrayList(ValueId),
+        result: *types.CheckResult,
+    ) OomError!bool {
+        assert(rows.items.len == 0);
+        assert(r.env.frozen);
+        const n = r.env.var_count();
+        try rows.resize(r.gpa, @as(usize, n) * states.len);
+        for (states, 0..) |s, k| {
+            assert(s < pg.graph.state_count);
+            const slot = rows.items[k * n ..][0..n];
             pg.decode(r.env, s, slot) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return set_failure(r.gpa, result, .runtime_error, "Decoding packed state " ++
+                try set_failure(r.gpa, result, .runtime_error, "Decoding packed state " ++
                     "{d} for the temporal check failed: {s}.", .{ s, @errorName(err) });
+                return false;
             };
             for (slot) |*v| v.* = r.env.pool.promote(v.*) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return set_failure(r.gpa, result, .runtime_error, "{s}", .{r.env.error_text()});
+                try set_failure(r.gpa, result, .runtime_error, "{s}", .{r.env.error_text()});
+                return false;
             };
             r.env.reset_scratch();
         }
-        try check_live(r, &pg.graph, rows.items, result);
+        return true;
     }
+
+    /// Liveness straight over the packed rows: every atom compiled against `PackedGraphData`.
+    const PackedLive = struct {
+        const available = @hasDecl(PackedGraphData, "try_compile_state_atom") and
+            @hasDecl(PackedGraphData, "try_compile_action_atom") and
+            @hasDecl(PackedGraphData, "unchanged_mask") and
+            @hasDecl(PackedGraphData, "eval_state_atom") and
+            @hasDecl(PackedGraphData, "eval_action_atom") and
+            @hasDecl(PackedGraphData, "eval_enabled_atom") and
+            @hasField(PackedGraphData, "words");
+
+        const Compiled = if (available) union(enum) {
+            state: bitpack_infer.PackedAtom,
+            action: bitpack_infer.PackedActionAtom,
+            enabled: bitpack_infer.PackedActionAtom,
+            unchanged: [8]u64,
+        } else void;
+
+        pg: *const PackedGraphData,
+        atoms: []const Compiled,
+        /// set when a packed evaluation bails (the caller then decodes the states)
+        bailed: *bool,
+
+        /// True when the verdict is in `result`; false when some atom cannot be evaluated on
+        /// the packed rows.
+        fn check(
+            r: Run,
+            pg: *const PackedGraphData,
+            low: *const Lowered,
+            result: *types.CheckResult,
+        ) OomError!bool {
+            assert(result.status == .ok);
+            assert(pg.graph.state_count == result.distinct);
+            const gpa = r.gpa;
+            var compiled: std.ArrayList(Compiled) = .empty;
+            defer {
+                for (compiled.items) |*c| switch (c.*) {
+                    .state => |*a| a.deinit(gpa),
+                    .action, .enabled => |*a| a.deinit(gpa),
+                    .unchanged => {},
+                };
+                compiled.deinit(gpa);
+            }
+            for (low.lw.atoms.items) |a| {
+                const c = (try compile(r, pg, a)) orelse return false;
+                try compiled.append(gpa, c);
+            }
+            var bailed = false;
+            const ctx: PackedLive = .{ .pg = pg, .atoms = compiled.items, .bailed = &bailed };
+            const check_fn = liveness.check_liveness;
+            const eval_fns = ctx.evaluator();
+            const verdict = check_fn(gpa, &low.pool, &low.norm, &pg.graph, eval_fns) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (bailed) return false;
+                try live_failure(gpa, err, "", result);
+                return true;
+            };
+            switch (verdict) {
+                .satisfied => return true,
+                .violated => |cx_in| {
+                    var cx = cx_in;
+                    defer cx.deinit(gpa);
+                    try report_packed(r, pg, low, &cx, result);
+                    return true;
+                },
+            }
+        }
+
+        /// The packed form of one lowered atom, or null when it has none.
+        fn compile(r: Run, pg: *const PackedGraphData, a: Atom) OomError!?Compiled {
+            assert(a.node != invalid);
+            assert(a.env != invalid);
+            const gpa = r.gpa;
+            const env = r.env;
+            defer env.reset_scratch();
+            const got: ?Compiled = switch (a.what) {
+                .unchanged => blk: {
+                    const m = pg.unchanged_mask(env, a.node, a.env) catch |e| return no_packed(e);
+                    break :blk if (m) |x| .{ .unchanged = x } else null;
+                },
+                .enabled => blk: {
+                    // `ENABLED <<A>>_v`: its argument is the `angle_act` node `[A, v]`.
+                    const en = env.store.node(a.node).op;
+                    const angle = env.store.node(ast.AstStore.get_slice(
+                        NodeId,
+                        &env.store.node_ids,
+                        en.args,
+                    )[0]).op;
+                    const av = ast.AstStore.get_slice(NodeId, &env.store.node_ids, angle.args);
+                    const c = pg.try_compile_action_atom(gpa, env, av[0], av[1], a.env) catch |e|
+                        return no_packed(e);
+                    break :blk if (c) |x| .{ .enabled = x } else null;
+                },
+                .pred => if (a.kind == .state_pred) blk: {
+                    const c = pg.try_compile_state_atom(gpa, env, a.node, a.env) catch |e|
+                        return no_packed(e);
+                    break :blk if (c) |x| .{ .state = x } else null;
+                } else blk: {
+                    const c = pg.try_compile_action_atom(gpa, env, a.node, invalid, a.env) catch |e|
+                        return no_packed(e);
+                    break :blk if (c) |x| .{ .action = x } else null;
+                },
+            };
+            return got;
+        }
+
+        /// Out of memory is passed on; any other compile failure means "no packed form".
+        fn no_packed(err: anyerror) OomError!?Compiled {
+            const why = @errorName(err);
+            // Compile failures are declines (Bail), evaluation errors or running out of memory.
+            assert(!std.mem.eql(u8, why, "Unsupported"));
+            assert(!std.mem.eql(u8, why, "ActionInStatePosition"));
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return null;
+        }
+
+        fn evaluator(self: *const PackedLive) liveness.GraphEvaluator {
+            assert(self.atoms.len < invalid);
+            assert(!self.bailed.*);
+            return .{
+                .ctx = self,
+                .state_atom_fn = state_atom,
+                .action_atom_fn = action_atom,
+                .enabled_angle_fn = state_atom,
+            };
+        }
+
+        fn bail(self: *const PackedLive, err: anyerror) liveness.EvalError {
+            // The liveness check stops at the first evaluation error, so it bails at most once.
+            assert(!self.bailed.*);
+            assert(self.atoms.len > 0);
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.bailed.* = true;
+            return error.EvalFailed;
+        }
+
+        fn state_atom(ctx: *const anyopaque, s: u32, atom_id: u32) liveness.EvalError!bool {
+            const self: *const PackedLive = @ptrCast(@alignCast(ctx));
+            assert(atom_id < self.atoms.len);
+            assert(s < self.pg.graph.state_count);
+            return switch (self.atoms[atom_id]) {
+                .state => |*a| self.pg.eval_state_atom(s, a) catch |e| self.bail(e),
+                .enabled => |*a| self.pg.eval_enabled_atom(s, a) catch |e| self.bail(e),
+                else => self.bail(error.ActionInStatePosition),
+            };
+        }
+
+        fn action_atom(
+            ctx: *const anyopaque,
+            src: u32,
+            dst: u32,
+            act_id: i32,
+            atom_id: u32,
+        ) liveness.EvalError!bool {
+            const self: *const PackedLive = @ptrCast(@alignCast(ctx));
+            assert(atom_id < self.atoms.len);
+            if (act_id < 0) assert(src == dst);
+            return switch (self.atoms[atom_id]) {
+                .action => |*a| self.pg.eval_action_atom(src, dst, act_id, a) catch |e|
+                    self.bail(e),
+                .unchanged => |*m| self.unchanged(src, dst, m),
+                .state => |*a| self.pg.eval_state_atom(src, a) catch |e| self.bail(e),
+                .enabled => |*a| self.pg.eval_enabled_atom(src, a) catch |e| self.bail(e),
+            };
+        }
+
+        /// `v' = v` on `src -> dst`: no bit of the variables in `v` differs.
+        fn unchanged(self: *const PackedLive, src: u32, dst: u32, mask: *const [8]u64) bool {
+            assert(src < self.pg.graph.state_count);
+            assert(dst < self.pg.graph.state_count);
+            switch (self.pg.words) {
+                inline else => |words| {
+                    const a = limbs(words[src]);
+                    const b = limbs(words[dst]);
+                    for (a, b, mask) |x, y, m| {
+                        if ((x ^ y) & m != 0) return false;
+                    }
+                    return true;
+                },
+            }
+        }
+
+        /// A packed word as eight little-endian 64-bit limbs (the layout of `unchanged_mask`).
+        fn limbs(word: anytype) [8]u64 {
+            const Word = @TypeOf(word);
+            comptime assert(@bitSizeOf(Word) <= 512);
+            comptime assert(@bitSizeOf(Word) % 32 == 0);
+            var out: [8]u64 = @splat(0);
+            switch (Word) {
+                u32, u64 => out[0] = word,
+                u128 => {
+                    out[0] = @truncate(word);
+                    out[1] = @truncate(word >> 64);
+                },
+                [4]u64 => @memcpy(out[0..4], &word),
+                [8]u64 => out = word,
+                else => @compileError("unexpected packed word type " ++ @typeName(Word)),
+            }
+            return out;
+        }
+
+        /// Decodes only the states on the counterexample and reports it.
+        fn report_packed(
+            r: Run,
+            pg: *const PackedGraphData,
+            low: *const Lowered,
+            cx: *const liveness.Counterexample,
+            result: *types.CheckResult,
+        ) OomError!void {
+            assert(cx.states.len > 0);
+            assert(cx.states.len == cx.actions.len);
+            var rows: std.ArrayList(ValueId) = .empty;
+            defer rows.deinit(r.gpa);
+            if (!try decode_rows(r, pg, cx.states, &rows, result)) return;
+            // The trace rows are numbered by position: state `k` of the lasso is row `k`.
+            const local = try r.gpa.alloc(u32, cx.states.len);
+            defer r.gpa.free(local);
+            for (local, 0..) |*s, k| s.* = @intCast(k);
+            const mapped: liveness.Counterexample = .{
+                .states = local,
+                .actions = cx.actions,
+                .loop_to = cx.loop_to,
+                .loop_action = cx.loop_action,
+            };
+            var err_text: std.ArrayList(u8) = .empty;
+            defer err_text.deinit(r.gpa);
+            const ctx: LiveCtx = .{
+                .gpa = r.gpa,
+                .env = r.env,
+                .rows = rows.items,
+                .n = r.env.var_count(),
+                .atoms = low.lw.atoms.items,
+                .err_text = &err_text,
+            };
+            try report_violation(r, &ctx, &mapped, result);
+        }
+    };
 } else struct {
     fn run(r: Run) OomError!?types.CheckResult {
         assert(r.env.frozen);
@@ -561,123 +843,6 @@ const BitpackTier = if (has_bitpack) struct {
         return null;
     }
 };
-
-// ==================================================================== state rows for liveness
-
-fn all_hold(
-    env: *eval.ModelEnv,
-    preds: []const eval.Pred,
-    cur: []const ValueId,
-    nxt: ?[]const ValueId,
-) eval.Error!bool {
-    assert(cur.len == env.var_count());
-    assert(preds.len <= std.math.maxInt(u32));
-    for (preds) |p| {
-        if (!try env.eval_pred(p, cur, nxt)) return false;
-    }
-    return true;
-}
-
-/// Rebuilds the permanent value rows of every state of `graph` (see the file comment).
-fn rebuild_rows(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    graph: *const types.CsrGraph,
-    rows: *std.ArrayList(ValueId),
-) eval.Error!void {
-    graph.validate();
-    assert(rows.items.len == 0);
-    const n = env.var_count();
-    try rows.resize(gpa, @as(usize, n) * graph.state_count);
-    if (graph.state_count == 0 or n == 0) return;
-    const filled = try gpa.alloc(bool, graph.state_count);
-    defer gpa.free(filled);
-    @memset(filled, false);
-    try replay_inits(gpa, env, graph, rows.items, filled);
-    var succ: std.ArrayList(ValueId) = .empty;
-    defer succ.deinit(gpa);
-    var acts: std.ArrayList(u32) = .empty;
-    defer acts.deinit(gpa);
-    var s: u32 = 0;
-    while (s < graph.state_count) : (s += 1) {
-        assert(filled[s]);
-        succ.clearRetainingCapacity();
-        acts.clearRetainingCapacity();
-        const cur = rows.items[@as(usize, s) * n ..][0..n];
-        try env.eval_next(cur, &succ, &acts);
-        try replay_successors(env, graph, rows.items, filled, s, succ.items, acts.items);
-        env.reset_scratch();
-    }
-}
-
-/// Initial states get ids 0, 1, ... in enumeration order, skipping duplicates and states
-/// outside the CONSTRAINT (as the search stores them).
-fn replay_inits(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    graph: *const types.CsrGraph,
-    rows: []ValueId,
-    filled: []bool,
-) eval.Error!void {
-    assert(filled.len == graph.state_count);
-    assert(env.view == null and env.symmetry == null);
-    const n = env.var_count();
-    var tmp: std.ArrayList(ValueId) = .empty;
-    defer tmp.deinit(gpa);
-    try env.eval_init(&tmp);
-    var seen: std.StringHashMapUnmanaged(u32) = .empty;
-    defer seen.deinit(gpa);
-    var next: u32 = 0;
-    var k: usize = 0;
-    while ((k + 1) * n <= tmp.items.len and next < graph.init_indices.len) : (k += 1) {
-        const r = tmp.items[k * n ..][0..n];
-        if (!try all_hold(env, env.constraints.items, r, null)) continue;
-        const slot = rows[@as(usize, next) * n ..][0..n];
-        for (r, slot) |v, *d| d.* = try env.pool.promote(v);
-        // Promoted values are shared, so equal states have equal rows of ids.
-        const gop = try seen.getOrPut(gpa, std.mem.sliceAsBytes(slot));
-        if (gop.found_existing) continue;
-        gop.value_ptr.* = next;
-        assert(graph.init_indices[next] == next);
-        filled[next] = true;
-        next += 1;
-    }
-    assert(next == graph.init_indices.len);
-    env.reset_scratch();
-}
-
-/// Matches the in-model successors of state `s` (in generation order) to its graph edges.
-fn replay_successors(
-    env: *eval.ModelEnv,
-    graph: *const types.CsrGraph,
-    rows: []ValueId,
-    filled: []bool,
-    s: u32,
-    succ: []const ValueId,
-    acts: []const u32,
-) eval.Error!void {
-    const n = env.var_count();
-    assert(succ.len == acts.len * n);
-    assert(filled[s]);
-    const cur = rows[@as(usize, s) * n ..][0..n];
-    var edge = graph.offsets[s];
-    for (acts, 0..) |act, k| {
-        const t = succ[k * n ..][0..n];
-        if (!try all_hold(env, env.constraints.items, t, null)) continue;
-        if (!try all_hold(env, env.action_constraints.items, cur, t)) continue;
-        assert(edge < graph.offsets[s + 1]);
-        assert(graph.edge_acts[edge] == @as(i32, @intCast(act)));
-        const to = graph.edges[edge];
-        edge += 1;
-        if (filled[to]) continue;
-        assert(graph.parent[to] == s);
-        assert(graph.in_act[to] == @as(i32, @intCast(act)));
-        const slot = rows[@as(usize, to) * n ..][0..n];
-        for (t, slot) |v, *d| d.* = try env.pool.promote(v);
-        filled[to] = true;
-    }
-    assert(edge == graph.offsets[s + 1]);
-}
 
 // ==================================================================== lowering to TempExprPool
 
@@ -692,6 +857,7 @@ const AtomWhat = enum(u8) {
 
 const Atom = struct {
     what: AtomWhat,
+    kind: liveness.AtomKind,
     node: NodeId,
     env: u32,
     name: StrId,
@@ -873,7 +1039,13 @@ const Lowerer = struct {
             if (a.what == what and a.node == n and a.env == env) break;
         }
         if (index == self.atoms.items.len) {
-            const a: Atom = .{ .what = what, .node = n, .env = env, .name = self.name };
+            const a: Atom = .{
+                .what = what,
+                .kind = kind,
+                .node = n,
+                .env = env,
+                .name = self.name,
+            };
             try self.atoms.append(self.gpa, a);
         }
         return self.pool.add_atom(self.gpa, kind, index);
@@ -1175,6 +1347,52 @@ const LiveCtx = struct {
 
 // ==================================================================== the liveness check
 
+/// The fairness conditions and temporal properties lowered and normalized once, for whichever
+/// atom evaluator checks them. `lw` points into `pool`, so a `Lowered` never moves.
+const Lowered = struct {
+    pool: liveness.TempExprPool,
+    lw: Lowerer,
+    norm: liveness.Normalized,
+
+    /// False (with `r` filled, nothing left to free) when the formulas cannot be lowered.
+    fn init_in_place(self: *Lowered, run: Run, r: *types.CheckResult) OomError!bool {
+        assert(r.status == .ok);
+        assert(run.env.frozen);
+        const gpa = run.gpa;
+        self.pool = liveness.TempExprPool.init(gpa) catch return error.OutOfMemory;
+        self.lw = .{ .gpa = gpa, .env = run.env, .pool = &self.pool, .enabled = run.enabled };
+        var ready = false;
+        defer if (!ready) {
+            self.lw.deinit();
+            self.pool.deinit(gpa);
+        };
+        var fair: std.ArrayList(TempId) = .empty;
+        defer fair.deinit(gpa);
+        var props: std.ArrayList(TempId) = .empty;
+        defer props.deinit(gpa);
+        lower_all(&self.lw, &fair, &props) catch |err| {
+            try lower_failure(run, &self.lw, err, r);
+            return false;
+        };
+        const norm = liveness.normalize_temporal;
+        self.norm = norm(gpa, &self.pool, fair.items, props.items) catch |err|
+            {
+                try live_failure(gpa, err, "", r);
+                return false;
+            };
+        ready = true;
+        return true;
+    }
+
+    fn deinit(self: *Lowered, gpa: Allocator) void {
+        assert(self.lw.pool == &self.pool);
+        assert(self.lw.atoms.items.len < invalid);
+        self.norm.deinit(gpa);
+        self.lw.deinit();
+        self.pool.deinit(gpa);
+    }
+};
+
 /// Checks the temporal properties over `graph` (whose states have `rows`); fills `r` on failure.
 fn check_live(
     run: Run,
@@ -1184,19 +1402,23 @@ fn check_live(
 ) OomError!void {
     assert(r.status == .ok);
     assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
+    var low: Lowered = undefined;
+    if (!try low.init_in_place(run, r)) return;
+    defer low.deinit(run.gpa);
+    try check_rows(run, &low, graph, rows, r);
+}
+
+/// Checks the lowered formulas with the evaluator over the permanent state rows.
+fn check_rows(
+    run: Run,
+    low: *const Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    r: *types.CheckResult,
+) OomError!void {
+    assert(r.status == .ok);
+    assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     const gpa = run.gpa;
-    var pool = liveness.TempExprPool.init(gpa) catch return error.OutOfMemory;
-    defer pool.deinit(gpa);
-    var lw: Lowerer = .{ .gpa = gpa, .env = run.env, .pool = &pool, .enabled = run.enabled };
-    defer lw.deinit();
-    var fair: std.ArrayList(TempId) = .empty;
-    defer fair.deinit(gpa);
-    var props: std.ArrayList(TempId) = .empty;
-    defer props.deinit(gpa);
-    lower_all(&lw, &fair, &props) catch |err| return lower_failure(run, &lw, err, r);
-    var norm = liveness.normalize_temporal(gpa, &pool, fair.items, props.items) catch |err|
-        return live_failure(gpa, err, "", r);
-    defer norm.deinit(gpa);
     var err_text: std.ArrayList(u8) = .empty;
     defer err_text.deinit(gpa);
     const ctx: LiveCtx = .{
@@ -1204,10 +1426,11 @@ fn check_live(
         .env = run.env,
         .rows = rows,
         .n = run.env.var_count(),
-        .atoms = lw.atoms.items,
+        .atoms = low.lw.atoms.items,
         .err_text = &err_text,
     };
-    const verdict = liveness.check_liveness(gpa, &pool, &norm, graph, ctx.evaluator()) catch |err|
+    const eval_fns = ctx.evaluator();
+    const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
         return live_failure(gpa, err, err_text.items, r);
     switch (verdict) {
         .satisfied => return,
@@ -1554,4 +1777,155 @@ test "pipeline: tier modes agree on Store (compare) and force_bitpack fails loud
     // The bitpack tier reports successes only; a violating model is declined.
     try testing.expectEqual(types.CheckStatus.runtime_error, forced.status);
     try testing.expect(std.mem.indexOf(u8, forced.message.?, "bitpack") != null);
+}
+
+test "pipeline: invariant evaluation errors exit 76 (TLC EC 2111), 75 outside the model" {
+    var except = check_path(adversarial ++ "AdvExceptOutOfDomain.tla", .{});
+    defer except.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, except.status);
+    try testing.expectEqual(@as(u8, 76), except.exit_code());
+    const head = "Evaluating invariant Inv failed.\n";
+    try testing.expect(std.mem.startsWith(u8, except.message.?, head));
+    try expect_counts(&except, 3, 3, 3);
+    try testing.expectEqual(@as(u64, 0), except.queue);
+    var subset = check_path(adversarial ++ "AdvSubsetIdentity.tla", .{});
+    defer subset.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 76), subset.exit_code());
+    const tla =
+        \\---- MODULE M ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = x + 1
+        \\Inv == x < 1 \/ 1 \div 0 = 0
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Small\n";
+    const with_constraint = tla[0 .. tla.len - "====".len] ++ "Small == x < 1\n====";
+    var nested = check_text(with_constraint, cfg, .{});
+    defer nested.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 75), nested.exit_code());
+    try testing.expect(nested.eval_nested);
+}
+
+test "pipeline: membership in a filtered set checks the base set first (exit 76)" {
+    var r = check_path(adversarial ++ "AdvFilterMembership.tla", .{});
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 76), r.exit_code());
+    try testing.expect(std.mem.indexOf(u8, r.message.?, "\"wrong\"") != null);
+    try testing.expect(std.mem.indexOf(u8, r.message.?, "integer interval 1..1") != null);
+    try expect_counts(&r, 2, 2, 2);
+}
+
+test "pipeline: ENABLED of an action is a state-level invariant (EnabledActionProp)" {
+    const tla =
+        \\---- MODULE EnabledActionProp ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, locked, tick
+        \\vars == <<x, locked, tick>>
+        \\Init == x = 0 /\ locked = FALSE /\ tick = 0
+        \\Inc == ~locked /\ x < 3 /\ x' = x + 1 /\ UNCHANGED <<locked, tick>>
+        \\Lock == ~locked /\ x = 3 /\ locked' = TRUE /\ UNCHANGED <<x, tick>>
+        \\IdleTick == locked /\ tick' = 1 - tick /\ UNCHANGED <<x, locked>>
+        \\Next == Inc \/ Lock \/ IdleTick
+        \\Spec == Init /\ [][Next]_vars /\ WF_vars(Inc) /\ WF_vars(Lock) /\ WF_vars(IdleTick)
+        \\EnabledSound == (x < 3 /\ ~locked) <=> ENABLED Inc
+        \\MonotonicX == [][x' >= x]_vars
+        \\EventuallyStableLocked == <>[](locked /\ x = 3)
+        \\AlwaysEventuallyTickOne == []<>(tick = 1)
+        \\====
+    ;
+    const cfg = "SPECIFICATION Spec\nINVARIANT EnabledSound\nPROPERTY MonotonicX\n" ++
+        "PROPERTY EventuallyStableLocked\nPROPERTY AlwaysEventuallyTickOne\n";
+    inline for (.{ types.TierMode.auto, types.TierMode.force_general }) |mode| {
+        var r = check_text(tla, cfg, .{ .tier_mode = mode });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.ok, r.status);
+        try expect_counts(&r, 7, 6, 6);
+    }
+}
+
+test "pipeline: redefining an operator imported by EXTENDS is a semantic error (exit 150)" {
+    const head = "---- MODULE M ----\n";
+    const body = "EmptyBag == SetToBag({})\nVARIABLE x\nInit == x = EmptyBag\n" ++
+        "Next == UNCHANGED x\n====\n";
+    const cfg = "INIT Init\nNEXT Next\n";
+    var bad = check_text(head ++ "EXTENDS Naturals, Bags\n" ++ body, cfg, .{});
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.parse_error, bad.status);
+    try testing.expectEqual(@as(u8, 150), bad.exit_code());
+    try testing.expect(std.mem.indexOf(u8, bad.message.?, "symbol 'EmptyBag'") != null);
+    // Without Bags the name is free (SetToBag is still a builtin here).
+    const own = "EmptyBag == [e \\in {} |-> 1]\nVARIABLE x\nInit == x = EmptyBag\n" ++
+        "Next == UNCHANGED x\n====\n";
+    var ok = check_text(head ++ "EXTENDS Naturals\n" ++ own, cfg, .{});
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+}
+
+test "pipeline: Json's ToJson, ToJsonArray and ToJsonObject match TLC's output" {
+    const tla =
+        \\---- MODULE M ----
+        \\EXTENDS Naturals, Sequences, Json
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == UNCHANGED x
+        \\Inv == /\ ToJson([a |-> 1, b |-> "x"]) = "{\"a\":1,\"b\":\"x\"}"
+        \\       /\ ToJson(<<1, "q\"\\">>) = "[1,\"q\\\"\\\\\"]"
+        \\       /\ ToJson({3, 1, 2}) = "[1,2,3]" /\ ToJson(<<>>) = "[]"
+        \\       /\ ToJson([i \in {2, 3} |-> i = 2]) = "{\"2\":true,\"3\":false}"
+        \\       /\ ToJsonArray(2..4) = "[2,3,4]" /\ ToJsonArray({}) = "[]"
+        \\       /\ ToJsonObject(<<1, "x">>) = "{\"0\":1,\"1\":\"x\"}"
+        \\       /\ ToJsonObject([a |-> <<{}>>]) = "{\"a\":[[]]}"
+        \\Bad == ToJsonObject({1})
+        \\====
+    ;
+    var ok = check_text(tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    var bad = check_text(tla, "INIT Init\nNEXT Next\nINVARIANT Bad\n", .{});
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 76), bad.exit_code());
+    const why = "unsupported value type tlc2.value.impl.SetEnumValue";
+    try testing.expect(std.mem.indexOf(u8, bad.message.?, why) != null);
+}
+
+test "pipeline: setup failures keep the evaluator's error text" {
+    const tla = "---- MODULE M ----\nCONSTANT N\nVARIABLE x\nInit == x = N\nNext == x' = x\n====\n";
+    var r = check_text(tla, "INIT Init\nNEXT Next\n", .{});
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.status == .config_error or r.status == .runtime_error);
+    try testing.expect(std.mem.indexOf(u8, r.message.?, "ModelEnv setup failed") == null);
+    try testing.expect(std.mem.indexOf(u8, r.message.?, "N") != null);
+}
+
+test "pipeline: auto runs Pipeline36 on the bitpack tier with packed liveness" {
+    var r = check_path(models ++ "Pipeline36/Pipeline36.tla", .{ .tier_mode = .auto });
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try expect_counts(&r, 18_605, 4_209, 28);
+    try testing.expect(r.used_bitpack);
+    const spec = "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Toggle) /\\ WF_vars(Win)\n====\n";
+    var lasso = check_text(fairness_spec_head ++ spec, fairness_cfg, .{});
+    defer lasso.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.property, lasso.status);
+    try testing.expect(lasso.used_bitpack);
+    try testing.expect(std.mem.indexOf(u8, lasso.trace_text.?, "\nBack to state ") != null);
+}
+
+test "pipeline: a function over lo..hi (lo /= 1) is in [lo..hi -> S] on the general tier" {
+    const tla =
+        \\---- MODULE M ----
+        \\EXTENDS Naturals
+        \\VARIABLE f
+        \\Init == f = [i \in 0..4 |-> 5]
+        \\Next == UNCHANGED f
+        \\Inv == /\ f \in [0..4 -> 0..5] /\ f \notin [1..5 -> 0..5] /\ f \notin [0..4 -> 0..4]
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var r = check_text(tla, cfg, .{ .tier_mode = .force_general });
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try expect_counts(&r, 2, 1, 1);
 }

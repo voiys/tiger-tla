@@ -154,6 +154,10 @@ const Failure = struct {
     extra_row: ?[]const ValueId = null,
     extra_act: i32 = -1,
     queue_adjust: u64 = 0,
+    /// TLC's error code for an evaluation error (`types.eval_code_invariant`), or 0
+    eval_code: u16 = 0,
+    /// the evaluation error happened on a state outside the model
+    eval_nested: bool = false,
 };
 
 const Checker = struct {
@@ -633,6 +637,33 @@ const Checker = struct {
         };
     }
 
+    /// TLC's EC 2111 for an invariant whose evaluation failed on state `at.t`: exit 76, or 75
+    /// (with the nested expressions) when the state is outside the model.
+    fn invariant_failure(
+        self: *Checker,
+        err: value.Error,
+        p: Pred,
+        at: Succ,
+        in_model: bool,
+    ) BfsError!Failure {
+        assert(p.node != invalid);
+        assert(at.t.len == self.n);
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const prefix = try std.fmt.allocPrint(
+            self.gpa,
+            "Evaluating invariant {s} failed.\n",
+            .{self.env.name_text(p.name)},
+        );
+        defer self.gpa.free(prefix);
+        var f = try self.eval_failure(err, prefix, at.sid, at.t, at.ai);
+        if (f.status != .runtime_error) return f;
+        f.eval_code = types.eval_code_invariant;
+        f.eval_nested = !in_model;
+        // A successor in the model was stored but is not on the queue yet.
+        f.queue_adjust = @intFromBool(in_model and at.ai >= 0);
+        return f;
+    }
+
     fn initial(self: *Checker) BfsError!?Failure {
         assert(self.parent.items.len == self.level.items.len);
         self.rows.clearRetainingCapacity();
@@ -691,13 +722,10 @@ const Checker = struct {
         if (!unseen) return null;
         var which: usize = 0;
         const bad = self.first_false(env.invariants.items, r, null, &which) catch |err| {
-            return try self.eval_failure(
-                err,
-                "Evaluating an invariant failed.\n",
-                no_parent,
-                r,
-                -1,
-            );
+            const p = env.invariants.items[which];
+            const at: Succ = .{ .sid = no_parent, .lvl = 1, .s = r, .t = r, .ai = -1 };
+            // TLC reports an initial state without the nested expressions (exit 76).
+            return try self.invariant_failure(err, p, at, true);
         };
         if (bad) return try self.violation(.invariant, env.invariants.items[which], id, r, -1, 0);
         const bad_p = self.first_false(env.implied_inits.items, r, null, &which) catch |err| {
@@ -853,13 +881,8 @@ const Checker = struct {
         var which: usize = 0;
         if (unseen) {
             const bad = self.first_false(env.invariants.items, x.t, null, &which) catch |err| {
-                return try self.eval_failure(
-                    err,
-                    "Evaluating an invariant failed.\n",
-                    x.sid,
-                    x.t,
-                    x.ai,
-                );
+                const p = env.invariants.items[which];
+                return try self.invariant_failure(err, p, x, in_model);
             };
             const inv = env.invariants.items;
             if (bad) return try self.violation_at(
@@ -949,6 +972,8 @@ const Checker = struct {
             .init_generated = self.init_generated,
             .init_distinct = self.init_distinct,
             .outdegree = try self.outdegree(),
+            .eval_code = f.eval_code,
+            .eval_nested = f.eval_nested,
         };
         if (f.trace_to != no_parent or f.extra_row != null) r.trace_text = try self.trace_text(f);
         assert(r.distinct == self.count());
@@ -1072,6 +1097,22 @@ pub fn run_general_bfs(
     graph: ?*types.CsrGraph,
 ) BfsError!types.CheckResult {
     assert(@intFromPtr(env) != 0);
+    assert(opts.workers >= 1);
+    return run_general_bfs_with_rows(gpa, env, opts, graph, null);
+}
+
+/// `run_general_bfs`, and with `out_rows` the stored state rows (`var_count` permanent values
+/// per state, state `k` at `k * var_count`; the states of `graph`) are appended to it, so the
+/// temporal check needs no second expansion.
+pub fn run_general_bfs_with_rows(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+    opts: types.CheckOptions,
+    graph: ?*types.CsrGraph,
+    out_rows: ?*std.ArrayList(ValueId),
+) BfsError!types.CheckResult {
+    assert(@intFromPtr(env) != 0);
+    if (out_rows) |rows| assert(rows.items.len == 0);
     var ck = try Checker.init(gpa, env, opts, opts.record_graph or graph != null);
     defer ck.deinit();
     const f = try ck.run();
@@ -1079,6 +1120,11 @@ pub fn run_general_bfs(
     errdefer r.deinit(gpa);
     r.used_bitpack = false;
     if (graph) |g| try ck.build_graph(g);
+    if (out_rows) |rows| {
+        // Stored rows are promoted (permanent), so they outlive the scratch resets below.
+        try rows.appendSlice(gpa, ck.states.items);
+        assert(rows.items.len == @as(usize, ck.count()) * ck.n);
+    }
     if (env.frozen and env.drivers.items.len == 0) env.reset_scratch();
     assert(r.generated >= r.distinct or r.status != .ok);
     return r;
