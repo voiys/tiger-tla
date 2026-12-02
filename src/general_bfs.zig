@@ -19,6 +19,7 @@ const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
 const general_ir = @import("general_ir.zig");
+const por = @import("por.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -377,6 +378,8 @@ const Failure = struct {
     /// Pre-formatted trace from an on-the-fly safety temporal monitor or periodic liveness check.
     custom_trace: ?[]const u8 = null,
     periodic_result: ?types.CheckResult = null,
+    /// Violated invariant index for Mode B unreduced trace verification.
+    violated_inv_idx: u32 = invalid,
 };
 
 const PermMap = std.AutoHashMapUnmanaged(u32, u32);
@@ -1796,6 +1799,7 @@ const PendingParent = struct {
     gen_count: u32,
     succ_start: u32,
     succ_len: u32,
+    por_ample: bool = false,
 };
 
 const ChunkMeta = struct {
@@ -1812,6 +1816,8 @@ const GeneralWorker = struct {
     vm: general_ir.VmExec = .{},
     rows: std.ArrayList(ValueId) = .empty,
     acts: std.ArrayList(u32) = .empty,
+    por_ords: std.ArrayList(u32) = .empty,
+    por_keys: std.ArrayList(Checker.StateKey) = .empty,
     perms: []const PermMap = &.{},
     direct_sym: DirectSym = .{},
     perm_memo: value.EpochMap(u64, ValueId) = .empty,
@@ -1861,10 +1867,11 @@ const GeneralWorker = struct {
         self.kept_arena.deinit(gpa);
         self.direct_sym.deinit(gpa);
         inline for (.{
-            &self.rows,           &self.acts,        &self.perm_memo,   &self.perm_work,
-            &self.perm_keys,      &self.perm_values, &self.perm_order,  &self.perm_best,
-            &self.perm_candidate, &self.staged_rows, &self.parents,     &self.succs,
-            &self.stage_work,     &self.stage_kids,  &self.stage_remap,
+            &self.rows,        &self.acts,      &self.por_ords,       &self.por_keys,
+            &self.perm_memo,   &self.perm_work, &self.perm_keys,      &self.perm_values,
+            &self.perm_order,  &self.perm_best, &self.perm_candidate, &self.staged_rows,
+            &self.parents,     &self.succs,     &self.stage_work,     &self.stage_kids,
+            &self.stage_remap,
         }) |list| list.deinit(gpa);
         self.env_storage.deinit_worker();
         self.initialized = false;
@@ -1877,6 +1884,8 @@ const GeneralWorker = struct {
         self.staged_rows.clearRetainingCapacity();
         self.parents.clearRetainingCapacity();
         self.succs.clearRetainingCapacity();
+        self.por_ords.clearRetainingCapacity();
+        self.por_keys.clearRetainingCapacity();
         self.stage_work.clearRetainingCapacity();
         self.stage_kids.clearRetainingCapacity();
         self.stage_remap.clear();
@@ -2355,41 +2364,60 @@ const GeneralWorker = struct {
         return false;
     }
 
+    fn expand_one_action(
+        self: *GeneralWorker,
+        ai: u32,
+        cur: []const ValueId,
+        record_ords: bool,
+    ) value.Error!void {
+        assert(cur.len == self.n);
+        assert(ai < self.env.actions.items.len);
+        const env = self.env;
+        const cm = &env.compiled;
+        const ca = cm.actions[ai];
+        const before = self.acts.items.len;
+        if (ca.index_var != general_ir.invalid_u16) {
+            if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return;
+        }
+        var handled = false;
+        if (ca.fast_body_entry != general_ir.invalid_pc) {
+            const ar = try self.vm.exec_action(
+                cm,
+                ca.fast_body_entry,
+                &env.pool,
+                &env.ctx,
+                cur,
+                self.n,
+                &self.rows,
+                &self.acts,
+                ai,
+            );
+            handled = ar == .done;
+        } else if (ca.guard_entry != general_ir.invalid_pc) {
+            const gr = try self.vm.eval_bool(
+                cm,
+                ca.guard_entry,
+                &env.pool,
+                &env.ctx,
+                cur,
+                null,
+            );
+            if (gr == .ok and !gr.ok) return;
+        }
+        if (!handled) try env.eval_next_one(ai, cur, &self.rows, &self.acts);
+        if (record_ords) {
+            const added = self.acts.items.len - before;
+            try self.por_ords.ensureUnusedCapacity(self.gpa, added);
+            for (0..added) |ord| self.por_ords.appendAssumeCapacity(@intCast(ord));
+        }
+    }
+
     fn expand_actions(self: *GeneralWorker, cur: []const ValueId) value.Error!void {
         assert(cur.len == self.n);
         const env = self.env;
-        const cm = &env.compiled;
-        assert(cm.actions.len == env.actions.items.len);
+        assert(env.compiled.actions.len == env.actions.items.len);
         for (env.actions.items, 0..) |_, ai| {
-            const ca = cm.actions[ai];
-            if (ca.index_var != general_ir.invalid_u16) {
-                if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) continue;
-            }
-            if (ca.fast_body_entry != general_ir.invalid_pc) {
-                const ar = try self.vm.exec_action(
-                    cm,
-                    ca.fast_body_entry,
-                    &env.pool,
-                    &env.ctx,
-                    cur,
-                    self.n,
-                    &self.rows,
-                    &self.acts,
-                    @intCast(ai),
-                );
-                if (ar == .done) continue;
-            } else if (ca.guard_entry != general_ir.invalid_pc) {
-                const gr = try self.vm.eval_bool(
-                    cm,
-                    ca.guard_entry,
-                    &env.pool,
-                    &env.ctx,
-                    cur,
-                    null,
-                );
-                if (gr == .ok and !gr.ok) continue;
-            }
-            try env.eval_next_one(@intCast(ai), cur, &self.rows, &self.acts);
+            try self.expand_one_action(@intCast(ai), cur, false);
         }
     }
 
@@ -2499,6 +2527,112 @@ const GeneralWorker = struct {
         return null;
     }
 
+    const WorkerPorAttempt = enum(u8) { empty_or_c3_fail, committed, failed_parent };
+
+    fn try_worker_por_component(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        sid: u32,
+        cur: []const ValueId,
+        comp_idx: u16,
+    ) value.Error!WorkerPorAttempt {
+        assert(cur.len == self.n);
+        assert(ck.por_plan.active());
+        self.rows.clearRetainingCapacity();
+        self.acts.clearRetainingCapacity();
+        self.por_ords.clearRetainingCapacity();
+        self.por_keys.clearRetainingCapacity();
+        for (ck.por_plan.component_actions(comp_idx)) |ai| {
+            self.expand_one_action(ai, cur, true) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return .failed_parent,
+            };
+        }
+        if (self.acts.items.len == 0) return .empty_or_c3_fail;
+        const n = self.n;
+        var k: usize = 0;
+        while (k < self.acts.items.len) : (k += 1) {
+            const t = self.rows.items[k * n .. (k + 1) * n];
+            const ai: i32 = @intCast(self.acts.items[k]);
+            const key = self.fingerprint_succ(ck, sid, cur, t, ai) catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else .failed_parent;
+            };
+            const hit = self.probe_frozen(ck, t, key) catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else .failed_parent;
+            };
+            if (hit != null) return .empty_or_c3_fail;
+            try self.por_keys.append(self.gpa, key);
+        }
+        const succ_start: u32 = @intCast(self.succs.items.len);
+        k = 0;
+        while (k < self.acts.items.len) : (k += 1) {
+            const t = self.rows.items[k * n .. (k + 1) * n];
+            const ai: i32 = @intCast(self.acts.items[k]);
+            if (!try self.check_succ_preds(cur, t, ai, true)) return .failed_parent;
+            const ok = try self.stage_pending_succ(
+                ck,
+                t,
+                ai,
+                self.por_ords.items[k],
+                no_parent,
+                self.por_keys.items[k],
+            );
+            if (!ok) return .failed_parent;
+        }
+        try self.parents.append(self.gpa, .{
+            .sid = sid,
+            .gen_count = @intCast(self.acts.items.len),
+            .succ_start = succ_start,
+            .succ_len = @as(u32, @intCast(self.succs.items.len)) - succ_start,
+            .por_ample = true,
+        });
+        return .committed;
+    }
+
+    fn process_parent_por(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        sid: u32,
+        cur: []const ValueId,
+        deadlock: bool,
+    ) value.Error!bool {
+        assert(cur.len == self.n);
+        assert(ck.por_plan.active());
+        for (ck.por_plan.ample_order) |comp_idx| {
+            switch (try self.try_worker_por_component(ck, sid, cur, comp_idx)) {
+                .empty_or_c3_fail => {},
+                .committed => return true,
+                .failed_parent => return false,
+            }
+        }
+        self.rows.clearRetainingCapacity();
+        self.acts.clearRetainingCapacity();
+        self.por_ords.clearRetainingCapacity();
+        for (self.env.actions.items, 0..) |_, ai| {
+            self.expand_one_action(@intCast(ai), cur, true) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return false,
+            };
+        }
+        if (self.acts.items.len == 0 and deadlock) return false;
+        const succ_start: u32 = @intCast(self.succs.items.len);
+        const n = self.n;
+        var k: usize = 0;
+        while (k < self.acts.items.len) : (k += 1) {
+            const t = self.rows.items[k * n .. (k + 1) * n];
+            const ai: i32 = @intCast(self.acts.items[k]);
+            if (!try self.process_succ(ck, sid, cur, t, ai, self.por_ords.items[k])) return false;
+        }
+        try self.parents.append(self.gpa, .{
+            .sid = sid,
+            .gen_count = @intCast(self.acts.items.len),
+            .succ_start = succ_start,
+            .succ_len = @as(u32, @intCast(self.succs.items.len)) - succ_start,
+            .por_ample = false,
+        });
+        return true;
+    }
+
     fn process_parent(
         self: *GeneralWorker,
         ck: *const Checker,
@@ -2512,9 +2646,10 @@ const GeneralWorker = struct {
             self.stage_remap.clear();
             self.env.reset_scratch();
         }
+        const cur = ck.row(sid);
+        if (ck.por_plan.active()) return self.process_parent_por(ck, sid, cur, deadlock);
         self.rows.clearRetainingCapacity();
         self.acts.clearRetainingCapacity();
-        const cur = ck.row(sid);
         self.expand_actions(cur) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return false,
@@ -2814,6 +2949,7 @@ const Checker = struct {
     level: std.ArrayList(u32),
     act: std.ArrayList(i32),
     step: std.ArrayList(u32),
+    step_act: std.ArrayList(u16) = .empty,
     frontier: ?Frontier,
     inits: std.ArrayList(u32),
     fps: FpSet128,
@@ -2853,6 +2989,10 @@ const Checker = struct {
     worker_pool: ?*GeneralWorkerPool = null,
     parallel_disabled: bool = false,
     parallel_min_frontier: u32 = parallel_frontier_min_default,
+    por_plan: por.PorPlan = .empty,
+    por_ample_commits: u64 = 0,
+    por_ords: std.ArrayList(u32) = .empty,
+    por_keys: std.ArrayList(StateKey) = .empty,
 
     fn init(
         gpa: std.mem.Allocator,
@@ -2870,8 +3010,11 @@ const Checker = struct {
             try possible_hits.resize(gpa, env.possible.items.len);
             @memset(possible_hits.items, 0);
         }
+        var por_plan: por.PorPlan = .empty;
+        if (opts.por) por_plan = try por.PorPlan.build(gpa, env, opts);
+        errdefer por_plan.deinit(gpa);
         const exact = record or opts.exact_keys;
-        const save_ids = exact or hooks != null;
+        const save_ids = exact or hooks != null or por_plan.active();
         const retain_rows = keep_rows or exact or hooks != null or needs_retained_trace(env);
         return .{
             .gpa = gpa,
@@ -2904,6 +3047,7 @@ const Checker = struct {
             .acts = .empty,
             .possible_hits = possible_hits,
             .hooks = hooks,
+            .por_plan = por_plan,
         };
     }
 
@@ -2913,13 +3057,15 @@ const Checker = struct {
         const gpa = self.gpa;
         if (self.worker_pool) |pool| pool.deinit();
         if (self.frontier) |*front| front.deinit(self.env, gpa);
+        self.por_plan.deinit(gpa);
         inline for (.{
-            &self.states,     &self.parent,         &self.level,       &self.act,
-            &self.inits,      &self.outdeg,         &self.edge_from,   &self.edge_to,
-            &self.edge_act,   &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
-            &self.perm_work,  &self.perm_keys,      &self.perm_values, &self.perm_order,
-            &self.perm_best,  &self.perm_candidate, &self.step,        &self.possible_hits,
-            &self.state_perm, &self.state_accs,     &self.view_keys,   &self.canon_keys,
+            &self.states,        &self.parent,         &self.level,       &self.act,
+            &self.inits,         &self.outdeg,         &self.edge_from,   &self.edge_to,
+            &self.edge_act,      &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
+            &self.perm_work,     &self.perm_keys,      &self.perm_values, &self.perm_order,
+            &self.perm_best,     &self.perm_candidate, &self.step,        &self.step_act,
+            &self.possible_hits, &self.state_perm,     &self.state_accs,  &self.view_keys,
+            &self.canon_keys,    &self.por_ords,       &self.por_keys,
         }) |list| list.deinit(gpa);
         self.direct_sym.deinit(gpa);
         self.rows.deinit(self.env.gpa);
@@ -2933,6 +3079,9 @@ const Checker = struct {
         assert(self.parent.items.len <= no_parent);
         assert(self.level.items.len == self.act.items.len);
         if (self.frontier != null) {
+            if (self.por_plan.active() and self.step_act.items.len != self.step.items.len) {
+                return false;
+            }
             return self.step.items.len + self.init_distinct == self.parent.items.len;
         }
         return self.level.items.len == self.parent.items.len and
@@ -3891,10 +4040,12 @@ const Checker = struct {
                 self.init_distinct += 1;
             } else {
                 try self.step.ensureUnusedCapacity(self.gpa, 1);
+                if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
                 if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
                 try front.store_row(self.env, self.env.gpa, self.gpa, r);
                 if (save_acc) front.next_accs.appendAssumeCapacity(key.acc);
                 self.step.appendAssumeCapacity(ordinal);
+                if (self.por_plan.active()) self.step_act.appendAssumeCapacity(@intCast(act));
             }
         } else {
             try self.level.ensureUnusedCapacity(self.gpa, 1);
@@ -3972,7 +4123,7 @@ const Checker = struct {
             const sid = self.head;
             self.head += 1;
             self.sync_stats(lvl);
-            if (try self.expand(sid, lvl)) |f| return f;
+            if (try self.expand(sid, lvl, level_end)) |f| return f;
             if (self.acts.items.len == 0 and deadlock) {
                 return .{
                     .status = .deadlock,
@@ -4091,7 +4242,7 @@ const Checker = struct {
             assert(self.head == fail_sid);
             self.head += 1;
             self.sync_stats(lvl);
-            if (try self.expand(fail_sid, lvl)) |f| return f;
+            if (try self.expand(fail_sid, lvl, level_end)) |f| return f;
             if (self.acts.items.len == 0 and deadlock) {
                 return .{
                     .status = .deadlock,
@@ -4135,6 +4286,7 @@ const Checker = struct {
                 assert(pp.sid == self.head);
                 self.head += 1;
                 self.generated += pp.gen_count;
+                if (pp.por_ample) self.por_ample_commits += 1;
                 var fresh: u32 = 0;
                 const ss = w.succs.items[pp.succ_start..][0..pp.succ_len];
                 for (ss) |ps| try self.commit_one_succ(w, pp.sid, ps, lvl, &fresh);
@@ -4218,6 +4370,7 @@ const Checker = struct {
         if (self.exact_keys_active()) try self.store_exact_key_from_worker(w, ps);
         if (self.frontier) |*front| {
             try self.step.ensureUnusedCapacity(self.gpa, 1);
+            if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
             if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
             front.store_row(w.env, self.env.gpa, self.gpa, cand) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -4225,6 +4378,7 @@ const Checker = struct {
             };
             if (save_acc) front.next_accs.appendAssumeCapacity(ps.acc);
             self.step.appendAssumeCapacity(ps.ordinal);
+            if (self.por_plan.active()) self.step_act.appendAssumeCapacity(@intCast(ps.ai));
         } else {
             try self.level.ensureUnusedCapacity(self.gpa, 1);
             try self.act.ensureUnusedCapacity(self.gpa, 1);
@@ -4640,6 +4794,7 @@ const Checker = struct {
         if (bad and !self.opts.continue_on_error) {
             var f = try self.violation(.invariant, env.invariants.items[which], id, r, -1, 0);
             f.initial_violation = true;
+            f.violated_inv_idx = @intCast(which);
             return f;
         }
         const bad_p = self.first_false(env.implied_inits.items, r, null, &which) catch |err| {
@@ -4750,8 +4905,10 @@ const Checker = struct {
     }
 
     /// Generates and checks the successors of state `sid` (at level `lvl`).
-    fn expand(self: *Checker, sid: u32, lvl: u32) BfsError!?Failure {
+    fn expand(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?Failure {
         assert(sid < self.count());
+        assert(sid < level_end and level_end <= self.count());
+        if (self.por_plan.active()) return self.expand_por(sid, lvl, level_end);
         const n = self.n;
         self.rows.clearRetainingCapacity();
         self.acts.clearRetainingCapacity();
@@ -4778,42 +4935,190 @@ const Checker = struct {
         return null;
     }
 
+    const PorC3Result = union(enum) { pass, fail_c3, failure: Failure };
+
+    fn check_por_c3(
+        self: *Checker,
+        sid: u32,
+        lvl: u32,
+        level_end: u32,
+        cur: []const ValueId,
+    ) BfsError!PorC3Result {
+        assert(self.por_plan.active());
+        assert(self.acts.items.len > 0);
+        const n = self.n;
+        self.por_keys.clearRetainingCapacity();
+        var k: usize = 0;
+        while (k < self.acts.items.len) : (k += 1) {
+            const t = self.rows.items[k * n .. (k + 1) * n];
+            const ai: i32 = @intCast(self.acts.items[k]);
+            const x: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
+            const key = self.fingerprint_succ(x) catch |err| {
+                return .{ .failure = try self.spec_eval_failure(err, "", sid, t, ai) };
+            };
+            const existing = if (self.exact_keys_active())
+                self.find_existing_exact(t, key) catch |err| {
+                    return .{ .failure = try self.spec_eval_failure(err, "", sid, t, ai) };
+                }
+            else
+                self.fps.get(key.fp);
+            if (existing != null and existing.? < level_end) return .fail_c3;
+            try self.por_keys.append(self.gpa, key);
+        }
+        return .pass;
+    }
+
+    fn commit_por_ample(
+        self: *Checker,
+        sid: u32,
+        lvl: u32,
+        level_end: u32,
+        cur: []const ValueId,
+    ) BfsError!?Failure {
+        assert(self.por_plan.active());
+        assert(self.por_keys.items.len == self.acts.items.len);
+        const n = self.n;
+        var fresh: u32 = 0;
+        var k: usize = 0;
+        while (k < self.acts.items.len) : (k += 1) {
+            const t = self.rows.items[k * n .. (k + 1) * n];
+            const ai: i32 = @intCast(self.acts.items[k]);
+            const key = self.por_keys.items[k];
+            self.generated += 1;
+            const existing = if (self.exact_keys_active())
+                self.find_existing_exact(t, key) catch |err| {
+                    return try self.spec_eval_failure(err, "", sid, t, ai);
+                }
+            else
+                try self.fps.put(self.gpa, key.fp, self.count());
+            var unseen = true;
+            var id: u32 = no_parent;
+            if (existing) |eid| {
+                assert(eid >= level_end);
+                unseen = false;
+                id = eid;
+            } else {
+                const ord = self.por_ords.items[k];
+                id = self.store_state(t, sid, lvl + 1, ai, ord, key) catch |err| {
+                    return try self.spec_eval_failure(err, "", sid, t, ai);
+                };
+                if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
+                fresh += 1;
+            }
+            const x: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
+            if (try self.successor_checks(x, id, true, unseen)) |f| return f;
+        }
+        try self.record_outdegree(fresh);
+        assert(self.outdeg_count == self.head);
+        return null;
+    }
+
+    fn expand_por(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?Failure {
+        assert(self.por_plan.active());
+        assert(sid < level_end and level_end <= self.count());
+        const n = self.n;
+        var cur = self.row(sid);
+        if (self.frontier == null) {
+            try self.expand_row.resize(self.gpa, n);
+            @memcpy(self.expand_row.items, cur);
+            cur = self.expand_row.items;
+        }
+        for (self.por_plan.ample_order) |comp_idx| {
+            self.rows.clearRetainingCapacity();
+            self.acts.clearRetainingCapacity();
+            self.por_ords.clearRetainingCapacity();
+            for (self.por_plan.component_actions(comp_idx)) |ai| {
+                self.expand_one_action(ai, cur, true) catch |err| {
+                    return try self.spec_eval_failure(err, "", sid, null, -1);
+                };
+            }
+            if (self.acts.items.len == 0) continue;
+            switch (try self.check_por_c3(sid, lvl, level_end, cur)) {
+                .pass => {
+                    self.por_ample_commits += 1;
+                    return self.commit_por_ample(sid, lvl, level_end, cur);
+                },
+                .fail_c3 => {},
+                .failure => |f| return f,
+            }
+        }
+        self.rows.clearRetainingCapacity();
+        self.acts.clearRetainingCapacity();
+        self.por_ords.clearRetainingCapacity();
+        for (self.env.actions.items, 0..) |_, ai| {
+            self.expand_one_action(@intCast(ai), cur, true) catch |err| {
+                return try self.spec_eval_failure(err, "", sid, null, -1);
+            };
+        }
+        var fresh: u32 = 0;
+        var k: usize = 0;
+        while (k < self.acts.items.len) : (k += 1) {
+            const t = self.rows.items[k * n .. (k + 1) * n];
+            const ai: i32 = @intCast(self.acts.items[k]);
+            self.generated += 1;
+            const x: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
+            if (try self.successor(x, self.por_ords.items[k], &fresh)) |f| return f;
+        }
+        try self.record_outdegree(fresh);
+        assert(self.outdeg_count == self.head);
+        return null;
+    }
+
+    fn expand_one_action(
+        self: *Checker,
+        ai: u32,
+        cur: []const ValueId,
+        record_ords: bool,
+    ) value.Error!void {
+        assert(cur.len == self.n);
+        assert(ai < self.env.actions.items.len);
+        const env = self.env;
+        const cm = &env.compiled;
+        const ca = cm.actions[ai];
+        const before = self.acts.items.len;
+        if (ca.index_var != general_ir.invalid_u16) {
+            if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return;
+        }
+        var handled = false;
+        if (ca.fast_body_entry != general_ir.invalid_pc) {
+            const ar = try self.vm.exec_action(
+                cm,
+                ca.fast_body_entry,
+                &env.pool,
+                &env.ctx,
+                cur,
+                self.n,
+                &self.rows,
+                &self.acts,
+                ai,
+            );
+            handled = ar == .done;
+        } else if (ca.guard_entry != general_ir.invalid_pc) {
+            const gr = try self.vm.eval_bool(
+                cm,
+                ca.guard_entry,
+                &env.pool,
+                &env.ctx,
+                cur,
+                null,
+            );
+            if (gr == .ok and !gr.ok) return;
+        }
+        if (!handled) try env.eval_next_one(ai, cur, &self.rows, &self.acts);
+        if (record_ords) {
+            const added = self.acts.items.len - before;
+            try self.por_ords.ensureUnusedCapacity(self.gpa, added);
+            for (0..added) |ord| self.por_ords.appendAssumeCapacity(@intCast(ord));
+        }
+    }
+
     /// Expands all actions from `cur` using `CompiledModel` fast paths with exact AST fallback.
     fn expand_actions(self: *Checker, cur: []const ValueId) value.Error!void {
         assert(cur.len == self.n);
         const env = self.env;
-        const cm = &env.compiled;
-        assert(cm.actions.len == env.actions.items.len);
+        assert(env.compiled.actions.len == env.actions.items.len);
         for (env.actions.items, 0..) |_, ai| {
-            const ca = cm.actions[ai];
-            if (ca.index_var != general_ir.invalid_u16) {
-                if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) continue;
-            }
-            if (ca.fast_body_entry != general_ir.invalid_pc) {
-                const ar = try self.vm.exec_action(
-                    cm,
-                    ca.fast_body_entry,
-                    &env.pool,
-                    &env.ctx,
-                    cur,
-                    self.n,
-                    &self.rows,
-                    &self.acts,
-                    @intCast(ai),
-                );
-                if (ar == .done) continue;
-            } else if (ca.guard_entry != general_ir.invalid_pc) {
-                const gr = try self.vm.eval_bool(
-                    cm,
-                    ca.guard_entry,
-                    &env.pool,
-                    &env.ctx,
-                    cur,
-                    null,
-                );
-                if (gr == .ok and !gr.ok) continue;
-            }
-            try env.eval_next_one(@intCast(ai), cur, &self.rows, &self.acts);
+            try self.expand_one_action(@intCast(ai), cur, false);
         }
     }
 
@@ -4915,15 +5220,19 @@ const Checker = struct {
                 return try self.invariant_failure(err, p, x, in_model);
             };
             const inv = env.invariants.items;
-            if (bad and !self.opts.continue_on_error) return try self.violation_at(
-                .invariant,
-                inv[which],
-                x.sid,
-                id,
-                x.t,
-                x.ai,
-                in_model,
-            );
+            if (bad and !self.opts.continue_on_error) {
+                var f = try self.violation_at(
+                    .invariant,
+                    inv[which],
+                    x.sid,
+                    id,
+                    x.t,
+                    x.ai,
+                    in_model,
+                );
+                f.violated_inv_idx = @intCast(which);
+                return f;
+            }
         }
         self.sync_stats(x.lvl);
         const bad = self.first_false_compiled(
@@ -5070,6 +5379,20 @@ const Checker = struct {
             .initial_violation = f.initial_violation,
             .safety_temporal = f.safety_temporal,
             .trace_text = f.custom_trace,
+            .por_active = self.por_plan.active(),
+            .por_fallback_reason = if (!self.por_plan.active() and self.opts.por)
+                self.por_plan.fallback_reason
+            else
+                null,
+            .por_components = if (self.por_plan.active())
+                @intCast(self.por_plan.components.len)
+            else
+                0,
+            .por_invisible = if (self.por_plan.active())
+                @intCast(self.por_plan.ample_order.len)
+            else
+                0,
+            .por_ample_commits = self.por_ample_commits,
         };
         errdefer r.deinit(self.gpa);
         if (r.trace_text == null and (f.trace_to != no_parent or f.extra_row != null)) {
@@ -5091,8 +5414,11 @@ const Checker = struct {
         const total = ids.items.len + @intFromBool(f.extra_row != null);
         assert(ids.items.len <= self.depth);
         if (self.frontier != null and ids.items.len > 0) {
-            try self.trace_replay(&out, ids.items, f.extra_row);
+            try self.trace_replay(&out, ids.items, f);
         } else {
+            if (self.por_plan.active() and (f.status == .invariant or f.status == .deadlock)) {
+                try self.verify_retained_por_trace(ids.items, f);
+            }
             for (ids.items, 0..) |sid, k| {
                 const next_row: ?[]const ValueId = if (k + 1 < ids.items.len)
                     self.row(ids.items[k + 1])
@@ -5106,21 +5432,58 @@ const Checker = struct {
         return out.toOwnedSlice(self.gpa);
     }
 
+    fn verify_retained_por_trace(self: *Checker, ids: []const u32, f: Failure) BfsError!void {
+        assert(self.por_plan.active());
+        assert(f.status == .invariant or f.status == .deadlock);
+        var path: std.ArrayList(ValueId) = .empty;
+        defer path.deinit(self.gpa);
+        const total = ids.len + @intFromBool(f.extra_row != null);
+        try path.ensureTotalCapacity(self.gpa, total * self.n);
+        for (ids) |sid| path.appendSliceAssumeCapacity(self.row(sid));
+        if (f.extra_row) |extra| {
+            for (extra) |v| {
+                const pv = self.env.pool.promote(v) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => unreachable,
+                };
+                path.appendAssumeCapacity(pv);
+            }
+        }
+        try por.verify_counterexample_trace(self.env, path.items, f.status, f.violated_inv_idx);
+    }
+
     fn trace_replay(
         self: *Checker,
         out: *std.ArrayList(u8),
         ids: []const u32,
-        extra: ?[]const ValueId,
+        f: Failure,
     ) BfsError!void {
         assert(ids[0] < self.init_distinct);
         assert(self.frontier != null);
         const env = self.env;
+        const extra = f.extra_row;
         const start = @as(usize, ids[0]) * self.n;
         var path: std.ArrayList(ValueId) = .empty;
         defer path.deinit(self.gpa);
-        const total_vals = std.math.mul(usize, ids.len, self.n) catch return error.OutOfMemory;
+        const extra_cnt: usize = @intFromBool(extra != null);
+        const total_vals = std.math.mul(usize, ids.len + extra_cnt, self.n) catch
+            return error.OutOfMemory;
         try path.ensureTotalCapacity(self.gpa, total_vals);
         path.appendSliceAssumeCapacity(self.states.items[start..][0..self.n]);
+        var extra_perm: std.ArrayList(ValueId) = .empty;
+        defer extra_perm.deinit(self.gpa);
+        const want_verify = self.por_plan.active() and
+            (f.status == .invariant or f.status == .deadlock);
+        if (want_verify and extra != null) {
+            try extra_perm.ensureTotalCapacity(self.gpa, self.n);
+            for (extra.?) |v| {
+                const pv = env.pool.promote(v) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => unreachable,
+                };
+                extra_perm.appendAssumeCapacity(pv);
+            }
+        }
         var actions: std.ArrayList(i32) = .empty;
         defer actions.deinit(self.gpa);
         try actions.ensureTotalCapacity(self.gpa, ids.len);
@@ -5146,6 +5509,10 @@ const Checker = struct {
             const next = if (k + 1 < ids.len) path.items[(k + 1) * self.n ..][0..self.n] else extra;
             try self.trace_state(out, k + 1, action, cur, next);
         }
+        if (want_verify) {
+            path.appendSliceAssumeCapacity(extra_perm.items);
+            try por.verify_counterexample_trace(env, path.items, f.status, f.violated_inv_idx);
+        }
     }
 
     fn trace_replay_steps(
@@ -5165,11 +5532,20 @@ const Checker = struct {
             const cur = path.items[k * self.n ..][0..self.n];
             rows.clearRetainingCapacity();
             acts.clearRetainingCapacity();
-            env.eval_next(cur, &rows, &acts) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => @panic("Next failed while replaying a counterexample"),
-            };
-            const ordinal = self.step.items[@intCast(sid - self.init_distinct)];
+            const slot: usize = @intCast(sid - self.init_distinct);
+            if (self.por_plan.active()) {
+                const ai: u32 = self.step_act.items[slot];
+                env.eval_next_one(ai, cur, &rows, &acts) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => @panic("Next failed while replaying a counterexample"),
+                };
+            } else {
+                env.eval_next(cur, &rows, &acts) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => @panic("Next failed while replaying a counterexample"),
+                };
+            }
+            const ordinal = self.step.items[slot];
             if (ordinal >= acts.items.len) @panic("Missing successor while replaying a trace");
             const next = rows.items[@as(usize, ordinal) * self.n ..][0..self.n];
             for (next) |v| path.appendAssumeCapacity(env.pool.promote(v) catch |err| switch (err) {

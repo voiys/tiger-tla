@@ -94,6 +94,7 @@ pub const CheckOptions = struct {
     echo_prints: bool = false,
     exact_keys: bool = false,
     force_zero_fp: bool = false,
+    por: bool = false,
 };
 
 pub const OutdegreeStats = struct {
@@ -132,6 +133,15 @@ pub const CheckResult = struct {
     initial_violation: bool = false,
     /// Violation was a safety-type temporal property (exits 12 with finite trace).
     safety_temporal: bool = false,
+    /// True when opt-in Mode B (`--por`) partial-order reduction was active during search.
+    por_active: bool = false,
+    /// Static reason Mode B (`--por`) fell back to Mode A, or null when not declined.
+    por_fallback_reason: ?[]const u8 = null,
+    /// Number of connected components and invisible ample components in Mode B.
+    por_components: u16 = 0,
+    por_invisible: u16 = 0,
+    /// Count of states where Mode B committed a proper ample subset instead of full Next.
+    por_ample_commits: u64 = 0,
 
     /// The process exit code: TLC exits 75 for an evaluation error with a call stack or during
     /// spec/init/next/property eval and 76 for a direct invariant eval error.

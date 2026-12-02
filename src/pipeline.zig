@@ -23,6 +23,7 @@ const module_loader = @import("module_loader.zig");
 const lexer = @import("lexer.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
+const por = @import("por.zig");
 const general_bfs = @import("general_bfs.zig");
 const bitpack_infer = @import("bitpack_infer.zig");
 const liveness = @import("liveness.zig");
@@ -667,11 +668,16 @@ const Run = struct {
         switch (run.opts.tier_mode) {
             .force_general => return .{ .result = try run.general() },
             .auto => {
+                if (run.opts.por) return .{ .result = try run.search_auto_por() };
                 if (try BitpackTier.run(run)) |r| return .{ .result = r };
                 return .{ .result = try run.general() };
             },
             .force_bitpack => {
-                if (try BitpackTier.run(run)) |r| return .{ .result = r };
+                if (try BitpackTier.run(run)) |r| {
+                    var res = r;
+                    if (run.opts.por) res.por_fallback_reason = "bitpack tier forced";
+                    return .{ .result = res };
+                }
                 return .{ .result = try failure(
                     run.gpa,
                     .runtime_error,
@@ -681,6 +687,21 @@ const Run = struct {
             },
             .compare_tiers => return run.compare(),
         }
+    }
+
+    fn search_auto_por(run: Run) OomError!types.CheckResult {
+        assert(run.opts.por);
+        assert(run.opts.tier_mode == .auto);
+        var plan = try por.PorPlan.build(run.gpa, run.env, run.opts);
+        const eligible = plan.active();
+        const reason = plan.fallback_reason;
+        plan.deinit(run.gpa);
+        if (eligible) return run.general();
+        var fallback_run = run;
+        fallback_run.opts.por = false;
+        var res = (try BitpackTier.run(fallback_run)) orelse try fallback_run.general();
+        res.por_fallback_reason = reason;
+        return res;
     }
 
     /// The general tier: pre-BFS temporal lowering, safety search (+ on-the-fly monitors &
@@ -834,7 +855,9 @@ const Run = struct {
         defer graph.deinit(run.gpa);
         var rows: std.ArrayList(ValueId) = .empty;
         defer rows.deinit(run.gpa);
-        var r = try run.general_search(&graph, &rows);
+        var gen_run = run;
+        gen_run.opts.por = false;
+        var r = try gen_run.general_search(&graph, &rows);
         errdefer r.deinit(run.gpa);
         var packed_run = run;
         packed_run.opts.record_graph = false;

@@ -71,6 +71,7 @@ pub const CliOptions = struct {
     max_set_size: u64 = 0,
     apply_view: bool = false,
     exact_keys: bool = false,
+    por: bool = false,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -98,6 +99,7 @@ pub const CliOptions = struct {
             .no_warning = self.no_warning,
             .echo_prints = !self.json and !self.terse,
             .exact_keys = self.exact_keys,
+            .por = self.por,
         };
     }
 };
@@ -135,6 +137,8 @@ const usage =
     \\  -fp N, -fpmem N, -fpbits N, -checkpoint N, -coverage N, -lncheck S
     \\                        accepted for TLC compatibility (no effect on the result)
     \\  --tier auto|general|bitpack|compare   state-storage tier (default: auto)
+    \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
+    \\  --exact-keys          verify full state equality on fingerprint hits
     \\  --help, -help, -h     show this help
     \\  -version              show the version
     \\
@@ -249,6 +253,8 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.apply_view = true;
     } else if (std.mem.eql(u8, arg, "--exact-keys")) {
         opts.exact_keys = true;
+    } else if (std.mem.eql(u8, arg, "--por")) {
+        opts.por = true;
     } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
         opts.help = true;
     } else if (is_one_of(arg, &.{ "-version", "--version" })) {
@@ -713,6 +719,26 @@ fn write_summary(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Err
     );
 }
 
+fn write_por_notice(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
+    assert(res.por_active or res.por_fallback_reason == null or res.por_fallback_reason.?.len > 0);
+    assert(res.por_invisible <= res.por_components);
+    if (res.por_active) {
+        try rep.msg(
+            2269,
+            Reporter.cls_none,
+            "Mode B (--por): active ({d} components, {d} invisible, {d} ample commits).",
+            .{ res.por_components, res.por_invisible, res.por_ample_commits },
+        );
+    } else if (res.por_fallback_reason) |why| {
+        try rep.msg(
+            2269,
+            Reporter.cls_none,
+            "Mode B (--por): falling back to Mode A ({s}).",
+            .{why},
+        );
+    }
+}
+
 fn write_trace(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
     assert(res.status != .ok);
     const trace = res.trace_text orelse return;
@@ -909,6 +935,16 @@ pub fn write_json(w: *std.Io.Writer, res: *const types.CheckResult) std.Io.Write
         });
     }
     if (res.loop_to) |l| try w.print(",\"loop_to\":{d},\"loopTo\":{d}", .{ l, l });
+    if (res.por_active) {
+        try w.print(
+            ",\"por_active\":true,\"por_components\":{d},\"por_invisible\":{d}," ++
+                "\"por_ample_commits\":{d}",
+            .{ res.por_components, res.por_invisible, res.por_ample_commits },
+        );
+    } else if (res.por_fallback_reason) |why| {
+        try w.writeAll(",\"por_active\":false,\"por_fallback\":");
+        try write_json_string(w, why);
+    }
     try w.writeAll("}\n");
 }
 
@@ -1222,6 +1258,7 @@ fn run_check(
         return result.exit_code();
     }
     const ts = now_timestamp(env.io, &ts_buf);
+    if (opts.por and !opts.terse) try write_por_notice(rep, &result);
     try write_report(rep, &result, ts);
     try rep.begin(2186, Reporter.cls_none);
     try rep.w.writeAll("Finished in ");
@@ -1305,6 +1342,11 @@ test "cli: -workers auto, -deadlock, -json, -tool, -terse, -nowarning and --tier
     try testing.expect(opts.tool);
     try testing.expect(opts.no_warning);
     try testing.expectEqual(types.TierMode.force_bitpack, opts.tier_mode);
+    const por_opts = try parse_ok(&.{ "--por", "--exact-keys", "Spec" });
+    try testing.expect(por_opts.por);
+    try testing.expect(por_opts.exact_keys);
+    try testing.expect(por_opts.check_options().por);
+    try testing.expect(por_opts.check_options().exact_keys);
     const check = opts.check_options();
     try testing.expect(check.auto_workers);
     try testing.expect(!check.check_deadlock);
