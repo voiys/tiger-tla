@@ -5,16 +5,18 @@
 //! are checked on every initial state and on every new successor in generation order, and a
 //! violation reports the shortest trace (BFS parents) up to the offending state.
 //!
-//! Stored states are rows of permanent values; everything built while one state is expanded
-//! lives in the scratch arena and is dropped before the next one. The search runs on one worker:
+//! Safety searches retain two levels of state values and replay the recorded shortest path.
+//! Graph searches keep permanent rows for liveness. The search runs on one worker:
 //! the evaluator and the value arenas are single-threaded, so `CheckOptions.workers` is accepted
 //! but the search does not split across threads.
 const std = @import("std");
+const ast = @import("ast.zig");
 const assert = std.debug.assert;
 const types = @import("types.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
+const stdlib = @import("stdlib.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -26,7 +28,7 @@ pub const BfsError = error{OutOfMemory};
 
 // ==================================================================== fingerprint set
 
-/// Open-addressing set of 64-bit state fingerprints mapping to state ids (0 marks an empty slot).
+/// Open-addressing fingerprint set, with state IDs when recording graph edges.
 pub const FpSet = struct {
     keys: []u64,
     ids: []u32,
@@ -38,9 +40,17 @@ pub const FpSet = struct {
     pub fn init(gpa: std.mem.Allocator, cap: u64) BfsError!FpSet {
         assert(std.math.isPowerOfTwo(cap));
         assert(cap >= 16);
-        const keys = try gpa.alloc(u64, @intCast(cap));
+        return init_mode(gpa, cap, true);
+    }
+
+    fn init_mode(gpa: std.mem.Allocator, cap: u64, save_ids: bool) BfsError!FpSet {
+        assert(std.math.isPowerOfTwo(cap));
+        assert(cap >= 16);
+        if (cap > std.math.maxInt(usize) / @sizeOf(u64)) return error.OutOfMemory;
+        const len: usize = @intCast(cap);
+        const keys = try gpa.alloc(u64, len);
         errdefer gpa.free(keys);
-        const ids = try gpa.alloc(u32, @intCast(cap));
+        const ids = try gpa.alloc(u32, if (save_ids) len else 0);
         @memset(keys, 0);
         @memset(ids, 0);
         return .{ .keys = keys, .ids = ids, .size = 0, .mask = cap - 1 };
@@ -48,7 +58,7 @@ pub const FpSet = struct {
 
     pub fn deinit(self: *FpSet, gpa: std.mem.Allocator) void {
         assert(self.size <= self.mask);
-        assert(self.keys.len == self.ids.len);
+        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
         gpa.free(self.keys);
         gpa.free(self.ids);
         self.* = undefined;
@@ -62,7 +72,7 @@ pub const FpSet = struct {
     }
 
     pub fn get(self: *const FpSet, fp0: u64) ?u32 {
-        assert(self.keys.len == self.ids.len);
+        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
         assert(self.size <= self.mask);
         const fp = norm(fp0);
         var i = fp & self.mask;
@@ -70,44 +80,47 @@ pub const FpSet = struct {
         while (probes <= self.mask) : (probes += 1) {
             const k = self.keys[@intCast(i)];
             if (k == 0) return null;
-            if (k == fp) return self.ids[@intCast(i)];
+            if (k == fp) return if (self.ids.len == 0) 0 else self.ids[@intCast(i)];
             i = (i + 1) & self.mask;
         }
         unreachable;
     }
 
-    /// The id already stored for `fp`, or null after storing `id`.
+    /// A duplicate returns its stored ID, or zero when IDs are omitted.
     pub fn put(self: *FpSet, gpa: std.mem.Allocator, fp0: u64, id: u32) BfsError!?u32 {
-        assert(self.keys.len == self.ids.len);
+        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
         assert(self.size <= self.mask);
-        if ((@as(u64, self.size) + 1) * 2 >= self.keys.len) try self.grow(gpa);
+        const save_ids = self.ids.len != 0;
+        const max_size = (self.keys.len / 4) * @as(usize, if (save_ids) 2 else 3);
         const fp = norm(fp0);
         var i = fp & self.mask;
-        var probes: u64 = 0;
-        while (probes <= self.mask) : (probes += 1) {
-            const k = self.keys[@intCast(i)];
-            if (k == 0) {
-                self.keys[@intCast(i)] = fp;
-                self.ids[@intCast(i)] = id;
-                self.size += 1;
-                return null;
+        while (self.keys[@intCast(i)] != 0) : (i = (i + 1) & self.mask) {
+            if (self.keys[@intCast(i)] == fp) {
+                return if (save_ids) self.ids[@intCast(i)] else 0;
             }
-            if (k == fp) return self.ids[@intCast(i)];
-            i = (i + 1) & self.mask;
         }
-        unreachable;
+        if (self.size >= max_size) {
+            try self.grow(gpa);
+            i = fp & self.mask;
+            while (self.keys[@intCast(i)] != 0) i = (i + 1) & self.mask;
+        }
+        self.keys[@intCast(i)] = fp;
+        if (save_ids) self.ids[@intCast(i)] = id;
+        self.size += 1;
+        return null;
     }
 
     fn grow(self: *FpSet, gpa: std.mem.Allocator) BfsError!void {
-        assert(self.keys.len == self.ids.len);
+        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
         const cap: u64 = @as(u64, self.keys.len) * 2;
-        var bigger = try FpSet.init(gpa, cap);
-        for (self.keys, self.ids) |k, id| {
+        const save_ids = self.ids.len != 0;
+        var bigger = try init_mode(gpa, cap, save_ids);
+        for (self.keys, 0..) |k, slot| {
             if (k == 0) continue;
             var i = k & bigger.mask;
             while (bigger.keys[@intCast(i)] != 0) i = (i + 1) & bigger.mask;
             bigger.keys[@intCast(i)] = k;
-            bigger.ids[@intCast(i)] = id;
+            if (save_ids) bigger.ids[@intCast(i)] = self.ids[slot];
         }
         bigger.size = self.size;
         self.deinit(gpa);
@@ -139,12 +152,6 @@ fn var_term(i: u32, word: u64) u64 {
     return mix64(word ^ ((@as(u64, i) + 1) *% 0x9E37_79B9_7F4A_7C15));
 }
 
-fn fp_finish(sum: u64) u64 {
-    const salt: u64 = 0x243F_6A88_85A3_08D3;
-    comptime assert(salt != 0);
-    return mix64(sum ^ salt);
-}
-
 // ==================================================================== the checker
 
 const Failure = struct {
@@ -166,6 +173,444 @@ const Failure = struct {
 const PermMap = std.AutoHashMapUnmanaged(u32, u32);
 const sym_group_max: usize = 1 << 16;
 
+const ValueArena = @typeInfo(@FieldType(value.ValuePool, "arenas")).array.child;
+
+const StoredValue = struct {
+    entry: value.Entry,
+    kids: []const ValueId,
+
+    fn from_arena(arena: *const ValueArena, slot: u32) StoredValue {
+        assert(slot < arena.entries.items.len);
+        const entry = arena.entries.items[slot];
+        const start = if (value.ValuePool.has_kids(entry.tag)) entry.a else 0;
+        const end = start + kid_count(entry);
+        assert(end <= arena.ids.items.len);
+        return .{ .entry = entry, .kids = arena.ids.items[start..end] };
+    }
+
+    fn kid_count(entry: value.Entry) u32 {
+        assert(entry.tag != .lazy_fcn and entry.tag != .filter_set);
+        assert(entry.n <= std.math.maxInt(u32) / 2);
+        return switch (entry.tag) {
+            .record, .fcn, .rec_set => entry.n * 2,
+            .tuple, .set_enum, .cross, .union_set => entry.n,
+            else => 0,
+        };
+    }
+
+    fn word(self: StoredValue) u64 {
+        assert(self.kids.len == kid_count(self.entry));
+        const e = self.entry;
+        const a = if (value.ValuePool.has_kids(e.tag)) 0 else e.a;
+        const header = [_]u64{ @intFromEnum(e.tag), e.n, a, e.b, @bitCast(e.i) };
+        const seed = std.hash.Wyhash.hash(0, std.mem.asBytes(&header));
+        assert(a == 0 or self.kids.len == 0);
+        return std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(self.kids));
+    }
+
+    fn matches(self: StoredValue, other: StoredValue) bool {
+        assert(self.kids.len == kid_count(self.entry));
+        assert(other.kids.len == kid_count(other.entry));
+        const a = self.entry;
+        const b = other.entry;
+        if (a.tag != b.tag or a.n != b.n or a.b != b.b or a.i != b.i) return false;
+        if (!value.ValuePool.has_kids(a.tag)) return a.a == b.a;
+        return std.mem.eql(ValueId, self.kids, other.kids);
+    }
+};
+
+const LevelValueIndex = struct {
+    arena: *const ValueArena,
+
+    pub fn hash(self: LevelValueIndex, key: u32) u64 {
+        assert(key < self.arena.entries.items.len);
+        assert(self.arena.entries.items.len == self.arena.fps.items.len);
+        return StoredValue.from_arena(self.arena, key).word();
+    }
+
+    pub fn eql(self: LevelValueIndex, a: u32, b: u32) bool {
+        assert(a < self.arena.entries.items.len);
+        assert(b < self.arena.entries.items.len);
+        return a == b;
+    }
+};
+
+const LevelValueLookup = struct {
+    arena: *const ValueArena,
+
+    pub fn hash(self: LevelValueLookup, key: StoredValue) u64 {
+        assert(self.arena.entries.items.len == self.arena.fps.items.len);
+        assert(key.kids.len == StoredValue.kid_count(key.entry));
+        return key.word();
+    }
+
+    pub fn eql(self: LevelValueLookup, key: StoredValue, slot: u32) bool {
+        assert(slot < self.arena.entries.items.len);
+        assert(key.kids.len == StoredValue.kid_count(key.entry));
+        return key.matches(StoredValue.from_arena(self.arena, slot));
+    }
+};
+
+/// The evaluator's scratch arena contains the current level as a prefix, followed by temporary
+/// values for one expansion. The next level has an independent arena with the same ID encoding.
+const Frontier = struct {
+    first: u32 = 0,
+    end: u32 = 0,
+    level: u32 = 1,
+    curr_rows: std.ArrayList(ValueId) = .empty,
+    next_rows: std.ArrayList(ValueId) = .empty,
+    next_level_arena: ValueArena = .{},
+    curr_entries: usize = 0,
+    curr_ids: usize = 0,
+    /// Values whose lazy caches may refer to expansion temporaries after evaluation.
+    shallow: std.ArrayList(struct { slot: u32, deep: bool, prep: bool }) = .empty,
+    remap: std.ArrayList(ValueId) = .empty,
+    work: std.ArrayList(ValueId) = .empty,
+    kids: std.ArrayList(ValueId) = .empty,
+    index: std.HashMapUnmanaged(u32, void, LevelValueIndex, 80) = .empty,
+
+    fn release_arena(arena: *ValueArena, alloc: std.mem.Allocator) void {
+        assert(arena.entries.items.len == arena.fps.items.len);
+        assert(arena.entries.items.len == arena.enums.items.len);
+        arena.entries.deinit(alloc);
+        arena.ids.deinit(alloc);
+        arena.fps.deinit(alloc);
+        arena.enums.deinit(alloc);
+        arena.* = .{};
+    }
+
+    fn deinit(self: *Frontier, env: *ModelEnv, gpa: std.mem.Allocator) void {
+        assert(self.first <= self.end);
+        assert(env.pool.consistent());
+        if (self.curr_entries != 0) release_arena(&env.pool.arenas[1], env.gpa);
+        release_arena(&self.next_level_arena, env.gpa);
+        inline for (.{
+            &self.curr_rows, &self.next_rows, &self.shallow, &self.remap,
+            &self.work,      &self.kids,      &self.index,
+        }) |list| list.deinit(gpa);
+    }
+
+    fn advance(self: *Frontier, env: *ModelEnv, gpa: std.mem.Allocator, end: u32) BfsError!void {
+        assert(self.end <= end);
+        assert(env.drivers.items.len == 0);
+        const curr_level_arena = &env.pool.arenas[1];
+        release_arena(curr_level_arena, env.gpa);
+        std.mem.swap(ValueArena, curr_level_arena, &self.next_level_arena);
+        self.curr_entries = curr_level_arena.entries.items.len;
+        self.curr_ids = curr_level_arena.ids.items.len;
+        self.curr_rows.deinit(gpa);
+        self.curr_rows = self.next_rows;
+        self.next_rows = .empty;
+        self.first = self.end;
+        self.end = end;
+        self.level += 1;
+        self.index.clearRetainingCapacity();
+        self.remap.clearRetainingCapacity();
+        self.shallow.clearRetainingCapacity();
+        for (curr_level_arena.entries.items, 0..) |e, slot| {
+            if (!e.deep or !e.prep) {
+                try self.shallow.append(gpa, .{
+                    .slot = @intCast(slot),
+                    .deep = e.deep,
+                    .prep = e.prep,
+                });
+            }
+        }
+    }
+
+    fn reset_expansion(self: *Frontier, env: *ModelEnv) void {
+        assert(self.curr_entries <= env.pool.scratch_count());
+        assert(self.curr_ids <= env.pool.arenas[1].ids.items.len);
+        // Reset evaluator frames and bindings without resetting the frontier's value IDs.
+        var retained: ValueArena = .{};
+        std.mem.swap(ValueArena, &retained, &env.pool.arenas[1]);
+        env.reset_scratch();
+        std.mem.swap(ValueArena, &retained, &env.pool.arenas[1]);
+        const arena = &env.pool.arenas[1];
+        for (self.shallow.items) |item| {
+            const e = &arena.entries.items[item.slot];
+            assert(!item.deep or arena.enums.items[item.slot] == none);
+            e.deep = item.deep;
+            arena.enums.items[item.slot] = none;
+            e.prep = item.prep;
+        }
+        arena.entries.shrinkRetainingCapacity(self.curr_entries);
+        arena.fps.shrinkRetainingCapacity(self.curr_entries);
+        arena.enums.shrinkRetainingCapacity(self.curr_entries);
+        arena.ids.shrinkRetainingCapacity(self.curr_ids);
+        self.remap.shrinkRetainingCapacity(@min(self.remap.items.len, self.curr_entries));
+    }
+
+    fn store_row(
+        self: *Frontier,
+        env: *ModelEnv,
+        gpa: std.mem.Allocator,
+        row_values: []const ValueId,
+    ) value.Error!void {
+        assert(row_values.len == env.var_count());
+        assert(self.work.items.len == 0);
+        const before = self.next_rows.items.len;
+        errdefer self.next_rows.shrinkRetainingCapacity(before);
+        try self.next_rows.ensureUnusedCapacity(gpa, row_values.len);
+        for (row_values) |id| {
+            self.next_rows.appendAssumeCapacity(try self.copy_value(&env.pool, gpa, id));
+        }
+        assert(self.next_rows.items.len == before + row_values.len);
+    }
+
+    fn source(pool: *value.ValuePool, id: ValueId) value.Error!ValueId {
+        assert(value.ValuePool.is_scratch(id));
+        assert(pool.consistent());
+        const e = pool.get(id);
+        return switch (e.tag) {
+            .lazy_fcn, .filter_set => pool.fail(
+                "Attempted to fingerprint a non-value (operator or lazy function).",
+                .{},
+            ),
+            .cup, .cap, .diff, .union_set => if (e.fin) pool.elems(id) else id,
+            else => id,
+        };
+    }
+
+    fn resolved(self: *const Frontier, id: ValueId) ValueId {
+        assert(id != none);
+        if (!value.ValuePool.is_scratch(id)) return id;
+        const slot = id & ~value.scratch_bit;
+        assert(slot < value.arena_entries_max);
+        return if (slot < self.remap.items.len) self.remap.items[slot] else none;
+    }
+
+    fn copy_value(
+        self: *Frontier,
+        pool: *value.ValuePool,
+        gpa: std.mem.Allocator,
+        root: ValueId,
+    ) value.Error!ValueId {
+        assert(root != none);
+        assert(self.work.items.len == 0);
+        const existing = self.resolved(root);
+        if (existing != none) return existing;
+        try self.work.append(gpa, root);
+        defer self.work.clearRetainingCapacity();
+        while (self.work.getLastOrNull()) |id| {
+            if (self.resolved(id) != none) {
+                _ = self.work.pop();
+                continue;
+            }
+            const src = try source(pool, id);
+            if (value.ValuePool.is_scratch(src) and try self.push_children(pool, gpa, src)) {
+                continue;
+            }
+            const copy = if (value.ValuePool.is_scratch(src))
+                try self.copy_entry(pool, gpa, src)
+            else
+                src;
+            const slot = id & ~value.scratch_bit;
+            if (slot >= self.remap.items.len) {
+                const old = self.remap.items.len;
+                try self.remap.resize(gpa, pool.scratch_count());
+                @memset(self.remap.items[old..], none);
+            }
+            self.remap.items[slot] = copy;
+            _ = self.work.pop();
+        }
+        assert(self.resolved(root) != none);
+        return self.resolved(root);
+    }
+
+    fn push_children(
+        self: *Frontier,
+        pool: *const value.ValuePool,
+        gpa: std.mem.Allocator,
+        src: ValueId,
+    ) BfsError!bool {
+        assert(value.ValuePool.is_scratch(src));
+        const e = pool.get(src);
+        const count = StoredValue.kid_count(e);
+        const first = if (e.tag == .record or e.tag == .rec_set) e.n else 0;
+        assert(first <= count);
+        const before = self.work.items.len;
+        for (first..count) |k| try self.push_child(gpa, pool.kid(src, @intCast(k)));
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset => try self.push_child(gpa, e.a),
+            .fcn_set, .cup, .cap, .diff => {
+                try self.push_child(gpa, e.a);
+                try self.push_child(gpa, e.b);
+            },
+            else => {},
+        }
+        return self.work.items.len != before;
+    }
+
+    fn push_child(self: *Frontier, gpa: std.mem.Allocator, id: ValueId) BfsError!void {
+        assert(id != none);
+        assert(self.work.items.len > 0);
+        if (self.resolved(id) == none) try self.work.append(gpa, id);
+    }
+
+    fn copy_entry(
+        self: *Frontier,
+        pool: *const value.ValuePool,
+        gpa: std.mem.Allocator,
+        src: ValueId,
+    ) value.Error!ValueId {
+        assert(value.ValuePool.is_scratch(src));
+        assert(self.work.items.len > 0);
+        var e = pool.get(src);
+        const count = StoredValue.kid_count(e);
+        const first = if (e.tag == .record or e.tag == .rec_set) e.n else 0;
+        try self.kids.resize(gpa, count);
+        for (self.kids.items, 0..) |*kid, k| {
+            const id = pool.kid(src, @intCast(k));
+            kid.* = if (k < first) id else self.resolved(id);
+            assert(k < first or kid.* != none);
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset => e.a = self.resolved(e.a),
+            .fcn_set, .cup, .cap, .diff => {
+                e.a = self.resolved(e.a);
+                e.b = self.resolved(e.b);
+            },
+            else => {},
+        }
+        switch (e.tag) {
+            .tuple, .record, .fcn, .set_enum => {
+                e.deep = true;
+                for (self.kids.items[first..]) |id| if (value.ValuePool.is_scratch(id)) {
+                    e.deep = e.deep and
+                        self.next_level_arena.entries.items[id & ~value.scratch_bit].deep;
+                } else {
+                    e.deep = e.deep and pool.get(id).deep;
+                };
+                e.prep = true;
+            },
+            .interval,
+            .subset,
+            .seq_set,
+            .k_subset,
+            .fcn_set,
+            .rec_set,
+            .cross,
+            .cup,
+            .cap,
+            .diff,
+            .union_set,
+            => {
+                e.deep = false;
+                e.prep = false;
+            },
+            else => {},
+        }
+        const fp = pool.arenas[1].fps.items[src & ~value.scratch_bit];
+        return self.intern_value(pool.gpa, gpa, .{ .entry = e, .kids = self.kids.items }, fp);
+    }
+
+    fn intern_value(
+        self: *Frontier,
+        alloc: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        item: StoredValue,
+        fp: u64,
+    ) BfsError!ValueId {
+        const arena = &self.next_level_arena;
+        assert(arena.entries.items.len == arena.fps.items.len);
+        assert(arena.entries.items.len == arena.enums.items.len);
+        const lookup: LevelValueLookup = .{ .arena = arena };
+        if (self.index.getKeyAdapted(item, lookup)) |slot| {
+            if (fp != 0) arena.fps.items[slot] = fp;
+            return slot | value.scratch_bit;
+        }
+        const slot: u32 = @intCast(arena.entries.items.len);
+        if (slot >= value.arena_entries_max) return error.OutOfMemory;
+        try arena.entries.ensureUnusedCapacity(alloc, 1);
+        try arena.fps.ensureUnusedCapacity(alloc, 1);
+        try arena.enums.ensureUnusedCapacity(alloc, 1);
+        try arena.ids.ensureUnusedCapacity(alloc, item.kids.len);
+        try self.index.ensureUnusedCapacityContext(gpa, 1, .{ .arena = arena });
+        var e = item.entry;
+        if (value.ValuePool.has_kids(e.tag)) {
+            e.a = @intCast(arena.ids.items.len);
+            arena.ids.appendSliceAssumeCapacity(item.kids);
+        }
+        arena.entries.appendAssumeCapacity(e);
+        arena.fps.appendAssumeCapacity(fp);
+        arena.enums.appendAssumeCapacity(none);
+        self.index.putAssumeCapacityNoClobberContext(slot, {}, .{ .arena = arena });
+        return slot | value.scratch_bit;
+    }
+};
+
+/// Re-executing an effectful transition may change its successors or repeat a side effect.
+fn needs_retained_trace(env: *const ModelEnv) bool {
+    assert(env.frozen);
+    assert(env.root_module < env.store.modules.items.len);
+    const count = comptime blk: {
+        var n: usize = 0;
+        for (stdlib.table) |entry| {
+            if (entry.info.kind == .impure and entry.info.id != .assert_op and
+                entry.info.id != .assert_eq) n += 1;
+        }
+        break :blk n;
+    };
+    comptime assert(count > 0);
+    var blocked: [count]intern.StrId = @splat(invalid);
+    var n_blocked: usize = 0;
+    inline for (stdlib.table) |entry| {
+        if (entry.info.kind == .impure and entry.info.id != .assert_op and
+            entry.info.id != .assert_eq)
+        {
+            if (env.strings.lookup(entry.name)) |id| {
+                blocked[n_blocked] = id;
+                n_blocked += 1;
+            }
+        }
+    }
+    if (n_blocked == 0) return false;
+    const active = blocked[0..n_blocked];
+    for (env.store.nodes.items) |node| {
+        const name = switch (node) {
+            .ident => |n| n.name,
+            .apply => |n| n.op_name,
+            else => continue,
+        };
+        assert(name != invalid);
+        if (std.mem.indexOfScalar(intern.StrId, active, name) != null) return true;
+    }
+    return false;
+}
+
+/// Keep the original expansion's closures alive when its rejected row will be used by ALIAS.
+const ReplayBindings = struct {
+    cells: @FieldType(ModelEnv, "cells") = .empty,
+    scopes: @FieldType(ModelEnv, "scopes") = .empty,
+    lazy_fns: @FieldType(ModelEnv, "lazy_fns") = .empty,
+
+    fn save(self: *ReplayBindings, gpa: std.mem.Allocator, env: *const ModelEnv) BfsError!void {
+        assert(env.frozen);
+        assert(env.frames.items.len == 0);
+        try self.cells.appendSlice(gpa, env.cells.items[env.cells_frozen..]);
+        try self.scopes.appendSlice(gpa, env.scopes.items[env.scopes_frozen..]);
+        try self.lazy_fns.appendSlice(gpa, env.lazy_fns.items[env.lazy_frozen..]);
+    }
+
+    fn restore(self: *const ReplayBindings, env: *ModelEnv) void {
+        assert(env.cells.items.len == env.cells_frozen);
+        assert(env.scopes.items.len == env.scopes_frozen);
+        assert(env.lazy_fns.items.len == env.lazy_frozen);
+        env.cells.appendSliceAssumeCapacity(self.cells.items);
+        env.scopes.appendSliceAssumeCapacity(self.scopes.items);
+        env.lazy_fns.appendSliceAssumeCapacity(self.lazy_fns.items);
+    }
+
+    fn deinit(self: *ReplayBindings, gpa: std.mem.Allocator) void {
+        assert(self.cells.items.len == 0 or self.cells.items[0].name != invalid);
+        assert(self.scopes.items.len == 0 or self.scopes.items[0].root != invalid);
+        self.cells.deinit(gpa);
+        self.scopes.deinit(gpa);
+        self.lazy_fns.deinit(gpa);
+    }
+};
+
 const Checker = struct {
     gpa: std.mem.Allocator,
     env: *ModelEnv,
@@ -175,6 +620,8 @@ const Checker = struct {
     parent: std.ArrayList(u32),
     level: std.ArrayList(u32),
     act: std.ArrayList(i32),
+    step: std.ArrayList(u32),
+    frontier: ?Frontier,
     inits: std.ArrayList(u32),
     fps: FpSet,
     generated: u64,
@@ -183,6 +630,9 @@ const Checker = struct {
     depth: u32,
     head: u32,
     outdeg: std.ArrayList(u32),
+    outdeg_count: u32,
+    outdeg_sum: u64,
+    expand_row: std.ArrayList(ValueId),
     record: bool,
     edge_from: std.ArrayList(u32),
     edge_to: std.ArrayList(u32),
@@ -190,13 +640,20 @@ const Checker = struct {
     perms: std.ArrayList(PermMap),
     rows: std.ArrayList(ValueId),
     acts: std.ArrayList(u32),
-    canon: std.ArrayList(ValueId),
+    perm_memo: std.AutoHashMapUnmanaged(u64, ValueId) = .empty,
+    perm_work: std.ArrayList(ValueId) = .empty,
+    perm_keys: std.ArrayList(ValueId) = .empty,
+    perm_values: std.ArrayList(ValueId) = .empty,
+    perm_order: std.ArrayList(u32) = .empty,
+    perm_best: std.ArrayList(ValueId) = .empty,
+    perm_candidate: std.ArrayList(ValueId) = .empty,
 
     fn init(
         gpa: std.mem.Allocator,
         env: *ModelEnv,
         opts: types.CheckOptions,
         record: bool,
+        keep_rows: bool,
     ) BfsError!Checker {
         assert(env.frozen);
         assert(env.var_count() <= std.math.maxInt(u16));
@@ -209,14 +666,19 @@ const Checker = struct {
             .parent = .empty,
             .level = .empty,
             .act = .empty,
+            .step = .empty,
+            .frontier = if (keep_rows or needs_retained_trace(env)) null else .{},
             .inits = .empty,
-            .fps = try FpSet.init(gpa, 1 << 12),
+            .fps = try FpSet.init_mode(gpa, 1 << 12, record),
             .generated = 0,
             .init_generated = 0,
             .init_distinct = 0,
             .depth = 0,
             .head = 0,
             .outdeg = .empty,
+            .outdeg_count = 0,
+            .outdeg_sum = 0,
+            .expand_row = .empty,
             .record = record,
             .edge_from = .empty,
             .edge_to = .empty,
@@ -224,39 +686,62 @@ const Checker = struct {
             .perms = .empty,
             .rows = .empty,
             .acts = .empty,
-            .canon = .empty,
         };
     }
 
     fn deinit(self: *Checker) void {
-        assert(self.parent.items.len == self.act.items.len);
+        assert(self.metadata_valid());
+        assert(self.head <= self.count());
         const gpa = self.gpa;
-        assert(self.parent.items.len == self.level.items.len);
+        if (self.frontier) |*front| front.deinit(self.env, gpa);
         inline for (.{
-            &self.states, &self.parent,    &self.level,   &self.act,      &self.inits,
-            &self.outdeg, &self.edge_from, &self.edge_to, &self.edge_act, &self.rows,
-            &self.acts,   &self.canon,
+            &self.states,         &self.parent,      &self.level,      &self.act,
+            &self.inits,          &self.outdeg,      &self.edge_from,  &self.edge_to,
+            &self.edge_act,       &self.expand_row,  &self.perm_memo,  &self.perm_work,
+            &self.perm_keys,      &self.perm_values, &self.perm_order, &self.perm_best,
+            &self.perm_candidate, &self.step,
         }) |list| list.deinit(gpa);
+        self.rows.deinit(self.env.gpa);
+        self.acts.deinit(self.env.gpa);
         for (self.perms.items) |*m| m.deinit(gpa);
         self.perms.deinit(gpa);
         self.fps.deinit(gpa);
     }
 
+    fn metadata_valid(self: *const Checker) bool {
+        assert(self.parent.items.len <= no_parent);
+        assert(self.level.items.len == self.act.items.len);
+        if (self.frontier != null) {
+            return self.step.items.len + self.init_distinct == self.parent.items.len;
+        }
+        return self.level.items.len == self.parent.items.len and
+            self.states.items.len == self.parent.items.len * self.n;
+    }
+
     fn count(self: *const Checker) u32 {
-        assert(self.parent.items.len <= std.math.maxInt(u32));
-        assert(self.states.items.len == self.parent.items.len * self.n);
+        assert(self.metadata_valid());
+        assert(self.init_distinct <= self.parent.items.len);
         return @intCast(self.parent.items.len);
     }
 
     fn row(self: *const Checker, id: u32) []const ValueId {
-        assert(self.parent.items.len == self.level.items.len);
         assert(id < self.count());
-        const start = @as(usize, id) * self.n;
-        return self.states.items[start .. start + self.n];
+        var values = self.states.items;
+        var index = id;
+        if (self.frontier) |*front| {
+            assert(id < front.end and id >= front.first);
+            if (front.level > 1) {
+                values = front.curr_rows.items;
+                index -= front.first;
+            }
+        }
+        const start = @as(usize, index) * self.n;
+        assert(start + self.n <= values.len);
+        return values[start .. start + self.n];
     }
 
     fn sync_stats(self: *Checker, lvl: u32) void {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         const total = self.count();
         assert(self.head <= total);
         const st = &self.env.ctx.stats;
@@ -359,12 +844,16 @@ const Checker = struct {
             m.deinit(self.gpa);
             return;
         }
+        errdefer {
+            const removed = seen.remove(key);
+            assert(removed);
+        }
         try self.perms.append(self.gpa, m);
     }
 
     /// SYMMETRY: closes the generator permutations under composition into the symmetry group.
     fn load_symmetry(self: *Checker) value.Error!void {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         const p = self.env.symmetry orelse return;
         const env = self.env;
         const set = try env.eval_value(p, null, null);
@@ -396,110 +885,123 @@ const Checker = struct {
         assert(self.perms.items.len <= sym_group_max);
     }
 
-    /// Applies a model-value permutation to a value (bottom-up with an explicit stack).
-    fn permute(
-        self: *Checker,
-        v0: ValueId,
-        perm: *const std.AutoHashMapUnmanaged(u32, u32),
-    ) value.Error!ValueId {
-        assert(v0 != none);
-        var done: std.AutoHashMapUnmanaged(ValueId, ValueId) = .empty;
-        defer done.deinit(self.gpa);
-        var stack: std.ArrayList(ValueId) = .empty;
-        defer stack.deinit(self.gpa);
-        try stack.append(self.gpa, v0);
-        var guard: u64 = 0;
-        while (stack.items.len > 0) : (guard += 1) {
-            assert(guard < 1 << 40);
-            const x = stack.items[stack.items.len - 1];
-            if (done.contains(x)) {
-                _ = stack.pop();
+    /// Reuse symmetry images of shared subvalues across an expansion.
+    fn permute(self: *Checker, root: ValueId, permutation: u32) value.Error!ValueId {
+        assert(root != none);
+        assert(permutation < self.perms.items.len);
+        if (try self.permuted(root, permutation)) |id| return id;
+        assert(self.perm_work.items.len == 0);
+        try self.perm_work.append(self.gpa, root);
+        defer self.perm_work.clearRetainingCapacity();
+        while (self.perm_work.getLastOrNull()) |id| {
+            if (try self.permuted(id, permutation) != null) {
+                _ = self.perm_work.pop();
                 continue;
             }
-            const kids = try self.permute_kids(x);
-            var pending = false;
-            for (kids) |kd| {
-                if (!done.contains(kd)) {
-                    try stack.append(self.gpa, kd);
-                    pending = true;
-                }
-            }
-            if (pending) continue;
-            try done.put(self.gpa, x, try self.permute_one(x, perm, &done));
-            _ = stack.pop();
+            const src = if (self.env.pool.is_fcn_like(id)) id else try self.env.pool.elems(id);
+            if (try self.permute_push_children(src, permutation)) continue;
+            const image = try self.permute_build(src, permutation);
+            const key = (@as(u64, permutation) << 32) | id;
+            try self.perm_memo.put(self.gpa, key, image);
+            _ = self.perm_work.pop();
         }
-        assert(done.contains(v0));
-        return done.get(v0).?;
+        return (try self.permuted(root, permutation)).?;
     }
 
-    /// The values `x` is built from, in `canon` (reused buffer).
-    fn permute_kids(self: *Checker, x: ValueId) value.Error![]const ValueId {
-        assert(x != none);
-        const p = &self.env.pool;
-        self.canon.clearRetainingCapacity();
-        switch (p.tag(x)) {
-            .tuple, .record, .fcn => {
-                var k: u32 = 0;
-                while (k < p.fcn_len(x)) : (k += 1) {
-                    if (p.tag(x) == .fcn) try self.canon.append(self.gpa, p.kid(x, k));
-                    try self.canon.append(self.gpa, p.fcn_val_at(x, k));
-                }
-            },
-            .bool_v, .int_v, .str_v, .model_v, .interval => {},
-            else => if (p.is_set(x)) {
-                const c = try p.elems(x);
-                var k: u32 = 0;
-                while (k < p.elem_count(c)) : (k += 1) try self.canon.append(
-                    self.gpa,
-                    p.elem_at(c, k),
-                );
-            },
-        }
-        assert(self.canon.items.len <= std.math.maxInt(u32));
-        return self.canon.items;
+    fn permuted(self: *Checker, id: ValueId, permutation: u32) value.Error!?ValueId {
+        assert(id != none);
+        assert(permutation < self.perms.items.len);
+        const pool = &self.env.pool;
+        return switch (pool.tag(id)) {
+            .bool_v, .int_v, .str_v, .interval => id,
+            .model_v => if (self.perms.items[permutation].get(pool.str_of(id))) |to|
+                try pool.mk_model(to)
+            else
+                id,
+            else => self.perm_memo.get((@as(u64, permutation) << 32) | id),
+        };
     }
 
-    fn permute_one(
+    fn permute_push_children(
         self: *Checker,
-        x: ValueId,
-        perm: *const std.AutoHashMapUnmanaged(u32, u32),
-        done: *std.AutoHashMapUnmanaged(ValueId, ValueId),
-    ) value.Error!ValueId {
-        assert(x != none);
-        assert(self.parent.items.len == self.level.items.len);
-        const p = &self.env.pool;
-        var a: std.ArrayList(ValueId) = .empty;
-        defer a.deinit(self.gpa);
-        var b: std.ArrayList(ValueId) = .empty;
-        defer b.deinit(self.gpa);
-        switch (p.tag(x)) {
-            .model_v => return if (perm.get(p.str_of(x))) |to| p.mk_model(to) else x,
-            .bool_v, .int_v, .str_v, .interval => return x,
-            .tuple, .record, .fcn => {
-                var k: u32 = 0;
-                while (k < p.fcn_len(x)) : (k += 1) {
-                    try a.append(
-                        self.gpa,
-                        done.get(try p.fcn_dom_at(x, k)) orelse try p.fcn_dom_at(x, k),
-                    );
-                    try b.append(self.gpa, done.get(p.fcn_val_at(x, k)).?);
-                }
-                return p.mk_fcn_pairs(a.items, b.items);
-            },
-            else => {
-                const c = try p.elems(x);
-                var k: u32 = 0;
-                while (k < p.elem_count(c)) : (k += 1) try a.append(
-                    self.gpa,
-                    done.get(p.elem_at(c, k)).?,
-                );
-                return p.mk_set(a.items);
-            },
+        src: ValueId,
+        permutation: u32,
+    ) value.Error!bool {
+        const pool = &self.env.pool;
+        const entry = pool.get(src);
+        assert(entry.tag == .set_enum or pool.is_fcn_like(src));
+        const kids = StoredValue.kid_count(entry);
+        const first = if (entry.tag == .record) entry.n else 0;
+        assert(first <= kids);
+        const before = self.perm_work.items.len;
+        for (first..kids) |k| {
+            const child = pool.kid(src, @intCast(k));
+            const tag = pool.tag(child);
+            switch (tag) {
+                .bool_v, .int_v, .str_v, .interval, .model_v => continue,
+                else => {},
+            }
+            if (try self.permuted(child, permutation) == null) {
+                try self.perm_work.append(self.gpa, child);
+            }
         }
+        return self.perm_work.items.len != before;
+    }
+
+    fn permute_build(self: *Checker, src: ValueId, permutation: u32) value.Error!ValueId {
+        const pool = &self.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .set_enum or pool.is_fcn_like(src));
+        assert(permutation < self.perms.items.len);
+        var unchanged = true;
+        try self.perm_values.resize(self.gpa, e.n);
+        const values = self.perm_values.items;
+        const start = if (e.tag == .record or e.tag == .fcn) e.n else 0;
+        for (values, 0..) |*item, k| {
+            const orig = pool.kid(src, start + @as(u32, @intCast(k)));
+            item.* = (try self.permuted(orig, permutation)).?;
+            unchanged = unchanged and item.* == orig;
+        }
+        if (e.tag == .fcn) return self.permute_build_fcn(src, permutation, unchanged);
+        if (unchanged) return src;
+        return switch (e.tag) {
+            .tuple => pool.mk_tuple(values),
+            .set_enum => pool.mk_set(values),
+            .record => blk: {
+                try self.perm_keys.resize(self.gpa, e.n);
+                for (self.perm_keys.items, 0..) |*key, k| key.* = pool.kid(src, @intCast(k));
+                break :blk pool.mk_record_sorted(.scratch, self.perm_keys.items, values);
+            },
+            else => unreachable,
+        };
+    }
+
+    fn permute_build_fcn(
+        self: *Checker,
+        src: ValueId,
+        permutation: u32,
+        same_values: bool,
+    ) value.Error!ValueId {
+        const pool = &self.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .fcn);
+        assert(e.n == self.perm_values.items.len);
+        try self.perm_keys.resize(self.gpa, e.n);
+        var same_keys = true;
+        for (self.perm_keys.items, 0..) |*key, k| {
+            const orig = pool.kid(src, @intCast(k));
+            key.* = (try self.permuted(orig, permutation)).?;
+            same_keys = same_keys and key.* == orig;
+        }
+        if (same_keys and same_values) return src;
+        if (same_keys) {
+            return pool.mk_fcn_sorted(.scratch, self.perm_keys.items, self.perm_values.items);
+        }
+        return pool.mk_fcn_pairs(self.perm_keys.items, self.perm_values.items);
     }
 
     fn weight(self: *const Checker, v: ValueId) u64 {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         const p = &self.env.pool;
         assert(v != none);
         return switch (p.tag(v)) {
@@ -512,76 +1014,79 @@ const Checker = struct {
 
     /// The smallest image of the state under the symmetry permutations (TLC compares variables
     /// cheapest first when there is no VIEW).
-    fn canonical(
-        self: *Checker,
-        base: []const ValueId,
-        out: *std.ArrayList(ValueId),
-    ) value.Error!void {
-        assert(base.len <= std.math.maxInt(u32));
-        out.clearRetainingCapacity();
-        try out.appendSlice(self.gpa, base);
-        var order: std.ArrayList(u32) = .empty;
-        defer order.deinit(self.gpa);
-        var k: u32 = 0;
-        while (k < self.n) : (k += 1) try order.append(self.gpa, k);
-        if (self.env.view == null) {
-            var i: usize = 1;
-            while (i < order.items.len) : (i += 1) {
-                const x = order.items[i];
-                var j = i;
-                while (j > 0 and self.weight(
-                    base[order.items[j - 1]],
-                ) > self.weight(base[x])) : (j -= 1) order.items[j] = order.items[j - 1];
-                order.items[j] = x;
+    fn canonical(self: *Checker, base: []const ValueId) value.Error![]const ValueId {
+        assert(base.len == self.n);
+        assert(self.perms.items.len > 0);
+        try self.perm_best.resize(self.gpa, base.len);
+        @memcpy(self.perm_best.items, base);
+        try self.perm_candidate.resize(self.gpa, base.len);
+        try self.perm_order.resize(self.gpa, base.len);
+        for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
+        if (self.env.view == null) self.canonical_order(base);
+        for (0..self.perms.items.len) |i| {
+            for (base, self.perm_candidate.items) |v, *slot| {
+                slot.* = try self.permute(v, @intCast(i));
+            }
+            if (try self.lex_less(self.perm_candidate.items, self.perm_best.items)) {
+                std.mem.swap(std.ArrayList(ValueId), &self.perm_best, &self.perm_candidate);
             }
         }
-        var cand: std.ArrayList(ValueId) = .empty;
-        defer cand.deinit(self.gpa);
-        for (self.perms.items) |*perm| {
-            cand.clearRetainingCapacity();
-            for (base) |v| try cand.append(self.gpa, try self.permute(v, perm));
-            if (try self.lex_less(cand.items, out.items, order.items)) {
-                out.clearRetainingCapacity();
-                try out.appendSlice(self.gpa, cand.items);
-            }
-        }
-        assert(out.items.len == base.len);
+        return self.perm_best.items;
     }
 
-    fn lex_less(
-        self: *Checker,
-        a: []const ValueId,
-        b: []const ValueId,
-        order: []const u32,
-    ) value.Error!bool {
-        assert(a.len == b.len);
-        for (order) |i| {
-            const o = try self.env.pool.value_cmp(a[i], b[i]);
-            if (o != .eq) return o == .lt;
+    fn canonical_order(self: *Checker, base: []const ValueId) void {
+        const order = self.perm_order.items;
+        assert(order.len == base.len);
+        assert(self.env.view == null);
+        var i: usize = 1;
+        while (i < order.len) : (i += 1) {
+            const slot = order[i];
+            const cost = self.weight(base[slot]);
+            var j = i;
+            while (j > 0 and self.weight(base[order[j - 1]]) > cost) : (j -= 1) {
+                order[j] = order[j - 1];
+            }
+            order[j] = slot;
         }
-        assert(order.len == a.len);
+    }
+
+    fn lex_less(self: *Checker, a: []const ValueId, b: []const ValueId) value.Error!bool {
+        assert(a.len == b.len);
+        assert(self.perm_order.items.len == a.len);
+        for (self.perm_order.items) |i| {
+            if (a[i] == b[i] and self.env.pool.get(a[i]).deep) continue;
+            const order = try self.env.pool.value_cmp(a[i], b[i]);
+            if (order != .eq) return order == .lt;
+        }
         return false;
     }
 
     /// The fingerprint of a state: VIEW and SYMMETRY applied, then a sum of one term per variable.
     fn fingerprint(self: *Checker, r: []const ValueId) value.Error!u64 {
         assert(r.len <= std.math.maxInt(u32));
-        var input = r;
-        var canon: std.ArrayList(ValueId) = .empty;
-        defer canon.deinit(self.gpa);
-        if (self.perms.items.len > 0) {
-            try self.canonical(r, &canon);
-            input = canon.items;
-        }
+        const input = if (self.perms.items.len > 0) try self.canonical(r) else r;
         var sum: u64 = 0;
         if (self.env.view) |v| {
             const vv = try self.env.eval_value(v, input, null);
-            sum = var_term(0, try self.env.pool.value_fp(vv));
+            sum = var_term(0, try fingerprint_value(&self.env.pool, vv));
         } else {
-            for (input, 0..) |x, i| sum +%= var_term(@intCast(i), try self.env.pool.value_fp(x));
+            for (input, 0..) |x, i| sum +%= var_term(
+                @intCast(i),
+                try fingerprint_value(&self.env.pool, x),
+            );
         }
         assert(input.len == self.n);
-        return fp_finish(sum);
+        return mix64(sum ^ 0x243F_6A88_85A3_08D3);
+    }
+
+    fn fingerprint_value(pool: *value.ValuePool, id: ValueId) value.Error!u64 {
+        assert(id != none);
+        const which = id >> 31;
+        const slot = id & ~value.scratch_bit;
+        const arena = &pool.arenas[which];
+        assert(slot < arena.fps.items.len);
+        const fp = arena.fps.items[slot];
+        return if (fp != 0) fp else try pool.value_fp(id);
     }
 
     // ---------------------------------------------------------------- predicates
@@ -623,29 +1128,49 @@ const Checker = struct {
         parent: u32,
         lvl: u32,
         act: i32,
+        ordinal: u32,
     ) value.Error!u32 {
-        assert(r.len <= std.math.maxInt(u32));
         const id = self.count();
-        for (r) |v| try self.states.append(self.gpa, try self.env.pool.promote(v));
-        try self.parent.append(self.gpa, parent);
-        try self.level.append(self.gpa, lvl);
-        try self.act.append(self.gpa, act);
+        assert(r.len == self.n);
+        assert(parent == no_parent or parent < id);
+        try self.parent.ensureUnusedCapacity(self.gpa, 1);
+        if (self.frontier) |*front| {
+            if (parent == no_parent) {
+                try self.store_permanent_row(r);
+                self.init_distinct += 1;
+            } else {
+                try self.step.ensureUnusedCapacity(self.gpa, 1);
+                try front.store_row(self.env, self.gpa, r);
+                self.step.appendAssumeCapacity(ordinal);
+            }
+        } else {
+            try self.level.ensureUnusedCapacity(self.gpa, 1);
+            try self.act.ensureUnusedCapacity(self.gpa, 1);
+            try self.store_permanent_row(r);
+            self.level.appendAssumeCapacity(lvl);
+            self.act.appendAssumeCapacity(act);
+            if (parent == no_parent) self.init_distinct += 1;
+        }
+        self.parent.appendAssumeCapacity(parent);
         self.depth = @max(self.depth, lvl);
         assert(self.count() == id + 1);
         return id;
     }
 
-    fn promote_row(self: *Checker, r: []const ValueId) value.Error!void {
-        assert(r.len <= std.math.maxInt(u32));
-        for (r) |v| _ = try self.env.pool.promote(v);
+    fn store_permanent_row(self: *Checker, r: []const ValueId) value.Error!void {
         assert(r.len == self.n);
+        const before = self.states.items.len;
+        assert(before % @max(self.n, 1) == 0);
+        errdefer self.states.shrinkRetainingCapacity(before);
+        try self.states.ensureUnusedCapacity(self.gpa, r.len);
+        for (r) |v| self.states.appendAssumeCapacity(try self.env.pool.promote(v));
     }
 
     // ---------------------------------------------------------------- the search
 
     fn run(self: *Checker) BfsError!Failure {
-        assert(self.parent.items.len == self.level.items.len);
-        assert(self.parent.items.len == self.act.items.len);
+        assert(self.metadata_valid());
+        assert(self.head == 0);
         if (try self.assumptions()) |f| return f;
         self.load_symmetry() catch |err| return self.eval_failure(
             err,
@@ -665,12 +1190,13 @@ const Checker = struct {
                 ),
             };
         }
+        if (self.frontier) |*front| front.end = self.count();
         const deadlock = self.opts.check_deadlock and self.env.check_deadlock;
         while (self.head < self.count()) {
             if (self.env.ctx.stop_requested) break;
             const sid = self.head;
             self.head += 1;
-            const lvl = self.level.items[sid];
+            const lvl = if (self.frontier) |*front| front.level else self.level.items[sid];
             self.sync_stats(lvl);
             if (try self.expand(sid, lvl)) |f| return f;
             if (self.acts.items.len == 0 and deadlock) {
@@ -680,14 +1206,20 @@ const Checker = struct {
                     .trace_to = sid,
                 };
             }
-            self.env.reset_scratch();
+            self.perm_memo.clearRetainingCapacity();
+            if (self.frontier) |*front| {
+                front.reset_expansion(self.env);
+                if (self.head == front.end) try front.advance(self.env, self.gpa, self.count());
+            } else {
+                self.env.reset_scratch();
+            }
         }
         self.sync_stats(self.depth);
         return .{ .status = .ok };
     }
 
     fn assumptions(self: *Checker) BfsError!?Failure {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         const r = self.env.check_assumptions() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => unreachable,
@@ -695,7 +1227,7 @@ const Checker = struct {
         const fa = r orelse return null;
         var at: std.ArrayList(u8) = .empty;
         defer at.deinit(self.gpa);
-        self.env.loc_text(fa.node, &at) catch return error.OutOfMemory;
+        try self.location_text(fa.node, &at);
         if (fa.errored) {
             const prefix = try std.fmt.allocPrint(
                 self.gpa,
@@ -728,7 +1260,7 @@ const Checker = struct {
         try msg.appendSlice(self.gpa, env.error_text());
         if (env.err_node != intern.invalid_id) {
             try msg.appendSlice(self.gpa, "\n(evaluating the expression at ");
-            env.loc_text(env.err_node, &msg) catch return error.OutOfMemory;
+            try self.location_text(env.err_node, &msg);
             try msg.append(self.gpa, ')');
         }
         const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .runtime_error;
@@ -770,7 +1302,7 @@ const Checker = struct {
     }
 
     fn initial(self: *Checker) BfsError!?Failure {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         self.rows.clearRetainingCapacity();
         self.env.eval_init(&self.rows) catch |err| return try self.eval_failure(
             err,
@@ -791,13 +1323,14 @@ const Checker = struct {
             self.sync_stats(1);
             if (try self.initial_one(r)) |f| return f;
         }
+        self.perm_memo.clearRetainingCapacity();
         self.env.reset_scratch();
         return null;
     }
 
     fn initial_one(self: *Checker, r: []const ValueId) BfsError!?Failure {
         assert(r.len <= std.math.maxInt(u32));
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         const env = self.env;
         var unseen = true;
         var id: u32 = no_parent;
@@ -818,11 +1351,10 @@ const Checker = struct {
                 unseen = false;
                 id = existing;
             } else {
-                id = self.store_state(r, no_parent, 1, -1) catch |err| {
+                id = self.store_state(r, no_parent, 1, -1, 0) catch |err| {
                     return try self.eval_failure(err, "", no_parent, r, -1);
                 };
-                try self.inits.append(self.gpa, id);
-                self.init_distinct += 1;
+                if (self.record) try self.inits.append(self.gpa, id);
             }
         }
         if (!unseen) return null;
@@ -890,8 +1422,12 @@ const Checker = struct {
         const n = self.n;
         self.rows.clearRetainingCapacity();
         self.acts.clearRetainingCapacity();
-        const cur = try self.gpa.dupe(ValueId, self.row(sid));
-        defer self.gpa.free(cur);
+        var cur = self.row(sid);
+        if (self.frontier == null) {
+            try self.expand_row.resize(self.gpa, n);
+            @memcpy(self.expand_row.items, cur);
+            cur = self.expand_row.items;
+        }
         self.env.eval_next(
             cur,
             &self.rows,
@@ -903,10 +1439,11 @@ const Checker = struct {
             const t = self.rows.items[k * n .. (k + 1) * n];
             const ai: i32 = @intCast(self.acts.items[k]);
             self.generated += 1;
-            if (try self.successor(sid, lvl, cur, t, ai, &fresh)) |f| return f;
+            const step: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
+            if (try self.successor(step, @intCast(k), &fresh)) |f| return f;
         }
-        try self.outdeg.append(self.gpa, fresh);
-        assert(self.outdeg.items.len == self.head);
+        try self.record_outdegree(fresh);
+        assert(self.outdeg_count == self.head);
         return null;
     }
 
@@ -921,46 +1458,42 @@ const Checker = struct {
 
     fn successor(
         self: *Checker,
-        sid: u32,
-        lvl: u32,
-        s: []const ValueId,
-        t: []const ValueId,
-        ai: i32,
+        x: Succ,
+        ordinal: u32,
         fresh: *u32,
     ) BfsError!?Failure {
-        assert(sid < self.count());
-        assert(lvl >= 1);
-        const x: Succ = .{ .sid = sid, .lvl = lvl, .s = s, .t = t, .ai = ai };
+        assert(x.sid < self.count());
+        assert(x.lvl >= 1);
         const env = self.env;
-        self.sync_stats(lvl + 1);
-        var in_model = self.all_hold(env.constraints.items, t, null) catch |err| {
-            return try self.eval_failure(err, "", sid, t, ai);
+        self.sync_stats(x.lvl + 1);
+        var in_model = self.all_hold(env.constraints.items, x.t, null) catch |err| {
+            return try self.eval_failure(err, "", x.sid, x.t, x.ai);
         };
-        self.sync_stats(lvl);
-        if (in_model) in_model = self.all_hold(env.action_constraints.items, s, t) catch |err| {
-            return try self.eval_failure(err, "", sid, t, ai);
+        self.sync_stats(x.lvl);
+        if (in_model) in_model = self.all_hold(env.action_constraints.items, x.s, x.t) catch |err| {
+            return try self.eval_failure(err, "", x.sid, x.t, x.ai);
         };
-        self.sync_stats(lvl + 1);
+        self.sync_stats(x.lvl + 1);
         var unseen = true;
         var id: u32 = no_parent;
         if (in_model) {
-            const fp = self.fingerprint(t) catch |err| return try self.eval_failure(
+            const fp = self.fingerprint(x.t) catch |err| return try self.eval_failure(
                 err,
                 "",
-                sid,
-                t,
-                ai,
+                x.sid,
+                x.t,
+                x.ai,
             );
             if (try self.fps.put(self.gpa, fp, self.count())) |existing| {
                 unseen = false;
                 id = existing;
             } else {
-                id = self.store_state(t, sid, lvl + 1, ai) catch |err| {
-                    return try self.eval_failure(err, "", sid, t, ai);
+                id = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal) catch |err| {
+                    return try self.eval_failure(err, "", x.sid, x.t, x.ai);
                 };
                 fresh.* += 1;
             }
-            if (self.record) try self.add_edge(sid, id, ai);
+            if (self.record) try self.add_edge(x.sid, id, x.ai);
         }
         return self.successor_checks(x, id, in_model, unseen);
     }
@@ -1042,23 +1575,44 @@ const Checker = struct {
 
     // ---------------------------------------------------------------- results
 
-    fn outdegree(self: *Checker) BfsError!types.OutdegreeStats {
-        assert(self.parent.items.len == self.level.items.len);
-        if (self.outdeg.items.len == 0) return .{};
-        const d = try self.gpa.dupe(u32, self.outdeg.items);
-        defer self.gpa.free(d);
-        std.mem.sort(u32, d, {}, std.sort.asc(u32));
-        var sum: u64 = 0;
-        for (d) |x| sum += x;
-        const len: u64 = d.len;
-        const avg: u32 = @intCast((sum * 2 + len) / (2 * len));
-        const p_idx = @min((len * 95 + 99) / 100, len) - 1;
-        assert(p_idx < len);
-        return .{ .min = d[0], .avg = avg, .p95 = d[@intCast(p_idx)], .max = d[d.len - 1] };
+    fn record_outdegree(self: *Checker, fresh: u32) BfsError!void {
+        assert(self.outdeg_count < self.head);
+        assert(fresh <= self.count());
+        if (fresh >= self.outdeg.items.len) {
+            const old = self.outdeg.items.len;
+            try self.outdeg.resize(self.gpa, @as(usize, fresh) + 1);
+            @memset(self.outdeg.items[old..], 0);
+        }
+        self.outdeg.items[fresh] += 1;
+        self.outdeg_count += 1;
+        self.outdeg_sum += fresh;
+    }
+
+    fn outdegree(self: *const Checker) types.OutdegreeStats {
+        assert(self.outdeg_count <= self.head);
+        if (self.outdeg_count == 0) return .{};
+        const counts = self.outdeg.items;
+        assert(counts[counts.len - 1] > 0);
+        const expanded: u64 = self.outdeg_count;
+        const rank = (expanded * 95 + 99) / 100;
+        var min: ?u32 = null;
+        var scanned: u64 = 0;
+        for (counts, 0..) |frequency, degree| {
+            if (frequency == 0) continue;
+            if (min == null) min = @intCast(degree);
+            scanned += frequency;
+            if (scanned >= rank) return .{
+                .min = min.?,
+                .avg = @intCast((self.outdeg_sum * 2 + expanded) / (2 * expanded)),
+                .p95 = @intCast(degree),
+                .max = @intCast(counts.len - 1),
+            };
+        }
+        unreachable;
     }
 
     fn result(self: *Checker, f: Failure) BfsError!types.CheckResult {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         const queue: u64 = self.count() - @min(self.head, self.count());
         var r: types.CheckResult = .{
             .status = f.status,
@@ -1070,17 +1624,18 @@ const Checker = struct {
             .depth = self.depth,
             .init_generated = self.init_generated,
             .init_distinct = self.init_distinct,
-            .outdegree = try self.outdegree(),
+            .outdegree = self.outdegree(),
             .eval_code = f.eval_code,
             .eval_nested = f.eval_nested,
         };
+        errdefer r.deinit(self.gpa);
         if (f.trace_to != no_parent or f.extra_row != null) r.trace_text = try self.trace_text(f);
         assert(r.distinct == self.count());
         return r;
     }
 
     fn trace_text(self: *Checker, f: Failure) BfsError![]const u8 {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.metadata_valid());
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(self.gpa);
         var i = f.trace_to;
@@ -1089,16 +1644,96 @@ const Checker = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
         const total = ids.items.len + @intFromBool(f.extra_row != null);
-        for (ids.items, 0..) |sid, k| {
-            const next_row: ?[]const ValueId = if (k + 1 < ids.items.len)
-                self.row(ids.items[k + 1])
-            else
-                f.extra_row;
-            try self.trace_state(&out, k + 1, self.act.items[sid], self.row(sid), next_row);
+        assert(ids.items.len <= self.depth);
+        if (self.frontier != null and ids.items.len > 0) {
+            try self.trace_replay(&out, ids.items, f.extra_row);
+        } else {
+            for (ids.items, 0..) |sid, k| {
+                const next_row: ?[]const ValueId = if (k + 1 < ids.items.len)
+                    self.row(ids.items[k + 1])
+                else
+                    f.extra_row;
+                try self.trace_state(&out, k + 1, self.act.items[sid], self.row(sid), next_row);
+            }
         }
         if (f.extra_row) |t| try self.trace_state(&out, total, f.extra_act, t, null);
         assert(total >= 1);
         return out.toOwnedSlice(self.gpa);
+    }
+
+    fn trace_replay(
+        self: *Checker,
+        out: *std.ArrayList(u8),
+        ids: []const u32,
+        extra: ?[]const ValueId,
+    ) BfsError!void {
+        assert(ids[0] < self.init_distinct);
+        assert(self.frontier != null);
+        const env = self.env;
+        const start = @as(usize, ids[0]) * self.n;
+        var path: std.ArrayList(ValueId) = .empty;
+        defer path.deinit(self.gpa);
+        const total_vals = std.math.mul(usize, ids.len, self.n) catch return error.OutOfMemory;
+        try path.ensureTotalCapacity(self.gpa, total_vals);
+        path.appendSliceAssumeCapacity(self.states.items[start..][0..self.n]);
+        var actions: std.ArrayList(i32) = .empty;
+        defer actions.deinit(self.gpa);
+        try actions.ensureTotalCapacity(self.gpa, ids.len);
+        actions.appendAssumeCapacity(-1);
+        // Keep the original expansion alive for a failing successor outside the stored path.
+        var bindings: ReplayBindings = .{};
+        defer bindings.deinit(self.gpa);
+        if (env.alias != null and extra != null) try bindings.save(self.gpa, env);
+        var replay_arena: ValueArena = .{};
+        std.mem.swap(ValueArena, &replay_arena, &env.pool.arenas[1]);
+        {
+            defer {
+                env.reset_scratch();
+                std.mem.swap(ValueArena, &replay_arena, &env.pool.arenas[1]);
+                bindings.restore(env);
+                Frontier.release_arena(&replay_arena, env.gpa);
+            }
+            env.reset_scratch();
+            try self.trace_replay_steps(ids, &path, &actions);
+        }
+        for (actions.items, 0..) |action, k| {
+            const cur = path.items[k * self.n ..][0..self.n];
+            const next = if (k + 1 < ids.len) path.items[(k + 1) * self.n ..][0..self.n] else extra;
+            try self.trace_state(out, k + 1, action, cur, next);
+        }
+    }
+
+    fn trace_replay_steps(
+        self: *Checker,
+        ids: []const u32,
+        path: *std.ArrayList(ValueId),
+        actions: *std.ArrayList(i32),
+    ) BfsError!void {
+        assert(ids.len > 0);
+        assert(path.items.len == self.n);
+        const env = self.env;
+        var rows: std.ArrayList(ValueId) = .empty;
+        var acts: std.ArrayList(u32) = .empty;
+        defer rows.deinit(env.gpa);
+        defer acts.deinit(env.gpa);
+        for (ids[1..], 0..) |sid, k| {
+            const cur = path.items[k * self.n ..][0..self.n];
+            rows.clearRetainingCapacity();
+            acts.clearRetainingCapacity();
+            env.eval_next(cur, &rows, &acts) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => @panic("Next failed while replaying a counterexample"),
+            };
+            const ordinal = self.step.items[@intCast(sid - self.init_distinct)];
+            if (ordinal >= acts.items.len) @panic("Missing successor while replaying a trace");
+            const next = rows.items[@as(usize, ordinal) * self.n ..][0..self.n];
+            for (next) |v| path.appendAssumeCapacity(env.pool.promote(v) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => @panic("Could not store a replayed counterexample state"),
+            });
+            actions.appendAssumeCapacity(@intCast(acts.items[ordinal]));
+            env.reset_scratch();
+        }
     }
 
     fn trace_state(
@@ -1119,7 +1754,7 @@ const Checker = struct {
         } else {
             const a = env.actions.items[@intCast(act)];
             try out.print(self.gpa, "<{s}{s} ", .{ env.name_text(a.name), env.action_params(a) });
-            env.loc_text(a.node, out) catch return error.OutOfMemory;
+            try self.location_text(a.node, out);
             try out.appendSlice(self.gpa, ">\n");
         }
         if (env.alias) |al| {
@@ -1130,10 +1765,42 @@ const Checker = struct {
         for (env.vars.items, 0..) |v, k| {
             if (self.n > 1) try out.appendSlice(self.gpa, "/\\ ");
             try out.print(self.gpa, "{s} = ", .{env.name_text(v)});
-            env.pool.format_value(r[k], out) catch return error.OutOfMemory;
+            try self.format_trace_value(r[k], out);
             try out.append(self.gpa, '\n');
         }
         assert(out.items.len > 0);
+    }
+
+    fn location_text(self: *Checker, node: ast.NodeId, out: *std.ArrayList(u8)) BfsError!void {
+        const env = self.env;
+        assert(env.frozen);
+        assert(env.store.locs.items.len == env.store.nodes.items.len);
+        if (node == invalid or node >= env.store.locs.items.len) return;
+        const start = out.items.len;
+        if (std.meta.eql(self.gpa, env.gpa)) {
+            env.loc_text(node, out) catch return error.OutOfMemory;
+        } else {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(env.gpa);
+            env.loc_text(node, &text) catch return error.OutOfMemory;
+            try out.appendSlice(self.gpa, text.items);
+        }
+        assert(out.items.len > start);
+    }
+
+    fn format_trace_value(self: *Checker, id: ValueId, out: *std.ArrayList(u8)) BfsError!void {
+        const env = self.env;
+        assert(id != none);
+        const start = out.items.len;
+        if (std.meta.eql(self.gpa, env.gpa)) {
+            env.pool.format_value(id, out) catch return error.OutOfMemory;
+        } else {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(env.gpa);
+            env.pool.format_value(id, &text) catch return error.OutOfMemory;
+            try out.appendSlice(self.gpa, text.items);
+        }
+        assert(out.items.len > start);
     }
 
     /// With an ALIAS, a trace state prints the fields of the alias record instead.
@@ -1153,14 +1820,15 @@ const Checker = struct {
         while (k < p.fcn_len(rec)) : (k += 1) {
             if (p.fcn_len(rec) > 1) try out.appendSlice(self.gpa, "/\\ ");
             try out.print(self.gpa, "{s} = ", .{env.name_text(p.kid(rec, k))});
-            try p.format_value(p.fcn_val_at(rec, k), out);
+            try self.format_trace_value(p.fcn_val_at(rec, k), out);
             try out.append(self.gpa, '\n');
         }
         assert(k == p.fcn_len(rec));
     }
 
     fn build_graph(self: *Checker, g: *types.CsrGraph) BfsError!void {
-        assert(self.parent.items.len == self.level.items.len);
+        assert(self.record);
+        assert(self.frontier == null);
         const n = self.count();
         if (n == 0) {
             g.* = types.CsrGraph.init_empty();
@@ -1225,20 +1893,23 @@ pub fn run_general_bfs_with_rows(
     out_rows: ?*std.ArrayList(ValueId),
 ) BfsError!types.CheckResult {
     assert(env.frozen);
+    assert(opts.workers >= 1);
     if (out_rows) |rows| assert(rows.items.len == 0);
-    var ck = try Checker.init(gpa, env, opts, opts.record_graph or graph != null);
+    const record = opts.record_graph or graph != null;
+    var ck = try Checker.init(gpa, env, opts, record, record or out_rows != null);
     defer ck.deinit();
+    defer if (env.drivers.items.len == 0) env.reset_scratch();
     const f = try ck.run();
     var r = try ck.result(f);
     errdefer r.deinit(gpa);
     r.used_bitpack = false;
-    if (graph) |g| try ck.build_graph(g);
     if (out_rows) |rows| {
         // Stored rows are promoted (permanent), so they outlive the scratch resets below.
         try rows.appendSlice(gpa, ck.states.items);
         assert(rows.items.len == @as(usize, ck.count()) * ck.n);
     }
-    if (env.frozen and env.drivers.items.len == 0) env.reset_scratch();
+    errdefer if (out_rows) |rows| rows.clearRetainingCapacity();
+    if (graph) |g| try ck.build_graph(g);
     assert(r.generated >= r.distinct or r.status != .ok);
     return r;
 }
@@ -1246,7 +1917,6 @@ pub fn run_general_bfs_with_rows(
 // ==================================================================== tests
 
 const testing = std.testing;
-const ast = @import("ast.zig");
 const TestBuilder = eval.TestBuilder;
 const invalid = intern.invalid_id;
 
@@ -1680,4 +2350,330 @@ test "SYMMETRY closes Permutations(N) \\cup Permutations(D) under composition" {
     try testing.expectEqual(types.CheckStatus.ok, r.status);
     try testing.expectEqual(@as(u64, 1), r.distinct);
     try testing.expectEqual(@as(u64, 5), r.generated);
+}
+
+const replay_model =
+    \\---- MODULE Replay ----
+    \\EXTENDS Naturals
+    \\CONSTANT Limit
+    \\VARIABLES x, payload
+    \\vars == <<x, payload>>
+    \\Init == x = 0 /\ payload = <<"root">>
+    \\Step == /\ x < Limit
+    \\        /\ x' = x + 1
+    \\        /\ payload' = [value |-> x', previous |-> payload]
+    \\Next == Step
+    \\Inv == x < Limit
+    \\SafeStep == [][x' # Limit]_vars
+    \\====
+;
+
+fn parse_test_model(model: *Model, source: []const u8, cfg: []const u8) !void {
+    assert(!model.started);
+    assert(model.store.nodes.items.len == 0);
+    const gpa = testing.allocator;
+    const root = try @import("parser.zig").parse_module(gpa, &model.strings, &model.store, source);
+    try @import("cfg_parser.zig").parse(gpa, &model.strings, cfg, &model.cfg);
+    try model.start(root);
+}
+
+fn expect_replayed_trace(
+    model: *Model,
+    status: types.CheckStatus,
+    steps: u32,
+) !void {
+    assert(model.started);
+    assert(steps < no_parent);
+    var replayed = try model.check(.{});
+    defer replayed.deinit(testing.allocator);
+    var retained = try model.check(.{ .record_graph = true });
+    defer retained.deinit(testing.allocator);
+    try testing.expectEqual(status, replayed.status);
+    try testing.expectEqual(steps, std.mem.count(u8, replayed.trace_text.?, "\nState "));
+    try testing.expectEqualStrings(retained.trace_text.?, replayed.trace_text.?);
+    try testing.expectEqualStrings(retained.message.?, replayed.message.?);
+    try testing.expectEqual(retained.generated, replayed.generated);
+    try testing.expectEqual(retained.distinct, replayed.distinct);
+    try testing.expectEqual(retained.depth, replayed.depth);
+    try testing.expectEqual(retained.queue, replayed.queue);
+    try testing.expectEqual(retained.outdegree, replayed.outdegree);
+}
+
+test "frontier traces match retained traces at depths zero, one, five, and twenty" {
+    for ([_]u32{ 0, 1, 5, 20 }) |steps| {
+        var model: Model = undefined;
+        _ = try model.init();
+        defer model.deinit();
+        var cfg_buffer: [128]u8 = undefined;
+        const cfg = try std.fmt.bufPrint(
+            &cfg_buffer,
+            "INIT Init\nNEXT Next\nCONSTANT Limit = {d}\nINVARIANT Inv\n",
+            .{steps},
+        );
+        try parse_test_model(&model, replay_model, cfg);
+        try expect_replayed_trace(&model, .invariant, steps);
+    }
+}
+
+test "frontier traces replay deadlocks and failing action properties" {
+    const options = [_]struct { suffix: []const u8, status: types.CheckStatus }{
+        .{ .suffix = "", .status = .deadlock },
+        .{ .suffix = "PROPERTY SafeStep\n", .status = .action_property },
+    };
+    for (options) |option| {
+        var model: Model = undefined;
+        _ = try model.init();
+        defer model.deinit();
+        const cfg = try std.fmt.allocPrint(
+            testing.allocator,
+            "INIT Init\nNEXT Next\nCONSTANT Limit = 5\n{s}",
+            .{option.suffix},
+        );
+        defer testing.allocator.free(cfg);
+        try parse_test_model(&model, replay_model, cfg);
+        try expect_replayed_trace(&model, option.status, 5);
+    }
+}
+
+const view_model =
+    \\---- MODULE ReplayView ----
+    \\EXTENDS Naturals, FiniteSets
+    \\VARIABLES x, choice, hidden
+    \\Init == x = 0 /\ choice = 0 /\ hidden = SUBSET (1..3)
+    \\Next == /\ \E y \in hidden : y = {1, 2}
+    \\        /\ x' \in {x + 1, x + 2}
+    \\        /\ choice' \in {1, 2}
+    \\        /\ hidden' = SUBSET (1..3)
+    \\View == x
+    \\Keep == x < 6
+    \\Inv == x < 6
+    \\Alias == [x |-> x, nextX |-> x', choice |-> choice]
+    \\====
+;
+
+test "VIEW replay follows the first concrete state and includes a rejected state" {
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    const cfg = "INIT Init\nNEXT Next\nVIEW View\nCONSTRAINT Keep\nINVARIANT Inv\nALIAS Alias\n";
+    try parse_test_model(&model, view_model, cfg);
+    try expect_replayed_trace(&model, .invariant, 3);
+
+    var r = try model.check(.{});
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 6), r.distinct);
+    try testing.expect(std.mem.indexOf(u8, r.trace_text.?, "choice = 2") == null);
+    try testing.expect(std.mem.indexOf(u8, r.trace_text.?, "nextX = 6") != null);
+}
+
+test "frontier releases expanded values without promoting them" {
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    const cfg = "INIT Init\nNEXT Next\nCONSTANT Limit = 40\nCHECK_DEADLOCK FALSE\n";
+    try parse_test_model(&model, replay_model, cfg);
+
+    const gpa = testing.allocator;
+    const permanent_count = model.env.pool.perm_count();
+    var checker = try Checker.init(gpa, &model.env, .{}, false, false);
+    defer checker.deinit();
+    const result = try checker.run();
+    try testing.expectEqual(types.CheckStatus.ok, result.status);
+    try testing.expectEqual(@as(u32, 41), checker.count());
+    try testing.expectEqual(@as(usize, 2), checker.states.items.len);
+    try testing.expectEqual(@as(u32, 0), model.env.pool.scratch_count());
+    // The string atom and the single initial tuple are permanent.
+    try testing.expectEqual(permanent_count + 2, model.env.pool.perm_count());
+    const frontier = checker.frontier.?;
+    try testing.expectEqual(checker.count(), frontier.first);
+    try testing.expectEqual(@as(usize, 0), frontier.curr_rows.capacity);
+    try testing.expectEqual(@as(usize, 0), frontier.next_level_arena.entries.capacity);
+}
+
+fn replay_with_allocator(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    config: []const u8,
+    distinct: u64,
+) !void {
+    assert(config.len > 0);
+    assert(distinct > 0);
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, source, config);
+    var result = try run_general_bfs(gpa, &model.env, .{}, null);
+    defer result.deinit(gpa);
+    assert(result.status == .invariant);
+    try testing.expectEqual(distinct, result.distinct);
+}
+
+test "frontier and replay handle all checker allocation failures" {
+    const cfg = "INIT Init\nNEXT Next\nCONSTANT Limit = 5\nINVARIANT Inv\n";
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        replay_with_allocator,
+        .{ replay_model, cfg, 6 },
+    );
+}
+
+test "function set membership keeps singleton unions symbolic" {
+    const source =
+        \\---- MODULE Symbolic ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = [f |-> [i \in 1..10 |-> 0]]
+        \\Next == UNCHANGED x
+        \\TypeOk == x \in [f: UNION { [1..10 -> 0..10] }]
+        \\====
+    ;
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, source, "INIT Init\nNEXT Next\nINVARIANT TypeOk\n");
+    var result = try model.check(.{});
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, result.status);
+    try testing.expectEqual(@as(u64, 1), result.distinct);
+}
+
+test "SYMMETRY replay preserves the concrete first-discovered representative" {
+    const source =
+        \\---- MODULE ReplaySymmetry ----
+        \\EXTENDS Naturals, FiniteSets, TLC
+        \\CONSTANT Nodes
+        \\VARIABLE picked
+        \\Init == picked = {}
+        \\Next == \E n \in Nodes \ picked : picked' = picked \cup {n}
+        \\Sym == Permutations(Nodes)
+        \\Inv == Cardinality(picked) < 3
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nCONSTANT Nodes = {a, b, c}\nSYMMETRY Sym\nINVARIANT Inv\n";
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, source, cfg);
+    try expect_replayed_trace(&model, .invariant, 3);
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        replay_with_allocator,
+        .{ source, cfg, 4 },
+    );
+}
+
+test "effectful transitions retain states for tracing and execute once per expansion" {
+    const source =
+        \\---- MODULE ReplayEffects ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == PrintT(x) /\ x' = x + 1
+        \\Inv == x < 3
+        \\====
+    ;
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, source, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+
+    const gpa = testing.allocator;
+    var checker = try Checker.init(gpa, &model.env, .{}, false, false);
+    defer checker.deinit();
+    try testing.expect(checker.frontier == null);
+    var result = try checker.result(try checker.run());
+    defer result.deinit(gpa);
+    try testing.expectEqualStrings("0\n1\n2\n", model.env.ctx.print_log.items);
+    try testing.expectEqual(types.CheckStatus.invariant, result.status);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, result.trace_text.?, "\nState "));
+}
+
+test "replay preserves lazy bindings of a failing successor for ALIAS" {
+    const source =
+        \\---- MODULE ReplayAliasFailure ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, s
+        \\Init == x = 0 /\ s = {0}
+        \\Next == /\ x' = x + 1
+        \\        /\ s' = IF x' = 3 THEN {n \in Nat : n < x} ELSE {x'}
+        \\Alias == [x |-> x, includesZero |-> 0 \in s]
+        \\====
+    ;
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, source, "INIT Init\nNEXT Next\nALIAS Alias\n");
+    try expect_replayed_trace(&model, .runtime_error, 3);
+
+    var result = try model.check(.{});
+    defer result.deinit(testing.allocator);
+    const trace = result.trace_text.?;
+    try testing.expect(std.mem.endsWith(u8, trace, "/\\ x = 3\n/\\ includesZero = TRUE\n"));
+}
+
+test "action-position lazy function applications enumerate branches and primed assignments" {
+    const source =
+        \\---- MODULE ActionFcnApply ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Safe(b) == LET SA[bb \in 0..2] ==
+        \\               \/ bb = 0
+        \\               \/ bb > 0 /\ \E q \in {1, 2} : SA[bb - 1]
+        \\           IN SA[b]
+        \\Next == /\ Safe(2)
+        \\        /\ ([k \in {0, 1} |-> k = 1 /\ x' = (x + 1) % 2])[1]
+        \\====
+    ;
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, source, "INIT Init\nNEXT Next\n");
+    var result = try model.check(.{});
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, result.status);
+    try testing.expectEqual(@as(u64, 2), result.distinct);
+    // Safe(2) has 2*2=4 witness branches per state -> 1 init + 2*4 = 9 generated (TLC parity).
+    try testing.expectEqual(@as(u64, 9), result.generated);
+}
+
+test "zero-arity constant def caching: TLCGet is not cached, RandomElement is cached" {
+    const tlc_get_spec =
+        \\---- MODULE NoCacheTlcGet ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\L == TLCGet("level")
+        \\Init == x = 0
+        \\Next == x < 3 /\ x' = x + 1
+        \\Inv == L < 2
+        \\====
+    ;
+    var m1: Model = undefined;
+    _ = try m1.init();
+    defer m1.deinit();
+    try parse_test_model(&m1, tlc_get_spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    var r1 = try m1.check(.{});
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, r1.status);
+    try testing.expectEqual(@as(u64, 2), r1.distinct);
+
+    const rand_spec =
+        \\---- MODULE CacheRandConst ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\R == RandomElement(1..10000)
+        \\S == {R}
+        \\Init == x = R
+        \\Next == \E v \in S : x' = v
+        \\Inv == x = R
+        \\====
+    ;
+    var m2: Model = undefined;
+    _ = try m2.init();
+    defer m2.deinit();
+    try parse_test_model(&m2, rand_spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    var r2 = try m2.check(.{});
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r2.status);
+    try testing.expectEqual(@as(u64, 1), r2.distinct);
 }
