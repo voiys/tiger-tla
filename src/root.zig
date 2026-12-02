@@ -10,6 +10,7 @@ pub const value = @import("value.zig");
 pub const community = @import("community.zig");
 pub const stdlib = @import("stdlib.zig");
 pub const eval = @import("eval.zig");
+pub const general_ir = @import("general_ir.zig");
 pub const general_bfs = @import("general_bfs.zig");
 pub const bitpack_ir = @import("bitpack_ir.zig");
 pub const bitpack_bfs = @import("bitpack_bfs.zig");
@@ -34,6 +35,7 @@ test {
     _ = community;
     _ = stdlib;
     _ = eval;
+    _ = general_ir;
     _ = general_bfs;
     _ = bitpack_ir;
     _ = bitpack_bfs;

@@ -17,6 +17,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
+const general_ir = @import("general_ir.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -212,6 +213,858 @@ const Failure = struct {
 
 const PermMap = std.AutoHashMapUnmanaged(u32, u32);
 const sym_group_max: usize = 1 << 16;
+const direct_sym_threshold: u64 = 120;
+const max_sym_blocks: usize = 8;
+const max_sym_elems: usize = 64;
+
+const SymElemRef = struct {
+    block: u8,
+    idx: u8,
+};
+
+const SymCell = struct {
+    block: u8,
+    src: u64,
+    dst: u64,
+};
+
+const SymUndo = struct {
+    ci: u8,
+    prev: SymCell,
+};
+
+const SymRel = enum(u8) { eq, lt };
+
+const SymFrame = struct {
+    k: u32,
+    rel: SymRel,
+    branch_ci: u8,
+    branch_u: u8,
+    rem_dst: u64,
+    undo_base: u32,
+    cell_count_base: u8,
+    child_undo_base: u32,
+    child_cell_count: u8,
+};
+
+const SymBranch = struct {
+    ci: u8,
+    u: u8,
+};
+
+const RefineResult = union(enum) {
+    invariant,
+    resolved,
+    need_branch: SymBranch,
+};
+
+fn sat_factorial(n: usize) u64 {
+    assert(n <= max_sym_elems);
+    assert(direct_sym_threshold == 120);
+    var acc: u64 = 1;
+    var k: u64 = 2;
+    while (k <= n) : (k += 1) acc = acc *| k;
+    return acc;
+}
+
+fn low_bits(mask: u64, count: u32) u64 {
+    assert(@popCount(mask) >= count);
+    assert(count <= 64);
+    var rem = mask;
+    var out: u64 = 0;
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const bit = rem & (~rem +% 1);
+        out |= bit;
+        rem ^= bit;
+    }
+    assert(@popCount(out) == count);
+    return out;
+}
+
+fn block_full_mask(len: u8) u64 {
+    assert(len >= 1 and len <= 64);
+    const full: u64 = if (len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(len)) - 1;
+    assert(@popCount(full) == len);
+    return full;
+}
+
+/// Stabilizer-chain branch-and-bound canonicalizer for direct products of full symmetric groups
+/// `Sym(B_0) x ... x Sym(B_{m-1})` with `|G| > 120`. Strictly iterative (zero runtime recursion).
+const DirectSym = struct {
+    block_count: u8 = 0,
+    block_off: [max_sym_blocks]u8 = .{0} ** max_sym_blocks,
+    block_len: [max_sym_blocks]u8 = .{0} ** max_sym_blocks,
+    elem_count: u8 = 0,
+    elem_strs: [max_sym_elems]intern.StrId = .{invalid} ** max_sym_elems,
+    model_map: std.AutoHashMapUnmanaged(intern.StrId, SymElemRef) = .empty,
+    cells: [max_sym_elems]SymCell = undefined,
+    cell_count: u8 = 0,
+    undo: std.ArrayList(SymUndo) = .empty,
+    frames: std.ArrayList(SymFrame) = .empty,
+    memo: value.EpochMap(ValueId, ValueId) = .empty,
+    scan_work: std.ArrayList(ValueId) = .empty,
+    last_win_fwd: [max_sym_elems]u8 = .{0} ** max_sym_elems,
+    has_last_win: bool = false,
+
+    fn active(self: *const DirectSym) bool {
+        assert(self.block_count <= max_sym_blocks);
+        assert(self.elem_count <= max_sym_elems);
+        return self.block_count > 0;
+    }
+
+    fn deinit(self: *DirectSym, gpa: std.mem.Allocator) void {
+        assert(self.block_count <= max_sym_blocks);
+        assert(self.elem_count <= max_sym_elems);
+        self.model_map.deinit(gpa);
+        self.undo.deinit(gpa);
+        self.frames.deinit(gpa);
+        self.memo.deinit(gpa);
+        self.scan_work.deinit(gpa);
+        self.* = .{};
+    }
+
+    fn reset(self: *DirectSym) void {
+        assert(self.block_count <= max_sym_blocks);
+        assert(self.elem_count <= max_sym_elems);
+        self.block_count = 0;
+        self.elem_count = 0;
+        self.cell_count = 0;
+        self.has_last_win = false;
+        self.model_map.clearRetainingCapacity();
+        self.undo.clearRetainingCapacity();
+        self.frames.clearRetainingCapacity();
+        self.memo.clear();
+        self.scan_work.clearRetainingCapacity();
+    }
+
+    fn add_block(
+        self: *DirectSym,
+        gpa: std.mem.Allocator,
+        strs: []const intern.StrId,
+    ) BfsError!void {
+        assert(strs.len >= 2 and strs.len <= max_sym_elems);
+        assert(self.block_count < max_sym_blocks);
+        const b = self.block_count;
+        const off = self.elem_count;
+        assert(@as(usize, off) + strs.len <= max_sym_elems);
+        self.block_off[b] = off;
+        self.block_len[b] = @intCast(strs.len);
+        for (strs, 0..) |s, i| {
+            assert(i == 0 or strs[i - 1] < s);
+            self.elem_strs[off + i] = s;
+            try self.model_map.put(gpa, s, .{ .block = b, .idx = @intCast(i) });
+        }
+        self.elem_count += @intCast(strs.len);
+        self.block_count += 1;
+    }
+
+    fn find_cell(self: *const DirectSym, block: u8, u: u8) u8 {
+        assert(block < self.block_count);
+        assert(u < self.block_len[block]);
+        const bit = @as(u64, 1) << @intCast(u);
+        for (self.cells[0..self.cell_count], 0..) |c, ci| {
+            if (c.block == block and (c.src & bit) != 0) return @intCast(ci);
+        }
+        unreachable;
+    }
+
+    fn split_singleton(
+        self: *DirectSym,
+        gpa: std.mem.Allocator,
+        ci: u8,
+        u: u8,
+        t: u8,
+    ) BfsError!void {
+        assert(ci < self.cell_count);
+        const prev = self.cells[ci];
+        const ubit = @as(u64, 1) << @intCast(u);
+        const tbit = @as(u64, 1) << @intCast(t);
+        assert((prev.src & ubit) != 0 and (prev.dst & tbit) != 0);
+        if (prev.src == ubit) return;
+        assert(self.cell_count < max_sym_elems);
+        try self.undo.append(gpa, .{ .ci = ci, .prev = prev });
+        self.cells[ci] = .{ .block = prev.block, .src = ubit, .dst = tbit };
+        self.cells[self.cell_count] = .{
+            .block = prev.block,
+            .src = prev.src ^ ubit,
+            .dst = prev.dst ^ tbit,
+        };
+        self.cell_count += 1;
+    }
+
+    fn restore(self: *DirectSym, undo_base: u32, cell_count_base: u8) void {
+        assert(undo_base <= self.undo.items.len);
+        assert(cell_count_base <= self.cell_count);
+        while (self.undo.items.len > undo_base) {
+            const e = self.undo.pop().?;
+            self.cells[e.ci] = e.prev;
+        }
+        self.cell_count = cell_count_base;
+    }
+
+    fn fill_completion(self: *const DirectSym, fwd: *[max_sym_elems]u8) void {
+        assert(self.block_count > 0);
+        assert(self.cell_count <= self.elem_count);
+        for (self.cells[0..self.cell_count]) |c| {
+            assert(@popCount(c.src) == @popCount(c.dst));
+            const off = self.block_off[c.block];
+            var sm = c.src;
+            var dm = c.dst;
+            while (sm != 0) {
+                const u: u8 = @intCast(@ctz(sm));
+                const t: u8 = @intCast(@ctz(dm));
+                fwd[off + u] = t;
+                sm &= sm - 1;
+                dm &= dm - 1;
+            }
+        }
+    }
+
+    fn permuted_fwd(
+        self: *const DirectSym,
+        pool: *value.ValuePool,
+        id: ValueId,
+        fwd: *const [max_sym_elems]u8,
+    ) value.Error!?ValueId {
+        assert(id != none);
+        assert(self.block_count > 0);
+        return switch (pool.tag(id)) {
+            .bool_v, .int_v, .str_v, .interval => id,
+            .model_v => blk: {
+                const ref = self.model_map.get(pool.str_of(id)) orelse break :blk id;
+                const off = self.block_off[ref.block];
+                const t = fwd[off + ref.idx];
+                if (t == ref.idx) break :blk id;
+                break :blk try pool.mk_model(self.elem_strs[off + t]);
+            },
+            else => self.memo.get(id),
+        };
+    }
+
+    fn permute_fwd(
+        self: *DirectSym,
+        checker: *Checker,
+        root: ValueId,
+        fwd: *const [max_sym_elems]u8,
+    ) value.Error!ValueId {
+        assert(root != none);
+        assert(self.block_count > 0);
+        const pool = &checker.env.pool;
+        self.memo.clear();
+        if (try self.permuted_fwd(pool, root, fwd)) |hit| return hit;
+        assert(checker.perm_work.items.len == 0);
+        try checker.perm_work.append(checker.gpa, root);
+        defer checker.perm_work.clearRetainingCapacity();
+        while (checker.perm_work.getLastOrNull()) |id| {
+            if (try self.permuted_fwd(pool, id, fwd) != null) {
+                _ = checker.perm_work.pop();
+                continue;
+            }
+            const src = if (pool.is_fcn_like(id)) id else try pool.elems(id);
+            if (try self.permute_fwd_push(checker, src, fwd)) continue;
+            const img = try self.permute_fwd_build(checker, src, fwd);
+            try self.memo.put(checker.gpa, id, img);
+            _ = checker.perm_work.pop();
+        }
+        return (try self.permuted_fwd(pool, root, fwd)).?;
+    }
+
+    fn permute_fwd_push(
+        self: *const DirectSym,
+        checker: *Checker,
+        src: ValueId,
+        fwd: *const [max_sym_elems]u8,
+    ) value.Error!bool {
+        const pool = &checker.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .set_enum or pool.is_fcn_like(src));
+        const kids = StoredValue.kid_count(e);
+        const first = if (e.tag == .record) e.n else 0;
+        assert(first <= kids);
+        const before = checker.perm_work.items.len;
+        for (first..kids) |k| {
+            const child = pool.kid(src, @intCast(k));
+            switch (pool.tag(child)) {
+                .bool_v, .int_v, .str_v, .interval, .model_v => continue,
+                else => {},
+            }
+            if (try self.permuted_fwd(pool, child, fwd) == null) {
+                try checker.perm_work.append(checker.gpa, child);
+            }
+        }
+        return checker.perm_work.items.len != before;
+    }
+
+    fn permute_fwd_build(
+        self: *const DirectSym,
+        checker: *Checker,
+        src: ValueId,
+        fwd: *const [max_sym_elems]u8,
+    ) value.Error!ValueId {
+        const pool = &checker.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .set_enum or pool.is_fcn_like(src));
+        assert(self.block_count > 0);
+        var unchanged = true;
+        try checker.perm_values.resize(checker.gpa, e.n);
+        const vals = checker.perm_values.items;
+        const start = if (e.tag == .record or e.tag == .fcn) e.n else 0;
+        for (vals, 0..) |*item, k| {
+            const orig = pool.kid(src, start + @as(u32, @intCast(k)));
+            item.* = (try self.permuted_fwd(pool, orig, fwd)).?;
+            unchanged = unchanged and item.* == orig;
+        }
+        if (e.tag == .fcn) return self.permute_fwd_fcn(checker, src, fwd, unchanged);
+        if (unchanged) return src;
+        return switch (e.tag) {
+            .tuple => pool.mk_tuple(vals),
+            .set_enum => pool.mk_set(vals),
+            .record => blk: {
+                try checker.perm_keys.resize(checker.gpa, e.n);
+                for (checker.perm_keys.items, 0..) |*key, k| key.* = pool.kid(src, @intCast(k));
+                break :blk pool.mk_record_sorted(.scratch, checker.perm_keys.items, vals);
+            },
+            else => unreachable,
+        };
+    }
+
+    fn permute_fwd_fcn(
+        self: *const DirectSym,
+        checker: *Checker,
+        src: ValueId,
+        fwd: *const [max_sym_elems]u8,
+        same_vals: bool,
+    ) value.Error!ValueId {
+        const pool = &checker.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .fcn);
+        assert(e.n == checker.perm_values.items.len);
+        try checker.perm_keys.resize(checker.gpa, e.n);
+        var same_keys = true;
+        for (checker.perm_keys.items, 0..) |*key, k| {
+            const orig = pool.kid(src, @intCast(k));
+            key.* = (try self.permuted_fwd(pool, orig, fwd)).?;
+            same_keys = same_keys and key.* == orig;
+        }
+        if (same_keys and same_vals) return src;
+        if (same_keys) {
+            return pool.mk_fcn_sorted(.scratch, checker.perm_keys.items, checker.perm_values.items);
+        }
+        return pool.mk_fcn_pairs(checker.perm_keys.items, checker.perm_values.items);
+    }
+
+    fn norm_value(pool: *value.ValuePool, id: ValueId) value.Error!ValueId {
+        assert(id != none);
+        assert(pool.consistent());
+        const e = pool.get(id);
+        return switch (e.tag) {
+            .bool_v, .int_v, .str_v, .interval, .model_v, .tuple, .record, .fcn => id,
+            .set_enum => if (e.b == 0) id else pool.elems(id),
+            else => pool.elems(id),
+        };
+    }
+
+    fn scan_sym(
+        self: *DirectSym,
+        checker: *Checker,
+        roots: []const ValueId,
+        saw_sym: *bool,
+        need_branch: bool,
+    ) value.Error!?SymBranch {
+        assert(self.block_count > 0);
+        assert(self.scan_work.items.len == 0);
+        const pool = &checker.env.pool;
+        try self.scan_work.appendSlice(checker.gpa, roots);
+        defer self.scan_work.clearRetainingCapacity();
+        var best: ?SymBranch = null;
+        var best_sz: u32 = std.math.maxInt(u32);
+        while (self.scan_work.pop()) |id0| {
+            const id = try norm_value(pool, id0);
+            const e = pool.get(id);
+            switch (e.tag) {
+                .bool_v, .int_v, .str_v, .interval => {},
+                .model_v => {
+                    const ref = self.model_map.get(e.a) orelse continue;
+                    saw_sym.* = true;
+                    if (!need_branch) return null;
+                    const ci = self.find_cell(ref.block, ref.idx);
+                    const sz = @popCount(self.cells[ci].src);
+                    if (sz > 1 and sz < best_sz) {
+                        best = .{ .ci = ci, .u = ref.idx };
+                        best_sz = sz;
+                        if (best_sz == 2) return best;
+                    }
+                },
+                .tuple, .set_enum, .record, .fcn => {
+                    const kids = StoredValue.kid_count(e);
+                    const first = if (e.tag == .record) e.n else 0;
+                    for (first..kids) |k| {
+                        try self.scan_work.append(checker.gpa, pool.kid(id, @intCast(k)));
+                    }
+                },
+                else => unreachable,
+            }
+        }
+        return best;
+    }
+
+    fn refine_set_fast3(
+        self: *DirectSym,
+        checker: *Checker,
+        s: ValueId,
+        saw_sym: *bool,
+    ) value.Error!bool {
+        const pool = &checker.env.pool;
+        const e = pool.get(s);
+        assert(e.tag == .set_enum and e.b == 0);
+        assert(self.block_count > 0);
+        var hit_mask: [max_sym_blocks]u64 = .{0} ** max_sym_blocks;
+        var any_hit = false;
+        for (0..e.n) |i| {
+            const elem = pool.kid(s, @intCast(i));
+            switch (pool.tag(elem)) {
+                .bool_v, .int_v, .str_v, .interval => {},
+                .model_v => if (self.model_map.get(pool.str_of(elem))) |ref| {
+                    hit_mask[ref.block] |= @as(u64, 1) << @intCast(ref.idx);
+                    any_hit = true;
+                    saw_sym.* = true;
+                },
+                else => return false,
+            }
+        }
+        if (!any_hit) return true;
+        const orig_count = self.cell_count;
+        for (0..orig_count) |ci| {
+            const prev = self.cells[ci];
+            const hit = prev.src & hit_mask[prev.block];
+            if (hit == 0 or hit == prev.src) continue;
+            assert(self.cell_count < max_sym_elems);
+            try self.undo.append(checker.gpa, .{ .ci = @intCast(ci), .prev = prev });
+            const low = low_bits(prev.dst, @popCount(hit));
+            self.cells[ci] = .{ .block = prev.block, .src = hit, .dst = low };
+            self.cells[self.cell_count] = .{
+                .block = prev.block,
+                .src = prev.src ^ hit,
+                .dst = prev.dst ^ low,
+            };
+            self.cell_count += 1;
+        }
+        return true;
+    }
+
+    fn refine_block_by_values(
+        self: *DirectSym,
+        checker: *Checker,
+        block: u8,
+        val_of: *const [max_sym_elems]ValueId,
+    ) value.Error!void {
+        assert(block < self.block_count);
+        const pool = &checker.env.pool;
+        const off = self.block_off[block];
+        const orig_count = self.cell_count;
+        for (0..orig_count) |ci| {
+            const prev = self.cells[ci];
+            if (prev.block != block or @popCount(prev.src) <= 1) continue;
+            var elems: [max_sym_elems]u8 = undefined;
+            var r: usize = 0;
+            var sm = prev.src;
+            while (sm != 0) : (sm &= sm - 1) {
+                elems[r] = @intCast(@ctz(sm));
+                r += 1;
+            }
+            assert(r >= 2);
+            var i: usize = 1;
+            while (i < r) : (i += 1) {
+                const cur = elems[i];
+                var j = i;
+                while (j > 0 and try pool.value_cmp(
+                    val_of[off + elems[j - 1]],
+                    val_of[off + cur],
+                ) == .gt) : (j -= 1) {
+                    elems[j] = elems[j - 1];
+                }
+                elems[j] = cur;
+            }
+            if (try pool.value_cmp(val_of[off + elems[0]], val_of[off + elems[r - 1]]) == .eq) {
+                continue;
+            }
+            try self.split_cell_runs(checker, @intCast(ci), prev, elems[0..r], off, val_of);
+        }
+    }
+
+    fn split_cell_runs(
+        self: *DirectSym,
+        checker: *Checker,
+        ci: u8,
+        prev: SymCell,
+        elems: []const u8,
+        off: u8,
+        val_of: *const [max_sym_elems]ValueId,
+    ) value.Error!void {
+        assert(elems.len >= 2);
+        assert(ci < self.cell_count);
+        const pool = &checker.env.pool;
+        try self.undo.append(checker.gpa, .{ .ci = ci, .prev = prev });
+        var rem_dst = prev.dst;
+        var pos: usize = 0;
+        var first = true;
+        while (pos < elems.len) {
+            const rep = val_of[off + elems[pos]];
+            var run_src: u64 = @as(u64, 1) << @intCast(elems[pos]);
+            var run_len: u32 = 1;
+            pos += 1;
+            while (pos < elems.len and
+                try pool.value_cmp(val_of[off + elems[pos]], rep) == .eq) : (pos += 1)
+            {
+                run_src |= @as(u64, 1) << @intCast(elems[pos]);
+                run_len += 1;
+            }
+            const sub_dst = low_bits(rem_dst, run_len);
+            rem_dst ^= sub_dst;
+            const cell: SymCell = .{ .block = prev.block, .src = run_src, .dst = sub_dst };
+            if (first) {
+                self.cells[ci] = cell;
+                first = false;
+            } else {
+                assert(self.cell_count < max_sym_elems);
+                self.cells[self.cell_count] = cell;
+                self.cell_count += 1;
+            }
+        }
+        assert(rem_dst == 0);
+    }
+
+    fn try_refine_fcn_fast4(
+        self: *DirectSym,
+        checker: *Checker,
+        f: ValueId,
+        saw_sym: *bool,
+    ) value.Error!bool {
+        const pool = &checker.env.pool;
+        const e = pool.get(f);
+        assert(e.tag == .fcn);
+        assert(self.block_count > 0);
+        var seen: [max_sym_blocks]u64 = .{0} ** max_sym_blocks;
+        var val_of: [max_sym_elems]ValueId = .{none} ** max_sym_elems;
+        var any_block = false;
+        for (0..e.n) |i| {
+            const key = pool.kid(f, @intCast(i));
+            const val = pool.kid(f, e.n + @as(u32, @intCast(i)));
+            if (pool.tag(key) == .model_v) {
+                if (self.model_map.get(pool.str_of(key))) |ref| {
+                    seen[ref.block] |= @as(u64, 1) << @intCast(ref.idx);
+                    val_of[self.block_off[ref.block] + ref.idx] = val;
+                    any_block = true;
+                    continue;
+                }
+            }
+            var k_sym = false;
+            _ = try self.scan_sym(checker, &.{key}, &k_sym, false);
+            if (k_sym) return false;
+        }
+        if (!any_block) return false;
+        for (0..self.block_count) |b| {
+            if (seen[b] != 0 and seen[b] != block_full_mask(self.block_len[b])) return false;
+        }
+        for (0..e.n) |i| {
+            var v_sym = false;
+            const val = pool.kid(f, e.n + @as(u32, @intCast(i)));
+            _ = try self.scan_sym(checker, &.{val}, &v_sym, false);
+            if (v_sym) return false;
+        }
+        saw_sym.* = true;
+        for (0..self.block_count) |b| {
+            if (seen[b] != 0) try self.refine_block_by_values(checker, @intCast(b), &val_of);
+        }
+        return true;
+    }
+
+    fn refine_fcn_step(
+        self: *DirectSym,
+        checker: *Checker,
+        f: ValueId,
+        walk: *[64]ValueId,
+        wp: *usize,
+        saw_sym: *bool,
+    ) value.Error!?SymBranch {
+        const pool = &checker.env.pool;
+        const e = pool.get(f);
+        assert(e.tag == .fcn and e.n > 0);
+        assert(wp.* <= walk.len);
+        var dom_sym = false;
+        var dom_hit: ?SymBranch = null;
+        var best_sz: u32 = std.math.maxInt(u32);
+        for (0..e.n) |i| {
+            if (try self.scan_sym(checker, &.{pool.kid(f, @intCast(i))}, &dom_sym, true)) |h| {
+                const sz = @popCount(self.cells[h.ci].src);
+                if (sz < best_sz) {
+                    dom_hit = h;
+                    best_sz = sz;
+                }
+            }
+        }
+        if (dom_sym) saw_sym.* = true;
+        if (dom_hit) |dh| {
+            if (try self.try_refine_fcn_fast4(checker, f, saw_sym)) return null;
+            return dh;
+        }
+        return self.push_fixed_dom_fcn_vals(checker, f, dom_sym, walk, wp, saw_sym);
+    }
+
+    fn push_fixed_dom_fcn_vals(
+        self: *DirectSym,
+        checker: *Checker,
+        f: ValueId,
+        dom_sym: bool,
+        walk: *[64]ValueId,
+        wp: *usize,
+        saw_sym: *bool,
+    ) value.Error!?SymBranch {
+        const pool = &checker.env.pool;
+        const e = pool.get(f);
+        assert(e.tag == .fcn and e.n > 0);
+        assert(wp.* <= walk.len);
+        if (e.n > 32 or wp.* + e.n > walk.len) {
+            return self.scan_sym(checker, &.{f}, saw_sym, true);
+        }
+        var order: [32]u32 = undefined;
+        for (0..e.n) |i| order[i] = @intCast(i);
+        if (dom_sym) {
+            var fwd: [max_sym_elems]u8 = .{0} ** max_sym_elems;
+            self.fill_completion(&fwd);
+            var imgs: [32]ValueId = undefined;
+            for (0..e.n) |i| {
+                imgs[i] = try self.permute_fwd(checker, pool.kid(f, @intCast(i)), &fwd);
+            }
+            var i: usize = 1;
+            while (i < e.n) : (i += 1) {
+                const cur = order[i];
+                var j = i;
+                while (j > 0 and
+                    try pool.value_cmp(imgs[order[j - 1]], imgs[cur]) == .gt) : (j -= 1)
+                {
+                    order[j] = order[j - 1];
+                }
+                order[j] = cur;
+            }
+        }
+        var k: usize = e.n;
+        while (k > 0) {
+            k -= 1;
+            walk[wp.*] = pool.kid(f, e.n + order[k]);
+            wp.* += 1;
+        }
+        return null;
+    }
+
+    fn refine_value(self: *DirectSym, checker: *Checker, root: ValueId) value.Error!RefineResult {
+        assert(root != none);
+        assert(self.block_count > 0);
+        const pool = &checker.env.pool;
+        var walk: [64]ValueId = undefined;
+        var wp: usize = 1;
+        walk[0] = root;
+        var saw_sym = false;
+        while (wp > 0) {
+            wp -= 1;
+            const v = try norm_value(pool, walk[wp]);
+            const e = pool.get(v);
+            switch (e.tag) {
+                .bool_v, .int_v, .str_v, .interval => {},
+                .model_v => if (self.model_map.get(e.a)) |ref| {
+                    saw_sym = true;
+                    const ci = self.find_cell(ref.block, ref.idx);
+                    if (@popCount(self.cells[ci].src) > 1) {
+                        const t: u8 = @intCast(@ctz(self.cells[ci].dst));
+                        try self.split_singleton(checker.gpa, ci, ref.idx, t);
+                    }
+                },
+                .tuple, .record => {
+                    if (wp + e.n <= walk.len) {
+                        const base_k = if (e.tag == .record) e.n else 0;
+                        var k: usize = e.n;
+                        while (k > 0) {
+                            k -= 1;
+                            walk[wp] = pool.kid(v, base_k + @as(u32, @intCast(k)));
+                            wp += 1;
+                        }
+                    } else if (try self.scan_sym(checker, &.{v}, &saw_sym, true)) |br| {
+                        return .{ .need_branch = br };
+                    }
+                },
+                .set_enum => {
+                    if (e.n == 0) continue;
+                    if (e.n == 1 and wp < walk.len) {
+                        walk[wp] = pool.kid(v, 0);
+                        wp += 1;
+                        continue;
+                    }
+                    if (try self.refine_set_fast3(checker, v, &saw_sym)) continue;
+                    if (try self.scan_sym(checker, &.{v}, &saw_sym, true)) |br| {
+                        return .{ .need_branch = br };
+                    }
+                },
+                .fcn => {
+                    if (e.n == 0) continue;
+                    if (try self.refine_fcn_step(checker, v, &walk, &wp, &saw_sym)) |br| {
+                        return .{ .need_branch = br };
+                    }
+                },
+                else => unreachable,
+            }
+        }
+        return if (saw_sym) .resolved else .invariant;
+    }
+
+    fn seed_from_last_win(
+        self: *DirectSym,
+        checker: *Checker,
+        base: []const ValueId,
+    ) value.Error!void {
+        assert(base.len == checker.n);
+        assert(self.has_last_win);
+        const order = checker.perm_order.items;
+        const pool = &checker.env.pool;
+        for (order, 0..) |slot, k| {
+            const img = try self.permute_fwd(checker, base[slot], &self.last_win_fwd);
+            checker.perm_candidate.items[slot] = img;
+            const best = checker.perm_best.items[slot];
+            if (img == best and pool.get(img).deep) continue;
+            const cmp = try pool.value_cmp(img, best);
+            if (cmp == .gt) return;
+            if (cmp == .lt) {
+                for (order[k + 1 ..]) |rem| {
+                    checker.perm_candidate.items[rem] = try self.permute_fwd(
+                        checker,
+                        base[rem],
+                        &self.last_win_fwd,
+                    );
+                }
+                std.mem.swap(std.ArrayList(ValueId), &checker.perm_best, &checker.perm_candidate);
+                return;
+            }
+        }
+    }
+
+    fn canonicalize(
+        self: *DirectSym,
+        checker: *Checker,
+        base: []const ValueId,
+    ) value.Error![]const ValueId {
+        assert(base.len == checker.n);
+        assert(self.block_count > 0);
+        try checker.perm_best.resize(checker.gpa, base.len);
+        @memcpy(checker.perm_best.items, base);
+        try checker.perm_candidate.resize(checker.gpa, base.len);
+        try checker.perm_order.resize(checker.gpa, base.len);
+        for (checker.perm_order.items, 0..) |*slot, i| slot.* = @intCast(i);
+        if (checker.env.view == null) checker.canonical_order(base);
+        if (self.has_last_win) try self.seed_from_last_win(checker, base);
+        for (0..self.block_count) |b| {
+            const full = block_full_mask(self.block_len[b]);
+            self.cells[b] = .{ .block = @intCast(b), .src = full, .dst = full };
+        }
+        self.cell_count = self.block_count;
+        self.undo.clearRetainingCapacity();
+        self.frames.clearRetainingCapacity();
+        try self.frames.append(checker.gpa, .{
+            .k = 0,
+            .rel = .eq,
+            .branch_ci = 0xFF,
+            .branch_u = 0,
+            .rem_dst = 0,
+            .undo_base = 0,
+            .cell_count_base = self.cell_count,
+            .child_undo_base = 0,
+            .child_cell_count = self.cell_count,
+        });
+        while (self.frames.items.len > 0) try self.step_search(checker, base);
+        return checker.perm_best.items;
+    }
+
+    fn step_search(self: *DirectSym, checker: *Checker, base: []const ValueId) value.Error!void {
+        assert(self.frames.items.len > 0);
+        assert(base.len == checker.n);
+        const top = &self.frames.items[self.frames.items.len - 1];
+        if (top.branch_ci != 0xFF) {
+            self.restore(top.child_undo_base, top.child_cell_count);
+            if (top.rem_dst == 0) {
+                self.restore(top.undo_base, top.cell_count_base);
+                _ = self.frames.pop();
+                return;
+            }
+            const t: u8 = @intCast(@ctz(top.rem_dst));
+            top.rem_dst &= top.rem_dst - 1;
+            const k = top.k;
+            const rel = top.rel;
+            try self.split_singleton(checker.gpa, top.branch_ci, top.branch_u, t);
+            try self.frames.append(checker.gpa, .{
+                .k = k,
+                .rel = rel,
+                .branch_ci = 0xFF,
+                .branch_u = 0,
+                .rem_dst = 0,
+                .undo_base = @intCast(self.undo.items.len),
+                .cell_count_base = self.cell_count,
+                .child_undo_base = @intCast(self.undo.items.len),
+                .child_cell_count = self.cell_count,
+            });
+            return;
+        }
+        if (top.k == base.len) {
+            if (top.rel == .lt) {
+                @memcpy(checker.perm_best.items, checker.perm_candidate.items);
+                self.fill_completion(&self.last_win_fwd);
+                self.has_last_win = true;
+                for (self.frames.items) |*fr| fr.rel = .eq;
+            }
+            self.restore(top.undo_base, top.cell_count_base);
+            _ = self.frames.pop();
+            return;
+        }
+        try self.step_slot(checker, base);
+    }
+
+    fn step_slot(self: *DirectSym, checker: *Checker, base: []const ValueId) value.Error!void {
+        assert(self.frames.items.len > 0);
+        const top = &self.frames.items[self.frames.items.len - 1];
+        const slot = checker.perm_order.items[top.k];
+        assert(slot < base.len);
+        const v = base[slot];
+        const ref_res = try self.refine_value(checker, v);
+        switch (ref_res) {
+            .need_branch => |br| {
+                top.branch_ci = br.ci;
+                top.branch_u = br.u;
+                top.rem_dst = self.cells[br.ci].dst;
+                top.child_undo_base = @intCast(self.undo.items.len);
+                top.child_cell_count = self.cell_count;
+                return;
+            },
+            .invariant, .resolved => {},
+        }
+        const img = if (ref_res == .invariant) v else blk: {
+            var fwd: [max_sym_elems]u8 = .{0} ** max_sym_elems;
+            self.fill_completion(&fwd);
+            break :blk try self.permute_fwd(checker, v, &fwd);
+        };
+        if (top.rel == .eq) {
+            const best = checker.perm_best.items[slot];
+            if (!(img == best and checker.env.pool.get(img).deep)) {
+                const cmp = try checker.env.pool.value_cmp(img, best);
+                if (cmp == .gt) {
+                    self.restore(top.undo_base, top.cell_count_base);
+                    _ = self.frames.pop();
+                    return;
+                }
+                if (cmp == .lt) top.rel = .lt;
+            }
+        }
+        checker.perm_candidate.items[slot] = img;
+        top.k += 1;
+    }
+};
 
 const ValueArena = @typeInfo(@FieldType(value.ValuePool, "arenas")).array.child;
 
@@ -304,7 +1157,8 @@ const Frontier = struct {
     curr_ids: usize = 0,
     /// Values whose lazy caches may refer to expansion temporaries after evaluation.
     shallow: std.ArrayList(struct { slot: u32, deep: bool, prep: bool }) = .empty,
-    remap: std.ArrayList(ValueId) = .empty,
+    curr_remap: value.EpochMap(u32, ValueId) = .empty,
+    temp_remap: value.EpochMap(u32, ValueId) = .empty,
     work: std.ArrayList(ValueId) = .empty,
     kids: std.ArrayList(ValueId) = .empty,
     index: std.HashMapUnmanaged(u32, void, LevelValueIndex, 80) = .empty,
@@ -325,8 +1179,8 @@ const Frontier = struct {
         if (self.curr_entries != 0) release_arena(&env.pool.arenas[1], env.gpa);
         release_arena(&self.next_level_arena, env.gpa);
         inline for (.{
-            &self.curr_rows, &self.next_rows, &self.shallow, &self.remap,
-            &self.work,      &self.kids,      &self.index,
+            &self.curr_rows,  &self.next_rows, &self.shallow, &self.curr_remap,
+            &self.temp_remap, &self.work,      &self.kids,    &self.index,
         }) |list| list.deinit(gpa);
     }
 
@@ -345,7 +1199,8 @@ const Frontier = struct {
         self.end = end;
         self.level += 1;
         self.index.clearRetainingCapacity();
-        self.remap.clearRetainingCapacity();
+        self.curr_remap.clear();
+        self.temp_remap.clear();
         self.shallow.clearRetainingCapacity();
         for (curr_level_arena.entries.items, 0..) |e, slot| {
             if (!e.deep or !e.prep) {
@@ -378,7 +1233,7 @@ const Frontier = struct {
         arena.fps.shrinkRetainingCapacity(self.curr_entries);
         arena.enums.shrinkRetainingCapacity(self.curr_entries);
         arena.ids.shrinkRetainingCapacity(self.curr_ids);
-        self.remap.shrinkRetainingCapacity(@min(self.remap.items.len, self.curr_entries));
+        self.temp_remap.clear();
     }
 
     fn store_row(
@@ -424,7 +1279,10 @@ const Frontier = struct {
         if (!value.ValuePool.is_scratch(id)) return id;
         const slot = id & ~value.scratch_bit;
         assert(slot < value.arena_entries_max);
-        return if (slot < self.remap.items.len) self.remap.items[slot] else none;
+        return if (slot < self.curr_entries)
+            self.curr_remap.get(slot) orelse none
+        else
+            self.temp_remap.get(slot) orelse none;
     }
 
     fn copy_value(
@@ -455,12 +1313,11 @@ const Frontier = struct {
             else
                 src;
             const slot = id & ~value.scratch_bit;
-            if (slot >= self.remap.items.len) {
-                const old = self.remap.items.len;
-                try self.remap.resize(gpa, pool.scratch_count());
-                @memset(self.remap.items[old..], none);
+            if (slot < self.curr_entries) {
+                try self.curr_remap.put(gpa, slot, copy);
+            } else {
+                try self.temp_remap.put(gpa, slot, copy);
             }
-            self.remap.items[slot] = copy;
             _ = self.work.pop();
         }
         assert(self.resolved(root) != none);
@@ -693,9 +1550,11 @@ const Checker = struct {
     edge_act: std.ArrayList(i32),
     edge_raw_rows: std.ArrayList(ValueId) = .empty,
     perms: std.ArrayList(PermMap),
+    state_perm: std.ArrayList(u32) = .empty,
+    direct_sym: DirectSym = .{},
     rows: std.ArrayList(ValueId),
     acts: std.ArrayList(u32),
-    perm_memo: std.AutoHashMapUnmanaged(u64, ValueId) = .empty,
+    perm_memo: value.EpochMap(u64, ValueId) = .empty,
     perm_work: std.ArrayList(ValueId) = .empty,
     perm_keys: std.ArrayList(ValueId) = .empty,
     perm_values: std.ArrayList(ValueId) = .empty,
@@ -705,6 +1564,7 @@ const Checker = struct {
     possible_hits: std.ArrayList(u64) = .empty,
     hooks: ?TemporalHooks = null,
     next_live_check: u64 = 2048,
+    vm: general_ir.VmExec = .{},
 
     fn init(
         gpa: std.mem.Allocator,
@@ -762,12 +1622,14 @@ const Checker = struct {
         const gpa = self.gpa;
         if (self.frontier) |*front| front.deinit(self.env, gpa);
         inline for (.{
-            &self.states,    &self.parent,         &self.level,       &self.act,
-            &self.inits,     &self.outdeg,         &self.edge_from,   &self.edge_to,
-            &self.edge_act,  &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
-            &self.perm_work, &self.perm_keys,      &self.perm_values, &self.perm_order,
-            &self.perm_best, &self.perm_candidate, &self.step,        &self.possible_hits,
+            &self.states,     &self.parent,         &self.level,       &self.act,
+            &self.inits,      &self.outdeg,         &self.edge_from,   &self.edge_to,
+            &self.edge_act,   &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
+            &self.perm_work,  &self.perm_keys,      &self.perm_values, &self.perm_order,
+            &self.perm_best,  &self.perm_candidate, &self.step,        &self.possible_hits,
+            &self.state_perm,
         }) |list| list.deinit(gpa);
+        self.direct_sym.deinit(gpa);
         self.rows.deinit(self.env.gpa);
         self.acts.deinit(self.env.gpa);
         for (self.perms.items) |*m| m.deinit(gpa);
@@ -918,11 +1780,248 @@ const Checker = struct {
         try self.perms.append(self.gpa, m);
     }
 
-    /// SYMMETRY: closes the generator permutations under composition into the symmetry group.
+    fn has_symmetry(self: *const Checker) bool {
+        assert(self.perms.items.len <= sym_group_max);
+        assert(self.direct_sym.block_count <= max_sym_blocks);
+        return self.perms.items.len > 0 or self.direct_sym.active();
+    }
+
+    const SymSetNode = struct {
+        node: ast.NodeId,
+        env: u32,
+    };
+
+    fn push_sym_nodes_rev(
+        stack: *[32]SymSetNode,
+        sp: *usize,
+        nodes: []const ast.NodeId,
+        env_id: u32,
+    ) bool {
+        assert(sp.* <= stack.len);
+        assert(nodes.len <= std.math.maxInt(u32));
+        if (sp.* + nodes.len > stack.len) return false;
+        var idx = nodes.len;
+        while (idx > 0) {
+            idx -= 1;
+            stack[sp.*] = .{ .node = nodes[idx], .env = env_id };
+            sp.* += 1;
+        }
+        return true;
+    }
+
+    fn extract_direct_perm_sets(
+        env: *ModelEnv,
+        root: Pred,
+        out: *[max_sym_blocks]SymSetNode,
+    ) value.Error!?usize {
+        assert(root.node != invalid);
+        assert(root.env < env.cells.items.len);
+        var stack: [32]SymSetNode = undefined;
+        var sp: usize = 1;
+        stack[0] = .{ .node = root.node, .env = root.env };
+        var count_sets: usize = 0;
+        var hops: u32 = 0;
+        while (sp > 0 and hops < 64) : (hops += 1) {
+            sp -= 1;
+            const cur = stack[sp];
+            const e = env.node(cur.node);
+            if (e == .label) {
+                if (!push_sym_nodes_rev(&stack, &sp, &.{e.label.body}, cur.env)) return null;
+                continue;
+            }
+            if (e == .op and e.op.kind == .cup) {
+                if (!push_sym_nodes_rev(&stack, &sp, env.node_ids(e.op.args), cur.env)) return null;
+                continue;
+            }
+            if (e == .op and e.op.kind == .big_union) {
+                const inner = env.node(env.node_ids(e.op.args)[0]);
+                if (inner != .op or inner.op.kind != .set_enum) return null;
+                if (!push_sym_nodes_rev(&stack, &sp, env.node_ids(inner.op.args), cur.env)) {
+                    return null;
+                }
+                continue;
+            }
+            if (e == .apply) {
+                const args = env.node_ids(e.apply.args);
+                const res = env.resolve_ref(
+                    e.apply.op_name,
+                    e.apply.module_alias,
+                    cur.env,
+                    args,
+                ) catch return null;
+                if (res.kind == .builtin and stdlib.table[res.builtin].info.id == .permutations) {
+                    if (args.len != 1 or count_sets >= out.len) return null;
+                    out[count_sets] = .{ .node = args[0], .env = cur.env };
+                    count_sets += 1;
+                    continue;
+                }
+            }
+            if (e == .ident or e == .apply) {
+                const maybe = env.expand_goal(cur.node, cur.env) catch return null;
+                const exp = maybe orelse return null;
+                if (!push_sym_nodes_rev(&stack, &sp, &.{exp.node}, exp.env)) return null;
+                continue;
+            }
+            return null;
+        }
+        return if (sp == 0 and count_sets > 0) count_sets else null;
+    }
+
+    fn try_load_direct_sym_ast(self: *Checker, p: Pred) value.Error!bool {
+        assert(p.node != invalid);
+        assert(!self.direct_sym.active());
+        const env = self.env;
+        var set_nodes: [max_sym_blocks]SymSetNode = undefined;
+        const n_sets = (try extract_direct_perm_sets(env, p, &set_nodes)) orelse return false;
+        var total_order: u64 = 1;
+        var total_elems: usize = 0;
+        var seen_strs: std.AutoHashMapUnmanaged(intern.StrId, void) = .empty;
+        defer seen_strs.deinit(self.gpa);
+        errdefer self.direct_sym.reset();
+        var block_buf: [max_sym_elems]intern.StrId = undefined;
+        for (set_nodes[0..n_sets]) |sn| {
+            const pred: Pred = .{ .name = p.name, .node = sn.node, .env = sn.env };
+            const sv = env.eval_value(pred, null, null) catch return false;
+            if (!env.pool.is_set(sv)) return false;
+            const c = env.pool.elems(sv) catch return false;
+            const cnt = env.pool.elem_count(c);
+            if (cnt <= 1) continue;
+            if (cnt > max_sym_elems or total_elems + cnt > max_sym_elems) return false;
+            const first_v = env.pool.elem_at(c, 0);
+            for (0..cnt) |k| {
+                const elem = env.pool.elem_at(c, @intCast(k));
+                if (env.pool.tag(elem) != .model_v) return false;
+                if (k > 0) _ = env.pool.value_cmp(first_v, elem) catch return false;
+                const sid = env.pool.str_of(elem);
+                const gop = try seen_strs.getOrPut(self.gpa, sid);
+                if (gop.found_existing) return false;
+                block_buf[k] = sid;
+            }
+            std.mem.sort(intern.StrId, block_buf[0..cnt], {}, std.sort.asc(intern.StrId));
+            try self.direct_sym.add_block(self.gpa, block_buf[0..cnt]);
+            total_elems += cnt;
+            total_order = total_order *| sat_factorial(cnt);
+        }
+        if (total_order <= direct_sym_threshold or !self.direct_sym.active()) {
+            self.direct_sym.reset();
+            return false;
+        }
+        return true;
+    }
+
+    fn try_init_direct_from_gens(self: *Checker) value.Error!bool {
+        assert(self.perms.items.len > 0);
+        assert(!self.direct_sym.active());
+        var moved: [max_sym_elems]intern.StrId = undefined;
+        var moved_map: std.AutoHashMapUnmanaged(intern.StrId, u8) = .empty;
+        defer moved_map.deinit(self.gpa);
+        var n_moved: usize = 0;
+        for (self.perms.items) |*pm| {
+            var it = pm.iterator();
+            while (it.next()) |e| {
+                for ([2]u32{ e.key_ptr.*, e.value_ptr.* }) |s| {
+                    if (moved_map.contains(s)) continue;
+                    if (n_moved >= max_sym_elems) return false;
+                    moved[n_moved] = s;
+                    try moved_map.put(self.gpa, s, @intCast(n_moved));
+                    n_moved += 1;
+                }
+            }
+        }
+        if (n_moved < 2) return false;
+        var parent_uf: [max_sym_elems]u8 = undefined;
+        for (0..n_moved) |i| parent_uf[i] = @intCast(i);
+        for (self.perms.items) |*pm| {
+            var it = pm.iterator();
+            while (it.next()) |e| {
+                var a = moved_map.get(e.key_ptr.*).?;
+                var b = moved_map.get(e.value_ptr.*).?;
+                while (parent_uf[a] != a) a = parent_uf[a];
+                while (parent_uf[b] != b) b = parent_uf[b];
+                if (a != b) parent_uf[b] = a;
+            }
+        }
+        return self.build_direct_from_orbits(moved[0..n_moved], &moved_map, &parent_uf);
+    }
+
+    fn build_direct_from_orbits(
+        self: *Checker,
+        moved: []const intern.StrId,
+        moved_map: *const std.AutoHashMapUnmanaged(intern.StrId, u8),
+        parent_uf: *const [max_sym_elems]u8,
+    ) value.Error!bool {
+        assert(moved.len >= 2 and moved.len <= max_sym_elems);
+        assert(!self.direct_sym.active());
+        var roots: [max_sym_blocks]u8 = undefined;
+        var comp_of: [max_sym_elems]u8 = undefined;
+        var comp_sz: [max_sym_blocks]u8 = .{0} ** max_sym_blocks;
+        var n_comp: usize = 0;
+        for (0..moved.len) |i| {
+            var r: u8 = @intCast(i);
+            while (parent_uf[r] != r) r = parent_uf[r];
+            var found: ?u8 = null;
+            for (0..n_comp) |c| if (roots[c] == r) {
+                found = @intCast(c);
+                break;
+            };
+            const ci = found orelse blk: {
+                if (n_comp >= max_sym_blocks) return false;
+                roots[n_comp] = r;
+                n_comp += 1;
+                break :blk @as(u8, @intCast(n_comp - 1));
+            };
+            comp_of[i] = ci;
+            comp_sz[ci] += 1;
+        }
+        var comp_gens: [max_sym_blocks]u64 = .{0} ** max_sym_blocks;
+        for (self.perms.items) |*pm| {
+            var it = pm.iterator();
+            const first_c = comp_of[moved_map.get(it.next().?.key_ptr.*).?];
+            while (it.next()) |e| {
+                if (comp_of[moved_map.get(e.key_ptr.*).?] != first_c) return false;
+            }
+            comp_gens[first_c] += 1;
+        }
+        var total_order: u64 = 1;
+        for (0..n_comp) |c| {
+            if (comp_sz[c] > 10) return false;
+            const fac = sat_factorial(comp_sz[c]);
+            if (comp_gens[c] != fac - 1) return false;
+            total_order = total_order *| fac;
+        }
+        if (total_order <= direct_sym_threshold) return false;
+        errdefer self.direct_sym.reset();
+        var buf: [max_sym_elems]intern.StrId = undefined;
+        for (0..n_comp) |c| {
+            var k: usize = 0;
+            for (moved, 0..) |s, i| if (comp_of[i] == c) {
+                buf[k] = s;
+                k += 1;
+            };
+            std.mem.sort(intern.StrId, buf[0..k], {}, std.sort.asc(intern.StrId));
+            const mv0 = try self.env.pool.mk_model(buf[0]);
+            for (buf[1..k]) |s| {
+                _ = self.env.pool.value_cmp(mv0, try self.env.pool.mk_model(s)) catch {
+                    self.direct_sym.reset();
+                    return false;
+                };
+            }
+            try self.direct_sym.add_block(self.gpa, buf[0..k]);
+        }
+        return true;
+    }
+
+    /// SYMMETRY: closes the generator permutations under composition into the symmetry group,
+    /// or installs the direct-product stabilizer-chain fast path when `|G| > 120`.
     fn load_symmetry(self: *Checker) value.Error!void {
         assert(self.metadata_valid());
         const p = self.env.symmetry orelse return;
         const env = self.env;
+        if (try self.try_load_direct_sym_ast(p)) {
+            env.reset_scratch();
+            return;
+        }
+        env.reset_scratch();
         const set = try env.eval_value(p, null, null);
         const c = try env.pool.elems(set);
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -935,6 +2034,12 @@ const Checker = struct {
         while (k < env.pool.elem_count(c)) : (k += 1) {
             const m = try load_perm(self.gpa, env, env.pool.elem_at(c, k));
             try self.add_unique_perm(&seen, m);
+        }
+        if (self.perms.items.len > 0 and try self.try_init_direct_from_gens()) {
+            for (self.perms.items) |*m| m.deinit(self.gpa);
+            self.perms.clearRetainingCapacity();
+            env.reset_scratch();
+            return;
         }
         const gen_count = self.perms.items.len;
         var i: usize = 0;
@@ -1079,9 +2184,38 @@ const Checker = struct {
         };
     }
 
-    /// The smallest image of the state under the symmetry permutations (TLC compares variables
-    /// cheapest first when there is no VIEW).
-    fn canonical(self: *Checker, base: []const ValueId) value.Error![]const ValueId {
+    /// Lazy prefix-pruning check of one permutation `perm_idx` against `self.perm_best`.
+    fn try_perm_lazy(self: *Checker, base: []const ValueId, perm_idx: u32) value.Error!bool {
+        assert(base.len == self.n);
+        assert(perm_idx < self.perms.items.len);
+        const order = self.perm_order.items;
+        const pool = &self.env.pool;
+        for (order, 0..) |slot, k| {
+            const v = try self.permute(base[slot], perm_idx);
+            self.perm_candidate.items[slot] = v;
+            const b = self.perm_best.items[slot];
+            if (v == b and pool.get(v).deep) continue;
+            const cmp = try pool.value_cmp(v, b);
+            if (cmp == .gt) return false;
+            if (cmp == .lt) {
+                for (order[k + 1 ..]) |rem| {
+                    self.perm_candidate.items[rem] = try self.permute(base[rem], perm_idx);
+                }
+                std.mem.swap(std.ArrayList(ValueId), &self.perm_best, &self.perm_candidate);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The smallest image of the state under explicit symmetry permutations, testing the
+    /// parent's winning permutation first and pruning variables lazily in `perm_order`.
+    fn canonical(
+        self: *Checker,
+        base: []const ValueId,
+        seed_perm: u32,
+        out_perm: *u32,
+    ) value.Error![]const ValueId {
         assert(base.len == self.n);
         assert(self.perms.items.len > 0);
         try self.perm_best.resize(self.gpa, base.len);
@@ -1090,14 +2224,15 @@ const Checker = struct {
         try self.perm_order.resize(self.gpa, base.len);
         for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
         if (self.env.view == null) self.canonical_order(base);
-        for (0..self.perms.items.len) |i| {
-            for (base, self.perm_candidate.items) |v, *slot| {
-                slot.* = try self.permute(v, @intCast(i));
-            }
-            if (try self.lex_less(self.perm_candidate.items, self.perm_best.items)) {
-                std.mem.swap(std.ArrayList(ValueId), &self.perm_best, &self.perm_candidate);
-            }
+        var best_p: u32 = 0;
+        if (seed_perm > 0 and seed_perm - 1 < self.perms.items.len) {
+            if (try self.try_perm_lazy(base, seed_perm - 1)) best_p = seed_perm;
         }
+        for (0..self.perms.items.len) |i| {
+            if (i + 1 == seed_perm) continue;
+            if (try self.try_perm_lazy(base, @intCast(i))) best_p = @intCast(i + 1);
+        }
+        out_perm.* = best_p;
         return self.perm_best.items;
     }
 
@@ -1117,24 +2252,24 @@ const Checker = struct {
         }
     }
 
-    fn lex_less(self: *Checker, a: []const ValueId, b: []const ValueId) value.Error!bool {
-        assert(a.len == b.len);
-        assert(self.perm_order.items.len == a.len);
-        for (self.perm_order.items) |i| {
-            if (a[i] == b[i] and self.env.pool.get(a[i]).deep) continue;
-            const order = try self.env.pool.value_cmp(a[i], b[i]);
-            if (order != .eq) return order == .lt;
-        }
-        return false;
-    }
-
     /// The fingerprint of a state: VIEW and SYMMETRY applied, then a sum of one term per variable.
-    fn fingerprint(self: *Checker, r: []const ValueId) value.Error!u64 {
+    fn fingerprint(
+        self: *Checker,
+        r: []const ValueId,
+        seed_perm: u32,
+        out_perm: *u32,
+    ) value.Error!u64 {
         assert(r.len <= std.math.maxInt(u32));
-        const input = if (self.perms.items.len > 0) try self.canonical(r) else r;
+        out_perm.* = 0;
+        const input = if (self.direct_sym.active())
+            try self.direct_sym.canonicalize(self, r)
+        else if (self.perms.items.len > 0)
+            try self.canonical(r, seed_perm, out_perm)
+        else
+            r;
         var sum: u64 = 0;
         if (self.env.view) |v| {
-            const vv = try self.env.eval_value(v, input, null);
+            const vv = try self.eval_view(v, input);
             sum = var_term(0, try fingerprint_value(&self.env.pool, vv));
         } else {
             for (input, 0..) |x, i| sum +%= var_term(
@@ -1158,18 +2293,106 @@ const Checker = struct {
 
     // ---------------------------------------------------------------- predicates
 
-    fn all_hold(
+    fn eval_view(self: *Checker, v: Pred, input: []const ValueId) value.Error!ValueId {
+        assert(input.len == self.n);
+        assert(v.node != invalid);
+        const cm = &self.env.compiled;
+        if (cm.view) |cv| {
+            if (cv.entry != general_ir.invalid_pc and cv.source_node == v.node) {
+                const res = try self.vm.eval_val(
+                    cm,
+                    cv.entry,
+                    &self.env.pool,
+                    &self.env.ctx,
+                    input,
+                    null,
+                );
+                switch (res) {
+                    .ok => |val| return val,
+                    .fallback, .eval_failed => {},
+                }
+            }
+        }
+        return self.env.eval_value(v, input, null);
+    }
+
+    fn eval_compiled_pred(
+        self: *Checker,
+        p: Pred,
+        cp: ?general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+    ) value.Error!bool {
+        assert(p.node != invalid);
+        assert(cur.len == self.n);
+        if (cp) |c| {
+            if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
+                const cm = &self.env.compiled;
+                const res = try self.vm.eval_bool(
+                    cm,
+                    c.entry,
+                    &self.env.pool,
+                    &self.env.ctx,
+                    cur,
+                    nxt,
+                );
+                switch (res) {
+                    .ok => |b| return b,
+                    .fallback, .eval_failed => {},
+                }
+            }
+        }
+        return self.env.eval_pred(p, cur, nxt);
+    }
+
+    fn all_hold_compiled(
         self: *Checker,
         preds: []const Pred,
+        compiled: []const general_ir.CompiledPred,
         cur: []const ValueId,
         nxt: ?[]const ValueId,
     ) value.Error!bool {
         assert(preds.len <= std.math.maxInt(u32));
         assert(cur.len == self.n);
-        for (preds) |p| {
-            if (!try self.env.eval_pred(p, cur, nxt)) return false;
+        for (preds, 0..) |p, k| {
+            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
+            if (!try self.eval_compiled_pred(p, cp, cur, nxt)) return false;
         }
         return true;
+    }
+
+    /// The first violated predicate (index), or null; skips PINS-untouched invariants when valid.
+    fn first_false_compiled(
+        self: *Checker,
+        preds: []const Pred,
+        compiled: []const general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+        which: *usize,
+        pins_action: ?general_ir.CompiledAction,
+    ) value.Error!bool {
+        assert(preds.len <= std.math.maxInt(u32));
+        assert(cur.len == self.n);
+        const can_pins = if (pins_action) |pa| pa.masks_closed else false;
+        const dirty: u64 = if (pins_action) |pa|
+            (pa.write_mask | pa.read_nxt_mask)
+        else
+            std.math.maxInt(u64);
+        for (preds, 0..) |p, k| {
+            which.* = k;
+            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
+            if (can_pins) {
+                if (cp) |ci| {
+                    if (ci.source_node == p.node and ci.masks_closed and ci.is_pure_total and
+                        (dirty & ci.read_cur_mask) == 0)
+                    {
+                        continue;
+                    }
+                }
+            }
+            if (!try self.eval_compiled_pred(p, cp, cur, nxt)) return true;
+        }
+        return false;
     }
 
     /// The first violated predicate (index), or null.
@@ -1196,11 +2419,13 @@ const Checker = struct {
         lvl: u32,
         act: i32,
         ordinal: u32,
+        best_perm: u32,
     ) value.Error!u32 {
         const id = self.count();
         assert(r.len == self.n);
         assert(parent == no_parent or parent < id);
         try self.parent.ensureUnusedCapacity(self.gpa, 1);
+        if (self.perms.items.len > 0) try self.state_perm.ensureUnusedCapacity(self.gpa, 1);
         if (self.frontier) |*front| {
             if (parent == no_parent) {
                 try self.store_permanent_row(r);
@@ -1219,6 +2444,7 @@ const Checker = struct {
             if (parent == no_parent) self.init_distinct += 1;
         }
         self.parent.appendAssumeCapacity(parent);
+        if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(best_perm);
         self.depth = @max(self.depth, lvl);
         assert(self.count() == id + 1);
         return id;
@@ -1286,7 +2512,7 @@ const Checker = struct {
                     .trace_to = sid,
                 };
             }
-            self.perm_memo.clearRetainingCapacity();
+            self.perm_memo.clear();
             if (self.frontier) |*front| {
                 front.reset_expansion(self.env);
                 if (self.head == front.end) try front.advance(self.env, self.gpa, self.count());
@@ -1560,7 +2786,7 @@ const Checker = struct {
             self.sync_stats(1);
             if (try self.initial_one(r)) |f| return f;
         }
-        self.perm_memo.clearRetainingCapacity();
+        self.perm_memo.clear();
         self.env.reset_scratch();
         return null;
     }
@@ -1571,24 +2797,22 @@ const Checker = struct {
         const env = self.env;
         var unseen = true;
         var id: u32 = no_parent;
-        const in_model = self.all_hold(
+        const in_model = self.all_hold_compiled(
             env.constraints.items,
+            env.compiled.constraints,
             r,
             null,
         ) catch |err| return try self.spec_eval_failure(err, "", no_parent, r, -1);
         if (in_model) {
-            const fp = self.fingerprint(r) catch |err| return try self.spec_eval_failure(
-                err,
-                "",
-                no_parent,
-                r,
-                -1,
-            );
+            var best_perm: u32 = 0;
+            const fp = self.fingerprint(r, 0, &best_perm) catch |err| {
+                return try self.spec_eval_failure(err, "", no_parent, r, -1);
+            };
             if (try self.fps.put(self.gpa, fp, self.count())) |existing| {
                 unseen = false;
                 id = existing;
             } else {
-                id = self.store_state(r, no_parent, 1, -1, 0) catch |err| {
+                id = self.store_state(r, no_parent, 1, -1, 0, best_perm) catch |err| {
                     return try self.spec_eval_failure(err, "", no_parent, r, -1);
                 };
                 if (self.record) try self.inits.append(self.gpa, id);
@@ -1596,9 +2820,23 @@ const Checker = struct {
             if (try self.check_possible(r, null, no_parent, -1)) |f| return f;
         }
         if (!unseen) return null;
+        return self.initial_checks(id, r);
+    }
+
+    fn initial_checks(self: *Checker, id: u32, r: []const ValueId) BfsError!?Failure {
+        assert(r.len == self.n);
+        assert(self.metadata_valid());
+        const env = self.env;
         self.sync_stats(1);
         var which: usize = 0;
-        const bad = self.first_false(env.invariants.items, r, null, &which) catch |err| {
+        const bad = self.first_false_compiled(
+            env.invariants.items,
+            env.compiled.invariants,
+            r,
+            null,
+            &which,
+            null,
+        ) catch |err| {
             const p = env.invariants.items[which];
             const at: Succ = .{ .sid = no_parent, .lvl = 1, .s = r, .t = r, .ai = -1 };
             return try self.invariant_failure(err, p, at, true);
@@ -1727,11 +2965,9 @@ const Checker = struct {
             @memcpy(self.expand_row.items, cur);
             cur = self.expand_row.items;
         }
-        self.env.eval_next(
-            cur,
-            &self.rows,
-            &self.acts,
-        ) catch |err| return try self.spec_eval_failure(err, "", sid, null, -1);
+        self.expand_actions(cur) catch |err| {
+            return try self.spec_eval_failure(err, "", sid, null, -1);
+        };
         var fresh: u32 = 0;
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
@@ -1744,6 +2980,45 @@ const Checker = struct {
         try self.record_outdegree(fresh);
         assert(self.outdeg_count == self.head);
         return null;
+    }
+
+    /// Expands all actions from `cur` using `CompiledModel` fast paths with exact AST fallback.
+    fn expand_actions(self: *Checker, cur: []const ValueId) value.Error!void {
+        assert(cur.len == self.n);
+        const env = self.env;
+        const cm = &env.compiled;
+        assert(cm.actions.len == env.actions.items.len);
+        for (env.actions.items, 0..) |_, ai| {
+            const ca = cm.actions[ai];
+            if (ca.index_var != general_ir.invalid_u16) {
+                if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) continue;
+            }
+            if (ca.fast_body_entry != general_ir.invalid_pc) {
+                const ar = try self.vm.exec_action(
+                    cm,
+                    ca.fast_body_entry,
+                    &env.pool,
+                    &env.ctx,
+                    cur,
+                    self.n,
+                    &self.rows,
+                    &self.acts,
+                    @intCast(ai),
+                );
+                if (ar == .done) continue;
+            } else if (ca.guard_entry != general_ir.invalid_pc) {
+                const gr = try self.vm.eval_bool(
+                    cm,
+                    ca.guard_entry,
+                    &env.pool,
+                    &env.ctx,
+                    cur,
+                    null,
+                );
+                if (gr == .ok and !gr.ok) continue;
+            }
+            try env.eval_next_one(@intCast(ai), cur, &self.rows, &self.acts);
+        }
     }
 
     /// One generated successor `t` (by action `ai`) of state `sid` (`s`, at level `lvl`).
@@ -1765,29 +3040,40 @@ const Checker = struct {
         assert(x.lvl >= 1);
         const env = self.env;
         self.sync_stats(x.lvl + 1);
-        var in_model = self.all_hold(env.constraints.items, x.t, null) catch |err| {
+        var in_model = self.all_hold_compiled(
+            env.constraints.items,
+            env.compiled.constraints,
+            x.t,
+            null,
+        ) catch |err| {
             return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
         };
         self.sync_stats(x.lvl);
-        if (in_model) in_model = self.all_hold(env.action_constraints.items, x.s, x.t) catch |err| {
+        if (in_model) in_model = self.all_hold_compiled(
+            env.action_constraints.items,
+            env.compiled.action_constraints,
+            x.s,
+            x.t,
+        ) catch |err| {
             return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
         };
         self.sync_stats(x.lvl + 1);
         var unseen = true;
         var id: u32 = no_parent;
         if (in_model) {
-            const fp = self.fingerprint(x.t) catch |err| return try self.spec_eval_failure(
-                err,
-                "",
-                x.sid,
-                x.t,
-                x.ai,
-            );
+            const seed_perm: u32 = if (self.state_perm.items.len > 0)
+                self.state_perm.items[x.sid]
+            else
+                0;
+            var best_perm: u32 = 0;
+            const fp = self.fingerprint(x.t, seed_perm, &best_perm) catch |err| {
+                return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
+            };
             if (try self.fps.put(self.gpa, fp, self.count())) |existing| {
                 unseen = false;
                 id = existing;
             } else {
-                id = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal) catch |err| {
+                id = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal, best_perm) catch |err| {
                     return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
                 };
                 fresh.* += 1;
@@ -1814,7 +3100,19 @@ const Checker = struct {
         var which: usize = 0;
         if (unseen) {
             self.sync_stats(x.lvl + 1);
-            const bad = self.first_false(env.invariants.items, x.t, null, &which) catch |err| {
+            const pins_act: ?general_ir.CompiledAction = if (!self.opts.continue_on_error and
+                x.ai >= 0 and @as(usize, @intCast(x.ai)) < env.compiled.actions.len)
+                env.compiled.actions[@intCast(x.ai)]
+            else
+                null;
+            const bad = self.first_false_compiled(
+                env.invariants.items,
+                env.compiled.invariants,
+                x.t,
+                null,
+                &which,
+                pins_act,
+            ) catch |err| {
                 const p = env.invariants.items[which];
                 return try self.invariant_failure(err, p, x, in_model);
             };
@@ -1830,7 +3128,14 @@ const Checker = struct {
             );
         }
         self.sync_stats(x.lvl);
-        const bad = self.first_false(env.implied_actions.items, x.s, x.t, &which) catch |err| {
+        const bad = self.first_false_compiled(
+            env.implied_actions.items,
+            env.compiled.implied_actions,
+            x.s,
+            x.t,
+            &which,
+            null,
+        ) catch |err| {
             const what = "Evaluating an action property failed.\n";
             return try self.spec_eval_failure(err, what, x.sid, x.t, x.ai);
         };
@@ -1846,21 +3151,25 @@ const Checker = struct {
                 in_model and unseen,
             );
         }
-        if (self.hooks) |h| {
-            if (h.on_step_fn) |cb| {
-                if (try cb(h.ctx, x.sid, id, x.t, x.ai, self.states.items, self.n)) |hit| {
-                    if (!self.opts.continue_on_error) {
-                        return try self.temporal_hit_failure(hit, x.t, x.ai, false);
-                    }
-                    switch (hit) {
-                        .violated => |v| {
-                            self.gpa.free(v.prop_name);
-                            self.gpa.free(v.states);
-                            self.gpa.free(v.actions);
-                        },
-                        .eval_error => |m| self.gpa.free(m),
-                    }
-                }
+        return self.check_step_hooks(x, id);
+    }
+
+    fn check_step_hooks(self: *Checker, x: Succ, id: u32) BfsError!?Failure {
+        assert(x.sid < self.count());
+        assert(id == no_parent or id < self.count());
+        const h = self.hooks orelse return null;
+        const cb = h.on_step_fn orelse return null;
+        if (try cb(h.ctx, x.sid, id, x.t, x.ai, self.states.items, self.n)) |hit| {
+            if (!self.opts.continue_on_error) {
+                return try self.temporal_hit_failure(hit, x.t, x.ai, false);
+            }
+            switch (hit) {
+                .violated => |v| {
+                    self.gpa.free(v.prop_name);
+                    self.gpa.free(v.states);
+                    self.gpa.free(v.actions);
+                },
+                .eval_error => |m| self.gpa.free(m),
             }
         }
         return null;
@@ -1892,7 +3201,7 @@ const Checker = struct {
         try self.edge_from.append(self.gpa, from);
         try self.edge_to.append(self.gpa, to);
         try self.edge_act.append(self.gpa, ai);
-        if (self.perms.items.len > 0) {
+        if (self.has_symmetry()) {
             assert(raw_t.len == self.n);
             const allow_lazy = self.env.view != null;
             for (raw_t) |v| {
@@ -3032,4 +4341,218 @@ test "zero-arity constant def caching: TLCGet is not cached, RandomElement is ca
     defer r2.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r2.status);
     try testing.expectEqual(@as(u64, 1), r2.distinct);
+}
+
+fn brute_canonical_direct(
+    checker: *Checker,
+    base: []const ValueId,
+    ds: *DirectSym,
+    out: []ValueId,
+) !void {
+    assert(base.len == out.len and base.len == checker.n);
+    assert(ds.block_count == 2);
+    const n0 = ds.block_len[0];
+    const n1 = ds.block_len[1];
+    assert(n0 == 4 and n1 == 3);
+    @memcpy(out, base);
+    try checker.perm_order.resize(checker.gpa, base.len);
+    for (checker.perm_order.items, 0..) |*slot, i| slot.* = @intCast(i);
+    if (checker.env.view == null) checker.canonical_order(base);
+    var p0 = [4]u8{ 0, 1, 2, 3 };
+    var cand: [8]ValueId = undefined;
+    var first0 = true;
+    while (first0 or next_perm_u8(&p0)) {
+        first0 = false;
+        var p1 = [3]u8{ 0, 1, 2 };
+        var first1 = true;
+        while (first1 or next_perm_u8(&p1)) {
+            first1 = false;
+            var fwd: [max_sym_elems]u8 = .{0} ** max_sym_elems;
+            for (p0, 0..) |t, u| fwd[ds.block_off[0] + u] = t;
+            for (p1, 0..) |t, u| fwd[ds.block_off[1] + u] = t;
+            for (base, 0..) |v, i| cand[i] = try ds.permute_fwd(checker, v, &fwd);
+            for (checker.perm_order.items) |slot| {
+                const cmp = try checker.env.pool.value_cmp(cand[slot], out[slot]);
+                if (cmp == .lt) {
+                    @memcpy(out, cand[0..base.len]);
+                    break;
+                }
+                if (cmp == .gt) break;
+            }
+        }
+    }
+}
+
+fn next_perm_u8(a: []u8) bool {
+    assert(a.len >= 2 and a.len <= 16);
+    var i: usize = a.len - 1;
+    while (i > 0 and a[i - 1] >= a[i]) i -= 1;
+    if (i == 0) return false;
+    var j: usize = a.len - 1;
+    while (a[j] <= a[i - 1]) j -= 1;
+    std.mem.swap(u8, &a[i - 1], &a[j]);
+    std.mem.reverse(u8, a[i..]);
+    assert(i > 0);
+    return true;
+}
+
+fn make_rand_sym_state(
+    pool: *value.ValuePool,
+    rnd: std.Random,
+    a_mvs: [4]ValueId,
+    b_mvs: [3]ValueId,
+    fixed_mv: ValueId,
+    f_names: [3]intern.StrId,
+    out: *[6]ValueId,
+) !void {
+    assert(a_mvs[0] != none and b_mvs[0] != none);
+    assert(fixed_mv != none);
+    // Var 0: scalar model value from A or integer
+    out[0] = if (rnd.boolean())
+        a_mvs[rnd.uintLessThan(usize, 4)]
+    else
+        try pool.mk_int(rnd.intRangeAtMost(i64, 0, 2));
+    // Var 1: subset of A union B
+    var sbuf: [7]ValueId = undefined;
+    var sn: usize = 0;
+    for (a_mvs) |mv| if (rnd.boolean()) {
+        sbuf[sn] = mv;
+        sn += 1;
+    };
+    for (b_mvs) |mv| if (rnd.boolean()) {
+        sbuf[sn] = mv;
+        sn += 1;
+    };
+    out[1] = try pool.mk_set(sbuf[0..sn]);
+    // Var 2: function [A \cup {fixed} -> 0..2] (Fast Case 4)
+    var k2 = [5]ValueId{ a_mvs[0], a_mvs[1], a_mvs[2], a_mvs[3], fixed_mv };
+    var v2: [5]ValueId = undefined;
+    for (&v2) |*slot| slot.* = try pool.mk_int(rnd.intRangeAtMost(i64, 0, 2));
+    out[2] = try pool.mk_fcn_pairs(&k2, &v2);
+    // Var 3: function [B -> A] (cross-block function!)
+    var v3: [3]ValueId = undefined;
+    for (&v3) |*slot| slot.* = a_mvs[rnd.uintLessThan(usize, 4)];
+    out[3] = try pool.mk_fcn_pairs(&b_mvs, &v3);
+    // Var 4: set of records {[a |-> a_mv, b |-> b_mv, k |-> int]}
+    var rbuf: [3]ValueId = undefined;
+    const rn = rnd.intRangeAtMost(usize, 0, 3);
+    for (0..rn) |i| {
+        const rv = [3]ValueId{
+            a_mvs[rnd.uintLessThan(usize, 4)],
+            b_mvs[rnd.uintLessThan(usize, 3)],
+            try pool.mk_int(rnd.intRangeAtMost(i64, 0, 1)),
+        };
+        rbuf[i] = try pool.mk_record(&f_names, &rv);
+    }
+    out[4] = try pool.mk_set(rbuf[0..rn]);
+    // Var 5: nested function [B -> [A -> 0..1]]
+    var v5: [3]ValueId = undefined;
+    for (&v5) |*outer| {
+        var inner_v: [4]ValueId = undefined;
+        for (&inner_v) |*iv| iv.* = try pool.mk_int(rnd.intRangeAtMost(i64, 0, 1));
+        outer.* = try pool.mk_fcn_pairs(&a_mvs, &inner_v);
+    }
+    out[5] = try pool.mk_fcn_pairs(&b_mvs, &v5);
+}
+
+test "DirectSym exactness oracle matches brute-force over all 144 perms of Sym(4) x Sym(3)" {
+    const src =
+        \\---- MODULE DirectSymOracle ----
+        \\EXTENDS TLC
+        \\CONSTANTS A, B, Fix
+        \\VARIABLES v0, v1, v2, v3, v4, v5
+        \\Sym == Permutations(A) \cup Permutations(B)
+        \\Init == v0 = 0 /\ v1 = {} /\ v2 = [x \in A |-> 0] /\ v3 = [x \in B |-> Fix]
+        \\        /\ v4 = [ka |-> 0, kb |-> 0, kn |-> 0] /\ v5 = 0
+        \\Next == UNCHANGED <<v0, v1, v2, v3, v4, v5>>
+        \\====
+    ;
+    const cfg =
+        \\CONSTANTS
+        \\  A = {a1, a2, a3, a4}
+        \\  B = {b1, b2, b3}
+        \\  Fix = fix0
+        \\INIT Init
+        \\NEXT Next
+        \\SYMMETRY Sym
+        \\
+    ;
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, src, cfg);
+    const gpa = testing.allocator;
+    var checker = try Checker.init(gpa, &model.env, .{}, false, false, null);
+    defer checker.deinit();
+    try checker.load_symmetry();
+    try testing.expect(checker.direct_sym.active());
+    try testing.expectEqual(@as(usize, 0), checker.perms.items.len);
+    const pool = &model.env.pool;
+    const a_names = [4][]const u8{ "a1", "a2", "a3", "a4" };
+    const b_names = [3][]const u8{ "b1", "b2", "b3" };
+    var a_mvs: [4]ValueId = undefined;
+    var b_mvs: [3]ValueId = undefined;
+    for (a_names, 0..) |nm, i| a_mvs[i] = try pool.mk_model(model.env.strings.lookup(nm).?);
+    for (b_names, 0..) |nm, i| b_mvs[i] = try pool.mk_model(model.env.strings.lookup(nm).?);
+    const fixed_mv = try pool.mk_model(model.env.strings.lookup("fix0").?);
+    const f_names = [3]intern.StrId{
+        model.env.strings.lookup("ka").?,
+        model.env.strings.lookup("kb").?,
+        model.env.strings.lookup("kn").?,
+    };
+    var prng = std.Random.DefaultPrng.init(0x51AA_04AC1E);
+    const rnd = prng.random();
+    var trial: u32 = 0;
+    while (trial < 200) : (trial += 1) {
+        var st: [6]ValueId = undefined;
+        try make_rand_sym_state(pool, rnd, a_mvs, b_mvs, fixed_mv, f_names, &st);
+        const fast_res = try checker.direct_sym.canonicalize(&checker, &st);
+        var fast_copy: [6]ValueId = undefined;
+        @memcpy(&fast_copy, fast_res);
+        var brute_res: [6]ValueId = undefined;
+        try brute_canonical_direct(&checker, &st, &checker.direct_sym, &brute_res);
+        for (0..6) |i| {
+            try testing.expectEqual(
+                std.math.Order.eq,
+                try pool.value_cmp(fast_copy[i], brute_res[i]),
+            );
+        }
+        model.env.reset_scratch();
+    }
+}
+
+test "DirectSym handles Sym(9) (362,880 > sym_group_max) without truncation" {
+    const src =
+        \\---- MODULE Sym9Large ----
+        \\EXTENDS TLC, Naturals, FiniteSets
+        \\CONSTANT Nodes
+        \\VARIABLES active, leader
+        \\Sym == Permutations(Nodes)
+        \\Init == active = {} /\ leader \in Nodes
+        \\Next == /\ Cardinality(active) < 3
+        \\        /\ \E n \in Nodes \ active : active' = active \cup {n} /\ UNCHANGED leader
+        \\====
+    ;
+    const cfg =
+        \\CONSTANT Nodes = {n1, n2, n3, n4, n5, n6, n7, n8, n9}
+        \\INIT Init
+        \\NEXT Next
+        \\SYMMETRY Sym
+        \\CHECK_DEADLOCK FALSE
+        \\
+    ;
+    var model: Model = undefined;
+    _ = try model.init();
+    defer model.deinit();
+    try parse_test_model(&model, src, cfg);
+    var res = try model.check(.{ .check_deadlock = false });
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, res.status);
+    // Up to symmetry of 9 nodes:
+    // |active|=0: 1 (leader outside)
+    // |active|=1: 2 (leader in active, or outside)
+    // |active|=2: 2 (leader in active, or outside)
+    // |active|=3: 2 (leader in active, or outside)
+    // Total distinct states = 1 + 2 + 2 + 2 = 7!
+    try testing.expectEqual(@as(u64, 7), res.distinct);
 }

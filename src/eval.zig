@@ -28,6 +28,7 @@ const ast = @import("ast.zig");
 const value = @import("value.zig");
 const stdlib = @import("stdlib.zig");
 const community = @import("community.zig");
+const general_ir = @import("general_ir.zig");
 
 pub const ValueId = value.ValueId;
 pub const ValuePool = value.ValuePool;
@@ -46,7 +47,7 @@ const invalid = intern.invalid_id;
 const none = value.none;
 
 pub const frames_max: u32 = 1 << 20;
-const at_name: StrId = invalid - 1;
+pub const at_name: StrId = invalid - 1;
 const hops_max: u32 = 128;
 const binder_width: u32 = 5;
 const level_rounds_max: u32 = 64;
@@ -63,9 +64,9 @@ comptime {
 // ==================================================================== model types
 
 /// `inst`: a named instance that has no definition node (only an `InstNode` with an alias).
-const SymKind = enum(u8) { def, variable, constant, builtin, inst };
+pub const SymKind = enum(u8) { def, variable, constant, builtin, inst };
 
-const Sym = struct {
+pub const Sym = struct {
     kind: SymKind,
     /// DefId, builtin table index, InstId (`inst`), or the name for variables and constants
     id: u32,
@@ -333,7 +334,7 @@ pub const ModelEnv = struct {
     /// instance and extension scopes of persistent environments (see `scope_key`)
     scope_cache: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// the same for scratch environments (cleared by `reset_scratch`)
-    scope_tmp: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    scope_tmp: value.EpochMap(u64, u32) = .empty,
 
     vars: std.ArrayList(StrId) = .empty,
     var_index: std.AutoHashMapUnmanaged(StrId, u32) = .empty,
@@ -361,8 +362,8 @@ pub const ModelEnv = struct {
     cells: std.ArrayList(Cell) = .empty,
     scopes: std.ArrayList(Scope) = .empty,
     lazy_fns: std.ArrayList(LazyFn) = .empty,
-    lazy_index: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-    memo: std.AutoHashMapUnmanaged(MemoKey, MemoVal) = .empty,
+    lazy_index: value.EpochMap(u64, u32) = .empty,
+    memo: value.EpochMap(MemoKey, MemoVal) = .empty,
     frames: std.ArrayList(Frame) = .empty,
     vstack: std.ArrayList(ValueId) = .empty,
     aux: std.ArrayList(u32) = .empty,
@@ -373,9 +374,12 @@ pub const ModelEnv = struct {
     enabled_binds: std.ArrayList(EnabledBind) = .empty,
     state_mem: std.ArrayList(ValueId) = .empty,
     hos: std.ArrayList(stdlib.HoState) = .empty,
+    cursors: std.ArrayList(value.ProductCursor) = .empty,
     scratch_list: std.ArrayList(u32) = .empty,
     /// Per-AST-node frozen-scope resolution cache (allocated at `freeze`).
     node_cache: std.ArrayList(NodeCache) = .empty,
+    /// Immutable resolved slot-bytecode IR and static read/write masks (built at `freeze`).
+    compiled: general_ir.CompiledModel = .empty,
 
     cells_frozen: u32 = 0,
     scopes_frozen: u32 = 0,
@@ -510,6 +514,8 @@ pub const ModelEnv = struct {
         for (self.mod_syms.items) |*t| t.deinit(gpa);
         self.mod_syms.deinit(gpa);
         for (self.hos.items) |*h| h.deinit(gpa);
+        for (self.cursors.items) |*c| c.deinit(gpa);
+        self.cursors.deinit(gpa);
         inline for (.{
             &self.mod_ready,          &self.mod_reachable,      &self.mod_std_mask,
             &self.mod_shadowed_ops,   &self.def_module,         &self.std_used,
@@ -531,6 +537,7 @@ pub const ModelEnv = struct {
             &self.def_over,    &self.const_vals,    &self.scope_cache, &self.scope_tmp,
             &self.var_index,   &self.lazy_index,    &self.memo,        &self.builtin_over,
         }) |map| map.deinit(gpa);
+        self.compiled.deinit(gpa);
         self.ctx.deinit();
         self.pool.deinit();
     }
@@ -562,38 +569,38 @@ pub const ModelEnv = struct {
         return self.texts.items[a.params_start .. a.params_start + a.params_len];
     }
 
-    fn node(self: *const ModelEnv, id: NodeId) ast.Expr {
+    pub fn node(self: *const ModelEnv, id: NodeId) ast.Expr {
         assert(id != invalid);
         assert(id < self.store.nodes.items.len);
         return self.store.node(id);
     }
 
-    fn node_ids(self: *const ModelEnv, r: RangeSlice) []const NodeId {
+    pub fn node_ids(self: *const ModelEnv, r: RangeSlice) []const NodeId {
         assert(@as(u64, r.start) + r.len <= std.math.maxInt(u32));
         assert(r.start <= self.store.node_ids.items.len);
         return AstStore.get_slice(NodeId, &self.store.node_ids, r);
     }
 
-    fn str_ids(self: *const ModelEnv, r: RangeSlice) []const StrId {
+    pub fn str_ids(self: *const ModelEnv, r: RangeSlice) []const StrId {
         assert(@as(u64, r.start) + r.len <= std.math.maxInt(u32));
         assert(r.start <= self.store.str_ids.items.len);
         return AstStore.get_slice(StrId, &self.store.str_ids, r);
     }
 
-    fn def_of(self: *const ModelEnv, d: DefId) ast.DefNode {
+    pub fn def_of(self: *const ModelEnv, d: DefId) ast.DefNode {
         assert(d != invalid);
         assert(d < self.store.defs.items.len);
         return self.store.defs.items[d];
     }
 
-    fn def_params(self: *const ModelEnv, d: DefId) []const ast.Param {
+    pub fn def_params(self: *const ModelEnv, d: DefId) []const ast.Param {
         assert(d < self.store.defs.items.len);
         const def = self.def_of(d);
         assert(def.params.start <= self.store.params.items.len);
         return AstStore.get_slice(ast.Param, &self.store.params, def.params);
     }
 
-    fn bound_at(self: *const ModelEnv, idx: u32) ast.Bound {
+    pub fn bound_at(self: *const ModelEnv, idx: u32) ast.Bound {
         assert(idx < self.store.bounds.items.len);
         assert(idx != invalid);
         return self.store.bounds.items[idx];
@@ -4129,6 +4136,7 @@ pub const ModelEnv = struct {
         try self.node_cache.resize(self.gpa, self.store.nodes.items.len);
         @memset(self.node_cache.items, .{});
         self.frozen = true;
+        self.compiled = try general_ir.CompiledModel.build(self.gpa, self);
         self.reset_scratch();
         assert(self.frames.items.len == 0);
     }
@@ -4141,10 +4149,10 @@ pub const ModelEnv = struct {
         self.cells.shrinkRetainingCapacity(self.cells_frozen);
         self.scopes.shrinkRetainingCapacity(self.scopes_frozen);
         self.lazy_fns.shrinkRetainingCapacity(self.lazy_frozen);
-        self.lazy_index.clearRetainingCapacity();
-        self.memo.clearRetainingCapacity();
+        self.lazy_index.clear();
+        self.memo.clear();
         self.goals.clearRetainingCapacity();
-        self.scope_tmp.clearRetainingCapacity();
+        self.scope_tmp.clear();
         self.pool.reset_scratch();
     }
 
@@ -4153,6 +4161,8 @@ pub const ModelEnv = struct {
         assert(self.state_mem.items.len >= 2 * @as(usize, self.var_count()));
         for (self.hos.items) |*h| h.deinit(self.gpa);
         self.hos.clearRetainingCapacity();
+        for (self.cursors.items) |*c| c.deinit(self.gpa);
+        self.cursors.clearRetainingCapacity();
         self.frames.clearRetainingCapacity();
         self.vstack.clearRetainingCapacity();
         self.aux.clearRetainingCapacity();
@@ -4176,9 +4186,9 @@ pub const ModelEnv = struct {
 
     /// What a name denotes. `expr` / `lambda`: an instance substitution (`node` in `env`);
     /// `value`: a configuration value overriding a builtin (`node` holds the ValueId).
-    const ResKind = enum { local, sym, builtin, missing, expr, lambda, value };
+    pub const ResKind = enum { local, sym, builtin, missing, expr, lambda, value };
 
-    const Res = struct {
+    pub const Res = struct {
         kind: ResKind,
         /// the name looked up last (after following substitutions)
         name: StrId,
@@ -4376,7 +4386,7 @@ pub const ModelEnv = struct {
         return r;
     }
 
-    fn over_scope(self: *const ModelEnv, ov: Override) u32 {
+    pub fn over_scope(self: *const ModelEnv, ov: Override) u32 {
         assert(ov.def != invalid);
         assert(self.root_scope != invalid);
         return if (ov.scope != invalid) ov.scope else self.root_scope;
@@ -4392,7 +4402,7 @@ pub const ModelEnv = struct {
     /// `resolve`, then through instance substitutions: a constant or variable of an instanced
     /// module denotes what its substitution (explicit, or else the same name where the module is
     /// instanced) denotes there.
-    fn resolve_ref(
+    pub fn resolve_ref(
         self: *ModelEnv,
         name: StrId,
         alias: StrId,
@@ -5747,6 +5757,11 @@ pub const ModelEnv = struct {
                 var h = self.hos.pop().?;
                 h.deinit(self.gpa);
             }
+            const cursor_base: usize = @intCast((af.y >> 1) & 0x7FFF_FFFF);
+            while (self.cursors.items.len > cursor_base) {
+                var cur = self.cursors.pop().?;
+                cur.deinit(self.gpa);
+            }
             while (self.drivers.items.len > af.c) {
                 self.drv_cleanup(@intCast(self.drivers.items.len - 1));
             }
@@ -6549,7 +6564,11 @@ pub const ModelEnv = struct {
         t.c = @intCast(self.drivers.items.len);
         t.d = @intCast(self.pool.mem_stack.items.len);
         t.x = @as(u64, self.cur) | (@as(u64, self.nxt) << 32);
-        t.y = @as(u64, @intFromBool(self.init_mode)) | (@as(u64, self.prime_depth) << 32);
+        const cur_len: u64 = @intCast(self.cursors.items.len);
+        assert(cur_len <= 0x7FFF_FFFF);
+        t.y = @as(u64, @intFromBool(self.init_mode)) |
+            (cur_len << 1) |
+            (@as(u64, self.prime_depth) << 32);
         return self.push_eval(args[1], f.env, false);
     }
 
@@ -7439,6 +7458,858 @@ pub const ModelEnv = struct {
         return count;
     }
 
+    fn push_cursor(self: *ModelEnv, c: value.ProductCursor) Error!u32 {
+        assert(self.cursors.items.len < invalid);
+        const idx: u32 = @intCast(self.cursors.items.len);
+        try self.cursors.append(self.gpa, c);
+        assert(self.cursors.items.len == idx + 1);
+        return idx;
+    }
+
+    fn pop_cursor(self: *ModelEnv, idx: u32) void {
+        assert(self.cursors.items.len > 0);
+        assert(idx + 1 == self.cursors.items.len);
+        var c = self.cursors.pop().?;
+        c.deinit(self.gpa);
+    }
+
+    const PrunePlan = struct {
+        range_override: ValueId = none,
+        prune: value.IntPrune = .{},
+    };
+
+    const CellAtomKind = enum(u8) { card_cmp, val_cmp, in_set, not_in_set, subseteq };
+    const CellAtom = struct {
+        kind: CellAtomKind,
+        op: ast.OpKind = .eq,
+        rhs: ValueId = none,
+    };
+
+    pub fn eval_const_simple(self: *ModelEnv, root: NodeId, env: u32) ?ValueId {
+        assert(root != invalid);
+        assert(env < self.cells.items.len);
+        const err_len = self.pool.err_msg.items.len;
+        defer self.pool.err_msg.shrinkRetainingCapacity(err_len);
+        var work: [32]struct { node: NodeId, step: u8 } = undefined;
+        var vals: [32]ValueId = undefined;
+        var wsp: usize = 0;
+        var vsp: usize = 0;
+        work[0] = .{ .node = root, .step = 0 };
+        wsp = 1;
+        var steps: u32 = 0;
+        while (wsp > 0 and steps < 128) : (steps += 1) {
+            const top_w = &work[wsp - 1];
+            const e = self.node(top_w.node);
+            switch (e) {
+                .bool_lit => |b| {
+                    wsp -= 1;
+                    vals[vsp] = self.pool.mk_bool(b);
+                    vsp += 1;
+                },
+                .int_lit => |x| {
+                    if (x < value.tlc_int_min or x > value.tlc_int_max) return null;
+                    wsp -= 1;
+                    vals[vsp] = self.pool.mk_int(x) catch return null;
+                    vsp += 1;
+                },
+                .str_lit => |s| {
+                    wsp -= 1;
+                    vals[vsp] = self.pool.mk_str(s) catch return null;
+                    vsp += 1;
+                },
+                .ident => |id| {
+                    if (id.module_alias != invalid) return null;
+                    const v = self.const_ident_val(id.name, env) orelse return null;
+                    wsp -= 1;
+                    vals[vsp] = v;
+                    vsp += 1;
+                },
+                .op => |o| {
+                    const args = self.node_ids(o.args);
+                    if (!self.step_const_op(o.kind, args, &work, &wsp, &vals, &vsp)) return null;
+                },
+                else => return null,
+            }
+        }
+        if (wsp != 0 or vsp != 1) return null;
+        return vals[0];
+    }
+
+    fn const_ident_val(self: *ModelEnv, name: StrId, env: u32) ?ValueId {
+        assert(name != invalid);
+        assert(env < self.cells.items.len);
+        if (self.lookup_local(env, name)) |ci| {
+            const cell = self.cells.items[ci];
+            return if (cell.kind == .val) cell.a else null;
+        }
+        const res = self.resolve_ref(name, invalid, env, &.{}) catch return null;
+        return switch (res.kind) {
+            .value => res.node,
+            .sym => switch (res.sym.kind) {
+                .constant => if (self.const_vals.get(res.name)) |ov| blk: {
+                    if (ov.val != none) break :blk ov.val;
+                    if (ov.def != invalid and self.def_params(ov.def).len == 0) {
+                        const key = (@as(u64, ov.def) << 32) | self.over_scope(ov);
+                        break :blk self.def_cache.get(key);
+                    }
+                    break :blk null;
+                } else null,
+                .def => blk: {
+                    if (self.def_params(res.sym.id).len != 0) break :blk null;
+                    if (self.def_over.get(res.sym.id)) |ov| {
+                        break :blk if (ov.val != none) ov.val else null;
+                    }
+                    const key = (@as(u64, res.sym.id) << 32) | res.scope;
+                    break :blk self.def_cache.get(key);
+                },
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    fn step_const_op(
+        self: *ModelEnv,
+        kind: ast.OpKind,
+        args: []const NodeId,
+        work: anytype,
+        wsp: *usize,
+        vals: []ValueId,
+        vsp: *usize,
+    ) bool {
+        assert(wsp.* > 0);
+        assert(vsp.* <= vals.len);
+        const top_w = &work[wsp.* - 1];
+        if (top_w.step == 0) {
+            if (args.len == 0 or args.len > 2 or wsp.* + args.len > work.len) return false;
+            switch (kind) {
+                .add, .sub, .mul, .neg, .dot_dot => {},
+                else => return false,
+            }
+            top_w.step = 1;
+            var k = args.len;
+            while (k > 0) {
+                k -= 1;
+                work[wsp.*] = .{ .node = args[k], .step = 0 };
+                wsp.* += 1;
+            }
+            return true;
+        }
+        wsp.* -= 1;
+        if (kind == .neg) {
+            if (vsp.* < 1 or self.pool.tag(vals[vsp.* - 1]) != .int_v) return false;
+            const x = -self.pool.int_of(vals[vsp.* - 1]);
+            if (x < value.tlc_int_min or x > value.tlc_int_max) return false;
+            vals[vsp.* - 1] = self.pool.mk_int(x) catch return false;
+            return true;
+        }
+        if (vsp.* < 2) return false;
+        const b = vals[vsp.* - 1];
+        const a = vals[vsp.* - 2];
+        vsp.* -= 2;
+        if (self.pool.tag(a) != .int_v or self.pool.tag(b) != .int_v) return false;
+        const ai = self.pool.int_of(a);
+        const bi = self.pool.int_of(b);
+        const out = switch (kind) {
+            .dot_dot => self.pool.mk_interval(ai, bi) catch return false,
+            .add, .sub, .mul => blk: {
+                const r: i128 = switch (kind) {
+                    .add => @as(i128, ai) + bi,
+                    .sub => @as(i128, ai) - bi,
+                    .mul => @as(i128, ai) * bi,
+                    else => unreachable,
+                };
+                if (r < value.tlc_int_min or r > value.tlc_int_max) return false;
+                break :blk self.pool.mk_int(@intCast(r)) catch return false;
+            },
+            else => return false,
+        };
+        vals[vsp.*] = out;
+        vsp.* += 1;
+        return true;
+    }
+
+    fn is_ident(self: *const ModelEnv, n: NodeId, target: StrId) bool {
+        assert(n != invalid);
+        assert(target != invalid);
+        return switch (self.node(n)) {
+            .ident => |i| i.module_alias == invalid and i.name == target,
+            else => false,
+        };
+    }
+
+    fn is_fcn_at(self: *const ModelEnv, n: NodeId, f_name: StrId, arg_name: StrId) bool {
+        assert(n != invalid);
+        assert(f_name != invalid);
+        const fa = switch (self.node(n)) {
+            .fcn_apply => |a| a,
+            else => return false,
+        };
+        const args = self.node_ids(fa.args);
+        if (args.len != 1) return false;
+        return self.is_ident(fa.fcn, f_name) and self.is_ident(args[0], arg_name);
+    }
+
+    fn flatten_conjs(self: *const ModelEnv, root: NodeId, out: *[32]NodeId) usize {
+        assert(root != invalid);
+        assert(out.len == 32);
+        var stack: [32]NodeId = undefined;
+        var sp: usize = 1;
+        stack[0] = root;
+        var count: usize = 0;
+        while (sp > 0 and count < out.len) {
+            sp -= 1;
+            const n = stack[sp];
+            const e = self.node(n);
+            if (e == .op and (e.op.kind == .and_op or e.op.kind == .conj_list)) {
+                const args = self.node_ids(e.op.args);
+                if (sp + args.len <= stack.len) {
+                    var k = args.len;
+                    while (k > 0) {
+                        k -= 1;
+                        stack[sp] = args[k];
+                        sp += 1;
+                    }
+                    continue;
+                }
+            }
+            out[count] = n;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn extract_prefix_prune(
+        self: *ModelEnv,
+        s: ValueId,
+        bound: ast.Bound,
+        pred: NodeId,
+        env: u32,
+    ) Error!PrunePlan {
+        assert(s != none);
+        assert(pred != invalid);
+        var plan: PrunePlan = .{};
+        if (bound.is_tuple or bound.names.len != 1 or self.any_shadowed_ops != 0) return plan;
+        const tag = self.pool.tag(s);
+        if (tag != .fcn_set and tag != .cross) return plan;
+        const f_name = self.str_ids(bound.names)[0];
+        var conjs: [32]NodeId = undefined;
+        const n_conjs = self.flatten_conjs(pred, &conjs);
+        if (n_conjs == 0) return plan;
+        if (tag == .fcn_set) {
+            const e = self.pool.get(s);
+            const ov = try self.match_per_cell_filter(e.a, e.b, f_name, conjs[0], env);
+            if (ov != none) {
+                plan.range_override = ov;
+                return plan;
+            }
+        }
+        const shape = self.int_product_shape(s) orelse return plan;
+        const sum_safe = @as(i128, shape.n) * @max(@abs(shape.lo), @abs(shape.hi)) <=
+            value.tlc_int_max;
+        for (conjs[0..n_conjs]) |cj| {
+            const m = self.match_mono_conjunct(shape.n, f_name, cj, env);
+            if (m != .none) {
+                if (plan.prune.mono == .none) plan.prune.mono = m;
+                continue;
+            }
+            if (sum_safe) {
+                if (self.match_sum_conjunct(shape.n, f_name, cj, env)) |sb| {
+                    plan.prune.has_sum = true;
+                    plan.prune.sum_lo = @max(plan.prune.sum_lo, sb.lo);
+                    plan.prune.sum_hi = @min(plan.prune.sum_hi, sb.hi);
+                    continue;
+                }
+            }
+            break;
+        }
+        if (plan.prune.mono != .none or plan.prune.has_sum) plan.prune.active = true;
+        return plan;
+    }
+
+    fn int_product_shape(
+        self: *const ModelEnv,
+        s: ValueId,
+    ) ?struct { n: u32, lo: i64, hi: i64 } {
+        assert(s != none);
+        assert(self.pool.consistent());
+        const e = self.pool.get(s);
+        if (e.tag == .fcn_set) {
+            if (self.pool.tag(e.b) != .interval) return null;
+            const lo = self.pool.get(e.b).i;
+            const hi = self.pool.interval_hi(e.b);
+            if (hi < lo or lo < value.tlc_int_min or hi > value.tlc_int_max) return null;
+            if (self.pool.tag(e.a) == .interval) {
+                const dlo = self.pool.get(e.a).i;
+                const dhi = self.pool.interval_hi(e.a);
+                if (dlo != 1 or dhi < 2 or dhi > 64) return null;
+                return .{ .n = @intCast(dhi), .lo = lo, .hi = hi };
+            }
+            if (self.pool.is_sorted_set(e.a)) {
+                const n = self.pool.get(e.a).n;
+                if (n < 2 or n > 64) return null;
+                if (!self.pool.is_one_to_n(self.pool.set_kids_slice(e.a))) return null;
+                return .{ .n = n, .lo = lo, .hi = hi };
+            }
+            return null;
+        }
+        if (e.tag == .cross and e.n >= 2 and e.n <= 64) {
+            const f0 = self.pool.kid(s, 0);
+            if (self.pool.tag(f0) != .interval) return null;
+            const lo = self.pool.get(f0).i;
+            const hi = self.pool.interval_hi(f0);
+            if (hi < lo or lo < value.tlc_int_min or hi > value.tlc_int_max) return null;
+            var k: u32 = 1;
+            while (k < e.n) : (k += 1) {
+                const fk = self.pool.kid(s, k);
+                if (self.pool.tag(fk) != .interval) return null;
+                if (self.pool.get(fk).i != lo or self.pool.interval_hi(fk) != hi) return null;
+            }
+            return .{ .n = e.n, .lo = lo, .hi = hi };
+        }
+        return null;
+    }
+
+    fn match_per_cell_filter(
+        self: *ModelEnv,
+        dom: ValueId,
+        rng: ValueId,
+        f_name: StrId,
+        conj: NodeId,
+        env: u32,
+    ) Error!ValueId {
+        assert(dom != none and rng != none);
+        assert(conj != invalid);
+        const q = switch (self.node(conj)) {
+            .quant => |qu| qu,
+            else => return none,
+        };
+        if (!q.is_forall or q.bounds.len != 1) return none;
+        const b = self.bound_at(q.bounds.start);
+        if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return none;
+        const x_name = self.str_ids(b.names)[0];
+        if (x_name == f_name) return none;
+        const d_val = self.eval_const_simple(b.set_node, env) orelse return none;
+        if (!self.pool.is_set(d_val)) return none;
+        const same = self.pool.value_eq(d_val, dom) catch return none;
+        if (!same) return none;
+        const rng_sz = self.pool.known_size(rng);
+        if (rng_sz <= 0 or rng_sz > 65536) return none;
+        var atoms: [8]CellAtom = undefined;
+        const n_atoms = self.extract_cell_atoms(q.body, f_name, x_name, env, &atoms) orelse {
+            return none;
+        };
+        if (n_atoms == 0) return none;
+        const r_enum = try self.pool.elems(rng);
+        const m = self.pool.get(r_enum).n;
+        var kept: std.ArrayList(ValueId) = .empty;
+        defer kept.deinit(self.gpa);
+        var j: u32 = 0;
+        while (j < m) : (j += 1) {
+            const v = self.pool.kid(r_enum, j);
+            const ok = self.eval_cell_atoms(atoms[0..n_atoms], v) orelse return none;
+            if (ok) try kept.append(self.gpa, v);
+        }
+        return try self.pool.mk_set_sorted(.scratch, kept.items);
+    }
+
+    fn extract_cell_atoms(
+        self: *ModelEnv,
+        body: NodeId,
+        f_name: StrId,
+        x_name: StrId,
+        env: u32,
+        out: *[8]CellAtom,
+    ) ?usize {
+        assert(body != invalid);
+        assert(f_name != x_name);
+        var conjs: [32]NodeId = undefined;
+        const nc = self.flatten_conjs(body, &conjs);
+        if (nc == 0 or nc > out.len) return null;
+        for (conjs[0..nc], 0..) |cj, i| {
+            out[i] = self.match_cell_atom(cj, f_name, x_name, env) orelse return null;
+        }
+        return nc;
+    }
+
+    fn match_cell_atom(
+        self: *ModelEnv,
+        n: NodeId,
+        f_name: StrId,
+        x_name: StrId,
+        env: u32,
+    ) ?CellAtom {
+        assert(n != invalid);
+        assert(f_name != x_name);
+        const o = switch (self.node(n)) {
+            .op => |op| op,
+            else => return null,
+        };
+        const args = self.node_ids(o.args);
+        if (args.len != 2) return null;
+        switch (o.kind) {
+            .in_set, .not_in_set, .subseteq => {
+                if (!self.is_fcn_at(args[0], f_name, x_name)) return null;
+                const s = self.eval_const_simple(args[1], env) orelse return null;
+                if (!self.pool.is_set(s) or self.pool.tag(s) == .filter_set) return null;
+                const k: CellAtomKind = switch (o.kind) {
+                    .in_set => .in_set,
+                    .not_in_set => .not_in_set,
+                    else => .subseteq,
+                };
+                return .{ .kind = k, .rhs = s };
+            },
+            .eq, .ne, .lt, .le, .gt, .ge => {
+                if (self.is_card_of_fcn(args[0], f_name, x_name, env)) {
+                    const rv = self.eval_const_simple(args[1], env) orelse return null;
+                    if (self.pool.tag(rv) != .int_v) return null;
+                    return .{ .kind = .card_cmp, .op = o.kind, .rhs = rv };
+                }
+                if (self.is_card_of_fcn(args[1], f_name, x_name, env)) {
+                    const lv = self.eval_const_simple(args[0], env) orelse return null;
+                    if (self.pool.tag(lv) != .int_v) return null;
+                    return .{ .kind = .card_cmp, .op = flip_cmp(o.kind), .rhs = lv };
+                }
+                if (self.is_fcn_at(args[0], f_name, x_name)) {
+                    const rv = self.eval_const_simple(args[1], env) orelse return null;
+                    return .{ .kind = .val_cmp, .op = o.kind, .rhs = rv };
+                }
+                if (self.is_fcn_at(args[1], f_name, x_name)) {
+                    const lv = self.eval_const_simple(args[0], env) orelse return null;
+                    return .{ .kind = .val_cmp, .op = flip_cmp(o.kind), .rhs = lv };
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    fn is_card_of_fcn(
+        self: *ModelEnv,
+        n: NodeId,
+        f_name: StrId,
+        x_name: StrId,
+        env: u32,
+    ) bool {
+        assert(n != invalid);
+        assert(f_name != x_name);
+        const ap = switch (self.node(n)) {
+            .apply => |a| a,
+            else => return false,
+        };
+        const args = self.node_ids(ap.args);
+        if (args.len != 1 or !self.is_fcn_at(args[0], f_name, x_name)) return false;
+        const res = self.resolve_ref(ap.op_name, ap.module_alias, env, args) catch return false;
+        return res.kind == .builtin and stdlib.table[res.builtin].info.id == .cardinality;
+    }
+
+    fn flip_cmp(op: ast.OpKind) ast.OpKind {
+        assert(op == .eq or op == .ne or op == .lt or op == .le or op == .gt or op == .ge);
+        assert(op != .add);
+        return switch (op) {
+            .lt => .gt,
+            .le => .ge,
+            .gt => .lt,
+            .ge => .le,
+            else => op,
+        };
+    }
+
+    fn eval_cell_atoms(self: *ModelEnv, atoms: []const CellAtom, v: ValueId) ?bool {
+        assert(atoms.len > 0);
+        assert(v != none);
+        const err_len = self.pool.err_msg.items.len;
+        defer self.pool.err_msg.shrinkRetainingCapacity(err_len);
+        for (atoms) |a| {
+            const ok = switch (a.kind) {
+                .card_cmp => blk: {
+                    if (!self.pool.is_set(v)) return null;
+                    const sz = self.pool.known_size(v);
+                    if (sz < 0) return null;
+                    const rhs = self.pool.int_of(a.rhs);
+                    break :blk cmp_order(std.math.order(sz, rhs), a.op);
+                },
+                .val_cmp => blk: {
+                    if (a.op == .eq or a.op == .ne) {
+                        const eq = self.pool.value_eq(v, a.rhs) catch return null;
+                        break :blk if (a.op == .eq) eq else !eq;
+                    }
+                    if (self.pool.tag(v) != .int_v or self.pool.tag(a.rhs) != .int_v) return null;
+                    const ord = std.math.order(self.pool.int_of(v), self.pool.int_of(a.rhs));
+                    break :blk cmp_order(ord, a.op);
+                },
+                .in_set => self.pool.contains(a.rhs, v) catch return null,
+                .not_in_set => !(self.pool.contains(a.rhs, v) catch return null),
+                .subseteq => blk: {
+                    const res = stdlib.subseteq(&self.pool, v, a.rhs) catch return null;
+                    break :blk self.pool.bool_of(res);
+                },
+            };
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    fn cmp_order(ord: std.math.Order, op: ast.OpKind) bool {
+        assert(op == .eq or op == .ne or op == .lt or op == .le or op == .gt or op == .ge);
+        assert(ord == .lt or ord == .eq or ord == .gt);
+        return switch (op) {
+            .eq => ord == .eq,
+            .ne => ord != .eq,
+            .lt => ord == .lt,
+            .le => ord != .gt,
+            .gt => ord == .gt,
+            .ge => ord != .lt,
+            else => unreachable,
+        };
+    }
+
+    fn is_interval_1_to(self: *ModelEnv, n: NodeId, target: i64, env: u32) bool {
+        assert(n != invalid);
+        assert(target >= 1);
+        const v = self.eval_const_simple(n, env) orelse return false;
+        if (self.pool.tag(v) == .interval) {
+            return self.pool.get(v).i == 1 and self.pool.interval_hi(v) == target;
+        }
+        if (self.pool.is_sorted_set(v) and self.pool.get(v).n == @as(u32, @intCast(target))) {
+            return self.pool.is_one_to_n(self.pool.set_kids_slice(v));
+        }
+        return false;
+    }
+
+    fn is_name_plus_one(self: *ModelEnv, n: NodeId, name: StrId, env: u32) bool {
+        assert(n != invalid);
+        assert(name != invalid);
+        const o = switch (self.node(n)) {
+            .op => |op| op,
+            else => return false,
+        };
+        if (o.kind != .add) return false;
+        const args = self.node_ids(o.args);
+        if (args.len != 2) return false;
+        if (self.is_ident(args[0], name)) {
+            const r = self.eval_const_simple(args[1], env) orelse return false;
+            return self.pool.tag(r) == .int_v and self.pool.int_of(r) == 1;
+        }
+        if (self.is_ident(args[1], name)) {
+            const l = self.eval_const_simple(args[0], env) orelse return false;
+            return self.pool.tag(l) == .int_v and self.pool.int_of(l) == 1;
+        }
+        return false;
+    }
+
+    fn match_mono_conjunct(
+        self: *ModelEnv,
+        p_len: u32,
+        f_name: StrId,
+        conj: NodeId,
+        env: u32,
+    ) value.MonoKind {
+        assert(p_len >= 2);
+        assert(conj != invalid);
+        const q1 = switch (self.node(conj)) {
+            .quant => |q| q,
+            else => return .none,
+        };
+        if (!q1.is_forall or q1.bounds.len != 1) return .none;
+        const b1 = self.bound_at(q1.bounds.start);
+        if (b1.is_tuple or b1.names.len != 1 or b1.set_node == invalid) return .none;
+        const i_name = self.str_ids(b1.names)[0];
+        if (i_name == f_name) return .none;
+        // Form 1: \A i \in 1..P : \A j \in (i+1)..P : f[i] op f[j]
+        if (self.is_interval_1_to(b1.set_node, p_len, env)) {
+            const q2 = switch (self.node(q1.body)) {
+                .quant => |q| q,
+                else => return .none,
+            };
+            if (!q2.is_forall or q2.bounds.len != 1) return .none;
+            const b2 = self.bound_at(q2.bounds.start);
+            if (b2.is_tuple or b2.names.len != 1 or b2.set_node == invalid) return .none;
+            const j_name = self.str_ids(b2.names)[0];
+            if (j_name == f_name or j_name == i_name) return .none;
+            const d2 = switch (self.node(b2.set_node)) {
+                .op => |o| o,
+                else => return .none,
+            };
+            if (d2.kind != .dot_dot) return .none;
+            const d2a = self.node_ids(d2.args);
+            if (d2a.len != 2 or !self.is_name_plus_one(d2a[0], i_name, env)) return .none;
+            const hi_v = self.eval_const_simple(d2a[1], env) orelse return .none;
+            if (self.pool.tag(hi_v) != .int_v or self.pool.int_of(hi_v) != p_len) return .none;
+            return self.match_order_cmp(q2.body, f_name, i_name, j_name);
+        }
+        // Form 2: \A i \in 1..(P-1) : f[i] op f[i+1]
+        if (self.is_interval_1_to(b1.set_node, p_len - 1, env)) {
+            const o = switch (self.node(q1.body)) {
+                .op => |op| op,
+                else => return .none,
+            };
+            const args = self.node_ids(o.args);
+            if (args.len != 2) return .none;
+            const lhs_i = self.is_fcn_at(args[0], f_name, i_name);
+            const rhs_next = self.is_fcn_at_plus_one(args[1], f_name, i_name, env);
+            if (lhs_i and rhs_next) return op_to_mono(o.kind);
+        }
+        return .none;
+    }
+
+    fn is_fcn_at_plus_one(
+        self: *ModelEnv,
+        n: NodeId,
+        f_name: StrId,
+        i_name: StrId,
+        env: u32,
+    ) bool {
+        assert(n != invalid);
+        assert(f_name != i_name);
+        const fa = switch (self.node(n)) {
+            .fcn_apply => |a| a,
+            else => return false,
+        };
+        const args = self.node_ids(fa.args);
+        if (args.len != 1 or !self.is_ident(fa.fcn, f_name)) return false;
+        return self.is_name_plus_one(args[0], i_name, env);
+    }
+
+    fn match_order_cmp(
+        self: *const ModelEnv,
+        n: NodeId,
+        f_name: StrId,
+        i_name: StrId,
+        j_name: StrId,
+    ) value.MonoKind {
+        assert(n != invalid);
+        assert(i_name != j_name);
+        const o = switch (self.node(n)) {
+            .op => |op| op,
+            else => return .none,
+        };
+        const args = self.node_ids(o.args);
+        if (args.len != 2) return .none;
+        if (self.is_fcn_at(args[0], f_name, i_name) and self.is_fcn_at(args[1], f_name, j_name)) {
+            return op_to_mono(o.kind);
+        }
+        if (self.is_fcn_at(args[0], f_name, j_name) and self.is_fcn_at(args[1], f_name, i_name)) {
+            return op_to_mono(flip_cmp(o.kind));
+        }
+        return .none;
+    }
+
+    fn op_to_mono(kind: ast.OpKind) value.MonoKind {
+        assert(kind != .add);
+        assert(kind != .sub);
+        return switch (kind) {
+            .le => .le,
+            .lt => .lt,
+            .ge => .ge,
+            .gt => .gt,
+            else => .none,
+        };
+    }
+
+    fn match_sum_conjunct(
+        self: *ModelEnv,
+        p_len: u32,
+        f_name: StrId,
+        conj: NodeId,
+        env: u32,
+    ) ?struct { lo: i64, hi: i64 } {
+        assert(p_len >= 2 and p_len <= 64);
+        assert(conj != invalid);
+        const o = switch (self.node(conj)) {
+            .op => |op| op,
+            else => return null,
+        };
+        switch (o.kind) {
+            .eq, .le, .lt, .ge, .gt => {},
+            else => return null,
+        }
+        const args = self.node_ids(o.args);
+        if (args.len != 2) return null;
+        var op = o.kind;
+        var target_node = args[1];
+        if (!self.is_certified_sum_expr(args[0], p_len, f_name, env)) {
+            if (!self.is_certified_sum_expr(args[1], p_len, f_name, env)) return null;
+            op = flip_cmp(o.kind);
+            target_node = args[0];
+        }
+        const tv = self.eval_const_simple(target_node, env) orelse return null;
+        if (self.pool.tag(tv) != .int_v) return null;
+        const target = self.pool.int_of(tv);
+        return switch (op) {
+            .eq => .{ .lo = target, .hi = target },
+            .le => .{ .lo = std.math.minInt(i64), .hi = target },
+            .lt => .{ .lo = std.math.minInt(i64), .hi = target - 1 },
+            .ge => .{ .lo = target, .hi = std.math.maxInt(i64) },
+            .gt => .{ .lo = target + 1, .hi = std.math.maxInt(i64) },
+            else => unreachable,
+        };
+    }
+
+    fn is_certified_sum_expr(
+        self: *ModelEnv,
+        n: NodeId,
+        p_len: u32,
+        f_name: StrId,
+        env: u32,
+    ) bool {
+        assert(p_len >= 2 and p_len <= 64);
+        assert(n != invalid);
+        if (self.is_explicit_sum(n, p_len, f_name, env)) return true;
+        const ap = switch (self.node(n)) {
+            .apply => |a| a,
+            else => return false,
+        };
+        const args = self.node_ids(ap.args);
+        if (args.len != 2 or !self.is_ident(args[0], f_name)) return false;
+        if (!self.is_interval_1_to(args[1], p_len, env)) return false;
+        const res = self.resolve_ref(ap.op_name, ap.module_alias, env, args) catch return false;
+        if (res.kind != .sym or res.sym.kind != .def) return false;
+        if (self.def_over.contains(res.sym.id)) return false;
+        return self.is_standard_sum_def(res.sym.id);
+    }
+
+    fn is_explicit_sum(
+        self: *ModelEnv,
+        root: NodeId,
+        p_len: u32,
+        f_name: StrId,
+        env: u32,
+    ) bool {
+        assert(p_len >= 2 and p_len <= 64);
+        assert(root != invalid);
+        var stack: [64]NodeId = undefined;
+        var sp: usize = 1;
+        stack[0] = root;
+        var seen: u64 = 0;
+        var count: u32 = 0;
+        while (sp > 0) {
+            sp -= 1;
+            const cur = stack[sp];
+            const e = self.node(cur);
+            if (e == .op and e.op.kind == .add) {
+                const args = self.node_ids(e.op.args);
+                if (args.len != 2 or sp + 2 > stack.len) return false;
+                stack[sp] = args[0];
+                stack[sp + 1] = args[1];
+                sp += 2;
+                continue;
+            }
+            const fa = switch (e) {
+                .fcn_apply => |a| a,
+                else => return false,
+            };
+            const args = self.node_ids(fa.args);
+            if (args.len != 1 or !self.is_ident(fa.fcn, f_name)) return false;
+            const kv = self.eval_const_simple(args[0], env) orelse return false;
+            if (self.pool.tag(kv) != .int_v) return false;
+            const k = self.pool.int_of(kv);
+            if (k < 1 or k > p_len) return false;
+            const bit = @as(u64, 1) << @intCast(k - 1);
+            if ((seen & bit) != 0) return false;
+            seen |= bit;
+            count += 1;
+        }
+        const full: u64 = if (p_len == 64)
+            std.math.maxInt(u64)
+        else
+            (@as(u64, 1) << @intCast(p_len)) - 1;
+        return count == p_len and seen == full;
+    }
+
+    /// Certifies standard set-sum recursion:
+    /// `Op(f, S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN f[x] + Op(f, S \ {x})`.
+    fn is_standard_sum_def(self: *const ModelEnv, did: DefId) bool {
+        assert(did < self.store.defs.items.len);
+        const def = self.def_of(did);
+        const prms = self.def_params(did);
+        assert(def.body != invalid);
+        if (prms.len != 2 or prms[0].arity != 0 or prms[1].arity != 0) return false;
+        const f_prm = prms[0].name;
+        const s_prm = prms[1].name;
+        const ie = switch (self.node(def.body)) {
+            .if_expr => |i| i,
+            else => return false,
+        };
+        if (!self.is_eq_empty_set(ie.cond, s_prm)) return false;
+        if (self.node(ie.then_br) != .int_lit or self.node(ie.then_br).int_lit != 0) return false;
+        const lt = switch (self.node(ie.else_br)) {
+            .let_in => |l| l,
+            else => return false,
+        };
+        if (lt.insts.len != 0 or lt.defs.len != 1) return false;
+        const ld = self.def_of(AstStore.get_slice(DefId, &self.store.def_ids, lt.defs)[0]);
+        if (ld.params.len != 0) return false;
+        const ch = switch (self.node(ld.body)) {
+            .choose => |c| c,
+            else => return false,
+        };
+        if (ch.bound.is_tuple or ch.bound.set_node == invalid) return false;
+        if (!self.is_ident(ch.bound.set_node, s_prm)) return false;
+        if (self.node(ch.body) != .bool_lit or !self.node(ch.body).bool_lit) return false;
+        const add = switch (self.node(lt.body)) {
+            .op => |o| o,
+            else => return false,
+        };
+        if (add.kind != .add) return false;
+        const aargs = self.node_ids(add.args);
+        if (aargs.len != 2) return false;
+        const a0_fx = self.is_fcn_at(aargs[0], f_prm, ld.name);
+        const a1_fx = self.is_fcn_at(aargs[1], f_prm, ld.name);
+        const rec_arg = if (a0_fx) aargs[1] else if (a1_fx) aargs[0] else return false;
+        return self.is_sum_rec_call(rec_arg, def.name, f_prm, s_prm, ld.name);
+    }
+
+    fn is_eq_empty_set(self: *const ModelEnv, n: NodeId, s_name: StrId) bool {
+        assert(n != invalid);
+        assert(s_name != invalid);
+        const o = switch (self.node(n)) {
+            .op => |op| op,
+            else => return false,
+        };
+        if (o.kind != .eq) return false;
+        const args = self.node_ids(o.args);
+        if (args.len != 2) return false;
+        const is_empty_0 = self.node(args[0]) == .op and
+            self.node(args[0]).op.kind == .set_enum and self.node(args[0]).op.args.len == 0;
+        const is_empty_1 = self.node(args[1]) == .op and
+            self.node(args[1]).op.kind == .set_enum and self.node(args[1]).op.args.len == 0;
+        return (self.is_ident(args[0], s_name) and is_empty_1) or
+            (self.is_ident(args[1], s_name) and is_empty_0);
+    }
+
+    fn is_sum_rec_call(
+        self: *const ModelEnv,
+        n: NodeId,
+        op_name: StrId,
+        f_prm: StrId,
+        s_prm: StrId,
+        x_name: StrId,
+    ) bool {
+        assert(n != invalid);
+        assert(op_name != invalid);
+        const ap = switch (self.node(n)) {
+            .apply => |a| a,
+            else => return false,
+        };
+        if (ap.module_alias != invalid or ap.op_name != op_name) return false;
+        const args = self.node_ids(ap.args);
+        if (args.len != 2 or !self.is_ident(args[0], f_prm)) return false;
+        const diff = switch (self.node(args[1])) {
+            .op => |o| o,
+            else => return false,
+        };
+        if (diff.kind != .set_diff) return false;
+        const dargs = self.node_ids(diff.args);
+        if (dargs.len != 2 or !self.is_ident(dargs[0], s_prm)) return false;
+        const sing = switch (self.node(dargs[1])) {
+            .op => |o| o,
+            else => return false,
+        };
+        if (sing.kind != .set_enum or sing.args.len != 1) return false;
+        return self.is_ident(self.node_ids(sing.args)[0], x_name);
+    }
+
     fn ev_quant(
         self: *ModelEnv,
         f: Frame,
@@ -7448,6 +8319,12 @@ pub const ModelEnv = struct {
     ) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.abase <= self.aux.items.len);
+        if (bounds.len == 1) {
+            const b = self.bound_at(bounds.start);
+            if (b.is_tuple or b.names.len == 1) {
+                return self.ev_quant_single(f, forall, b, body);
+            }
+        }
         if (f.step == 0) {
             const count = try self.eval_bound_sets(f, bounds, false) orelse return;
             if (!self.binders_start(f.abase, count)) return self.finish(self.pool.mk_bool(forall));
@@ -7460,6 +8337,73 @@ pub const ModelEnv = struct {
         if (b != forall) return self.finish(self.pool.mk_bool(b));
         if (!self.binders_next(f.abase, f.d, true)) return self.finish(self.pool.mk_bool(forall));
         try self.push_eval(body, try self.binders_env(f.abase, f.d, f.env), false);
+    }
+
+    fn ev_quant_single(
+        self: *ModelEnv,
+        f: Frame,
+        forall: bool,
+        bound: ast.Bound,
+        body: NodeId,
+    ) Error!void {
+        assert(f.vbase <= self.vstack.items.len);
+        assert(f.abase <= self.aux.items.len);
+        if (f.step == 0) {
+            if (bound.set_node == invalid) return self.fail(
+                "TLC cannot handle unbounded quantification.",
+                .{},
+            );
+            self.top().step = 1;
+            return self.push_eval(bound.set_node, f.env, false);
+        }
+        if (f.step == 1) {
+            const s = self.take();
+            if (!self.pool.is_set(s)) return self.pool.fail_value(
+                "Attempted to quantify over the non-set value ",
+                s,
+                "",
+            );
+            const t = self.top();
+            if (self.pool.should_stream(s)) {
+                const plan = if (!forall)
+                    try self.extract_prefix_prune(s, bound, body, f.env)
+                else
+                    PrunePlan{};
+                var cur = try value.ProductCursor.init(
+                    &self.pool,
+                    s,
+                    plan.range_override,
+                    plan.prune,
+                );
+                errdefer cur.deinit(self.gpa);
+                t.a = try self.push_cursor(cur);
+                t.x = 1;
+            } else {
+                t.a = try self.pool.elems(s);
+                t.b = 0;
+                t.x = 0;
+            }
+            t.step = 2;
+        } else {
+            const bv = try self.want_bool(self.take(), if (forall) "\\A" else "\\E");
+            if (bv != forall) {
+                if (f.x == 1) self.pop_cursor(f.a);
+                return self.finish(self.pool.mk_bool(bv));
+            }
+        }
+        const t = self.top();
+        const next_v: ValueId = if (t.x == 1)
+            (try self.cursors.items[t.a].next(&self.pool)) orelse {
+                self.pop_cursor(t.a);
+                return self.finish(self.pool.mk_bool(forall));
+            }
+        else blk: {
+            if (t.b >= self.pool.elem_count(t.a)) return self.finish(self.pool.mk_bool(forall));
+            const v = self.pool.elem_at(t.a, t.b);
+            t.b += 1;
+            break :blk v;
+        };
+        try self.push_eval(body, try self.bind_bound(f.env, bound, next_v), false);
     }
 
     fn ev_choose(self: *ModelEnv, f: Frame, bound: ast.Bound, body: NodeId) Error!void {
@@ -7482,38 +8426,69 @@ pub const ModelEnv = struct {
                 "",
             );
             const t = self.top();
-            t.a = try self.pool.elems(s);
-            t.b = 0;
+            if (self.pool.should_stream(s)) {
+                const plan = try self.extract_prefix_prune(s, bound, body, f.env);
+                var cur = try value.ProductCursor.init(
+                    &self.pool,
+                    s,
+                    plan.range_override,
+                    plan.prune,
+                );
+                errdefer cur.deinit(self.gpa);
+                t.a = try self.push_cursor(cur);
+                t.x = 1;
+            } else {
+                t.a = try self.pool.elems(s);
+                t.b = 0;
+                t.x = 0;
+            }
             t.step = 2;
         } else {
-            if (try self.want_bool(
-                self.take(),
-                "CHOOSE predicate",
-            )) return self.finish(self.pool.elem_at(f.a, f.b - 1));
+            if (try self.want_bool(self.take(), "CHOOSE predicate")) {
+                if (f.x == 1) {
+                    const chosen = f.b;
+                    self.pop_cursor(f.a);
+                    return self.finish(chosen);
+                }
+                return self.finish(self.pool.elem_at(f.a, f.b - 1));
+            }
         }
         const t = self.top();
-        if (t.b >= self.pool.elem_count(t.a)) {
-            const loc = self.store.locs.items[f.node];
-            if (loc.line_start > 0 and loc.module_name != invalid) {
-                return self.fail(
-                    "Attempted to compute the value of an expression of form\nCHOOSE x \\" ++
-                        "in S: P, but no element of S satisfied P.\nline {d}, col {d} to line " ++
-                        "{d}, col {d} of module {s}",
-                    .{
-                        loc.line_start,                    loc.col_start, loc.line_end, loc.col_end,
-                        self.strings.get(loc.module_name),
-                    },
-                );
+        const x: ValueId = if (t.x == 1)
+            (try self.cursors.items[t.a].next(&self.pool)) orelse {
+                self.pop_cursor(t.a);
+                return self.choose_empty_fail(f.node);
             }
+        else blk: {
+            if (t.b >= self.pool.elem_count(t.a)) return self.choose_empty_fail(f.node);
+            const v = self.pool.elem_at(t.a, t.b);
+            t.b += 1;
+            break :blk v;
+        };
+        if (t.x == 1) t.b = x;
+        try self.push_eval(body, try self.bind_bound(f.env, bound, x), false);
+    }
+
+    fn choose_empty_fail(self: *ModelEnv, node_id: NodeId) Error {
+        assert(node_id < self.store.locs.items.len);
+        assert(self.frames.items.len > 0);
+        const loc = self.store.locs.items[node_id];
+        if (loc.line_start > 0 and loc.module_name != invalid) {
             return self.fail(
                 "Attempted to compute the value of an expression of form\nCHOOSE x \\" ++
-                    "in S: P, but no element of S satisfied P.",
-                .{},
+                    "in S: P, but no element of S satisfied P.\nline {d}, col {d} to line " ++
+                    "{d}, col {d} of module {s}",
+                .{
+                    loc.line_start,                    loc.col_start, loc.line_end, loc.col_end,
+                    self.strings.get(loc.module_name),
+                },
             );
         }
-        const x = self.pool.elem_at(t.a, t.b);
-        t.b += 1;
-        try self.push_eval(body, try self.bind_bound(f.env, bound, x), false);
+        return self.fail(
+            "Attempted to compute the value of an expression of form\nCHOOSE x \\" ++
+                "in S: P, but no element of S satisfied P.",
+            .{},
+        );
     }
 
     fn ev_set_filter(self: *ModelEnv, f: Frame, bound: ast.Bound, pred: NodeId) Error!void {
@@ -7540,20 +8515,47 @@ pub const ModelEnv = struct {
                 try self.pool.mk_filter_set(s, try self.lazy_handle(f.node, f.env)),
             );
             const t = self.top();
-            t.a = try self.pool.elems(s);
-            t.b = 0;
+            if (self.pool.should_stream(s)) {
+                const plan = try self.extract_prefix_prune(s, bound, pred, f.env);
+                var cur = try value.ProductCursor.init(
+                    &self.pool,
+                    s,
+                    plan.range_override,
+                    plan.prune,
+                );
+                errdefer cur.deinit(self.gpa);
+                t.a = try self.push_cursor(cur);
+                t.x = 1;
+            } else {
+                t.a = try self.pool.elems(s);
+                t.b = 0;
+                t.x = 0;
+            }
             t.step = 2;
         } else {
             const keep = try self.want_bool(self.take(), "set filter predicate");
-            if (keep) try self.aux.append(self.gpa, self.pool.elem_at(f.a, f.b - 1));
+            if (keep) {
+                const kept_v = if (f.x == 1) f.b else self.pool.elem_at(f.a, f.b - 1);
+                try self.aux.append(self.gpa, kept_v);
+            }
         }
         const t = self.top();
-        if (t.b >= self.pool.elem_count(t.a)) {
-            const kept = try self.copy_vals(self.aux.items[t.abase..]);
-            return self.finish(try self.pool.mk_set_sorted(.scratch, kept));
-        }
-        const x = self.pool.elem_at(t.a, t.b);
-        t.b += 1;
+        const x: ValueId = if (t.x == 1)
+            (try self.cursors.items[t.a].next(&self.pool)) orelse {
+                self.pop_cursor(t.a);
+                const kept = try self.copy_vals(self.aux.items[t.abase..]);
+                return self.finish(try self.pool.mk_set_sorted(.scratch, kept));
+            }
+        else blk: {
+            if (t.b >= self.pool.elem_count(t.a)) {
+                const kept = try self.copy_vals(self.aux.items[t.abase..]);
+                return self.finish(try self.pool.mk_set_sorted(.scratch, kept));
+            }
+            const v = self.pool.elem_at(t.a, t.b);
+            t.b += 1;
+            break :blk v;
+        };
+        if (t.x == 1) t.b = x;
         try self.push_eval(pred, try self.bind_bound(f.env, bound, x), false);
     }
 
@@ -9046,13 +10048,29 @@ pub const ModelEnv = struct {
     ) Error!void {
         assert(state.len == self.var_count());
         errdefer self.abort();
-        for (self.actions.items, 0..) |a, ai| {
-            self.begin_eval(state, null);
-            self.nxt = self.var_count();
-            self.load_state(self.nxt, null);
-            try self.start_driver(.next, a.node, a.env, @intCast(ai));
-            try self.collect_solutions(self.nxt, rows, acts, @intCast(ai));
+        for (self.actions.items, 0..) |_, ai| {
+            try self.eval_next_one(@intCast(ai), state, rows, acts);
         }
+        assert(self.frames.items.len == 0);
+    }
+
+    /// Evaluates one action `ai` on `state`, appending emitted rows and `ai` in TLC order.
+    pub fn eval_next_one(
+        self: *ModelEnv,
+        ai: u32,
+        state: []const ValueId,
+        rows: *std.ArrayList(ValueId),
+        acts: *std.ArrayList(u32),
+    ) Error!void {
+        assert(ai < self.actions.items.len);
+        assert(state.len == self.var_count());
+        errdefer self.abort();
+        const a = self.actions.items[ai];
+        self.begin_eval(state, null);
+        self.nxt = self.var_count();
+        self.load_state(self.nxt, null);
+        try self.start_driver(.next, a.node, a.env, ai);
+        try self.collect_solutions(self.nxt, rows, acts, ai);
         assert(self.frames.items.len == 0);
     }
 
@@ -9326,8 +10344,8 @@ pub const ModelEnv = struct {
         }
         try self.scope_cache.ensureUnusedCapacity(self.gpa, self.scope_tmp.count());
         var it = self.scope_tmp.iterator();
-        while (it.next()) |e| self.scope_cache.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
-        self.scope_tmp.clearRetainingCapacity();
+        while (it.next()) |e| self.scope_cache.putAssumeCapacity(e.key, e.val);
+        self.scope_tmp.clear();
         self.cells_frozen = @intCast(self.cells.items.len);
         self.scopes_frozen = @intCast(self.scopes.items.len);
         self.lazy_frozen = @intCast(self.lazy_fns.items.len);
@@ -10350,4 +11368,74 @@ test "EXTENDS: a LOCAL member of one module does not shadow another module's exp
     try t.expect(b.id("UseX1"), "101");
     const sym = t.env.mod_syms.items[m].get(b.s("X")).?;
     try testing.expect(!sym.hidden and sym.id == w2_x);
+}
+
+test "streaming ProductCursor and certified PrefixPruner on large function sets" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const nodes = b.def("Nodes", &.{}, b.op(.dot_dot, &.{ b.int(1), b.int(4) }));
+    const fset = b.op(.fcn_set, &.{ b.id("Nodes"), b.op(.powerset, &.{b.id("Nodes")}) });
+    const succ_n = b.n(.{ .fcn_apply = .{ .fcn = b.id("succ"), .args = b.nodes(&.{b.id("n")}) } });
+    const card2 = b.op(.eq, &.{ b.app("Cardinality", &.{succ_n}), b.int(2) });
+    const pick = b.def("Pick", &.{}, b.n(.{ .choose = .{
+        .bound = b.bound(&.{"succ"}, fset),
+        .body = b.quant(true, "n", b.id("Nodes"), card2),
+    } }));
+    const f_x = b.n(.{ .fcn_apply = .{ .fcn = b.id("f"), .args = b.nodes(&.{b.id("x")}) } });
+    const ch_x = b.n(.{ .choose = .{
+        .bound = b.bound(&.{"y"}, b.id("S")),
+        .body = b.boolean(true),
+    } });
+    const sum_else = b.let_in(
+        &.{b.def("x", &.{}, ch_x)},
+        b.op(.add, &.{
+            f_x,
+            b.app("Sum", &.{
+                b.id("f"),
+                b.op(.set_diff, &.{ b.id("S"), b.op(.set_enum, &.{b.id("x")}) }),
+            }),
+        }),
+    );
+    const sum_body = b.n(.{ .if_expr = .{
+        .cond = b.op(.eq, &.{ b.id("S"), b.op(.set_enum, &.{}) }),
+        .then_br = b.int(0),
+        .else_br = sum_else,
+    } });
+    const sum_def = b.store.add_def(b.gpa, .{
+        .name = b.s("Sum"),
+        .params = b.params(&.{ "f", "S" }),
+        .body = sum_body,
+        .is_local = false,
+        .is_recursive = true,
+        .inst_id = invalid,
+        .loc = .{},
+    }) catch unreachable;
+    const d14 = b.op(.dot_dot, &.{ b.int(1), b.int(4) });
+    const r140 = b.op(.dot_dot, &.{ b.int(1), b.int(40) });
+    const j_dom = b.op(.dot_dot, &.{ b.op(.add, &.{ b.id("i"), b.int(1) }), b.int(4) });
+    const b_i = b.n(.{ .fcn_apply = .{ .fcn = b.id("B"), .args = b.nodes(&.{b.id("i")}) } });
+    const b_j = b.n(.{ .fcn_apply = .{ .fcn = b.id("B"), .args = b.nodes(&.{b.id("j")}) } });
+    const mono = b.quant(true, "i", d14, b.quant(true, "j", j_dom, b.op(.le, &.{ b_i, b_j })));
+    const brk = b.def("Break", &.{}, b.n(.{ .set_filter = .{
+        .bound = b.bound(&.{"B"}, b.op(.fcn_set, &.{ d14, r140 })),
+        .pred = b.op(.and_op, &.{
+            b.op(.eq, &.{ b.app("Sum", &.{ b.id("B"), d14 }), b.int(40) }),
+            mono,
+        }),
+    } }));
+    const big_ex = b.def("BigEx", &.{}, b.quant(
+        false,
+        "k",
+        b.op(.dot_dot, &.{ b.int(1), b.int(1_000_000) }),
+        b.op(.eq, &.{ b.id("k"), b.int(7) }),
+    ));
+    const m = b.module_with("M", .{
+        .extends = &.{ "Integers", "FiniteSets" },
+        .defs = &.{ nodes, pick, sum_def, brk, big_ex },
+    });
+    try t.start(m);
+    defer t.deinit(true);
+    try t.expect(b.id("Pick"), "<<{1, 2}, {1, 2}, {1, 2}, {1, 2}>>");
+    try t.expect(b.app("Cardinality", &.{b.id("Break")}), "478");
+    try t.expect(b.id("BigEx"), "TRUE");
 }

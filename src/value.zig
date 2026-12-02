@@ -164,6 +164,674 @@ comptime {
 
 const FmtKind = enum(u32) { val, tok, field, int };
 
+/// Flat open-addressed hash map with O(1) epoch-stamped reset (zero `@memset` on clear).
+pub noinline fn EpochMap(comptime K: type, comptime V: type) type {
+    return struct {
+        const Self = @This();
+        const Slot = struct {
+            key: K = undefined,
+            val: V = undefined,
+            epoch: u32 = 0,
+        };
+
+        pub const EntryItem = struct {
+            key: K,
+            val: V,
+        };
+
+        pub const Iterator = struct {
+            slots: []const Slot,
+            epoch: u32,
+            idx: usize = 0,
+
+            pub fn next(self: *Iterator) ?EntryItem {
+                assert(self.epoch != 0);
+                assert(self.idx <= self.slots.len);
+                while (self.idx < self.slots.len) {
+                    const s = self.slots[self.idx];
+                    self.idx += 1;
+                    if (s.epoch == self.epoch) return .{ .key = s.key, .val = s.val };
+                }
+                return null;
+            }
+        };
+
+        slots: []Slot = &.{},
+        epoch: u32 = 1,
+        len: u32 = 0,
+
+        pub const empty: Self = .{};
+
+        pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            assert(self.slots.len == 0 or std.math.isPowerOfTwo(self.slots.len));
+            assert(self.len <= self.slots.len);
+            if (self.slots.len > 0) gpa.free(self.slots);
+            self.* = .empty;
+        }
+
+        pub fn clear(self: *Self) void {
+            assert(self.slots.len == 0 or std.math.isPowerOfTwo(self.slots.len));
+            assert(self.len <= self.slots.len);
+            if (self.len == 0) return;
+            self.len = 0;
+            if (self.epoch == std.math.maxInt(u32)) {
+                for (self.slots) |*s| s.epoch = 0;
+                self.epoch = 1;
+            } else {
+                self.epoch += 1;
+            }
+        }
+
+        pub fn count(self: *const Self) u32 {
+            assert(self.slots.len == 0 or std.math.isPowerOfTwo(self.slots.len));
+            assert(self.len <= self.slots.len);
+            return self.len;
+        }
+
+        pub fn iterator(self: *const Self) Iterator {
+            assert(self.epoch != 0);
+            assert(self.len <= self.slots.len);
+            return .{ .slots = self.slots, .epoch = self.epoch };
+        }
+
+        fn slot_index(key: K, mask: usize) usize {
+            assert(mask >= 15);
+            assert((mask & (mask + 1)) == 0);
+            var h: u64 = 0x9E37_79B9_7F4A_7C15;
+            switch (@typeInfo(K)) {
+                .int => h = @as(u64, @intCast(key)),
+                .@"struct" => |st| {
+                    inline for (st.fields) |fld| {
+                        const fv: u64 = @intCast(@field(key, fld.name));
+                        h = (h ^ fv) *% 0xBF58_476D_1CE4_E5B9;
+                        h ^= h >> 27;
+                    }
+                },
+                else => @compileError("EpochMap requires integer or integer-field struct key"),
+            }
+            h ^= h >> 30;
+            h *%= 0xBF58_476D_1CE4_E5B9;
+            h ^= h >> 27;
+            return @intCast(h & mask);
+        }
+
+        pub fn get(self: *const Self, key: K) ?V {
+            assert(self.epoch != 0);
+            assert(self.slots.len == 0 or std.math.isPowerOfTwo(self.slots.len));
+            if (self.len == 0) return null;
+            const mask = self.slots.len - 1;
+            var i = slot_index(key, mask);
+            var probes: usize = 0;
+            while (probes < self.slots.len) : (probes += 1) {
+                const s = self.slots[i];
+                if (s.epoch != self.epoch) return null;
+                if (std.meta.eql(s.key, key)) return s.val;
+                i = (i + 1) & mask;
+            }
+            return null;
+        }
+
+        pub fn contains(self: *const Self, key: K) bool {
+            assert(self.epoch != 0);
+            assert(self.len <= self.slots.len);
+            return self.get(key) != null;
+        }
+
+        pub fn put(self: *Self, gpa: std.mem.Allocator, key: K, val: V) error{OutOfMemory}!void {
+            assert(self.epoch != 0);
+            assert(self.len <= self.slots.len);
+            if (self.slots.len == 0 or (@as(usize, self.len) + 1) * 5 > self.slots.len * 3) {
+                try self.grow(gpa);
+            }
+            const mask = self.slots.len - 1;
+            var i = slot_index(key, mask);
+            var probes: usize = 0;
+            while (probes < self.slots.len) : (probes += 1) {
+                const s = &self.slots[i];
+                if (s.epoch != self.epoch) {
+                    s.* = .{ .key = key, .val = val, .epoch = self.epoch };
+                    self.len += 1;
+                    return;
+                }
+                if (std.meta.eql(s.key, key)) {
+                    s.val = val;
+                    return;
+                }
+                i = (i + 1) & mask;
+            }
+            unreachable;
+        }
+
+        fn grow(self: *Self, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+            assert(self.slots.len == 0 or std.math.isPowerOfTwo(self.slots.len));
+            assert(self.len <= self.slots.len);
+            const new_cap: usize = if (self.slots.len == 0) 16 else self.slots.len * 2;
+            const new_slots = try gpa.alloc(Slot, new_cap);
+            for (new_slots) |*s| s.epoch = 0;
+            const mask = new_cap - 1;
+            var copied: u32 = 0;
+            for (self.slots) |old| {
+                if (old.epoch != self.epoch) continue;
+                var i = slot_index(old.key, mask);
+                while (new_slots[i].epoch != 0) i = (i + 1) & mask;
+                new_slots[i] = .{ .key = old.key, .val = old.val, .epoch = 1 };
+                copied += 1;
+            }
+            assert(copied == self.len);
+            if (self.slots.len > 0) gpa.free(self.slots);
+            self.slots = new_slots;
+            self.epoch = 1;
+        }
+    };
+}
+
+pub const MonoKind = enum(u8) { none, le, lt, ge, gt };
+
+pub const IntPrune = struct {
+    active: bool = false,
+    mono: MonoKind = .none,
+    has_sum: bool = false,
+    sum_lo: i64 = std.math.minInt(i64),
+    sum_hi: i64 = std.math.maxInt(i64),
+};
+
+/// Explicit-stack streaming cursor emitting elements of lazy structured sets in exact TLC
+/// canonical order without materializing the full product/powerset/function-set.
+pub const ProductCursor = struct {
+    pub const Kind = enum(u8) {
+        empty,
+        single_empty_tuple,
+        interval,
+        subset,
+        cross,
+        rec_set,
+        fcn_set,
+        int_pruned,
+    };
+
+    kind: Kind = .empty,
+    done: bool = true,
+    a: ValueId = none,
+    b: ValueId = none,
+    lo: i64 = 0,
+    hi: i64 = 0,
+    cur: i64 = 0,
+    n: u32 = 0,
+    k: u32 = 0,
+    max_k: u32 = 0,
+    range_is_intv: bool = false,
+    range_lo: i64 = 0,
+    range_n: u32 = 0,
+    prune: IntPrune = .{},
+    comps: std.ArrayList(ValueId) = .empty,
+    comp_is_intv: std.ArrayList(bool) = .empty,
+    comp_lo: std.ArrayList(i64) = .empty,
+    sizes: std.ArrayList(u32) = .empty,
+    names: std.ArrayList(StrId) = .empty,
+    idx: std.ArrayList(u32) = .empty,
+    vals: std.ArrayList(ValueId) = .empty,
+    iv: std.ArrayList(i64) = .empty,
+    ihi: std.ArrayList(i64) = .empty,
+    ipsum: std.ArrayList(i64) = .empty,
+
+    pub fn deinit(self: *ProductCursor, gpa: std.mem.Allocator) void {
+        assert(self.iv.items.len == self.ihi.items.len);
+        assert(self.iv.items.len == self.ipsum.items.len);
+        inline for (.{
+            &self.comps, &self.comp_is_intv, &self.comp_lo, &self.sizes,
+            &self.names, &self.idx,          &self.vals,    &self.iv,
+            &self.ihi,   &self.ipsum,
+        }) |list| list.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn init(
+        p: *ValuePool,
+        s: ValueId,
+        range_override: ValueId,
+        prune: IntPrune,
+    ) Error!ProductCursor {
+        assert(s != none);
+        assert(p.is_set(s));
+        var c: ProductCursor = .{};
+        errdefer c.deinit(p.gpa);
+        const e = p.get(s);
+        switch (e.tag) {
+            .interval => try c.init_interval(p, s),
+            .subset => try c.init_subset(p, e.a, 0, null),
+            .k_subset => try c.init_subset(p, e.a, e.b, e.b),
+            .cross, .rec_set => try c.init_product(p, s, prune),
+            .fcn_set => try c.init_fcn_set(p, s, range_override, prune),
+            else => return p.fail("Internal error: non-streamable set tag.", .{}),
+        }
+        return c;
+    }
+
+    fn init_interval(self: *ProductCursor, p: *const ValuePool, s: ValueId) Error!void {
+        assert(p.get(s).tag == .interval);
+        assert(self.done);
+        const lo = p.get(s).i;
+        const hi = p.interval_hi(s);
+        if (hi < lo) return;
+        self.kind = .interval;
+        self.lo = lo;
+        self.hi = hi;
+        self.cur = lo;
+        self.done = false;
+    }
+
+    fn init_subset(
+        self: *ProductCursor,
+        p: *ValuePool,
+        base: ValueId,
+        min_k: u32,
+        max_k_opt: ?u32,
+    ) Error!void {
+        assert(base != none);
+        assert(self.done);
+        const c = try p.elems(base);
+        const n = p.get(c).n;
+        const max_k = max_k_opt orelse n;
+        if (min_k > n or min_k > max_k) return;
+        self.kind = .subset;
+        self.a = c;
+        self.n = n;
+        self.k = min_k;
+        self.max_k = @min(max_k, n);
+        try self.idx.resize(p.gpa, min_k);
+        try self.vals.ensureTotalCapacity(p.gpa, self.max_k);
+        var j: u32 = 0;
+        while (j < min_k) : (j += 1) self.idx.items[j] = j;
+        self.done = false;
+    }
+
+    fn init_product(
+        self: *ProductCursor,
+        p: *ValuePool,
+        s: ValueId,
+        prune: IntPrune,
+    ) Error!void {
+        const e = p.get(s);
+        assert(e.tag == .cross or e.tag == .rec_set);
+        assert(self.done);
+        if (e.i == 0) return;
+        const comps = e.n;
+        const off: u32 = if (e.tag == .rec_set) e.n else 0;
+        if (e.tag == .cross and prune.active and comps >= 1 and comps <= 64) {
+            if (try self.try_init_pruned_cross(p, s, comps, prune)) return;
+        }
+        try self.comps.ensureTotalCapacity(p.gpa, comps);
+        try self.comp_is_intv.ensureTotalCapacity(p.gpa, comps);
+        try self.comp_lo.ensureTotalCapacity(p.gpa, comps);
+        try self.sizes.ensureTotalCapacity(p.gpa, comps);
+        var k: u32 = 0;
+        while (k < comps) : (k += 1) {
+            const fac = p.kid(s, off + k);
+            if (p.get(fac).tag == .interval) {
+                const lo = p.get(fac).i;
+                const hi = p.interval_hi(fac);
+                if (hi < lo) return;
+                const span = @as(u64, @intCast(hi - lo)) + 1;
+                if (span > std.math.maxInt(u32)) return p.fail(
+                    "Attempted to enumerate the interval {d}..{d}; this is too large.",
+                    .{ lo, hi },
+                );
+                self.comps.appendAssumeCapacity(fac);
+                self.comp_is_intv.appendAssumeCapacity(true);
+                self.comp_lo.appendAssumeCapacity(lo);
+                self.sizes.appendAssumeCapacity(@intCast(span));
+            } else {
+                const ce = try p.elems(fac);
+                const sz = p.get(ce).n;
+                if (sz == 0) return;
+                self.comps.appendAssumeCapacity(ce);
+                self.comp_is_intv.appendAssumeCapacity(false);
+                self.comp_lo.appendAssumeCapacity(0);
+                self.sizes.appendAssumeCapacity(sz);
+            }
+        }
+        if (e.tag == .rec_set) {
+            try self.names.ensureTotalCapacity(p.gpa, comps);
+            k = 0;
+            while (k < comps) : (k += 1) self.names.appendAssumeCapacity(p.kid(s, k));
+        }
+        try self.idx.resize(p.gpa, comps);
+        @memset(self.idx.items, 0);
+        try self.vals.ensureTotalCapacity(p.gpa, comps);
+        self.kind = if (e.tag == .rec_set) .rec_set else .cross;
+        self.n = comps;
+        self.done = false;
+    }
+
+    fn try_init_pruned_cross(
+        self: *ProductCursor,
+        p: *const ValuePool,
+        s: ValueId,
+        comps: u32,
+        prune: IntPrune,
+    ) Error!bool {
+        assert(comps >= 1 and comps <= 64);
+        assert(prune.active);
+        const first = p.kid(s, 0);
+        if (p.get(first).tag != .interval) return false;
+        const lo = p.get(first).i;
+        const hi = p.interval_hi(first);
+        if (hi < lo or lo < tlc_int_min or hi > tlc_int_max) return false;
+        var k: u32 = 1;
+        while (k < comps) : (k += 1) {
+            const fac = p.kid(s, k);
+            if (p.get(fac).tag != .interval) return false;
+            if (p.get(fac).i != lo or p.interval_hi(fac) != hi) return false;
+        }
+        try self.init_int_pruned(p.gpa, comps, lo, hi, prune);
+        return true;
+    }
+
+    fn init_fcn_set(
+        self: *ProductCursor,
+        p: *ValuePool,
+        s: ValueId,
+        range_override: ValueId,
+        prune: IntPrune,
+    ) Error!void {
+        const e = p.get(s);
+        assert(e.tag == .fcn_set);
+        assert(self.done);
+        if (e.i == 0) return;
+        const dom = try p.elems(e.a);
+        const n = p.get(dom).n;
+        if (n == 0) {
+            self.kind = .single_empty_tuple;
+            self.done = false;
+            return;
+        }
+        const rng = if (range_override != none) range_override else e.b;
+        if (prune.active and n <= 64 and p.get(rng).tag == .interval and
+            p.is_one_to_n(p.set_kids_slice(dom)))
+        {
+            const lo = p.get(rng).i;
+            const hi = p.interval_hi(rng);
+            if (hi < lo) return;
+            if (lo >= tlc_int_min and hi <= tlc_int_max) {
+                try self.init_int_pruned(p.gpa, n, lo, hi, prune);
+                return;
+            }
+        }
+        if (p.get(rng).tag == .interval) {
+            const lo = p.get(rng).i;
+            const hi = p.interval_hi(rng);
+            if (hi < lo) return;
+            const span = @as(u64, @intCast(hi - lo)) + 1;
+            if (span > std.math.maxInt(u32)) return p.fail(
+                "Attempted to enumerate the interval {d}..{d}; this is too large.",
+                .{ lo, hi },
+            );
+            self.range_is_intv = true;
+            self.range_lo = lo;
+            self.range_n = @intCast(span);
+        } else {
+            const re = try p.elems(rng);
+            const m = p.get(re).n;
+            if (m == 0) return;
+            self.b = re;
+            self.range_n = m;
+        }
+        try self.comps.ensureTotalCapacity(p.gpa, n);
+        var k: u32 = 0;
+        while (k < n) : (k += 1) self.comps.appendAssumeCapacity(p.kid(dom, k));
+        try self.idx.resize(p.gpa, n);
+        @memset(self.idx.items, 0);
+        try self.vals.ensureTotalCapacity(p.gpa, n);
+        self.kind = .fcn_set;
+        self.n = n;
+        self.done = false;
+    }
+
+    fn init_int_pruned(
+        self: *ProductCursor,
+        gpa: std.mem.Allocator,
+        n: u32,
+        lo: i64,
+        hi: i64,
+        prune: IntPrune,
+    ) Error!void {
+        assert(n >= 1 and n <= 64);
+        assert(lo <= hi);
+        try self.iv.resize(gpa, n);
+        try self.ihi.resize(gpa, n);
+        try self.ipsum.resize(gpa, n);
+        try self.vals.ensureTotalCapacity(gpa, n);
+        self.kind = .int_pruned;
+        self.n = n;
+        self.lo = lo;
+        self.hi = hi;
+        self.prune = prune;
+        self.done = false;
+        _ = self.int_pruned_descend(0);
+    }
+
+    pub fn next(self: *ProductCursor, p: *ValuePool) Error!?ValueId {
+        assert(p.consistent());
+        assert(self.iv.items.len == self.ihi.items.len);
+        if (self.done) return null;
+        return switch (self.kind) {
+            .empty => null,
+            .single_empty_tuple => blk: {
+                self.done = true;
+                break :blk p.empty_tuple;
+            },
+            .interval => try self.next_interval(p),
+            .subset => try self.next_subset(p),
+            .cross, .rec_set => try self.next_product(p),
+            .fcn_set => try self.next_fcn(p),
+            .int_pruned => try self.next_int_pruned(p),
+        };
+    }
+
+    fn next_interval(self: *ProductCursor, p: *ValuePool) Error!ValueId {
+        assert(self.kind == .interval);
+        assert(self.cur <= self.hi);
+        const v = try p.mk_int(self.cur);
+        if (self.cur == self.hi) {
+            self.done = true;
+        } else {
+            self.cur += 1;
+        }
+        return v;
+    }
+
+    fn next_subset(self: *ProductCursor, p: *ValuePool) Error!ValueId {
+        assert(self.kind == .subset);
+        assert(self.idx.items.len == self.k);
+        self.vals.clearRetainingCapacity();
+        for (self.idx.items) |ix| self.vals.appendAssumeCapacity(p.kid(self.a, ix));
+        const v = if (self.k == 0)
+            p.empty_set
+        else
+            try p.mk_set_sorted(.scratch, self.vals.items);
+        var i: u32 = self.k;
+        var advanced = false;
+        while (i > 0) {
+            i -= 1;
+            if (self.idx.items[i] < self.n - self.k + i) {
+                self.idx.items[i] += 1;
+                var m = i + 1;
+                while (m < self.k) : (m += 1) {
+                    self.idx.items[m] = self.idx.items[m - 1] + 1;
+                }
+                advanced = true;
+                break;
+            }
+        }
+        if (!advanced) {
+            if (self.k < self.max_k) {
+                self.k += 1;
+                try self.idx.resize(p.gpa, self.k);
+                var j: u32 = 0;
+                while (j < self.k) : (j += 1) self.idx.items[j] = j;
+            } else {
+                self.done = true;
+            }
+        }
+        return v;
+    }
+
+    fn next_product(self: *ProductCursor, p: *ValuePool) Error!ValueId {
+        assert(self.kind == .cross or self.kind == .rec_set);
+        assert(self.idx.items.len == self.n);
+        self.vals.clearRetainingCapacity();
+        var j: u32 = 0;
+        while (j < self.n) : (j += 1) {
+            const ix = self.idx.items[j];
+            const elem = if (self.comp_is_intv.items[j])
+                try p.mk_int(self.comp_lo.items[j] + @as(i64, ix))
+            else
+                p.kid(self.comps.items[j], ix);
+            self.vals.appendAssumeCapacity(elem);
+        }
+        const v = if (self.kind == .rec_set)
+            try p.mk_record_sorted(.scratch, self.names.items, self.vals.items)
+        else
+            try p.mk_tuple(self.vals.items);
+        if (!ValuePool.odometer_step_sizes(self.idx.items, self.sizes.items)) {
+            self.done = true;
+        }
+        return v;
+    }
+
+    fn next_fcn(self: *ProductCursor, p: *ValuePool) Error!ValueId {
+        assert(self.kind == .fcn_set);
+        assert(self.idx.items.len == self.n);
+        self.vals.clearRetainingCapacity();
+        for (self.idx.items) |ix| {
+            const elem = if (self.range_is_intv)
+                try p.mk_int(self.range_lo + @as(i64, ix))
+            else
+                p.kid(self.b, ix);
+            self.vals.appendAssumeCapacity(elem);
+        }
+        const v = try p.mk_fcn_sorted(.scratch, self.comps.items, self.vals.items);
+        if (!ValuePool.odometer_step(self.idx.items, self.range_n)) {
+            self.done = true;
+        }
+        return v;
+    }
+
+    fn next_int_pruned(self: *ProductCursor, p: *ValuePool) Error!ValueId {
+        assert(self.kind == .int_pruned);
+        assert(self.iv.items.len == self.n);
+        self.vals.clearRetainingCapacity();
+        for (self.iv.items) |x| self.vals.appendAssumeCapacity(try p.mk_int(x));
+        const v = try p.mk_tuple(self.vals.items);
+        self.int_pruned_advance();
+        return v;
+    }
+
+    fn int_bounds(self: *const ProductCursor, pos: u32, psum: i64) struct { lo: i64, hi: i64 } {
+        assert(pos < self.n);
+        assert(self.lo <= self.hi);
+        var a: i128 = self.lo;
+        var b: i128 = self.hi;
+        if (pos > 0) {
+            const prev: i128 = self.iv.items[pos - 1];
+            switch (self.prune.mono) {
+                .none => {},
+                .le => a = @max(a, prev),
+                .lt => a = @max(a, prev + 1),
+                .ge => b = @min(b, prev),
+                .gt => b = @min(b, prev - 1),
+            }
+        }
+        if (self.prune.has_sum and a <= b) {
+            const r: i128 = @intCast(self.n - 1 - pos);
+            const s_lo: i128 = @as(i128, self.prune.sum_lo) - psum;
+            const s_hi: i128 = @as(i128, self.prune.sum_hi) - psum;
+            const lo128: i128 = self.lo;
+            const hi128: i128 = self.hi;
+            const tri = @divExact(r * (r + 1), 2);
+            const tri_m = @divExact(r * (r - 1), 2);
+            switch (self.prune.mono) {
+                .none => {
+                    a = @max(a, s_lo - r * hi128);
+                    b = @min(b, s_hi - r * lo128);
+                },
+                .le => {
+                    a = @max(a, s_lo - r * hi128);
+                    b = @min(b, @divFloor(s_hi, r + 1));
+                },
+                .lt => {
+                    a = @max(a, s_lo - (r * hi128 - tri_m));
+                    b = @min(b, @divFloor(s_hi - tri, r + 1));
+                },
+                .ge => {
+                    a = @max(a, -@divFloor(-s_lo, r + 1));
+                    b = @min(b, s_hi - r * lo128);
+                },
+                .gt => {
+                    a = @max(a, -@divFloor(-(s_lo + tri), r + 1));
+                    b = @min(b, s_hi - (r * lo128 + tri_m));
+                },
+            }
+        }
+        if (a > b) return .{ .lo = 1, .hi = 0 };
+        return .{ .lo = @intCast(a), .hi = @intCast(b) };
+    }
+
+    fn int_pruned_descend(self: *ProductCursor, start_pos: u32) bool {
+        assert(start_pos < self.n);
+        assert(self.iv.items.len == self.n);
+        var pos: usize = start_pos;
+        var steps: u64 = 0;
+        while (steps < 1 << 40) : (steps += 1) {
+            const psum: i64 = if (pos == 0) 0 else self.ipsum.items[pos - 1];
+            const bnd = self.int_bounds(@intCast(pos), psum);
+            if (bnd.lo <= bnd.hi) {
+                self.iv.items[pos] = bnd.lo;
+                self.ihi.items[pos] = bnd.hi;
+                self.ipsum.items[pos] = psum + bnd.lo;
+                if (pos + 1 == self.n) return true;
+                pos += 1;
+                continue;
+            }
+            var found = false;
+            while (pos > 0) {
+                pos -= 1;
+                if (self.iv.items[pos] < self.ihi.items[pos]) {
+                    self.iv.items[pos] += 1;
+                    const prev_sum: i64 = if (pos == 0) 0 else self.ipsum.items[pos - 1];
+                    self.ipsum.items[pos] = prev_sum + self.iv.items[pos];
+                    pos += 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                self.done = true;
+                return false;
+            }
+        }
+        unreachable;
+    }
+
+    fn int_pruned_advance(self: *ProductCursor) void {
+        assert(self.n >= 1);
+        assert(self.iv.items.len == self.n);
+        var pos: usize = self.n;
+        while (pos > 0) {
+            pos -= 1;
+            if (self.iv.items[pos] < self.ihi.items[pos]) {
+                self.iv.items[pos] += 1;
+                const prev_sum: i64 = if (pos == 0) 0 else self.ipsum.items[pos - 1];
+                self.ipsum.items[pos] = prev_sum + self.iv.items[pos];
+                if (pos + 1 == self.n) return;
+                _ = self.int_pruned_descend(@intCast(pos + 1));
+                return;
+            }
+        }
+        self.done = true;
+    }
+};
+
 pub const ValuePool = struct {
     gpa: std.mem.Allocator,
     strings: *intern.StringPool,
@@ -186,13 +854,14 @@ pub const ValuePool = struct {
     fp_stack: std.ArrayList(u32),
     fmt_stack: std.ArrayList(u32),
     pro_stack: std.ArrayList(u32),
-    pro_map: std.AutoHashMapUnmanaged(u32, u32),
+    pro_map: EpochMap(u32, u32),
     sort_tmp: std.ArrayList(u32),
     sort_buf: std.ArrayList(u32),
     gen_idx: std.ArrayList(u32),
     gen_kids: std.ArrayList(u32),
     mat_out: std.ArrayList(u32),
     kid_buf: std.ArrayList(u32),
+    set_scratch: std.ArrayList(ValueId),
 
     pub fn init_in_place(
         target: *ValuePool,
@@ -229,6 +898,7 @@ pub const ValuePool = struct {
             .gen_kids = .empty,
             .mat_out = .empty,
             .kid_buf = .empty,
+            .set_scratch = .empty,
         };
         errdefer target.deinit();
         try target.buckets.resize(gpa, 1024);
@@ -301,6 +971,7 @@ pub const ValuePool = struct {
         self.gen_kids.deinit(gpa);
         self.mat_out.deinit(gpa);
         self.kid_buf.deinit(gpa);
+        self.set_scratch.deinit(gpa);
     }
 
     /// The parallel arrays of both arenas agree (checked at every function boundary).
@@ -786,7 +1457,7 @@ pub const ValuePool = struct {
         return self.alloc_from_kid_buf(where, e);
     }
 
-    fn is_one_to_n(self: *const ValuePool, dom: []const ValueId) bool {
+    pub fn is_one_to_n(self: *const ValuePool, dom: []const ValueId) bool {
         assert(dom.len <= std.math.maxInt(u32));
         assert(dom.len > 0);
         for (dom, 0..) |d, k| {
@@ -867,11 +1538,71 @@ pub const ValuePool = struct {
         return id;
     }
 
+    /// True when `s` is an unmaterialized structured finite set that `ProductCursor` can stream.
+    pub fn should_stream(self: *const ValuePool, s: ValueId) bool {
+        assert(s != none);
+        assert(self.consistent());
+        if (!self.enumerable(s)) return false;
+        if (self.cached_enum(s) != none) return false;
+        return switch (self.get(s).tag) {
+            .interval, .subset, .k_subset, .cross, .rec_set, .fcn_set => true,
+            else => false,
+        };
+    }
+
     pub fn is_raw_set(self: *const ValuePool, id: ValueId) bool {
         assert(id != none);
         const e = self.get(id);
         assert(self.consistent());
         return e.tag == .set_enum and e.b != 0;
+    }
+
+    /// True iff `id` is a normalized, strictly-sorted, deep enumerated set.
+    pub fn is_sorted_set(self: *const ValuePool, id: ValueId) bool {
+        assert(id != none);
+        assert(self.consistent());
+        const e = self.get(id);
+        return e.tag == .set_enum and e.b == 0 and e.deep;
+    }
+
+    /// Raw slice of element ids for a normalized `.set_enum` (valid until next arena alloc).
+    pub fn set_kids_slice(self: *const ValuePool, id: ValueId) []const ValueId {
+        assert(id != none);
+        const e = self.get(id);
+        assert(e.tag == .set_enum);
+        const ar = self.arena_of_const(id);
+        return ar.ids.items[e.a .. e.a + e.n];
+    }
+
+    /// Binary search `v` in sorted deep set `s`, returning insertion index and exact-match flag.
+    pub fn set_lower_bound(
+        self: *ValuePool,
+        s: ValueId,
+        v: ValueId,
+    ) Error!struct { pos: u32, found: bool } {
+        assert(self.is_sorted_set(s));
+        assert(self.get(v).deep);
+        var lo: u32 = 0;
+        var hi: u32 = self.get(s).n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const elem = self.kid(s, mid);
+            if (elem == v) return .{ .pos = mid, .found = true };
+            switch (try self.core_cmp(elem, v)) {
+                .eq => return .{ .pos = mid, .found = true },
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return .{ .pos = lo, .found = false };
+    }
+
+    /// Compares two already-deep values without re-running `ensure(.deep)`.
+    pub fn core_cmp_deep(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
+        assert(a != none and self.get(a).deep);
+        assert(b != none and self.get(b).deep);
+        if (a == b) return .eq;
+        return self.core_cmp(a, b);
     }
 
     /// A set from elements that are already sorted, distinct and deep.
@@ -3639,7 +4370,7 @@ pub const ValuePool = struct {
     fn promote_impl(self: *ValuePool, v: ValueId, allow_lazy: bool) Error!ValueId {
         assert(v != none);
         if (!is_scratch(v)) return v;
-        self.pro_map.clearRetainingCapacity();
+        self.pro_map.clear();
         const base = self.pro_stack.items.len;
         defer self.pro_stack.shrinkRetainingCapacity(base);
         try self.pro_stack.append(self.gpa, v);
@@ -4101,4 +4832,103 @@ test "deep nesting is handled without recursion" {
     try testing.expectEqual(try p.value_fp(v), try p.value_fp(w));
     const kept = try p.promote(v);
     try testing.expectEqual(try p.value_fp(v), try p.value_fp(kept));
+}
+
+test "EpochMap O(1) clear, growth, iteration, and epoch wraparound" {
+    const gpa = testing.allocator;
+    var m: EpochMap(u64, u32) = .empty;
+    defer m.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), m.count());
+    try testing.expect(m.get(1) == null);
+    var k: u64 = 0;
+    while (k < 200) : (k += 1) {
+        try m.put(gpa, k * 7 + 3, @intCast(k));
+    }
+    try testing.expectEqual(@as(u32, 200), m.count());
+    k = 0;
+    while (k < 200) : (k += 1) {
+        try testing.expectEqual(@as(?u32, @intCast(k)), m.get(k * 7 + 3));
+    }
+    try m.put(gpa, 3, 999);
+    try testing.expectEqual(@as(u32, 200), m.count());
+    try testing.expectEqual(@as(?u32, 999), m.get(3));
+
+    var seen: u32 = 0;
+    var it = m.iterator();
+    while (it.next()) |_| seen += 1;
+    try testing.expectEqual(@as(u32, 200), seen);
+
+    m.clear();
+    try testing.expectEqual(@as(u32, 0), m.count());
+    try testing.expect(m.get(3) == null);
+    try testing.expect(m.get(10) == null);
+
+    // Force wraparound at maxInt(u32).
+    m.epoch = std.math.maxInt(u32);
+    try m.put(gpa, 42, 77);
+    try testing.expectEqual(@as(?u32, 77), m.get(42));
+    m.clear();
+    try testing.expectEqual(@as(u32, 1), m.epoch);
+    try testing.expect(m.get(42) == null);
+    try m.put(gpa, 42, 88);
+    try testing.expectEqual(@as(?u32, 88), m.get(42));
+}
+
+test "ProductCursor matches materialized elems in exact TLC canonical order" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const gpa = testing.allocator;
+
+    const r13 = try p.mk_interval(1, 3);
+    const r24 = try p.mk_interval(2, 4);
+    const sub = try p.mk_subset(r13);
+    const ksub = try p.mk_k_subset(0, r13);
+    const cross = try p.mk_cross(&.{ r13, try p.mk_set(&.{ p.mk_bool(false), p.mk_bool(true) }) });
+    const fa = (try t.str("a"));
+    const fb = (try t.str("b"));
+    const rset = try p.mk_rec_set(&.{ p.str_of(fa), p.str_of(fb) }, &.{ r13, r24 });
+    const fset = try p.mk_fcn_set(try p.mk_interval(1, 2), r13);
+    const sets = [_]ValueId{ r13, sub, ksub, cross, rset, fset };
+
+    for (sets) |s| {
+        var cur = try ProductCursor.init(p, s, none, .{});
+        defer cur.deinit(gpa);
+        var streamed: std.ArrayList(ValueId) = .empty;
+        defer streamed.deinit(gpa);
+        while (try cur.next(p)) |v| try streamed.append(gpa, v);
+        const mat = try p.elems(s);
+        try testing.expectEqual(@as(usize, p.elem_count(mat)), streamed.items.len);
+        for (streamed.items, 0..) |sv, idx| {
+            try testing.expect(try p.value_eq(sv, p.elem_at(mat, @intCast(idx))));
+        }
+    }
+
+    // IntPrune: monotonic non-decreasing 4-tuples summing to 10 in 1..10.
+    const big_fset = try p.mk_fcn_set(try p.mk_interval(1, 4), try p.mk_interval(1, 10));
+    var pcur = try ProductCursor.init(p, big_fset, none, .{
+        .active = true,
+        .mono = .le,
+        .has_sum = true,
+        .sum_lo = 10,
+        .sum_hi = 10,
+    });
+    defer pcur.deinit(gpa);
+    var count: u32 = 0;
+    var prev: ValueId = none;
+    while (try pcur.next(p)) |v| {
+        const s0 = p.int_of(p.kid(v, 0));
+        const s1 = p.int_of(p.kid(v, 1));
+        const s2 = p.int_of(p.kid(v, 2));
+        const s3 = p.int_of(p.kid(v, 3));
+        try testing.expect(s0 <= s1 and s1 <= s2 and s2 <= s3);
+        try testing.expectEqual(@as(i64, 10), s0 + s1 + s2 + s3);
+        if (prev != none) try testing.expectEqual(std.math.Order.lt, try p.value_cmp(prev, v));
+        prev = v;
+        count += 1;
+    }
+    // Partitions of 10 into 4 positive parts: (1,1,1,7),(1,1,2,6),(1,1,3,5),(1,1,4,4),
+    // (1,2,2,5),(1,2,3,4),(1,3,3,3),(2,2,2,4),(2,2,3,3) = 9.
+    try testing.expectEqual(@as(u32, 9), count);
 }

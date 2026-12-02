@@ -4938,8 +4938,8 @@ const CompileScope = struct {
             env.cells.shrinkRetainingCapacity(self.cell_count);
             env.scopes.shrinkRetainingCapacity(self.scope_count);
             env.lazy_fns.shrinkRetainingCapacity(self.lazy_count);
-            env.lazy_index.clearRetainingCapacity();
-            env.memo.clearRetainingCapacity();
+            env.lazy_index.clear();
+            env.memo.clear();
             env.goals.clearRetainingCapacity();
             for (env.cells.items[env.cells_frozen..]) |*cell| cell.cache = none;
             self.restore_values(&env.pool);

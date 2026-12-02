@@ -1635,22 +1635,47 @@ const Checker = struct {
         return self.eval_state_atom(atom_index, info, state);
     }
 
+    fn packed_bytes(count: u32) usize {
+        assert(count < invalid_id);
+        const bytes = (@as(usize, count) + 3) / 4;
+        assert(bytes * 4 >= count);
+        return bytes;
+    }
+
+    fn get_2bit(buf: []const u8, idx: u32) u2 {
+        const byte_idx: usize = @intCast(idx >> 2);
+        assert(byte_idx < buf.len);
+        const shift: u3 = @intCast((idx & 3) * 2);
+        const val: u2 = @truncate(buf[byte_idx] >> shift);
+        assert(val <= 2);
+        return val;
+    }
+
+    fn set_2bit(buf: []u8, idx: u32, val: u2) void {
+        const byte_idx: usize = @intCast(idx >> 2);
+        assert(byte_idx < buf.len);
+        assert(val <= 2);
+        const shift: u3 = @intCast((idx & 3) * 2);
+        const mask: u8 = @as(u8, 0b11) << shift;
+        buf[byte_idx] = (buf[byte_idx] & ~mask) | (@as(u8, val) << shift);
+    }
+
     fn eval_state_atom(self: *Checker, atom_index: u32, info: AtomInfo, state: u32) Error!bool {
         assert(info.kind != .action_pred);
         assert(state < self.live.state_count);
         const cache = &self.state_cache[atom_index];
         if (cache.items.len == 0) {
-            try cache.resize(self.gpa, self.live.state_count);
+            try cache.resize(self.gpa, packed_bytes(self.live.state_count));
             @memset(cache.items, 0);
         }
-        const hit = cache.items[state];
+        const hit = get_2bit(cache.items, state);
         if (hit != 0) return hit == 2;
         const value = switch (info.kind) {
             .state_pred => try self.evaluator.state_atom(state, info.ext_id),
             .enabled_angle => try self.evaluator.enabled_angle(state, info.ext_id),
             .action_pred => unreachable,
         };
-        cache.items[state] = if (value) 2 else 1;
+        set_2bit(cache.items, state, if (value) 2 else 1);
         return value;
     }
 
@@ -1666,16 +1691,16 @@ const Checker = struct {
         assert(edge < self.live.edge_start[state + 1]);
         const cache = &self.edge_cache[atom_index];
         if (cache.items.len == 0) {
-            try cache.resize(self.gpa, self.live.edge_count());
+            try cache.resize(self.gpa, packed_bytes(self.live.edge_count()));
             @memset(cache.items, 0);
         }
-        const hit = cache.items[edge];
+        const hit = get_2bit(cache.items, edge);
         if (hit != 0) return hit == 2;
         const dst = self.live.edge_to[edge];
         const act = self.live.edge_act[edge];
         const csr_e = self.live.edge_csr[edge];
         const value = try self.evaluator.action_atom(state, dst, act, csr_e, info.ext_id);
-        cache.items[edge] = if (value) 2 else 1;
+        set_2bit(cache.items, edge, if (value) 2 else 1);
         return value;
     }
 
@@ -3064,4 +3089,41 @@ test "check: action atom in state position fails loudly" {
     try testing.expectEqual(false, try chk.eval_pred(act, 0, 0));
     try testing.expectEqual(@as(u32, 1), chk.live.edge_count());
     try testing.expectEqual(@as(i32, -1), chk.live.edge_act[0]);
+}
+
+test "liveness 2-bit packed state and edge caches pack 4 entries per byte across boundaries" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const s_atom = try pool.add_atom(gpa, .state_pred, 0);
+    const e_atom = try pool.add_atom(gpa, .action_pred, 0);
+    _ = s_atom;
+    _ = e_atom;
+    var edges: [13]TestEdge = undefined;
+    for (&edges, 0..) |*e, i| {
+        e.* = .{ .src = @intCast(i), .dst = @intCast((i + 1) % 13), .act = @intCast(i & 1) };
+    }
+    var graph = try test_graph(gpa, 13, &.{0}, &edges);
+    defer graph.deinit(gpa);
+    const model: TestModel = .{
+        .state_truth = &.{0b1_0110_1001_0101},
+        .enabled_truth = &.{},
+        .angle_act = &.{1},
+    };
+    var chk = try Checker.init(gpa, &pool, &graph, model.evaluator());
+    defer chk.deinit();
+    for (0..13) |s| {
+        const exp = ((model.state_truth[0] >> @intCast(s)) & 1) != 0;
+        try testing.expectEqual(exp, try chk.eval_atom(0, @intCast(s), null));
+        try testing.expectEqual(exp, try chk.eval_atom(0, @intCast(s), null));
+        const e0 = chk.live.edge_start[s];
+        const act_exp = chk.live.edge_act[e0] == 1;
+        try testing.expectEqual(act_exp, try chk.eval_atom(1, @intCast(s), e0));
+        try testing.expectEqual(act_exp, try chk.eval_atom(1, @intCast(s), e0));
+    }
+    try testing.expectEqual(@as(usize, 4), chk.state_cache[0].items.len);
+    try testing.expectEqual(
+        (@as(usize, chk.live.edge_count()) + 3) / 4,
+        chk.edge_cache[1].items.len,
+    );
 }

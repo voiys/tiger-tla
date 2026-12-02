@@ -873,7 +873,7 @@ pub fn negate(p: *ValuePool, a: ValueId) Error!ValueId {
     return p.check_int(-x, "-{d}", .{x});
 }
 
-/// S \cup T: explicit when both sides are enumerated sets or intervals, lazy otherwise.
+/// S \cup T: zero-alloc sorted merge when both sides are normalized `.set_enum`, lazy otherwise.
 pub fn set_union(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(p.consistent());
     assert(a != none);
@@ -881,12 +881,75 @@ pub fn set_union(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     _ = try set_arg(p, b, "\\cup", 1);
     if (p.known_size(a) == 0) return b;
     if (p.known_size(b) == 0) return a;
+    if (p.is_sorted_set(a) and p.is_sorted_set(b)) return set_union_sorted(p, a, b);
     if (!reducible(p, a) or !reducible(p, b)) return p.mk_binary_set(.cup, a, b);
     var list: std.ArrayList(ValueId) = .empty;
     defer list.deinit(p.gpa);
     try set_elems(p, a, &list);
     try set_elems(p, b, &list);
     return p.mk_set(list.items);
+}
+
+fn set_union_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.is_sorted_set(a));
+    assert(p.is_sorted_set(b));
+    if (a == b) return a;
+    const na = p.get(a).n;
+    const nb = p.get(b).n;
+    if (nb == 1) return set_union_singleton(p, a, p.kid(b, 0));
+    if (na == 1) return set_union_singleton(p, b, p.kid(a, 0));
+    p.set_scratch.clearRetainingCapacity();
+    try p.set_scratch.ensureTotalCapacity(p.gpa, @as(usize, na) + nb);
+    var i: u32 = 0;
+    var j: u32 = 0;
+    var took_a_only = false;
+    var took_b_only = false;
+    while (i < na and j < nb) {
+        const va = p.kid(a, i);
+        const vb = p.kid(b, j);
+        switch (try p.core_cmp_deep(va, vb)) {
+            .eq => {
+                p.set_scratch.appendAssumeCapacity(va);
+                i += 1;
+                j += 1;
+            },
+            .lt => {
+                p.set_scratch.appendAssumeCapacity(va);
+                i += 1;
+                took_a_only = true;
+            },
+            .gt => {
+                p.set_scratch.appendAssumeCapacity(vb);
+                j += 1;
+                took_b_only = true;
+            },
+        }
+    }
+    if (i < na) {
+        p.set_scratch.appendSliceAssumeCapacity(p.set_kids_slice(a)[i..na]);
+        took_a_only = true;
+    } else if (j < nb) {
+        p.set_scratch.appendSliceAssumeCapacity(p.set_kids_slice(b)[j..nb]);
+        took_b_only = true;
+    }
+    if (!took_b_only) return a;
+    if (!took_a_only) return b;
+    return p.mk_set_sorted(.scratch, p.set_scratch.items);
+}
+
+fn set_union_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
+    assert(p.is_sorted_set(s));
+    assert(p.get(x).deep);
+    const lb = try p.set_lower_bound(s, x);
+    if (lb.found) return s;
+    const n = p.get(s).n;
+    p.set_scratch.clearRetainingCapacity();
+    try p.set_scratch.ensureTotalCapacity(p.gpa, @as(usize, n) + 1);
+    const slice = p.set_kids_slice(s);
+    p.set_scratch.appendSliceAssumeCapacity(slice[0..lb.pos]);
+    p.set_scratch.appendAssumeCapacity(x);
+    p.set_scratch.appendSliceAssumeCapacity(slice[lb.pos..n]);
+    return p.mk_set_sorted(.scratch, p.set_scratch.items);
 }
 
 fn reducible(p: *const ValuePool, s: ValueId) bool {
@@ -902,8 +965,41 @@ pub fn set_intersect(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     _ = try set_arg(p, a, "\\cap", 0);
     _ = try set_arg(p, b, "\\cap", 1);
     if (p.known_size(a) == 0 or p.known_size(b) == 0) return p.empty_set;
+    if (p.is_sorted_set(a) and p.is_sorted_set(b)) return set_intersect_sorted(p, a, b);
     if (!reducible(p, a) or !reducible(p, b)) return p.mk_binary_set(.cap, a, b);
     return filter_by(p, a, b, true);
+}
+
+fn set_intersect_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.is_sorted_set(a));
+    assert(p.is_sorted_set(b));
+    if (a == b) return a;
+    const na = p.get(a).n;
+    const nb = p.get(b).n;
+    if (na == 1) return if ((try p.set_lower_bound(b, p.kid(a, 0))).found) a else p.empty_set;
+    if (nb == 1) return if ((try p.set_lower_bound(a, p.kid(b, 0))).found) b else p.empty_set;
+    p.set_scratch.clearRetainingCapacity();
+    try p.set_scratch.ensureTotalCapacity(p.gpa, @min(na, nb));
+    var i: u32 = 0;
+    var j: u32 = 0;
+    while (i < na and j < nb) {
+        const va = p.kid(a, i);
+        const vb = p.kid(b, j);
+        switch (try p.core_cmp_deep(va, vb)) {
+            .eq => {
+                p.set_scratch.appendAssumeCapacity(va);
+                i += 1;
+                j += 1;
+            },
+            .lt => i += 1,
+            .gt => j += 1,
+        }
+    }
+    const out_len = p.set_scratch.items.len;
+    if (out_len == 0) return p.empty_set;
+    if (out_len == na) return a;
+    if (out_len == nb) return b;
+    return p.mk_set_sorted(.scratch, p.set_scratch.items);
 }
 
 pub fn set_difference(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
@@ -913,8 +1009,57 @@ pub fn set_difference(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     _ = try set_arg(p, b, "\\", 1);
     if (p.known_size(a) == 0) return p.empty_set;
     if (p.known_size(b) == 0) return a;
+    if (p.is_sorted_set(a) and p.is_sorted_set(b)) return set_diff_sorted(p, a, b);
     if (!reducible(p, a) or p.tag(b) == .filter_set) return p.mk_binary_set(.diff, a, b);
     return filter_by(p, a, b, false);
+}
+
+fn set_diff_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(p.is_sorted_set(a));
+    assert(p.is_sorted_set(b));
+    if (a == b) return p.empty_set;
+    const na = p.get(a).n;
+    const nb = p.get(b).n;
+    if (nb == 1) return set_diff_singleton(p, a, p.kid(b, 0));
+    p.set_scratch.clearRetainingCapacity();
+    try p.set_scratch.ensureTotalCapacity(p.gpa, na);
+    var i: u32 = 0;
+    var j: u32 = 0;
+    while (i < na and j < nb) {
+        const va = p.kid(a, i);
+        const vb = p.kid(b, j);
+        switch (try p.core_cmp_deep(va, vb)) {
+            .eq => {
+                i += 1;
+                j += 1;
+            },
+            .lt => {
+                p.set_scratch.appendAssumeCapacity(va);
+                i += 1;
+            },
+            .gt => j += 1,
+        }
+    }
+    if (i < na) p.set_scratch.appendSliceAssumeCapacity(p.set_kids_slice(a)[i..na]);
+    const out_len = p.set_scratch.items.len;
+    if (out_len == 0) return p.empty_set;
+    if (out_len == na) return a;
+    return p.mk_set_sorted(.scratch, p.set_scratch.items);
+}
+
+fn set_diff_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
+    assert(p.is_sorted_set(s));
+    assert(p.get(x).deep);
+    const lb = try p.set_lower_bound(s, x);
+    if (!lb.found) return s;
+    const n = p.get(s).n;
+    if (n == 1) return p.empty_set;
+    p.set_scratch.clearRetainingCapacity();
+    try p.set_scratch.ensureTotalCapacity(p.gpa, n - 1);
+    const slice = p.set_kids_slice(s);
+    p.set_scratch.appendSliceAssumeCapacity(slice[0..lb.pos]);
+    p.set_scratch.appendSliceAssumeCapacity(slice[lb.pos + 1 .. n]);
+    return p.mk_set_sorted(.scratch, p.set_scratch.items);
 }
 
 fn filter_by(p: *ValuePool, a: ValueId, b: ValueId, keep_in: bool) Error!ValueId {
@@ -3357,4 +3502,52 @@ test "SequencesExt!BoundedSeq and SeqOf match UNION {[1..m -> S] : m \\in 0..n}"
     try testing.expect(!try p.contains(b2, try t.seq(&.{ 1, 2, 1 })));
     try testing.expectError(error.EvalFailed, t.callb("BoundedSeq", &.{ try p.mk_int(1), s }));
     try testing.expectError(error.EvalFailed, t.callb("BoundedSeq", &.{ s, s }));
+}
+
+test "zero-alloc sorted two-pointer set union, intersect, difference, and singletons" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const s = try t.set(&.{ 1, 3, 5, 7 });
+    const s2 = try t.set(&.{ 2, 3, 6, 7, 8 });
+    const x3 = try t.set(&.{3});
+    const x4 = try t.set(&.{4});
+    const x0 = try t.set(&.{0});
+    const x9 = try t.set(&.{9});
+    const str_set = try p.mk_set(&.{try p.mk_str_text("a")});
+
+    // Singleton no-op returns original handle with zero arena allocations.
+    const before_noop = p.scratch_count();
+    try testing.expectEqual(s, try set_union(p, s, x3));
+    try testing.expectEqual(s, try set_union(p, x3, s));
+    try testing.expectEqual(s, try set_difference(p, s, x4));
+    try testing.expectEqual(x3, try set_intersect(p, s, x3));
+    try testing.expectEqual(p.empty_set, try set_intersect(p, s, x4));
+    try testing.expectEqual(before_noop, p.scratch_count());
+
+    // Singleton insert/delete at start, middle, end.
+    try t.expect(try set_union(p, s, x0), "{0, 1, 3, 5, 7}");
+    try t.expect(try set_union(p, s, x4), "{1, 3, 4, 5, 7}");
+    try t.expect(try set_union(p, s, x9), "{1, 3, 5, 7, 9}");
+    try t.expect(try set_difference(p, s, x3), "{1, 5, 7}");
+    try testing.expectEqual(p.empty_set, try set_difference(p, x3, x3));
+
+    // General sorted two-pointer merge/intersect/diff.
+    try t.expect(try set_union(p, s, s2), "{1, 2, 3, 5, 6, 7, 8}");
+    try t.expect(try set_intersect(p, s, s2), "{3, 7}");
+    try t.expect(try set_difference(p, s, s2), "{1, 5}");
+    try t.expect(try set_difference(p, s2, s), "{2, 6, 8}");
+
+    // Subset/superset identity preservation.
+    const sub = try t.set(&.{ 3, 7 });
+    try testing.expectEqual(s, try set_union(p, s, sub));
+    try testing.expectEqual(s, try set_union(p, sub, s));
+    try testing.expectEqual(sub, try set_intersect(p, s, sub));
+    try testing.expectEqual(s, try set_difference(p, s, try t.set(&.{ 2, 4 })));
+
+    // Type mismatch error parity.
+    try testing.expectError(error.EvalFailed, set_union(p, s, str_set));
+    try testing.expectError(error.EvalFailed, set_intersect(p, s, str_set));
+    try testing.expectError(error.EvalFailed, set_difference(p, s, str_set));
 }
