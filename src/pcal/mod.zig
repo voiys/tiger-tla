@@ -1,0 +1,252 @@
+//! In-memory PlusCal translation. The caller owns the returned buffers.
+const std = @import("std");
+const lx = @import("lexer.zig");
+const parser = @import("parser.zig");
+const expand = @import("expand.zig");
+const trans = @import("trans.zig");
+const gen = @import("gen.zig");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+pub const TranslateOptions = gen.Options;
+pub const TranslateError = lx.Error;
+pub const TranslateResult = struct {
+    output: []u8,
+    changed: bool,
+    /// An optional TLC configuration. The caller owns it alongside output.
+    cfg: ?[]u8 = null,
+
+    pub fn deinit(r: *TranslateResult, gpa: Allocator) void {
+        assert(r.output.len <= lx.source_max);
+        if (r.cfg) |cfg| {
+            assert(cfg.len > 0);
+            gpa.free(cfg);
+        }
+        gpa.free(r.output);
+        r.* = undefined;
+    }
+};
+
+const Markers = struct { replace_from: usize, replace_to: usize, insert: bool };
+const begin = "\\* BEGIN TRANSLATION";
+const end = "\\* END TRANSLATION";
+
+/// The source is unchanged if it has no PlusCal algorithm comment.
+pub fn translate(gpa: Allocator, source: []const u8, opts: TranslateOptions) !TranslateResult {
+    const comment = try lx.find(source) orelse return .{
+        .output = try gpa.dupe(u8, source),
+        .changed = false,
+    };
+    assert(comment.end <= source.len);
+    assert(comment.start < comment.end);
+    const span = try markers(source, comment.end);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = try unique_prefix(a, source[0..span.replace_from], source[span.replace_to..]);
+    var algorithm = try parser.parse(a, try lx.tokenize(a, comment.content));
+    try expand.expand(&algorithm);
+    const graph = try trans.lower(&algorithm);
+    const generated = try gen.generate(&graph, prefix, opts);
+    const output = try rewrite(gpa, source, span, generated.tla);
+    errdefer gpa.free(output);
+    const cfg = if (generated.cfg) |c| try gpa.dupe(u8, c) else null;
+    return .{ .output = output, .changed = !std.mem.eql(u8, source, output), .cfg = cfg };
+}
+
+fn unique_prefix(a: Allocator, pre: []const u8, post: []const u8) TranslateError![]const u8 {
+    assert(pre.len > 0);
+    assert(pre.len + post.len <= lx.source_max);
+    for (0..lx.source_max) |i| {
+        const candidate = try std.fmt.allocPrint(a, "pcalInternal{d}_", .{i});
+        if (std.mem.indexOf(u8, pre, candidate) == null and
+            std.mem.indexOf(u8, post, candidate) == null) return candidate;
+    }
+    return error.TranslationLimit;
+}
+
+fn marker(line: []const u8, keyword: []const u8) bool {
+    assert(line.len <= lx.source_max);
+    assert(keyword.len > 0);
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "\\*")) return false;
+    const text = std.mem.trimStart(u8, trimmed[2..], "* \t");
+    if (!std.mem.startsWith(u8, text, keyword)) return false;
+    return text.len == keyword.len or std.ascii.isWhitespace(text[keyword.len]);
+}
+
+fn markers(src: []const u8, comment_end: usize) TranslateError!Markers {
+    assert(comment_end <= src.len);
+    assert(comment_end >= 4);
+    var first: ?usize = null;
+    var start = comment_end;
+    var depth: usize = 0;
+    while (start < src.len) {
+        const stop = std.mem.indexOfScalarPos(u8, src, start, '\n') orelse src.len;
+        const line = src[start..stop];
+        if (depth == 0 and marker(line, "BEGIN TRANSLATION")) {
+            if (first != null or stop == src.len) return error.InvalidTranslationMarkers;
+            first = stop + 1;
+        } else if (depth == 0 and marker(line, "END TRANSLATION")) {
+            const from = first orelse return error.InvalidTranslationMarkers;
+            return .{ .replace_from = from, .replace_to = start, .insert = false };
+        }
+        depth = try lx.line_depth(line, depth);
+        start = stop + 1;
+    }
+    if (first != null) return error.InvalidTranslationMarkers;
+    return .{ .replace_from = comment_end, .replace_to = comment_end, .insert = true };
+}
+
+fn rewrite(gpa: Allocator, src: []const u8, span: Markers, tla: []const u8) TranslateError![]u8 {
+    assert(span.replace_from <= span.replace_to and span.replace_to <= src.len);
+    assert(tla.len != 0 and tla[tla.len - 1] == '\n');
+    const crlf = if (std.mem.indexOfScalar(u8, src, '\n')) |first| first > 0 and
+        src[first - 1] == '\r' else false;
+    const line_end = if (crlf) "\r\n" else "\n";
+    const added_cr = if (crlf) std.mem.count(u8, tla, "\n") else 0;
+    const tags_len = if (span.insert) begin.len + end.len + line_end.len * 3 else 0;
+    const outside_len = src.len - (span.replace_to - span.replace_from);
+    if (outside_len + tla.len + added_cr + tags_len > lx.source_max) {
+        return error.TranslationLimit;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, src[0..span.replace_from]);
+    if (span.insert) {
+        try out.appendSlice(gpa, line_end);
+        try out.appendSlice(gpa, begin);
+        try out.appendSlice(gpa, line_end);
+    }
+    if (crlf) {
+        var lines = std.mem.splitScalar(u8, tla[0 .. tla.len - 1], '\n');
+        while (lines.next()) |line| {
+            try out.appendSlice(gpa, line);
+            try out.appendSlice(gpa, line_end);
+        }
+    } else {
+        try out.appendSlice(gpa, tla);
+    }
+    if (span.insert) {
+        try out.appendSlice(gpa, end);
+        if (span.replace_to == src.len or
+            (src[span.replace_to] != '\r' and src[span.replace_to] != '\n'))
+        {
+            try out.appendSlice(gpa, line_end);
+        }
+    }
+    try out.appendSlice(gpa, src[span.replace_to..]);
+    return out.toOwnedSlice(gpa);
+}
+
+const testing = std.testing;
+
+fn contains(output: []const u8, fragment: []const u8) !void {
+    assert(output.len > 0);
+    assert(fragment.len > 0);
+    try testing.expect(std.mem.indexOf(u8, output, fragment) != null);
+}
+
+test "C-syntax insertion is idempotent and preserves suffix" {
+    const source = "---- MODULE M ----\nEXTENDS Naturals\n" ++
+        "(* --algorithm M { variables x = 0; { R: x := x + 1; } } *)\n\n" ++
+        "Inv == x <= 1\n====\n";
+    var first = try translate(testing.allocator, source, .{});
+    defer first.deinit(testing.allocator);
+    try testing.expect(first.changed);
+    try contains(first.output, "R == (pc = \"R\")");
+    try testing.expect(std.mem.endsWith(u8, first.output, "\n\nInv == x <= 1\n====\n"));
+    var second = try translate(testing.allocator, first.output, .{});
+    defer second.deinit(testing.allocator);
+    try testing.expect(!second.changed);
+}
+
+test "replace markers in P-syntax with CRLF and no config" {
+    const source = "---- MODULE M ----\r\nEXTENDS Naturals\r\n" ++
+        "(* --fair algorithm M\r\nvariable x = 0;\r\nbegin\r\n" ++
+        "A: if x = 0 then x := 1; elsif x = 1 then skip; end if;\r\n" ++
+        "end algorithm; *)\r\n\\** BEGIN TRANSLATION\r\nstale\r\n" ++
+        "\\** END TRANSLATION\r\n====\r\n";
+    var result = try translate(testing.allocator, source, .{ .no_fair = true, .nocfg = true });
+    defer result.deinit(testing.allocator);
+    try contains(result.output, "\\** BEGIN TRANSLATION\r\nVARIABLES");
+    try contains(result.output, "\\** END TRANSLATION\r\n====\r\n");
+    try testing.expect(std.mem.indexOf(u8, result.output, "stale") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "WF_vars") == null);
+    try testing.expect(result.cfg == null);
+}
+
+test "multithreaded syntax, simultaneous assignment, macros and procedure targets" {
+    const source = "---- MODULE M ----\nEXTENDS Naturals, Sequences, TLC\n" ++
+        "(* --algorithm M { variables f = [i \\in 1..2 |-> <<0,0>>]; " ++
+        "define { Cells == {1, 2} } " ++
+        "macro swap(a, b) { a := b || b := a; } " ++
+        "procedure P(n = 0) variables v = 0; { save: v := n; return; } " ++
+        "fair process (worker \\in Cells) variables local \\in {0, 1}; { " ++
+        "a:- swap(f[self][1], f[self][2]); " ++
+        "b:+ with (v \\in Cells, t = v + 1) { either { assert t > 0; } " ++
+        "or { await local = 0; } } c: call P(local); d: goto Done; } } *)\n====\n";
+    var result = try translate(testing.allocator, source, .{});
+    defer result.deinit(testing.allocator);
+    try contains(result.output, "ProcSet == (Cells)");
+    try contains(result.output, "WF_vars((pc[self] # \"a\") /\\ worker(self))");
+    try contains(result.output, "SF_vars(b(self))");
+    try contains(result.output, "f' = [f EXCEPT ![self][1]");
+    try contains(result.output, "Head(stack[self]).pc");
+}
+
+test "recursive macro invocation reports a bounded error without leaking" {
+    const source = "(* --algorithm M { macro a() { b(); } macro b() { a(); } { a(); } } *)";
+    try testing.expectError(error.MacroCycle, translate(testing.allocator, source, .{}));
+}
+
+test "unchanged file, unpaired markers and undefined jumps" {
+    const plain = "---- MODULE M ----\n====\n";
+    var result = try translate(testing.allocator, plain, .{});
+    defer result.deinit(testing.allocator);
+    try testing.expectEqualStrings(plain, result.output);
+    try testing.expect(!result.changed);
+    const source = "(* --algorithm M begin goto X; end algorithm; *)";
+    try testing.expectError(error.UnknownLabel, translate(testing.allocator, source, .{}));
+    const bad = source ++ "\n\\* BEGIN TRANSLATION\n";
+    try testing.expectError(
+        error.InvalidTranslationMarkers,
+        translate(testing.allocator, bad, .{}),
+    );
+}
+
+test "labels are scoped by process and jumps can leave a with block" {
+    const source = "(* --algorithm M { variable x = 0; " ++
+        "process (P = 1) { Run: with (v = 1) { x := v; goto Run; } } " ++
+        "process (Q = 2) { Run: goto Run; } } *)";
+    var result = try translate(testing.allocator, source, .{});
+    defer result.deinit(testing.allocator);
+    try contains(result.output, "Run_ == (pc[1] = \"Run_\")");
+    try contains(result.output, "Run == (pc[2] = \"Run\")");
+    try contains(result.output, "![1] = \"Run_\"");
+    try contains(result.output, "![2] = \"Run\"");
+}
+
+test "nested marker examples inside TLA+ comments are preserved" {
+    const suffix = "\n(*\n\\* BEGIN TRANSLATION\npreserve\n\\* END TRANSLATION\n*)\n====\n";
+    const source = "(* --algorithm M { { A: skip; } } *)" ++ suffix;
+    var result = try translate(testing.allocator, source, .{});
+    defer result.deinit(testing.allocator);
+    try testing.expect(std.mem.endsWith(u8, result.output, suffix));
+    try contains(result.output, "\\* END TRANSLATION\n(*\n\\* BEGIN TRANSLATION\npreserve");
+}
+
+test "hundreds of nested statement groups are translated iteratively" {
+    const source = "(* --algorithm M { {" ++ "{" ** 512 ++ "A: skip;" ++ "}" ** 512 ++ "} } *)";
+    var result = try translate(testing.allocator, source, .{});
+    defer result.deinit(testing.allocator);
+    try contains(result.output, "A == (pc = \"A\")");
+}
+
+test "unfair process with strong label emits SF without spurious WF" {
+    const source = "(* --algorithm M { process (P = 1) { A:+ skip; B:- skip; } } *)";
+    var result = try translate(testing.allocator, source, .{});
+    defer result.deinit(testing.allocator);
+    try contains(result.output, "SF_vars(A)");
+    try testing.expect(std.mem.indexOf(u8, result.output, "WF_vars") == null);
+}

@@ -1,0 +1,239 @@
+//! Single-threaded buffer ABI for wasm32-freestanding. Results are caller-owned byte slices.
+const std = @import("std");
+const builtin = @import("builtin");
+const types = @import("types.zig");
+const pipeline = @import("pipeline.zig");
+const pcal = @import("pcal/mod.zig");
+const assert = std.debug.assert;
+
+pub const std_options_debug_io: std.Io = .failing;
+
+const allocator = if (builtin.cpu.arch == .wasm32) std.heap.wasm_allocator else if (builtin.is_test)
+    std.testing.allocator
+else
+    std.heap.page_allocator;
+const buffer_max = 16 * 1024 * 1024;
+const flag_tier_mask: u32 = 3;
+const flag_no_deadlock: u32 = 4;
+var result_len: usize = 0;
+
+export fn wasm_alloc(len: usize) ?[*]u8 {
+    if (len == 0 or len > buffer_max) return null;
+    const bytes = allocator.alloc(u8, len) catch return null;
+    assert(bytes.len == len);
+    assert(bytes.len <= buffer_max);
+    return bytes.ptr;
+}
+
+/// Free an input or result with its original length. Null and empty buffers require no free.
+export fn wasm_free(ptr: ?[*]u8, len: usize) void {
+    const bytes = ptr orelse return;
+    if (len == 0) return;
+    assert(@intFromPtr(bytes) != 0);
+    assert(len <= std.math.maxInt(isize));
+    allocator.free(bytes[0..len]);
+}
+
+/// Length of the last returned result, excluding any terminator. Zero indicates allocation error.
+export fn wasm_result_len() usize {
+    assert(result_len <= std.math.maxInt(isize));
+    return result_len;
+}
+
+fn publish(bytes: []u8) [*]u8 {
+    assert(bytes.len != 0);
+    assert(bytes.len <= std.math.maxInt(isize));
+    result_len = bytes.len;
+    return bytes.ptr;
+}
+
+fn json(r: types.CheckResult) ?[*]u8 {
+    assert(r.distinct <= r.generated or r.generated == 0);
+    assert(r.init_distinct <= r.init_generated or r.init_generated == 0);
+    const text = std.json.Stringify.valueAlloc(allocator, .{
+        .status = @tagName(r.status),
+        .exit_code = r.exit_code(),
+        .generated = r.generated,
+        .distinct = r.distinct,
+        .depth = r.depth,
+        .violated_name = r.violated_name,
+        .trace_text = r.trace_text,
+        .message = r.message,
+    }, .{}) catch return null;
+    return publish(text);
+}
+
+fn invalid(comptime what: []const u8) ?[*]u8 {
+    comptime assert(what.len > 0);
+    assert(result_len == 0);
+    return json(.{ .status = .runtime_error, .message = what });
+}
+
+/// Low two bits select the tier. Bit 2 disables deadlock checking. Other bits are reserved.
+export fn wasm_check(
+    tla_ptr: ?[*]const u8,
+    tla_len: usize,
+    cfg_ptr: ?[*]const u8,
+    cfg_len: usize,
+    flags: u32,
+) ?[*]u8 {
+    result_len = 0;
+    const tla = tla_ptr orelse return invalid("TLA+ buffer pointer is null");
+    if (tla_len == 0 or tla_len > buffer_max) return invalid("Invalid TLA+ buffer length");
+    if (cfg_len > buffer_max) return invalid("Invalid configuration buffer length");
+    if (cfg_len != 0 and cfg_ptr == null) return invalid("Configuration buffer pointer is null");
+    if (flags & ~(flag_tier_mask | flag_no_deadlock) != 0) return invalid("Unknown checker flags");
+    const cfg = if (cfg_len == 0) null else cfg_ptr.?[0..cfg_len];
+    const mode: types.TierMode = @enumFromInt(flags & flag_tier_mask);
+    assert(tla_len > 0 and tla_len <= buffer_max);
+    assert(cfg_len == 0 or cfg.?.len == cfg_len);
+    const opts: types.CheckOptions = .{
+        .workers = 1,
+        .check_deadlock = flags & flag_no_deadlock == 0,
+        .tier_mode = mode,
+    };
+    var result = pipeline.check_buffers(allocator, .failing, tla[0..tla_len], cfg, opts);
+    defer result.deinit(allocator);
+    return json(result);
+}
+
+/// Returns translated TLA+ bytes, or a JSON object describing a translation failure.
+export fn wasm_pcal_translate(src_ptr: ?[*]const u8, src_len: usize) ?[*]u8 {
+    result_len = 0;
+    const src = src_ptr orelse return invalid("PlusCal buffer pointer is null");
+    if (src_len == 0 or src_len > buffer_max) return invalid("Invalid PlusCal buffer length");
+    assert(src_len <= buffer_max);
+    assert(result_len == 0);
+    const result = pcal.translate(allocator, src[0..src_len], .{ .nocfg = true }) catch |err| {
+        return json(.{ .status = .parse_error, .message = @errorName(err) });
+    };
+    assert(result.cfg == null);
+    return publish(result.output);
+}
+
+const testing = std.testing;
+const module = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\n" ++
+    "Init == x = 0\nNext == IF x < 3 THEN x' = x + 1 ELSE UNCHANGED x\n" ++
+    "Small == x < 2\n====\n";
+const cfg_ok = "INIT Init\nNEXT Next\n";
+const cfg_bad = cfg_ok ++ "INVARIANT Small\n";
+
+fn decode(ptr: ?[*]u8, len: usize) !std.json.Parsed(std.json.Value) {
+    const bytes = ptr orelse return error.MissingResult;
+    assert(len >= 2);
+    assert(bytes[0] == '{' and bytes[len - 1] == '}');
+    defer wasm_free(bytes, len);
+    return std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        bytes[0..len],
+        .{ .allocate = .alloc_always },
+    );
+}
+
+test "wasm ABI checks an in-memory spec and reports its state counts" {
+    const input = wasm_alloc(module.len) orelse return error.OutOfMemory;
+    defer wasm_free(input, module.len);
+    @memcpy(input[0..module.len], module);
+    const ptr = wasm_check(input, module.len, cfg_ok, cfg_ok.len, 1);
+    var result = try decode(ptr, wasm_result_len());
+    defer result.deinit();
+    try testing.expectEqualStrings("ok", result.value.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 4), result.value.object.get("distinct").?.integer);
+}
+
+test "wasm ABI returns a JSON invariant violation with its trace" {
+    const ptr = wasm_check(module, module.len, cfg_bad, cfg_bad.len, 1);
+    var result = try decode(ptr, wasm_result_len());
+    defer result.deinit();
+    try testing.expectEqual(@as(i64, 12), result.value.object.get("exit_code").?.integer);
+    try testing.expectEqualStrings("Small", result.value.object.get("violated_name").?.string);
+    try testing.expect(result.value.object.get("trace_text").?.string.len > 0);
+}
+
+test "wasm ABI returns diagnostics for invalid input and syntax errors" {
+    const ptr = wasm_check(module, module.len, null, 2, 0);
+    var missing = try decode(ptr, wasm_result_len());
+    defer missing.deinit();
+    try testing.expectEqualStrings("runtime_error", missing.value.object.get("status").?.string);
+    const bad = wasm_check("bad", 3, cfg_ok, cfg_ok.len, 1);
+    var syntax = try decode(bad, wasm_result_len());
+    defer syntax.deinit();
+    try testing.expectEqual(@as(i64, 150), syntax.value.object.get("exit_code").?.integer);
+}
+
+test "wasm ABI translates PlusCal and returns caller-owned source bytes" {
+    const pcal_src = "---- MODULE M ----\nEXTENDS Naturals\n" ++
+        "(* --algorithm M { variable x = 0; { A: x := x + 1; } } *)\n====\n";
+    const ptr = wasm_pcal_translate(pcal_src, pcal_src.len) orelse return error.MissingResult;
+    const len = wasm_result_len();
+    defer wasm_free(ptr, len);
+    const cfg = "SPECIFICATION Spec\n";
+    const checked = wasm_check(ptr, len, cfg, cfg.len, 1);
+    var result = try decode(checked, wasm_result_len());
+    defer result.deinit();
+    try testing.expectEqualStrings("ok", result.value.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 2), result.value.object.get("distinct").?.integer);
+}
+
+fn check_translation(source: []const u8, cfg: []const u8) !std.json.Parsed(std.json.Value) {
+    assert(source.len != 0);
+    assert(cfg.len != 0);
+    var result = try pcal.translate(testing.allocator, source, .{ .nocfg = true });
+    defer result.deinit(testing.allocator);
+    const checked = wasm_check(result.output.ptr, result.output.len, cfg.ptr, cfg.len, 1);
+    return decode(checked, wasm_result_len());
+}
+
+test "translated procedure restores locals through recursive tail call and return" {
+    const source = "---- MODULE M ----\nEXTENDS Naturals, Sequences\n" ++
+        "(* --algorithm M { variables total = 0; " ++
+        "procedure P(n = 0) variable original = 7; { " ++
+        "Entry: if (n > 0) { total := total + n; call P(n - 1); return; } " ++
+        "else { original := 42; return; } } " ++
+        "{ Begin: call P(2); Finish: skip; } } *)\n" ++
+        "Correct == pc = \"Done\" => total = 3 /\\ original = 7 /\\ stack = <<>>\n====\n";
+    var parsed = try check_translation(source, "SPECIFICATION Spec\nINVARIANT Correct\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 6), parsed.value.object.get("distinct").?.integer);
+}
+
+test "translated with and simultaneous nested writes preserve old values" {
+    const source = "---- MODULE M ----\nEXTENDS Naturals\n" ++
+        "(* --algorithm M { variables f = <<<<1, 2>>>>, v = 0; " ++
+        "{ Pick: with (n \\in 2..3, m = n+1) { " ++
+        "f[1][1] := f[1][2] || f[1][2] := f[1][1] || v := m; } " ++
+        "Check: await v >= 3; } } *)\n" ++
+        "Correct == pc = \"Done\" => f = <<<<2, 1>>>> /\\ v \\in 3..4\n====\n";
+    var parsed = try check_translation(source, "SPECIFICATION Spec\nINVARIANT Correct\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 5), parsed.value.object.get("distinct").?.integer);
+}
+
+test "translated print and assert are executable TLC operators" {
+    const source = "---- MODULE M ----\nEXTENDS TLC\n" ++
+        "(* --algorithm M begin A: print \"ready\"; assert FALSE; end algorithm; *)\n====\n";
+    var parsed = try check_translation(source, "SPECIFICATION Spec\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("assertion", parsed.value.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("distinct").?.integer);
+}
+
+test "repeated wasm_check and wasm_pcal_translate calls do not leak" {
+    const source = "---- MODULE M ----\n" ++
+        "(* --algorithm M { variable x = 0; { A: x := 1; } } *)\n====\n";
+    const cfg = "SPECIFICATION Spec\n";
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        const ptr = wasm_pcal_translate(source.ptr, source.len, 0) orelse return error.Failed;
+        const len = wasm_result_len();
+        defer wasm_free(ptr, len);
+        const checked = wasm_check(ptr, len, cfg.ptr, cfg.len, 1);
+        var parsed = try decode(checked, wasm_result_len());
+        defer parsed.deinit();
+        try testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
+        try testing.expectEqual(@as(i64, 2), parsed.value.object.get("distinct").?.integer);
+    }
+}
