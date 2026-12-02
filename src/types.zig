@@ -71,6 +71,16 @@ pub const CheckOptions = struct {
     json_output: bool = false,
     quiet: bool = false,
     tier_mode: TierMode = .auto,
+    simulate: bool = false,
+    sim_seed: u64 = 0,
+    sim_seed_set: bool = false,
+    sim_aril: u64 = 0,
+    sim_depth: u32 = 100,
+    sim_num: u64 = 0,
+    sim_stats: bool = false,
+    sim_file: ?[]const u8 = null,
+    dump_path: ?[]const u8 = null,
+    dump_dot: bool = false,
 };
 
 pub const OutdegreeStats = struct {
@@ -94,6 +104,10 @@ pub const CheckResult = struct {
     loop_to: ?i64 = null,
     outdegree: OutdegreeStats = .{},
     used_bitpack: bool = false,
+    simulated: bool = false,
+    sim_traces: u64 = 0,
+    sim_avg_depth: u32 = 0,
+    sim_seed: u64 = 0,
     elapsed_ms: u64 = 0,
     /// TLC's error code for a runtime error, or 0: `eval_code_invariant` (EC 2111) when
     /// evaluating an invariant failed.

@@ -27,6 +27,7 @@ pub const ParseError = error{
     BadWorkers,
     ZeroWorkers,
     BadTier,
+    BadNumber,
     MultipleSpecs,
     MissingSpec,
     UnknownOption,
@@ -56,6 +57,16 @@ pub const CliOptions = struct {
     show_version: bool = false,
     java_shim: bool = false,
     tier_mode: types.TierMode = .auto,
+    simulate: bool = false,
+    sim_seed: u64 = 0,
+    sim_seed_set: bool = false,
+    sim_aril: u64 = 0,
+    sim_depth: u32 = 100,
+    sim_num: u64 = 0,
+    sim_stats: bool = false,
+    sim_file: ?[]const u8 = null,
+    dump_path: ?[]const u8 = null,
+    dump_dot: bool = false,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -67,14 +78,24 @@ pub const CliOptions = struct {
             .json_output = self.json,
             .quiet = self.terse,
             .tier_mode = self.tier_mode,
+            .simulate = self.simulate,
+            .sim_seed = self.sim_seed,
+            .sim_seed_set = self.sim_seed_set,
+            .sim_aril = self.sim_aril,
+            .sim_depth = self.sim_depth,
+            .sim_num = self.sim_num,
+            .sim_stats = self.sim_stats,
+            .sim_file = self.sim_file,
+            .dump_path = self.dump_path,
+            .dump_dot = self.dump_dot,
         };
     }
 };
 
 /// TLC options that take one value and do not change the checking result here
-/// (fingerprint/storage tuning, simulation seed, checkpointing, coverage, liveness timing).
+/// (fingerprint/storage tuning, checkpointing, coverage, liveness timing).
 const ignored_with_value = [_][]const u8{
-    "-fp", "-fpmem", "-fpbits", "-seed", "-checkpoint", "-coverage", "-lncheck",
+    "-fp", "-fpmem", "-fpbits", "-checkpoint", "-coverage", "-lncheck",
 };
 
 /// TLC options without a value that do not change the checking result here.
@@ -84,23 +105,31 @@ const usage =
     \\tiger-tla - a TLA+ model checker (TLC-compatible command line)
     \\
     \\Usage: tiger-tla [options] SPEC[.tla]
+    \\       tiger-tla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
+    \\       tiger-tla conform [options] SPEC[.tla] TRACE
     \\       tiger-tla java [jvm options] tlc2.TLC [options] SPEC[.tla]
     \\
     \\  -config FILE          configuration file (default: SPEC.cfg)
     \\  -workers N|auto       number of worker threads (auto: one per core)
     \\  -deadlock             do not check for deadlock
+    \\  -simulate [PARAMS]    random simulation (num=N,file=PREFIX,stats=basic)
+    \\  -depth N              maximum trace depth for -simulate (default: 100)
+    \\  -seed N               PRNG seed for -simulate
+    \\  -aril N               PRNG aril for -simulate
+    \\  -dump [dot] FILE      write reachable state graph (TLC text or Graphviz DOT)
     \\  -json                 print a single JSON result object instead of TLC output
     \\  -tool                 machine-readable output (TLC's -tool message framing)
     \\  -terse                quieter output
     \\  -nowarning            suppress warnings
     \\  -cleanup, -noGenerateSpecTE, -metadir DIR   accepted for TLC compatibility
-    \\  -fp N, -fpmem N, -fpbits N, -seed N, -checkpoint N, -coverage N, -lncheck S
+    \\  -fp N, -fpmem N, -fpbits N, -checkpoint N, -coverage N, -lncheck S
     \\                        accepted for TLC compatibility (no effect on the result)
     \\  --tier auto|general|bitpack|compare   state-storage tier (default: auto)
     \\  --help, -help, -h     show this help
     \\  -version              show the version
     \\
     \\Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness,
+    \\20 conform mismatch, 21 trace error, 22 conform limit,
     \\150 parse error, 151 config error, 255 runtime error, 1 usage error.
     \\
 ;
@@ -139,12 +168,59 @@ fn parse_tier(value: []const u8) ParseError!types.TierMode {
     return error.BadTier;
 }
 
+fn parse_signed_u64(value: []const u8) ParseError!u64 {
+    assert(value.len < std.math.maxInt(u32));
+    if (value.len == 0) return error.BadNumber;
+    if (value[0] == '-') {
+        const s = std.fmt.parseInt(i64, value, 10) catch return error.BadNumber;
+        return @bitCast(s);
+    }
+    return std.fmt.parseUnsigned(u64, value, 10) catch return error.BadNumber;
+}
+
+fn apply_sim_params(params: []const u8, opts: *CliOptions) ParseError!void {
+    assert(opts.simulate);
+    assert(params.len > 0);
+    var it = std.mem.splitScalar(u8, params, ',');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        if (std.mem.startsWith(u8, part, "num=")) {
+            opts.sim_num = std.fmt.parseUnsigned(u64, part[4..], 10) catch
+                return error.BadNumber;
+        } else if (std.mem.startsWith(u8, part, "file=")) {
+            if (part.len == 5) return error.MissingValue;
+            opts.sim_file = part[5..];
+        } else if (std.mem.eql(u8, part, "stats")) {
+            opts.sim_stats = true;
+        } else if (std.mem.startsWith(u8, part, "stats=")) {
+            const val = part[6..];
+            if (std.mem.eql(u8, val, "none")) {
+                opts.sim_stats = false;
+            } else if (std.mem.eql(u8, val, "basic") or std.mem.eql(u8, val, "full")) {
+                opts.sim_stats = true;
+            } else {
+                return error.UnknownOption;
+            }
+        } else {
+            return error.UnknownOption;
+        }
+    }
+}
+
+fn is_sim_param_token(tok: []const u8) bool {
+    assert(tok.len < std.math.maxInt(u32));
+    if (tok.len == 0 or tok[0] == '-') return false;
+    return std.mem.indexOfScalar(u8, tok, '=') != null or std.mem.eql(u8, tok, "stats");
+}
+
 /// Applies a flag without a value; returns false when `arg` is not one.
 fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
     if (std.mem.eql(u8, arg, "-deadlock")) {
         opts.check_deadlock = false;
+    } else if (std.mem.eql(u8, arg, "-simulate")) {
+        opts.simulate = true;
     } else if (std.mem.eql(u8, arg, "-json")) {
         opts.json = true;
     } else if (std.mem.eql(u8, arg, "-tool")) {
@@ -185,6 +261,15 @@ fn apply_valued(
         opts.metadir = value;
     } else if (std.mem.eql(u8, arg, "--tier")) {
         opts.tier_mode = try parse_tier(value);
+    } else if (std.mem.eql(u8, arg, "-depth")) {
+        const d = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        if (d == 0) return error.BadNumber;
+        opts.sim_depth = d;
+    } else if (std.mem.eql(u8, arg, "-seed")) {
+        opts.sim_seed = try parse_signed_u64(value);
+        opts.sim_seed_set = true;
+    } else if (std.mem.eql(u8, arg, "-aril")) {
+        opts.sim_aril = try parse_signed_u64(value);
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
@@ -194,7 +279,9 @@ fn apply_valued(
 fn takes_value(arg: []const u8) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
-    if (is_one_of(arg, &.{ "-config", "-workers", "-metadir", "--tier" })) return true;
+    if (is_one_of(arg, &.{
+        "-config", "-workers", "-metadir", "--tier", "-depth", "-seed", "-aril",
+    })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
 
@@ -212,12 +299,22 @@ pub fn parse_args(
         const arg = argv[i];
         diag.* = .{ .arg = arg };
         if (arg.len > 1 and arg[0] == '-') {
-            if (takes_value(arg)) {
+            if (std.mem.eql(u8, arg, "-dump")) {
+                try parse_dump_arg(argv, &i, diag, &opts);
+            } else if (takes_value(arg)) {
                 i += 1;
                 if (i == argv.len) return error.MissingValue;
                 diag.other = argv[i];
                 assert(try apply_valued(arg, argv[i], cpu_count, &opts));
-            } else if (!apply_flag(arg, &opts)) {
+            } else if (apply_flag(arg, &opts)) {
+                if (std.mem.eql(u8, arg, "-simulate") and i + 1 < argv.len and
+                    is_sim_param_token(argv[i + 1]))
+                {
+                    i += 1;
+                    diag.other = argv[i];
+                    try apply_sim_params(argv[i], &opts);
+                }
+            } else {
                 return error.UnknownOption;
             }
         } else if (opts.spec) |first| {
@@ -231,6 +328,25 @@ pub fn parse_args(
     if (opts.spec == null and !opts.help and !opts.show_version) return error.MissingSpec;
     diag.* = .{};
     return opts;
+}
+
+fn parse_dump_arg(
+    argv: []const []const u8,
+    idx: *usize,
+    diag: *Diagnostic,
+    opts: *CliOptions,
+) ParseError!void {
+    assert(idx.* < argv.len);
+    assert(std.mem.eql(u8, argv[idx.*], "-dump"));
+    idx.* += 1;
+    if (idx.* == argv.len) return error.MissingValue;
+    if (std.mem.eql(u8, argv[idx.*], "dot") and idx.* + 1 < argv.len) {
+        opts.dump_dot = true;
+        idx.* += 1;
+    }
+    diag.other = argv[idx.*];
+    if (argv[idx.*].len == 0) return error.MissingValue;
+    opts.dump_path = argv[idx.*];
 }
 
 /// Strips a `java [jvm options] tlc2.TLC` prefix; returns the TLC arguments that follow.
@@ -297,6 +413,10 @@ pub fn write_parse_error(
         error.BadTier => try w.print(
             "Error: --tier expects auto, general, bitpack or compare. But encountered {s}\n",
             .{diag.other},
+        ),
+        error.BadNumber => try w.print(
+            "Error: numeric value required for {s}. But encountered {s}\n",
+            .{ diag.arg, diag.other },
         ),
         error.MultipleSpecs => try w.print(
             "Error: more than one input files: {s} and {s}\n",
@@ -541,6 +661,22 @@ fn write_counts(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Erro
 fn write_summary(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
     assert(res.outdegree.min <= res.outdegree.max);
     assert(res.outdegree.avg <= res.outdegree.max);
+    if (res.simulated) {
+        try rep.msg(
+            2199,
+            Reporter.cls_none,
+            "The number of states generated: {d} (traces: {d}, max depth: {d}, avg depth: {d}, " ++
+                "seed: {d}).",
+            .{
+                res.generated,
+                res.sim_traces,
+                res.depth,
+                res.sim_avg_depth,
+                @as(i64, @bitCast(res.sim_seed)),
+            },
+        );
+        return;
+    }
     try write_counts(rep, res);
     try rep.msg(2194, Reporter.cls_none, "The depth of the complete state graph search is {d}.", .{
         res.depth,
@@ -717,6 +853,11 @@ pub fn write_json(w: *std.Io.Writer, res: *const types.CheckResult) std.Io.Write
     try w.print(",\"outdegree\":{{\"min\":{d},\"avg\":{d},\"p95\":{d},\"max\":{d}}}", .{
         o.min, o.avg, o.p95, o.max,
     });
+    if (res.simulated) {
+        try w.print(",\"traces\":{d},\"avg_depth\":{d},\"seed\":{d}", .{
+            res.sim_traces, res.sim_avg_depth, @as(i64, @bitCast(res.sim_seed)),
+        });
+    }
     if (res.loop_to) |l| try w.print(",\"loop_to\":{d},\"loopTo\":{d}", .{ l, l });
     try w.writeAll("}\n");
 }
@@ -753,6 +894,12 @@ pub fn run_cli(
 ) !u8 {
     assert(env.cpu_count >= 1);
     assert(argv.len < std.math.maxInt(u32));
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "pcal")) {
+        return run_pcal_cli(gpa, env.io, argv[1..], w);
+    }
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "conform")) {
+        return run_conform_cli(gpa, env.io, argv[1..], w);
+    }
     var diag: Diagnostic = .{};
     const opts = parse_command_line(env.prog_name, argv, env.cpu_count, &diag) catch |err| {
         try write_parse_error(w, err, diag);
@@ -769,6 +916,224 @@ pub fn run_cli(
     var paths = try resolve_paths(gpa, opts.spec.?, opts.config);
     defer paths.deinit(gpa);
     return run_check(gpa, env, &opts, &paths, runner, w);
+}
+
+fn run_pcal_cli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(argv.len < std.math.maxInt(u32));
+    var opts: tiger_tla.pcal.TranslateOptions = .{};
+    var to_stdout = false;
+    var file_arg: ?[]const u8 = null;
+    for (argv) |arg| {
+        if (std.mem.eql(u8, arg, "-nocfg")) {
+            opts.nocfg = true;
+        } else if (std.mem.eql(u8, arg, "-fair")) {
+            opts.fair = true;
+        } else if (std.mem.eql(u8, arg, "-noFair") or std.mem.eql(u8, arg, "-nofair")) {
+            opts.no_fair = true;
+        } else if (std.mem.eql(u8, arg, "-stdout")) {
+            to_stdout = true;
+        } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
+            try w.writeAll("Usage: tiger-tla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE\n");
+            return 0;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try w.print("Error: unsupported pcal option {s}\n", .{arg});
+            return exit_usage;
+        } else if (arg.len == 0) {
+            try w.writeAll("Error: empty input file argument for pcal.\n");
+            return exit_usage;
+        } else if (file_arg == null) {
+            file_arg = arg;
+        } else {
+            try w.print("Error: more than one input file: {s}\n", .{arg});
+            return exit_usage;
+        }
+    }
+    const raw = file_arg orelse {
+        try w.writeAll("Error: missing input file for pcal.\n");
+        return exit_usage;
+    };
+    var paths = try resolve_paths(gpa, raw, null);
+    defer paths.deinit(gpa);
+    return execute_pcal(gpa, io, &paths, opts, to_stdout, w);
+}
+
+fn execute_pcal(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    paths: *const SpecPaths,
+    opts: tiger_tla.pcal.TranslateOptions,
+    to_stdout: bool,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(paths.spec_path.len > 0);
+    assert(paths.config_path.len > 0);
+    const limit: std.Io.Limit = .limited(tiger_tla.lexer.source_size_max);
+    const src = std.Io.Dir.cwd().readFileAlloc(io, paths.spec_path, gpa, limit) catch |err| {
+        try w.print("Error: cannot read {s}: {s}\n", .{ paths.spec_path, @errorName(err) });
+        return 150;
+    };
+    defer gpa.free(src);
+    var res = tiger_tla.pcal.translate(gpa, src, opts) catch |err| {
+        try w.print("Error: PlusCal translation failed: {s}\n", .{@errorName(err)});
+        return 150;
+    };
+    defer res.deinit(gpa);
+    if (to_stdout) {
+        try w.writeAll(res.output);
+        return 0;
+    }
+    if (res.changed) try write_file_path(io, paths.spec_path, res.output);
+    if (res.cfg) |cfg_bytes| {
+        std.Io.Dir.cwd().access(io, paths.config_path, .{}) catch {
+            try write_file_path(io, paths.config_path, cfg_bytes);
+        };
+    }
+    return 0;
+}
+
+fn write_file_path(io: std.Io, path: []const u8, data: []const u8) !void {
+    assert(path.len > 0);
+    assert(data.len <= tiger_tla.lexer.source_size_max);
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const base = std.fs.path.basename(path);
+    if (base.len == 0) return error.BadPathName;
+    var dir = if (std.fs.path.isAbsolute(dir_path))
+        try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
+    else
+        try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = base, .data = data });
+}
+
+fn run_conform_cli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(argv.len < std.math.maxInt(u32));
+    var opts: tiger_tla.conform.ConformOptions = .{};
+    var cfg_arg: ?[]const u8 = null;
+    var spec_arg: ?[]const u8 = null;
+    var trace_arg: ?[]const u8 = null;
+    var json_out = false;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "-config")) {
+            i += 1;
+            if (i == argv.len or argv[i].len == 0) {
+                try w.writeAll("Error: -config requires a file argument.\n");
+                return exit_usage;
+            }
+            cfg_arg = argv[i];
+        } else if (std.mem.eql(u8, arg, "-limit")) {
+            i += 1;
+            if (i == argv.len) {
+                try w.writeAll("Error: -limit requires a positive integer.\n");
+                return exit_usage;
+            }
+            const lim = std.fmt.parseUnsigned(u32, argv[i], 10) catch 0;
+            if (lim == 0) {
+                try w.print("Error: -limit expects a positive integer, got {s}\n", .{argv[i]});
+                return exit_usage;
+            }
+            opts.limit = lim;
+        } else if (std.mem.eql(u8, arg, "-strict")) {
+            opts.strict = true;
+        } else if (std.mem.eql(u8, arg, "-stutter")) {
+            opts.stutter = true;
+        } else if (std.mem.eql(u8, arg, "-noconstraints")) {
+            opts.constraints = false;
+        } else if (std.mem.eql(u8, arg, "-json")) {
+            json_out = true;
+        } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
+            try w.writeAll(
+                "Usage: tiger-tla conform [-config FILE] [-strict] [-stutter] [-json] SPEC TRACE\n",
+            );
+            return 0;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try w.print("Error: unsupported conform option {s}\n", .{arg});
+            return exit_usage;
+        } else if (arg.len == 0) {
+            try w.writeAll("Error: empty path argument for conform.\n");
+            return exit_usage;
+        } else if (spec_arg == null) {
+            spec_arg = arg;
+        } else if (trace_arg == null) {
+            trace_arg = arg;
+        } else {
+            try w.print("Error: unexpected extra argument for conform: {s}\n", .{arg});
+            return exit_usage;
+        }
+    }
+    if (spec_arg == null or trace_arg == null) {
+        try w.writeAll("Error: conform requires SPEC and TRACE arguments.\n");
+        return exit_usage;
+    }
+    return execute_conform(gpa, io, spec_arg.?, cfg_arg, trace_arg.?, opts, json_out, w);
+}
+
+fn execute_conform(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    spec_arg: []const u8,
+    cfg_arg: ?[]const u8,
+    trace_path: []const u8,
+    opts: tiger_tla.conform.ConformOptions,
+    json_out: bool,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(spec_arg.len > 0);
+    assert(trace_path.len > 0);
+    var paths = try resolve_paths(gpa, spec_arg, cfg_arg);
+    defer paths.deinit(gpa);
+    const limit: std.Io.Limit = .limited(64 * 1024 * 1024);
+    const trace = std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, limit) catch |err| {
+        try w.print("Error: cannot read trace {s}: {s}\n", .{ trace_path, @errorName(err) });
+        return tiger_tla.conform.exit_trace_error;
+    };
+    defer gpa.free(trace);
+    var res = try tiger_tla.pipeline.check_conform_file(
+        gpa,
+        io,
+        paths.spec_path,
+        paths.config_path,
+        trace,
+        opts,
+    );
+    defer res.deinit(gpa);
+    try write_conform_output(w, &res, json_out);
+    return res.exit_code();
+}
+
+fn write_conform_output(
+    w: *std.Io.Writer,
+    res: *const tiger_tla.conform.ConformResult,
+    json_out: bool,
+) std.Io.Writer.Error!void {
+    assert(res.matched <= res.observations);
+    assert(res.exit_code() == 0 or res.exit_code() >= 10);
+    if (json_out) {
+        try w.print(
+            "{{\"kind\":\"{s}\",\"matched\":{d},\"observations\":{d},\"candidates\":{d}",
+            .{ @tagName(res.kind), res.matched, res.observations, res.candidates },
+        );
+        if (res.message) |m| {
+            try w.writeAll(",\"message\":");
+            try write_json_string(w, m);
+        }
+        try w.writeAll("}\n");
+        return;
+    }
+    if (res.message) |m| try w.print("{s}\n", .{m});
+    if (res.notes) |n| try w.print("{s}\n", .{n});
+    if (res.trace_text) |t| try w.print("{s}\n", .{t});
 }
 
 fn run_check(
@@ -925,7 +1290,19 @@ test "cli: invalid arguments fail loudly" {
     try testing.expectEqualStrings("many", bad.other);
     _ = try parse_fails(&.{ "S", "-workers" }, error.MissingValue);
     _ = try parse_fails(&.{ "--tier", "fast", "S" }, error.BadTier);
-    _ = try parse_fails(&.{ "-simulate", "S" }, error.UnknownOption);
+    _ = try parse_fails(&.{ "-notAFlag", "S" }, error.UnknownOption);
+    const sim = try parse_ok(&.{
+        "-simulate", "num=5,stats=basic", "-depth", "20", "-seed", "-7", "-aril", "3",
+        "-dump",     "dot",               "g.dot",  "S",
+    });
+    try testing.expect(sim.simulate);
+    try testing.expectEqual(@as(u64, 5), sim.sim_num);
+    try testing.expect(sim.sim_stats);
+    try testing.expectEqual(@as(u32, 20), sim.sim_depth);
+    try testing.expectEqual(@as(u64, @bitCast(@as(i64, -7))), sim.sim_seed);
+    try testing.expectEqual(@as(u64, 3), sim.sim_aril);
+    try testing.expect(sim.dump_dot);
+    try testing.expectEqualStrings("g.dot", sim.dump_path.?);
     const two = try parse_fails(&.{ "A.tla", "B.tla" }, error.MultipleSpecs);
     try testing.expectEqualStrings("A.tla", two.arg);
     try testing.expectEqualStrings("B.tla", two.other);
@@ -1174,4 +1551,44 @@ test "run_cli: the real pipeline on Store.tla reports the lost update (exit 12)"
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 12), parsed.value.object.get("distinct").?.integer);
+}
+
+test "CLI validation: rejects -depth 0, conform -limit 0, handles stats=none and sim summary" {
+    const gpa = testing.allocator;
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const env = test_env(io_threaded.io());
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+
+    var diag: Diagnostic = .{};
+    try testing.expectError(
+        error.BadNumber,
+        parse_args(&.{ "-simulate", "-depth", "0", "S" }, 1, &diag),
+    );
+    const none_opts = try parse_args(&.{ "-simulate", "stats=none", "S" }, 1, &diag);
+    try testing.expect(!none_opts.sim_stats);
+
+    const bad_lim = try run_cli(
+        gpa,
+        env,
+        &.{ "conform", "-limit", "0", "S", "T" },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(exit_usage, bad_lim);
+    try testing.expect(has(aw.written(), "Error: -limit"));
+
+    aw.clearRetainingCapacity();
+    const sim_res: types.CheckResult = .{
+        .status = .ok,
+        .generated = 42,
+        .depth = 7,
+        .simulated = true,
+        .sim_traces = 5,
+        .sim_avg_depth = 6,
+        .sim_seed = 9,
+    };
+    const rep: Reporter = .{ .w = &aw.writer, .tool = false };
+    try write_report(rep, &sim_res, "2026-01-01 00:00:00");
+    try testing.expect(has(aw.written(), "traces: 5, max depth: 7, avg depth: 6, seed: 9"));
 }

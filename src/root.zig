@@ -4,8 +4,10 @@ pub const ast = @import("ast.zig");
 pub const lexer = @import("lexer.zig");
 pub const parser = @import("parser.zig");
 pub const cfg_parser = @import("cfg_parser.zig");
+pub const bundled = @import("bundled.zig");
 pub const module_loader = @import("module_loader.zig");
 pub const value = @import("value.zig");
+pub const community = @import("community.zig");
 pub const stdlib = @import("stdlib.zig");
 pub const eval = @import("eval.zig");
 pub const general_bfs = @import("general_bfs.zig");
@@ -13,6 +15,10 @@ pub const bitpack_ir = @import("bitpack_ir.zig");
 pub const bitpack_bfs = @import("bitpack_bfs.zig");
 pub const bitpack_infer = @import("bitpack_infer.zig");
 pub const liveness = @import("liveness.zig");
+pub const simulate = @import("simulate.zig");
+pub const conform = @import("conform.zig");
+pub const dump = @import("dump.zig");
+pub const pcal = @import("pcal/mod.zig");
 pub const pipeline = @import("pipeline.zig");
 
 test {
@@ -22,8 +28,10 @@ test {
     _ = lexer;
     _ = parser;
     _ = cfg_parser;
+    _ = bundled;
     _ = module_loader;
     _ = value;
+    _ = community;
     _ = stdlib;
     _ = eval;
     _ = general_bfs;
@@ -31,5 +39,9 @@ test {
     _ = bitpack_bfs;
     _ = bitpack_infer;
     _ = liveness;
+    _ = simulate;
+    _ = conform;
+    _ = dump;
+    _ = pcal;
     _ = pipeline;
 }

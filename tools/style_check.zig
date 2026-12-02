@@ -18,32 +18,34 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const gpa = std.heap.page_allocator;
     _ = init;
 
-    var dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
-    defer dir.close(io);
-
-    var iter = dir.iterate();
+    const dirs = [_][]const u8{ "src", "src/pcal" };
     var total_fns: u32 = 0;
     var total_asserts: u32 = 0;
     var failed = false;
 
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+    for (dirs) |dir_path| {
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var iter = dir.iterate();
+        while (try iter.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
 
-        const src = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 * 1024 * 1024));
-        defer gpa.free(src);
+            const src = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 * 1024 * 1024));
+            defer gpa.free(src);
 
-        const stats = analyze_file(entry.name, src, io);
-        total_fns += stats.fn_count;
-        total_asserts += stats.assert_count;
-        if (stats.long_line_count > 0 or stats.long_fn_count > 0) {
-            failed = true;
-        }
-        if (stats.fn_count > 0 and stats.assert_count < stats.fn_count) {
-            std.debug.print(
-                "STYLE WARNING {s}: low assertion density ({d} asserts / {d} fns)\n",
-                .{ entry.name, stats.assert_count, stats.fn_count },
-            );
+            const stats = analyze_file(entry.name, src, io);
+            total_fns += stats.fn_count;
+            total_asserts += stats.assert_count;
+            if (stats.long_line_count > 0 or stats.long_fn_count > 0) {
+                failed = true;
+            }
+            if (stats.fn_count > 0 and stats.assert_count < stats.fn_count) {
+                std.debug.print(
+                    "STYLE WARNING {s}/{s}: low assertion density ({d} asserts / {d} fns)\n",
+                    .{ dir_path, entry.name, stats.assert_count, stats.fn_count },
+                );
+            }
         }
     }
 
@@ -110,14 +112,7 @@ fn analyze_file(name: []const u8, src: []const u8, _: std.Io) FileStats {
             stats.fn_count += 1;
         }
         if (in_fn) {
-            for (trimmed) |ch| {
-                if (ch == '{') {
-                    brace_depth += 1;
-                    fn_brace_seen = true;
-                } else if (ch == '}') {
-                    brace_depth -= 1;
-                }
-            }
+            scan_braces(trimmed, &brace_depth, &fn_brace_seen);
             if (fn_brace_seen and brace_depth <= 0) {
                 const len = line_no - fn_start_line + 1;
                 if (len > fn_len_max and len < fn_body_cap) {
@@ -132,6 +127,34 @@ fn analyze_file(name: []const u8, src: []const u8, _: std.Io) FileStats {
         }
     }
     return stats;
+}
+
+fn scan_braces(trimmed: []const u8, brace_depth: *i32, fn_brace_seen: *bool) void {
+    assert(trimmed.len <= 4096);
+    if (std.mem.startsWith(u8, trimmed, "\\\\")) return;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        const ch = trimmed[i];
+        if (ch == '/' and i + 1 < trimmed.len and trimmed[i + 1] == '/') return;
+        if (ch == '"' or ch == '\'') {
+            const quote = ch;
+            i += 1;
+            while (i < trimmed.len) : (i += 1) {
+                if (trimmed[i] == '\\') {
+                    i += 1;
+                } else if (trimmed[i] == quote) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (ch == '{') {
+            brace_depth.* += 1;
+            fn_brace_seen.* = true;
+        } else if (ch == '}') {
+            brace_depth.* -= 1;
+        }
+    }
 }
 
 fn is_fn_decl(trimmed: []const u8) bool {

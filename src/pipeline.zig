@@ -12,6 +12,7 @@
 //!
 //! No function here calls itself: temporal formulas are lowered with an explicit work stack.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const types = @import("types.zig");
 const intern = @import("intern.zig");
@@ -25,6 +26,9 @@ const eval = @import("eval.zig");
 const general_bfs = @import("general_bfs.zig");
 const bitpack_infer = @import("bitpack_infer.zig");
 const liveness = @import("liveness.zig");
+const simulate = @import("simulate.zig");
+const conform = @import("conform.zig");
+const dump = @import("dump.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -33,8 +37,12 @@ const StrId = intern.StrId;
 const TempId = liveness.TempId;
 const invalid = intern.invalid_id;
 
+/// The bitpack tier needs threads (`std.Thread.getCpuCount`) and 64-bit row indexing, so it is
+/// compiled out of wasm32 and freestanding builds.
+const allow_bitpack = builtin.cpu.arch != .wasm32 and builtin.os.tag != .freestanding;
+
 /// The bitpack tier is wired in once `bitpack_infer.zig` provides its entry point.
-const has_bitpack = @hasDecl(bitpack_infer, "try_run_bitpack") and
+const has_bitpack = allow_bitpack and @hasDecl(bitpack_infer, "try_run_bitpack") and
     @hasDecl(bitpack_infer, "PackedGraphData");
 
 const cfg_size_max: u32 = 1 << 20;
@@ -113,9 +121,47 @@ pub fn check_buffers_outcome(
     assert(tla_src.len > 0);
     assert(opts.workers >= 1);
     const start = std.Io.Timestamp.now(io, .awake);
-    var out = buffers_outcome(gpa, tla_src, cfg_src_opt, opts) catch out_of_memory(gpa);
+    var out = buffers_outcome(gpa, io, tla_src, cfg_src_opt, opts) catch out_of_memory(gpa);
     out.result.elapsed_ms = elapsed_since(io, start);
     return out;
+}
+
+/// Checks whether `trace_src` (NDJSON or JSON array) conforms to `spec_path` + `cfg_path_opt`.
+pub fn check_conform_file(
+    gpa: Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    cfg_path_opt: ?[]const u8,
+    trace_src: []const u8,
+    opts: conform.ConformOptions,
+) OomError!conform.ConformResult {
+    assert(spec_path.len > 0);
+    assert(opts.limit > 0);
+    const m = try Model.create(gpa);
+    defer m.destroy(gpa);
+    if (try load_file(gpa, io, m, spec_path)) |r| return conform_from_setup(gpa, r);
+    const derived = try default_cfg_path(gpa, spec_path);
+    defer gpa.free(derived);
+    const cfg_path = cfg_path_opt orelse derived;
+    const limit: std.Io.Limit = .limited(cfg_size_max);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, limit) catch |err| {
+        return conform_from_setup(gpa, try cfg_read_failure(gpa, cfg_path, err));
+    };
+    defer gpa.free(text);
+    if (try parse_cfg(gpa, m, text)) |r| return conform_from_setup(gpa, r);
+    try synthesize_enabled(gpa, m);
+    if (try init_env(gpa, io, m, null)) |r| return conform_from_setup(gpa, r);
+    return conform.check_trace(gpa, &m.env, trace_src, opts);
+}
+
+fn conform_from_setup(gpa: Allocator, r: types.CheckResult) conform.ConformResult {
+    assert(r.status != .ok);
+    assert(r.distinct <= r.generated or r.generated == 0);
+    var res = r;
+    const msg = res.message;
+    res.message = null;
+    res.deinit(gpa);
+    return .{ .kind = .runtime_error, .message = msg };
 }
 
 fn elapsed_since(io: std.Io, start: std.Io.Timestamp) u64 {
@@ -223,11 +269,14 @@ fn file_outcome(
     };
     defer gpa.free(text);
     if (try parse_cfg(gpa, m, text)) |r| return .{ .result = r };
-    return run_model(gpa, m, opts);
+    return run_model(gpa, io, m, opts);
 }
 
+/// A spec given as text: modules it uses come from later modules of the same text and from the
+/// bundled CommunityModules/TLAPS sources (nothing is read from disk).
 fn buffers_outcome(
     gpa: Allocator,
+    io: std.Io,
     tla_src: []const u8,
     cfg_src_opt: ?[]const u8,
     opts: types.CheckOptions,
@@ -237,9 +286,16 @@ fn buffers_outcome(
     const m = try Model.create(gpa);
     defer m.destroy(gpa);
     var diagnostic: parser.Diagnostic = .{};
-    const parsed = parser.parse_module_diagnostic(gpa, &m.strings, &m.store, tla_src, &diagnostic);
-    m.root = parsed catch |err| {
+    var loaded: module_loader.Loaded = undefined;
+    const load = module_loader.load_source;
+    load(gpa, io, &m.strings, &m.store, tla_src, &loaded, &diagnostic) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.FileNotFound) return .{ .result = try failure(
+            gpa,
+            .parse_error,
+            "Cannot find source file for a module the TLA+ text uses.",
+            .{},
+        ) };
         return .{ .result = try failure(
             gpa,
             .parse_error,
@@ -247,6 +303,8 @@ fn buffers_outcome(
             .{ @errorName(err), diagnostic.line, diagnostic.column },
         ) };
     };
+    m.root = loaded.root;
+    loaded.deinit(gpa);
     const cfg_src = cfg_src_opt orelse return .{ .result = try failure(
         gpa,
         .config_error,
@@ -254,7 +312,7 @@ fn buffers_outcome(
         .{},
     ) };
     if (try parse_cfg(gpa, m, cfg_src)) |r| return .{ .result = r };
-    return run_model(gpa, m, opts);
+    return run_model(gpa, io, m, opts);
 }
 
 /// `dir/Spec.tla` -> `dir/Spec.cfg` (TLC's default configuration file).
@@ -357,14 +415,19 @@ fn synthesize_enabled(gpa: Allocator, m: *Model) OomError!void {
 }
 
 /// Builds the evaluator; a result means the model could not be set up (with TLC's error text).
-fn init_env(gpa: Allocator, m: *Model) OomError!?types.CheckResult {
+fn init_env(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    rng_init: ?u64,
+) OomError!?types.CheckResult {
     assert(!m.env_ready);
     assert(m.root < m.store.modules.items.len);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
-    const init = eval.ModelEnv.init_in_place_diag;
+    const init = eval.ModelEnv.init_in_place_seeded;
     // On failure the evaluator is already freed; `text` keeps its message.
-    init(&m.env, gpa, &m.strings, &m.store, m.root, &m.cfg, &text) catch |err| {
+    init(&m.env, gpa, &m.strings, &m.store, m.root, &m.cfg, &text, io, rng_init) catch |err| {
         return try setup_failure(gpa, err, text.items);
     };
     m.env_ready = true;
@@ -390,28 +453,74 @@ fn setup_failure(
     return failure(gpa, status, "{s}", .{if (text.len > 0) text else fallback});
 }
 
-fn run_model(gpa: Allocator, m: *Model, opts: types.CheckOptions) OomError!Outcome {
+fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) OomError!Outcome {
     assert(m.root != invalid);
     assert(opts.workers >= 1);
     try synthesize_enabled(gpa, m);
-    if (try init_env(gpa, m)) |r| return .{ .result = r };
+    const rng_init: ?u64 = if (opts.sim_seed_set or opts.simulate) blk: {
+        var rng = simulate.Rng.init(opts.sim_seed, opts.sim_aril);
+        break :blk rng.next() | 1;
+    } else null;
+    if (try init_env(gpa, io, m, rng_init)) |r| return .{ .result = r };
     set_tlc_config(&m.env, opts);
     if (m.cfg.spec_name == invalid and m.cfg.init_name == invalid) {
         return .{ .result = try constant_only(gpa, m) };
     }
+    if (opts.simulate) return run_simulate(gpa, io, &m.env, opts);
     var check = opts;
-    check.record_graph = m.env.live_props.items.len > 0;
-    const run: Run = .{ .gpa = gpa, .env = &m.env, .enabled = &m.enabled, .opts = check };
+    check.record_graph = m.env.live_props.items.len > 0 or opts.dump_path != null;
+    if (opts.dump_path != null and check.tier_mode == .auto) check.tier_mode = .force_general;
+    if (opts.dump_path != null and check.tier_mode == .force_bitpack) {
+        return .{ .result = try failure(
+            gpa,
+            .runtime_error,
+            "State dump is only supported on the general tier (--tier auto or general).",
+            .{},
+        ) };
+    }
+    const run: Run = .{
+        .gpa = gpa,
+        .io = io,
+        .env = &m.env,
+        .enabled = &m.enabled,
+        .opts = check,
+    };
     return run.search();
 }
 
+fn run_simulate(
+    gpa: Allocator,
+    io: std.Io,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+) OomError!Outcome {
+    assert(opts.simulate);
+    assert(env.frozen);
+    const sim_opts: simulate.SimOptions = .{
+        .seed = opts.sim_seed,
+        .aril = opts.sim_aril,
+        .max_depth = opts.sim_depth,
+        .num_traces = opts.sim_num,
+        .check_deadlock = opts.check_deadlock,
+        .stats = opts.sim_stats,
+        .trace_file = opts.sim_file,
+    };
+    var out = try simulate.run_general(gpa, io, env, sim_opts);
+    out.result.simulated = true;
+    out.result.sim_traces = out.stats.traces_completed;
+    out.result.sim_avg_depth = out.stats.avg_depth;
+    out.result.sim_seed = out.stats.seed_used;
+    return .{ .result = out.result };
+}
+
 /// What `TLCGet("config")` reports: deadlock checking (off by `CHECK_DEADLOCK FALSE` or the
-/// command line) and the worker count.
+/// command line), the worker count, and an explicit `-seed`.
 fn set_tlc_config(env: *eval.ModelEnv, opts: types.CheckOptions) void {
     assert(env.frozen);
     assert(opts.workers >= 1);
     env.ctx.config.deadlock = opts.check_deadlock and env.check_deadlock;
     env.ctx.config.workers = opts.workers;
+    if (opts.sim_seed_set) env.ctx.config.seed = @bitCast(opts.sim_seed);
 }
 
 /// A configuration with neither INIT nor SPECIFICATION. For a model without variables, NEXT,
@@ -460,13 +569,15 @@ fn assumption_failure(gpa: Allocator, env: *eval.ModelEnv) OomError!?types.Check
 
 const Run = struct {
     gpa: Allocator,
+    io: std.Io,
     env: *eval.ModelEnv,
     enabled: *const EnabledMap,
     opts: types.CheckOptions,
 
     fn search(run: Run) OomError!Outcome {
         assert(run.env.frozen);
-        assert(run.opts.record_graph == (run.env.live_props.items.len > 0));
+        assert(run.opts.record_graph ==
+            (run.env.live_props.items.len > 0 or run.opts.dump_path != null));
         switch (run.opts.tier_mode) {
             .force_general => return .{ .result = try run.general() },
             .auto => {
@@ -486,7 +597,7 @@ const Run = struct {
         }
     }
 
-    /// The general tier: safety search, then liveness when there are temporal properties.
+    /// The general tier: safety search, optional state-graph dump, then liveness.
     fn general(run: Run) OomError!types.CheckResult {
         assert(run.env.frozen);
         assert(run.opts.workers >= 1);
@@ -496,8 +607,70 @@ const Run = struct {
         defer rows.deinit(run.gpa);
         var r = try run.general_search(&graph, &rows);
         errdefer r.deinit(run.gpa);
-        if (r.status == .ok and run.opts.record_graph) try run.general_live(&graph, rows.items, &r);
+        if (run.opts.dump_path) |path| try run.write_dump(path, &graph, rows.items, &r);
+        if (r.status == .ok and run.env.live_props.items.len > 0) {
+            try run.general_live(&graph, rows.items, &r);
+        }
         return r;
+    }
+
+    fn write_dump(
+        run: Run,
+        path: []const u8,
+        graph: *const types.CsrGraph,
+        rows: []const ValueId,
+        r: *types.CheckResult,
+    ) OomError!void {
+        assert(path.len > 0);
+        assert(run.opts.record_graph);
+        const fail_on_err = r.status == .ok;
+        if (comptime builtin.os.tag == .freestanding) {
+            if (fail_on_err) return set_failure(
+                run.gpa,
+                r,
+                .runtime_error,
+                "State dump is unavailable here.",
+                .{},
+            );
+            return;
+        }
+        const base = std.fs.path.basename(path);
+        if (base.len == 0) {
+            if (fail_on_err) return set_failure(
+                run.gpa,
+                r,
+                .runtime_error,
+                "Invalid dump path: {s}",
+                .{path},
+            );
+            return;
+        }
+        const states = if (run.env.var_count() == 0 and graph.state_count > 0)
+            try dump.empty_states(run.gpa, graph.state_count)
+        else
+            try dump.format_general_states(run.gpa, run.env, rows);
+        defer dump.free_texts(run.gpa, states);
+        const acts = try dump.general_action_names(run.gpa, run.env);
+        defer dump.free_texts(run.gpa, acts);
+        const fmt: dump.DumpFormat = if (run.opts.dump_dot) .dot else .tlc_text;
+        const dir_path = std.fs.path.dirname(path) orelse ".";
+        var dir = (if (std.fs.path.isAbsolute(dir_path))
+            std.Io.Dir.openDirAbsolute(run.io, dir_path, .{})
+        else
+            std.Io.Dir.cwd().openDir(run.io, dir_path, .{})) catch |err| {
+            if (!fail_on_err) return;
+            return set_failure(run.gpa, r, .runtime_error, "Cannot open dump directory {s}: {s}", .{
+                dir_path, @errorName(err),
+            });
+        };
+        defer dir.close(run.io);
+        dump.write_to_file(run.io, dir, base, fmt, graph, states, acts) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (!fail_on_err) return;
+            return set_failure(run.gpa, r, .runtime_error, "Cannot write dump file {s}: {s}", .{
+                path, @errorName(err),
+            });
+        };
     }
 
     /// The general safety search; with temporal properties it also fills `graph` and `rows`.
@@ -521,11 +694,11 @@ const Run = struct {
     ) OomError!void {
         assert(r.status == .ok);
         assert(graph.state_count == r.distinct);
-        if (run.env.view != null or run.env.symmetry != null) return set_failure(
+        if (run.env.symmetry != null) return set_failure(
             run.gpa,
             r,
             .runtime_error,
-            "Checking temporal properties together with VIEW or SYMMETRY is not supported.",
+            "Checking temporal properties together with SYMMETRY is not supported.",
             .{},
         );
         try check_live(run, graph, rows, r);
@@ -557,7 +730,8 @@ const Run = struct {
                 return .{ .result = r, .tier_mismatch = true };
             }
         }
-        if (r.status == .ok and run.opts.record_graph) {
+        if (run.opts.dump_path) |path| try run.write_dump(path, &graph, rows.items, &r);
+        if (r.status == .ok and run.env.live_props.items.len > 0) {
             try run.general_live(&graph, rows.items, &r);
         }
         return .{ .result = r };
@@ -1597,6 +1771,8 @@ const LiveCtx = struct {
     n: u32,
     atoms: []const Atom,
     err_text: *std.ArrayList(u8),
+    /// with VIEW: the actual successor states that the steps between classes stand for
+    steps: ?*ViewSteps = null,
 
     fn evaluator(self: *const LiveCtx) liveness.GraphEvaluator {
         assert(self.rows.len % @max(self.n, 1) == 0);
@@ -1634,8 +1810,24 @@ const LiveCtx = struct {
         assert(atom_id < self.atoms.len);
         if (act_id < 0) assert(src == dst);
         const a = self.atoms[atom_id];
-        if (a.what == .unchanged) return self.unchanged(a, src, dst);
-        return self.holds(a, self.row(src), self.row(dst));
+        const nxt = try self.next_row(src, dst, act_id);
+        if (a.what == .unchanged) return self.unchanged(a, self.row(src), nxt);
+        return self.holds(a, self.row(src), nxt);
+    }
+
+    /// The state a step from `src` to `dst` goes to: `dst`'s row, or with VIEW the successor of
+    /// `src` that TLC kept for `dst`'s class.
+    fn next_row(
+        self: *const LiveCtx,
+        src: u32,
+        dst: u32,
+        act_id: i32,
+    ) liveness.EvalError![]const ValueId {
+        assert(src < self.rows.len / @max(self.n, 1));
+        assert(dst < self.rows.len / @max(self.n, 1));
+        const steps = self.steps orelse return self.row(dst);
+        if (act_id < 0) return self.row(dst);
+        return steps.successor(src, dst) catch |err| self.failed(err);
     }
 
     fn holds(
@@ -1652,14 +1844,19 @@ const LiveCtx = struct {
         return ok;
     }
 
-    /// `v' = v` on the step `src -> dst`.
-    fn unchanged(self: *const LiveCtx, a: Atom, src: u32, dst: u32) liveness.EvalError!bool {
+    /// `v' = v` on the step from `cur` to `nxt`.
+    fn unchanged(
+        self: *const LiveCtx,
+        a: Atom,
+        cur: []const ValueId,
+        nxt: []const ValueId,
+    ) liveness.EvalError!bool {
         assert(a.what == .unchanged);
         assert(a.node != invalid);
-        if (src == dst) return true;
+        if (cur.ptr == nxt.ptr) return true;
         const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
-        const before = self.env.eval_value(p, self.row(src), null) catch |e| return self.failed(e);
-        const after = self.env.eval_value(p, self.row(dst), null) catch |e| return self.failed(e);
+        const before = self.env.eval_value(p, cur, null) catch |e| return self.failed(e);
+        const after = self.env.eval_value(p, nxt, null) catch |e| return self.failed(e);
         const same = self.env.pool.value_eq(before, after) catch |e| return self.failed(e);
         self.env.reset_scratch();
         return same;
@@ -1673,6 +1870,127 @@ const LiveCtx = struct {
         self.err_text.appendSlice(self.gpa, self.env.error_text()) catch return error.OutOfMemory;
         self.env.reset_scratch();
         return error.EvalFailed;
+    }
+};
+
+/// With VIEW, the state graph has one node per view class, stored as the state that first
+/// reached it. TLC evaluates state atoms on that state and action atoms on the step from it to
+/// the first successor it generates in the target class (`SetOfStates` keeps one state per
+/// fingerprint), so the steps are recomputed here, once per source state.
+const ViewSteps = struct {
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    n: u32,
+    /// the view value of each state (none until computed)
+    views: []ValueId,
+    /// per edge: where in `succ` its successor row starts (invalid until expanded)
+    edge_row: []u32,
+    expanded: []bool,
+    succ: std.ArrayList(ValueId) = .empty,
+
+    fn init(
+        self: *ViewSteps,
+        gpa: Allocator,
+        env: *eval.ModelEnv,
+        graph: *const types.CsrGraph,
+        rows: []const ValueId,
+    ) OomError!void {
+        assert(env.view != null);
+        assert(rows.len == @as(usize, env.var_count()) * graph.state_count);
+        const views = try gpa.alloc(ValueId, graph.state_count);
+        errdefer gpa.free(views);
+        @memset(views, value.none);
+        const edge_row = try gpa.alloc(u32, graph.edges.len);
+        errdefer gpa.free(edge_row);
+        @memset(edge_row, invalid);
+        const expanded = try gpa.alloc(bool, graph.state_count);
+        @memset(expanded, false);
+        self.* = .{
+            .gpa = gpa,
+            .env = env,
+            .graph = graph,
+            .rows = rows,
+            .n = env.var_count(),
+            .views = views,
+            .edge_row = edge_row,
+            .expanded = expanded,
+        };
+    }
+
+    fn deinit(self: *ViewSteps) void {
+        assert(self.views.len == self.graph.state_count);
+        assert(self.edge_row.len == self.graph.edges.len);
+        self.gpa.free(self.views);
+        self.gpa.free(self.edge_row);
+        self.gpa.free(self.expanded);
+        self.succ.deinit(self.gpa);
+    }
+
+    fn row(self: *const ViewSteps, s: u32) []const ValueId {
+        assert(s < self.graph.state_count);
+        const start = @as(usize, s) * self.n;
+        assert(start + self.n <= self.rows.len);
+        return self.rows[start..][0..self.n];
+    }
+
+    fn view_of(self: *ViewSteps, s: u32) eval.Error!ValueId {
+        assert(s < self.graph.state_count);
+        assert(self.env.view != null);
+        if (self.views[s] == value.none) {
+            const v = try self.env.eval_value(self.env.view.?, self.row(s), null);
+            self.views[s] = try self.env.pool.promote(v);
+        }
+        return self.views[s];
+    }
+
+    /// The successor row the step `src -> dst` stands for.
+    fn successor(self: *ViewSteps, src: u32, dst: u32) eval.Error![]const ValueId {
+        assert(src < self.graph.state_count);
+        assert(dst < self.graph.state_count);
+        if (!self.expanded[src]) try self.expand(src);
+        const lo = self.graph.offsets[src];
+        const hi = self.graph.offsets[src + 1];
+        for (self.graph.edges[lo..hi], lo..) |to, e| {
+            if (to != dst or self.edge_row[e] == invalid) continue;
+            return self.succ.items[self.edge_row[e]..][0..self.n];
+        }
+        return self.env.pool.fail("Internal error: no successor of state {d} lies in the " ++
+            "VIEW class of state {d}.", .{ src, dst });
+    }
+
+    /// Generates the successors of `src` in TLC's order and gives each edge the first one whose
+    /// view is that of the edge's target.
+    fn expand(self: *ViewSteps, src: u32) eval.Error!void {
+        assert(!self.expanded[src]);
+        const lo = self.graph.offsets[src];
+        const hi = self.graph.offsets[src + 1];
+        for (self.graph.edges[lo..hi]) |to| _ = try self.view_of(to);
+        var next: std.ArrayList(ValueId) = .empty;
+        defer next.deinit(self.gpa);
+        var acts: std.ArrayList(u32) = .empty;
+        defer acts.deinit(self.gpa);
+        try self.env.eval_next(self.row(src), &next, &acts);
+        assert(next.items.len == acts.items.len * self.n);
+        const pool = &self.env.pool;
+        var k: usize = 0;
+        while (k < acts.items.len) : (k += 1) {
+            const t = next.items[k * self.n ..][0..self.n];
+            const vv = try self.env.eval_value(self.env.view.?, t, null);
+            var at: u32 = invalid;
+            for (self.graph.edges[lo..hi], lo..) |to, e| {
+                if (self.edge_row[e] != invalid) continue;
+                if (!try pool.value_eq(vv, self.views[to])) continue;
+                if (at == invalid) {
+                    at = @intCast(self.succ.items.len);
+                    for (t) |x| try self.succ.append(self.gpa, try pool.promote(x));
+                }
+                self.edge_row[e] = at;
+            }
+        }
+        self.env.reset_scratch();
+        self.expanded[src] = true;
     }
 };
 
@@ -1752,6 +2070,10 @@ fn check_rows(
     const gpa = run.gpa;
     var err_text: std.ArrayList(u8) = .empty;
     defer err_text.deinit(gpa);
+    var steps: ViewSteps = undefined;
+    const has_view = run.env.view != null;
+    if (has_view) try steps.init(gpa, run.env, graph, rows);
+    defer if (has_view) steps.deinit();
     const ctx: LiveCtx = .{
         .gpa = gpa,
         .env = run.env,
@@ -1759,6 +2081,7 @@ fn check_rows(
         .n = run.env.var_count(),
         .atoms = low.lw.atoms.items,
         .err_text = &err_text,
+        .steps = if (has_view) &steps else null,
     };
     const eval_fns = ctx.evaluator();
     const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
@@ -2619,4 +2942,135 @@ test "pipeline: nested lazy set_filter membership and SequencesExt!BoundedSeq" {
     var err = check_text(bad, "\n", .{});
     defer err.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.runtime_error, err.status);
+}
+
+test "pipeline: bundled CommunityModules and their native overrides agree with TLC" {
+    // Every ASSUME below also holds in TLC 1.8.0 with CommunityModules-deps.jar.
+    const graphs =
+        \\---- MODULE W7 ----
+        \\EXTENDS Naturals, Sequences, TLC, Bitwise, IOUtils, SVG, Graphs, DyadicRationals, Json
+        \\G == [node |-> {1, 2, 3}, edge |-> {<<1, 2>>, <<2, 3>>, <<3, 1>>}]
+        \\H == [node |-> {1, 2, 3}, edge |-> {<<1, 2>>, <<2, 2>>, <<4, 1>>}]
+        \\ASSUME Not(5) = 2 /\ Not(0) = 0 /\ Not(8) = 7 /\ (6 & 3) = 2 /\ (6 | 3) = 7
+        \\ASSUME (6 ^^ 3) = 5 /\ shiftR(8, 2) = 2 /\ shiftR(8, 32) = 8
+        \\ASSUME atoi("42") = 42 /\ atoi("-7") = -7 /\ atoi("+3") = 3
+        \\ASSUME IsStronglyConnected(G) /\ ~IsStronglyConnected(H)
+        \\ASSUME ~AreConnectedIn(1, 3, H) /\ AreConnectedIn(1, 2, H) /\ AreConnectedIn(3, 2, G)
+        \\ASSUME ~AreConnectedIn(4, 1, H) /\ AreConnectedIn(2, 2, H)
+        \\ASSUME SimplePath(H) = {<<1>>, <<2>>, <<3>>, <<1, 2>>}
+        \\ASSUME Half(One) = [num |-> 1, den |-> 2] /\ Add(Half(One), Half(One)) = One
+        \\ASSUME SVGElemToString(Group(<<>>, ("stroke_width" :> "2"))) = "<g stroke-width='2'></g>"
+        \\ASSUME SVGElemToString(Group(<<Text(0, 1, "<<a>>", <<>>)>>, <<>>))
+        \\       = "<g><text x='0' y='1'>&lt;&lt;a&gt;&gt;</text></g>"
+        \\ASSUME PointOnLine([x |-> 0, y |-> 0], [x |-> 10, y |-> 5], 2) = [x |-> 5, y |-> 2]
+        \\ASSUME NodeOfRingNetwork(10, 10, 5, 0, 4) = [x |-> 15, y |-> 10]
+        \\ASSUME NodeOfRingNetwork(10, 10, 5, 1, 4) = [x |-> 10, y |-> 15]
+        \\ASSUME ToJson([a |-> <<1, "b">>, c |-> TRUE]) = "{\"a\":[1,\"b\"],\"c\":true}"
+        \\ASSUME zeroPadN(7, 3) = "007"
+        \\====
+    ;
+    var a = check_text(graphs, "CHECK_DEADLOCK FALSE\n", .{});
+    defer a.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, a.status);
+    const undirected =
+        \\---- MODULE U7 ----
+        \\EXTENDS UndirectedGraphs, TLCExt, Randomization, FiniteSets
+        \\U == [node |-> {1, 2, 3, 4}, edge |-> {{1, 2}, {3}, {2, 5}}]
+        \\ASSUME ConnectedComponents(U) = {{1, 2}, {3}, {4}}
+        \\ASSUME AreConnectedIn(2, 1, U) /\ ~AreConnectedIn(1, 3, U)
+        \\ASSUME SimplePath(U) = {<<1>>, <<2>>, <<3>>, <<4>>, <<1, 2>>, <<2, 1>>}
+        \\ASSUME ~IsStronglyConnected(U)
+        \\ASSUME TLCNoOp(3) = 3 /\ TLCDefer(TRUE)
+        \\ASSUME TLCGetOrDefault(42, "d") = "d"
+        \\ASSUME AssertEq(1, 1)
+        \\ASSUME Cardinality(RandomSubset(2, {1, 2, 3})) = 2
+        \\ASSUME RandomSubset(2, {1, 2, 3}) \subseteq {1, 2, 3}
+        \\ASSUME ToTrace(CounterExample) = <<>>
+        \\====
+    ;
+    var b = check_text(undirected, "CHECK_DEADLOCK FALSE\n", .{});
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, b.status);
+    var missing = check_text("---- MODULE M ----\nEXTENDS NoSuchModule\n====\n", "\n", .{});
+    defer missing.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.parse_error, missing.status);
+}
+
+test "pipeline: IOUtils, CSV and Json read and write files as TLC does" {
+    if (!@import("builtin").os.tag.isDarwin() and @import("builtin").os.tag != .linux) {
+        return error.SkipZigTest;
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer testing.allocator.free(dir);
+    const spec = try std.fmt.allocPrint(testing.allocator,
+        \\---- MODULE IO7 ----
+        \\EXTENDS TLC, IOUtils, CSV, Json, Sequences
+        \\D == "{s}"
+        \\F == D \o "/w7.txt"
+        \\Txt == [format |-> "TXT", charset |-> "UTF-8"]
+        \\ASSUME Serialize("hello", F, [format |-> "TXT", charset |-> "UTF-8",
+        \\           openOptions |-> <<"WRITE", "CREATE", "TRUNCATE_EXISTING">>]).exitValue = 0
+        \\ASSUME Deserialize(F, Txt) = [exitValue |-> 0, stdout |-> "hello", stderr |-> ""]
+        \\ASSUME Serialize("!", F, [format |-> "TXT", charset |-> "UTF-8",
+        \\           openOptions |-> <<"APPEND">>]).exitValue = 0
+        \\ASSUME Deserialize(F, Txt).stdout = "hello!"
+        \\ASSUME Deserialize(D \o "/missing.txt", Txt).exitValue = 1
+        \\C == D \o "/w7.csv"
+        \\ASSUME CSVRecords(C) = 0
+        \\ASSUME CSVWrite("%1$s#%2$s", <<"a", 3>>, C) /\ CSVWrite("x%%", <<>>, C)
+        \\ASSUME CSVRecords(C) = 2
+        \\ASSUME CSVRead(<<"c">>, "#", D \o "/none.csv") = <<>>
+        \\J == D \o "/w7.json"
+        \\ASSUME JsonSerialize(J, [a |-> <<1, 2>>, b |-> "s\n"])
+        \\ASSUME JsonDeserialize(J) = [a |-> <<1, 2>>, b |-> "s\n"]
+        \\ASSUME ndJsonSerialize(J, <<1, [k |-> TRUE], <<>>>>)
+        \\ASSUME ndJsonDeserialize(J) = <<1, [k |-> TRUE], <<>>>>
+        \\ASSUME IOExec(<<"/bin/sh", "-c", "printf hi; exit 3">>) =
+        \\       [exitValue |-> 3, stdout |-> "hi", stderr |-> ""]
+        \\ASSUME IOExecTemplate(<<"/bin/sh", "-c", "printf %s-%1$s">>, <<"yo">>).stdout = "yo-yo"
+        \\ASSUME IOEnvExec([W7VAR |-> "v"], <<"/bin/sh", "-c", "printf $W7VAR">>).stdout = "v"
+        \\ASSUME "PATH" \in DOMAIN IOEnv
+        \\====
+    , .{dir});
+    defer testing.allocator.free(spec);
+    var r = check_text(spec, "CHECK_DEADLOCK FALSE\n", .{});
+    defer r.deinit(testing.allocator);
+    if (r.status != .ok) std.debug.print("{s}\n", .{r.message orelse ""});
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+}
+
+test "pipeline: liveness under VIEW checks actions on the successor TLC keeps" {
+    // TLC: no violation for either property (state predicates hold on the state that first
+    // reached a VIEW class, actions are checked on the actual successor).
+    const tla =
+        \\---- MODULE VL ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\vars == <<x, y>>
+        \\Init == x = 0 /\ y = 0
+        \\Next == x' = (x + 1) % 3 /\ y' = y + 1
+        \\Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+        \\View == x
+        \\Grows == <>[][y' > y]_y
+        \\Back == []<>(y = 0)
+        \\Stuck == <>[](x = 0)
+        \\====
+    ;
+    const cfgs = [_][]const u8{
+        "SPECIFICATION Spec\nVIEW View\nPROPERTY Grows\n",
+        "SPECIFICATION Spec\nVIEW View\nPROPERTY Back\n",
+    };
+    for (cfgs) |cfg| {
+        var r = check_text(tla, cfg, .{});
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.ok, r.status);
+        try expect_counts(&r, 4, 3, 3);
+    }
+    // TLC: "Temporal property Stuck was violated." (exit 13).
+    var bad = check_text(tla, "SPECIFICATION Spec\nVIEW View\nPROPERTY Stuck\n", .{});
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.property, bad.status);
+    try testing.expectEqual(@as(u8, 13), bad.exit_code());
 }

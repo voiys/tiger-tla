@@ -98,6 +98,24 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_c_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
 
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_exe = b.addExecutable(.{
+        .name = "tiger-tla",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    wasm_exe.entry = .disabled;
+    wasm_exe.rdynamic = true;
+    const install_wasm = b.addInstallArtifact(wasm_exe, .{});
+    const wasm_step = b.step("wasm", "Build wasm32-freestanding tiger-tla.wasm");
+    wasm_step.dependOn(&install_wasm.step);
+
     const style_exe = b.addExecutable(.{
         .name = "style_check",
         .root_module = b.createModule(.{
