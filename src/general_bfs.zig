@@ -26,6 +26,41 @@ const no_parent: u32 = std.math.maxInt(u32);
 
 pub const BfsError = error{OutOfMemory};
 
+pub const TemporalHit = union(enum) {
+    violated: struct {
+        prop_name: []const u8,
+        states: []u32,
+        actions: []i32,
+    },
+    eval_error: []const u8,
+};
+
+pub const TemporalHooks = struct {
+    ctx: *anyopaque,
+    on_init_fn: ?*const fn (
+        ctx: *anyopaque,
+        state_id: u32,
+        row: []const ValueId,
+        all_rows: []const ValueId,
+        n: u32,
+    ) BfsError!?TemporalHit = null,
+    on_step_fn: ?*const fn (
+        ctx: *anyopaque,
+        src_id: u32,
+        dst_id: u32,
+        dst_row: []const ValueId,
+        act: i32,
+        all_rows: []const ValueId,
+        n: u32,
+    ) BfsError!?TemporalHit = null,
+    periodic_live_fn: ?*const fn (
+        ctx: *anyopaque,
+        graph: *const types.CsrGraph,
+        all_rows: []const ValueId,
+        result: *types.CheckResult,
+    ) BfsError!bool = null,
+};
+
 // ==================================================================== fingerprint set
 
 /// Open-addressing fingerprint set, with state IDs when recording graph edges.
@@ -164,10 +199,15 @@ const Failure = struct {
     extra_row: ?[]const ValueId = null,
     extra_act: i32 = -1,
     queue_adjust: u64 = 0,
-    /// TLC's error code for an evaluation error (`types.eval_code_invariant`), or 0
+    /// TLC's error code for an evaluation error (`eval_code_invariant`/`eval_code_spec`), or 0.
     eval_code: u16 = 0,
     /// the evaluation error happened on a state outside the model
     eval_nested: bool = false,
+    initial_violation: bool = false,
+    safety_temporal: bool = false,
+    /// Pre-formatted trace from an on-the-fly safety temporal monitor or periodic liveness check.
+    custom_trace: ?[]const u8 = null,
+    periodic_result: ?types.CheckResult = null,
 };
 
 const PermMap = std.AutoHashMapUnmanaged(u32, u32);
@@ -352,21 +392,28 @@ const Frontier = struct {
         const before = self.next_rows.items.len;
         errdefer self.next_rows.shrinkRetainingCapacity(before);
         try self.next_rows.ensureUnusedCapacity(gpa, row_values.len);
+        const allow_lazy = env.view != null;
         for (row_values) |id| {
-            self.next_rows.appendAssumeCapacity(try self.copy_value(&env.pool, gpa, id));
+            self.next_rows.appendAssumeCapacity(try self.copy_value(env, gpa, id, allow_lazy));
         }
         assert(self.next_rows.items.len == before + row_values.len);
     }
 
-    fn source(pool: *value.ValuePool, id: ValueId) value.Error!ValueId {
+    fn source(env: *ModelEnv, id: ValueId, allow_lazy: bool) value.Error!ValueId {
         assert(value.ValuePool.is_scratch(id));
+        const pool = &env.pool;
         assert(pool.consistent());
         const e = pool.get(id);
         return switch (e.tag) {
-            .lazy_fcn, .filter_set => pool.fail(
+            .lazy_fcn, .filter_set => if (allow_lazy) blk: {
+                const kept = try pool.promote_keep_lazy(id);
+                try env.end_persistent();
+                break :blk kept;
+            } else pool.fail(
                 "Attempted to fingerprint a non-value (operator or lazy function).",
                 .{},
             ),
+            .set_enum => if (e.b != 0) pool.elems(id) else id,
             .cup, .cap, .diff, .union_set => if (e.fin) pool.elems(id) else id,
             else => id,
         };
@@ -382,10 +429,12 @@ const Frontier = struct {
 
     fn copy_value(
         self: *Frontier,
-        pool: *value.ValuePool,
+        env: *ModelEnv,
         gpa: std.mem.Allocator,
         root: ValueId,
+        allow_lazy: bool,
     ) value.Error!ValueId {
+        const pool = &env.pool;
         assert(root != none);
         assert(self.work.items.len == 0);
         const existing = self.resolved(root);
@@ -397,7 +446,7 @@ const Frontier = struct {
                 _ = self.work.pop();
                 continue;
             }
-            const src = try source(pool, id);
+            const src = try source(env, id, allow_lazy);
             if (value.ValuePool.is_scratch(src) and try self.push_children(pool, gpa, src)) {
                 continue;
             }
@@ -475,14 +524,19 @@ const Frontier = struct {
         }
         switch (e.tag) {
             .tuple, .record, .fcn, .set_enum => {
-                e.deep = true;
-                for (self.kids.items[first..]) |id| if (value.ValuePool.is_scratch(id)) {
-                    e.deep = e.deep and
-                        self.next_level_arena.entries.items[id & ~value.scratch_bit].deep;
+                if (e.tag == .set_enum and e.b != 0) {
+                    e.deep = false;
+                    e.prep = true;
                 } else {
-                    e.deep = e.deep and pool.get(id).deep;
-                };
-                e.prep = true;
+                    e.deep = true;
+                    for (self.kids.items[first..]) |id| if (value.ValuePool.is_scratch(id)) {
+                        e.deep = e.deep and
+                            self.next_level_arena.entries.items[id & ~value.scratch_bit].deep;
+                    } else {
+                        e.deep = e.deep and pool.get(id).deep;
+                    };
+                    e.prep = true;
+                }
             },
             .interval,
             .subset,
@@ -637,6 +691,7 @@ const Checker = struct {
     edge_from: std.ArrayList(u32),
     edge_to: std.ArrayList(u32),
     edge_act: std.ArrayList(i32),
+    edge_raw_rows: std.ArrayList(ValueId) = .empty,
     perms: std.ArrayList(PermMap),
     rows: std.ArrayList(ValueId),
     acts: std.ArrayList(u32),
@@ -647,6 +702,9 @@ const Checker = struct {
     perm_order: std.ArrayList(u32) = .empty,
     perm_best: std.ArrayList(ValueId) = .empty,
     perm_candidate: std.ArrayList(ValueId) = .empty,
+    possible_hits: std.ArrayList(u64) = .empty,
+    hooks: ?TemporalHooks = null,
+    next_live_check: u64 = 2048,
 
     fn init(
         gpa: std.mem.Allocator,
@@ -654,9 +712,16 @@ const Checker = struct {
         opts: types.CheckOptions,
         record: bool,
         keep_rows: bool,
+        hooks: ?TemporalHooks,
     ) BfsError!Checker {
         assert(env.frozen);
         assert(env.var_count() <= std.math.maxInt(u16));
+        var possible_hits: std.ArrayList(u64) = .empty;
+        errdefer possible_hits.deinit(gpa);
+        if (env.possible.items.len > 0) {
+            try possible_hits.resize(gpa, env.possible.items.len);
+            @memset(possible_hits.items, 0);
+        }
         return .{
             .gpa = gpa,
             .env = env,
@@ -667,9 +732,9 @@ const Checker = struct {
             .level = .empty,
             .act = .empty,
             .step = .empty,
-            .frontier = if (keep_rows or needs_retained_trace(env)) null else .{},
+            .frontier = if (keep_rows or hooks != null or needs_retained_trace(env)) null else .{},
             .inits = .empty,
-            .fps = try FpSet.init_mode(gpa, 1 << 12, record),
+            .fps = try FpSet.init_mode(gpa, 1 << 12, record or hooks != null),
             .generated = 0,
             .init_generated = 0,
             .init_distinct = 0,
@@ -686,6 +751,8 @@ const Checker = struct {
             .perms = .empty,
             .rows = .empty,
             .acts = .empty,
+            .possible_hits = possible_hits,
+            .hooks = hooks,
         };
     }
 
@@ -695,11 +762,11 @@ const Checker = struct {
         const gpa = self.gpa;
         if (self.frontier) |*front| front.deinit(self.env, gpa);
         inline for (.{
-            &self.states,         &self.parent,      &self.level,      &self.act,
-            &self.inits,          &self.outdeg,      &self.edge_from,  &self.edge_to,
-            &self.edge_act,       &self.expand_row,  &self.perm_memo,  &self.perm_work,
-            &self.perm_keys,      &self.perm_values, &self.perm_order, &self.perm_best,
-            &self.perm_candidate, &self.step,
+            &self.states,    &self.parent,         &self.level,       &self.act,
+            &self.inits,     &self.outdeg,         &self.edge_from,   &self.edge_to,
+            &self.edge_act,  &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
+            &self.perm_work, &self.perm_keys,      &self.perm_values, &self.perm_order,
+            &self.perm_best, &self.perm_candidate, &self.step,        &self.possible_hits,
         }) |list| list.deinit(gpa);
         self.rows.deinit(self.env.gpa);
         self.acts.deinit(self.env.gpa);
@@ -1163,7 +1230,17 @@ const Checker = struct {
         assert(before % @max(self.n, 1) == 0);
         errdefer self.states.shrinkRetainingCapacity(before);
         try self.states.ensureUnusedCapacity(self.gpa, r.len);
-        for (r) |v| self.states.appendAssumeCapacity(try self.env.pool.promote(v));
+        const allow_lazy = self.env.view != null;
+        for (r) |v| {
+            const p = if (allow_lazy)
+                try self.env.pool.promote_keep_lazy(v)
+            else
+                try self.env.pool.promote(v);
+            self.states.appendAssumeCapacity(p);
+        }
+        if (allow_lazy and self.env.lazy_fns.items.len > self.env.lazy_frozen) {
+            try self.env.end_persistent();
+        }
     }
 
     // ---------------------------------------------------------------- the search
@@ -1172,7 +1249,8 @@ const Checker = struct {
         assert(self.metadata_valid());
         assert(self.head == 0);
         if (try self.assumptions()) |f| return f;
-        self.load_symmetry() catch |err| return self.eval_failure(
+        if (self.env.possible.items.len > 0) try self.publish_possible();
+        self.load_symmetry() catch |err| return self.spec_eval_failure(
             err,
             "Evaluating the symmetry set failed.\n",
             no_parent,
@@ -1180,10 +1258,11 @@ const Checker = struct {
             -1,
         );
         if (try self.initial()) |f| return f;
-        if (self.env.init_preds.items.len == 0) return .{ .status = .ok };
+        if (self.env.init_preds.items.len == 0) return self.finish_ok();
         if (self.env.actions.items.len == 0) {
             return .{
                 .status = .runtime_error,
+                .eval_code = types.eval_code_spec,
                 .message = try self.gpa.dupe(
                     u8,
                     "No next state actions defined to generate successor states from.",
@@ -1191,7 +1270,8 @@ const Checker = struct {
             };
         }
         if (self.frontier) |*front| front.end = self.count();
-        const deadlock = self.opts.check_deadlock and self.env.check_deadlock;
+        const deadlock = self.opts.check_deadlock and self.env.check_deadlock and
+            !self.opts.continue_on_error;
         while (self.head < self.count()) {
             if (self.env.ctx.stop_requested) break;
             const sid = self.head;
@@ -1213,9 +1293,141 @@ const Checker = struct {
             } else {
                 self.env.reset_scratch();
             }
+            if (try self.maybe_periodic_live()) |f| return f;
         }
         self.sync_stats(self.depth);
+        return self.finish_ok();
+    }
+
+    fn maybe_periodic_live(self: *Checker) BfsError!?Failure {
+        assert(self.metadata_valid());
+        const h = self.hooks orelse return null;
+        const cb = h.periodic_live_fn orelse return null;
+        if (self.count() < self.next_live_check) return null;
+        self.next_live_check = @max(self.next_live_check * 4, @as(u64, self.count()) * 2);
+        var graph = types.CsrGraph.init_empty();
+        defer graph.deinit(self.gpa);
+        try self.build_graph(&graph);
+        var res: types.CheckResult = .{
+            .status = .ok,
+            .generated = self.generated,
+            .distinct = self.count(),
+            .queue = self.count() - @min(self.head, self.count()),
+            .depth = self.depth,
+            .init_generated = self.init_generated,
+            .init_distinct = self.init_distinct,
+            .outdegree = self.outdegree(),
+        };
+        errdefer res.deinit(self.gpa);
+        if (try cb(h.ctx, &graph, self.states.items, &res)) {
+            return .{ .status = res.status, .periodic_result = res };
+        }
+        res.deinit(self.gpa);
+        return null;
+    }
+
+    fn finish_ok(self: *Checker) BfsError!Failure {
+        assert(self.metadata_valid());
+        assert(self.env.possible.items.len == self.possible_hits.items.len);
+        if (self.env.possible.items.len > 0) try self.publish_possible();
+        if (self.env.live_props.items.len == 0) {
+            if (try self.check_postconditions()) |f| return f;
+        }
+        for (self.env.possible.items, self.possible_hits.items) |p, hits| {
+            if (hits > 0) continue;
+            const msg = try std.fmt.allocPrint(
+                self.gpa,
+                "The _POSSIBLE predicate {s} was never satisfied.",
+                .{self.env.name_text(p.name)},
+            );
+            return .{ .status = .assumption, .message = msg };
+        }
         return .{ .status = .ok };
+    }
+
+    fn publish_possible(self: *Checker) BfsError!void {
+        assert(self.env.possible.items.len == self.possible_hits.items.len);
+        assert(self.env.possible.items.len > 0);
+        const env = self.env;
+        const p = &env.pool;
+        var names: std.ArrayList(intern.StrId) = .empty;
+        defer names.deinit(self.gpa);
+        var vals: std.ArrayList(ValueId) = .empty;
+        defer vals.deinit(self.gpa);
+        for (env.possible.items, self.possible_hits.items) |pred, hits| {
+            try names.append(self.gpa, pred.name);
+            const iv = p.mk_int(@intCast(@min(hits, std.math.maxInt(i64)))) catch {
+                return error.OutOfMemory;
+            };
+            try vals.append(self.gpa, iv);
+        }
+        const rec = p.mk_record(names.items, vals.items) catch return error.OutOfMemory;
+        const kept = p.promote(rec) catch return error.OutOfMemory;
+        const key = p.mk_str_text("s:_possible") catch return error.OutOfMemory;
+        const kept_key = p.promote(key) catch return error.OutOfMemory;
+        const ctx = &env.ctx;
+        for (ctx.reg_keys.items, 0..) |rk, i| {
+            if (rk == kept_key) {
+                ctx.reg_vals.items[i] = kept;
+                return;
+            }
+        }
+        try ctx.reg_keys.append(ctx.gpa, kept_key);
+        try ctx.reg_vals.append(ctx.gpa, kept);
+    }
+
+    fn check_postconditions(self: *Checker) BfsError!?Failure {
+        assert(self.metadata_valid());
+        const env = self.env;
+        for (env.postconditions.items) |p| {
+            const ok = env.eval_pred(p, null, null) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                const status: types.CheckStatus = if (env.ctx.assert_failed)
+                    .assertion
+                else
+                    .assumption;
+                const msg = try std.fmt.allocPrint(
+                    self.gpa,
+                    "Evaluating postcondition {s} failed.\n{s}",
+                    .{ env.name_text(p.name), env.error_text() },
+                );
+                return .{ .status = status, .message = msg };
+            };
+            if (!ok) {
+                const msg = try std.fmt.allocPrint(
+                    self.gpa,
+                    "Postcondition {s} is false.",
+                    .{env.name_text(p.name)},
+                );
+                return .{ .status = .assumption, .message = msg };
+            }
+        }
+        return null;
+    }
+
+    fn check_possible(
+        self: *Checker,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+        sid: u32,
+        ai: i32,
+    ) BfsError!?Failure {
+        assert(self.env.possible.items.len == self.possible_hits.items.len);
+        const env = self.env;
+        if (env.possible.items.len == 0) return null;
+        for (env.possible.items, env.possible_is_action.items, 0..) |p, is_act, i| {
+            if (is_act and nxt == null) continue;
+            const ok = if (is_act)
+                env.eval_pred(p, cur, nxt)
+            else
+                env.eval_pred(p, nxt orelse cur, null);
+            const hit = ok catch |err| {
+                const target = nxt orelse cur;
+                return try self.spec_eval_failure(err, "", sid, target, ai);
+            };
+            if (hit) self.possible_hits.items[i] += 1;
+        }
+        return null;
     }
 
     fn assumptions(self: *Checker) BfsError!?Failure {
@@ -1235,11 +1447,35 @@ const Checker = struct {
                 .{at.items},
             );
             defer self.gpa.free(prefix);
-            return try self.eval_failure(error.EvalFailed, prefix, no_parent, null, -1);
+            var f = try self.eval_failure(error.EvalFailed, prefix, no_parent, null, -1);
+            if (f.status == .runtime_error) f.status = .assumption;
+            return f;
         }
         assert(!fa.errored);
         const msg = try std.fmt.allocPrint(self.gpa, "Assumption {s} is false.", .{at.items});
         return .{ .status = .assumption, .message = msg };
+    }
+
+    fn spec_eval_failure(
+        self: *Checker,
+        err: value.Error,
+        prefix: []const u8,
+        trace_to: u32,
+        extra: ?[]const ValueId,
+        extra_act: i32,
+    ) BfsError!Failure {
+        assert(prefix.len <= std.math.maxInt(u32));
+        var f = try self.eval_failure(err, prefix, trace_to, extra, extra_act);
+        if (f.status == .runtime_error) {
+            const txt = self.env.error_text();
+            const keep_255 = std.mem.startsWith(u8, txt, "Stack overflow") or
+                std.mem.startsWith(u8, txt, "Attempted to compare the differently-typed model ") or
+                std.mem.startsWith(u8, txt, "current state is not a legal state");
+            if (!keep_255) {
+                f.eval_code = types.eval_code_spec;
+            }
+        }
+        return f;
     }
 
     /// A failure for an evaluation error (TLC's Assert reports as an assertion failure).
@@ -1295,7 +1531,8 @@ const Checker = struct {
         var f = try self.eval_failure(err, prefix, at.sid, at.t, at.ai);
         if (f.status != .runtime_error) return f;
         f.eval_code = types.eval_code_invariant;
-        f.eval_nested = !in_model;
+        const is_fp_cmp = std.mem.startsWith(u8, self.env.error_text(), "Attempted to compare ");
+        f.eval_nested = !in_model or is_fp_cmp;
         // A successor in the model was stored but is not on the queue yet.
         f.queue_adjust = @intFromBool(in_model and at.ai >= 0);
         return f;
@@ -1304,7 +1541,7 @@ const Checker = struct {
     fn initial(self: *Checker) BfsError!?Failure {
         assert(self.metadata_valid());
         self.rows.clearRetainingCapacity();
-        self.env.eval_init(&self.rows) catch |err| return try self.eval_failure(
+        self.env.eval_init(&self.rows) catch |err| return try self.spec_eval_failure(
             err,
             "",
             no_parent,
@@ -1338,9 +1575,9 @@ const Checker = struct {
             env.constraints.items,
             r,
             null,
-        ) catch |err| return try self.eval_failure(err, "", no_parent, r, -1);
+        ) catch |err| return try self.spec_eval_failure(err, "", no_parent, r, -1);
         if (in_model) {
-            const fp = self.fingerprint(r) catch |err| return try self.eval_failure(
+            const fp = self.fingerprint(r) catch |err| return try self.spec_eval_failure(
                 err,
                 "",
                 no_parent,
@@ -1352,32 +1589,94 @@ const Checker = struct {
                 id = existing;
             } else {
                 id = self.store_state(r, no_parent, 1, -1, 0) catch |err| {
-                    return try self.eval_failure(err, "", no_parent, r, -1);
+                    return try self.spec_eval_failure(err, "", no_parent, r, -1);
                 };
                 if (self.record) try self.inits.append(self.gpa, id);
             }
+            if (try self.check_possible(r, null, no_parent, -1)) |f| return f;
         }
         if (!unseen) return null;
+        self.sync_stats(1);
         var which: usize = 0;
         const bad = self.first_false(env.invariants.items, r, null, &which) catch |err| {
             const p = env.invariants.items[which];
             const at: Succ = .{ .sid = no_parent, .lvl = 1, .s = r, .t = r, .ai = -1 };
-            // TLC reports an initial state without the nested expressions (exit 76).
             return try self.invariant_failure(err, p, at, true);
         };
-        if (bad) return try self.violation(.invariant, env.invariants.items[which], id, r, -1, 0);
+        if (bad and !self.opts.continue_on_error) {
+            var f = try self.violation(.invariant, env.invariants.items[which], id, r, -1, 0);
+            f.initial_violation = true;
+            return f;
+        }
         const bad_p = self.first_false(env.implied_inits.items, r, null, &which) catch |err| {
-            return try self.eval_failure(err, "Evaluating a property failed.\n", no_parent, r, -1);
+            return try self.spec_eval_failure(
+                err,
+                "Evaluating a property failed.\n",
+                no_parent,
+                r,
+                -1,
+            );
         };
-        if (bad_p) return try self.violation(
-            .property,
-            env.implied_inits.items[which],
-            id,
-            r,
-            -1,
-            0,
-        );
+        if (bad_p and !self.opts.continue_on_error) {
+            var f = try self.violation(.property, env.implied_inits.items[which], id, r, -1, 0);
+            f.initial_violation = true;
+            return f;
+        }
+        if (self.hooks) |h| {
+            if (h.on_init_fn) |cb| {
+                if (try cb(h.ctx, id, r, self.states.items, self.n)) |hit| {
+                    return try self.temporal_hit_failure(hit, r, -1, true);
+                }
+            }
+        }
         return null;
+    }
+
+    fn temporal_hit_failure(
+        self: *Checker,
+        hit: TemporalHit,
+        extra_row: []const ValueId,
+        extra_act: i32,
+        is_init: bool,
+    ) BfsError!Failure {
+        assert(extra_row.len == self.n);
+        switch (hit) {
+            .eval_error => |msg| return .{
+                .status = .runtime_error,
+                .message = msg,
+                .eval_code = types.eval_code_spec,
+            },
+            .violated => |v| {
+                defer self.gpa.free(v.states);
+                defer self.gpa.free(v.actions);
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(self.gpa);
+                for (v.states, v.actions, 0..) |st, act, i| {
+                    const cur = if (st == no_parent) extra_row else self.row(st);
+                    const nxt: ?[]const ValueId = if (i + 1 < v.states.len) blk: {
+                        const ns = v.states[i + 1];
+                        break :blk if (ns == no_parent) extra_row else self.row(ns);
+                    } else null;
+                    const step_act = if (st == no_parent) extra_act else act;
+                    try self.trace_state(&out, i + 1, step_act, cur, nxt);
+                }
+                const msg = try std.fmt.allocPrint(
+                    self.gpa,
+                    "Temporal property {s} was violated.",
+                    .{v.prop_name},
+                );
+                errdefer self.gpa.free(msg);
+                const trace = try out.toOwnedSlice(self.gpa);
+                return .{
+                    .status = .invariant,
+                    .name = v.prop_name,
+                    .message = msg,
+                    .initial_violation = is_init and v.states.len == 1,
+                    .safety_temporal = true,
+                    .custom_trace = trace,
+                };
+            },
+        }
     }
 
     fn violation(
@@ -1432,7 +1731,7 @@ const Checker = struct {
             cur,
             &self.rows,
             &self.acts,
-        ) catch |err| return try self.eval_failure(err, "", sid, null, -1);
+        ) catch |err| return try self.spec_eval_failure(err, "", sid, null, -1);
         var fresh: u32 = 0;
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
@@ -1467,17 +1766,17 @@ const Checker = struct {
         const env = self.env;
         self.sync_stats(x.lvl + 1);
         var in_model = self.all_hold(env.constraints.items, x.t, null) catch |err| {
-            return try self.eval_failure(err, "", x.sid, x.t, x.ai);
+            return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
         };
         self.sync_stats(x.lvl);
         if (in_model) in_model = self.all_hold(env.action_constraints.items, x.s, x.t) catch |err| {
-            return try self.eval_failure(err, "", x.sid, x.t, x.ai);
+            return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
         };
         self.sync_stats(x.lvl + 1);
         var unseen = true;
         var id: u32 = no_parent;
         if (in_model) {
-            const fp = self.fingerprint(x.t) catch |err| return try self.eval_failure(
+            const fp = self.fingerprint(x.t) catch |err| return try self.spec_eval_failure(
                 err,
                 "",
                 x.sid,
@@ -1489,17 +1788,19 @@ const Checker = struct {
                 id = existing;
             } else {
                 id = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal) catch |err| {
-                    return try self.eval_failure(err, "", x.sid, x.t, x.ai);
+                    return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
                 };
                 fresh.* += 1;
             }
-            if (self.record) try self.add_edge(x.sid, id, x.ai);
+            if (self.record) try self.add_edge(x.sid, id, x.ai, x.t);
+            self.sync_stats(x.lvl + 1);
+            if (try self.check_possible(x.s, x.t, x.sid, x.ai)) |f| return f;
         }
         return self.successor_checks(x, id, in_model, unseen);
     }
 
     /// Invariants on a successor not seen before (also outside the constraint), then the
-    /// action properties on the step.
+    /// action properties on the step, then on-the-fly safety temporal monitors.
     fn successor_checks(
         self: *Checker,
         x: Succ,
@@ -1512,12 +1813,13 @@ const Checker = struct {
         const env = self.env;
         var which: usize = 0;
         if (unseen) {
+            self.sync_stats(x.lvl + 1);
             const bad = self.first_false(env.invariants.items, x.t, null, &which) catch |err| {
                 const p = env.invariants.items[which];
                 return try self.invariant_failure(err, p, x, in_model);
             };
             const inv = env.invariants.items;
-            if (bad) return try self.violation_at(
+            if (bad and !self.opts.continue_on_error) return try self.violation_at(
                 .invariant,
                 inv[which],
                 x.sid,
@@ -1530,19 +1832,38 @@ const Checker = struct {
         self.sync_stats(x.lvl);
         const bad = self.first_false(env.implied_actions.items, x.s, x.t, &which) catch |err| {
             const what = "Evaluating an action property failed.\n";
-            return try self.eval_failure(err, what, x.sid, x.t, x.ai);
+            return try self.spec_eval_failure(err, what, x.sid, x.t, x.ai);
         };
-        if (!bad) return null;
-        const p = env.implied_actions.items[which];
-        return try self.violation_at(
-            .action_property,
-            p,
-            x.sid,
-            id,
-            x.t,
-            x.ai,
-            in_model and unseen,
-        );
+        if (bad and !self.opts.continue_on_error) {
+            const p = env.implied_actions.items[which];
+            return try self.violation_at(
+                .action_property,
+                p,
+                x.sid,
+                id,
+                x.t,
+                x.ai,
+                in_model and unseen,
+            );
+        }
+        if (self.hooks) |h| {
+            if (h.on_step_fn) |cb| {
+                if (try cb(h.ctx, x.sid, id, x.t, x.ai, self.states.items, self.n)) |hit| {
+                    if (!self.opts.continue_on_error) {
+                        return try self.temporal_hit_failure(hit, x.t, x.ai, false);
+                    }
+                    switch (hit) {
+                        .violated => |v| {
+                            self.gpa.free(v.prop_name);
+                            self.gpa.free(v.states);
+                            self.gpa.free(v.actions);
+                        },
+                        .eval_error => |m| self.gpa.free(m),
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /// A violation found on successor `t` of `sid`: the trace ends with `t`.
@@ -1565,12 +1886,23 @@ const Checker = struct {
         return f;
     }
 
-    fn add_edge(self: *Checker, from: u32, to: u32, ai: i32) BfsError!void {
+    fn add_edge(self: *Checker, from: u32, to: u32, ai: i32, raw_t: []const ValueId) BfsError!void {
         assert(from < self.count());
         assert(to < self.count());
         try self.edge_from.append(self.gpa, from);
         try self.edge_to.append(self.gpa, to);
         try self.edge_act.append(self.gpa, ai);
+        if (self.perms.items.len > 0) {
+            assert(raw_t.len == self.n);
+            const allow_lazy = self.env.view != null;
+            for (raw_t) |v| {
+                const kept = (if (allow_lazy)
+                    self.env.pool.promote_keep_lazy(v)
+                else
+                    self.env.pool.promote(v)) catch return error.OutOfMemory;
+                try self.edge_raw_rows.append(self.gpa, kept);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- results
@@ -1613,6 +1945,7 @@ const Checker = struct {
 
     fn result(self: *Checker, f: Failure) BfsError!types.CheckResult {
         assert(self.metadata_valid());
+        if (f.periodic_result) |pr| return pr;
         const queue: u64 = self.count() - @min(self.head, self.count());
         var r: types.CheckResult = .{
             .status = f.status,
@@ -1627,9 +1960,14 @@ const Checker = struct {
             .outdegree = self.outdegree(),
             .eval_code = f.eval_code,
             .eval_nested = f.eval_nested,
+            .initial_violation = f.initial_violation,
+            .safety_temporal = f.safety_temporal,
+            .trace_text = f.custom_trace,
         };
         errdefer r.deinit(self.gpa);
-        if (f.trace_to != no_parent or f.extra_row != null) r.trace_text = try self.trace_text(f);
+        if (r.trace_text == null and (f.trace_to != no_parent or f.extra_row != null)) {
+            r.trace_text = try self.trace_text(f);
+        }
         assert(r.distinct == self.count());
         return r;
     }
@@ -1848,6 +2186,12 @@ const Checker = struct {
         const level = try self.gpa.dupe(u32, self.level.items);
         errdefer self.gpa.free(level);
         const in_act = try self.gpa.dupe(i32, self.act.items);
+        errdefer self.gpa.free(in_act);
+        const empty_u32: []u32 = &.{};
+        const sym_rows = if (self.edge_raw_rows.items.len > 0)
+            try self.gpa.dupe(u32, self.edge_raw_rows.items)
+        else
+            empty_u32;
         var graph: types.CsrGraph = .{
             .state_count = n,
             .init_indices = init_indices,
@@ -1857,6 +2201,7 @@ const Checker = struct {
             .parent = parent,
             .level = level,
             .in_act = in_act,
+            .sym_succ_rows = sym_rows,
         };
         @memset(graph.offsets, 0);
         for (self.edge_from.items) |from| graph.offsets[from + 1] += 1;
@@ -1892,11 +2237,22 @@ pub fn run_general_bfs_with_rows(
     graph: ?*types.CsrGraph,
     out_rows: ?*std.ArrayList(ValueId),
 ) BfsError!types.CheckResult {
+    return run_general_bfs_ext(gpa, env, opts, graph, out_rows, null);
+}
+
+pub fn run_general_bfs_ext(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+    opts: types.CheckOptions,
+    graph: ?*types.CsrGraph,
+    out_rows: ?*std.ArrayList(ValueId),
+    hooks: ?TemporalHooks,
+) BfsError!types.CheckResult {
     assert(env.frozen);
     assert(opts.workers >= 1);
     if (out_rows) |rows| assert(rows.items.len == 0);
     const record = opts.record_graph or graph != null;
-    var ck = try Checker.init(gpa, env, opts, record, record or out_rows != null);
+    var ck = try Checker.init(gpa, env, opts, record, record or out_rows != null, hooks);
     defer ck.deinit();
     defer if (env.drivers.items.len == 0) env.reset_scratch();
     const f = try ck.run();
@@ -2475,7 +2831,7 @@ test "frontier releases expanded values without promoting them" {
 
     const gpa = testing.allocator;
     const permanent_count = model.env.pool.perm_count();
-    var checker = try Checker.init(gpa, &model.env, .{}, false, false);
+    var checker = try Checker.init(gpa, &model.env, .{}, false, false, null);
     defer checker.deinit();
     const result = try checker.run();
     try testing.expectEqual(types.CheckStatus.ok, result.status);
@@ -2578,7 +2934,7 @@ test "effectful transitions retain states for tracing and execute once per expan
     try parse_test_model(&model, source, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
 
     const gpa = testing.allocator;
-    var checker = try Checker.init(gpa, &model.env, .{}, false, false);
+    var checker = try Checker.init(gpa, &model.env, .{}, false, false, null);
     defer checker.deinit();
     try testing.expect(checker.frontier == null);
     var result = try checker.result(try checker.run());

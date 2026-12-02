@@ -39,6 +39,16 @@ pub const default_traces: u64 = 1000;
 /// TLC's default for `-depth`.
 pub const default_depth: u32 = 100;
 
+pub const TraceLiveHook = struct {
+    ctx: *anyopaque,
+    check_trace_fn: *const fn (
+        ctx: *anyopaque,
+        graph: *const types.CsrGraph,
+        rows: []const ValueId,
+        result: *types.CheckResult,
+    ) Error!bool,
+};
+
 pub const SimOptions = struct {
     seed: u64 = 0,
     aril: u64 = 0,
@@ -53,6 +63,8 @@ pub const SimOptions = struct {
     stats: bool = false,
     /// TLC's `-simulate file=PREFIX`: every behaviour is written to `PREFIX_0_<n>` as a module.
     trace_file: ?[]const u8 = null,
+    /// Per-trace temporal/liveness checker hook (K5).
+    live_hook: ?TraceLiveHook = null,
 };
 
 pub const SimStats = struct {
@@ -246,7 +258,40 @@ const Sim = struct {
             if (try self.behaviour(traces)) |r| return r;
         }
         assert(traces <= limit);
+        if (try self.check_postconditions()) |r| return r;
         return .{ .status = .ok };
+    }
+
+    fn check_postconditions(self: *Sim) Error!?types.CheckResult {
+        assert(self.env.frozen);
+        const env = self.env;
+        env.ctx.stats.traces = @intCast(@min(self.completed, std.math.maxInt(i64)));
+        env.ctx.stats.generated = @intCast(@min(self.generated, std.math.maxInt(i64)));
+        env.ctx.stats.diameter = self.longest;
+        for (env.postconditions.items) |p| {
+            const ok = env.eval_pred(p, null, null) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                const status: types.CheckStatus = if (env.ctx.assert_failed)
+                    .assertion
+                else
+                    .assumption;
+                const msg = try std.fmt.allocPrint(
+                    self.gpa,
+                    "Evaluating postcondition {s} failed.\n{s}",
+                    .{ env.name_text(p.name), env.error_text() },
+                );
+                return .{ .status = status, .message = msg };
+            };
+            if (!ok) {
+                const msg = try std.fmt.allocPrint(
+                    self.gpa,
+                    "Postcondition {s} is false.",
+                    .{env.name_text(p.name)},
+                );
+                return .{ .status = .assumption, .message = msg };
+            }
+        }
+        return null;
     }
 
     /// One behaviour (number `number`, from 0); a result means it hit an error.
@@ -274,12 +319,120 @@ const Sim = struct {
                 .failed => |r| return r,
             }
         }
+        if (self.opts.live_hook) |hook| {
+            if (try self.check_trace_liveness(hook)) |r| return r;
+        }
         if (self.opts.trace_file) |prefix| {
             if (try self.write_trace(prefix, number)) |r| return r;
         }
         self.completed += 1;
+        self.env.ctx.stats.traces = @intCast(@min(self.completed, std.math.maxInt(i64)));
         self.depth_sum += @min(self.trace_len(), @as(u64, self.opts.max_depth) + 1);
         return null;
+    }
+
+    /// Builds a CSR graph of the current simulated trace (collapsing revisited states into a
+    /// back-edge cycle) and checks temporal properties via `hook` (K5).
+    fn check_trace_liveness(self: *Sim, hook: TraceLiveHook) Error!?types.CheckResult {
+        const len = self.trace_len();
+        assert(len >= 1);
+        var uniq_rows: std.ArrayList(ValueId) = .empty;
+        defer uniq_rows.deinit(self.gpa);
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(self.gpa);
+        var parent: std.ArrayList(u32) = .empty;
+        defer parent.deinit(self.gpa);
+        var level: std.ArrayList(u32) = .empty;
+        defer level.deinit(self.gpa);
+        var in_act: std.ArrayList(i32) = .empty;
+        defer in_act.deinit(self.gpa);
+        var ucount: u32 = 0;
+        var k: u32 = 0;
+        while (k < len) : (k += 1) {
+            const r = self.trace_row(k);
+            var found: ?u32 = null;
+            var j: u32 = 0;
+            while (j < ucount) : (j += 1) {
+                const ur = uniq_rows.items[@as(usize, j) * self.n ..][0..self.n];
+                if (try self.same_row(ur, r)) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found) |id| {
+                try ids.append(self.gpa, id);
+            } else {
+                try uniq_rows.appendSlice(self.gpa, r);
+                try parent.append(self.gpa, if (k == 0) invalid else ids.items[k - 1]);
+                try level.append(self.gpa, k + 1);
+                try in_act.append(self.gpa, self.trace_act.items[k]);
+                try ids.append(self.gpa, ucount);
+                ucount += 1;
+            }
+        }
+        var graph = try self.build_trace_csr(
+            ucount,
+            ids.items,
+            parent.items,
+            level.items,
+            in_act.items,
+        );
+        defer graph.deinit(self.gpa);
+        var res: types.CheckResult = .{ .status = .ok };
+        errdefer res.deinit(self.gpa);
+        if (try hook.check_trace_fn(hook.ctx, &graph, uniq_rows.items, &res)) return res;
+        res.deinit(self.gpa);
+        return null;
+    }
+
+    fn build_trace_csr(
+        self: *Sim,
+        ucount: u32,
+        ids: []const u32,
+        parent: []const u32,
+        level: []const u32,
+        in_act: []const i32,
+    ) Error!types.CsrGraph {
+        assert(ucount >= 1);
+        assert(ids.len >= 1);
+        const offsets = try self.gpa.alloc(u32, @as(usize, ucount) + 1);
+        errdefer self.gpa.free(offsets);
+        @memset(offsets, 0);
+        for (0..ids.len - 1) |i| offsets[ids[i] + 1] += 1;
+        var s: u32 = 0;
+        while (s < ucount) : (s += 1) offsets[s + 1] += offsets[s];
+        const ecount = offsets[ucount];
+        const edges = try self.gpa.alloc(u32, ecount);
+        errdefer self.gpa.free(edges);
+        const edge_acts = try self.gpa.alloc(i32, ecount);
+        errdefer self.gpa.free(edge_acts);
+        const cursor = try self.gpa.dupe(u32, offsets[0..ucount]);
+        defer self.gpa.free(cursor);
+        for (0..ids.len - 1) |i| {
+            const from = ids[i];
+            const pos = cursor[from];
+            cursor[from] += 1;
+            edges[pos] = ids[i + 1];
+            edge_acts[pos] = self.trace_act.items[i + 1];
+        }
+        const inits = try self.gpa.alloc(u32, 1);
+        errdefer self.gpa.free(inits);
+        inits[0] = ids[0];
+        const p_out = try self.gpa.dupe(u32, parent);
+        errdefer self.gpa.free(p_out);
+        const l_out = try self.gpa.dupe(u32, level);
+        errdefer self.gpa.free(l_out);
+        const a_out = try self.gpa.dupe(i32, in_act);
+        return .{
+            .state_count = ucount,
+            .init_indices = inits,
+            .offsets = offsets,
+            .edges = edges,
+            .edge_acts = edge_acts,
+            .parent = p_out,
+            .level = l_out,
+            .in_act = a_out,
+        };
     }
 
     // ---------------------------------------------------------------- initial states
@@ -301,7 +454,9 @@ const Sim = struct {
                 .{at.items},
             );
             defer self.gpa.free(prefix);
-            return try self.eval_failure(error.EvalFailed, prefix, null);
+            var res = try self.eval_failure(error.EvalFailed, prefix, null);
+            if (res.status == .runtime_error) res.status = .assumption;
+            return res;
         }
         const msg = try std.fmt.allocPrint(self.gpa, "Assumption {s} is false.", .{at.items});
         return .{ .status = .assumption, .message = msg };
@@ -554,7 +709,10 @@ const Sim = struct {
         );
         defer self.gpa.free(prefix);
         var res = try self.eval_failure(err, prefix, .{ .row = r, .act = act });
-        if (res.status == .runtime_error) res.eval_code = types.eval_code_invariant;
+        if (res.status == .runtime_error) {
+            res.eval_code = types.eval_code_invariant;
+            res.eval_nested = true;
+        }
         assert(res.status != .ok);
         return res;
     }

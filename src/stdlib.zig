@@ -7,6 +7,7 @@
 //! evaluator to apply one of the operator arguments to some values, or returns the result. The
 //! evaluator drives them from its explicit frame stack, so no call chain ever recurses.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const intern = @import("intern.zig");
@@ -128,6 +129,11 @@ pub const Fn = enum(u16) {
     longest_common_prefix,
     bounded_seq,
     seq_of,
+    replace_all_subseqs,
+    // BagsExt
+    fold_bag,
+    // VectorClocks
+    causal_order,
     // Json
     to_json,
     to_json_array,
@@ -192,6 +198,9 @@ pub const Fn = enum(u16) {
     // Statistics and DyadicRationals
     chi_square,
     dyadic_reduce,
+    // Combinatorics and _Possible
+    choose_binom,
+    possible_counts,
 };
 
 pub const Kind = enum(u8) {
@@ -329,6 +338,9 @@ pub const table = [_]Entry{
     e("LongestCommonPrefix", .longest_common_prefix, 1, 0, .pure),
     e("BoundedSeq", .bounded_seq, 2, 0, .pure),
     e("SeqOf", .seq_of, 2, 0, .pure),
+    e("ReplaceAllSubSeqs", .replace_all_subseqs, 3, 0, .pure),
+    e("FoldBag", .fold_bag, 3, 0b001, .higher_order),
+    e("CausalOrder", .causal_order, 4, 0b1110, .higher_order),
     e("ToJson", .to_json, 1, 0, .pure),
     e("ToJsonArray", .to_json_array, 1, 0, .pure),
     e("ToJsonObject", .to_json_object, 1, 0, .pure),
@@ -383,6 +395,8 @@ pub const table = [_]Entry{
     e("ConnectedComponents", .ugraph_connected_components, 1, 0, .pure),
     e("ChiSquare", .chi_square, 3, 0, .pure),
     e("Reduce", .dyadic_reduce, 1, 0, .pure),
+    e("choose", .choose_binom, 2, 0, .pure),
+    e("_Counts", .possible_counts, 0, 0, .impure),
 };
 
 comptime {
@@ -506,6 +520,72 @@ pub fn is_std_module(name: []const u8) bool {
     return false;
 }
 
+pub const std_mask_naturals: u32 = 1 << 0;
+pub const std_mask_integers: u32 = 1 << 1;
+pub const std_mask_reals: u32 = 1 << 2;
+pub const std_mask_sequences: u32 = 1 << 3;
+pub const std_mask_finitesets: u32 = 1 << 4;
+pub const std_mask_tlc: u32 = 1 << 5;
+pub const std_mask_bags: u32 = 1 << 6;
+pub const std_mask_tlcext: u32 = 1 << 7;
+pub const std_mask_randomization: u32 = 1 << 8;
+pub const std_mask_json: u32 = 1 << 9;
+pub const std_mask_community_only: u32 = 1 << 31;
+
+/// Bitmask of standard modules made visible by `EXTENDS name` (Integers extends Naturals;
+/// Reals extends Integers; TLC/Sequences keep Naturals LOCAL).
+pub fn std_module_mask(name: []const u8) u32 {
+    comptime assert(std_modules.len == 10);
+    assert(name.len <= std.math.maxInt(u32));
+    if (std.mem.eql(u8, name, "Naturals")) return std_mask_naturals;
+    if (std.mem.eql(u8, name, "Integers")) return std_mask_integers | std_mask_naturals;
+    if (std.mem.eql(u8, name, "Reals")) {
+        return std_mask_reals | std_mask_integers | std_mask_naturals;
+    }
+    if (std.mem.eql(u8, name, "Sequences")) return std_mask_sequences;
+    if (std.mem.eql(u8, name, "FiniteSets")) return std_mask_finitesets;
+    if (std.mem.eql(u8, name, "TLC")) return std_mask_tlc;
+    if (std.mem.eql(u8, name, "Bags")) return std_mask_bags;
+    if (std.mem.eql(u8, name, "TLCExt")) return std_mask_tlcext;
+    if (std.mem.eql(u8, name, "Randomization")) return std_mask_randomization;
+    if (std.mem.eql(u8, name, "Json")) return std_mask_json;
+    return 0;
+}
+
+/// Required standard-module bit for builtin table index `bi` (0 = language built-in,
+/// `std_mask_community_only` = must be imported via community module symbol table).
+pub fn builtin_std_mask(bi: u32) u32 {
+    assert(bi < table.len);
+    const id = table[bi].info.id;
+    assert(@intFromEnum(id) < std.enums.values(Fn).len);
+    return switch (id) {
+        .boolean_set, .string_set, .cup, .cap, .set_minus => 0,
+        .nat, .plus, .minus, .times, .lt, .le, .gt, .ge => std_mask_naturals,
+        .div_floor, .mod_op, .pow_op, .dot_dot => std_mask_naturals,
+        .int_set, .uminus => std_mask_integers,
+        .real_set, .div_real, .infinity => std_mask_reals,
+        .seq, .len, .append, .head, .tail, .sub_seq, .select_seq, .concat => std_mask_sequences,
+        .is_finite_set, .cardinality => std_mask_finitesets,
+        .print, .print_t, .assert_op, .java_time, .tlc_get, .tlc_set => std_mask_tlc,
+        .permutations, .sort_seq, .random_element, .any_set, .to_string => std_mask_tlc,
+        .tlc_eval, .colon_gt, .at_at => std_mask_tlc,
+        .empty_bag, .is_a_bag, .bag_to_set, .set_to_bag, .bag_in => std_mask_bags,
+        .bag_plus, .bag_minus, .bag_union, .sq_subseteq, .sub_bag => std_mask_bags,
+        .bag_of_all, .bag_cardinality, .copies_in => std_mask_bags,
+        .assert_eq, .assert_error, .tlc_get_or_default, .tlc_get_and_set => std_mask_tlcext,
+        .tlc_trace, .counter_example, .to_trace, .tlc_model_value => std_mask_tlcext,
+        .tlc_defer, .tlc_noop, .pick_successor, .tlc_cache, .tlc_fp => std_mask_tlcext,
+        .tlc_eval_definition => std_mask_tlcext,
+        .random_subset,
+        .random_set_of_subsets,
+        .test_random_set_of_subsets,
+        => std_mask_randomization,
+        .to_json, .to_json_array, .to_json_object, .json_serialize => std_mask_json,
+        .json_deserialize, .nd_json_serialize, .nd_json_deserialize => std_mask_json,
+        else => std_mask_community_only,
+    };
+}
+
 /// Modules whose bundled (or on-disk) source has definitions that `community.zig` replaces.
 pub fn is_community_module(name: []const u8) bool {
     assert(name.len <= std.math.maxInt(u32));
@@ -522,6 +602,7 @@ pub const Stats = struct {
     generated: i64 = 0,
     queue: i64 = 0,
     diameter: i64 = 0,
+    traces: i64 = 0,
 };
 
 /// What `TLCGet("config")` reports, as TLC v1.8.0's `ModelChecker.createConfig` builds it in
@@ -553,6 +634,10 @@ pub const Ctx = struct {
     assert_failed: bool = false,
     /// set by TLCSet("exit", TRUE)
     stop_requested: bool = false,
+    /// true while eagerly evaluating CONSTANT overrides in setup (rejects TLCGet stats)
+    in_const_setup: bool = false,
+    /// current prime nesting depth (for TLCGet("level")')
+    prime_depth: u32 = 0,
     /// File access for IOUtils/CSV/Json/SVG (null: the process-wide default Io).
     io: ?std.Io = null,
 
@@ -794,6 +879,8 @@ pub fn set_union(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(a != none);
     _ = try set_arg(p, a, "\\cup", 0);
     _ = try set_arg(p, b, "\\cup", 1);
+    if (p.known_size(a) == 0) return b;
+    if (p.known_size(b) == 0) return a;
     if (!reducible(p, a) or !reducible(p, b)) return p.mk_binary_set(.cup, a, b);
     var list: std.ArrayList(ValueId) = .empty;
     defer list.deinit(p.gpa);
@@ -806,7 +893,7 @@ fn reducible(p: *const ValuePool, s: ValueId) bool {
     assert(p.consistent());
     const t = p.tag(s);
     assert(ValuePool.is_set_tag(t));
-    return t == .set_enum or t == .interval;
+    return (t == .set_enum and !p.is_raw_set(s)) or t == .interval;
 }
 
 pub fn set_intersect(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
@@ -814,6 +901,7 @@ pub fn set_intersect(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(a != none);
     _ = try set_arg(p, a, "\\cap", 0);
     _ = try set_arg(p, b, "\\cap", 1);
+    if (p.known_size(a) == 0 or p.known_size(b) == 0) return p.empty_set;
     if (!reducible(p, a) or !reducible(p, b)) return p.mk_binary_set(.cap, a, b);
     return filter_by(p, a, b, true);
 }
@@ -823,6 +911,8 @@ pub fn set_difference(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(a != none);
     _ = try set_arg(p, a, "\\", 0);
     _ = try set_arg(p, b, "\\", 1);
+    if (p.known_size(a) == 0) return p.empty_set;
+    if (p.known_size(b) == 0) return a;
     if (!reducible(p, a) or p.tag(b) == .filter_set) return p.mk_binary_set(.diff, a, b);
     return filter_by(p, a, b, false);
 }
@@ -873,7 +963,7 @@ pub fn subseteq(p: *ValuePool, a0: ValueId, b0: ValueId) Error!ValueId {
     return p.mk_bool(true);
 }
 
-/// UNION S: lazy unless every element is an enumerated set.
+/// UNION S: lazy unless every element is a normalized enumerated set.
 pub fn big_union_parts(p: *ValuePool, parts: []const ValueId) Error!ValueId {
     assert(p.consistent());
     assert(parts.len <= std.math.maxInt(u32));
@@ -884,7 +974,7 @@ pub fn big_union_parts(p: *ValuePool, parts: []const ValueId) Error!ValueId {
             x,
             "",
         );
-        if (p.tag(x) != .set_enum) all_enum = false;
+        if (p.tag(x) != .set_enum or p.is_raw_set(x)) all_enum = false;
     }
     if (parts.len == 1) return parts[0];
     if (!all_enum) return p.mk_union_set(parts);
@@ -900,7 +990,12 @@ pub fn big_union(p: *ValuePool, s: ValueId) Error!ValueId {
     _ = try set_arg(p, s, "UNION", 0);
     var parts: std.ArrayList(ValueId) = .empty;
     defer parts.deinit(p.gpa);
-    try set_elems(p, s, &parts);
+    if (p.is_raw_set(s)) {
+        var k: u32 = 0;
+        while (k < p.get(s).n) : (k += 1) try parts.append(p.gpa, p.kid(s, k));
+    } else {
+        try set_elems(p, s, &parts);
+    }
     return big_union_parts(p, parts.items);
 }
 
@@ -997,24 +1092,129 @@ fn call_modules(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .head => head(p, args[0]),
         .tail => tail(p, args[0]),
         .sub_seq => sub_seq(p, args[0], args[1], args[2]),
-        .is_finite_set => p.mk_bool(p.enumerable(try set_arg(p, args[0], "IsFiniteSet", 0))),
+        .is_finite_set => is_finite_set(p, args[0]),
         .cardinality => cardinality(p, args[0]),
         .print, .print_t, .assert_op, .java_time, .tlc_get, .tlc_set => call_tlc(ctx, id, args),
         .random_element, .assert_eq => call_tlc(ctx, id, args),
         .permutations => permutations(p, args[0]),
         .to_string => to_string(p, args[0]),
-        .tlc_eval => args[0],
+        .tlc_eval => tlc_eval(p, args[0]),
         else => call_bags(ctx, id, args),
     };
+}
+
+fn tlc_eval(p: *ValuePool, v: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(v != none);
+    if (p.is_raw_set(v)) return p.elems(v);
+    if (p.is_set(v) and p.enumerable(v)) return p.elems(v);
+    return v;
+}
+
+/// Decodes WTF-8 bytes (UTF-8 plus unpaired surrogate 3-byte sequences) into UTF-16 code units.
+fn wtf8_to_utf16(gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u16)) Error!void {
+    assert(text.len <= std.math.maxInt(u32));
+    assert(out.items.len == 0);
+    var i: usize = 0;
+    while (i < text.len) {
+        const b0 = text[i];
+        if (b0 < 0x80) {
+            try out.append(gpa, b0);
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0 and i + 1 < text.len) {
+            const cp: u21 = (@as(u21, b0 & 0x1F) << 6) | @as(u21, text[i + 1] & 0x3F);
+            try out.append(gpa, @intCast(cp));
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0 and i + 2 < text.len) {
+            const cp: u21 = (@as(u21, b0 & 0x0F) << 12) |
+                (@as(u21, text[i + 1] & 0x3F) << 6) | @as(u21, text[i + 2] & 0x3F);
+            try out.append(gpa, @intCast(cp));
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0 and i + 3 < text.len) {
+            const cp: u21 = (@as(u21, b0 & 0x07) << 18) |
+                (@as(u21, text[i + 1] & 0x3F) << 12) |
+                (@as(u21, text[i + 2] & 0x3F) << 6) | @as(u21, text[i + 3] & 0x3F);
+            const sub = cp - 0x10000;
+            try out.append(gpa, @intCast(0xD800 + (sub >> 10)));
+            try out.append(gpa, @intCast(0xDC00 + (sub & 0x3FF)));
+            i += 4;
+        } else {
+            try out.append(gpa, b0);
+            i += 1;
+        }
+    }
+}
+
+/// Encodes UTF-16 code units back into WTF-8 bytes (preserving lone surrogates losslessly).
+fn utf16_to_wtf8(gpa: std.mem.Allocator, units: []const u16, out: *std.ArrayList(u8)) Error!void {
+    assert(units.len <= std.math.maxInt(u32));
+    assert(out.items.len == 0);
+    var i: usize = 0;
+    while (i < units.len) {
+        const u = units[i];
+        if (u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and
+            units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF)
+        {
+            const cp: u21 = 0x10000 +
+                (@as(u21, u - 0xD800) << 10) + @as(u21, units[i + 1] - 0xDC00);
+            try out.appendSlice(gpa, &.{
+                @intCast(0xF0 | (cp >> 18)),
+                @intCast(0x80 | ((cp >> 12) & 0x3F)),
+                @intCast(0x80 | ((cp >> 6) & 0x3F)),
+                @intCast(0x80 | (cp & 0x3F)),
+            });
+            i += 2;
+        } else if (u < 0x80) {
+            try out.append(gpa, @intCast(u));
+            i += 1;
+        } else if (u < 0x800) {
+            try out.appendSlice(gpa, &.{
+                @intCast(0xC0 | (u >> 6)),
+                @intCast(0x80 | (u & 0x3F)),
+            });
+            i += 1;
+        } else {
+            try out.appendSlice(gpa, &.{
+                @intCast(0xE0 | (u >> 12)),
+                @intCast(0x80 | ((u >> 6) & 0x3F)),
+                @intCast(0x80 | (u & 0x3F)),
+            });
+            i += 1;
+        }
+    }
+}
+
+fn utf16_len(text: []const u8) u32 {
+    assert(text.len <= std.math.maxInt(u32));
+    var n: u32 = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const b0 = text[i];
+        if (b0 < 0x80) {
+            n += 1;
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0 and i + 1 < text.len) {
+            n += 1;
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0 and i + 2 < text.len) {
+            n += 1;
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0 and i + 3 < text.len) {
+            n += 2;
+            i += 4;
+        } else {
+            n += 1;
+            i += 1;
+        }
+    }
+    assert(n <= text.len);
+    return n;
 }
 
 fn len(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
     assert(s != none);
-    if (p.tag(s) == .str_v) {
-        const n = std.unicode.utf8CountCodepoints(p.text_of(s)) catch p.text_of(s).len;
-        return p.mk_int(@intCast(n));
-    }
+    if (p.tag(s) == .str_v) return p.mk_int(utf16_len(p.text_of(s)));
     const n = try seq_arg(p, s, "Len", 0);
     return p.mk_int(n);
 }
@@ -1040,6 +1240,18 @@ fn head(p: *ValuePool, s: ValueId) Error!ValueId {
 
 fn tail(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
+    if (p.tag(s) == .str_v) {
+        var units: std.ArrayList(u16) = .empty;
+        defer units.deinit(p.gpa);
+        try wtf8_to_utf16(p.gpa, p.text_of(s), &units);
+        if (units.items.len == 0) {
+            return p.fail("Attempted to apply Tail to the empty sequence.", .{});
+        }
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(p.gpa);
+        try utf16_to_wtf8(p.gpa, units.items[1..], &buf);
+        return p.mk_str_text(buf.items);
+    }
     const n = try seq_arg(p, s, "Tail", 0);
     if (n == 0) return p.fail("Attempted to apply Tail to the empty sequence.", .{});
     var out: std.ArrayList(ValueId) = .empty;
@@ -1055,13 +1267,17 @@ fn sub_seq(p: *ValuePool, s: ValueId, mv: ValueId, nv: ValueId) Error!ValueId {
     const m = try int_arg(p, mv, "SubSeq", 1);
     const n = try int_arg(p, nv, "SubSeq", 2);
     if (p.tag(s) == .str_v) {
-        const text = p.text_of(s);
-        const lo: usize = @intCast(std.math.clamp(m - 1, 0, @as(i64, @intCast(text.len))));
-        const hi: usize = @intCast(std.math.clamp(n, 0, @as(i64, @intCast(text.len))));
+        if (m > n) return p.mk_str_text("");
+        var units: std.ArrayList(u16) = .empty;
+        defer units.deinit(p.gpa);
+        try wtf8_to_utf16(p.gpa, p.text_of(s), &units);
+        const ulen: i64 = @intCast(units.items.len);
+        const lo: usize = @intCast(std.math.clamp(m - 1, 0, ulen));
+        const hi: usize = @intCast(std.math.clamp(n, 0, ulen));
         if (lo >= hi) return p.mk_str_text("");
         var copy: std.ArrayList(u8) = .empty;
         defer copy.deinit(p.gpa);
-        try copy.appendSlice(p.gpa, text[lo..hi]);
+        try utf16_to_wtf8(p.gpa, units.items[lo..hi], &copy);
         return p.mk_str_text(copy.items);
     }
     const len_s = try seq_arg(p, s, "SubSeq", 0);
@@ -1114,15 +1330,43 @@ fn known_empty(p: *const ValuePool, s: ValueId) bool {
     };
 }
 
+fn is_finite_set(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const v = try set_arg(p, s, "IsFiniteSet", 0);
+    const fin = p.enumerable(v) or empty_product(p, v) or (try p.finite_size(v)) != null;
+    assert(v != none);
+    return p.mk_bool(fin);
+}
+
+fn k_subset_card_overflow(p: *ValuePool, s: ValueId) Error {
+    const x = p.get(s);
+    assert(x.tag == .k_subset);
+    const n = p.known_size(x.a);
+    assert(n >= 0);
+    return p.fail(
+        "Attempted to apply the operator overridden by the Java method\n" ++
+            "public static tlc2.value.impl.IntValue " ++
+            "tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\n" ++
+            "but it produced the following error:\nk={d} and n={d}",
+        .{ x.b, n },
+    );
+}
+
 fn cardinality(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
     _ = try set_arg(p, s, "Cardinality", 0);
     if (!p.enumerable(s)) {
         if (empty_product(p, s)) return p.mk_int(0);
+        if (try p.finite_size(s)) |ks| {
+            if (ks <= value.tlc_int_max) return p.mk_int(ks);
+            if (p.tag(s) == .k_subset) return k_subset_card_overflow(p, s);
+            return p.fail_value("Overflow when computing the number of elements in:\n", s, "");
+        }
         return p.fail_value("Attempted to compute the cardinality of the infinite set ", s, "");
     }
     const n = try p.set_size(s);
     if (n > value.tlc_int_max) {
+        if (p.tag(s) == .k_subset) return k_subset_card_overflow(p, s);
         return p.fail_value("Overflow when computing the number of elements in:\n", s, "");
     }
     assert(n >= 0);
@@ -1131,6 +1375,7 @@ fn cardinality(p: *ValuePool, s: ValueId) Error!ValueId {
 
 fn to_string(p: *ValuePool, v: ValueId) Error!ValueId {
     assert(p.consistent());
+    if (p.is_raw_set(v)) _ = try p.elems(v);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(p.gpa);
     try p.format_value(v, &buf);
@@ -1219,6 +1464,8 @@ fn call_tlc(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
 
 fn log_values(ctx: *Ctx, a: ValueId, b: ValueId) Error!void {
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    if (ctx.pool.is_raw_set(a)) _ = try ctx.pool.elems(a);
+    if (b != none and ctx.pool.is_raw_set(b)) _ = try ctx.pool.elems(b);
     const start = ctx.print_log.items.len;
     try ctx.pool.format_value(a, &ctx.print_log);
     if (b != none) {
@@ -1227,7 +1474,15 @@ fn log_values(ctx: *Ctx, a: ValueId, b: ValueId) Error!void {
     }
     try ctx.print_log.append(ctx.gpa, '\n');
     assert(ctx.print_log.items.len > start);
-    if (ctx.echo) std.debug.print("{s}", .{ctx.print_log.items[start..]});
+    if (comptime builtin.os.tag != .freestanding and !builtin.cpu.arch.isWasm()) {
+        if (ctx.echo) {
+            const io = ctx.io orelse std.Io.Threaded.global_single_threaded.io();
+            var wbuf: [1024]u8 = undefined;
+            var out = std.Io.File.stdout().writer(io, &wbuf);
+            out.interface.writeAll(ctx.print_log.items[start..]) catch {};
+            out.interface.flush() catch {};
+        }
+    }
 }
 
 fn assert_builtin(ctx: *Ctx, c: ValueId, msg: ValueId) Error!ValueId {
@@ -1259,17 +1514,14 @@ fn tlc_get(ctx: *Ctx, key: ValueId) Error!ValueId {
     const p = ctx.pool;
     if (p.tag(key) == .str_v) {
         const k = p.text_of(key);
-        const st = ctx.stats;
-        if (std.mem.eql(u8, k, "level")) return p.mk_int(st.level);
-        if (std.mem.eql(u8, k, "distinct")) return p.mk_int(st.distinct);
-        if (std.mem.eql(u8, k, "generated")) return p.mk_int(st.generated);
-        if (std.mem.eql(u8, k, "queue")) return p.mk_int(st.queue);
-        if (std.mem.eql(u8, k, "diameter")) return p.mk_int(st.diameter);
-        if (std.mem.eql(u8, k, "duration")) return p.mk_int(0);
+        if (std.mem.eql(u8, k, "all")) return tlc_get_all(ctx, false);
+        if (std.mem.eql(u8, k, "all:named")) return tlc_get_all(ctx, true);
         if (std.mem.eql(u8, k, "config")) return tlc_config(ctx);
-        // TLC answers `-Dkey` with `System.getProperty(key, "-Dkey")`. No JVM property is ever
-        // set here, so the answer is always the default: the argument itself.
         if (std.mem.startsWith(u8, k, "-D")) return key;
+        if (is_tlc_stat_key(k)) {
+            if (ctx.in_const_setup) return p.fail_value("TLCGet(", key, ") was undefined.");
+            return tlc_get_stat(ctx, k);
+        }
         if (!std.mem.startsWith(u8, k, "s:")) return p.fail_value(
             "TLCGet(",
             key,
@@ -1278,6 +1530,70 @@ fn tlc_get(ctx: *Ctx, key: ValueId) Error!ValueId {
     } else _ = try int_arg(p, key, "TLCGet", 0);
     if (try register_index(ctx, key)) |i| return ctx.reg_vals.items[i];
     return p.fail_value("TLCGet(", key, ") was undefined.");
+}
+
+fn is_tlc_stat_key(k: []const u8) bool {
+    assert(k.len <= std.math.maxInt(u32));
+    const keys = [_][]const u8{
+        "level", "distinct", "generated", "queue", "diameter", "duration", "stats",
+    };
+    comptime assert(keys.len == 7);
+    for (keys) |x| {
+        if (std.mem.eql(u8, k, x)) return true;
+    }
+    return false;
+}
+
+fn tlc_get_stat(ctx: *Ctx, k: []const u8) Error!ValueId {
+    assert(is_tlc_stat_key(k));
+    const p = ctx.pool;
+    const st = ctx.stats;
+    assert(p.consistent());
+    if (std.mem.eql(u8, k, "level")) {
+        return p.mk_int(st.level + @as(i64, @intCast(ctx.prime_depth)));
+    }
+    if (std.mem.eql(u8, k, "distinct")) return p.mk_int(st.distinct);
+    if (std.mem.eql(u8, k, "generated")) return p.mk_int(st.generated);
+    if (std.mem.eql(u8, k, "queue")) return p.mk_int(st.queue);
+    if (std.mem.eql(u8, k, "diameter")) return p.mk_int(st.diameter);
+    if (std.mem.eql(u8, k, "duration")) return p.mk_int(0);
+    return tlc_stats_record(p, st);
+}
+
+fn tlc_stats_record(p: *ValuePool, st: Stats) Error!ValueId {
+    assert(p.consistent());
+    const names = [_][]const u8{ "generated", "distinct", "queue", "diameter", "traces" };
+    const vals = [names.len]ValueId{
+        try p.mk_int(st.generated),
+        try p.mk_int(st.distinct),
+        try p.mk_int(st.queue),
+        try p.mk_int(st.diameter),
+        try p.mk_int(st.traces),
+    };
+    var ids: [names.len]StrId = undefined;
+    for (names, &ids) |name, *id| id.* = p.str_of(try p.mk_str_text(name));
+    const rec = try p.mk_record(&ids, &vals);
+    assert(p.fcn_len(rec) == names.len);
+    return rec;
+}
+
+/// `TLCGet("all")` (integer registers) or `TLCGet("all:named")` (`"s:*"` string registers),
+/// each mapped to a 1-tuple `<<val>>` for worker 1.
+fn tlc_get_all(ctx: *Ctx, named: bool) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    for (ctx.reg_keys.items, ctx.reg_vals.items) |k, v| {
+        const match = if (named) p.tag(k) == .str_v else p.tag(k) == .int_v;
+        if (!match) continue;
+        try keys.append(p.gpa, k);
+        try vals.append(p.gpa, try p.mk_tuple(&.{v}));
+    }
+    assert(keys.items.len == vals.items.len);
+    return p.mk_fcn_pairs(keys.items, vals.items);
 }
 
 fn tlc_config(ctx: *Ctx) Error!ValueId {
@@ -1315,7 +1631,7 @@ fn tlc_set(ctx: *Ctx, key: ValueId, v: ValueId) Error!ValueId {
         }
         if (!std.mem.startsWith(u8, k, "s:")) return p.mk_bool(true);
     } else _ = try int_arg(p, key, "TLCSet", 0);
-    const kept = try p.promote(v);
+    const kept = try p.promote_keep_lazy(v);
     if (try register_index(ctx, key)) |i| {
         ctx.reg_vals.items[i] = kept;
     } else {
@@ -1329,12 +1645,12 @@ fn tlc_set(ctx: *Ctx, key: ValueId, v: ValueId) Error!ValueId {
 fn random_element(ctx: *Ctx, s: ValueId) Error!ValueId {
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
     const p = ctx.pool;
-    const c = try p.elems(try set_arg(p, s, "RandomElement", 0));
-    const n = p.elem_count(c);
+    const set = try set_arg(p, s, "RandomElement", 0);
+    const n = try p.set_size(set);
     if (n == 0) return p.fail("Attempted to apply RandomElement to the empty set.", .{});
-    const k: u32 = @intCast(ctx.random() % n);
-    assert(k < n);
-    return p.elem_at(c, k);
+    assert(n > 0);
+    if (n == std.math.maxInt(i64)) return p.lazy_sample(set, &ctx.rng);
+    return p.lazy_index_at(set, ctx.random() % @as(u64, @intCast(n)));
 }
 
 // ==================================================================== Bags
@@ -1367,7 +1683,11 @@ fn mk_bag(p: *ValuePool, keys: []const ValueId, counts: []const i64) Error!Value
     outer: for (keys, counts) |k, c| {
         for (ks.items, 0..) |x, i| {
             if (try p.value_eq(x, k)) {
-                cs.items[i] += c;
+                const sum = cs.items[i] + c;
+                if (sum > value.tlc_int_max) {
+                    return p.fail("Overflow when computing {d}+{d}", .{ cs.items[i], c });
+                }
+                cs.items[i] = sum;
                 continue :outer;
             }
         }
@@ -1549,11 +1869,12 @@ fn bag_cardinality(p: *ValuePool, b: ValueId) Error!ValueId {
     var total: i64 = 0;
     var k: u32 = 0;
     while (k < p.fcn_len(b)) : (k += 1) {
-        total += bag_count(p, p.fcn_val_at(b, k));
-        if (total > value.tlc_int_max) return p.fail(
-            "Overflow when computing BagCardinality.",
-            .{},
-        );
+        const add = bag_count(p, p.fcn_val_at(b, k));
+        const next = total + add;
+        if (next > value.tlc_int_max) {
+            return p.fail("Overflow when computing {d}+{d}", .{ total, add });
+        }
+        total = next;
     }
     assert(total >= value.tlc_int_min);
     return p.mk_int(total);
@@ -1594,6 +1915,7 @@ fn call_ext(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .longest_common_prefix => longest_common_prefix(p, args[0]),
         .bounded_seq => bounded_seq(p, args[0], args[1], "BoundedSeq"),
         .seq_of => bounded_seq(p, args[0], args[1], "SeqOf"),
+        .replace_all_subseqs => replace_all_subseqs(p, args[0], args[1], args[2]),
         .to_json, .to_json_array, .to_json_object => to_json(p, args[0], id),
         .bit_and, .bit_or, .bit_xor, .shift_r => bitwise(p, id, args[0], args[1]),
         .bit_not => bit_not(p, args[0]),
@@ -1633,7 +1955,7 @@ pub fn to_json(p: *ValuePool, v: ValueId, id: Fn) Error!ValueId {
     defer out.deinit(p.gpa);
     var jobs: std.ArrayList(JsonJob) = .empty;
     defer jobs.deinit(p.gpa);
-    if (id == .to_json_object and t == .tuple) {
+    if (id == .to_json_object and t == .tuple and !p.is_fcn_tuple(v)) {
         try json_push_fcn(p, &jobs, v, true);
     } else {
         try jobs.append(p.gpa, .{ .kind = .value, .v = v });
@@ -1845,16 +2167,7 @@ fn k_subset(p: *ValuePool, kv: ValueId, s: ValueId) Error!ValueId {
     const count = value.binomial(n, @intCast(k));
     const too_many = count > 4_000_000 or value.sat_mul(count, k) > 4_000_000;
     if (too_many) return p.mk_k_subset(@intCast(k), s);
-    const all = try p.elems(try p.mk_subset(s));
-    var out: std.ArrayList(ValueId) = .empty;
-    defer out.deinit(p.gpa);
-    var j: u32 = 0;
-    while (j < p.elem_count(all)) : (j += 1) {
-        const x = p.elem_at(all, j);
-        if (p.elem_count(x) == k) try out.append(p.gpa, x);
-    }
-    assert(out.items.len == count);
-    return p.mk_set_sorted(.scratch, out.items);
+    return p.mk_k_subset_enum(c, @intCast(k));
 }
 
 fn range(p: *ValuePool, f: ValueId) Error!ValueId {
@@ -1869,6 +2182,18 @@ fn range(p: *ValuePool, f: ValueId) Error!ValueId {
 
 fn is_injective(p: *ValuePool, f: ValueId) Error!ValueId {
     assert(p.consistent());
+    if (p.tag(f) == .rec_set) {
+        const n = p.get(f).n;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            var j = i + 1;
+            while (j < n) : (j += 1) {
+                if (try p.value_eq(p.kid(f, n + i), p.kid(f, n + j))) return p.mk_bool(false);
+            }
+        }
+        assert(i == n);
+        return p.mk_bool(true);
+    }
     if (!p.is_fcn_like(f)) return one_arg_err(p, "IsInjective", "function", f);
     const n = p.fcn_len(f);
     var i: u32 = 0;
@@ -1914,6 +2239,16 @@ fn restrict(p: *ValuePool, f: ValueId, s: ValueId) Error!ValueId {
 
 fn reverse(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
+    if (p.tag(s) == .str_v) {
+        var units: std.ArrayList(u16) = .empty;
+        defer units.deinit(p.gpa);
+        try wtf8_to_utf16(p.gpa, p.text_of(s), &units);
+        std.mem.reverse(u16, units.items);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(p.gpa);
+        try utf16_to_wtf8(p.gpa, units.items, &buf);
+        return p.mk_str_text(buf.items);
+    }
     const n = try seq_arg(p, s, "Reverse", 0);
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
@@ -1926,11 +2261,13 @@ fn reverse(p: *ValuePool, s: ValueId) Error!ValueId {
 fn front(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
     if (p.tag(s) == .str_v) {
-        const t = p.text_of(s);
-        if (t.len == 0) return s;
+        var units: std.ArrayList(u16) = .empty;
+        defer units.deinit(p.gpa);
+        try wtf8_to_utf16(p.gpa, p.text_of(s), &units);
+        if (units.items.len == 0) return s;
         var copy: std.ArrayList(u8) = .empty;
         defer copy.deinit(p.gpa);
-        try copy.appendSlice(p.gpa, t[0 .. t.len - 1]);
+        try utf16_to_wtf8(p.gpa, units.items[0 .. units.items.len - 1], &copy);
         return p.mk_str_text(copy.items);
     }
     const n = try seq_arg(p, s, "Front", 0);
@@ -1952,8 +2289,12 @@ fn last(p: *ValuePool, s: ValueId) Error!ValueId {
 fn is_prefix(p: *ValuePool, a: ValueId, b: ValueId, suffix: bool) Error!ValueId {
     assert(p.consistent());
     const op: []const u8 = if (suffix) "IsSuffix" else "IsPrefix";
-    if (!suffix and p.tag(a) == .str_v and p.tag(b) == .str_v) {
-        return p.mk_bool(std.mem.startsWith(u8, p.text_of(b), p.text_of(a)));
+    if (p.tag(a) == .str_v and p.tag(b) == .str_v) {
+        const hit = if (suffix)
+            std.mem.endsWith(u8, p.text_of(b), p.text_of(a))
+        else
+            std.mem.startsWith(u8, p.text_of(b), p.text_of(a));
+        return p.mk_bool(hit);
     }
     const n = try seq_arg(p, a, op, 0);
     const m = try seq_arg(p, b, op, 1);
@@ -1965,6 +2306,92 @@ fn is_prefix(p: *ValuePool, a: ValueId, b: ValueId, suffix: bool) Error!ValueId 
     }
     assert(off + n <= m);
     return p.mk_bool(true);
+}
+
+/// `SequencesExt!ReplaceAllSubSeqs(r, s, t)` on both strings and sequences.
+fn replace_all_subseqs(p: *ValuePool, r: ValueId, s: ValueId, t: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(r != none and s != none and t != none);
+    if (p.tag(r) == .str_v and p.tag(s) == .str_v and p.tag(t) == .str_v) {
+        return replace_all_strings(p, r, s, t);
+    }
+    const rn = try seq_arg(p, r, "ReplaceAllSubSeqs", 0);
+    const sn = try seq_arg(p, s, "ReplaceAllSubSeqs", 1);
+    const tn = try seq_arg(p, t, "ReplaceAllSubSeqs", 2);
+    if (try p.value_eq(s, t)) return r;
+    if (try p.value_eq(r, s)) return t;
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    if (sn == 0) {
+        var i: u32 = 0;
+        while (i < tn) : (i += 1) {
+            try tuple_slice(p, r, 0, rn, &out);
+            try out.append(p.gpa, p.kid(t, i));
+        }
+        return tuple_of(p, out.items);
+    }
+    var i: u32 = 0;
+    while (i < tn) {
+        if (i + sn <= tn and try tuple_match_at(p, t, i, s, sn)) {
+            try tuple_slice(p, r, 0, rn, &out);
+            i += sn;
+        } else {
+            try out.append(p.gpa, p.kid(t, i));
+            i += 1;
+        }
+    }
+    return tuple_of(p, out.items);
+}
+
+fn tuple_match_at(p: *ValuePool, t: ValueId, off: u32, s: ValueId, sn: u32) Error!bool {
+    assert(off + sn <= p.fcn_len(t));
+    assert(sn <= p.fcn_len(s));
+    var k: u32 = 0;
+    while (k < sn) : (k += 1) {
+        if (!try p.value_eq(p.kid(t, off + k), p.kid(s, k))) return false;
+    }
+    return true;
+}
+
+fn replace_all_strings(p: *ValuePool, r: ValueId, s: ValueId, t: ValueId) Error!ValueId {
+    assert(p.tag(r) == .str_v and p.tag(s) == .str_v and p.tag(t) == .str_v);
+    if (try p.value_eq(s, t)) return r;
+    if (try p.value_eq(r, s)) return t;
+    var ru: std.ArrayList(u16) = .empty;
+    defer ru.deinit(p.gpa);
+    var su: std.ArrayList(u16) = .empty;
+    defer su.deinit(p.gpa);
+    var tu: std.ArrayList(u16) = .empty;
+    defer tu.deinit(p.gpa);
+    try wtf8_to_utf16(p.gpa, p.text_of(r), &ru);
+    try wtf8_to_utf16(p.gpa, p.text_of(s), &su);
+    try wtf8_to_utf16(p.gpa, p.text_of(t), &tu);
+    var out_u: std.ArrayList(u16) = .empty;
+    defer out_u.deinit(p.gpa);
+    if (su.items.len == 0) {
+        for (tu.items) |ch| {
+            try out_u.appendSlice(p.gpa, ru.items);
+            try out_u.append(p.gpa, ch);
+        }
+    } else {
+        var i: usize = 0;
+        while (i < tu.items.len) {
+            if (i + su.items.len <= tu.items.len and
+                std.mem.eql(u16, tu.items[i .. i + su.items.len], su.items))
+            {
+                try out_u.appendSlice(p.gpa, ru.items);
+                i += su.items.len;
+            } else {
+                try out_u.append(p.gpa, tu.items[i]);
+                i += 1;
+            }
+        }
+    }
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(p.gpa);
+    try utf16_to_wtf8(p.gpa, out_u.items, &bytes);
+    assert(out_u.items.len <= std.math.maxInt(u32));
+    return p.mk_str_text(bytes.items);
 }
 
 /// `LongestCommonPrefix(S)` as TLC's override (`tlc2.overrides.SequencesExt`) computes it: the
@@ -2240,6 +2667,8 @@ pub fn ho_step(ctx: *Ctx, st: *HoState, args: []const ValueId, last_v: ValueId) 
         .sort_seq, .set_to_sort_seq => ho_sort(p, st),
         .fold_set, .fold_function, .fold_seq, .fold_left, .fold_right => ho_fold(p, st, args),
         .fold_function_on_set => ho_fold(p, st, args),
+        .fold_bag => ho_fold_bag(p, st),
+        .causal_order => ho_causal_order(p, st),
         .map_then_fold_set => ho_map_then_fold(p, st, args),
         else => p.fail("Internal error: {s} is not a higher-order builtin.", .{@tagName(st.id)}),
     };
@@ -2250,8 +2679,7 @@ fn ho_begin(p: *ValuePool, st: *HoState, args: []const ValueId) Error!void {
     assert(st.results.items.len == 0);
     switch (st.id) {
         .select_seq, .select_in_seq, .select_last_in_seq, .sort_seq => {
-            const name = @tagName(st.id);
-            _ = try seq_arg(p, args[0], name, 0);
+            _ = try seq_arg(p, args[0], @tagName(st.id), 0);
             st.items = args[0];
         },
         .quantify, .set_to_sort_seq => st.items = try p.elems(
@@ -2265,13 +2693,50 @@ fn ho_begin(p: *ValuePool, st: *HoState, args: []const ValueId) Error!void {
             try bag_arg(p, args[1], "BagOfAll");
             st.items = args[1];
         },
-        .fold_set, .fold_function_on_set => {
-            const pos: u32 = if (st.id == .fold_set) 2 else 3;
-            st.items = try p.elems(try set_arg(p, args[pos], @tagName(st.id), pos));
+        .causal_order => {
+            _ = try seq_arg(p, args[0], "CausalOrder", 0);
+            st.items = args[0];
+        },
+        else => try ho_begin_fold(p, st, args),
+    }
+    st.n = item_count(p, st.items);
+    assert(st.items != none);
+}
+
+fn ho_begin_fold(p: *ValuePool, st: *HoState, args: []const ValueId) Error!void {
+    assert(st.results.items.len == 0);
+    assert(args.len >= 3);
+    switch (st.id) {
+        .fold_set => {
+            st.items = try p.elems(try set_arg(p, args[2], "FoldSet", 2));
             st.acc = args[1];
         },
-        .fold_function, .fold_seq, .fold_left => {
-            if (!p.is_fcn_like(args[2])) return arg_err(p, 2, @tagName(st.id), "function", args[2]);
+        .fold_function_on_set => {
+            if (!p.is_fcn_like(args[2])) {
+                return arg_err(p, 2, "FoldFunctionOnSet", "function", args[2]);
+            }
+            st.items = try p.elems(try set_arg(p, args[3], "FoldFunctionOnSet", 3));
+            st.acc = args[1];
+        },
+        .fold_function, .fold_seq => {
+            if (!p.is_fcn_like(args[2])) {
+                return arg_err(p, 2, "FoldFunction", "function", args[2]);
+            }
+            st.items = args[2];
+            st.acc = args[1];
+        },
+        .fold_left => {
+            _ = try seq_arg(p, args[2], "FoldLeft", 2);
+            st.items = args[2];
+            st.acc = args[1];
+        },
+        .fold_bag => {
+            if (!p.is_fcn_like(args[2])) return arg_err(p, 2, "FoldBag", "bag", args[2]);
+            var k: u32 = 0;
+            while (k < p.fcn_len(args[2])) : (k += 1) {
+                const v = p.fcn_val_at(args[2], k);
+                if (p.tag(v) != .int_v or p.int_of(v) < 0) return fold_bag_count_err(p, v, args[2]);
+            }
             st.items = args[2];
             st.acc = args[1];
         },
@@ -2281,13 +2746,19 @@ fn ho_begin(p: *ValuePool, st: *HoState, args: []const ValueId) Error!void {
             st.acc = args[2];
         },
         .map_then_fold_set => {
-            st.items = try p.elems(try set_arg(p, args[4], "MapThenFoldSet", 4));
+            if (!p.is_set(args[4])) {
+                p.msg_reset();
+                try p.msg_text("Attempted to check if the non-enumerable value\n");
+                try p.msg_val(args[4]);
+                try p.msg_text("\nis element of\nSUBSET ");
+                try p.msg_val(args[4]);
+                return error.EvalFailed;
+            }
+            st.items = try p.elems(args[4]);
             st.acc = args[1];
         },
         else => unreachable,
     }
-    st.n = item_count(p, st.items);
-    assert(st.items != none);
 }
 
 fn item_count(p: *const ValuePool, items: ValueId) u32 {
@@ -2444,6 +2915,86 @@ fn ho_fold(p: *ValuePool, st: *HoState, args: []const ValueId) Error!HoStep {
         ),
         else => ho_call2(0, item_at(p, st.items, k), st.acc),
     };
+}
+
+fn ho_fold_bag(p: *ValuePool, st: *HoState) Error!HoStep {
+    assert(p.consistent());
+    assert(st.items != none);
+    if (st.results.items.len > 0) {
+        st.acc = st.results.items[st.results.items.len - 1];
+        st.results.clearRetainingCapacity();
+    }
+    while (st.count == 0) {
+        if (st.k >= st.n) return .{ .done = st.acc };
+        st.count = p.int_of(p.fcn_val_at(st.items, st.k));
+        st.k += 1;
+    }
+    st.count -= 1;
+    const elem = try p.fcn_dom_at(st.items, st.k - 1);
+    return ho_call2(0, st.acc, elem);
+}
+
+fn fold_bag_count_err(p: *ValuePool, v: ValueId, bag: ValueId) Error {
+    assert(v != none and bag != none);
+    p.msg_reset();
+    try p.msg_text("Applying FoldBag to the following value,\nwhich is not an element of Nat:\n");
+    try p.msg_val(v);
+    try p.msg_text(" (in: ");
+    if (p.is_fcn_like(bag) and p.fcn_len(bag) == 1) {
+        try p.msg_val(try p.fcn_dom_at(bag, 0));
+        try p.msg_text(":>");
+        try p.msg_val(p.fcn_val_at(bag, 0));
+    } else {
+        try p.msg_val(bag);
+    }
+    try p.msg_text(")");
+    assert(p.error_text().len > 0);
+    return error.EvalFailed;
+}
+
+/// `VectorClocks!CausalOrder(log, clock(_), node(_), domain(_))`: evaluates `clock` on each log
+/// entry and sorts entries in O(N log N) by vector-clock sum (strictly monotone for `<`).
+fn ho_causal_order(p: *ValuePool, st: *HoState) Error!HoStep {
+    assert(p.consistent());
+    assert(st.items != none);
+    const k: u32 = @intCast(st.results.items.len);
+    if (k < st.n) return ho_call1(1, p.kid(st.items, k));
+    return .{ .done = try causal_order_sort(p, st.items, st.results.items) };
+}
+
+const VcRank = struct { sum: i128, idx: u32 };
+
+fn vc_rank_lt(_: void, a: VcRank, b: VcRank) bool {
+    return if (a.sum != b.sum) a.sum < b.sum else a.idx < b.idx;
+}
+
+fn vc_sum(p: *const ValuePool, clk: ValueId) i128 {
+    assert(clk != none);
+    assert(p.consistent());
+    if (!p.is_fcn_like(clk)) return 0;
+    var sum: i128 = 0;
+    var k: u32 = 0;
+    while (k < p.fcn_len(clk)) : (k += 1) {
+        const v = p.fcn_val_at(clk, k);
+        if (p.tag(v) == .int_v) sum += p.int_of(v);
+    }
+    return sum;
+}
+
+fn causal_order_sort(p: *ValuePool, log: ValueId, clocks: []const ValueId) Error!ValueId {
+    const n: u32 = @intCast(clocks.len);
+    assert(p.fcn_len(log) == n);
+    if (n <= 1) return log;
+    const ranks = try p.gpa.alloc(VcRank, n);
+    defer p.gpa.free(ranks);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) ranks[i] = .{ .sum = vc_sum(p, clocks[i]), .idx = i };
+    std.mem.sort(VcRank, ranks, {}, vc_rank_lt);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    for (ranks) |r| try out.append(p.gpa, p.kid(log, r.idx));
+    assert(out.items.len == n);
+    return tuple_of(p, out.items);
 }
 
 /// MapThenFoldSet(op, base, f, choose, S): pick elements with `choose` until S is used up, then

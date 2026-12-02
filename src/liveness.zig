@@ -956,6 +956,15 @@ pub const Normalized = struct {
         return @intCast(self.groups.items.len);
     }
 
+    /// Whether the negated temporal formula simplified to FALSE (tautology -> TLC exit 77).
+    pub fn is_tautology(self: *const Normalized, pool: *const TempExprPool) bool {
+        assert(self.groups.items.len <= self.pems.items.len);
+        if (self.root == invalid_id or self.groups.items.len != 0) return false;
+        const n = pool.node(self.root);
+        assert(n.level <= level_temporal);
+        return n.kind == .bool_const and n.a == 0;
+    }
+
     pub fn range_lits(self: *const Normalized, r: Range) []const TempId {
         assert(r.start + r.len <= self.lits.items.len);
         assert(r.len < invalid_id);
@@ -1385,6 +1394,7 @@ pub const GraphEvaluator = struct {
         src_idx: u32,
         dst_idx: u32,
         act_id: i32,
+        edge_csr: u32,
         atom_id: u32,
     ) EvalError!bool,
     enabled_angle_fn: *const fn (
@@ -1404,12 +1414,13 @@ pub const GraphEvaluator = struct {
         src: u32,
         dst: u32,
         act_id: i32,
+        edge_csr: u32,
         atom_id: u32,
     ) EvalError!bool {
         assert(src < invalid_id);
         assert(dst < invalid_id);
         if (act_id < 0) assert(src == dst);
-        return self.action_atom_fn(self.ctx, src, dst, act_id, atom_id);
+        return self.action_atom_fn(self.ctx, src, dst, act_id, edge_csr, atom_id);
     }
 
     pub fn enabled_angle(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
@@ -1426,11 +1437,13 @@ pub const LiveGraph = struct {
     edge_start: []u32,
     edge_to: []u32,
     edge_act: []i32,
+    edge_csr: []u32,
 
     pub fn build(gpa: std.mem.Allocator, csr: *const types.CsrGraph) Error!LiveGraph {
         csr.validate();
         const n = csr.state_count;
         assert(n < invalid_id);
+        const keep_parallel = csr.sym_succ_rows.len > 0;
         const mark = try gpa.alloc(u32, n);
         defer gpa.free(mark);
         @memset(mark, invalid_id);
@@ -1440,8 +1453,11 @@ pub const LiveGraph = struct {
         errdefer to.deinit(gpa);
         var act: std.ArrayList(i32) = .empty;
         errdefer act.deinit(gpa);
+        var csr_ids: std.ArrayList(u32) = .empty;
+        errdefer csr_ids.deinit(gpa);
         try to.ensureTotalCapacity(gpa, csr.edges.len + n);
         try act.ensureTotalCapacity(gpa, csr.edges.len + n);
+        try csr_ids.ensureTotalCapacity(gpa, csr.edges.len + n);
         var s: u32 = 0;
         while (s < n) : (s += 1) {
             edge_start[s] = @intCast(to.items.len);
@@ -1449,24 +1465,29 @@ pub const LiveGraph = struct {
             while (e < csr.offsets[s + 1]) : (e += 1) {
                 const t = csr.edges[e];
                 assert(t < n);
-                if (mark[t] == s) continue;
+                if (!keep_parallel and mark[t] == s) continue;
                 mark[t] = s;
                 to.appendAssumeCapacity(t);
                 act.appendAssumeCapacity(csr.edge_acts[e]);
+                csr_ids.appendAssumeCapacity(e);
             }
-            if (mark[s] != s) {
+            if (keep_parallel or mark[s] != s) {
                 to.appendAssumeCapacity(s);
                 act.appendAssumeCapacity(-1);
+                csr_ids.appendAssumeCapacity(invalid_id);
             }
         }
         edge_start[n] = @intCast(to.items.len);
         const edge_to = try to.toOwnedSlice(gpa);
         errdefer gpa.free(edge_to);
+        const edge_act = try act.toOwnedSlice(gpa);
+        errdefer gpa.free(edge_act);
         return .{
             .state_count = n,
             .edge_start = edge_start,
             .edge_to = edge_to,
-            .edge_act = try act.toOwnedSlice(gpa),
+            .edge_act = edge_act,
+            .edge_csr = try csr_ids.toOwnedSlice(gpa),
         };
     }
 
@@ -1476,6 +1497,7 @@ pub const LiveGraph = struct {
         gpa.free(self.edge_start);
         gpa.free(self.edge_to);
         gpa.free(self.edge_act);
+        gpa.free(self.edge_csr);
         self.* = undefined;
     }
 
@@ -1651,7 +1673,8 @@ const Checker = struct {
         if (hit != 0) return hit == 2;
         const dst = self.live.edge_to[edge];
         const act = self.live.edge_act[edge];
-        const value = try self.evaluator.action_atom(state, dst, act, info.ext_id);
+        const csr_e = self.live.edge_csr[edge];
+        const value = try self.evaluator.action_atom(state, dst, act, csr_e, info.ext_id);
         cache.items[edge] = if (value) 2 else 1;
         return value;
     }
@@ -2307,6 +2330,402 @@ const Search = struct {
     }
 };
 
+// ---- on-the-fly pure-safety temporal monitor (K13) ----
+
+/// Whether `neg_simp` (negated property in simplified NNF) is a pure co-safety formula:
+/// no `[]` operator and no action-level atom anywhere (so any violation has a finite witness
+/// reaching a tableau particle with `next.len == 0`).
+fn is_safety_neg(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) Error!bool {
+    assert(root < pool.nodes.items.len);
+    const rn = pool.node(root);
+    if (rn.kind == .bool_const) return rn.a == 1;
+    var stack: std.ArrayList(TempId) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, root);
+    var steps: u32 = 0;
+    while (stack.pop()) |x| : (steps += 1) {
+        if (steps >= steps_max) return error.StepLimitExceeded;
+        const n = pool.node(x);
+        switch (n.kind) {
+            .always => return false,
+            .atom => if (n.level == level_action) return false,
+            .not_op, .eventually => try stack.append(gpa, n.a),
+            .and_op, .or_op => try stack.appendSlice(gpa, pool.kids_of(x)),
+            .bool_const => {},
+        }
+    }
+    assert(stack.items.len == 0);
+    return true;
+}
+
+/// If `prop` is a pure-safety temporal property, returns the particle tableau for `~prop`;
+/// otherwise returns `null` (so `prop` stays in full liveness checking).
+pub fn build_safety_tableau(
+    gpa: std.mem.Allocator,
+    pool: *TempExprPool,
+    prop: TempId,
+) Error!?Tableau {
+    assert(prop < pool.nodes.items.len);
+    const neg = try pool.negate(gpa, prop);
+    var rw = Rewriter.init(gpa, pool);
+    defer rw.deinit();
+    const nnf = try rw.run(.pos, neg);
+    if (!try is_safety_neg(gpa, pool, nnf)) return null;
+    const simp = try rw.run(.simp, nnf);
+    if (!try is_safety_neg(gpa, pool, simp)) return null;
+    const tab = try build_tableau(gpa, pool, simp);
+    assert(tab.form_ids.items.len > 0);
+    return tab;
+}
+
+pub const SafetyEval = struct {
+    ctx: *const anyopaque,
+    eval_atom_fn: *const fn (ctx: *const anyopaque, state_id: u32, atom_id: u32) EvalError!bool,
+
+    pub fn eval_atom(self: SafetyEval, state_id: u32, atom_id: u32) EvalError!bool {
+        assert(atom_id < invalid_id);
+        assert(@intFromPtr(self.ctx) != 0);
+        return self.eval_atom_fn(self.ctx, state_id, atom_id);
+    }
+};
+
+pub const SafetyHit = struct {
+    prop_idx: u32,
+    states: []u32,
+    actions: []i32,
+
+    pub fn deinit(self: *SafetyHit, gpa: std.mem.Allocator) void {
+        assert(self.states.len == self.actions.len);
+        assert(self.states.len > 0);
+        gpa.free(self.states);
+        gpa.free(self.actions);
+        self.* = undefined;
+    }
+};
+
+const PartNode = struct { part: u32, next: u32 };
+const EdgeNode = struct { to: u32, act: i32, next: u32 };
+const ParentLink = struct { prev_state: u32, prev_part: u32, act: i32 };
+const PairItem = struct { state: u32, part: u32 };
+
+/// Tracks one pure-safety temporal property's `(state, particle)` reachability on the fly.
+pub const SafetyTracker = struct {
+    prop_idx: u32,
+    tab: Tableau,
+    state_parts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    part_nodes: std.ArrayList(PartNode) = .empty,
+    parents: std.AutoHashMapUnmanaged(u64, ParentLink) = .empty,
+    work: std.ArrayList(PairItem) = .empty,
+
+    pub fn deinit(self: *SafetyTracker, gpa: std.mem.Allocator) void {
+        assert(self.part_nodes.items.len >= self.state_parts.count());
+        assert(self.parents.count() <= self.part_nodes.items.len);
+        self.tab.deinit(gpa);
+        self.state_parts.deinit(gpa);
+        self.part_nodes.deinit(gpa);
+        self.parents.deinit(gpa);
+        self.work.deinit(gpa);
+    }
+
+    fn pair_key(state: u32, part: u32) u64 {
+        assert(state != invalid_id);
+        assert(part != invalid_id);
+        return (@as(u64, state) << 32) | part;
+    }
+
+    fn record_pair(
+        self: *SafetyTracker,
+        gpa: std.mem.Allocator,
+        state: u32,
+        part: u32,
+        link: ParentLink,
+    ) Error!bool {
+        assert(state != invalid_id);
+        const key = pair_key(state, part);
+        if (self.parents.contains(key)) return false;
+        try self.parents.put(gpa, key, link);
+        const head = self.state_parts.get(state) orelse invalid_id;
+        const idx: u32 = @intCast(self.part_nodes.items.len);
+        try self.part_nodes.append(gpa, .{ .part = part, .next = head });
+        try self.state_parts.put(gpa, state, idx);
+        return true;
+    }
+
+    fn reconstruct(
+        self: *const SafetyTracker,
+        gpa: std.mem.Allocator,
+        src_state: u32,
+        src_part: u32,
+        end_state: u32,
+        end_act: i32,
+    ) Error!SafetyHit {
+        assert(end_act >= -1);
+        var states: std.ArrayList(u32) = .empty;
+        errdefer states.deinit(gpa);
+        var actions: std.ArrayList(i32) = .empty;
+        errdefer actions.deinit(gpa);
+        try states.append(gpa, end_state);
+        try actions.append(gpa, end_act);
+        var cur_s = src_state;
+        var cur_p = src_part;
+        var guard: u32 = 0;
+        while (cur_s != invalid_id) : (guard += 1) {
+            if (guard >= steps_max) return error.StepLimitExceeded;
+            const link = self.parents.get(pair_key(cur_s, cur_p)).?;
+            try states.append(gpa, cur_s);
+            try actions.append(gpa, link.act);
+            cur_s = link.prev_state;
+            cur_p = link.prev_part;
+        }
+        std.mem.reverse(u32, states.items);
+        std.mem.reverse(i32, actions.items);
+        assert(states.items.len == actions.items.len);
+        const acts_owned = try actions.toOwnedSlice(gpa);
+        errdefer gpa.free(acts_owned);
+        return .{
+            .prop_idx = self.prop_idx,
+            .states = try states.toOwnedSlice(gpa),
+            .actions = acts_owned,
+        };
+    }
+};
+
+/// On-the-fly monitor for all pure-safety temporal properties during BFS.
+pub const SafetyMonitor = struct {
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    trackers: std.ArrayList(SafetyTracker) = .empty,
+    edge_head: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    edge_nodes: std.ArrayList(EdgeNode) = .empty,
+    atom_cache: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    eval_stack: std.ArrayList(EvalFrame) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, pool: *const TempExprPool) SafetyMonitor {
+        assert(pool.nodes.items.len < invalid_id);
+        assert(pool.atoms.items.len < invalid_id);
+        return .{ .gpa = gpa, .pool = pool };
+    }
+
+    pub fn deinit(self: *SafetyMonitor) void {
+        assert(self.edge_nodes.items.len >= self.edge_head.count());
+        assert(self.eval_stack.items.len == 0);
+        for (self.trackers.items) |*tr| tr.deinit(self.gpa);
+        self.trackers.deinit(self.gpa);
+        self.edge_head.deinit(self.gpa);
+        self.edge_nodes.deinit(self.gpa);
+        self.atom_cache.deinit(self.gpa);
+        self.eval_stack.deinit(self.gpa);
+    }
+
+    pub fn add_tracker(self: *SafetyMonitor, prop_idx: u32, tab: Tableau) Error!void {
+        assert(tab.form_ids.items.len > 0);
+        assert(prop_idx < invalid_id);
+        try self.trackers.append(self.gpa, .{ .prop_idx = prop_idx, .tab = tab });
+    }
+
+    pub fn on_init(
+        self: *SafetyMonitor,
+        state_id: u32,
+        ev: SafetyEval,
+    ) Error!?SafetyHit {
+        assert(self.trackers.items.len > 0);
+        assert(self.eval_stack.items.len == 0);
+        for (self.trackers.items) |*tr| {
+            for (tr.tab.init.items) |p| {
+                if (!try self.particle_holds(&tr.tab, p, state_id, ev)) continue;
+                if (tr.tab.particles.items[p].next.len == 0) {
+                    return try tr.reconstruct(self.gpa, invalid_id, invalid_id, state_id, -1);
+                }
+                if (state_id != invalid_id) {
+                    _ = try tr.record_pair(self.gpa, state_id, p, .{
+                        .prev_state = invalid_id,
+                        .prev_part = invalid_id,
+                        .act = -1,
+                    });
+                }
+            }
+        }
+        return null;
+    }
+
+    pub fn on_step(
+        self: *SafetyMonitor,
+        src_id: u32,
+        dst_id: u32,
+        act: i32,
+        ev: SafetyEval,
+    ) Error!?SafetyHit {
+        assert(src_id != invalid_id);
+        assert(self.trackers.items.len > 0);
+        if (dst_id != invalid_id) {
+            const head = self.edge_head.get(src_id) orelse invalid_id;
+            const idx: u32 = @intCast(self.edge_nodes.items.len);
+            try self.edge_nodes.append(self.gpa, .{ .to = dst_id, .act = act, .next = head });
+            try self.edge_head.put(self.gpa, src_id, idx);
+        }
+        for (self.trackers.items) |*tr| {
+            if (try self.step_tracker(tr, src_id, dst_id, act, ev)) |hit| return hit;
+        }
+        return null;
+    }
+
+    fn step_tracker(
+        self: *SafetyMonitor,
+        tr: *SafetyTracker,
+        src_id: u32,
+        dst_id: u32,
+        act: i32,
+        ev: SafetyEval,
+    ) Error!?SafetyHit {
+        assert(src_id != invalid_id);
+        assert(tr.work.items.len == 0);
+        var node = tr.state_parts.get(src_id) orelse invalid_id;
+        while (node != invalid_id) {
+            const p = tr.part_nodes.items[node].part;
+            node = tr.part_nodes.items[node].next;
+            if (try self.try_transition(tr, src_id, p, dst_id, act, ev)) |hit| {
+                tr.work.clearRetainingCapacity();
+                return hit;
+            }
+        }
+        var steps: u32 = 0;
+        while (tr.work.pop()) |item| : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            var en = self.edge_head.get(item.state) orelse invalid_id;
+            while (en != invalid_id) {
+                const edge = self.edge_nodes.items[en];
+                en = edge.next;
+                if (try self.try_transition(
+                    tr,
+                    item.state,
+                    item.part,
+                    edge.to,
+                    edge.act,
+                    ev,
+                )) |hit| {
+                    tr.work.clearRetainingCapacity();
+                    return hit;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn try_transition(
+        self: *SafetyMonitor,
+        tr: *SafetyTracker,
+        src_id: u32,
+        p: u32,
+        dst_id: u32,
+        act: i32,
+        ev: SafetyEval,
+    ) Error!?SafetyHit {
+        assert(src_id != invalid_id);
+        assert(p < tr.tab.particles.items.len);
+        for (tr.tab.succ_of(p)) |q| {
+            if (dst_id != invalid_id and tr.parents.contains(SafetyTracker.pair_key(dst_id, q))) {
+                continue;
+            }
+            if (!try self.particle_holds(&tr.tab, q, dst_id, ev)) continue;
+            if (tr.tab.particles.items[q].next.len == 0) {
+                return try tr.reconstruct(self.gpa, src_id, p, dst_id, act);
+            }
+            if (dst_id != invalid_id) {
+                if (try tr.record_pair(self.gpa, dst_id, q, .{
+                    .prev_state = src_id,
+                    .prev_part = p,
+                    .act = act,
+                })) {
+                    try tr.work.append(self.gpa, .{ .state = dst_id, .part = q });
+                }
+            }
+        }
+        return null;
+    }
+
+    fn particle_holds(
+        self: *SafetyMonitor,
+        tab: *const Tableau,
+        p: u32,
+        state_id: u32,
+        ev: SafetyEval,
+    ) Error!bool {
+        assert(p < tab.particles.items.len);
+        assert(self.eval_stack.items.len == 0);
+        for (tab.preds_of(p)) |pred| {
+            if (!try self.eval_pred(pred, state_id, ev)) return false;
+        }
+        return true;
+    }
+
+    fn eval_pred(
+        self: *SafetyMonitor,
+        root: TempId,
+        state_id: u32,
+        ev: SafetyEval,
+    ) Error!bool {
+        assert(self.pool.level(root) <= level_state);
+        self.eval_stack.clearRetainingCapacity();
+        try self.eval_stack.append(self.gpa, .{ .node = root, .next_kid = 0 });
+        var last = false;
+        var steps: u32 = 0;
+        while (self.eval_stack.items.len > 0) : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            const top = &self.eval_stack.items[self.eval_stack.items.len - 1];
+            const n = self.pool.node(top.node);
+            switch (n.kind) {
+                .bool_const => {
+                    last = n.a == 1;
+                    _ = self.eval_stack.pop();
+                },
+                .atom => {
+                    last = try self.eval_state_atom(n.a, state_id, ev);
+                    _ = self.eval_stack.pop();
+                },
+                .not_op => if (top.next_kid == 0) {
+                    top.next_kid = 1;
+                    try self.eval_stack.append(self.gpa, .{ .node = n.a, .next_kid = 0 });
+                } else {
+                    last = !last;
+                    _ = self.eval_stack.pop();
+                },
+                .and_op, .or_op => {
+                    assert(n.kids_len >= 2);
+                    const is_and = n.kind == .and_op;
+                    if ((top.next_kid > 0 and last != is_and) or top.next_kid == n.kids_len) {
+                        _ = self.eval_stack.pop();
+                    } else {
+                        const kid = self.pool.kids.items[n.kids_start + top.next_kid];
+                        top.next_kid += 1;
+                        try self.eval_stack.append(self.gpa, .{ .node = kid, .next_kid = 0 });
+                    }
+                },
+                .always, .eventually => unreachable,
+            }
+        }
+        return last;
+    }
+
+    fn eval_state_atom(
+        self: *SafetyMonitor,
+        atom_index: u32,
+        state_id: u32,
+        ev: SafetyEval,
+    ) Error!bool {
+        assert(atom_index < self.pool.atoms.items.len);
+        const info = self.pool.atoms.items[atom_index];
+        assert(info.kind != .action_pred);
+        if (state_id != invalid_id) {
+            const key = (@as(u64, state_id) << 32) | atom_index;
+            if (self.atom_cache.get(key)) |cached| return cached;
+            const v = try ev.eval_atom(state_id, info.ext_id);
+            try self.atom_cache.put(self.gpa, key, v);
+            return v;
+        }
+        return ev.eval_atom(state_id, info.ext_id);
+    }
+};
+
 // ---- tests ----
 
 const testing = std.testing;
@@ -2397,6 +2816,7 @@ const TestModel = struct {
         src: u32,
         dst: u32,
         act_id: i32,
+        _: u32,
         atom_id: u32,
     ) EvalError!bool {
         const self: *const TestModel = @ptrCast(@alignCast(ctx));

@@ -334,19 +334,28 @@ fn load_file(
     assert(spec_path.len > 0);
     assert(m.root == invalid);
     var loaded: module_loader.Loaded = undefined;
-    module_loader.load(gpa, io, &m.strings, &m.store, spec_path, &loaded) catch |err| {
+    var diag: module_loader.LoadDiagnostic = .{};
+    defer diag.deinit(gpa);
+    module_loader.load_diag(gpa, io, &m.strings, &m.store, spec_path, &loaded, &diag) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        const mod_label = diag.module_name orelse spec_path;
         if (err == error.FileNotFound) return try failure(
             gpa,
             .parse_error,
-            "Cannot find source file for module {s} (or a module it uses).",
-            .{spec_path},
+            "Cannot find source file for module {s}.",
+            .{mod_label},
+        );
+        if (diag.line > 0) return try failure(
+            gpa,
+            .parse_error,
+            "Could not load module {s} at line {d}, column {d}: {s}.",
+            .{ mod_label, diag.line, diag.column, @errorName(err) },
         );
         return try failure(
             gpa,
             .parse_error,
             "Could not load module {s}: {s}.",
-            .{ spec_path, @errorName(err) },
+            .{ mod_label, @errorName(err) },
         );
     };
     defer loaded.deinit(gpa);
@@ -442,6 +451,14 @@ fn setup_failure(
 ) OomError!types.CheckResult {
     assert(text.len < std.math.maxInt(u32));
     assert(err != error.OutOfMemory or text.len == 0);
+    if (err == error.ConfigFailed and
+        std.mem.startsWith(u8, text, "The invariant ") and
+        std.mem.indexOf(u8, text, " is not a state predicate ") != null)
+    {
+        var r = try failure(gpa, .runtime_error, "{s}", .{text});
+        r.eval_code = types.eval_code_invariant;
+        return r;
+    }
     const status: types.CheckStatus, const fallback: []const u8 = switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseFailed => .{ .parse_error, "Semantic analysis of the modules failed." },
@@ -463,10 +480,14 @@ fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) Oo
     } else null;
     if (try init_env(gpa, io, m, rng_init)) |r| return .{ .result = r };
     set_tlc_config(&m.env, opts);
+    if (comptime @import("builtin").os.tag != .freestanding) {
+        const secs = std.Io.Timestamp.now(io, .real).toSeconds();
+        if (secs > 0) m.env.ctx.java_time = secs;
+    }
     if (m.cfg.spec_name == invalid and m.cfg.init_name == invalid) {
         return .{ .result = try constant_only(gpa, m) };
     }
-    if (opts.simulate) return run_simulate(gpa, io, &m.env, opts);
+    if (opts.simulate) return run_simulate(gpa, io, m, opts);
     var check = opts;
     check.record_graph = m.env.live_props.items.len > 0 or opts.dump_path != null;
     if (opts.dump_path != null and check.tier_mode == .auto) check.tier_mode = .force_general;
@@ -491,12 +512,12 @@ fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) Oo
 fn run_simulate(
     gpa: Allocator,
     io: std.Io,
-    env: *eval.ModelEnv,
+    m: *Model,
     opts: types.CheckOptions,
 ) OomError!Outcome {
     assert(opts.simulate);
-    assert(env.frozen);
-    const sim_opts: simulate.SimOptions = .{
+    assert(m.env.frozen);
+    var sim_opts: simulate.SimOptions = .{
         .seed = opts.sim_seed,
         .aril = opts.sim_aril,
         .max_depth = opts.sim_depth,
@@ -505,13 +526,57 @@ fn run_simulate(
         .stats = opts.sim_stats,
         .trace_file = opts.sim_file,
     };
-    var out = try simulate.run_general(gpa, io, env, sim_opts);
+    const run: Run = .{
+        .gpa = gpa,
+        .io = io,
+        .env = &m.env,
+        .enabled = &m.enabled,
+        .opts = opts,
+    };
+    var low: Lowered = undefined;
+    var has_low = false;
+    defer if (has_low) low.deinit(gpa);
+    var sim_ctx: SimLiveCtx = undefined;
+    if (m.env.live_props.items.len > 0) {
+        var pre: types.CheckResult = .{ .status = .ok };
+        if (!try low.init_in_place(run, &pre, false)) {
+            pre.simulated = true;
+            return .{ .result = pre };
+        }
+        has_low = true;
+        if (low.is_tautology()) {
+            try set_failure(gpa, &pre, .tautology, "The temporal property is a tautology.", .{});
+            pre.simulated = true;
+            return .{ .result = pre };
+        }
+        sim_ctx = .{ .run = run, .low = &low };
+        sim_opts.live_hook = .{ .ctx = &sim_ctx, .check_trace_fn = SimLiveCtx.check_trace };
+    }
+    var out = try simulate.run_general(gpa, io, &m.env, sim_opts);
     out.result.simulated = true;
     out.result.sim_traces = out.stats.traces_completed;
     out.result.sim_avg_depth = out.stats.avg_depth;
     out.result.sim_seed = out.stats.seed_used;
     return .{ .result = out.result };
 }
+
+const SimLiveCtx = struct {
+    run: Run,
+    low: *const Lowered,
+
+    fn check_trace(
+        raw: *anyopaque,
+        graph: *const types.CsrGraph,
+        rows: []const ValueId,
+        result: *types.CheckResult,
+    ) simulate.Error!bool {
+        const self: *SimLiveCtx = @ptrCast(@alignCast(raw));
+        assert(result.status == .ok);
+        assert(rows.len == @as(usize, self.run.env.var_count()) * graph.state_count);
+        try check_rows(self.run, self.low, graph, rows, result);
+        return result.status != .ok;
+    }
+};
 
 /// What `TLCGet("config")` reports: deadlock checking (off by `CHECK_DEADLOCK FALSE` or the
 /// command line), the worker count, and an explicit `-seed`.
@@ -520,18 +585,19 @@ fn set_tlc_config(env: *eval.ModelEnv, opts: types.CheckOptions) void {
     assert(opts.workers >= 1);
     env.ctx.config.deadlock = opts.check_deadlock and env.check_deadlock;
     env.ctx.config.workers = opts.workers;
+    env.ctx.echo = opts.echo_prints;
     if (opts.sim_seed_set) env.ctx.config.seed = @bitCast(opts.sim_seed);
 }
 
 /// A configuration with neither INIT nor SPECIFICATION. For a model without variables, NEXT,
-/// invariants or properties TLC v1.8.0 only checks the assumptions and reports 0 states (it does
-/// not evaluate a POSTCONDITION then); anything else is a configuration error.
+/// invariants, action constraints, or properties TLC checks the assumptions and postconditions.
 fn constant_only(gpa: Allocator, m: *Model) OomError!types.CheckResult {
     assert(m.env_ready);
     assert(m.cfg.spec_name == invalid and m.cfg.init_name == invalid);
     const cfg = &m.cfg;
     const trivial = m.env.var_count() == 0 and cfg.next_name == invalid and
-        cfg.invariants.items.len == 0 and cfg.properties.items.len == 0;
+        cfg.invariants.items.len == 0 and cfg.properties.items.len == 0 and
+        cfg.action_constraints.items.len == 0;
     if (!trivial) return failure(
         gpa,
         .config_error,
@@ -539,8 +605,28 @@ fn constant_only(gpa: Allocator, m: *Model) OomError!types.CheckResult {
         .{},
     );
     if (try assumption_failure(gpa, &m.env)) |r| return r;
+    if (try postcondition_failure(gpa, &m.env)) |r| return r;
     assert(m.env.init_preds.items.len == 0);
     return .{ .status = .ok, .generated = 0, .distinct = 0, .depth = 0 };
+}
+
+fn postcondition_failure(gpa: Allocator, env: *eval.ModelEnv) OomError!?types.CheckResult {
+    assert(env.frozen);
+    assert(env.frames.items.len == 0);
+    for (env.postconditions.items) |p| {
+        const ok = env.eval_pred(p, null, null) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const st: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .assumption;
+            return try failure(gpa, st, "Evaluating postcondition {s} failed.\n{s}", .{
+                env.name_text(p.name),
+                env.error_text(),
+            });
+        };
+        if (!ok) return try failure(gpa, .assumption, "Postcondition {s} is false.", .{
+            env.name_text(p.name),
+        });
+    }
+    return null;
 }
 
 /// The result for the first false (exit 10) or failing ASSUME, or null when all of them hold.
@@ -549,7 +635,7 @@ fn assumption_failure(gpa: Allocator, env: *eval.ModelEnv) OomError!?types.Check
     assert(env.frames.items.len == 0);
     const got = env.check_assumptions() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return try failure(gpa, .runtime_error, "Evaluating the assumptions failed.\n{s}", .{
+        return try failure(gpa, .assumption, "Evaluating the assumptions failed.\n{s}", .{
             env.error_text(),
         });
     };
@@ -558,7 +644,7 @@ fn assumption_failure(gpa: Allocator, env: *eval.ModelEnv) OomError!?types.Check
     defer at.deinit(gpa);
     env.loc_text(fa.node, &at) catch return error.OutOfMemory;
     if (!fa.errored) return try failure(gpa, .assumption, "Assumption {s} is false.", .{at.items});
-    const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .runtime_error;
+    const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .assumption;
     return try failure(gpa, status, "Evaluating assumption {s} failed.\n{s}", .{
         at.items,
         env.error_text(),
@@ -597,19 +683,46 @@ const Run = struct {
         }
     }
 
-    /// The general tier: safety search, optional state-graph dump, then liveness.
+    /// The general tier: pre-BFS temporal lowering, safety search (+ on-the-fly monitors &
+    /// periodic liveness), optional state-graph dump, final liveness, and postconditions.
     fn general(run: Run) OomError!types.CheckResult {
         assert(run.env.frozen);
         assert(run.opts.workers >= 1);
+        var low: Lowered = undefined;
+        var has_low = false;
+        defer if (has_low) low.deinit(run.gpa);
+        if (run.env.live_props.items.len > 0) {
+            var pre: types.CheckResult = .{ .status = .ok };
+            if (!try low.init_in_place(run, &pre, true)) return pre;
+            has_low = true;
+            if (low.is_tautology()) {
+                try set_failure(
+                    run.gpa,
+                    &pre,
+                    .tautology,
+                    "The temporal property is a tautology.",
+                    .{},
+                );
+                return pre;
+            }
+        }
         var graph = types.CsrGraph.init_empty();
         defer graph.deinit(run.gpa);
         var rows: std.ArrayList(ValueId) = .empty;
         defer rows.deinit(run.gpa);
-        var r = try run.general_search(&graph, &rows);
+        var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = &low };
+        const hooks: ?general_bfs.TemporalHooks = if (has_low) hooks_ctx.hooks() else null;
+        var r = try run.general_search_ext(&graph, &rows, hooks);
         errdefer r.deinit(run.gpa);
         if (run.opts.dump_path) |path| try run.write_dump(path, &graph, rows.items, &r);
+        if (r.status == .ok and has_low and low.norm.branch_count() > 0) {
+            try check_rows(run, &low, &graph, rows.items, &r);
+        }
         if (r.status == .ok and run.env.live_props.items.len > 0) {
-            try run.general_live(&graph, rows.items, &r);
+            if (try postcondition_failure(run.gpa, run.env)) |pf| {
+                r.deinit(run.gpa);
+                return pf;
+            }
         }
         return r;
     }
@@ -679,11 +792,27 @@ const Run = struct {
         graph: *types.CsrGraph,
         rows: *std.ArrayList(ValueId),
     ) OomError!types.CheckResult {
+        return run.general_search_ext(graph, rows, null);
+    }
+
+    fn general_search_ext(
+        run: Run,
+        graph: *types.CsrGraph,
+        rows: *std.ArrayList(ValueId),
+        hooks: ?general_bfs.TemporalHooks,
+    ) OomError!types.CheckResult {
         assert(graph.state_count == 0);
         assert(rows.items.len == 0);
         const want: ?*types.CsrGraph = if (run.opts.record_graph) graph else null;
         const want_rows: ?*std.ArrayList(ValueId) = if (run.opts.record_graph) rows else null;
-        return general_bfs.run_general_bfs_with_rows(run.gpa, run.env, run.opts, want, want_rows);
+        return general_bfs.run_general_bfs_ext(
+            run.gpa,
+            run.env,
+            run.opts,
+            want,
+            want_rows,
+            hooks,
+        );
     }
 
     fn general_live(
@@ -694,13 +823,6 @@ const Run = struct {
     ) OomError!void {
         assert(r.status == .ok);
         assert(graph.state_count == r.distinct);
-        if (run.env.symmetry != null) return set_failure(
-            run.gpa,
-            r,
-            .runtime_error,
-            "Checking temporal properties together with SYMMETRY is not supported.",
-            .{},
-        );
         try check_live(run, graph, rows, r);
     }
 
@@ -754,6 +876,24 @@ const BitpackTier = if (has_bitpack) struct {
     fn run(r: Run) OomError!?types.CheckResult {
         assert(r.env.frozen);
         assert(r.opts.workers >= 1);
+        var low: Lowered = undefined;
+        var has_low = false;
+        defer if (has_low) low.deinit(r.gpa);
+        if (r.env.live_props.items.len > 0) {
+            var pre: types.CheckResult = .{ .status = .ok };
+            if (!try low.init_in_place(r, &pre, true)) return pre;
+            has_low = true;
+            if (low.is_tautology()) {
+                try set_failure(
+                    r.gpa,
+                    &pre,
+                    .tautology,
+                    "The temporal property is a tautology.",
+                    .{},
+                );
+                return pre;
+            }
+        }
         var result: types.CheckResult = undefined;
         var packed_graph: PackedGraphData = undefined;
         const want: ?*PackedGraphData = if (r.opts.record_graph) &packed_graph else null;
@@ -769,22 +909,32 @@ const BitpackTier = if (has_bitpack) struct {
         if (want == null) return result;
         defer packed_graph.deinit(r.gpa);
         errdefer result.deinit(r.gpa);
-        if (result.status == .ok) try packed_live(r, &packed_graph, &result);
+        if (result.status == .ok and has_low) try packed_live(r, &packed_graph, &low, &result);
         return result;
     }
 
     fn packed_live(
         r: Run,
         pg: *const PackedGraphData,
+        low: *Lowered,
         result: *types.CheckResult,
     ) OomError!void {
         assert(result.status == .ok);
         assert(pg.graph.state_count == result.distinct);
-        var low: Lowered = undefined;
-        if (!try low.init_in_place(r, result)) return;
-        defer low.deinit(r.gpa);
+        if (low.safety_mon != null) {
+            var rows: std.ArrayList(ValueId) = .empty;
+            defer rows.deinit(r.gpa);
+            const all = try r.gpa.alloc(u32, pg.graph.state_count);
+            defer r.gpa.free(all);
+            for (all, 0..) |*s, k| s.* = @intCast(k);
+            if (!try decode_rows(r, pg, all, &rows, result)) return;
+            try check_safety_graph(r, low, &pg.graph, rows.items, result);
+            if (result.status != .ok or low.norm.branch_count() == 0) return;
+            try check_rows(r, low, &pg.graph, rows.items, result);
+            return;
+        }
         if (PackedLive.available) {
-            if (try PackedLive.check(r, pg, &low, result)) return;
+            if (try PackedLive.check(r, pg, low, result)) return;
         }
         var rows: std.ArrayList(ValueId) = .empty;
         defer rows.deinit(r.gpa);
@@ -792,7 +942,7 @@ const BitpackTier = if (has_bitpack) struct {
         defer r.gpa.free(all);
         for (all, 0..) |*s, k| s.* = @intCast(k);
         if (!try decode_rows(r, pg, all, &rows, result)) return;
-        try check_rows(r, &low, &pg.graph, rows.items, result);
+        try check_rows(r, low, &pg.graph, rows.items, result);
     }
 
     /// Decodes the packed `states` into permanent rows (`rows[k]` is `states[k]`); false (with
@@ -984,6 +1134,7 @@ const BitpackTier = if (has_bitpack) struct {
             src: u32,
             dst: u32,
             act_id: i32,
+            _: u32,
             atom_id: u32,
         ) liveness.EvalError!bool {
             const self: *const PackedLive = @ptrCast(@alignCast(ctx));
@@ -1228,6 +1379,7 @@ const Lowerer = struct {
             .op => |o| return self.enter_op(item, o.kind, self.args_of(o.args)),
             .ident, .apply => return self.enter_name(item),
             .if_expr, .case_expr, .let_in, .quant => return self.enter_compound(item),
+            .label => |lb| return self.push_item(lb.body, item.env),
             .temporal_quant => return self.unsupported(item.node, "temporal quantifier"),
             else => return self.enter_atom(item),
         }
@@ -1278,8 +1430,16 @@ const Lowerer = struct {
         const env = item.env;
         switch (self.node(item.node)) {
             .if_expr => |i| {
-                const yes = try self.const_bool(i.cond, env);
-                return self.push_item(if (yes) i.then_br else i.else_br, env);
+                const clvl = try self.level(i.cond, env);
+                if (clvl == liveness.level_constant) {
+                    const yes = try self.const_bool(i.cond, env);
+                    return self.push_item(if (yes) i.then_br else i.else_br, env);
+                }
+                if (clvl == liveness.level_state) {
+                    return self.descend(item, &.{ i.cond, i.then_br, i.else_br });
+                }
+                const why = "an action/temporal IF condition around a temporal formula";
+                return self.unsupported(i.cond, why);
             },
             .case_expr => return self.unsupported(item.node, "CASE around a temporal formula"),
             .let_in => |l| {
@@ -1549,6 +1709,7 @@ const Lowerer = struct {
         const count: usize = switch (self.node(item.node)) {
             .op => |o| o.args.len,
             .quant => item.count,
+            .if_expr => 3,
             else => unreachable,
         };
         assert(self.results.items.len >= count);
@@ -1557,6 +1718,12 @@ const Lowerer = struct {
         const t: TempId = switch (self.node(item.node)) {
             .op => |o| try self.combine_op(o.kind, kids),
             .quant => |q| try self.pool.junction(self.gpa, q.is_forall, kids),
+            .if_expr => blk: {
+                const yes_br = try self.pool.conj2(self.gpa, kids[0], kids[1]);
+                const neg_c = try self.pool.negate(self.gpa, kids[0]);
+                const no_br = try self.pool.conj2(self.gpa, neg_c, kids[2]);
+                break :blk try self.pool.disj2(self.gpa, yes_br, no_br);
+            },
             else => unreachable,
         };
         self.results.shrinkRetainingCapacity(start);
@@ -1584,180 +1751,13 @@ const Lowerer = struct {
 
     // ---------------------------------------------------------------- static levels
 
-    /// TLA+ level of the expression at `root` in `env` (0 constant .. 3 temporal); `ENABLED e`
-    /// is a state formula whatever `e` is. Definitions and parameters are resolved in the
-    /// environment they are used in (LET, instances, bound arguments).
+    /// Unified scoped level analysis via `ModelEnv.node_level_in_env` (K11).
     fn level(self: *Lowerer, root: NodeId, env: u32) LowerError!u8 {
         assert(root != invalid);
         assert(env != invalid);
-        self.walk.clearRetainingCapacity();
-        try self.walk.append(self.gpa, .{ .node = root, .env = env });
-        var lvl: u8 = 0;
-        var steps: u32 = 0;
-        while (self.walk.pop()) |w| : (steps += 1) {
-            if (steps >= walk_steps_max) return self.unsupported(root, "formula too large");
-            lvl = @max(lvl, try self.level_here(w));
-        }
+        const lvl = self.env.node_level_in_env(root, env) catch |e| return self.eval_failed(e);
         assert(lvl <= liveness.level_temporal);
         return lvl;
-    }
-
-    fn level_here(self: *Lowerer, w: Walk) LowerError!u8 {
-        assert(w.node < self.env.store.nodes.items.len);
-        assert(w.env < self.env.cells.items.len);
-        switch (self.node(w.node)) {
-            .op => |o| {
-                if (o.kind == .enabled) return liveness.level_state;
-                try self.push_nodes(self.args_of(o.args), w.env);
-                return switch (o.kind) {
-                    .prime, .unchanged, .box_act, .angle_act, .cdot => liveness.level_action,
-                    .always, .eventually, .leads_to, .wf, .sf, .guarantee => 3,
-                    else => liveness.level_constant,
-                };
-            },
-            .ident => |i| return self.name_level(w.env, i.name, i.module_alias),
-            .apply => |a| {
-                try self.push_nodes(self.args_of(a.args), w.env);
-                return self.name_level(w.env, a.op_name, a.module_alias);
-            },
-            .temporal_quant => |t| {
-                try self.push_walk(t.body, w.env);
-                return liveness.level_temporal;
-            },
-            else => {
-                try self.push_children(w);
-                return liveness.level_constant;
-            },
-        }
-    }
-
-    /// The level of a name used in `env`: a definition's as the evaluator computes it there, a
-    /// lazily bound argument's from its node (walked next), 0 for a bound value or builtin, 1
-    /// for a variable. Any other name is constant in the root module and state level elsewhere
-    /// (a substituted constant or variable of an instance).
-    fn name_level(self: *Lowerer, env: u32, name: StrId, alias: StrId) LowerError!u8 {
-        assert(name != invalid);
-        assert(self.env.def_level.items.len == self.env.store.defs.items.len);
-        if (alias == invalid) switch (self.local_binding(env, name)) {
-            .none, .other => {},
-            .value => return liveness.level_constant,
-            .thunk => |t| {
-                try self.walk.append(self.gpa, t);
-                return liveness.level_constant;
-            },
-        };
-        if (try self.resolve(env, alias, name)) |d| return d.level;
-        if (alias != invalid) return liveness.level_state;
-        if (self.env.var_index.contains(name)) return liveness.level_state;
-        if (self.env.builtin_names.contains(name)) return liveness.level_constant;
-        if (self.env.cells.items[env].scope != self.env.root_scope) return liveness.level_state;
-        const sym = self.env.mod_syms.items[self.env.root_module].get(name) orelse return 0;
-        return switch (sym.kind) {
-            .def => self.env.def_level.items[sym.id],
-            .variable => liveness.level_state,
-            else => liveness.level_constant,
-        };
-    }
-
-    fn push_walk(self: *Lowerer, n: NodeId, env: u32) OomError!void {
-        assert(n < self.env.store.nodes.items.len);
-        assert(env < self.env.cells.items.len);
-        try self.walk.append(self.gpa, .{ .node = n, .env = env });
-    }
-
-    fn push_nodes(self: *Lowerer, nodes: []const NodeId, env: u32) OomError!void {
-        assert(env < self.env.cells.items.len);
-        try self.walk.ensureUnusedCapacity(self.gpa, nodes.len);
-        for (nodes) |n| {
-            assert(n < self.env.store.nodes.items.len);
-            self.walk.appendAssumeCapacity(.{ .node = n, .env = env });
-        }
-    }
-
-    fn push_children(self: *Lowerer, w: Walk) OomError!void {
-        assert(w.node < self.env.store.nodes.items.len);
-        assert(w.env < self.env.cells.items.len);
-        const s = self.env.store;
-        const e = w.env;
-        switch (self.node(w.node)) {
-            .apply_expr => |a| {
-                try self.push_walk(a.callee, e);
-                try self.push_nodes(self.args_of(a.args), e);
-            },
-            .fcn_apply => |a| {
-                try self.push_walk(a.fcn, e);
-                try self.push_nodes(self.args_of(a.args), e);
-            },
-            .field_access => |f| try self.push_walk(f.rec, e),
-            .if_expr => |i| try self.push_nodes(&.{ i.cond, i.then_br, i.else_br }, e),
-            .case_expr => |c| {
-                for (ast.AstStore.get_slice(ast.CaseArm, &s.case_arms, c.arms)) |arm| {
-                    try self.push_nodes(&.{ arm.guard, arm.body }, e);
-                }
-                if (c.other != invalid) try self.push_walk(c.other, e);
-            },
-            .let_in => |l| {
-                // Without binding the LET: its definitions count wherever they are used.
-                for (ast.AstStore.get_slice(ast.DefId, &s.def_ids, l.defs)) |d| {
-                    const body = s.defs.items[d].body;
-                    if (body != invalid) try self.push_walk(body, e);
-                }
-                try self.push_walk(l.body, e);
-            },
-            .quant => |q| try self.push_bounds(q.bounds, q.body, e),
-            .set_map => |q| try self.push_bounds(q.bounds, q.elem, e),
-            .fcn_def => |q| try self.push_bounds(q.bounds, q.body, e),
-            .choose => |c| try self.push_bound(c.bound, c.body, e),
-            .set_filter => |c| try self.push_bound(c.bound, c.pred, e),
-            else => try self.push_children_rest(w),
-        }
-    }
-
-    fn push_children_rest(self: *Lowerer, w: Walk) OomError!void {
-        assert(w.node < self.env.store.nodes.items.len);
-        assert(w.env < self.env.cells.items.len);
-        const s = self.env.store;
-        const e = w.env;
-        switch (self.node(w.node)) {
-            .record, .record_set => |r| {
-                for (ast.AstStore.get_slice(ast.FieldNode, &s.field_nodes, r)) |f| {
-                    try self.push_walk(f.node, e);
-                }
-            },
-            .except => |x| {
-                try self.push_walk(x.base, e);
-                for (ast.AstStore.get_slice(ast.ExceptUpdate, &s.except_updates, x.updates)) |u| {
-                    for (ast.AstStore.get_slice(ast.ExceptPathElem, &s.except_paths, u.path)) |p| {
-                        if (!p.is_field) try self.push_walk(p.key_node, e);
-                    }
-                    try self.push_walk(u.value, e);
-                }
-            },
-            .lambda => |l| try self.push_walk(l.body, e),
-            else => {},
-        }
-    }
-
-    fn push_bounds(self: *Lowerer, r: ast.RangeSlice, body: NodeId, env: u32) OomError!void {
-        assert(body < self.env.store.nodes.items.len);
-        assert(@as(u64, r.start) + r.len <= self.env.store.bounds.items.len);
-        for (ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, r)) |b| {
-            try self.push_bound_set(b, env);
-        }
-        try self.push_walk(body, env);
-    }
-
-    fn push_bound(self: *Lowerer, b: ast.Bound, body: NodeId, env: u32) OomError!void {
-        assert(body < self.env.store.nodes.items.len);
-        assert(b.names.len > 0);
-        try self.push_bound_set(b, env);
-        try self.push_walk(body, env);
-    }
-
-    fn push_bound_set(self: *Lowerer, b: ast.Bound, env: u32) OomError!void {
-        assert(b.names.len > 0);
-        assert(env < self.env.cells.items.len);
-        if (b.set_node != invalid) try self.push_walk(b.set_node, env);
     }
 };
 
@@ -1773,6 +1773,9 @@ const LiveCtx = struct {
     err_text: *std.ArrayList(u8),
     /// with VIEW: the actual successor states that the steps between classes stand for
     steps: ?*ViewSteps = null,
+    /// graph levels for syncing `TLCGet("level")`/`"distinct"`/`"diameter"` during liveness (K4)
+    graph: ?*const types.CsrGraph = null,
+    diameter: i64 = 0,
 
     fn evaluator(self: *const LiveCtx) liveness.GraphEvaluator {
         assert(self.rows.len % @max(self.n, 1) == 0);
@@ -1796,6 +1799,11 @@ const LiveCtx = struct {
         const self: *const LiveCtx = @ptrCast(@alignCast(ctx));
         assert(atom_id < self.atoms.len);
         assert(self.atoms[atom_id].what != .unchanged);
+        if (self.graph) |g| {
+            if (s < g.level.len) self.env.ctx.stats.level = g.level[s];
+            self.env.ctx.stats.distinct = @as(i64, s) + 1;
+            self.env.ctx.stats.diameter = self.diameter;
+        }
         return self.holds(self.atoms[atom_id], self.row(s), null);
     }
 
@@ -1804,29 +1812,43 @@ const LiveCtx = struct {
         src: u32,
         dst: u32,
         act_id: i32,
+        edge_csr: u32,
         atom_id: u32,
     ) liveness.EvalError!bool {
         const self: *const LiveCtx = @ptrCast(@alignCast(ctx));
         assert(atom_id < self.atoms.len);
         if (act_id < 0) assert(src == dst);
+        if (self.graph) |g| {
+            if (src < g.level.len) self.env.ctx.stats.level = g.level[src];
+            self.env.ctx.stats.distinct = @as(i64, src) + 1;
+            self.env.ctx.stats.diameter = self.diameter;
+        }
         const a = self.atoms[atom_id];
-        const nxt = try self.next_row(src, dst, act_id);
+        const nxt = try self.next_row(src, dst, act_id, edge_csr);
         if (a.what == .unchanged) return self.unchanged(a, self.row(src), nxt);
         return self.holds(a, self.row(src), nxt);
     }
 
-    /// The state a step from `src` to `dst` goes to: `dst`'s row, or with VIEW the successor of
-    /// `src` that TLC kept for `dst`'s class.
+    /// The state a step from `src` to `dst` goes to: under SYMMETRY the pre-canonicalized raw
+    /// successor of `edge_csr`; under VIEW the successor TLC kept for `dst`'s class; else `dst`.
     fn next_row(
         self: *const LiveCtx,
         src: u32,
         dst: u32,
         act_id: i32,
+        edge_csr: u32,
     ) liveness.EvalError![]const ValueId {
         assert(src < self.rows.len / @max(self.n, 1));
         assert(dst < self.rows.len / @max(self.n, 1));
-        const steps = self.steps orelse return self.row(dst);
         if (act_id < 0) return self.row(dst);
+        if (self.graph) |g| {
+            if (g.sym_succ_rows.len > 0 and edge_csr != invalid) {
+                const off = @as(usize, edge_csr) * self.n;
+                assert(off + self.n <= g.sym_succ_rows.len);
+                return g.sym_succ_rows[off..][0..self.n];
+            }
+        }
+        const steps = self.steps orelse return self.row(dst);
         return steps.successor(src, dst) catch |err| self.failed(err);
     }
 
@@ -2002,16 +2024,28 @@ const Lowered = struct {
     pool: liveness.TempExprPool,
     lw: Lowerer,
     norm: liveness.Normalized,
+    safety_mon: ?liveness.SafetyMonitor = null,
+    tautology_hit: bool = false,
 
     /// False (with `r` filled, nothing left to free) when the formulas cannot be lowered.
-    fn init_in_place(self: *Lowered, run: Run, r: *types.CheckResult) OomError!bool {
+    fn init_in_place(
+        self: *Lowered,
+        run: Run,
+        r: *types.CheckResult,
+        split_safety: bool,
+    ) OomError!bool {
         assert(r.status == .ok);
         assert(run.env.frozen);
         const gpa = run.gpa;
         self.pool = liveness.TempExprPool.init(gpa) catch return error.OutOfMemory;
         self.lw = .{ .gpa = gpa, .env = run.env, .pool = &self.pool, .enabled = run.enabled };
+        self.norm = .{};
+        self.safety_mon = null;
+        self.tautology_hit = false;
         var ready = false;
         defer if (!ready) {
+            if (self.safety_mon) |*mon| mon.deinit();
+            self.norm.deinit(gpa);
             self.lw.deinit();
             self.pool.deinit(gpa);
         };
@@ -2023,24 +2057,399 @@ const Lowered = struct {
             try lower_failure(run, &self.lw, err, r);
             return false;
         };
-        const norm = liveness.normalize_temporal;
-        self.norm = norm(gpa, &self.pool, fair.items, props.items) catch |err|
-            {
+        var live_props: std.ArrayList(TempId) = .empty;
+        defer live_props.deinit(gpa);
+        const can_split = split_safety and fair.items.len == 0;
+        for (props.items, 0..) |pt, pi| {
+            if (can_split) {
+                const tab = liveness.build_safety_tableau(gpa, &self.pool, pt) catch |err| {
+                    try live_failure(gpa, err, "", r);
+                    return false;
+                };
+                if (tab) |t| {
+                    if (self.safety_mon == null) {
+                        self.safety_mon = liveness.SafetyMonitor.init(gpa, &self.pool);
+                    }
+                    self.safety_mon.?.add_tracker(@intCast(pi), t) catch |err| {
+                        var t_mut = t;
+                        t_mut.deinit(gpa);
+                        try live_failure(gpa, err, "", r);
+                        return false;
+                    };
+                    continue;
+                }
+            }
+            try live_props.append(gpa, pt);
+        }
+        if (live_props.items.len > 0) {
+            self.norm = liveness.normalize_temporal(
+                gpa,
+                &self.pool,
+                fair.items,
+                live_props.items,
+            ) catch |err| {
                 try live_failure(gpa, err, "", r);
                 return false;
             };
+            self.tautology_hit = self.safety_mon == null and
+                self.norm.is_tautology(&self.pool) and
+                is_direct_prop_tautology(run.env);
+        }
         ready = true;
         return true;
+    }
+
+    fn is_direct_prop_tautology(env: *eval.ModelEnv) bool {
+        assert(env.frozen);
+        if (env.live_props.items.len == 0) return false;
+        for (env.live_props.items) |p| {
+            if (prop_bool_val(env, p.node, p.env) != .t) return false;
+        }
+        assert(env.live_props.items.len > 0);
+        return true;
+    }
+
+    const Tri = enum { f, t, u };
+    const PropFrame = struct { n: NodeId, e: u32, st: u8, acc: Tri };
+
+    /// Purely propositional evaluation of a temporal formula without folding `[]`/`<>` over bools.
+    /// Matches Java TLC's empty-`OrderOfSolution` tautology check (`EmptyOrderOfSolutions` = 77,
+    /// while `<>TRUE => <>[]TRUE` in `Github790` keeps 1 branch and exits 0).
+    fn prop_bool_val(env: *eval.ModelEnv, root: NodeId, env0: u32) Tri {
+        assert(root != invalid);
+        assert(env.frozen);
+        var stk: [64]PropFrame = undefined;
+        var sp: usize = 1;
+        stk[0] = .{ .n = root, .e = env0, .st = 0, .acc = .u };
+        var res: Tri = .u;
+        var steps: u32 = 0;
+        while (sp > 0 and steps < 512) : (steps += 1) {
+            const top = &stk[sp - 1];
+            if (top.st == 0) {
+                prop_bool_enter(env, &stk, &sp, &res);
+            } else {
+                prop_bool_finish(env, &stk, &sp, &res);
+            }
+        }
+        return if (sp == 0) res else .u;
+    }
+
+    fn prop_bool_enter(env: *eval.ModelEnv, stk: *[64]PropFrame, sp: *usize, res: *Tri) void {
+        assert(sp.* > 0);
+        const top = &stk[sp.* - 1];
+        assert(top.st == 0);
+        switch (env.store.nodes.items[top.n]) {
+            .bool_lit => |b| {
+                res.* = if (b) .t else .f;
+                sp.* -= 1;
+            },
+            .ident => {
+                if (env.expand_goal(top.n, top.e) catch null) |exp| {
+                    top.n = exp.node;
+                    top.e = exp.env;
+                } else {
+                    res.* = .u;
+                    sp.* -= 1;
+                }
+            },
+            .op => |o| {
+                const args = ast.AstStore.get_slice(NodeId, &env.store.node_ids, o.args);
+                if ((o.kind == .not_op or o.kind == .imp or o.kind == .and_op or
+                    o.kind == .or_op) and args.len > 0 and sp.* < stk.len)
+                {
+                    top.st = 1;
+                    top.acc = if (o.kind == .and_op) .t else .f;
+                    stk[sp.*] = .{ .n = args[0], .e = top.e, .st = 0, .acc = .u };
+                    sp.* += 1;
+                } else {
+                    res.* = .u;
+                    sp.* -= 1;
+                }
+            },
+            else => {
+                res.* = .u;
+                sp.* -= 1;
+            },
+        }
+    }
+
+    fn prop_bool_finish(env: *eval.ModelEnv, stk: *[64]PropFrame, sp: *usize, res: *Tri) void {
+        assert(sp.* > 0);
+        const top = &stk[sp.* - 1];
+        assert(top.st > 0);
+        const o = env.store.nodes.items[top.n].op;
+        const args = ast.AstStore.get_slice(NodeId, &env.store.node_ids, o.args);
+        if (o.kind == .not_op) {
+            res.* = switch (res.*) {
+                .t => .f,
+                .f => .t,
+                .u => .u,
+            };
+            sp.* -= 1;
+        } else if (o.kind == .imp) {
+            if (top.st == 1) {
+                if (res.* == .f) {
+                    res.* = .t;
+                    sp.* -= 1;
+                } else if (sp.* < stk.len) {
+                    top.acc = res.*;
+                    top.st = 2;
+                    stk[sp.*] = .{ .n = args[1], .e = top.e, .st = 0, .acc = .u };
+                    sp.* += 1;
+                } else {
+                    res.* = .u;
+                    sp.* -= 1;
+                }
+            } else {
+                res.* = if (res.* == .t) .t else if (top.acc == .t and res.* == .f) .f else .u;
+                sp.* -= 1;
+            }
+        } else {
+            const is_and = o.kind == .and_op;
+            if ((is_and and res.* == .f) or (!is_and and res.* == .t)) {
+                sp.* -= 1;
+            } else {
+                if (res.* == .u) top.acc = .u;
+                if (top.st < args.len and sp.* < stk.len) {
+                    const nxt_arg = args[top.st];
+                    top.st += 1;
+                    stk[sp.*] = .{ .n = nxt_arg, .e = top.e, .st = 0, .acc = .u };
+                    sp.* += 1;
+                } else {
+                    res.* = top.acc;
+                    sp.* -= 1;
+                }
+            }
+        }
+    }
+
+    fn is_tautology(self: *const Lowered) bool {
+        assert(self.lw.pool == &self.pool);
+        assert(self.lw.atoms.items.len < invalid);
+        return self.tautology_hit;
     }
 
     fn deinit(self: *Lowered, gpa: Allocator) void {
         assert(self.lw.pool == &self.pool);
         assert(self.lw.atoms.items.len < invalid);
+        if (self.safety_mon) |*mon| mon.deinit();
         self.norm.deinit(gpa);
         self.lw.deinit();
         self.pool.deinit(gpa);
     }
 };
+
+const SafetyAtomCtx = struct {
+    env: *eval.ModelEnv,
+    atoms: []const Atom,
+    all_rows: []const ValueId,
+    extra_row: []const ValueId,
+    n: u32,
+    err_text: *std.ArrayList(u8),
+    gpa: Allocator,
+
+    fn eval_atom(raw: *const anyopaque, state_id: u32, atom_id: u32) liveness.EvalError!bool {
+        const self: *const SafetyAtomCtx = @ptrCast(@alignCast(raw));
+        assert(atom_id < self.atoms.len);
+        const a = self.atoms[atom_id];
+        const r = if (state_id == liveness.invalid_id)
+            self.extra_row
+        else
+            self.all_rows[@as(usize, state_id) * self.n ..][0..self.n];
+        const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
+        const ok = self.env.eval_pred(p, r, null) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.err_text.clearRetainingCapacity();
+            self.err_text.appendSlice(self.gpa, self.env.error_text()) catch {
+                return error.OutOfMemory;
+            };
+            return error.EvalFailed;
+        };
+        return ok;
+    }
+};
+
+const LiveHooksCtx = struct {
+    run: Run,
+    low: *Lowered,
+
+    fn hooks(self: *LiveHooksCtx) general_bfs.TemporalHooks {
+        assert(self.run.env.frozen);
+        assert(self.low.lw.pool == &self.low.pool);
+        return .{
+            .ctx = self,
+            .on_init_fn = if (self.low.safety_mon != null) on_init else null,
+            .on_step_fn = if (self.low.safety_mon != null) on_step else null,
+            .periodic_live_fn = if (self.low.norm.branch_count() > 0) periodic_live else null,
+        };
+    }
+
+    fn convert_hit(
+        self: *LiveHooksCtx,
+        hit: liveness.SafetyHit,
+    ) OomError!general_bfs.TemporalHit {
+        assert(hit.prop_idx < self.run.env.live_props.items.len);
+        const pname = try self.run.gpa.dupe(
+            u8,
+            self.run.env.name_text(self.run.env.live_props.items[hit.prop_idx].name),
+        );
+        return .{ .violated = .{
+            .prop_name = pname,
+            .states = hit.states,
+            .actions = hit.actions,
+        } };
+    }
+
+    fn on_init(
+        raw: *anyopaque,
+        state_id: u32,
+        row: []const ValueId,
+        all_rows: []const ValueId,
+        n: u32,
+    ) OomError!?general_bfs.TemporalHit {
+        const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
+        var err_text: std.ArrayList(u8) = .empty;
+        defer err_text.deinit(self.run.gpa);
+        const actx: SafetyAtomCtx = .{
+            .env = self.run.env,
+            .atoms = self.low.lw.atoms.items,
+            .all_rows = all_rows,
+            .extra_row = row,
+            .n = n,
+            .err_text = &err_text,
+            .gpa = self.run.gpa,
+        };
+        const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
+        const hit = self.low.safety_mon.?.on_init(state_id, ev) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const msg = try std.fmt.allocPrint(
+                self.run.gpa,
+                "Evaluating a temporal property failed:\n{s}",
+                .{err_text.items},
+            );
+            return .{ .eval_error = msg };
+        };
+        if (hit) |h| return try self.convert_hit(h);
+        return null;
+    }
+
+    fn on_step(
+        raw: *anyopaque,
+        src_id: u32,
+        dst_id: u32,
+        dst_row: []const ValueId,
+        act: i32,
+        all_rows: []const ValueId,
+        n: u32,
+    ) OomError!?general_bfs.TemporalHit {
+        const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
+        var err_text: std.ArrayList(u8) = .empty;
+        defer err_text.deinit(self.run.gpa);
+        const actx: SafetyAtomCtx = .{
+            .env = self.run.env,
+            .atoms = self.low.lw.atoms.items,
+            .all_rows = all_rows,
+            .extra_row = dst_row,
+            .n = n,
+            .err_text = &err_text,
+            .gpa = self.run.gpa,
+        };
+        const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
+        const hit = self.low.safety_mon.?.on_step(src_id, dst_id, act, ev) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const msg = try std.fmt.allocPrint(
+                self.run.gpa,
+                "Evaluating a temporal property failed:\n{s}",
+                .{err_text.items},
+            );
+            return .{ .eval_error = msg };
+        };
+        if (hit) |h| return try self.convert_hit(h);
+        return null;
+    }
+
+    fn periodic_live(
+        raw: *anyopaque,
+        graph: *const types.CsrGraph,
+        all_rows: []const ValueId,
+        result: *types.CheckResult,
+    ) OomError!bool {
+        const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
+        assert(result.status == .ok);
+        try check_rows(self.run, self.low, graph, all_rows, result);
+        return result.status != .ok;
+    }
+};
+
+fn check_safety_graph(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    r: *types.CheckResult,
+) OomError!void {
+    assert(r.status == .ok);
+    const mon = &(low.safety_mon orelse return);
+    const n = run.env.var_count();
+    var err_text: std.ArrayList(u8) = .empty;
+    defer err_text.deinit(run.gpa);
+    const actx: SafetyAtomCtx = .{
+        .env = run.env,
+        .atoms = low.lw.atoms.items,
+        .all_rows = rows,
+        .extra_row = &.{},
+        .n = n,
+        .err_text = &err_text,
+        .gpa = run.gpa,
+    };
+    const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
+    for (graph.init_indices) |s| {
+        const hit = mon.on_init(s, ev) catch |err| {
+            return live_failure(run.gpa, err, err_text.items, r);
+        };
+        if (hit) |h| return report_safety_hit(run, rows, n, h, r);
+    }
+    var s: u32 = 0;
+    while (s < graph.state_count) : (s += 1) {
+        var e = graph.offsets[s];
+        while (e < graph.offsets[s + 1]) : (e += 1) {
+            const hit = mon.on_step(s, graph.edges[e], graph.edge_acts[e], ev) catch |err| {
+                return live_failure(run.gpa, err, err_text.items, r);
+            };
+            if (hit) |h| return report_safety_hit(run, rows, n, h, r);
+        }
+    }
+}
+
+fn report_safety_hit(
+    run: Run,
+    rows: []const ValueId,
+    n: u32,
+    hit_in: liveness.SafetyHit,
+    r: *types.CheckResult,
+) OomError!void {
+    var hit = hit_in;
+    defer hit.deinit(run.gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(run.gpa);
+    for (hit.states, hit.actions, 0..) |st, act, i| {
+        const cur = rows[@as(usize, st) * n ..][0..n];
+        const nxt: ?[]const ValueId = if (i + 1 < hit.states.len)
+            rows[@as(usize, hit.states[i + 1]) * n ..][0..n]
+        else
+            null;
+        write_state(run.gpa, run.env, &out, i + 1, act, cur, nxt) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return set_failure(run.gpa, r, .runtime_error, "{s}", .{run.env.error_text()});
+        };
+    }
+    const pname = run.env.name_text(run.env.live_props.items[hit.prop_idx].name);
+    try set_failure(run.gpa, r, .invariant, "Temporal property {s} was violated.", .{pname});
+    r.violated_name = try run.gpa.dupe(u8, pname);
+    r.safety_temporal = true;
+    r.initial_violation = hit.states.len == 1;
+    r.trace_text = try out.toOwnedSlice(run.gpa);
+}
 
 /// Checks the temporal properties over `graph` (whose states have `rows`); fills `r` on failure.
 fn check_live(
@@ -2052,8 +2461,13 @@ fn check_live(
     assert(r.status == .ok);
     assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     var low: Lowered = undefined;
-    if (!try low.init_in_place(run, r)) return;
+    if (!try low.init_in_place(run, r, true)) return;
     defer low.deinit(run.gpa);
+    if (low.is_tautology()) {
+        return set_failure(run.gpa, r, .tautology, "The temporal property is a tautology.", .{});
+    }
+    try check_safety_graph(run, &low, graph, rows, r);
+    if (r.status != .ok or low.norm.branch_count() == 0) return;
     try check_rows(run, &low, graph, rows, r);
 }
 
@@ -2074,6 +2488,8 @@ fn check_rows(
     const has_view = run.env.view != null;
     if (has_view) try steps.init(gpa, run.env, graph, rows);
     defer if (has_view) steps.deinit();
+    var max_lvl: u32 = 0;
+    for (graph.level) |lv| max_lvl = @max(max_lvl, lv);
     const ctx: LiveCtx = .{
         .gpa = gpa,
         .env = run.env,
@@ -2082,6 +2498,8 @@ fn check_rows(
         .atoms = low.lw.atoms.items,
         .err_text = &err_text,
         .steps = if (has_view) &steps else null,
+        .graph = graph,
+        .diameter = @intCast(max_lvl),
     };
     const eval_fns = ctx.evaluator();
     const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
@@ -2171,11 +2589,15 @@ fn report_violation(
     };
     run.env.reset_scratch();
     const name = common_property_name(run.env);
-    try set_failure(run.gpa, r, .property, "Temporal properties were violated.", .{});
-    if (name != invalid) r.violated_name = try run.gpa.dupe(u8, run.env.name_text(name));
+    if (name != invalid) {
+        const nm = run.env.name_text(name);
+        try set_failure(run.gpa, r, .property, "Temporal property {s} was violated.", .{nm});
+        r.violated_name = try run.gpa.dupe(u8, nm);
+    } else {
+        try set_failure(run.gpa, r, .property, "Temporal properties were violated.", .{});
+    }
     r.trace_text = try out.toOwnedSlice(run.gpa);
     r.loop_to = cx.loop_to;
-    r.queue = 0;
 }
 
 /// The property name when every temporal property comes from one PROPERTY entry, else invalid.
@@ -2648,7 +3070,8 @@ test "pipeline: a model without variables only checks its assumptions (TLC: 0 st
     try testing.expect(std.mem.startsWith(u8, bad.message.?, "Assumption line 3, col 8"));
     var errored = check_text(head ++ "ASSUME 1 \\div 0 = 1\n====\n", "\n", .{});
     defer errored.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, errored.status);
+    try testing.expectEqual(types.CheckStatus.assumption, errored.status);
+    try testing.expectEqual(@as(u8, 10), errored.exit_code());
     // With a variable (or NEXT, invariants, properties) INIT or SPECIFICATION is required.
     var vars = check_text(head ++ "VARIABLE x\nASSUME TRUE\n====\n", "\n", .{});
     defer vars.deinit(testing.allocator);
@@ -2742,7 +3165,7 @@ fn expect_quant(spec: []const u8, props: []const u8, status: types.CheckStatus) 
             std.debug.print("{s} ({t}): {?s}\n", .{ props, mode, r.message });
         }
         try testing.expectEqual(status, r.status);
-        try expect_counts(&r, 6, 4, 3);
+        if (status != .runtime_error) try expect_counts(&r, 6, 4, 3);
     }
 }
 
@@ -2941,7 +3364,8 @@ test "pipeline: nested lazy set_filter membership and SequencesExt!BoundedSeq" {
         "F == [x \\in {n \\in Nat : n > 0} |-> x + 1]\nASSUME F[0] = 1\n====\n";
     var err = check_text(bad, "\n", .{});
     defer err.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, err.status);
+    try testing.expectEqual(types.CheckStatus.assumption, err.status);
+    try testing.expectEqual(@as(u8, 10), err.exit_code());
 }
 
 test "pipeline: bundled CommunityModules and their native overrides agree with TLC" {
@@ -3073,4 +3497,122 @@ test "pipeline: liveness under VIEW checks actions on the successor TLC keeps" {
     defer bad.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.property, bad.status);
     try testing.expectEqual(@as(u8, 13), bad.exit_code());
+}
+
+test "pipeline: Wave 11A K1/K2/K3/K4/K12 overrides, op tables, TLCCache and TLCGet" {
+    const tla =
+        \\---- MODULE K1234 ----
+        \\EXTENDS Naturals, TLC, TLCExt
+        \\CONSTANT F(_)
+        \\VARIABLE x
+        \\BaseInit == x = 0
+        \\OverInit == x = F(1)
+        \\Next == x < 3 /\ x' = x + 1
+        \\C == TLCCache(x + 10, {})
+        \\Inv == C = 11 /\ TLCGet("level") >= 1 /\ TLCGet("distinct") >= 1
+        \\P1 == TLCGet("diameter") = 3
+        \\P2 == TLCGet("stats").distinct = 3
+        \\====
+    ;
+    const cfg =
+        \\INIT BaseInit
+        \\NEXT Next
+        \\CONSTANT BaseInit <- OverInit
+        \\CONSTANT F(0) = 0 F(1) = 1
+        \\INVARIANT Inv
+        \\POSTCONDITIONS P1 P2
+        \\CHECK_DEADLOCK FALSE
+    ;
+    var r = check_text(tla, cfg, .{});
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try expect_counts(&r, 3, 3, 3);
+}
+
+test "pipeline: Wave 11A K7/K8/K9 typed model values, JSON 1..n, tautology and exit codes" {
+    const tla =
+        \\---- MODULE K789 ----
+        \\EXTENDS Naturals, Sequences, TLC, Json
+        \\CONSTANTS A_1, B_1
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 1 /\ x' = x + 1
+        \\Spec == Init /\ [][Next]_x
+        \\InvJson == ToJsonObject([i \in 1..2 |-> i * 10]) = "[10,20]"
+        \\InvAssert == Assert(x = 0, "boom")
+        \\InvType == A_1 = B_1
+        \\TautDirect == TRUE \/ [](x = 0)
+        \\TautTemp == <>TRUE => <>[]TRUE
+        \\====
+    ;
+    var ok = check_text(tla, "SPECIFICATION Spec\nCONSTANT A_1=A_1 B_1=B_1\nINVARIANT InvJson\n" ++
+        "PROPERTY TautTemp\nCHECK_DEADLOCK FALSE\n", .{});
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    var asrt = check_text(tla, "INIT Init\nNEXT Next\nCONSTANT A_1=A_1 B_1=B_1\n" ++
+        "INVARIANT InvAssert\nCHECK_DEADLOCK FALSE\n", .{});
+    defer asrt.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 14), asrt.exit_code());
+    var taut = check_text(tla, "SPECIFICATION Spec\nCONSTANT A_1=A_1 B_1=B_1\n" ++
+        "PROPERTY TautDirect\nCHECK_DEADLOCK FALSE\n", .{});
+    defer taut.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 77), taut.exit_code());
+    var tmv = check_text(tla, "INIT Init\nNEXT Next\nCONSTANT A_1=A_1 B_1=B_1\n" ++
+        "INVARIANT InvType\nCHECK_DEADLOCK FALSE\n", .{});
+    defer tmv.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 75), tmv.exit_code());
+}
+
+test "pipeline: Wave 11A K10/K13 lexer, subexpr selectors, safety temporal and symmetry liveness" {
+    const tla =
+        \\---- MODULE K1013 ----
+        \\EXTENDS Naturals, TLC, FiniteSets
+        \\CONSTANT S
+        \\VARIABLE x
+        \\a \odot b == a + b
+        \\DefCase == CASE 1 -> 10 [] OTHER -> 20
+        \\DefRec == [k |-> 5].k
+        \\DefEE == \EE u, v : u = 1 /\ v = 2
+        \\THEOREM Thm == \A y \in {1, 2} : y > 0
+        \\ASSUME (2 \odot 3) = 5 /\ DefCase!1!<< = 1 /\ DefCase!2!>> = 20
+        \\ASSUME DefRec!2 = "k" /\ DefEE!(7, 8)!1!1 = 7 /\ Thm!:
+        \\Init == x \inS
+        \\Next == x' \in S
+        \\Spec == Init /\ [][Next]_x
+        \\Sym == Permutations(S)
+        \\Safe == [](x \in S)
+        \\LeadFalse == <>(x = "c")
+        \\====
+    ;
+    const cfg_ok = "SPECIFICATION Spec\nCONSTANT S = {a, b}\nSYMMETRY Sym\nPROPERTY Safe\n";
+    var ok = check_text(tla, cfg_ok, .{});
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    const cfg_bad = "SPECIFICATION Spec\nCONSTANT S = {a, b}\nPROPERTY LeadFalse\n";
+    var bad = check_text(tla, cfg_bad, .{});
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 13), bad.exit_code());
+    try expect_counts(&bad, 6, 2, 1);
+}
+
+test "pipeline: Wave 11A K14 raw sets, lazy kSubset, VIEW lazy values and IODeserialize VOS" {
+    const tla =
+        \\---- MODULE K14 ----
+        \\EXTENDS Naturals, FiniteSets, FiniteSetsExt, TLC, IOUtils
+        \\VARIABLES w, v, i
+        \\ASSUME 1 \in {1, "a"} /\ IsFiniteSet({1, "a"}) /\ Cardinality([Nat -> {0}]) = 1
+        \\ASSUME Cardinality(kSubset(999999, 1..1000000)) = 1000000
+        \\ASSUME kSubset(31, 1..64) # SUBSET (1..64)
+        \\Init == w = SUBSET {0, 1} /\ v = {x \in w : 0 \notin x} /\ i = 0
+        \\        /\ TLCSet(1, [y \in {1} |-> {1, "a"}])
+        \\Next == i < 2 /\ i' = i + 1 /\ UNCHANGED <<w, v>>
+        \\View == <<w, i>>
+        \\Inv == \A x \in v : 0 \notin x
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var r = check_text(tla, cfg, .{});
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try expect_counts(&r, 3, 3, 3);
 }

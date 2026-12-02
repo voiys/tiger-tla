@@ -90,6 +90,11 @@ pub const overrides = [_]Override{
     ov("SequencesExt", "FoldSeq", .fold_seq),
     ov("SequencesExt", "FoldLeft", .fold_left),
     ov("SequencesExt", "FoldRight", .fold_right),
+    ov("SequencesExt", "ReplaceAllSubSeqs", .replace_all_subseqs),
+    ov("BagsExt", "FoldBag", .fold_bag),
+    ov("VectorClocks", "CausalOrder", .causal_order),
+    ov("Combinatorics", "choose", .choose_binom),
+    ov("_Possible", "_Counts", .possible_counts),
     ov("Bitwise", "&", .bit_and),
     ov("Bitwise", "|", .bit_or),
     ov("Bitwise", "^^", .bit_xor),
@@ -166,7 +171,7 @@ pub fn native(module: []const u8, name: []const u8) ?Fn {
 pub fn is_impure(id: Fn) bool {
     assert(stdlib.index_of(id) < stdlib.table.len);
     const impure = switch (id) {
-        .tlc_get_or_default => true,
+        .tlc_get_or_default, .possible_counts => true,
         .json_serialize, .json_deserialize, .nd_json_serialize, .nd_json_deserialize => true,
         .io_exec, .io_env_exec, .io_exec_template, .io_env_exec_template => true,
         .serialize_txt, .deserialize_txt, .io_serialize, .io_deserialize => true,
@@ -194,7 +199,7 @@ pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .counter_example => counter_example(p),
         .to_trace => to_trace(p, args[0]),
         .tlc_trace, .assert_error, .tlc_eval_definition, .tlc_get_and_set => unsupported(p, id),
-        .nodes_of_directed_multi_graph, .io_serialize, .io_deserialize => unsupported(p, id),
+        .nodes_of_directed_multi_graph => unsupported(p, id),
         .random_subset => random_subset(ctx, args[0], args[1]),
         .random_set_of_subsets => random_set_of_subsets(ctx, args[0], args[1], args[2]),
         .test_random_set_of_subsets => test_random_set_of_subsets(ctx, args),
@@ -208,6 +213,8 @@ pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .ugraph_connected_components => connected_components(p, args[0]),
         .chi_square => chi_square(p, args[0], args[1], args[2]),
         .dyadic_reduce => dyadic_reduce(p, args[0]),
+        .choose_binom => choose_binom(p, args[0], args[1]),
+        .possible_counts => possible_counts(ctx),
         else => call_io(ctx, id, args),
     };
 }
@@ -234,6 +241,8 @@ fn call_io_hosted(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .io_env_exec_template => io_exec(ctx, args[0], args[1], args[2], "IOEnvExecTemplate"),
         .serialize_txt => serialize_txt(ctx, args[0], args[1], args[2]),
         .deserialize_txt => deserialize_txt(ctx, args[0], args[1]),
+        .io_serialize => io_serialize(ctx, args[0], args[1], args[2]),
+        .io_deserialize => io_deserialize(ctx, args[0], args[1]),
         .csv_write => csv_write(ctx, args[0], args[1], args[2]),
         .csv_write_record => csv_write_record(ctx, args),
         .csv_read => csv_read(ctx, args[0], args[1], args[2]),
@@ -411,30 +420,92 @@ fn finite_set_arg(p: *ValuePool, s: ValueId, op: []const u8, i: u32) Error!Value
     return p.elems(s);
 }
 
-/// `RandomSubset(k, S)`: k distinct elements of S picked uniformly (Fisher-Yates).
+/// `RandomSubset(k, S)`: k distinct elements of S picked uniformly without materializing S.
+/// When k >= |S|, returns S (or {} if S is empty), matching TLC's Randomization.java.
 fn random_subset(ctx: *Ctx, kv: ValueId, s: ValueId) Error!ValueId {
     const p = ctx.pool;
     assert(kv != none and s != none);
     if (p.tag(kv) != .int_v) return stdlib.arg_err(p, 0, "RandomSubset", "nonnegative integer", kv);
-    const c = try finite_set_arg(p, s, "RandomSubset", 1);
-    const n = p.elem_count(c);
     const k = p.int_of(kv);
-    if (k < 0 or k > n) return p.fail(
-        "The first argument of RandomSubset should be in 0..{d}, but is {d}.",
-        .{ n, k },
+    if (k < 0) return p.fail(
+        "Attempted to apply the operator overridden by the Java method\n" ++
+            "public static tlc2.value.impl.Value " ++
+            "tlc2.module.Randomization.RandomSubset(" ++
+            "tlc2.value.impl.Value,tlc2.value.impl.Value)," ++
+            "\nbut it produced the following error:\n{d}",
+        .{k},
     );
-    var pool_items: std.ArrayList(ValueId) = .empty;
-    defer pool_items.deinit(p.gpa);
-    var i: u32 = 0;
-    while (i < n) : (i += 1) try pool_items.append(p.gpa, p.elem_at(c, i));
-    i = 0;
-    while (i < k) : (i += 1) {
-        const j = i + @as(u32, @intCast(ctx.random() % (n - i)));
-        std.mem.swap(ValueId, &pool_items.items[i], &pool_items.items[j]);
+    if (!p.is_set(s) or !p.enumerable(s)) {
+        return stdlib.arg_err(p, 1, "RandomSubset", "a finite set", s);
     }
-    const r = try p.mk_set(pool_items.items[0..@intCast(k)]);
-    assert(p.elem_count(try p.elems(r)) == k);
-    return r;
+    const n = try p.set_size(s);
+    if (k == 0 or n == 0) return p.empty_set;
+    if (k >= n) return s;
+    const ku: u32 = @intCast(k);
+    if (n == std.math.maxInt(i64)) return random_subset_huge(ctx, ku, s);
+    return random_subset_floyd(ctx, ku, @intCast(n), s);
+}
+
+fn random_subset_floyd(ctx: *Ctx, k: u32, n: u64, s: ValueId) Error!ValueId {
+    const p = ctx.pool;
+    assert(k > 0 and k < n);
+    var picked: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer picked.deinit(p.gpa);
+    try picked.ensureTotalCapacity(p.gpa, k);
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    try out.ensureTotalCapacity(p.gpa, k);
+    var j: u64 = n - k;
+    while (j < n) : (j += 1) {
+        const t = ctx.random() % (j + 1);
+        const chosen = if (picked.contains(t)) j else t;
+        try picked.put(p.gpa, chosen, {});
+        out.appendAssumeCapacity(try p.lazy_index_at(s, chosen));
+    }
+    assert(out.items.len == k);
+    return p.mk_set(out.items);
+}
+
+fn random_subset_huge(ctx: *Ctx, k: u32, s: ValueId) Error!ValueId {
+    const p = ctx.pool;
+    assert(k > 0);
+    assert(p.enumerable(s));
+    var out: std.ArrayList(ValueId) = .empty;
+    defer out.deinit(p.gpa);
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(p.gpa);
+    var tries: u64 = 0;
+    while (out.items.len < k and tries < @as(u64, k) * 64 + 1024) : (tries += 1) {
+        const v = try p.lazy_sample(s, &ctx.rng);
+        const fp = try p.value_fp(v);
+        if ((try seen.getOrPut(p.gpa, fp)).found_existing) continue;
+        try out.append(p.gpa, v);
+    }
+    return p.mk_set(out.items);
+}
+
+/// `Combinatorics!choose(n, k)`: exact binomial without factorial overflow.
+fn choose_binom(p: *ValuePool, nv: ValueId, kv: ValueId) Error!ValueId {
+    assert(nv != none and kv != none);
+    const n = try stdlib.int_arg(p, nv, "choose", 0);
+    const k = try stdlib.int_arg(p, kv, "choose", 1);
+    if (n < 0) return stdlib.arg_err(p, 0, "choose", "natural number", nv);
+    if (k < 0 or k > n) return p.mk_int(0);
+    const c = value.binomial(n, @intCast(k));
+    assert(c >= 0);
+    return p.check_int(c, "choose({d}, {d})", .{ n, k });
+}
+
+/// `_Possible!_Counts`: current map of `_POSSIBLE` predicate names to hit counts.
+fn possible_counts(ctx: *Ctx) Error!ValueId {
+    assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
+    const p = ctx.pool;
+    const key = try p.mk_str_text("s:_possible");
+    for (ctx.reg_keys.items, ctx.reg_vals.items) |k, v| {
+        if (p.tag(k) == .str_v and try p.value_eq(k, key)) return v;
+    }
+    assert(p.consistent());
+    return p.empty_tuple;
 }
 
 /// `RandomSetOfSubsets(k, n, S)`: up to k random subsets of S, each element kept with
@@ -827,6 +898,524 @@ fn serialize_txt(ctx: *Ctx, payload: ValueId, path: ValueId, opts: ValueId) Erro
         return exec_record(p, 1, "", msg.items);
     };
     return exec_record(p, 0, "Finish writing to the file with success!", "");
+}
+
+// ==================================================================== VOS binary IO
+
+const VosHandle = union(enum) { empty, val: ValueId, str: StrId };
+
+const VosReader = struct {
+    data: []const u8,
+    pos: usize = 0,
+
+    fn read_u8(self: *VosReader, p: *ValuePool) Error!u8 {
+        assert(self.pos <= self.data.len);
+        assert(p.consistent());
+        if (self.pos >= self.data.len) {
+            return p.fail("IODeserialize: unexpected end of stream.", .{});
+        }
+        const b = self.data[self.pos];
+        self.pos += 1;
+        return b;
+    }
+
+    fn read_u16(self: *VosReader, p: *ValuePool) Error!u16 {
+        assert(self.pos <= self.data.len);
+        assert(p.consistent());
+        if (self.pos + 2 > self.data.len) {
+            return p.fail("IODeserialize: unexpected end of stream.", .{});
+        }
+        const v = std.mem.readInt(u16, self.data[self.pos..][0..2], .big);
+        self.pos += 2;
+        return v;
+    }
+
+    fn read_i32(self: *VosReader, p: *ValuePool) Error!i32 {
+        assert(self.pos <= self.data.len);
+        assert(p.consistent());
+        if (self.pos + 4 > self.data.len) {
+            return p.fail("IODeserialize: unexpected end of stream.", .{});
+        }
+        const v = std.mem.readInt(i32, self.data[self.pos..][0..4], .big);
+        self.pos += 4;
+        return v;
+    }
+
+    fn read_nat(self: *VosReader, p: *ValuePool) Error!u32 {
+        assert(self.pos <= self.data.len);
+        assert(p.consistent());
+        const hi: i16 = @bitCast(try self.read_u16(p));
+        if (hi >= 0) return @intCast(hi);
+        const lo: u16 = try self.read_u16(p);
+        const full: i32 = (@as(i32, hi) << 16) | @as(i32, lo);
+        if (full > 0) return p.fail("IODeserialize: invalid nat.", .{});
+        return @intCast(-@as(i64, full));
+    }
+
+    fn read_unique_str(self: *VosReader, p: *ValuePool) Error![]const u8 {
+        assert(self.pos <= self.data.len);
+        assert(p.consistent());
+        _ = try self.read_i32(p);
+        _ = try self.read_i32(p);
+        const n = try self.read_i32(p);
+        if (n < 0 or self.pos + @as(usize, @intCast(n)) > self.data.len) {
+            return p.fail("IODeserialize: invalid string length.", .{});
+        }
+        const slice = self.data[self.pos..][0..@intCast(n)];
+        self.pos += @intCast(n);
+        return slice;
+    }
+};
+
+const VosFrameKind = enum { tuple, set_enum, record, fcn_int, fcn_pairs };
+
+const VosFrame = struct {
+    kind: VosFrameKind,
+    handle: u32,
+    rem: u32,
+    base: usize,
+    kbase: usize,
+    lo: i32 = 0,
+    expect_val: bool = false,
+};
+
+fn vos_alloc_handle(gpa: std.mem.Allocator, hs: *std.ArrayList(VosHandle)) Error!u32 {
+    assert(hs.items.len <= std.math.maxInt(u32));
+    const idx: u32 = @intCast(hs.items.len);
+    try hs.append(gpa, .empty);
+    assert(hs.items.len == idx + 1);
+    return idx;
+}
+
+fn vos_read_start(
+    p: *ValuePool,
+    r: *VosReader,
+    hs: *std.ArrayList(VosHandle),
+    frames: *std.ArrayList(VosFrame),
+    vals: *std.ArrayList(ValueId),
+    keys: *std.ArrayList(StrId),
+) Error!?ValueId {
+    assert(r.pos <= r.data.len);
+    assert(p.consistent());
+    const tag = try r.read_u8(p);
+    switch (tag) {
+        0 => return p.mk_bool((try r.read_u8(p)) != 0),
+        1 => return try p.mk_int(try r.read_i32(p)),
+        3 => {
+            const txt = try r.read_unique_str(p);
+            const v = try p.mk_str_text(txt);
+            const h = try vos_alloc_handle(p.gpa, hs);
+            hs.items[h] = .{ .val = v };
+            return v;
+        },
+        23 => {
+            const lo = try r.read_i32(p);
+            const hi = try r.read_i32(p);
+            return try p.mk_interval(lo, hi);
+        },
+        26 => {
+            const h = try r.read_nat(p);
+            if (h >= hs.items.len or hs.items[h] != .val) {
+                return p.fail("IODeserialize: invalid value handle {d}.", .{h});
+            }
+            return hs.items[h].val;
+        },
+        4, 5, 7, 9 => {
+            if (frames.items.len >= nesting_max) {
+                return p.fail("IODeserialize: too deeply nested.", .{});
+            }
+            try vos_push_container(p, r, tag, hs, frames, vals.items.len, keys.items.len);
+            return null;
+        },
+        else => return p.fail("IODeserialize: unsupported value tag {d}.", .{tag}),
+    }
+}
+
+fn vos_push_container(
+    p: *ValuePool,
+    r: *VosReader,
+    tag: u8,
+    hs: *std.ArrayList(VosHandle),
+    frames: *std.ArrayList(VosFrame),
+    base: usize,
+    kbase: usize,
+) Error!void {
+    assert(tag == 4 or tag == 5 or tag == 7 or tag == 9);
+    const h = try vos_alloc_handle(p.gpa, hs);
+    if (tag == 7) {
+        const n = try r.read_nat(p);
+        try frames.append(p.gpa, .{
+            .kind = .tuple,
+            .handle = h,
+            .rem = n,
+            .base = base,
+            .kbase = kbase,
+        });
+    } else if (tag == 5 or tag == 4) {
+        const raw = try r.read_i32(p);
+        const n: u32 = @intCast(@abs(@as(i64, raw)));
+        const k: VosFrameKind = if (tag == 5) .set_enum else .record;
+        try frames.append(p.gpa, .{
+            .kind = k,
+            .handle = h,
+            .rem = n,
+            .base = base,
+            .kbase = kbase,
+        });
+    } else {
+        const n = try r.read_nat(p);
+        const fkind = try r.read_u8(p);
+        if (fkind == 0) {
+            const lo = try r.read_i32(p);
+            _ = try r.read_i32(p);
+            try frames.append(p.gpa, .{
+                .kind = .fcn_int,
+                .handle = h,
+                .rem = n,
+                .base = base,
+                .kbase = kbase,
+                .lo = lo,
+            });
+        } else {
+            try frames.append(p.gpa, .{
+                .kind = .fcn_pairs,
+                .handle = h,
+                .rem = n * 2,
+                .base = base,
+                .kbase = kbase,
+            });
+        }
+    }
+    assert(frames.items.len > 0);
+}
+
+fn vos_finish_frame(
+    p: *ValuePool,
+    f: VosFrame,
+    hs: *std.ArrayList(VosHandle),
+    vals: *std.ArrayList(ValueId),
+    keys: *std.ArrayList(StrId),
+) Error!ValueId {
+    assert(f.handle < hs.items.len);
+    const vs = vals.items[f.base..];
+    const v: ValueId = switch (f.kind) {
+        .tuple => try p.mk_tuple(vs),
+        .set_enum => try p.mk_set(vs),
+        .record => blk: {
+            const ks = keys.items[f.kbase..];
+            assert(ks.len == vs.len);
+            break :blk try p.mk_record(ks, vs);
+        },
+        .fcn_int => blk: {
+            var doms: std.ArrayList(ValueId) = .empty;
+            defer doms.deinit(p.gpa);
+            for (0..vs.len) |i| {
+                try doms.append(p.gpa, try p.mk_int(@as(i64, f.lo) + @as(i64, @intCast(i))));
+            }
+            break :blk try p.mk_fcn_pairs(doms.items, vs);
+        },
+        .fcn_pairs => blk: {
+            var doms: std.ArrayList(ValueId) = .empty;
+            defer doms.deinit(p.gpa);
+            var rngs: std.ArrayList(ValueId) = .empty;
+            defer rngs.deinit(p.gpa);
+            var i: usize = 0;
+            while (i + 1 < vs.len) : (i += 2) {
+                try doms.append(p.gpa, vs[i]);
+                try rngs.append(p.gpa, vs[i + 1]);
+            }
+            break :blk try p.mk_fcn_pairs(doms.items, rngs.items);
+        },
+    };
+    vals.shrinkRetainingCapacity(f.base);
+    keys.shrinkRetainingCapacity(f.kbase);
+    hs.items[f.handle] = .{ .val = v };
+    assert(v != none);
+    return v;
+}
+
+fn vos_read_rec_key(p: *ValuePool, r: *VosReader, hs: *std.ArrayList(VosHandle)) Error!StrId {
+    assert(r.pos <= r.data.len);
+    const b = try r.read_u8(p);
+    if (b == 26) {
+        const h = try r.read_nat(p);
+        if (h >= hs.items.len) return p.fail("IODeserialize: invalid string handle {d}.", .{h});
+        return switch (hs.items[h]) {
+            .str => |s| s,
+            .val => |v| if (p.tag(v) == .str_v) p.get(v).a else p.fail(
+                "IODeserialize: expected string handle.",
+                .{},
+            ),
+            .empty => p.fail("IODeserialize: empty string handle.", .{}),
+        };
+    }
+    const h = try vos_alloc_handle(p.gpa, hs);
+    const txt = try r.read_unique_str(p);
+    const sid = try p.strings.intern(p.gpa, txt);
+    hs.items[h] = .{ .str = sid };
+    assert(sid != intern.invalid_id);
+    return sid;
+}
+
+fn vos_decode(p: *ValuePool, bytes: []const u8) Error!ValueId {
+    assert(p.consistent());
+    var r: VosReader = .{ .data = bytes };
+    var hs: std.ArrayList(VosHandle) = .empty;
+    defer hs.deinit(p.gpa);
+    var frames: std.ArrayList(VosFrame) = .empty;
+    defer frames.deinit(p.gpa);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    var keys: std.ArrayList(StrId) = .empty;
+    defer keys.deinit(p.gpa);
+    if (try vos_read_start(p, &r, &hs, &frames, &vals, &keys)) |v| return v;
+    while (frames.items.len > 0) {
+        const top = &frames.items[frames.items.len - 1];
+        if (top.rem == 0) {
+            const f = frames.pop().?;
+            const v = try vos_finish_frame(p, f, &hs, &vals, &keys);
+            if (frames.items.len == 0) return v;
+            try vals.append(p.gpa, v);
+            continue;
+        }
+        if (top.kind == .record and !top.expect_val) {
+            try keys.append(p.gpa, try vos_read_rec_key(p, &r, &hs));
+            top.expect_val = true;
+        }
+        top.rem -= 1;
+        top.expect_val = false;
+        if (try vos_read_start(p, &r, &hs, &frames, &vals, &keys)) |v| {
+            try vals.append(p.gpa, v);
+        }
+    }
+    assert(frames.items.len == 0);
+    return p.fail("IODeserialize: empty value stream.", .{});
+}
+
+fn vos_put_u16(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: u16) Error!void {
+    assert(out.items.len <= io_bytes_max);
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, v, .big);
+    try out.appendSlice(gpa, &b);
+    assert(out.items.len >= 2);
+}
+
+fn vos_put_i32(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: i32) Error!void {
+    assert(out.items.len <= io_bytes_max);
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(i32, &b, v, .big);
+    try out.appendSlice(gpa, &b);
+    assert(out.items.len >= 4);
+}
+
+fn vos_put_nat(gpa: std.mem.Allocator, out: *std.ArrayList(u8), n: u32) Error!void {
+    assert(n <= std.math.maxInt(i32));
+    if (n <= std.math.maxInt(i16)) {
+        try vos_put_u16(gpa, out, @intCast(n));
+        return;
+    }
+    const neg: i32 = -@as(i32, @intCast(n));
+    try vos_put_i32(gpa, out, neg);
+    assert(out.items.len >= 4);
+}
+
+fn vos_put_unique_str(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+) Error!void {
+    assert(text.len <= std.math.maxInt(i32));
+    try vos_put_i32(gpa, out, -1);
+    try vos_put_i32(gpa, out, 0);
+    try vos_put_i32(gpa, out, @intCast(text.len));
+    try out.appendSlice(gpa, text);
+    assert(out.items.len >= text.len + 12);
+}
+
+const VosWriteItem = union(enum) { val: ValueId, key: StrId };
+
+fn vos_encode(p: *ValuePool, root: ValueId, out: *std.ArrayList(u8)) Error!void {
+    assert(p.consistent());
+    assert(root != none);
+    var stack: std.ArrayList(VosWriteItem) = .empty;
+    defer stack.deinit(p.gpa);
+    try stack.append(p.gpa, .{ .val = root });
+    while (stack.pop()) |item| {
+        if (item == .key) {
+            try out.append(p.gpa, 3);
+            try vos_put_unique_str(p.gpa, out, p.strings.get(item.key));
+            continue;
+        }
+        try vos_encode_val(p, item.val, out, &stack);
+    }
+}
+
+fn vos_encode_val(
+    p: *ValuePool,
+    v0: ValueId,
+    out: *std.ArrayList(u8),
+    stack: *std.ArrayList(VosWriteItem),
+) Error!void {
+    assert(v0 != none);
+    assert(p.consistent());
+    const v = if ((p.is_set(v0) and p.tag(v0) != .interval and p.tag(v0) != .set_enum) or
+        p.is_raw_set(v0))
+        try p.elems(v0)
+    else
+        v0;
+    const e = p.get(v);
+    switch (e.tag) {
+        .bool_v => try out.appendSlice(p.gpa, &.{ 0, if (e.i != 0) 1 else 0 }),
+        .int_v => {
+            try out.append(p.gpa, 1);
+            try vos_put_i32(p.gpa, out, @intCast(e.i));
+        },
+        .str_v => {
+            try out.append(p.gpa, 3);
+            try vos_put_unique_str(p.gpa, out, p.text_of(v));
+        },
+        .interval => {
+            try out.append(p.gpa, 23);
+            try vos_put_i32(p.gpa, out, @intCast(e.i));
+            try vos_put_i32(p.gpa, out, @intCast(p.interval_hi(v)));
+        },
+        .tuple, .set_enum, .record, .fcn => try vos_encode_compound(p, v, e, out, stack),
+        else => return p.fail_value("IOSerialize: cannot serialize value ", v, ""),
+    }
+}
+
+fn vos_encode_compound(
+    p: *ValuePool,
+    v: ValueId,
+    e: value.Entry,
+    out: *std.ArrayList(u8),
+    stack: *std.ArrayList(VosWriteItem),
+) Error!void {
+    assert(v != none);
+    assert(e.tag == .tuple or e.tag == .set_enum or e.tag == .record or e.tag == .fcn);
+    var k: u32 = e.n;
+    switch (e.tag) {
+        .tuple => {
+            try out.append(p.gpa, 7);
+            try vos_put_nat(p.gpa, out, e.n);
+            while (k > 0) : (k -= 1) try stack.append(p.gpa, .{ .val = p.kid(v, k - 1) });
+        },
+        .set_enum => {
+            try out.append(p.gpa, 5);
+            try vos_put_i32(p.gpa, out, -@as(i32, @intCast(e.n)));
+            while (k > 0) : (k -= 1) try stack.append(p.gpa, .{ .val = p.kid(v, k - 1) });
+        },
+        .record => {
+            try out.append(p.gpa, 4);
+            try vos_put_i32(p.gpa, out, -@as(i32, @intCast(e.n)));
+            while (k > 0) : (k -= 1) {
+                try stack.append(p.gpa, .{ .val = p.kid(v, e.n + k - 1) });
+                try stack.append(p.gpa, .{ .key = p.kid(v, k - 1) });
+            }
+        },
+        .fcn => {
+            try out.append(p.gpa, 9);
+            try vos_put_nat(p.gpa, out, e.n);
+            try out.append(p.gpa, 1);
+            while (k > 0) : (k -= 1) {
+                try stack.append(p.gpa, .{ .val = p.kid(v, e.n + k - 1) });
+                try stack.append(p.gpa, .{ .val = p.kid(v, k - 1) });
+            }
+        },
+        else => unreachable,
+    }
+}
+
+fn gzip_decompress(p: *ValuePool, raw: []const u8) Error![]u8 {
+    assert(p.consistent());
+    assert(raw.len <= io_bytes_max);
+    const win = try p.gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer p.gpa.free(win);
+    var in_r = std.Io.Reader.fixed(raw);
+    var dec = std.compress.flate.Decompress.init(&in_r, .gzip, win);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(p.gpa);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = dec.reader.readSliceShort(&chunk) catch {
+            return p.fail("IODeserialize: gzip decompression failed.", .{});
+        };
+        if (n == 0) break;
+        if (out.items.len + n > io_bytes_max) {
+            return p.fail("IODeserialize: decompressed data exceeds limit.", .{});
+        }
+        try out.appendSlice(p.gpa, chunk[0..n]);
+    }
+    return out.toOwnedSlice(p.gpa);
+}
+
+fn gzip_compress(gpa: std.mem.Allocator, raw: []const u8) Error![]u8 {
+    assert(raw.len <= io_bytes_max);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, &.{ 0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff });
+    var off: usize = 0;
+    while (true) {
+        const rem = raw.len - off;
+        const n: u16 = @intCast(@min(rem, 65535));
+        const last = (off + n == raw.len);
+        try out.append(gpa, if (last) 1 else 0);
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u16, hdr[0..2], n, .little);
+        std.mem.writeInt(u16, hdr[2..4], ~n, .little);
+        try out.appendSlice(gpa, &hdr);
+        try out.appendSlice(gpa, raw[off..][0..n]);
+        off += n;
+        if (last) break;
+    }
+    var trl: [8]u8 = undefined;
+    std.mem.writeInt(u32, trl[0..4], std.hash.Crc32.hash(raw), .little);
+    std.mem.writeInt(u32, trl[4..8], @truncate(raw.len), .little);
+    try out.appendSlice(gpa, &trl);
+    assert(out.items.len >= 18);
+    return out.toOwnedSlice(gpa);
+}
+
+fn io_serialize(ctx: *Ctx, val: ValueId, path_v: ValueId, compress_v: ValueId) Error!ValueId {
+    const p = ctx.pool;
+    assert(val != none and path_v != none and compress_v != none);
+    const io = try io_of(ctx, "IOSerialize");
+    if (p.tag(path_v) != .str_v) {
+        return p.fail_value("IOSerialize path must be a string, got ", path_v, "");
+    }
+    if (p.tag(compress_v) != .bool_v) {
+        return p.fail_value("IOSerialize compress flag must be BOOLEAN, got ", compress_v, "");
+    }
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(p.gpa);
+    try vos_encode(p, val, &raw);
+    const compress = p.bool_of(compress_v);
+    const payload = if (compress) try gzip_compress(p.gpa, raw.items) else raw.items;
+    defer if (compress) p.gpa.free(payload);
+    write_file(io, p.text_of(path_v), payload, .truncate) catch |err| {
+        return p.fail("IOSerialize failed on {s}: {s}", .{ p.text_of(path_v), @errorName(err) });
+    };
+    return p.mk_bool(true);
+}
+
+fn io_deserialize(ctx: *Ctx, path_v: ValueId, compress_v: ValueId) Error!ValueId {
+    const p = ctx.pool;
+    assert(path_v != none and compress_v != none);
+    const io = try io_of(ctx, "IODeserialize");
+    if (p.tag(path_v) != .str_v) {
+        return p.fail_value("IODeserialize path must be a string, got ", path_v, "");
+    }
+    if (p.tag(compress_v) != .bool_v) {
+        return p.fail_value("IODeserialize compress flag must be BOOLEAN, got ", compress_v, "");
+    }
+    const raw = read_file(io, p.gpa, p.text_of(path_v)) catch |err| {
+        return p.fail("IODeserialize failed on {s}: {s}", .{ p.text_of(path_v), @errorName(err) });
+    };
+    defer p.gpa.free(raw);
+    const compress = p.bool_of(compress_v);
+    const data = if (compress) try gzip_decompress(p, raw) else raw;
+    defer if (compress) p.gpa.free(data);
+    return vos_decode(p, data);
 }
 
 /// `Deserialize(path, [format |-> "TXT", charset |-> c])`.
@@ -1979,4 +2568,28 @@ test "community: edge cases for Bitwise overflow, ChiSquare, Graphs, Json and em
     try t.expect(try json_parse(p, "{\"\": 1}"), "[\"\" |-> 1]");
     const empty = try p.mk_str_text("");
     try t.expect(try csv_records(&t.ctx, empty), "0");
+}
+
+test "community: VOS binary and gzip round-trip for IOSerialize and IODeserialize" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const rec = try record(p, &.{ "k", "v" }, &.{
+        try p.mk_str_text("op"),
+        try p.mk_set(&.{ try p.mk_int(1), try p.mk_int(2) }),
+    });
+    const tup = try p.mk_tuple(&.{ rec, p.mk_bool(true), try p.mk_interval(1, 3) });
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(testing.allocator);
+    try vos_encode(p, tup, &raw);
+    const decoded = try vos_decode(p, raw.items);
+    try testing.expect(try p.value_eq(tup, decoded));
+    const gz = try gzip_compress(testing.allocator, raw.items);
+    defer testing.allocator.free(gz);
+    const ungz = try gzip_decompress(p, gz);
+    defer testing.allocator.free(ungz);
+    try testing.expectEqualSlices(u8, raw.items, ungz);
+    const decoded_gz = try vos_decode(p, ungz);
+    try testing.expect(try p.value_eq(tup, decoded_gz));
 }

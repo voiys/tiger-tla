@@ -4718,9 +4718,11 @@ fn eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool {
     if (opts.tier_mode == .force_general or env.vars.items.len == 0 or env.vars.items.len > 64 or
         env.init_preds.items.len == 0 or env.actions.items.len == 0) return false;
     assert(env.frozen);
-    if (env.symmetry != null or env.view != null or env.cfg.postcondition != none or
+    if (env.symmetry != null or env.view != null or
+        env.cfg.postconditions.items.len != 0 or env.cfg.possible.items.len != 0 or
         env.action_constraints.items.len != 0 or env.implied_actions.items.len != 0) return false;
-    if (env.store.insts.items.len != 0 or env.def_over.count() != 0) return false;
+    if (env.store.insts.items.len != 0 or env.def_over.count() != 0 or
+        env.any_shadowed_ops != 0) return false;
     for (env.cfg.constants.items) |c| {
         if (c.kind == .model_set_typed or c.kind == .override_op) return false;
         if (c.kind == .model_val and typed_model_value(env, c.str_val)) return false;
