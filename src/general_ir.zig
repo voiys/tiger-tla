@@ -245,6 +245,7 @@ const MaskAnalyzer = struct {
     work: [256]MaskWork = undefined,
     wsp: usize = 0,
     bound: [64]StrId = undefined,
+    bound_is_thunk: [64]bool = undefined,
     bsp: usize = 0,
     depth: u8 = 0,
     info: MaskInfo = .{},
@@ -304,18 +305,24 @@ const MaskAnalyzer = struct {
         self.wsp += 1;
     }
 
-    fn is_bound(self: *const MaskAnalyzer, name: StrId) bool {
+    fn bound_thunk(self: *const MaskAnalyzer, name: StrId) ?bool {
         assert(name != invalid);
         assert(self.bsp <= self.bound.len);
         var k = self.bsp;
         while (k > 0) {
             k -= 1;
-            if (self.bound[k] == name) return true;
+            if (self.bound[k] == name) return self.bound_is_thunk[k];
         }
-        return false;
+        return null;
     }
 
-    fn push_bound_names(self: *MaskAnalyzer, names: []const StrId) bool {
+    fn is_bound(self: *const MaskAnalyzer, name: StrId) bool {
+        assert(name != invalid);
+        assert(self.bsp <= self.bound.len);
+        return self.bound_thunk(name) != null;
+    }
+
+    fn push_bound_names(self: *MaskAnalyzer, names: []const StrId, is_thunk: bool) bool {
         assert(self.bsp <= self.bound.len);
         assert(names.len <= std.math.maxInt(u16));
         if (self.bsp + names.len > self.bound.len or self.wsp + 1 >= self.work.len) {
@@ -324,6 +331,7 @@ const MaskAnalyzer = struct {
         }
         for (names) |nm| {
             self.bound[self.bsp] = nm;
+            self.bound_is_thunk[self.bsp] = is_thunk;
             self.bsp += 1;
         }
         self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
@@ -346,18 +354,23 @@ const MaskAnalyzer = struct {
                 return;
             }
         }
-        if (e == .ident or e == .apply) {
-            if (self.depth < max_inline_depth) {
-                const exp = self.env.expand_goal(n, env) catch {
+        if ((e == .ident or e == .apply) and self.depth < max_inline_depth and self.bsp == 0) {
+            const exp = self.env.expand_goal(n, env) catch {
+                self.mark_opaque();
+                return;
+            };
+            if (exp) |ex| {
+                if (ex.def != invalid and
+                    (self.env.def_of(ex.def).is_recursive or self.env.def_impure.items[ex.def]))
+                {
+                    if (self.env.def_impure.items[ex.def]) self.info.parallel_safe = false;
                     self.mark_opaque();
                     return;
-                };
-                if (exp) |ex| {
-                    self.depth += 1;
-                    self.push(.{ .kind = .pop_depth });
-                    self.push(.{ .kind = .unchanged, .node = ex.node, .env = ex.env });
-                    return;
                 }
+                self.depth += 1;
+                self.push(.{ .kind = .pop_depth });
+                self.push(.{ .kind = .unchanged, .node = ex.node, .env = ex.env });
+                return;
             }
         }
         self.mark_opaque();
@@ -468,6 +481,13 @@ const MaskAnalyzer = struct {
             return true;
         };
         if (exp) |ex| {
+            if (ex.def != invalid and
+                (self.env.def_of(ex.def).is_recursive or self.env.def_impure.items[ex.def]))
+            {
+                if (self.env.def_impure.items[ex.def]) self.info.parallel_safe = false;
+                self.mark_opaque();
+                return true;
+            }
             self.depth += 1;
             self.push(.{ .kind = .pop_depth });
             self.push(.{ .kind = .action, .node = ex.node, .env = ex.env });
@@ -621,7 +641,7 @@ const MaskAnalyzer = struct {
             names_buf[k] = d.name;
             if (d.is_recursive or d.params.len > 0) self.mark_opaque();
         }
-        if (!self.push_bound_names(names_buf[0..dids.len])) return;
+        if (!self.push_bound_names(names_buf[0..dids.len], true)) return;
         self.push(.{
             .kind = if (is_action) .action else .expr,
             .node = body,
@@ -658,7 +678,7 @@ const MaskAnalyzer = struct {
             @memcpy(names_buf[nc .. nc + nms.len], nms);
             nc += nms.len;
         }
-        if (self.push_bound_names(names_buf[0..nc])) {
+        if (self.push_bound_names(names_buf[0..nc], false)) {
             self.push(.{
                 .kind = if (is_action) .action else .expr,
                 .node = body,
@@ -683,7 +703,7 @@ const MaskAnalyzer = struct {
         assert(body != invalid);
         assert(env < self.env.cells.items.len);
         const nms = self.env.str_ids(b.names);
-        if (self.push_bound_names(nms)) {
+        if (self.push_bound_names(nms, false)) {
             self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
         }
         if (b.set_node != invalid) {
@@ -702,7 +722,12 @@ const MaskAnalyzer = struct {
         assert(name != invalid);
         assert(env < self.env.cells.items.len);
         for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
-        if (alias == invalid and self.is_bound(name)) return;
+        if (alias == invalid) {
+            if (self.bound_thunk(name)) |is_thunk| {
+                if (primed and is_thunk) self.mark_opaque();
+                return;
+            }
+        }
         const res = self.env.resolve_ref(name, alias, env, args) catch {
             self.mark_opaque();
             return;
@@ -751,42 +776,76 @@ const MaskAnalyzer = struct {
             },
             .constant => {
                 if (self.env.const_vals.get(res.name)) |ov| {
-                    if (ov.val == none and ov.def != invalid) {
-                        if (self.env.def_impure.items[ov.def]) {
-                            self.info.parallel_safe = false;
+                    if (ov.val != none) return;
+                    if (ov.table_len > 0) {
+                        self.mark_opaque();
+                        return;
+                    }
+                    if (ov.builtin != invalid) {
+                        const info = stdlib.table[ov.builtin].info;
+                        if (is_parallel_unsafe_builtin(info)) self.info.parallel_safe = false;
+                        if (info.kind == .impure or info.kind == .higher_order or
+                            (!is_vm_pure_builtin(info) and info.kind != .constant))
+                        {
                             self.mark_opaque();
                         }
-                    }
-                }
-            },
-            .def => {
-                const d = res.sym.id;
-                if (self.env.def_impure.items[d]) {
-                    self.info.parallel_safe = false;
-                    self.mark_opaque();
-                    return;
-                }
-                if (self.env.def_over.get(d)) |ov| {
-                    if (ov.val != none) return;
-                    if (ov.def == invalid) {
-                        self.mark_opaque();
                         return;
                     }
-                    if (self.depth >= max_inline_depth or self.env.def_of(ov.def).is_recursive) {
-                        self.mark_opaque();
+                    if (ov.def != invalid) {
+                        self.step_def_sym(ov.def, self.env.over_scope(ov), primed);
                         return;
                     }
-                    self.push_def_body(ov.def, self.env.over_scope(ov), primed);
-                    return;
-                }
-                if (self.depth >= max_inline_depth or self.env.def_of(d).is_recursive) {
                     self.mark_opaque();
-                    return;
                 }
-                self.push_def_body(d, res.scope, primed);
             },
+            .def => self.step_def_sym(res.sym.id, res.scope, primed),
             else => self.mark_opaque(),
         }
+    }
+
+    fn step_def_sym(self: *MaskAnalyzer, d: DefId, scope: u32, primed: bool) void {
+        assert(d < self.env.store.defs.items.len);
+        assert(scope < self.env.scopes.items.len);
+        var target_d = d;
+        var target_scope = scope;
+        var hops: u8 = 0;
+        while (hops < 16) : (hops += 1) {
+            if (self.env.def_impure.items[target_d]) {
+                self.info.parallel_safe = false;
+                self.mark_opaque();
+                return;
+            }
+            const ov = self.env.def_over.get(target_d) orelse break;
+            if (ov.val != none) return;
+            if (ov.table_len > 0) {
+                self.mark_opaque();
+                return;
+            }
+            if (ov.builtin != invalid) {
+                const info = stdlib.table[ov.builtin].info;
+                if (is_parallel_unsafe_builtin(info)) self.info.parallel_safe = false;
+                if (info.kind == .impure or info.kind == .higher_order or
+                    (!is_vm_pure_builtin(info) and info.kind != .constant))
+                {
+                    self.mark_opaque();
+                }
+                return;
+            }
+            if (ov.def == invalid) {
+                self.mark_opaque();
+                return;
+            }
+            target_d = ov.def;
+            target_scope = self.env.over_scope(ov);
+        } else {
+            self.mark_opaque();
+            return;
+        }
+        if (self.depth >= max_inline_depth or self.env.def_of(target_d).is_recursive) {
+            self.mark_opaque();
+            return;
+        }
+        self.push_def_body(target_d, target_scope, primed);
     }
 
     fn push_def_body(self: *MaskAnalyzer, d: DefId, scope: u32, primed: bool) void {
@@ -813,7 +872,7 @@ const MaskAnalyzer = struct {
         self.depth += 1;
         self.push(.{ .kind = .pop_depth });
         if (prms.len > 0) {
-            if (!self.push_bound_names(pnames[0..prms.len])) return;
+            if (!self.push_bound_names(pnames[0..prms.len], true)) return;
         }
         const denv = self.env.scopes.items[scope].root;
         self.push(.{ .kind = .expr, .node = def.body, .env = denv, .primed = primed });
@@ -1741,6 +1800,34 @@ const Compiler = struct {
         _ = try self.emit(.{ .op = .load_const, .a = ci }, span);
     }
 
+    fn compile_bind(self: *Compiler, lb: LexBind, t: Task) error{OutOfMemory}!void {
+        assert(lb.name != invalid);
+        assert(self.tasks.items.len > 0);
+        _ = self.tasks.pop();
+        switch (lb.kind) {
+            .slot => _ = try self.emit(.{ .op = .load_local, .a = lb.slot }, t.node),
+            .const_val => {
+                const ci = (try self.intern_const(lb.val)) orelse return;
+                _ = try self.emit(.{ .op = .load_const, .a = ci }, t.node);
+            },
+            .thunk => {
+                if (self.inline_depth >= max_inline_depth) {
+                    self.aborted = true;
+                    return;
+                }
+                self.inline_depth += 1;
+                try self.push_task(.{ .kind = .pop_depth });
+                try self.push_task(.{
+                    .kind = .expr,
+                    .node = lb.node,
+                    .env = lb.env,
+                    .primed = t.primed,
+                    .bind_limit = lb.bind_base,
+                });
+            },
+        }
+    }
+
     fn compile_ref(
         self: *Compiler,
         ti: usize,
@@ -1753,22 +1840,7 @@ const Compiler = struct {
         assert(name != invalid);
         if (alias == invalid and args.len == 0) {
             if (self.lookup_bind(name, t.bind_limit)) |lb| {
-                _ = self.tasks.pop();
-                switch (lb.kind) {
-                    .slot => _ = try self.emit(.{ .op = .load_local, .a = lb.slot }, t.node),
-                    .const_val => {
-                        const ci = (try self.intern_const(lb.val)) orelse return;
-                        _ = try self.emit(.{ .op = .load_const, .a = ci }, t.node);
-                    },
-                    .thunk => try self.push_task(.{
-                        .kind = .expr,
-                        .node = lb.node,
-                        .env = lb.env,
-                        .primed = t.primed,
-                        .bind_limit = lb.bind_base,
-                    }),
-                }
-                return;
+                return self.compile_bind(lb, t);
             }
         }
         if (try self.try_inline_call(ti, false)) return;
@@ -1879,7 +1951,10 @@ const Compiler = struct {
         const args = all_args[res.skip..];
         var d = res.sym.id;
         var scope = res.scope;
-        if (self.env.def_over.get(d)) |ov| {
+        var hops: u8 = 0;
+        while (hops < 16) : (hops += 1) {
+            if (self.env.def_impure.items[d]) return false;
+            const ov = self.env.def_over.get(d) orelse break;
             if (ov.val != none) {
                 if (!is_action and args.len == 0) {
                     try self.emit_const_and_pop(ov.val, t.node);
@@ -1887,10 +1962,10 @@ const Compiler = struct {
                 }
                 return false;
             }
-            if (ov.def == invalid or ov.table_len > 0) return false;
+            if (ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) return false;
             d = ov.def;
             scope = self.env.over_scope(ov);
-        }
+        } else return false;
         const def = self.env.def_of(d);
         if (def.body == invalid or def.is_recursive or self.env.def_impure.items[d]) return false;
         if (!is_action and args.len == 0 and self.env.def_params(d).len == 0) {
@@ -2526,9 +2601,11 @@ const Compiler = struct {
                 .kind = .thunk,
                 .node = d.body,
                 .env = t.env,
-                .bind_base = @intCast(self.binds.items.len),
+                .bind_base = 0,
             });
         }
+        const new_limit: u16 = @intCast(self.binds.items.len);
+        for (self.binds.items[bbase..]) |*b| b.bind_base = new_limit;
         self.inline_depth += 1;
         _ = self.tasks.pop();
         try self.push_task(.{ .kind = .pop_depth });
@@ -3584,4 +3661,32 @@ test "general_ir Ordered Emission Oracle: randomized multi-action state machines
             true,
         );
     }
+}
+
+test "general_ir: primed LET marks action mask opaque and forward-ref LET matches AST" {
+    const gpa = testing.allocator;
+    const tla_let =
+        \\---- MODULE ForwardLet ----
+        \\EXTENDS Integers
+        \\VARIABLES x, b
+        \\Init == x = 0 /\ b = 10
+        \\Next ==
+        \\  /\ x' = (LET a == b + 1  b == 2 IN a)
+        \\  /\ b' = b
+        \\Inv == x <= 3
+        \\====
+    ;
+    try check_oracle_model(gpa, tla_let, "INIT Init\nNEXT Next\nINVARIANT Inv\n", true);
+
+    const tla_primed_let =
+        \\---- MODULE PrimedLetMask ----
+        \\EXTENDS Integers
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\A == LET v == x IN v' = 1 /\ UNCHANGED y
+        \\Next == A
+        \\Inv == x = 0
+        \\====
+    ;
+    try check_oracle_model(gpa, tla_primed_let, "INIT Init\nNEXT Next\nINVARIANT Inv\n", false);
 }

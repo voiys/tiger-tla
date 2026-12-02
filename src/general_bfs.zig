@@ -1896,13 +1896,7 @@ const GeneralWorker = struct {
     fn weight(self: *const GeneralWorker, v: ValueId) u64 {
         assert(self.initialized);
         assert(v != none);
-        const p = &self.env.pool;
-        return switch (p.tag(v)) {
-            .tuple, .record, .fcn => p.fcn_len(v),
-            .set_enum => p.elem_count(v),
-            .bool_v, .int_v, .str_v, .model_v => 0,
-            else => std.math.maxInt(u64),
-        };
+        return sym_order_weight(&self.env.pool, v);
     }
 
     fn canonical_order(self: *GeneralWorker, base: []const ValueId) void {
@@ -3615,14 +3609,8 @@ const Checker = struct {
 
     fn weight(self: *const Checker, v: ValueId) u64 {
         assert(self.metadata_valid());
-        const p = &self.env.pool;
         assert(v != none);
-        return switch (p.tag(v)) {
-            .tuple, .record, .fcn => p.fcn_len(v),
-            .set_enum => p.elem_count(v),
-            .bool_v, .int_v, .str_v, .model_v => 0,
-            else => std.math.maxInt(u64),
-        };
+        return sym_order_weight(&self.env.pool, v);
     }
 
     /// Lazy prefix-pruning check of one permutation `perm_idx` against `self.perm_best`.
@@ -6925,5 +6913,89 @@ test "ordered parallel BFS matches w=1 with graph, exact_keys, force_zero_fp, SY
         defer r4.deinit(testing.allocator);
         try expect_results_exact(&r1, &r4);
         try testing.expectEqual(@as(u64, 24), r4.distinct);
+    }
+}
+
+fn sym_order_weight(p: *const value.ValuePool, v: ValueId) u64 {
+    assert(v != none);
+    const t = p.tag(v);
+    assert(t != .undef);
+    return switch (t) {
+        .bool_v, .int_v, .str_v, .model_v => 0,
+        .tuple, .record, .fcn, .lazy_fcn => 1,
+        else => if (value.ValuePool.is_set_tag(t)) 2 else 3,
+    };
+}
+
+test "parallel BFS safely materializes permanent lazy sets without mutating shared_perm" {
+    const src =
+        \\---- MODULE ParLazyPerm ----
+        \\EXTENDS Naturals, FiniteSets
+        \\S1 == 1..4
+        \\S2 == SUBSET {1, 2}
+        \\S3 == [1..2 -> 0..1]
+        \\VARIABLES x, s
+        \\Init == x \in 1..4 /\ s = {}
+        \\Next ==
+        \\  \/ (x < 4 /\ x' = x + 1 /\
+        \\      s' = s \cup {Cardinality(S1), Cardinality(S2), Cardinality(S3)})
+        \\  \/ (x = 4 /\ x' = 1 /\ s' = IF s = {} THEN S1 ELSE {})
+        \\Inv == \A e \in s : e \in 1..4
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, src, cfg);
+    var r1 = try m.check(.{ .workers = 1 });
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    for ([_]bool{ false, true }) |exact| {
+        var ck = try Checker.init(
+            testing.allocator,
+            &m.env,
+            .{ .workers = 4, .exact_keys = exact },
+            false,
+            false,
+            null,
+        );
+        defer ck.deinit();
+        ck.parallel_min_frontier = 2;
+        var r4 = try ck.result(try ck.run());
+        defer r4.deinit(testing.allocator);
+        try expect_results_exact(&r1, &r4);
+    }
+}
+
+test "symmetry canonical_order is invariant across set representations" {
+    const src =
+        \\---- MODULE SymSetRep ----
+        \\EXTENDS TLC, Naturals
+        \\CONSTANTS P, p1, p2, p3
+        \\VARIABLES a, b
+        \\Sym == Permutations(P)
+        \\Init == a = {p1} /\ b = {p2, p3}
+        \\Next ==
+        \\  \/ (a' = a \cup {p1} /\ b' = b)
+        \\  \/ (a' = {p2} /\ b' = {p1, p3})
+        \\====
+    ;
+    // Small group (|S3| = 6, explicit perms) and large group (|S6| = 720, DirectSym).
+    const cfgs = [_][]const u8{
+        "CONSTANT P = {p1, p2, p3}\nCONSTANT p1 = p1\nCONSTANT p2 = p2\nCONSTANT p3 = p3\n" ++
+            "INIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+        "CONSTANT P = {p1, p2, p3, p4, p5, p6}\nCONSTANT p1 = p1\nCONSTANT p2 = p2\n" ++
+            "CONSTANT p3 = p3\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+    };
+    for (cfgs) |cfg| {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        try parse_test_model(&m, src, cfg);
+        var r1 = try m.check(.{ .workers = 1 });
+        defer r1.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.ok, r1.status);
+        try testing.expectEqual(@as(u64, 1), r1.distinct);
     }
 }

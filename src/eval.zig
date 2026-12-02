@@ -400,6 +400,8 @@ pub const ModelEnv = struct {
     err_nested: bool = false,
     /// True for thread-local worker clones sharing immutable metadata and permanent arena.
     is_worker: bool = false,
+    /// Optional cumulative step budget for speculative compilation (null = unlimited).
+    step_budget: ?u64 = null,
 
     pub fn init_in_place(
         target: *ModelEnv,
@@ -5837,6 +5839,10 @@ pub const ModelEnv = struct {
         var steps: u64 = 0;
         while (self.frames.items.len > depth) : (steps += 1) {
             assert(steps < std.math.maxInt(u64));
+            if (self.step_budget) |*rem| {
+                if (rem.* == 0) return error.EvalFailed;
+                rem.* -= 1;
+            }
             const fi = self.frames.items.len - 1;
             self.step(fi) catch |err| {
                 if (err == error.EvalFailed and try self.catch_assert_error(depth)) continue;
@@ -6630,6 +6636,10 @@ pub const ModelEnv = struct {
     fn ev_tlc_cache(self: *ModelEnv, f: Frame, args: []const NodeId) Error!void {
         assert(args.len == 2);
         assert(f.vbase <= self.vstack.items.len);
+        if (self.is_worker) {
+            self.pool.need_serial = true;
+            return error.EvalFailed;
+        }
         switch (f.step) {
             0 => {
                 self.top().step = 1;

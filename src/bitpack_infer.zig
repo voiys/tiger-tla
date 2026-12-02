@@ -15,6 +15,8 @@ const Id = value.ValueId;
 const none = ast.invalid_id;
 const max_items = 512;
 const max_work = 1 << 18;
+const max_const_steps: u64 = 1 << 17;
+const max_const_enum: u32 = 16_384;
 
 const Term = struct {
     node: ast.NodeId,
@@ -199,9 +201,13 @@ const Context = struct {
     fn constant(self: Context, t: Term) Error!?Id {
         assert(t.node < self.store.nodes.items.len);
         assert(t.env < self.env.cells.items.len);
+        if (self.env.step_budget) |rem| if (rem == 0) return error.Bail;
         const pred: eval.Pred = .{ .name = none, .node = t.node, .env = t.env };
         return self.env.eval_value(pred, null, null) catch |err| switch (err) {
-            error.EvalFailed => null,
+            error.EvalFailed => if (self.env.step_budget != null and self.env.step_budget.? == 0)
+                error.Bail
+            else
+                null,
             error.OutOfMemory => error.OutOfMemory,
         };
     }
@@ -5004,12 +5010,23 @@ noinline fn Compiler(comptime Word: type) type {
             if (!p.is_fcn_like(fid)) return error.Bail;
             const n = p.fcn_len(fid);
             if (n > max_items) return error.Bail;
-            var out: std.ArrayList(SymPair) = .empty;
+            var srcs: [max_items]Id = undefined;
+            var seen: [max_items]bool = @splat(false);
             for (0..n) |k| {
                 const src = p.fcn_dom_at(fid, @intCast(k)) catch |err| return eval_error(err);
-                const dst = p.fcn_val_at(fid, @intCast(k));
-                if (!try ctx.same(src, dst)) try out.append(ctx.gpa, .{ .src = src, .dst = dst });
+                if (p.tag(src) != .model_v) return error.Bail;
+                srcs[k] = src;
             }
+            var out: std.ArrayList(SymPair) = .empty;
+            for (0..n) |k| {
+                const dst = p.fcn_val_at(fid, @intCast(k));
+                if (p.tag(dst) != .model_v) return error.Bail;
+                const idx = (try ctx.find(srcs[0..n], dst)) orelse return error.Bail;
+                if (seen[idx]) return error.Bail;
+                seen[idx] = true;
+                if (idx != k) try out.append(ctx.gpa, .{ .src = srcs[k], .dst = dst });
+            }
+            assert(out.items.len <= n);
             return out.items;
         }
 
@@ -6481,6 +6498,8 @@ const CompileScope = struct {
     epoch: u32,
     reads_cur: u64,
     reads_nxt: u64,
+    step_budget: ?u64,
+    enum_cap: u32,
     err_node: ast.NodeId,
     err_text: []const u8,
     assert_failed: bool,
@@ -6501,6 +6520,8 @@ const CompileScope = struct {
             .epoch = env.epoch,
             .reads_cur = env.reads_cur,
             .reads_nxt = env.reads_nxt,
+            .step_budget = env.step_budget,
+            .enum_cap = env.pool.enum_cap,
             .err_node = env.err_node,
             .err_text = try scratch.dupe(u8, env.pool.err_msg.items),
             .assert_failed = env.ctx.assert_failed,
@@ -6511,6 +6532,8 @@ const CompileScope = struct {
         };
         // Suppress new permanent definition-cache entries during speculative evaluation.
         env.scopes_frozen = 0;
+        env.step_budget = max_const_steps;
+        env.pool.enum_cap = max_const_enum;
         return saved;
     }
 
@@ -6519,6 +6542,8 @@ const CompileScope = struct {
         assert(self.scope_count >= self.scopes_frozen);
         assert(env.scopes_frozen == 0);
         env.scopes_frozen = self.scopes_frozen;
+        env.step_budget = self.step_budget;
+        env.pool.enum_cap = self.enum_cap;
         if (self.cell_count == env.cells_frozen and self.scope_count == env.scopes_frozen and
             self.lazy_count == env.lazy_frozen and self.scratch_entries.len == 0)
         {
@@ -7331,4 +7356,60 @@ test "widened bitpack: function of SUBSET, flat records and nondet IF branches m
         \\====
     ;
     try run_compare_cfg(src, "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n", true);
+}
+
+test "bitpack inference bails fast on huge filtered powerset in unused TypeOK" {
+    const src =
+        \\---- MODULE HugeTypeOK ----
+        \\EXTENDS Naturals
+        \\Vertices == [nodes : SUBSET (1..4), succ : 1..5, dead : BOOLEAN]
+        \\Partitions == {P \in SUBSET Vertices : P = {}}
+        \\VARIABLE partition
+        \\TypeOK == partition \in Partitions
+        \\Init == partition = {}
+        \\Next == UNCHANGED partition
+        \\====
+    ;
+    try run_compare_cfg(src, "INIT Init\nNEXT Next\n", false);
+}
+
+test "bitpack symmetry bails cleanly on integer, string, and non-bijective symmetries" {
+    const int_sym =
+        \\---- MODULE IntSym ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\TypeOK == x \in 1..2
+        \\Sym == Permutations({1, 2})
+        \\Init == x \in 1..2
+        \\Next == x' = 3 - x
+        \\====
+    ;
+    try run_compare_cfg(int_sym, "INIT Init\nNEXT Next\nSYMMETRY Sym\n", false);
+
+    const str_rec_sym =
+        \\---- MODULE StrRecSym ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE r
+        \\TypeOK == r \in [a : 0..1, b : 0..1]
+        \\Sym == Permutations({"a", "b"})
+        \\Init == r \in [a : 0..1, b : 0..1]
+        \\Next == UNCHANGED r
+        \\====
+    ;
+    try run_compare_cfg(str_rec_sym, "INIT Init\nNEXT Next\nSYMMETRY Sym\n", false);
+
+    const non_bij =
+        \\---- MODULE NonBijSym ----
+        \\CONSTANT P
+        \\VARIABLE x
+        \\Sym == {[p \in P |-> CHOOSE q \in P : TRUE]}
+        \\Init == x \in P
+        \\Next == UNCHANGED x
+        \\====
+    ;
+    try run_compare_cfg(
+        non_bij,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
+        false,
+    );
 }

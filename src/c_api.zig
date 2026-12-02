@@ -10,6 +10,12 @@ const tiger_tla = @import("tiger_tla");
 const types = tiger_tla.types;
 const pipeline = tiger_tla.pipeline;
 
+/// Embedded C static libraries must not clobber the host runtime's per-thread `sigaltstack`
+/// (e.g. AddressSanitizer or C/C++ signal handlers) or bloat host TLS by 256 KiB per thread.
+pub const std_options: std.Options = .{
+    .signal_stack_size = null,
+};
+
 /// Mirrors `tiger_tla_c_result_t`.
 pub const TigerTlaCResult = extern struct {
     status: u8,
@@ -330,4 +336,23 @@ test "c_api: fill_result copies counts and truncates strings" {
     try testing.expectEqual(@as(u32, 3), out.depth);
     try testing.expectEqual(@as(usize, 127), std.mem.sliceTo(&out.violated_name, 0).len);
     try testing.expectEqual(@as(u8, 0), out.error_message[0]);
+}
+
+test "c_api: library disables Zig TLS signal stack and runs multi-worker general BFS cleanly" {
+    try testing.expectEqual(@as(?u64, null), std_options.signal_stack_size);
+    const tla =
+        \\---- MODULE CApiPar ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x \in 0..7 /\ y \in 0..7
+        \\Next == x' = (x + 1) % 8 /\ y' = (y + 1) % 8
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\n";
+    const r1 = call(tla, tla.len, cfg, cfg.len, 1, 1);
+    const r4 = call(tla, tla.len, cfg, cfg.len, 1, 4);
+    try testing.expectEqual(rc_ok, r1.rc);
+    try testing.expectEqual(rc_ok, r4.rc);
+    try testing.expectEqual(r1.out.distinct, r4.out.distinct);
+    try testing.expectEqual(@as(u64, 64), r4.out.distinct);
 }

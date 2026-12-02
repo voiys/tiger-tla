@@ -520,7 +520,6 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
 
         const Candidate = struct {
             transition: Transition,
-            key: Word,
             hash: u32,
             source: u32,
             probe: Probe = undefined,
@@ -529,6 +528,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         const Chunk = struct {
             candidates: []Candidate,
             radix: []u32,
+            keys: []Word = &.{},
             offsets: [workers_max + 1]u32 = undefined,
             len: u32 = 0,
             source_start: u32 = 0,
@@ -548,6 +548,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             current_key: Word = Ops.empty,
             mode: enum { serial, scatter, atomic },
             ring: [prefetch_distance]Candidate = undefined,
+            ring_keys: [prefetch_distance]Word = undefined,
             recent: [64]Word = @splat(Ops.empty),
             cursor: u32 = 0,
             pending: u32 = 0,
@@ -607,24 +608,28 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                         transition.state,
                     );
                 }
-                const key = try engine.state_key(transition.state);
+                const quotient = engine.has_quotient();
+                const key = if (quotient)
+                    try engine.state_key(transition.state)
+                else
+                    transition.state;
                 if (engine.graph == null and Ops.eql(key, self.current_key)) return;
                 if (try self.accept_bitmap(transition)) return;
                 const candidate: Candidate = .{
                     .transition = transition,
-                    .key = key,
                     .hash = if (engine.direct != null and self.mode == .serial)
                         0
                     else
                         ir.hash_word(Word, key),
                     .source = self.source,
                 };
-                if (self.mode == .serial) return self.enqueue(candidate);
+                if (self.mode == .serial) return self.enqueue(candidate, key);
                 if (chunk.len == chunk.candidates.len) {
                     chunk.scatter_full = true;
                     return error.Bail;
                 }
                 chunk.candidates[chunk.len] = candidate;
+                if (quotient) chunk.keys[chunk.len] = key;
                 chunk.len += 1;
             }
 
@@ -688,30 +693,37 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 };
             }
 
-            fn enqueue(self: *Emitter, candidate: Candidate) !void {
+            fn enqueue(self: *Emitter, candidate: Candidate, key: Word) !void {
                 const engine = self.engine;
                 assert(self.mode == .serial);
                 assert(self.pending <= prefetch_distance);
                 if (engine.direct != null or
                     (engine.graph != null and engine.state_count <= 16384))
                 {
-                    return engine.insert_serial(candidate);
+                    return engine.insert_serial(candidate, key);
                 }
                 if (engine.graph == null) {
                     const slot = candidate.hash & (self.recent.len - 1);
-                    if (Ops.eql(self.recent[slot], candidate.key)) return;
-                    self.recent[slot] = candidate.key;
+                    if (Ops.eql(self.recent[slot], key)) return;
+                    self.recent[slot] = key;
                 }
                 engine.shards[engine.shard_for(candidate.hash)].prefetch(candidate.hash);
                 if (self.pending == prefetch_distance) try self.pop();
-                self.ring[(self.cursor + self.pending) % prefetch_distance] = candidate;
+                const pos = (self.cursor + self.pending) % prefetch_distance;
+                self.ring[pos] = candidate;
+                if (engine.has_quotient()) self.ring_keys[pos] = key;
                 self.pending += 1;
             }
 
             fn pop(self: *Emitter) !void {
                 assert(self.pending > 0 and self.pending <= prefetch_distance);
                 assert(self.cursor < prefetch_distance);
-                try self.engine.insert_serial(self.ring[self.cursor]);
+                const candidate = self.ring[self.cursor];
+                const key = if (self.engine.has_quotient())
+                    self.ring_keys[self.cursor]
+                else
+                    candidate.transition.state;
+                try self.engine.insert_serial(candidate, key);
                 self.cursor = (self.cursor + 1) % prefetch_distance;
                 self.pending -= 1;
             }
@@ -750,6 +762,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         chunks: [workers_max]Chunk = undefined,
         candidates: []Candidate = &.{},
         radix: []u32 = &.{},
+        candidate_keys: []Word = &.{},
         threads: [workers_max - 1]std.Thread = undefined,
         thread_count: u32 = 0,
         thread_gate: std.atomic.Value(ThreadGate) = .init(.pending),
@@ -841,11 +854,18 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             const candidates = try self.gpa.alloc(Candidate, self.workers * scratch);
             errdefer self.gpa.free(candidates);
             const radix = try self.gpa.alloc(u32, self.workers * scratch);
+            errdefer self.gpa.free(radix);
+            const keys: []Word = if (self.has_quotient())
+                try self.gpa.alloc(Word, self.workers * scratch)
+            else
+                &.{};
             self.candidates = candidates;
             self.radix = radix;
+            self.candidate_keys = keys;
             for (self.chunks[0..self.workers], 0..) |*chunk, id| {
                 chunk.candidates = candidates[id * scratch ..][0..scratch];
                 chunk.radix = radix[id * scratch ..][0..scratch];
+                chunk.keys = if (keys.len != 0) keys[id * scratch ..][0..scratch] else &.{};
             }
         }
 
@@ -855,7 +875,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             return (self.direct != null or self.paged != null) and self.graph == null;
         }
 
-        fn has_quotient(self: *const Self) bool {
+        inline fn has_quotient(self: *const Self) bool {
             assert(self.model.total_bits < Ops.bits);
             assert(self.workers > 0 and self.workers <= workers_max);
             return self.model.view != null or self.model.symmetry != null;
@@ -906,6 +926,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             if (self.graph) |*graph| graph.deinit(gpa);
             self.deinit_seen(gpa);
             for (self.chunks[0..self.workers]) |*chunk| chunk.fresh.deinit(gpa);
+            gpa.free(self.candidate_keys);
             gpa.free(self.radix);
             gpa.free(self.candidates);
             gpa.free(self.outdegree);
@@ -1093,11 +1114,14 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 .mode = .serial,
             };
             const fast = self.bitmap_fast();
+            const quotient = self.has_quotient();
             while (emitter.source < end) : (emitter.source += 1) {
                 const source = emitter.source;
                 const state = self.states[source];
                 emitter.current = state;
-                emitter.current_key = try self.state_key(state);
+                if (!fast) {
+                    emitter.current_key = if (quotient) try self.state_key(state) else state;
+                }
                 self.outdegree[source] = 0;
                 const generated_before = chunk.generated;
                 const emitted = if (fast)
@@ -1271,12 +1295,15 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 .mode = if (self.atomic_bitmap()) .atomic else .scatter,
             };
             const fast = self.bitmap_fast();
+            const quotient = self.has_quotient();
             while (emitter.source < chunk.source_end) : (emitter.source += 1) {
                 const generated_before = chunk.generated;
                 const distinct_before = chunk.fresh.items.len;
                 const state = self.states[emitter.source];
                 emitter.current = state;
-                emitter.current_key = try self.state_key(state);
+                if (!fast) {
+                    emitter.current_key = if (quotient) try self.state_key(state) else state;
+                }
                 const emitted = if (fast)
                     ir.successors(Word, self.model, state, &emitter, Emitter.emit_bitmap(true).emit)
                 else
@@ -1346,7 +1373,11 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                     self.shards[id].prefetch(chunk.candidates[indices[next]].hash);
                 }
                 const candidate = &chunk.candidates[index];
-                candidate.probe = try self.probe(id, candidate, true);
+                const key = if (self.has_quotient())
+                    chunk.keys[index]
+                else
+                    candidate.transition.state;
+                candidate.probe = try self.probe(id, candidate, key, true);
                 if (candidate.probe.fresh) try self.check_candidate(candidate.transition, false);
             }
         }
@@ -1358,7 +1389,13 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             return ir.check_successor(Word, self.model, transition);
         }
 
-        fn probe(self: *Self, id: u32, candidate: *const Candidate, parallel: bool) !Probe {
+        fn probe(
+            self: *Self,
+            id: u32,
+            candidate: *const Candidate,
+            key: Word,
+            parallel: bool,
+        ) !Probe {
             assert(id < self.workers);
             assert(self.shard_for(candidate.hash) == id);
             if (self.direct) |*direct| {
@@ -1371,7 +1408,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
             return self.shards[id].insert_growing(
                 self.gpa,
-                candidate.key,
+                key,
                 candidate.hash,
                 if (parallel) &self.alloc_lock else null,
             );
@@ -1393,7 +1430,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
         }
 
-        fn insert_serial(self: *Self, value_: Candidate) !void {
+        fn insert_serial(self: *Self, value_: Candidate, key: Word) !void {
             var candidate = value_;
             const initial = candidate.source == invalid_id;
             assert(initial == (self.depth == 0));
@@ -1403,28 +1440,33 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 assert(self.direct == null);
                 const probe_ = try self.shards[shard].insert_growing(
                     self.gpa,
-                    candidate.key,
+                    key,
                     candidate.hash,
                     null,
                 );
                 if (probe_.fresh) try self.append_serial(candidate.transition, candidate.source);
                 return;
             }
-            candidate.probe = try self.probe(shard, &candidate, false);
+            candidate.probe = try self.probe(shard, &candidate, key, false);
             if (candidate.probe.fresh) {
                 try self.check_candidate(candidate.transition, initial);
                 if (!initial) self.outdegree[candidate.source] += 1;
             }
-            try self.record_candidate(&candidate, initial);
+            try self.record_candidate(&candidate, key, initial);
         }
 
-        fn record_candidate(self: *Self, candidate: *const Candidate, initial: bool) !void {
+        fn record_candidate(
+            self: *Self,
+            candidate: *const Candidate,
+            key: Word,
+            initial: bool,
+        ) !void {
             assert(initial or candidate.source < self.state_count);
             assert(!initial or candidate.source == invalid_id);
             const target = if (candidate.probe.fresh)
-                try self.commit_state(candidate, initial)
+                try self.commit_state(candidate, key, initial)
             else if (!initial and self.graph != null)
-                self.state_id(candidate)
+                self.state_id(candidate, key)
             else
                 return;
             if (!initial) {
@@ -1440,12 +1482,17 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             assert(chunk.source_end <= self.state_count);
             self.generated = std.math.add(u64, self.generated, chunk.generated) catch
                 return error.Bail;
+            const quotient = self.has_quotient();
             var cursor: u32 = 0;
             var source = chunk.source_start;
             while (source < chunk.source_end) : (source += 1) {
                 const before = self.state_count;
                 while (cursor < chunk.len and chunk.candidates[cursor].source == source) {
-                    try self.record_candidate(&chunk.candidates[cursor], false);
+                    const key = if (quotient)
+                        chunk.keys[cursor]
+                    else
+                        chunk.candidates[cursor].transition.state;
+                    try self.record_candidate(&chunk.candidates[cursor], key, false);
                     cursor += 1;
                 }
                 assert(self.state_count >= before);
@@ -1466,7 +1513,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             if (self.graph) |*graph| try graph.grow_states(self.gpa, cap);
         }
 
-        fn commit_state(self: *Self, candidate: *const Candidate, initial: bool) !u32 {
+        fn commit_state(self: *Self, candidate: *const Candidate, key: Word, initial: bool) !u32 {
             assert(candidate.probe.fresh);
             assert(initial == (candidate.source == invalid_id));
             const id = self.state_count;
@@ -1475,7 +1522,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             self.states[id] = candidate.transition.state;
             self.state_count += 1;
             if (self.graph) |*graph| {
-                self.save_id(candidate, id);
+                self.save_id(candidate, key, id);
                 graph.parent[id] = candidate.source;
                 graph.level[id] = self.depth + 1;
                 graph.in_act[id] = if (initial) -1 else @intCast(candidate.transition.action_id);
@@ -1485,27 +1532,27 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             return id;
         }
 
-        fn save_id(self: *Self, candidate: *const Candidate, id: u32) void {
+        fn save_id(self: *Self, candidate: *const Candidate, key: Word, id: u32) void {
             assert(self.graph != null and candidate.probe.fresh);
             assert(id < self.state_count);
             if (self.direct != null) {
                 self.direct_ids[candidate.probe.slot] = id;
             } else {
                 const shard = &self.shards[self.shard_for(candidate.hash)];
-                const slot = shard.find(candidate.key, candidate.hash);
+                const slot = shard.find(key, candidate.hash);
                 assert(slot < shard.ids.len and shard.ids[slot] == uncommitted);
                 shard.ids[slot] = id;
             }
         }
 
-        fn state_id(self: *const Self, candidate: *const Candidate) u32 {
+        fn state_id(self: *const Self, candidate: *const Candidate, key: Word) u32 {
             assert(!candidate.probe.fresh);
             assert(self.graph != null);
             const id = if (self.direct != null)
                 self.direct_ids[candidate.probe.slot]
             else id: {
                 const shard = &self.shards[self.shard_for(candidate.hash)];
-                const slot = shard.find(candidate.key, candidate.hash);
+                const slot = shard.find(key, candidate.hash);
                 assert(slot < shard.ids.len);
                 break :id shard.ids[slot];
             };

@@ -901,6 +901,8 @@ pub const ValuePool = struct {
     worker_flags: EpochMap(ValueId, u8) = .empty,
     /// Set if a parallel worker needs to intern a new string (triggers serial level fallback).
     need_serial: bool = false,
+    /// Optional cap on set materialization size during speculative compilation (0 = unlimited).
+    enum_cap: u32 = 0,
 
     pub fn init_in_place(
         target: *ValuePool,
@@ -2995,10 +2997,17 @@ pub const ValuePool = struct {
 
     // ---------------------------------------------------------------- materialization
 
-    fn where_of(id: ValueId) Where {
+    fn where_of(self: *const ValuePool, id: ValueId) Where {
         comptime assert(@intFromEnum(Where.scratch) == 1);
         assert(id != none);
+        if (self.shared_perm != null) return .scratch;
         return if (is_scratch(id)) .scratch else .perm;
+    }
+
+    fn enum_limit(self: *const ValuePool, default_max: u64) u64 {
+        assert(default_max > 0);
+        assert(self.consistent());
+        return if (self.enum_cap != 0) @min(default_max, self.enum_cap) else default_max;
     }
 
     fn materialize(self: *ValuePool, x: ValueId) Error!ValueId {
@@ -3011,8 +3020,8 @@ pub const ValuePool = struct {
             .subset => self.mat_subset(x),
             .fcn_set => self.mat_fcn_set(x),
             .rec_set, .cross => self.mat_product(x),
-            .seq_set => self.mk_set_sorted(where_of(x), &.{self.empty_tuple}),
-            .k_subset => self.mk_set_sorted(where_of(x), &.{self.empty_set}),
+            .seq_set => self.mk_set_sorted(self.where_of(x), &.{self.empty_tuple}),
+            .k_subset => self.mk_set_sorted(self.where_of(x), &.{self.empty_set}),
             .cup, .union_set => self.mat_union(x),
             .cap, .diff => self.mat_filter_binary(x),
             else => self.not_enumerable(x),
@@ -3028,7 +3037,7 @@ pub const ValuePool = struct {
         while (k < e.n) : (k += 1) try list.append(self.gpa, self.kid(x, k));
         try self.sort_dedup(&list);
         assert(list.items.len <= e.n);
-        return self.mk_set_sorted(where_of(x), list.items);
+        return self.mk_set_sorted(self.where_of(x), list.items);
     }
 
     fn mat_interval(self: *ValuePool, x: ValueId) Error!ValueId {
@@ -3036,19 +3045,21 @@ pub const ValuePool = struct {
         assert(self.get(x).tag == .interval);
         const lo = self.get(x).i;
         const hi = self.interval_hi(x);
-        if (hi >= lo and @as(u64, @intCast(hi - lo)) >= interval_enum_max) {
+        const cap = self.enum_limit(interval_enum_max);
+        if (hi >= lo and @as(u64, @intCast(hi - lo)) >= cap) {
             return self.fail(
                 "Attempted to enumerate the interval {d}..{d}; this is too large.",
                 .{ lo, hi },
             );
         }
+        const where = self.where_of(x);
         self.mat_out.clearRetainingCapacity();
         var v = lo;
         while (v <= hi) : (v += 1) try self.mat_out.append(
             self.gpa,
-            try self.mk_int_in(where_of(x), v),
+            try self.mk_int_in(where, v),
         );
-        return self.set_from_mat_out(where_of(x));
+        return self.set_from_mat_out(where);
     }
 
     fn set_from_mat_out(self: *ValuePool, where: Where) Error!ValueId {
@@ -3066,17 +3077,19 @@ pub const ValuePool = struct {
         const b = self.cached_enum(self.get(x).a);
         assert(b != none);
         const n = self.get(b).n;
-        if (n > subset_enum_max) {
+        const sub_cap = self.enum_limit(std.math.maxInt(u64));
+        if (n > subset_enum_max or (@as(u64, 1) << @intCast(n)) > sub_cap) {
             return self.fail(
                 "Attempted to enumerate SUBSET of a set with {d} elements; this is too large.",
                 .{n},
             );
         }
+        const where = self.where_of(x);
         self.mat_out.clearRetainingCapacity();
         var k: u32 = 0;
-        while (k <= n) : (k += 1) try self.mat_combinations(where_of(x), b, n, k);
+        while (k <= n) : (k += 1) try self.mat_combinations(where, b, n, k);
         assert(self.mat_out.items.len == @as(usize, 1) << @intCast(n));
-        return self.set_from_mat_out(where_of(x));
+        return self.set_from_mat_out(where);
     }
 
     /// Direct lexicographic k-subset enumeration without materializing `SUBSET s`.
@@ -3126,7 +3139,7 @@ pub const ValuePool = struct {
     /// [D -> R] by an odometer over the range (last domain point fastest): normalized order.
     fn mat_fcn_set(self: *ValuePool, x: ValueId) Error!ValueId {
         const e = self.get(x);
-        const where = where_of(x);
+        const where = self.where_of(x);
         if (e.i == 0) return self.empty_set;
         if (self.known_size(e.a) == 0) return self.mk_set_sorted(where, &.{self.empty_tuple});
         const d = self.cached_enum(e.a);
@@ -3140,7 +3153,7 @@ pub const ValuePool = struct {
             return self.empty_set;
         }
         const total = sat_pow(m, n);
-        if (total < 0 or @as(u64, @intCast(total)) > fcn_set_enum_max) {
+        if (total < 0 or @as(u64, @intCast(total)) > self.enum_limit(fcn_set_enum_max)) {
             return self.fail(
                 "Attempted to enumerate a set of functions with {d}^{d} elements; thi" ++
                     "s is too large.",
@@ -3196,7 +3209,7 @@ pub const ValuePool = struct {
         assert(x != none);
         const e = self.get(x);
         if (e.i == 0) return self.empty_set;
-        const where = where_of(x);
+        const where = self.where_of(x);
         const comps = e.n;
         const off: u32 = if (e.tag == .rec_set) e.n else 0;
         var sets: std.ArrayList(u32) = .empty;
@@ -3213,7 +3226,7 @@ pub const ValuePool = struct {
             total = std.math.mul(u64, total, self.get(c).n) catch std.math.maxInt(u64);
         }
         if (total == 0) return self.empty_set;
-        if (total > product_enum_max) {
+        if (total > self.enum_limit(product_enum_max)) {
             return self.fail(
                 "Attempted to enumerate a product set with {d} elements; this is too large.",
                 .{total},
@@ -3270,7 +3283,7 @@ pub const ValuePool = struct {
         }
         try self.sort_dedup(&list);
         assert(list.items.len <= std.math.maxInt(u32));
-        return self.mk_set_sorted(where_of(x), list.items);
+        return self.mk_set_sorted(self.where_of(x), list.items);
     }
 
     fn append_enum(self: *ValuePool, list: *std.ArrayList(u32), s: ValueId) Error!void {
@@ -3301,7 +3314,7 @@ pub const ValuePool = struct {
             const in = try self.core_contains(other, v);
             if (in == (e.tag == .cap)) try list.append(self.gpa, v);
         }
-        return self.mk_set_sorted(where_of(x), list.items);
+        return self.mk_set_sorted(self.where_of(x), list.items);
     }
 
     // ---------------------------------------------------------------- sorting

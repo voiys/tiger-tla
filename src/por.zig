@@ -194,11 +194,15 @@ const SlotTable = struct {
     fn find_slot(self: *const SlotTable, pool: *value.ValuePool, vi: u32, key: ValueId) ?u16 {
         assert(vi < self.n_vars);
         assert(key != none);
+        const err_len = pool.err_msg.items.len;
         var i: u16 = 0;
         while (i < self.extra_count) : (i += 1) {
             const ks = self.extra_keys[i];
             if (ks.var_idx != vi) continue;
-            const eq = pool.value_eq(ks.key, key) catch return null;
+            const eq = pool.value_eq(ks.key, key) catch {
+                pool.err_msg.shrinkRetainingCapacity(err_len);
+                continue;
+            };
             if (eq) return @as(u16, @intCast(self.n_vars)) + i;
         }
         return null;
@@ -231,6 +235,7 @@ const ActionMask = struct {
     write: u128 = 0,
     closed: bool = true,
     has_enabled: bool = false,
+    pure_stutter: bool = false,
 };
 
 const WorkKind = enum(u8) {
@@ -254,6 +259,9 @@ const WorkItem = struct {
 const BranchFrame = struct {
     base: u64,
     merged: u64,
+    unch_base: u64,
+    unch_inter: u64,
+    unch_first: bool,
 };
 
 const Analyzer = struct {
@@ -263,16 +271,19 @@ const Analyzer = struct {
     work: [max_work_items]WorkItem = undefined,
     wsp: usize = 0,
     bound: [max_bound_names]StrId = undefined,
+    bound_is_thunk: [max_bound_names]bool = undefined,
     bsp: usize = 0,
     branches: [max_branch_depth]BranchFrame = undefined,
     brsp: usize = 0,
     conj_touched: u64 = 0,
+    conj_unchanged: u64 = 0,
     depth: u8 = 0,
     read_cur: u128 = 0,
     read_nxt: u128 = 0,
     write: u128 = 0,
     closed: bool = true,
     has_enabled: bool = false,
+    has_fallible_op: bool = false,
 
     fn run(
         env: *ModelEnv,
@@ -311,11 +322,19 @@ const Analyzer = struct {
             }
         }
         if (a.wsp > 0 or a.brsp > 0) a.closed = false;
+        const all_vars: u64 = if (slots.n_vars == max_por_vars)
+            std.math.maxInt(u64)
+        else
+            (@as(u64, 1) << @intCast(slots.n_vars)) - 1;
+        const total_write = a.write | a.read_nxt;
+        const pure_stutter = is_action and a.closed and total_write == 0 and
+            !a.has_fallible_op and a.conj_unchanged == all_vars;
         return .{
             .read = a.read_cur | a.read_nxt,
-            .write = a.write | a.read_nxt,
+            .write = total_write,
             .closed = a.closed,
             .has_enabled = a.has_enabled,
+            .pure_stutter = pure_stutter,
         };
     }
 
@@ -337,7 +356,13 @@ const Analyzer = struct {
             self.closed = false;
             return false;
         }
-        self.branches[self.brsp] = .{ .base = self.conj_touched, .merged = self.conj_touched };
+        self.branches[self.brsp] = .{
+            .base = self.conj_touched,
+            .merged = self.conj_touched,
+            .unch_base = self.conj_unchanged,
+            .unch_inter = std.math.maxInt(u64),
+            .unch_first = true,
+        };
         self.brsp += 1;
         self.push(.{ .kind = .branch_end });
         return true;
@@ -349,27 +374,45 @@ const Analyzer = struct {
         const top = &self.branches[self.brsp - 1];
         top.merged |= self.conj_touched;
         self.conj_touched = top.base;
+        if (top.unch_first) {
+            top.unch_inter = self.conj_unchanged;
+            top.unch_first = false;
+        } else {
+            top.unch_inter &= self.conj_unchanged;
+        }
+        self.conj_unchanged = top.unch_base;
     }
 
     fn step_branch_end(self: *Analyzer) void {
         assert(self.brsp > 0);
         assert(self.brsp <= self.branches.len);
         self.brsp -= 1;
-        self.conj_touched = self.branches[self.brsp].merged | self.conj_touched;
+        const top = self.branches[self.brsp];
+        self.conj_touched = top.merged | self.conj_touched;
+        self.conj_unchanged = if (top.unch_first)
+            self.conj_unchanged
+        else
+            top.unch_inter & self.conj_unchanged;
     }
 
-    fn is_bound(self: *const Analyzer, name: StrId) bool {
+    fn bound_thunk(self: *const Analyzer, name: StrId) ?bool {
         assert(name != invalid);
         assert(self.bsp <= self.bound.len);
         var k = self.bsp;
         while (k > 0) {
             k -= 1;
-            if (self.bound[k] == name) return true;
+            if (self.bound[k] == name) return self.bound_is_thunk[k];
         }
-        return false;
+        return null;
     }
 
-    fn push_bound_names(self: *Analyzer, names: []const StrId) bool {
+    fn is_bound(self: *const Analyzer, name: StrId) bool {
+        assert(name != invalid);
+        assert(self.bsp <= self.bound.len);
+        return self.bound_thunk(name) != null;
+    }
+
+    fn push_bound_names(self: *Analyzer, names: []const StrId, is_thunk: bool) bool {
         assert(self.bsp <= self.bound.len);
         assert(names.len <= std.math.maxInt(u16));
         if (self.bsp + names.len > self.bound.len or self.wsp + 1 >= self.work.len) {
@@ -378,6 +421,7 @@ const Analyzer = struct {
         }
         for (names) |nm| {
             self.bound[self.bsp] = nm;
+            self.bound_is_thunk[self.bsp] = is_thunk;
             self.bsp += 1;
         }
         self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
@@ -429,7 +473,11 @@ const Analyzer = struct {
         }
         if (e == .ident) {
             if (self.resolve_var(e.ident.name, e.ident.module_alias, env)) |vi| {
-                if (self.touch_nxt_var(vi)) self.mark_var_full_rw(vi);
+                if (self.touch_nxt_var(vi)) {
+                    self.mark_var_full_rw(vi);
+                } else {
+                    self.conj_unchanged |= @as(u64, 1) << @intCast(vi);
+                }
                 return;
             }
         }
@@ -485,6 +533,8 @@ const Analyzer = struct {
         if (c.other != invalid) {
             self.push(.{ .kind = .action, .node = c.other, .env = env });
             has_branch = true;
+        } else {
+            self.has_fallible_op = true;
         }
         var k = arms.len;
         while (k > 0) {
@@ -524,6 +574,7 @@ const Analyzer = struct {
                 }
             },
             .imp => {
+                self.has_fallible_op = true;
                 self.push(.{ .kind = .action, .node = args[1], .env = env });
                 self.push(.{ .kind = .expr, .node = args[0], .env = env, .primed = false });
             },
@@ -565,7 +616,11 @@ const Analyzer = struct {
         if (rhs == .ident) {
             if (self.resolve_var(rhs.ident.name, rhs.ident.module_alias, env)) |rvi| {
                 if (rvi == vi) {
-                    if (self.touch_nxt_var(vi)) self.mark_var_full_rw(vi);
+                    if (self.touch_nxt_var(vi)) {
+                        self.mark_var_full_rw(vi);
+                    } else {
+                        self.conj_unchanged |= @as(u64, 1) << @intCast(vi);
+                    }
                     return;
                 }
             }
@@ -683,6 +738,12 @@ const Analyzer = struct {
             return true;
         };
         if (exp) |ex| {
+            if (ex.def != invalid and
+                (self.env.def_of(ex.def).is_recursive or self.env.def_impure.items[ex.def]))
+            {
+                self.closed = false;
+                return true;
+            }
             self.depth += 1;
             self.push(.{ .kind = .pop_depth });
             self.push(.{
@@ -720,6 +781,8 @@ const Analyzer = struct {
             .case_expr => |c| {
                 if (c.other != invalid) {
                     self.push(.{ .kind = .expr, .node = c.other, .env = env, .primed = primed });
+                } else {
+                    self.has_fallible_op = true;
                 }
                 const arms = AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, c.arms);
                 for (arms) |arm| {
@@ -729,7 +792,10 @@ const Analyzer = struct {
             },
             .let_in => |l| self.step_let(l.defs, l.insts, l.body, env, false, primed),
             .quant => |q| self.step_quant(q.bounds, q.body, env, false, primed),
-            .choose => |c| self.step_single_bound(c.bound, c.body, env, primed),
+            .choose => |c| {
+                self.has_fallible_op = true;
+                self.step_single_bound(c.bound, c.body, env, primed);
+            },
             .set_filter => |sf| self.step_single_bound(sf.bound, sf.pred, env, primed),
             .set_map => |sm| self.step_quant(sm.bounds, sm.elem, env, false, primed),
             .fcn_def => |fd| {
@@ -834,6 +900,10 @@ const Analyzer = struct {
             self.push(.{ .kind = .expr, .node = args[0], .env = env, .primed = true });
             return;
         }
+        switch (kind) {
+            .div_floor, .div_real, .mod_op, .pow_op => self.has_fallible_op = true,
+            else => {},
+        }
         for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
     }
 
@@ -891,7 +961,7 @@ const Analyzer = struct {
             names_buf[k] = d.name;
             if (d.is_recursive or d.params.len > 0) self.closed = false;
         }
-        if (!self.push_bound_names(names_buf[0..dids.len])) return;
+        if (!self.push_bound_names(names_buf[0..dids.len], true)) return;
         self.push(.{
             .kind = if (is_action) .action else .expr,
             .node = body,
@@ -928,7 +998,7 @@ const Analyzer = struct {
             @memcpy(names_buf[nc .. nc + nms.len], nms);
             nc += nms.len;
         }
-        if (self.push_bound_names(names_buf[0..nc])) {
+        if (self.push_bound_names(names_buf[0..nc], false)) {
             self.push(.{
                 .kind = if (is_action) .action else .expr,
                 .node = body,
@@ -953,7 +1023,7 @@ const Analyzer = struct {
         assert(body != invalid);
         assert(env < self.env.cells.items.len);
         const nms = self.env.str_ids(b.names);
-        if (self.push_bound_names(nms)) {
+        if (self.push_bound_names(nms, false)) {
             self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
         }
         if (b.set_node != invalid) {
@@ -972,7 +1042,12 @@ const Analyzer = struct {
         assert(name != invalid);
         assert(env < self.env.cells.items.len);
         for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
-        if (alias == invalid and self.is_bound(name)) return;
+        if (alias == invalid) {
+            if (self.bound_thunk(name)) |is_thunk| {
+                if (primed and is_thunk) self.closed = false;
+                return;
+            }
+        }
         const res = self.env.resolve_ref(name, alias, env, args) catch {
             self.closed = false;
             return;
@@ -993,6 +1068,7 @@ const Analyzer = struct {
             .builtin => {
                 const info = stdlib.table[res.builtin].info;
                 if (info.kind == .impure or info.kind == .higher_order) self.closed = false;
+                if (info.kind != .constant) self.has_fallible_op = true;
             },
             .expr => {
                 if (self.depth >= max_inline_depth) {
@@ -1019,9 +1095,22 @@ const Analyzer = struct {
             },
             .constant => {
                 if (self.env.const_vals.get(res.name)) |ov| {
-                    if (ov.val == none and ov.def != invalid) {
-                        if (self.env.def_impure.items[ov.def]) self.closed = false;
+                    if (ov.val != none) return;
+                    if (ov.table_len > 0) {
+                        self.closed = false;
+                        return;
                     }
+                    if (ov.builtin != invalid) {
+                        const info = stdlib.table[ov.builtin].info;
+                        if (info.kind == .impure or info.kind == .higher_order) self.closed = false;
+                        if (info.kind != .constant) self.has_fallible_op = true;
+                        return;
+                    }
+                    if (ov.def != invalid) {
+                        self.step_def_sym(ov.def, self.env.over_scope(ov), primed);
+                        return;
+                    }
+                    self.closed = false;
                 }
             },
             .def => self.step_def_sym(res.sym.id, res.scope, primed),
@@ -1032,20 +1121,35 @@ const Analyzer = struct {
     fn step_def_sym(self: *Analyzer, d: DefId, scope: u32, primed: bool) void {
         assert(d < self.env.store.defs.items.len);
         assert(scope < self.env.scopes.items.len);
-        if (self.env.def_impure.items[d]) {
-            self.closed = false;
-            return;
-        }
         var target_d = d;
         var target_scope = scope;
-        if (self.env.def_over.get(d)) |ov| {
+        var hops: u8 = 0;
+        while (hops < 16) : (hops += 1) {
+            if (self.env.def_impure.items[target_d]) {
+                self.closed = false;
+                return;
+            }
+            const ov = self.env.def_over.get(target_d) orelse break;
             if (ov.val != none) return;
+            if (ov.table_len > 0) {
+                self.closed = false;
+                return;
+            }
+            if (ov.builtin != invalid) {
+                const info = stdlib.table[ov.builtin].info;
+                if (info.kind == .impure or info.kind == .higher_order) self.closed = false;
+                if (info.kind != .constant) self.has_fallible_op = true;
+                return;
+            }
             if (ov.def == invalid) {
                 self.closed = false;
                 return;
             }
             target_d = ov.def;
             target_scope = self.env.over_scope(ov);
+        } else {
+            self.closed = false;
+            return;
         }
         if (self.depth >= max_inline_depth or self.env.def_of(target_d).is_recursive) {
             self.closed = false;
@@ -1071,7 +1175,7 @@ const Analyzer = struct {
         }
         self.depth += 1;
         self.push(.{ .kind = .pop_depth });
-        if (prms.len > 0 and !self.push_bound_names(pnames[0..prms.len])) return;
+        if (prms.len > 0 and !self.push_bound_names(pnames[0..prms.len], true)) return;
         const denv = self.env.scopes.items[target_scope].root;
         self.push(.{ .kind = .expr, .node = def.body, .env = denv, .primed = primed });
     }
@@ -1230,10 +1334,10 @@ fn actions_dependent(a: ActionMask, b: ActionMask) bool {
     assert(!a.has_enabled);
     assert(!b.has_enabled);
     if (!a.closed or !b.closed) return true;
-    // A closed pure-stuttering action (W == 0, e.g. PlusCal Terminating) only emits self-loops
-    // s -> s, so no shortest path to any safety violation or deadlock ever uses it. It stays in
-    // its own singleton component (never chosen as ample since write_mask == 0).
-    if (a.write == 0 or b.write == 0) return false;
+    // A closed total pure-stuttering action (W == 0, every variable UNCHANGED on every branch,
+    // no fallible ops; e.g. PlusCal Terminating) only emits self-loops s -> s and cannot fail,
+    // so no shortest path to any safety violation, deadlock, or runtime error depends on it.
+    if (a.pure_stutter or b.pure_stutter) return false;
     const a_rw = a.read | a.write;
     const b_rw = b.read | b.write;
     return ((a.write & b_rw) != 0) or ((b.write & a_rw) != 0);
@@ -1754,4 +1858,105 @@ test "por: PlusCal Terminating stuttering action does not glue independent proce
     try testing.expectEqual(types.CheckStatus.ok, r_b.status);
     try testing.expect(r_b.por_active);
     try testing.expect(r_b.distinct * 2 <= r_a.distinct);
+}
+
+test "por: primed LET, primed op param, CONSTANT op override, and fallible stutter stay sound" {
+    const gpa = testing.allocator;
+    const tla_let =
+        \\---- MODULE PrimedLetPor ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\A == LET v == x IN v < 2 /\ v' = v + 1 /\ UNCHANGED y
+        \\B == y < 2 /\ y' = y + 1 /\ UNCHANGED x
+        \\Next == A \/ B
+        \\Inv == x < 2
+        \\====
+    ;
+    const cfg_inv = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var rl_a = check_por_spec(tla_let, cfg_inv, .{ .tier_mode = .force_general });
+    defer rl_a.deinit(gpa);
+    var rl_b = check_por_spec(tla_let, cfg_inv, .{ .por = true });
+    defer rl_b.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, rl_a.status);
+    try testing.expectEqual(types.CheckStatus.invariant, rl_b.status);
+
+    const tla_param =
+        \\---- MODULE PrimedParamPor ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\Bump(v) == v < 2 /\ v' = v + 1
+        \\A == (\E k \in {1} : Bump(x)) /\ UNCHANGED y
+        \\B == y < 2 /\ y' = y + 1 /\ UNCHANGED x
+        \\Next == A \/ B
+        \\Inv == x < 2
+        \\====
+    ;
+    var rp_a = check_por_spec(tla_param, cfg_inv, .{ .tier_mode = .force_general });
+    defer rp_a.deinit(gpa);
+    var rp_b = check_por_spec(tla_param, cfg_inv, .{ .por = true });
+    defer rp_b.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, rp_a.status);
+    try testing.expectEqual(types.CheckStatus.invariant, rp_b.status);
+
+    const tla_const_ov =
+        \\---- MODULE ConstOvPor ----
+        \\EXTENDS Naturals
+        \\CONSTANT C(_)
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\ReadX(z) == x = z
+        \\A == x = 0 /\ x' = 1 /\ UNCHANGED y
+        \\B == y = 0 /\ y' = 1 /\ UNCHANGED x
+        \\Next == A \/ B
+        \\Inv == ~C(1)
+        \\====
+    ;
+    const cfg_cov =
+        "CONSTANT C <- ReadX\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var rc_a = check_por_spec(tla_const_ov, cfg_cov, .{ .tier_mode = .force_general });
+    defer rc_a.deinit(gpa);
+    var rc_b = check_por_spec(tla_const_ov, cfg_cov, .{ .por = true });
+    defer rc_b.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, rc_a.status);
+    try testing.expectEqual(types.CheckStatus.invariant, rc_b.status);
+
+    const tla_err_stutter =
+        \\---- MODULE FallibleStutterPor ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\A == x = 0 /\ x' = 1 /\ UNCHANGED y
+        \\B == y = 0 /\ y' = 1 /\ UNCHANGED x
+        \\Bad == x = 0 /\ (1 \div 0 = 0) /\ UNCHANGED <<x, y>>
+        \\Next == A \/ B \/ Bad
+        \\Inv == y <= 1
+        \\====
+    ;
+    var re_a = check_por_spec(tla_err_stutter, cfg_inv, .{ .tier_mode = .force_general });
+    defer re_a.deinit(gpa);
+    var re_b = check_por_spec(tla_err_stutter, cfg_inv, .{ .por = true });
+    defer re_b.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, re_a.status);
+    try testing.expectEqual(types.CheckStatus.runtime_error, re_b.status);
+
+    const tla_missing =
+        \\---- MODULE MissingAssignPor ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\A == x = 0 /\ x' = 1 /\ UNCHANGED y
+        \\B == y = 0 /\ y' = 1 /\ UNCHANGED x
+        \\Bad == x = 0
+        \\Next == A \/ B \/ Bad
+        \\Inv == y <= 1
+        \\====
+    ;
+    var rm_a = check_por_spec(tla_missing, cfg_inv, .{ .tier_mode = .force_general });
+    defer rm_a.deinit(gpa);
+    var rm_b = check_por_spec(tla_missing, cfg_inv, .{ .por = true });
+    defer rm_b.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, rm_a.status);
+    try testing.expectEqual(types.CheckStatus.runtime_error, rm_b.status);
 }
