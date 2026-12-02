@@ -27,6 +27,7 @@ const intern = @import("intern.zig");
 const ast = @import("ast.zig");
 const value = @import("value.zig");
 const stdlib = @import("stdlib.zig");
+const community = @import("community.zig");
 
 pub const ValueId = value.ValueId;
 pub const ValuePool = value.ValuePool;
@@ -161,6 +162,16 @@ const LazyFn = struct {
 const MemoKey = struct { handle: u32, fp: u64 };
 const MemoVal = struct { arg: ValueId, result: ValueId };
 
+const NodeCacheKind = enum(u8) { empty, value, variable, user_def, builtin, expr, lambda };
+
+const NodeCache = struct {
+    kind: NodeCacheKind = .empty,
+    scope: u32 = invalid,
+    a: u32 = 0,
+    b: u32 = 0,
+    alias_head: StrId = invalid,
+};
+
 const Op = enum(u8) { eval, force, apply_lazy, call_op, ho, driver, unch, mem };
 
 const Frame = struct {
@@ -192,6 +203,8 @@ const Pending = enum(u8) {
     case_guard,
     bound_set,
     unch_enabled,
+    fcn_apply,
+    fcn_body,
 };
 
 const GoalKind = enum(u8) { expr, unchanged, not_unchanged };
@@ -320,10 +333,13 @@ pub const ModelEnv = struct {
     state_mem: std.ArrayList(ValueId) = .empty,
     hos: std.ArrayList(stdlib.HoState) = .empty,
     scratch_list: std.ArrayList(u32) = .empty,
+    /// Per-AST-node frozen-scope resolution cache (allocated at `freeze`).
+    node_cache: std.ArrayList(NodeCache) = .empty,
 
     cells_frozen: u32 = 0,
     scopes_frozen: u32 = 0,
     lazy_frozen: u32 = 0,
+    consts_ready: bool = false,
     frozen: bool = false,
     epoch: u32 = 1,
     reads_cur: u64 = 0,
@@ -363,9 +379,59 @@ pub const ModelEnv = struct {
     ) SetupError!void {
         assert(root_module < store.modules.items.len);
         assert(store.nodes.items.len == store.locs.items.len);
+        return init_in_place_io(target, gpa, strings, store, root_module, cfg, err_out, null);
+    }
+
+    /// As `init_in_place_diag`, with file/process access for the IO operators (IOUtils, CSV,
+    /// Json, SVG), which constant definitions and assumptions may already call during setup.
+    pub fn init_in_place_io(
+        target: *ModelEnv,
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+        store: *const AstStore,
+        root_module: ModuleId,
+        cfg: *const ast.CfgSpec,
+        err_out: ?*std.ArrayList(u8),
+        io: ?std.Io,
+    ) SetupError!void {
+        assert(root_module < store.modules.items.len);
+        assert(store.nodes.items.len == store.locs.items.len);
+        return init_in_place_seeded(
+            target,
+            gpa,
+            strings,
+            store,
+            root_module,
+            cfg,
+            err_out,
+            io,
+            null,
+        );
+    }
+
+    /// As `init_in_place_io`, also initializing `ctx.rng` before `setup()` so constant-level
+    /// expressions evaluated during action splitting (e.g. `RandomElement`) observe `-seed`.
+    pub fn init_in_place_seeded(
+        target: *ModelEnv,
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+        store: *const AstStore,
+        root_module: ModuleId,
+        cfg: *const ast.CfgSpec,
+        err_out: ?*std.ArrayList(u8),
+        io: ?std.Io,
+        rng_init: ?u64,
+    ) SetupError!void {
+        assert(root_module < store.modules.items.len);
+        assert(store.nodes.items.len == store.locs.items.len);
         target.* = blank(gpa, strings, store, root_module, cfg);
         try target.pool.init_in_place(gpa, strings);
         target.ctx = stdlib.Ctx.init(gpa, &target.pool);
+        target.ctx.io = io;
+        if (rng_init) |r| {
+            assert(r != 0);
+            target.ctx.rng = r;
+        }
         target.setup() catch |err| {
             defer target.deinit();
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -411,6 +477,7 @@ pub const ModelEnv = struct {
             &self.vstack,          &self.aux,         &self.drivers,            &self.goals,
             &self.cps,             &self.trail,       &self.state_mem,          &self.hos,
             &self.scratch_list,    &self.inst_module, &self.mod_local,          &self.enabled_binds,
+            &self.node_cache,
         }) |list| list.deinit(gpa);
         inline for (.{
             &self.mod_by_name, &self.builtin_names, &self.def_cache,    &self.def_over,
@@ -646,6 +713,7 @@ pub const ModelEnv = struct {
         @memset(self.state_mem.items, none);
         self.cur = 0;
         try self.setup_constants();
+        self.consts_ready = true;
         try self.setup_spec();
         try self.setup_named_preds();
         try self.setup_properties();
@@ -916,13 +984,15 @@ pub const ModelEnv = struct {
         assert(self.cells.items.len >= self.cells_frozen);
         assert(own == (into == m));
         const mod = self.store.modules.items[m];
-        const community = stdlib.is_community_module(self.mod_name(m));
+        const mname = self.mod_name(m);
+        const community_mod = stdlib.is_community_module(mname);
         for (AstStore.get_slice(DefId, &self.store.def_ids, mod.defs)) |d| {
             const def = self.def_of(d);
             const hidden = def.is_local and !own;
             var sym: Sym = .{ .kind = .def, .id = d, .local = def.is_local, .hidden = hidden };
-            if (community) {
-                if (self.builtin_names.get(def.name)) |bi| {
+            if (community_mod) {
+                if (community.native(mname, self.strings.get(def.name))) |id| {
+                    const bi = stdlib.index_of(id);
                     sym = .{ .kind = .builtin, .id = bi, .local = def.is_local, .hidden = hidden };
                 }
             }
@@ -1262,7 +1332,13 @@ pub const ModelEnv = struct {
         assert(self.cells.items.len >= self.cells_frozen);
         assert(name != invalid);
         const mod = if (alias != invalid) (self.alias_module(alias, m) orelse return 0) else m;
-        const s = self.mod_syms.items[mod].get(name) orelse return 0;
+        const s = self.mod_syms.items[mod].get(name) orelse {
+            const bi = self.builtin_names.get(name) orelse builtin_index(self.name_text(name));
+            if (bi) |b| {
+                if (is_impure(stdlib.table[b].info.id)) info.impure = true;
+            }
+            return 0;
+        };
         return switch (s.kind) {
             .variable => 1,
             .constant, .inst => 0,
@@ -1294,11 +1370,17 @@ pub const ModelEnv = struct {
         return mod;
     }
 
+    /// Builtins whose value depends on mutable checker state (TLC registers/level) or external
+    /// I/O, so 0-arity level-0 definitions calling them cannot be cached across states.
+    /// TLC caches 0-arity constant definitions calling RandomElement/JavaTime/Print/PrintT.
     fn is_impure(id: stdlib.Fn) bool {
-        return switch (id) {
-            .tlc_get, .tlc_set, .random_element, .java_time, .print, .print_t => true,
-            else => false,
+        const impure = switch (id) {
+            .tlc_get, .tlc_set => true,
+            else => community.is_impure(id),
         };
+        assert(!impure or stdlib.table[stdlib.index_of(id)].info.kind == .impure);
+        assert(@intFromEnum(id) < std.enums.values(stdlib.Fn).len);
+        return impure;
     }
 
     /// Levels of all definitions, by iterating to a fixed point (definitions may be recursive).
@@ -1530,7 +1612,14 @@ pub const ModelEnv = struct {
 
     fn setup_constants(self: *ModelEnv) SetupError!void {
         assert(self.cells.items.len >= self.cells_frozen);
-        for (self.cfg.constants.items) |c| try self.apply_cfg_constant(c);
+        var aliases: std.ArrayList(ast.CfgConst) = .empty;
+        defer aliases.deinit(self.gpa);
+        for (self.cfg.constants.items) |c| {
+            if (try self.names_constant(c)) {
+                try aliases.append(self.gpa, c);
+            } else try self.apply_cfg_constant(c);
+        }
+        try self.apply_constant_aliases(aliases.items);
         const table = &self.mod_syms.items[self.root_module];
         var it = table.iterator();
         while (it.next()) |entry| {
@@ -1544,8 +1633,61 @@ pub const ModelEnv = struct {
         assert(self.const_vals.count() <= table.count());
     }
 
-    fn apply_cfg_constant(self: *ModelEnv, c: ast.CfgConst) SetupError!void {
+    /// Whether `c` is `C <- D` with D a CONSTANT of the root module (not an operator).
+    fn names_constant(self: *ModelEnv, c: ast.CfgConst) SetupError!bool {
         assert(self.cells.items.len >= self.cells_frozen);
+        if (c.kind != .override_op) return false;
+        assert(c.override_name != invalid);
+        const r0: Res = .{ .kind = .missing, .name = c.override_name };
+        const r = try self.scope_res(r0, self.root_scope);
+        return r.kind == .sym and r.sym.kind == .constant;
+    }
+
+    /// `C <- D` with D a CONSTANT: C takes the value the configuration gives D (TLC substitutes
+    /// the constant's value), resolved after every plain assignment, in rounds for chains.
+    fn apply_constant_aliases(self: *ModelEnv, aliases: []ast.CfgConst) SetupError!void {
+        assert(aliases.len <= self.cfg.constants.items.len);
+        var left = aliases.len;
+        var done = try self.gpa.alloc(bool, aliases.len);
+        defer self.gpa.free(done);
+        @memset(done, false);
+        var round: usize = 0;
+        while (left > 0) : (round += 1) {
+            assert(round <= aliases.len);
+            var progress = false;
+            for (aliases, 0..) |c, k| {
+                if (done[k]) continue;
+                const ov = self.const_vals.get(c.override_name) orelse continue;
+                try self.apply_cfg_constant_as(c, ov);
+                done[k] = true;
+                left -= 1;
+                progress = true;
+            }
+            if (!progress) {
+                const stuck = for (aliases, 0..) |c, k| {
+                    if (!done[k]) break c;
+                } else unreachable;
+                return self.config_fail(
+                    "The configuration substitutes for {s} with the constant {s}, which it " ++
+                        "gives no value.",
+                    .{ self.name_text(stuck.name), self.name_text(stuck.override_name) },
+                );
+            }
+        }
+        assert(left == 0);
+    }
+
+    fn apply_cfg_constant(self: *ModelEnv, c: ast.CfgConst) SetupError!void {
+        assert(c.name != invalid);
+        assert(c.kind != .override_op or c.override_name != invalid);
+        return self.apply_cfg_constant_as(c, null);
+    }
+
+    /// Applies one configuration constant; `given` is the override to use instead of the one
+    /// the entry itself describes.
+    fn apply_cfg_constant_as(self: *ModelEnv, c: ast.CfgConst, given: ?Override) SetupError!void {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(given == null or c.kind == .override_op);
         var mid = self.root_module;
         if (c.module_name != invalid) {
             mid = self.module_by_name(c.module_name) orelse {
@@ -1568,7 +1710,9 @@ pub const ModelEnv = struct {
             return;
         };
         var ov: Override = .{};
-        if (c.kind == .override_op) {
+        if (given) |g| {
+            ov = g;
+        } else if (c.kind == .override_op) {
             ov = try self.cfg_override_target(c);
         } else {
             ov.val = try self.cfg_value(c);
@@ -2152,6 +2296,8 @@ pub const ModelEnv = struct {
         self.cells_frozen = @intCast(self.cells.items.len);
         self.scopes_frozen = @intCast(self.scopes.items.len);
         self.lazy_frozen = @intCast(self.lazy_fns.items.len);
+        try self.node_cache.resize(self.gpa, self.store.nodes.items.len);
+        @memset(self.node_cache.items, .{});
         self.frozen = true;
         self.reset_scratch();
         assert(self.frames.items.len == 0);
@@ -2968,6 +3114,24 @@ pub const ModelEnv = struct {
         assert(f.abase <= self.aux.items.len);
         if (f.step >= 100) return self.ev_name_done(f);
         const args = self.node_ids(args_r);
+        var has_inst_open = false;
+        if (alias == invalid and self.cells.items[f.env].kind != .root) {
+            if (self.lookup_local(f.env, name)) |c| {
+                if (self.cells.items[c].kind != .inst_open) return self.ev_local(f, c, args);
+                has_inst_open = true;
+            }
+        }
+        const sc = self.cells.items[f.env].scope;
+        const can_cache = self.frozen and !has_inst_open and sc < self.scopes_frozen and
+            !is_enabled_state(self.cur) and f.node < self.node_cache.items.len;
+        if (can_cache) {
+            const hit = self.node_cache.items[f.node];
+            if (hit.kind != .empty and hit.scope == sc) {
+                const shadowed = alias != invalid and self.cells.items[f.env].kind != .root and
+                    self.lookup_local(f.env, hit.alias_head) != null;
+                if (!shadowed) return self.ev_cached_node(f, hit, args);
+            }
+        }
         const res = try self.resolve_ref_cutoff(
             name,
             alias,
@@ -2975,7 +3139,163 @@ pub const ModelEnv = struct {
             args,
             self.enabled_cutoff_driver(),
         );
+        if (can_cache and res.skip == 0) {
+            self.cache_node_res(f.node, sc, f.env, alias, res, args.len);
+        }
         try self.ev_res(f, res, args[res.skip..]);
+    }
+
+    fn alias_head_id(self: *const ModelEnv, alias: StrId) StrId {
+        assert(alias != invalid);
+        assert(self.frozen);
+        const text = self.name_text(alias);
+        const bang = std.mem.indexOfScalar(u8, text, '!') orelse return alias;
+        return self.strings.lookup(text[0..bang]) orelse invalid;
+    }
+
+    fn ev_cached_node(
+        self: *ModelEnv,
+        f: Frame,
+        hit: NodeCache,
+        args: []const NodeId,
+    ) Error!void {
+        assert(hit.kind != .empty);
+        assert(f.vbase <= self.vstack.items.len);
+        switch (hit.kind) {
+            .value => {
+                assert(args.len == 0);
+                return self.finish(hit.a);
+            },
+            .variable => {
+                assert(args.len == 0);
+                if (self.cur == invalid) return self.fail(
+                    "Attempted to read the variable {s} where no state is available.",
+                    .{self.name_text(hit.b)},
+                );
+                const v = self.state_mem.items[self.cur + hit.a];
+                if (v == none) return self.undefined_ident(hit.b);
+                if (self.prime_depth > 0) self.reads_nxt += 1 else self.reads_cur += 1;
+                return self.finish(v);
+            },
+            .user_def => return self.call_user_def(f, hit.a, hit.b, args),
+            .builtin => return self.ev_builtin(f, hit.a, args),
+            .expr => {
+                assert(args.len == 0);
+                return self.push_body(f, hit.a, hit.b, 100, 0, 0);
+            },
+            .lambda => return self.call_lambda(f, hit.a, hit.b, args),
+            .empty => unreachable,
+        }
+    }
+
+    fn cache_node_res(
+        self: *ModelEnv,
+        nid: NodeId,
+        sc: u32,
+        env: u32,
+        alias: StrId,
+        res: Res,
+        argc: usize,
+    ) void {
+        assert(nid < self.node_cache.items.len);
+        assert(sc < self.scopes_frozen);
+        var ah: StrId = invalid;
+        if (alias != invalid) {
+            ah = self.alias_head_id(alias);
+            if (ah == invalid) return;
+            if (self.cells.items[env].kind != .root and self.lookup_local(env, ah) != null) return;
+        }
+        var entry: NodeCache = .{ .scope = sc, .alias_head = ah };
+        switch (res.kind) {
+            .sym => switch (res.sym.kind) {
+                .variable => {
+                    if (argc != 0) return;
+                    const idx = self.var_index.get(res.name) orelse return;
+                    entry.kind = .variable;
+                    entry.a = idx;
+                    entry.b = res.name;
+                },
+                .constant => {
+                    const ov = self.const_vals.get(res.name) orelse return;
+                    if (!self.fill_override_cache(&entry, ov, argc)) return;
+                },
+                .def => if (!self.fill_def_cache(&entry, res.sym.id, res.scope, argc)) return,
+                .inst, .builtin => return,
+            },
+            .builtin => {
+                entry.kind = .builtin;
+                entry.a = res.builtin;
+            },
+            .value => {
+                if (argc != 0 or ValuePool.is_scratch(res.node)) return;
+                entry.kind = .value;
+                entry.a = res.node;
+            },
+            .expr => {
+                if (argc != 0 or res.env >= self.cells_frozen) return;
+                entry.kind = .expr;
+                entry.a = res.node;
+                entry.b = res.env;
+            },
+            .lambda => {
+                if (res.env >= self.cells_frozen) return;
+                entry.kind = .lambda;
+                entry.a = res.node;
+                entry.b = res.env;
+            },
+            .local, .missing => return,
+        }
+        self.node_cache.items[nid] = entry;
+    }
+
+    fn fill_def_cache(
+        self: *const ModelEnv,
+        entry: *NodeCache,
+        d: DefId,
+        scope: u32,
+        argc: usize,
+    ) bool {
+        assert(entry.kind == .empty);
+        assert(d < self.store.defs.items.len);
+        if (scope >= self.scopes_frozen) return false;
+        if (self.def_over.get(d)) |ov| return self.fill_override_cache(entry, ov, argc);
+        const def = self.def_of(d);
+        if (def.inst_id != invalid or def.body == invalid) return false;
+        if (argc == 0 and self.def_params(d).len == 0) {
+            const key = (@as(u64, d) << 32) | scope;
+            if (self.def_cache.get(key)) |v| {
+                entry.kind = .value;
+                entry.a = v;
+                return true;
+            }
+            if (self.def_level.items[d] == 0 and !self.def_impure.items[d]) return false;
+        }
+        entry.kind = .user_def;
+        entry.a = d;
+        entry.b = self.scopes.items[scope].root;
+        return true;
+    }
+
+    fn fill_override_cache(
+        self: *const ModelEnv,
+        entry: *NodeCache,
+        ov: Override,
+        argc: usize,
+    ) bool {
+        assert(ov.val != none or ov.def != invalid);
+        assert(entry.kind == .empty);
+        if (ov.val != none) {
+            if (argc != 0 or ValuePool.is_scratch(ov.val)) return false;
+            entry.kind = .value;
+            entry.a = ov.val;
+            return true;
+        }
+        const ov_sc = self.over_scope(ov);
+        if (ov_sc >= self.scopes_frozen) return false;
+        entry.kind = .user_def;
+        entry.a = ov.def;
+        entry.b = self.scopes.items[ov_sc].root;
+        return true;
     }
 
     /// Evaluates what a name resolved to, applied to `args` (evaluated lazily in `f.env`).
@@ -3048,6 +3368,8 @@ pub const ModelEnv = struct {
     fn store_def_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
         assert(f.a != invalid);
         if (self.reads_nxt != f.x or self.reads_cur != f.y) return;
+        const tag = self.pool.tag(v);
+        if (tag == .lazy_fcn or tag == .filter_set) return;
         const kept = self.pool.promote(v) catch |err| switch (err) {
             error.EvalFailed => return,
             else => |e| return e,
@@ -3180,7 +3502,8 @@ pub const ModelEnv = struct {
             const key = (@as(u64, d) << 32) | scope;
             if (self.def_cache.get(key)) |v| return self.finish(v);
             const constant = self.def_level.items[d] == 0 and !self.def_impure.items[d];
-            const cacheable = scope < self.scopes_frozen and constant;
+            const persistent = self.consts_ready and (!self.frozen or scope < self.scopes_frozen);
+            const cacheable = persistent and constant;
             if (def.body == invalid) return self.fail(
                 "The operator {s} has no definition.",
                 .{self.name_text(def.name)},
@@ -3449,6 +3772,16 @@ pub const ModelEnv = struct {
                 .{},
             ),
             .domain => return self.ev_domain(f, args[0]),
+            .big_union => {
+                const inner = self.node(args[0]);
+                if (inner == .op and inner.op.kind == .set_enum) {
+                    if (!try self.collect(f, self.node_ids(inner.op.args))) return;
+                    const parts = try self.copy_vals(self.args_slice(f));
+                    return self.finish(try stdlib.big_union_parts(&self.pool, parts));
+                }
+                if (!try self.collect(f, args)) return;
+                return self.finish(try stdlib.big_union(&self.pool, self.args_slice(f)[0]));
+            },
             else => {
                 if (!try self.collect(f, args)) return;
                 const v = try self.op_values(kind, self.args_slice(f));
@@ -4153,8 +4486,8 @@ pub const ModelEnv = struct {
         return h;
     }
 
-    /// [x \in S |-> e]: explicit when every domain set is enumerable and the function is not
-    /// recursive; otherwise a lazy function.
+    /// [x \in S |-> e]: explicit when every domain set is enumerable, the function is not
+    /// recursive, and the caller does not request lazy evaluation (TLC's `EvalControl.KeepLazy`).
     fn ev_fcn_def(
         self: *ModelEnv,
         f: Frame,
@@ -4164,7 +4497,7 @@ pub const ModelEnv = struct {
     ) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         if (f.step == 0) {
-            if (rec_name != invalid) return self.finish(
+            if (rec_name != invalid or f.lazy) return self.finish(
                 try self.pool.mk_lazy_fcn(try self.lazy_handle(f.node, f.env), &.{}, &.{}),
             );
             const count = try self.eval_bound_sets(f, bounds, true) orelse return;
@@ -4431,6 +4764,8 @@ pub const ModelEnv = struct {
     }
 
     /// f[arg] for a lazy function: overrides, the memo of recursive functions, then the body.
+    /// When `f.d == 1`, skips memo lookup and returns the bound body environment on `vstack`
+    /// without evaluating the body (used by action/init drivers for `f[arg]` goals).
     fn step_apply_lazy(self: *ModelEnv, f: Frame) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.abase <= self.aux.items.len);
@@ -4442,7 +4777,9 @@ pub const ModelEnv = struct {
             return self.finish(v);
         }
         if (f.step == 0) {
-            if (try self.lazy_lookup(f.a, f.b)) |v| return self.finish(v);
+            if (f.d == 0) {
+                if (try self.lazy_lookup(f.a, f.b)) |v| return self.finish(v);
+            }
             self.top().step = 1;
         }
         if (f.step <= 1) {
@@ -4463,6 +4800,13 @@ pub const ModelEnv = struct {
         if (parts.rec != invalid) env = try self.bind_val(env, parts.rec, f.a);
         env = try self.lazy_bind(env, parts.bounds, @intCast(self.aux.items.len - f.abase), f.b);
         self.aux.shrinkRetainingCapacity(f.abase);
+        if (f.d == 1) {
+            const cur_f = self.top();
+            self.vstack.shrinkRetainingCapacity(cur_f.vbase);
+            _ = self.frames.pop();
+            try self.vstack.append(self.gpa, env);
+            return;
+        }
         const t = self.top();
         t.step = 2;
         t.x = self.reads_nxt;
@@ -4508,7 +4852,7 @@ pub const ModelEnv = struct {
         return true;
     }
 
-    fn lazy_lookup(self: *ModelEnv, lf: ValueId, arg: ValueId) Error!?ValueId {
+    fn lazy_override_lookup(self: *ModelEnv, lf: ValueId, arg: ValueId) Error!?ValueId {
         assert(lf != none);
         const e = self.pool.get(lf);
         assert(e.tag == .lazy_fcn);
@@ -4520,6 +4864,14 @@ pub const ModelEnv = struct {
                 arg,
             )) return self.pool.kid(lf, e.n + k);
         }
+        return null;
+    }
+
+    fn lazy_lookup(self: *ModelEnv, lf: ValueId, arg: ValueId) Error!?ValueId {
+        assert(lf != none);
+        if (try self.lazy_override_lookup(lf, arg)) |v| return v;
+        const e = self.pool.get(lf);
+        assert(e.tag == .lazy_fcn);
         if (self.lazy_parts(lf).rec == invalid) return null;
         const fp = self.pool.value_fp(arg) catch return null;
         const hit = self.memo.get(.{ .handle = e.b, .fp = fp }) orelse return null;
@@ -4751,6 +5103,11 @@ pub const ModelEnv = struct {
                 );
                 try self.drv_test(di, g);
             },
+            .fcn_apply => |fa| {
+                self.drv_wait(di, .fcn_apply);
+                self.drv_pend(di, g, 0, @intCast(self.aux.items.len));
+                try self.push_eval(fa.fcn, g.env, d.mode != .init);
+            },
             else => try self.drv_test(di, g),
         }
     }
@@ -4981,8 +5338,61 @@ pub const ModelEnv = struct {
                     if (!try self.pool.value_eq(now, v)) return self.drv_fail(di);
                 } else try self.drv_assign(di, d.pg_a, v);
             },
+            .fcn_apply => try self.drv_fcn_apply_done(di, d, v),
+            .fcn_body => try self.drv_prepend(di, .expr, d.pg_node, v),
             .none => unreachable,
         }
+    }
+
+    /// Evaluates `f[arg]` in action/init/enabled position: if `f` is a lazy function without a
+    /// matching EXCEPT override, binds its parameters and continues driving its body (matching
+    /// TLC's `getNextStatesApplSwitch` / `enabledAppl` / `getInitStatesAppl`).
+    fn drv_fcn_apply_done(self: *ModelEnv, di: u32, d: Driver, v: ValueId) Error!void {
+        assert(di < self.drivers.items.len);
+        assert(d.pending == .fcn_apply);
+        const fa = self.node(d.pg_node).fcn_apply;
+        const args = self.node_ids(fa.args);
+        assert(args.len > 0);
+        try self.aux.append(self.gpa, v);
+        if (d.pg_a < args.len) {
+            const dd = self.drv(di);
+            dd.pending = .fcn_apply;
+            dd.pg_a = d.pg_a + 1;
+            return self.push_eval(args[d.pg_a], d.pg_env, false);
+        }
+        const vals = self.aux.items[d.pg_b..];
+        assert(vals.len == args.len + 1);
+        const fv = vals[0];
+        const arg = if (args.len == 1) vals[1] else try self.pool.mk_tuple(
+            try self.copy_vals(vals[1..]),
+        );
+        self.aux.shrinkRetainingCapacity(d.pg_b);
+        if (self.pool.tag(fv) == .lazy_fcn) {
+            if (try self.lazy_override_lookup(fv, arg)) |ov| {
+                if (!try self.want_bool(ov, "action conjunct")) return self.drv_fail(di);
+                return;
+            }
+            const parts = self.lazy_parts(fv);
+            self.drv_wait(di, .fcn_body);
+            self.drv_pend(
+                di,
+                .{ .kind = .expr, .node = parts.body, .env = d.pg_env, .next = invalid },
+                0,
+                0,
+            );
+            try self.push_op(.apply_lazy, false, fv, arg);
+            self.top().d = 1;
+            return;
+        }
+        if (!self.pool.is_fcn_like(fv)) {
+            if (self.pool.is_set(fv) or self.pool.tag(fv) == .int_v) return self.pool.fail_value(
+                "A non-function (",
+                fv,
+                ") was applied as a function.",
+            );
+        }
+        const res = try self.pool.fcn_apply(fv, arg);
+        if (!try self.want_bool(res, "action conjunct")) return self.drv_fail(di);
     }
 
     fn drv_assign(self: *ModelEnv, di: u32, var_idx: u32, v: ValueId) Error!void {

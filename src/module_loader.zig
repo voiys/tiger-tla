@@ -4,15 +4,10 @@ const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
+const bundled = @import("bundled.zig");
+const stdlib = @import("stdlib.zig");
 
 const none = ast.invalid_id;
-
-const standard_modules = std.StaticStringMap(void).initComptime(.{
-    .{"Naturals"},     .{"Integers"},  .{"Reals"}, .{"Sequences"},
-    .{"FiniteSets"},   .{"TLC"},       .{"Bags"},  .{"FiniteSetsExt"},
-    .{"SequencesExt"}, .{"Functions"}, .{"Folds"}, .{"Bitwise"},
-    .{"Json"},
-});
 
 pub const Loaded = struct {
     root: ast.ModuleId = none,
@@ -60,20 +55,36 @@ pub fn load(
     defer dir.close(io);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const scratch = arena.allocator();
-    var loader: Loader = .{
-        .gpa = gpa,
-        .scratch = scratch,
-        .io = io,
-        .dir = dir,
-        .pool = pool,
-        .store = store,
-        .target = target,
-        .imports = .{ .allocator = scratch },
-        .first_module = @intCast(store.modules.items.len),
-    };
+    var loader = Loader.init(gpa, arena.allocator(), io, dir, pool, store, target);
     const root_name = try pool.intern(gpa, name);
     const root = try loader.read_module(file, root_name);
+    try loader.walk(root);
+    target.root = root;
+    assert(target.modules.items[target.modules.items.len - 1] == target.root);
+}
+
+/// Loads a root module given as source text (no file system): its dependencies are the modules
+/// after it in the same text and the embedded CommunityModules/TLAPS sources.
+pub fn load_source(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pool: *intern.StringPool,
+    store: *ast.AstStore,
+    source: []const u8,
+    target: *Loaded,
+    diagnostic: *parser.Diagnostic,
+) !void {
+    assert(!pool.read_only);
+    assert(source.len <= lexer.source_size_max);
+    target.* = .{};
+    errdefer target.deinit(gpa);
+    const checkpoint = parser.StoreCheckpoint.init(store);
+    errdefer checkpoint.restore(store);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var loader = Loader.init(gpa, arena.allocator(), io, null, pool, store, target);
+    errdefer diagnostic.* = loader.diagnostic;
+    const root = try loader.parse_source(source, none);
     try loader.walk(root);
     target.root = root;
     assert(target.modules.items[target.modules.items.len - 1] == target.root);
@@ -97,7 +108,8 @@ const Loader = struct {
     gpa: std.mem.Allocator,
     scratch: std.mem.Allocator,
     io: std.Io,
-    dir: std.Io.Dir,
+    /// the root file's directory; null when the root came as source text
+    dir: ?std.Io.Dir,
     pool: *intern.StringPool,
     store: *ast.AstStore,
     target: *Loaded,
@@ -108,28 +120,65 @@ const Loader = struct {
     siblings: std.AutoHashMapUnmanaged(ast.StrId, ast.ModuleId) = .empty,
     builtins: std.AutoHashMapUnmanaged(ast.StrId, void) = .empty,
     stack: std.ArrayList(Work) = .empty,
+    /// where the last module failed to parse
+    diagnostic: parser.Diagnostic = .{},
+
+    fn init(
+        gpa: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        io: std.Io,
+        dir: ?std.Io.Dir,
+        pool: *intern.StringPool,
+        store: *ast.AstStore,
+        target: *Loaded,
+    ) Loader {
+        assert(!pool.read_only);
+        assert(store.modules.items.len < none);
+        return .{
+            .gpa = gpa,
+            .scratch = scratch,
+            .io = io,
+            .dir = dir,
+            .pool = pool,
+            .store = store,
+            .target = target,
+            .imports = .{ .allocator = scratch },
+            .first_module = @intCast(store.modules.items.len),
+        };
+    }
 
     fn read_module(self: *Loader, file: []const u8, name: ast.StrId) !ast.ModuleId {
         assert(file.len > 0);
         assert(name < self.pool.count());
-        const source = try self.dir.readFileAlloc(
+        const dir = self.dir orelse return error.FileNotFound;
+        const source = try dir.readFileAlloc(
             self.io,
             file,
             self.gpa,
             .limited(lexer.source_size_max),
         );
         defer self.gpa.free(source);
+        return self.parse_source(source, name);
+    }
+
+    /// Parses one module source (from disk or embedded) and registers its modules; `name` is
+    /// the name it must have (none: any).
+    fn parse_source(self: *Loader, source: []const u8, name: ast.StrId) !ast.ModuleId {
+        assert(source.len <= lexer.source_size_max);
+        assert(name == none or name < self.pool.count());
         const first: ast.ModuleId = @intCast(self.store.modules.items.len);
-        var diagnostic: parser.Diagnostic = .{};
+        self.diagnostic = .{};
         const module = try parser.parse_module_imports(
             self.gpa,
             self.pool,
             self.store,
             source,
-            &diagnostic,
+            &self.diagnostic,
             &self.imports,
         );
-        if (name != self.store.modules.items[module].name) return error.ModuleNameMismatch;
+        if (name != none and name != self.store.modules.items[module].name) {
+            return error.ModuleNameMismatch;
+        }
         try self.register_modules(first, module);
         return module;
     }
@@ -238,7 +287,7 @@ const Loader = struct {
         }
         if (self.scopes.get(.{ .scope = none, .name = name })) |id| return id;
         const name_text = self.pool.get(name);
-        if (standard_modules.has(name_text)) {
+        if (stdlib.is_std_module(name_text)) {
             const builtin = try self.builtins.getOrPut(self.scratch, name);
             if (!builtin.found_existing) try self.target.builtins.append(self.gpa, name);
             return null;
@@ -246,13 +295,22 @@ const Loader = struct {
         const file = try std.fmt.allocPrint(self.gpa, "{s}.tla", .{name_text});
         defer self.gpa.free(file);
         return self.read_module(file, name) catch |err| switch (err) {
-            error.FileNotFound => blk: {
-                const sibling = self.siblings.get(name) orelse return err;
-                try self.register_name(none, name, sibling);
-                break :blk sibling;
-            },
+            error.FileNotFound => try self.resolve_missing(name),
             else => return err,
         };
+    }
+
+    /// A module with no file next to the spec: a sibling module of the root file, else the
+    /// embedded CommunityModules/TLAPS source (as TLC finds them on its classpath).
+    fn resolve_missing(self: *Loader, name: ast.StrId) !ast.ModuleId {
+        assert(name < self.pool.count());
+        assert(self.scopes.get(.{ .scope = none, .name = name }) == null);
+        if (self.siblings.get(name)) |sibling| {
+            try self.register_name(none, name, sibling);
+            return sibling;
+        }
+        const source = bundled.get(self.pool.get(name)) orelse return error.FileNotFound;
+        return self.parse_source(source, name);
     }
 };
 
@@ -372,4 +430,45 @@ test "failed graphs roll back the AST" {
     defer loaded.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 0), store.modules.items.len);
     try std.testing.expectEqual(@as(u32, 0), store.nodes.items.len);
+}
+
+test {
+    _ = bundled;
+}
+
+test "load_source resolves bundled CommunityModules and their dependencies" {
+    const gpa = std.testing.allocator;
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var loaded: Loaded = undefined;
+    var diagnostic: parser.Diagnostic = .{};
+    const text =
+        \\---- MODULE Root ----
+        \\EXTENDS Naturals, SVG, Sib
+        \\====
+        \\---- MODULE Sib ----
+        \\EXTENDS TLAPS
+        \\====
+    ;
+    try load_source(gpa, std.testing.io, &pool, &store, text, &loaded, &diagnostic);
+    defer loaded.deinit(gpa);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(gpa);
+    for (loaded.modules.items) |id| try names.append(gpa, pool.get(store.modules.items[id].name));
+    const want = [_][]const u8{ "SequencesExt", "IOUtils", "SVG", "TLAPS", "Sib", "Root" };
+    for (want) |w| {
+        var found = false;
+        for (names.items) |n| found = found or std.mem.eql(u8, n, w);
+        try std.testing.expect(found);
+    }
+    try std.testing.expectEqualStrings("Root", names.items[names.items.len - 1]);
+    try std.testing.expectEqualStrings("Naturals", pool.get(loaded.builtins.items[0]));
+    var bad: Loaded = undefined;
+    const missing = "---- MODULE R ----\nEXTENDS NotBundled\n====\n";
+    const err = load_source(gpa, std.testing.io, &pool, &store, missing, &bad, &diagnostic);
+    try std.testing.expectError(error.FileNotFound, err);
 }

@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
+const community = @import("community.zig");
 
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
@@ -137,6 +138,60 @@ pub const Fn = enum(u16) {
     bit_xor,
     bit_not,
     shift_r,
+    // TLCExt (TLC's Java module tlc2.module.TLCExt)
+    tlc_get_or_default,
+    tlc_get_and_set,
+    tlc_noop,
+    tlc_model_value,
+    tlc_fp,
+    tlc_defer,
+    tlc_cache,
+    tlc_eval_definition,
+    pick_successor,
+    counter_example,
+    to_trace,
+    tlc_trace,
+    assert_error,
+    // Randomization (tlc2.module.Randomization)
+    random_subset,
+    random_set_of_subsets,
+    test_random_set_of_subsets,
+    // Json (CommunityModules tlc2.overrides.Json)
+    json_serialize,
+    json_deserialize,
+    nd_json_serialize,
+    nd_json_deserialize,
+    // IOUtils
+    io_env,
+    io_exec,
+    io_env_exec,
+    io_exec_template,
+    io_env_exec_template,
+    atoi,
+    serialize_txt,
+    deserialize_txt,
+    io_serialize,
+    io_deserialize,
+    // CSV
+    csv_write,
+    csv_write_record,
+    csv_read,
+    csv_records,
+    // SVG
+    svg_elem_to_string,
+    node_of_ring_network,
+    nodes_of_directed_multi_graph,
+    point_on_line,
+    // Graphs and UndirectedGraphs
+    graph_simple_path,
+    graph_are_connected_in,
+    graph_is_strongly_connected,
+    ugraph_simple_path,
+    ugraph_are_connected_in,
+    ugraph_connected_components,
+    // Statistics and DyadicRationals
+    chi_square,
+    dyadic_reduce,
 };
 
 pub const Kind = enum(u8) {
@@ -282,11 +337,74 @@ pub const table = [_]Entry{
     e("^^", .bit_xor, 2, 0, .pure),
     e("Not", .bit_not, 1, 0, .pure),
     e("shiftR", .shift_r, 2, 0, .pure),
+    e("TLCGetOrDefault", .tlc_get_or_default, 2, 0, .impure),
+    e("TLCGetAndSet", .tlc_get_and_set, 4, 0b0010, .pure),
+    e("TLCNoOp", .tlc_noop, 1, 0, .pure),
+    e("TLCModelValue", .tlc_model_value, 1, 0, .pure),
+    e("TLCFP", .tlc_fp, 1, 0, .pure),
+    e("TLCDefer", .tlc_defer, 1, 0, .pure),
+    e("TLCCache", .tlc_cache, 2, 0, .pure),
+    e("TLCEvalDefinition", .tlc_eval_definition, 1, 0, .pure),
+    e("PickSuccessor", .pick_successor, 1, 0, .pure),
+    e("CounterExample", .counter_example, 0, 0, .pure),
+    e("ToTrace", .to_trace, 1, 0, .pure),
+    e("Trace", .tlc_trace, 0, 0, .pure),
+    e("AssertError", .assert_error, 2, 0, .pure),
+    e("RandomSubset", .random_subset, 2, 0, .impure),
+    e("RandomSetOfSubsets", .random_set_of_subsets, 3, 0, .impure),
+    e("TestRandomSetOfSubsets", .test_random_set_of_subsets, 3, 0, .impure),
+    e("JsonSerialize", .json_serialize, 2, 0, .impure),
+    e("JsonDeserialize", .json_deserialize, 1, 0, .impure),
+    e("ndJsonSerialize", .nd_json_serialize, 2, 0, .impure),
+    e("ndJsonDeserialize", .nd_json_deserialize, 1, 0, .impure),
+    e("IOEnv", .io_env, 0, 0, .pure),
+    e("IOExec", .io_exec, 1, 0, .impure),
+    e("IOEnvExec", .io_env_exec, 2, 0, .impure),
+    e("IOExecTemplate", .io_exec_template, 2, 0, .impure),
+    e("IOEnvExecTemplate", .io_env_exec_template, 3, 0, .impure),
+    e("atoi", .atoi, 1, 0, .pure),
+    e("Serialize", .serialize_txt, 3, 0, .impure),
+    e("Deserialize", .deserialize_txt, 2, 0, .impure),
+    e("IOSerialize", .io_serialize, 3, 0, .impure),
+    e("IODeserialize", .io_deserialize, 2, 0, .impure),
+    e("CSVWrite", .csv_write, 3, 0, .impure),
+    e("CSVWriteRecord", .csv_write_record, 4, 0, .impure),
+    e("CSVRead", .csv_read, 3, 0, .impure),
+    e("CSVRecords", .csv_records, 1, 0, .impure),
+    e("SVGElemToString", .svg_elem_to_string, 1, 0, .pure),
+    e("NodeOfRingNetwork", .node_of_ring_network, 5, 0, .pure),
+    e("NodesOfDirectedMultiGraph", .nodes_of_directed_multi_graph, 3, 0, .pure),
+    e("PointOnLine", .point_on_line, 3, 0, .pure),
+    e("SimplePath", .graph_simple_path, 1, 0, .pure),
+    e("AreConnectedIn", .graph_are_connected_in, 3, 0, .pure),
+    e("IsStronglyConnected", .graph_is_strongly_connected, 1, 0, .pure),
+    e("SimplePath", .ugraph_simple_path, 1, 0, .pure),
+    e("AreConnectedIn", .ugraph_are_connected_in, 3, 0, .pure),
+    e("ConnectedComponents", .ugraph_connected_components, 1, 0, .pure),
+    e("ChiSquare", .chi_square, 3, 0, .pure),
+    e("Reduce", .dyadic_reduce, 1, 0, .pure),
 };
 
 comptime {
     assert(table.len < 256);
     for (table) |x| assert(x.info.arity <= 5);
+}
+
+/// The first table entry for builtin `id` (two modules may give one name different builtins).
+pub fn index_of(id: Fn) u32 {
+    comptime assert(table.len < 256);
+    for (table, 0..) |x, k| {
+        if (x.info.id == id) {
+            assert(x.name.len > 0);
+            return @intCast(k);
+        }
+    }
+    unreachable;
+}
+
+comptime {
+    @setEvalBranchQuota(table.len * table.len * 8);
+    for (std.enums.values(Fn)) |id| _ = index_of(id);
 }
 
 pub fn find(name: []const u8) ?Info {
@@ -364,11 +482,6 @@ pub fn std_module_exports(module: []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Community modules whose operators listed above override their TLA+ definitions.
-pub const community_modules = [_][]const u8{
-    "FiniteSetsExt", "SequencesExt", "Functions", "Folds", "Bitwise",
-};
-
 /// Symbols SANY puts in the context for each standard module (used for TLC's variable order).
 pub fn std_symbol_count(name: []const u8) ?u32 {
     assert(name.len <= std.math.maxInt(u32));
@@ -393,13 +506,11 @@ pub fn is_std_module(name: []const u8) bool {
     return false;
 }
 
+/// Modules whose bundled (or on-disk) source has definitions that `community.zig` replaces.
 pub fn is_community_module(name: []const u8) bool {
-    comptime assert(community_modules.len == 5);
     assert(name.len <= std.math.maxInt(u32));
-    for (community_modules) |m| {
-        if (std.mem.eql(u8, m, name)) return true;
-    }
-    return false;
+    assert(community.overrides.len > 0);
+    return community.is_module(name);
 }
 
 // ==================================================================== context
@@ -442,6 +553,8 @@ pub const Ctx = struct {
     assert_failed: bool = false,
     /// set by TLCSet("exit", TRUE)
     stop_requested: bool = false,
+    /// File access for IOUtils/CSV/Json/SVG (null: the process-wide default Io).
+    io: ?std.Io = null,
 
     pub fn init(gpa: std.mem.Allocator, pool: *ValuePool) Ctx {
         assert(pool.consistent());
@@ -458,7 +571,7 @@ pub const Ctx = struct {
         self.reg_vals.deinit(self.gpa);
     }
 
-    fn random(self: *Ctx) u64 {
+    pub fn random(self: *Ctx) u64 {
         assert(self.rng != 0);
         var x = self.rng;
         x ^= x >> 12;
@@ -474,7 +587,7 @@ pub const Ctx = struct {
 
 const ord_names = [_][]const u8{ "first", "second", "third", "fourth", "fifth" };
 
-fn arg_err(p: *ValuePool, i: u32, op: []const u8, what: []const u8, v: ValueId) Error {
+pub fn arg_err(p: *ValuePool, i: u32, op: []const u8, what: []const u8, v: ValueId) Error {
     assert(i < ord_names.len);
     assert(v != none);
     p.msg_reset();
@@ -486,7 +599,7 @@ fn arg_err(p: *ValuePool, i: u32, op: []const u8, what: []const u8, v: ValueId) 
     return error.EvalFailed;
 }
 
-fn one_arg_err(p: *ValuePool, op: []const u8, what: []const u8, v: ValueId) Error {
+pub fn one_arg_err(p: *ValuePool, op: []const u8, what: []const u8, v: ValueId) Error {
     assert(op.len > 0);
     assert(v != none);
     p.msg_reset();
@@ -495,28 +608,28 @@ fn one_arg_err(p: *ValuePool, op: []const u8, what: []const u8, v: ValueId) Erro
     return error.EvalFailed;
 }
 
-fn int_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!i64 {
+pub fn int_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!i64 {
     assert(p.consistent());
     assert(v != none);
     if (p.tag(v) != .int_v) return arg_err(p, i, op, "integer", v);
     return p.int_of(v);
 }
 
-fn seq_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!u32 {
+pub fn seq_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!u32 {
     assert(p.consistent());
     assert(v != none);
     if (p.tag(v) != .tuple) return arg_err(p, i, op, "sequence", v);
     return p.fcn_len(v);
 }
 
-fn set_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!ValueId {
+pub fn set_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!ValueId {
     assert(p.consistent());
     assert(v != none);
     if (!p.is_set(v)) return arg_err(p, i, op, "set", v);
     return v;
 }
 
-fn bool_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!bool {
+pub fn bool_arg(p: *ValuePool, v: ValueId, op: []const u8, i: u32) Error!bool {
     assert(p.consistent());
     assert(v != none);
     if (p.tag(v) != .bool_v) return arg_err(p, i, op, "boolean", v);
@@ -544,7 +657,7 @@ fn tuple_slice(
     while (k < hi) : (k += 1) try out.append(p.gpa, p.kid(t, k));
 }
 
-fn set_elems(p: *ValuePool, s: ValueId, out: *std.ArrayList(ValueId)) Error!void {
+pub fn set_elems(p: *ValuePool, s: ValueId, out: *std.ArrayList(ValueId)) Error!void {
     assert(p.consistent());
     const c = try p.elems(s);
     assert(p.tag(c) == .set_enum);
@@ -761,15 +874,11 @@ pub fn subseteq(p: *ValuePool, a0: ValueId, b0: ValueId) Error!ValueId {
 }
 
 /// UNION S: lazy unless every element is an enumerated set.
-pub fn big_union(p: *ValuePool, s: ValueId) Error!ValueId {
+pub fn big_union_parts(p: *ValuePool, parts: []const ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(s != none);
-    _ = try set_arg(p, s, "UNION", 0);
-    var parts: std.ArrayList(ValueId) = .empty;
-    defer parts.deinit(p.gpa);
-    try set_elems(p, s, &parts);
+    assert(parts.len <= std.math.maxInt(u32));
     var all_enum = true;
-    for (parts.items) |x| {
+    for (parts) |x| {
         if (!p.is_set(x)) return p.fail_value(
             "Attempted to apply UNION to a set containing the non-set value ",
             x,
@@ -777,11 +886,22 @@ pub fn big_union(p: *ValuePool, s: ValueId) Error!ValueId {
         );
         if (p.tag(x) != .set_enum) all_enum = false;
     }
-    if (!all_enum) return p.mk_union_set(parts.items);
+    if (parts.len == 1) return parts[0];
+    if (!all_enum) return p.mk_union_set(parts);
     var all: std.ArrayList(ValueId) = .empty;
     defer all.deinit(p.gpa);
-    for (parts.items) |x| try set_elems(p, x, &all);
+    for (parts) |x| try set_elems(p, x, &all);
     return p.mk_set(all.items);
+}
+
+pub fn big_union(p: *ValuePool, s: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(s != none);
+    _ = try set_arg(p, s, "UNION", 0);
+    var parts: std.ArrayList(ValueId) = .empty;
+    defer parts.deinit(p.gpa);
+    try set_elems(p, s, &parts);
+    return big_union_parts(p, parts.items);
 }
 
 pub fn seq_concat(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
@@ -842,6 +962,8 @@ pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
     const p = ctx.pool;
     for (args) |a| assert(a != none);
+    // Every builtin after `shift_r` lives in community.zig (some take no arguments).
+    if (@intFromEnum(id) > @intFromEnum(Fn.shift_r)) return community.call(ctx, id, args);
     return switch (id) {
         .nat => p.mk_inf(.inf_nat),
         .int_set => p.mk_inf(.inf_int),
@@ -1474,11 +1596,8 @@ fn call_ext(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .seq_of => bounded_seq(p, args[0], args[1], "SeqOf"),
         .to_json, .to_json_array, .to_json_object => to_json(p, args[0], id),
         .bit_and, .bit_or, .bit_xor, .shift_r => bitwise(p, id, args[0], args[1]),
-        .bit_not => blk: {
-            const x = try int_arg(p, args[0], "Not", 0);
-            break :blk p.mk_int(~x & value.tlc_int_max);
-        },
-        else => p.fail("Internal error: builtin {s} is not a plain function.", .{@tagName(id)}),
+        .bit_not => bit_not(p, args[0]),
+        else => community.call(ctx, id, args),
     };
 }
 
@@ -1497,7 +1616,7 @@ const JsonJob = struct {
 /// compute them: compact output, sets and sequences as arrays, records and other functions as
 /// objects, `ToJsonObject` of a tuple keyed by 0-based positions. Written with an explicit job
 /// stack, so nested values never recurse.
-fn to_json(p: *ValuePool, v: ValueId, id: Fn) Error!ValueId {
+pub fn to_json(p: *ValuePool, v: ValueId, id: Fn) Error!ValueId {
     assert(id == .to_json or id == .to_json_array or id == .to_json_object);
     assert(v != none);
     const t = p.tag(v);
@@ -2010,6 +2129,8 @@ fn replace_at(p: *ValuePool, s: ValueId, iv: ValueId, x: ValueId) Error!ValueId 
     return tuple_of(p, out.items);
 }
 
+/// `&`, `|`, `^^` and `shiftR` as `tlc2.overrides.Bitwise` computes them: on Java's 32-bit ints
+/// (`shiftR` is `>>>`, whose shift distance Java takes modulo 32).
 fn bitwise(p: *ValuePool, id: Fn, a: ValueId, b: ValueId) Error!ValueId {
     assert(p.consistent());
     const name: []const u8 = switch (id) {
@@ -2018,15 +2139,38 @@ fn bitwise(p: *ValuePool, id: Fn, a: ValueId, b: ValueId) Error!ValueId {
         .bit_xor => "^^",
         else => "shiftR",
     };
-    const x = try int_arg(p, a, name, 0);
-    const y = try int_arg(p, b, name, 1);
-    if (x < 0 or y < 0) return p.fail("The arguments of {s} must be natural numbers.", .{name});
-    const r: i64 = switch (id) {
+    const x64 = try int_arg(p, a, name, 0);
+    const y64 = try int_arg(p, b, name, 1);
+    if (x64 < value.tlc_int_min or x64 > value.tlc_int_max or
+        y64 < value.tlc_int_min or y64 > value.tlc_int_max)
+    {
+        return p.fail("Overflow when computing {s}.", .{name});
+    }
+    const x: i32 = @intCast(x64);
+    const y: i32 = @intCast(y64);
+    const r: i32 = switch (id) {
         .bit_and => x & y,
         .bit_or => x | y,
         .bit_xor => x ^ y,
-        else => if (y >= 63) 0 else x >> @intCast(y),
+        else => @bitCast(@as(u32, @bitCast(x)) >> @intCast(@as(u32, @bitCast(y)) & 31)),
     };
+    assert(id != .shift_r or y & 31 != 0 or r == x);
+    return p.mk_int(r);
+}
+
+/// `Not` as `tlc2.overrides.Bitwise` computes it: the bits of `x` below its highest set bit are
+/// flipped (`~x & (Integer.MAX_VALUE >> (numberOfLeadingZeros(x) - 1))`).
+fn bit_not(p: *ValuePool, a: ValueId) Error!ValueId {
+    assert(p.consistent());
+    const x64 = try int_arg(p, a, "Not", 0);
+    if (x64 < value.tlc_int_min or x64 > value.tlc_int_max) {
+        return p.fail("Overflow when computing Not.", .{});
+    }
+    const x: i32 = @intCast(x64);
+    const nlz: i32 = @clz(@as(u32, @bitCast(x)));
+    const shift: u5 = @intCast((nlz - 1) & 31);
+    const mask: i32 = @as(i32, std.math.maxInt(i32)) >> shift;
+    const r = ~x & mask;
     assert(r >= 0);
     return p.mk_int(r);
 }
@@ -2361,6 +2505,10 @@ fn ho_remove_pick(p: *ValuePool, st: *HoState, x: ValueId) Error!void {
 // ==================================================================== tests
 
 const testing = std.testing;
+
+test {
+    _ = community;
+}
 
 const T = struct {
     strings: intern.StringPool,

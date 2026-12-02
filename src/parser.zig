@@ -1934,15 +1934,27 @@ const Parser = struct {
         self.skip_proof();
     }
 
+    /// Proofs have no entries in the model-checking AST. A proof (or the `PROVE` formula before
+    /// it) ends at the next module unit: a unit keyword or a definition outside every `LET` and,
+    /// once a step `<n>` has been seen, at or left of that step's column (definitions after
+    /// `DEFINE` and `ASSUME`/`USE` inside steps sit right of their step).
     fn skip_proof(self: *Parser) void {
         assert(self.frames.items.len == 0);
         assert(self.module_name != none);
-        // Proofs have no entries in the model-checking AST.
-        while (true) {
+        var step_col: u32 = 0;
+        var lets: u32 = 0;
+        while (self.pos < self.tokens.len) {
             const token = self.peek(0);
-            if (token.kind == .eof or token.kind == .end or token.kind == .sep or
-                (token.kind == .keyword and unit_keywords.has(token.text)) or
-                self.looks_like_definition()) return;
+            if (token.kind == .eof or token.kind == .end or token.kind == .sep) return;
+            if (token.kind == .step) {
+                step_col = if (step_col == 0) token.col else @min(step_col, token.col);
+            } else if (token.is("LET")) {
+                lets += 1;
+            } else if (token.is("IN") and lets > 0) {
+                lets -= 1;
+            } else if (lets == 0 and (step_col == 0 or token.col <= step_col) and
+                ((token.kind == .keyword and unit_keywords.has(token.text)) or
+                    self.looks_like_definition())) return;
             const pair = self.pairs[self.pos];
             if (pair != none) {
                 self.pos = pair + 1;
