@@ -93,6 +93,7 @@ pub const CheckOptions = struct {
     no_warning: bool = false,
     echo_prints: bool = false,
     exact_keys: bool = false,
+    force_zero_fp: bool = false,
 };
 
 pub const OutdegreeStats = struct {

@@ -1500,7 +1500,7 @@ const Engine = struct {
         assert(r.len == e.n);
         assert(e.env.frozen);
         var h: u64 = 0x5BD1_E995_0000_0001;
-        for (r) |v| h = ValuePool.mix_add(h, try e.env.pool.value_fp(v));
+        for (r) |v| h = ValuePool.mix_add(h, (try e.env.pool.value_fp(v)).fold64());
         return ValuePool.mix_finish(h);
     }
 

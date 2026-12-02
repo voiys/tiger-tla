@@ -10,6 +10,7 @@
 //! the evaluator and the value arenas are single-threaded, so `CheckOptions.workers` is accepted
 //! but the search does not split across threads.
 const std = @import("std");
+const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const assert = std.debug.assert;
 const types = @import("types.zig");
@@ -64,106 +65,239 @@ pub const TemporalHooks = struct {
 
 // ==================================================================== fingerprint set
 
-/// Open-addressing fingerprint set, with state IDs when recording graph edges.
-pub const FpSet = struct {
-    keys: []u64,
+const group_width: usize = 16;
+
+const FpGroup = struct {
+    ctrl: [group_width]u8,
+    fps: [group_width]value.Fp128,
+};
+
+fn tag_byte(fp: value.Fp128) u8 {
+    const low7: u7 = @truncate(fp.hi >> 57);
+    const t: u8 = 0x80 | @as(u8, low7);
+    assert(t >= 0x80);
+    assert((t & 0x7F) == low7);
+    return t;
+}
+
+fn match_byte(ctrl: *const [group_width]u8, needle: u8) u16 {
+    comptime {
+        assert(group_width == 16);
+        const probe_v: @Vector(16, u8) = .{ 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const ones: @Vector(16, u8) = @splat(1);
+        const bits: u16 = @bitCast(probe_v == ones);
+        assert(bits == 0x0009);
+    }
+    assert(needle == 0 or needle >= 0x80);
+    const v: @Vector(group_width, u8) = ctrl.*;
+    const target: @Vector(group_width, u8) = @splat(needle);
+    return @bitCast(v == target);
+}
+
+/// Cache-line 16-slot SIMD-tagged open-addressing 128-bit fingerprint set.
+/// `ctrl == 0` marks empty slots; `ctrl == 0x80 | (fp.hi >> 57)` marks occupied slots
+/// so `Fp128.zero` is a valid key without sentinel remapping.
+pub const FpSet128 = struct {
+    groups: []FpGroup,
     ids: []u32,
     size: u32,
-    mask: u64,
+    group_mask: usize,
 
-    const zero_fp: u64 = 0x9E37_79B9_7F4A_7C15;
+    pub const ProbeIter = struct {
+        set: *const FpSet128,
+        fp: value.Fp128,
+        tag: u8,
+        g: usize,
+        step: usize,
+        hits: u16,
+        done: bool,
 
-    pub fn init(gpa: std.mem.Allocator, cap: u64) BfsError!FpSet {
+        pub fn next(self: *ProbeIter) ?u32 {
+            assert(self.tag >= 0x80);
+            assert(self.g <= self.set.group_mask);
+            while (true) {
+                while (self.hits != 0) {
+                    const lane: usize = @intCast(@ctz(self.hits));
+                    self.hits &= self.hits - 1;
+                    const grp = &self.set.groups[self.g];
+                    if (grp.fps[lane].eql(self.fp)) {
+                        if (self.set.ids.len == 0) return 0;
+                        return self.set.ids[self.g * group_width + lane];
+                    }
+                }
+                if (self.done) return null;
+                if (self.step >= self.set.group_mask) {
+                    self.done = true;
+                    return null;
+                }
+                self.step += 1;
+                self.g = (self.g + self.step) & self.set.group_mask;
+                const grp = &self.set.groups[self.g];
+                self.hits = match_byte(&grp.ctrl, self.tag);
+                if (match_byte(&grp.ctrl, 0) != 0) self.done = true;
+            }
+        }
+    };
+
+    pub fn init(gpa: std.mem.Allocator, cap: u64) BfsError!FpSet128 {
         assert(std.math.isPowerOfTwo(cap));
-        assert(cap >= 16);
+        assert(cap >= group_width);
         return init_mode(gpa, cap, true);
     }
 
-    fn init_mode(gpa: std.mem.Allocator, cap: u64, save_ids: bool) BfsError!FpSet {
+    fn init_mode(gpa: std.mem.Allocator, cap: u64, save_ids: bool) BfsError!FpSet128 {
         assert(std.math.isPowerOfTwo(cap));
-        assert(cap >= 16);
-        if (cap > std.math.maxInt(usize) / @sizeOf(u64)) return error.OutOfMemory;
-        const len: usize = @intCast(cap);
-        const keys = try gpa.alloc(u64, len);
-        errdefer gpa.free(keys);
-        const ids = try gpa.alloc(u32, if (save_ids) len else 0);
-        @memset(keys, 0);
+        assert(cap >= group_width);
+        const num_groups_u64 = cap / group_width;
+        if (num_groups_u64 > std.math.maxInt(usize) / @sizeOf(FpGroup)) return error.OutOfMemory;
+        const num_groups: usize = @intCast(num_groups_u64);
+        const groups = try gpa.alloc(FpGroup, num_groups);
+        errdefer gpa.free(groups);
+        const id_len: usize = if (save_ids) num_groups * group_width else 0;
+        const ids = try gpa.alloc(u32, id_len);
+        for (groups) |*grp| grp.ctrl = .{0} ** group_width;
         @memset(ids, 0);
-        return .{ .keys = keys, .ids = ids, .size = 0, .mask = cap - 1 };
+        return .{ .groups = groups, .ids = ids, .size = 0, .group_mask = num_groups - 1 };
     }
 
-    pub fn deinit(self: *FpSet, gpa: std.mem.Allocator) void {
-        assert(self.size <= self.mask);
-        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
-        gpa.free(self.keys);
+    pub fn deinit(self: *FpSet128, gpa: std.mem.Allocator) void {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.ids.len == 0 or self.ids.len == self.groups.len * group_width);
+        gpa.free(self.groups);
         gpa.free(self.ids);
         self.* = undefined;
     }
 
-    fn norm(fp: u64) u64 {
-        assert(zero_fp != 0);
-        const r = if (fp == 0) zero_fp else fp;
-        assert(r != 0);
-        return r;
+    fn capacity(self: *const FpSet128) usize {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.groups.len >= 1);
+        return self.groups.len * group_width;
     }
 
-    pub fn get(self: *const FpSet, fp0: u64) ?u32 {
-        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
-        assert(self.size <= self.mask);
-        const fp = norm(fp0);
-        var i = fp & self.mask;
-        var probes: u64 = 0;
-        while (probes <= self.mask) : (probes += 1) {
-            const k = self.keys[@intCast(i)];
-            if (k == 0) return null;
-            if (k == fp) return if (self.ids.len == 0) 0 else self.ids[@intCast(i)];
-            i = (i + 1) & self.mask;
-        }
-        unreachable;
+    fn max_load(self: *const FpSet128) usize {
+        const cap = self.capacity();
+        assert(cap >= group_width);
+        return (cap / 4) * 3;
     }
 
-    /// A duplicate returns its stored ID, or zero when IDs are omitted.
-    pub fn put(self: *FpSet, gpa: std.mem.Allocator, fp0: u64, id: u32) BfsError!?u32 {
-        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
-        assert(self.size <= self.mask);
+    pub fn probe(self: *const FpSet128, fp: value.Fp128) ProbeIter {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.ids.len == 0 or self.ids.len == self.groups.len * group_width);
+        const tag = tag_byte(fp);
+        const g: usize = @intCast(fp.lo & self.group_mask);
+        const grp = &self.groups[g];
+        return .{
+            .set = self,
+            .fp = fp,
+            .tag = tag,
+            .g = g,
+            .step = 0,
+            .hits = match_byte(&grp.ctrl, tag),
+            .done = match_byte(&grp.ctrl, 0) != 0,
+        };
+    }
+
+    pub fn get(self: *const FpSet128, fp: value.Fp128) ?u32 {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.size < self.capacity());
+        var it = self.probe(fp);
+        return it.next();
+    }
+
+    /// Inserts `(fp, id)` if `fp` is not present; returns existing ID (or 0 without IDs) on hit.
+    pub fn put(self: *FpSet128, gpa: std.mem.Allocator, fp: value.Fp128, id: u32) BfsError!?u32 {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.size < self.capacity());
         const save_ids = self.ids.len != 0;
-        const max_size = (self.keys.len / 4) * @as(usize, if (save_ids) 2 else 3);
-        const fp = norm(fp0);
-        var i = fp & self.mask;
-        while (self.keys[@intCast(i)] != 0) : (i = (i + 1) & self.mask) {
-            if (self.keys[@intCast(i)] == fp) {
-                return if (save_ids) self.ids[@intCast(i)] else 0;
+        const tag = tag_byte(fp);
+        var g: usize = @intCast(fp.lo & self.group_mask);
+        var step: usize = 0;
+        while (true) {
+            const grp = &self.groups[g];
+            var hits = match_byte(&grp.ctrl, tag);
+            while (hits != 0) {
+                const lane: usize = @intCast(@ctz(hits));
+                hits &= hits - 1;
+                if (grp.fps[lane].eql(fp)) {
+                    return if (save_ids) self.ids[g * group_width + lane] else 0;
+                }
             }
+            const empties = match_byte(&grp.ctrl, 0);
+            if (empties != 0) {
+                if (self.size >= self.max_load()) {
+                    try self.grow(gpa);
+                    self.place_empty(fp, id);
+                } else {
+                    const lane: usize = @intCast(@ctz(empties));
+                    grp.ctrl[lane] = tag;
+                    grp.fps[lane] = fp;
+                    if (save_ids) self.ids[g * group_width + lane] = id;
+                    self.size += 1;
+                }
+                return null;
+            }
+            step += 1;
+            assert(step <= self.group_mask);
+            g = (g + step) & self.group_mask;
         }
-        if (self.size >= max_size) {
-            try self.grow(gpa);
-            i = fp & self.mask;
-            while (self.keys[@intCast(i)] != 0) i = (i + 1) & self.mask;
-        }
-        self.keys[@intCast(i)] = fp;
-        if (save_ids) self.ids[@intCast(i)] = id;
-        self.size += 1;
-        return null;
     }
 
-    fn grow(self: *FpSet, gpa: std.mem.Allocator) BfsError!void {
-        assert(self.ids.len == 0 or self.keys.len == self.ids.len);
-        const cap: u64 = @as(u64, self.keys.len) * 2;
+    /// Inserts `(fp, id)` unconditionally into the first empty slot (used after exact-key probe).
+    pub fn insert_new(
+        self: *FpSet128,
+        gpa: std.mem.Allocator,
+        fp: value.Fp128,
+        id: u32,
+    ) BfsError!void {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.size < self.capacity());
+        if (self.size >= self.max_load()) try self.grow(gpa);
+        self.place_empty(fp, id);
+    }
+
+    fn place_empty(self: *FpSet128, fp: value.Fp128, id: u32) void {
+        assert(self.size < self.capacity());
+        const save_ids = self.ids.len != 0;
+        const tag = tag_byte(fp);
+        var g: usize = @intCast(fp.lo & self.group_mask);
+        var step: usize = 0;
+        while (true) {
+            const grp = &self.groups[g];
+            const empties = match_byte(&grp.ctrl, 0);
+            if (empties != 0) {
+                const lane: usize = @intCast(@ctz(empties));
+                grp.ctrl[lane] = tag;
+                grp.fps[lane] = fp;
+                if (save_ids) self.ids[g * group_width + lane] = id;
+                self.size += 1;
+                return;
+            }
+            step += 1;
+            assert(step <= self.group_mask);
+            g = (g + step) & self.group_mask;
+        }
+    }
+
+    fn grow(self: *FpSet128, gpa: std.mem.Allocator) BfsError!void {
+        assert(self.groups.len == self.group_mask + 1);
+        const cap: u64 = @as(u64, self.capacity()) * 2;
         const save_ids = self.ids.len != 0;
         var bigger = try init_mode(gpa, cap, save_ids);
-        for (self.keys, 0..) |k, slot| {
-            if (k == 0) continue;
-            var i = k & bigger.mask;
-            while (bigger.keys[@intCast(i)] != 0) i = (i + 1) & bigger.mask;
-            bigger.keys[@intCast(i)] = k;
-            if (save_ids) bigger.ids[@intCast(i)] = self.ids[slot];
+        for (self.groups, 0..) |*grp, g| {
+            for (0..group_width) |lane| {
+                if (grp.ctrl[lane] == 0) continue;
+                const old_id = if (save_ids) self.ids[g * group_width + lane] else 0;
+                bigger.place_empty(grp.fps[lane], old_id);
+            }
         }
-        bigger.size = self.size;
+        assert(bigger.size == self.size);
         self.deinit(gpa);
         self.* = bigger;
-        assert(self.keys.len == cap);
+        assert(self.capacity() == cap);
     }
 };
+
+pub const FpSet = FpSet128;
 
 // ==================================================================== state fingerprints
 
@@ -182,10 +316,44 @@ fn mix64(x0: u64) u64 {
     return x ^ (x >> 31);
 }
 
-fn var_term(i: u32, word: u64) u64 {
+fn mix64_b(x0: u64) u64 {
+    const mult_a: u64 = 0xD6E8_FEB8_6659_FD93;
+    const mult_b: u64 = 0xA076_1D64_78BD_642F;
+    comptime {
+        assert(mult_a & 1 == 1);
+        assert(mult_b & 1 == 1);
+    }
+    var x = x0;
+    x ^= x >> 32;
+    x *%= mult_a;
+    x ^= x >> 29;
+    x *%= mult_b;
+    return x ^ (x >> 32);
+}
+
+fn var_term128(i: u32, vfp: value.Fp128) value.Fp128 {
     assert(i < std.math.maxInt(u32));
-    assert(word != 0);
-    return mix64(word ^ ((@as(u64, i) + 1) *% 0x9E37_79B9_7F4A_7C15));
+    assert(!vfp.is_zero());
+    const idx: u64 = @as(u64, i) + 1;
+    return .{
+        .lo = mix64(vfp.lo ^ (idx *% 0x9E37_79B9_7F4A_7C15)),
+        .hi = mix64_b(vfp.hi ^ (idx *% 0x517C_C1B7_2722_0A95)),
+    };
+}
+
+fn mix128(acc: value.Fp128) value.Fp128 {
+    const seed_a: u64 = 0x243F_6A88_85A3_08D3;
+    const seed_b: u64 = 0x1319_8A2E_0370_7344;
+    comptime {
+        assert(seed_a != seed_b);
+        assert(seed_a != 0 and seed_b != 0);
+    }
+    const a = mix64(acc.lo ^ seed_a);
+    const b = mix64_b(acc.hi ^ seed_b);
+    return .{
+        .lo = mix64(a ^ std.math.rotl(u64, b, 29)),
+        .hi = mix64_b(b ^ std.math.rotl(u64, a, 37)),
+    };
 }
 
 // ==================================================================== the checker
@@ -311,6 +479,22 @@ const DirectSym = struct {
         assert(self.block_count <= max_sym_blocks);
         assert(self.elem_count <= max_sym_elems);
         return self.block_count > 0;
+    }
+
+    fn clone_config(src: *const DirectSym, gpa: std.mem.Allocator) BfsError!DirectSym {
+        assert(src.block_count <= max_sym_blocks);
+        assert(src.elem_count <= max_sym_elems);
+        var out: DirectSym = .{
+            .block_count = src.block_count,
+            .block_off = src.block_off,
+            .block_len = src.block_len,
+            .elem_count = src.elem_count,
+            .elem_strs = src.elem_strs,
+        };
+        errdefer out.deinit(gpa);
+        var it = src.model_map.iterator();
+        while (it.next()) |e| try out.model_map.put(gpa, e.key_ptr.*, e.value_ptr.*);
+        return out;
     }
 
     fn deinit(self: *DirectSym, gpa: std.mem.Allocator) void {
@@ -444,7 +628,7 @@ const DirectSym = struct {
 
     fn permute_fwd(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         root: ValueId,
         fwd: *const [max_sym_elems]u8,
     ) value.Error!ValueId {
@@ -472,7 +656,7 @@ const DirectSym = struct {
 
     fn permute_fwd_push(
         self: *const DirectSym,
-        checker: *Checker,
+        checker: anytype,
         src: ValueId,
         fwd: *const [max_sym_elems]u8,
     ) value.Error!bool {
@@ -498,7 +682,7 @@ const DirectSym = struct {
 
     fn permute_fwd_build(
         self: *const DirectSym,
-        checker: *Checker,
+        checker: anytype,
         src: ValueId,
         fwd: *const [max_sym_elems]u8,
     ) value.Error!ValueId {
@@ -531,7 +715,7 @@ const DirectSym = struct {
 
     fn permute_fwd_fcn(
         self: *const DirectSym,
-        checker: *Checker,
+        checker: anytype,
         src: ValueId,
         fwd: *const [max_sym_elems]u8,
         same_vals: bool,
@@ -567,7 +751,7 @@ const DirectSym = struct {
 
     fn scan_sym(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         roots: []const ValueId,
         saw_sym: *bool,
         need_branch: bool,
@@ -611,7 +795,7 @@ const DirectSym = struct {
 
     fn refine_set_fast3(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         s: ValueId,
         saw_sym: *bool,
     ) value.Error!bool {
@@ -655,7 +839,7 @@ const DirectSym = struct {
 
     fn refine_block_by_values(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         block: u8,
         val_of: *const [max_sym_elems]ValueId,
     ) value.Error!void {
@@ -695,7 +879,7 @@ const DirectSym = struct {
 
     fn split_cell_runs(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         ci: u8,
         prev: SymCell,
         elems: []const u8,
@@ -737,7 +921,7 @@ const DirectSym = struct {
 
     fn try_refine_fcn_fast4(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         f: ValueId,
         saw_sym: *bool,
     ) value.Error!bool {
@@ -782,7 +966,7 @@ const DirectSym = struct {
 
     fn refine_fcn_step(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         f: ValueId,
         walk: *[64]ValueId,
         wp: *usize,
@@ -814,7 +998,7 @@ const DirectSym = struct {
 
     fn push_fixed_dom_fcn_vals(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         f: ValueId,
         dom_sym: bool,
         walk: *[64]ValueId,
@@ -858,7 +1042,7 @@ const DirectSym = struct {
         return null;
     }
 
-    fn refine_value(self: *DirectSym, checker: *Checker, root: ValueId) value.Error!RefineResult {
+    fn refine_value(self: *DirectSym, checker: anytype, root: ValueId) value.Error!RefineResult {
         assert(root != none);
         assert(self.block_count > 0);
         const pool = &checker.env.pool;
@@ -919,7 +1103,7 @@ const DirectSym = struct {
 
     fn seed_from_last_win(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         base: []const ValueId,
     ) value.Error!void {
         assert(base.len == checker.n);
@@ -949,7 +1133,7 @@ const DirectSym = struct {
 
     fn canonicalize(
         self: *DirectSym,
-        checker: *Checker,
+        checker: anytype,
         base: []const ValueId,
     ) value.Error![]const ValueId {
         assert(base.len == checker.n);
@@ -983,7 +1167,7 @@ const DirectSym = struct {
         return checker.perm_best.items;
     }
 
-    fn step_search(self: *DirectSym, checker: *Checker, base: []const ValueId) value.Error!void {
+    fn step_search(self: *DirectSym, checker: anytype, base: []const ValueId) value.Error!void {
         assert(self.frames.items.len > 0);
         assert(base.len == checker.n);
         const top = &self.frames.items[self.frames.items.len - 1];
@@ -1026,7 +1210,7 @@ const DirectSym = struct {
         try self.step_slot(checker, base);
     }
 
-    fn step_slot(self: *DirectSym, checker: *Checker, base: []const ValueId) value.Error!void {
+    fn step_slot(self: *DirectSym, checker: anytype, base: []const ValueId) value.Error!void {
         assert(self.frames.items.len > 0);
         const top = &self.frames.items[self.frames.items.len - 1];
         const slot = checker.perm_order.items[top.k];
@@ -1152,6 +1336,8 @@ const Frontier = struct {
     level: u32 = 1,
     curr_rows: std.ArrayList(ValueId) = .empty,
     next_rows: std.ArrayList(ValueId) = .empty,
+    curr_accs: std.ArrayList(value.Fp128) = .empty,
+    next_accs: std.ArrayList(value.Fp128) = .empty,
     next_level_arena: ValueArena = .{},
     curr_entries: usize = 0,
     curr_ids: usize = 0,
@@ -1179,8 +1365,9 @@ const Frontier = struct {
         if (self.curr_entries != 0) release_arena(&env.pool.arenas[1], env.gpa);
         release_arena(&self.next_level_arena, env.gpa);
         inline for (.{
-            &self.curr_rows,  &self.next_rows, &self.shallow, &self.curr_remap,
-            &self.temp_remap, &self.work,      &self.kids,    &self.index,
+            &self.curr_rows, &self.next_rows,  &self.curr_accs,  &self.next_accs,
+            &self.shallow,   &self.curr_remap, &self.temp_remap, &self.work,
+            &self.kids,      &self.index,
         }) |list| list.deinit(gpa);
     }
 
@@ -1195,6 +1382,9 @@ const Frontier = struct {
         self.curr_rows.deinit(gpa);
         self.curr_rows = self.next_rows;
         self.next_rows = .empty;
+        self.curr_accs.deinit(gpa);
+        self.curr_accs = self.next_accs;
+        self.next_accs = .empty;
         self.first = self.end;
         self.end = end;
         self.level += 1;
@@ -1236,9 +1426,43 @@ const Frontier = struct {
         self.temp_remap.clear();
     }
 
+    fn prepare_parallel(self: *Frontier, env: *ModelEnv) BfsError!void {
+        assert(self.curr_entries <= env.pool.scratch_count());
+        assert(self.curr_ids <= env.pool.arenas[1].ids.items.len);
+        if (self.level <= 1 or self.shallow.items.len == 0) return;
+        const arena = &env.pool.arenas[1];
+        var keep: usize = 0;
+        for (self.shallow.items) |item| {
+            const id: ValueId = item.slot | value.scratch_bit;
+            const e = arena.entries.items[item.slot];
+            const sz = if (value.ValuePool.is_set_tag(e.tag)) env.pool.known_size(id) else -1;
+            const want_deep = (e.tag == .set_enum and e.b != 0) or
+                (value.ValuePool.is_set_tag(e.tag) and e.fin and sz >= 0 and sz <= 256);
+            if (want_deep) {
+                env.pool.ensure(.deep, id) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => {},
+                };
+            }
+            const after = arena.entries.items[item.slot];
+            if (!after.deep or !after.prep) {
+                self.shallow.items[keep] = .{
+                    .slot = item.slot,
+                    .deep = after.deep,
+                    .prep = after.prep,
+                };
+                keep += 1;
+            }
+        }
+        self.shallow.shrinkRetainingCapacity(keep);
+        self.curr_entries = arena.entries.items.len;
+        self.curr_ids = arena.ids.items.len;
+    }
+
     fn store_row(
         self: *Frontier,
         env: *ModelEnv,
+        arena_alloc: std.mem.Allocator,
         gpa: std.mem.Allocator,
         row_values: []const ValueId,
     ) value.Error!void {
@@ -1249,7 +1473,8 @@ const Frontier = struct {
         try self.next_rows.ensureUnusedCapacity(gpa, row_values.len);
         const allow_lazy = env.view != null;
         for (row_values) |id| {
-            self.next_rows.appendAssumeCapacity(try self.copy_value(env, gpa, id, allow_lazy));
+            const c = try self.copy_value(env, arena_alloc, gpa, id, allow_lazy);
+            self.next_rows.appendAssumeCapacity(c);
         }
         assert(self.next_rows.items.len == before + row_values.len);
     }
@@ -1288,6 +1513,7 @@ const Frontier = struct {
     fn copy_value(
         self: *Frontier,
         env: *ModelEnv,
+        arena_alloc: std.mem.Allocator,
         gpa: std.mem.Allocator,
         root: ValueId,
         allow_lazy: bool,
@@ -1309,7 +1535,7 @@ const Frontier = struct {
                 continue;
             }
             const copy = if (value.ValuePool.is_scratch(src))
-                try self.copy_entry(pool, gpa, src)
+                try self.copy_entry(pool, arena_alloc, gpa, src)
             else
                 src;
             const slot = id & ~value.scratch_bit;
@@ -1357,6 +1583,7 @@ const Frontier = struct {
     fn copy_entry(
         self: *Frontier,
         pool: *const value.ValuePool,
+        arena_alloc: std.mem.Allocator,
         gpa: std.mem.Allocator,
         src: ValueId,
     ) value.Error!ValueId {
@@ -1412,8 +1639,8 @@ const Frontier = struct {
             },
             else => {},
         }
-        const fp = pool.arenas[1].fps.items[src & ~value.scratch_bit];
-        return self.intern_value(pool.gpa, gpa, .{ .entry = e, .kids = self.kids.items }, fp);
+        const fp = pool.fp_cached(src);
+        return self.intern_value(arena_alloc, gpa, .{ .entry = e, .kids = self.kids.items }, fp);
     }
 
     fn intern_value(
@@ -1421,14 +1648,14 @@ const Frontier = struct {
         alloc: std.mem.Allocator,
         gpa: std.mem.Allocator,
         item: StoredValue,
-        fp: u64,
+        fp: value.Fp128,
     ) BfsError!ValueId {
         const arena = &self.next_level_arena;
         assert(arena.entries.items.len == arena.fps.items.len);
         assert(arena.entries.items.len == arena.enums.items.len);
         const lookup: LevelValueLookup = .{ .arena = arena };
         if (self.index.getKeyAdapted(item, lookup)) |slot| {
-            if (fp != 0) arena.fps.items[slot] = fp;
+            if (!fp.is_zero()) arena.fps.items[slot] = fp;
             return slot | value.scratch_bit;
         }
         const slot: u32 = @intCast(arena.entries.items.len);
@@ -1522,6 +1749,1061 @@ const ReplayBindings = struct {
     }
 };
 
+const max_general_workers: u32 = 16;
+const parallel_frontier_min_default: u32 = 256;
+
+const ThreadGate = enum(u32) { pending, running, cancelled };
+
+const SpinBarrier = struct {
+    total: u32,
+    arrived: std.atomic.Value(u32) = .init(0),
+    generation: std.atomic.Value(u32) = .init(0),
+
+    fn init(total: u32) SpinBarrier {
+        assert(total > 0);
+        assert(total <= max_general_workers);
+        return .{ .total = total };
+    }
+
+    fn wait(self: *SpinBarrier) void {
+        assert(self.total > 0);
+        const gen = self.generation.load(.acquire);
+        const prev = self.arrived.fetchAdd(1, .acq_rel);
+        assert(prev < self.total);
+        if (prev + 1 == self.total) {
+            self.arrived.store(0, .monotonic);
+            self.generation.store(gen +% 1, .release);
+            return;
+        }
+        while (self.generation.load(.acquire) == gen) std.atomic.spinLoopHint();
+    }
+};
+
+const PendingSucc = struct {
+    ordinal: u32,
+    ai: i32,
+    old_id: u32,
+    fp: value.Fp128,
+    acc: value.Fp128,
+    best_perm: u32,
+    row_start: u32,
+    view_val: ValueId,
+    canon_start: u32,
+};
+
+const PendingParent = struct {
+    sid: u32,
+    gen_count: u32,
+    succ_start: u32,
+    succ_len: u32,
+};
+
+const ChunkMeta = struct {
+    worker_id: u16 = 0,
+    parent_start: u32 = 0,
+    parent_count: u32 = 0,
+};
+
+const GeneralWorker = struct {
+    gpa: std.mem.Allocator,
+    env_storage: ModelEnv,
+    env: *ModelEnv,
+    n: u32,
+    vm: general_ir.VmExec = .{},
+    rows: std.ArrayList(ValueId) = .empty,
+    acts: std.ArrayList(u32) = .empty,
+    perms: []const PermMap = &.{},
+    direct_sym: DirectSym = .{},
+    perm_memo: value.EpochMap(u64, ValueId) = .empty,
+    perm_work: std.ArrayList(ValueId) = .empty,
+    perm_keys: std.ArrayList(ValueId) = .empty,
+    perm_values: std.ArrayList(ValueId) = .empty,
+    perm_order: std.ArrayList(u32) = .empty,
+    perm_best: std.ArrayList(ValueId) = .empty,
+    perm_candidate: std.ArrayList(ValueId) = .empty,
+    kept_arena: ValueArena = .{},
+    staged_rows: std.ArrayList(ValueId) = .empty,
+    parents: std.ArrayList(PendingParent) = .empty,
+    succs: std.ArrayList(PendingSucc) = .empty,
+    stage_work: std.ArrayList(ValueId) = .empty,
+    stage_kids: std.ArrayList(ValueId) = .empty,
+    stage_remap: value.EpochMap(u32, ValueId) = .empty,
+    initialized: bool = false,
+
+    fn init_in_place(
+        self: *GeneralWorker,
+        gpa: std.mem.Allocator,
+        ck: *const Checker,
+    ) BfsError!void {
+        assert(ck.env.frozen);
+        assert(ck.n == ck.env.var_count());
+        self.* = .{
+            .gpa = gpa,
+            .env_storage = undefined,
+            .env = undefined,
+            .n = ck.n,
+            .perms = ck.perms.items,
+        };
+        self.env = &self.env_storage;
+        try ModelEnv.init_worker(&self.env_storage, gpa, ck.env);
+        errdefer self.env_storage.deinit_worker();
+        if (ck.direct_sym.active()) {
+            self.direct_sym = try DirectSym.clone_config(&ck.direct_sym, gpa);
+        }
+        self.initialized = true;
+    }
+
+    fn deinit(self: *GeneralWorker) void {
+        if (!self.initialized) return;
+        assert(self.env == &self.env_storage);
+        assert(self.env_storage.is_worker);
+        const gpa = self.gpa;
+        self.kept_arena.deinit(gpa);
+        self.direct_sym.deinit(gpa);
+        inline for (.{
+            &self.rows,           &self.acts,        &self.perm_memo,   &self.perm_work,
+            &self.perm_keys,      &self.perm_values, &self.perm_order,  &self.perm_best,
+            &self.perm_candidate, &self.staged_rows, &self.parents,     &self.succs,
+            &self.stage_work,     &self.stage_kids,  &self.stage_remap,
+        }) |list| list.deinit(gpa);
+        self.env_storage.deinit_worker();
+        self.initialized = false;
+    }
+
+    fn reset_level(self: *GeneralWorker) void {
+        assert(self.initialized);
+        assert(self.env == &self.env_storage);
+        self.kept_arena.reset();
+        self.staged_rows.clearRetainingCapacity();
+        self.parents.clearRetainingCapacity();
+        self.succs.clearRetainingCapacity();
+        self.stage_work.clearRetainingCapacity();
+        self.stage_kids.clearRetainingCapacity();
+        self.stage_remap.clear();
+        self.perm_memo.clear();
+        self.env.reset_scratch();
+    }
+
+    fn weight(self: *const GeneralWorker, v: ValueId) u64 {
+        assert(self.initialized);
+        assert(v != none);
+        const p = &self.env.pool;
+        return switch (p.tag(v)) {
+            .tuple, .record, .fcn => p.fcn_len(v),
+            .set_enum => p.elem_count(v),
+            .bool_v, .int_v, .str_v, .model_v => 0,
+            else => std.math.maxInt(u64),
+        };
+    }
+
+    fn canonical_order(self: *GeneralWorker, base: []const ValueId) void {
+        const order = self.perm_order.items;
+        assert(order.len == base.len);
+        assert(self.env.view == null);
+        var i: usize = 1;
+        while (i < order.len) : (i += 1) {
+            const slot = order[i];
+            const cost = self.weight(base[slot]);
+            var j = i;
+            while (j > 0 and self.weight(base[order[j - 1]]) > cost) : (j -= 1) {
+                order[j] = order[j - 1];
+            }
+            order[j] = slot;
+        }
+    }
+
+    fn permuted(self: *GeneralWorker, id: ValueId, permutation: u32) value.Error!?ValueId {
+        assert(id != none);
+        assert(permutation < self.perms.len);
+        const pool = &self.env.pool;
+        return switch (pool.tag(id)) {
+            .bool_v, .int_v, .str_v, .interval => id,
+            .model_v => if (self.perms[permutation].get(pool.str_of(id))) |to|
+                try pool.mk_model(to)
+            else
+                id,
+            else => self.perm_memo.get((@as(u64, permutation) << 32) | id),
+        };
+    }
+
+    fn permute(self: *GeneralWorker, root: ValueId, permutation: u32) value.Error!ValueId {
+        assert(root != none);
+        assert(permutation < self.perms.len);
+        if (try self.permuted(root, permutation)) |id| return id;
+        assert(self.perm_work.items.len == 0);
+        try self.perm_work.append(self.gpa, root);
+        defer self.perm_work.clearRetainingCapacity();
+        while (self.perm_work.getLastOrNull()) |id| {
+            if (try self.permuted(id, permutation) != null) {
+                _ = self.perm_work.pop();
+                continue;
+            }
+            const src = if (self.env.pool.is_fcn_like(id)) id else try self.env.pool.elems(id);
+            if (try self.permute_push_children(src, permutation)) continue;
+            const image = try self.permute_build(src, permutation);
+            const key = (@as(u64, permutation) << 32) | id;
+            try self.perm_memo.put(self.gpa, key, image);
+            _ = self.perm_work.pop();
+        }
+        return (try self.permuted(root, permutation)).?;
+    }
+
+    fn permute_push_children(
+        self: *GeneralWorker,
+        src: ValueId,
+        permutation: u32,
+    ) value.Error!bool {
+        const pool = &self.env.pool;
+        const entry = pool.get(src);
+        assert(entry.tag == .set_enum or pool.is_fcn_like(src));
+        const kids = StoredValue.kid_count(entry);
+        const first = if (entry.tag == .record) entry.n else 0;
+        assert(first <= kids);
+        const before = self.perm_work.items.len;
+        for (first..kids) |k| {
+            const child = pool.kid(src, @intCast(k));
+            switch (pool.tag(child)) {
+                .bool_v, .int_v, .str_v, .interval, .model_v => continue,
+                else => {},
+            }
+            if (try self.permuted(child, permutation) == null) {
+                try self.perm_work.append(self.gpa, child);
+            }
+        }
+        return self.perm_work.items.len != before;
+    }
+
+    fn permute_build(self: *GeneralWorker, src: ValueId, permutation: u32) value.Error!ValueId {
+        const pool = &self.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .set_enum or pool.is_fcn_like(src));
+        assert(permutation < self.perms.len);
+        var unchanged = true;
+        try self.perm_values.resize(self.gpa, e.n);
+        const values = self.perm_values.items;
+        const start = if (e.tag == .record or e.tag == .fcn) e.n else 0;
+        for (values, 0..) |*item, k| {
+            const orig = pool.kid(src, start + @as(u32, @intCast(k)));
+            item.* = (try self.permuted(orig, permutation)).?;
+            unchanged = unchanged and item.* == orig;
+        }
+        if (e.tag == .fcn) return self.permute_build_fcn(src, permutation, unchanged);
+        if (unchanged) return src;
+        return switch (e.tag) {
+            .tuple => pool.mk_tuple(values),
+            .set_enum => pool.mk_set(values),
+            .record => blk: {
+                try self.perm_keys.resize(self.gpa, e.n);
+                for (self.perm_keys.items, 0..) |*key, k| key.* = pool.kid(src, @intCast(k));
+                break :blk pool.mk_record_sorted(.scratch, self.perm_keys.items, values);
+            },
+            else => unreachable,
+        };
+    }
+
+    fn permute_build_fcn(
+        self: *GeneralWorker,
+        src: ValueId,
+        permutation: u32,
+        same_values: bool,
+    ) value.Error!ValueId {
+        const pool = &self.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .fcn);
+        assert(e.n == self.perm_values.items.len);
+        try self.perm_keys.resize(self.gpa, e.n);
+        var same_keys = true;
+        for (self.perm_keys.items, 0..) |*key, k| {
+            const orig = pool.kid(src, @intCast(k));
+            key.* = (try self.permuted(orig, permutation)).?;
+            same_keys = same_keys and key.* == orig;
+        }
+        if (same_keys and same_values) return src;
+        if (same_keys) {
+            return pool.mk_fcn_sorted(.scratch, self.perm_keys.items, self.perm_values.items);
+        }
+        return pool.mk_fcn_pairs(self.perm_keys.items, self.perm_values.items);
+    }
+
+    fn try_perm_lazy(self: *GeneralWorker, base: []const ValueId, perm_idx: u32) value.Error!bool {
+        assert(base.len == self.n);
+        assert(perm_idx < self.perms.len);
+        const order = self.perm_order.items;
+        const pool = &self.env.pool;
+        for (order, 0..) |slot, k| {
+            const v = try self.permute(base[slot], perm_idx);
+            self.perm_candidate.items[slot] = v;
+            const b = self.perm_best.items[slot];
+            if (v == b and pool.get(v).deep) continue;
+            const cmp = try pool.value_cmp(v, b);
+            if (cmp == .gt) return false;
+            if (cmp == .lt) {
+                for (order[k + 1 ..]) |rem| {
+                    self.perm_candidate.items[rem] = try self.permute(base[rem], perm_idx);
+                }
+                std.mem.swap(std.ArrayList(ValueId), &self.perm_best, &self.perm_candidate);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn canonical(
+        self: *GeneralWorker,
+        base: []const ValueId,
+        seed_perm: u32,
+        out_perm: *u32,
+    ) value.Error![]const ValueId {
+        assert(base.len == self.n);
+        assert(self.perms.len > 0);
+        try self.perm_best.resize(self.gpa, base.len);
+        @memcpy(self.perm_best.items, base);
+        try self.perm_candidate.resize(self.gpa, base.len);
+        try self.perm_order.resize(self.gpa, base.len);
+        for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
+        if (self.env.view == null) self.canonical_order(base);
+        var best_p: u32 = 0;
+        if (seed_perm > 0 and seed_perm - 1 < self.perms.len) {
+            if (try self.try_perm_lazy(base, seed_perm - 1)) best_p = seed_perm;
+        }
+        for (0..self.perms.len) |i| {
+            if (i + 1 == seed_perm) continue;
+            if (try self.try_perm_lazy(base, @intCast(i))) best_p = @intCast(i + 1);
+        }
+        out_perm.* = best_p;
+        return self.perm_best.items;
+    }
+
+    fn stage_resolved(self: *const GeneralWorker, id: ValueId) ValueId {
+        assert(id != none);
+        if (!value.ValuePool.is_scratch(id)) return id;
+        const slot = id & ~value.scratch_bit;
+        if (slot < self.env.pool.curr_entries) return id;
+        return self.stage_remap.get(slot) orelse none;
+    }
+
+    fn stage_source(self: *GeneralWorker, id: ValueId) value.Error!ValueId {
+        assert(value.ValuePool.is_scratch(id));
+        const pool = &self.env.pool;
+        assert(pool.consistent());
+        const e = pool.get(id);
+        return switch (e.tag) {
+            .lazy_fcn, .filter_set => blk: {
+                pool.need_serial = true;
+                break :blk error.EvalFailed;
+            },
+            .set_enum => if (e.b != 0) pool.elems(id) else id,
+            .cup, .cap, .diff, .union_set => if (e.fin) pool.elems(id) else id,
+            else => id,
+        };
+    }
+
+    fn stage_value(self: *GeneralWorker, root: ValueId) value.Error!ValueId {
+        assert(root != none);
+        assert(self.stage_work.items.len == 0);
+        const existing = self.stage_resolved(root);
+        if (existing != none) return existing;
+        try self.stage_work.append(self.gpa, root);
+        defer self.stage_work.clearRetainingCapacity();
+        while (self.stage_work.getLastOrNull()) |id| {
+            if (self.stage_resolved(id) != none) {
+                _ = self.stage_work.pop();
+                continue;
+            }
+            const src = try self.stage_source(id);
+            const need_copy = self.stage_resolved(src) == none;
+            if (need_copy and try self.stage_push_children(src)) continue;
+            const copy = if (need_copy)
+                try self.stage_copy_entry(src)
+            else
+                self.stage_resolved(src);
+            const slot = id & ~value.scratch_bit;
+            assert(slot >= self.env.pool.curr_entries);
+            try self.stage_remap.put(self.gpa, slot, copy);
+            _ = self.stage_work.pop();
+        }
+        return self.stage_resolved(root);
+    }
+
+    fn stage_push_children(self: *GeneralWorker, src: ValueId) BfsError!bool {
+        const pool = &self.env.pool;
+        assert(value.ValuePool.is_scratch(src));
+        const e = pool.get(src);
+        const count = StoredValue.kid_count(e);
+        const first = if (e.tag == .record or e.tag == .rec_set) e.n else 0;
+        assert(first <= count);
+        const before = self.stage_work.items.len;
+        for (first..count) |k| {
+            const c = pool.kid(src, @intCast(k));
+            if (self.stage_resolved(c) == none) try self.stage_work.append(self.gpa, c);
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset => {
+                if (self.stage_resolved(e.a) == none) try self.stage_work.append(self.gpa, e.a);
+            },
+            .fcn_set, .cup, .cap, .diff => {
+                if (self.stage_resolved(e.a) == none) try self.stage_work.append(self.gpa, e.a);
+                if (self.stage_resolved(e.b) == none) try self.stage_work.append(self.gpa, e.b);
+            },
+            else => {},
+        }
+        return self.stage_work.items.len != before;
+    }
+
+    fn stage_copy_entry(self: *GeneralWorker, src: ValueId) value.Error!ValueId {
+        const pool = &self.env.pool;
+        assert(value.ValuePool.is_scratch(src));
+        var e = pool.get(src);
+        const count = StoredValue.kid_count(e);
+        const first = if (e.tag == .record or e.tag == .rec_set) e.n else 0;
+        try self.stage_kids.resize(self.gpa, count);
+        for (self.stage_kids.items, 0..) |*kid, k| {
+            const id = pool.kid(src, @intCast(k));
+            kid.* = if (k < first) id else self.stage_resolved(id);
+            assert(k < first or kid.* != none);
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset => e.a = self.stage_resolved(e.a),
+            .fcn_set, .cup, .cap, .diff => {
+                e.a = self.stage_resolved(e.a);
+                e.b = self.stage_resolved(e.b);
+            },
+            else => {},
+        }
+        self.stage_entry_flags(&e, first);
+        return self.stage_append(e, self.stage_kids.items, pool.fp_cached(src));
+    }
+
+    fn stage_entry_flags(self: *const GeneralWorker, e: *value.Entry, first: u32) void {
+        assert(first <= self.stage_kids.items.len);
+        assert(self.initialized);
+        const pool = &self.env.pool;
+        switch (e.tag) {
+            .tuple, .record, .fcn, .set_enum => {
+                if (e.tag == .set_enum and e.b != 0) {
+                    e.deep = false;
+                    e.prep = true;
+                } else {
+                    e.deep = true;
+                    for (self.stage_kids.items[first..]) |id| {
+                        const kid_deep = if (value.ValuePool.is_scratch(id) and
+                            (id & ~value.scratch_bit) >= pool.curr_entries)
+                            self.kept_arena.entries.items[
+                                (id & ~value.scratch_bit) - pool.curr_entries
+                            ].deep
+                        else
+                            pool.get(id).deep;
+                        e.deep = e.deep and kid_deep;
+                    }
+                    e.prep = true;
+                }
+            },
+            .interval,
+            .subset,
+            .seq_set,
+            .k_subset,
+            .fcn_set,
+            .rec_set,
+            .cross,
+            .cup,
+            .cap,
+            .diff,
+            .union_set,
+            => {
+                e.deep = false;
+                e.prep = false;
+            },
+            else => {},
+        }
+    }
+
+    fn stage_append(
+        self: *GeneralWorker,
+        e0: value.Entry,
+        kids: []const ValueId,
+        fp: value.Fp128,
+    ) value.Error!ValueId {
+        const ar = &self.kept_arena;
+        const base = self.env.pool.curr_entries;
+        assert(ar.entries.items.len == ar.fps.items.len);
+        assert(ar.entries.items.len == ar.enums.items.len);
+        if (base + ar.entries.items.len >= value.arena_entries_max) {
+            self.env.pool.need_serial = true;
+            return error.EvalFailed;
+        }
+        try ar.entries.ensureUnusedCapacity(self.gpa, 1);
+        try ar.fps.ensureUnusedCapacity(self.gpa, 1);
+        try ar.enums.ensureUnusedCapacity(self.gpa, 1);
+        try ar.ids.ensureUnusedCapacity(self.gpa, kids.len);
+        var e = e0;
+        if (value.ValuePool.has_kids(e.tag)) {
+            e.a = @intCast(ar.ids.items.len);
+            ar.ids.appendSliceAssumeCapacity(kids);
+        }
+        const local_idx: u32 = @intCast(ar.entries.items.len);
+        ar.entries.appendAssumeCapacity(e);
+        ar.fps.appendAssumeCapacity(fp);
+        ar.enums.appendAssumeCapacity(none);
+        return (base + local_idx) | value.scratch_bit;
+    }
+
+    fn stage_row(self: *GeneralWorker, r: []const ValueId) value.Error!u32 {
+        assert(r.len == self.n);
+        assert(self.stage_work.items.len == 0);
+        const start: u32 = @intCast(self.staged_rows.items.len);
+        try self.staged_rows.ensureUnusedCapacity(self.gpa, r.len);
+        for (r) |v| self.staged_rows.appendAssumeCapacity(try self.stage_value(v));
+        return start;
+    }
+
+    fn eval_view(self: *GeneralWorker, v: Pred, input: []const ValueId) value.Error!ValueId {
+        assert(input.len == self.n);
+        assert(v.node != invalid);
+        const cm = &self.env.compiled;
+        if (cm.view) |cv| {
+            if (cv.entry != general_ir.invalid_pc and cv.source_node == v.node) {
+                const res = try self.vm.eval_val(
+                    cm,
+                    cv.entry,
+                    &self.env.pool,
+                    &self.env.ctx,
+                    input,
+                    null,
+                );
+                switch (res) {
+                    .ok => |val| return val,
+                    .fallback, .eval_failed => {},
+                }
+            }
+        }
+        return self.env.eval_value(v, input, null);
+    }
+
+    fn eval_compiled_pred(
+        self: *GeneralWorker,
+        p: Pred,
+        cp: ?general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+    ) value.Error!bool {
+        assert(p.node != invalid);
+        assert(cur.len == self.n);
+        if (cp) |c| {
+            if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
+                const cm = &self.env.compiled;
+                const res = try self.vm.eval_bool(
+                    cm,
+                    c.entry,
+                    &self.env.pool,
+                    &self.env.ctx,
+                    cur,
+                    nxt,
+                );
+                switch (res) {
+                    .ok => |b| return b,
+                    .fallback, .eval_failed => {},
+                }
+            }
+        }
+        return self.env.eval_pred(p, cur, nxt);
+    }
+
+    fn all_hold_compiled(
+        self: *GeneralWorker,
+        preds: []const Pred,
+        compiled: []const general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+    ) value.Error!bool {
+        assert(preds.len <= std.math.maxInt(u32));
+        assert(cur.len == self.n);
+        for (preds, 0..) |p, k| {
+            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
+            if (!try self.eval_compiled_pred(p, cp, cur, nxt)) return false;
+        }
+        return true;
+    }
+
+    fn any_false_compiled(
+        self: *GeneralWorker,
+        preds: []const Pred,
+        compiled: []const general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+        pins_action: ?general_ir.CompiledAction,
+    ) value.Error!bool {
+        assert(preds.len <= std.math.maxInt(u32));
+        assert(cur.len == self.n);
+        const can_pins = if (pins_action) |pa| pa.masks_closed else false;
+        const dirty: u64 = if (pins_action) |pa|
+            (pa.write_mask | pa.read_nxt_mask)
+        else
+            std.math.maxInt(u64);
+        for (preds, 0..) |p, k| {
+            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
+            if (can_pins) {
+                if (cp) |ci| {
+                    if (ci.source_node == p.node and ci.masks_closed and ci.is_pure_total and
+                        (dirty & ci.read_cur_mask) == 0)
+                    {
+                        continue;
+                    }
+                }
+            }
+            if (!try self.eval_compiled_pred(p, cp, cur, nxt)) return true;
+        }
+        return false;
+    }
+
+    fn expand_actions(self: *GeneralWorker, cur: []const ValueId) value.Error!void {
+        assert(cur.len == self.n);
+        const env = self.env;
+        const cm = &env.compiled;
+        assert(cm.actions.len == env.actions.items.len);
+        for (env.actions.items, 0..) |_, ai| {
+            const ca = cm.actions[ai];
+            if (ca.index_var != general_ir.invalid_u16) {
+                if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) continue;
+            }
+            if (ca.fast_body_entry != general_ir.invalid_pc) {
+                const ar = try self.vm.exec_action(
+                    cm,
+                    ca.fast_body_entry,
+                    &env.pool,
+                    &env.ctx,
+                    cur,
+                    self.n,
+                    &self.rows,
+                    &self.acts,
+                    @intCast(ai),
+                );
+                if (ar == .done) continue;
+            } else if (ca.guard_entry != general_ir.invalid_pc) {
+                const gr = try self.vm.eval_bool(
+                    cm,
+                    ca.guard_entry,
+                    &env.pool,
+                    &env.ctx,
+                    cur,
+                    null,
+                );
+                if (gr == .ok and !gr.ok) continue;
+            }
+            try env.eval_next_one(@intCast(ai), cur, &self.rows, &self.acts);
+        }
+    }
+
+    fn fingerprint_full(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        r: []const ValueId,
+        seed_perm: u32,
+    ) value.Error!Checker.StateKey {
+        assert(r.len == self.n);
+        assert(self.initialized);
+        var best_perm: u32 = 0;
+        const input = if (self.direct_sym.active())
+            try self.direct_sym.canonicalize(self, r)
+        else if (self.perms.len > 0)
+            try self.canonical(r, seed_perm, &best_perm)
+        else
+            r;
+        if (self.env.view) |v| {
+            const vv = try self.eval_view(v, input);
+            const term = var_term128(0, try Checker.fingerprint_value(&self.env.pool, vv));
+            const fp = if (ck.opts.force_zero_fp) value.Fp128.zero else mix128(term);
+            return .{ .fp = fp, .best_perm = best_perm, .view_val = vv };
+        }
+        var acc: value.Fp128 = .zero;
+        for (input, 0..) |x, i| {
+            const term = var_term128(@intCast(i), try Checker.fingerprint_value(&self.env.pool, x));
+            acc.lo ^= term.lo;
+            acc.hi ^= term.hi;
+        }
+        const fp = if (ck.opts.force_zero_fp) value.Fp128.zero else mix128(acc);
+        return .{
+            .fp = fp,
+            .acc = acc,
+            .best_perm = best_perm,
+            .canon_row = if (ck.has_symmetry()) input else &.{},
+        };
+    }
+
+    fn fingerprint_succ(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        sid: u32,
+        s: []const ValueId,
+        t: []const ValueId,
+        ai: i32,
+    ) value.Error!Checker.StateKey {
+        assert(s.len == self.n and t.len == self.n);
+        assert(sid < ck.count());
+        if (ck.can_delta_fp() and !ck.opts.force_zero_fp and ai >= 0) {
+            const idx: usize = @intCast(ai);
+            if (idx < self.env.compiled.actions.len) {
+                const ca = self.env.compiled.actions[idx];
+                const dirty = ca.write_mask | ca.read_nxt_mask;
+                if (ca.masks_closed and @popCount(dirty) < self.n / 2) {
+                    const all_mask: u64 = if (self.n == 64)
+                        std.math.maxInt(u64)
+                    else
+                        (@as(u64, 1) << @intCast(self.n)) - 1;
+                    var acc = ck.state_acc(sid);
+                    var m = dirty & all_mask;
+                    while (m != 0) : (m &= m - 1) {
+                        const i: u32 = @ctz(m);
+                        if (s[i] == t[i]) continue;
+                        const old_t = var_term128(
+                            i,
+                            try Checker.fingerprint_value(&self.env.pool, s[i]),
+                        );
+                        const new_t = var_term128(
+                            i,
+                            try Checker.fingerprint_value(&self.env.pool, t[i]),
+                        );
+                        acc.lo ^= old_t.lo ^ new_t.lo;
+                        acc.hi ^= old_t.hi ^ new_t.hi;
+                    }
+                    return .{ .fp = mix128(acc), .acc = acc };
+                }
+            }
+        }
+        const seed_perm: u32 = if (ck.state_perm.items.len > 0) ck.state_perm.items[sid] else 0;
+        return self.fingerprint_full(ck, t, seed_perm);
+    }
+
+    fn probe_frozen(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        r: []const ValueId,
+        key: Checker.StateKey,
+    ) value.Error!?u32 {
+        assert(r.len == self.n);
+        assert(self.initialized);
+        if (!ck.exact_keys_active()) return ck.fps.get(key.fp);
+        var it = ck.fps.probe(key.fp);
+        while (it.next()) |stored_id| {
+            const eq = if (self.env.view != null)
+                try self.env.pool.value_eq(key.view_val, ck.view_keys.items[stored_id])
+            else if (ck.has_symmetry())
+                try Checker.rows_equal(
+                    &self.env.pool,
+                    key.canon_row,
+                    ck.canon_keys.items[@as(usize, stored_id) * self.n ..][0..self.n],
+                )
+            else
+                try Checker.rows_equal(&self.env.pool, r, ck.row(stored_id));
+            if (eq) return stored_id;
+        }
+        return null;
+    }
+
+    fn process_parent(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        sid: u32,
+        deadlock: bool,
+    ) value.Error!bool {
+        assert(sid < ck.count());
+        assert(self.initialized);
+        defer {
+            self.perm_memo.clear();
+            self.stage_remap.clear();
+            self.env.reset_scratch();
+        }
+        self.rows.clearRetainingCapacity();
+        self.acts.clearRetainingCapacity();
+        const cur = ck.row(sid);
+        self.expand_actions(cur) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return false,
+        };
+        if (self.acts.items.len == 0 and deadlock) return false;
+        const succ_start: u32 = @intCast(self.succs.items.len);
+        const n = self.n;
+        var k: usize = 0;
+        while (k < self.acts.items.len) : (k += 1) {
+            const t = self.rows.items[k * n .. (k + 1) * n];
+            const ai: i32 = @intCast(self.acts.items[k]);
+            const ok = try self.process_succ(ck, sid, cur, t, ai, @intCast(k));
+            if (!ok) return false;
+        }
+        try self.parents.append(self.gpa, .{
+            .sid = sid,
+            .gen_count = @intCast(self.acts.items.len),
+            .succ_start = succ_start,
+            .succ_len = @as(u32, @intCast(self.succs.items.len)) - succ_start,
+        });
+        return true;
+    }
+
+    fn process_succ(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        sid: u32,
+        s: []const ValueId,
+        t: []const ValueId,
+        ai: i32,
+        ordinal: u32,
+    ) value.Error!bool {
+        assert(s.len == self.n and t.len == self.n);
+        assert(sid < ck.count());
+        const env = self.env;
+        var in_model = self.all_hold_compiled(
+            env.constraints.items,
+            env.compiled.constraints,
+            t,
+            null,
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        if (in_model) {
+            in_model = self.all_hold_compiled(
+                env.action_constraints.items,
+                env.compiled.action_constraints,
+                s,
+                t,
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        }
+        var old_id: u32 = no_parent;
+        var key: Checker.StateKey = .{ .fp = .zero };
+        if (in_model) {
+            key = self.fingerprint_succ(ck, sid, s, t, ai) catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            };
+            const hit = self.probe_frozen(ck, t, key) catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            };
+            old_id = hit orelse no_parent;
+        }
+        const unseen = !in_model or old_id == no_parent;
+        if (!try self.check_succ_preds(s, t, ai, unseen)) return false;
+        if (!in_model) return true;
+        if (!ck.record and old_id != no_parent) return true;
+        return self.stage_pending_succ(ck, t, ai, ordinal, old_id, key);
+    }
+
+    fn check_succ_preds(
+        self: *GeneralWorker,
+        s: []const ValueId,
+        t: []const ValueId,
+        ai: i32,
+        unseen: bool,
+    ) value.Error!bool {
+        assert(s.len == self.n and t.len == self.n);
+        const env = self.env;
+        if (unseen) {
+            const pins_act: ?general_ir.CompiledAction = if (ai >= 0 and
+                @as(usize, @intCast(ai)) < env.compiled.actions.len)
+                env.compiled.actions[@intCast(ai)]
+            else
+                null;
+            const bad = self.any_false_compiled(
+                env.invariants.items,
+                env.compiled.invariants,
+                t,
+                null,
+                pins_act,
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            if (bad) return false;
+        }
+        const bad_act = self.any_false_compiled(
+            env.implied_actions.items,
+            env.compiled.implied_actions,
+            s,
+            t,
+            null,
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        return !bad_act;
+    }
+
+    fn stage_pending_succ(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        t: []const ValueId,
+        ai: i32,
+        ordinal: u32,
+        old_id: u32,
+        key: Checker.StateKey,
+    ) value.Error!bool {
+        assert(t.len == self.n);
+        assert(old_id == no_parent or ck.record);
+        const need_row = old_id == no_parent or (ck.record and ck.has_symmetry());
+        const row_start: u32 = if (need_row)
+            self.stage_row(t) catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            }
+        else
+            0;
+        var view_val: ValueId = none;
+        var canon_start: u32 = 0;
+        if (old_id == no_parent and ck.exact_keys_active()) {
+            if (self.env.view != null) {
+                view_val = self.stage_value(key.view_val) catch |err| {
+                    return if (err == error.OutOfMemory) error.OutOfMemory else false;
+                };
+            } else if (ck.has_symmetry()) {
+                canon_start = self.stage_row(key.canon_row) catch |err| {
+                    return if (err == error.OutOfMemory) error.OutOfMemory else false;
+                };
+            }
+        }
+        try self.succs.append(self.gpa, .{
+            .ordinal = ordinal,
+            .ai = ai,
+            .old_id = old_id,
+            .fp = key.fp,
+            .acc = key.acc,
+            .best_perm = key.best_perm,
+            .row_start = row_start,
+            .view_val = view_val,
+            .canon_start = canon_start,
+        });
+        return true;
+    }
+};
+
+const WorkerThread = if (builtin.os.tag == .freestanding) void else std.Thread;
+
+const GeneralWorkerPool = struct {
+    gpa: std.mem.Allocator,
+    workers: []GeneralWorker,
+    threads: [max_general_workers - 1]WorkerThread = undefined,
+    thread_count: u32 = 0,
+    thread_gate: std.atomic.Value(ThreadGate) = .init(.pending),
+    start: SpinBarrier,
+    done: SpinBarrier,
+    stopping: bool = false,
+    checker: *const Checker = undefined,
+    level_start: u32 = 0,
+    level_end: u32 = 0,
+    chunk_size: u32 = 32,
+    num_chunks: u32 = 0,
+    deadlock: bool = false,
+    chunks: std.ArrayList(ChunkMeta) = .empty,
+    next_chunk: std.atomic.Value(u32) = .init(0),
+    min_fail_parent: std.atomic.Value(u32) = .init(no_parent),
+    need_serial_flag: std.atomic.Value(bool) = .init(false),
+    oom_flag: std.atomic.Value(bool) = .init(false),
+
+    fn create(
+        gpa: std.mem.Allocator,
+        ck: *const Checker,
+        count: u32,
+    ) BfsError!*GeneralWorkerPool {
+        assert(count >= 2 and count <= max_general_workers);
+        assert(ck.env.frozen);
+        const pool = try gpa.create(GeneralWorkerPool);
+        errdefer gpa.destroy(pool);
+        const workers = try gpa.alloc(GeneralWorker, count);
+        errdefer gpa.free(workers);
+        for (workers) |*w| w.initialized = false;
+        pool.* = .{
+            .gpa = gpa,
+            .workers = workers,
+            .start = SpinBarrier.init(count),
+            .done = SpinBarrier.init(count),
+        };
+        errdefer pool.deinit();
+        for (pool.workers) |*w| try w.init_in_place(gpa, ck);
+        try pool.start_threads();
+        return pool;
+    }
+
+    fn deinit(self: *GeneralWorkerPool) void {
+        assert(self.workers.len >= 2 and self.workers.len <= max_general_workers);
+        self.stop_threads();
+        for (self.workers) |*w| w.deinit();
+        const gpa = self.gpa;
+        self.chunks.deinit(gpa);
+        gpa.free(self.workers);
+        gpa.destroy(self);
+    }
+
+    fn start_threads(self: *GeneralWorkerPool) BfsError!void {
+        assert(self.thread_count == 0);
+        assert(self.workers.len >= 2);
+        if (comptime builtin.os.tag == .freestanding) return;
+        self.stopping = false;
+        self.thread_gate.store(.pending, .monotonic);
+        errdefer {
+            self.thread_gate.store(.cancelled, .release);
+            for (self.threads[0..self.thread_count]) |t| t.join();
+            self.thread_count = 0;
+        }
+        while (self.thread_count + 1 < self.workers.len) : (self.thread_count += 1) {
+            const id: u32 = self.thread_count + 1;
+            self.threads[self.thread_count] = std.Thread.spawn(
+                .{},
+                thread_main,
+                .{ self, id },
+            ) catch return error.OutOfMemory;
+        }
+        self.thread_gate.store(.running, .release);
+    }
+
+    fn stop_threads(self: *GeneralWorkerPool) void {
+        if (comptime builtin.os.tag == .freestanding) return;
+        if (self.thread_count == 0) return;
+        assert(self.thread_count + 1 == self.workers.len);
+        assert(!self.stopping);
+        self.stopping = true;
+        self.start.wait();
+        for (self.threads[0..self.thread_count]) |t| t.join();
+        self.thread_count = 0;
+    }
+
+    fn thread_main(self: *GeneralWorkerPool, id: u32) void {
+        if (comptime builtin.os.tag == .freestanding) return;
+        assert(id > 0 and id < self.workers.len);
+        while (self.thread_gate.load(.acquire) == .pending) std.atomic.spinLoopHint();
+        if (self.thread_gate.load(.acquire) == .cancelled) return;
+        while (true) {
+            self.start.wait();
+            if (self.stopping) return;
+            self.run_worker(id);
+            self.done.wait();
+        }
+    }
+
+    fn run_worker(self: *GeneralWorkerPool, id: u32) void {
+        assert(id < self.workers.len);
+        assert(self.chunk_size > 0);
+        const w = &self.workers[id];
+        const ck = self.checker;
+        while (true) {
+            if (self.oom_flag.load(.acquire) or self.need_serial_flag.load(.acquire)) break;
+            const cid = self.next_chunk.fetchAdd(1, .monotonic);
+            if (cid >= self.num_chunks) break;
+            const p_start = self.level_start + cid * self.chunk_size;
+            const p_end = @min(self.level_end, p_start + self.chunk_size);
+            if (p_start >= self.min_fail_parent.load(.acquire)) break;
+            const parent_start: u32 = @intCast(w.parents.items.len);
+            var sid = p_start;
+            while (sid < p_end) : (sid += 1) {
+                if (sid >= self.min_fail_parent.load(.acquire)) break;
+                const ok = w.process_parent(ck, sid, self.deadlock) catch {
+                    self.oom_flag.store(true, .release);
+                    return;
+                };
+                if (w.env.pool.need_serial) {
+                    self.need_serial_flag.store(true, .release);
+                    return;
+                }
+                if (!ok) {
+                    _ = self.min_fail_parent.fetchMin(sid, .acq_rel);
+                    break;
+                }
+            }
+            const p_count: u32 = @as(u32, @intCast(w.parents.items.len)) - parent_start;
+            self.chunks.items[cid] = .{
+                .worker_id = @intCast(id),
+                .parent_start = parent_start,
+                .parent_count = p_count,
+            };
+        }
+    }
+};
+
 const Checker = struct {
     gpa: std.mem.Allocator,
     env: *ModelEnv,
@@ -1534,7 +2816,10 @@ const Checker = struct {
     step: std.ArrayList(u32),
     frontier: ?Frontier,
     inits: std.ArrayList(u32),
-    fps: FpSet,
+    fps: FpSet128,
+    state_accs: std.ArrayList(value.Fp128) = .empty,
+    view_keys: std.ArrayList(ValueId) = .empty,
+    canon_keys: std.ArrayList(ValueId) = .empty,
     generated: u64,
     init_generated: u64,
     init_distinct: u64,
@@ -1565,6 +2850,9 @@ const Checker = struct {
     hooks: ?TemporalHooks = null,
     next_live_check: u64 = 2048,
     vm: general_ir.VmExec = .{},
+    worker_pool: ?*GeneralWorkerPool = null,
+    parallel_disabled: bool = false,
+    parallel_min_frontier: u32 = parallel_frontier_min_default,
 
     fn init(
         gpa: std.mem.Allocator,
@@ -1582,6 +2870,9 @@ const Checker = struct {
             try possible_hits.resize(gpa, env.possible.items.len);
             @memset(possible_hits.items, 0);
         }
+        const exact = record or opts.exact_keys;
+        const save_ids = exact or hooks != null;
+        const retain_rows = keep_rows or exact or hooks != null or needs_retained_trace(env);
         return .{
             .gpa = gpa,
             .env = env,
@@ -1592,9 +2883,9 @@ const Checker = struct {
             .level = .empty,
             .act = .empty,
             .step = .empty,
-            .frontier = if (keep_rows or hooks != null or needs_retained_trace(env)) null else .{},
+            .frontier = if (retain_rows) null else .{},
             .inits = .empty,
-            .fps = try FpSet.init_mode(gpa, 1 << 12, record or hooks != null),
+            .fps = try FpSet128.init_mode(gpa, 1 << 12, save_ids),
             .generated = 0,
             .init_generated = 0,
             .init_distinct = 0,
@@ -1620,6 +2911,7 @@ const Checker = struct {
         assert(self.metadata_valid());
         assert(self.head <= self.count());
         const gpa = self.gpa;
+        if (self.worker_pool) |pool| pool.deinit();
         if (self.frontier) |*front| front.deinit(self.env, gpa);
         inline for (.{
             &self.states,     &self.parent,         &self.level,       &self.act,
@@ -1627,7 +2919,7 @@ const Checker = struct {
             &self.edge_act,   &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
             &self.perm_work,  &self.perm_keys,      &self.perm_values, &self.perm_order,
             &self.perm_best,  &self.perm_candidate, &self.step,        &self.possible_hits,
-            &self.state_perm,
+            &self.state_perm, &self.state_accs,     &self.view_keys,   &self.canon_keys,
         }) |list| list.deinit(gpa);
         self.direct_sym.deinit(gpa);
         self.rows.deinit(self.env.gpa);
@@ -2252,43 +3544,180 @@ const Checker = struct {
         }
     }
 
-    /// The fingerprint of a state: VIEW and SYMMETRY applied, then a sum of one term per variable.
-    fn fingerprint(
+    const StateKey = struct {
+        fp: value.Fp128,
+        acc: value.Fp128 = .zero,
+        best_perm: u32 = 0,
+        view_val: ValueId = none,
+        canon_row: []const ValueId = &.{},
+    };
+
+    fn exact_keys_active(self: *const Checker) bool {
+        assert(self.metadata_valid());
+        const active = self.record or self.opts.exact_keys;
+        assert(!active or self.frontier == null);
+        return active;
+    }
+
+    fn can_delta_fp(self: *const Checker) bool {
+        assert(self.metadata_valid());
+        assert(self.n == self.env.var_count());
+        return self.env.view == null and !self.has_symmetry() and self.n <= 64;
+    }
+
+    fn state_acc(self: *const Checker, id: u32) value.Fp128 {
+        assert(id < self.count());
+        assert(self.can_delta_fp());
+        if (self.frontier) |*front| {
+            if (front.level > 1) {
+                assert(id >= front.first and id < front.end);
+                return front.curr_accs.items[id - front.first];
+            }
+        }
+        return self.state_accs.items[id];
+    }
+
+    /// Full 128-bit fingerprint of a state: VIEW and SYMMETRY applied, then XOR of per-var terms.
+    fn fingerprint_full(
         self: *Checker,
         r: []const ValueId,
         seed_perm: u32,
-        out_perm: *u32,
-    ) value.Error!u64 {
+    ) value.Error!StateKey {
+        assert(r.len == self.n);
         assert(r.len <= std.math.maxInt(u32));
-        out_perm.* = 0;
+        var best_perm: u32 = 0;
         const input = if (self.direct_sym.active())
             try self.direct_sym.canonicalize(self, r)
         else if (self.perms.items.len > 0)
-            try self.canonical(r, seed_perm, out_perm)
+            try self.canonical(r, seed_perm, &best_perm)
         else
             r;
-        var sum: u64 = 0;
         if (self.env.view) |v| {
             const vv = try self.eval_view(v, input);
-            sum = var_term(0, try fingerprint_value(&self.env.pool, vv));
-        } else {
-            for (input, 0..) |x, i| sum +%= var_term(
-                @intCast(i),
-                try fingerprint_value(&self.env.pool, x),
-            );
+            const term = var_term128(0, try fingerprint_value(&self.env.pool, vv));
+            const fp = if (self.opts.force_zero_fp) value.Fp128.zero else mix128(term);
+            return .{ .fp = fp, .best_perm = best_perm, .view_val = vv };
         }
-        assert(input.len == self.n);
-        return mix64(sum ^ 0x243F_6A88_85A3_08D3);
+        var acc: value.Fp128 = .zero;
+        for (input, 0..) |x, i| {
+            const term = var_term128(@intCast(i), try fingerprint_value(&self.env.pool, x));
+            acc.lo ^= term.lo;
+            acc.hi ^= term.hi;
+        }
+        const fp = if (self.opts.force_zero_fp) value.Fp128.zero else mix128(acc);
+        return .{
+            .fp = fp,
+            .acc = acc,
+            .best_perm = best_perm,
+            .canon_row = if (self.has_symmetry()) input else &.{},
+        };
     }
 
-    fn fingerprint_value(pool: *value.ValuePool, id: ValueId) value.Error!u64 {
+    /// Incremental delta 128-bit fingerprint for actions with statically closed write masks.
+    fn fingerprint_delta(
+        self: *Checker,
+        x: Succ,
+        dirty_mask: u64,
+    ) value.Error!StateKey {
+        assert(self.can_delta_fp());
+        assert(!self.opts.force_zero_fp);
+        const all_mask: u64 = if (self.n == 64)
+            std.math.maxInt(u64)
+        else
+            (@as(u64, 1) << @intCast(self.n)) - 1;
+        const dirty = dirty_mask & all_mask;
+        var acc = self.state_acc(x.sid);
+        var m = dirty;
+        while (m != 0) : (m &= m - 1) {
+            const i: u32 = @ctz(m);
+            if (x.s[i] == x.t[i]) continue;
+            const old_t = var_term128(i, try fingerprint_value(&self.env.pool, x.s[i]));
+            const new_t = var_term128(i, try fingerprint_value(&self.env.pool, x.t[i]));
+            acc.lo ^= old_t.lo ^ new_t.lo;
+            acc.hi ^= old_t.hi ^ new_t.hi;
+        }
+        if (std.debug.runtime_safety) {
+            for (0..self.n) |i| {
+                if ((dirty & (@as(u64, 1) << @intCast(i))) == 0) assert(x.s[i] == x.t[i]);
+            }
+        }
+        return .{ .fp = mix128(acc), .acc = acc };
+    }
+
+    fn fingerprint_succ(self: *Checker, x: Succ) value.Error!StateKey {
+        assert(x.s.len == self.n and x.t.len == self.n);
+        assert(x.sid < self.count());
+        if (self.can_delta_fp() and !self.opts.force_zero_fp and x.ai >= 0) {
+            const ai: usize = @intCast(x.ai);
+            if (ai < self.env.compiled.actions.len) {
+                const ca = self.env.compiled.actions[ai];
+                const dirty = ca.write_mask | ca.read_nxt_mask;
+                if (ca.masks_closed and @popCount(dirty) < self.n / 2) {
+                    return self.fingerprint_delta(x, dirty);
+                }
+            }
+        }
+        const seed_perm: u32 = if (self.state_perm.items.len > 0)
+            self.state_perm.items[x.sid]
+        else
+            0;
+        return self.fingerprint_full(x.t, seed_perm);
+    }
+
+    fn rows_equal(
+        pool: *value.ValuePool,
+        a: []const ValueId,
+        b: []const ValueId,
+    ) value.Error!bool {
+        assert(a.len == b.len);
+        assert(pool.consistent());
+        for (a, b) |va, vb| {
+            if (va == vb and pool.get(va).deep) continue;
+            if (!try pool.value_eq(va, vb)) return false;
+        }
+        return true;
+    }
+
+    fn key_matches_stored(
+        self: *Checker,
+        r: []const ValueId,
+        key: StateKey,
+        stored_id: u32,
+    ) value.Error!bool {
+        assert(stored_id < self.count());
+        assert(self.exact_keys_active());
+        if (self.env.view != null) {
+            assert(stored_id < self.view_keys.items.len);
+            return self.env.pool.value_eq(key.view_val, self.view_keys.items[stored_id]);
+        }
+        if (self.has_symmetry()) {
+            const start = @as(usize, stored_id) * self.n;
+            assert(start + self.n <= self.canon_keys.items.len);
+            const stored = self.canon_keys.items[start..][0..self.n];
+            return rows_equal(&self.env.pool, key.canon_row, stored);
+        }
+        return rows_equal(&self.env.pool, r, self.row(stored_id));
+    }
+
+    fn find_existing_exact(
+        self: *Checker,
+        r: []const ValueId,
+        key: StateKey,
+    ) value.Error!?u32 {
+        assert(self.exact_keys_active());
+        assert(r.len == self.n);
+        var it = self.fps.probe(key.fp);
+        while (it.next()) |stored_id| {
+            if (try self.key_matches_stored(r, key, stored_id)) return stored_id;
+        }
+        return null;
+    }
+
+    fn fingerprint_value(pool: *value.ValuePool, id: ValueId) value.Error!value.Fp128 {
         assert(id != none);
-        const which = id >> 31;
-        const slot = id & ~value.scratch_bit;
-        const arena = &pool.arenas[which];
-        assert(slot < arena.fps.items.len);
-        const fp = arena.fps.items[slot];
-        return if (fp != 0) fp else try pool.value_fp(id);
+        assert(pool.consistent());
+        const fp = pool.fp_cached(id);
+        return if (!fp.is_zero()) fp else try pool.value_fp(id);
     }
 
     // ---------------------------------------------------------------- predicates
@@ -2412,6 +3841,26 @@ const Checker = struct {
         return false;
     }
 
+    fn store_exact_key(self: *Checker, key: StateKey) value.Error!void {
+        assert(self.exact_keys_active());
+        if (self.env.view != null) {
+            assert(key.view_val != none);
+            try self.view_keys.ensureUnusedCapacity(self.gpa, 1);
+            const pv = try self.env.pool.promote(key.view_val);
+            self.view_keys.appendAssumeCapacity(pv);
+            return;
+        }
+        if (self.has_symmetry()) {
+            assert(key.canon_row.len == self.n);
+            const before = self.canon_keys.items.len;
+            errdefer self.canon_keys.shrinkRetainingCapacity(before);
+            try self.canon_keys.ensureUnusedCapacity(self.gpa, self.n);
+            for (key.canon_row) |v| {
+                self.canon_keys.appendAssumeCapacity(try self.env.pool.promote(v));
+            }
+        }
+    }
+
     fn store_state(
         self: *Checker,
         r: []const ValueId,
@@ -2419,32 +3868,46 @@ const Checker = struct {
         lvl: u32,
         act: i32,
         ordinal: u32,
-        best_perm: u32,
+        key: StateKey,
     ) value.Error!u32 {
         const id = self.count();
         assert(r.len == self.n);
         assert(parent == no_parent or parent < id);
+        const save_acc = self.can_delta_fp();
         try self.parent.ensureUnusedCapacity(self.gpa, 1);
         if (self.perms.items.len > 0) try self.state_perm.ensureUnusedCapacity(self.gpa, 1);
+        if (self.exact_keys_active()) try self.store_exact_key(key);
+        errdefer if (self.exact_keys_active()) {
+            if (self.env.view != null) _ = self.view_keys.pop();
+            if (self.env.view == null and self.has_symmetry()) {
+                self.canon_keys.shrinkRetainingCapacity(self.canon_keys.items.len - self.n);
+            }
+        };
         if (self.frontier) |*front| {
             if (parent == no_parent) {
+                if (save_acc) try self.state_accs.ensureUnusedCapacity(self.gpa, 1);
                 try self.store_permanent_row(r);
+                if (save_acc) self.state_accs.appendAssumeCapacity(key.acc);
                 self.init_distinct += 1;
             } else {
                 try self.step.ensureUnusedCapacity(self.gpa, 1);
-                try front.store_row(self.env, self.gpa, r);
+                if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
+                try front.store_row(self.env, self.env.gpa, self.gpa, r);
+                if (save_acc) front.next_accs.appendAssumeCapacity(key.acc);
                 self.step.appendAssumeCapacity(ordinal);
             }
         } else {
             try self.level.ensureUnusedCapacity(self.gpa, 1);
             try self.act.ensureUnusedCapacity(self.gpa, 1);
+            if (save_acc) try self.state_accs.ensureUnusedCapacity(self.gpa, 1);
             try self.store_permanent_row(r);
             self.level.appendAssumeCapacity(lvl);
             self.act.appendAssumeCapacity(act);
+            if (save_acc) self.state_accs.appendAssumeCapacity(key.acc);
             if (parent == no_parent) self.init_distinct += 1;
         }
         self.parent.appendAssumeCapacity(parent);
-        if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(best_perm);
+        if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(key.best_perm);
         self.depth = @max(self.depth, lvl);
         assert(self.count() == id + 1);
         return id;
@@ -2500,9 +3963,14 @@ const Checker = struct {
             !self.opts.continue_on_error;
         while (self.head < self.count()) {
             if (self.env.ctx.stop_requested) break;
+            const lvl = if (self.frontier) |*front| front.level else self.level.items[self.head];
+            const level_end = self.current_level_end(lvl);
+            if (self.can_parallel_level(level_end - self.head)) {
+                if (try self.run_parallel_level(level_end, lvl, deadlock)) |f| return f;
+                continue;
+            }
             const sid = self.head;
             self.head += 1;
-            const lvl = if (self.frontier) |*front| front.level else self.level.items[sid];
             self.sync_stats(lvl);
             if (try self.expand(sid, lvl)) |f| return f;
             if (self.acts.items.len == 0 and deadlock) {
@@ -2523,6 +3991,328 @@ const Checker = struct {
         }
         self.sync_stats(self.depth);
         return self.finish_ok();
+    }
+
+    fn current_level_end(self: *const Checker, lvl: u32) u32 {
+        assert(self.head < self.count());
+        assert(lvl >= 1);
+        if (self.frontier) |*front| return front.end;
+        var end = self.head + 1;
+        const total = self.count();
+        while (end < total and self.level.items[end] == lvl) : (end += 1) {}
+        return end;
+    }
+
+    fn can_parallel_level(self: *const Checker, frontier_len: u32) bool {
+        assert(self.metadata_valid());
+        if (comptime builtin.os.tag == .freestanding) return false;
+        if (self.opts.workers <= 1 or self.parallel_disabled) return false;
+        if (!self.env.compiled.parallel_safe) return false;
+        if (self.hooks != null or self.env.possible.items.len > 0) return false;
+        if (self.opts.continue_on_error) return false;
+        return frontier_len >= self.parallel_min_frontier;
+    }
+
+    fn run_parallel_level(
+        self: *Checker,
+        level_end: u32,
+        lvl: u32,
+        deadlock: bool,
+    ) BfsError!?Failure {
+        assert(level_end > self.head);
+        assert(self.can_parallel_level(level_end - self.head));
+        const wcount: u32 = @min(self.opts.workers, max_general_workers);
+        if (self.worker_pool == null) {
+            self.worker_pool = try GeneralWorkerPool.create(self.gpa, self, wcount);
+        }
+        const pool = self.worker_pool.?;
+        if (self.frontier) |*front| try front.prepare_parallel(self.env);
+        const curr_arena: ?*const ValueArena = if (self.frontier) |*front|
+            (if (front.level > 1) &self.env.pool.arenas[1] else null)
+        else
+            null;
+        for (pool.workers) |*w| {
+            w.reset_level();
+            try w.env.sync_worker(self.env, curr_arena);
+        }
+        const level_len = level_end - self.head;
+        const target_chunks = wcount * 8;
+        const per_chunk = (level_len + target_chunks - 1) / target_chunks;
+        const chunk_size: u32 = @intCast(@max(4, @min(64, per_chunk)));
+        const num_chunks: u32 = (level_len + chunk_size - 1) / chunk_size;
+        try pool.chunks.resize(self.gpa, num_chunks);
+        @memset(pool.chunks.items, .{});
+        pool.checker = self;
+        pool.level_start = self.head;
+        pool.level_end = level_end;
+        pool.chunk_size = chunk_size;
+        pool.num_chunks = num_chunks;
+        pool.deadlock = deadlock;
+        pool.next_chunk.store(0, .monotonic);
+        pool.min_fail_parent.store(no_parent, .monotonic);
+        pool.need_serial_flag.store(false, .monotonic);
+        pool.oom_flag.store(false, .monotonic);
+        pool.start.wait();
+        pool.run_worker(0);
+        pool.done.wait();
+        if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
+        if (pool.need_serial_flag.load(.acquire)) {
+            self.parallel_disabled = true;
+            return null;
+        }
+        return self.commit_parallel_level(pool, level_end, lvl, deadlock);
+    }
+
+    fn commit_parallel_level(
+        self: *Checker,
+        pool: *GeneralWorkerPool,
+        level_end: u32,
+        lvl: u32,
+        deadlock: bool,
+    ) BfsError!?Failure {
+        assert(level_end > self.head);
+        assert(pool.num_chunks == pool.chunks.items.len);
+        const fail_sid = pool.min_fail_parent.load(.acquire);
+        {
+            for (pool.workers) |*w| {
+                std.mem.swap(ValueArena, &w.env.pool.arenas[1], &w.kept_arena);
+            }
+            defer {
+                for (pool.workers) |*w| {
+                    std.mem.swap(ValueArena, &w.env.pool.arenas[1], &w.kept_arena);
+                    w.reset_level();
+                }
+                self.env.pool.pro_map.clear();
+                if (self.frontier) |*front| front.temp_remap.clear();
+            }
+            try self.commit_chunks(pool, fail_sid, lvl);
+        }
+        if (fail_sid != no_parent) {
+            assert(self.head == fail_sid);
+            self.head += 1;
+            self.sync_stats(lvl);
+            if (try self.expand(fail_sid, lvl)) |f| return f;
+            if (self.acts.items.len == 0 and deadlock) {
+                return .{
+                    .status = .deadlock,
+                    .message = try self.gpa.dupe(u8, "Deadlock reached."),
+                    .trace_to = fail_sid,
+                };
+            }
+            self.perm_memo.clear();
+            if (self.frontier) |*front| {
+                front.reset_expansion(self.env);
+                if (self.head == front.end) try front.advance(self.env, self.gpa, self.count());
+            } else {
+                self.env.reset_scratch();
+            }
+            return null;
+        }
+        assert(self.head == level_end);
+        if (self.frontier) |*front| try front.advance(self.env, self.gpa, self.count());
+        return null;
+    }
+
+    fn commit_chunks(
+        self: *Checker,
+        pool: *GeneralWorkerPool,
+        fail_sid: u32,
+        lvl: u32,
+    ) BfsError!void {
+        assert(pool.num_chunks == pool.chunks.items.len);
+        var last_worker: u16 = std.math.maxInt(u16);
+        for (pool.chunks.items) |cm| {
+            if (cm.parent_count == 0) continue;
+            if (cm.worker_id != last_worker) {
+                if (self.frontier) |*front| front.temp_remap.clear();
+                self.env.pool.pro_map.clear();
+                last_worker = cm.worker_id;
+            }
+            const w = &pool.workers[cm.worker_id];
+            const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+            for (ps_slice) |pp| {
+                if (pp.sid >= fail_sid) return;
+                assert(pp.sid == self.head);
+                self.head += 1;
+                self.generated += pp.gen_count;
+                var fresh: u32 = 0;
+                const ss = w.succs.items[pp.succ_start..][0..pp.succ_len];
+                for (ss) |ps| try self.commit_one_succ(w, pp.sid, ps, lvl, &fresh);
+                try self.record_outdegree(fresh);
+            }
+        }
+    }
+
+    fn commit_one_succ(
+        self: *Checker,
+        w: *GeneralWorker,
+        sid: u32,
+        ps: PendingSucc,
+        lvl: u32,
+        fresh: *u32,
+    ) BfsError!void {
+        assert(sid < self.head);
+        assert(lvl >= 1);
+        if (ps.old_id != no_parent) {
+            if (self.record) try self.add_edge_from_worker(sid, ps.old_id, ps.ai, w, ps.row_start);
+            return;
+        }
+        const cand = w.staged_rows.items[ps.row_start..][0..self.n];
+        const existing = if (self.exact_keys_active())
+            try self.find_existing_exact_worker(w, cand, ps)
+        else
+            try self.fps.put(self.gpa, ps.fp, self.count());
+        var id: u32 = undefined;
+        if (existing) |eid| {
+            id = eid;
+        } else {
+            id = try self.store_state_from_worker(w, cand, sid, lvl + 1, ps);
+            if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, ps.fp, id);
+            fresh.* += 1;
+        }
+        if (self.record) try self.add_edge_from_worker(sid, id, ps.ai, w, ps.row_start);
+    }
+
+    fn find_existing_exact_worker(
+        self: *Checker,
+        w: *GeneralWorker,
+        cand: []const ValueId,
+        ps: PendingSucc,
+    ) BfsError!?u32 {
+        assert(self.exact_keys_active());
+        assert(cand.len == self.n);
+        var it = self.fps.probe(ps.fp);
+        while (it.next()) |stored_id| {
+            const matched = (if (self.env.view != null)
+                w.env.pool.value_eq(ps.view_val, self.view_keys.items[stored_id])
+            else if (self.has_symmetry())
+                rows_equal(
+                    &w.env.pool,
+                    w.staged_rows.items[ps.canon_start..][0..self.n],
+                    self.canon_keys.items[@as(usize, stored_id) * self.n ..][0..self.n],
+                )
+            else
+                rows_equal(&w.env.pool, cand, self.row(stored_id))) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => unreachable,
+            };
+            if (matched) return stored_id;
+        }
+        return null;
+    }
+
+    fn store_state_from_worker(
+        self: *Checker,
+        w: *GeneralWorker,
+        cand: []const ValueId,
+        parent: u32,
+        lvl: u32,
+        ps: PendingSucc,
+    ) BfsError!u32 {
+        const id = self.count();
+        assert(cand.len == self.n);
+        assert(parent < id);
+        const save_acc = self.can_delta_fp();
+        try self.parent.ensureUnusedCapacity(self.gpa, 1);
+        if (self.perms.items.len > 0) try self.state_perm.ensureUnusedCapacity(self.gpa, 1);
+        if (self.exact_keys_active()) try self.store_exact_key_from_worker(w, ps);
+        if (self.frontier) |*front| {
+            try self.step.ensureUnusedCapacity(self.gpa, 1);
+            if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
+            front.store_row(w.env, self.env.gpa, self.gpa, cand) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => unreachable,
+            };
+            if (save_acc) front.next_accs.appendAssumeCapacity(ps.acc);
+            self.step.appendAssumeCapacity(ps.ordinal);
+        } else {
+            try self.level.ensureUnusedCapacity(self.gpa, 1);
+            try self.act.ensureUnusedCapacity(self.gpa, 1);
+            if (save_acc) try self.state_accs.ensureUnusedCapacity(self.gpa, 1);
+            try self.store_permanent_row_from_worker(w, cand);
+            self.level.appendAssumeCapacity(lvl);
+            self.act.appendAssumeCapacity(ps.ai);
+            if (save_acc) self.state_accs.appendAssumeCapacity(ps.acc);
+        }
+        self.parent.appendAssumeCapacity(parent);
+        if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(ps.best_perm);
+        self.depth = @max(self.depth, lvl);
+        assert(self.count() == id + 1);
+        return id;
+    }
+
+    fn store_exact_key_from_worker(
+        self: *Checker,
+        w: *GeneralWorker,
+        ps: PendingSucc,
+    ) BfsError!void {
+        assert(self.exact_keys_active());
+        if (self.env.view != null) {
+            try self.view_keys.ensureUnusedCapacity(self.gpa, 1);
+            const pv = self.env.pool.promote_from(
+                &w.env.pool,
+                ps.view_val,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => unreachable,
+            };
+            self.view_keys.appendAssumeCapacity(pv);
+            return;
+        }
+        if (self.has_symmetry()) {
+            const canon = w.staged_rows.items[ps.canon_start..][0..self.n];
+            try self.canon_keys.ensureUnusedCapacity(self.gpa, self.n);
+            for (canon) |v| {
+                const pv = self.env.pool.promote_from(&w.env.pool, v) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => unreachable,
+                };
+                self.canon_keys.appendAssumeCapacity(pv);
+            }
+        }
+    }
+
+    fn store_permanent_row_from_worker(
+        self: *Checker,
+        w: *GeneralWorker,
+        cand: []const ValueId,
+    ) BfsError!void {
+        assert(cand.len == self.n);
+        const before = self.states.items.len;
+        errdefer self.states.shrinkRetainingCapacity(before);
+        try self.states.ensureUnusedCapacity(self.gpa, cand.len);
+        for (cand) |v| {
+            const pv = self.env.pool.promote_from(&w.env.pool, v) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => unreachable,
+            };
+            self.states.appendAssumeCapacity(pv);
+        }
+    }
+
+    fn add_edge_from_worker(
+        self: *Checker,
+        from: u32,
+        to: u32,
+        ai: i32,
+        w: *GeneralWorker,
+        row_start: u32,
+    ) BfsError!void {
+        assert(from < self.count());
+        assert(to < self.count());
+        try self.edge_from.append(self.gpa, from);
+        try self.edge_to.append(self.gpa, to);
+        try self.edge_act.append(self.gpa, ai);
+        if (self.has_symmetry()) {
+            const raw_t = w.staged_rows.items[row_start..][0..self.n];
+            for (raw_t) |v| {
+                const kept = self.env.pool.promote_from(&w.env.pool, v) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => unreachable,
+                };
+                try self.edge_raw_rows.append(self.gpa, kept);
+            }
+        }
     }
 
     fn maybe_periodic_live(self: *Checker) BfsError!?Failure {
@@ -2804,17 +4594,23 @@ const Checker = struct {
             null,
         ) catch |err| return try self.spec_eval_failure(err, "", no_parent, r, -1);
         if (in_model) {
-            var best_perm: u32 = 0;
-            const fp = self.fingerprint(r, 0, &best_perm) catch |err| {
+            const key = self.fingerprint_full(r, 0) catch |err| {
                 return try self.spec_eval_failure(err, "", no_parent, r, -1);
             };
-            if (try self.fps.put(self.gpa, fp, self.count())) |existing| {
+            const existing = if (self.exact_keys_active())
+                self.find_existing_exact(r, key) catch |err| {
+                    return try self.spec_eval_failure(err, "", no_parent, r, -1);
+                }
+            else
+                try self.fps.put(self.gpa, key.fp, self.count());
+            if (existing) |eid| {
                 unseen = false;
-                id = existing;
+                id = eid;
             } else {
-                id = self.store_state(r, no_parent, 1, -1, 0, best_perm) catch |err| {
+                id = self.store_state(r, no_parent, 1, -1, 0, key) catch |err| {
                     return try self.spec_eval_failure(err, "", no_parent, r, -1);
                 };
+                if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
                 if (self.record) try self.inits.append(self.gpa, id);
             }
             if (try self.check_possible(r, null, no_parent, -1)) |f| return f;
@@ -3061,21 +4857,23 @@ const Checker = struct {
         var unseen = true;
         var id: u32 = no_parent;
         if (in_model) {
-            const seed_perm: u32 = if (self.state_perm.items.len > 0)
-                self.state_perm.items[x.sid]
-            else
-                0;
-            var best_perm: u32 = 0;
-            const fp = self.fingerprint(x.t, seed_perm, &best_perm) catch |err| {
+            const key = self.fingerprint_succ(x) catch |err| {
                 return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
             };
-            if (try self.fps.put(self.gpa, fp, self.count())) |existing| {
+            const existing = if (self.exact_keys_active())
+                self.find_existing_exact(x.t, key) catch |err| {
+                    return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
+                }
+            else
+                try self.fps.put(self.gpa, key.fp, self.count());
+            if (existing) |eid| {
                 unseen = false;
-                id = existing;
+                id = eid;
             } else {
-                id = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal, best_perm) catch |err| {
+                id = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal, key) catch |err| {
                     return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
                 };
+                if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
                 fresh.* += 1;
             }
             if (self.record) try self.add_edge(x.sid, id, x.ai, x.t);
@@ -3710,19 +5508,31 @@ fn build_store(b: TestBuilder, m: *Model) !ast.ModuleId {
     );
 }
 
-test "FpSet stores, finds and grows" {
-    var s = try FpSet.init(testing.allocator, 16);
+test "FpSet128 stores, finds, grows and handles zero fingerprints without remapping" {
+    var s = try FpSet128.init(testing.allocator, 16);
     defer s.deinit(testing.allocator);
     var k: u32 = 0;
-    while (k < 1000) : (k += 1) try testing.expectEqual(
-        @as(?u32, null),
-        try s.put(testing.allocator, mix64(k + 1), k),
-    );
-    try testing.expectEqual(@as(?u32, 7), try s.put(testing.allocator, mix64(8), 99));
-    try testing.expectEqual(@as(?u32, 999), s.get(mix64(1000)));
-    try testing.expectEqual(@as(?u32, null), s.get(mix64(5000)));
-    try testing.expectEqual(@as(?u32, null), try s.put(testing.allocator, 0, 1));
-    try testing.expectEqual(@as(?u32, 1), s.get(0));
+    while (k < 1000) : (k += 1) {
+        const fp: value.Fp128 = .{ .lo = mix64(k + 1), .hi = mix64_b(k + 1) };
+        try testing.expectEqual(@as(?u32, null), try s.put(testing.allocator, fp, k));
+    }
+    const fp8: value.Fp128 = .{ .lo = mix64(8), .hi = mix64_b(8) };
+    const fp1000: value.Fp128 = .{ .lo = mix64(1000), .hi = mix64_b(1000) };
+    const fp5000: value.Fp128 = .{ .lo = mix64(5000), .hi = mix64_b(5000) };
+    try testing.expectEqual(@as(?u32, 7), try s.put(testing.allocator, fp8, 99));
+    try testing.expectEqual(@as(?u32, 999), s.get(fp1000));
+    try testing.expectEqual(@as(?u32, null), s.get(fp5000));
+    try testing.expectEqual(@as(?u32, null), try s.put(testing.allocator, .zero, 1));
+    try testing.expectEqual(@as(?u32, 1), s.get(.zero));
+    // Verify insert_new + ProbeIter returns all colliding entries.
+    try s.insert_new(testing.allocator, .zero, 42);
+    try s.insert_new(testing.allocator, .zero, 99);
+    var seen_zero: u32 = 0;
+    var it = s.probe(.zero);
+    while (it.next()) |id| {
+        if (id == 1 or id == 42 or id == 99) seen_zero += 1;
+    }
+    try testing.expectEqual(@as(u32, 3), seen_zero);
 }
 
 test "Store: lost update found with 13 generated, 12 distinct, depth 5" {
@@ -4555,4 +6365,189 @@ test "DirectSym handles Sym(9) (362,880 > sym_group_max) without truncation" {
     // |active|=3: 2 (leader in active, or outside)
     // Total distinct states = 1 + 2 + 2 + 2 = 7!
     try testing.expectEqual(@as(u64, 7), res.distinct);
+}
+
+fn expect_results_exact(a: *const types.CheckResult, b: *const types.CheckResult) !void {
+    assert(a.distinct <= a.generated or a.status != .ok);
+    assert(b.distinct <= b.generated or b.status != .ok);
+    try testing.expectEqual(a.status, b.status);
+    try testing.expectEqual(a.generated, b.generated);
+    try testing.expectEqual(a.distinct, b.distinct);
+    try testing.expectEqual(a.depth, b.depth);
+    try testing.expectEqual(a.queue, b.queue);
+    try testing.expectEqual(a.outdegree, b.outdegree);
+    if (a.trace_text) |ta| {
+        try testing.expectEqualStrings(ta, b.trace_text.?);
+    } else {
+        try testing.expectEqual(@as(?[]const u8, null), b.trace_text);
+    }
+    if (a.message) |ma| {
+        try testing.expectEqualStrings(ma, b.message.?);
+    } else {
+        try testing.expectEqual(@as(?[]const u8, null), b.message);
+    }
+}
+
+test "forced fp=0 collisions with --exact-keys produce zero false merges (plain, VIEW, SYMMETRY)" {
+    // 1. Plain model (Store without invariant)
+    {
+        var m: Model = undefined;
+        const b = try m.init();
+        defer m.deinit();
+        const root = try build_store(b, &m);
+        m.cfg.invariants.clearRetainingCapacity();
+        try m.start(root);
+        var ref = try m.check(.{ .check_deadlock = false });
+        defer ref.deinit(testing.allocator);
+        var zero_fp = try m.check(.{
+            .check_deadlock = false,
+            .exact_keys = true,
+            .force_zero_fp = true,
+        });
+        defer zero_fp.deinit(testing.allocator);
+        try expect_results_exact(&ref, &zero_fp);
+        try testing.expectEqual(@as(u64, 13), zero_fp.distinct);
+    }
+    // 2. VIEW model with forced fp=0
+    {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        const cfg = "INIT Init\nNEXT Next\nVIEW View\nCONSTRAINT Keep\nINVARIANT Inv\n";
+        try parse_test_model(&m, view_model, cfg);
+        var ref = try m.check(.{});
+        defer ref.deinit(testing.allocator);
+        var zero_fp = try m.check(.{ .exact_keys = true, .force_zero_fp = true });
+        defer zero_fp.deinit(testing.allocator);
+        try expect_results_exact(&ref, &zero_fp);
+    }
+    // 3. SYMMETRY model with forced fp=0
+    {
+        var m: Model = undefined;
+        const b = try m.init();
+        defer m.deinit();
+        const root = try build_sym(b, &m);
+        m.cfg.symmetry = b.s("Perms");
+        try m.start(root);
+        var ref = try m.check(.{});
+        defer ref.deinit(testing.allocator);
+        var zero_fp = try m.check(.{ .exact_keys = true, .force_zero_fp = true });
+        defer zero_fp.deinit(testing.allocator);
+        try expect_results_exact(&ref, &zero_fp);
+        try testing.expectEqual(@as(u64, 4), zero_fp.distinct);
+    }
+}
+
+const parallel_wide_spec =
+    \\---- MODULE ParallelWide ----
+    \\EXTENDS Naturals
+    \\VARIABLES a, b, c, d, e, f
+    \\Init == a \in 0..2 /\ b \in 0..2 /\ c \in 0..2 /\ d = 0 /\ e = 0 /\ f = 0
+    \\StepA == a < 4 /\ a' = a + 1 /\ UNCHANGED <<b, c, d, e, f>>
+    \\StepB == b < 4 /\ b' = b + 1 /\ UNCHANGED <<a, c, d, e, f>>
+    \\StepC == c < 4 /\ c' = c + 1 /\ UNCHANGED <<a, b, d, e, f>>
+    \\StepD == d < 2 /\ d' = d + 1 /\ UNCHANGED <<a, b, c, e, f>>
+    \\Next == StepA \/ StepB \/ StepC \/ StepD
+    \\InvOk == a + b + c + d < 20
+    \\InvBad == a + b + c + d < 7
+    \\ActBad == [][a' + b' + c' + d' < 6]_<<a, b, c, d, e, f>>
+    \\====
+;
+
+test "ordered parallel general BFS matches w=1 across w=2,4,8 (ok, inv, deadlock, act)" {
+    const cases = [_]struct { cfg: []const u8, want: types.CheckStatus }{
+        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n", .want = .ok },
+        .{
+            .cfg = "INIT Init\nNEXT Next\nINVARIANT InvBad\nCHECK_DEADLOCK FALSE\n",
+            .want = .invariant,
+        },
+        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\n", .want = .deadlock },
+        .{
+            .cfg = "INIT Init\nNEXT Next\nPROPERTY ActBad\nCHECK_DEADLOCK FALSE\n",
+            .want = .action_property,
+        },
+    };
+    for (cases) |tc| {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        try parse_test_model(&m, parallel_wide_spec, tc.cfg);
+        var r1 = try m.check(.{ .workers = 1 });
+        defer r1.deinit(testing.allocator);
+        try testing.expectEqual(tc.want, r1.status);
+        for ([_]u32{ 2, 4, 8 }) |w| {
+            var ck = try Checker.init(
+                testing.allocator,
+                &m.env,
+                .{ .workers = w },
+                false,
+                false,
+                null,
+            );
+            defer ck.deinit();
+            ck.parallel_min_frontier = 4;
+            var rw = try ck.result(try ck.run());
+            defer rw.deinit(testing.allocator);
+            try expect_results_exact(&r1, &rw);
+        }
+    }
+}
+
+test "ordered parallel BFS matches w=1 with graph, exact_keys, force_zero_fp, SYMMETRY" {
+    // 1. Graph recording + exact_keys + forced fp=0 on wide frontier (>=256 states on a level!)
+    {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        const cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n";
+        try parse_test_model(&m, parallel_wide_spec, cfg);
+        var g1 = types.CsrGraph.init_empty();
+        defer g1.deinit(testing.allocator);
+        var r1 = try run_general_bfs(testing.allocator, &m.env, .{ .workers = 1 }, &g1);
+        defer r1.deinit(testing.allocator);
+        var g4 = types.CsrGraph.init_empty();
+        defer g4.deinit(testing.allocator);
+        var r4 = try run_general_bfs(
+            testing.allocator,
+            &m.env,
+            .{ .workers = 4, .exact_keys = true, .force_zero_fp = true },
+            &g4,
+        );
+        defer r4.deinit(testing.allocator);
+        try expect_results_exact(&r1, &r4);
+        try testing.expectEqual(g1.state_count, g4.state_count);
+        try testing.expectEqualSlices(u32, g1.offsets, g4.offsets);
+        try testing.expectEqualSlices(u32, g1.edges, g4.edges);
+        try testing.expectEqualSlices(i32, g1.edge_acts, g4.edge_acts);
+    }
+    // 2. SYMMETRY (explicit perms) + DirectSym + VIEW under parallel workers
+    {
+        const sym_src =
+            \\---- MODULE ParSym ----
+            \\EXTENDS TLC, Naturals, FiniteSets
+            \\CONSTANT N
+            \\VARIABLES s, k
+            \\Sym == Permutations(N)
+            \\Init == s = {} /\ k = 0
+            \\Next == \/ (\E x \in N \ s : s' = s \cup {x} /\ k' = k)
+            \\        \/ (k < 3 /\ k' = k + 1 /\ UNCHANGED s)
+            \\====
+        ;
+        const cfg =
+            "CONSTANT N = {n1, n2, n3, n4, n5}\n" ++
+            "INIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        try parse_test_model(&m, sym_src, cfg);
+        var r1 = try m.check(.{ .workers = 1 });
+        defer r1.deinit(testing.allocator);
+        var ck = try Checker.init(testing.allocator, &m.env, .{ .workers = 4 }, false, false, null);
+        defer ck.deinit();
+        ck.parallel_min_frontier = 2;
+        var r4 = try ck.result(try ck.run());
+        defer r4.deinit(testing.allocator);
+        try expect_results_exact(&r1, &r4);
+        try testing.expectEqual(@as(u64, 24), r4.distinct);
+    }
 }

@@ -359,7 +359,7 @@ fn tlc_model_value(p: *ValuePool, v: ValueId) Error!ValueId {
 fn tlc_fp(p: *ValuePool, v: ValueId) Error!ValueId {
     assert(v != none);
     assert(p.consistent());
-    const fp = try p.value_fp(v);
+    const fp = (try p.value_fp(v)).fold64();
     const folded: i32 = @bitCast(@as(u32, @truncate(fp ^ (fp >> 32))));
     return p.mk_int(folded);
 }
@@ -472,7 +472,7 @@ fn random_subset_huge(ctx: *Ctx, k: u32, s: ValueId) Error!ValueId {
     assert(p.enumerable(s));
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
-    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var seen: std.AutoHashMapUnmanaged(value.Fp128, void) = .empty;
     defer seen.deinit(p.gpa);
     var tries: u64 = 0;
     while (out.items.len < k and tries < @as(u64, k) * 64 + 1024) : (tries += 1) {

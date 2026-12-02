@@ -73,6 +73,16 @@ pub noinline fn PackedOps(comptime Word: type) type {
             return std.mem.eql(u64, &a, &b);
         }
 
+        pub fn less_than(a: Word, b: Word) bool {
+            if (!lanes) return a < b;
+            var lane: usize = bits / 64;
+            while (lane > 0) {
+                lane -= 1;
+                if (a[lane] != b[lane]) return a[lane] < b[lane];
+            }
+            return false;
+        }
+
         pub fn bit_and(a: Word, b: Word) Word {
             if (!lanes) return a & b;
             var result: Word = undefined;
@@ -695,6 +705,48 @@ fn eval_pred_program(comptime Word: type, state: Word, tape: []const PredOp(Word
     return stack != 0;
 }
 
+pub const ViewPart = struct {
+    ops: Range,
+    field: Field,
+};
+
+pub fn ViewSpec(comptime Word: type) type {
+    return union(enum) {
+        mask: Word,
+        parts: []const ViewPart,
+    };
+}
+
+pub const SymElemKind = enum { identity, enum_val, subset_val };
+
+pub const SymOp = union(enum) {
+    enum_field: struct { field: Field, table_start: u32, domain_len: u16 },
+    subset_field: struct { field: Field, map_start: u32, len: u8 },
+    fcn_permute: struct {
+        first: Field,
+        count: u16,
+        key_map_start: u32,
+        elem_kind: SymElemKind,
+        elem_map_start: u32,
+        elem_len: u16,
+    },
+    seq_remap: struct {
+        seq: Sequence,
+        elem_kind: SymElemKind,
+        elem_map_start: u32,
+        elem_len: u16,
+    },
+};
+
+pub fn SymmetrySpec(comptime Word: type) type {
+    return struct {
+        invariant_mask: Word,
+        perm_count: u32,
+        ops: []const SymOp = &.{},
+        maps: []const u16 = &.{},
+    };
+}
+
 pub fn CompiledModel(comptime Word: type) type {
     return struct {
         total_bits: u32,
@@ -720,6 +772,9 @@ pub fn CompiledModel(comptime Word: type) type {
         action_inv_indices: []const Range = &.{},
         inv_indices: []const u32 = &.{},
         implied_inits: []const Range = &.{},
+        implied_actions: []const Range = &.{},
+        view: ?ViewSpec(Word) = null,
+        symmetry: ?SymmetrySpec(Word) = null,
         values: []const u64 = &.{},
         pop_grid_cells: []const PopGridCell(Word) = &.{},
         pop_grid_blocks: []const PopGridBlock(Word) = &.{},
@@ -1564,6 +1619,18 @@ pub fn validate_model(comptime Word: type, model: *const CompiledModel(Word)) Ba
     if (model.invariants_fast.len != 0 and model.invariants_fast.len != model.invariants.len) {
         return error.Bail;
     }
+    for (model.implied_actions) |range| _ = try pool_slice(BytecodeOp(Word), model.ops, range);
+    if (model.view) |view| switch (view) {
+        .mask => |m| if (!Ops.eql(Ops.bit_and(mask, m), m)) return error.Bail,
+        .parts => |parts| for (parts) |part| {
+            _ = try pool_slice(BytecodeOp(Word), model.ops, part.ops);
+            if (part.field.width > 64 or
+                @as(u32, part.field.offset) + part.field.width >= Ops.bits)
+            {
+                return error.Bail;
+            }
+        },
+    };
     try validate_delta_rules(Word, model, mask);
     assert(padded % 4 == 0);
 }
@@ -1596,6 +1663,17 @@ pub fn eval_predicate(
     state: Word,
     range: Range,
 ) Bail!bool {
+    const raw = try eval_expr_value(Word, model, state, range);
+    assert(model.total_bits < PackedOps(Word).bits);
+    return as_bool(raw);
+}
+
+pub fn eval_expr_value(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    range: Range,
+) Bail!u64 {
     const Ops = PackedOps(Word);
     if (model.total_bits >= Ops.bits) return error.Bail;
     const mask = Ops.low_mask(model.total_bits);
@@ -1610,7 +1688,170 @@ pub fn eval_predicate(
     try vm.run({}, reject_emit);
     if (vm.stack.len != 1) return error.Bail;
     assert(vm.emitted == 0 and !vm.disabled);
+    return vm.stack.pop();
+}
+
+pub fn eval_action_predicate(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    current: Word,
+    next: Word,
+    range: Range,
+) Bail!bool {
+    const Ops = PackedOps(Word);
+    if (model.total_bits >= Ops.bits) return error.Bail;
+    const mask = Ops.low_mask(model.total_bits);
+    if (!Ops.eql(Ops.bit_and(current, mask), current)) return error.Bail;
+    if (!Ops.eql(Ops.bit_and(next, mask), next)) return error.Bail;
+    assert(!Ops.eql(current, Ops.empty) and !Ops.eql(next, Ops.empty));
+    var vm: Vm(Word) = .{
+        .model = model,
+        .tape = try pool_slice(BytecodeOp(Word), model.ops, range),
+        .current = current,
+        .state_mask = mask,
+        .output = .{ .state = next, .assigned = mask, .logical = model.required_assignments },
+    };
+    try vm.run({}, reject_emit);
+    if (vm.stack.len != 1) return error.Bail;
+    assert(vm.emitted == 0 and !vm.disabled);
     return as_bool(try vm.stack.pop());
+}
+
+pub fn check_implied_actions(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    current: Word,
+    next: Word,
+) Bail!void {
+    assert(model.total_bits < PackedOps(Word).bits);
+    assert(!PackedOps(Word).eql(current, PackedOps(Word).empty));
+    for (model.implied_actions) |range| {
+        if (!try eval_action_predicate(Word, model, current, next, range)) return error.Bail;
+    }
+}
+
+pub fn eval_view(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    assert(model.total_bits < Ops.bits);
+    assert(!Ops.eql(state, Ops.empty));
+    const view = model.view orelse return state;
+    return switch (view) {
+        .mask => |m| Ops.bit_and(state, m),
+        .parts => |parts| result: {
+            var out = Ops.zero;
+            for (parts) |part| {
+                const raw = try part.field.encode(
+                    try eval_expr_value(Word, model, state, part.ops),
+                );
+                out = Ops.set_field(out, part.field.offset, part.field.width, raw);
+            }
+            if (Ops.eql(out, Ops.empty)) return error.Bail;
+            break :result out;
+        },
+    };
+}
+
+fn remap_sym_val(kind: SymElemKind, maps: []const u16, base: u32, len: u16, raw: u64) Bail!u64 {
+    assert(len <= 512);
+    assert(base <= maps.len);
+    return switch (kind) {
+        .identity => raw,
+        .enum_val => val: {
+            if (raw >= len or base + raw >= maps.len) return error.Bail;
+            break :val maps[base + @as(usize, @intCast(raw))];
+        },
+        .subset_val => val: {
+            if (len > 64 or base + len > maps.len) return error.Bail;
+            var out: u64 = 0;
+            var bits = raw;
+            while (bits != 0) {
+                const bit: u6 = @intCast(@ctz(bits));
+                bits &= bits - 1;
+                if (bit >= len) return error.Bail;
+                const dst = maps[base + bit];
+                if (dst >= 64) return error.Bail;
+                out |= @as(u64, 1) << @intCast(dst);
+            }
+            break :val out;
+        },
+    };
+}
+
+fn apply_sym_perm(
+    comptime Word: type,
+    sym: *const SymmetrySpec(Word),
+    perm_idx: u32,
+    state: Word,
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    assert(perm_idx < sym.perm_count);
+    assert(!Ops.eql(state, Ops.empty));
+    var out = Ops.bit_and(state, sym.invariant_mask);
+    for (sym.ops) |op| switch (op) {
+        .enum_field => |ef| {
+            const raw = Ops.get_field(state, ef.field.offset, ef.field.width);
+            const base = ef.table_start + perm_idx * ef.domain_len;
+            const mapped = try remap_sym_val(.enum_val, sym.maps, base, ef.domain_len, raw);
+            out = Ops.set_field(out, ef.field.offset, ef.field.width, mapped);
+        },
+        .subset_field => |sf| {
+            const raw = Ops.get_field(state, sf.field.offset, sf.field.width);
+            const base = sf.map_start + perm_idx * sf.len;
+            const mapped = try remap_sym_val(.subset_val, sym.maps, base, sf.len, raw);
+            out = Ops.set_field(out, sf.field.offset, sf.field.width, mapped);
+        },
+        .fcn_permute => |fp| {
+            const stride: u32 = fp.first.width;
+            const kbase = fp.key_map_start + perm_idx * fp.count;
+            const ebase = fp.elem_map_start + perm_idx * fp.elem_len;
+            for (0..fp.count) |k| {
+                const src_off = @as(u32, fp.first.offset) + @as(u32, @intCast(k)) * stride;
+                const raw = Ops.get_field(state, src_off, stride);
+                const mapped = try remap_sym_val(fp.elem_kind, sym.maps, ebase, fp.elem_len, raw);
+                const dst_k = sym.maps[kbase + k];
+                if (dst_k >= fp.count) return error.Bail;
+                const dst_off = @as(u32, fp.first.offset) + @as(u32, dst_k) * stride;
+                out = Ops.set_field(out, dst_off, stride, mapped);
+            }
+        },
+        .seq_remap => |sr| {
+            const len = Ops.get_field(state, sr.seq.len.offset, sr.seq.len.width);
+            out = Ops.set_field(out, sr.seq.len.offset, sr.seq.len.width, len);
+            const ebase = sr.elem_map_start + perm_idx * sr.elem_len;
+            const stride: u32 = if (sr.seq.stride == 0) sr.seq.first.width else sr.seq.stride;
+            for (0..sr.seq.capacity) |i| {
+                const off = @as(u32, sr.seq.first.offset) + @as(u32, @intCast(i)) * stride;
+                const raw = Ops.get_field(state, off, sr.seq.first.width);
+                const mapped = if (i < len)
+                    try remap_sym_val(sr.elem_kind, sym.maps, ebase, sr.elem_len, raw)
+                else
+                    raw;
+                out = Ops.set_field(out, off, sr.seq.first.width, mapped);
+            }
+        },
+    };
+    return out;
+}
+
+pub fn canonicalize_word(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    assert(model.total_bits < Ops.bits);
+    assert(!Ops.eql(state, Ops.empty));
+    const sym = if (model.symmetry) |*s| s else return state;
+    var best = state;
+    for (0..sym.perm_count) |p| {
+        const cand = try apply_sym_perm(Word, sym, @intCast(p), state);
+        if (Ops.less_than(cand, best)) best = cand;
+    }
+    return best;
 }
 
 fn reject_emit(_: void, _: anytype) Bail!void {

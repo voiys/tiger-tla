@@ -398,6 +398,8 @@ pub const ModelEnv = struct {
     /// node of the frame that raised the last evaluation error
     err_node: NodeId = invalid,
     err_nested: bool = false,
+    /// True for thread-local worker clones sharing immutable metadata and permanent arena.
+    is_worker: bool = false,
 
     pub fn init_in_place(
         target: *ModelEnv,
@@ -540,6 +542,110 @@ pub const ModelEnv = struct {
         self.compiled.deinit(gpa);
         self.ctx.deinit();
         self.pool.deinit();
+    }
+
+    /// Initializes a thread-local worker `ModelEnv` sharing `master`'s immutable tables and
+    /// permanent `ValueArena` read-only, with private scratch arena, caches, and VM stacks.
+    pub fn init_worker(
+        target: *ModelEnv,
+        gpa: std.mem.Allocator,
+        master: *const ModelEnv,
+    ) error{OutOfMemory}!void {
+        assert(master.frozen);
+        assert(!master.is_worker);
+        target.* = master.*;
+        target.gpa = gpa;
+        target.is_worker = true;
+        target.scope_tmp = .empty;
+        target.cells = .empty;
+        target.scopes = .empty;
+        target.lazy_fns = .empty;
+        target.lazy_index = .empty;
+        target.memo = .empty;
+        target.frames = .empty;
+        target.vstack = .empty;
+        target.aux = .empty;
+        target.drivers = .empty;
+        target.goals = .empty;
+        target.cps = .empty;
+        target.trail = .empty;
+        target.enabled_binds = .empty;
+        target.state_mem = .empty;
+        target.hos = .empty;
+        target.cursors = .empty;
+        target.scratch_list = .empty;
+        target.node_cache = .empty;
+        try target.pool.init_worker(gpa, &master.pool);
+        errdefer target.pool.deinit_worker();
+        target.ctx = stdlib.Ctx.init(gpa, &target.pool);
+        target.ctx.config = master.ctx.config;
+        target.ctx.rng = master.ctx.rng;
+        target.ctx.stats = master.ctx.stats;
+        errdefer target.ctx.deinit();
+        errdefer target.free_worker_lists();
+        try target.cells.appendSlice(gpa, master.cells.items[0..master.cells_frozen]);
+        try target.scopes.appendSlice(gpa, master.scopes.items[0..master.scopes_frozen]);
+        try target.lazy_fns.appendSlice(gpa, master.lazy_fns.items[0..master.lazy_frozen]);
+        try target.node_cache.appendSlice(gpa, master.node_cache.items);
+        try target.state_mem.resize(gpa, 2 * @as(usize, master.var_count()));
+        @memset(target.state_mem.items, none);
+        target.cur = 0;
+        target.nxt = invalid;
+    }
+
+    fn free_worker_lists(self: *ModelEnv) void {
+        assert(self.is_worker);
+        const gpa = self.gpa;
+        for (self.hos.items) |*h| h.deinit(gpa);
+        for (self.cursors.items) |*c| c.deinit(gpa);
+        self.cursors.deinit(gpa);
+        inline for (.{
+            &self.cells,        &self.scopes,        &self.lazy_fns,   &self.frames,
+            &self.vstack,       &self.aux,           &self.drivers,    &self.goals,
+            &self.cps,          &self.trail,         &self.state_mem,  &self.hos,
+            &self.scratch_list, &self.enabled_binds, &self.node_cache,
+        }) |list| list.deinit(gpa);
+        inline for (.{ &self.scope_tmp, &self.lazy_index, &self.memo }) |map| map.deinit(gpa);
+    }
+
+    pub fn deinit_worker(self: *ModelEnv) void {
+        assert(self.is_worker);
+        assert(self.frozen);
+        self.free_worker_lists();
+        self.ctx.deinit();
+        self.pool.deinit_worker();
+    }
+
+    /// Synchronizes a worker clone with `master`'s frozen tables and current frontier arena.
+    pub fn sync_worker(
+        self: *ModelEnv,
+        master: *const ModelEnv,
+        curr: ?*const value.Arena,
+    ) error{OutOfMemory}!void {
+        assert(self.is_worker);
+        assert(master.frozen and !master.is_worker);
+        self.def_cache = master.def_cache;
+        self.scope_cache = master.scope_cache;
+        self.ctx.stats = master.ctx.stats;
+        if (master.cells_frozen > self.cells_frozen) {
+            self.cells.clearRetainingCapacity();
+            try self.cells.appendSlice(self.gpa, master.cells.items[0..master.cells_frozen]);
+            self.cells_frozen = master.cells_frozen;
+        }
+        if (master.scopes_frozen > self.scopes_frozen) {
+            self.scopes.clearRetainingCapacity();
+            try self.scopes.appendSlice(self.gpa, master.scopes.items[0..master.scopes_frozen]);
+            self.scopes_frozen = master.scopes_frozen;
+        }
+        if (master.lazy_frozen > self.lazy_frozen) {
+            self.lazy_fns.clearRetainingCapacity();
+            try self.lazy_fns.appendSlice(
+                self.gpa,
+                master.lazy_fns.items[0..master.lazy_frozen],
+            );
+            self.lazy_frozen = master.lazy_frozen;
+        }
+        try self.pool.sync_worker(&master.pool, curr);
     }
 
     // ================================================================ small helpers
@@ -6224,6 +6330,7 @@ pub const ModelEnv = struct {
 
     fn store_def_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
         assert(f.a != invalid);
+        if (self.is_worker) return;
         if (self.reads_nxt != f.x or self.reads_cur != f.y) return;
         const tag = self.pool.tag(v);
         if (tag == .lazy_fcn or tag == .filter_set) return;
@@ -6490,7 +6597,13 @@ pub const ModelEnv = struct {
         if (self.builtin_over.count() > 0) {
             if (self.builtin_over.get(bi)) |ov| {
                 if (ov.table_len > 0) {
-                    const nm = try self.strings.intern(self.gpa, stdlib.table[bi].name);
+                    const nm = if (self.is_worker)
+                        self.strings.lookup(stdlib.table[bi].name) orelse {
+                            self.pool.need_serial = true;
+                            return error.EvalFailed;
+                        }
+                    else
+                        try self.strings.intern(self.gpa, stdlib.table[bi].name);
                     return self.ev_op_table(f, ov, nm, args);
                 }
             }
@@ -6524,7 +6637,7 @@ pub const ModelEnv = struct {
             },
             1 => {
                 const deps_v = self.take();
-                const fp = try self.pool.value_fp(deps_v);
+                const fp = (try self.pool.value_fp(deps_v)).fold64();
                 const key = ValuePool.mix_add(@as(u64, f.node) *% 0x9e3779b97f4a7c15, fp);
                 if (self.tlc_cache.get(key)) |cached| return self.finish(cached);
                 const t = self.top();
@@ -9017,7 +9130,7 @@ pub const ModelEnv = struct {
         const e = self.pool.get(lf);
         assert(e.tag == .lazy_fcn);
         if (self.lazy_parts(lf).rec == invalid) return null;
-        const fp = self.pool.value_fp(arg) catch return null;
+        const fp = (self.pool.value_fp(arg) catch return null).fold64();
         const hit = self.memo.get(.{ .handle = e.b, .fp = fp }) orelse return null;
         if (!try self.pool.value_eq(hit.arg, arg)) return null;
         return hit.result;
@@ -9026,7 +9139,7 @@ pub const ModelEnv = struct {
     fn memo_put(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.op == .apply_lazy);
-        const fp = self.pool.value_fp(f.b) catch return;
+        const fp = (self.pool.value_fp(f.b) catch return).fold64();
         const h = self.pool.get(f.a).b;
         try self.memo.put(self.gpa, .{ .handle = h, .fp = fp }, .{ .arg = f.b, .result = v });
     }

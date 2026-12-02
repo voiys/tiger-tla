@@ -97,13 +97,38 @@ pub const Entry = struct {
 
 pub const Where = enum(u1) { perm = 0, scratch = 1 };
 
-const Arena = struct {
+pub const Fp128 = struct {
+    lo: u64 = 0,
+    hi: u64 = 0,
+
+    pub const zero: Fp128 = .{ .lo = 0, .hi = 0 };
+
+    pub fn is_zero(self: Fp128) bool {
+        const res = (self.lo | self.hi) == 0;
+        assert(res == (self.lo == 0 and self.hi == 0));
+        return res;
+    }
+
+    pub fn eql(a: Fp128, b: Fp128) bool {
+        const eq = a.lo == b.lo and a.hi == b.hi;
+        assert(eq == (((a.lo ^ b.lo) | (a.hi ^ b.hi)) == 0));
+        return eq;
+    }
+
+    pub fn fold64(self: Fp128) u64 {
+        assert(@bitSizeOf(u64) == 64);
+        assert(@sizeOf(Fp128) == 16);
+        return self.lo ^ std.math.rotl(u64, self.hi, 31);
+    }
+};
+
+pub const Arena = struct {
     entries: std.ArrayList(Entry) = .empty,
     ids: std.ArrayList(u32) = .empty,
-    fps: std.ArrayList(u64) = .empty,
+    fps: std.ArrayList(Fp128) = .empty,
     enums: std.ArrayList(ValueId) = .empty,
 
-    fn deinit(self: *Arena, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Arena, gpa: std.mem.Allocator) void {
         assert(self.entries.items.len == self.fps.items.len);
         assert(self.entries.items.len == self.enums.items.len);
         self.entries.deinit(gpa);
@@ -112,7 +137,7 @@ const Arena = struct {
         self.enums.deinit(gpa);
     }
 
-    fn reset(self: *Arena) void {
+    pub fn reset(self: *Arena) void {
         assert(self.entries.items.len == self.fps.items.len);
         assert(self.entries.items.len == self.enums.items.len);
         self.entries.clearRetainingCapacity();
@@ -841,7 +866,7 @@ pub const ValuePool = struct {
     small_ints: std.ArrayList(ValueId),
     str_vals: std.ArrayList(ValueId),
     model_vals: std.ArrayList(ValueId),
-    str_hashes: std.ArrayList(u64),
+    str_hashes: std.ArrayList(Fp128),
     bool_ids: [2]ValueId,
     inf_ids: [5]ValueId,
     empty_tuple: ValueId,
@@ -862,6 +887,20 @@ pub const ValuePool = struct {
     mat_out: std.ArrayList(u32),
     kid_buf: std.ArrayList(u32),
     set_scratch: std.ArrayList(ValueId),
+    /// Non-null only on parallel worker clones; points read-only to the master permanent arena.
+    shared_perm: ?*const Arena = null,
+    /// Optional read-only current-level frontier arena shared by parallel workers.
+    shared_curr: ?*const Arena = null,
+    /// Number of entries in `shared_curr` (0 when no shared frontier arena is bound).
+    curr_entries: u32 = 0,
+    /// Read-only view of master's `small_ints` for worker pools.
+    small_ints_ro: []const ValueId = &.{},
+    /// Worker-local caches avoiding any writes into read-only `shared_perm` / `shared_curr`.
+    worker_enums: EpochMap(ValueId, ValueId) = .empty,
+    worker_fps: EpochMap(ValueId, Fp128) = .empty,
+    worker_flags: EpochMap(ValueId, u8) = .empty,
+    /// Set if a parallel worker needs to intern a new string (triggers serial level fallback).
+    need_serial: bool = false,
 
     pub fn init_in_place(
         target: *ValuePool,
@@ -972,6 +1011,112 @@ pub const ValuePool = struct {
         self.mat_out.deinit(gpa);
         self.kid_buf.deinit(gpa);
         self.set_scratch.deinit(gpa);
+        self.worker_enums.deinit(gpa);
+        self.worker_fps.deinit(gpa);
+        self.worker_flags.deinit(gpa);
+    }
+
+    /// Initializes a thread-local worker `ValuePool` sharing `master`'s permanent arena read-only.
+    pub fn init_worker(
+        target: *ValuePool,
+        gpa: std.mem.Allocator,
+        master: *const ValuePool,
+    ) error{OutOfMemory}!void {
+        assert(master.consistent());
+        assert(master.shared_perm == null);
+        target.* = .{
+            .gpa = gpa,
+            .strings = master.strings,
+            .arenas = .{ .{}, .{} },
+            .buckets = .empty,
+            .bucket_used = 0,
+            .small_ints = .empty,
+            .str_vals = .empty,
+            .model_vals = .empty,
+            .str_hashes = .empty,
+            .bool_ids = master.bool_ids,
+            .inf_ids = master.inf_ids,
+            .empty_tuple = master.empty_tuple,
+            .empty_set = master.empty_set,
+            .err_msg = .empty,
+            .cmp_stack = .empty,
+            .eq_stack = .empty,
+            .mem_stack = .empty,
+            .ens_stack = .empty,
+            .fp_stack = .empty,
+            .fmt_stack = .empty,
+            .pro_stack = .empty,
+            .pro_map = .empty,
+            .sort_tmp = .empty,
+            .sort_buf = .empty,
+            .gen_idx = .empty,
+            .gen_kids = .empty,
+            .mat_out = .empty,
+            .kid_buf = .empty,
+            .set_scratch = .empty,
+            .shared_perm = &master.arenas[0],
+            .small_ints_ro = master.small_ints.items,
+        };
+        errdefer target.deinit_worker();
+        try target.str_vals.appendSlice(gpa, master.str_vals.items);
+        try target.model_vals.appendSlice(gpa, master.model_vals.items);
+        try target.str_hashes.appendSlice(gpa, master.str_hashes.items);
+        assert(target.consistent());
+    }
+
+    pub fn deinit_worker(self: *ValuePool) void {
+        assert(self.shared_perm != null);
+        assert(self.arenas[0].entries.items.len == 0);
+        const gpa = self.gpa;
+        self.arenas[1].deinit(gpa);
+        self.str_vals.deinit(gpa);
+        self.model_vals.deinit(gpa);
+        self.str_hashes.deinit(gpa);
+        self.err_msg.deinit(gpa);
+        self.cmp_stack.deinit(gpa);
+        self.eq_stack.deinit(gpa);
+        self.mem_stack.deinit(gpa);
+        self.ens_stack.deinit(gpa);
+        self.fp_stack.deinit(gpa);
+        self.fmt_stack.deinit(gpa);
+        self.pro_stack.deinit(gpa);
+        self.pro_map.deinit(gpa);
+        self.sort_tmp.deinit(gpa);
+        self.sort_buf.deinit(gpa);
+        self.gen_idx.deinit(gpa);
+        self.gen_kids.deinit(gpa);
+        self.mat_out.deinit(gpa);
+        self.kid_buf.deinit(gpa);
+        self.set_scratch.deinit(gpa);
+        self.worker_enums.deinit(gpa);
+        self.worker_fps.deinit(gpa);
+        self.worker_flags.deinit(gpa);
+    }
+
+    /// Re-binds read-only arenas before a parallel BFS level.
+    pub fn sync_worker(
+        self: *ValuePool,
+        master: *const ValuePool,
+        curr: ?*const Arena,
+    ) error{OutOfMemory}!void {
+        assert(self.shared_perm != null);
+        assert(master.shared_perm == null);
+        self.shared_perm = &master.arenas[0];
+        self.shared_curr = curr;
+        self.curr_entries = if (curr) |c| @intCast(c.entries.items.len) else 0;
+        self.need_serial = false;
+        if (master.str_vals.items.len > self.str_vals.items.len) {
+            self.str_vals.clearRetainingCapacity();
+            try self.str_vals.appendSlice(self.gpa, master.str_vals.items);
+        }
+        if (master.model_vals.items.len > self.model_vals.items.len) {
+            self.model_vals.clearRetainingCapacity();
+            try self.model_vals.appendSlice(self.gpa, master.model_vals.items);
+        }
+        if (master.str_hashes.items.len > self.str_hashes.items.len) {
+            self.str_hashes.clearRetainingCapacity();
+            try self.str_hashes.appendSlice(self.gpa, master.str_hashes.items);
+        }
     }
 
     /// The parallel arrays of both arenas agree (checked at every function boundary).
@@ -992,6 +1137,9 @@ pub const ValuePool = struct {
         assert(self.ens_stack.items.len == 0);
         assert(self.mem_stack.items.len == 0);
         self.arenas[1].reset();
+        self.worker_enums.clear();
+        self.worker_fps.clear();
+        self.worker_flags.clear();
     }
 
     pub fn scratch_count(self: *const ValuePool) u32 {
@@ -1014,17 +1162,66 @@ pub const ValuePool = struct {
         return id & scratch_bit != 0;
     }
 
-    fn arena_of(self: *ValuePool, id: ValueId) *Arena {
+    pub inline fn is_readonly_id(self: *const ValuePool, id: ValueId) bool {
         assert(id != none);
-        const k: u32 = id >> 31;
-        assert(slot(id) < self.arenas[k].entries.items.len);
-        return &self.arenas[k];
+        if (self.shared_perm == null) return false;
+        if (!is_scratch(id)) return true;
+        assert(self.shared_curr != null or self.curr_entries == 0);
+        return slot(id) < self.curr_entries;
     }
 
-    fn arena_of_const(self: *const ValuePool, id: ValueId) *const Arena {
+    const ArenaRef = struct {
+        ar: *const Arena,
+        idx: u32,
+    };
+
+    inline fn read_arena(self: *const ValuePool, id: ValueId) ArenaRef {
         assert(id != none);
+        if (self.shared_perm == null) {
+            const k: u32 = id >> 31;
+            const idx = id & ~scratch_bit;
+            assert(idx < self.arenas[k].entries.items.len);
+            return .{ .ar = &self.arenas[k], .idx = idx };
+        }
+        return self.read_arena_worker(id);
+    }
+
+    noinline fn read_arena_worker(self: *const ValuePool, id: ValueId) ArenaRef {
+        assert(id != none);
+        assert(self.shared_perm != null);
+        if (!is_scratch(id)) {
+            const ar = self.shared_perm.?;
+            assert(id < ar.entries.items.len);
+            return .{ .ar = ar, .idx = id };
+        }
+        const s = slot(id);
+        if (self.shared_curr) |sc| {
+            if (s < self.curr_entries) {
+                assert(s < sc.entries.items.len);
+                return .{ .ar = sc, .idx = s };
+            }
+        }
+        assert(s >= self.curr_entries);
+        const idx = s - self.curr_entries;
+        assert(idx < self.arenas[1].entries.items.len);
+        return .{ .ar = &self.arenas[1], .idx = idx };
+    }
+
+    inline fn local_slot(self: *const ValuePool, id: ValueId) u32 {
+        assert(id != none);
+        assert(!self.is_readonly_id(id));
+        if (self.shared_perm == null) return slot(id);
+        if (!is_scratch(id)) return id;
+        const s = slot(id);
+        assert(s >= self.curr_entries);
+        return s - self.curr_entries;
+    }
+
+    fn arena_of(self: *ValuePool, id: ValueId) *Arena {
+        assert(id != none);
+        assert(!self.is_readonly_id(id));
         const k: u32 = id >> 31;
-        assert(slot(id) < self.arenas[k].entries.items.len);
+        assert(self.local_slot(id) < self.arenas[k].entries.items.len);
         return &self.arenas[k];
     }
 
@@ -1036,18 +1233,26 @@ pub const ValuePool = struct {
 
     pub fn get(self: *const ValuePool, id: ValueId) Entry {
         assert(id != none);
-        const ar = self.arena_of_const(id);
-        const s = slot(id);
-        assert(s < ar.entries.items.len);
-        return ar.entries.items[s];
+        const r = self.read_arena(id);
+        assert(r.idx < r.ar.entries.items.len);
+        return r.ar.entries.items[r.idx];
     }
 
     fn entry_ptr(self: *ValuePool, id: ValueId) *Entry {
         assert(id != none);
         const ar = self.arena_of(id);
-        const s = slot(id);
+        const s = self.local_slot(id);
         assert(s < ar.entries.items.len);
         return &ar.entries.items[s];
+    }
+
+    fn enum_slot(self: *const ValuePool, id: ValueId) ValueId {
+        assert(id != none);
+        const r = self.read_arena(id);
+        assert(r.idx < r.ar.enums.items.len);
+        const c = r.ar.enums.items[r.idx];
+        if (c != none or !self.is_readonly_id(id)) return c;
+        return self.worker_enums.get(id) orelse none;
     }
 
     pub fn tag(self: *const ValuePool, id: ValueId) Tag {
@@ -1057,11 +1262,11 @@ pub const ValuePool = struct {
 
     /// The k-th id stored for an entry (kids, names, or override pairs).
     pub fn kid(self: *const ValuePool, id: ValueId, k: u32) u32 {
-        const e = self.get(id);
+        const r = self.read_arena(id);
+        const e = r.ar.entries.items[r.idx];
         assert(has_kids(e.tag));
         assert(k < kid_slots(e));
-        const ar = self.arena_of_const(id);
-        return ar.ids.items[e.a + k];
+        return r.ar.ids.items[e.a + k];
     }
 
     pub fn has_kids(t: Tag) bool {
@@ -1092,24 +1297,33 @@ pub const ValuePool = struct {
         return r;
     }
 
+    fn aliases_arena(ar: *const Arena, p: usize) bool {
+        assert(ar.entries.items.len == ar.fps.items.len);
+        assert(ar.entries.items.len == ar.enums.items.len);
+        const lo = @intFromPtr(ar.ids.items.ptr);
+        const hi = lo + ar.ids.items.len * @sizeOf(u32);
+        return p >= lo and p < hi;
+    }
+
     fn aliases_pool(self: *const ValuePool, items: []const u32) bool {
         assert(items.len <= std.math.maxInt(u32));
         assert(self.consistent());
         if (items.len == 0) return false;
         const p = @intFromPtr(items.ptr);
-        for (self.arenas) |ar| {
-            const lo = @intFromPtr(ar.ids.items.ptr);
-            const hi = lo + ar.ids.items.len * @sizeOf(u32);
-            if (p >= lo and p < hi) return true;
-        }
+        for (&self.arenas) |*ar| if (aliases_arena(ar, p)) return true;
+        if (self.shared_perm) |sp| if (aliases_arena(sp, p)) return true;
+        if (self.shared_curr) |sc| if (aliases_arena(sc, p)) return true;
         return false;
     }
 
     fn alloc(self: *ValuePool, where: Where, e: Entry, kids: []const u32) Error!ValueId {
         assert(!self.aliases_pool(kids));
+        assert(self.shared_perm == null or where == .scratch);
         const ar = &self.arenas[@intFromEnum(where)];
-        if (ar.entries.items.len >= arena_entries_max) {
-            return self.fail("The value arena is full ({d} values).", .{ar.entries.items.len});
+        const base: usize = if (where == .scratch) self.curr_entries else 0;
+        const total_entries = base + ar.entries.items.len;
+        if (total_entries >= arena_entries_max) {
+            return self.fail("The value arena is full ({d} values).", .{total_entries});
         }
         var entry = e;
         // reserve everything first: the parallel arrays never disagree, even on OutOfMemory
@@ -1125,9 +1339,9 @@ pub const ValuePool = struct {
         } else {
             assert(kids.len == 0);
         }
-        const s: u32 = @intCast(ar.entries.items.len);
+        const s: u32 = @intCast(base + ar.entries.items.len);
         ar.entries.appendAssumeCapacity(entry);
-        ar.fps.appendAssumeCapacity(0);
+        ar.fps.appendAssumeCapacity(.zero);
         ar.enums.appendAssumeCapacity(none);
         const id: ValueId = if (where == .scratch) s | scratch_bit else s;
         if (where == .perm) self.assert_perm_kids(id);
@@ -1212,17 +1426,25 @@ pub const ValuePool = struct {
         return self.bool_ids[@intFromBool(b)];
     }
 
+    fn small_int_slice(self: *const ValuePool) []const ValueId {
+        const s = if (self.shared_perm != null) self.small_ints_ro else self.small_ints.items;
+        assert(s.len == small_int_count);
+        assert(self.consistent());
+        return s;
+    }
+
     pub fn mk_int(self: *ValuePool, v: i64) Error!ValueId {
         assert(self.consistent());
-        assert(self.small_ints.items.len == small_int_count);
+        assert(self.small_int_slice().len == small_int_count);
         return self.mk_int_in(.scratch, v);
     }
 
     pub fn mk_int_in(self: *ValuePool, where: Where, v: i64) Error!ValueId {
-        assert(self.small_ints.items.len == small_int_count);
+        const small = self.small_int_slice();
+        assert(small.len == small_int_count);
         if (v >= small_int_min and v <= small_int_max) {
             const k: u32 = @intCast(v - small_int_min);
-            return self.small_ints.items[k];
+            return small[k];
         }
         const id = try self.alloc(
             where,
@@ -1263,6 +1485,11 @@ pub const ValuePool = struct {
     fn mk_named(self: *ValuePool, cache: *std.ArrayList(ValueId), t: Tag, s: StrId) Error!ValueId {
         assert(s != intern.invalid_id);
         assert(t == .str_v or t == .model_v);
+        if (self.shared_perm != null) {
+            if (s < cache.items.len and cache.items[s] != none) return cache.items[s];
+            const e: Entry = .{ .tag = t, .a = s, .deep = true, .prep = true };
+            return self.alloc(.scratch, e, &.{});
+        }
         if (cache.items.len <= s) {
             const old = cache.items.len;
             try cache.resize(self.gpa, @as(usize, s) + 1);
@@ -1279,6 +1506,10 @@ pub const ValuePool = struct {
         assert(self.consistent());
         assert(text.len <= std.math.maxInt(u32));
         const sid = self.strings.lookup(text) orelse blk: {
+            if (self.shared_perm != null) {
+                self.need_serial = true;
+                return error.EvalFailed;
+            }
             if (self.strings.read_only) {
                 return self.fail(
                     "Cannot create the new string \"{s}\": the string pool is frozen.",
@@ -1568,10 +1799,10 @@ pub const ValuePool = struct {
     /// Raw slice of element ids for a normalized `.set_enum` (valid until next arena alloc).
     pub fn set_kids_slice(self: *const ValuePool, id: ValueId) []const ValueId {
         assert(id != none);
-        const e = self.get(id);
+        const r = self.read_arena(id);
+        const e = r.ar.entries.items[r.idx];
         assert(e.tag == .set_enum);
-        const ar = self.arena_of_const(id);
-        return ar.ids.items[e.a .. e.a + e.n];
+        return r.ar.ids.items[e.a .. e.a + e.n];
     }
 
     /// Binary search `v` in sorted deep set `s`, returning insertion index and exact-match flag.
@@ -1658,15 +1889,13 @@ pub const ValuePool = struct {
         assert(is_set_tag(e.tag));
         return switch (e.tag) {
             .set_enum => if (e.b == 0) e.n else blk: {
-                const ar = self.arena_of_const(s);
-                const c = ar.enums.items[slot(s)];
+                const c = self.enum_slot(s);
                 break :blk if (c == none) -1 else self.get(c).n;
             },
             .interval => @max(0, self.interval_hi(s) - e.i + 1),
             .subset, .fcn_set, .rec_set, .cross, .k_subset, .seq_set => e.i,
             else => blk: {
-                const ar = self.arena_of_const(s);
-                const c = ar.enums.items[slot(s)];
+                const c = self.enum_slot(s);
                 break :blk if (c == none) -1 else self.get(c).n;
             },
         };
@@ -2122,7 +2351,11 @@ pub const ValuePool = struct {
         assert(self.consistent());
         assert(id != none);
         const e = self.get(id);
-        return if (t == .deep) e.deep else e.prep;
+        const done = if (t == .deep) e.deep else e.prep;
+        if (done or !self.is_readonly_id(id)) return done;
+        const fl = self.worker_flags.get(id) orelse 0;
+        const bit: u8 = if (t == .deep) 1 else 2;
+        return (fl & bit) != 0;
     }
 
     fn push_dep(self: *ValuePool, t: Task, id: ValueId, count: *u32) Error!void {
@@ -2201,7 +2434,7 @@ pub const ValuePool = struct {
         assert(x != none);
         assert(self.consistent());
         if (!is_set_tag(e.tag)) return;
-        if (is_derived(e.tag) and self.arena_of(x).enums.items[slot(x)] != none) return;
+        if (is_derived(e.tag) and self.enum_slot(x) != none) return;
         switch (e.tag) {
             .subset, .seq_set, .k_subset, .filter_set => try self.push_dep(.prep, e.a, count),
             .fcn_set => {
@@ -2224,6 +2457,21 @@ pub const ValuePool = struct {
     fn finish_task(self: *ValuePool, t: Task, x: ValueId) Error!void {
         assert(x != none);
         const e = self.get(x);
+        if (self.is_readonly_id(x)) {
+            const cur = self.worker_flags.get(x) orelse 0;
+            if (t == .prep) {
+                try self.worker_flags.put(self.gpa, x, cur | 2);
+                return;
+            }
+            if (is_set_tag(e.tag) and e.fin and (e.tag != .set_enum or e.b != 0)) {
+                const c = try self.materialize(x);
+                assert(self.get(c).tag == .set_enum);
+                try self.worker_enums.put(self.gpa, x, c);
+            }
+            const add: u8 = if (!is_set_tag(e.tag) or e.tag == .set_enum) 3 else 1;
+            try self.worker_flags.put(self.gpa, x, cur | add);
+            return;
+        }
         if (t == .prep) {
             self.entry_ptr(x).prep = true;
             return;
@@ -2231,7 +2479,7 @@ pub const ValuePool = struct {
         if (is_set_tag(e.tag) and e.fin and (e.tag != .set_enum or e.b != 0)) {
             const c = try self.materialize(x);
             assert(self.get(c).tag == .set_enum);
-            self.arena_of(x).enums.items[slot(x)] = c;
+            self.arena_of(x).enums.items[self.local_slot(x)] = c;
         }
         const p = self.entry_ptr(x);
         p.deep = true;
@@ -2249,7 +2497,7 @@ pub const ValuePool = struct {
         if (e.tag == .set_enum and e.b == 0) return s;
         if (!e.fin) return self.not_enumerable(s);
         try self.ensure(.deep, s);
-        const c = self.arena_of(s).enums.items[slot(s)];
+        const c = self.enum_slot(s);
         assert(c != none);
         assert(self.get(c).tag == .set_enum);
         return c;
@@ -2271,7 +2519,7 @@ pub const ValuePool = struct {
         const e = self.get(s);
         assert(is_set_tag(e.tag));
         if (e.tag == .set_enum and e.b == 0) return s;
-        return self.arena_of_const(s).enums.items[slot(s)];
+        return self.enum_slot(s);
     }
 
     pub fn elem_count(self: *const ValuePool, enum_set: ValueId) u32 {
@@ -3910,7 +4158,10 @@ pub const ValuePool = struct {
 
     const K1: u64 = 0x9E37_79B9_7F4A_7C15;
     const K2: u64 = 0xD6E8_FEB8_6659_FD93;
+    const K3: u64 = 0x517C_C1B7_2722_0A95;
+    const K4: u64 = 0xA076_1D64_78BD_642F;
     const hash_seed: u64 = 0x243F_6A88_85A3_08D3;
+    const hash_seed2: u64 = 0x1319_8A2E_0370_7344;
 
     pub fn mix_add(h: u64, x: u64) u64 {
         comptime {
@@ -3921,6 +4172,17 @@ pub const ValuePool = struct {
         const lo: u64 = @truncate(m);
         const hi: u64 = @truncate(m >> 64);
         return (lo ^ hi) +% K1;
+    }
+
+    pub fn mix_add2(h: u64, x: u64) u64 {
+        comptime {
+            assert(K3 != K4);
+            assert(K4 & 1 == 1);
+        }
+        const m: u128 = @as(u128, h ^ x) *% @as(u128, K4);
+        const lo: u64 = @truncate(m);
+        const hi: u64 = @truncate(m >> 64);
+        return (lo ^ hi) +% K3;
     }
 
     pub fn mix_finish(h0: u64) u64 {
@@ -3937,54 +4199,91 @@ pub const ValuePool = struct {
         return h;
     }
 
-    fn str_hash(self: *ValuePool, s: StrId) Error!u64 {
+    pub fn mix_finish2(h0: u64) u64 {
+        comptime {
+            assert(K4 & 1 == 1);
+            assert(hash_seed2 != 0);
+        }
+        var h = h0;
+        h ^= h >> 30;
+        h *%= K4;
+        h ^= h >> 27;
+        h *%= K3;
+        h ^= h >> 31;
+        return h;
+    }
+
+    fn int_fp(v: i64) Fp128 {
+        comptime {
+            assert(hash_seed != hash_seed2);
+            assert(K3 & 1 == 1);
+        }
+        const u: u64 = @bitCast(v);
+        const lo = 1 ^ (u << 4);
+        const hi = mix_finish2(hash_seed2 ^ u) | 1;
+        assert(lo & 1 == 1 and hi & 1 == 1);
+        return .{ .lo = lo, .hi = hi };
+    }
+
+    fn str_hash(self: *ValuePool, s: StrId) Error!Fp128 {
         assert(s != intern.invalid_id);
         assert(s < self.strings.count());
         if (self.str_hashes.items.len <= s) {
             const old = self.str_hashes.items.len;
             try self.str_hashes.resize(self.gpa, @as(usize, s) + 1);
-            @memset(self.str_hashes.items[old..], 0);
+            @memset(self.str_hashes.items[old..], .zero);
         }
-        if (self.str_hashes.items[s] == 0) {
+        if (self.str_hashes.items[s].is_zero()) {
+            const bytes = self.strings.get(s);
             var h: u64 = 0xCBF2_9CE4_8422_2325;
-            for (self.strings.get(s)) |c| {
+            for (bytes) |c| {
                 h ^= c;
                 h *%= 0x0100_0000_01B3;
             }
-            self.str_hashes.items[s] = mix_finish(h) | 1;
+            const h2 = std.hash.Wyhash.hash(hash_seed2, bytes);
+            self.str_hashes.items[s] = .{
+                .lo = mix_finish(h) | 1,
+                .hi = mix_finish2(h2) | 1,
+            };
         }
         return self.str_hashes.items[s];
     }
 
-    /// The 64-bit content word of a value: equal values (`value_eq`) have equal words.
-    pub fn value_fp(self: *ValuePool, v: ValueId) Error!u64 {
+    /// The 128-bit content fingerprint of a value: equal values (`value_eq`) have equal `Fp128`.
+    pub fn value_fp(self: *ValuePool, v: ValueId) Error!Fp128 {
         try self.ensure(.deep, v);
         const base = self.fp_stack.items.len;
         defer self.fp_stack.shrinkRetainingCapacity(base);
         try self.fp_stack.append(self.gpa, v);
         while (self.fp_stack.items.len > base) {
             const x = self.fp_stack.items[self.fp_stack.items.len - 1];
-            if (self.fp_cached(x) != 0) {
+            if (!self.fp_cached(x).is_zero()) {
                 _ = self.fp_stack.pop();
                 continue;
             }
             const pushed = try self.fp_push_kids(x);
             if (pushed) continue;
             const w = try self.fp_compute(x);
-            assert(w != 0);
-            self.arena_of(x).fps.items[slot(x)] = w;
+            assert(!w.is_zero());
+            if (self.is_readonly_id(x)) {
+                try self.worker_fps.put(self.gpa, x, w);
+            } else {
+                self.arena_of(x).fps.items[self.local_slot(x)] = w;
+            }
             _ = self.fp_stack.pop();
         }
         const w = self.fp_cached(v);
-        assert(w != 0);
+        assert(!w.is_zero());
         return w;
     }
 
-    fn fp_cached(self: *const ValuePool, x: ValueId) u64 {
+    pub fn fp_cached(self: *const ValuePool, x: ValueId) Fp128 {
         assert(x != none);
-        const ar = self.arena_of_const(x);
-        assert(slot(x) < ar.fps.items.len);
-        return ar.fps.items[slot(x)];
+        const r = self.read_arena(x);
+        assert(r.idx < r.ar.fps.items.len);
+        const fp = r.ar.fps.items[r.idx];
+        if (!fp.is_zero() or !self.is_readonly_id(x)) return fp;
+        return self.worker_fps.get(x) orelse .zero;
     }
 
     fn fp_target(self: *ValuePool, x: ValueId) Error!ValueId {
@@ -4009,7 +4308,7 @@ pub const ValuePool = struct {
         const t = try self.fp_target(x);
         const e = self.get(t);
         if (t != x) {
-            if (self.fp_cached(t) != 0) return false;
+            if (!self.fp_cached(t).is_zero()) return false;
             try self.fp_stack.append(self.gpa, t);
             return true;
         }
@@ -4020,7 +4319,7 @@ pub const ValuePool = struct {
         var k = r[0];
         while (k < r[1]) : (k += 1) {
             const c = self.kid(t, k);
-            if (self.fp_cached(c) == 0) {
+            if (self.fp_cached(c).is_zero()) {
                 try self.fp_stack.append(self.gpa, c);
                 pushed = true;
             }
@@ -4028,17 +4327,32 @@ pub const ValuePool = struct {
         return pushed;
     }
 
-    fn fp_compute(self: *ValuePool, x: ValueId) Error!u64 {
+    fn fp_compute(self: *ValuePool, x: ValueId) Error!Fp128 {
         assert(x != none);
         assert(self.consistent());
         const t = try self.fp_target(x);
         if (t != x) return self.fp_cached(t);
         const e = self.get(x);
         return switch (e.tag) {
-            .int_v => 1 ^ (@as(u64, @bitCast(e.i)) << 4),
-            .bool_v => if (e.i != 0) 3 else 2,
-            .str_v => std.math.rotl(u64, try self.str_hash(e.a), 5) ^ 4,
-            .model_v => std.math.rotl(u64, try self.str_hash(e.a), 11) ^ 9,
+            .int_v => int_fp(e.i),
+            .bool_v => if (e.i != 0)
+                .{ .lo = 3, .hi = 0xB7E1_5162_8AED_2A6B }
+            else
+                .{ .lo = 2, .hi = 0x9E37_79B9_7F4A_7C15 },
+            .str_v => blk: {
+                const sh = try self.str_hash(e.a);
+                break :blk .{
+                    .lo = (std.math.rotl(u64, sh.lo, 5) ^ 4) | 1,
+                    .hi = (std.math.rotl(u64, sh.hi, 7) ^ 0x24) | 1,
+                };
+            },
+            .model_v => blk: {
+                const sh = try self.str_hash(e.a);
+                break :blk .{
+                    .lo = (std.math.rotl(u64, sh.lo, 11) ^ 9) | 1,
+                    .hi = (std.math.rotl(u64, sh.hi, 13) ^ 0x59) | 1,
+                };
+            },
             .tuple => self.fp_seq(x, 5, 0, e.n),
             .set_enum => self.fp_seq(x, 7, 0, e.n),
             .fcn => self.fp_seq(x, 8, 0, e.n * 2),
@@ -4052,53 +4366,68 @@ pub const ValuePool = struct {
         };
     }
 
-    fn fp_seq(self: *ValuePool, x: ValueId, tag_word: u64, start: u32, count: u32) Error!u64 {
+    fn fp_seq(self: *ValuePool, x: ValueId, tag_word: u64, start: u32, count: u32) Error!Fp128 {
         assert(x != none);
         const e = self.get(x);
         assert(start + count <= kid_slots(e));
-        var h = mix_add(hash_seed, tag_word ^ (@as(u64, e.n) << 4));
+        var lo = mix_add(hash_seed, tag_word ^ (@as(u64, e.n) << 4));
+        var hi = mix_add2(hash_seed2, (tag_word +% 17) ^ (@as(u64, e.n) << 5));
         if (e.tag == .fcn) {
             var k: u32 = 0;
             while (k < e.n) : (k += 1) {
-                h = mix_add(h, self.fp_cached(self.kid(x, k)));
-                h = mix_add(h, self.fp_cached(self.kid(x, e.n + k)));
+                const kf = self.fp_cached(self.kid(x, k));
+                const vf = self.fp_cached(self.kid(x, e.n + k));
+                lo = mix_add(mix_add(lo, kf.lo), vf.lo);
+                hi = mix_add2(mix_add2(hi, kf.hi), vf.hi);
             }
         } else {
             var k: u32 = start;
-            while (k < start + count) : (k += 1) h = mix_add(h, self.fp_cached(self.kid(x, k)));
+            while (k < start + count) : (k += 1) {
+                const kf = self.fp_cached(self.kid(x, k));
+                lo = mix_add(lo, kf.lo);
+                hi = mix_add2(hi, kf.hi);
+            }
         }
-        return mix_finish(h) | 1;
+        return .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
     }
 
-    fn fp_record(self: *ValuePool, x: ValueId) Error!u64 {
+    fn fp_record(self: *ValuePool, x: ValueId) Error!Fp128 {
         assert(x != none);
         const e = self.get(x);
         assert(e.tag == .record);
-        var h = mix_add(hash_seed, 6 ^ (@as(u64, e.n) << 4));
+        var lo = mix_add(hash_seed, 6 ^ (@as(u64, e.n) << 4));
+        var hi = mix_add2(hash_seed2, (6 +% 17) ^ (@as(u64, e.n) << 5));
         var k: u32 = 0;
         while (k < e.n) : (k += 1) {
-            h = mix_add(h, try self.str_hash(self.kid(x, k)));
-            h = mix_add(h, self.fp_cached(self.kid(x, e.n + k)));
+            const sh = try self.str_hash(self.kid(x, k));
+            const vf = self.fp_cached(self.kid(x, e.n + k));
+            lo = mix_add(mix_add(lo, sh.lo), vf.lo);
+            hi = mix_add2(mix_add2(hi, sh.hi), vf.hi);
         }
-        return mix_finish(h) | 1;
+        return .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
     }
 
-    fn fp_interval(self: *ValuePool, x: ValueId) Error!u64 {
+    fn fp_interval(self: *ValuePool, x: ValueId) Error!Fp128 {
         assert(x != none);
         assert(self.consistent());
-        const lo = self.get(x).i;
-        const hi = self.interval_hi(x);
-        const n: i64 = @max(0, hi - lo + 1);
+        const lo_v = self.get(x).i;
+        const hi_v = self.interval_hi(x);
+        const n: i64 = @max(0, hi_v - lo_v + 1);
         if (@as(u64, @intCast(n)) > interval_enum_max) {
             return self.fail(
                 "Attempted to fingerprint the interval {d}..{d}; this is too large.",
-                .{ lo, hi },
+                .{ lo_v, hi_v },
             );
         }
-        var h = mix_add(hash_seed, 7 ^ (@as(u64, @intCast(n)) << 4));
-        var v = lo;
-        while (v <= hi) : (v += 1) h = mix_add(h, 1 ^ (@as(u64, @bitCast(v)) << 4));
-        return mix_finish(h) | 1;
+        var lo = mix_add(hash_seed, 7 ^ (@as(u64, @intCast(n)) << 4));
+        var hi = mix_add2(hash_seed2, (7 +% 17) ^ (@as(u64, @intCast(n)) << 5));
+        var v = lo_v;
+        while (v <= hi_v) : (v += 1) {
+            const ef = int_fp(v);
+            lo = mix_add(lo, ef.lo);
+            hi = mix_add2(hi, ef.hi);
+        }
+        return .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
     }
 
     // ---------------------------------------------------------------- printing
@@ -4472,7 +4801,99 @@ pub const ValuePool = struct {
         self.promoted_flags(&e, kids.items);
         const h = self.struct_hash(e, kids.items);
         if (self.intern_find(h, e, kids.items)) |found| return found;
-        const fp = if (self.fp_cached(src) != 0) self.fp_cached(src) else self.fp_cached(x);
+        const src_fp = self.fp_cached(src);
+        const fp = if (!src_fp.is_zero()) src_fp else self.fp_cached(x);
+        const id = try self.alloc(.perm, e, kids.items);
+        self.arenas[0].fps.items[slot(id)] = fp;
+        try self.intern_insert(h, id);
+        return id;
+    }
+
+    /// Promotes a value residing in a worker `src_pool` (sharing `&self.arenas[0]`) into `self`'s
+    /// permanent arena, reusing `self.pro_map` (caller clears `pro_map` when switching workers).
+    pub fn promote_from(self: *ValuePool, src_pool: *ValuePool, v: ValueId) Error!ValueId {
+        assert(self.shared_perm == null);
+        assert(src_pool.shared_perm == &self.arenas[0]);
+        if (!is_scratch(v)) return v;
+        if (self.pro_map.get(v)) |p| return p;
+        const base = self.pro_stack.items.len;
+        defer self.pro_stack.shrinkRetainingCapacity(base);
+        try self.pro_stack.append(self.gpa, v);
+        while (self.pro_stack.items.len > base) {
+            const x = self.pro_stack.items[self.pro_stack.items.len - 1];
+            if (!is_scratch(x) or self.pro_map.contains(x)) {
+                _ = self.pro_stack.pop();
+                continue;
+            }
+            const src = try src_pool.promote_source(x, false);
+            if (try self.promote_from_push_kids(src_pool, src)) continue;
+            const id = try self.promote_from_build(src_pool, x, src);
+            try self.pro_map.put(self.gpa, x, id);
+            _ = self.pro_stack.pop();
+        }
+        return self.promoted(v);
+    }
+
+    fn promote_from_push_kids(
+        self: *ValuePool,
+        src_pool: *const ValuePool,
+        src: ValueId,
+    ) Error!bool {
+        assert(src != none);
+        assert(self.shared_perm == null);
+        var kids: std.ArrayList(u32) = .empty;
+        defer kids.deinit(self.gpa);
+        const e = src_pool.get(src);
+        if (has_kids(e.tag)) {
+            const r = value_kid_range(e);
+            var k = r[0];
+            while (k < r[1]) : (k += 1) try kids.append(self.gpa, src_pool.kid(src, k));
+        } else switch (e.tag) {
+            .subset, .seq_set, .k_subset, .filter_set => try kids.append(self.gpa, e.a),
+            .fcn_set, .cup, .cap, .diff => try kids.appendSlice(self.gpa, &.{ e.a, e.b }),
+            else => {},
+        }
+        var pushed = false;
+        for (kids.items) |c| {
+            if (is_scratch(c) and !self.pro_map.contains(c)) {
+                try self.pro_stack.append(self.gpa, c);
+                pushed = true;
+            }
+        }
+        return pushed;
+    }
+
+    fn promote_from_build(
+        self: *ValuePool,
+        src_pool: *const ValuePool,
+        x: ValueId,
+        src: ValueId,
+    ) Error!ValueId {
+        assert(x != none and src != none);
+        assert(self.shared_perm == null);
+        if (!is_scratch(src)) return src;
+        var e = src_pool.get(src);
+        var kids: std.ArrayList(u32) = .empty;
+        defer kids.deinit(self.gpa);
+        if (has_kids(e.tag)) {
+            var k: u32 = 0;
+            while (k < kid_slots(e)) : (k += 1) try kids.append(self.gpa, src_pool.kid(src, k));
+            const r = value_kid_range(e);
+            k = r[0];
+            while (k < r[1]) : (k += 1) kids.items[k] = self.promoted(kids.items[k]);
+        } else switch (e.tag) {
+            .subset, .seq_set, .k_subset, .filter_set => e.a = self.promoted(e.a),
+            .fcn_set, .cup, .cap, .diff => {
+                e.a = self.promoted(e.a);
+                e.b = self.promoted(e.b);
+            },
+            else => {},
+        }
+        self.promoted_flags(&e, kids.items);
+        const h = self.struct_hash(e, kids.items);
+        if (self.intern_find(h, e, kids.items)) |found| return found;
+        const src_fp = src_pool.fp_cached(src);
+        const fp = if (!src_fp.is_zero()) src_fp else src_pool.fp_cached(x);
         const id = try self.alloc(.perm, e, kids.items);
         self.arenas[0].fps.items[slot(id)] = fp;
         try self.intern_insert(h, id);

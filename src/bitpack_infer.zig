@@ -27,6 +27,13 @@ const Term = struct {
     }
 };
 
+const RecordField = struct {
+    name: ast.StrId,
+    scalar: Scalar,
+    offset: u16 = 0,
+    width: u8 = 0,
+};
+
 const Domain = union(enum) {
     boolean,
     integer: ir.IntRange,
@@ -34,6 +41,7 @@ const Domain = union(enum) {
     subset: []const Id,
     function: struct { keys: []const Id, elem: Scalar },
     sequence: struct { elem: Scalar, capacity: u16 },
+    record: []const RecordField,
 };
 
 const Scalar = union(enum) {
@@ -103,31 +111,72 @@ pub const StateLayout = struct {
     }
 };
 
-const Hint = struct {
-    domain: ?Domain = null,
-    sequence_elem: ?Scalar = null,
-    length: ?u16 = null,
+const ScalarHint = struct {
     lo: i32 = std.math.maxInt(i32),
     hi: i32 = std.math.minInt(i32),
     bool_seen: bool = false,
     enums: std.ArrayList(Id) = .empty,
+    empty_set_seen: bool = false,
+    subset_elems: std.ArrayList(Id) = .empty,
+    subset_from_vars: u64 = 0,
 
-    fn finish(self: Hint) Error!Domain {
+    fn finish(self: ScalarHint) Error!Scalar {
         assert(self.enums.items.len <= max_items);
+        assert(self.subset_elems.items.len <= 64);
+        const has_int = self.lo <= self.hi;
+        const has_enum = self.enums.items.len > 0;
+        const has_set = self.empty_set_seen or self.subset_elems.items.len > 0;
+        if (self.bool_seen and !has_int and !has_enum and !has_set) return .boolean;
+        if (self.bool_seen) return error.Bail;
+        if (has_int and !has_enum and !has_set) {
+            return .{ .integer = .{ .lo = self.lo, .hi = self.hi } };
+        }
+        if (!has_int and has_enum and !has_set) {
+            return .{ .enumeration = self.enums.items };
+        }
+        if (!has_int and !has_enum and self.subset_elems.items.len > 0) {
+            return .{ .subset = self.subset_elems.items };
+        }
+        return error.Bail;
+    }
+};
+
+const Hint = struct {
+    domain: ?Domain = null,
+    sequence_elem: ?Scalar = null,
+    length: ?u16 = null,
+    scalar: ScalarHint = .{},
+    fcn_keys: ?[]const Id = null,
+    fcn_elem: ?*ScalarHint = null,
+    rec_names: ?[]const ast.StrId = null,
+    rec_elems: ?[]ScalarHint = null,
+
+    fn finish(self: Hint, gpa: Allocator) Error!Domain {
+        assert(self.scalar.enums.items.len <= max_items);
         if (self.length) |len| assert(len <= 512);
         if (self.domain) |domain| return domain;
         if (self.sequence_elem) |elem| return .{
             .sequence = .{ .elem = elem, .capacity = self.length orelse 6 },
         };
-        if (self.bool_seen and self.lo > self.hi and self.enums.items.len == 0) return .boolean;
-        if (self.bool_seen) return error.Bail;
-        if (self.lo <= self.hi and self.enums.items.len == 0) {
-            return .{ .integer = .{ .lo = self.lo, .hi = self.hi } };
+        if (self.fcn_keys) |keys| {
+            const elem = try self.fcn_elem.?.finish();
+            return .{ .function = .{ .keys = keys, .elem = elem } };
         }
-        if (self.lo > self.hi and self.enums.items.len > 0) {
-            return .{ .enumeration = self.enums.items };
+        if (self.rec_names) |names| {
+            const elems = self.rec_elems.?;
+            assert(names.len == elems.len and names.len > 0);
+            const fields = try gpa.alloc(RecordField, names.len);
+            for (fields, names, elems) |*f, name, eh| {
+                f.* = .{ .name = name, .scalar = try eh.finish() };
+            }
+            return .{ .record = fields };
         }
-        return error.Bail;
+        return switch (try self.scalar.finish()) {
+            .boolean => .boolean,
+            .integer => |r| .{ .integer = r },
+            .enumeration => |xs| .{ .enumeration = xs },
+            .subset => |xs| .{ .subset = xs },
+        };
     }
 };
 
@@ -230,6 +279,26 @@ const Context = struct {
         return null;
     }
 
+    fn resolve_override_def(
+        self: Context,
+        def_id0: ast.DefId,
+        scope0: u32,
+    ) Error!?struct { def: ast.DefId, scope: u32 } {
+        assert(def_id0 < self.store.defs.items.len);
+        assert(scope0 < self.env.scopes.items.len);
+        var def_id = def_id0;
+        var scope = scope0;
+        for (0..32) |_| {
+            const ov = self.env.def_over.get(def_id) orelse
+                return .{ .def = def_id, .scope = scope };
+            if (ov.val != value.none or ov.builtin != none) return null;
+            if (ov.table_len > 0 or ov.def == none) return error.Bail;
+            def_id = ov.def;
+            scope = self.env.over_scope(ov);
+        }
+        return error.Bail;
+    }
+
     fn expand_name(
         self: Context,
         t: Term,
@@ -237,24 +306,49 @@ const Context = struct {
         alias: ast.StrId,
         args_r: ast.RangeSlice,
     ) Error!?Term {
-        if (alias != none) return error.Bail;
         assert(t.env < self.env.cells.items.len);
-        if (self.lookup(t, name)) |index| {
-            const c = self.env.cells.items[index];
-            return switch (c.kind) {
-                .thunk => if (args_r.len == 0) .{ .node = c.a, .env = c.b } else error.Bail,
-                .let_val, .op_let => self.bind_def(c.a, c.b, t, args_r),
-                .val => null,
-                else => error.Bail,
-            };
+        assert(name < self.env.strings.count());
+        const r = self.env.resolve_ref(name, alias, t.env, self.args(args_r)) catch |err|
+            return eval_error(err);
+        if (r.skip > args_r.len) return error.Bail;
+        const rem: ast.RangeSlice = .{ .start = args_r.start + r.skip, .len = args_r.len - r.skip };
+        switch (r.kind) {
+            .local => {
+                if (r.skip != 0) return error.Bail;
+                const c = self.env.cells.items[r.cell];
+                return switch (c.kind) {
+                    .thunk => if (rem.len == 0) .{ .node = c.a, .env = c.b } else error.Bail,
+                    .let_val, .op_let => self.bind_def(c.a, c.b, t, rem),
+                    .val => null,
+                    else => error.Bail,
+                };
+            },
+            .expr => {
+                if (rem.len != 0) return error.Bail;
+                return .{ .node = r.node, .env = r.env };
+            },
+            .sym => switch (r.sym.kind) {
+                .def => {
+                    const target_def = (try self.resolve_override_def(r.sym.id, r.scope)) orelse
+                        return null;
+                    const base = self.env.scopes.items[target_def.scope].root;
+                    return self.bind_def(target_def.def, base, t, rem);
+                },
+                .constant => {
+                    const ov = self.env.const_vals.get(r.name) orelse return null;
+                    if (ov.val != value.none or ov.builtin != none) return null;
+                    if (ov.table_len > 0 or ov.def == none) return error.Bail;
+                    const target_def = (try self.resolve_override_def(
+                        ov.def,
+                        self.env.over_scope(ov),
+                    )) orelse return null;
+                    const base = self.env.scopes.items[target_def.scope].root;
+                    return self.bind_def(target_def.def, base, t, rem);
+                },
+                else => return null,
+            },
+            else => return null,
         }
-        const scope = self.env.scopes.items[self.env.cells.items[t.env].scope];
-        if (scope.inst != none) return error.Bail;
-        const sym = self.env.mod_syms.items[scope.module].get(name) orelse return null;
-        if (sym.kind != .def) return null;
-        if (sym.scope != none) return error.Bail;
-        assert(sym.id < self.store.defs.items.len);
-        return self.bind_def(sym.id, scope.root, t, args_r);
     }
 
     fn expand(self: Context, first: Term) Error!Term {
@@ -275,20 +369,15 @@ const Context = struct {
 
     fn variable(self: Context, t: Term) ?u6 {
         const n = self.expr(t);
-        const name = switch (n) {
-            .ident => |x| if (x.module_alias == none) x.name else return null,
-            .apply => |x| if (x.module_alias == none and x.args.len == 0)
-                x.op_name
-            else
-                return null,
+        const name, const alias = switch (n) {
+            .ident => |x| .{ x.name, x.module_alias },
+            .apply => |x| if (x.args.len == 0) .{ x.op_name, x.module_alias } else return null,
             else => return null,
         };
-        if (self.lookup(t, name) != null) return null;
-        const scope = self.env.scopes.items[self.env.cells.items[t.env].scope];
-        if (scope.inst != none) return null;
-        const sym = self.env.mod_syms.items[scope.module].get(name) orelse return null;
-        if (sym.kind != .variable) return null;
-        const index = self.env.var_index.get(name) orelse return null;
+        const r = self.env.resolve_ref(name, alias, t.env, &.{}) catch return null;
+        if (r.kind != .sym or r.sym.kind != .variable) return null;
+        if (self.env.scopes.items[r.scope].inst != none) return null;
+        const index = self.env.var_index.get(r.name) orelse return null;
         assert(index < self.env.vars.items.len);
         assert(index < 64);
         return @intCast(index);
@@ -422,6 +511,9 @@ fn scalar_domain(ctx: Context, id: Id) Error!Scalar {
         if (lo > hi) return error.Bail;
         return .{ .integer = .{ .lo = lo, .hi = hi } };
     }
+    if (e.tag == .subset) {
+        return .{ .subset = try ctx.elements(e.a, 64) };
+    }
     const xs = try ctx.elements(id, max_items);
     if (xs.len == 0) return error.Bail;
     assert(xs.len <= max_items);
@@ -437,53 +529,161 @@ fn scalar_domain(ctx: Context, id: Id) Error!Scalar {
 fn membership_hint(ctx: Context, hint: *Hint, kind: ast.OpKind, id: Id) Error!void {
     assert(kind == .in_set or kind == .subseteq);
     if (hint.domain != null) return;
-    const e = ctx.env.pool.get(id);
+    const p = &ctx.env.pool;
+    const e = p.get(id);
     if (kind == .subseteq or e.tag == .subset) {
-        hint.domain = .{ .subset = try ctx.elements(if (kind == .subseteq) id else e.a, 64) };
+        const elems = try ctx.elements(if (kind == .subseteq) id else e.a, 64);
+        hint.domain = .{ .subset = elems };
         return;
     }
     switch (e.tag) {
-        .fcn_set => hint.domain = .{ .function = .{
-            .keys = try ctx.elements(e.a, max_items),
-            .elem = try scalar_domain(ctx, e.b),
-        } },
-        .seq_set => hint.sequence_elem = try scalar_domain(ctx, e.a),
+        .fcn_set => {
+            const keys = try ctx.elements(e.a, max_items);
+            const elem = try scalar_domain(ctx, e.b);
+            hint.domain = .{ .function = .{ .keys = keys, .elem = elem } };
+        },
+        .rec_set => {
+            if (e.n == 0 or e.n > max_items) return error.Bail;
+            const fields = try ctx.gpa.alloc(RecordField, e.n);
+            for (fields, 0..) |*f, i| {
+                const name = p.kid(id, @intCast(i));
+                const dom_id = p.kid(id, @intCast(e.n + i));
+                f.* = .{ .name = name, .scalar = try scalar_domain(ctx, dom_id) };
+            }
+            hint.domain = .{ .record = fields };
+        },
+        .seq_set => {
+            const elem = try scalar_domain(ctx, e.a);
+            hint.sequence_elem = elem;
+        },
         else => {
             const scalar = try scalar_domain(ctx, id);
             hint.domain = switch (scalar) {
                 .boolean => .boolean,
                 .integer => |r| .{ .integer = r },
                 .enumeration => |xs| .{ .enumeration = xs },
-                .subset => unreachable,
+                .subset => |xs| .{ .subset = xs },
             };
         },
     }
     assert(hint.domain != null or hint.sequence_elem != null);
 }
 
-fn literal_hint(ctx: Context, hint: *Hint, id: Id) Error!void {
-    assert(hint.enums.items.len <= max_items);
+const VarElemBind = struct { name: ast.StrId, var_idx: u6 };
+
+fn add_subset_elem(ctx: Context, sh: *ScalarHint, id: Id) Error!void {
+    assert(sh.subset_elems.items.len <= 64);
     assert(id != none);
-    if (hint.domain != null) return;
-    const e = ctx.env.pool.get(id);
+    if (try ctx.find(sh.subset_elems.items, id) != null) return;
+    if (sh.subset_elems.items.len == 64) return error.Bail;
+    try sh.subset_elems.append(ctx.gpa, id);
+}
+
+fn scalar_literal_hint(ctx: Context, sh: *ScalarHint, id: Id) Error!void {
+    assert(sh.enums.items.len <= max_items);
+    assert(id != none);
+    const p = &ctx.env.pool;
+    const e = p.get(id);
     switch (e.tag) {
-        .bool_v => hint.bool_seen = true,
+        .bool_v => sh.bool_seen = true,
         .int_v => {
             const v = std.math.cast(i32, e.i) orelse return error.Bail;
-            hint.lo = @min(hint.lo, v);
-            hint.hi = @max(hint.hi, v);
-            assert(hint.lo <= hint.hi);
+            sh.lo = @min(sh.lo, v);
+            sh.hi = @max(sh.hi, v);
+            assert(sh.lo <= sh.hi);
         },
         .str_v, .model_v => {
-            if (try ctx.find(hint.enums.items, id) != null) return;
-            if (hint.enums.items.len == max_items) return error.Bail;
-            try hint.enums.append(ctx.gpa, id);
+            if (try ctx.find(sh.enums.items, id) != null) return;
+            if (sh.enums.items.len == max_items) return error.Bail;
+            try sh.enums.append(ctx.gpa, id);
+        },
+        .set_enum, .interval, .cross, .cup, .cap, .diff, .union_set, .filter_set => {
+            const xs = ctx.elements(id, 64) catch |err| switch (err) {
+                error.Bail => return,
+                error.OutOfMemory => return err,
+            };
+            if (xs.len == 0) {
+                sh.empty_set_seen = true;
+            } else {
+                for (xs) |x| try add_subset_elem(ctx, sh, x);
+            }
         },
         else => {},
     }
 }
 
-fn collect_hint(ctx: Context, hints: []Hint, t: Term, is_action: bool) Error!void {
+fn ensure_fcn_hint(ctx: Context, hint: *Hint, keys: []const Id) Error!*ScalarHint {
+    assert(keys.len <= max_items);
+    assert(hint.domain == null);
+    if (hint.fcn_keys) |have| {
+        if (!try ctx.equal_items(have, keys)) return error.Bail;
+        return hint.fcn_elem.?;
+    }
+    const sh = try ctx.gpa.create(ScalarHint);
+    sh.* = .{};
+    hint.fcn_keys = keys;
+    hint.fcn_elem = sh;
+    return sh;
+}
+
+fn ensure_rec_hint(ctx: Context, hint: *Hint, names: []const ast.StrId) Error![]ScalarHint {
+    assert(names.len > 0 and names.len <= max_items);
+    assert(hint.domain == null);
+    if (hint.rec_names) |have| {
+        if (!std.mem.eql(ast.StrId, have, names)) return error.Bail;
+        return hint.rec_elems.?;
+    }
+    const dup = try ctx.gpa.dupe(ast.StrId, names);
+    const elems = try ctx.gpa.alloc(ScalarHint, names.len);
+    @memset(elems, .{});
+    hint.rec_names = dup;
+    hint.rec_elems = elems;
+    return elems;
+}
+
+fn constant_compound_hint(ctx: Context, hint: *Hint, id: Id) Error!bool {
+    assert(hint.domain == null);
+    assert(id != none);
+    const p = &ctx.env.pool;
+    const e = p.get(id);
+    if (e.tag == .record and e.n > 0 and e.n <= max_items) {
+        var names: [max_items]ast.StrId = undefined;
+        for (0..e.n) |i| names[i] = p.kid(id, @intCast(i));
+        const elems = ensure_rec_hint(ctx, hint, names[0..e.n]) catch |err| switch (err) {
+            error.Bail => return true,
+            error.OutOfMemory => return err,
+        };
+        for (0..e.n) |i| try scalar_literal_hint(ctx, &elems[i], p.kid(id, @intCast(e.n + i)));
+        return true;
+    }
+    if (e.tag == .fcn and e.n > 0 and e.n <= max_items) {
+        const keys = try ctx.gpa.alloc(Id, e.n);
+        for (0..e.n) |i| keys[i] = p.kid(id, @intCast(i));
+        const sh = ensure_fcn_hint(ctx, hint, keys) catch |err| switch (err) {
+            error.Bail => return true,
+            error.OutOfMemory => return err,
+        };
+        for (0..e.n) |i| try scalar_literal_hint(ctx, sh, p.kid(id, @intCast(e.n + i)));
+        return true;
+    }
+    return false;
+}
+
+fn literal_hint(ctx: Context, hint: *Hint, id: Id) Error!void {
+    assert(hint.scalar.enums.items.len <= max_items);
+    assert(id != none);
+    if (hint.domain != null) return;
+    if (try constant_compound_hint(ctx, hint, id)) return;
+    try scalar_literal_hint(ctx, &hint.scalar, id);
+}
+
+fn collect_hint(
+    ctx: Context,
+    hints: []Hint,
+    t: Term,
+    is_action: bool,
+    binds: []const VarElemBind,
+) Error!void {
     const n = ctx.expr(t);
     if (n != .op or n.op.args.len != 2) return;
     const kind = n.op.kind;
@@ -497,13 +697,33 @@ fn collect_hint(ctx: Context, hints: []Hint, t: Term, is_action: bool) Error!voi
             const expanded = try ctx.expand(lhs);
             if (kind == .lt or kind == .le) try length_hint(ctx, hints, expanded, rhs, kind);
             if (!is_action) return;
-            const index = ctx.variable(expanded) orelse return;
             const id = (try ctx.constant(rhs)) orelse return;
-            if (ctx.env.pool.tag(id) == .int_v) try literal_hint(ctx, &hints[index], id);
+            if (ctx.env.pool.tag(id) != .int_v) return;
+            if (ctx.variable(expanded)) |index| {
+                try scalar_literal_hint(ctx, &hints[index].scalar, id);
+                return;
+            }
+            const en = ctx.expr(expanded);
+            if (en == .fcn_apply) {
+                const f_idx = ctx.variable(try ctx.expand(expanded.with(en.fcn_apply.fcn))) orelse
+                    return;
+                if (hints[f_idx].fcn_elem) |sh| try scalar_literal_hint(ctx, sh, id);
+            } else if (en == .field_access) {
+                const r_idx = ctx.variable(
+                    try ctx.expand(expanded.with(en.field_access.rec)),
+                ) orelse return;
+                const names = hints[r_idx].rec_names orelse return;
+                for (names, 0..) |nm, k| {
+                    if (nm == en.field_access.field) {
+                        try scalar_literal_hint(ctx, &hints[r_idx].rec_elems.?[k], id);
+                        break;
+                    }
+                }
+            }
         },
         .eq, .in_set, .subseteq => {
             const index = (try ctx.target(lhs, !is_action)) orelse return;
-            if (kind == .eq) return assignment_hint(ctx, &hints[index], rhs);
+            if (kind == .eq) return assignment_hint(ctx, &hints[index], rhs, binds);
             const id = (try ctx.constant(rhs)) orelse return;
             membership_hint(ctx, &hints[index], kind, id) catch |err| switch (err) {
                 error.Bail => {},
@@ -514,7 +734,166 @@ fn collect_hint(ctx: Context, hints: []Hint, t: Term, is_action: bool) Error!voi
     }
 }
 
-fn assignment_hint(ctx: Context, hint: *Hint, rhs: Term) Error!void {
+fn lookup_elem_bind(ctx: Context, t: Term, binds: []const VarElemBind) ?u6 {
+    const n = ctx.expr(t);
+    const name = switch (n) {
+        .ident => |x| if (x.module_alias == none) x.name else return null,
+        else => return null,
+    };
+    if (ctx.lookup(t, name) != null) return null;
+    assert(name < ctx.env.strings.count());
+    var i = binds.len;
+    while (i > 0) {
+        i -= 1;
+        if (binds[i].name == name) return binds[i].var_idx;
+    }
+    return null;
+}
+
+fn scalar_term_hint(
+    ctx: Context,
+    sh: *ScalarHint,
+    rhs: Term,
+    binds: []const VarElemBind,
+) Error!void {
+    assert(rhs.node < ctx.store.nodes.items.len);
+    assert(rhs.env < ctx.env.cells.items.len);
+    var work: std.ArrayList(Term) = .empty;
+    defer work.deinit(ctx.gpa);
+    try work.append(ctx.gpa, rhs);
+    var visits: u32 = 0;
+    while (work.pop()) |term| {
+        visits += 1;
+        if (visits > max_work) return error.Bail;
+        const t = try ctx.expand(term);
+        if (try ctx.constant(t)) |id| {
+            try scalar_literal_hint(ctx, sh, id);
+            continue;
+        }
+        const n = ctx.expr(t);
+        if (n == .if_expr) {
+            try work.append(ctx.gpa, t.with(n.if_expr.else_br));
+            try work.append(ctx.gpa, t.with(n.if_expr.then_br));
+            continue;
+        }
+        if (n == .op) switch (n.op.kind) {
+            .cup, .set_diff, .cap => {
+                const args_ = ctx.args(n.op.args);
+                if (args_.len == 2) {
+                    try work.append(ctx.gpa, t.with(args_[1]));
+                    try work.append(ctx.gpa, t.with(args_[0]));
+                }
+            },
+            .set_enum => {
+                const args_ = ctx.args(n.op.args);
+                if (args_.len == 0) sh.empty_set_seen = true;
+                for (args_) |arg| {
+                    const at = try ctx.expand(t.with(arg));
+                    if (try ctx.constant(at)) |id| {
+                        try add_subset_elem(ctx, sh, id);
+                    } else if (lookup_elem_bind(ctx, at, binds)) |vi| {
+                        sh.subset_from_vars |= var_bit(vi);
+                    }
+                }
+            },
+            else => {},
+        };
+    }
+}
+
+fn fcn_def_hint(
+    ctx: Context,
+    hint: *Hint,
+    t: Term,
+    ctor: @FieldType(ast.Expr, "fcn_def"),
+    binds: []const VarElemBind,
+) Error!void {
+    assert(hint.domain == null);
+    assert(ctor.body != none);
+    if (ctor.rec_name != none or ctor.bounds.len != 1) return;
+    const b = ctx.store.bounds.items[ctor.bounds.start];
+    if (b.set_node == none) return;
+    const set = (try ctx.constant(t.with(b.set_node))) orelse return;
+    const keys = ctx.elements(set, max_items) catch |err| switch (err) {
+        error.Bail => return,
+        error.OutOfMemory => return err,
+    };
+    if (keys.len == 0) return;
+    const sh = ensure_fcn_hint(ctx, hint, keys) catch |err| switch (err) {
+        error.Bail => return,
+        error.OutOfMemory => return err,
+    };
+    for (keys) |key| {
+        const body = ctx.bind_element(t.with(ctor.body), b, key) catch |err| switch (err) {
+            error.Bail => continue,
+            error.OutOfMemory => return err,
+        };
+        try scalar_term_hint(ctx, sh, body, binds);
+    }
+}
+
+fn record_ctor_hint(
+    ctx: Context,
+    hint: *Hint,
+    t: Term,
+    r: ast.RangeSlice,
+    binds: []const VarElemBind,
+) Error!void {
+    assert(hint.domain == null);
+    assert(r.start <= ctx.store.field_nodes.items.len);
+    const fns = ast.AstStore.get_slice(ast.FieldNode, &ctx.store.field_nodes, r);
+    if (fns.len == 0 or fns.len > max_items) return;
+    var order: [max_items]u32 = undefined;
+    for (fns, 0..) |fd, k| {
+        var j = k;
+        while (j > 0 and fns[order[j - 1]].name > fd.name) : (j -= 1) order[j] = order[j - 1];
+        order[j] = @intCast(k);
+    }
+    var names: [max_items]ast.StrId = undefined;
+    for (0..fns.len) |i| names[i] = fns[order[i]].name;
+    const elems = ensure_rec_hint(ctx, hint, names[0..fns.len]) catch |err| switch (err) {
+        error.Bail => return,
+        error.OutOfMemory => return err,
+    };
+    for (0..fns.len) |i| {
+        try scalar_term_hint(ctx, &elems[i], t.with(fns[order[i]].node), binds);
+    }
+}
+
+fn except_hint(
+    ctx: Context,
+    hint: *Hint,
+    t: Term,
+    ex: @FieldType(ast.Expr, "except"),
+    binds: []const VarElemBind,
+) Error!void {
+    assert(hint.domain == null);
+    assert(ex.base != none);
+    const updates = ast.AstStore.get_slice(ast.ExceptUpdate, &ctx.store.except_updates, ex.updates);
+    for (updates) |u| {
+        if (u.path.len != 1) continue;
+        const path = ctx.store.except_paths.items[u.path.start];
+        if (path.is_field) {
+            const names = hint.rec_names orelse continue;
+            const elems = hint.rec_elems.?;
+            for (names, 0..) |nm, i| {
+                if (nm == path.field_name) {
+                    try scalar_term_hint(ctx, &elems[i], t.with(u.value), binds);
+                    break;
+                }
+            }
+        } else if (hint.fcn_elem) |sh| {
+            try scalar_term_hint(ctx, sh, t.with(u.value), binds);
+        }
+    }
+}
+
+fn assignment_hint(
+    ctx: Context,
+    hint: *Hint,
+    rhs: Term,
+    binds: []const VarElemBind,
+) Error!void {
     if (hint.domain != null) return;
     assert(rhs.node < ctx.store.nodes.items.len);
     assert(rhs.env < ctx.env.cells.items.len);
@@ -531,9 +910,16 @@ fn assignment_hint(ctx: Context, hint: *Hint, rhs: Term) Error!void {
             continue;
         }
         const n = ctx.expr(t);
-        if (n == .if_expr) {
-            try work.append(ctx.gpa, t.with(n.if_expr.else_br));
-            try work.append(ctx.gpa, t.with(n.if_expr.then_br));
+        switch (n) {
+            .if_expr => |b| {
+                try work.append(ctx.gpa, t.with(b.else_br));
+                try work.append(ctx.gpa, t.with(b.then_br));
+            },
+            .fcn_def => |c| try fcn_def_hint(ctx, hint, t, c, binds),
+            .record => |r| try record_ctor_hint(ctx, hint, t, r, binds),
+            .except => |ex| try except_hint(ctx, hint, t, ex, binds),
+            .op => try scalar_term_hint(ctx, &hint.scalar, t, binds),
+            else => {},
         }
     }
     assert(visits > 0);
@@ -541,19 +927,29 @@ fn assignment_hint(ctx: Context, hint: *Hint, rhs: Term) Error!void {
 
 fn builtin_call(ctx: Context, t: Term) ?stdlib.Fn {
     const n = ctx.expr(t);
-    if (n != .apply or n.apply.module_alias != none) return null;
-    const name = n.apply.op_name;
-    if (ctx.lookup(t, name) != null) return null;
-    const sc = ctx.env.scopes.items[ctx.env.cells.items[t.env].scope];
-    if (ctx.env.mod_syms.items[sc.module].get(name)) |sym| {
-        if (sym.kind != .builtin) return null;
-        assert(sym.id < stdlib.table.len);
-        return stdlib.table[sym.id].info.id;
+    if (n != .apply) return null;
+    assert(n.apply.op_name < ctx.env.strings.count());
+    const r = ctx.env.resolve_ref(
+        n.apply.op_name,
+        n.apply.module_alias,
+        t.env,
+        ctx.args(n.apply.args),
+    ) catch return null;
+    if (r.skip != 0) return null;
+    if (r.kind == .builtin) {
+        assert(r.builtin < stdlib.table.len);
+        return stdlib.table[r.builtin].info.id;
     }
-    const info = stdlib.find(ctx.env.strings.get(name)) orelse return null;
-    if (info.arity != n.apply.args.len) return null;
-    assert(name < ctx.env.strings.count());
-    return info.id;
+    if (r.kind == .sym and r.sym.kind == .def) {
+        if (ctx.env.def_over.get(r.sym.id)) |ov| {
+            if (ov.builtin != none) return stdlib.table[ov.builtin].info.id;
+        }
+    } else if (r.kind == .sym and r.sym.kind == .constant) {
+        if (ctx.env.const_vals.get(r.name)) |ov| {
+            if (ov.builtin != none) return stdlib.table[ov.builtin].info.id;
+        }
+    }
+    return null;
 }
 
 fn length_hint(ctx: Context, hints: []Hint, lhs: Term, rhs: Term, kind: ast.OpKind) Error!void {
@@ -570,17 +966,53 @@ fn length_hint(ctx: Context, hints: []Hint, lhs: Term, rhs: Term, kind: ast.OpKi
     assert(hints[index].length.? >= v.i);
 }
 
+const InferItem = struct { term: Term, bind_len: u32 };
+
+fn infer_pred_quant(
+    ctx: Context,
+    t: Term,
+    q: @FieldType(ast.Expr, "quant"),
+    bind_len: u32,
+    work: *std.ArrayList(InferItem),
+    binds: *std.ArrayList(VarElemBind),
+) Error!void {
+    assert(q.body != none);
+    assert(bind_len <= binds.items.len);
+    const terms = bound_terms(ctx, t.with(q.body), q.bounds) catch |err| switch (err) {
+        error.Bail => null,
+        error.OutOfMemory => return err,
+    };
+    if (terms) |xs| {
+        var i = xs.len;
+        while (i > 0) {
+            i -= 1;
+            try work.append(ctx.gpa, .{ .term = xs[i], .bind_len = bind_len });
+        }
+        return;
+    }
+    const b = ctx.store.bounds.items[q.bounds.start];
+    if (q.bounds.len != 1 or b.is_tuple or b.set_node == none) return;
+    const set_t = try ctx.expand(t.with(b.set_node));
+    const vi = ctx.variable(set_t) orelse return;
+    const names = ast.AstStore.get_slice(ast.StrId, &ctx.store.str_ids, b.names);
+    for (names) |nm| try binds.append(ctx.gpa, .{ .name = nm, .var_idx = vi });
+    try work.append(ctx.gpa, .{ .term = t.with(q.body), .bind_len = @intCast(binds.items.len) });
+}
+
 fn infer_pred(ctx: Context, hints: []Hint, root: Term, is_action: bool) Error!void {
     assert(hints.len == ctx.env.var_count());
     assert(root.node < ctx.store.nodes.items.len);
-    var work: std.ArrayList(Term) = .empty;
+    var work: std.ArrayList(InferItem) = .empty;
     defer work.deinit(ctx.gpa);
-    try work.append(ctx.gpa, root);
+    var binds: std.ArrayList(VarElemBind) = .empty;
+    defer binds.deinit(ctx.gpa);
+    try work.append(ctx.gpa, .{ .term = root, .bind_len = 0 });
     var visits: u32 = 0;
-    while (work.pop()) |term| {
+    while (work.pop()) |item| {
         visits += 1;
         if (visits > max_work) return error.Bail;
-        const t = try ctx.expand(term);
+        binds.shrinkRetainingCapacity(item.bind_len);
+        const t = try ctx.expand(item.term);
         const n = ctx.expr(t);
         if (n == .op) switch (n.op.kind) {
             .and_op, .conj_list, .or_op, .disj_list => {
@@ -588,33 +1020,61 @@ fn infer_pred(ctx: Context, hints: []Hint, root: Term, is_action: bool) Error!vo
                 var i = args.len;
                 while (i > 0) {
                     i -= 1;
-                    try work.append(ctx.gpa, t.with(args[i]));
+                    try work.append(ctx.gpa, .{
+                        .term = t.with(args[i]),
+                        .bind_len = item.bind_len,
+                    });
                 }
                 continue;
             },
             else => {},
         };
         if (n == .if_expr) {
-            try work.append(ctx.gpa, t.with(n.if_expr.else_br));
-            try work.append(ctx.gpa, t.with(n.if_expr.then_br));
+            try work.append(ctx.gpa, .{
+                .term = t.with(n.if_expr.else_br),
+                .bind_len = item.bind_len,
+            });
+            try work.append(ctx.gpa, .{
+                .term = t.with(n.if_expr.then_br),
+                .bind_len = item.bind_len,
+            });
             continue;
         }
         if (n == .quant) {
-            const q = n.quant;
-            const terms = bound_terms(ctx, t.with(q.body), q.bounds) catch |err| switch (err) {
-                error.Bail => continue,
-                error.OutOfMemory => return err,
-            };
-            var i = terms.len;
-            while (i > 0) {
-                i -= 1;
-                try work.append(ctx.gpa, terms[i]);
-            }
+            try infer_pred_quant(ctx, t, n.quant, item.bind_len, &work, &binds);
             continue;
         }
-        try collect_hint(ctx, hints, t, is_action);
+        try collect_hint(ctx, hints, t, is_action, binds.items);
     }
     assert(visits > 0);
+}
+
+fn propagate_subsets(ctx: Context, hints: []Hint) Error!void {
+    assert(hints.len == ctx.env.var_count());
+    assert(hints.len <= 64);
+    for (0..hints.len) |_| {
+        var changed = false;
+        for (hints) |*dst| {
+            var mask = dst.scalar.subset_from_vars;
+            while (mask != 0) {
+                const src_i: u6 = @intCast(@ctz(mask));
+                mask &= mask - 1;
+                const elems: []const Id = if (hints[src_i].domain) |d|
+                    (if (d == .subset) d.subset else continue)
+                else
+                    hints[src_i].scalar.subset_elems.items;
+                for (elems) |id| {
+                    const before = dst.scalar.subset_elems.items.len;
+                    add_subset_elem(ctx, &dst.scalar, id) catch |err| switch (err) {
+                        error.Bail => break,
+                        error.OutOfMemory => return err,
+                    };
+                    if (dst.scalar.subset_elems.items.len != before) changed = true;
+                }
+            }
+        }
+        if (!changed) break;
+    }
 }
 
 fn infer_layout(ctx: Context) Error!StateLayout {
@@ -624,17 +1084,16 @@ fn infer_layout(ctx: Context) Error!StateLayout {
     var hints: [64]Hint = @splat(.{});
     const env = ctx.env;
     if (env.strings.lookup("TypeOK")) |name| {
-        if (env.mod_syms.items[env.root_module].get(name)) |sym| {
-            if (sym.kind == .def and sym.scope == none) {
-                const def = ctx.store.defs.items[sym.id];
-                if (def.params.len == 0 and def.body != none and def.inst_id == none) {
-                    try infer_pred(ctx, hints[0..num], .{
-                        .node = def.body,
-                        .env = env.root_env(),
-                    }, false);
-                }
+        const r = env.resolve_ref(name, none, env.root_env(), &.{}) catch null;
+        if (r) |res| if (res.kind == .sym and res.sym.kind == .def) {
+            const def = ctx.store.defs.items[res.sym.id];
+            if (def.params.len == 0 and def.body != none and def.inst_id == none) {
+                try infer_pred(ctx, hints[0..num], .{
+                    .node = def.body,
+                    .env = env.scopes.items[res.scope].root,
+                }, false);
             }
-        }
+        };
     }
     inline for (.{ env.invariants.items, env.constraints.items, env.init_preds.items }) |preds| {
         for (preds) |p| {
@@ -644,15 +1103,29 @@ fn infer_layout(ctx: Context) Error!StateLayout {
     for (env.actions.items) |a| {
         try infer_pred(ctx, hints[0..num], .{ .node = a.node, .env = a.env }, true);
     }
+    try propagate_subsets(ctx, hints[0..num]);
     const vars = try ctx.gpa.alloc(Variable, num);
     var offset: u32 = 0;
     for (vars, hints[0..num], 0..) |*v, hint, i| {
-        const d = try hint.finish();
+        var d = try hint.finish(ctx.gpa);
         const slot: u6 = @intCast(i);
         const width: u32 = switch (d) {
             .function => |f| @as(u32, f.elem.field(0, slot).width) * @as(u32, @intCast(f.keys.len)),
             .sequence => |s| @as(u32, s.elem.field(0, slot).width) * s.capacity +
                 @as(u32, 16 - @clz(s.capacity)),
+            .record => |fields| rec_w: {
+                const mut = @constCast(fields);
+                var w: u32 = 0;
+                for (mut) |*f| {
+                    const fw = f.scalar.field(0, slot).width;
+                    if (offset + w + fw >= 512) return error.Bail;
+                    f.offset = @intCast(offset + w);
+                    f.width = fw;
+                    w += fw;
+                }
+                d = .{ .record = mut };
+                break :rec_w w;
+            },
             else => (try Scalar.from(d)).field(0, slot).width,
         };
         if (offset + width >= 512) return error.Bail;
@@ -799,11 +1272,25 @@ noinline fn Compiler(comptime Word: type) type {
         const Ops = ir.PackedOps(Word);
         const Rule = ir.BitRule(Word);
 
+        const DynQuant = struct {
+            set_t: Term,
+            scalar: Scalar,
+            bound: ast.Bound,
+            body_t: Term,
+            index: u32,
+            is_forall: bool,
+            exits: *std.ArrayList(u32),
+        };
+
         const ExprTask = union(enum) {
             expression: struct { term: Term, want: Scalar },
             emit: Op,
             junction: Junction,
             junction_guard: Junction,
+            dyn_quant: DynQuant,
+            dyn_quant_test: DynQuant,
+            dyn_quant_after: struct { next: DynQuant, skip: u32 },
+            box_after_a: Term,
             patch: u32,
             after_if: struct { yes: Term, no: Term, want: Scalar },
             after_yes: struct { no: Term, want: Scalar, guard: u32 },
@@ -844,7 +1331,10 @@ noinline fn Compiler(comptime Word: type) type {
         assigned: u64 = 0,
         writes: u64 = 0,
         initial: bool = false,
+        action_pred: bool = false,
         at_type: ?Scalar = null,
+        sym_ops: std.ArrayList(ir.SymOp) = .empty,
+        sym_maps: std.ArrayList(u16) = .empty,
         work: std.ArrayList(ExprTask) = .empty,
         expr_steps: u32 = 0,
         goals: std.ArrayList(Goal) = .empty,
@@ -886,6 +1376,11 @@ noinline fn Compiler(comptime Word: type) type {
                             .capacity = s.capacity,
                         });
                         try self.state_sequences.append(self.ctx.gpa, v.layout);
+                    },
+                    .record => |fields| {
+                        for (fields) |f| {
+                            try self.fields.append(self.ctx.gpa, f.scalar.field(f.offset, slot));
+                        }
                     },
                     else => {
                         const field = (try Scalar.from(v.domain)).field(v.offset, slot);
@@ -1006,7 +1501,53 @@ noinline fn Compiler(comptime Word: type) type {
                     try self.push_task(.{ .patch = end });
                     try self.push_expr(b.no, b.want);
                 },
+                .box_after_a => |v_term| {
+                    const hit = try self.jump(.{ .jump_if_true = 0 });
+                    try self.expr_unchanged(v_term);
+                    const done = try self.jump(.{ .jump = 0 });
+                    self.patch(hit);
+                    try self.emit(.{ .push = 1 });
+                    self.patch(done);
+                },
+                .dyn_quant => |dq| try self.dyn_quant_step(dq),
+                .dyn_quant_test => |dq| {
+                    try self.emit(.{ .push = var_bit(@intCast(dq.index)) });
+                    try self.emit(.set_inter);
+                    try self.emit(.{ .push = 0 });
+                    try self.emit(.eq);
+                    const skip = try self.jump(.{ .jump_if_true = 0 });
+                    var next = dq;
+                    next.index += 1;
+                    const elem_id = dq.scalar.subset[dq.index];
+                    const body = try self.ctx.bind_element(dq.body_t, dq.bound, elem_id);
+                    try self.push_task(.{ .dyn_quant_after = .{ .next = next, .skip = skip } });
+                    try self.push_expr(body, .boolean);
+                },
+                .dyn_quant_after => |dqa| {
+                    const exit_j = if (dqa.next.is_forall)
+                        try self.jump(.{ .jump_if_false = 0 })
+                    else
+                        try self.jump(.{ .jump_if_true = 0 });
+                    try dqa.next.exits.append(self.ctx.gpa, exit_j);
+                    self.patch(dqa.skip);
+                    try self.push_task(.{ .dyn_quant = dqa.next });
+                },
             }
+        }
+
+        fn dyn_quant_step(self: *Self, dq: DynQuant) Error!void {
+            assert(dq.scalar == .subset);
+            assert(dq.index <= dq.scalar.subset.len);
+            if (dq.index < dq.scalar.subset.len) {
+                try self.push_task(.{ .dyn_quant_test = dq });
+                return self.push_expr(dq.set_t, dq.scalar);
+            }
+            try self.emit(.{ .push = @intFromBool(dq.is_forall) });
+            if (dq.exits.items.len == 0) return;
+            const done = try self.jump(.{ .jump = 0 });
+            for (dq.exits.items) |at| self.patch(at);
+            try self.emit(.{ .push = @intFromBool(!dq.is_forall) });
+            self.patch(done);
         }
 
         fn junction_step(self: *Self, j: Junction) Error!void {
@@ -1064,7 +1605,9 @@ noinline fn Compiler(comptime Word: type) type {
             assert(self.reads & ~self.layout.required() == 0);
             assert(read.index < self.layout.variables.len);
             const bit = var_bit(read.index);
-            if (read.source == .next and self.assigned & bit == 0) return error.Bail;
+            if (read.source == .next and !self.action_pred and self.assigned & bit == 0) {
+                return error.Bail;
+            }
             self.reads |= bit;
             assert(self.reads & bit != 0);
         }
@@ -1100,14 +1643,153 @@ noinline fn Compiler(comptime Word: type) type {
                 .op => |o| try self.expr_op(t, o.kind, ctx.args(o.args), want),
                 .apply => try self.expr_call(t, want),
                 .fcn_apply => |a| try self.expr_index(t, a, want),
+                .field_access => |fa| try self.expr_field_access(t, fa, want),
                 .if_expr => |b| try self.expr_if(t, b, want),
                 .quant => |q| {
                     if (want != .boolean) return error.Bail;
-                    const terms = try bound_terms(ctx, t.with(q.body), q.bounds);
+                    const terms = bound_terms(ctx, t.with(q.body), q.bounds) catch |err|
+                        switch (err) {
+                            error.Bail => return self.expr_dynamic_quant(t, q),
+                            error.OutOfMemory => return err,
+                        };
                     try self.junction(terms, q.is_forall);
                 },
                 else => return error.Bail,
             }
+        }
+
+        fn expr_dynamic_quant(
+            self: *Self,
+            t: Term,
+            q: @FieldType(ast.Expr, "quant"),
+        ) Error!void {
+            const ctx = self.ctx;
+            assert(q.body != none);
+            if (q.bounds.len != 1) return error.Bail;
+            const b = ctx.store.bounds.items[q.bounds.start];
+            const names = ast.AstStore.get_slice(ast.StrId, &ctx.store.str_ids, b.names);
+            if (b.is_tuple or names.len != 1 or b.set_node == none) return error.Bail;
+            const set_t = t.with(b.set_node);
+            const s = (try self.shape(set_t)) orelse return error.Bail;
+            if (s != .subset) return error.Bail;
+            assert(s.subset.len <= 64);
+            const exits = try ctx.gpa.create(std.ArrayList(u32));
+            exits.* = .empty;
+            try self.push_task(.{ .dyn_quant = .{
+                .set_t = set_t,
+                .scalar = s,
+                .bound = b,
+                .body_t = t.with(q.body),
+                .index = 0,
+                .is_forall = q.is_forall,
+                .exits = exits,
+            } });
+        }
+
+        fn expr_field_access(
+            self: *Self,
+            t: Term,
+            fa: @FieldType(ast.Expr, "field_access"),
+            want: Scalar,
+        ) Error!void {
+            const read = (try self.read_ref(t.with(fa.rec))) orelse return error.Bail;
+            const v = self.layout.variables[read.index];
+            if (v.domain != .record) return error.Bail;
+            for (v.domain.record) |f| {
+                if (f.name == fa.field) {
+                    if (!try scalar_compatible(self.ctx, f.scalar, want)) return error.Bail;
+                    try self.note_read(read);
+                    const field = f.scalar.field(f.offset, read.index);
+                    return self.emit(.{ .read_field = .{ .field = field, .source = read.source } });
+                }
+            }
+            return error.Bail;
+        }
+
+        fn emit_var_unchanged_expr(self: *Self, index: u6) Error!void {
+            assert(index < self.layout.variables.len);
+            assert(self.action_pred);
+            const v = self.layout.variables[index];
+            var count: u32 = 0;
+            var exits: std.ArrayList(u32) = .empty;
+            defer exits.deinit(self.ctx.gpa);
+            switch (v.domain) {
+                .function => |f| {
+                    const spec = self.functions.items[v.layout];
+                    for (0..f.keys.len) |k| {
+                        const fld = entry_field(spec.first, @intCast(k));
+                        try self.emit(.{ .read_field = .{ .field = fld, .source = .current } });
+                        try self.emit(.{ .read_field = .{ .field = fld, .source = .next } });
+                        try self.emit(.eq);
+                        try exits.append(self.ctx.gpa, try self.jump(.{ .jump_if_false = 0 }));
+                        count += 1;
+                    }
+                },
+                .record => |fields| {
+                    for (fields) |f| {
+                        const fld = f.scalar.field(f.offset, index);
+                        try self.emit(.{ .read_field = .{ .field = fld, .source = .current } });
+                        try self.emit(.{ .read_field = .{ .field = fld, .source = .next } });
+                        try self.emit(.eq);
+                        try exits.append(self.ctx.gpa, try self.jump(.{ .jump_if_false = 0 }));
+                        count += 1;
+                    }
+                },
+                .sequence => |s| {
+                    const spec = self.sequences.items[v.layout];
+                    try self.emit(.{ .read_field = .{ .field = spec.len, .source = .current } });
+                    try self.emit(.{ .read_field = .{ .field = spec.len, .source = .next } });
+                    try self.emit(.eq);
+                    try exits.append(self.ctx.gpa, try self.jump(.{ .jump_if_false = 0 }));
+                    count += 1;
+                    for (0..s.capacity) |k| {
+                        const fld = entry_field(spec.first, @intCast(k));
+                        try self.emit(.{ .read_field = .{ .field = fld, .source = .current } });
+                        try self.emit(.{ .read_field = .{ .field = fld, .source = .next } });
+                        try self.emit(.eq);
+                        try exits.append(self.ctx.gpa, try self.jump(.{ .jump_if_false = 0 }));
+                        count += 1;
+                    }
+                },
+                else => {
+                    const fld = (try Scalar.from(v.domain)).field(v.offset, index);
+                    try self.emit(.{ .read_field = .{ .field = fld, .source = .current } });
+                    try self.emit(.{ .read_field = .{ .field = fld, .source = .next } });
+                    return self.emit(.eq);
+                },
+            }
+            if (count == 0) return self.emit(.{ .push = 1 });
+            try self.emit(.{ .push = 1 });
+            const done = try self.jump(.{ .jump = 0 });
+            for (exits.items) |at| self.patch(at);
+            try self.emit(.{ .push = 0 });
+            self.patch(done);
+        }
+
+        fn expr_unchanged(self: *Self, target_t: Term) Error!void {
+            assert(self.action_pred);
+            const ctx = self.ctx;
+            const t = try ctx.expand(target_t);
+            const n = ctx.expr(t);
+            if (n == .op and n.op.kind == .tuple) {
+                const args = ctx.args(n.op.args);
+                if (args.len == 0) return self.emit(.{ .push = 1 });
+                var exits: std.ArrayList(u32) = .empty;
+                defer exits.deinit(ctx.gpa);
+                for (args) |id| {
+                    const idx = ctx.variable(try ctx.expand(t.with(id))) orelse return error.Bail;
+                    try self.emit_var_unchanged_expr(idx);
+                    try exits.append(ctx.gpa, try self.jump(.{ .jump_if_false = 0 }));
+                }
+                try self.emit(.{ .push = 1 });
+                const done = try self.jump(.{ .jump = 0 });
+                for (exits.items) |at| self.patch(at);
+                try self.emit(.{ .push = 0 });
+                self.patch(done);
+                return;
+            }
+            const idx = ctx.variable(t) orelse return error.Bail;
+            try self.emit_var_unchanged_expr(idx);
         }
 
         fn expr_if(
@@ -1170,6 +1852,7 @@ noinline fn Compiler(comptime Word: type) type {
                     return self.membership(t.with(args[0]), t.with(args[1]), kind);
                 },
                 .cup, .cap, .set_diff, .set_enum => return self.set_expr(t, kind, args, want),
+                .unchanged, .box_act => return self.expr_action_op(t, kind, args, want),
                 else => {},
             }
             const op: Op, const have: Scalar, const input: Scalar = switch (kind) {
@@ -1193,6 +1876,24 @@ noinline fn Compiler(comptime Word: type) type {
             try self.push_task(.{ .emit = op });
             if (!unary) try self.push_expr(t.with(args[1]), input);
             try self.push_expr(t.with(args[0]), input);
+        }
+
+        fn expr_action_op(
+            self: *Self,
+            t: Term,
+            kind: ast.OpKind,
+            args: []const ast.NodeId,
+            want: Scalar,
+        ) Error!void {
+            assert(kind == .unchanged or kind == .box_act);
+            if (!self.action_pred or want != .boolean) return error.Bail;
+            if (kind == .unchanged) {
+                if (args.len != 1) return error.Bail;
+                return self.expr_unchanged(t.with(args[0]));
+            }
+            if (args.len != 2) return error.Bail;
+            try self.push_task(.{ .box_after_a = t.with(args[1]) });
+            return self.push_expr(t.with(args[0]), .boolean);
         }
 
         fn shape(self: *Self, term: Term) Error!?Scalar {
@@ -1236,6 +1937,13 @@ noinline fn Compiler(comptime Word: type) type {
                         else => null,
                     };
                 },
+                .field_access => |fa| {
+                    const read = (try self.read_ref(t.with(fa.rec))) orelse return null;
+                    const v = self.layout.variables[read.index];
+                    if (v.domain != .record) return null;
+                    for (v.domain.record) |f| if (f.name == fa.field) return f.scalar;
+                    return null;
+                },
                 .apply => switch (builtin_call(self.ctx, t) orelse {
                     return if (self.sum_definition(t)) int_type else null;
                 }) {
@@ -1268,6 +1976,28 @@ noinline fn Compiler(comptime Word: type) type {
                     if (v.domain == .subset) return .{ .subset = v.domain.subset };
                 }
                 const n = ctx.expr(t);
+                if (n == .fcn_apply) {
+                    if (try self.read_ref(t.with(n.fcn_apply.fcn))) |read| {
+                        const v = self.layout.variables[read.index];
+                        if (v.domain == .function and v.domain.function.elem == .subset) {
+                            return v.domain.function.elem;
+                        }
+                    }
+                    continue;
+                }
+                if (n == .field_access) {
+                    if (try self.read_ref(t.with(n.field_access.rec))) |read| {
+                        const v = self.layout.variables[read.index];
+                        if (v.domain == .record) {
+                            for (v.domain.record) |f| {
+                                if (f.name == n.field_access.field and f.scalar == .subset) {
+                                    return f.scalar;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (n != .op) continue;
                 if (n.op.kind != .cap and n.op.kind != .cup and n.op.kind != .set_diff) continue;
                 for (ctx.args(n.op.args)) |child| try pending.append(ctx.gpa, t.with(child));
@@ -1449,7 +2179,14 @@ noinline fn Compiler(comptime Word: type) type {
                 }
                 return self.scalar_membership(lhs, set);
             }
-            if (kind == .subseteq) return error.Bail;
+            if (kind == .subseteq) {
+                const s = (try self.shape(rhs)) orelse (try self.shape(lhs)) orelse
+                    return error.Bail;
+                if (s != .subset) return error.Bail;
+                try self.push_task(.{ .emit = .set_subseteq });
+                try self.push_expr(rhs, s);
+                return self.push_expr(lhs, s);
+            }
             const s = (try self.shape(rhs)) orelse return error.Bail;
             if (s != .subset) return error.Bail;
             if (try self.ctx.constant(lhs)) |key| {
@@ -1509,6 +2246,16 @@ noinline fn Compiler(comptime Word: type) type {
                 .sequence => |seq| {
                     if (e.tag != .seq_set) return false;
                     return scalar_contains(ctx, try scalar_domain(ctx, e.a), seq.elem);
+                },
+                .record => |fields| {
+                    if (e.tag != .rec_set or e.n != fields.len) return false;
+                    const p = &ctx.env.pool;
+                    for (fields, 0..) |f, i| {
+                        if (p.kid(set, @intCast(i)) != f.name) return false;
+                        const dom = try scalar_domain(ctx, p.kid(set, @intCast(e.n + i)));
+                        if (!try scalar_contains(ctx, dom, f.scalar)) return false;
+                    }
+                    return true;
                 },
                 else => {
                     const dom = scalar_domain(ctx, set) catch |err| switch (err) {
@@ -2337,6 +3084,7 @@ noinline fn Compiler(comptime Word: type) type {
 
         const Goal = union(enum) {
             term: Term,
+            neg_guard: Term,
             assign: struct { index: u6, rhs: Term },
             end_loop: u32,
             disjunction: Disjunction,
@@ -2359,8 +3107,12 @@ noinline fn Compiler(comptime Word: type) type {
             exits: *std.ArrayList(u32),
         };
 
-        const Branch = struct { term: Term, selection: ?Selection = null };
-        const Selection = struct { index: u6, element: u6 };
+        const BranchTerm = struct { term: Term, negate: bool = false };
+        const Selection = struct { set_t: Term, scalar: Scalar, element: u6 };
+        const Branch = struct {
+            terms: []const BranchTerm,
+            selections: []const Selection = &.{},
+        };
 
         fn goal_push(self: *Self, goal: Goal) Error!void {
             if (self.goals.items.len >= max_work) return error.Bail;
@@ -2369,13 +3121,17 @@ noinline fn Compiler(comptime Word: type) type {
             assert(self.goals.items.len <= max_work);
         }
 
-        fn action_body(self: *Self, roots: []const Term) Error!void {
+        fn action_body_terms(self: *Self, roots: []const BranchTerm) Error!void {
             assert(self.goals.items.len == 0);
             assert(self.loops == 0);
             var i = roots.len;
             while (i > 0) {
                 i -= 1;
-                try self.goal_push(.{ .term = roots[i] });
+                const g: Goal = if (roots[i].negate)
+                    .{ .neg_guard = roots[i].term }
+                else
+                    .{ .term = roots[i].term };
+                try self.goal_push(g);
             }
             var steps: u32 = 0;
             while (self.goals.pop()) |goal| {
@@ -2392,10 +3148,23 @@ noinline fn Compiler(comptime Word: type) type {
             if (self.choices == 0) try self.emit(.emit_state);
         }
 
+        fn action_body(self: *Self, roots: []const Term) Error!void {
+            assert(self.goals.items.len == 0);
+            assert(self.loops == 0);
+            const items = try self.ctx.gpa.alloc(BranchTerm, roots.len);
+            for (items, roots) |*o, r| o.* = .{ .term = r };
+            return self.action_body_terms(items);
+        }
+
         fn goal_step(self: *Self, goal: Goal) Error!void {
             assert(self.assigned & ~self.layout.required() == 0);
             switch (goal) {
                 .term => |t| try self.compile_goal(t),
+                .neg_guard => |t| {
+                    try self.compile_expr(t, .boolean);
+                    try self.emit(.bool_not);
+                    try self.emit(.guard_bail_if_false);
+                },
                 .assign => |a| try self.assignment(a.index, a.rhs),
                 .after_then => |b| {
                     const end = try self.jump(.{ .jump = 0 });
@@ -2631,12 +3400,15 @@ noinline fn Compiler(comptime Word: type) type {
             const v = self.layout.variables[index];
             const t = try self.ctx.expand(rhs);
             const n = self.ctx.expr(t);
-            if (n == .if_expr and (v.domain == .sequence or v.domain == .function)) {
+            if (n == .if_expr and
+                (v.domain == .sequence or v.domain == .function or v.domain == .record))
+            {
                 return self.goal_if(t, n.if_expr, index);
             }
             switch (v.domain) {
                 .function => try self.function_assignment(index, t),
                 .sequence => try self.sequence_assignment(index, t),
+                .record => try self.record_assignment(index, t),
                 else => {
                     const scalar = try Scalar.from(v.domain);
                     try self.compile_expr(t, scalar);
@@ -2644,6 +3416,107 @@ noinline fn Compiler(comptime Word: type) type {
                 },
             }
             try self.mark_write(index);
+        }
+
+        fn record_assignment(self: *Self, index: u6, t: Term) Error!void {
+            const ctx = self.ctx;
+            const v = self.layout.variables[index];
+            assert(v.domain == .record);
+            const fields = v.domain.record;
+            const e = ctx.expr(t);
+            if (e == .record) {
+                const fns = ast.AstStore.get_slice(ast.FieldNode, &ctx.store.field_nodes, e.record);
+                if (fns.len != fields.len) return error.Bail;
+                for (fields) |rf| {
+                    var found: ?ast.NodeId = null;
+                    for (fns) |fd| if (fd.name == rf.name) {
+                        found = fd.node;
+                        break;
+                    };
+                    const node_id = found orelse return error.Bail;
+                    try self.compile_expr(t.with(node_id), rf.scalar);
+                    try self.emit(.{ .assign_field = rf.scalar.field(rf.offset, index) });
+                }
+                return;
+            }
+            if (e == .except) {
+                const base = (try self.read_ref(t.with(e.except.base))) orelse return error.Bail;
+                try self.copy_record(index, base);
+                const updates = ast.AstStore.get_slice(
+                    ast.ExceptUpdate,
+                    &ctx.store.except_updates,
+                    e.except.updates,
+                );
+                for (updates) |u| try self.record_except_update(index, t, u);
+                return;
+            }
+            if (try self.read_ref(t)) |read| return self.copy_record(index, read);
+            const id = (try ctx.constant(t)) orelse return error.Bail;
+            const ent = ctx.env.pool.get(id);
+            if (ent.tag != .record or ent.n != fields.len) return error.Bail;
+            for (fields, 0..) |rf, k| {
+                if (ctx.env.pool.kid(id, @intCast(k)) != rf.name) return error.Bail;
+                const val = ctx.env.pool.kid(id, @intCast(ent.n + k));
+                try self.assign_const(
+                    rf.scalar.field(rf.offset, index),
+                    try scalar_code(ctx, rf.scalar, val),
+                );
+            }
+        }
+
+        fn copy_record(self: *Self, index: u6, read: VarRead) Error!void {
+            const v = self.layout.variables[index];
+            const src = self.layout.variables[read.index];
+            if (src.domain != .record or src.domain.record.len != v.domain.record.len) {
+                return error.Bail;
+            }
+            for (src.domain.record, v.domain.record) |sf, df| {
+                if (sf.name != df.name or !try scalar_compatible(self.ctx, sf.scalar, df.scalar)) {
+                    return error.Bail;
+                }
+            }
+            try self.note_read(read);
+            if (read.source == .current and read.index == index) {
+                return self.emit(.{ .unchanged = self.var_mask(v) });
+            }
+            for (src.domain.record, v.domain.record) |sf, df| {
+                try self.emit(.{ .read_field = .{
+                    .field = sf.scalar.field(sf.offset, read.index),
+                    .source = read.source,
+                } });
+                try self.emit(.{ .assign_field = df.scalar.field(df.offset, index) });
+            }
+        }
+
+        fn record_except_update(
+            self: *Self,
+            index: u6,
+            t: Term,
+            update: ast.ExceptUpdate,
+        ) Error!void {
+            if (update.path.len != 1) return error.Bail;
+            const ctx = self.ctx;
+            const path = ctx.store.except_paths.items[update.path.start];
+            if (!path.is_field) return error.Bail;
+            const v = self.layout.variables[index];
+            assert(v.domain == .record);
+            for (v.domain.record) |rf| {
+                if (rf.name != path.field_name) continue;
+                const field = rf.scalar.field(rf.offset, index);
+                assert(self.at_type == null);
+                self.at_type = rf.scalar;
+                defer self.at_type = null;
+                if (try ctx.constant(t.with(update.value))) |val| {
+                    try self.emit(.{ .push = try scalar_code(ctx, rf.scalar, val) });
+                } else {
+                    if (field.width == 0) try self.emit(.{ .mark_assigned = index });
+                    try self.emit(.{ .read_field = .{ .field = field, .source = .next } });
+                    try self.emit(.save_at);
+                    try self.compile_expr(t.with(update.value), rf.scalar);
+                }
+                return self.emit(.{ .patch_field = field });
+            }
+            return error.Bail;
         }
 
         fn assign_const(self: *Self, f: ir.Field, x: u64) Error!void {
@@ -2898,6 +3771,14 @@ noinline fn Compiler(comptime Word: type) type {
                 for (0..spec.count) |i| {
                     try self.open_choice(codes, entry_field(spec.first, @intCast(i)));
                 }
+            } else if (v.domain == .record) {
+                if (e.tag != .rec_set or e.n != v.domain.record.len) return error.Bail;
+                for (v.domain.record, 0..) |rf, i| {
+                    if (ctx.env.pool.kid(set, @intCast(i)) != rf.name) return error.Bail;
+                    const dom_id = ctx.env.pool.kid(set, @intCast(e.n + i));
+                    const codes = try self.choice_codes(rf.scalar, dom_id);
+                    try self.open_choice(codes, rf.scalar.field(rf.offset, index));
+                }
             } else {
                 const s = try Scalar.from(v.domain);
                 try self.open_choice(try self.choice_codes(s, set), s.field(v.offset, index));
@@ -3021,12 +3902,10 @@ noinline fn Compiler(comptime Word: type) type {
         fn add_branch(self: *Self, branch: Branch, action_id: u32) Error!u64 {
             assert(action_id < self.ctx.env.actions.items.len);
             self.begin_tape();
-            if (branch.selection) |sel| {
-                const v = self.layout.variables[sel.index];
-                assert(v.domain == .subset);
-                const scalar = try Scalar.from(v.domain);
-                assert(sel.element < scalar.subset.len);
-                try self.scalar_read(.{ .index = sel.index, .source = .current }, scalar);
+            for (branch.selections) |sel| {
+                assert(sel.scalar == .subset);
+                assert(sel.element < sel.scalar.subset.len);
+                try self.compile_expr(sel.set_t, sel.scalar);
                 try self.emit(.{ .push = var_bit(sel.element) });
                 try self.emit(.set_inter);
                 try self.emit(.{ .push = 0 });
@@ -3034,7 +3913,7 @@ noinline fn Compiler(comptime Word: type) type {
                 try self.emit(.bool_not);
                 try self.emit(.guard_bail_if_false);
             }
-            try self.action_body(&.{branch.term});
+            try self.action_body_terms(branch.terms);
             assert(self.assigned == self.layout.required());
             if (try self.fold_rule(action_id)) {
                 self.ops.shrinkRetainingCapacity(self.tape);
@@ -3124,49 +4003,262 @@ noinline fn Compiler(comptime Word: type) type {
             return .{ .start = start, .len = count };
         }
 
+        const max_branches = 4096;
+
+        fn has_nondet(ctx: Context, root: Term) Error!bool {
+            assert(root.node < ctx.store.nodes.items.len);
+            assert(root.env < ctx.env.cells.items.len);
+            var work: std.ArrayList(Term) = .empty;
+            defer work.deinit(ctx.gpa);
+            try work.append(ctx.gpa, root);
+            var steps: u32 = 0;
+            while (work.pop()) |term| {
+                steps += 1;
+                if (steps > 1024) return true;
+                const t = try ctx.expand(term);
+                const n = ctx.expr(t);
+                switch (n) {
+                    .op => |o| switch (o.kind) {
+                        .or_op, .disj_list => return true,
+                        .and_op, .conj_list => {
+                            for (ctx.args(o.args)) |a| try work.append(ctx.gpa, t.with(a));
+                        },
+                        .in_set, .subseteq => {
+                            const xs = ctx.args(o.args);
+                            if (xs.len == 2 and try ctx.target(t.with(xs[0]), false) != null) {
+                                return true;
+                            }
+                        },
+                        else => {},
+                    },
+                    .quant => |q| if (!q.is_forall) return true,
+                    .if_expr => |b| {
+                        try work.append(ctx.gpa, t.with(b.else_br));
+                        try work.append(ctx.gpa, t.with(b.then_br));
+                    },
+                    else => {},
+                }
+            }
+            return false;
+        }
+
+        fn replace_branch_terms(
+            gpa: Allocator,
+            src: []const BranchTerm,
+            idx: usize,
+            rep: []const BranchTerm,
+        ) Allocator.Error![]const BranchTerm {
+            assert(idx < src.len);
+            const out = try gpa.alloc(BranchTerm, src.len - 1 + rep.len);
+            @memcpy(out[0..idx], src[0..idx]);
+            @memcpy(out[idx..][0..rep.len], rep);
+            @memcpy(out[idx + rep.len ..], src[idx + 1 ..]);
+            assert(out.len == src.len - 1 + rep.len);
+            return out;
+        }
+
+        fn append_selections(
+            gpa: Allocator,
+            src: []const Selection,
+            extra: []const Selection,
+        ) Allocator.Error![]const Selection {
+            assert(src.len + extra.len <= 16);
+            const out = try gpa.alloc(Selection, src.len + extra.len);
+            @memcpy(out[0..src.len], src);
+            @memcpy(out[src.len..], extra);
+            assert(out.len == src.len + extra.len);
+            return out;
+        }
+
         fn action_branches(self: *Self, root: Term, action_id: u32) Error!u64 {
             assert(action_id < self.ctx.env.actions.items.len);
             assert(root.node != none);
             const ctx = self.ctx;
             var work: std.ArrayList(Branch) = .empty;
             defer work.deinit(ctx.gpa);
-            try work.append(ctx.gpa, .{ .term = root });
+            const init_terms = try ctx.gpa.alloc(BranchTerm, 1);
+            init_terms[0] = .{ .term = root };
+            try work.append(ctx.gpa, .{ .terms = init_terms });
             var writes: u64 = 0;
             var visits: u32 = 0;
+            var emitted: u32 = 0;
             while (work.pop()) |branch| {
                 visits += 1;
                 if (visits > max_work) return error.Bail;
-                const t = try ctx.expand(branch.term);
-                const n = ctx.expr(t);
-                if (n == .op and (n.op.kind == .or_op or n.op.kind == .disj_list)) {
-                    const args = ctx.args(n.op.args);
-                    var i = args.len;
-                    while (i > 0) {
-                        i -= 1;
-                        try work.append(ctx.gpa, .{
-                            .term = t.with(args[i]),
-                            .selection = branch.selection,
-                        });
-                    }
-                    continue;
-                }
-                if (n == .quant and !n.quant.is_forall) {
-                    try self.action_exists(t, n.quant, branch.selection, &work);
-                    continue;
-                }
-                const leaf: Branch = .{ .term = t, .selection = branch.selection };
-                writes |= try self.add_branch(leaf, action_id);
+                if (try self.split_branch(branch, &work)) continue;
+                emitted += 1;
+                if (emitted > max_branches) return error.Bail;
+                writes |= try self.add_branch(branch, action_id);
             }
             assert(visits > 0);
             assert(writes & ~self.layout.required() == 0);
             return writes;
         }
 
+        fn term_assigned_mask(self: *Self, root: Term) Error!u64 {
+            const ctx = self.ctx;
+            assert(root.node < ctx.store.nodes.items.len);
+            const t = try ctx.expand(root);
+            const n = ctx.expr(t);
+            if (n == .op) switch (n.op.kind) {
+                .eq, .in_set, .subseteq => {
+                    const args = ctx.args(n.op.args);
+                    if (args.len == 2) {
+                        if (try ctx.target(t.with(args[0]), false)) |i| return var_bit(i);
+                    }
+                },
+                .unchanged => {
+                    const args = ctx.args(n.op.args);
+                    if (args.len == 1) return self.unchanged_mask(t.with(args[0]));
+                },
+                else => {},
+            };
+            if (n == .if_expr) {
+                const yes = try self.term_assigned_flat(t.with(n.if_expr.then_br));
+                const no = try self.term_assigned_flat(t.with(n.if_expr.else_br));
+                return yes & no;
+            }
+            return 0;
+        }
+
+        fn term_assigned_flat(self: *Self, root: Term) Error!u64 {
+            const ctx = self.ctx;
+            assert(root.node < ctx.store.nodes.items.len);
+            var work: std.ArrayList(Term) = .empty;
+            defer work.deinit(ctx.gpa);
+            try work.append(ctx.gpa, root);
+            var mask: u64 = 0;
+            var steps: u32 = 0;
+            while (work.pop()) |term| {
+                steps += 1;
+                if (steps > 256) break;
+                const t = try ctx.expand(term);
+                const n = ctx.expr(t);
+                if (n != .op) continue;
+                const args = ctx.args(n.op.args);
+                switch (n.op.kind) {
+                    .and_op, .conj_list => for (args) |a| try work.append(ctx.gpa, t.with(a)),
+                    .eq, .in_set, .subseteq => if (args.len == 2) {
+                        if (try ctx.target(t.with(args[0]), false)) |i| mask |= var_bit(i);
+                    },
+                    .unchanged => if (args.len == 1) {
+                        mask |= try self.unchanged_mask(t.with(args[0]));
+                    },
+                    else => {},
+                }
+            }
+            return mask;
+        }
+
+        fn unchanged_mask(self: *Self, term: Term) Error!u64 {
+            const ctx = self.ctx;
+            assert(term.node < ctx.store.nodes.items.len);
+            const target = try ctx.expand(term);
+            const n = ctx.expr(target);
+            if (n == .op and n.op.kind == .tuple) {
+                var bits: u64 = 0;
+                for (ctx.args(n.op.args)) |id| {
+                    const idx = ctx.variable(try ctx.expand(target.with(id))) orelse return 0;
+                    bits |= var_bit(idx);
+                }
+                return bits;
+            }
+            const idx = ctx.variable(target) orelse return 0;
+            assert(idx < self.layout.variables.len);
+            return var_bit(idx);
+        }
+
+        fn split_branch(
+            self: *Self,
+            branch: Branch,
+            work: *std.ArrayList(Branch),
+        ) Error!bool {
+            const ctx = self.ctx;
+            assert(branch.terms.len > 0);
+            assert(branch.selections.len <= 16);
+            var assigned: u64 = 0;
+            const req = self.layout.required();
+            for (branch.terms, 0..) |bt, idx| {
+                if (bt.negate) continue;
+                const t = try ctx.expand(bt.term);
+                const n = ctx.expr(t);
+                if (n == .op) switch (n.op.kind) {
+                    .and_op, .conj_list => {
+                        const args = ctx.args(n.op.args);
+                        const rep = try ctx.gpa.alloc(BranchTerm, args.len);
+                        for (rep, args) |*r, a| r.* = .{ .term = t.with(a) };
+                        const next = try replace_branch_terms(ctx.gpa, branch.terms, idx, rep);
+                        try work.append(ctx.gpa, .{
+                            .terms = next,
+                            .selections = branch.selections,
+                        });
+                        return true;
+                    },
+                    .or_op, .disj_list => if (assigned != req) {
+                        const args = ctx.args(n.op.args);
+                        var i = args.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const rep = [_]BranchTerm{.{ .term = t.with(args[i]) }};
+                            const next = try replace_branch_terms(ctx.gpa, branch.terms, idx, &rep);
+                            try work.append(ctx.gpa, .{
+                                .terms = next,
+                                .selections = branch.selections,
+                            });
+                        }
+                        return true;
+                    },
+                    else => {},
+                };
+                if (n == .quant and !n.quant.is_forall and assigned != req) {
+                    try self.action_exists(branch, idx, t, n.quant, work);
+                    return true;
+                }
+                if (n == .if_expr and assigned != req) {
+                    if (try self.split_if_branch(branch, idx, t, n.if_expr, work)) return true;
+                }
+                assigned |= try self.term_assigned_mask(t);
+            }
+            return false;
+        }
+
+        fn split_if_branch(
+            self: *Self,
+            branch: Branch,
+            idx: usize,
+            t: Term,
+            b: @FieldType(ast.Expr, "if_expr"),
+            work: *std.ArrayList(Branch),
+        ) Error!bool {
+            const ctx = self.ctx;
+            assert(b.then_br != none and b.else_br != none);
+            const cond = t.with(b.cond);
+            if (try ctx.constant(cond)) |id| {
+                if (ctx.env.pool.tag(id) != .bool_v) return error.Bail;
+                const arm = t.with(if (ctx.env.pool.bool_of(id)) b.then_br else b.else_br);
+                const rep = [_]BranchTerm{.{ .term = arm }};
+                const next = try replace_branch_terms(ctx.gpa, branch.terms, idx, &rep);
+                try work.append(ctx.gpa, .{ .terms = next, .selections = branch.selections });
+                return true;
+            }
+            const yes = t.with(b.then_br);
+            const no = t.with(b.else_br);
+            if (!try has_nondet(ctx, yes) and !try has_nondet(ctx, no)) return false;
+            const no_rep = [_]BranchTerm{ .{ .term = cond, .negate = true }, .{ .term = no } };
+            const yes_rep = [_]BranchTerm{ .{ .term = cond, .negate = false }, .{ .term = yes } };
+            const no_terms = try replace_branch_terms(ctx.gpa, branch.terms, idx, &no_rep);
+            const yes_terms = try replace_branch_terms(ctx.gpa, branch.terms, idx, &yes_rep);
+            try work.append(ctx.gpa, .{ .terms = no_terms, .selections = branch.selections });
+            try work.append(ctx.gpa, .{ .terms = yes_terms, .selections = branch.selections });
+            return true;
+        }
+
         fn action_exists(
             self: *Self,
+            branch: Branch,
+            idx: usize,
             t: Term,
             q: @FieldType(ast.Expr, "quant"),
-            selection: ?Selection,
             work: *std.ArrayList(Branch),
         ) Error!void {
             const ctx = self.ctx;
@@ -3179,27 +4271,108 @@ noinline fn Compiler(comptime Word: type) type {
                 var i = xs.len;
                 while (i > 0) {
                     i -= 1;
-                    try work.append(ctx.gpa, .{ .term = xs[i], .selection = selection });
+                    const rep = [_]BranchTerm{.{ .term = xs[i] }};
+                    const next = try replace_branch_terms(ctx.gpa, branch.terms, idx, &rep);
+                    try work.append(ctx.gpa, .{ .terms = next, .selections = branch.selections });
                 }
                 return;
             }
-            if (q.bounds.len != 1 or selection != null) return error.Bail;
+            try self.action_exists_subset(branch, idx, t, q, work);
+        }
+
+        fn filter_contains(ctx: Context, filter_set: ?Id, elem: Id) Error!bool {
+            assert(elem != none);
+            const fs = filter_set orelse return true;
+            assert(fs != none);
+            return ctx.env.pool.contains(fs, elem) catch |err| return eval_error(err);
+        }
+
+        fn push_subset_branch(
+            ctx: Context,
+            branch: Branch,
+            idx: usize,
+            body_node: ast.NodeId,
+            env_id: u32,
+            sel: []const Selection,
+            work: *std.ArrayList(Branch),
+        ) Error!void {
+            assert(sel.len > 0 and sel.len <= 2);
+            const rep = [_]BranchTerm{.{ .term = .{ .node = body_node, .env = env_id } }};
+            const next = try replace_branch_terms(ctx.gpa, branch.terms, idx, &rep);
+            try work.append(ctx.gpa, .{
+                .terms = next,
+                .selections = try append_selections(ctx.gpa, branch.selections, sel),
+            });
+        }
+
+        fn action_exists_subset(
+            self: *Self,
+            branch: Branch,
+            idx: usize,
+            t: Term,
+            q: @FieldType(ast.Expr, "quant"),
+            work: *std.ArrayList(Branch),
+        ) Error!void {
+            const ctx = self.ctx;
+            assert(!q.is_forall);
+            if (q.bounds.len != 1) return error.Bail;
             const b = ctx.store.bounds.items[q.bounds.start];
-            if (b.set_node == none) return error.Bail;
-            const s = (try self.read_ref(t.with(b.set_node))) orelse return error.Bail;
-            if (s.source != .current) return error.Bail;
-            const d = self.layout.variables[s.index].domain;
-            if (d != .subset) return error.Bail;
-            var i = d.subset.len;
+            if (b.is_tuple or b.set_node == none) return error.Bail;
+            const names = ast.AstStore.get_slice(ast.StrId, &ctx.store.str_ids, b.names);
+            if (names.len == 0 or names.len > 2 or branch.selections.len + names.len > 16) {
+                return error.Bail;
+            }
+            const set_t = t.with(b.set_node);
+            const s = (try self.shape(set_t)) orelse return error.Bail;
+            if (s != .subset) return error.Bail;
+            const univ = s.subset;
+            assert(univ.len <= 64);
+            const filter_set = try self.cap_const_filter(set_t);
+            if (names.len == 1) {
+                var i = univ.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (!try filter_contains(ctx, filter_set, univ[i])) continue;
+                    const env1 = try ctx.emit_cell(t.env, names[0], .val, univ[i], 0);
+                    const sel = [_]Selection{.{
+                        .set_t = set_t,
+                        .scalar = s,
+                        .element = @intCast(i),
+                    }};
+                    try push_subset_branch(ctx, branch, idx, q.body, env1, &sel, work);
+                }
+                return;
+            }
+            if (univ.len * univ.len > max_items) return error.Bail;
+            var i = univ.len;
             while (i > 0) {
                 i -= 1;
-                const body = try ctx.bind_element(t.with(q.body), b, d.subset[i]);
-                try work.append(ctx.gpa, .{
-                    .term = body,
-                    .selection = .{ .index = s.index, .element = @intCast(i) },
-                });
+                if (!try filter_contains(ctx, filter_set, univ[i])) continue;
+                const env1 = try ctx.emit_cell(t.env, names[0], .val, univ[i], 0);
+                var j = univ.len;
+                while (j > 0) {
+                    j -= 1;
+                    if (!try filter_contains(ctx, filter_set, univ[j])) continue;
+                    const env2 = try ctx.emit_cell(env1, names[1], .val, univ[j], 0);
+                    const sel = [_]Selection{
+                        .{ .set_t = set_t, .scalar = s, .element = @intCast(i) },
+                        .{ .set_t = set_t, .scalar = s, .element = @intCast(j) },
+                    };
+                    try push_subset_branch(ctx, branch, idx, q.body, env2, &sel, work);
+                }
             }
-            assert(d.subset.len <= 64);
+        }
+
+        fn cap_const_filter(self: *Self, set_t: Term) Error!?Id {
+            const ctx = self.ctx;
+            assert(set_t.node < ctx.store.nodes.items.len);
+            const t = try ctx.expand(set_t);
+            const n = ctx.expr(t);
+            if (n != .op or n.op.kind != .cap or n.op.args.len != 2) return null;
+            const args = ctx.args(n.op.args);
+            if (try ctx.constant(t.with(args[1]))) |id| return id;
+            if (try ctx.constant(t.with(args[0]))) |id| return id;
+            return null;
         }
 
         const Pattern = struct { guard_mask: Word = Ops.zero, guard_val: Word = Ops.zero };
@@ -3655,6 +4828,398 @@ noinline fn Compiler(comptime Word: type) type {
             return self.range();
         }
 
+        fn compile_implied_actions(self: *Self) Error![]const ast.RangeSlice {
+            const preds = self.ctx.env.implied_actions.items;
+            if (preds.len == 0) return &.{};
+            assert(!self.initial and !self.action_pred);
+            self.action_pred = true;
+            defer self.action_pred = false;
+            var out: std.ArrayList(ast.RangeSlice) = .empty;
+            for (preds) |p| {
+                self.begin_tape();
+                self.assigned = self.layout.required();
+                try self.compile_expr(.{ .node = p.node, .env = p.env }, .boolean);
+                try out.append(self.ctx.gpa, self.range());
+            }
+            assert(out.items.len == preds.len);
+            return out.items;
+        }
+
+        fn compile_view(self: *Self) Error!?ir.ViewSpec(Word) {
+            const vp = self.ctx.env.view orelse return null;
+            assert(!self.initial and !self.action_pred);
+            const ctx = self.ctx;
+            const t = try ctx.expand(.{ .node = vp.node, .env = vp.env });
+            const n = ctx.expr(t);
+            const items: []const ast.NodeId = if (n == .op and n.op.kind == .tuple)
+                ctx.args(n.op.args)
+            else
+                &.{t.node};
+            var mask = Ops.zero;
+            var seen_vars: u64 = 0;
+            var all_vars = items.len > 0;
+            for (items) |id| {
+                const elem_t = try ctx.expand(t.with(id));
+                const vi = ctx.variable(elem_t) orelse {
+                    all_vars = false;
+                    break;
+                };
+                if (seen_vars & var_bit(vi) != 0) {
+                    all_vars = false;
+                    break;
+                }
+                seen_vars |= var_bit(vi);
+                mask = Ops.bit_or(mask, self.var_mask(self.layout.variables[vi]));
+            }
+            if (all_vars) return .{ .mask = mask };
+            var parts: std.ArrayList(ir.ViewPart) = .empty;
+            var offset: u32 = 0;
+            for (items) |id| {
+                const elem_t = try ctx.expand(t.with(id));
+                const s = (try self.shape(elem_t)) orelse return error.Bail;
+                const fld = s.field(@intCast(offset), 0);
+                if (offset + fld.width >= Ops.bits) return error.Bail;
+                self.begin_tape();
+                try self.compile_expr(elem_t, s);
+                try parts.append(ctx.gpa, .{ .ops = self.range(), .field = fld });
+                offset += fld.width;
+            }
+            return .{ .parts = parts.items };
+        }
+
+        const SymPair = struct { src: Id, dst: Id };
+        const SymPerm = []const SymPair;
+        const max_sym_perms = 256;
+
+        fn perm_lookup(ctx: Context, perm: SymPerm, id: Id) Error!?Id {
+            assert(id != none);
+            for (perm) |pair| {
+                if (try ctx.same(pair.src, id)) return pair.dst;
+            }
+            return null;
+        }
+
+        fn rebuild_permuted(
+            p: *value.ValuePool,
+            id: Id,
+            kids: []const Id,
+        ) Error!Id {
+            const e = p.get(id);
+            assert(kids.len == e.n);
+            return switch (e.tag) {
+                .tuple => p.mk_tuple(kids) catch |err| return eval_error(err),
+                .set_enum => p.mk_set(kids) catch |err| return eval_error(err),
+                .record => rec: {
+                    var names: [max_items]ast.StrId = undefined;
+                    if (e.n > max_items) return error.Bail;
+                    for (0..e.n) |k| names[k] = p.kid(id, @intCast(k));
+                    break :rec p.mk_record(names[0..e.n], kids) catch |err|
+                        return eval_error(err);
+                },
+                else => unreachable,
+            };
+        }
+
+        fn permute_value(ctx: Context, perm: SymPerm, root: Id) Error!Id {
+            assert(root != none);
+            const p = &ctx.env.pool;
+            if (try perm_lookup(ctx, perm, root)) |mapped| return mapped;
+            switch (p.get(root).tag) {
+                .bool_v, .int_v, .str_v, .model_v, .interval => return root,
+                else => {},
+            }
+            const Step = struct { id: Id, build: bool = false };
+            var work: std.ArrayList(Step) = .empty;
+            defer work.deinit(ctx.gpa);
+            var vals: std.ArrayList(Id) = .empty;
+            defer vals.deinit(ctx.gpa);
+            try work.append(ctx.gpa, .{ .id = root });
+            var steps: u32 = 0;
+            while (work.pop()) |step| {
+                steps += 1;
+                if (steps > max_work) return error.Bail;
+                const id = step.id;
+                const e = p.get(id);
+                if (!step.build) {
+                    if (try perm_lookup(ctx, perm, id)) |mapped| {
+                        try vals.append(ctx.gpa, mapped);
+                        continue;
+                    }
+                    switch (e.tag) {
+                        .bool_v, .int_v, .str_v, .model_v, .interval => {
+                            try vals.append(ctx.gpa, id);
+                        },
+                        .tuple, .set_enum, .record => {
+                            try work.append(ctx.gpa, .{ .id = id, .build = true });
+                            const off: u32 = if (e.tag == .record) e.n else 0;
+                            var k = e.n;
+                            while (k > 0) {
+                                k -= 1;
+                                try work.append(ctx.gpa, .{ .id = p.kid(id, off + k) });
+                            }
+                        },
+                        else => return error.Bail,
+                    }
+                    continue;
+                }
+                assert(vals.items.len >= e.n);
+                const start = vals.items.len - e.n;
+                const built = try rebuild_permuted(p, id, vals.items[start..]);
+                vals.shrinkRetainingCapacity(start);
+                try vals.append(ctx.gpa, built);
+            }
+            assert(vals.items.len == 1);
+            return vals.items[0];
+        }
+
+        fn load_sym_perms(ctx: Context, sp: eval.Pred) Error![]const SymPerm {
+            assert(sp.node < ctx.store.nodes.items.len);
+            const set = ctx.env.eval_value(sp, null, null) catch |err| return eval_error(err);
+            const gens_ids = try ctx.elements(set, max_sym_perms);
+            var perms: std.ArrayList(SymPerm) = .empty;
+            for (gens_ids) |fid| {
+                const perm = try extract_sym_perm(ctx, fid);
+                if (perm.len > 0 and !try has_sym_perm(ctx, perms.items, perm)) {
+                    if (perms.items.len >= max_sym_perms) return error.Bail;
+                    try perms.append(ctx.gpa, perm);
+                }
+            }
+            const gen_count = perms.items.len;
+            var i: usize = 0;
+            while (i < perms.items.len) : (i += 1) {
+                for (0..gen_count) |j| {
+                    const comp = try compose_sym_perm(ctx, perms.items[i], perms.items[j]);
+                    if (comp.len > 0 and !try has_sym_perm(ctx, perms.items, comp)) {
+                        if (perms.items.len >= max_sym_perms) return error.Bail;
+                        try perms.append(ctx.gpa, comp);
+                    }
+                }
+            }
+            return perms.items;
+        }
+
+        fn extract_sym_perm(ctx: Context, fid: Id) Error!SymPerm {
+            assert(fid != none);
+            const p = &ctx.env.pool;
+            if (!p.is_fcn_like(fid)) return error.Bail;
+            const n = p.fcn_len(fid);
+            if (n > max_items) return error.Bail;
+            var out: std.ArrayList(SymPair) = .empty;
+            for (0..n) |k| {
+                const src = p.fcn_dom_at(fid, @intCast(k)) catch |err| return eval_error(err);
+                const dst = p.fcn_val_at(fid, @intCast(k));
+                if (!try ctx.same(src, dst)) try out.append(ctx.gpa, .{ .src = src, .dst = dst });
+            }
+            return out.items;
+        }
+
+        fn compose_sym_perm(ctx: Context, a: SymPerm, b: SymPerm) Error!SymPerm {
+            assert(a.len <= max_items and b.len <= max_items);
+            var out: std.ArrayList(SymPair) = .empty;
+            for (b) |bp| {
+                const img = (try perm_lookup(ctx, a, bp.dst)) orelse bp.dst;
+                if (!try ctx.same(bp.src, img)) {
+                    try out.append(ctx.gpa, .{ .src = bp.src, .dst = img });
+                }
+            }
+            for (a) |ap| {
+                if (try perm_lookup(ctx, b, ap.src) != null) continue;
+                try out.append(ctx.gpa, ap);
+            }
+            return out.items;
+        }
+
+        fn has_sym_perm(ctx: Context, list: []const SymPerm, cand: SymPerm) Error!bool {
+            assert(cand.len <= max_items);
+            for (list) |p| {
+                if (p.len != cand.len) continue;
+                var match = true;
+                for (cand) |cp| {
+                    const dst = (try perm_lookup(ctx, p, cp.src)) orelse {
+                        match = false;
+                        break;
+                    };
+                    if (!try ctx.same(dst, cp.dst)) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+
+        fn build_elem_sym_map(
+            self: *Self,
+            perms: []const SymPerm,
+            items: []const Id,
+        ) Error!?u32 {
+            assert(perms.len > 0 and items.len <= max_items);
+            const start: u32 = @intCast(self.sym_maps.items.len);
+            var changed = false;
+            for (perms) |perm| {
+                for (items, 0..) |id, i| {
+                    const img = try permute_value(self.ctx, perm, id);
+                    const dst = (try self.ctx.find(items, img)) orelse return error.Bail;
+                    if (dst != i) changed = true;
+                    try self.sym_maps.append(self.ctx.gpa, @intCast(dst));
+                }
+            }
+            if (!changed) {
+                self.sym_maps.shrinkRetainingCapacity(start);
+                return null;
+            }
+            return start;
+        }
+
+        fn add_scalar_sym_op(
+            self: *Self,
+            perms: []const SymPerm,
+            scalar: Scalar,
+            field: ir.Field,
+            invariant: *Word,
+        ) Error!void {
+            assert(perms.len > 0);
+            const items: []const Id = switch (scalar) {
+                .boolean, .integer => return,
+                .enumeration => |xs| xs,
+                .subset => |xs| xs,
+            };
+            const map_start = (try self.build_elem_sym_map(perms, items)) orelse return;
+            const fmask = Ops.set_field(
+                Ops.zero,
+                field.offset,
+                field.width,
+                ir.mask64(field.width),
+            );
+            invariant.* = Ops.bit_and(invariant.*, Ops.bit_not(fmask));
+            if (scalar == .enumeration) {
+                try self.sym_ops.append(self.ctx.gpa, .{ .enum_field = .{
+                    .field = field,
+                    .table_start = map_start,
+                    .domain_len = @intCast(items.len),
+                } });
+            } else {
+                try self.sym_ops.append(self.ctx.gpa, .{ .subset_field = .{
+                    .field = field,
+                    .map_start = map_start,
+                    .len = @intCast(items.len),
+                } });
+            }
+        }
+
+        fn add_var_sym_op(
+            self: *Self,
+            perms: []const SymPerm,
+            v: Variable,
+            slot: u6,
+            invariant: *Word,
+        ) Error!void {
+            assert(perms.len > 0);
+            switch (v.domain) {
+                .boolean, .integer => {},
+                .enumeration, .subset => {
+                    const s = try Scalar.from(v.domain);
+                    try self.add_scalar_sym_op(perms, s, s.field(v.offset, slot), invariant);
+                },
+                .record => |fields| {
+                    for (fields) |rf| {
+                        try self.add_scalar_sym_op(
+                            perms,
+                            rf.scalar,
+                            rf.scalar.field(rf.offset, slot),
+                            invariant,
+                        );
+                    }
+                },
+                .function => |f| try self.add_fcn_sym_op(perms, v, f.keys, f.elem, invariant),
+                .sequence => |s| {
+                    const elem_items: []const Id = switch (s.elem) {
+                        .boolean, .integer => return,
+                        .enumeration => |xs| xs,
+                        .subset => |xs| xs,
+                    };
+                    const emap = (try self.build_elem_sym_map(perms, elem_items)) orelse return;
+                    invariant.* = Ops.bit_and(invariant.*, Ops.bit_not(self.var_mask(v)));
+                    try self.sym_ops.append(self.ctx.gpa, .{ .seq_remap = .{
+                        .seq = self.sequences.items[v.layout],
+                        .elem_kind = if (s.elem == .enumeration) .enum_val else .subset_val,
+                        .elem_map_start = emap,
+                        .elem_len = @intCast(elem_items.len),
+                    } });
+                },
+            }
+        }
+
+        fn add_fcn_sym_op(
+            self: *Self,
+            perms: []const SymPerm,
+            v: Variable,
+            keys: []const Id,
+            elem: Scalar,
+            invariant: *Word,
+        ) Error!void {
+            assert(v.domain == .function and perms.len > 0);
+            const kmap_opt = try self.build_elem_sym_map(perms, keys);
+            const elem_items: []const Id = switch (elem) {
+                .boolean, .integer => &.{},
+                .enumeration => |xs| xs,
+                .subset => |xs| xs,
+            };
+            const emap_opt = if (elem_items.len > 0)
+                try self.build_elem_sym_map(perms, elem_items)
+            else
+                null;
+            if (kmap_opt == null and emap_opt == null) return;
+            const kmap = kmap_opt orelse id_map: {
+                const start: u32 = @intCast(self.sym_maps.items.len);
+                for (0..perms.len) |_| {
+                    for (0..keys.len) |k| try self.sym_maps.append(self.ctx.gpa, @intCast(k));
+                }
+                break :id_map start;
+            };
+            invariant.* = Ops.bit_and(invariant.*, Ops.bit_not(self.var_mask(v)));
+            const ekind: ir.SymElemKind = if (emap_opt == null)
+                .identity
+            else if (elem == .enumeration)
+                .enum_val
+            else
+                .subset_val;
+            try self.sym_ops.append(self.ctx.gpa, .{ .fcn_permute = .{
+                .first = self.functions.items[v.layout].first,
+                .count = @intCast(keys.len),
+                .key_map_start = kmap,
+                .elem_kind = ekind,
+                .elem_map_start = emap_opt orelse 0,
+                .elem_len = if (emap_opt != null) @intCast(elem_items.len) else 0,
+            } });
+        }
+
+        fn compile_symmetry(
+            self: *Self,
+            view: ?ir.ViewSpec(Word),
+        ) Error!?ir.SymmetrySpec(Word) {
+            const sp = self.ctx.env.symmetry orelse return null;
+            assert(!self.initial and !self.action_pred);
+            const perms = try load_sym_perms(self.ctx, sp);
+            if (perms.len == 0) return null;
+            var invariant = Ops.low_mask(self.layout.total_bits);
+            for (self.layout.variables, 0..) |v, i| {
+                try self.add_var_sym_op(perms, v, @intCast(i), &invariant);
+            }
+            if (self.sym_ops.items.len == 0) return null;
+            if (view) |vw| switch (vw) {
+                .mask => |m| if (!Ops.eql(Ops.bit_and(m, invariant), m)) return error.Bail,
+                .parts => return error.Bail,
+            };
+            return .{
+                .invariant_mask = invariant,
+                .perm_count = @intCast(perms.len),
+                .ops = self.sym_ops.items,
+                .maps = self.sym_maps.items,
+            };
+        }
+
         fn compile(self: *Self) Error!ir.CompiledModel(Word) {
             const ctx = self.ctx;
             try self.setup();
@@ -3664,6 +5229,9 @@ noinline fn Compiler(comptime Word: type) type {
             const constraints = try self.compile_constraints();
             const invariants_ = try self.compile_predicates(ctx.env.invariants.items, true);
             const implied = try self.compile_predicates(ctx.env.implied_inits.items, false);
+            const implied_acts = try self.compile_implied_actions();
+            const view = try self.compile_view();
+            const symmetry = try self.compile_symmetry(view);
             for (ctx.env.actions.items, 0..) |a, i| {
                 const root: Term = .{ .node = a.node, .env = a.env };
                 const writes_ = try self.action_branches(root, @intCast(i));
@@ -3697,6 +5265,9 @@ noinline fn Compiler(comptime Word: type) type {
                 .pattern_masks = self.pattern_masks.items,
                 .pattern_values = self.pattern_values.items,
                 .implied_inits = implied,
+                .implied_actions = implied_acts,
+                .view = view,
+                .symmetry = symmetry,
                 .action_inv_indices = self.action_invs.items,
                 .inv_indices = self.inv_indices.items,
                 .values = self.values.items,
@@ -4591,6 +6162,15 @@ fn decode_var(
             }
             return dst.mk_tuple(items[0..@intCast(len)]);
         },
+        .record => |fields| {
+            var names: [max_items]ast.StrId = undefined;
+            for (fields, 0..) |rf, k| {
+                names[k] = try translate_name(src, dst, rf.name);
+                const raw = Ops.get_field(word, rf.offset, rf.width);
+                items[k] = try decoded_scalar(rf.scalar, raw, src, dst);
+            }
+            return dst.mk_record(names[0..fields.len], items[0..fields.len]);
+        },
         else => return decoded_scalar(
             try Scalar.from(v.domain),
             Ops.get_field(word, v.offset, v.width),
@@ -4718,13 +6298,12 @@ fn eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool {
     if (opts.tier_mode == .force_general or env.vars.items.len == 0 or env.vars.items.len > 64 or
         env.init_preds.items.len == 0 or env.actions.items.len == 0) return false;
     assert(env.frozen);
-    if (env.symmetry != null or env.view != null or
-        env.cfg.postconditions.items.len != 0 or env.cfg.possible.items.len != 0 or
-        env.action_constraints.items.len != 0 or env.implied_actions.items.len != 0) return false;
-    if (env.store.insts.items.len != 0 or env.def_over.count() != 0 or
-        env.any_shadowed_ops != 0) return false;
+    if (opts.record_graph and (env.symmetry != null or env.view != null)) return false;
+    if (env.cfg.postconditions.items.len != 0 or env.cfg.possible.items.len != 0 or
+        env.action_constraints.items.len != 0) return false;
+    if (env.any_shadowed_ops != 0) return false;
     for (env.cfg.constants.items) |c| {
-        if (c.kind == .model_set_typed or c.kind == .override_op) return false;
+        if (c.kind == .model_set_typed) return false;
         if (c.kind == .model_val and typed_model_value(env, c.str_val)) return false;
     }
     for (env.cfg.const_items.items) |item| {
@@ -4845,6 +6424,17 @@ fn copy_layout(
                 f.keys = try copy_ids(scratch, src, pool, f.keys);
                 f.elem = try copy_scalar(scratch, src, pool, f.elem);
             },
+            .record => |fields| {
+                const copy = try scratch.dupe(RecordField, fields);
+                for (copy) |*rf| {
+                    rf.name = translate_name(src, pool, rf.name) catch |err| switch (err) {
+                        error.Bail, error.EvalFailed => return error.Bail,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    rf.scalar = try copy_scalar(scratch, src, pool, rf.scalar);
+                }
+                v.domain.record = copy;
+            },
         }
     }
     return .{ .variables = vars, .total_bits = layout.total_bits };
@@ -4897,7 +6487,7 @@ const CompileScope = struct {
     scratch_ids: usize,
     scratch_entries: []const value.Entry,
     scratch_enums: []const Id,
-    scratch_fps: []const u64,
+    scratch_fps: []const value.Fp128,
 
     fn begin(scratch: Allocator, env: *eval.ModelEnv) Allocator.Error!CompileScope {
         assert(env.frozen and env.frames.items.len == 0);
@@ -4917,7 +6507,7 @@ const CompileScope = struct {
             .scratch_ids = pool.ids.items.len,
             .scratch_entries = try scratch.dupe(value.Entry, pool.entries.items),
             .scratch_enums = try scratch.dupe(Id, pool.enums.items),
-            .scratch_fps = try scratch.dupe(u64, pool.fps.items),
+            .scratch_fps = try scratch.dupe(value.Fp128, pool.fps.items),
         };
         // Suppress new permanent definition-cache entries during speculative evaluation.
         env.scopes_frozen = 0;
@@ -4941,6 +6531,7 @@ const CompileScope = struct {
             env.lazy_index.clear();
             env.memo.clear();
             env.goals.clearRetainingCapacity();
+            env.scope_tmp.clear();
             for (env.cells.items[env.cells_frozen..]) |*cell| cell.cache = none;
             self.restore_values(&env.pool);
         }
@@ -4987,7 +6578,8 @@ fn attempt(
     defer scope.restore(original);
     const ctx = compile_context(scratch, original);
     const layout = try infer_layout(ctx);
-    const kind = try ir.WordKind.from_bits(layout.total_bits);
+    const word_bits = if (original.view != null) @max(layout.total_bits, 63) else layout.total_bits;
+    const kind = try ir.WordKind.from_bits(word_bits);
     assert(layout.total_bits < 512);
     return switch (kind) {
         inline else => |k| try compile_run(k, gpa, ctx, layout, opts),
@@ -5370,6 +6962,10 @@ fn scalar_contains(ctx: Context, outer: Scalar, inner: Scalar) Error!bool {
         for (inner.enumeration) |id| if (try ctx.find(outer.enumeration, id) == null) return false;
         return true;
     }
+    if (outer == .subset and inner == .subset) {
+        for (inner.subset) |id| if (try ctx.find(outer.subset, id) == null) return false;
+        return true;
+    }
     return scalar_compatible(ctx, outer, inner);
 }
 
@@ -5559,4 +7155,180 @@ test "folded intersection guards preserve disjoint successors and subset updates
 
 test "impure invariant declines before executing packed evaluation" {
     try fixture_run(adversarial, "AdvImpureInv", null, false);
+}
+
+fn run_compare_cfg(
+    comptime source: []const u8,
+    comptime cfg_src: []const u8,
+    expect_packed: bool,
+) !void {
+    const gpa = testing.allocator;
+    const general_bfs = @import("general_bfs.zig");
+    var strings: intern.StringPool = undefined;
+    try intern.StringPool.init_in_place(&strings, gpa);
+    defer strings.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const module = try @import("parser.zig").parse_module(gpa, &strings, &store, source);
+    var cfg: ast.CfgSpec = undefined;
+    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    defer cfg.deinit(gpa);
+    var env: eval.ModelEnv = undefined;
+    try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
+    defer env.deinit();
+    var bp: types.CheckResult = .{};
+    defer bp.deinit(gpa);
+    const accepted = try try_run_bitpack(gpa, &env, .{}, &bp, null);
+    try testing.expectEqual(expect_packed, accepted);
+    var gen = try general_bfs.run_general_bfs(gpa, &env, .{}, null);
+    defer gen.deinit(gpa);
+    if (accepted) {
+        try testing.expect(bp.used_bitpack);
+        try testing.expectEqual(gen.status, bp.status);
+        try testing.expectEqual(gen.generated, bp.generated);
+        try testing.expectEqual(gen.distinct, bp.distinct);
+        try testing.expectEqual(gen.depth, bp.depth);
+    }
+    assert(env.var_count() > 0);
+    assert(env.actions.items.len > 0);
+}
+
+test "widened bitpack: override_op, def_over and set-update SUBSET inference match general BFS" {
+    const src =
+        \\---- MODULE SetFlow ----
+        \\EXTENDS FiniteSets
+        \\a <: b == a
+        \\CONSTANT values
+        \\VARIABLES sender, medium, receiver
+        \\MC_values == {"v0", "v1", "v2"}
+        \\Helper(x) == x \in sender
+        \\FastHelper(x) == x \in sender
+        \\Init == sender = values /\ medium = {} <: {STRING} /\ receiver = {} <: {STRING}
+        \\Snd == \E x \in sender :
+        \\    /\ Helper(x)
+        \\    /\ sender' = sender \ {x}
+        \\    /\ medium' = medium \cup {x}
+        \\    /\ UNCHANGED receiver
+        \\Drop == \E x, y \in medium :
+        \\    /\ x # y
+        \\    /\ medium' = medium \ {x}
+        \\    /\ UNCHANGED <<sender, receiver>>
+        \\Rcv == \E x \in medium :
+        \\    /\ receiver' = receiver \cup {x}
+        \\    /\ UNCHANGED <<sender, medium>>
+        \\Next == Snd \/ Drop \/ Rcv
+        \\Inv == sender # {} \/ medium # {} \/ receiver # {}
+        \\====
+    ;
+    const cfg =
+        \\CONSTANT values <- MC_values
+        \\CONSTANT Helper <- FastHelper
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT Inv
+    ;
+    try run_compare_cfg(src, cfg, true);
+}
+
+test "widened bitpack: implied_actions pass in bitpack and bail cleanly on violation" {
+    const ok_src =
+        \\---- MODULE ImpActOk ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == (x < 3 /\ x' = x + 1) \/ (x = 3 /\ UNCHANGED x)
+        \\Monotone == [][x' >= x]_x
+        \\====
+    ;
+    try run_compare_cfg(ok_src, "INIT Init\nNEXT Next\nPROPERTY Monotone\n", true);
+    const bad_src =
+        \\---- MODULE ImpActBad ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 0)
+        \\Monotone == [][x' >= x]_x
+        \\====
+    ;
+    try run_compare_cfg(bad_src, "INIT Init\nNEXT Next\nPROPERTY Monotone\n", false);
+}
+
+test "widened bitpack: VIEW, SYMMETRY and SYMMETRY+invariant VIEW match general BFS" {
+    const view_src =
+        \\---- MODULE ViewTest ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, step
+        \\TypeOK == x \in 0..2 /\ step \in 0..4
+        \\Init == x = 0 /\ step = 0
+        \\Next == x' = (x + 1) % 3 /\ step' = (step + 1) % 5
+        \\V == x
+        \\VExpr == <<x, x + 1>>
+        \\====
+    ;
+    try run_compare_cfg(view_src, "INIT Init\nNEXT Next\nVIEW V\n", true);
+    try run_compare_cfg(view_src, "INIT Init\nNEXT Next\nVIEW VExpr\n", true);
+
+    const sym_src =
+        \\---- MODULE SymTest ----
+        \\EXTENDS Naturals, TLC
+        \\CONSTANT P
+        \\VARIABLES state, sent, ticks
+        \\TypeOK == ticks \in 0..3
+        \\Sym == Permutations(P)
+        \\V == ticks
+        \\Init == state = [p \in P |-> 0] /\ sent = {} /\ ticks = 0
+        \\Step == \E p \in P :
+        \\    /\ state[p] < 2
+        \\    /\ state' = [state EXCEPT ![p] = @ + 1]
+        \\    /\ sent' = sent \cup {p}
+        \\    /\ ticks' = IF ticks < 3 THEN ticks + 1 ELSE ticks
+        \\Next == Step \/ UNCHANGED <<state, sent, ticks>>
+        \\====
+    ;
+    try run_compare_cfg(
+        sym_src,
+        "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
+        true,
+    );
+    try run_compare_cfg(
+        sym_src,
+        "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\n",
+        true,
+    );
+}
+
+test "widened bitpack: function of SUBSET, flat records and nondet IF branches match general BFS" {
+    const src =
+        \\---- MODULE WideShapes ----
+        \\EXTENDS Naturals, FiniteSets
+        \\Proc == 1..2
+        \\M == {"A", "B"}
+        \\VARIABLES rcvd, sent, lock, waitSet
+        \\TypeOK ==
+        \\    /\ sent \in SUBSET (Proc \X M)
+        \\    /\ rcvd \in [Proc -> SUBSET (Proc \X M)]
+        \\    /\ waitSet \subseteq Proc
+        \\Init ==
+        \\    /\ sent = {}
+        \\    /\ rcvd = [p \in Proc |-> {}]
+        \\    /\ lock = [owner |-> 0, busy |-> FALSE]
+        \\    /\ waitSet = {1}
+        \\Send(p) ==
+        \\    /\ sent' = sent \cup {<<p, "A">>}
+        \\    /\ rcvd' = [rcvd EXCEPT ![p] = rcvd[p] \cup {<<p, "A">>}]
+        \\    /\ lock' = [lock EXCEPT !.owner = p, !.busy = TRUE]
+        \\    /\ IF waitSet \cap Proc # {}
+        \\       THEN \E w \in waitSet \cap Proc : waitSet' = waitSet \ {w}
+        \\       ELSE UNCHANGED waitSet
+        \\Reset ==
+        \\    /\ lock.busy
+        \\    /\ lock' = [owner |-> 0, busy |-> FALSE]
+        \\    /\ waitSet' = waitSet \cup {2}
+        \\    /\ UNCHANGED <<sent, rcvd>>
+        \\Next == (\E p \in Proc : Send(p)) \/ Reset
+        \\Inv == \A p \in Proc : rcvd[p] \subseteq sent
+        \\====
+    ;
+    try run_compare_cfg(src, "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n", true);
 }
