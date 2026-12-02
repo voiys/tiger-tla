@@ -89,6 +89,51 @@ const aliases = std.StaticStringMap([]const u8).initComptime(.{
     .{ "↝", "~>" },
     .{ "‥", ".." },
     .{ "⋅", "\\cdot" },
+    .{ "≺", "\\prec" },
+    .{ "≻", "\\succ" },
+    .{ "⪯", "\\preceq" },
+    .{ "⪰", "\\succeq" },
+    .{ "⊏", "\\sqsubset" },
+    .{ "⊐", "\\sqsupset" },
+    .{ "⊑", "\\sqsubseteq" },
+    .{ "⊒", "\\sqsupseteq" },
+    .{ "⊓", "\\sqcap" },
+    .{ "⊔", "\\sqcup" },
+    .{ "⊕", "\\oplus" },
+    .{ "⊖", "\\ominus" },
+    .{ "⊗", "\\otimes" },
+    .{ "⊘", "\\oslash" },
+    .{ "⊙", "\\odot" },
+    .{ "≈", "\\approx" },
+    .{ "≅", "\\cong" },
+    .{ "≃", "\\simeq" },
+    .{ "∼", "\\sim" },
+    .{ "≍", "\\asymp" },
+    .{ "≐", "\\doteq" },
+    .{ "≪", "\\ll" },
+    .{ "≫", "\\gg" },
+    .{ "∝", "\\propto" },
+    .{ "⊢", "|-" },
+    .{ "⊣", "-|" },
+    .{ "⊨", "|=" },
+    .{ "⊎", "\\uplus" },
+    .{ "⋆", "\\star" },
+    .{ "◯", "\\bigcirc" },
+});
+
+const known_backslash_ops = std.StaticStringMap(void).initComptime(.{
+    .{"\\A"},        .{"\\AA"},         .{"\\E"},      .{"\\EE"},       .{"\\X"},
+    .{"\\o"},        .{"\\in"},         .{"\\notin"},  .{"\\cup"},      .{"\\cap"},
+    .{"\\land"},     .{"\\lor"},        .{"\\lnot"},   .{"\\neg"},      .{"\\equiv"},
+    .{"\\neq"},      .{"\\leq"},        .{"\\geq"},    .{"\\union"},    .{"\\intersect"},
+    .{"\\times"},    .{"\\circ"},       .{"\\forall"}, .{"\\exists"},   .{"\\subseteq"},
+    .{"\\subset"},   .{"\\supseteq"},   .{"\\supset"}, .{"\\div"},      .{"\\cdot"},
+    .{"\\prec"},     .{"\\preceq"},     .{"\\succ"},   .{"\\succeq"},   .{"\\ll"},
+    .{"\\gg"},       .{"\\sim"},        .{"\\simeq"},  .{"\\approx"},   .{"\\cong"},
+    .{"\\doteq"},    .{"\\asymp"},      .{"\\propto"}, .{"\\sqsubset"}, .{"\\sqsubseteq"},
+    .{"\\sqsupset"}, .{"\\sqsupseteq"}, .{"\\sqcap"},  .{"\\sqcup"},    .{"\\uplus"},
+    .{"\\wr"},       .{"\\oplus"},      .{"\\ominus"}, .{"\\odot"},     .{"\\oslash"},
+    .{"\\otimes"},   .{"\\bigcirc"},    .{"\\bullet"}, .{"\\star"},
 });
 
 // Match longer spellings before their prefixes.
@@ -281,6 +326,10 @@ const Scanner = struct {
         if (start + len > self.source.len) return error.InvalidToken;
         const symbol = aliases.get(self.source[start..][0..len]) orelse return error.InvalidToken;
         self.advance(len);
+        if (std.mem.eql(u8, symbol, ">>") and self.at(self.offset) == '_') {
+            self.advance(1);
+            return self.token(.op, ">>_", col);
+        }
         return self.token(.op, symbol, col);
     }
 
@@ -353,16 +402,37 @@ const Scanner = struct {
             'h' => 16,
             else => 0,
         };
-        if (base != 0 and std.ascii.isHex(self.at(start + 2))) {
-            self.advance(2);
-            const digits = self.offset;
-            while (word_byte(self.at(self.offset))) self.advance(1);
-            return self.number(col, self.source[digits..self.offset], base);
+        if (base != 0) {
+            var end = start + 2;
+            var all_digits = end < self.source.len and word_byte(self.at(end));
+            while (end < self.source.len and word_byte(self.at(end))) : (end += 1) {
+                if ((std.fmt.charToDigit(self.at(end), base) catch null) == null) {
+                    all_digits = false;
+                }
+            }
+            if (all_digits) {
+                self.advance(2);
+                const digits = self.offset;
+                self.advance(end - digits);
+                return self.number(col, self.source[digits..self.offset], base);
+            }
         }
-        self.advance(1);
-        while (std.ascii.isAlphabetic(self.at(self.offset))) self.advance(1);
-        const image = self.source[start..self.offset];
-        return self.token(.op, aliases.get(image) orelse image, col);
+        var end = start + 1;
+        while (end < self.source.len and std.ascii.isAlphabetic(self.at(end))) : (end += 1) {}
+        const full = self.source[start..end];
+        var chosen = full;
+        if (!known_backslash_ops.has(full)) {
+            var k = full.len;
+            while (k > 2) : (k -= 1) {
+                const prefix = full[0 .. k - 1];
+                if (known_backslash_ops.has(prefix)) {
+                    chosen = prefix;
+                    break;
+                }
+            }
+        }
+        self.advance(@intCast(chosen.len));
+        return self.token(.op, aliases.get(chosen) orelse chosen, col);
     }
 
     fn scan_step(self: *Scanner, col: u32) ?Token {

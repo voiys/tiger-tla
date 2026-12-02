@@ -112,6 +112,16 @@ pub const Subst = struct {
     expr: NodeId,
 };
 
+pub const SubexprPart = union(enum) {
+    index: u32,
+    left: void,
+    right: void,
+    body: void,
+    at: void,
+    name: StrId,
+    bind_args: RangeSlice,
+};
+
 pub const Expr = union(enum) {
     bool_lit: bool,
     int_lit: i64,
@@ -193,6 +203,15 @@ pub const Expr = union(enum) {
         names: RangeSlice,
         body: NodeId,
     },
+    label: struct {
+        name: StrId,
+        params: RangeSlice,
+        body: NodeId,
+    },
+    subexpr: struct {
+        base: NodeId,
+        part: SubexprPart,
+    },
 };
 
 pub const DefNode = struct {
@@ -201,6 +220,7 @@ pub const DefNode = struct {
     body: NodeId,
     is_local: bool,
     is_recursive: bool,
+    is_statement: bool = false,
     inst_id: InstId,
     loc: SrcLoc,
 };
@@ -223,6 +243,7 @@ pub const AssumeDecl = struct {
 
 pub const ModuleAst = struct {
     name: StrId,
+    parent_module: ModuleId = invalid_id,
     extends: RangeSlice,
     variables: RangeSlice,
     constants: RangeSlice,
@@ -376,6 +397,7 @@ pub const CfgConstKind = enum(u8) {
     set_vals,
     override_op,
     model_set_typed,
+    op_table,
 };
 
 pub const CfgConstVal = union(enum) {
@@ -404,7 +426,7 @@ pub const CfgSpec = struct {
     symmetry: StrId,
     view: StrId,
     alias: StrId,
-    postcondition: StrId,
+    rl_reward: StrId,
     check_deadlock: ?bool,
     constants: std.ArrayList(CfgConst),
     const_items: std.ArrayList(CfgConstVal),
@@ -412,6 +434,8 @@ pub const CfgSpec = struct {
     properties: std.ArrayList(StrId),
     constraints: std.ArrayList(StrId),
     action_constraints: std.ArrayList(StrId),
+    postconditions: std.ArrayList(StrId),
+    possible: std.ArrayList(StrId),
 
     pub fn init_in_place(target: *CfgSpec) void {
         target.* = .{
@@ -421,7 +445,7 @@ pub const CfgSpec = struct {
             .symmetry = invalid_id,
             .view = invalid_id,
             .alias = invalid_id,
-            .postcondition = invalid_id,
+            .rl_reward = invalid_id,
             .check_deadlock = null,
             .constants = .empty,
             .const_items = .empty,
@@ -429,6 +453,8 @@ pub const CfgSpec = struct {
             .properties = .empty,
             .constraints = .empty,
             .action_constraints = .empty,
+            .postconditions = .empty,
+            .possible = .empty,
         };
         assert(target.constants.items.len == 0);
         assert(target.spec_name == invalid_id and target.init_name == invalid_id);
@@ -443,6 +469,8 @@ pub const CfgSpec = struct {
         self.properties.deinit(gpa);
         self.constraints.deinit(gpa);
         self.action_constraints.deinit(gpa);
+        self.postconditions.deinit(gpa);
+        self.possible.deinit(gpa);
     }
 };
 

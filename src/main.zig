@@ -67,6 +67,10 @@ pub const CliOptions = struct {
     sim_file: ?[]const u8 = null,
     dump_path: ?[]const u8 = null,
     dump_dot: bool = false,
+    continue_on_error: bool = false,
+    max_set_size: u64 = 0,
+    apply_view: bool = false,
+    exact_keys: bool = false,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -88,6 +92,12 @@ pub const CliOptions = struct {
             .sim_file = self.sim_file,
             .dump_path = self.dump_path,
             .dump_dot = self.dump_dot,
+            .continue_on_error = self.continue_on_error,
+            .max_set_size = self.max_set_size,
+            .apply_view = self.apply_view,
+            .no_warning = self.no_warning,
+            .echo_prints = !self.json and !self.terse,
+            .exact_keys = self.exact_keys,
         };
     }
 };
@@ -233,6 +243,12 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.cleanup = true;
     } else if (std.mem.eql(u8, arg, "-noGenerateSpecTE")) {
         opts.no_generate_spec_te = true;
+    } else if (std.mem.eql(u8, arg, "-continue")) {
+        opts.continue_on_error = true;
+    } else if (std.mem.eql(u8, arg, "-view")) {
+        opts.apply_view = true;
+    } else if (std.mem.eql(u8, arg, "--exact-keys")) {
+        opts.exact_keys = true;
     } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
         opts.help = true;
     } else if (is_one_of(arg, &.{ "-version", "--version" })) {
@@ -270,6 +286,10 @@ fn apply_valued(
         opts.sim_seed_set = true;
     } else if (std.mem.eql(u8, arg, "-aril")) {
         opts.sim_aril = try parse_signed_u64(value);
+    } else if (std.mem.eql(u8, arg, "-maxSetSize")) {
+        const n = std.fmt.parseUnsigned(u64, value, 10) catch return error.BadNumber;
+        if (n == 0) return error.BadNumber;
+        opts.max_set_size = n;
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
@@ -280,7 +300,8 @@ fn takes_value(arg: []const u8) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
     if (is_one_of(arg, &.{
-        "-config", "-workers", "-metadir", "--tier", "-depth", "-seed", "-aril",
+        "-config",     "-workers", "-metadir", "--tier", "-depth", "-seed", "-aril",
+        "-maxSetSize",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -743,7 +764,16 @@ fn write_property(
             "states at ({s})",
         .{ res.distinct, timestamp },
     );
-    try rep.msg(2116, Reporter.cls_error, "Temporal properties were violated.\n", .{});
+    if (res.violated_name) |prop_name| {
+        try rep.msg(
+            2116,
+            Reporter.cls_error,
+            "Temporal property {s} was violated.\n",
+            .{prop_name},
+        );
+    } else {
+        try rep.msg(2116, Reporter.cls_error, "Temporal properties were violated.\n", .{});
+    }
     const intro = "The following behavior constitutes a counter-example:\n";
     try rep.msg(2264, Reporter.cls_error, intro, .{});
     if (res.trace_text) |trace| try rep.w.writeAll(trace);
@@ -751,17 +781,23 @@ fn write_property(
         timestamp,
     });
     try write_counts(rep, res);
+    if (res.depth > 0) {
+        const fmt = "The depth of the complete state graph search is {d}.";
+        try rep.msg(2194, Reporter.cls_none, fmt, .{res.depth});
+    }
 }
 
 fn write_runtime_error(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
     assert(res.status == .runtime_error);
     const m = res.message orelse "unknown error";
     assert(m.len < std.math.maxInt(u32));
-    if (res.eval_code == types.eval_code_invariant) {
-        // EC 2111: "Evaluating invariant <name> failed." with the trace to the state.
+    if (res.eval_code == types.eval_code_invariant or res.eval_code == types.eval_code_spec) {
         try rep.msg(res.eval_code, Reporter.cls_error, "{s}", .{m});
         try write_trace(rep, res);
-        return write_summary(rep, res);
+        if (res.generated > 0 or res.eval_code == types.eval_code_invariant) {
+            try write_summary(rep, res);
+        }
+        return;
     }
     try rep.msg(
         1000,
@@ -789,12 +825,26 @@ pub fn write_report(
         .property => return write_property(rep, res, timestamp),
         .runtime_error => return write_runtime_error(rep, res),
         .assumption => return rep.msg(2104, Reporter.cls_error, "{s}", .{message}),
+        .tautology => return rep.msg(2253, Reporter.cls_error, "{s}", .{message}),
         .config_error => return rep.msg(1000, Reporter.cls_error, "{s}", .{message}),
         .parse_error => {
             if (message.len > 0) try rep.w.print("{s}\n", .{message});
             return rep.msg(3002, Reporter.cls_error, "Parsing or semantic analysis failed.", .{});
         },
-        .invariant => try rep.msg(2110, Reporter.cls_error, "Invariant {s} is violated.", .{name}),
+        .invariant => if (res.safety_temporal) {
+            try rep.msg(2116, Reporter.cls_error, "Temporal property {s} was violated.", .{name});
+        } else if (res.initial_violation) {
+            try rep.msg(
+                2110,
+                Reporter.cls_error,
+                "Invariant {s} is violated by the initial state:",
+                .{name},
+            );
+            if (res.trace_text) |trace| try rep.w.writeAll(trace);
+            return write_summary(rep, res);
+        } else {
+            try rep.msg(2110, Reporter.cls_error, "Invariant {s} is violated.", .{name});
+        },
         .action_property => try rep.msg(
             2112,
             Reporter.cls_error,
@@ -1153,6 +1203,7 @@ fn run_check(
         try write_header(rep, opts.workers, env.cpu_count);
         const started = now_timestamp(env.io, &ts_buf);
         try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
+        try w.flush();
     }
     const request: EngineRequest = .{
         .io = env.io,
@@ -1396,8 +1447,13 @@ test "report: invariant, deadlock and liveness violations" {
     const progress = "Progress(4) at 2026-12-01 10:00:00: 2,500 states generated";
     try testing.expect(std.mem.startsWith(u8, c, progress));
     try testing.expect(has(c, "Error: Temporal properties were violated.\n"));
-    try testing.expect(std.mem.endsWith(u8, c, "2500 states generated, 7 distinct states found, " ++
+    try testing.expect(has(c, "2500 states generated, 7 distinct states found, " ++
         "0 states left on queue.\n"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        c,
+        "The depth of the complete state graph search is 4.\n",
+    ));
 }
 
 test "report: -tool framing and runtime errors" {

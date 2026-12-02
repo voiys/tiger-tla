@@ -15,14 +15,17 @@ pub const CheckStatus = enum(u8) {
     parse_error,
     config_error,
     runtime_error,
+    tautology,
 
     pub fn exit_code(self: CheckStatus) u8 {
         const code: u8 = switch (self) {
             .ok => 0,
             .assumption => 10,
             .deadlock => 11,
-            .invariant, .assertion => 12,
+            .invariant => 12,
             .property, .action_property => 13,
+            .assertion => 14,
+            .tautology => 77,
             .parse_error => 150,
             .config_error => 151,
             .runtime_error => 255,
@@ -40,6 +43,7 @@ pub const CheckStatus = enum(u8) {
             .action_property => "action_property",
             .assumption => "assumption",
             .assertion => "assertion",
+            .tautology => "tautology",
             .parse_error => "parse_error",
             .config_error => "config_error",
             .runtime_error => "runtime_error",
@@ -49,6 +53,8 @@ pub const CheckStatus = enum(u8) {
     }
 };
 
+/// TLC's EC 2100: spec/init/next/property/constraint evaluation failure -> exit 75.
+pub const eval_code_spec: u16 = 2100;
 /// TLC's EC 2111: "Evaluating invariant <name> failed."
 pub const eval_code_invariant: u16 = 2111;
 /// TLC's exit code for an evaluation error reported with its nested-expression call stack.
@@ -81,6 +87,12 @@ pub const CheckOptions = struct {
     sim_file: ?[]const u8 = null,
     dump_path: ?[]const u8 = null,
     dump_dot: bool = false,
+    continue_on_error: bool = false,
+    max_set_size: u64 = 0,
+    apply_view: bool = false,
+    no_warning: bool = false,
+    echo_prints: bool = false,
+    exact_keys: bool = false,
 };
 
 pub const OutdegreeStats = struct {
@@ -115,14 +127,18 @@ pub const CheckResult = struct {
     /// The evaluation error happened on a state outside the model (TLC prints the nested
     /// expressions it was evaluating and exits 75).
     eval_nested: bool = false,
+    /// Violation occurred on an initial state (depth 1).
+    initial_violation: bool = false,
+    /// Violation was a safety-type temporal property (exits 12 with finite trace).
+    safety_temporal: bool = false,
 
-    /// The process exit code: TLC exits 75 for an evaluation error with a call stack and 76 for
-    /// one while evaluating an invariant, otherwise the status's code.
+    /// The process exit code: TLC exits 75 for an evaluation error with a call stack or during
+    /// spec/init/next/property eval and 76 for a direct invariant eval error.
     pub fn exit_code(self: *const CheckResult) u8 {
         assert(!self.eval_nested or self.eval_code != 0);
         assert(self.eval_code == 0 or self.status == .runtime_error);
         if (self.status != .runtime_error) return self.status.exit_code();
-        if (self.eval_nested) return exit_eval_nested;
+        if (self.eval_nested or self.eval_code == eval_code_spec) return exit_eval_nested;
         if (self.eval_code == eval_code_invariant) return exit_eval_invariant;
         return self.status.exit_code();
     }
@@ -147,6 +163,8 @@ pub const CsrGraph = struct {
     parent: []u32,
     level: []u32,
     in_act: []i32,
+    /// Under SYMMETRY, pre-canonicalized raw successor rows (length `edges.len * var_count`).
+    sym_succ_rows: []u32 = &.{},
 
     pub fn init_empty() CsrGraph {
         const empty_u32: []u32 = &.{};
@@ -179,6 +197,7 @@ pub const CsrGraph = struct {
         gpa.free(self.parent);
         gpa.free(self.level);
         gpa.free(self.in_act);
+        if (self.sym_succ_rows.len > 0) gpa.free(self.sym_succ_rows);
         self.* = init_empty();
     }
 

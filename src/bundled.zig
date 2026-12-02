@@ -26,6 +26,7 @@ pub const names = [_][]const u8{
     "ShiViz",                      "Statistics",               "SVG",
     "TLAPS",                       "Toolbox",                  "UndirectedGraphs",
     "VectorClocks",                "WellFoundedInduction",     "WellFoundedInduction_proofs",
+    "_Possible",
 };
 
 const sources = blk: {
@@ -36,7 +37,7 @@ const sources = blk: {
 
 comptime {
     @setEvalBranchQuota(names.len * names.len * 64);
-    assert(names.len == 48);
+    assert(names.len == 49);
     assert(sources.len == names.len);
     for (names, 0..) |a, i| {
         for (names[i + 1 ..]) |b| assert(!std.mem.eql(u8, a, b));

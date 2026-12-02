@@ -35,7 +35,12 @@ pub fn parse(
             .symmetry => target.symmetry = try parser.name(false),
             .view => target.view = try parser.name(false),
             .alias => target.alias = try parser.name(false),
-            .postcondition => target.postcondition = try parser.name(false),
+            .postcondition => {
+                try target.postconditions.append(gpa, try parser.name(false));
+                try parser.names(&target.postconditions);
+            },
+            .possible => try parser.names(&target.possible),
+            .rl_reward => target.rl_reward = try parser.name(false),
             .check_deadlock => {
                 const value = parser.peek();
                 if (!value.is("TRUE") and !value.is("FALSE")) return error.ExpectedBoolean;
@@ -60,6 +65,8 @@ const Section = enum {
     view,
     alias,
     postcondition,
+    possible,
+    rl_reward,
     check_deadlock,
 };
 
@@ -82,6 +89,8 @@ const sections = std.StaticStringMap(Section).initComptime(.{
     .{ "ALIAS", .alias },
     .{ "POSTCONDITION", .postcondition },
     .{ "POSTCONDITIONS", .postcondition },
+    .{ "_POSSIBLE", .possible },
+    .{ "_RL_REWARD", .rl_reward },
     .{ "CHECK_DEADLOCK", .check_deadlock },
 });
 
@@ -161,6 +170,10 @@ const Parser = struct {
         assert(start < self.tokens.len);
         while (self.peek().kind != .eof and self.section() == null) {
             const name_id = try self.name(true);
+            if (self.eat("(")) {
+                try self.const_op_entry(target, name_id);
+                continue;
+            }
             const override = self.eat("<-");
             if (!override and !self.eat("=")) return error.ExpectedConstantAssignment;
             const module = if (self.eat("[")) blk: {
@@ -198,6 +211,33 @@ const Parser = struct {
         }
         assert(self.pos >= start);
         assert(self.peek().kind == .eof or self.section() != null);
+    }
+
+    fn const_op_entry(self: *Parser, target: *ast.CfgSpec, name_id: ast.StrId) !void {
+        assert(name_id != ast.invalid_id);
+        assert(self.pos < self.tokens.len);
+        var vals: std.ArrayList(ast.CfgConstVal) = .empty;
+        defer vals.deinit(self.gpa);
+        while (true) {
+            try vals.append(self.gpa, try self.value(target));
+            if (self.eat(")")) break;
+            if (!self.eat(",")) return error.ExpectedConstantAssignment;
+        }
+        if (!self.eat("=")) return error.ExpectedConstantAssignment;
+        try vals.append(self.gpa, try self.value(target));
+        assert(vals.items.len >= 2);
+        const range = try ast.AstStore.add_slice(
+            ast.CfgConstVal,
+            &target.const_items,
+            self.gpa,
+            vals.items,
+        );
+        try target.constants.append(self.gpa, .{
+            .name = name_id,
+            .module_name = ast.invalid_id,
+            .kind = .op_table,
+            .items = range,
+        });
     }
 
     /// TLC's configuration grammar (`tlc2.tool.impl.ModelConfig.parseValue`) accepts only

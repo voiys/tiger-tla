@@ -141,6 +141,11 @@ fn delimiter_pairs(
     defer opens.deinit(gpa);
     for (tokens, 0..) |token, index| {
         if (token.kind != .op) continue;
+        if (index > 0 and tokens[index - 1].kind == .op and tokens[index - 1].is("!") and
+            (token.is("<<") or token.is(">>")))
+        {
+            continue;
+        }
         if (token.is("(") or token.is("[") or token.is(brace_open) or token.is("<<")) {
             try opens.append(gpa, @intCast(index));
             continue;
@@ -418,6 +423,8 @@ const Frame = union(enum) {
     junction: Junction,
     lambda: struct { start: u32, params: Range },
     temporal: struct { start: u32, names: Range, is_forall: bool },
+    label: struct { start: u32, name: ast.StrId, params: Range },
+    subexpr_args: struct { start: u32, base: NodeId },
     let: Let,
     definition_start: void,
     definition_bounds: Definition,
@@ -505,6 +512,22 @@ const Parser = struct {
                     .body = self.result.node,
                 },
             }) },
+            .label => |lab| self.result = .{ .node = try self.node(lab.start, .{
+                .label = .{
+                    .name = lab.name,
+                    .params = lab.params,
+                    .body = self.result.node,
+                },
+            }) },
+            .subexpr_args => |sa| {
+                const args = self.result.range;
+                self.result = .{ .node = try self.node(sa.start, .{
+                    .subexpr = .{
+                        .base = sa.base,
+                        .part = .{ .bind_args = args },
+                    },
+                }) };
+            },
             .let => |frame_let| try self.let(frame_let),
             .definition_start => try self.definition_start(),
             .definition_bounds => |definition| try self.definition_bounds(definition),
@@ -739,8 +762,8 @@ const Parser = struct {
         while (self.peek(0).col > tail.context.bullet_col) {
             const token = self.peek(0);
             if (token.kind != .op) break;
-            if (token.is("!") and is_qualified_part(self.peek(1))) {
-                tail.left = try self.qualify(tail.start, tail.left);
+            if (token.is("!") and is_bang_part(self.peek(1))) {
+                if (try self.parse_bang(&tail)) return;
             } else if (self.eat(".")) {
                 const field = try self.name(true);
                 tail.left = try self.node(tail.start, .{
@@ -769,7 +792,7 @@ const Parser = struct {
                 else
                     try self.operator_application(tail.start, token, &.{tail.left});
             } else if (self.eat("::")) {
-                return self.push(.{ .expr = operand_context(tail.context) });
+                return self.start_label(tail);
             } else {
                 const info = binary_ops.get(token.text) orelse break;
                 if (info.lo < tail.context.min) break;
@@ -847,15 +870,20 @@ const Parser = struct {
     fn operator_reference(self: *Parser, start: u32, token: lexer.Token) !NodeId {
         assert(start + 1 == self.pos);
         assert(is_operator(token));
-        const prefix = prefix_ops.get(token.text);
-        const binary_op = binary_ops.get(token.text);
-        const kind: ast.OpKind = if (prefix) |found| found.kind.? else if (token.is("'"))
-            .prime
+        const is_neg_sym = token.is("-.");
+        const binary_op = if (is_neg_sym) null else binary_ops.get(token.text);
+        const prefix = if (is_neg_sym or binary_op != null) null else prefix_ops.get(token.text);
+        const kind: ast.OpKind = if (is_neg_sym)
+            .neg
         else if (binary_op) |found|
             found.kind orelse return self.identifier(start, token.text)
+        else if (prefix) |found|
+            found.kind.?
+        else if (token.is("'"))
+            .prime
         else
             return self.identifier(start, token.text);
-        const arity: u8 = if (prefix != null or token.is("'")) 1 else 2;
+        const arity: u8 = if (binary_op != null) 2 else 1;
         var params: [2]ast.Param = undefined;
         var args: [2]NodeId = undefined;
         for (([_][]const u8{ "_a", "_b" })[0..arity], 0..) |name_text, index| {
@@ -866,6 +894,100 @@ const Parser = struct {
             .params = try self.slice(ast.Param, &self.store.params, params[0..arity]),
             .body = try self.op(start, kind, args[0..arity]),
         } });
+    }
+
+    fn parse_bang(self: *Parser, tail: *ExprTail) !bool {
+        assert(self.peek(0).is("!"));
+        assert(tail.left < self.store.nodes.items.len);
+        const p1 = self.peek(1);
+        if (p1.is("(")) {
+            _ = self.next();
+            _ = self.next();
+            const base = tail.left;
+            tail.left = none;
+            try self.push(.{ .tail = tail.* });
+            try self.call(
+                .{ .subexpr_args = .{ .start = tail.start, .base = base } },
+                .{ .sequence = .{ .start = self.pos - 1, .kind = .arguments } },
+            );
+            return true;
+        }
+        const part: ?ast.SubexprPart = if (p1.kind == .integer) blk: {
+            if (p1.magnitude == 0 or p1.magnitude > std.math.maxInt(u32)) {
+                return error.InvalidSubexprIndex;
+            }
+            break :blk .{ .index = @intCast(p1.magnitude) };
+        } else if (p1.is("<<"))
+            .left
+        else if (p1.is(">>"))
+            .right
+        else if (p1.is(":"))
+            .body
+        else if (p1.is("@"))
+            .at
+        else
+            null;
+        if (part) |sp| {
+            _ = self.next();
+            _ = self.next();
+            tail.left = try self.node(tail.start, .{ .subexpr = .{
+                .base = tail.left,
+                .part = sp,
+            } });
+            return false;
+        }
+        const prev = self.store.node(tail.left);
+        if (prev == .ident or prev == .apply) {
+            tail.left = try self.qualify(tail.start, tail.left);
+        } else {
+            _ = self.next();
+            const member = try self.intern_name(self.next().text);
+            tail.left = try self.node(tail.start, .{ .subexpr = .{
+                .base = tail.left,
+                .part = .{ .name = member },
+            } });
+        }
+        return false;
+    }
+
+    fn start_label(self: *Parser, tail: ExprTail) !void {
+        assert(tail.left < self.store.nodes.items.len);
+        assert(tail.start < self.pos);
+        var lab_name: ast.StrId = none;
+        var lab_params: Range = .{};
+        switch (self.store.node(tail.left)) {
+            .ident => |id| if (id.module_alias == none) {
+                lab_name = id.name;
+            },
+            .apply => |ap| if (ap.module_alias == none) {
+                lab_name = ap.op_name;
+                const args = ast.AstStore.get_slice(NodeId, &self.store.node_ids, ap.args);
+                var names: std.ArrayList(ast.StrId) = .empty;
+                defer names.deinit(self.scratch);
+                var all_ident = true;
+                for (args) |arg| {
+                    switch (self.store.node(arg)) {
+                        .ident => |ai| if (ai.module_alias == none) {
+                            try names.append(self.scratch, ai.name);
+                        } else {
+                            all_ident = false;
+                        },
+                        else => all_ident = false,
+                    }
+                }
+                if (all_ident and names.items.len > 0) {
+                    lab_params = try self.slice(ast.StrId, &self.store.str_ids, names.items);
+                }
+            },
+            else => {},
+        }
+        if (lab_name != none) {
+            return self.call(
+                .{ .label = .{ .start = tail.start, .name = lab_name, .params = lab_params } },
+                .{ .expr = operand_context(tail.context) },
+            );
+        }
+        return self.push(.{ .expr = operand_context(tail.context) });
     }
 
     fn qualify(self: *Parser, start: u32, left: NodeId) !NodeId {
@@ -1854,7 +1976,9 @@ const Parser = struct {
         {
             try self.statement(active, is_theorem(token));
         } else if (token.is("USE") or token.is("HIDE")) {
+            const is_hide = token.is("HIDE");
             _ = self.next();
+            if (is_hide) try self.validate_hide_facts();
             self.skip_proof();
         } else {
             const result = try self.run(.{ .definition_start = {} });
@@ -1886,6 +2010,7 @@ const Parser = struct {
                 .body = body,
                 .is_local = false,
                 .is_recursive = false,
+                .is_statement = true,
                 .inst_id = none,
                 .loc = self.loc(start),
             });
@@ -1964,6 +2089,33 @@ const Parser = struct {
         }
     }
 
+    /// SANY allows only theorem, assumption, step, or MODULE names as facts in HIDE.
+    fn validate_hide_facts(self: *Parser) !void {
+        assert(self.frames.items.len == 0);
+        assert(self.module_name != none);
+        while (self.pos < self.tokens.len) {
+            const tok = self.peek(0);
+            if (tok.kind == .eof or tok.kind == .end or tok.kind == .sep) return;
+            if (tok.is("DEF") or tok.is("DEFS")) return;
+            if (tok.kind == .keyword and unit_keywords.has(tok.text)) return;
+            if (self.looks_like_definition()) return;
+            if (self.eat("MODULE")) {
+                if (self.peek(0).kind != .ident) return error.InvalidHideFact;
+                _ = self.next();
+            } else if (tok.kind == .ident or tok.kind == .step) {
+                _ = self.next();
+                while (self.eat("!")) {
+                    if (self.peek(0).kind != .ident and self.peek(0).kind != .integer and
+                        !self.peek(0).is(":")) return error.InvalidHideFact;
+                    _ = self.next();
+                }
+            } else {
+                return error.InvalidHideFact;
+            }
+            if (!self.eat(",")) return;
+        }
+    }
+
     fn finish_module(self: *Parser, active: *Module) !ast.ModuleId {
         assert(self.module_name == active.name);
         assert(self.frames.items.len == 0);
@@ -1984,7 +2136,7 @@ const Parser = struct {
             const end: u32 = @intCast(imports.names.items.len);
             try imports.modules.append(imports.allocator, .{ .start = start, .len = end - start });
         }
-        return self.store.add_module(self.gpa, .{
+        const id = try self.store.add_module(self.gpa, .{
             .name = active.name,
             .extends = active.extends,
             .variables = try self.slice(ast.StrId, &self.store.str_ids, active.variables.items),
@@ -1998,6 +2150,11 @@ const Parser = struct {
                 active.submodules.items,
             ),
         });
+        for (active.submodules.items) |child| {
+            assert(child < id);
+            self.store.modules.items[child].parent_module = id;
+        }
+        return id;
     }
 };
 
@@ -2040,6 +2197,13 @@ fn is_qualified_part(token: lexer.Token) bool {
     assert(token.line > 0);
     assert(token.col > 0);
     return token.kind == .ident or is_operator(token);
+}
+
+fn is_bang_part(token: lexer.Token) bool {
+    assert(token.line > 0);
+    assert(token.col > 0);
+    return is_qualified_part(token) or token.kind == .integer or
+        token.is("<<") or token.is(">>") or token.is(":") or token.is("@") or token.is("(");
 }
 
 fn operand_context(context: Context) Context {

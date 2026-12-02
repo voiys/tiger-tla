@@ -26,6 +26,19 @@ pub const Loaded = struct {
     }
 };
 
+pub const LoadDiagnostic = struct {
+    line: u32 = 0,
+    column: u32 = 0,
+    module_name: ?[]u8 = null,
+
+    pub fn deinit(self: *LoadDiagnostic, gpa: std.mem.Allocator) void {
+        assert(self.line <= lexer.source_size_max);
+        assert(self.column <= lexer.source_size_max * 8 + 1);
+        if (self.module_name) |m| gpa.free(m);
+        self.* = .{};
+    }
+};
+
 /// Loads the root and its dependencies from the root file's directory.
 /// The caller owns target and all entries appended to store and pool.
 pub fn load(
@@ -38,6 +51,24 @@ pub fn load(
 ) !void {
     assert(!pool.read_only);
     assert(store.modules.items.len < none);
+    var diag: LoadDiagnostic = .{};
+    defer diag.deinit(gpa);
+    return load_diag(gpa, io, pool, store, root_path, target, &diag);
+}
+
+/// Like `load`, also recording `{module_name, line, column}` in `diag` on failure.
+pub fn load_diag(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pool: *intern.StringPool,
+    store: *ast.AstStore,
+    root_path: []const u8,
+    target: *Loaded,
+    diag: *LoadDiagnostic,
+) !void {
+    assert(!pool.read_only);
+    assert(store.modules.items.len < none);
+    diag.* = .{};
     target.* = .{};
     errdefer target.deinit(gpa);
     const checkpoint = parser.StoreCheckpoint.init(store);
@@ -56,6 +87,13 @@ pub fn load(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var loader = Loader.init(gpa, arena.allocator(), io, dir, pool, store, target);
+    errdefer {
+        diag.line = loader.diagnostic.line;
+        diag.column = loader.diagnostic.column;
+        if (loader.failed_name.len > 0) {
+            diag.module_name = gpa.dupe(u8, loader.failed_name) catch null;
+        }
+    }
     const root_name = try pool.intern(gpa, name);
     const root = try loader.read_module(file, root_name);
     try loader.walk(root);
@@ -122,6 +160,7 @@ const Loader = struct {
     stack: std.ArrayList(Work) = .empty,
     /// where the last module failed to parse
     diagnostic: parser.Diagnostic = .{},
+    failed_name: []const u8 = "",
 
     fn init(
         gpa: std.mem.Allocator,
@@ -150,6 +189,7 @@ const Loader = struct {
     fn read_module(self: *Loader, file: []const u8, name: ast.StrId) !ast.ModuleId {
         assert(file.len > 0);
         assert(name < self.pool.count());
+        self.failed_name = self.pool.get(name);
         const dir = self.dir orelse return error.FileNotFound;
         const source = try dir.readFileAlloc(
             self.io,
@@ -199,6 +239,7 @@ const Loader = struct {
                 assert(child < id);
                 assert(self.state(child).parent == none);
                 self.state(child).parent = id;
+                self.store.modules.items[child].parent_module = id;
                 try self.register_name(id, self.store.modules.items[child].name, child);
             }
         }
@@ -287,17 +328,22 @@ const Loader = struct {
         }
         if (self.scopes.get(.{ .scope = none, .name = name })) |id| return id;
         const name_text = self.pool.get(name);
+        if (self.dir != null) {
+            const file = try std.fmt.allocPrint(self.gpa, "{s}.tla", .{name_text});
+            defer self.gpa.free(file);
+            if (self.read_module(file, name)) |id| {
+                return id;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
         if (stdlib.is_std_module(name_text)) {
             const builtin = try self.builtins.getOrPut(self.scratch, name);
             if (!builtin.found_existing) try self.target.builtins.append(self.gpa, name);
             return null;
         }
-        const file = try std.fmt.allocPrint(self.gpa, "{s}.tla", .{name_text});
-        defer self.gpa.free(file);
-        return self.read_module(file, name) catch |err| switch (err) {
-            error.FileNotFound => try self.resolve_missing(name),
-            else => return err,
-        };
+        return try self.resolve_missing(name);
     }
 
     /// A module with no file next to the spec: a sibling module of the root file, else the
@@ -305,6 +351,7 @@ const Loader = struct {
     fn resolve_missing(self: *Loader, name: ast.StrId) !ast.ModuleId {
         assert(name < self.pool.count());
         assert(self.scopes.get(.{ .scope = none, .name = name }) == null);
+        self.failed_name = self.pool.get(name);
         if (self.siblings.get(name)) |sibling| {
             try self.register_name(none, name, sibling);
             return sibling;
