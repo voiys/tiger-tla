@@ -20,6 +20,7 @@ const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
 const general_ir = @import("general_ir.zig");
 const por = @import("por.zig");
+const disk_store = @import("disk_store.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -3264,6 +3265,15 @@ const Checker = struct {
     por_ample_commits: u64 = 0,
     por_ords: std.ArrayList(u32) = .empty,
     por_keys: std.ArrayList(StateKey) = .empty,
+    disk_writer: ?disk_store.DiskLevelWriter = null,
+    disk_reader: ?disk_store.DiskLevelReader = null,
+    disk_batch_first: u32 = 0,
+    disk_batch_end: u32 = 0,
+    disk_written_lvl: u32 = 0,
+    disk_reading_lvl: u32 = 0,
+    last_ckpt_ms: i64 = 0,
+
+    const disk_batch_max: u32 = 512;
 
     fn init(
         gpa: std.mem.Allocator,
@@ -3326,6 +3336,20 @@ const Checker = struct {
         assert(self.metadata_valid());
         assert(self.head <= self.count());
         const gpa = self.gpa;
+        if (self.disk_writer) |*dw| {
+            dw.deinit(gpa);
+            self.disk_writer = null;
+            if (self.opts.store_dir) |d| {
+                disk_store.delete_level_file(gpa, self.env.ctx.io, d, self.disk_written_lvl);
+            }
+        }
+        if (self.disk_reader) |*dr| {
+            dr.deinit(gpa);
+            self.disk_reader = null;
+            if (self.opts.store_dir) |d| {
+                disk_store.delete_level_file(gpa, self.env.ctx.io, d, self.disk_reading_lvl);
+            }
+        }
         if (self.worker_pool) |pool| pool.deinit();
         if (self.frontier) |*front| front.deinit(self.env, gpa);
         self.por_plan.deinit(gpa);
@@ -3375,7 +3399,7 @@ const Checker = struct {
             assert(id < front.end and id >= front.first);
             if (front.level > 1) {
                 values = front.curr_rows.items;
-                index -= front.first;
+                index -= if (self.disk_reader != null) self.disk_batch_first else front.first;
             }
         }
         const start = @as(usize, index) * self.n;
@@ -4018,7 +4042,9 @@ const Checker = struct {
     fn can_delta_fp(self: *const Checker) bool {
         assert(self.metadata_valid());
         assert(self.n == self.env.var_count());
-        return self.env.view == null and !self.has_symmetry() and self.n <= 64;
+        const ckpt = self.opts.store_dir != null or self.opts.recover_dir != null or
+            self.opts.checkpoint_mins > 0 or self.opts.checkpoint_levels > 0;
+        return !ckpt and self.env.view == null and !self.has_symmetry() and self.n <= 64;
     }
 
     fn state_acc(self: *const Checker, id: u32) value.Fp128 {
@@ -4390,8 +4416,13 @@ const Checker = struct {
             null,
             -1,
         );
-        if (try self.initial()) |f| return f;
-        if (self.env.init_preds.items.len == 0) return self.finish_ok();
+        if (self.opts.recover_dir) |rdir| {
+            if (try self.load_checkpoint(rdir)) |f| return f;
+        } else {
+            if (try self.initial()) |f| return f;
+            if (self.env.init_preds.items.len == 0) return self.finish_ok();
+            if (self.frontier) |*front| front.end = self.count();
+        }
         if (self.env.actions.items.len == 0) {
             return .{
                 .status = .runtime_error,
@@ -4402,7 +4433,7 @@ const Checker = struct {
                 ),
             };
         }
-        if (self.frontier) |*front| front.end = self.count();
+        self.last_ckpt_ms = self.now_ms();
         const deadlock = self.opts.check_deadlock and self.env.check_deadlock and
             !self.opts.continue_on_error;
         while (self.head < self.count()) {
@@ -4412,9 +4443,11 @@ const Checker = struct {
             const level_end = self.current_level_end(lvl);
             if (self.can_parallel_level(level_end - self.head)) {
                 if (try self.run_parallel_level(level_end, lvl, deadlock)) |f| return f;
+                if (try self.maybe_save_checkpoint(lvl)) |f| return f;
                 if (try self.maybe_periodic_live()) |f| return f;
                 continue;
             }
+            if (try self.prepare_disk_state()) |f| return f;
             const sid = self.head;
             self.head += 1;
             self.sync_stats(lvl);
@@ -4426,17 +4459,544 @@ const Checker = struct {
                     .trace_to = sid,
                 };
             }
-            self.perm_memo.clear();
-            if (self.frontier) |*front| {
-                front.reset_expansion(self.env);
-                if (self.head == front.end) try front.advance(self.env, self.gpa, self.count());
-            } else {
-                self.env.reset_scratch();
-            }
+            if (try self.post_expand_step(lvl, level_end)) |f| return f;
             if (try self.maybe_periodic_live()) |f| return f;
         }
         self.sync_stats(self.depth);
         return self.finish_ok();
+    }
+
+    fn post_expand_step(self: *Checker, lvl: u32, level_end: u32) BfsError!?Failure {
+        assert(self.metadata_valid());
+        assert(self.head <= self.count());
+        self.perm_memo.clear();
+        const at_level_end = self.head == level_end;
+        if (self.frontier) |*front| {
+            front.reset_expansion(self.env);
+            if (self.disk_frontier_active()) {
+                if (at_level_end) {
+                    self.disk_advance(front, self.count()) catch |err| {
+                        return try self.store_failure("Disk frontier advance failed", err);
+                    };
+                } else if (front.next_rows.items.len >=
+                    @as(usize, disk_batch_max) * @max(self.n, 1))
+                {
+                    self.disk_flush_next(front) catch |err| {
+                        return try self.store_failure("Disk frontier spill failed", err);
+                    };
+                }
+            } else if (at_level_end) {
+                try front.advance(self.env, self.gpa, self.count());
+            }
+        } else {
+            self.env.reset_scratch();
+        }
+        if (at_level_end) {
+            if (try self.maybe_save_checkpoint(lvl)) |f| return f;
+        }
+        return null;
+    }
+
+    fn disk_frontier_active(self: *const Checker) bool {
+        assert(self.metadata_valid());
+        assert(self.n == self.env.var_count());
+        return !disk_store.is_wasm and self.opts.store_dir != null and
+            self.frontier != null and self.env.ctx.io != null;
+    }
+
+    fn now_ms(self: *const Checker) i64 {
+        assert(self.metadata_valid());
+        if (comptime disk_store.is_wasm) return 0;
+        const io = self.env.ctx.io orelse return 0;
+        const ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        assert(ns >= 0);
+        return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+    }
+
+    fn store_failure(
+        self: *Checker,
+        context: []const u8,
+        err: disk_store.StoreError,
+    ) BfsError!Failure {
+        assert(context.len > 0);
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(self.gpa, "{s}: {s}.", .{ context, @errorName(err) });
+        assert(msg.len > 0);
+        return .{ .status = .runtime_error, .message = msg };
+    }
+
+    fn prepare_disk_state(self: *Checker) BfsError!?Failure {
+        assert(self.head < self.count());
+        const front = &(self.frontier orelse return null);
+        if (self.disk_reader == null or front.level <= 1) return null;
+        if (self.head < self.disk_batch_end) return null;
+        self.disk_refill_batch(front) catch |err| {
+            return try self.store_failure("Disk frontier read failed", err);
+        };
+        assert(self.head < self.disk_batch_end);
+        return null;
+    }
+
+    fn disk_flush_next(self: *Checker, front: *Frontier) disk_store.StoreError!void {
+        assert(self.disk_frontier_active());
+        if (front.next_rows.items.len == 0) return;
+        const dir = self.opts.store_dir.?;
+        if (self.disk_writer == null) {
+            self.disk_writer = try disk_store.DiskLevelWriter.init(
+                self.gpa,
+                self.env.ctx.io,
+                dir,
+                front.level + 1,
+            );
+            self.disk_written_lvl = front.level + 1;
+        }
+        const n = self.n;
+        const count_rows = if (n == 0) 0 else front.next_rows.items.len / n;
+        std.mem.swap(ValueArena, &self.env.pool.arenas[1], &front.next_level_arena);
+        defer std.mem.swap(ValueArena, &self.env.pool.arenas[1], &front.next_level_arena);
+        var k: usize = 0;
+        while (k < count_rows) : (k += 1) {
+            const row_sl = front.next_rows.items[k * n .. (k + 1) * n];
+            try self.disk_writer.?.append_row(self.gpa, &self.env.pool, row_sl);
+        }
+        Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+        front.next_rows.clearRetainingCapacity();
+        front.next_accs.clearRetainingCapacity();
+        front.index.clearRetainingCapacity();
+        front.curr_remap.clear();
+        front.temp_remap.clear();
+        assert(front.next_rows.items.len == 0);
+    }
+
+    fn disk_advance(self: *Checker, front: *Frontier, end: u32) disk_store.StoreError!void {
+        assert(self.disk_frontier_active());
+        assert(front.end <= end);
+        const dir = self.opts.store_dir.?;
+        try self.disk_flush_next(front);
+        if (self.disk_writer) |*dw| {
+            try dw.finish();
+            dw.deinit(self.gpa);
+            self.disk_writer = null;
+        }
+        if (self.disk_reader) |*dr| {
+            dr.deinit(self.gpa);
+            self.disk_reader = null;
+            disk_store.delete_level_file(self.gpa, self.env.ctx.io, dir, self.disk_reading_lvl);
+        }
+        Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+        front.curr_rows.clearRetainingCapacity();
+        front.curr_accs.clearRetainingCapacity();
+        front.next_accs.clearRetainingCapacity();
+        front.shallow.clearRetainingCapacity();
+        front.index.clearRetainingCapacity();
+        front.curr_remap.clear();
+        front.temp_remap.clear();
+        front.first = front.end;
+        front.end = end;
+        front.level += 1;
+        front.curr_entries = 0;
+        front.curr_ids = 0;
+        self.disk_batch_first = front.first;
+        self.disk_batch_end = front.first;
+        if (front.first < front.end) {
+            self.disk_reader = try disk_store.DiskLevelReader.init(
+                self.gpa,
+                self.env.ctx.io,
+                dir,
+                front.level,
+            );
+            self.disk_reading_lvl = front.level;
+            try self.disk_refill_batch(front);
+        }
+    }
+
+    fn disk_refill_batch(self: *Checker, front: *Frontier) disk_store.StoreError!void {
+        assert(self.disk_reader != null);
+        assert(self.head < front.end);
+        const arena = &self.env.pool.arenas[1];
+        Frontier.release_arena(arena, self.env.gpa);
+        front.curr_rows.clearRetainingCapacity();
+        front.shallow.clearRetainingCapacity();
+        front.curr_remap.clear();
+        front.temp_remap.clear();
+        try self.expand_row.resize(self.gpa, self.n);
+        var loaded: u32 = 0;
+        const limit = @min(disk_batch_max, front.end - self.head);
+        while (loaded < limit) : (loaded += 1) {
+            const ok = try self.disk_reader.?.next_row(
+                self.gpa,
+                &self.env.pool,
+                self.n,
+                self.expand_row.items,
+            );
+            if (!ok) return error.TruncatedStream;
+            try front.curr_rows.appendSlice(self.gpa, self.expand_row.items);
+        }
+        try self.index_frontier_arena(front);
+        self.disk_batch_first = self.head;
+        self.disk_batch_end = self.head + loaded;
+        assert(loaded == limit and loaded > 0);
+    }
+
+    fn index_frontier_arena(self: *Checker, front: *Frontier) error{OutOfMemory}!void {
+        const arena = &self.env.pool.arenas[1];
+        assert(arena.entries.items.len == arena.fps.items.len);
+        front.curr_entries = arena.entries.items.len;
+        front.curr_ids = arena.ids.items.len;
+        front.shallow.clearRetainingCapacity();
+        for (arena.entries.items, 0..) |e, slot_i| {
+            if (!e.deep or !e.prep) {
+                try front.shallow.append(self.gpa, .{
+                    .slot = @intCast(slot_i),
+                    .deep = e.deep,
+                    .prep = e.prep,
+                });
+            }
+        }
+        assert(front.curr_entries == arena.entries.items.len);
+    }
+
+    fn model_signature(self: *const Checker) u64 {
+        assert(self.env.frozen);
+        assert(self.n == self.env.var_count());
+        var h = std.hash.Wyhash.init(0x7469_6765_725f_636b);
+        var hdr: [4]u32 = .{
+            self.n,
+            @intCast(self.env.init_preds.items.len),
+            @intCast(self.env.actions.items.len),
+            @intCast(self.env.invariants.items.len),
+        };
+        h.update(std.mem.asBytes(&hdr));
+        for (self.env.vars.items) |v| {
+            const name = self.env.name_text(v);
+            h.update(name);
+            h.update(&.{0});
+        }
+        const flags: u8 = (@as(u8, @intFromBool(self.has_symmetry())) << 0) |
+            (@as(u8, @intFromBool(self.env.view != null)) << 1) |
+            (@as(u8, @intFromBool(self.por_plan.active())) << 2) |
+            (@as(u8, @intFromBool(self.frontier != null)) << 3);
+        h.update(&.{flags});
+        return h.final();
+    }
+
+    fn maybe_save_checkpoint(self: *Checker, completed_lvl: u32) BfsError!?Failure {
+        assert(self.metadata_valid());
+        if (comptime disk_store.is_wasm) return null;
+        const dir = self.opts.checkpoint_dir orelse return null;
+        if (self.env.ctx.io == null) return null;
+        var due = false;
+        if (self.opts.checkpoint_levels > 0 and completed_lvl % self.opts.checkpoint_levels == 0) {
+            due = true;
+        }
+        const now = self.now_ms();
+        if (self.opts.checkpoint_mins > 0) {
+            const iv_ms: i64 = @as(i64, self.opts.checkpoint_mins) * 60_000;
+            if (now - self.last_ckpt_ms >= iv_ms) due = true;
+        }
+        if (!due) return null;
+        self.save_checkpoint(dir) catch |err| {
+            return try self.store_failure("Checkpoint write failed", err);
+        };
+        self.last_ckpt_ms = now;
+        assert(self.last_ckpt_ms >= 0);
+        return null;
+    }
+
+    fn save_checkpoint(self: *Checker, dir: []const u8) disk_store.StoreError!void {
+        assert(dir.len > 0);
+        assert(self.metadata_valid());
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        try self.encode_ckpt_header(&out);
+        try self.encode_ckpt_meta(&out);
+        try self.encode_ckpt_fps(&out);
+        try self.encode_ckpt_states(&out);
+        try disk_store.write_atomic_file(
+            self.gpa,
+            self.env.ctx.io,
+            dir,
+            "checkpoint.tgrd",
+            .checkpoint,
+            out.items,
+        );
+    }
+
+    fn encode_ckpt_header(self: *const Checker, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        assert(self.metadata_valid());
+        const gpa = self.gpa;
+        try disk_store.put_u64(gpa, out, self.model_signature());
+        try disk_store.put_u32(gpa, out, self.n);
+        try disk_store.put_u8(gpa, out, @intFromBool(self.frontier != null));
+        try disk_store.put_u64(gpa, out, self.generated);
+        try disk_store.put_u64(gpa, out, self.init_generated);
+        try disk_store.put_u64(gpa, out, self.init_distinct);
+        try disk_store.put_u32(gpa, out, self.depth);
+        try disk_store.put_u32(gpa, out, self.head);
+        try disk_store.put_u32(gpa, out, self.count());
+        try disk_store.put_u32(gpa, out, self.outdeg_count);
+        try disk_store.put_u64(gpa, out, self.outdeg_sum);
+        const fl: u32 = if (self.frontier) |*fr| fr.level else 0;
+        const ff: u32 = if (self.frontier) |*fr| fr.first else 0;
+        const fe: u32 = if (self.frontier) |*fr| fr.end else 0;
+        try disk_store.put_u32(gpa, out, fl);
+        try disk_store.put_u32(gpa, out, ff);
+        try disk_store.put_u32(gpa, out, fe);
+        assert(out.items.len > 0);
+    }
+
+    fn encode_ckpt_meta(self: *const Checker, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        assert(self.metadata_valid());
+        const gpa = self.gpa;
+        for (self.parent.items) |p| try disk_store.put_u32(gpa, out, p);
+        if (self.frontier != null) {
+            try disk_store.put_u32(gpa, out, @intCast(self.step.items.len));
+            for (self.step.items) |s| try disk_store.put_u32(gpa, out, s);
+            try disk_store.put_u32(gpa, out, @intCast(self.step_act.items.len));
+            for (self.step_act.items) |sa| try disk_store.put_u32(gpa, out, sa);
+        } else {
+            for (self.level.items) |l| try disk_store.put_u32(gpa, out, l);
+            for (self.act.items) |a| try disk_store.put_i32(gpa, out, a);
+        }
+        try disk_store.put_u32(gpa, out, @intCast(self.state_perm.items.len));
+        for (self.state_perm.items) |sp| try disk_store.put_u32(gpa, out, sp);
+        try disk_store.put_u32(gpa, out, @intCast(self.outdeg.items.len));
+        for (self.outdeg.items) |od| try disk_store.put_u32(gpa, out, od);
+        assert(out.items.len > 0);
+    }
+
+    fn encode_ckpt_fps(self: *const Checker, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        assert(self.fps.groups.len == self.fps.group_mask + 1);
+        const gpa = self.gpa;
+        const has_ids = self.fps.ids.len != 0;
+        try disk_store.put_u32(gpa, out, @intCast(self.fps.size));
+        try disk_store.put_u8(gpa, out, @intFromBool(has_ids));
+        var written: usize = 0;
+        for (self.fps.groups, 0..) |*grp, g| {
+            for (0..group_width) |lane| {
+                if (grp.ctrl[lane] == 0) continue;
+                try disk_store.put_u64(gpa, out, grp.fps[lane].lo);
+                try disk_store.put_u64(gpa, out, grp.fps[lane].hi);
+                if (has_ids) {
+                    const sid = self.fps.ids[g * group_width + lane];
+                    try disk_store.put_u32(gpa, out, sid);
+                }
+                written += 1;
+            }
+        }
+        assert(written == self.fps.size);
+    }
+
+    fn encode_ckpt_states(self: *Checker, out: *std.ArrayList(u8)) disk_store.StoreError!void {
+        assert(self.metadata_valid());
+        const n = self.n;
+        const gpa = self.gpa;
+        // Initial states (always permanent in self.states).
+        var i: usize = 0;
+        while (i < self.init_distinct) : (i += 1) {
+            const r = self.states.items[i * n .. (i + 1) * n];
+            try disk_store.encode_row(gpa, &self.env.pool, r, out);
+        }
+        if (self.frontier) |*front| {
+            if (front.level <= 1 or self.head >= front.end) return;
+            const want_rows = front.end - self.head;
+            if (self.disk_reader != null) {
+                var tmp_rd = try disk_store.DiskLevelReader.init(
+                    gpa,
+                    self.env.ctx.io,
+                    self.opts.store_dir.?,
+                    front.level,
+                );
+                defer tmp_rd.deinit(gpa);
+                var dec_arena: ValueArena = .{};
+                std.mem.swap(ValueArena, &dec_arena, &self.env.pool.arenas[1]);
+                defer {
+                    Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+                    std.mem.swap(ValueArena, &dec_arena, &self.env.pool.arenas[1]);
+                }
+                const row_buf = try gpa.alloc(ValueId, n);
+                defer gpa.free(row_buf);
+                var idx: u32 = front.first;
+                while (idx < front.end) : (idx += 1) {
+                    const ok = try tmp_rd.next_row(gpa, &self.env.pool, n, row_buf);
+                    if (!ok) return error.TruncatedStream;
+                    if (idx >= self.head) {
+                        try disk_store.encode_row(gpa, &self.env.pool, row_buf, out);
+                    }
+                    Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+                }
+            } else {
+                var k: usize = 0;
+                while (k < want_rows) : (k += 1) {
+                    const r = front.curr_rows.items[(self.head - front.first + k) * n ..][0..n];
+                    try disk_store.encode_row(gpa, &self.env.pool, r, out);
+                }
+            }
+        } else {
+            var sid: usize = @intCast(self.init_distinct);
+            while (sid < self.count()) : (sid += 1) {
+                const r = self.states.items[sid * n .. (sid + 1) * n];
+                try disk_store.encode_row(gpa, &self.env.pool, r, out);
+            }
+        }
+    }
+
+    fn load_checkpoint(self: *Checker, dir: []const u8) BfsError!?Failure {
+        assert(dir.len > 0);
+        assert(self.count() == 0);
+        const payload = disk_store.read_verified_file(
+            self.gpa,
+            self.env.ctx.io,
+            dir,
+            "checkpoint.tgrd",
+            .checkpoint,
+        ) catch |err| return try self.store_failure("Checkpoint recovery failed", err);
+        defer self.gpa.free(payload);
+        var cur: disk_store.Cursor = .{ .data = payload };
+        self.decode_ckpt_all(&cur) catch |err| {
+            return try self.store_failure("Checkpoint recovery failed", err);
+        };
+        if (cur.pos != payload.len) {
+            return try self.store_failure("Checkpoint recovery failed", error.CorruptData);
+        }
+        assert(self.metadata_valid());
+        return null;
+    }
+
+    fn decode_ckpt_all(self: *Checker, cur: *disk_store.Cursor) disk_store.StoreError!void {
+        assert(self.count() == 0);
+        const sig = try cur.read_u64();
+        const n_vars = try cur.read_u32();
+        const is_front = try cur.read_u8();
+        if (sig != self.model_signature() or n_vars != self.n or
+            (is_front != 0) != (self.frontier != null)) return error.SignatureMismatch;
+        self.generated = try cur.read_u64();
+        self.init_generated = try cur.read_u64();
+        self.init_distinct = try cur.read_u64();
+        self.depth = try cur.read_u32();
+        self.head = try cur.read_u32();
+        const total = try cur.read_u32();
+        self.outdeg_count = try cur.read_u32();
+        self.outdeg_sum = try cur.read_u64();
+        const fl = try cur.read_u32();
+        const ff = try cur.read_u32();
+        const fe = try cur.read_u32();
+        if (self.head > total or self.init_distinct > total) return error.CorruptData;
+        try self.decode_ckpt_meta(cur, total);
+        try self.decode_ckpt_fps(cur);
+        try self.decode_ckpt_states(cur, total, fl, ff, fe);
+        assert(self.count() == total);
+    }
+
+    fn decode_ckpt_meta(
+        self: *Checker,
+        cur: *disk_store.Cursor,
+        total: u32,
+    ) disk_store.StoreError!void {
+        assert(self.parent.items.len == 0);
+        const gpa = self.gpa;
+        try self.parent.resize(gpa, total);
+        for (self.parent.items) |*p| p.* = try cur.read_u32();
+        if (self.frontier != null) {
+            const slen = try cur.read_u32();
+            if (slen + self.init_distinct != total) return error.CorruptData;
+            try self.step.resize(gpa, slen);
+            for (self.step.items) |*s| s.* = try cur.read_u32();
+            const salen = try cur.read_u32();
+            try self.step_act.resize(gpa, salen);
+            for (self.step_act.items) |*sa| {
+                const v = try cur.read_u32();
+                if (v > std.math.maxInt(u16)) return error.CorruptData;
+                sa.* = @intCast(v);
+            }
+        } else {
+            try self.level.resize(gpa, total);
+            for (self.level.items) |*l| l.* = try cur.read_u32();
+            try self.act.resize(gpa, total);
+            for (self.act.items) |*a| a.* = try cur.read_i32();
+        }
+        const splen = try cur.read_u32();
+        try self.state_perm.resize(gpa, splen);
+        for (self.state_perm.items) |*sp| sp.* = try cur.read_u32();
+        const odlen = try cur.read_u32();
+        try self.outdeg.resize(gpa, odlen);
+        for (self.outdeg.items) |*od| od.* = try cur.read_u32();
+        assert(self.parent.items.len == total);
+    }
+
+    fn decode_ckpt_fps(self: *Checker, cur: *disk_store.Cursor) disk_store.StoreError!void {
+        assert(self.fps.size == 0);
+        const n_fps = try cur.read_u32();
+        const has_ids = try cur.read_u8();
+        var i: u32 = 0;
+        while (i < n_fps) : (i += 1) {
+            const lo = try cur.read_u64();
+            const hi = try cur.read_u64();
+            const sid: u32 = if (has_ids != 0) try cur.read_u32() else 0;
+            _ = try self.fps.put(self.gpa, .{ .lo = lo, .hi = hi }, sid);
+        }
+        assert(self.fps.size == n_fps);
+    }
+
+    fn decode_ckpt_states(
+        self: *Checker,
+        cur: *disk_store.Cursor,
+        total: u32,
+        fl: u32,
+        ff: u32,
+        fe: u32,
+    ) disk_store.StoreError!void {
+        assert(self.states.items.len == 0);
+        const n = self.n;
+        const gpa = self.gpa;
+        const row_buf = try gpa.alloc(ValueId, n);
+        defer gpa.free(row_buf);
+        const perm_rows: usize = if (self.frontier != null) @intCast(self.init_distinct) else total;
+        var i: usize = 0;
+        while (i < perm_rows) : (i += 1) {
+            try disk_store.decode_row(gpa, &self.env.pool, cur, n, row_buf);
+            self.store_permanent_row(row_buf) catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.CorruptData;
+            };
+            self.env.reset_scratch();
+        }
+        if (self.frontier) |*front| {
+            front.level = fl;
+            front.first = ff;
+            front.end = fe;
+            if (fl <= 1 or self.head >= fe) return;
+            const rem = fe - self.head;
+            if (self.disk_frontier_active()) {
+                const sdir = self.opts.store_dir.?;
+                var dw = try disk_store.DiskLevelWriter.init(gpa, self.env.ctx.io, sdir, fl);
+                errdefer dw.deinit(gpa);
+                var k: u32 = 0;
+                while (k < rem) : (k += 1) {
+                    try disk_store.decode_row(gpa, &self.env.pool, cur, n, row_buf);
+                    try dw.append_row(gpa, &self.env.pool, row_buf);
+                    self.env.reset_scratch();
+                }
+                try dw.finish();
+                dw.deinit(gpa);
+                front.first = self.head;
+                self.disk_reader = try disk_store.DiskLevelReader.init(
+                    gpa,
+                    self.env.ctx.io,
+                    sdir,
+                    fl,
+                );
+                self.disk_reading_lvl = fl;
+                try self.disk_refill_batch(front);
+            } else {
+                front.first = self.head;
+                var k: u32 = 0;
+                while (k < rem) : (k += 1) {
+                    try disk_store.decode_row(gpa, &self.env.pool, cur, n, row_buf);
+                    try front.curr_rows.appendSlice(gpa, row_buf);
+                }
+                try self.index_frontier_arena(front);
+            }
+        }
     }
 
     fn current_level_end(self: *const Checker, lvl: u32) u32 {
@@ -4452,6 +5012,7 @@ const Checker = struct {
     fn can_parallel_level(self: *const Checker, frontier_len: u32) bool {
         assert(self.metadata_valid());
         if (comptime builtin.os.tag == .freestanding) return false;
+        if (self.disk_frontier_active()) return false;
         if (self.opts.workers <= 1 or self.parallel_disabled) return false;
         if (!self.env.compiled.parallel_safe) return false;
         if (self.hooks) |h| {
@@ -5243,7 +5804,11 @@ const Checker = struct {
                         break :blk if (ns == no_parent) extra_row else self.row(ns);
                     } else null;
                     const step_act = if (st == no_parent) extra_act else act;
-                    try self.trace_state(&out, i + 1, step_act, cur, nxt);
+                    const prev: ?[]const ValueId = if (self.opts.diff_trace and i > 0) blk: {
+                        const ps = v.states[i - 1];
+                        break :blk if (ps == no_parent) extra_row else self.row(ps);
+                    } else null;
+                    try self.trace_state(&out, i + 1, step_act, cur, nxt, prev);
                 }
                 const msg = try std.fmt.allocPrint(
                     self.gpa,
@@ -5808,14 +6373,31 @@ const Checker = struct {
                 try self.verify_retained_por_trace(ids.items, f);
             }
             for (ids.items, 0..) |sid, k| {
+                const prev_row: ?[]const ValueId = if (self.opts.diff_trace and k > 0)
+                    self.row(ids.items[k - 1])
+                else
+                    null;
                 const next_row: ?[]const ValueId = if (k + 1 < ids.items.len)
                     self.row(ids.items[k + 1])
                 else
                     f.extra_row;
-                try self.trace_state(&out, k + 1, self.act.items[sid], self.row(sid), next_row);
+                try self.trace_state(
+                    &out,
+                    k + 1,
+                    self.act.items[sid],
+                    self.row(sid),
+                    next_row,
+                    prev_row,
+                );
+            }
+            if (f.extra_row) |t| {
+                const prev_extra: ?[]const ValueId = if (self.opts.diff_trace and ids.items.len > 0)
+                    self.row(ids.items[ids.items.len - 1])
+                else
+                    null;
+                try self.trace_state(&out, total, f.extra_act, t, null, prev_extra);
             }
         }
-        if (f.extra_row) |t| try self.trace_state(&out, total, f.extra_act, t, null);
         assert(total >= 1);
         return out.toOwnedSlice(self.gpa);
     }
@@ -5892,14 +6474,41 @@ const Checker = struct {
             env.reset_scratch();
             try self.trace_replay_steps(ids, &path, &actions);
         }
-        for (actions.items, 0..) |action, k| {
-            const cur = path.items[k * self.n ..][0..self.n];
-            const next = if (k + 1 < ids.len) path.items[(k + 1) * self.n ..][0..self.n] else extra;
-            try self.trace_state(out, k + 1, action, cur, next);
-        }
+        try self.emit_replayed_trace(out, ids, path.items, actions.items, f);
         if (want_verify) {
             path.appendSliceAssumeCapacity(extra_perm.items);
             try por.verify_counterexample_trace(env, path.items, f.status, f.violated_inv_idx);
+        }
+    }
+
+    fn emit_replayed_trace(
+        self: *Checker,
+        out: *std.ArrayList(u8),
+        ids: []const u32,
+        path_items: []const ValueId,
+        action_items: []const i32,
+        f: Failure,
+    ) BfsError!void {
+        assert(ids.len == action_items.len and ids.len > 0);
+        assert(path_items.len >= ids.len * self.n);
+        for (action_items, 0..) |action, k| {
+            const cur = path_items[k * self.n ..][0..self.n];
+            const prev: ?[]const ValueId = if (self.opts.diff_trace and k > 0)
+                path_items[(k - 1) * self.n ..][0..self.n]
+            else
+                null;
+            const next = if (k + 1 < ids.len)
+                path_items[(k + 1) * self.n ..][0..self.n]
+            else
+                f.extra_row;
+            try self.trace_state(out, k + 1, action, cur, next, prev);
+        }
+        if (f.extra_row) |t| {
+            const prev_extra: ?[]const ValueId = if (self.opts.diff_trace)
+                path_items[(ids.len - 1) * self.n ..][0..self.n]
+            else
+                null;
+            try self.trace_state(out, ids.len + 1, f.extra_act, t, null, prev_extra);
         }
     }
 
@@ -5952,6 +6561,7 @@ const Checker = struct {
         act: i32,
         r: []const ValueId,
         nxt: ?[]const ValueId,
+        prev: ?[]const ValueId,
     ) BfsError!void {
         assert(num >= 1);
         assert(r.len == self.n);
@@ -5971,8 +6581,37 @@ const Checker = struct {
                 return;
             } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         }
+        if (prev) |pr| return self.trace_diff_vars(out, r, pr);
         for (env.vars.items, 0..) |v, k| {
             if (self.n > 1) try out.appendSlice(self.gpa, "/\\ ");
+            try out.print(self.gpa, "{s} = ", .{env.name_text(v)});
+            try self.format_trace_value(r[k], out);
+            try out.append(self.gpa, '\n');
+        }
+        assert(out.items.len > 0);
+    }
+
+    fn trace_diff_vars(
+        self: *Checker,
+        out: *std.ArrayList(u8),
+        r: []const ValueId,
+        pr: []const ValueId,
+    ) BfsError!void {
+        assert(r.len == self.n and pr.len == self.n);
+        const env = self.env;
+        var changed: usize = 0;
+        for (r, pr) |rv, pv| {
+            const same = rv == pv or (env.pool.value_eq(rv, pv) catch false);
+            if (!same) changed += 1;
+        }
+        if (changed == 0) {
+            try out.appendSlice(self.gpa, "(unchanged)\n");
+            return;
+        }
+        for (env.vars.items, 0..) |v, k| {
+            const same = r[k] == pr[k] or (env.pool.value_eq(r[k], pr[k]) catch false);
+            if (same) continue;
+            if (changed > 1) try out.appendSlice(self.gpa, "/\\ ");
             try out.print(self.gpa, "{s} = ", .{env.name_text(v)});
             try self.format_trace_value(r[k], out);
             try out.append(self.gpa, '\n');

@@ -65,6 +65,8 @@ pub const SimOptions = struct {
     trace_file: ?[]const u8 = null,
     /// Per-trace temporal/liveness checker hook (K5).
     live_hook: ?TraceLiveHook = null,
+    /// Print only changed variables after State 1 in counterexample traces.
+    diff_trace: bool = false,
 };
 
 pub const SimStats = struct {
@@ -785,7 +787,8 @@ const Sim = struct {
                 self.trace_row(k + 1)
             else if (k + 1 == self.trace_len() and extra != null) extra.?.row else null;
             num += 1;
-            try write_state(self.gpa, self.env, &out, num, act, r, nxt);
+            const diff_prev: ?[]const ValueId = if (self.opts.diff_trace) prev else null;
+            try write_state_diff(self.gpa, self.env, &out, num, act, r, nxt, diff_prev);
             prev = r;
         }
         assert(num >= 1);
@@ -822,7 +825,7 @@ const Sim = struct {
             try out.appendSlice(self.gpa, "\\* ");
             try write_label(self.gpa, self.env, &out, self.trace_act.items[k]);
             try out.print(self.gpa, "\nSTATE_{d} == \n", .{k + 1});
-            try write_vars(self.gpa, self.env, &out, self.trace_row(k));
+            try write_vars(self.gpa, self.env, &out, self.trace_row(k), null);
             try out.append(self.gpa, '\n');
         }
         try out.appendSlice(self.gpa, "=================================================\n");
@@ -897,15 +900,36 @@ fn write_label(
     try out.append(gpa, '>');
 }
 
-/// `/\ x = 1` lines (one variable: `x = 1`), each ending with a newline.
+/// `/\ x = 1` lines (one variable: `x = 1`), optionally filtering to variables changed vs `prev`.
 fn write_vars(
     gpa: std.mem.Allocator,
     env: *ModelEnv,
     out: *std.ArrayList(u8),
     r: []const ValueId,
+    prev: ?[]const ValueId,
 ) Error!void {
     assert(r.len == env.var_count());
     const before = out.items.len;
+    if (prev) |pr| {
+        assert(pr.len == r.len);
+        var changed: usize = 0;
+        for (r, pr) |rv, pv| {
+            if (!vals_same(env, rv, pv)) changed += 1;
+        }
+        if (changed == 0) {
+            try out.appendSlice(gpa, "(unchanged)\n");
+            return;
+        }
+        for (env.vars.items, 0..) |v, k| {
+            if (vals_same(env, r[k], pr[k])) continue;
+            if (changed > 1) try out.appendSlice(gpa, "/\\ ");
+            try out.print(gpa, "{s} = ", .{env.name_text(v)});
+            env.pool.format_value(r[k], out) catch return error.OutOfMemory;
+            try out.append(gpa, '\n');
+        }
+        assert(out.items.len > before);
+        return;
+    }
     for (env.vars.items, 0..) |v, k| {
         if (r.len > 1) try out.appendSlice(gpa, "/\\ ");
         try out.print(gpa, "{s} = ", .{env.name_text(v)});
@@ -913,6 +937,14 @@ fn write_vars(
         try out.append(gpa, '\n');
     }
     assert(out.items.len >= before + r.len);
+}
+
+fn vals_same(env: *ModelEnv, a: ValueId, b: ValueId) bool {
+    assert(a != value.none and b != value.none);
+    if (a == b) return true;
+    const eq = env.pool.value_eq(a, b) catch return false;
+    assert(env.pool.consistent());
+    return eq;
 }
 
 /// One trace state in the layout of `general_bfs` (`State N: <label>` then the variables, or
@@ -925,6 +957,21 @@ pub fn write_state(
     act: i32,
     r: []const ValueId,
     nxt: ?[]const ValueId,
+) Error!void {
+    assert(num >= 1);
+    assert(r.len == env.var_count());
+    return write_state_diff(gpa, env, out, num, act, r, nxt, null);
+}
+
+pub fn write_state_diff(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+    out: *std.ArrayList(u8),
+    num: usize,
+    act: i32,
+    r: []const ValueId,
+    nxt: ?[]const ValueId,
+    prev: ?[]const ValueId,
 ) Error!void {
     assert(num >= 1);
     assert(r.len == env.var_count());
@@ -941,7 +988,7 @@ pub fn write_state(
             out.shrinkRetainingCapacity(mark);
         }
     }
-    try write_vars(gpa, env, out, r);
+    try write_vars(gpa, env, out, r, prev);
 }
 
 fn alias_text(

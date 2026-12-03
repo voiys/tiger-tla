@@ -73,10 +73,23 @@ pub const CliOptions = struct {
     exact_keys: bool = false,
     por: bool = false,
     dfid_depth: u32 = 0,
+    diff_trace: bool = false,
+    store_dir: ?[]const u8 = null,
+    recover_dir: ?[]const u8 = null,
+    checkpoint_mins: u32 = 0,
+    checkpoint_levels: u32 = 0,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
         assert(self.workers <= workers_max);
+        const ckpt_dir: ?[]const u8 = if (self.store_dir) |d|
+            d
+        else if (self.metadir) |d|
+            d
+        else if (self.checkpoint_mins > 0 or self.checkpoint_levels > 0)
+            "states"
+        else
+            null;
         return .{
             .workers = self.workers,
             .auto_workers = self.auto_workers,
@@ -102,14 +115,20 @@ pub const CliOptions = struct {
             .exact_keys = self.exact_keys,
             .por = self.por,
             .dfid_depth = self.dfid_depth,
+            .diff_trace = self.diff_trace,
+            .store_dir = self.store_dir,
+            .checkpoint_dir = ckpt_dir,
+            .recover_dir = self.recover_dir,
+            .checkpoint_mins = self.checkpoint_mins,
+            .checkpoint_levels = self.checkpoint_levels,
         };
     }
 };
 
 /// TLC options that take one value and do not change the checking result here
-/// (fingerprint/storage tuning, checkpointing, coverage, liveness timing).
+/// (fingerprint/storage tuning, coverage, liveness timing).
 const ignored_with_value = [_][]const u8{
-    "-fp", "-fpmem", "-fpbits", "-checkpoint", "-coverage", "-lncheck",
+    "-fp", "-fpmem", "-fpbits", "-coverage", "-lncheck",
 };
 
 /// TLC options without a value that do not change the checking result here.
@@ -136,11 +155,17 @@ const usage =
     \\  -terse                quieter output
     \\  -nowarning            suppress warnings
     \\  -cleanup, -noGenerateSpecTE, -metadir DIR   accepted for TLC compatibility
-    \\  -fp N, -fpmem N, -fpbits N, -checkpoint N, -coverage N, -lncheck S
+    \\  -store DIR            spill BFS frontier to checksummed 64 KiB chunks in DIR
+    \\  -checkpoint M         write atomic checkpoints every M minutes (0 disables)
+    \\  --checkpoint-levels N write atomic checkpoints every N BFS levels
+    \\  -recover DIR          resume checking from a verified checkpoint in DIR
+    \\  -dfid N               bound breadth-first search at depth N
+    \\  -fp N, -fpmem N, -fpbits N, -coverage N, -lncheck S
     \\                        accepted for TLC compatibility (no effect on the result)
     \\  --tier auto|general|bitpack|compare   state-storage tier (default: auto)
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
     \\  --exact-keys          verify full state equality on fingerprint hits
+    \\  --diff-trace          show only changed variables on counterexample steps 2+
     \\  --help, -help, -h     show this help
     \\  -version              show the version
     \\
@@ -257,6 +282,8 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.exact_keys = true;
     } else if (std.mem.eql(u8, arg, "--por")) {
         opts.por = true;
+    } else if (std.mem.eql(u8, arg, "--diff-trace")) {
+        opts.diff_trace = true;
     } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
         opts.help = true;
     } else if (is_one_of(arg, &.{ "-version", "--version" })) {
@@ -302,6 +329,18 @@ fn apply_valued(
         const d = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
         if (d == 0) return error.BadNumber;
         opts.dfid_depth = d;
+    } else if (std.mem.eql(u8, arg, "-store")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.store_dir = value;
+    } else if (std.mem.eql(u8, arg, "-recover")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.recover_dir = value;
+    } else if (std.mem.eql(u8, arg, "-checkpoint")) {
+        opts.checkpoint_mins = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+    } else if (std.mem.eql(u8, arg, "--checkpoint-levels")) {
+        const n = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        if (n == 0) return error.BadNumber;
+        opts.checkpoint_levels = n;
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
@@ -312,8 +351,9 @@ fn takes_value(arg: []const u8) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
     if (is_one_of(arg, &.{
-        "-config",     "-workers", "-metadir", "--tier", "-depth", "-seed", "-aril",
-        "-maxSetSize", "-dfid",
+        "-config",  "-workers",    "-metadir",            "--tier", "-depth",
+        "-seed",    "-aril",       "-maxSetSize",         "-dfid",  "-store",
+        "-recover", "-checkpoint", "--checkpoint-levels",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }

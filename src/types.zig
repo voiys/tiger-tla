@@ -96,6 +96,12 @@ pub const CheckOptions = struct {
     force_zero_fp: bool = false,
     por: bool = false,
     dfid_depth: u32 = 0,
+    diff_trace: bool = false,
+    store_dir: ?[]const u8 = null,
+    checkpoint_dir: ?[]const u8 = null,
+    recover_dir: ?[]const u8 = null,
+    checkpoint_mins: u32 = 0,
+    checkpoint_levels: u32 = 0,
 };
 
 pub const OutdegreeStats = struct {

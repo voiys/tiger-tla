@@ -8,6 +8,7 @@ pub const bundled = @import("bundled.zig");
 pub const module_loader = @import("module_loader.zig");
 pub const value = @import("value.zig");
 pub const cbor = @import("cbor.zig");
+pub const disk_store = @import("disk_store.zig");
 pub const community = @import("community.zig");
 pub const stdlib = @import("stdlib.zig");
 pub const eval = @import("eval.zig");
@@ -35,6 +36,7 @@ test {
     _ = module_loader;
     _ = value;
     _ = cbor;
+    _ = disk_store;
     _ = community;
     _ = stdlib;
     _ = eval;

@@ -527,6 +527,7 @@ fn run_simulate(
         .check_deadlock = opts.check_deadlock,
         .stats = opts.sim_stats,
         .trace_file = opts.sim_file,
+        .diff_trace = opts.diff_trace,
     };
     const run: Run = .{
         .gpa = gpa,
@@ -901,7 +902,8 @@ const BitpackTier = if (has_bitpack) struct {
     fn run(r: Run) OomError!?types.CheckResult {
         assert(r.env.frozen);
         assert(r.opts.workers >= 1);
-        if (r.opts.dfid_depth > 0) return null;
+        if (r.opts.dfid_depth > 0 or r.opts.store_dir != null or r.opts.recover_dir != null or
+            r.opts.checkpoint_mins > 0 or r.opts.checkpoint_levels > 0) return null;
         var low: Lowered = undefined;
         var has_low = false;
         defer if (has_low) low.deinit(r.gpa);
@@ -2665,11 +2667,15 @@ fn report_safety_hit(
     defer out.deinit(run.gpa);
     for (hit.states, hit.actions, 0..) |st, act, i| {
         const cur = rows[@as(usize, st) * n ..][0..n];
+        const prev: ?[]const ValueId = if (run.opts.diff_trace and i > 0)
+            rows[@as(usize, hit.states[i - 1]) * n ..][0..n]
+        else
+            null;
         const nxt: ?[]const ValueId = if (i + 1 < hit.states.len)
             rows[@as(usize, hit.states[i + 1]) * n ..][0..n]
         else
             null;
-        write_state(run.gpa, run.env, &out, i + 1, act, cur, nxt) catch |err| {
+        write_state(run.gpa, run.env, &out, i + 1, act, cur, nxt, prev) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return set_failure(run.gpa, r, .runtime_error, "{s}", .{run.env.error_text()});
         };
@@ -2858,11 +2864,15 @@ fn write_lasso(
     const gpa = run.gpa;
     const len = cx.states.len;
     for (cx.states, cx.actions, 0..) |s, act, i| {
+        const prev: ?[]const ValueId = if (run.opts.diff_trace and i > 0)
+            ctx.row(cx.states[i - 1])
+        else
+            null;
         const next_state: ?u32 = if (i + 1 < len)
             cx.states[i + 1]
         else if (cx.loop_to >= 0) cx.states[@intCast(cx.loop_to)] else null;
         const nxt = if (next_state) |t| ctx.row(t) else null;
-        try write_state(gpa, run.env, out, i + 1, act, ctx.row(s), nxt);
+        try write_state(gpa, run.env, out, i + 1, act, ctx.row(s), nxt, prev);
     }
     if (cx.loop_to >= 0) {
         try out.print(gpa, "\nBack to state {d}: ", .{cx.loop_to + 1});
@@ -2897,6 +2907,7 @@ fn write_state(
     act: i32,
     r: []const ValueId,
     nxt: ?[]const ValueId,
+    prev: ?[]const ValueId,
 ) eval.Error!void {
     assert(num >= 1);
     assert(r.len == env.var_count());
@@ -2911,8 +2922,34 @@ fn write_state(
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         out.shrinkRetainingCapacity(mark);
     }
+    if (prev) |pr| return write_diff_vars(gpa, env, out, r, pr);
     for (env.vars.items, 0..) |v, k| {
         if (r.len > 1) try out.appendSlice(gpa, "/\\ ");
+        try out.print(gpa, "{s} = ", .{env.name_text(v)});
+        try env.pool.format_value(r[k], out);
+        try out.append(gpa, '\n');
+    }
+}
+
+fn write_diff_vars(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    out: *std.ArrayList(u8),
+    r: []const ValueId,
+    pr: []const ValueId,
+) eval.Error!void {
+    assert(r.len == pr.len);
+    assert(r.len == env.var_count());
+    var changed: usize = 0;
+    for (r, pr) |rv, pv| {
+        const same = rv == pv or (env.pool.value_eq(rv, pv) catch false);
+        if (!same) changed += 1;
+    }
+    if (changed == 0) return out.appendSlice(gpa, "(unchanged)\n");
+    for (env.vars.items, 0..) |v, k| {
+        const same = r[k] == pr[k] or (env.pool.value_eq(r[k], pr[k]) catch false);
+        if (same) continue;
+        if (changed > 1) try out.appendSlice(gpa, "/\\ ");
         try out.print(gpa, "{s} = ", .{env.name_text(v)});
         try env.pool.format_value(r[k], out);
         try out.append(gpa, '\n');
@@ -3878,4 +3915,135 @@ test "pipeline: Wave 12 compiled liveness atoms (WF/SF/ENABLED) and unsorted rec
     var bad = check_text(tla, cfg_bad, .{ .tier_mode = .force_general });
     defer bad.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 13), bad.exit_code());
+}
+
+test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corruption check" {
+    if (comptime builtin.os.tag == .freestanding) return;
+    const tla =
+        \\---- MODULE DiskCheck ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y, bag
+        \\Init == x = 0 /\ y = 0 /\ bag = [a |-> 0, b |-> {0}]
+        \\StepX == x < 3 /\ x' = x + 1 /\ y' = y /\ bag' = [bag EXCEPT !.a = x + 1]
+        \\StepY == y < 3 /\ y' = y + 1 /\ x' = x /\ bag' = [bag EXCEPT !.b = bag.b \cup {y + 1}]
+        \\Next == StepX \/ StepY
+        \\Inv == x + y < 5
+        \\====
+    ;
+    const cfg_ok = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var base = check_text(tla, cfg_ok, .{ .tier_mode = .force_general });
+    defer base.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, base.status);
+
+    const store_dir = "/tmp/tiger_tla_w12_store_test";
+    var disk = check_text(tla, cfg_ok, .{
+        .tier_mode = .force_general,
+        .store_dir = store_dir,
+    });
+    defer disk.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, disk.status);
+    try testing.expectEqual(base.distinct, disk.distinct);
+    try testing.expectEqual(base.generated, disk.generated);
+    try testing.expectEqual(base.depth, disk.depth);
+
+    // Checkpoint at depth 3 via -dfid 3 --checkpoint-levels 1, then recover to completion.
+    const ckpt_dir = "/tmp/tiger_tla_w12_ckpt_test";
+    var part = check_text(tla, cfg_ok, .{
+        .tier_mode = .force_general,
+        .store_dir = ckpt_dir,
+        .checkpoint_dir = ckpt_dir,
+        .checkpoint_levels = 1,
+        .dfid_depth = 3,
+    });
+    defer part.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, part.status);
+    try testing.expect(part.distinct < base.distinct);
+
+    var resumed = check_text(tla, cfg_ok, .{
+        .tier_mode = .force_general,
+        .recover_dir = ckpt_dir,
+    });
+    defer resumed.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, resumed.status);
+    try testing.expectEqual(base.distinct, resumed.distinct);
+    try testing.expectEqual(base.generated, resumed.generated);
+    try testing.expectEqual(base.depth, resumed.depth);
+
+    // Invariant violation caught after recovery reproduces full trace from State 1.
+    const cfg_bad = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var bad_base = check_text(tla, cfg_bad, .{ .tier_mode = .force_general });
+    defer bad_base.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, bad_base.status);
+
+    const ckpt_bad = "/tmp/tiger_tla_w12_ckpt_bad";
+    var part_bad = check_text(tla, cfg_bad, .{
+        .tier_mode = .force_general,
+        .checkpoint_dir = ckpt_bad,
+        .checkpoint_levels = 1,
+        .dfid_depth = 3,
+    });
+    defer part_bad.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, part_bad.status);
+
+    var res_bad = check_text(tla, cfg_bad, .{
+        .tier_mode = .force_general,
+        .recover_dir = ckpt_bad,
+    });
+    defer res_bad.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, res_bad.status);
+    try testing.expectEqualStrings(bad_base.trace_text.?, res_bad.trace_text.?);
+
+    // Flip 1 byte in checkpoint.tgrd and verify corruption is caught cleanly.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, ckpt_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, ckpt_bad) catch {};
+    const ckpt_path = ckpt_bad ++ "/checkpoint.tgrd";
+    const raw = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ckpt_path,
+        testing.allocator,
+        .limited(4 << 20),
+    );
+    defer testing.allocator.free(raw);
+    raw[raw.len / 2] ^= 0x80;
+    var f = try std.Io.Dir.cwd().createFile(io, ckpt_path, .{ .truncate = true });
+    try f.writePositionalAll(io, raw, 0);
+    f.close(io);
+
+    var corrupt = check_text(tla, cfg_bad, .{
+        .tier_mode = .force_general,
+        .recover_dir = ckpt_bad,
+    });
+    defer corrupt.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, corrupt.status);
+    try testing.expect(std.mem.indexOf(u8, corrupt.message.?, "CorruptChunk") != null);
+}
+
+test "pipeline: Wave 12 --diff-trace prints only changed variables after State 1" {
+    const tla =
+        \\---- MODULE DiffTrace ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y, z
+        \\Init == x = 0 /\ y = 10 /\ z = "fixed"
+        \\Next == x < 2 /\ x' = x + 1 /\ UNCHANGED <<y, z>>
+        \\Inv == x < 2
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var full = check_text(tla, cfg, .{ .tier_mode = .force_general });
+    defer full.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, full.status);
+    try testing.expect(std.mem.count(u8, full.trace_text.?, "z = \"fixed\"") == 3);
+
+    var diff = check_text(tla, cfg, .{ .tier_mode = .force_general, .diff_trace = true });
+    defer diff.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, diff.status);
+    const dt = diff.trace_text.?;
+    try testing.expect(std.mem.count(u8, dt, "z = \"fixed\"") == 1);
+    try testing.expect(std.mem.count(u8, dt, "y = 10") == 1);
+    try testing.expect(std.mem.indexOf(u8, dt, "x = 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, dt, "x = 2\n") != null);
 }
