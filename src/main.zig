@@ -78,6 +78,7 @@ pub const CliOptions = struct {
     recover_dir: ?[]const u8 = null,
     checkpoint_mins: u32 = 0,
     checkpoint_levels: u32 = 0,
+    fp_index: u8 = 0,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -121,6 +122,7 @@ pub const CliOptions = struct {
             .recover_dir = self.recover_dir,
             .checkpoint_mins = self.checkpoint_mins,
             .checkpoint_levels = self.checkpoint_levels,
+            .fp_index = self.fp_index,
         };
     }
 };
@@ -128,7 +130,7 @@ pub const CliOptions = struct {
 /// TLC options that take one value and do not change the checking result here
 /// (fingerprint/storage tuning, coverage, liveness timing).
 const ignored_with_value = [_][]const u8{
-    "-fp", "-fpmem", "-fpbits", "-coverage", "-lncheck",
+    "-fpmem", "-fpbits", "-coverage", "-lncheck",
 };
 
 /// TLC options without a value that do not change the checking result here.
@@ -341,6 +343,10 @@ fn apply_valued(
         const n = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
         if (n == 0) return error.BadNumber;
         opts.checkpoint_levels = n;
+    } else if (std.mem.eql(u8, arg, "-fp")) {
+        const idx = std.fmt.parseUnsigned(u8, value, 10) catch return error.BadNumber;
+        if (idx >= 131) return error.BadNumber;
+        opts.fp_index = idx;
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
@@ -353,7 +359,7 @@ fn takes_value(arg: []const u8) bool {
     if (is_one_of(arg, &.{
         "-config",  "-workers",    "-metadir",            "--tier", "-depth",
         "-seed",    "-aril",       "-maxSetSize",         "-dfid",  "-store",
-        "-recover", "-checkpoint", "--checkpoint-levels",
+        "-recover", "-checkpoint", "--checkpoint-levels", "-fp",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -866,9 +872,7 @@ fn write_runtime_error(rep: Reporter, res: *const types.CheckResult) std.Io.Writ
     if (res.eval_code == types.eval_code_invariant or res.eval_code == types.eval_code_spec) {
         try rep.msg(res.eval_code, Reporter.cls_error, "{s}", .{m});
         try write_trace(rep, res);
-        if (res.generated > 0 or res.eval_code == types.eval_code_invariant) {
-            try write_summary(rep, res);
-        }
+        try write_summary(rep, res);
         return;
     }
     try rep.msg(
@@ -896,9 +900,17 @@ pub fn write_report(
         .ok => return write_ok(rep, res),
         .property => return write_property(rep, res, timestamp),
         .runtime_error => return write_runtime_error(rep, res),
-        .assumption => return rep.msg(2104, Reporter.cls_error, "{s}", .{message}),
+        .assumption => {
+            try rep.msg(2104, Reporter.cls_error, "{s}", .{message});
+            if (res.generated > 0) try write_summary(rep, res);
+            return;
+        },
         .tautology => return rep.msg(2253, Reporter.cls_error, "{s}", .{message}),
-        .config_error => return rep.msg(1000, Reporter.cls_error, "{s}", .{message}),
+        .config_error => {
+            try rep.msg(1000, Reporter.cls_error, "{s}", .{message});
+            if (res.generated > 0) try write_summary(rep, res);
+            return;
+        },
         .parse_error => {
             if (message.len > 0) try rep.w.print("{s}\n", .{message});
             return rep.msg(3002, Reporter.cls_error, "Parsing or semantic analysis failed.", .{});
@@ -1735,4 +1747,47 @@ test "CLI validation: rejects -depth 0, conform -limit 0, handles stats=none and
     const rep: Reporter = .{ .w = &aw.writer, .tool = false };
     try write_report(rep, &sim_res, "2026-01-01 00:00:00");
     try testing.expect(has(aw.written(), "traces: 5, max depth: 7, avg depth: 6, seed: 9"));
+}
+
+test "CLI issue #1: -fp option and summary lines on eval/assumption/config errors" {
+    const gpa = testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var diag: Diagnostic = .{};
+    const fp_opts = try parse_args(&.{ "-fp", "1", "S" }, 1, &diag);
+    try testing.expectEqual(@as(u8, 1), fp_opts.fp_index);
+    try testing.expectEqual(@as(u8, 1), fp_opts.check_options().fp_index);
+    try testing.expectError(error.BadNumber, parse_args(&.{ "-fp", "131", "S" }, 1, &diag));
+
+    const rep: Reporter = .{ .w = &aw.writer, .tool = false };
+    const zero_eval: types.CheckResult = .{
+        .status = .runtime_error,
+        .eval_code = types.eval_code_spec,
+        .message = "Init eval failed.",
+    };
+    try write_report(rep, &zero_eval, "2026-01-01 00:00:00");
+    try testing.expect(has(aw.written(), "0 states generated, 0 distinct states found"));
+
+    aw.clearRetainingCapacity();
+    const post_fail: types.CheckResult = .{
+        .status = .assumption,
+        .generated = 4,
+        .distinct = 3,
+        .depth = 3,
+        .message = "PostCondition failed.",
+    };
+    try write_report(rep, &post_fail, "2026-01-01 00:00:00");
+    try testing.expect(has(aw.written(), "4 states generated, 3 distinct states found"));
+
+    aw.clearRetainingCapacity();
+    const cfg_live: types.CheckResult = .{
+        .status = .config_error,
+        .generated = 1,
+        .distinct = 1,
+        .queue = 1,
+        .depth = 1,
+        .message = "Liveness init error.",
+    };
+    try write_report(rep, &cfg_live, "2026-01-01 00:00:00");
+    try testing.expect(has(aw.written(), "1 states generated, 1 distinct states found"));
 }

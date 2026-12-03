@@ -134,6 +134,9 @@ pub const Fn = enum(u16) {
     fold_bag,
     // VectorClocks
     causal_order,
+    is_causal_order,
+    // GraphViz
+    dot_di_graph,
     // Json
     to_json,
     to_json_array,
@@ -346,6 +349,8 @@ pub const table = [_]Entry{
     e("ReplaceAllSubSeqs", .replace_all_subseqs, 3, 0, .pure),
     e("FoldBag", .fold_bag, 3, 0b001, .higher_order),
     e("CausalOrder", .causal_order, 4, 0b1110, .higher_order),
+    e("IsCausalOrder", .is_causal_order, 2, 0b10, .higher_order),
+    e("DotDiGraph", .dot_di_graph, 3, 0b110, .higher_order),
     e("ToJson", .to_json, 1, 0, .pure),
     e("ToJsonArray", .to_json_array, 1, 0, .pure),
     e("ToJsonObject", .to_json_object, 1, 0, .pure),
@@ -1559,8 +1564,9 @@ fn empty_product(p: *const ValuePool, s: ValueId) bool {
 
 fn known_empty(p: *const ValuePool, s: ValueId) bool {
     assert(p.consistent());
+    assert(s != none);
     const x = p.get(s);
-    assert(ValuePool.is_set_tag(x.tag));
+    if (!ValuePool.is_set_tag(x.tag)) return false;
     return switch (x.tag) {
         .set_enum => x.n == 0,
         .interval => p.interval_hi(s) < x.i,
@@ -2955,6 +2961,8 @@ pub fn ho_step(ctx: *Ctx, st: *HoState, args: []const ValueId, last_v: ValueId) 
         .fold_function_on_set => ho_fold(p, st, args),
         .fold_bag => ho_fold_bag(p, st),
         .causal_order => ho_causal_order(p, st),
+        .is_causal_order => ho_is_causal_order(p, st),
+        .dot_di_graph => ho_dot_di_graph(ctx, st),
         .map_then_fold_set => ho_map_then_fold(p, st, args),
         else => p.fail("Internal error: {s} is not a higher-order builtin.", .{@tagName(st.id)}),
     };
@@ -2979,9 +2987,14 @@ fn ho_begin(p: *ValuePool, st: *HoState, args: []const ValueId) Error!void {
             try bag_arg(p, args[1], "BagOfAll");
             st.items = args[1];
         },
-        .causal_order => {
-            _ = try seq_arg(p, args[0], "CausalOrder", 0);
+        .causal_order, .is_causal_order => {
+            _ = try seq_arg(p, args[0], @tagName(st.id), 0);
             st.items = args[0];
+        },
+        .dot_di_graph => {
+            const g = try community.dot_di_graph_init(p, args[0]);
+            st.items = g.nodes;
+            st.acc = g.edges;
         },
         else => try ho_begin_fold(p, st, args),
     }
@@ -3281,6 +3294,109 @@ fn causal_order_sort(p: *ValuePool, log: ValueId, clocks: []const ValueId) Error
     for (ranks) |r| try out.append(p.gpa, p.kid(log, r.idx));
     assert(out.items.len == n);
     return tuple_of(p, out.items);
+}
+
+/// `VectorClocks!IsCausalOrder(log, clock(_))`: evaluates `clock` on each log entry once and
+/// checks `\A i \in 1..n: \A j \in 1..i-1: \E d: cj[d] < ci[d]` (missing keys = 0).
+fn ho_is_causal_order(p: *ValuePool, st: *HoState) Error!HoStep {
+    assert(p.consistent());
+    assert(st.items != none);
+    if (st.n <= 1) return .{ .done = p.mk_bool(true) };
+    const k: u32 = @intCast(st.results.items.len);
+    if (k < st.n) return ho_call1(1, p.kid(st.items, k));
+    return .{ .done = try is_causal_order_check(p, st.results.items) };
+}
+
+fn vc_find_or_add_key(p: *ValuePool, keys: *std.ArrayList(ValueId), key: ValueId) Error!u32 {
+    assert(p.consistent());
+    assert(key != none);
+    for (keys.items, 0..) |existing, idx| {
+        if (try p.value_eq(existing, key)) return @intCast(idx);
+    }
+    const idx: u32 = @intCast(keys.items.len);
+    try keys.append(p.gpa, key);
+    return idx;
+}
+
+fn vc_fill_matrix(
+    p: *ValuePool,
+    clocks: []const ValueId,
+    keys: *std.ArrayList(ValueId),
+    mat: []i64,
+) Error!void {
+    assert(p.consistent());
+    const width = keys.items.len;
+    assert(mat.len == clocks.len * width);
+    @memset(mat, 0);
+    for (clocks, 0..) |clk, row| {
+        var k: u32 = 0;
+        while (k < p.fcn_len(clk)) : (k += 1) {
+            const dk = try p.fcn_dom_at(clk, k);
+            const col = try vc_find_or_add_key(p, keys, dk);
+            const val = p.fcn_val_at(clk, k);
+            if (p.tag(val) != .int_v) {
+                return p.fail_value("Vector clock entry is not an integer: ", val, "");
+            }
+            mat[row * width + col] = p.int_of(val);
+        }
+    }
+}
+
+fn vc_matrix_is_causal(mat: []const i64, n: usize, width: usize) bool {
+    assert(n >= 2);
+    assert(mat.len == n * width);
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const ri = mat[i * width .. (i + 1) * width];
+        var j: usize = 0;
+        while (j < i) : (j += 1) {
+            const rj = mat[j * width .. (j + 1) * width];
+            var ok = false;
+            for (0..width) |d| {
+                if (rj[d] < ri[d]) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+fn is_causal_order_check(p: *ValuePool, clocks: []const ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(clocks.len >= 2);
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    for (clocks) |clk| {
+        if (!p.is_fcn_like(clk)) return arg_err(p, 1, "IsCausalOrder", "function", clk);
+        var k: u32 = 0;
+        while (k < p.fcn_len(clk)) : (k += 1) {
+            _ = try vc_find_or_add_key(p, &keys, try p.fcn_dom_at(clk, k));
+        }
+    }
+    const width = keys.items.len;
+    if (width == 0) return p.mk_bool(false);
+    const mat = try p.gpa.alloc(i64, clocks.len * width);
+    defer p.gpa.free(mat);
+    try vc_fill_matrix(p, clocks, &keys, mat);
+    return p.mk_bool(vc_matrix_is_causal(mat, clocks.len, width));
+}
+
+/// `GraphViz!DotDiGraph(G, vl(_), el(_))`: evaluates `vl` per node and `el` per edge, then
+/// formats the DOT string with TLC's exact `FP64` node identifiers.
+fn ho_dot_di_graph(ctx: *Ctx, st: *HoState) Error!HoStep {
+    const p = ctx.pool;
+    assert(p.consistent());
+    assert(st.items != none);
+    assert(st.acc != none);
+    const n_nodes = st.n;
+    const n_edges = item_count(p, st.acc);
+    const k: u32 = @intCast(st.results.items.len);
+    if (k < n_nodes) return ho_call1(1, p.kid(st.items, k));
+    if (k < n_nodes + n_edges) return ho_call1(2, p.kid(st.acc, k - n_nodes));
+    return .{ .done = try community.dot_di_graph_format(ctx, st.items, st.acc, st.results.items) };
 }
 
 /// MapThenFoldSet(op, base, f, choose, S): pick elements with `choose` until S is used up, then

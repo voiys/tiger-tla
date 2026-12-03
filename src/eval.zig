@@ -390,6 +390,7 @@ pub const ModelEnv = struct {
     epoch: u32 = 1,
     reads_cur: u64 = 0,
     reads_nxt: u64 = 0,
+    impure_calls: u64 = 0,
     cur: u32 = invalid,
     nxt: u32 = invalid,
     init_mode: bool = false,
@@ -3744,7 +3745,9 @@ pub const ModelEnv = struct {
                     .{},
                 );
                 next_seen.* = true;
-                const next_node = self.node_ids(ae.op.args)[0];
+                const box_args = self.node_ids(ae.op.args);
+                try self.check_box_subscript(box_args[1], env);
+                const next_node = box_args[0];
                 const ne = self.node(next_node);
                 const nn = if (ne == .ident) ne.ident.name else name;
                 return self.split_next(next_node, env, nn);
@@ -3770,6 +3773,63 @@ pub const ModelEnv = struct {
                 "ula outside [][...]_v.",
             .{},
         );
+    }
+
+    /// Expands the subscript `v` of `[][Next]_v` during setup so cyclic subscript redefinitions
+    /// (such as `CONSTANT vars <- ReDefVars` where `ReDefVars == <<vars, z>>`) overflow in setup,
+    /// matching TLC's `SpecProcessor`.
+    fn check_box_subscript(self: *ModelEnv, root: NodeId, env0: u32) SetupError!void {
+        assert(root != invalid);
+        assert(env0 < self.cells.items.len);
+        const Item = struct { node: NodeId, env: u32, depth: u32 };
+        var stack: std.ArrayList(Item) = .empty;
+        defer stack.deinit(self.gpa);
+        try stack.append(self.gpa, .{ .node = root, .env = env0, .depth = 0 });
+        var steps: u32 = 0;
+        while (stack.pop()) |it| : (steps += 1) {
+            if (it.depth >= 256) return self.fail(
+                "Stack overflow while evaluating the specification (recursion too deep).",
+                .{},
+            );
+            if (steps >= 4096) break;
+            switch (self.node(it.node)) {
+                .op => |o| {
+                    for (self.node_ids(o.args)) |el| {
+                        try stack.append(self.gpa, .{
+                            .node = el,
+                            .env = it.env,
+                            .depth = it.depth,
+                        });
+                    }
+                },
+                .let_in => |l| try stack.append(self.gpa, .{
+                    .node = l.body,
+                    .env = try self.bind_let(l.defs, l.insts, it.env),
+                    .depth = it.depth,
+                }),
+                .label => |lb| try stack.append(self.gpa, .{
+                    .node = lb.body,
+                    .env = it.env,
+                    .depth = it.depth,
+                }),
+                .subexpr => {
+                    const sub = try self.resolve_subexpr(it.node, it.env);
+                    try stack.append(self.gpa, .{
+                        .node = sub.node,
+                        .env = sub.env,
+                        .depth = it.depth + 1,
+                    });
+                },
+                .ident, .apply => if (try self.expand_goal(it.node, it.env)) |exp| {
+                    try stack.append(self.gpa, .{
+                        .node = exp.node,
+                        .env = exp.env,
+                        .depth = it.depth + 1,
+                    });
+                },
+                else => {},
+            }
+        }
     }
 
     const Expansion = struct { node: NodeId, env: u32, name: StrId, def: DefId };
@@ -4041,25 +4101,38 @@ pub const ModelEnv = struct {
         assert(self.invariants.items.len == cfg.invariants.items.len);
     }
 
+    const PropItem = struct {
+        node: NodeId,
+        env: u32,
+        name: StrId,
+        depth: u32,
+    };
+
     /// PROPERTIES: [][A]_v becomes an action property, []P an invariant, a state predicate an
     /// implied initial condition, anything temporal a liveness property.
     fn setup_properties(self: *ModelEnv) SetupError!void {
         assert(self.cells.items.len >= self.cells_frozen);
-        var work: std.ArrayList(u32) = .empty;
+        var work: std.ArrayList(PropItem) = .empty;
         defer work.deinit(self.gpa);
         for (self.cfg.properties.items) |pname| {
             const d = try self.root_def(pname, "property");
-            try work.appendSlice(self.gpa, &.{ self.def_of(d.def).body, d.env, pname });
+            try work.append(self.gpa, .{
+                .node = self.def_of(d.def).body,
+                .env = d.env,
+                .name = pname,
+                .depth = 0,
+            });
             var guard: u32 = 0;
-            while (work.items.len > 0) : (guard += 1) {
+            while (work.pop()) |item| : (guard += 1) {
+                if (item.depth >= 512) return self.fail(
+                    "Stack overflow while evaluating the specification (recursion too deep).",
+                    .{},
+                );
                 if (guard > 1 << 20) return self.config_fail(
                     "The property {s} is too large.",
                     .{self.name_text(pname)},
                 );
-                const name = work.pop().?;
-                const env = work.pop().?;
-                const n = work.pop().?;
-                try self.property_part(n, env, name, &work);
+                try self.property_part(item, &work);
             }
         }
         assert(work.items.len == 0);
@@ -4067,35 +4140,51 @@ pub const ModelEnv = struct {
 
     fn property_part(
         self: *ModelEnv,
-        n: NodeId,
-        env: u32,
-        name: StrId,
-        work: *std.ArrayList(u32),
+        item: PropItem,
+        work: *std.ArrayList(PropItem),
     ) SetupError!void {
+        const n = item.node;
+        const env = item.env;
+        const name = item.name;
+        const depth = item.depth;
         assert(n != invalid);
         switch (self.node(n)) {
-            .let_in => |l| return work.appendSlice(
+            .let_in => |l| return work.append(self.gpa, .{
+                .node = l.body,
+                .env = try self.bind_let(l.defs, l.insts, env),
+                .name = name,
+                .depth = depth,
+            }),
+            .label => |lb| return work.append(
                 self.gpa,
-                &.{ l.body, try self.bind_let(l.defs, l.insts, env), name },
+                .{ .node = lb.body, .env = env, .name = name, .depth = depth },
             ),
-            .label => |lb| return work.appendSlice(self.gpa, &.{ lb.body, env, name }),
             .subexpr => {
                 const sub = try self.resolve_subexpr(n, env);
-                return work.appendSlice(self.gpa, &.{ sub.node, sub.env, name });
+                return work.append(
+                    self.gpa,
+                    .{ .node = sub.node, .env = sub.env, .name = name, .depth = depth + 1 },
+                );
             },
             .if_expr => |ie| if (try self.level_of(ie.cond, env) == 0) {
                 const cv = try self.eval(ie.cond, env);
                 const br = if (try self.want_bool(cv, "IF condition")) ie.then_br else ie.else_br;
-                return work.appendSlice(self.gpa, &.{ br, env, name });
+                return work.append(
+                    self.gpa,
+                    .{ .node = br, .env = env, .name = name, .depth = depth },
+                );
             },
-            .quant => |q| if (q.is_forall and try self.unroll_prop_forall(q, env, name, work)) {
+            .quant => |q| if (q.is_forall and try self.unroll_prop_forall(q, item, work)) {
                 return;
             },
             .ident, .apply => if (try self.expand_goal(n, env)) |exp| {
                 const nm = if (exp.def != invalid) exp.name else name;
-                return work.appendSlice(self.gpa, &.{ exp.node, exp.env, nm });
+                return work.append(
+                    self.gpa,
+                    .{ .node = exp.node, .env = exp.env, .name = nm, .depth = depth + 1 },
+                );
             },
-            .op => |o| if (try self.property_part_op(n, o, env, name, work)) return,
+            .op => |o| if (try self.property_part_op(item, o, work)) return,
             else => {},
         }
         const lvl = try self.level_of(n, env);
@@ -4117,12 +4206,13 @@ pub const ModelEnv = struct {
 
     fn property_part_op(
         self: *ModelEnv,
-        n: NodeId,
+        item: PropItem,
         o: @FieldType(ast.Expr, "op"),
-        env: u32,
-        name: StrId,
-        work: *std.ArrayList(u32),
+        work: *std.ArrayList(PropItem),
     ) SetupError!bool {
+        const n = item.node;
+        const env = item.env;
+        const name = item.name;
         assert(n != invalid);
         assert(env < self.cells.items.len);
         if (o.kind == .and_op or o.kind == .conj_list) {
@@ -4130,7 +4220,10 @@ pub const ModelEnv = struct {
             var k = args.len;
             while (k > 0) {
                 k -= 1;
-                try work.appendSlice(self.gpa, &.{ args[k], env, name });
+                try work.append(
+                    self.gpa,
+                    .{ .node = args[k], .env = env, .name = name, .depth = item.depth },
+                );
             }
             return true;
         }
@@ -4204,10 +4297,11 @@ pub const ModelEnv = struct {
     fn unroll_prop_forall(
         self: *ModelEnv,
         q: @FieldType(ast.Expr, "quant"),
-        env: u32,
-        name: StrId,
-        work: *std.ArrayList(u32),
+        item: PropItem,
+        work: *std.ArrayList(PropItem),
     ) SetupError!bool {
+        const env = item.env;
+        const name = item.name;
         assert(q.is_forall);
         assert(q.body != invalid);
         for (AstStore.get_slice(ast.Bound, &self.store.bounds, q.bounds)) |b| {
@@ -4227,7 +4321,12 @@ pub const ModelEnv = struct {
         var k = envs.items.len;
         while (k > 0) {
             k -= 1;
-            try work.appendSlice(self.gpa, &.{ q.body, envs.items[k], name });
+            try work.append(self.gpa, .{
+                .node = q.body,
+                .env = envs.items[k],
+                .name = name,
+                .depth = item.depth,
+            });
         }
         return true;
     }
@@ -6327,13 +6426,30 @@ pub const ModelEnv = struct {
     fn store_cell_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.a < self.cells.items.len);
-        if (f.a < self.cells_frozen) return;
+        if (f.a < self.cells_frozen) return self.store_frozen_cell_cache(f, v);
         if (self.reads_nxt != f.x) return;
         if (self.init_mode and self.reads_cur != f.y) return;
-        if (self.pool.tag(v) == .lazy_fcn or self.pool.tag(v) == .filter_set) return;
         const c = &self.cells.items[f.a];
         c.cache = v;
         c.epoch = self.epoch;
+    }
+
+    fn store_frozen_cell_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
+        assert(f.a < self.cells_frozen);
+        assert(v != none);
+        if (self.is_worker or !self.frozen or self.prime_depth != 0) return;
+        if (self.reads_nxt != f.x or self.reads_cur != f.y) return;
+        if (@as(u32, @truncate(self.impure_calls)) != f.c) return;
+        if (self.cells.items[f.a].kind != .let_val) return;
+        const tag = self.pool.tag(v);
+        if (tag == .lazy_fcn or tag == .filter_set) return;
+        const kept = self.pool.promote_keep_lazy(v) catch |err| switch (err) {
+            error.EvalFailed => return,
+            else => |e| return e,
+        };
+        const key = (@as(u64, 1) << 63) | f.a;
+        try self.def_cache.put(self.gpa, key, kept);
+        assert(!ValuePool.is_scratch(kept));
     }
 
     fn store_def_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
@@ -6367,6 +6483,7 @@ pub const ModelEnv = struct {
         t.step = mode;
         t.a = a;
         t.b = b;
+        t.c = @truncate(self.impure_calls);
         t.x = self.reads_nxt;
         t.y = self.reads_cur;
         try self.push_eval(n, env, f.lazy);
@@ -6389,7 +6506,7 @@ pub const ModelEnv = struct {
                     "The parameter {s} is not an operator.",
                     .{self.name_text(c.name)},
                 );
-                if (self.cache_valid(c)) return self.finish(c.cache);
+                if (self.cache_usable(c, f.lazy)) return self.finish(c.cache);
                 try self.push_body(f, c.a, c.b, 101, cell_id, 0);
             },
             .let_val => {
@@ -6397,7 +6514,11 @@ pub const ModelEnv = struct {
                     "The definition {s} takes no arguments.",
                     .{self.name_text(c.name)},
                 );
-                if (self.cache_valid(c)) return self.finish(c.cache);
+                if (cell_id < self.cells_frozen and self.prime_depth == 0) {
+                    const key = (@as(u64, 1) << 63) | cell_id;
+                    if (self.def_cache.get(key)) |cv| return self.finish(cv);
+                }
+                if (self.cache_usable(c, f.lazy)) return self.finish(c.cache);
                 try self.push_body(f, self.def_of(c.a).body, c.b, 101, cell_id, 0);
             },
             .op_let, .op_def => try self.call_user_def(f, c.a, c.b, args),
@@ -6456,6 +6577,28 @@ pub const ModelEnv = struct {
         for (params, args) |prm, a| env = try self.bind_arg(env, prm, a, f.env);
         assert(env < self.cells.items.len);
         try self.push_body(f, l.body, env, 100, 0, 0);
+    }
+
+    fn cache_usable(self: *const ModelEnv, c: Cell, lazy: bool) bool {
+        assert(c.scope < self.scopes.items.len);
+        assert(c.kind == .thunk or c.kind == .let_val);
+        if (!self.cache_valid(c)) return false;
+        const tag = self.pool.tag(c.cache);
+        return lazy or (tag != .lazy_fcn and tag != .filter_set);
+    }
+
+    fn is_small_const_interval_fcn(self: *ModelEnv, body: NodeId, env: u32) bool {
+        assert(body != invalid);
+        assert(env < self.cells.items.len);
+        const e = self.node(body);
+        if (e != .fcn_def) return false;
+        if (e.fcn_def.rec_name != invalid or e.fcn_def.bounds.len != 1) return false;
+        const b = self.bound_at(e.fcn_def.bounds.start);
+        if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return false;
+        const sv = self.eval_const_simple(b.set_node, env) orelse return false;
+        if (self.pool.tag(sv) != .interval) return false;
+        const sz = self.pool.known_size(sv);
+        return sz >= 0 and sz <= 4096;
     }
 
     fn ev_def_call(
@@ -6517,7 +6660,13 @@ pub const ModelEnv = struct {
                         }
                     }
                 }
-                return self.push_body(f, def.body, denv, 102, d, scope);
+                var call_f = f;
+                if (!self.is_worker and f.lazy and
+                    self.is_small_const_interval_fcn(def.body, denv))
+                {
+                    call_f.lazy = false;
+                }
+                return self.push_body(call_f, def.body, denv, 102, d, scope);
             }
         }
         try self.call_user_def(f, d, denv, args);
@@ -6634,6 +6783,7 @@ pub const ModelEnv = struct {
         const info = stdlib.table[bi].info;
         if (info.kind == .constant) {
             if (args.len > 0) return self.fail("{s} takes no arguments.", .{stdlib.table[bi].name});
+            if (is_impure(info.id)) self.impure_calls +%= 1;
             return self.finish(try stdlib.call(&self.ctx, info.id, &.{}));
         }
         if (args.len != info.arity) {
@@ -6700,6 +6850,7 @@ pub const ModelEnv = struct {
         const t = self.top();
         t.op = .assert_error;
         t.a = exp;
+        self.impure_calls +%= 1;
         t.b = @intCast(self.hos.items.len);
         t.c = @intCast(self.drivers.items.len);
         t.d = @intCast(self.pool.mem_stack.items.len);
@@ -6716,6 +6867,7 @@ pub const ModelEnv = struct {
         assert(args.len <= 5);
         var copy: [5]ValueId = undefined;
         @memcpy(copy[0..args.len], args);
+        if (is_impure(id)) self.impure_calls +%= 1;
         self.ctx.assert_failed = false;
         self.ctx.prime_depth = self.prime_depth;
         const v = try stdlib.call(&self.ctx, id, copy[0..args.len]);
@@ -6727,6 +6879,7 @@ pub const ModelEnv = struct {
     /// then the frame turns into an `ho` frame that drives `stdlib.ho_step`.
     fn start_ho(self: *ModelEnv, f: Frame, info: stdlib.Info, args: []const NodeId) Error!void {
         assert(f.vbase <= self.vstack.items.len);
+        if (is_impure(info.id)) self.impure_calls +%= 1;
         var k: u32 = f.step;
         while (k < args.len and (info.ops >> @intCast(k)) & 1 == 1) : (k += 1) {
             const cell = try self.bind_op_arg(f.env, param_name, args[k], f.env);
@@ -8934,6 +9087,20 @@ pub const ModelEnv = struct {
     fn lazy_override(self: *ModelEnv, lf: ValueId, key: ValueId, v: ValueId) Error!ValueId {
         const e = self.pool.get(lf);
         assert(e.tag == .lazy_fcn);
+        if (e.n < 16) {
+            var kbuf: [16]ValueId = undefined;
+            var vbuf: [16]ValueId = undefined;
+            var k: u32 = 0;
+            while (k < e.n) : (k += 1) {
+                kbuf[k] = self.pool.kid(lf, k);
+                vbuf[k] = self.pool.kid(lf, e.n + k);
+            }
+            kbuf[e.n] = key;
+            vbuf[e.n] = v;
+            const n = e.n + 1;
+            assert(n <= kbuf.len);
+            return self.pool.mk_lazy_fcn_dom(e.b, @intCast(e.i), kbuf[0..n], vbuf[0..n]);
+        }
         var keys: std.ArrayList(ValueId) = .empty;
         defer keys.deinit(self.gpa);
         var vals: std.ArrayList(ValueId) = .empty;
@@ -8951,10 +9118,14 @@ pub const ModelEnv = struct {
 
     // ---------------------------------------------------------------- lazy functions
 
-    fn lazy_parts(
-        self: *const ModelEnv,
-        lf: ValueId,
-    ) struct { lfn: LazyFn, bounds: RangeSlice, body: NodeId, rec: StrId } {
+    const LazyParts = struct {
+        lfn: LazyFn,
+        bounds: RangeSlice,
+        body: NodeId,
+        rec: StrId,
+    };
+
+    fn lazy_parts(self: *const ModelEnv, lf: ValueId) LazyParts {
         assert(lf != none);
         const h = self.pool.get(lf).b;
         assert(h < self.lazy_fns.items.len);
@@ -9050,6 +9221,7 @@ pub const ModelEnv = struct {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.abase <= self.aux.items.len);
         const parts = self.lazy_parts(f.a);
+        if (f.step == 5) return self.lazy_not_in_domain_fmt(self.take(), f.b);
         if (f.step == 2) {
             const v = self.take();
             const pure = self.reads_cur == f.y and self.reads_nxt == f.x;
@@ -9064,9 +9236,14 @@ pub const ModelEnv = struct {
         }
         if (f.step <= 1) {
             if (!try self.lazy_sets(f, parts.lfn, parts.bounds, 0)) return;
-            if (!try self.lazy_prepare_dom(parts.bounds, self.args_slice(f), f.b, f.d == 2)) {
-                self.except_miss = true;
-                return self.finish(self.pool.mk_bool(false));
+            switch (try self.lazy_prepare_dom(parts.bounds, self.args_slice(f), f.b, f.d == 2)) {
+                .ok => {},
+                .miss => {
+                    self.except_miss = true;
+                    return self.finish(self.pool.mk_bool(false));
+                },
+                .oob => return self.begin_lazy_not_in_domain(f, parts.rec != invalid),
+                .wait => unreachable,
             }
             self.vstack.shrinkRetainingCapacity(f.vbase);
             const t = self.top();
@@ -9078,7 +9255,7 @@ pub const ModelEnv = struct {
                     self.except_miss = true;
                     return self.finish(self.pool.mk_bool(false));
                 }
-                return self.not_in_domain(f.b);
+                return self.begin_lazy_not_in_domain(f, parts.rec != invalid);
             }
             const t = self.top();
             t.c += 1;
@@ -9090,6 +9267,17 @@ pub const ModelEnv = struct {
             self.except_miss = true;
             return self.finish(self.pool.mk_bool(false));
         }
+        if (dom_ok == .oob) return self.begin_lazy_not_in_domain(f, parts.rec != invalid);
+        return self.lazy_apply_enter(f, parts);
+    }
+
+    fn lazy_apply_enter(
+        self: *ModelEnv,
+        f: Frame,
+        parts: LazyParts,
+    ) Error!void {
+        assert(f.abase < self.aux.items.len);
+        assert(f.op == .apply_lazy);
         var env = parts.lfn.env;
         if (parts.rec != invalid) env = try self.bind_val(env, parts.rec, f.a);
         env = try self.lazy_bind(env, parts.bounds, @intCast(self.aux.items.len - f.abase), f.b);
@@ -9114,20 +9302,19 @@ pub const ModelEnv = struct {
         sets: []const ValueId,
         arg: ValueId,
         soft: bool,
-    ) Error!bool {
+    ) Error!DomCheck {
         assert(arg != none);
         const base = self.aux.items.len;
         try self.lazy_positions(bounds, sets, &self.aux);
         const n = self.aux.items.len - base;
         assert(n > 0);
         if (n > 1 and (self.pool.tag(arg) != .tuple or self.pool.fcn_len(arg) != n)) {
-            if (soft) return false;
-            return self.not_in_domain(arg);
+            return if (soft) .miss else .oob;
         }
-        return true;
+        return .ok;
     }
 
-    const DomCheck = enum { ok, wait, miss };
+    const DomCheck = enum { ok, wait, miss, oob };
 
     /// Checks each domain position of a lazy function call, yielding to `.mem` for `filter_set`.
     fn lazy_check_dom(self: *ModelEnv, abase: u32, arg: ValueId, soft: bool) Error!DomCheck {
@@ -9140,18 +9327,12 @@ pub const ModelEnv = struct {
             const x = if (n == 1) arg else p.kid(arg, t.c);
             const dom_s = self.aux.items[abase + t.c];
             if (try p.try_fast_contains(dom_s, x)) |yes| {
-                if (!yes) {
-                    if (soft) return .miss;
-                    return self.not_in_domain(arg);
-                }
+                if (!yes) return if (soft) .miss else .oob;
                 continue;
             }
             const base = try p.mem_begin(dom_s, x);
             switch (try p.mem_step(base, null)) {
-                .done => |yes| if (!yes) {
-                    if (soft) return .miss;
-                    return self.not_in_domain(arg);
-                },
+                .done => |yes| if (!yes) return if (soft) .miss else .oob,
                 .filter => |flt| {
                     t.step = 4;
                     try self.push_mem_resumed(base, flt.handle, flt.val);
@@ -9224,6 +9405,72 @@ pub const ModelEnv = struct {
         }
         assert(i == pos_len);
         return env;
+    }
+
+    fn begin_lazy_not_in_domain(self: *ModelEnv, f: Frame, is_rec: bool) Error!void {
+        assert(f.op == .apply_lazy);
+        assert(f.abase <= self.aux.items.len);
+        if (!is_rec and f.abase < self.aux.items.len) {
+            var prod: u64 = 1;
+            var ok = true;
+            for (self.aux.items[f.abase..]) |ds| {
+                if (!self.pool.enumerable(ds)) {
+                    ok = false;
+                    break;
+                }
+                var sz = self.pool.known_size(ds);
+                if (sz < 0) {
+                    sz = self.pool.set_size(ds) catch |err| switch (err) {
+                        error.EvalFailed => -1,
+                        else => |e| return e,
+                    };
+                }
+                if (sz < 0 or sz > 1024) {
+                    ok = false;
+                    break;
+                }
+                prod = prod *| @as(u64, @intCast(sz));
+                if (prod > 1024) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                self.aux.shrinkRetainingCapacity(f.abase);
+                self.vstack.shrinkRetainingCapacity(f.vbase);
+                self.top().step = 5;
+                return self.push_op(.force, false, f.a, 0);
+            }
+        }
+        return self.not_in_domain(f.b);
+    }
+
+    fn lazy_not_in_domain_fmt(self: *ModelEnv, fv: ValueId, arg: ValueId) Error {
+        assert(fv != none);
+        assert(arg != none);
+        const p = &self.pool;
+        var single: std.ArrayList(u8) = .empty;
+        defer single.deinit(self.gpa);
+        try p.format_value(fv, &single);
+        p.msg_reset();
+        try p.msg_text("In applying the function\n");
+        if (p.tag(fv) == .fcn and single.items.len > 80 and p.fcn_len(fv) > 0) {
+            const n = p.fcn_len(fv);
+            var i: u32 = 0;
+            while (i < n) : (i += 1) {
+                try p.msg_text(if (i == 0) "( " else "  ");
+                try p.msg_val(try p.fcn_dom_at(fv, i));
+                try p.msg_text(" :> ");
+                try p.msg_val(p.fcn_val_at(fv, i));
+                try p.msg_text(if (i + 1 < n) " @@\n" else " )");
+            }
+        } else {
+            try p.msg_text(single.items);
+        }
+        try p.msg_text(",\nthe first argument is:\n");
+        try p.msg_val(arg);
+        try p.msg_text("\nwhich is not in its domain.\n");
+        return error.EvalFailed;
     }
 
     fn not_in_domain(self: *ModelEnv, arg: ValueId) Error {
