@@ -8,6 +8,7 @@ const Bail = ir.Bail;
 const ExpandError = Bail || Allocator.Error || error{ScatterFull};
 const Allocator = std.mem.Allocator;
 const invalid_id: u32 = types.invalid_id;
+const is_wasm = builtin.target.cpu.arch == .wasm32;
 
 pub const batch_capacity: u32 = 128;
 pub const prefetch_distance: u32 = 16;
@@ -18,6 +19,7 @@ const state_capacity_max: u32 = 1 << 26;
 const edge_capacity_max: u32 = 1 << 28;
 const scatter_capacity_max: u32 = 1 << 20;
 const uncommitted: u32 = invalid_id - 1;
+const fib_multiplier: u64 = 0x9E3779B97F4A7C15;
 
 pub const Options = struct {
     check: types.CheckOptions = .{},
@@ -59,7 +61,89 @@ pub const DirectBitSet = struct {
     }
 };
 
-// Allocate visited bits only for portions of the packed address space that are reached.
+inline fn spin_lock(lock: ?*std.atomic.Mutex) void {
+    if (comptime !is_wasm) {
+        if (lock) |mutex| {
+            var spins: u32 = 0;
+            while (!mutex.tryLock()) {
+                if (spins < 1024) {
+                    std.atomic.spinLoopHint();
+                    spins += 1;
+                } else {
+                    std.Thread.yield() catch {};
+                }
+            }
+        }
+    }
+}
+
+inline fn spin_unlock(lock: ?*std.atomic.Mutex) void {
+    if (comptime !is_wasm) {
+        if (lock) |mutex| mutex.unlock();
+    }
+}
+
+fn SlabPool(comptime T: type, comptime init_cap: u32, comptime max_cap: u32) type {
+    return struct {
+        const Pool = @This();
+        const Node = struct { items: []T, next: ?*Node };
+        head: ?*Node = null,
+        used: u32 = 0,
+        next_cap: u32 = init_cap,
+
+        fn deinit(self: *Pool, gpa: Allocator) void {
+            assert(self.next_cap >= init_cap and self.next_cap <= max_cap);
+            var cur = self.head;
+            while (cur) |node| {
+                const next = node.next;
+                gpa.free(node.items);
+                gpa.destroy(node);
+                cur = next;
+            }
+            self.* = .{};
+        }
+
+        inline fn take(self: *Pool, gpa: Allocator, lock: ?*std.atomic.Mutex) Allocator.Error!*T {
+            assert(self.next_cap >= init_cap);
+            if (self.head) |node| if (self.used < node.items.len) {
+                const ptr = &node.items[self.used];
+                self.used += 1;
+                return ptr;
+            };
+            return self.refill(gpa, lock);
+        }
+
+        inline fn put_back(self: *Pool) void {
+            assert(self.head != null and self.used > 0);
+            self.used -= 1;
+        }
+
+        noinline fn refill(
+            self: *Pool,
+            gpa: Allocator,
+            lock: ?*std.atomic.Mutex,
+        ) Allocator.Error!*T {
+            assert(self.next_cap >= init_cap and self.next_cap <= max_cap);
+            const count = self.next_cap;
+            const node, const items = blk: {
+                spin_lock(lock);
+                defer spin_unlock(lock);
+                const n = try gpa.create(Node);
+                errdefer gpa.destroy(n);
+                break :blk .{ n, try gpa.alloc(T, count) };
+            };
+            @memset(items, std.mem.zeroes(T));
+            node.* = .{ .items = items, .next = self.head };
+            self.head = node;
+            self.used = 1;
+            self.next_cap = @min(max_cap, count * 2);
+            assert(self.used <= node.items.len);
+            return &items[0];
+        }
+    };
+}
+
+// Lock-free slab-backed paged bitmap: per-worker bump pools + CAS install, zero deinit scan.
 const PagedBitSet = struct {
     const page_bits = 13;
     const page_slots = 1 << page_bits;
@@ -67,11 +151,29 @@ const PagedBitSet = struct {
     const group_slots = 1 << group_bits;
     const Page = [page_slots / 64]u64;
     const Group = [group_slots]?*Page;
-    const flat_bits_max = 31;
+    const flat_bits_max = 28;
     const max_bits = 35;
+
+    const PagePool = SlabPool(Page, 16, 32);
+    const GroupPool = SlabPool(Group, 4, 16);
+
+    const WorkerPools = struct {
+        // Pad to a full 64-byte cache line so worker bump pointers never false-share.
+        _align: [0]u8 align(64) = .{},
+        pages: PagePool = .{},
+        groups: GroupPool = .{},
+
+        fn deinit(self: *WorkerPools, gpa: Allocator) void {
+            assert(self.pages.next_cap >= 16);
+            assert(self.groups.next_cap >= 4);
+            self.pages.deinit(gpa);
+            self.groups.deinit(gpa);
+        }
+    };
 
     pages: []?*Page = &.{},
     groups: []?*Group = &.{},
+    pools: [workers_max]WorkerPools = @splat(.{}),
 
     fn init(gpa: Allocator, total_bits: u32) !PagedBitSet {
         assert(total_bits > direct_bits_max);
@@ -92,40 +194,29 @@ const PagedBitSet = struct {
     fn deinit(self: *PagedBitSet, gpa: Allocator) void {
         assert(self.pages.len == 0 or self.groups.len == 0);
         assert(std.math.isPowerOfTwo(@max(self.pages.len, self.groups.len)));
-        free_pages(self.pages, gpa);
+        for (&self.pools) |*pool| pool.deinit(gpa);
         gpa.free(self.pages);
-        for (self.groups) |entry| {
-            if (entry) |group| {
-                free_pages(group, gpa);
-                gpa.destroy(group);
-            }
-        }
         gpa.free(self.groups);
-    }
-
-    fn free_pages(pages: []const ?*Page, gpa: Allocator) void {
-        assert(pages.len == 0 or std.math.isPowerOfTwo(pages.len));
-        assert(pages.len <= @as(u32, 1) << (flat_bits_max - page_bits));
-        for (pages) |entry| {
-            if (entry) |page| gpa.destroy(page);
-        }
     }
 
     inline fn insert(
         self: *PagedBitSet,
         gpa: Allocator,
+        worker_id: u32,
         key: u64,
         lock: ?*std.atomic.Mutex,
     ) Allocator.Error!bool {
         const index: u32 = @intCast(key >> page_bits);
         assert(key < @as(u64, 1) << max_bits);
+        assert(worker_id < workers_max);
+        const pools = &self.pools[worker_id];
         const entry = if (self.pages.len != 0) &self.pages[index] else group: {
             const slot = index >> group_bits;
             assert(slot < self.groups.len);
-            const group = try lookup(Group, gpa, &self.groups[slot], lock);
+            const group = try lookup(Group, gpa, &self.groups[slot], &pools.groups, lock);
             break :group &group[index & (group_slots - 1)];
         };
-        const page = try lookup(Page, gpa, entry, lock);
+        const page = try lookup(Page, gpa, entry, &pools.pages, lock);
         const offset = key & (page_slots - 1);
         assert(offset / 64 < page.len);
         const bucket = &page[offset / 64];
@@ -137,49 +228,187 @@ const PagedBitSet = struct {
         comptime T: type,
         gpa: Allocator,
         entry: *?*T,
+        pool: anytype,
         lock: ?*std.atomic.Mutex,
     ) Allocator.Error!*T {
         comptime assert(T == Group or T == Page);
-        const cached = if (lock != null) @atomicLoad(?*T, entry, .acquire) else entry.*;
-        return cached orelse try create(T, gpa, entry, lock);
+        const cached = if (comptime !is_wasm)
+            (if (lock != null) @atomicLoad(?*T, entry, .acquire) else entry.*)
+        else
+            entry.*;
+        return cached orelse try install(T, gpa, entry, pool, lock);
     }
 
-    noinline fn create(
+    noinline fn install(
         comptime T: type,
         gpa: Allocator,
         entry: *?*T,
+        pool: anytype,
         lock: ?*std.atomic.Mutex,
     ) Allocator.Error!*T {
         comptime assert(T == Group or T == Page);
-        if (lock) |mutex| {
-            while (!mutex.tryLock()) std.atomic.spinLoopHint();
-            if (@atomicLoad(?*T, entry, .monotonic)) |ptr| {
-                mutex.unlock();
+        const ptr = try pool.take(gpa, lock);
+        if (comptime !is_wasm) {
+            if (lock != null) {
+                if (@cmpxchgStrong(?*T, entry, null, ptr, .release, .acquire)) |existing| {
+                    pool.put_back();
+                    return existing.?;
+                }
+                assert(@atomicLoad(?*T, entry, .monotonic) == ptr);
                 return ptr;
             }
         }
-        defer if (lock) |mutex| mutex.unlock();
-        const ptr = try gpa.create(T);
-        ptr.* = std.mem.zeroes(T);
-        if (lock != null) {
-            @atomicStore(?*T, entry, ptr, .release);
-        } else {
-            entry.* = ptr;
-        }
+        entry.* = ptr;
+        assert(entry.* == ptr);
         return ptr;
     }
 };
 
 inline fn visit_bucket(bucket: *u64, bit: u64, parallel: bool) bool {
     assert(@popCount(bit) == 1);
-    if (parallel) {
-        if (@atomicLoad(u64, bucket, .monotonic) & bit != 0) return false;
-        return @atomicRmw(u64, bucket, .Or, bit, .monotonic) & bit == 0;
+    assert(bit != 0);
+    if (comptime !is_wasm) {
+        if (parallel) {
+            if (@atomicLoad(u64, bucket, .monotonic) & bit != 0) return false;
+            return @atomicRmw(u64, bucket, .Or, bit, .monotonic) & bit == 0;
+        }
     }
     const present = bucket.*;
     if (present & bit != 0) return false;
     bucket.* = present | bit;
     return true;
+}
+
+const InsertStatus = enum { existing, fresh, full };
+
+// Lock-free open-addressed hash table for u32/u64 packed states beyond PagedBitSet bit widths
+// (36..63 bits) and quotient (view/symmetry) models, with Fibonacci multiply-shift prefetching.
+// The factory is comptime-only. Its methods count individually in the style checker.
+pub noinline fn AtomicWordSet(comptime Word: type) type {
+    comptime assert(Word == u32 or Word == u64);
+    return struct {
+        const Self = @This();
+        const Ops = ir.PackedOps(Word);
+
+        keys: []Word,
+        mask: u32,
+        shift: u6,
+        threshold: u32,
+
+        pub fn init(gpa: Allocator, estimate: u32) !Self {
+            if (estimate == 0 or estimate > state_capacity_max) return error.Bail;
+            assert(estimate <= state_capacity_max);
+            const target = @min(state_capacity_max * 2, @max(@as(u32, 64), estimate *| 2));
+            const size = std.math.ceilPowerOfTwo(u32, target) catch unreachable;
+            const keys = try gpa.alloc(Word, size);
+            @memset(keys, Ops.empty);
+            const log2_size: u6 = @intCast(@ctz(size));
+            assert(std.math.isPowerOfTwo(size));
+            assert(log2_size >= 6 and log2_size <= 27);
+            const shift: u6 = @intCast(64 - @as(u32, log2_size));
+            return .{
+                .keys = keys,
+                .mask = size - 1,
+                .shift = shift,
+                .threshold = size / 2 + size / 8,
+            };
+        }
+
+        pub fn deinit(self: *Self, gpa: Allocator) void {
+            assert(self.keys.len == @as(u64, self.mask) + 1);
+            assert(self.threshold < self.keys.len);
+            gpa.free(self.keys);
+            self.* = undefined;
+        }
+
+        pub inline fn slot_for(self: *const Self, key: Word) u32 {
+            assert(key != Ops.empty);
+            assert(self.keys.len == @as(u64, self.mask) + 1);
+            const mixed: u64 = if (Word == u32) key else key ^ (key >> 32);
+            return @intCast((mixed *% fib_multiplier) >> self.shift);
+        }
+
+        pub inline fn prefetch_slot(self: *const Self, slot: u32, comptime parallel: bool) void {
+            assert(slot < self.keys.len);
+            assert(self.keys.len == @as(u64, self.mask) + 1);
+            @prefetch(&self.keys[slot], .{
+                .rw = if (parallel) .read else .write,
+                .locality = 1,
+            });
+        }
+
+        pub inline fn insert_at(
+            self: *Self,
+            key: Word,
+            start_slot: u32,
+            comptime parallel: bool,
+        ) InsertStatus {
+            assert(key != Ops.empty);
+            assert(start_slot <= self.mask);
+            var slot = start_slot;
+            var probes: u32 = 0;
+            while (probes <= self.mask) : (probes += 1) {
+                if (comptime !is_wasm and parallel) {
+                    const cur = @atomicLoad(Word, &self.keys[slot], .monotonic);
+                    if (cur == key) return .existing;
+                    if (cur == Ops.empty) {
+                        const prev = @cmpxchgStrong(
+                            Word,
+                            &self.keys[slot],
+                            Ops.empty,
+                            key,
+                            .monotonic,
+                            .monotonic,
+                        ) orelse return .fresh;
+                        if (prev == key) return .existing;
+                    }
+                } else {
+                    const cur = self.keys[slot];
+                    if (cur == key) return .existing;
+                    if (cur == Ops.empty) {
+                        self.keys[slot] = key;
+                        return .fresh;
+                    }
+                }
+                slot = (slot + 1) & self.mask;
+            }
+            return .full;
+        }
+
+        pub fn grow(self: *Self, gpa: Allocator) !void {
+            assert(self.keys.len == @as(u64, self.mask) + 1);
+            if (self.keys.len > state_capacity_max) return error.Bail;
+            var larger = try init(gpa, @intCast(self.keys.len));
+            errdefer larger.deinit(gpa);
+            assert(larger.keys.len == self.keys.len * 2);
+            var ring: [prefetch_distance]Word = undefined;
+            var slots: [prefetch_distance]u32 = undefined;
+            var cursor: u32 = 0;
+            var pending: u32 = 0;
+            for (self.keys) |key| {
+                if (key == Ops.empty) continue;
+                const slot = larger.slot_for(key);
+                larger.prefetch_slot(slot, false);
+                if (pending == prefetch_distance) {
+                    const status = larger.insert_at(ring[cursor], slots[cursor], false);
+                    assert(status == .fresh);
+                    cursor = (cursor + 1) % prefetch_distance;
+                    pending -= 1;
+                }
+                const pos = (cursor + pending) % prefetch_distance;
+                ring[pos] = key;
+                slots[pos] = slot;
+                pending += 1;
+            }
+            while (pending != 0) : (pending -= 1) {
+                const status = larger.insert_at(ring[cursor], slots[cursor], false);
+                assert(status == .fresh);
+                cursor = (cursor + 1) % prefetch_distance;
+            }
+            self.deinit(gpa);
+            self.* = larger;
+        }
+    };
 }
 
 const Probe = struct { slot: u32, fresh: bool };
@@ -320,6 +549,8 @@ const SpinBarrier = struct {
 
     fn wait(self: *SpinBarrier) void {
         assert(self.total > 0);
+        assert(self.total <= workers_max);
+        if (comptime is_wasm) return;
         const gen = self.generation.load(.acquire);
         const prev = self.arrived.fetchAdd(1, .acq_rel);
         assert(prev < self.total);
@@ -328,7 +559,108 @@ const SpinBarrier = struct {
             self.generation.store(gen +% 1, .release);
             return;
         }
-        while (self.generation.load(.acquire) == gen) std.atomic.spinLoopHint();
+        var spins: u32 = 0;
+        while (self.generation.load(.acquire) == gen) {
+            if (spins < 2048) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+};
+
+const OutdegreeAcc = struct {
+    hist: [64]u32 = @splat(0),
+    count: u32 = 0,
+    min: u32 = std.math.maxInt(u32),
+    max: u32 = 0,
+    total: u64 = 0,
+    overflow: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *OutdegreeAcc, gpa: Allocator) void {
+        assert(self.count <= state_capacity_max);
+        assert(self.count == 0 or self.min <= self.max);
+        self.overflow.deinit(gpa);
+        self.* = .{};
+    }
+
+    fn add_zeros(self: *OutdegreeAcc, n: u32) void {
+        assert(n <= state_capacity_max);
+        assert(self.count + n <= state_capacity_max);
+        if (n == 0) return;
+        self.count += n;
+        self.min = 0;
+        self.hist[0] += n;
+    }
+
+    inline fn record(
+        self: *OutdegreeAcc,
+        gpa: Allocator,
+        lock: ?*std.atomic.Mutex,
+        deg: u32,
+    ) Allocator.Error!void {
+        assert(self.count < state_capacity_max);
+        self.count += 1;
+        self.total += deg;
+        self.min = @min(self.min, deg);
+        self.max = @max(self.max, deg);
+        if (deg < self.hist.len) {
+            self.hist[deg] += 1;
+            return;
+        }
+        return self.record_overflow(gpa, lock, deg);
+    }
+
+    noinline fn record_overflow(
+        self: *OutdegreeAcc,
+        gpa: Allocator,
+        lock: ?*std.atomic.Mutex,
+        deg: u32,
+    ) Allocator.Error!void {
+        assert(deg >= self.hist.len);
+        assert(self.count <= state_capacity_max);
+        spin_lock(lock);
+        defer spin_unlock(lock);
+        try self.overflow.append(gpa, deg);
+    }
+
+    fn merge(self: *OutdegreeAcc, gpa: Allocator, other: *const OutdegreeAcc) Allocator.Error!void {
+        if (other.count == 0) return;
+        assert(other.min <= other.max);
+        assert(self.count + other.count <= state_capacity_max);
+        self.count += other.count;
+        self.total += other.total;
+        self.min = @min(self.min, other.min);
+        self.max = @max(self.max, other.max);
+        for (&self.hist, other.hist) |*dst, src| dst.* += src;
+        if (other.overflow.items.len != 0) {
+            try self.overflow.appendSlice(gpa, other.overflow.items);
+        }
+    }
+
+    fn finish(self: *OutdegreeAcc) types.OutdegreeStats {
+        if (self.count == 0) return .{};
+        assert(self.min <= self.max);
+        const rank = (@as(usize, self.count) * 95 + 99) / 100 - 1;
+        assert(rank < self.count);
+        var before: usize = 0;
+        const p95: u32 = p95: {
+            for (self.hist, 0..) |freq, i| {
+                before += freq;
+                if (before > rank) break :p95 @intCast(i);
+            }
+            assert(before + self.overflow.items.len == self.count);
+            std.sort.heap(u32, self.overflow.items, {}, std.sort.asc(u32));
+            break :p95 self.overflow.items[rank - before];
+        };
+        return .{
+            .min = self.min,
+            .avg = @intCast((self.total + self.count / 2) / self.count),
+            .p95 = p95,
+            .max = self.max,
+        };
     }
 };
 
@@ -371,8 +703,8 @@ const GraphStorage = struct {
     }
 
     fn deinit(self: *GraphStorage, gpa: Allocator) void {
-        assert(self.edge_count <= self.edges.len);
-        assert(self.parent.len + 1 <= self.offsets.len);
+        assert(self.edge_count <= self.edges.len or self.edges.len == 0);
+        assert(self.parent.len == 0 or self.parent.len + 1 <= self.offsets.len);
         gpa.free(self.init_indices);
         gpa.free(self.in_act);
         gpa.free(self.level);
@@ -407,22 +739,30 @@ const GraphStorage = struct {
         self.edge_count += 1;
     }
 
-    fn finish(self: *const GraphStorage, gpa: Allocator, states: u32, inits: u32) !types.CsrGraph {
+    fn take_slice(comptime T: type, gpa: Allocator, slot: *[]T, len: usize) Allocator.Error![]T {
+        assert(len <= slot.len);
+        assert(slot.len <= edge_capacity_max + 1);
+        const shrunk = try gpa.realloc(slot.*, len);
+        slot.* = &.{};
+        return shrunk;
+    }
+
+    fn finish_take(self: *GraphStorage, gpa: Allocator, states: u32, inits: u32) !types.CsrGraph {
         assert(states > 0 and states <= self.parent.len);
         assert(inits <= states and self.offsets[states] == self.edge_count);
-        const offsets = try gpa.dupe(u32, self.offsets[0 .. states + 1]);
+        const offsets = try take_slice(u32, gpa, &self.offsets, @as(usize, states) + 1);
         errdefer gpa.free(offsets);
-        const edges = try gpa.dupe(u32, self.edges[0..self.edge_count]);
+        const edges = try take_slice(u32, gpa, &self.edges, self.edge_count);
         errdefer gpa.free(edges);
-        const edge_acts = try gpa.dupe(i32, self.edge_acts[0..self.edge_count]);
+        const edge_acts = try take_slice(i32, gpa, &self.edge_acts, self.edge_count);
         errdefer gpa.free(edge_acts);
-        const parent = try gpa.dupe(u32, self.parent[0..states]);
+        const parent = try take_slice(u32, gpa, &self.parent, states);
         errdefer gpa.free(parent);
-        const level = try gpa.dupe(u32, self.level[0..states]);
+        const level = try take_slice(u32, gpa, &self.level, states);
         errdefer gpa.free(level);
-        const in_act = try gpa.dupe(i32, self.in_act[0..states]);
+        const in_act = try take_slice(i32, gpa, &self.in_act, states);
         errdefer gpa.free(in_act);
-        const init_indices = try gpa.dupe(u32, self.init_indices[0..inits]);
+        const init_indices = try take_slice(u32, gpa, &self.init_indices, inits);
         const graph: types.CsrGraph = .{
             .state_count = states,
             .offsets = offsets,
@@ -456,6 +796,7 @@ pub fn Result(comptime Word: type) type {
 }
 
 pub fn worker_count(check: types.CheckOptions) !u32 {
+    if (comptime is_wasm) return 1;
     if (!check.auto_workers and check.workers <= 1) return 1;
     const available = @min(try cpu_count(), workers_max);
     if (available == 0) return error.Bail;
@@ -467,6 +808,7 @@ pub fn worker_count(check: types.CheckOptions) !u32 {
 }
 
 fn cpu_count() !usize {
+    if (comptime is_wasm) return 1;
     if (comptime builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
         var count: u32 = 0;
         var count_len: usize = @sizeOf(u32);
@@ -517,6 +859,9 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         const Model = ir.CompiledModel(Word);
         const Transition = ir.Transition(Word);
         const HashSet = StaticHashSet(Word);
+        const has_atomic_word = Word == u32 or Word == u64;
+        const AtomicSet = if (has_atomic_word) AtomicWordSet(Word) else void;
+        const ThreadSlot = if (is_wasm) void else std.Thread;
 
         const Candidate = struct {
             transition: Transition,
@@ -525,7 +870,14 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             probe: Probe = undefined,
         };
 
+        const AtomicItem = struct {
+            transition: Transition,
+            slot: u32,
+            source: u32,
+        };
+
         const Chunk = struct {
+            _align: [0]u8 align(64) = .{},
             candidates: []Candidate,
             radix: []u32,
             keys: []Word = &.{},
@@ -533,21 +885,29 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             len: u32 = 0,
             source_start: u32 = 0,
             source_end: u32 = 0,
+            resume_source: u32 = 0,
+            partial_resume: bool = false,
+            soft_limit: u32 = std.math.maxInt(u32),
+            hard_limit: u32 = std.math.maxInt(u32),
             generated: u64 = 0,
             expand_error: ?ExpandError = null,
             scatter_full: bool = false,
+            table_full: bool = false,
             merge_error: ?(Bail || Allocator.Error) = null,
             fresh: std.ArrayList(Word) = .empty,
+            outdegree_acc: OutdegreeAcc = .{},
         };
 
         const Emitter = struct {
             engine: *Self,
             chunk: *Chunk,
+            worker_id: u32 = 0,
             source: u32,
             current: Word = Ops.empty,
             current_key: Word = Ops.empty,
             mode: enum { serial, scatter, atomic },
             ring: [prefetch_distance]Candidate = undefined,
+            atomic_ring: [prefetch_distance]AtomicItem = undefined,
             ring_keys: [prefetch_distance]Word = undefined,
             recent: [64]Word = @splat(Ops.empty),
             cursor: u32 = 0,
@@ -555,7 +915,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             out_of_memory: bool = false,
 
             fn emit(self: *Emitter, transition: Transition) Bail!void {
-                assert(self.mode == .serial or self.pending == 0);
+                assert(self.mode != .scatter or self.pending == 0);
                 assert(self.mode == .serial or self.source != invalid_id);
                 return self.accept(transition) catch |err| switch (err) {
                     error.Bail => error.Bail,
@@ -575,6 +935,40 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 assert(Ops.eql(Ops.bit_and(transition.state, engine.state_mask), transition.state));
                 chunk.generated = std.math.add(u64, chunk.generated, 1) catch return error.Bail;
                 if (engine.dense_seed) return;
+                if (!try self.check_domain_and_constraints(transition, is_init)) return;
+                const quotient = engine.has_quotient();
+                const key = if (quotient)
+                    try engine.state_key(transition.state)
+                else
+                    transition.state;
+                if (engine.graph == null and Ops.eql(key, self.current_key)) return;
+                if (try self.accept_atomic(transition, key)) return;
+                const candidate: Candidate = .{
+                    .transition = transition,
+                    .hash = if (engine.direct != null and self.mode == .serial)
+                        0
+                    else
+                        ir.hash_word(Word, key),
+                    .source = self.source,
+                };
+                if (self.mode == .serial) return self.enqueue(candidate, key);
+                if (chunk.len == chunk.candidates.len) {
+                    chunk.scatter_full = true;
+                    return error.Bail;
+                }
+                chunk.candidates[chunk.len] = candidate;
+                if (quotient) chunk.keys[chunk.len] = key;
+                chunk.len += 1;
+            }
+
+            fn check_domain_and_constraints(
+                self: *Emitter,
+                transition: Transition,
+                is_init: bool,
+            ) (Bail || Allocator.Error)!bool {
+                const engine = self.engine;
+                assert(is_init or self.source < engine.state_count);
+                assert(!Ops.eql(transition.state, Ops.empty));
                 if (!engine.model.trusted_domains) {
                     try ir.validate_state(Word, engine.model, transition.state);
                 } else if (engine.model.state_domain) |domain| {
@@ -597,7 +991,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                                 transition.state,
                             );
                         }
-                        return;
+                        return false;
                     }
                 }
                 if (!is_init and engine.model.implied_actions.len != 0) {
@@ -608,41 +1002,27 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                         transition.state,
                     );
                 }
-                const quotient = engine.has_quotient();
-                const key = if (quotient)
-                    try engine.state_key(transition.state)
-                else
-                    transition.state;
-                if (engine.graph == null and Ops.eql(key, self.current_key)) return;
-                if (try self.accept_bitmap(transition)) return;
-                const candidate: Candidate = .{
-                    .transition = transition,
-                    .hash = if (engine.direct != null and self.mode == .serial)
-                        0
-                    else
-                        ir.hash_word(Word, key),
-                    .source = self.source,
-                };
-                if (self.mode == .serial) return self.enqueue(candidate, key);
-                if (chunk.len == chunk.candidates.len) {
-                    chunk.scatter_full = true;
-                    return error.Bail;
-                }
-                chunk.candidates[chunk.len] = candidate;
-                if (quotient) chunk.keys[chunk.len] = key;
-                chunk.len += 1;
+                return true;
             }
 
-            inline fn accept_bitmap(self: *Emitter, transition: Transition) !bool {
+            inline fn accept_atomic(self: *Emitter, transition: Transition, key: Word) !bool {
                 const engine = self.engine;
                 if (self.mode == .scatter or engine.graph != null) return false;
                 assert(self.mode != .atomic or self.source != invalid_id);
                 assert(!Ops.eql(transition.state, Ops.empty));
-                if (engine.direct == null and engine.paged == null) return false;
+                if (engine.direct != null or engine.paged != null) {
+                    if (self.mode == .atomic) {
+                        try self.insert_bitmap(transition, true);
+                    } else {
+                        try self.insert_bitmap(transition, false);
+                    }
+                    return true;
+                }
+                if (!engine.has_atomic_hash()) return false;
                 if (self.mode == .atomic) {
-                    try self.insert_bitmap(transition, true);
+                    try self.enqueue_atomic(transition, key, true);
                 } else {
-                    try self.insert_bitmap(transition, false);
+                    try self.enqueue_atomic(transition, key, false);
                 }
                 return true;
             }
@@ -661,19 +1041,151 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 else
                     try engine.paged.?.insert(
                         engine.gpa,
+                        self.worker_id,
                         key,
                         if (parallel) &engine.alloc_lock else null,
                     );
                 if (!fresh) return;
                 if (parallel) {
-                    try engine.check_candidate(transition, false);
+                    if (transition.inv_mask != 0) try engine.check_candidate(transition, false);
                     try engine.append_worker(self.chunk, transition.state);
                 } else {
                     try engine.append_serial(transition, self.source);
                 }
             }
 
-            fn emit_bitmap(comptime parallel: bool) type {
+            inline fn enqueue_atomic(
+                self: *Emitter,
+                transition: Transition,
+                key: Word,
+                comptime parallel: bool,
+            ) !void {
+                comptime assert(has_atomic_word);
+                const engine = self.engine;
+                const set = &engine.atomic_set.?;
+                assert(self.pending <= prefetch_distance);
+                const slot = set.slot_for(key);
+                const rslot = slot & (self.recent.len - 1);
+                if (self.recent[rslot] == key) return;
+                self.recent[rslot] = key;
+                set.prefetch_slot(slot, parallel);
+                const old_mask = set.mask;
+                if (self.pending == prefetch_distance) try self.pop_atomic(parallel);
+                const final_slot = if (comptime !parallel)
+                    (if (engine.atomic_set.?.mask != old_mask)
+                        engine.atomic_set.?.slot_for(key)
+                    else
+                        slot)
+                else
+                    slot;
+                const pos = (self.cursor + self.pending) % prefetch_distance;
+                self.atomic_ring[pos] = .{
+                    .transition = transition,
+                    .slot = final_slot,
+                    .source = self.source,
+                };
+                if (engine.has_quotient()) self.ring_keys[pos] = key;
+                self.pending += 1;
+            }
+
+            fn pop_atomic(self: *Emitter, comptime parallel: bool) !void {
+                comptime assert(has_atomic_word);
+                const engine = self.engine;
+                assert(self.pending > 0 and self.pending <= prefetch_distance);
+                assert(self.cursor < prefetch_distance);
+                const item = self.atomic_ring[self.cursor];
+                const key = if (engine.has_quotient())
+                    self.ring_keys[self.cursor]
+                else
+                    item.transition.state;
+                const fresh = try self.insert_atomic_word(key, item.slot, parallel);
+                self.cursor = (self.cursor + 1) % prefetch_distance;
+                self.pending -= 1;
+                if (!fresh) return;
+                if (parallel) {
+                    try engine.check_candidate(item.transition, false);
+                    try engine.append_worker(self.chunk, item.transition.state);
+                    engine.outdegree[item.source] += 1;
+                } else {
+                    try engine.append_serial(item.transition, item.source);
+                }
+            }
+
+            fn insert_atomic_word(
+                self: *Emitter,
+                key: Word,
+                slot: u32,
+                comptime parallel: bool,
+            ) !bool {
+                comptime assert(has_atomic_word);
+                const engine = self.engine;
+                const set = &engine.atomic_set.?;
+                assert(slot <= set.mask);
+                if (parallel) {
+                    if (self.chunk.fresh.items.len >= self.chunk.hard_limit) {
+                        self.chunk.table_full = true;
+                        return error.Bail;
+                    }
+                    const status = set.insert_at(key, slot, true);
+                    if (status == .full) {
+                        self.chunk.table_full = true;
+                        return error.Bail;
+                    }
+                    return status == .fresh;
+                }
+                if (engine.state_count >= set.threshold) {
+                    try engine.grow_atomic();
+                    self.rehash_atomic_ring();
+                    const new_slot = engine.atomic_set.?.slot_for(key);
+                    const status = engine.atomic_set.?.insert_at(key, new_slot, false);
+                    assert(status != .full);
+                    return status == .fresh;
+                }
+                const status = set.insert_at(key, slot, false);
+                assert(status != .full);
+                return status == .fresh;
+            }
+
+            fn rehash_atomic_ring(self: *Emitter) void {
+                comptime assert(has_atomic_word);
+                const engine = self.engine;
+                const set = &engine.atomic_set.?;
+                assert(self.pending <= prefetch_distance);
+                assert(self.cursor < prefetch_distance);
+                var i: u32 = 0;
+                while (i < self.pending) : (i += 1) {
+                    const pos = (self.cursor + i) % prefetch_distance;
+                    const key = if (engine.has_quotient())
+                        self.ring_keys[pos]
+                    else
+                        self.atomic_ring[pos].transition.state;
+                    self.atomic_ring[pos].slot = set.slot_for(key);
+                }
+            }
+
+            fn drain_atomic(self: *Emitter, comptime parallel: bool) !void {
+                assert(self.engine.atomic_seen());
+                assert(self.pending <= prefetch_distance);
+                if (comptime has_atomic_word) {
+                    while (self.pending != 0) try self.pop_atomic(parallel);
+                }
+            }
+
+            fn drain_atomic_before(self: *Emitter, cutoff_source: u32) !void {
+                assert(self.mode == .atomic and self.engine.has_atomic_hash());
+                assert(self.pending <= prefetch_distance);
+                if (comptime has_atomic_word) {
+                    while (self.pending != 0) {
+                        if (self.atomic_ring[self.cursor].source >= cutoff_source) {
+                            self.pending = 0;
+                            return;
+                        }
+                        try self.pop_atomic(true);
+                    }
+                }
+            }
+
+            fn emit_bitmap(comptime parallel: bool, comptime has_fast_constraint: bool) type {
                 return struct {
                     fn emit(self: *Emitter, transition: Transition) Bail!void {
                         const engine = self.engine;
@@ -681,6 +1193,16 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                         assert(self.source != invalid_id and self.source < engine.state_count);
                         assert(!engine.dense_seed);
                         self.chunk.generated += 1;
+                        if (has_fast_constraint) {
+                            const allowed = try engine.model.constraints_fast.?.eval(
+                                engine.model,
+                                transition.state,
+                            );
+                            if (!allowed) {
+                                try engine.check_candidate(transition, false);
+                                return;
+                            }
+                        }
                         if (Ops.eql(transition.state, self.current)) return;
                         self.insert_bitmap(transition, parallel) catch |err| switch (err) {
                             error.Bail => return error.Bail,
@@ -689,6 +1211,44 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                                 return error.Bail;
                             },
                         };
+                    }
+                };
+            }
+
+            fn emit_atomic_hash(comptime parallel: bool, comptime has_fast_constraint: bool) type {
+                return struct {
+                    fn emit(self: *Emitter, transition: Transition) Bail!void {
+                        const engine = self.engine;
+                        assert(if (parallel) self.mode == .atomic else self.mode == .serial);
+                        assert(self.source != invalid_id and self.source < engine.state_count);
+                        assert(!engine.dense_seed);
+                        self.chunk.generated += 1;
+                        if (has_fast_constraint) {
+                            const allowed = try engine.model.constraints_fast.?.eval(
+                                engine.model,
+                                transition.state,
+                            );
+                            if (!allowed) {
+                                try engine.check_candidate(transition, false);
+                                return;
+                            }
+                        }
+                        if (Ops.eql(transition.state, self.current)) return;
+                        if (comptime has_atomic_word) {
+                            self.enqueue_atomic(
+                                transition,
+                                transition.state,
+                                parallel,
+                            ) catch |err| {
+                                switch (err) {
+                                    error.Bail => return error.Bail,
+                                    error.OutOfMemory => {
+                                        self.out_of_memory = true;
+                                        return error.Bail;
+                                    },
+                                }
+                            };
+                        }
                     }
                 };
             }
@@ -728,9 +1288,56 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 self.pending -= 1;
             }
 
+            fn emit_graph_serial(self: *Emitter, transition: Transition) Bail!void {
+                const engine = self.engine;
+                assert(self.mode == .serial and engine.graph != null);
+                assert(self.source < engine.state_count);
+                self.chunk.generated += 1;
+                const state = transition.state;
+                const hash = ir.hash_word(Word, state);
+                const shard = &engine.shards[engine.shard_for(hash)];
+                const probe_ = shard.insert_growing(engine.gpa, state, hash, null) catch |err| {
+                    if (err == error.OutOfMemory) self.out_of_memory = true;
+                    return error.Bail;
+                };
+                const target = if (probe_.fresh) blk: {
+                    if (transition.inv_mask != 0) {
+                        try ir.check_successor(Word, engine.model, transition);
+                    }
+                    engine.outdegree[self.source] += 1;
+                    const id = engine.state_count;
+                    if (id == engine.states.len) {
+                        engine.ensure_states(id + 1) catch |err| {
+                            if (err == error.OutOfMemory) self.out_of_memory = true;
+                            return error.Bail;
+                        };
+                    }
+                    assert(id < uncommitted);
+                    engine.states[id] = state;
+                    engine.state_count = id + 1;
+                    shard.ids[probe_.slot] = id;
+                    const g = &engine.graph.?;
+                    g.parent[id] = self.source;
+                    g.level[id] = engine.depth + 1;
+                    g.in_act[id] = @intCast(transition.action_id);
+                    break :blk id;
+                } else shard.ids[probe_.slot];
+                const g = &engine.graph.?;
+                g.append_edge(
+                    engine.gpa,
+                    engine.edge_cap,
+                    target,
+                    @intCast(transition.action_id),
+                ) catch |err| {
+                    if (err == error.OutOfMemory) self.out_of_memory = true;
+                    return error.Bail;
+                };
+            }
+
             fn drain(self: *Emitter) !void {
                 assert(self.mode == .serial);
                 assert(self.pending <= prefetch_distance);
+                if (self.engine.has_atomic_hash()) return self.drain_atomic(false);
                 while (self.pending != 0) try self.pop();
             }
         };
@@ -746,7 +1353,8 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         workers: u32,
         check_deadlock: bool,
         states: []Word,
-        outdegree: []u32,
+        outdegree: []u32 = &.{},
+        outdegree_acc: OutdegreeAcc = .{},
         state_count: u32 = 0,
         init_count: u32 = 0,
         depth: u32 = 0,
@@ -756,6 +1364,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         graph: ?GraphStorage = null,
         direct: ?DirectBitSet = null,
         paged: ?PagedBitSet = null,
+        atomic_set: ?AtomicSet = null,
         direct_ids: []u32 = &.{},
         shards: [workers_max]HashSet = undefined,
         shard_count: u32 = 0,
@@ -763,13 +1372,16 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         candidates: []Candidate = &.{},
         radix: []u32 = &.{},
         candidate_keys: []Word = &.{},
-        threads: [workers_max - 1]std.Thread = undefined,
+        threads: [workers_max - 1]ThreadSlot = undefined,
         thread_count: u32 = 0,
         thread_gate: std.atomic.Value(ThreadGate) = .init(.pending),
         start: SpinBarrier,
         expanded: SpinBarrier,
         merged: SpinBarrier,
         stopping: bool = false,
+        level_cursor: std.atomic.Value(u32) align(64) = .init(0),
+        level_end: u32 = 0,
+        level_batch: u32 = 256,
 
         pub fn run(gpa: Allocator, model: *const Model, options: Options) !Result(Word) {
             try ir.validate_model(Word, model);
@@ -780,14 +1392,22 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             engine.stop_threads();
             assert(engine.state_count <= engine.states.len);
             assert(engine.init_count <= engine.state_count);
-            const states: []Word = if (engine.graph != null)
-                try gpa.dupe(Word, engine.states[0..engine.state_count])
-            else
-                &.{};
+            const outdegree = if (engine.use_outdegree_acc()) blk: {
+                for (engine.chunks[0..engine.workers]) |*chunk| {
+                    try engine.outdegree_acc.merge(gpa, &chunk.outdegree_acc);
+                }
+                assert(engine.outdegree_acc.count == engine.state_count);
+                break :blk engine.outdegree_acc.finish();
+            } else outdegree_stats(engine.outdegree[0..engine.state_count]);
+            const states: []Word = if (engine.graph != null) states: {
+                const taken = try gpa.realloc(engine.states, engine.state_count);
+                engine.states = &.{};
+                break :states taken;
+            } else &.{};
             errdefer gpa.free(states);
             const graph = if (engine.graph) |*graph| value: {
                 if (engine.state_count == 0) break :value types.CsrGraph.init_empty();
-                break :value try graph.finish(gpa, engine.state_count, engine.init_count);
+                break :value try graph.finish_take(gpa, engine.state_count, engine.init_count);
             } else null;
             return .{
                 .stats = .{
@@ -797,7 +1417,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                     .depth = engine.depth,
                     .init_generated = engine.init_generated,
                     .init_distinct = engine.init_count,
-                    .outdegree = outdegree_stats(engine.outdegree[0..engine.state_count]),
+                    .outdegree = outdegree,
                 },
                 .graph = graph,
                 .all_states = states,
@@ -820,8 +1440,6 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             const estimate = @min(state_cap, if (indexed) @as(u32, 4096) else 16384);
             const states = try gpa.alloc(Word, estimate);
             errdefer gpa.free(states);
-            const outdegree = try gpa.alloc(u32, estimate);
-            errdefer gpa.free(outdegree);
             self.* = .{
                 .gpa = gpa,
                 .model = model,
@@ -833,7 +1451,6 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 .workers = workers,
                 .check_deadlock = options.check.check_deadlock,
                 .states = states,
-                .outdegree = outdegree,
                 .start = SpinBarrier.init(workers),
                 .expanded = SpinBarrier.init(workers),
                 .merged = SpinBarrier.init(workers),
@@ -844,12 +1461,23 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             if (indexed) {
                 self.graph = try GraphStorage.init(gpa, estimate, @min(edge_cap, 16384));
             }
+            errdefer if (self.graph) |*graph| graph.deinit(gpa);
+            if (!self.use_outdegree_acc()) {
+                self.outdegree = try gpa.alloc(u32, estimate);
+            }
         }
 
         fn init_scatter(self: *Self) !void {
             assert(self.workers > 1);
             assert(self.candidates.len == 0 and self.radix.len == 0);
-            if (self.atomic_bitmap()) return;
+            if (self.atomic_seen()) {
+                const init_fresh = @min(self.state_cap, @as(u32, 4096));
+                for (self.chunks[0..self.workers]) |*chunk| {
+                    try chunk.fresh.ensureTotalCapacity(self.gpa, init_fresh);
+                }
+                return;
+            }
+            if (self.direct == null and self.shard_count == 1) try self.split_shards();
             const scratch = self.scatter_capacity;
             const candidates = try self.gpa.alloc(Candidate, self.workers * scratch);
             errdefer self.gpa.free(candidates);
@@ -869,7 +1497,46 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
         }
 
-        fn atomic_bitmap(self: *const Self) bool {
+        fn split_shards(self: *Self) !void {
+            assert(self.shard_count == 1 and self.workers > 1);
+            assert(self.direct == null and !self.atomic_seen());
+            const indexed = self.graph != null;
+            const old = self.shards[0];
+            const per = @max(@as(u32, 16), (old.count + self.workers - 1) / self.workers);
+            const headroom = @min(state_capacity_max, per + per / 4);
+            var built: [workers_max]HashSet = undefined;
+            var created: u32 = 0;
+            errdefer for (built[0..created]) |*s| s.deinit(self.gpa);
+            while (created < self.workers) : (created += 1) {
+                built[created] = try HashSet.init_indexed(self.gpa, headroom, indexed);
+            }
+            for (old.keys, 0..) |key, i| {
+                if (Ops.eql(key, Ops.empty)) continue;
+                const hash = ir.hash_word(Word, key);
+                const id = (hash >> 29) & (self.workers - 1);
+                const probe_ = try built[id].insert_growing(self.gpa, key, hash, null);
+                assert(probe_.fresh);
+                if (indexed) built[id].ids[probe_.slot] = old.ids[i];
+            }
+            self.shards[0].deinit(self.gpa);
+            for (0..self.workers) |id| self.shards[id] = built[id];
+            self.shard_count = self.workers;
+        }
+
+        inline fn has_atomic_hash(self: *const Self) bool {
+            assert(self.model.total_bits < Ops.bits);
+            assert(self.workers > 0 and self.workers <= workers_max);
+            return if (comptime has_atomic_word) self.atomic_set != null else false;
+        }
+
+        inline fn atomic_seen(self: *const Self) bool {
+            assert(self.workers > 0 and self.workers <= workers_max);
+            assert(self.model.total_bits < Ops.bits);
+            return (self.direct != null or self.paged != null or self.has_atomic_hash()) and
+                self.graph == null;
+        }
+
+        inline fn use_outdegree_acc(self: *const Self) bool {
             assert(self.workers > 0 and self.workers <= workers_max);
             assert(self.model.total_bits < Ops.bits);
             return (self.direct != null or self.paged != null) and self.graph == null;
@@ -903,12 +1570,17 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                     return;
                 }
             }
-            // Power-of-two tables retain headroom for moderately uneven radix partitions.
-            const estimate: u32 = @intCast((self.states.len + self.workers - 1) / self.workers);
-            const headroom = @min(state_capacity_max, estimate + estimate / 4);
-            while (self.shard_count < self.workers) : (self.shard_count += 1) {
-                self.shards[self.shard_count] = try HashSet.init_indexed(gpa, headroom, indexed);
+            if (comptime has_atomic_word) {
+                if (!indexed) {
+                    const est = @min(self.state_cap, 32768);
+                    self.atomic_set = try AtomicSet.init(gpa, est);
+                    return;
+                }
             }
+            // Start with one compact shard; split only if a level reaches parallel threshold.
+            const estimate: u32 = @intCast(@min(self.state_cap, self.states.len));
+            self.shards[0] = try HashSet.init_indexed(gpa, estimate, indexed);
+            self.shard_count = 1;
         }
 
         fn deinit_seen(self: *Self, gpa: Allocator) void {
@@ -917,6 +1589,9 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             for (self.shards[0..self.shard_count]) |*shard| shard.deinit(gpa);
             if (self.direct) |*direct| direct.deinit(gpa);
             if (self.paged) |*paged| paged.deinit(gpa);
+            if (comptime has_atomic_word) {
+                if (self.atomic_set) |*set| set.deinit(gpa);
+            }
             gpa.free(self.direct_ids);
         }
 
@@ -925,13 +1600,24 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             self.stop_threads();
             if (self.graph) |*graph| graph.deinit(gpa);
             self.deinit_seen(gpa);
-            for (self.chunks[0..self.workers]) |*chunk| chunk.fresh.deinit(gpa);
+            self.outdegree_acc.deinit(gpa);
+            for (self.chunks[0..self.workers]) |*chunk| {
+                chunk.fresh.deinit(gpa);
+                chunk.outdegree_acc.deinit(gpa);
+            }
             gpa.free(self.candidate_keys);
             gpa.free(self.radix);
             gpa.free(self.candidates);
             gpa.free(self.outdegree);
             gpa.free(self.states);
             assert(self.thread_count == 0);
+        }
+
+        fn grow_atomic(self: *Self) !void {
+            comptime assert(has_atomic_word);
+            assert(self.atomic_set != null);
+            assert(self.graph == null);
+            try self.atomic_set.?.grow(self.gpa);
         }
 
         fn search(self: *Self) !void {
@@ -944,7 +1630,11 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 if (self.dense_successors()) |count| {
                     self.depth = 1;
                     self.generated += count;
-                    @memset(self.outdegree[0..self.state_count], 0);
+                    if (self.use_outdegree_acc()) {
+                        self.outdegree_acc.add_zeros(self.state_count);
+                    } else {
+                        @memset(self.outdegree[0..self.state_count], 0);
+                    }
                     return;
                 }
                 self.fill_dense();
@@ -1026,9 +1716,12 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 count += @as(u64, self.state_count) >> @intCast(fixed);
                 always_enabled = always_enabled or fixed == 0;
             }
-            for (model.det_actions) |action| {
+            for (model.det_actions, 0..) |action, idx| {
                 const grid = action.pop_grid orelse return null;
-                if (action.guard != null or grid.len != model.total_bits or
+                const guarded = action.guard != null or (model.det_guards.len != 0 and
+                    (!Ops.eql(model.det_guards.guard_masks[idx], Ops.zero) or
+                        model.det_guards.ranges[idx].len != 0));
+                if (guarded or grid.len != model.total_bits or
                     grid.start > model.pop_grid_cells.len or
                     grid.len > model.pop_grid_cells.len - grid.start) return null;
                 if (!self.dense_grid(action, grid)) return null;
@@ -1068,6 +1761,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         fn search_level(self: *Self, first: u32, end: u32) !void {
             assert(first < end);
             assert(end <= self.state_count);
+            if (comptime is_wasm) return self.serial_level(first, end);
             if (self.workers == 1 or end - first < parallel_frontier_min) {
                 return self.serial_level(first, end);
             }
@@ -1075,9 +1769,9 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 try self.init_scatter();
                 try self.start_threads();
             }
+            if (self.atomic_seen()) return self.search_level_atomic(first, end);
             const share = (end - first + self.workers - 1) / self.workers;
-            var grain = @max(1024, share);
-            if (!self.atomic_bitmap()) grain = @min(grain, self.scatter_grain);
+            var grain = @min(@max(1024, share), self.scatter_grain);
             var source = first;
             while (source < end) {
                 const next = self.prepare_chunks(source, end, grain);
@@ -1094,12 +1788,129 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             }
         }
 
-        fn bitmap_fast(self: *const Self) bool {
+        fn search_level_atomic(self: *Self, first: u32, end: u32) !void {
+            assert(self.atomic_seen() and self.workers > 1);
+            assert(first < end and end <= self.state_count);
+            self.level_cursor.store(first, .release);
+            self.level_end = end;
+            self.level_batch = @max(@as(u32, 256), (end - first) / (self.workers * 4));
+            for (self.chunks[0..self.workers]) |*chunk| {
+                chunk.source_start = 0;
+                chunk.source_end = 0;
+                chunk.resume_source = 0;
+                chunk.partial_resume = false;
+                chunk.len = 0;
+                chunk.generated = 0;
+                chunk.expand_error = null;
+                chunk.scatter_full = false;
+                chunk.table_full = false;
+                chunk.merge_error = null;
+                chunk.fresh.clearRetainingCapacity();
+            }
+            while (true) {
+                try self.set_atomic_limits();
+                try self.process_parallel();
+                if (!self.has_atomic_hash()) return;
+                var remaining = self.level_cursor.load(.acquire) < self.level_end;
+                for (self.chunks[0..self.workers]) |*chunk| {
+                    chunk.source_start = chunk.resume_source;
+                    chunk.generated = 0;
+                    chunk.expand_error = null;
+                    chunk.table_full = false;
+                    chunk.fresh.clearRetainingCapacity();
+                    if (chunk.source_start < chunk.source_end) remaining = true;
+                }
+                if (!remaining) return;
+                if (comptime has_atomic_word) try self.grow_atomic();
+            }
+        }
+
+        fn set_atomic_limits(self: *Self) !void {
+            assert(self.atomic_seen() and self.workers > 1);
+            assert(self.state_count <= self.state_cap);
+            if (comptime !has_atomic_word) return;
+            const set = if (self.atomic_set) |*s| s else return;
+            const min_avail = self.workers * (prefetch_distance * 4 + 256);
+            while (set.threshold -| self.state_count < min_avail) {
+                try self.grow_atomic();
+            }
+            const refreshed = &self.atomic_set.?;
+            const soft = (refreshed.threshold - self.state_count) / self.workers;
+            const cap_safe = refreshed.keys.len - refreshed.keys.len / 8;
+            const hard = (cap_safe - self.state_count) / self.workers - prefetch_distance;
+            assert(soft >= prefetch_distance and hard > soft);
+            for (self.chunks[0..self.workers]) |*chunk| {
+                chunk.soft_limit = @intCast(soft);
+                chunk.hard_limit = @intCast(hard);
+            }
+        }
+
+        fn graph_serial_fast(self: *const Self) bool {
             assert(self.model.total_bits < Ops.bits);
-            assert(self.direct == null or self.paged == null);
-            return self.atomic_bitmap() and !self.dense_seed and self.model.trusted_domains and
+            assert(self.workers > 0 and self.workers <= workers_max);
+            return self.graph != null and self.direct == null and !self.dense_seed and
+                self.model.trusted_domains and !self.has_quotient() and
+                self.model.implied_actions.len == 0 and self.model.constraints == null and
+                self.model.state_domain == null;
+        }
+
+        fn atomic_fast(self: *const Self) bool {
+            assert(self.model.total_bits < Ops.bits);
+            assert(self.workers > 0 and self.workers <= workers_max);
+            const ok_constraint = self.model.constraints == null or
+                self.model.constraints_fast != null;
+            return self.atomic_seen() and !self.dense_seed and self.model.trusted_domains and
                 !self.has_quotient() and self.model.implied_actions.len == 0 and
-                self.model.constraints == null and self.model.state_domain == null;
+                ok_constraint and self.model.state_domain == null;
+        }
+
+        inline fn dispatch_successors(
+            self: *Self,
+            state: Word,
+            emitter: *Emitter,
+            fast: bool,
+            fast_con: bool,
+            comptime parallel: bool,
+        ) Bail!void {
+            assert(self.model.total_bits < Ops.bits);
+            assert(!Ops.eql(state, Ops.empty));
+            if (fast) {
+                if (self.has_atomic_hash()) {
+                    return if (!fast_con)
+                        ir.successors(
+                            Word,
+                            self.model,
+                            state,
+                            emitter,
+                            Emitter.emit_atomic_hash(parallel, false).emit,
+                        )
+                    else
+                        ir.successors(
+                            Word,
+                            self.model,
+                            state,
+                            emitter,
+                            Emitter.emit_atomic_hash(parallel, true).emit,
+                        );
+                }
+                return if (!fast_con)
+                    ir.successors(
+                        Word,
+                        self.model,
+                        state,
+                        emitter,
+                        Emitter.emit_bitmap(parallel, false).emit,
+                    )
+                else
+                    ir.successors(
+                        Word,
+                        self.model,
+                        state,
+                        emitter,
+                        Emitter.emit_bitmap(parallel, true).emit,
+                    );
+            }
+            return ir.successors(Word, self.model, state, emitter, Emitter.emit);
         }
 
         fn serial_level(self: *Self, first: u32, end: u32) !void {
@@ -1110,36 +1921,39 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             var emitter: Emitter = .{
                 .engine = self,
                 .chunk = chunk,
+                .worker_id = 0,
                 .source = first,
                 .mode = .serial,
             };
-            const fast = self.bitmap_fast();
+            const fast = self.atomic_fast();
+            const graph_fast = self.graph_serial_fast();
+            const fast_con = self.model.constraints != null;
             const quotient = self.has_quotient();
+            const acc_outdeg = self.use_outdegree_acc();
             while (emitter.source < end) : (emitter.source += 1) {
                 const source = emitter.source;
                 const state = self.states[source];
                 emitter.current = state;
-                if (!fast) {
+                if (!fast and !graph_fast) {
                     emitter.current_key = if (quotient) try self.state_key(state) else state;
                 }
-                self.outdegree[source] = 0;
+                if (!acc_outdeg) self.outdegree[source] = 0;
+                const distinct_before = self.state_count;
                 const generated_before = chunk.generated;
-                const emitted = if (fast)
-                    ir.successors(
-                        Word,
-                        self.model,
-                        state,
-                        &emitter,
-                        Emitter.emit_bitmap(false).emit,
-                    )
+                const emitted = if (graph_fast)
+                    ir.successors(Word, self.model, state, &emitter, Emitter.emit_graph_serial)
                 else
-                    ir.successors(Word, self.model, state, &emitter, Emitter.emit);
+                    self.dispatch_successors(state, &emitter, fast, fast_con, false);
                 emitted catch |err| {
                     return if (emitter.out_of_memory) error.OutOfMemory else err;
                 };
                 if (self.check_deadlock and chunk.generated == generated_before) return error.Bail;
+                if (acc_outdeg) {
+                    const deg = self.state_count - distinct_before;
+                    try self.outdegree_acc.record(self.gpa, null, deg);
+                }
                 if (self.graph) |*graph| {
-                    try emitter.drain();
+                    if (!graph_fast) try emitter.drain();
                     graph.offsets[source + 1] = graph.edge_count;
                 }
             }
@@ -1158,10 +1972,13 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 chunk.source_start = source;
                 source = @min(source + share, block_end);
                 chunk.source_end = source;
+                chunk.resume_source = source;
+                chunk.partial_resume = false;
                 chunk.len = 0;
                 chunk.generated = 0;
                 chunk.expand_error = null;
                 chunk.scatter_full = false;
+                chunk.table_full = false;
                 chunk.merge_error = null;
                 chunk.fresh.clearRetainingCapacity();
             }
@@ -1169,6 +1986,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         }
 
         fn start_threads(self: *Self) !void {
+            if (comptime is_wasm) unreachable;
             assert(self.thread_count == 0);
             assert(self.workers > 1);
             self.stopping = false;
@@ -1190,6 +2008,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         }
 
         fn stop_threads(self: *Self) void {
+            if (comptime is_wasm) return;
             if (self.thread_count == 0) return;
             assert(self.thread_count + 1 == self.workers);
             assert(!self.stopping);
@@ -1218,7 +2037,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 self.chunks[id].expand_error = err;
             };
             self.expanded.wait();
-            if (self.atomic_bitmap()) return;
+            if (self.atomic_seen()) return;
             if (self.expansion_ok()) {
                 self.merge(id) catch |err| {
                     self.chunks[id].merge_error = err;
@@ -1250,22 +2069,29 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 };
             }
             if (scatter_full) return error.ScatterFull;
-            for (self.chunks[0..self.workers]) |*chunk| {
-                if (self.atomic_bitmap()) {
-                    try self.commit_fresh(chunk);
-                } else {
-                    try self.commit(chunk);
+            if (self.atomic_seen()) {
+                var total_fresh: u32 = 0;
+                for (self.chunks[0..self.workers]) |*chunk| {
+                    total_fresh = std.math.add(
+                        u32,
+                        total_fresh,
+                        @intCast(chunk.fresh.items.len),
+                    ) catch return error.Bail;
                 }
+                try self.ensure_states(self.state_count + total_fresh);
+                for (self.chunks[0..self.workers]) |*chunk| try self.commit_fresh(chunk);
+            } else {
+                for (self.chunks[0..self.workers]) |*chunk| try self.commit(chunk);
             }
         }
 
         fn append_worker(self: *Self, chunk: *Chunk, state: Word) !void {
-            assert(self.atomic_bitmap());
+            assert(self.atomic_seen());
             assert(!Ops.eql(state, Ops.empty));
             const fresh = &chunk.fresh;
-            if (fresh.items.len == self.state_cap) return error.Bail;
+            if (self.state_count + fresh.items.len >= self.state_cap) return error.Bail;
             if (fresh.items.len == fresh.capacity) {
-                const capacity = @min(self.state_cap, @max(16, 2 * fresh.capacity));
+                const capacity = @min(self.state_cap, @max(64, 2 * fresh.capacity));
                 while (!self.alloc_lock.tryLock()) std.atomic.spinLoopHint();
                 defer self.alloc_lock.unlock();
                 try fresh.ensureTotalCapacityPrecise(self.gpa, capacity);
@@ -1274,7 +2100,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         }
 
         fn commit_fresh(self: *Self, chunk: *const Chunk) !void {
-            assert(self.atomic_bitmap());
+            assert(self.atomic_seen());
             assert(chunk.source_end <= self.state_count);
             const end = self.state_count + @as(u32, @intCast(chunk.fresh.items.len));
             try self.ensure_states(end);
@@ -1286,17 +2112,117 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
 
         fn expand(self: *Self, id: u32) ExpandError!void {
             assert(id < self.workers);
+            if (self.atomic_seen()) return self.expand_atomic(id);
             const chunk = &self.chunks[id];
             assert(chunk.source_end <= self.state_count);
             var emitter: Emitter = .{
                 .engine = self,
                 .chunk = chunk,
+                .worker_id = id,
                 .source = chunk.source_start,
-                .mode = if (self.atomic_bitmap()) .atomic else .scatter,
+                .mode = .scatter,
             };
-            const fast = self.bitmap_fast();
             const quotient = self.has_quotient();
             while (emitter.source < chunk.source_end) : (emitter.source += 1) {
+                const generated_before = chunk.generated;
+                const state = self.states[emitter.source];
+                emitter.current = state;
+                emitter.current_key = if (quotient) try self.state_key(state) else state;
+                ir.successors(Word, self.model, state, &emitter, Emitter.emit) catch |err| {
+                    if (emitter.out_of_memory) return error.OutOfMemory;
+                    return if (chunk.scatter_full) error.ScatterFull else err;
+                };
+                if (self.check_deadlock and chunk.generated == generated_before) return error.Bail;
+            }
+            self.partition(chunk);
+        }
+
+        fn expand_atomic(self: *Self, id: u32) ExpandError!void {
+            assert(self.atomic_seen() and id < self.workers);
+            const chunk = &self.chunks[id];
+            var emitter: Emitter = .{
+                .engine = self,
+                .chunk = chunk,
+                .worker_id = id,
+                .source = 0,
+                .mode = .atomic,
+            };
+            const fast = self.atomic_fast();
+            const fast_con = self.model.constraints != null;
+            const quotient = self.has_quotient();
+            const has_hash = self.has_atomic_hash();
+            if (chunk.source_start < chunk.source_end) {
+                const done = try self.expand_atomic_range(
+                    &emitter,
+                    chunk,
+                    chunk.source_start,
+                    chunk.source_end,
+                    chunk.partial_resume,
+                    fast,
+                    fast_con,
+                    quotient,
+                    has_hash,
+                );
+                if (!done) return;
+            }
+            while (true) {
+                if (has_hash and chunk.fresh.items.len >= chunk.soft_limit) {
+                    try emitter.drain_atomic(true);
+                    chunk.source_end = 0;
+                    chunk.resume_source = 0;
+                    chunk.partial_resume = false;
+                    return;
+                }
+                const batch = self.level_batch;
+                const start = self.level_cursor.fetchAdd(batch, .monotonic);
+                if (start >= self.level_end) break;
+                const stop = @min(start + batch, self.level_end);
+                const done = try self.expand_atomic_range(
+                    &emitter,
+                    chunk,
+                    start,
+                    stop,
+                    false,
+                    fast,
+                    fast_con,
+                    quotient,
+                    has_hash,
+                );
+                if (!done) return;
+            }
+            if (has_hash) try emitter.drain_atomic(true);
+            chunk.source_end = 0;
+            chunk.resume_source = 0;
+            chunk.partial_resume = false;
+        }
+
+        fn expand_atomic_range(
+            self: *Self,
+            emitter: *Emitter,
+            chunk: *Chunk,
+            start: u32,
+            stop: u32,
+            partial_resume: bool,
+            fast: bool,
+            fast_con: bool,
+            quotient: bool,
+            has_hash: bool,
+        ) ExpandError!bool {
+            assert(start < stop and stop <= self.state_count);
+            assert(emitter.mode == .atomic);
+            if (has_hash) {
+                const zero_start = start + @intFromBool(partial_resume);
+                if (zero_start < stop) @memset(self.outdegree[zero_start..stop], 0);
+            }
+            emitter.source = start;
+            while (emitter.source < stop) : (emitter.source += 1) {
+                if (has_hash and chunk.fresh.items.len >= chunk.soft_limit) {
+                    try emitter.drain_atomic(true);
+                    chunk.source_end = stop;
+                    chunk.resume_source = emitter.source;
+                    chunk.partial_resume = false;
+                    return false;
+                }
                 const generated_before = chunk.generated;
                 const distinct_before = chunk.fresh.items.len;
                 const state = self.states[emitter.source];
@@ -1304,26 +2230,45 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 if (!fast) {
                     emitter.current_key = if (quotient) try self.state_key(state) else state;
                 }
-                const emitted = if (fast)
-                    ir.successors(Word, self.model, state, &emitter, Emitter.emit_bitmap(true).emit)
-                else
-                    ir.successors(Word, self.model, state, &emitter, Emitter.emit);
-                emitted catch |err| {
+                self.dispatch_successors(state, emitter, fast, fast_con, true) catch |err| {
                     if (emitter.out_of_memory) return error.OutOfMemory;
-                    return if (chunk.scatter_full) error.ScatterFull else err;
+                    if (chunk.table_full) {
+                        chunk.source_end = stop;
+                        try self.pause_partial(emitter, chunk, generated_before);
+                        return false;
+                    }
+                    return err;
                 };
                 if (self.check_deadlock and chunk.generated == generated_before) return error.Bail;
-                if (emitter.mode == .atomic) {
+                if (!has_hash) {
                     const fresh = chunk.fresh.items.len - distinct_before;
-                    self.outdegree[emitter.source] = @intCast(fresh);
+                    try chunk.outdegree_acc.record(self.gpa, &self.alloc_lock, @intCast(fresh));
                 }
             }
-            if (emitter.mode == .scatter) self.partition(chunk);
+            return true;
+        }
+
+        fn pause_partial(
+            self: *Self,
+            emitter: *Emitter,
+            chunk: *Chunk,
+            generated_before: u64,
+        ) ExpandError!void {
+            assert(chunk.table_full and emitter.mode == .atomic);
+            assert(emitter.source < chunk.source_end);
+            _ = self;
+            chunk.table_full = false;
+            chunk.hard_limit +|= prefetch_distance;
+            try emitter.drain_atomic_before(emitter.source);
+            chunk.generated = generated_before;
+            chunk.resume_source = emitter.source;
+            chunk.partial_resume = true;
         }
 
         fn shard_for(self: *const Self, hash: u32) u32 {
-            assert(std.math.isPowerOfTwo(self.workers));
-            assert(self.workers <= workers_max);
+            assert(std.math.isPowerOfTwo(self.workers) and self.workers <= workers_max);
+            if (self.shard_count == 1) return 0;
+            assert(self.shard_count == 0 or self.shard_count == self.workers);
             return (hash >> 29) & (self.workers - 1);
         }
 
@@ -1397,7 +2342,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             parallel: bool,
         ) !Probe {
             assert(id < self.workers);
-            assert(self.shard_for(candidate.hash) == id);
+            assert(self.direct != null or self.shard_for(candidate.hash) == id);
             if (self.direct) |*direct| {
                 const slot: u32 = @intCast(Ops.get_field(
                     candidate.transition.state,
@@ -1414,18 +2359,20 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             );
         }
 
-        fn append_serial(self: *Self, transition: Transition, source: u32) !void {
+        inline fn append_serial(self: *Self, transition: Transition, source: u32) !void {
             const initial = source == invalid_id;
             assert(initial == (self.depth == 0));
             assert(initial or source < self.state_count);
-            try self.check_candidate(transition, initial);
+            if (initial or transition.inv_mask != 0) {
+                try self.check_candidate(transition, initial);
+            }
             const id = self.state_count;
             if (id == self.states.len) try self.ensure_states(id + 1);
             self.states[id] = transition.state;
             self.state_count = id + 1;
             if (initial) {
                 self.init_count += 1;
-            } else {
+            } else if (self.outdegree.len != 0) {
                 self.outdegree[source] += 1;
             }
         }
@@ -1435,7 +2382,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             const initial = candidate.source == invalid_id;
             assert(initial == (self.depth == 0));
             assert(!initial or self.state_count == self.init_count);
-            const shard = self.shard_for(candidate.hash);
+            const shard = if (self.direct != null) 0 else self.shard_for(candidate.hash);
             if (self.graph == null) {
                 assert(self.direct == null);
                 const probe_ = try self.shards[shard].insert_growing(
@@ -1452,7 +2399,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 try self.check_candidate(candidate.transition, initial);
                 if (!initial) self.outdegree[candidate.source] += 1;
             }
-            try self.record_candidate(&candidate, key, initial);
+            try self.record_candidate(&candidate, key, initial, true);
         }
 
         fn record_candidate(
@@ -1460,13 +2407,14 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             candidate: *const Candidate,
             key: Word,
             initial: bool,
+            trusted_slot: bool,
         ) !void {
             assert(initial or candidate.source < self.state_count);
             assert(!initial or candidate.source == invalid_id);
             const target = if (candidate.probe.fresh)
-                try self.commit_state(candidate, key, initial)
+                try self.commit_state(candidate, key, initial, trusted_slot)
             else if (!initial and self.graph != null)
-                self.state_id(candidate, key)
+                self.state_id(candidate, key, trusted_slot)
             else
                 return;
             if (!initial) {
@@ -1492,7 +2440,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                         chunk.keys[cursor]
                     else
                         chunk.candidates[cursor].transition.state;
-                    try self.record_candidate(&chunk.candidates[cursor], key, false);
+                    try self.record_candidate(&chunk.candidates[cursor], key, false, false);
                     cursor += 1;
                 }
                 assert(self.state_count >= before);
@@ -1509,11 +2457,19 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             if (needed > self.state_cap) return error.Bail;
             const cap = @min(self.state_cap, @max(needed, 2 * @as(u32, @intCast(self.states.len))));
             self.states = try self.gpa.realloc(self.states, cap);
-            self.outdegree = try self.gpa.realloc(self.outdegree, cap);
+            if (self.outdegree.len != 0) {
+                self.outdegree = try self.gpa.realloc(self.outdegree, cap);
+            }
             if (self.graph) |*graph| try graph.grow_states(self.gpa, cap);
         }
 
-        fn commit_state(self: *Self, candidate: *const Candidate, key: Word, initial: bool) !u32 {
+        fn commit_state(
+            self: *Self,
+            candidate: *const Candidate,
+            key: Word,
+            initial: bool,
+            trusted_slot: bool,
+        ) !u32 {
             assert(candidate.probe.fresh);
             assert(initial == (candidate.source == invalid_id));
             const id = self.state_count;
@@ -1522,7 +2478,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             self.states[id] = candidate.transition.state;
             self.state_count += 1;
             if (self.graph) |*graph| {
-                self.save_id(candidate, key, id);
+                self.save_id(candidate, key, id, trusted_slot);
                 graph.parent[id] = candidate.source;
                 graph.level[id] = self.depth + 1;
                 graph.in_act[id] = if (initial) -1 else @intCast(candidate.transition.action_id);
@@ -1532,27 +2488,44 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             return id;
         }
 
-        fn save_id(self: *Self, candidate: *const Candidate, key: Word, id: u32) void {
+        fn save_id(
+            self: *Self,
+            candidate: *const Candidate,
+            key: Word,
+            id: u32,
+            trusted_slot: bool,
+        ) void {
             assert(self.graph != null and candidate.probe.fresh);
             assert(id < self.state_count);
             if (self.direct != null) {
                 self.direct_ids[candidate.probe.slot] = id;
             } else {
                 const shard = &self.shards[self.shard_for(candidate.hash)];
-                const slot = shard.find(key, candidate.hash);
+                const slot = if (trusted_slot)
+                    candidate.probe.slot
+                else
+                    shard.find(key, candidate.hash);
                 assert(slot < shard.ids.len and shard.ids[slot] == uncommitted);
                 shard.ids[slot] = id;
             }
         }
 
-        fn state_id(self: *const Self, candidate: *const Candidate, key: Word) u32 {
+        fn state_id(
+            self: *const Self,
+            candidate: *const Candidate,
+            key: Word,
+            trusted_slot: bool,
+        ) u32 {
             assert(!candidate.probe.fresh);
             assert(self.graph != null);
             const id = if (self.direct != null)
                 self.direct_ids[candidate.probe.slot]
             else id: {
                 const shard = &self.shards[self.shard_for(candidate.hash)];
-                const slot = shard.find(key, candidate.hash);
+                const slot = if (trusted_slot)
+                    candidate.probe.slot
+                else
+                    shard.find(key, candidate.hash);
                 assert(slot < shard.ids.len);
                 break :id shard.ids[slot];
             };
@@ -1904,4 +2877,137 @@ test "static hash collisions retain slots and report saturation" {
     try std.testing.expectError(error.Bail, table.insert(.{ 8, 0, 0, 1 }, hash));
     try std.testing.expectError(error.Bail, table.insert(ir.PackedOps(Word).empty, hash));
     try std.testing.expectEqual(@as(u32, 8), table.count);
+}
+
+test "AtomicWordSet inserts, deduplicates, and grows across u32 and u64" {
+    const gpa = std.testing.allocator;
+    inline for (.{ u32, u64 }) |Word| {
+        var set = try AtomicWordSet(Word).init(gpa, 8);
+        defer set.deinit(gpa);
+        var inserted: u32 = 0;
+        for (0..300) |i| {
+            const key: Word = @intCast((i * 2654435761) & 0x7fff_ffff);
+            if (inserted >= set.threshold) try set.grow(gpa);
+            const slot = set.slot_for(key);
+            if (i % 2 == 0) set.prefetch_slot(slot, true) else set.prefetch_slot(slot, false);
+            const first = if (i % 2 == 0)
+                set.insert_at(key, slot, true)
+            else
+                set.insert_at(key, slot, false);
+            try std.testing.expectEqual(InsertStatus.fresh, first);
+            inserted += 1;
+            const dup = if (i % 2 != 0)
+                set.insert_at(key, set.slot_for(key), true)
+            else
+                set.insert_at(key, set.slot_for(key), false);
+            try std.testing.expectEqual(InsertStatus.existing, dup);
+        }
+        for (0..300) |i| {
+            const key: Word = @intCast((i * 2654435761) & 0x7fff_ffff);
+            const slot = set.slot_for(key);
+            try std.testing.expectEqual(InsertStatus.existing, set.insert_at(key, slot, false));
+        }
+    }
+}
+
+test "parallel AtomicWordSet BFS matches serial across mid-level growth and quotient view" {
+    const gpa = std.testing.allocator;
+    var inits: [600]u64 = undefined;
+    for (&inits, 0..) |*s, i| s.* = @as(u64, i) | (@as(u64, 1) << 39);
+    const model: ir.CompiledModel(u64) = .{
+        .total_bits = 40,
+        .trusted_domains = true,
+        .init_states = &inits,
+        .bit_rules = .{
+            .len = 2,
+            .guard_masks = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .guard_vals = &.{ 0, 0, 0, 0 },
+            .write_keeps = &.{ (@as(u64, 1) << 40) - 1, (@as(u64, 1) << 40) - 1, 0, 0 },
+            .write_sets = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .action_ids = &.{ 0, 1, 0, 0 },
+            .inv_masks = &.{ 0, 0, 0, 0 },
+        },
+    };
+    var serial = try run(u64, gpa, &model, .{
+        .check = .{ .workers = 1, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer serial.deinit(gpa);
+    var parallel = try run(u64, gpa, &model, .{
+        .check = .{ .workers = 4, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer parallel.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2400), serial.stats.distinct);
+    try std.testing.expectEqual(serial.stats.distinct, parallel.stats.distinct);
+    try std.testing.expectEqual(serial.stats.generated, parallel.stats.generated);
+    try std.testing.expectEqual(serial.stats.depth, parallel.stats.depth);
+
+    var q_inits: [600]u32 = undefined;
+    for (&q_inits, 0..) |*s, i| s.* = @intCast(i);
+    const q_model: ir.CompiledModel(u32) = .{
+        .total_bits = 12,
+        .trusted_domains = true,
+        .init_states = &q_inits,
+        .view = .{ .mask = 0x3ff },
+        .bit_rules = .{
+            .len = 2,
+            .guard_masks = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .guard_vals = &.{ 0, 0, 0, 0 },
+            .write_keeps = &.{ 0xfff, 0xfff, 0, 0 },
+            .write_sets = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .action_ids = &.{ 0, 1, 0, 0 },
+            .inv_masks = &.{ 0, 0, 0, 0 },
+        },
+    };
+    var qs = try run(u32, gpa, &q_model, .{
+        .check = .{ .workers = 1, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer qs.deinit(gpa);
+    var qp = try run(u32, gpa, &q_model, .{
+        .check = .{ .workers = 4, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer qp.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 600), qs.stats.distinct);
+    try std.testing.expectEqual(qs.stats.distinct, qp.stats.distinct);
+    try std.testing.expectEqual(qs.stats.generated, qp.stats.generated);
+    try std.testing.expectEqual(qs.stats.depth, qp.stats.depth);
+}
+
+test "paged bitmap BFS matches serial across parallel workers and outdegree accumulator" {
+    const gpa = std.testing.allocator;
+    var inits: [700]u32 = undefined;
+    for (&inits, 0..) |*s, i| s.* = @as(u32, @intCast(i)) | (@as(u32, 1) << 28);
+    const model: ir.CompiledModel(u32) = .{
+        .total_bits = 29,
+        .trusted_domains = true,
+        .init_states = &inits,
+        .bit_rules = .{
+            .len = 2,
+            .guard_masks = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .guard_vals = &.{ 0, 0, 0, 0 },
+            .write_keeps = &.{ (@as(u32, 1) << 29) - 1, (@as(u32, 1) << 29) - 1, 0, 0 },
+            .write_sets = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .action_ids = &.{ 0, 1, 0, 0 },
+            .inv_masks = &.{ 0, 0, 0, 0 },
+        },
+    };
+    var serial = try run(u32, gpa, &model, .{
+        .check = .{ .workers = 1, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer serial.deinit(gpa);
+    var parallel = try run(u32, gpa, &model, .{
+        .check = .{ .workers = 4, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer parallel.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2800), serial.stats.distinct);
+    try std.testing.expectEqual(serial.stats.distinct, parallel.stats.distinct);
+    try std.testing.expectEqual(serial.stats.generated, parallel.stats.generated);
+    try std.testing.expectEqual(serial.stats.depth, parallel.stats.depth);
+    try std.testing.expectEqual(serial.stats.outdegree.min, parallel.stats.outdegree.min);
+    try std.testing.expectEqual(serial.stats.outdegree.max, parallel.stats.outdegree.max);
 }

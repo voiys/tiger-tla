@@ -1308,6 +1308,12 @@ noinline fn Compiler(comptime Word: type) type {
             exits: *std.ArrayList(u32),
         };
 
+        const SumBitKey = struct { fn_node: ast.NodeId, fn_env: u32, key: Id };
+        const SumBitVal = struct { bit: ?u16, var_idx: ?u6 };
+        const PopCallKey = struct { op_name: ast.StrId, scope: u32, arg: Id };
+        const PopCallVal = struct { mask: Word, reads: u64 };
+        const QuantLocal = struct { name: ast.StrId, slot: u4 };
+
         ctx: Context,
         layout: StateLayout,
         ops: std.ArrayList(Op) = .empty,
@@ -1325,12 +1331,23 @@ noinline fn Compiler(comptime Word: type) type {
         grid_blocks: std.ArrayList(ir.PopGridBlock(Word)) = .empty,
         state_sequences: std.ArrayList(u32) = .empty,
         inv_reads: std.ArrayList(u64) = .empty,
+        inv_read_bits: std.ArrayList(Word) = .empty,
         inv_fast: std.ArrayList(?ir.FastPred(Word)) = .empty,
+        except_invs: std.ArrayList(ir.ExceptInv) = .empty,
+        except_other_reads: std.ArrayList(u64) = .empty,
+        quant_local: ?QuantLocal = null,
         constraints_fast: ?ir.FastPred(Word) = null,
         pattern_masks: std.ArrayList(Word) = .empty,
         pattern_values: std.ArrayList(Word) = .empty,
         action_masks: std.ArrayList(Word) = .empty,
         action_values: std.ArrayList(Word) = .empty,
+        det_guard_masks: std.ArrayList(Word) = .empty,
+        det_guard_vals: std.ArrayList(Word) = .empty,
+        det_compact: std.ArrayList(ir.CompactGuard) = .empty,
+        det_ranges: std.ArrayList(ir.CompactRange) = .empty,
+        sum_domains: std.AutoHashMapUnmanaged(u64, Id) = .empty,
+        sum_bits: std.AutoHashMapUnmanaged(SumBitKey, SumBitVal) = .empty,
+        pop_calls: std.AutoHashMapUnmanaged(PopCallKey, PopCallVal) = .empty,
         inv_indices: std.ArrayList(u32) = .empty,
         action_invs: std.ArrayList(ast.RangeSlice) = .empty,
         reads: u64 = 0,
@@ -1629,15 +1646,32 @@ noinline fn Compiler(comptime Word: type) type {
             try self.emit(.{ .read_field = .{ .field = field, .source = read.source } });
         }
 
+        fn try_quant_local(self: *Self, t: Term, want: Scalar) Error!bool {
+            const ql = self.quant_local orelse return false;
+            assert(t.node < self.ctx.store.nodes.items.len);
+            const n = self.ctx.expr(t);
+            if (n != .ident or n.ident.name != ql.name) return false;
+            if (self.ctx.lookup(t, ql.name) != null) return false;
+            if (want != .integer) return error.Bail;
+            try self.emit(.{ .load_local = ql.slot });
+            return true;
+        }
+
         fn expr_node(self: *Self, term: Term, want: Scalar) Error!void {
             const ctx = self.ctx;
+            if (try self.try_cached_pop_call(term, want)) return;
+            if (try self.try_quant_local(term, want)) return;
             const t = try ctx.expand(term);
+            if (try self.try_quant_local(t, want)) return;
             if (try self.read_ref(t)) |read| return self.scalar_read(read, want);
             const n = ctx.expr(t);
             if (n == .at_val) {
                 const have = self.at_type orelse return error.Bail;
                 if (!try scalar_compatible(ctx, have, want)) return error.Bail;
                 return self.emit(.at);
+            }
+            if (n == .apply and want == .integer and !self.initial and self.sum_definition(t)) {
+                return self.expr_sum(t, want);
             }
             if (try ctx.constant(t)) |id| {
                 const code = try scalar_code(ctx, want, id);
@@ -2333,20 +2367,215 @@ noinline fn Compiler(comptime Word: type) type {
             update_start: usize,
         };
 
+        fn seq_layout_mask(self: *const Self, layout: u32) Word {
+            assert(layout < self.sequences.items.len);
+            const seq = self.sequences.items[layout];
+            assert(seq.len.width <= 64);
+            const lmask = ir.mask64(seq.len.width);
+            var mask = Ops.set_field(Ops.zero, seq.len.offset, seq.len.width, lmask);
+            const stride: u32 = if (seq.stride == 0) seq.first.width else seq.stride;
+            for (0..seq.capacity) |i| {
+                const off: u32 = seq.first.offset + @as(u32, @intCast(i)) * stride;
+                mask = Ops.set_field(mask, off, seq.first.width, ir.mask64(seq.first.width));
+            }
+            return mask;
+        }
+
+        fn fcn_layout_mask(self: *const Self, layout: u32) Word {
+            assert(layout < self.functions.items.len);
+            const fcn = self.functions.items[layout];
+            assert(fcn.first.width <= 64);
+            var mask = Ops.zero;
+            const stride: u32 = if (fcn.stride == 0) fcn.first.width else fcn.stride;
+            for (0..fcn.count) |i| {
+                const off: u32 = fcn.first.offset + @as(u32, @intCast(i)) * stride;
+                mask = Ops.set_field(mask, off, fcn.first.width, ir.mask64(fcn.first.width));
+            }
+            return mask;
+        }
+
+        fn tape_read_bits(self: *const Self, ops: []const Op) Word {
+            assert(self.layout.total_bits < Ops.bits);
+            assert(ops.len <= max_work);
+            var mask = Ops.zero;
+            for (ops) |op| switch (op) {
+                .read_bit => |bit| mask = Ops.set_bit(mask, bit),
+                .read_field => |r| if (r.source == .current) {
+                    const w = r.field.width;
+                    mask = Ops.set_field(mask, r.field.offset, w, ir.mask64(w));
+                },
+                .pop_count => |m| mask = Ops.bit_or(mask, m),
+                .pop_rule => |r| mask = Ops.set_bit(Ops.bit_or(mask, r.nbr_mask), r.self_bit),
+                .bool_pop_grid => |rg| {
+                    for (self.grids.items[rg.start..][0..rg.len]) |cell| {
+                        const nbr = Ops.bit_or(mask, cell.rule.nbr_mask);
+                        mask = Ops.set_bit(nbr, cell.rule.self_bit);
+                    }
+                },
+                .seq_len, .seq_head, .seq_index => |r| if (r.source == .current) {
+                    mask = Ops.bit_or(mask, self.seq_layout_mask(r.layout));
+                },
+                .seq_tail, .seq_append => |w| if (w.from.source == .current) {
+                    mask = Ops.bit_or(mask, self.seq_layout_mask(w.from.layout));
+                },
+                .fcn_index => |r| if (r.source == .current) {
+                    mask = Ops.bit_or(mask, self.fcn_layout_mask(r.layout));
+                },
+                .unchanged => |m| mask = Ops.bit_or(mask, m),
+                .copy_unchanged => |cu| mask = Ops.bit_or(mask, cu.mask),
+                else => {},
+            };
+            return mask;
+        }
+
+        fn tape_write_bits(self: *const Self, ops: []const Op) Word {
+            assert(self.layout.total_bits < Ops.bits);
+            assert(ops.len <= max_work);
+            var mask = Ops.zero;
+            for (ops) |op| switch (op) {
+                .assign_field, .patch_field => |f| {
+                    mask = Ops.set_field(mask, f.offset, f.width, ir.mask64(f.width));
+                },
+                .or_bit, .clear_bit => |b| mask = Ops.set_bit(mask, b),
+                .seq_tail, .seq_append => |w| mask = Ops.bit_or(mask, self.seq_layout_mask(w.to)),
+                .except_update => |l| mask = Ops.bit_or(mask, self.fcn_layout_mask(l)),
+                .bool_pop_grid => |rg| {
+                    for (self.grids.items[rg.start..][0..rg.len]) |cell| {
+                        mask = Ops.set_bit(mask, cell.output_bit);
+                    }
+                },
+                else => {},
+            };
+            return mask;
+        }
+
+        fn inv_mask_for_write_bits(self: *const Self, write_bits: Word) u64 {
+            assert(self.inv_read_bits.items.len <= 64);
+            assert(self.inv_read_bits.items.len == self.inv_reads.items.len);
+            var inv_mask: u64 = 0;
+            for (self.inv_read_bits.items, 0..) |rbits, i| {
+                if (!Ops.eql(Ops.bit_and(rbits, write_bits), Ops.zero)) {
+                    inv_mask |= var_bit(@intCast(i));
+                }
+            }
+            return inv_mask;
+        }
+
+        fn inv_proven_by_post(
+            self: *const Self,
+            inv_idx: usize,
+            post_mask: Word,
+            post_val: Word,
+        ) bool {
+            assert(inv_idx < self.inv_fast.items.len);
+            assert(Ops.eql(Ops.bit_and(post_mask, post_val), post_val));
+            const fast = self.inv_fast.items[inv_idx] orelse return false;
+            return switch (fast) {
+                .constant => |c| c,
+                .test_ => |t| switch (t) {
+                    .mask => |m| blk: {
+                        const common = Ops.bit_and(post_mask, m.mask);
+                        if (m.negate) {
+                            break :blk !Ops.eql(
+                                Ops.bit_and(post_val, common),
+                                Ops.bit_and(m.value, common),
+                            );
+                        }
+                        break :blk Ops.eql(common, m.mask) and
+                            Ops.eql(Ops.bit_and(post_val, m.mask), m.value);
+                    },
+                    else => false,
+                },
+                .reject_patterns => |rg| blk: {
+                    const masks = self.pattern_masks.items[rg.start..][0..rg.len];
+                    const vals = self.pattern_values.items[rg.start..][0..rg.len];
+                    for (masks, vals) |pm, pv| {
+                        if (Ops.eql(pm, Ops.empty)) continue;
+                        const common = Ops.bit_and(post_mask, pm);
+                        if (Ops.eql(Ops.bit_and(post_val, common), Ops.bit_and(pv, common))) {
+                            break :blk false;
+                        }
+                    }
+                    break :blk true;
+                },
+                else => false,
+            };
+        }
+
+        fn inv_preserved_by_table(
+            self: *const Self,
+            inv_idx: usize,
+            rule: *const Rule,
+            dynamic: Word,
+        ) bool {
+            assert(inv_idx < self.inv_fast.items.len);
+            assert(self.layout.total_bits < Ops.bits);
+            const fast = self.inv_fast.items[inv_idx] orelse return false;
+            if (fast != .reject_table) return false;
+            const table = fast.reject_table;
+            if (table.width == 0 or table.width > 14) return false;
+            const tm = ir.mask64(table.width);
+            const tmask = Ops.set_field(Ops.zero, table.offset, table.width, tm);
+            if (!Ops.eql(Ops.bit_and(dynamic, tmask), Ops.zero)) return false;
+            const pre_m: u32 = @intCast(Ops.get_field(rule.guard_mask, table.offset, table.width));
+            const pre_v: u32 = @intCast(Ops.get_field(rule.guard_val, table.offset, table.width));
+            const keep: u32 = @intCast(Ops.get_field(rule.write_keep, table.offset, table.width));
+            const set: u32 = @intCast(Ops.get_field(rule.write_set, table.offset, table.width));
+            const count = @as(u32, 1) << @intCast(table.width);
+            var x: u32 = 0;
+            while (x < count) : (x += 1) {
+                if ((x & pre_m) != pre_v) continue;
+                const bit = @as(u64, 1) << @as(u6, @truncate(x));
+                if (table.rejects[x / 64] & bit != 0) continue;
+                const nx = (x & keep) | set;
+                const nbit = @as(u64, 1) << @as(u6, @truncate(nx));
+                if (table.rejects[nx / 64] & nbit != 0) return false;
+            }
+            return true;
+        }
+
+        fn prune_rule_invs(self: *const Self, rule: *Rule, dynamic: Word) void {
+            assert(self.layout.total_bits < Ops.bits);
+            assert(self.inv_read_bits.items.len == self.inv_fast.items.len);
+            if (rule.check_inv_mask == 0) return;
+            const state_mask = Ops.low_mask(self.layout.total_bits);
+            const static_bits = Ops.bit_and(state_mask, Ops.bit_not(dynamic));
+            const preserved = Ops.bit_and(
+                Ops.bit_and(rule.write_keep, Ops.bit_not(rule.write_set)),
+                static_bits,
+            );
+            const from_guard = Ops.bit_and(rule.guard_mask, preserved);
+            const from_write = Ops.bit_and(
+                Ops.bit_or(Ops.bit_not(rule.write_keep), rule.write_set),
+                static_bits,
+            );
+            const post_mask = Ops.bit_or(from_guard, from_write);
+            const post_val = Ops.bit_or(
+                Ops.bit_and(rule.guard_val, from_guard),
+                Ops.bit_and(rule.write_set, from_write),
+            );
+            var mask = rule.check_inv_mask;
+            while (mask != 0) {
+                const i: usize = @ctz(mask);
+                mask &= mask - 1;
+                if (self.inv_proven_by_post(i, post_mask, post_val) or
+                    self.inv_preserved_by_table(i, rule, dynamic))
+                {
+                    rule.check_inv_mask &= ~var_bit(@intCast(i));
+                }
+            }
+        }
+
         fn fold_rule(self: *Self, action_id: u32) Error!bool {
             assert(self.assigned == self.layout.required());
             assert(!self.initial);
             if (self.inv_reads.items.len > 64) return false;
-            var inv_mask: u64 = 0;
-            for (self.inv_reads.items, 0..) |reads, i| {
-                if (reads & self.writes != 0) inv_mask |= var_bit(@intCast(i));
-            }
             const rule: Rule = .{
                 .guard_mask = Ops.zero,
                 .guard_val = Ops.zero,
                 .write_keep = Ops.low_mask(self.layout.total_bits),
                 .write_set = Ops.zero,
-                .check_inv_mask = inv_mask,
+                .check_inv_mask = 0,
                 .action_id = action_id,
             };
             const start = self.rule_updates.items.len;
@@ -2378,8 +2607,18 @@ noinline fn Compiler(comptime Word: type) type {
                 }
             }
             if (action.stack.items.len != 0) return false;
+            const state_mask = Ops.low_mask(self.layout.total_bits);
+            const write_bits = Ops.bit_and(
+                Ops.bit_or(
+                    Ops.bit_or(Ops.bit_not(action.rule.write_keep), action.rule.write_set),
+                    action.dynamic,
+                ),
+                state_mask,
+            );
+            action.rule.check_inv_mask = self.inv_mask_for_write_bits(write_bits);
             const rule_start = self.rules.items.len;
             if (!try self.fold_expand(action.rule, action.tests.items)) return false;
+            for (self.rules.items[rule_start..]) |*r| self.prune_rule_invs(r, action.dynamic);
             if (self.rule_updates.items.len > start or self.rule_guards.items.len > guard_start) {
                 try self.finalize_delta_rules(rule_start, start, guard_start);
             }
@@ -3085,6 +3324,134 @@ noinline fn Compiler(comptime Word: type) type {
                 .write_sets = sets,
                 .action_ids = ids,
                 .inv_masks = invs,
+            };
+        }
+
+        fn to_compact_guard(pred: ir.FastPred(Word)) ?ir.CompactGuard {
+            assert(pred != .program or pred.program.len > 0);
+            if (pred != .test_) return null;
+            return switch (pred.test_) {
+                .membership => |m| mem: {
+                    if (m.field.width == 0 or m.field.width > 6 or m.field.max_code >= 64) {
+                        break :mem null;
+                    }
+                    assert(m.field.max_code < 64);
+                    const full = ir.mask64(@intCast(m.field.max_code + 1));
+                    const allowed = if (m.negate) (~m.codes & full) else (m.codes & full);
+                    break :mem .{
+                        .kind = .membership,
+                        .off_a = m.field.offset,
+                        .width_a = m.field.width,
+                        .imm = allowed,
+                    };
+                },
+                .limit => |l| lim: {
+                    if (l.field.width == 0 or l.field.width > 64) break :lim null;
+                    assert(l.cutoff <= l.field.max_code);
+                    break :lim .{
+                        .kind = if (l.lower) .limit_lt else .limit_ge,
+                        .off_a = l.field.offset,
+                        .width_a = l.field.width,
+                        .imm = l.cutoff,
+                    };
+                },
+                .relation => |r| rel: {
+                    if (r.lhs.width == 0 or r.rhs.width == 0) break :rel null;
+                    if (!std.meta.eql(r.lhs.int_base, r.rhs.int_base)) break :rel null;
+                    const kind: ir.GuardKind, const swap: bool = switch (r.cmp) {
+                        .eq => .{ .rel_eq, false },
+                        .ne => .{ .rel_ne, false },
+                        .lt => .{ .rel_lt, false },
+                        .le => .{ .rel_le, false },
+                        .gt => .{ .rel_lt, true },
+                        .ge => .{ .rel_le, true },
+                    };
+                    const a = if (swap) r.rhs else r.lhs;
+                    const b = if (swap) r.lhs else r.rhs;
+                    break :rel .{
+                        .kind = kind,
+                        .off_a = a.offset,
+                        .off_b = b.offset,
+                        .width_a = a.width,
+                        .width_b = b.width,
+                    };
+                },
+                .mask => null,
+            };
+        }
+
+        fn pack_delta_guards(self: *Self) Error!ir.FastGuards(Word) {
+            const deltas = self.delta_rules.items;
+            const len: u32 = @intCast(deltas.len);
+            if (len == 0) return .{};
+            const padded = (len + 3) & ~@as(u32, 3);
+            assert(padded >= len and padded % 4 == 0);
+            const gpa = self.ctx.gpa;
+            const masks = try gpa.alloc(Word, padded);
+            const vals = try gpa.alloc(Word, padded);
+            const ranges = try gpa.alloc(ir.CompactRange, len);
+            var compact: std.ArrayList(ir.CompactGuard) = .empty;
+            var slow: std.ArrayList(ir.FastPred(Word)) = .empty;
+            for (0..padded) |i| {
+                if (i >= len) {
+                    masks[i] = Ops.empty;
+                    vals[i] = Ops.empty;
+                    continue;
+                }
+                const delta = &deltas[i];
+                masks[i] = delta.rule.guard_mask;
+                vals[i] = delta.rule.guard_val;
+                const c_start = compact.items.len;
+                const s_start = slow.items.len;
+                for (self.rule_guards.items[delta.guards.start..][0..delta.guards.len]) |g| {
+                    if (c_start <= std.math.maxInt(u16) and compact.items.len - c_start < 255) {
+                        if (to_compact_guard(g)) |cg| {
+                            try compact.append(gpa, cg);
+                            continue;
+                        }
+                    }
+                    try slow.append(gpa, g);
+                }
+                delta.guards = .{
+                    .start = @intCast(s_start),
+                    .len = @intCast(slow.items.len - s_start),
+                };
+                ranges[i] = .{
+                    .start = @intCast(c_start),
+                    .len = @intCast(compact.items.len - c_start),
+                    .has_slow = delta.guards.len != 0,
+                };
+            }
+            self.rule_guards = slow;
+            assert(ranges.len == len);
+            return .{
+                .len = len,
+                .guard_masks = masks,
+                .guard_vals = vals,
+                .compact = compact.items,
+                .ranges = ranges,
+            };
+        }
+
+        fn pack_det_guards(self: *Self) Error!ir.FastGuards(Word) {
+            const len: u32 = @intCast(self.det.items.len);
+            if (len == 0) return .{};
+            assert(self.det_guard_masks.items.len == len);
+            assert(self.det_guard_vals.items.len == len and self.det_ranges.items.len == len);
+            const padded = (len + 3) & ~@as(u32, 3);
+            const gpa = self.ctx.gpa;
+            const masks = try gpa.alloc(Word, padded);
+            const vals = try gpa.alloc(Word, padded);
+            for (0..padded) |i| {
+                masks[i] = if (i < len) self.det_guard_masks.items[i] else Ops.empty;
+                vals[i] = if (i < len) self.det_guard_vals.items[i] else Ops.empty;
+            }
+            return .{
+                .len = len,
+                .guard_masks = masks,
+                .guard_vals = vals,
+                .compact = self.det_compact.items,
+                .ranges = self.det_ranges.items,
             };
         }
 
@@ -3936,50 +4303,135 @@ noinline fn Compiler(comptime Word: type) type {
             assert(ops.len == range_.len);
             var action: ir.DetAction = .{ .ops = range_, .action_id = action_id };
             if (ops[0] == .bool_pop_grid and ops[0].bool_pop_grid.len == self.layout.total_bits) {
-                for (ops[1..]) |op| {
-                    if (op != .mark_assigned and op != .emit_state) return action;
+                const is_pure_grid = pure: {
+                    for (ops[1..]) |op| {
+                        if (op != .mark_assigned and op != .emit_state) break :pure false;
+                    }
+                    break :pure true;
+                };
+                if (is_pure_grid) {
+                    action.pop_grid = ops[0].bool_pop_grid;
+                    if (Word == u32 or Word == u64) {
+                        action.pop_blocks = try self.pack_grid(action.pop_grid.?);
+                    }
                 }
-                action.pop_grid = ops[0].bool_pop_grid;
-                if (Word == u32 or Word == u64) {
-                    action.pop_blocks = try self.pack_grid(action.pop_grid.?);
-                }
+                try self.record_det_guard(Ops.zero, Ops.zero, .{});
                 return action;
             }
             var stack: FoldStack = .empty;
             defer stack.deinit(self.ctx.gpa);
             var pattern: Pattern = .{};
+            const c_start = self.det_compact.items.len;
             for (ops, 0..) |op, i| {
                 switch (op) {
-                    .push, .read_field, .eq, .set_inter, .set_bit_test, .bool_not, .int_cmp => {
+                    .push,
+                    .read_field,
+                    .eq,
+                    .set_inter,
+                    .set_bit_test,
+                    .bool_not,
+                    .int_cmp,
+                    .int_in_slice,
+                    .seq_len,
+                    => {
                         if (!try self.fold_value(op, &stack, null)) break;
-                    },
-                    .seq_len => |read| {
-                        if (read.source != .current) break;
-                        const seq = self.sequences.items[read.layout];
-                        var field = seq.len;
-                        field.int_base = 0;
-                        try stack.append(self.ctx.gpa, .{ .field = field });
                     },
                     .guard_bail_if_false => {
                         if (stack.items.len != 1) break;
-                        const comparison = fold_match(stack.pop().?) orelse break;
-                        if (comparison.negate and @popCount(comparison.mask) != 1) break;
-                        const f = comparison.field;
-                        const mask = comparison.mask;
-                        const equal = comparison.raw;
-                        const raw = if (comparison.negate) equal ^ mask else equal;
-                        if (!self.fold_guard(&pattern, f, mask, raw)) break;
+                        const x = stack.pop().?;
+                        if (!try self.hoist_det_guard(&pattern, x, c_start)) break;
                         action.entry = @intCast(i + 1);
                     },
                     else => break,
                 }
             }
-            if (action.entry != 0) {
+            const c_len = self.det_compact.items.len - c_start;
+            if (action.entry != 0 and c_len == 0) {
                 action.guard = @intCast(self.action_masks.items.len);
                 try self.action_masks.append(self.ctx.gpa, pattern.guard_mask);
                 try self.action_values.append(self.ctx.gpa, pattern.guard_val);
             }
+            if (self.inv_read_bits.items.len <= 64) {
+                action.inv_mask = self.inv_mask_for_write_bits(self.tape_write_bits(ops));
+            }
+            self.attach_det_except(&action, ops);
+            try self.record_det_guard(pattern.guard_mask, pattern.guard_val, .{
+                .start = @intCast(c_start),
+                .len = @intCast(c_len),
+            });
             return action;
+        }
+
+        fn attach_det_except(self: *const Self, action: *ir.DetAction, ops: []const Op) void {
+            assert(ops.len == action.ops.len);
+            assert(self.except_invs.items.len == self.except_other_reads.items.len);
+            if (self.except_invs.items.len == 0) return;
+            var target: ?u32 = null;
+            for (ops) |op| {
+                if (op == .except_update) {
+                    if (target != null) return;
+                    target = op.except_update;
+                }
+            }
+            const layout = target orelse return;
+            const fmask = self.fcn_layout_mask(layout);
+            for (ops) |op| switch (op) {
+                .assign_field, .patch_field => |f| {
+                    const m = Ops.set_field(Ops.zero, f.offset, f.width, ir.mask64(f.width));
+                    if (!Ops.eql(Ops.bit_and(m, fmask), Ops.zero)) return;
+                },
+                .or_bit, .clear_bit => |b| if (Ops.test_bit(fmask, b)) return,
+                else => {},
+            };
+            var mask: u64 = 0;
+            for (self.except_invs.items, self.except_other_reads.items) |ei, other| {
+                if (ei.fcn_layout == layout and (other & self.writes) == 0) {
+                    mask |= ei.inv_mask;
+                }
+            }
+            if (mask != 0) {
+                action.except_layout = @intCast(layout);
+                action.except_inv_mask = mask;
+            }
+        }
+
+        fn hoist_det_guard(
+            self: *Self,
+            pattern: *Pattern,
+            x: FoldValue,
+            c_start: usize,
+        ) Error!bool {
+            assert(c_start <= self.det_compact.items.len);
+            assert(self.layout.total_bits < Ops.bits);
+            if (fold_match(x)) |comparison| {
+                if (!(comparison.negate and @popCount(comparison.mask) != 1)) {
+                    const f = comparison.field;
+                    const mask = comparison.mask;
+                    const equal = comparison.raw;
+                    const raw = if (comparison.negate) equal ^ mask else equal;
+                    return self.fold_guard(pattern, f, mask, raw);
+                }
+            }
+            if (c_start > std.math.maxInt(u16) or self.det_compact.items.len - c_start >= 255) {
+                return false;
+            }
+            const pred = fold_condition(x) orelse return false;
+            const cg = to_compact_guard(pred) orelse return false;
+            try self.det_compact.append(self.ctx.gpa, cg);
+            return true;
+        }
+
+        fn record_det_guard(
+            self: *Self,
+            mask: Word,
+            val: Word,
+            range_: ir.CompactRange,
+        ) Allocator.Error!void {
+            assert(self.det_guard_masks.items.len == self.det_guard_vals.items.len);
+            assert(self.det_guard_masks.items.len == self.det_ranges.items.len);
+            try self.det_guard_masks.append(self.ctx.gpa, mask);
+            try self.det_guard_vals.append(self.ctx.gpa, val);
+            try self.det_ranges.append(self.ctx.gpa, range_);
         }
 
         fn pack_grid(self: *Self, range_: ir.Range) Allocator.Error!ir.Range {
@@ -4789,24 +5241,224 @@ noinline fn Compiler(comptime Word: type) type {
                 var terms: std.ArrayList(Term) = .empty;
                 defer terms.deinit(ctx.gpa);
                 try ctx.flatten(.{ .node = p.node, .env = p.env }, &terms);
-                for (terms.items) |term| {
-                    self.begin_tape();
-                    try self.compile_expr(term, .boolean);
-                    if (self.pc() == 1 and self.ops.items[self.tape] == .push and
-                        self.ops.items[self.tape].push == 1)
-                    {
-                        self.ops.shrinkRetainingCapacity(self.tape);
-                        continue;
-                    }
-                    try out.append(ctx.gpa, self.range());
-                    if (inv) {
-                        try self.inv_reads.append(ctx.gpa, self.reads);
-                        try self.inv_fast.append(ctx.gpa, try self.optimize_predicate(&.{term}));
+                for (terms.items, 0..) |term, ti| {
+                    const rem = terms.items.len - ti - 1;
+                    if (inv and try self.try_decompose_forall(&out, term, rem)) continue;
+                    const idx = out.items.len;
+                    if (!try self.compile_one_pred(&out, term, inv)) continue;
+                    if (inv and idx < 64) {
+                        try self.try_register_except_inv(var_bit(@intCast(idx)), term);
                     }
                 }
             }
             assert(!inv or out.items.len == self.inv_reads.items.len);
+            assert(!inv or out.items.len == self.inv_read_bits.items.len);
             return out.items;
+        }
+
+        fn compile_one_pred(
+            self: *Self,
+            out: *std.ArrayList(ast.RangeSlice),
+            term: Term,
+            inv: bool,
+        ) Error!bool {
+            assert(!self.initial);
+            assert(term.node < self.ctx.store.nodes.items.len);
+            self.begin_tape();
+            try self.compile_expr(term, .boolean);
+            if (self.pc() == 1 and self.ops.items[self.tape] == .push and
+                self.ops.items[self.tape].push == 1)
+            {
+                self.ops.shrinkRetainingCapacity(self.tape);
+                return false;
+            }
+            const rg = self.range();
+            try out.append(self.ctx.gpa, rg);
+            if (inv) {
+                try self.inv_reads.append(self.ctx.gpa, self.reads);
+                try self.inv_read_bits.append(
+                    self.ctx.gpa,
+                    self.tape_read_bits(self.ops.items[rg.start..][0..rg.len]),
+                );
+                try self.inv_fast.append(self.ctx.gpa, try self.optimize_predicate(&.{term}));
+            }
+            return true;
+        }
+
+        fn try_decompose_forall(
+            self: *Self,
+            out: *std.ArrayList(ast.RangeSlice),
+            term: Term,
+            remaining: usize,
+        ) Error!bool {
+            assert(!self.initial);
+            const ctx = self.ctx;
+            const t = try ctx.expand(term);
+            const n = ctx.expr(t);
+            if (n != .quant or !n.quant.is_forall) return false;
+            const elems = bound_terms(ctx, t.with(n.quant.body), n.quant.bounds) catch |err|
+                switch (err) {
+                    error.Bail => return false,
+                    error.OutOfMemory => return err,
+                };
+            if (elems.len == 0) return true;
+            if (elems.len < 2 or elems.len > 16 or out.items.len + elems.len + remaining > 64) {
+                return false;
+            }
+            const start = out.items.len;
+            for (elems) |elem| _ = try self.compile_one_pred(out, elem, true);
+            const added = out.items.len - start;
+            assert(start + added <= 64);
+            if (added != 0) {
+                const covered: u64 = ir.mask64(@intCast(added)) << @intCast(start);
+                try self.try_register_except_inv(covered, term);
+            }
+            return true;
+        }
+
+        fn try_register_except_inv(self: *Self, inv_mask: u64, term: Term) Error!void {
+            assert(inv_mask != 0 and !self.initial);
+            const ctx = self.ctx;
+            const t = try ctx.expand(term);
+            const n = ctx.expr(t);
+            if (n != .quant or !n.quant.is_forall or n.quant.bounds.len != 1) return;
+            const b = ctx.store.bounds.items[n.quant.bounds.start];
+            if (b.is_tuple or b.set_node == none or b.names.len != 1) return;
+            const q_name = ctx.store.str_ids.items[b.names.start];
+            if (ctx.lookup(t, q_name) != null) return;
+            const scope = ctx.env.scopes.items[ctx.env.cells.items[t.env].scope];
+            if (ctx.env.mod_syms.items[scope.module].get(q_name) != null) return;
+            if (ctx.env.const_vals.get(q_name) != null) return;
+            const dom_val = (try ctx.constant(t.with(b.set_node))) orelse return;
+            const dom_elems = ctx.elements(dom_val, max_items) catch return;
+            if (dom_elems.len == 0) return;
+            const op_start = self.ops.items.len;
+            const old_tape = self.tape;
+            const old_reads = self.reads;
+            const old_loops = self.loops;
+            const old_choices = self.choices;
+            self.begin_tape();
+            self.quant_local = .{ .name = q_name, .slot = 0 };
+            self.loops = 1;
+            self.choices = 1;
+            var keep = false;
+            defer {
+                self.quant_local = null;
+                self.loops = old_loops;
+                self.choices = old_choices;
+                self.tape = old_tape;
+                self.reads = old_reads;
+                if (!keep) self.ops.shrinkRetainingCapacity(op_start);
+            }
+            self.compile_expr(t.with(n.quant.body), .boolean) catch |err| switch (err) {
+                error.Bail => return,
+                error.OutOfMemory => return err,
+            };
+            const body_rg = self.range();
+            const body_ops = self.ops.items[body_rg.start..][0..body_rg.len];
+            keep = try self.emit_except_invs(inv_mask, dom_elems, body_rg, body_ops, self.reads);
+        }
+
+        fn emit_except_invs(
+            self: *Self,
+            inv_mask: u64,
+            dom_elems: []const Id,
+            body_rg: ast.RangeSlice,
+            body_ops: []const Op,
+            body_reads: u64,
+        ) Error!bool {
+            assert(inv_mask != 0 and dom_elems.len > 0);
+            assert(body_ops.len == body_rg.len);
+            var kept = false;
+            var v_idx: u6 = 0;
+            while (v_idx < self.layout.variables.len) : (v_idx += 1) {
+                if (body_reads & var_bit(v_idx) == 0) continue;
+                const v = self.layout.variables[v_idx];
+                if (v.domain != .function) continue;
+                const spec = self.functions.items[v.layout];
+                if (spec.keys != null) continue;
+                if (!self.is_pure_single_index_body(v.layout, body_ops)) continue;
+                const fkeys = v.domain.function.keys;
+                const kr, const dk = (try self.except_domain_spec(fkeys, dom_elems)) orelse
+                    continue;
+                try self.except_invs.append(self.ctx.gpa, .{
+                    .inv_mask = inv_mask,
+                    .fcn_layout = v.layout,
+                    .key_range = kr,
+                    .domain_keys = dk,
+                    .body_ops = body_rg,
+                });
+                try self.except_other_reads.append(self.ctx.gpa, body_reads & ~var_bit(v_idx));
+                kept = true;
+            }
+            return kept;
+        }
+
+        fn except_domain_spec(
+            self: *Self,
+            fcn_keys: []const Id,
+            dom_elems: []const Id,
+        ) Error!?struct { ?ir.IntRange, ir.Range } {
+            assert(fcn_keys.len > 0 and dom_elems.len > 0);
+            const ctx = self.ctx;
+            const span = range_int(ctx, fcn_keys) orelse return null;
+            for (dom_elems) |id| {
+                const k = narrow_int(ctx, id) catch return null;
+                if (k < span.lo or k > span.hi) return null;
+            }
+            if (range_int(ctx, dom_elems)) |kr| return .{ kr, .{} };
+            const start: u32 = @intCast(self.values.items.len);
+            for (dom_elems) |id| {
+                const k = narrow_int(ctx, id) catch return null;
+                try self.values.append(ctx.gpa, ir.int_value(k));
+            }
+            return .{ null, .{ .start = start, .len = @intCast(dom_elems.len) } };
+        }
+
+        fn is_pure_single_index_body(self: *const Self, layout: u32, ops: []const Op) bool {
+            assert(layout < self.functions.items.len);
+            assert(ops.len <= max_work);
+            const fmask = self.fcn_layout_mask(layout);
+            var indexed_count: u32 = 0;
+            for (ops, 0..) |op, i| switch (op) {
+                .store_local => |slot| if (slot == 0) return false,
+                .loop_int => |l| if (l.slot == 0) return false,
+                .loop_idx => |l| if (l.loop.slot == 0) return false,
+                .loop_set_bit => |l| if (l.loop.slot == 0) return false,
+                .read_bit => |b| if (Ops.test_bit(fmask, b)) return false,
+                .read_field => |r| if (r.source == .current) {
+                    const rw = r.field.width;
+                    const m = Ops.set_field(Ops.zero, r.field.offset, rw, ir.mask64(rw));
+                    if (!Ops.eql(Ops.bit_and(m, fmask), Ops.zero)) return false;
+                },
+                .pop_count => |m| if (!Ops.eql(Ops.bit_and(m, fmask), Ops.zero)) return false,
+                .pop_rule => |r| {
+                    if (!Ops.eql(Ops.bit_and(r.nbr_mask, fmask), Ops.zero) or
+                        Ops.test_bit(fmask, r.self_bit)) return false;
+                },
+                .fcn_index => |r| if (r.source == .current and r.layout == layout) {
+                    if (i == 0 or ops[i - 1] != .load_local or ops[i - 1].load_local != 0) {
+                        return false;
+                    }
+                    if (has_jump_target(ops, @intCast(i))) return false;
+                    indexed_count += 1;
+                },
+                else => {},
+            };
+            return indexed_count > 0;
+        }
+
+        fn has_jump_target(ops: []const Op, pc_target: u32) bool {
+            assert(pc_target < ops.len);
+            assert(ops.len <= max_work);
+            for (ops) |op| switch (op) {
+                .jump, .jump_if_false, .jump_if_true => |t| if (t == pc_target) return true,
+                .loop_int => |l| if (l.end == pc_target) return true,
+                .loop_idx => |l| if (l.loop.end == pc_target) return true,
+                .loop_set_bit => |l| if (l.loop.end == pc_target) return true,
+                else => {},
+            };
+            return false;
         }
 
         fn compile_constraints(self: *Self) Error!?ast.RangeSlice {
@@ -5263,21 +5915,27 @@ noinline fn Compiler(comptime Word: type) type {
             }
             assert(self.action_invs.items.len == ctx.env.actions.items.len);
             assert(self.inv_reads.items.len == invariants_.len);
+            const bit_rules = try self.pack_rules();
+            const delta_guards = try self.pack_delta_guards();
+            const det_guards = try self.pack_det_guards();
             return .{
                 .total_bits = self.layout.total_bits,
                 .init_ops = if (product == null) init else null,
                 .init_product = product,
                 .ops = self.ops.items,
-                .bit_rules = try self.pack_rules(),
+                .bit_rules = bit_rules,
+                .delta_guards = delta_guards,
                 .delta_rules = self.delta_rules.items,
                 .rule_updates = self.rule_updates.items,
                 .rule_guards = self.rule_guards.items,
+                .det_guards = det_guards,
                 .det_actions = self.det.items,
                 .action_masks = self.action_masks.items,
                 .action_values = self.action_values.items,
                 .constraints = constraints,
                 .invariants = invariants_,
                 .invariants_fast = self.inv_fast.items,
+                .except_invs = self.except_invs.items,
                 .constraints_fast = self.constraints_fast,
                 .pattern_masks = self.pattern_masks.items,
                 .pattern_values = self.pattern_values.items,
@@ -5299,6 +5957,38 @@ noinline fn Compiler(comptime Word: type) type {
             };
         }
 
+        fn try_cached_pop_call(self: *Self, term: Term, want: Scalar) Error!bool {
+            if (want != .integer or self.initial) return false;
+            const ctx = self.ctx;
+            const n = ctx.expr(term);
+            if (n != .apply or n.apply.module_alias != none or n.apply.args.len != 1) return false;
+            if (ctx.lookup(term, n.apply.op_name) != null) return false;
+            const scope = ctx.env.cells.items[term.env].scope;
+            const arg_id = (try ctx.constant(term.with(ctx.args(n.apply.args)[0]))) orelse
+                return false;
+            const key: PopCallKey = .{ .op_name = n.apply.op_name, .scope = scope, .arg = arg_id };
+            assert(key.op_name != none);
+            if (self.pop_calls.get(key)) |hit| {
+                self.reads |= hit.reads;
+                try self.emit(.{ .pop_count = hit.mask });
+                return true;
+            }
+            const expanded = try ctx.expand(term);
+            const exp_n = ctx.expr(expanded);
+            if (exp_n != .apply or !self.sum_definition(expanded)) return false;
+            const reads_before = self.reads;
+            const op_before = self.ops.items.len;
+            try self.expr_sum(expanded, want);
+            assert(self.ops.items.len == op_before + 1);
+            if (self.ops.items[op_before] == .pop_count) {
+                try self.pop_calls.put(ctx.gpa, key, .{
+                    .mask = self.ops.items[op_before].pop_count,
+                    .reads = self.reads & ~reads_before,
+                });
+            }
+            return true;
+        }
+
         fn expr_sum(self: *Self, t: Term, want: Scalar) Error!void {
             const ctx = self.ctx;
             const call = ctx.expr(t).apply;
@@ -5314,19 +6004,52 @@ noinline fn Compiler(comptime Word: type) type {
             if (bound.set_node == none) return error.Bail;
             const keys = (try ctx.constant(t.with(args[1]))) orelse return error.Bail;
             const domain_term = fn_term.with(bound.set_node);
-            const domain = (try ctx.constant(domain_term)) orelse return error.Bail;
+            const dom_key = (@as(u64, domain_term.node) << 32) | domain_term.env;
+            const domain = self.sum_domains.get(dom_key) orelse dom: {
+                const v = (try ctx.constant(domain_term)) orelse return error.Bail;
+                try self.sum_domains.put(ctx.gpa, dom_key, v);
+                break :dom v;
+            };
             var mask = Ops.zero;
             for (try ctx.elements(keys, 63)) |key| {
                 if (!(ctx.env.pool.contains(domain, key) catch |err| return eval_error(err))) {
                     return error.Bail;
                 }
-                const body = try ctx.bind_element(fn_term.with(f.body), bound, key);
-                const bit = (try self.sum_indicator(body)) orelse continue;
+                const bit = (try self.cached_sum_indicator(fn_term, f.body, bound, key)) orelse
+                    continue;
                 if (Ops.test_bit(mask, bit)) return error.Bail;
                 mask = Ops.set_bit(mask, bit);
             }
             assert(Ops.popcount(mask, mask) < 64);
             try self.emit(.{ .pop_count = mask });
+        }
+
+        fn cached_sum_indicator(
+            self: *Self,
+            fn_term: Term,
+            body_node: ast.NodeId,
+            bound: ast.Bound,
+            key: Id,
+        ) Error!?u16 {
+            assert(body_node != none);
+            assert(fn_term.node != none);
+            const bkey: SumBitKey = .{ .fn_node = fn_term.node, .fn_env = fn_term.env, .key = key };
+            if (self.sum_bits.get(bkey)) |cached| {
+                if (cached.var_idx) |vi| self.reads |= var_bit(vi);
+                return cached.bit;
+            }
+            const reads_before = self.reads;
+            const body = try self.ctx.bind_element(fn_term.with(body_node), bound, key);
+            const bit = try self.sum_indicator(body);
+            const added = self.reads & ~reads_before;
+            const var_idx: ?u6 = if (added != 0 and @popCount(added) == 1)
+                @intCast(@ctz(added))
+            else
+                null;
+            if (added == 0 or var_idx != null) {
+                try self.sum_bits.put(self.ctx.gpa, bkey, .{ .bit = bit, .var_idx = var_idx });
+            }
+            return bit;
         }
 
         fn sum_definition(self: *Self, t: Term) bool {
@@ -5984,8 +6707,36 @@ fn match_rules(
     for (0..rules.len) |i| {
         if (!Ops.eql(Ops.bit_and(source, rules.guard_masks[i]), rules.guard_vals[i])) continue;
         const next = Ops.bit_or(Ops.bit_and(source, rules.write_keeps[i]), rules.write_sets[i]);
-        if (target) |word| if (!Ops.eql(word, next)) continue;
+        if (target) |word| {
+            if (!Ops.eql(word, next)) continue;
+        }
         if (atom_changes(Word, source, next, changed)) return true;
+    }
+    const dg = &model.delta_guards;
+    if (dg.len != 0) {
+        for (0..dg.len) |i| {
+            if (!Ops.eql(Ops.bit_and(source, dg.guard_masks[i]), dg.guard_vals[i])) continue;
+            if (!ir.compact_guards_match(Word, dg, i, source)) continue;
+            const delta = &model.delta_rules[i];
+            if (target == null and !dg.ranges[i].has_slow and delta.updates.len == 0) {
+                const next = Ops.bit_or(
+                    Ops.bit_and(source, delta.rule.write_keep),
+                    delta.rule.write_set,
+                );
+                if (atom_changes(Word, source, next, changed)) return true;
+                continue;
+            }
+            const next = (try ir.delta_body(
+                Word,
+                model,
+                source,
+                delta,
+                dg.ranges[i].has_slow,
+            )) orelse continue;
+            if (target) |word| if (!Ops.eql(word, next)) continue;
+            if (atom_changes(Word, source, next, changed)) return true;
+        }
+        return false;
     }
     for (model.delta_rules) |*delta| {
         const next = (try ir.delta_successor(Word, model, source, delta)) orelse continue;
@@ -6080,6 +6831,9 @@ fn compile_atom_plan(
         try compiler.optimize_predicate(&.{request.term})
     else
         null;
+    const bit_rules = try compiler.pack_rules();
+    const delta_guards = try compiler.pack_delta_guards();
+    const det_guards = try compiler.pack_det_guards();
     return .{
         .predicate = predicate,
         .fast_predicate = fast_predicate,
@@ -6094,10 +6848,12 @@ fn compile_atom_plan(
             .pop_grid_blocks = compiler.grid_blocks.items,
             .sequences = compiler.sequences.items,
             .functions = compiler.functions.items,
-            .bit_rules = try compiler.pack_rules(),
+            .bit_rules = bit_rules,
+            .delta_guards = delta_guards,
             .delta_rules = compiler.delta_rules.items,
             .rule_updates = compiler.rule_updates.items,
             .rule_guards = compiler.rule_guards.items,
+            .det_guards = det_guards,
             .det_actions = compiler.det.items,
             .trusted_domains = true,
             .action_masks = compiler.action_masks.items,
@@ -7412,4 +8168,211 @@ test "bitpack symmetry bails cleanly on integer, string, and non-bijective symme
         "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
         false,
     );
+}
+
+fn count_except_actions(comptime source: []const u8, comptime cfg_src: []const u8) ![2]usize {
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try intern.StringPool.init_in_place(&strings, gpa);
+    defer strings.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const module = try @import("parser.zig").parse_module(gpa, &strings, &store, source);
+    var cfg: ast.CfgSpec = undefined;
+    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    defer cfg.deinit(gpa);
+    var env: eval.ModelEnv = undefined;
+    try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const scope = try CompileScope.begin(arena.allocator(), &env);
+    defer scope.restore(&env);
+    const ctx = compile_context(arena.allocator(), &env);
+    const layout = try infer_layout(ctx);
+    assert(layout.total_bits < 64);
+    var compiler: Compiler(u64) = .{ .ctx = ctx, .layout = layout };
+    const plan = try compiler.compile();
+    var attached: usize = 0;
+    for (plan.det_actions) |a| {
+        if (a.except_inv_mask != 0) attached += 1;
+    }
+    assert(plan.total_bits == layout.total_bits);
+    return .{ plan.except_invs.len, attached };
+}
+
+test "incremental EXCEPT invariant compiles, passes, catches violations, and falls back soundly" {
+    const pass_src =
+        \\---- MODULE ExceptPass ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, idx
+        \\TypeOK == f \in [1..5 -> 0..4] /\ idx \in 1..5
+        \\Init == f = [q \in 1..5 |-> 0] /\ idx = 1
+        \\Step ==
+        \\    /\ f[idx] < 2
+        \\    /\ f' = [f EXCEPT ![idx] = @ + 1]
+        \\    /\ idx' = IF idx < 5 THEN idx + 1 ELSE 1
+        \\Next == Step \/ UNCHANGED <<f, idx>>
+        \\Inv == \A q \in 1..5 : f[q] < 4
+        \\====
+    ;
+    const cfg_inv = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    const pass_counts = try count_except_actions(pass_src, cfg_inv);
+    try testing.expect(pass_counts[0] > 0);
+    try testing.expect(pass_counts[1] > 0);
+    try run_compare_cfg(pass_src, cfg_inv, true);
+
+    const viol_src =
+        \\---- MODULE ExceptViol ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, idx
+        \\TypeOK == f \in [1..5 -> 0..5] /\ idx \in 1..5
+        \\Init == f = [q \in 1..5 |-> 0] /\ idx = 1
+        \\Next ==
+        \\    /\ f[idx] < 5
+        \\    /\ f' = [f EXCEPT ![idx] = @ + 1]
+        \\    /\ idx' = IF idx < 5 THEN idx + 1 ELSE 1
+        \\Inv == \A q \in 1..5 : f[q] < 4
+        \\====
+    ;
+    const viol_counts = try count_except_actions(viol_src, cfg_inv);
+    try testing.expect(viol_counts[0] > 0 and viol_counts[1] > 0);
+    try run_compare_cfg(viol_src, cfg_inv, false);
+
+    const init_viol =
+        \\---- MODULE ExceptInitViol ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, idx
+        \\TypeOK == f \in [1..5 -> 0..5] /\ idx \in 1..5
+        \\Init == f = [q \in 1..5 |-> IF q = 3 THEN 5 ELSE 0] /\ idx = 1
+        \\Next == UNCHANGED <<f, idx>>
+        \\Inv == \A q \in 1..5 : f[q] < 4
+        \\====
+    ;
+    try run_compare_cfg(init_viol, cfg_inv, false);
+
+    const sub_dom =
+        \\---- MODULE ExceptSubDom ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, idx
+        \\TypeOK == f \in [1..5 -> 0..5] /\ idx \in 4..5
+        \\Init == f = [q \in 1..5 |-> 0] /\ idx = 4
+        \\Next ==
+        \\    /\ f' = [f EXCEPT ![idx] = 5]
+        \\    /\ idx' = IF idx = 4 THEN 5 ELSE 4
+        \\Inv == \A q \in 1..3 : f[q] < 4
+        \\====
+    ;
+    const sub_counts = try count_except_actions(sub_dom, cfg_inv);
+    try testing.expect(sub_counts[0] > 0 and sub_counts[1] > 0);
+    try run_compare_cfg(sub_dom, cfg_inv, true);
+
+    const alias_src =
+        \\---- MODULE ExceptAlias ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, idx
+        \\TypeOK == f \in [1..5 -> 0..3] /\ idx \in 1..4
+        \\Init == f = [q \in 1..5 |-> 0] /\ idx = 1
+        \\Next ==
+        \\    /\ f' = [f EXCEPT ![idx] = 2]
+        \\    /\ idx' = IF idx < 4 THEN idx + 1 ELSE 1
+        \\Inv == \A q \in 1..4 : f[q] <= f[q + 1]
+        \\====
+    ;
+    const alias_counts = try count_except_actions(alias_src, cfg_inv);
+    try testing.expectEqual(@as(usize, 0), alias_counts[1]);
+    try run_compare_cfg(alias_src, cfg_inv, false);
+
+    const other_src =
+        \\---- MODULE ExceptOther ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, idx, limit
+        \\TypeOK == f \in [1..5 -> 0..3] /\ idx \in 1..5 /\ limit \in 0..3
+        \\Init == f = [q \in 1..5 |-> 1] /\ idx = 1 /\ limit = 2
+        \\Next ==
+        \\    /\ limit > 0
+        \\    /\ f' = [f EXCEPT ![idx] = 0]
+        \\    /\ limit' = limit - 1
+        \\    /\ idx' = IF idx < 5 THEN idx + 1 ELSE 1
+        \\Inv == \A q \in 1..5 : f[q] <= limit
+        \\====
+    ;
+    const other_counts = try count_except_actions(other_src, cfg_inv);
+    try testing.expectEqual(@as(usize, 0), other_counts[1]);
+    try run_compare_cfg(other_src, cfg_inv, false);
+
+    const dyn_src =
+        \\---- MODULE ExceptDynDom ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, S, idx
+        \\TypeOK == f \in [1..4 -> 0..5] /\ S \subseteq 1..4 /\ idx \in 1..4
+        \\Init == f = [q \in 1..4 |-> IF q = 4 THEN 5 ELSE 0] /\ S = {1, 2} /\ idx = 1
+        \\Next ==
+        \\    /\ f' = [f EXCEPT ![idx] = 1]
+        \\    /\ S' = S \cup {4}
+        \\    /\ idx' = idx
+        \\Inv == \A q \in S : f[q] < 4
+        \\====
+    ;
+    try run_compare_cfg(dyn_src, cfg_inv, false);
+}
+
+test "FastGuards compiles compact scalar preconditions on Pipeline36" {
+    var fixture: Fixture = undefined;
+    try fixture.load(models ++ "Pipeline36", "Pipeline36");
+    defer fixture.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scope = try CompileScope.begin(arena.allocator(), &fixture.env);
+    defer scope.restore(&fixture.env);
+    const ctx = compile_context(arena.allocator(), &fixture.env);
+    const layout = try infer_layout(ctx);
+    var compiler: Compiler(u64) = .{ .ctx = ctx, .layout = layout };
+    const plan = try compiler.compile();
+    try testing.expect(plan.delta_guards.len == plan.delta_rules.len);
+    try testing.expect(plan.delta_guards.compact.len > 0);
+    for (plan.delta_guards.ranges) |r| try testing.expect(!r.has_slow);
+    try testing.expect(plan.det_guards.len == plan.det_actions.len);
+}
+
+test "FastGuards compiles inline delta and det scalar preconditions without slow guards" {
+    const src =
+        \\---- MODULE FastGuardInline ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y, mode
+        \\TypeOK == x \in 0..4 /\ y \in 0..4 /\ mode \in {"a", "b", "c"}
+        \\Init == x = 0 /\ y = 2 /\ mode = "a"
+        \\Inc == x < y /\ mode \in {"a", "b"} /\ x' = x + 1 /\ UNCHANGED <<y, mode>>
+        \\Swap == x >= 1 /\ mode = "a" /\ mode' = "b" /\ UNCHANGED <<x, y>>
+        \\Next == Inc \/ Swap \/ UNCHANGED <<x, y, mode>>
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try intern.StringPool.init_in_place(&strings, gpa);
+    defer strings.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const module = try @import("parser.zig").parse_module(gpa, &strings, &store, src);
+    var cfg: ast.CfgSpec = undefined;
+    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    defer cfg.deinit(gpa);
+    var env: eval.ModelEnv = undefined;
+    try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const scope = try CompileScope.begin(arena.allocator(), &env);
+    defer scope.restore(&env);
+    const ctx = compile_context(arena.allocator(), &env);
+    const layout = try infer_layout(ctx);
+    var compiler: Compiler(u32) = .{ .ctx = ctx, .layout = layout };
+    const plan = try compiler.compile();
+    try testing.expect(plan.delta_guards.len == plan.delta_rules.len);
+    try testing.expect(plan.delta_guards.compact.len > 0);
+    for (plan.delta_guards.ranges) |r| try testing.expect(!r.has_slow);
+    try run_compare_cfg(src, cfg_src, true);
 }
