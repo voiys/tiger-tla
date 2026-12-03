@@ -7933,7 +7933,7 @@ pub const ModelEnv = struct {
         assert(root != invalid);
         assert(env < self.cells.items.len);
         const err_len = self.pool.err_msg.items.len;
-        defer self.pool.err_msg.shrinkRetainingCapacity(err_len);
+        defer self.pool.restore_err_len(err_len);
         var work: [32]struct { node: NodeId, step: u8 } = undefined;
         var vals: [32]ValueId = undefined;
         var wsp: usize = 0;
@@ -8363,7 +8363,7 @@ pub const ModelEnv = struct {
         assert(atoms.len > 0);
         assert(v != none);
         const err_len = self.pool.err_msg.items.len;
-        defer self.pool.err_msg.shrinkRetainingCapacity(err_len);
+        defer self.pool.restore_err_len(err_len);
         for (atoms) |a| {
             const ok = switch (a.kind) {
                 .card_cmp => blk: {

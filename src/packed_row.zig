@@ -1774,7 +1774,7 @@ pub const LeafRangeCache = struct {
         self.num_sets = n_sets;
         if (n_sets == 0 or n_leaves == 0) return;
         const err_len = pool.err_msg.items.len;
-        defer pool.err_msg.shrinkRetainingCapacity(err_len);
+        defer pool.restore_err_len(err_len);
         var ri: usize = 0;
         while (ri < n_sets) : (ri += 1) {
             const rset = range_sets[ri];
@@ -1789,7 +1789,7 @@ pub const LeafRangeCache = struct {
                     const m = fast_set_mem(pool, lvid, rset) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.EvalFailed => {
-                            pool.err_msg.shrinkRetainingCapacity(err_len);
+                            pool.restore_err_len(err_len);
                             break :blk fallback;
                         },
                     };
@@ -1940,4 +1940,32 @@ test "packed_row: slot_fp_delta matches slot_fp_full across mutation orders" {
     try testing.expect(d_ab.acc.eql(d_ba.acc));
     try testing.expect(d_ab.acc.eql(slot_fp_full(&schema, &leaves, &row_ab)));
     try testing.expectEqual(@as(u64, 1), d_ab.changed_mask);
+}
+
+test "packed_row: LeafRangeCache.sync handles shorter EvalFailed err_msg without panicking" {
+    const gpa = testing.allocator;
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(gpa);
+    defer strs.deinit(gpa);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(gpa, &strs);
+    defer pool.deinit();
+
+    const fmbal = try strs.intern(gpa, "mbal");
+    const n0 = try pool.mk_int(0);
+    const rec = try pool.promote(try pool.mk_record_sorted(.scratch, &.{fmbal}, &.{n0}));
+    const s_ab = try pool.mk_str(try strs.intern(gpa, "aborted"));
+    const s_pr = try pool.mk_str(try strs.intern(gpa, "prepared"));
+    const str_set = try pool.promote(try pool.mk_set_sorted(.scratch, &.{ s_ab, s_pr }));
+
+    var leaves: PackedLeafPool = .empty;
+    defer leaves.deinit(gpa);
+    const lid = try leaves.intern_perm(gpa, &pool, rec);
+
+    // Seed a stale err_msg longer than cmp_fail writes (~55 bytes) before sync runs.
+    try pool.msg_text("x" ** 140);
+    var cache: LeafRangeCache = .empty;
+    defer cache.deinit(gpa);
+    try cache.sync(gpa, &pool, &leaves, &.{str_set});
+    try testing.expectEqual(LeafRangeCache.fallback, cache.query(0, lid));
 }

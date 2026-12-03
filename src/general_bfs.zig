@@ -4773,7 +4773,7 @@ const LeafPredCache = struct {
         const n_leaves: usize = leaves.count();
         if (n_leaves == 0 or self.entries.len == 0) return;
         const err_len = env.pool.err_msg.items.len;
-        defer env.pool.err_msg.shrinkRetainingCapacity(err_len);
+        defer env.pool.restore_err_len(err_len);
         var dummy: [packed_row.max_flat_slots]packed_row.LeafId = .{0} ** packed_row.max_flat_slots;
         const slots = dummy[0..schema.total_slots];
         for (self.entries) |*e| {
@@ -4808,7 +4808,7 @@ const LeafPredCache = struct {
                         &pctx,
                         &.{e.k1},
                     );
-                env.pool.err_msg.shrinkRetainingCapacity(err_len);
+                env.pool.restore_err_len(err_len);
                 const code: u8 = switch (res) {
                     .ok => |b| if (b) hold else violated,
                     .fallback, .eval_failed => fallback,

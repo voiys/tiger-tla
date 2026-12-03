@@ -200,7 +200,7 @@ const SlotTable = struct {
             const ks = self.extra_keys[i];
             if (ks.var_idx != vi) continue;
             const eq = pool.value_eq(ks.key, key) catch {
-                pool.err_msg.shrinkRetainingCapacity(err_len);
+                pool.restore_err_len(err_len);
                 continue;
             };
             if (eq) return @as(u16, @intCast(self.n_vars)) + i;
@@ -301,7 +301,7 @@ const Analyzer = struct {
             .discover_only = discover_only,
         };
         const err_len = env.pool.err_msg.items.len;
-        defer env.pool.err_msg.shrinkRetainingCapacity(err_len);
+        defer env.pool.restore_err_len(err_len);
         a.push(.{
             .kind = if (is_action) .action else .expr,
             .node = root,

@@ -730,7 +730,7 @@ const MaskAnalyzer = struct {
             a.info.pure_total = false;
         }
         const err_len = env.pool.err_msg.items.len;
-        defer env.pool.err_msg.shrinkRetainingCapacity(err_len);
+        defer env.pool.restore_err_len(err_len);
         a.push(.{
             .kind = if (is_action) .action else .expr,
             .node = root,
@@ -6408,7 +6408,7 @@ pub const VmExec = struct {
         assert(actual != none);
         assert(ca.index_var != invalid_u16);
         const err_len = pool.err_msg.items.len;
-        defer value.truncate_list(&pool.err_msg, err_len);
+        defer pool.restore_err_len(err_len);
         return switch (ca.index_op) {
             .none => false,
             .eq => blk: {
@@ -6489,7 +6489,7 @@ pub const VmExec = struct {
         assert(ca.index_var < cur.len);
         if (ca.index_op == .none) return false;
         const err_len = pool.err_msg.items.len;
-        defer value.truncate_list(&pool.err_msg, err_len);
+        defer pool.restore_err_len(err_len);
         var actual = cur[ca.index_var];
         if (ca.index_key != none) {
             actual = (try lookup_fcn_key(pool, actual, ca.index_key)) orelse return false;

@@ -1486,6 +1486,14 @@ pub const ValuePool = struct {
         return self.err_msg.items;
     }
 
+    /// Restores `err_msg` after a speculative check; `fail`/`msg_reset` may have cleared
+    /// and written a shorter message than `saved_len`, so clamp before shrinking.
+    pub inline fn restore_err_len(self: *ValuePool, saved_len: usize) void {
+        assert(self.err_msg.items.len <= std.math.maxInt(u32));
+        assert(saved_len <= std.math.maxInt(u32));
+        self.err_msg.shrinkRetainingCapacity(@min(saved_len, self.err_msg.items.len));
+    }
+
     // ---------------------------------------------------------------- scalars
 
     pub inline fn mk_bool(self: *const ValuePool, b: bool) ValueId {

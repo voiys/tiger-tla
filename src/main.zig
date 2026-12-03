@@ -10,7 +10,7 @@ const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla");
 const types = tiger_tla.types;
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 /// Exit code for command-line usage errors (TLC and fasttlc use 1).
 pub const exit_usage: u8 = 1;
