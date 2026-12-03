@@ -10,11 +10,11 @@
 Catch race conditions, deadlocks, and protocol bugs before they ship. `tiger-tla` runs [TLA+](https://lamport.azurewebsites.net/tla/tla.html) `.tla` and `.cfg` files straight out of one zero-dependency binary — **no JVM, no Rust compiler toolchain, no GPU required**, and **~4 ms startup** so humans and autonomous agents can edit, check, and iterate in a tight loop.
 
 - **Built for real CPU-only servers & coding agents:** Starts in `~4 ms`, fits in a single static binary (`curl | sh`), supports machine-readable `-json` output, and offers `--diff-trace` so counterexamples print only the variables that changed at each step instead of flooding terminals or agent context windows.
-- **46.1 ms vs 13.5 seconds:** On the five-model Apple M4 Max benchmark (`ReleaseSafe`, all `6,299` runtime assertions ON), `tiger-tla` (`-workers auto`) ran **293× faster** than Java TLC (**210×** single-core) and **1.52× faster** than Rust `fasttlc 0.5.0` using **1.68× less peak RAM** (`16.9 MB` vs `28.5 MB` vs `3.25 GB`). On 4-core Linux x86_64 distributed-protocol specs, it sweeps **8 for 8** against Rust `everystate v0.4.6` across 8 complex Tier-2 specs (`PullRaft`, `Disruptor_MPMC`, `Barriers`, `MCBinarySearch`, `MCVoting`, `qrwlock`, `ticketlock`, `MCLamportMutex`) — averaging **2.30× geomean speedup** (`3.98s` vs `7.89s` total, **1.98×**) in `ReleaseFast`, and **1.64× geomean** (`5.31s` vs `7.89s`, **1.49×**) even in default `ReleaseSafe`. [See measurements](#performance-at-a-glance).
-- **Squeezes every drop out of CPU, RAM, and disk:** Pure-Zig 64 KiB Wyhash64-checksummed disk frontiers (`-store DIR`), atomic checkpoint/resume (`-checkpoint M`, `--checkpoint-levels N`, `-recover DIR`), iterative deepening (`-dfid DEPTH`), and opt-in certified partial-order reduction (`--por`).
+- **46.1 ms vs 13.5 seconds:** On the five-model Apple M4 Max benchmark (`ReleaseSafe`, all `6,480` runtime assertions ON), `tiger-tla` (`-workers auto`) ran **293× faster** than Java TLC (**210×** single-core) and **1.52× faster** than Rust `fasttlc 0.5.0` using **1.68× less peak RAM** (`16.9 MB` vs `28.5 MB` vs `3.25 GB`). On 4-core Linux x86_64 distributed-protocol specs, it sweeps **8 for 8** against Rust `everystate v0.4.6` across 8 complex Tier-2 specs (`PullRaft`, `Disruptor_MPMC`, `Barriers`, `MCBinarySearch`, `MCVoting`, `qrwlock`, `ticketlock`, `MCLamportMutex`) — averaging **2.30× geomean speedup** (`3.98s` vs `7.89s` total, **1.98×**) in `ReleaseFast`, and **1.64× geomean** (`5.31s` vs `7.89s`, **1.49×**) even in default `ReleaseSafe`. [See measurements](#performance-at-a-glance).
+- **Squeezes every drop out of CPU, RAM, and disk:** Pure-Zig partitioned `TGRD0001`-checksummed disk-backed `FpSet128` spill (`-store DIR -fpmem MB`), multi-core parallel disk BFS & atomic checkpoints (`-workers auto`, `-checkpoint M`, `--checkpoint-levels N`, `-recover DIR`) — cutting RAM by **19–23×** (`818.9 MiB → 35.8–42.9 MiB` flat) with **2.96×** 8-core speedup on a `4.51M`-state `MCLamportMutex` run — plus iterative deepening (`-dfid DEPTH`) and opt-in certified partial-order reduction (`--por`).
 - **Drop-in CLI + C library + 0-Import WASM + PlusCal + CBOR:** TLC-compatible flags, exit codes, and traces, plus `-json`, `-simulate`, `-fp <0..130>` (all `131` TLC `FP64` polynomials), `--por` (certified partial-order reduction), a pure-Zig PlusCal translator, pure-Zig RFC 8949 `CBOR` (`116/116` `CBORTests` passing), 48 bundled MIT `CommunityModules`/TLAPS modules, a static C API ([`include/tiger_tla.h`](include/tiger_tla.h)), and 5 verified cross-hardware targets (`aarch64-macos`, `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-windows-gnu`, `wasm32-freestanding` with **0 host imports**).
 - **Audited correctness:** **563 / 573 (98.3%)** official TLC `test-model` return-code parity (**547 / 573** strict exact state/depth/count matches, ahead of Rust `everystate v0.4.6` at **512 / 573**; **568 / 573** RC excluding `5` upstream `tla2tools` `#1515` oracle bugs), **`CommunityModules` `AllTests.tla` (`19/19` suites) passing 100%** (**18 / 20** standalone, remaining 2 fail identically in Java TLC), and **0 semantic mismatches / 0 crashes** across all `206` `tlaplus/Examples` configs (**13** solved where Java TLC timed out).
-- **Built with [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md):** `3,037` functions, `6,299` assertions (`2.07`/fn), zero runtime recursion, explicit bounded stacks & allocators, CI-enforced `zig build style-check`, VOPR fuzzing (`0` mismatches/leaks across `5,000` `--por` + `200` TLC cases), and STITCH++ ASan fuzzing (`88.4k` post-merge executions, `0` crashes/leaks/timeouts).
+- **Built with [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md):** `3,131` functions, `6,480` assertions (`2.06`/fn), zero runtime recursion, explicit bounded stacks & allocators, CI-enforced `zig build style-check`, VOPR fuzzing (`0` mismatches/leaks across `5,000` `--por`, `200` TLC, and `200` forced-spill `--disk-fuzz` cases), and STITCH++ ASan fuzzing (`88.4k` execs, `0` crashes/leaks/timeouts).
 
 ---
 
@@ -60,9 +60,9 @@ Common flags (TLC-compatible + Wave 12 extensions):
 # Diff-only counterexample trace (prints only changed variables after State 1)
 ./zig-out/bin/tiger-tla --diff-trace -config MyModel.cfg MySpec.tla
 
-# Disk-backed frontier + periodic atomic checkpoints & recovery (for beyond-RAM runs)
-./zig-out/bin/tiger-tla -store /tmp/tla-state -checkpoint 15 MySpec.tla
-./zig-out/bin/tiger-tla -recover /tmp/tla-state MySpec.tla
+# Multi-core disk-backed frontier + bounded RAM fingerprint spill (-fpmem) & checkpoint recovery
+./zig-out/bin/tiger-tla -workers auto -store /tmp/tla-state -fpmem 64 -checkpoint 15 MySpec.tla
+./zig-out/bin/tiger-tla -workers auto -recover /tmp/tla-state MySpec.tla
 
 # Iterative deepening depth-first search & machine-readable JSON output
 ./zig-out/bin/tiger-tla -dfid 10 -json MySpec.tla
@@ -138,18 +138,19 @@ Tested against classic Java `TLC v1.8.0` and Rust `everystate v0.4.6` across the
 <summary>Full verification gates &amp; cross-hardware matrix</summary>
 
 - **Cross-hardware compilation matrix (5/5 verified in Release):**
-  - `aarch64-macos` (`ReleaseSafe`, `4.7 MB` Mach-O)
+  - `aarch64-macos` (`ReleaseSafe`, `4.9 MB` Mach-O)
   - `x86_64-linux-musl` (`ReleaseSafe` & `ReleaseFast`, static ELF)
   - `aarch64-linux-musl` (`ReleaseSafe`, static ELF)
   - `x86_64-windows-gnu` (`ReleaseSafe`, PE32+ `.exe`)
-  - `wasm32-freestanding` (`ReleaseSmall`, `1.8 MB` / `1,879,135 B`, **0 host imports**)
-- **Unit tests (`zig build test --summary all`):** `266 / 266` passed (`0` memory leaks, including 64 KiB checksummed disk frontier & checkpoint/recover/corruption tests, `--diff-trace`, TLC `FP64` & lazy-fcn/liveness parity tests, forced `fp=0` collision, `w=1` vs `w=2,4,8` parallel parity, and `--tier compare`).
-- **TigerStyle checker (`zig build style-check`):** `3,037` functions, `6,299` assertions (`2.07` asserts/fn), `<= 100` cols, `<= 70` lines/fn, zero runtime recursion.
+  - `wasm32-freestanding` (`ReleaseSmall`, `1.8 MB` / `1,885,558 B`, **0 host imports**)
+- **Unit tests (`zig build test --summary all`):** `274 / 274` passed (`0` memory leaks, including partitioned disk `FpSet128` spill/compaction, 64 KiB checksummed disk frontier & parallel `-store`/`-recover`/corruption tests, `--diff-trace`, TLC `FP64` & lazy-fcn/liveness parity tests, forced `fp=0` collision, `w=1` vs `w=2,4,8` parallel parity, and `--tier compare`).
+- **TigerStyle checker (`zig build style-check`):** `3,131` functions, `6,480` assertions (`2.06` asserts/fn), `<= 100` cols, `<= 70` lines/fn, zero runtime recursion.
 - **Adversarial TLC parity audit (`audit-adversarial.mjs`):** `32 / 32` passed (`w=1` and `w=auto` vs Java TLC).
 - **Built-in VOPR differential fuzzers (`--seed 1`):**
   - Mode A (`--iters 200 --tlc`): `200 / 200` passed (`0` mismatches, `0` leaks, `15/15` exact Java TLC matches, widest `500`-bit packed state).
-  - Mode B `--por` (`--por-iters 5000`): `5,000` cases (`14,935` invariant + deadlock checks), `0` mismatches, `0` false positives, `0` leaks, `272` parallel `w=4` parity checks verified, up to `10.800×` reduction.
-- **STITCH++ C-ABI ASan fuzzing (post-merge 60s on Linux x86_64):** `88.4k` executions (`1.5k/s`), `495/2267` edges, `corpus 319`, `0` crashes, `0` leaks, `0` timeouts.
+  - Mode B `--por` (`--por-iters 5000` Wave A / `--por-iters 2000` Wave B): `0` mismatches, `0` false positives, `0` leaks.
+  - Disk-spill parity (`--disk-fuzz --disk-iters 200`): `200 / 200` forced-spill `-store` (`w=1` & `w=4`) vs RAM parity passed (`0` mismatches, `0` leaks, exact traces).
+- **STITCH++ C-ABI ASan fuzzing (`bx_rpasj3qb`, 60s on Linux x86_64):** `88.4k` executions (`1.5k/s`), `495/2267` edges, `corpus 319`, `0` crashes, `0` leaks, `0` timeouts.
 
 </details>
 
@@ -160,7 +161,7 @@ Tested against classic Java `TLC v1.8.0` and Rust `everystate v0.4.6` across the
 `tiger-tla` pairs a strict two-tier execution engine (**Mode A**, 100% TLC-exact by default) with certified safety/deadlock partial-order reduction (**Mode B**, opt-in `--por`) and a pure-Zig disk state store:
 
 1. **Tier 1 — Widened Bit-Pack SIMD + Bytecode (`--tier auto`):** Packs fixed-width variables, records, fixed-domain scalar maps, and `SUBSET` set updates into compact bit-vectors (`>127`-bit layouts up to 512+ bits), lowers `INSTANCE` / `<-` overrides, `VIEW`, `SYMMETRY`, and `implied_actions` into tight SIMD/bytecode kernels, and runs parallel BFS over a shared paged visited set.
-2. **Tier 2 — Full Nondeterministic Slot-Bytecode VM, `Fp128` & Bulk-Merged Parallel BFS:** Compiles actions (`\E`, `\/`, `x' \in S`, `x' \subseteq S`, comprehensions, `CASE`, `CHOOSE`, per-subexpression `fallback_ast`) into flat 8-byte bytecode ([`src/general_ir.zig`](src/general_ir.zig)) with `pc`/phase dispatch, PINS invariant skipping, epoch-stamped `O(1)`-reset hash maps, streaming `ProductCursor`, lazy prefix-pruning `SYMMETRY`, collision-safe SIMD-tagged `u128` deduplication with incremental delta hashing, futex-synchronized bulk-merged parallel BFS, and streaming 64 KiB Wyhash64-checksummed disk frontiers & atomic checkpoints ([`src/disk_store.zig`](src/disk_store.zig), [`src/general_bfs.zig`](src/general_bfs.zig)).
+2. **Tier 2 — Full Nondeterministic Slot-Bytecode VM, `Fp128` (RAM + Disk Spill) & Parallel Disk BFS:** Compiles actions (`\E`, `\/`, `x' \in S`, `x' \subseteq S`, comprehensions, `CASE`, `CHOOSE`, per-subexpression `fallback_ast`) into flat 8-byte bytecode ([`src/general_ir.zig`](src/general_ir.zig)) with `pc`/phase dispatch, PINS invariant skipping, epoch-stamped `O(1)`-reset hash maps, streaming `ProductCursor`, lazy prefix-pruning `SYMMETRY`, collision-safe SIMD-tagged `u128` deduplication with incremental delta hashing, radix-partitioned `TGRD0001`-checksummed `FpSet128` disk spill (`-fpmem`), futex-synchronized bulk-merged parallel BFS, and streaming 64 KiB checksummed disk frontiers & parallel atomic checkpoint/recovery ([`src/disk_store.zig`](src/disk_store.zig), [`src/general_bfs.zig`](src/general_bfs.zig)).
 3. **Opt-In `--por` Mode B & Compiled Liveness:** [`src/por.zig`](src/por.zig) builds conservative dependency components, enforces Peled C0–C3 + the strict BFS depth proviso in serial and parallel runs, and independently replays counterexamples against unreduced semantics before reporting. Temporal properties (`<>`, `[]`, `~>`, `WF`, `SF`) use an LTL tableau with compiled bytecode action/state atoms and 2-bit-packed atom caches ([`src/liveness.zig`](src/liveness.zig)).
 
 <details>
