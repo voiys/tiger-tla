@@ -1071,7 +1071,10 @@ test "disk_store: streaming DiskLevelWriter and DiskLevelReader cross 64 KiB bou
     try pool.init_in_place(gpa, &strings);
     defer pool.deinit();
 
-    const dir = "/tmp/tiger_tla_disk_store_test";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dir);
     var writer = try DiskLevelWriter.init(gpa, io, dir, 3);
     errdefer writer.deinit(gpa);
     const total_rows: u32 = 2500;
@@ -1098,5 +1101,4 @@ test "disk_store: streaming DiskLevelWriter and DiskLevelReader cross 64 KiB bou
     }
     try testing.expectEqual(total_rows, read_n);
     delete_level_file(gpa, io, dir, 3);
-    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 }

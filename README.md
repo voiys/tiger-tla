@@ -3,6 +3,7 @@
 ![A state graph torn open by a counterexample path](assets/state-space-rupture.png)
 
 [![CI](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml/badge.svg)](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/voiys/tiger-tla)](https://github.com/voiys/tiger-tla/releases/latest)
 
 **Find the state that breaks everything. Fast.** A native TLA+ model checker in Zig, built to tear through state spaces.
 
@@ -18,17 +19,34 @@ Catch race conditions, deadlocks, and protocol bugs before they ship. `tiger-tla
 
 ## Quickstart
 
+### Install pre-built binary (recommended — no Zig required)
+
+Pre-built **ReleaseSafe** binaries (with SHA-256 verification) are published on [GitHub Releases](https://github.com/voiys/tiger-tla/releases/latest) for macOS (Apple Silicon & Intel), Linux (static x86_64 & ARM64), Windows (x86_64), and zero-import WebAssembly:
+
+```sh
+# macOS & Linux
+curl -fsSL https://raw.githubusercontent.com/voiys/tiger-tla/main/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/voiys/tiger-tla/main/install.ps1 | iex
+```
+
+Run it on any TLA+ spec and `.cfg` file:
+
+```sh
+tiger-tla -workers auto Spec.tla
+```
+
+### Build from source
+
 Requires **Zig 0.16.0** (zero external dependencies):
 
 ```sh
 git clone https://github.com/voiys/tiger-tla.git
 cd tiger-tla
 zig build -Doptimize=ReleaseSafe
-```
-
-Run it on any TLA+ spec and `.cfg` file:
-
-```sh
 ./zig-out/bin/tiger-tla -workers auto Spec.tla
 ```
 

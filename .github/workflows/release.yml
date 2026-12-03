@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-macos
+            asset: tiger-tla-aarch64-macos
+            archive: tar.gz
+            smoke: unix
+          - os: macos-latest
+            target: x86_64-macos
+            asset: tiger-tla-x86_64-macos
+            archive: tar.gz
+            smoke: none
+          - os: ubuntu-latest
+            target: x86_64-linux-musl
+            asset: tiger-tla-x86_64-linux-musl
+            archive: tar.gz
+            smoke: unix
+          - os: ubuntu-latest
+            target: aarch64-linux-musl
+            asset: tiger-tla-aarch64-linux-musl
+            archive: tar.gz
+            smoke: none
+          - os: windows-latest
+            target: x86_64-windows-gnu
+            asset: tiger-tla-x86_64-windows
+            archive: zip
+            smoke: windows
+          - os: ubuntu-latest
+            target: wasm32-freestanding
+            asset: tiger-tla-wasm32
+            archive: wasm
+            smoke: wasm
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Build native ReleaseSafe artifact
+        if: matrix.archive != 'wasm'
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix stage
+
+      - name: Build wasm32-freestanding artifact
+        if: matrix.archive == 'wasm'
+        run: zig build wasm --prefix stage
+
+      - name: Smoke test (Unix native)
+        if: matrix.smoke == 'unix'
+        shell: bash
+        run: |
+          ./stage/bin/tiger-tla --version
+          TMPDIR_SMOKE="$(mktemp -d)"
+          cat > "$TMPDIR_SMOKE/Smoke.tla" <<'EOF'
+          ---- MODULE Smoke ----
+          EXTENDS Naturals
+          VARIABLE x
+          Init == x = 0
+          Next == x < 3 /\ x' = x + 1
+          Inv == x <= 3
+          ====
+          EOF
+          cat > "$TMPDIR_SMOKE/Smoke.cfg" <<'EOF'
+          INIT Init
+          NEXT Next
+          INVARIANT Inv
+          CHECK_DEADLOCK FALSE
+          EOF
+          ./stage/bin/tiger-tla -workers auto -config "$TMPDIR_SMOKE/Smoke.cfg" "$TMPDIR_SMOKE/Smoke.tla"
+          rm -rf "$TMPDIR_SMOKE"
+
+      - name: Smoke test (Windows native)
+        if: matrix.smoke == 'windows'
+        shell: pwsh
+        run: |
+          .\stage\bin\tiger-tla.exe --version
+          $tmp = Join-Path $env:TEMP "tiger_tla_smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          @"
+          ---- MODULE Smoke ----
+          EXTENDS Naturals
+          VARIABLE x
+          Init == x = 0
+          Next == x < 3 /\ x' = x + 1
+          Inv == x <= 3
+          ====
+          "@ | Set-Content -Path (Join-Path $tmp "Smoke.tla") -Encoding ascii
+          @"
+          INIT Init
+          NEXT Next
+          INVARIANT Inv
+          CHECK_DEADLOCK FALSE
+          "@ | Set-Content -Path (Join-Path $tmp "Smoke.cfg") -Encoding ascii
+          .\stage\bin\tiger-tla.exe -workers auto -config (Join-Path $tmp "Smoke.cfg") (Join-Path $tmp "Smoke.tla")
+          Remove-Item -Recurse -Force $tmp
+
+      - name: Smoke test (WASM 0 host imports)
+        if: matrix.smoke == 'wasm'
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("stage/bin/tiger-tla.wasm"));
+            if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+            const inst = new WebAssembly.Instance(mod, {});
+            if (typeof inst.exports.wasm_check !== "function") process.exit(1);
+            console.log("WASM release artifact verified: 0 imports, instantiates cleanly.");
+          '
+
+      - name: Package tar.gz (Unix / WASM)
+        if: matrix.archive != 'zip'
+        shell: bash
+        run: |
+          mkdir -p out "pkg/${{ matrix.asset }}"
+          if [ "${{ matrix.archive }}" = "wasm" ]; then
+            cp stage/bin/tiger-tla.wasm "pkg/${{ matrix.asset }}/"
+          else
+            cp stage/bin/tiger-tla "pkg/${{ matrix.asset }}/"
+            mkdir -p "pkg/${{ matrix.asset }}/lib" "pkg/${{ matrix.asset }}/include"
+            cp stage/lib/libtiger_tla.a "pkg/${{ matrix.asset }}/lib/"
+            cp stage/include/tiger_tla.h "pkg/${{ matrix.asset }}/include/"
+          fi
+          cp LICENSE README.md "pkg/${{ matrix.asset }}/"
+          tar -C pkg -czf "out/${{ matrix.asset }}.tar.gz" "${{ matrix.asset }}"
+
+      - name: Package zip (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "out", "pkg\${{ matrix.asset }}\lib", "pkg\${{ matrix.asset }}\include" | Out-Null
+          Copy-Item "stage\bin\tiger-tla.exe" "pkg\${{ matrix.asset }}\"
+          Copy-Item "stage\lib\*" "pkg\${{ matrix.asset }}\lib\"
+          Copy-Item "stage\include\tiger_tla.h" "pkg\${{ matrix.asset }}\include\"
+          Copy-Item "LICENSE", "README.md" "pkg\${{ matrix.asset }}\"
+          Compress-Archive -Path "pkg\${{ matrix.asset }}" -DestinationPath "out\${{ matrix.asset }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          sha256sum tiger-tla-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          cat > release_notes.md <<'EOF'
+          Pre-built, zero-dependency **ReleaseSafe** binaries (all runtime safety checks and assertions enabled) for macOS, Linux, Windows, and zero-import WebAssembly.
+
+          ### Quick Install
+
+          **macOS & Linux:**
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/voiys/tiger-tla/main/install.sh | sh
+          ```
+
+          **Windows (PowerShell):**
+          ```powershell
+          irm https://raw.githubusercontent.com/voiys/tiger-tla/main/install.ps1 | iex
+          ```
+
+          All archives include SHA-256 verification via `SHA256SUMS.txt`. Native downloads also bundle the static C library (`libtiger_tla`) and `include/tiger_tla.h`.
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            gh release create "$TAG_NAME" dist/* \
+              --title "tiger-tla $TAG_NAME" \
+              --notes-file release_notes.md \
+              --generate-notes
+          fi

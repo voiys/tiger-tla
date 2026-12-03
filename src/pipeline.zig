@@ -3935,7 +3935,15 @@ test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corrupti
     defer base.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, base.status);
 
-    const store_dir = "/tmp/tiger_tla_w12_store_test";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fs.path.join(
+        testing.allocator,
+        &.{ ".zig-cache", "tmp", &tmp.sub_path },
+    );
+    defer testing.allocator.free(root_dir);
+    const store_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, "store" });
+    defer testing.allocator.free(store_dir);
     var disk = check_text(tla, cfg_ok, .{
         .tier_mode = .force_general,
         .store_dir = store_dir,
@@ -3947,7 +3955,8 @@ test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corrupti
     try testing.expectEqual(base.depth, disk.depth);
 
     // Checkpoint at depth 3 via -dfid 3 --checkpoint-levels 1, then recover to completion.
-    const ckpt_dir = "/tmp/tiger_tla_w12_ckpt_test";
+    const ckpt_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, "ckpt" });
+    defer testing.allocator.free(ckpt_dir);
     var part = check_text(tla, cfg_ok, .{
         .tier_mode = .force_general,
         .store_dir = ckpt_dir,
@@ -3975,7 +3984,8 @@ test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corrupti
     defer bad_base.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.invariant, bad_base.status);
 
-    const ckpt_bad = "/tmp/tiger_tla_w12_ckpt_bad";
+    const ckpt_bad = try std.fs.path.join(testing.allocator, &.{ root_dir, "ckpt_bad" });
+    defer testing.allocator.free(ckpt_bad);
     var part_bad = check_text(tla, cfg_bad, .{
         .tier_mode = .force_general,
         .checkpoint_dir = ckpt_bad,
@@ -3997,10 +4007,8 @@ test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corrupti
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, ckpt_dir) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, ckpt_bad) catch {};
-    const ckpt_path = ckpt_bad ++ "/checkpoint.tgrd";
+    const ckpt_path = try std.fs.path.join(testing.allocator, &.{ ckpt_bad, "checkpoint.tgrd" });
+    defer testing.allocator.free(ckpt_path);
     const raw = try std.Io.Dir.cwd().readFileAlloc(
         io,
         ckpt_path,

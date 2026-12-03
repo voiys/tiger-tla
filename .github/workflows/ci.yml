@@ -10,8 +10,9 @@ jobs:
     name: ${{ matrix.os }} (Zig 0.16.0)
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -25,5 +26,30 @@ jobs:
         run: zig build -Doptimize=ReleaseSafe
       - name: Run unit tests
         run: zig build test --summary all
-      - name: Run VOPR fuzzer smoke test
+      - name: Run VOPR Mode A fuzzer smoke test
         run: zig build fuzz -- --seed 1 --iters 25
+      - name: Run VOPR Mode B (--por) fuzzer smoke test
+        run: zig build fuzz -- --seed 1 --por-fuzz --por-iters 500
+
+  wasm:
+    name: wasm32-freestanding (0 host imports)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Build zero-import WebAssembly module
+        run: zig build wasm
+      - name: Verify 0 host imports
+        run: |
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("zig-out/bin/tiger-tla.wasm"));
+            const imports = WebAssembly.Module.imports(mod);
+            if (imports.length !== 0) {
+              console.error("Expected 0 WASM host imports, got:", imports);
+              process.exit(1);
+            }
+            console.log("WASM OK: 0 imports, exports:", WebAssembly.Module.exports(mod).map(e => e.name));
+          '
