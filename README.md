@@ -20,9 +20,9 @@
 
 ## How It Compares
 
-Measured head-to-head on the same **Apple M4 Max** across the same 5-model suite (`Pipeline36`, `Commit`, `GameOfLife`, `Philosophers`, `Queue` — `100%` exact TLC state counts on every checker) at each tool's latest version:
+### Laptop: Apple M4 Max (5-model suite, `100%` exact TLC state counts)
 
-| Checker | Latest Version | Setup | Multi-Core (`auto`) | Single-Core (`1`) | Peak RAM | Disk Spill | Symbolic Mode |
+| Checker | Version | Setup | Multi-Core (`auto`) | Single-Core (`1`) | Peak RAM | Disk Spill | Symbolic Mode |
 |---|---|---|---:|---:|---:|:---:|:---:|
 | **`tiger-tla`** | **`v0.2.0`** | **Single Zig binary (`ReleaseSafe`)** | **46.7 ms** | **61.2 ms** | **17.0 MB** | **Yes** *(parallel + checkpoints)* | **Yes** *(`--symbolic`)* |
 | [`fasttlc`](https://github.com/danialhasan/fasttlc) | `v0.6.0` | Single Rust binary | 47.8 ms | 82.4 ms | 18.9 MB | SQLite | No |
@@ -31,16 +31,34 @@ Measured head-to-head on the same **Apple M4 Max** across the same 5-model suite
 | [`warpspec`](https://github.com/praveenperera/warpspec) | `v0.1.0` | Generates Rust + `cargo` (CPU / GPU) | 2,891.6 ms *(warm)* / 17.1 s *(cold)* | — | 1,015.5 MB | No | No |
 | [Java `TLC`](https://github.com/tlaplus/tlaplus) | `v1.8.0` | JVM (`tla2tools.jar`) | 4,889.9 ms | 13,506.5 ms | 3,251.1 MB | Yes | No |
 
+### Server: 8-vCPU Linux x86_64 — All 11 Checkers (AMD EPYC, `-workers auto`)
+
+Tested head-to-head on two suites: **Fast Suite** (`5` models + `Store` bug gate) and **Real-World `tlaplus/Examples`** (`MCLamportMutex`, `Barriers`, `MCVoting`, `MCBinarySearch`):
+
+| Checker | Version | Fast Suite (`6/6`) | Fast RAM | `tlaplus/Examples` (`4/4`) | Examples RAM |
+|---|---|---:|---:|---:|---:|
+| **`tiger-tla`** | **`v0.2.0`** | **112.0 ms** *(6/6)* | **16.4 MB** | **5.26 s** *(4/4)* | **175.8 MB** |
+| [`fasttlc`](https://github.com/danialhasan/fasttlc) | `v0.6.0` | **109.1 ms** *(6/6)* | 39.6 MB | 8.06 s *(4/4)* | 1,007.9 MB |
+| [`everystate`](https://github.com/mattzcarey/everystate) | `v0.4.6` | 2,643.4 ms *(6/6)* | 219.2 MB | 8.01 s *(4/4)* | 1,000.9 MB |
+| [`tla-mc`](https://github.com/ddalton/tla-mc) *(`-compile` warm)* | `v0.4.1` | 5/6 *(failed `Pipeline36`)* | 462.7 MB | 7.58 s *(4/4)* | 5,829.2 MB |
+| [`warpspec`](https://github.com/praveenperera/warpspec) *(warm CPU)* | `v0.1.0` | 10,279.4 ms *(6/6)* | 679.8 MB | 16.98 s *(4/4)* | 965.6 MB |
+| [`diodor`](https://github.com/enode/diodor) *(`--fingerprint`)* | `v0.1.0` | 1,230.3 ms *(6/6)* | 49.6 MB | 1/4 *(`MCLamportMutex` 863 ms)* | 84.0 MB |
+| [`manyan`](https://github.com/soasme/manyan) *(C11)* | `v0.20.5` | 1,503.0 ms *(6/6)* | 39.9 MB | 1/4 *(`MCLamportMutex` 3.21 s)* | 103.6 MB |
+| [`tlx`](https://github.com/tlaplus-x/tlx) *(Cranelift JIT)* | `v0.2.0` | 5/6 *(auto-symmetry on `Commit`)* | 120.9 MB | 1/4 *(`MCLamportMutex` 2.30 s)* | 210.1 MB |
+| [Java `TLC`](https://github.com/tlaplus/tlaplus) | `v1.8.0` | 19,473.5 ms *(6/6)* | 1,441.4 MB | 1/4 *(`MCLamportMutex` 17.81 s)* | 1,561.4 MB |
+| [`IronTLA`](https://github.com/miolini/irontla) | `edff453` | 1/6 *(timeout on 5)* | — | 0/4 *(timeout / missing modules)* | — |
+| [`tla-rs`](https://github.com/fabracht/tla-rs) | `v0.24.11` | 1/6 | — | 0/4 | — |
+
 > **Notes for fairness:**
-> - `tiger-tla` runs here in default **`ReleaseSafe`** mode — all `6,961` runtime safety assertions stay **on**.
-> - `warpspec` is built to compile massive specs onto an NVIDIA GPU (`CUDA/PTX`), where it scales to billions of states; this table measures CPU-only on Apple Silicon (`--cpu`), where its default fingerprint table pre-allocates `~1 GB`.
-> - On 4-core Linux x86_64 across 8 larger distributed-protocol specs (`PullRaft`, `MCLamportMutex`, `Disruptor_MPMC`, `Barriers`, `MCBinarySearch`, `MCVoting`, `qrwlock`, `ticketlock`), `tiger-tla` also sweeps **8 for 8** against `everystate v0.4.6` (`3.98 s` in `ReleaseFast` and `5.31 s` in `ReleaseSafe` vs `7.89 s`).
+> - `tiger-tla` runs in default **`ReleaseSafe`** mode — all `6,961` runtime safety assertions stay **on**.
+> - `warpspec` is built to compile massive specs onto an NVIDIA GPU (`CUDA/PTX`), where it scales to billions of states; these tables measure CPU-only (`--cpu`).
+> - On `tlaplus/Examples`, `diodor`, `tlx`, `manyan`, and bare Java `TLC` failed 3 of 4 specs out of the box because they don't bundle `CommunityModules`/`TLAPS` — though on `MCLamportMutex` (`724K` states), `diodor` (`863 ms` / `84 MB`) and `tlx` (`2.30 s`) are notably fast.
 > - On a `4.51M`-state `MCLamportMutex` disk-spill stress run (`-store -fpmem 16`), `tiger-tla` held peak RAM flat at **`35.8–42.9 MiB`** (`19–23×` lower than pure RAM) with `2.96×` 8-core speedup.
 
 <details>
-<summary>Per-model M4 Max breakdown</summary>
+<summary>Per-model M4 Max &amp; 8-core Linux breakdown</summary>
 
-Median wall time in milliseconds (`-workers auto` / `-workers 1` where measured, Apple M4 Max):
+**Apple M4 Max** — median wall time in ms (`-workers auto` / `-workers 1` where measured):
 
 | Model | `tiger-tla v0.2.0` | `fasttlc v0.6.0` | `everystate v0.4.6` | `IronTLA edff453` | `warpspec v0.1.0` *(warm CPU)* | Java `TLC v1.8.0` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -50,6 +68,16 @@ Median wall time in milliseconds (`-workers auto` / `-workers 1` where measured,
 | `Philosophers` | **9.5** / **15.6** | 11.8 / 22.3 | 49.6 / 215.6 | 74.6 / 444.7 | 57.9 | 729.3 / 1,290.6 |
 | `Queue` | **5.9** / **7.0** | 8.1 / 8.0 | 16.4 / 38.2 | 15.3 / 26.5 | 33.6 | 376.6 / 351.8 |
 | **5-Model Total** | **46.7** / **61.2** | 47.8 / 82.4 | 728.6 / 6,701.5 | 2,003.3 / 14,725.5 | 2,891.6 | 4,889.9 / 13,506.5 |
+
+**8-vCPU Linux (AMD EPYC) `tlaplus/Examples`** — median of 3 warm runs (ms):
+
+| Model *(distinct states)* | `tiger-tla v0.2.0` | `tla-mc -compile` | `everystate v0.4.6` | `fasttlc v0.6.0` | `warpspec v0.1.0` | `diodor v0.1.0` | `tlx v0.2.0` | `manyan v0.20.5` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MCLamportMutex` *(724,274)* | 3,999 | 2,881 | 4,588 | 4,805 | 1,741 | **863** | 2,300 | 3,210 |
+| `Barriers` *(29,279)* | 741 | 499 | 1,630 | 1,318 | **178** | — | — | — |
+| `MCVoting` *(77)* | **23** | 27 | 33 | 41 | 48 | — | — | — |
+| `MCBinarySearch` *(27,953)* | **498** | 4,178 | 1,758 | 1,894 | 15,008 | — | — | — |
+| **4-Spec Total** | **5,261** | 7,585 | 8,009 | 8,057 | 16,975 | — | — | — |
 
 </details>
 
