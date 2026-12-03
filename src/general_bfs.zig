@@ -383,6 +383,79 @@ const Failure = struct {
 };
 
 const PermMap = std.AutoHashMapUnmanaged(u32, u32);
+const max_flat_sym: usize = 32;
+
+const FlatPerm = struct {
+    from_id: [max_flat_sym]ValueId = .{none} ** max_flat_sym,
+    to_id: [max_flat_sym]ValueId = .{none} ** max_flat_sym,
+    len: u8 = 0,
+};
+
+fn try_sort_model_pairs(
+    pool: *const value.ValuePool,
+    keys: []ValueId,
+    vals: []ValueId,
+) bool {
+    assert(keys.len == vals.len);
+    assert(pool.consistent());
+    if (keys.len == 0 or keys.len > 16) return false;
+    const first = pool.get(keys[0]);
+    if (first.tag != .model_v) return false;
+    const mt = first.b;
+    var str_ids: [16]u32 = undefined;
+    str_ids[0] = first.a;
+    for (keys[1..], 1..) |k, idx| {
+        const e = pool.get(k);
+        if (e.tag != .model_v or e.b != mt) return false;
+        str_ids[idx] = e.a;
+    }
+    var i: usize = 1;
+    while (i < keys.len) : (i += 1) {
+        const ks = str_ids[i];
+        const kv = keys[i];
+        const vv = vals[i];
+        var j = i;
+        while (j > 0 and str_ids[j - 1] > ks) : (j -= 1) {
+            str_ids[j] = str_ids[j - 1];
+            keys[j] = keys[j - 1];
+            vals[j] = vals[j - 1];
+        }
+        str_ids[j] = ks;
+        keys[j] = kv;
+        vals[j] = vv;
+    }
+    return true;
+}
+
+fn try_sort_model_set(pool: *const value.ValuePool, vals: []ValueId) bool {
+    assert(pool.consistent());
+    assert(vals.len <= std.math.maxInt(u32));
+    if (vals.len == 0 or vals.len > 16) return false;
+    const first = pool.get(vals[0]);
+    if (first.tag != .model_v) return false;
+    const mt = first.b;
+    var str_ids: [16]u32 = undefined;
+    str_ids[0] = first.a;
+    for (vals[1..], 1..) |v, idx| {
+        const e = pool.get(v);
+        if (e.tag != .model_v or e.b != mt) return false;
+        str_ids[idx] = e.a;
+    }
+    var i: usize = 1;
+    while (i < vals.len) : (i += 1) {
+        const vs = str_ids[i];
+        const vv = vals[i];
+        var j = i;
+        while (j > 0 and str_ids[j - 1] > vs) : (j -= 1) {
+            str_ids[j] = str_ids[j - 1];
+            vals[j] = vals[j - 1];
+        }
+        str_ids[j] = vs;
+        vals[j] = vv;
+    }
+    return true;
+}
+
 const sym_group_max: usize = 1 << 16;
 const direct_sym_threshold: u64 = 120;
 const max_sym_blocks: usize = 8;
@@ -1146,7 +1219,7 @@ const DirectSym = struct {
         try checker.perm_candidate.resize(checker.gpa, base.len);
         try checker.perm_order.resize(checker.gpa, base.len);
         for (checker.perm_order.items, 0..) |*slot, i| slot.* = @intCast(i);
-        if (checker.env.view == null) checker.canonical_order(base);
+        checker.canonical_order(base);
         if (self.has_last_win) try self.seed_from_last_win(checker, base);
         for (0..self.block_count) |b| {
             const full = block_full_mask(self.block_len[b]);
@@ -1753,19 +1826,20 @@ const ReplayBindings = struct {
 };
 
 const max_general_workers: u32 = 16;
-const parallel_frontier_min_default: u32 = 256;
+const parallel_frontier_min_default: u32 = 64;
 
 const ThreadGate = enum(u32) { pending, running, cancelled };
 
 const SpinBarrier = struct {
     total: u32,
+    io: ?std.Io = null,
     arrived: std.atomic.Value(u32) = .init(0),
     generation: std.atomic.Value(u32) = .init(0),
 
-    fn init(total: u32) SpinBarrier {
+    fn init(total: u32, io: ?std.Io) SpinBarrier {
         assert(total > 0);
         assert(total <= max_general_workers);
-        return .{ .total = total };
+        return .{ .total = total, .io = io };
     }
 
     fn wait(self: *SpinBarrier) void {
@@ -1776,9 +1850,143 @@ const SpinBarrier = struct {
         if (prev + 1 == self.total) {
             self.arrived.store(0, .monotonic);
             self.generation.store(gen +% 1, .release);
+            if (comptime builtin.os.tag != .freestanding) {
+                if (self.io) |io| io.futexWake(u32, &self.generation.raw, self.total);
+            }
             return;
         }
-        while (self.generation.load(.acquire) == gen) std.atomic.spinLoopHint();
+        var spins: u32 = 0;
+        while (self.generation.load(.acquire) == gen) {
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else if (comptime builtin.os.tag != .freestanding) {
+                if (self.io) |io| {
+                    io.futexWaitUncancelable(u32, &self.generation.raw, gen);
+                } else {
+                    std.Thread.yield() catch {};
+                }
+            }
+        }
+    }
+};
+
+const LevelSlot = struct {
+    meta: std.atomic.Value(u32) = .init(0),
+    min_sid: std.atomic.Value(u32) = .init(no_parent),
+    fp_lo: u64 = 0,
+    fp_hi: u64 = 0,
+};
+
+const LevelHit = struct {
+    hit: bool,
+    need_stage: bool,
+};
+
+/// Lock-free epoch-stamped same-level fingerprint filter shared by workers during parallel BFS.
+/// Entries are published ONLY after a successor passes all state invariants, preserving exact
+/// minimum-parent determinism and never skipping invariant checks on failing states.
+const AtomicLevelSet = struct {
+    slots: []LevelSlot = &.{},
+    mask: usize = 0,
+    epoch: u32 = 0,
+    active: bool = false,
+
+    const max_probe: usize = 8;
+    const max_slots: usize = 1 << 20;
+    const max_epoch: u32 = (1 << 30) - 1;
+
+    fn deinit(self: *AtomicLevelSet, gpa: std.mem.Allocator) void {
+        assert(self.slots.len == 0 or std.math.isPowerOfTwo(self.slots.len));
+        assert(self.slots.len == 0 or self.mask + 1 == self.slots.len);
+        if (self.slots.len > 0) gpa.free(self.slots);
+        self.* = .{};
+    }
+
+    fn prepare(
+        self: *AtomicLevelSet,
+        gpa: std.mem.Allocator,
+        level_len: u32,
+        enable: bool,
+    ) BfsError!void {
+        assert(self.slots.len == 0 or self.mask + 1 == self.slots.len);
+        self.active = enable;
+        if (!enable) return;
+        const want_raw = @max(@as(usize, 4096), @min(max_slots, @as(usize, level_len) * 4));
+        const cap = std.math.ceilPowerOfTwoAssert(usize, want_raw);
+        if (self.slots.len < cap) {
+            const next = try gpa.alloc(LevelSlot, cap);
+            @memset(next, .{});
+            if (self.slots.len > 0) gpa.free(self.slots);
+            self.slots = next;
+            self.mask = cap - 1;
+            self.epoch = 1;
+            return;
+        }
+        self.epoch += 1;
+        if (self.epoch > max_epoch) {
+            @memset(self.slots, .{});
+            self.epoch = 1;
+        }
+        assert(self.epoch > 0 and self.epoch <= max_epoch);
+    }
+
+    fn lookup(self: *AtomicLevelSet, fp: value.Fp128, sid: u32) LevelHit {
+        assert(self.active and self.slots.len > 0);
+        assert(self.epoch > 0 and self.epoch <= max_epoch);
+        const ep = self.epoch;
+        const ready: u32 = (ep << 2) | 2;
+        var idx: usize = @intCast(fp.lo & self.mask);
+        var p: usize = 0;
+        while (p < max_probe) : (p += 1) {
+            const sl = &self.slots[idx];
+            const m = sl.meta.load(.acquire);
+            if (m == ready) {
+                if (sl.fp_lo == fp.lo and sl.fp_hi == fp.hi) {
+                    const prev = sl.min_sid.fetchMin(sid, .acq_rel);
+                    return .{ .hit = true, .need_stage = sid < prev };
+                }
+            } else if ((m >> 2) != ep) {
+                return .{ .hit = false, .need_stage = true };
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        return .{ .hit = false, .need_stage = true };
+    }
+
+    fn insert_ok(self: *AtomicLevelSet, fp: value.Fp128, sid: u32) bool {
+        assert(self.active and self.slots.len > 0);
+        assert(self.epoch > 0 and self.epoch <= max_epoch);
+        const ep = self.epoch;
+        const busy: u32 = (ep << 2) | 1;
+        const ready: u32 = (ep << 2) | 2;
+        var idx: usize = @intCast(fp.lo & self.mask);
+        var p: usize = 0;
+        while (p < max_probe) : (p += 1) {
+            const sl = &self.slots[idx];
+            var m = sl.meta.load(.acquire);
+            if (m == ready) {
+                if (sl.fp_lo == fp.lo and sl.fp_hi == fp.hi) {
+                    const prev = sl.min_sid.fetchMin(sid, .acq_rel);
+                    return sid < prev;
+                }
+            } else if ((m >> 2) != ep) {
+                if (sl.meta.cmpxchgWeak(m, busy, .acq_rel, .acquire) == null) {
+                    sl.fp_lo = fp.lo;
+                    sl.fp_hi = fp.hi;
+                    sl.min_sid.store(sid, .monotonic);
+                    sl.meta.store(ready, .release);
+                    return true;
+                }
+                m = sl.meta.load(.acquire);
+                if (m == ready and sl.fp_lo == fp.lo and sl.fp_hi == fp.hi) {
+                    const prev = sl.min_sid.fetchMin(sid, .acq_rel);
+                    return sid < prev;
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        return true;
     }
 };
 
@@ -1819,6 +2027,7 @@ const GeneralWorker = struct {
     por_ords: std.ArrayList(u32) = .empty,
     por_keys: std.ArrayList(Checker.StateKey) = .empty,
     perms: []const PermMap = &.{},
+    flat_perms: []const FlatPerm = &.{},
     direct_sym: DirectSym = .{},
     perm_memo: value.EpochMap(u64, ValueId) = .empty,
     perm_work: std.ArrayList(ValueId) = .empty,
@@ -1834,6 +2043,7 @@ const GeneralWorker = struct {
     stage_work: std.ArrayList(ValueId) = .empty,
     stage_kids: std.ArrayList(ValueId) = .empty,
     stage_remap: value.EpochMap(u32, ValueId) = .empty,
+    curr_stage_remap: value.EpochMap(u32, ValueId) = .empty,
     initialized: bool = false,
 
     fn init_in_place(
@@ -1849,6 +2059,7 @@ const GeneralWorker = struct {
             .env = undefined,
             .n = ck.n,
             .perms = ck.perms.items,
+            .flat_perms = ck.flat_perms.items,
         };
         self.env = &self.env_storage;
         try ModelEnv.init_worker(&self.env_storage, gpa, ck.env);
@@ -1868,11 +2079,11 @@ const GeneralWorker = struct {
         self.direct_sym.deinit(gpa);
         self.vm.deinit(gpa);
         inline for (.{
-            &self.rows,        &self.acts,      &self.por_ords,       &self.por_keys,
-            &self.perm_memo,   &self.perm_work, &self.perm_keys,      &self.perm_values,
-            &self.perm_order,  &self.perm_best, &self.perm_candidate, &self.staged_rows,
-            &self.parents,     &self.succs,     &self.stage_work,     &self.stage_kids,
-            &self.stage_remap,
+            &self.rows,        &self.acts,             &self.por_ords,       &self.por_keys,
+            &self.perm_memo,   &self.perm_work,        &self.perm_keys,      &self.perm_values,
+            &self.perm_order,  &self.perm_best,        &self.perm_candidate, &self.staged_rows,
+            &self.parents,     &self.succs,            &self.stage_work,     &self.stage_kids,
+            &self.stage_remap, &self.curr_stage_remap,
         }) |list| list.deinit(gpa);
         self.env_storage.deinit_worker();
         self.initialized = false;
@@ -1890,6 +2101,7 @@ const GeneralWorker = struct {
         value.truncate_list(&self.stage_work, 0);
         value.truncate_list(&self.stage_kids, 0);
         self.stage_remap.clear();
+        self.curr_stage_remap.clear();
         self.perm_memo.clear();
         self.env.reset_scratch();
     }
@@ -1903,7 +2115,7 @@ const GeneralWorker = struct {
     fn canonical_order(self: *GeneralWorker, base: []const ValueId) void {
         const order = self.perm_order.items;
         assert(order.len == base.len);
-        assert(self.env.view == null);
+        assert(self.initialized);
         var i: usize = 1;
         while (i < order.len) : (i += 1) {
             const slot = order[i];
@@ -1920,12 +2132,26 @@ const GeneralWorker = struct {
         assert(id != none);
         assert(permutation < self.perms.len);
         const pool = &self.env.pool;
-        return switch (pool.tag(id)) {
+        const e = pool.get(id);
+        return switch (e.tag) {
             .bool_v, .int_v, .str_v, .interval => id,
-            .model_v => if (self.perms[permutation].get(pool.str_of(id))) |to|
-                try pool.mk_model(to)
+            .tuple, .record, .fcn, .set_enum => if (e.n == 0)
+                id
             else
-                id,
+                self.perm_memo.get((@as(u64, permutation) << 32) | id),
+            .model_v => blk: {
+                if (self.flat_perms.len > 0 and !value.ValuePool.is_scratch(id)) {
+                    const fp = &self.flat_perms[permutation];
+                    for (fp.from_id[0..fp.len], 0..) |fid, idx| {
+                        if (fid == id) break :blk fp.to_id[idx];
+                    }
+                    break :blk id;
+                }
+                break :blk if (self.perms[permutation].get(pool.str_of(id))) |to|
+                    try pool.mk_model(to)
+                else
+                    id;
+            },
             else => self.perm_memo.get((@as(u64, permutation) << 32) | id),
         };
     }
@@ -1995,7 +2221,10 @@ const GeneralWorker = struct {
         if (unchanged) return src;
         return switch (e.tag) {
             .tuple => pool.mk_tuple(values),
-            .set_enum => pool.mk_set(values),
+            .set_enum => if (e.b == 0 and try_sort_model_set(pool, values))
+                pool.mk_set_sorted(.scratch, values)
+            else
+                pool.mk_set(values),
             .record => blk: {
                 try self.perm_keys.resize(self.gpa, e.n);
                 for (self.perm_keys.items, 0..) |*key, k| key.* = pool.kid(src, @intCast(k));
@@ -2023,7 +2252,7 @@ const GeneralWorker = struct {
             same_keys = same_keys and key.* == orig;
         }
         if (same_keys and same_values) return src;
-        if (same_keys) {
+        if (same_keys or try_sort_model_pairs(pool, self.perm_keys.items, self.perm_values.items)) {
             return pool.mk_fcn_sorted(.scratch, self.perm_keys.items, self.perm_values.items);
         }
         return pool.mk_fcn_pairs(self.perm_keys.items, self.perm_values.items);
@@ -2065,7 +2294,7 @@ const GeneralWorker = struct {
         try self.perm_candidate.resize(self.gpa, base.len);
         try self.perm_order.resize(self.gpa, base.len);
         for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
-        if (self.env.view == null) self.canonical_order(base);
+        self.canonical_order(base);
         var best_p: u32 = 0;
         if (seed_perm > 0 and seed_perm - 1 < self.perms.len) {
             if (try self.try_perm_lazy(base, seed_perm - 1)) best_p = seed_perm;
@@ -2082,7 +2311,9 @@ const GeneralWorker = struct {
         assert(id != none);
         if (!value.ValuePool.is_scratch(id)) return id;
         const slot = id & ~value.scratch_bit;
-        if (slot < self.env.pool.curr_entries) return id;
+        if (slot < self.env.pool.curr_entries) {
+            return self.curr_stage_remap.get(slot) orelse none;
+        }
         return self.stage_remap.get(slot) orelse none;
     }
 
@@ -2122,8 +2353,11 @@ const GeneralWorker = struct {
             else
                 self.stage_resolved(src);
             const slot = id & ~value.scratch_bit;
-            assert(slot >= self.env.pool.curr_entries);
-            try self.stage_remap.put(self.gpa, slot, copy);
+            if (slot < self.env.pool.curr_entries) {
+                try self.curr_stage_remap.put(self.gpa, slot, copy);
+            } else {
+                try self.stage_remap.put(self.gpa, slot, copy);
+            }
             _ = self.stage_work.pop();
         }
         return self.stage_resolved(root);
@@ -2190,11 +2424,8 @@ const GeneralWorker = struct {
                 } else {
                     e.deep = true;
                     for (self.stage_kids.items[first..]) |id| {
-                        const kid_deep = if (value.ValuePool.is_scratch(id) and
-                            (id & ~value.scratch_bit) >= pool.curr_entries)
-                            self.kept_arena.entries.items[
-                                (id & ~value.scratch_bit) - pool.curr_entries
-                            ].deep
+                        const kid_deep = if (value.ValuePool.is_scratch(id))
+                            self.kept_arena.entries.items[id & ~value.scratch_bit].deep
                         else
                             pool.get(id).deep;
                         e.deep = e.deep and kid_deep;
@@ -2228,10 +2459,11 @@ const GeneralWorker = struct {
         fp: value.Fp128,
     ) value.Error!ValueId {
         const ar = &self.kept_arena;
-        const base = self.env.pool.curr_entries;
         assert(ar.entries.items.len == ar.fps.items.len);
         assert(ar.entries.items.len == ar.enums.items.len);
-        if (base + ar.entries.items.len >= value.arena_entries_max) {
+        if (ar.entries.items.len >= value.arena_entries_max or
+            ar.ids.items.len + kids.len > std.math.maxInt(u32))
+        {
             self.env.pool.need_serial = true;
             return error.EvalFailed;
         }
@@ -2248,7 +2480,7 @@ const GeneralWorker = struct {
         ar.entries.appendAssumeCapacity(e);
         ar.fps.appendAssumeCapacity(fp);
         ar.enums.appendAssumeCapacity(none);
-        return (base + local_idx) | value.scratch_bit;
+        return local_idx | value.scratch_bit;
     }
 
     fn stage_row(self: *GeneralWorker, r: []const ValueId) value.Error!u32 {
@@ -2594,7 +2826,9 @@ const GeneralWorker = struct {
         while (k < self.acts.items.len) : (k += 1) {
             const t = self.rows.items[k * n .. (k + 1) * n];
             const ai: i32 = @intCast(self.acts.items[k]);
-            if (!try self.process_succ(ck, sid, cur, t, ai, self.por_ords.items[k])) return false;
+            if (!try self.process_succ(ck, null, sid, cur, t, ai, self.por_ords.items[k])) {
+                return false;
+            }
         }
         try self.parents.append(self.gpa, .{
             .sid = sid,
@@ -2609,6 +2843,7 @@ const GeneralWorker = struct {
     fn process_parent(
         self: *GeneralWorker,
         ck: *const Checker,
+        lset: ?*AtomicLevelSet,
         sid: u32,
         deadlock: bool,
     ) value.Error!bool {
@@ -2634,7 +2869,7 @@ const GeneralWorker = struct {
         while (k < self.acts.items.len) : (k += 1) {
             const t = self.rows.items[k * n .. (k + 1) * n];
             const ai: i32 = @intCast(self.acts.items[k]);
-            const ok = try self.process_succ(ck, sid, cur, t, ai, @intCast(k));
+            const ok = try self.process_succ(ck, lset, sid, cur, t, ai, @intCast(k));
             if (!ok) return false;
         }
         try self.parents.append(self.gpa, .{
@@ -2649,6 +2884,7 @@ const GeneralWorker = struct {
     fn process_succ(
         self: *GeneralWorker,
         ck: *const Checker,
+        lset: ?*AtomicLevelSet,
         sid: u32,
         s: []const ValueId,
         t: []const ValueId,
@@ -2683,11 +2919,70 @@ const GeneralWorker = struct {
             };
             old_id = hit orelse no_parent;
         }
+        if (in_model and old_id == no_parent) {
+            if (lset) |ls| {
+                if (ls.active) {
+                    return self.process_succ_level_set(ck, ls, sid, s, t, ai, ordinal, key);
+                }
+            }
+        }
         const unseen = !in_model or old_id == no_parent;
         if (!try self.check_succ_preds(s, t, ai, unseen)) return false;
         if (!in_model) return true;
         if (!ck.record and old_id != no_parent) return true;
         return self.stage_pending_succ(ck, t, ai, ordinal, old_id, key);
+    }
+
+    fn process_succ_level_set(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        ls: *AtomicLevelSet,
+        sid: u32,
+        s: []const ValueId,
+        t: []const ValueId,
+        ai: i32,
+        ordinal: u32,
+        key: Checker.StateKey,
+    ) value.Error!bool {
+        assert(ls.active and s.len == self.n and t.len == self.n);
+        assert(!ck.has_symmetry() and self.env.view == null);
+        const lh = ls.lookup(key.fp, sid);
+        if (lh.hit) {
+            if (!try self.check_succ_preds(s, t, ai, false)) return false;
+            if (!lh.need_stage) {
+                if (!ck.record) return true;
+                try self.succs.append(self.gpa, .{
+                    .ordinal = ordinal,
+                    .ai = ai,
+                    .old_id = no_parent,
+                    .fp = key.fp,
+                    .acc = key.acc,
+                    .best_perm = key.best_perm,
+                    .row_start = invalid,
+                    .view_val = none,
+                    .canon_start = 0,
+                });
+                return true;
+            }
+            return self.stage_pending_succ(ck, t, ai, ordinal, no_parent, key);
+        }
+        if (!try self.check_succ_preds(s, t, ai, true)) return false;
+        if (!ls.insert_ok(key.fp, sid)) {
+            if (!ck.record) return true;
+            try self.succs.append(self.gpa, .{
+                .ordinal = ordinal,
+                .ai = ai,
+                .old_id = no_parent,
+                .fp = key.fp,
+                .acc = key.acc,
+                .best_perm = key.best_perm,
+                .row_start = invalid,
+                .view_val = none,
+                .canon_start = 0,
+            });
+            return true;
+        }
+        return self.stage_pending_succ(ck, t, ai, ordinal, no_parent, key);
     }
 
     fn check_succ_preds(
@@ -2788,6 +3083,7 @@ const GeneralWorkerPool = struct {
     num_chunks: u32 = 0,
     deadlock: bool = false,
     chunks: std.ArrayList(ChunkMeta) = .empty,
+    level_set: AtomicLevelSet = .{},
     next_chunk: std.atomic.Value(u32) = .init(0),
     min_fail_parent: std.atomic.Value(u32) = .init(no_parent),
     need_serial_flag: std.atomic.Value(bool) = .init(false),
@@ -2808,8 +3104,8 @@ const GeneralWorkerPool = struct {
         pool.* = .{
             .gpa = gpa,
             .workers = workers,
-            .start = SpinBarrier.init(count),
-            .done = SpinBarrier.init(count),
+            .start = SpinBarrier.init(count, ck.env.ctx.io),
+            .done = SpinBarrier.init(count, ck.env.ctx.io),
         };
         errdefer pool.deinit();
         for (pool.workers) |*w| try w.init_in_place(gpa, ck);
@@ -2822,6 +3118,7 @@ const GeneralWorkerPool = struct {
         self.stop_threads();
         for (self.workers) |*w| w.deinit();
         const gpa = self.gpa;
+        self.level_set.deinit(gpa);
         self.chunks.deinit(gpa);
         gpa.free(self.workers);
         gpa.destroy(self);
@@ -2889,7 +3186,7 @@ const GeneralWorkerPool = struct {
             var sid = p_start;
             while (sid < p_end) : (sid += 1) {
                 if (sid >= self.min_fail_parent.load(.acquire)) break;
-                const ok = w.process_parent(ck, sid, self.deadlock) catch {
+                const ok = w.process_parent(ck, &self.level_set, sid, self.deadlock) catch {
                     self.oom_flag.store(true, .release);
                     return;
                 };
@@ -2944,6 +3241,7 @@ const Checker = struct {
     edge_act: std.ArrayList(i32),
     edge_raw_rows: std.ArrayList(ValueId) = .empty,
     perms: std.ArrayList(PermMap),
+    flat_perms: std.ArrayList(FlatPerm) = .empty,
     state_perm: std.ArrayList(u32) = .empty,
     direct_sym: DirectSym = .{},
     rows: std.ArrayList(ValueId),
@@ -3046,6 +3344,7 @@ const Checker = struct {
         self.acts.deinit(self.env.gpa);
         for (self.perms.items) |*m| m.deinit(gpa);
         self.perms.deinit(gpa);
+        self.flat_perms.deinit(gpa);
         self.fps.deinit(gpa);
     }
 
@@ -3470,6 +3769,29 @@ const Checker = struct {
             }
         }
         assert(self.perms.items.len <= sym_group_max);
+        try self.build_flat_perms();
+    }
+
+    fn build_flat_perms(self: *Checker) value.Error!void {
+        assert(self.perms.items.len <= sym_group_max);
+        assert(self.flat_perms.items.len == 0);
+        if (self.perms.items.len == 0) return;
+        for (self.perms.items) |*m| {
+            if (m.count() > max_flat_sym) return;
+        }
+        try self.flat_perms.ensureTotalCapacity(self.gpa, self.perms.items.len);
+        for (self.perms.items) |*m| {
+            var fp: FlatPerm = .{};
+            var it = m.iterator();
+            while (it.next()) |e| {
+                const fv = try self.env.pool.mk_model(e.key_ptr.*);
+                const tv = try self.env.pool.mk_model(e.value_ptr.*);
+                fp.from_id[fp.len] = fv;
+                fp.to_id[fp.len] = tv;
+                fp.len += 1;
+            }
+            self.flat_perms.appendAssumeCapacity(fp);
+        }
     }
 
     /// Reuse symmetry images of shared subvalues across an expansion.
@@ -3499,12 +3821,26 @@ const Checker = struct {
         assert(id != none);
         assert(permutation < self.perms.items.len);
         const pool = &self.env.pool;
-        return switch (pool.tag(id)) {
+        const e = pool.get(id);
+        return switch (e.tag) {
             .bool_v, .int_v, .str_v, .interval => id,
-            .model_v => if (self.perms.items[permutation].get(pool.str_of(id))) |to|
-                try pool.mk_model(to)
+            .tuple, .record, .fcn, .set_enum => if (e.n == 0)
+                id
             else
-                id,
+                self.perm_memo.get((@as(u64, permutation) << 32) | id),
+            .model_v => blk: {
+                if (self.flat_perms.items.len > 0 and !value.ValuePool.is_scratch(id)) {
+                    const fp = &self.flat_perms.items[permutation];
+                    for (fp.from_id[0..fp.len], 0..) |fid, idx| {
+                        if (fid == id) break :blk fp.to_id[idx];
+                    }
+                    break :blk id;
+                }
+                break :blk if (self.perms.items[permutation].get(pool.str_of(id))) |to|
+                    try pool.mk_model(to)
+                else
+                    id;
+            },
             else => self.perm_memo.get((@as(u64, permutation) << 32) | id),
         };
     }
@@ -3553,7 +3889,10 @@ const Checker = struct {
         if (unchanged) return src;
         return switch (e.tag) {
             .tuple => pool.mk_tuple(values),
-            .set_enum => pool.mk_set(values),
+            .set_enum => if (e.b == 0 and try_sort_model_set(pool, values))
+                pool.mk_set_sorted(.scratch, values)
+            else
+                pool.mk_set(values),
             .record => blk: {
                 try self.perm_keys.resize(self.gpa, e.n);
                 for (self.perm_keys.items, 0..) |*key, k| key.* = pool.kid(src, @intCast(k));
@@ -3581,7 +3920,7 @@ const Checker = struct {
             same_keys = same_keys and key.* == orig;
         }
         if (same_keys and same_values) return src;
-        if (same_keys) {
+        if (same_keys or try_sort_model_pairs(pool, self.perm_keys.items, self.perm_values.items)) {
             return pool.mk_fcn_sorted(.scratch, self.perm_keys.items, self.perm_values.items);
         }
         return pool.mk_fcn_pairs(self.perm_keys.items, self.perm_values.items);
@@ -3632,7 +3971,7 @@ const Checker = struct {
         try self.perm_candidate.resize(self.gpa, base.len);
         try self.perm_order.resize(self.gpa, base.len);
         for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
-        if (self.env.view == null) self.canonical_order(base);
+        self.canonical_order(base);
         var best_p: u32 = 0;
         if (seed_perm > 0 and seed_perm - 1 < self.perms.items.len) {
             if (try self.try_perm_lazy(base, seed_perm - 1)) best_p = seed_perm;
@@ -3648,7 +3987,7 @@ const Checker = struct {
     fn canonical_order(self: *Checker, base: []const ValueId) void {
         const order = self.perm_order.items;
         assert(order.len == base.len);
-        assert(self.env.view == null);
+        assert(self.metadata_valid());
         var i: usize = 1;
         while (i < order.len) : (i += 1) {
             const slot = order[i];
@@ -4145,9 +4484,12 @@ const Checker = struct {
             try w.env.sync_worker(self.env, curr_arena);
         }
         const level_len = level_end - self.head;
-        const target_chunks = wcount * 8;
+        const use_lset = self.env.view == null and !self.has_symmetry() and
+            !self.exact_keys_active() and !self.por_plan.active();
+        try pool.level_set.prepare(self.gpa, level_len, use_lset);
+        const target_chunks = wcount * 4;
         const per_chunk = (level_len + target_chunks - 1) / target_chunks;
-        const chunk_size: u32 = @intCast(@max(4, @min(64, per_chunk)));
+        const chunk_size: u32 = @intCast(@max(8, @min(128, per_chunk)));
         const num_chunks: u32 = (level_len + chunk_size - 1) / chunk_size;
         try pool.chunks.resize(self.gpa, num_chunks);
         @memset(pool.chunks.items, .{});
@@ -4182,9 +4524,20 @@ const Checker = struct {
         assert(level_end > self.head);
         assert(pool.num_chunks == pool.chunks.items.len);
         const fail_sid = pool.min_fail_parent.load(.acquire);
-        {
+        if (self.frontier) |*front| {
+            var entry_bases: [max_general_workers]u32 = @splat(0);
+            defer {
+                for (pool.workers) |*w| w.reset_level();
+                self.env.pool.pro_map.clear();
+                front.temp_remap.clear();
+            }
+            try self.bulk_merge_worker_arenas(front, pool, &entry_bases);
+            try self.commit_chunks(pool, fail_sid, lvl, &entry_bases);
+        } else {
             for (pool.workers) |*w| {
                 std.mem.swap(ValueArena, &w.env.pool.arenas[1], &w.kept_arena);
+                w.env.pool.shared_curr = null;
+                w.env.pool.curr_entries = 0;
             }
             defer {
                 for (pool.workers) |*w| {
@@ -4192,9 +4545,8 @@ const Checker = struct {
                     w.reset_level();
                 }
                 self.env.pool.pro_map.clear();
-                if (self.frontier) |*front| front.temp_remap.clear();
             }
-            try self.commit_chunks(pool, fail_sid, lvl);
+            try self.commit_chunks(pool, fail_sid, lvl, null);
         }
         if (fail_sid != no_parent) {
             assert(self.head == fail_sid);
@@ -4222,22 +4574,89 @@ const Checker = struct {
         return null;
     }
 
+    fn bulk_merge_worker_arenas(
+        self: *Checker,
+        front: *Frontier,
+        pool: *GeneralWorkerPool,
+        entry_bases: *[max_general_workers]u32,
+    ) BfsError!void {
+        assert(!self.exact_keys_active() and !self.record);
+        assert(pool.workers.len <= max_general_workers);
+        const next = &front.next_level_arena;
+        var total_entries: usize = next.entries.items.len;
+        var total_ids: usize = next.ids.items.len;
+        for (pool.workers) |*w| {
+            total_entries += w.kept_arena.entries.items.len;
+            total_ids += w.kept_arena.ids.items.len;
+        }
+        if (total_entries >= value.arena_entries_max or total_ids > std.math.maxInt(u32)) {
+            return error.OutOfMemory;
+        }
+        const alloc = self.env.gpa;
+        try next.entries.ensureTotalCapacity(alloc, total_entries);
+        try next.fps.ensureTotalCapacity(alloc, total_entries);
+        try next.enums.ensureTotalCapacity(alloc, total_entries);
+        try next.ids.ensureTotalCapacity(alloc, total_ids);
+        for (pool.workers, 0..) |*w, wi| {
+            const eb: u32 = @intCast(next.entries.items.len);
+            const kb: u32 = @intCast(next.ids.items.len);
+            entry_bases[wi] = eb;
+            const src = &w.kept_arena;
+            if (src.entries.items.len == 0) continue;
+            next.entries.appendSliceAssumeCapacity(src.entries.items);
+            next.fps.appendSliceAssumeCapacity(src.fps.items);
+            next.enums.appendSliceAssumeCapacity(src.enums.items);
+            next.ids.appendSliceAssumeCapacity(src.ids.items);
+            if (eb != 0 or kb != 0) rebase_merged_entries(next, eb, kb);
+        }
+    }
+
+    fn rebase_merged_entries(next: *ValueArena, eb: u32, kb: u32) void {
+        assert(eb <= next.entries.items.len);
+        assert(kb <= next.ids.items.len);
+        for (next.entries.items[eb..]) |*e| {
+            if (value.ValuePool.has_kids(e.tag)) {
+                e.a += kb;
+                if (eb != 0) {
+                    const kcount = StoredValue.kid_count(e.*);
+                    const first = if (e.tag == .record or e.tag == .rec_set) e.n else 0;
+                    for (next.ids.items[e.a + first .. e.a + kcount]) |*kid| {
+                        if (value.ValuePool.is_scratch(kid.*)) kid.* += eb;
+                    }
+                }
+            } else if (eb != 0) {
+                switch (e.tag) {
+                    .subset, .seq_set, .k_subset => {
+                        if (value.ValuePool.is_scratch(e.a)) e.a += eb;
+                    },
+                    .fcn_set, .cup, .cap, .diff => {
+                        if (value.ValuePool.is_scratch(e.a)) e.a += eb;
+                        if (value.ValuePool.is_scratch(e.b)) e.b += eb;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
     fn commit_chunks(
         self: *Checker,
         pool: *GeneralWorkerPool,
         fail_sid: u32,
         lvl: u32,
+        bulk_bases: ?*const [max_general_workers]u32,
     ) BfsError!void {
         assert(pool.num_chunks == pool.chunks.items.len);
+        assert((bulk_bases != null) == (self.frontier != null));
         var last_worker: u16 = std.math.maxInt(u16);
         for (pool.chunks.items) |cm| {
             if (cm.parent_count == 0) continue;
-            if (cm.worker_id != last_worker) {
-                if (self.frontier) |*front| front.temp_remap.clear();
+            if (bulk_bases == null and cm.worker_id != last_worker) {
                 self.env.pool.pro_map.clear();
                 last_worker = cm.worker_id;
             }
             const w = &pool.workers[cm.worker_id];
+            const bulk_base: ?u32 = if (bulk_bases) |bb| bb[cm.worker_id] else null;
             const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
             for (ps_slice) |pp| {
                 if (pp.sid >= fail_sid) return;
@@ -4247,7 +4666,7 @@ const Checker = struct {
                 if (pp.por_ample) self.por_ample_commits += 1;
                 var fresh: u32 = 0;
                 const ss = w.succs.items[pp.succ_start..][0..pp.succ_len];
-                for (ss) |ps| try self.commit_one_succ(w, pp.sid, ps, lvl, &fresh);
+                for (ss) |ps| try self.commit_one_succ(w, pp.sid, ps, lvl, bulk_base, &fresh);
                 try self.record_outdegree(fresh);
             }
         }
@@ -4259,12 +4678,19 @@ const Checker = struct {
         sid: u32,
         ps: PendingSucc,
         lvl: u32,
+        bulk_base: ?u32,
         fresh: *u32,
     ) BfsError!void {
         assert(sid < self.head);
         assert(lvl >= 1);
         if (ps.old_id != no_parent) {
             if (self.record) try self.add_edge_from_worker(sid, ps.old_id, ps.ai, w, ps.row_start);
+            return;
+        }
+        if (ps.row_start == invalid) {
+            assert(self.record and !self.has_symmetry() and !self.exact_keys_active());
+            const eid = self.fps.get(ps.fp).?;
+            try self.add_edge_from_worker(sid, eid, ps.ai, w, 0);
             return;
         }
         const cand = w.staged_rows.items[ps.row_start..][0..self.n];
@@ -4276,7 +4702,7 @@ const Checker = struct {
         if (existing) |eid| {
             id = eid;
         } else {
-            id = try self.store_state_from_worker(w, cand, sid, lvl + 1, ps);
+            id = try self.store_state_from_worker(w, cand, sid, lvl + 1, ps, bulk_base);
             if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, ps.fp, id);
             fresh.* += 1;
         }
@@ -4318,6 +4744,7 @@ const Checker = struct {
         parent: u32,
         lvl: u32,
         ps: PendingSucc,
+        bulk_base: ?u32,
     ) BfsError!u32 {
         const id = self.count();
         assert(cand.len == self.n);
@@ -4327,13 +4754,16 @@ const Checker = struct {
         if (self.perms.items.len > 0) try self.state_perm.ensureUnusedCapacity(self.gpa, 1);
         if (self.exact_keys_active()) try self.store_exact_key_from_worker(w, ps);
         if (self.frontier) |*front| {
+            const eb = bulk_base.?;
             try self.step.ensureUnusedCapacity(self.gpa, 1);
             if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
             if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
-            front.store_row(w.env, self.env.gpa, self.gpa, cand) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => unreachable,
-            };
+            try front.next_rows.ensureUnusedCapacity(self.gpa, cand.len);
+            for (cand) |vid| {
+                front.next_rows.appendAssumeCapacity(
+                    if (value.ValuePool.is_scratch(vid)) vid + eb else vid,
+                );
+            }
             if (save_acc) front.next_accs.appendAssumeCapacity(ps.acc);
             self.step.appendAssumeCapacity(ps.ordinal);
             if (self.por_plan.active()) self.step_act.appendAssumeCapacity(@intCast(ps.ai));
@@ -6880,12 +7310,24 @@ test "ordered parallel BFS matches w=1 with graph, exact_keys, force_zero_fp, SY
 
 fn sym_order_weight(p: *const value.ValuePool, v: ValueId) u64 {
     assert(v != none);
-    const t = p.tag(v);
-    assert(t != .undef);
-    return switch (t) {
+    const e = p.get(v);
+    assert(e.tag != .undef);
+    return switch (e.tag) {
         .bool_v, .int_v, .str_v, .model_v => 0,
-        .tuple, .record, .fcn, .lazy_fcn => 1,
-        else => if (value.ValuePool.is_set_tag(t)) 2 else 3,
+        .tuple, .record, .fcn => blk: {
+            if (e.n == 0) break :blk 0;
+            const start: u32 = if (e.tag == .tuple) 0 else e.n;
+            const vals = p.kids_slice(v)[start .. start + e.n];
+            for (vals) |kv| {
+                const kt = p.tag(kv);
+                if (kt != .bool_v and kt != .int_v and kt != .str_v and kt != .model_v) {
+                    break :blk 2;
+                }
+            }
+            break :blk 1;
+        },
+        .lazy_fcn => 2,
+        else => if (value.ValuePool.is_set_tag(e.tag)) 3 else 4,
     };
 }
 
@@ -6960,4 +7402,95 @@ test "symmetry canonical_order is invariant across set representations" {
         try testing.expectEqual(types.CheckStatus.ok, r1.status);
         try testing.expectEqual(@as(u64, 1), r1.distinct);
     }
+}
+
+test "parallel bulk arena merge, AtomicLevelSet, and compiled box_act match w=1" {
+    const src =
+        \\---- MODULE BulkMergeBoxAct ----
+        \\EXTENDS Naturals, Sequences
+        \\P == {"a", "b"}
+        \\SortedPairs == {s \in (1..3) \X (1..3) : s[1] <= s[2]}
+        \\VARIABLES f, log
+        \\Init == f = [p \in P |-> [x |-> 0, y |-> 0]] /\ log \in SortedPairs
+        \\Step(p) ==
+        \\  /\ f[p].x < 2
+        \\  /\ f' = [f EXCEPT ![p] = [@ EXCEPT !.x = @ + 1, !.y = @ + log[1]]]
+        \\  /\ log' = IF log[1] < log[2] THEN <<log[1] + 1, log[2]>> ELSE log
+        \\Next == (\E p \in P : Step(p)) \/ UNCHANGED <<f, log>>
+        \\Inv == \A p \in P : f[p].x <= 2 /\ f[p].y <= 6
+        \\StepProp == [][Next]_<<f, log>>
+        \\====
+    ;
+    const cfg =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT Inv
+        \\PROPERTY StepProp
+        \\CHECK_DEADLOCK FALSE
+        \\
+    ;
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, src, cfg);
+    try testing.expectEqual(@as(usize, 1), m.env.compiled.implied_actions.len);
+    try testing.expect(m.env.compiled.implied_actions[0].entry != general_ir.invalid_pc);
+    var r1 = try m.check(.{ .workers = 1 });
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    var ck = try Checker.init(testing.allocator, &m.env, .{ .workers = 4 }, false, false, null);
+    defer ck.deinit();
+    ck.parallel_min_frontier = 2;
+    var r4 = try ck.result(try ck.run());
+    defer r4.deinit(testing.allocator);
+    try expect_results_exact(&r1, &r4);
+}
+
+test "VIEW + SYMMETRY with multi-tier sym_order_weight matches w=1 and w=4" {
+    const src =
+        \\---- MODULE ViewSymWeight ----
+        \\EXTENDS TLC, Naturals
+        \\CONSTANTS S, s1, s2, s3
+        \\VARIABLES msgs, term, leader, ctr
+        \\Sym == Permutations(S)
+        \\View == <<msgs, term, leader>>
+        \\Init ==
+        \\  /\ msgs = {}
+        \\  /\ term = [s \in S |-> 0]
+        \\  /\ leader = s1
+        \\  /\ ctr = 0
+        \\Next ==
+        \\  \/ \E a, b \in S :
+        \\       /\ ctr < 2
+        \\       /\ msgs' = msgs \cup {[src |-> a, dst |-> b]}
+        \\       /\ term' = [term EXCEPT ![a] = (@ + 1) % 2]
+        \\       /\ leader' = b
+        \\       /\ ctr' = ctr + 1
+        \\====
+    ;
+    const cfg =
+        \\CONSTANTS S = {s1, s2, s3}
+        \\          s1 = s1
+        \\          s2 = s2
+        \\          s3 = s3
+        \\INIT Init
+        \\NEXT Next
+        \\SYMMETRY Sym
+        \\VIEW View
+        \\CHECK_DEADLOCK FALSE
+        \\
+    ;
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, src, cfg);
+    var r1 = try m.check(.{ .workers = 1 });
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    var ck = try Checker.init(testing.allocator, &m.env, .{ .workers = 4 }, false, false, null);
+    defer ck.deinit();
+    ck.parallel_min_frontier = 2;
+    var r4 = try ck.result(try ck.run());
+    defer r4.deinit(testing.allocator);
+    try expect_results_exact(&r1, &r4);
 }

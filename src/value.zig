@@ -1503,9 +1503,10 @@ pub const ValuePool = struct {
     fn mk_named(self: *ValuePool, cache: *std.ArrayList(ValueId), t: Tag, s: StrId) Error!ValueId {
         assert(s != intern.invalid_id);
         assert(t == .str_v or t == .model_v);
+        const mt: u32 = if (t == .model_v) (self.model_type(s) orelse 0) else 0;
         if (self.shared_perm != null) {
             if (s < cache.items.len and cache.items[s] != none) return cache.items[s];
-            const e: Entry = .{ .tag = t, .a = s, .deep = true, .prep = true };
+            const e: Entry = .{ .tag = t, .a = s, .b = mt, .deep = true, .prep = true };
             return self.alloc(.scratch, e, &.{});
         }
         if (cache.items.len <= s) {
@@ -1514,7 +1515,7 @@ pub const ValuePool = struct {
             @memset(cache.items[old..], none);
         }
         if (cache.items[s] == none) {
-            const e: Entry = .{ .tag = t, .a = s, .deep = true, .prep = true };
+            const e: Entry = .{ .tag = t, .a = s, .b = mt, .deep = true, .prep = true };
             cache.items[s] = try self.alloc(.perm, e, &.{});
         }
         return cache.items[s];
@@ -2439,11 +2440,28 @@ pub const ValuePool = struct {
     ) Error!?u32 {
         assert(start <= kid_slots(self.get(owner)));
         assert(start + count <= kid_slots(self.get(owner)));
+        const kids = self.kids_slice(owner)[start..][0..count];
+        if (count <= 8) {
+            for (kids, 0..) |kv, idx| {
+                if (kv == v) return @intCast(idx);
+            }
+        }
+        const ev = self.get(v);
         var lo: u32 = 0;
         var hi: u32 = count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const c = try self.core_cmp(self.kid(owner, start + mid), v);
+            const kv = kids[mid];
+            if (kv == v) return mid;
+            const ek = self.get(kv);
+            const c: std.math.Order = if (ek.tag == ev.tag and
+                (ek.tag == .int_v or ek.tag == .bool_v))
+                std.math.order(ek.i, ev.i)
+            else if (ek.tag == ev.tag and
+                (ek.tag == .str_v or (ek.tag == .model_v and ek.b == ev.b)))
+                std.math.order(ek.a, ev.a)
+            else
+                try self.core_cmp(kv, v);
             switch (c) {
                 .eq => return mid,
                 .lt => lo = mid + 1,
@@ -3489,11 +3507,29 @@ pub const ValuePool = struct {
         return true;
     }
 
-    /// Stable bottom-up merge sort. With `keys`, `items` are indices into `keys`.
+    /// Stable bottom-up merge sort (with insertion sort for tiny slices).
+    /// With `keys`, `items` are indices into `keys`.
     fn merge_sort(self: *ValuePool, items: []u32, keys: ?[]const u32) Error!void {
         assert(items.len <= std.math.maxInt(u32));
         const n = items.len;
         if (n < 2) return;
+        if (n <= 12) {
+            var i: usize = 1;
+            while (i < n) : (i += 1) {
+                const cur = items[i];
+                const kc = if (keys) |ks| ks[cur] else cur;
+                var j = i;
+                while (j > 0) {
+                    const prev = items[j - 1];
+                    const kp = if (keys) |ks| ks[prev] else prev;
+                    if (try self.core_cmp(kc, kp) != .lt) break;
+                    items[j] = prev;
+                    j -= 1;
+                }
+                items[j] = cur;
+            }
+            return;
+        }
         try self.sort_tmp.resize(self.gpa, n);
         var width: usize = 1;
         while (width < n) : (width *= 2) {
@@ -3596,8 +3632,11 @@ pub const ValuePool = struct {
                 .int_v, .bool_v => return std.math.order(ea.i, eb.i),
                 .str_v => return std.math.order(ea.a, eb.a),
                 .model_v => {
-                    try self.check_model_compat(ea.a, eb.a);
+                    if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
                     return std.math.order(ea.a, eb.a);
+                },
+                .record => if (ea.n == eb.n) {
+                    if (try self.try_cmp_record_inline(a0, b0, ea.n)) |ord| return ord;
                 },
                 else => {},
             }
@@ -3638,6 +3677,71 @@ pub const ValuePool = struct {
         }
     }
 
+    inline fn try_cmp_scalar(self: *const ValuePool, a: ValueId, b: ValueId) ?std.math.Order {
+        assert(a != none and b != none);
+        if (a == b) return .eq;
+        const ea = self.get(a);
+        const eb = self.get(b);
+        if (ea.tag != eb.tag) return null;
+        return switch (ea.tag) {
+            .int_v, .bool_v => std.math.order(ea.i, eb.i),
+            .str_v => std.math.order(ea.a, eb.a),
+            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
+            else => null,
+        };
+    }
+
+    fn try_cmp_record_inline(
+        self: *const ValuePool,
+        a: ValueId,
+        b: ValueId,
+        n: u32,
+    ) Error!?std.math.Order {
+        assert(a != none and b != none);
+        const ak = self.kids_slice(a);
+        const bk = self.kids_slice(b);
+        assert(ak.len == n * 2 and bk.len == n * 2);
+        for (ak[0..n], bk[0..n]) |ka, kb| {
+            const o = std.math.order(ka, kb);
+            if (o != .eq) return o;
+        }
+        for (ak[n..], bk[n..]) |va, vb| {
+            const o = self.try_cmp_scalar(va, vb) orelse return null;
+            if (o != .eq) return o;
+        }
+        return .eq;
+    }
+
+    fn cmp_slice_fast(
+        self: *ValuePool,
+        a: ValueId,
+        a_off: u32,
+        b: ValueId,
+        b_off: u32,
+        count: u32,
+    ) Error!std.math.Order {
+        assert(a != none and b != none);
+        const ak = self.kids_slice(a)[a_off..][0..count];
+        const bk = self.kids_slice(b)[b_off..][0..count];
+        for (ak, bk, 0..) |va, vb, k| {
+            if (self.try_cmp_scalar(va, vb)) |o| {
+                if (o != .eq) return o;
+                continue;
+            }
+            const rem: u32 = count - @as(u32, @intCast(k));
+            try self.push_pairs_rev(
+                &self.cmp_stack,
+                a,
+                a_off + @as(u32, @intCast(k)),
+                b,
+                b_off + @as(u32, @intCast(k)),
+                rem,
+            );
+            return .eq;
+        }
+        return .eq;
+    }
+
     fn cmp_step(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
         assert(a != none);
         assert(b != none);
@@ -3648,18 +3752,18 @@ pub const ValuePool = struct {
                 .int_v, .bool_v => return std.math.order(ea.i, eb.i),
                 .str_v => return std.math.order(ea.a, eb.a),
                 .model_v => {
-                    try self.check_model_compat(ea.a, eb.a);
+                    if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
                     return std.math.order(ea.a, eb.a);
                 },
                 else => {},
             }
         }
         if (ea.tag == .model_v) {
-            if (self.model_type(ea.a) != null) return self.cmp_fail(a, b);
+            if (ea.b != 0) return self.cmp_fail(a, b);
             return .lt;
         }
         if (eb.tag == .model_v) {
-            if (self.model_type(eb.a) != null) return self.cmp_fail(a, b);
+            if (eb.b != 0) return self.cmp_fail(a, b);
             return .gt;
         }
         if (is_scalar(ea.tag) or is_scalar(eb.tag)) return self.cmp_fail(a, b);
@@ -3765,23 +3869,26 @@ pub const ValuePool = struct {
         assert(b != none);
         const ea = self.get(a);
         const eb = self.get(b);
+        if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
         if (ea.tag == .tuple and eb.tag == .tuple) {
-            if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
-            try self.push_pairs_rev(&self.cmp_stack, a, 0, b, 0, ea.n);
-            return .eq;
+            return self.cmp_slice_fast(a, 0, b, 0, ea.n);
         }
         if (ea.tag == .record and eb.tag == .record) {
-            if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
             const an = self.kids_slice(a)[0..ea.n];
             const bn = self.kids_slice(b)[0..eb.n];
             for (an, bn) |ka, kb| {
                 const o = std.math.order(ka, kb);
                 if (o != .eq) return o;
             }
-            try self.push_pairs_rev(&self.cmp_stack, a, ea.n, b, eb.n, ea.n);
-            return .eq;
+            return self.cmp_slice_fast(a, ea.n, b, eb.n, ea.n);
         }
-        if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
+        if (ea.tag == .fcn and eb.tag == .fcn) {
+            const ad = self.kids_slice(a)[0..ea.n];
+            const bd = self.kids_slice(b)[0..eb.n];
+            if (std.mem.eql(u32, ad, bd)) {
+                return self.cmp_slice_fast(a, ea.n, b, eb.n, ea.n);
+            }
+        }
         var k: u32 = ea.n;
         while (k > 0) {
             k -= 1;
@@ -3811,7 +3918,7 @@ pub const ValuePool = struct {
                 .int_v, .bool_v => return ea.i == eb.i,
                 .str_v => return ea.a == eb.a,
                 .model_v => {
-                    try self.check_model_compat(ea.a, eb.a);
+                    if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
                     return ea.a == eb.a;
                 },
                 else => {},
@@ -3841,6 +3948,19 @@ pub const ValuePool = struct {
         assert(a0 != none);
         assert(b0 != none);
         if (a0 == b0) return true;
+        const ea = self.get(a0);
+        const eb = self.get(b0);
+        if (ea.tag == eb.tag) {
+            switch (ea.tag) {
+                .int_v, .bool_v => return ea.i == eb.i,
+                .str_v => return ea.a == eb.a,
+                .model_v => {
+                    if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
+                    return ea.a == eb.a;
+                },
+                else => {},
+            }
+        }
         const base = self.eq_stack.items.len;
         defer truncate_list(&self.eq_stack, base);
         try self.eq_stack.ensureUnusedCapacity(self.gpa, 2);
@@ -3857,6 +3977,36 @@ pub const ValuePool = struct {
         return true;
     }
 
+    fn eq_slice_fast(
+        self: *ValuePool,
+        a: ValueId,
+        a_off: u32,
+        b: ValueId,
+        b_off: u32,
+        count: u32,
+    ) Error!bool {
+        assert(a != none and b != none);
+        const ak = self.kids_slice(a)[a_off..][0..count];
+        const bk = self.kids_slice(b)[b_off..][0..count];
+        for (ak, bk, 0..) |va, vb, k| {
+            if (self.try_cmp_scalar(va, vb)) |o| {
+                if (o != .eq) return false;
+                continue;
+            }
+            const rem: u32 = count - @as(u32, @intCast(k));
+            try self.push_pairs_rev(
+                &self.eq_stack,
+                a,
+                a_off + @as(u32, @intCast(k)),
+                b,
+                b_off + @as(u32, @intCast(k)),
+                rem,
+            );
+            return true;
+        }
+        return true;
+    }
+
     fn eq_step(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
         assert(a != none);
         assert(b != none);
@@ -3867,18 +4017,18 @@ pub const ValuePool = struct {
                 .int_v, .bool_v => return ea.i == eb.i,
                 .str_v => return ea.a == eb.a,
                 .model_v => {
-                    try self.check_model_compat(ea.a, eb.a);
+                    if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
                     return ea.a == eb.a;
                 },
                 else => {},
             }
         }
         if (ea.tag == .model_v) {
-            if (self.model_type(ea.a) != null) return self.eq_fail(a, b);
+            if (ea.b != 0) return self.eq_fail(a, b);
             return false;
         }
         if (eb.tag == .model_v) {
-            if (self.model_type(eb.a) != null) return self.eq_fail(a, b);
+            if (eb.b != 0) return self.eq_fail(a, b);
             return false;
         }
         if (is_scalar(ea.tag) or is_scalar(eb.tag)) return self.eq_fail(a, b);
@@ -3891,15 +4041,17 @@ pub const ValuePool = struct {
             if (both_lazy and ea.b == eb.b and ea.n == 0 and eb.n == 0) return true;
             return self.eq_fail(a, b);
         }
-        if (ea.tag != eb.tag) return false;
-        if (ea.n != eb.n) return false;
+        if (ea.tag != eb.tag or ea.n != eb.n) return false;
         if (ea.tag == .record) {
             const an = self.kids_slice(a)[0..ea.n];
             const bn = self.kids_slice(b)[0..eb.n];
             if (!std.mem.eql(u32, an, bn)) return false;
-            try self.push_pairs_rev(&self.eq_stack, a, ea.n, b, eb.n, ea.n);
-            return true;
+            return self.eq_slice_fast(a, ea.n, b, eb.n, ea.n);
         }
+        if (ea.tag == .tuple) return self.eq_slice_fast(a, 0, b, 0, ea.n);
+        const ad = self.kids_slice(a)[0..ea.n];
+        const bd = self.kids_slice(b)[0..eb.n];
+        if (std.mem.eql(u32, ad, bd)) return self.eq_slice_fast(a, ea.n, b, eb.n, ea.n);
         try self.push_pairs_rev(&self.eq_stack, a, 0, b, 0, kid_slots(ea));
         return true;
     }
@@ -4202,13 +4354,57 @@ pub const ValuePool = struct {
         const ev = self.get(v);
         const hi = self.interval_hi(s);
         if (ev.tag == .int_v) return ev.i >= e.i and ev.i <= hi;
-        if (hi < e.i or (ev.tag == .model_v and self.model_type(ev.a) == null)) return false;
+        if (hi < e.i or (ev.tag == .model_v and ev.b == 0)) return false;
         self.msg_reset();
         try self.msg_text("Attempted to check if the value:\n");
         try self.msg_val(v);
         try self.msg_text("\nis in the integer interval ");
         try self.msg_val(s);
         return error.EvalFailed;
+    }
+
+    fn mem_check_slice_simple(self: *const ValuePool, s: ValueId, vals: []const ValueId) ?bool {
+        assert(s != none);
+        assert(self.consistent());
+        const es = self.get(s);
+        switch (es.tag) {
+            .interval => {
+                const lo = es.i;
+                const hi = self.interval_hi(s);
+                for (vals) |v| {
+                    const ev = self.get(v);
+                    if (ev.tag != .int_v) return null;
+                    if (ev.i < lo or ev.i > hi) return false;
+                }
+                return true;
+            },
+            .inf_nat => {
+                for (vals) |v| {
+                    const ev = self.get(v);
+                    if (ev.tag != .int_v) return null;
+                    if (ev.i < 0) return false;
+                }
+                return true;
+            },
+            .inf_int => {
+                for (vals) |v| {
+                    if (self.get(v).tag != .int_v) return null;
+                }
+                return true;
+            },
+            .set_enum => if (es.b == 0 and es.n == 2) {
+                if (self.get(self.kid(s, 0)).tag == .bool_v and
+                    self.get(self.kid(s, 1)).tag == .bool_v)
+                {
+                    for (vals) |v| {
+                        if (self.get(v).tag != .bool_v) return null;
+                    }
+                    return true;
+                }
+            },
+            else => {},
+        }
+        return null;
     }
 
     fn mem_subset(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
@@ -4234,6 +4430,7 @@ pub const ValuePool = struct {
         const c = try self.enum_for_core(v);
         const n = self.get(c).n;
         if (e.tag == .k_subset and n != e.b) return false;
+        if (self.mem_check_slice_simple(e.a, self.kids_slice(c)[0..n])) |res| return res;
         var k: u32 = n;
         while (k > 0) {
             k -= 1;
@@ -4257,10 +4454,15 @@ pub const ValuePool = struct {
             return error.EvalFailed;
         }
         if (!try self.same_domain(v, e.a)) return false;
+        const vals = if (ev.tag == .tuple)
+            self.kids_slice(v)[0..ev.n]
+        else
+            self.kids_slice(v)[ev.n .. ev.n * 2];
+        if (self.mem_check_slice_simple(e.b, vals)) |res| return res;
         var k: u32 = ev.n;
         while (k > 0) {
             k -= 1;
-            try self.mem_push(.goal, e.b, self.fcn_val_at(v, k), 0);
+            try self.mem_push(.goal, e.b, vals[k], 0);
         }
         return true;
     }
@@ -4333,10 +4535,12 @@ pub const ValuePool = struct {
         const ev = self.get(v);
         assert(e.tag == .seq_set);
         if (ev.tag != .tuple) return false;
+        const vals = self.kids_slice(v)[0..ev.n];
+        if (self.mem_check_slice_simple(e.a, vals)) |res| return res;
         var k: u32 = ev.n;
         while (k > 0) {
             k -= 1;
-            try self.mem_push(.goal, e.a, self.kid(v, k), 0);
+            try self.mem_push(.goal, e.a, vals[k], 0);
         }
         return true;
     }
@@ -4352,7 +4556,7 @@ pub const ValuePool = struct {
             .inf_string => if (ev.tag == .str_v) return true,
             else => unreachable,
         }
-        if (ev.tag == .model_v and self.model_type(ev.a) == null) return false;
+        if (ev.tag == .model_v and ev.b == 0) return false;
         self.msg_reset();
         try self.msg_text("Attempted to check if the value:\n");
         try self.msg_val(v);

@@ -6500,6 +6500,21 @@ pub const ModelEnv = struct {
                 .{self.name_text(def.name)},
             );
             if (cacheable) {
+                if (!self.is_worker and !f.lazy and self.frozen and self.step_budget == null) {
+                    const b = self.node(def.body);
+                    if (b == .set_filter or b == .set_map) {
+                        if (try general_ir.eval_const_node(self, def.body, denv)) |v| {
+                            const kept = self.pool.promote_keep_lazy(v) catch |err| switch (err) {
+                                error.EvalFailed => v,
+                                else => |e| return e,
+                            };
+                            if (!ValuePool.is_scratch(kept)) {
+                                try self.def_cache.put(self.gpa, key, kept);
+                            }
+                            return self.finish(kept);
+                        }
+                    }
+                }
                 return self.push_body(f, def.body, denv, 102, d, scope);
             }
         }
@@ -10261,6 +10276,29 @@ pub const ModelEnv = struct {
         assert(self.frames.items.len == 0);
         assert(v != none);
         return v;
+    }
+
+    pub fn eval_const_bounded(
+        self: *ModelEnv,
+        n: NodeId,
+        env: u32,
+        lazy: bool,
+        budget: u64,
+    ) Error!ValueId {
+        assert(n != invalid);
+        assert(budget > 0);
+        const prev_budget = self.step_budget;
+        self.step_budget = budget;
+        defer self.step_budget = prev_budget;
+        self.begin_eval(null, null);
+        errdefer self.abort();
+        const depth = self.frames.items.len;
+        const vlen = self.vstack.items.len;
+        try self.push_eval(n, env, lazy);
+        const r = try self.run(depth);
+        assert(r == .done);
+        assert(self.vstack.items.len == vlen + 1);
+        return self.vstack.pop().?;
     }
 
     /// Evaluates the ASSUME declarations of the root module and the modules it extends (those of
