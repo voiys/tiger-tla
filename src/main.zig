@@ -82,6 +82,7 @@ pub const CliOptions = struct {
     fp_mem_mib: u32 = 0,
     symbolic: bool = false,
     symbolic_depth: u32 = 32,
+    auto_symmetry: bool = false,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -129,6 +130,7 @@ pub const CliOptions = struct {
             .fp_mem_mib = self.fp_mem_mib,
             .symbolic = self.symbolic,
             .symbolic_depth = self.symbolic_depth,
+            .auto_symmetry = self.auto_symmetry,
         };
     }
 };
@@ -176,6 +178,7 @@ const usage =
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
     \\  --symbolic            opt-in symbolic BMC + k-induction backend (QF_LIA + Booleans)
     \\  --symbolic-depth N    max BMC / k-induction unrolling depth (default: 32)
+    \\  --auto-symmetry       opt-in certified automatic symmetry reduction (safety mode)
     \\  --exact-keys          verify full state equality on fingerprint hits
     \\  --diff-trace          show only changed variables on counterexample steps 2+
     \\  --help, -help, -h     show this help
@@ -317,6 +320,10 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.por = true;
     } else if (std.mem.eql(u8, arg, "--symbolic") or std.mem.eql(u8, arg, "-symbolic")) {
         opts.symbolic = true;
+    } else if (std.mem.eql(u8, arg, "--auto-symmetry") or
+        std.mem.eql(u8, arg, "-auto-symmetry"))
+    {
+        opts.auto_symmetry = true;
     } else if (std.mem.eql(u8, arg, "--diff-trace")) {
         opts.diff_trace = true;
     } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
@@ -831,6 +838,30 @@ fn write_por_notice(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.
     }
 }
 
+fn write_auto_sym_notice(
+    rep: Reporter,
+    res: *const types.CheckResult,
+) std.Io.Writer.Error!void {
+    assert(res.auto_sym_active or res.auto_sym_fallback_reason == null or
+        res.auto_sym_fallback_reason.?.len > 0);
+    assert(!res.auto_sym_active or res.auto_sym_blocks > 0);
+    if (res.auto_sym_active) {
+        try rep.msg(
+            2271,
+            Reporter.cls_none,
+            "Auto-symmetry (--auto-symmetry): active ({d} block(s), {d} model values).",
+            .{ res.auto_sym_blocks, res.auto_sym_elems },
+        );
+    } else if (res.auto_sym_fallback_reason) |why| {
+        try rep.msg(
+            2271,
+            Reporter.cls_none,
+            "Auto-symmetry (--auto-symmetry): falling back to unreduced ({s}).",
+            .{why},
+        );
+    }
+}
+
 fn write_symbolic_notice(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
     assert(res.symbolic_active);
     assert(res.symbolic_k <= std.math.maxInt(u32));
@@ -1075,6 +1106,15 @@ pub fn write_json(w: *std.Io.Writer, res: *const types.CheckResult) std.Io.Write
             ",\"symbolic_active\":true,\"symbolic_proved\":{s},\"symbolic_k\":{d}",
             .{ if (res.symbolic_proved) "true" else "false", res.symbolic_k },
         );
+    }
+    if (res.auto_sym_active) {
+        try w.print(
+            ",\"auto_sym_active\":true,\"auto_sym_blocks\":{d},\"auto_sym_elems\":{d}",
+            .{ res.auto_sym_blocks, res.auto_sym_elems },
+        );
+    } else if (res.auto_sym_fallback_reason) |why| {
+        try w.writeAll(",\"auto_sym_active\":false,\"auto_sym_fallback\":");
+        try write_json_string(w, why);
     }
     try w.writeAll("}\n");
 }
@@ -1390,6 +1430,7 @@ fn run_check(
     }
     const ts = now_timestamp(env.io, &ts_buf);
     if (opts.por and !opts.terse) try write_por_notice(rep, &result);
+    if (opts.auto_symmetry and !opts.terse) try write_auto_sym_notice(rep, &result);
     if (result.symbolic_active and !opts.terse) try write_symbolic_notice(rep, &result);
     try write_report(rep, &result, ts);
     try rep.begin(2186, Reporter.cls_none);
@@ -1958,4 +1999,30 @@ test "CLI issue #5: --symbolic and --symbolic-depth parsing, text report, and JS
     };
     try write_symbolic_notice(rep, &cex);
     try testing.expect(has(aw.written(), "counterexample found and verified via BMC at k=3."));
+}
+
+test "CLI parses --auto-symmetry and formats notice and JSON" {
+    const gpa = testing.allocator;
+    var diag: Diagnostic = .{};
+    const opts = try parse_args(&.{ "--auto-symmetry", "Spec.tla" }, 4, &diag);
+    try testing.expect(opts.auto_symmetry);
+    try testing.expect(opts.check_options().auto_symmetry);
+    const alias_opts = try parse_args(&.{ "-auto-symmetry", "Spec.tla" }, 4, &diag);
+    try testing.expect(alias_opts.auto_symmetry);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const rep: Reporter = .{ .w = &aw.writer, .tool = false };
+    const active: types.CheckResult = .{
+        .status = .ok,
+        .auto_sym_active = true,
+        .auto_sym_blocks = 1,
+        .auto_sym_elems = 7,
+    };
+    try write_auto_sym_notice(rep, &active);
+    try testing.expect(has(aw.written(), "active (1 block(s), 7 model values)."));
+    aw.clearRetainingCapacity();
+    try write_json(&aw.writer, &active);
+    try testing.expect(has(aw.written(), "\"auto_sym_active\":true"));
+    try testing.expect(has(aw.written(), "\"auto_sym_elems\":7"));
 }

@@ -25,6 +25,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
 const por = @import("por.zig");
+const auto_symmetry = @import("auto_symmetry.zig");
 const general_bfs = @import("general_bfs.zig");
 const bitpack_infer = @import("bitpack_infer.zig");
 const liveness = @import("liveness.zig");
@@ -529,6 +530,7 @@ fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) Oo
             .{},
         ) };
     }
+    if (check.auto_symmetry) return run_with_auto_symmetry(gpa, io, m, check);
     const run: Run = .{
         .gpa = gpa,
         .io = io,
@@ -537,6 +539,64 @@ fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) Oo
         .opts = check,
     };
     return run.search();
+}
+
+fn run_with_auto_symmetry(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    opts: types.CheckOptions,
+) OomError!Outcome {
+    assert(m.env_ready and m.env.frozen);
+    assert(opts.auto_symmetry);
+    const setup = try auto_symmetry.analyze_and_install(
+        gpa,
+        &m.strings,
+        &m.store,
+        &m.env,
+        opts,
+    );
+    var run_opts = opts;
+    if (setup.skip_bitpack() and run_opts.tier_mode == .auto) {
+        run_opts.tier_mode = .force_general;
+    }
+    const run: Run = .{
+        .gpa = gpa,
+        .io = io,
+        .env = &m.env,
+        .enabled = &m.enabled,
+        .opts = run_opts,
+    };
+    var out = try run.search();
+    errdefer out.result.deinit(gpa);
+    if (!setup.active) {
+        out.result.auto_sym_fallback_reason = setup.fallback_reason;
+        return out;
+    }
+    if (out.result.status != .ok) {
+        m.env.symmetry = null;
+        const ok = try auto_symmetry.verify_counterexample_trace(gpa, &m.env, &out.result);
+        if (!ok) {
+            out.result.deinit(gpa);
+            m.env.reset_scratch();
+            m.env.ctx.assert_failed = false;
+            const fb_run: Run = .{
+                .gpa = gpa,
+                .io = io,
+                .env = &m.env,
+                .enabled = &m.enabled,
+                .opts = opts,
+            };
+            var fb = try fb_run.search();
+            fb.result.auto_sym_active = false;
+            fb.result.auto_sym_fallback_reason = "runtime asymmetry detected during replay";
+            return fb;
+        }
+    }
+    out.result.auto_sym_active = true;
+    out.result.auto_sym_blocks = setup.block_count;
+    out.result.auto_sym_elems = setup.total_elems;
+    return out;
 }
 
 fn run_simulate(
@@ -763,11 +823,17 @@ const Run = struct {
         var rows: std.ArrayList(ValueId) = .empty;
         defer rows.deinit(run.gpa);
         var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = &low };
-        defer hooks_ctx.vm.deinit(run.gpa);
+        defer hooks_ctx.deinit();
         const hooks: ?general_bfs.TemporalHooks = if (has_low) hooks_ctx.hooks() else null;
         var r = try run.general_search_ext(&graph, &rows, hooks);
         errdefer r.deinit(run.gpa);
+        try auto_symmetry.refine_invariant_eval_nested(run.gpa, run.env, &r);
         if (run.opts.dump_path) |path| try run.write_dump(path, &graph, rows.items, &r);
+        if (r.status == .ok and hooks_ctx.pending_hit != null) {
+            const hit = hooks_ctx.pending_hit.?;
+            hooks_ctx.pending_hit = null;
+            try report_safety_hit(run, rows.items, run.env.var_count(), hit, &r);
+        }
         if (r.status == .ok and has_low and low.norm.branch_count() > 0) {
             try check_rows(run, &low, &graph, rows.items, &r);
         }
@@ -958,6 +1024,7 @@ const BitpackTier = if (has_bitpack) struct {
                 return pre;
             }
         }
+        if (try assumption_failure(r.gpa, r.env)) |af| return af;
         var result: types.CheckResult = undefined;
         var packed_graph: PackedGraphData = undefined;
         const want: ?*PackedGraphData = if (r.opts.record_graph) &packed_graph else null;
@@ -2540,16 +2607,27 @@ const LiveHooksCtx = struct {
     run: Run,
     low: *Lowered,
     vm: general_ir.VmExec = .{},
+    pending_hit: ?liveness.SafetyHit = null,
+    pending_state: u32 = invalid,
+
+    fn deinit(self: *LiveHooksCtx) void {
+        assert(self.run.env.frozen);
+        if (self.pending_hit) |*h| h.deinit(self.run.gpa);
+        self.pending_hit = null;
+        self.vm.deinit(self.run.gpa);
+        assert(self.pending_hit == null);
+    }
 
     fn hooks(self: *LiveHooksCtx) general_bfs.TemporalHooks {
         assert(self.run.env.frozen);
         assert(self.low.lw.pool == &self.low.pool);
         const check_init = self.low.safety_mon != null or self.low.lw.atoms.items.len > 0;
+        const has_periodic = self.low.norm.branch_count() > 0 or self.low.safety_mon != null;
         return .{
             .ctx = self,
             .on_init_fn = if (check_init) on_init else null,
             .on_step_fn = if (self.low.safety_mon != null) on_step else null,
-            .periodic_live_fn = if (self.low.norm.branch_count() > 0) periodic_live else null,
+            .periodic_live_fn = if (has_periodic) periodic_live else null,
         };
     }
 
@@ -2569,6 +2647,22 @@ const LiveHooksCtx = struct {
         } };
     }
 
+    fn defer_hit(self: *LiveHooksCtx, hit: liveness.SafetyHit, target_state: u32) void {
+        assert(hit.states.len > 0);
+        assert(self.pending_hit == null);
+        self.pending_hit = hit;
+        self.pending_state = target_state;
+    }
+
+    fn take_pending_hit(self: *LiveHooksCtx) OomError!?general_bfs.TemporalHit {
+        assert(self.run.env.frozen);
+        const hit = self.pending_hit orelse return null;
+        self.pending_hit = null;
+        self.pending_state = invalid;
+        assert(self.pending_hit == null);
+        return try self.convert_hit(hit);
+    }
+
     fn on_init(
         raw: *anyopaque,
         state_id: u32,
@@ -2577,6 +2671,8 @@ const LiveHooksCtx = struct {
         n: u32,
     ) OomError!?general_bfs.TemporalHit {
         const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
+        assert(self.run.env.frozen);
+        assert(row.len == n);
         var err_text: std.ArrayList(u8) = .empty;
         defer err_text.deinit(self.run.gpa);
         const actx: SafetyAtomCtx = .{
@@ -2590,13 +2686,23 @@ const LiveHooksCtx = struct {
             .live_ir = &self.low.live_ir,
             .vm = &self.vm,
         };
-        const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
+        const ev: liveness.SafetyEval = .{
+            .ctx = &actx,
+            .eval_atom_fn = SafetyAtomCtx.eval_atom,
+        };
         if (self.low.safety_mon) |*mon| {
             const hit = mon.on_init(state_id, ev) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 return .{ .eval_error = try format_live_init_err(self.run.gpa, err_text.items) };
             };
-            if (hit) |h| return try self.convert_hit(h);
+            if (hit) |h| {
+                if (self.pending_hit == null) {
+                    self.defer_hit(h, state_id);
+                } else {
+                    var hm = h;
+                    hm.deinit(self.run.gpa);
+                }
+            }
         }
         if (self.low.norm.branch_count() > 0) {
             for (self.low.lw.atoms.items, 0..) |a, ai| {
@@ -2638,6 +2744,11 @@ const LiveHooksCtx = struct {
         n: u32,
     ) OomError!?general_bfs.TemporalHit {
         const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
+        assert(self.run.env.frozen);
+        assert(dst_row.len == n);
+        if (self.pending_hit != null and src_id == self.pending_state) {
+            return try self.take_pending_hit();
+        }
         var err_text: std.ArrayList(u8) = .empty;
         defer err_text.deinit(self.run.gpa);
         const actx: SafetyAtomCtx = .{
@@ -2651,7 +2762,10 @@ const LiveHooksCtx = struct {
             .live_ir = &self.low.live_ir,
             .vm = &self.vm,
         };
-        const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
+        const ev: liveness.SafetyEval = .{
+            .ctx = &actx,
+            .eval_atom_fn = SafetyAtomCtx.eval_atom,
+        };
         const hit = self.low.safety_mon.?.on_step(src_id, dst_id, act, ev) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const msg = try std.fmt.allocPrint(
@@ -2661,7 +2775,14 @@ const LiveHooksCtx = struct {
             );
             return .{ .eval_error = msg };
         };
-        if (hit) |h| return try self.convert_hit(h);
+        if (hit) |h| {
+            if (self.pending_hit == null) {
+                self.defer_hit(h, dst_id);
+            } else {
+                var hm = h;
+                hm.deinit(self.run.gpa);
+            }
+        }
         return null;
     }
 
@@ -2673,7 +2794,16 @@ const LiveHooksCtx = struct {
     ) OomError!bool {
         const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
         assert(result.status == .ok);
-        try check_rows(self.run, self.low, graph, all_rows, result);
+        assert(self.run.env.frozen);
+        if (self.pending_hit) |hit| {
+            self.pending_hit = null;
+            self.pending_state = invalid;
+            try report_safety_hit(self.run, all_rows, self.run.env.var_count(), hit, result);
+            return result.status != .ok;
+        }
+        if (self.low.norm.branch_count() > 0) {
+            try check_rows(self.run, self.low, graph, all_rows, result);
+        }
         return result.status != .ok;
     }
 };
@@ -2687,6 +2817,7 @@ fn check_safety_graph(
 ) OomError!void {
     assert(r.status == .ok);
     const mon = &(low.safety_mon orelse return);
+    mon.reset();
     const n = run.env.var_count();
     var err_text: std.ArrayList(u8) = .empty;
     defer err_text.deinit(run.gpa);
@@ -4826,4 +4957,134 @@ test "symbolic: non-linear, temporal, recursive, and non-eliminable deadlock fai
     defer r5.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r5.status);
     try testing.expect(r5.symbolic_proved);
+}
+
+test "pipeline: Wave F test-model parity (ASSUME, safety deadlock, alias, inv76)" {
+    // 1. Bitpack-eligible spec with ASSUME FALSE must exit 10 (Test4.tla).
+    const assume_tla =
+        \\---- MODULE BitpackAssume ----
+        \\VARIABLE x
+        \\ASSUME TRUE = FALSE
+        \\Spec == x = 0 /\ [][UNCHANGED x]_x
+        \\====
+    ;
+    var r_ass = check_text(assume_tla, "SPECIFICATION Spec\n", .{});
+    defer r_ass.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.assumption, r_ass.status);
+    try testing.expectEqual(@as(u8, 10), r_ass.exit_code());
+
+    // 2. Safety temporal property on deadlocking spec reports deadlock (11) first (Github710d).
+    const dl_safe_tla =
+        \\---- MODULE DlSafetyProp ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Step == x < 3 /\ x' = x + 1
+        \\Spec == Init /\ [][Step]_x
+        \\NeverThree == [](x = 1 => [](x # 3))
+        \\====
+    ;
+    var r_dl = check_text(dl_safe_tla, "SPECIFICATION Spec\nPROPERTY NeverThree\n", .{});
+    defer r_dl.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.deadlock, r_dl.status);
+    try testing.expectEqual(@as(u8, 11), r_dl.exit_code());
+    try expect_counts(&r_dl, 4, 4, 4);
+
+    // 3. Non-deadlocking safety temporal property checks full graph then exits 12.
+    const live_safe_tla =
+        \\---- MODULE NonDlSafetyProp ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Step == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 2)
+        \\Spec == Init /\ [][Step]_x
+        \\NeverTwo == [](x = 1 => [](x # 2))
+        \\====
+    ;
+    var r_ls = check_text(live_safe_tla, "SPECIFICATION Spec\nPROPERTY NeverTwo\n", .{});
+    defer r_ls.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, r_ls.status);
+    try testing.expectEqual(@as(u8, 12), r_ls.exit_code());
+    try testing.expect(r_ls.safety_temporal);
+
+    // 4. Undefined ALIAS does not fail model setup with 151 (matches TLC lazy _ALIASEvalError).
+    const alias_tla =
+        \\---- MODULE LazyAlias ----
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x = 0 /\ x' = 1
+        \\Inv == x = 0
+        \\====
+    ;
+    const al_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS MissingAlias\n";
+    var r_al = check_text(alias_tla, al_cfg, .{});
+    defer r_al.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, r_al.status);
+    try testing.expectEqual(@as(u8, 12), r_al.exit_code());
+
+    // 5. In-model single-successor invariant eval error exits 76 (PrintTraceRace/MC),
+    //    while multi-successor failing replay exits 75 (MCBadInvNonInitState).
+    const single_inv_tla =
+        \\---- MODULE SingleInvErr ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLE s
+        \\Init == s = <<>>
+        \\Next == (s = <<>> /\ s' = <<1>>) \/ (s # <<>> /\ UNCHANGED s)
+        \\Inv == s \in Seq({1..2})
+        \\====
+    ;
+    var r_76 = check_text(single_inv_tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
+    defer r_76.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r_76.status);
+    try testing.expectEqual(@as(u8, 76), r_76.exit_code());
+
+    const multi_inv_tla =
+        \\---- MODULE MultiInvErr ----
+        \\EXTENDS Naturals
+        \\VARIABLE b
+        \\Init == b = 0
+        \\Next == (b = 0 /\ b' \in 1..3) \/ (b > 0 /\ UNCHANGED b)
+        \\Inv == IF b = 0 THEN TRUE ELSE (0 = "a")
+        \\====
+    ;
+    var r_75 = check_text(multi_inv_tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
+    defer r_75.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r_75.status);
+    try testing.expectEqual(@as(u8, 75), r_75.exit_code());
+}
+
+test "pipeline: opt-in --auto-symmetry collapses symmetric states and replays counterexamples" {
+    const sym_tla =
+        \\---- MODULE AutoSymPipe ----
+        \\EXTENDS Naturals, FiniteSets
+        \\CONSTANT P
+        \\VARIABLE st
+        \\Init == st = [p \in P |-> "w"]
+        \\Next == (\E p \in P : st[p] = "w" /\ st' = [st EXCEPT ![p] = "p"]) \/ UNCHANGED st
+        \\InvOk == \A p \in P : st[p] \in {"w", "p"}
+        \\InvBad == Cardinality({p \in P : st[p] = "p"}) < 2
+        \\====
+    ;
+    const cfg_ok = "CONSTANT P = {p1, p2, p3, p4}\nINIT Init\nNEXT Next\nINVARIANT InvOk\n";
+    var plain = check_text(sym_tla, cfg_ok, .{});
+    defer plain.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, plain.status);
+    try testing.expectEqual(@as(u64, 16), plain.distinct);
+    try testing.expect(!plain.auto_sym_active);
+
+    var sym = check_text(sym_tla, cfg_ok, .{ .auto_symmetry = true });
+    defer sym.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, sym.status);
+    try testing.expectEqual(@as(u64, 5), sym.distinct);
+    try testing.expect(sym.auto_sym_active);
+    try testing.expectEqual(@as(u16, 1), sym.auto_sym_blocks);
+    try testing.expectEqual(@as(u16, 4), sym.auto_sym_elems);
+
+    // Counterexample with --auto-symmetry + --diff-trace is independently verified unreduced.
+    const cfg_bad = "CONSTANT P = {p1, p2, p3, p4}\nINIT Init\nNEXT Next\nINVARIANT InvBad\n";
+    var cex = check_text(sym_tla, cfg_bad, .{ .auto_symmetry = true, .diff_trace = true });
+    defer cex.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, cex.status);
+    try testing.expect(cex.auto_sym_active);
+    try testing.expect(cex.trace_text != null);
 }

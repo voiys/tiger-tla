@@ -2197,6 +2197,326 @@ fn fuzz_symbolic(
     return true;
 }
 
+// ==================================================================== Auto-symmetry VOPR parity
+
+const AutoSymFamily = enum(u8) {
+    sym_one_block,
+    sym_two_blocks,
+    sym_with_sentinel_and_int,
+    asym_pinned_leader,
+    asym_breaker_op,
+    sym_cex_replay,
+};
+
+const auto_sym_family_count = @typeInfo(AutoSymFamily).@"enum".fields.len;
+
+const AutoSymCase = struct {
+    seed: u64,
+    family: AutoSymFamily,
+    expect_active: bool,
+    diff_trace: bool,
+    tla: []const u8,
+    cfg: []const u8,
+};
+
+const AutoSymStats = struct {
+    cases: u32 = 0,
+    active: u32 = 0,
+    fallback: u32 = 0,
+    ok_cases: u32 = 0,
+    inv_cases: u32 = 0,
+    deadlock_cases: u32 = 0,
+    max_ratio: f64 = 1.0,
+    ratio_log_sum: f64 = 0.0,
+    ratio_count: u32 = 0,
+};
+
+fn write_model_set(w: *Writer, prefix: []const u8, count: u8) !void {
+    assert(prefix.len > 0);
+    assert(count >= 2);
+    assert(count <= 6);
+    try w.writeAll("{");
+    var i: u8 = 0;
+    while (i < count) : (i += 1) {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{s}{d}", .{ prefix, i + 1 });
+    }
+    try w.writeAll("}");
+}
+
+fn generate_auto_sym_case(bufs: *Buffers, seed: u64) !AutoSymCase {
+    assert(bufs.tla.len >= 4096);
+    assert(bufs.cfg.len >= 256);
+    var prng = Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const fam: AutoSymFamily = @enumFromInt(seed % auto_sym_family_count);
+    var tla_w = Writer.fixed(&bufs.tla);
+    var cfg_w = Writer.fixed(&bufs.cfg);
+    const expect_active = switch (fam) {
+        .sym_one_block => try emit_sym_one_block(rng, &tla_w, &cfg_w),
+        .sym_two_blocks => try emit_sym_two_blocks(rng, &tla_w, &cfg_w),
+        .sym_with_sentinel_and_int => try emit_sym_sentinel_int(rng, &tla_w, &cfg_w),
+        .asym_pinned_leader => try emit_asym_pinned(rng, &tla_w, &cfg_w),
+        .asym_breaker_op => try emit_asym_breaker(rng, &tla_w, &cfg_w),
+        .sym_cex_replay => try emit_sym_cex(rng, &tla_w, &cfg_w),
+    };
+    const tla = tla_w.buffered();
+    const cfg = cfg_w.buffered();
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
+    return .{
+        .seed = seed,
+        .family = fam,
+        .expect_active = expect_active,
+        .diff_trace = rng.boolean(),
+        .tla = tla,
+        .cfg = cfg,
+    };
+}
+
+fn emit_sym_one_block(rng: Random, tla: *Writer, cfg: *Writer) !bool {
+    assert(tla.buffer.len > 0);
+    assert(cfg.buffer.len > 0);
+    const k = rng.intRangeAtMost(u8, 2, 4);
+    const max_val = rng.intRangeAtMost(u8, 1, 2);
+    const allow_dl = rng.boolean();
+    const bad_inv = rng.intRangeAtMost(u8, 0, 3) == 0;
+    const inv_limit = if (bad_inv) rng.intRangeAtMost(u8, 1, k - 1) else k;
+    try tla.writeAll("---- MODULE AutoSymOne ----\nEXTENDS Naturals, FiniteSets\n");
+    try tla.writeAll("CONSTANT P\nVARIABLES st, done\n");
+    try tla.writeAll("Init == st = [p \\in P |-> 0] /\\ done = {}\n");
+    try tla.print("Step(p) == st[p] < {d} /\\ st' = [st EXCEPT ![p] = @ + 1] " ++
+        "/\\ done' = done \\cup {{p}}\n", .{max_val});
+    if (allow_dl) {
+        try tla.writeAll("Next == \\E p \\in P : Step(p)\n");
+    } else {
+        try tla.writeAll("Next == (\\E p \\in P : Step(p)) \\/ UNCHANGED <<st, done>>\n");
+    }
+    try tla.print("Inv == Cardinality(done) <= {d}\n====\n", .{inv_limit});
+    try cfg.writeAll("CONSTANT P = ");
+    try write_model_set(cfg, "p", k);
+    try cfg.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (!allow_dl and rng.boolean()) try cfg.writeAll("CHECK_DEADLOCK FALSE\n");
+    return true;
+}
+
+fn emit_sym_two_blocks(rng: Random, tla: *Writer, cfg: *Writer) !bool {
+    assert(tla.buffer.len > 0);
+    assert(cfg.buffer.len > 0);
+    const np = rng.intRangeAtMost(u8, 2, 3);
+    const nd = rng.intRangeAtMost(u8, 2, 3);
+    const bad_inv = rng.boolean();
+    try tla.writeAll("---- MODULE AutoSymTwo ----\nEXTENDS Naturals, FiniteSets\n");
+    try tla.writeAll("CONSTANTS P, D\nVARIABLE msgs\n");
+    try tla.writeAll("Init == msgs = {}\n");
+    try tla.writeAll("Send(p, d) == Cardinality(msgs) < 2 /\\ " ++
+        "msgs' = msgs \\cup {[from |-> p, data |-> d]}\n");
+    try tla.writeAll("Next == (\\E p \\in P, d \\in D : Send(p, d)) \\/ UNCHANGED msgs\n");
+    if (bad_inv) {
+        try tla.writeAll("Inv == Cardinality(msgs) < 2\n====\n");
+    } else {
+        try tla.writeAll("Inv == Cardinality(msgs) <= 2\n====\n");
+    }
+    try cfg.writeAll("CONSTANTS P = ");
+    try write_model_set(cfg, "p", np);
+    try cfg.writeAll("\nD = ");
+    try write_model_set(cfg, "d", nd);
+    try cfg.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    return true;
+}
+
+fn emit_sym_sentinel_int(rng: Random, tla: *Writer, cfg: *Writer) !bool {
+    assert(tla.buffer.len > 0);
+    assert(cfg.buffer.len > 0);
+    const k = rng.intRangeAtMost(u8, 2, 4);
+    const lim = rng.intRangeAtMost(u8, 1, 2);
+    const bad_inv = rng.boolean();
+    try tla.writeAll("---- MODULE AutoSymSent ----\nEXTENDS Naturals\n");
+    try tla.writeAll("CONSTANTS P, None\nVARIABLES owner, epoch\n");
+    try tla.writeAll("Init == owner = None /\\ epoch = 0\n");
+    try tla.print("Acquire(p) == owner = None /\\ epoch < {d} /\\ " ++
+        "owner' = p /\\ epoch' = epoch + 1\n", .{lim});
+    try tla.writeAll("Release == owner # None /\\ owner' = None /\\ UNCHANGED epoch\n");
+    try tla.writeAll("Next == (\\E p \\in P : Acquire(p)) \\/ Release \\/ " ++
+        "UNCHANGED <<owner, epoch>>\n");
+    if (bad_inv) {
+        try tla.print("Inv == epoch < {d}\n====\n", .{lim});
+    } else {
+        try tla.print("Inv == owner \\in P \\cup {{None}} /\\ epoch <= {d}\n====\n", .{lim});
+    }
+    try cfg.writeAll("CONSTANTS P = ");
+    try write_model_set(cfg, "p", k);
+    try cfg.writeAll("\nNone = None\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    return true;
+}
+
+fn emit_asym_pinned(rng: Random, tla: *Writer, cfg: *Writer) !bool {
+    assert(tla.buffer.len > 0);
+    assert(cfg.buffer.len > 0);
+    const k = rng.intRangeAtMost(u8, 2, 4);
+    const bad = rng.boolean();
+    try tla.writeAll("---- MODULE AsymPin ----\nCONSTANTS P, Leader\nVARIABLE x\n");
+    try tla.writeAll("Init == x = Leader\n");
+    try tla.writeAll("Next == x' \\in P\n");
+    if (bad) {
+        try tla.writeAll("Inv == x = Leader\n====\n");
+    } else {
+        try tla.writeAll("Inv == x \\in P\n====\n");
+    }
+    try cfg.writeAll("CONSTANTS P = ");
+    try write_model_set(cfg, "p", k);
+    try cfg.writeAll("\nLeader = p1\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    return false;
+}
+
+fn emit_asym_breaker(rng: Random, tla: *Writer, cfg: *Writer) !bool {
+    assert(tla.buffer.len > 0);
+    assert(cfg.buffer.len > 0);
+    const k = rng.intRangeAtMost(u8, 2, 3);
+    const kind = rng.intRangeAtMost(u8, 0, 3);
+    try tla.writeAll("---- MODULE AsymBreak ----\nEXTENDS Naturals, TLC\n");
+    try tla.writeAll("CONSTANT P\nVARIABLE x\n");
+    if (kind == 0) {
+        try tla.writeAll("Init == x = CHOOSE p \\in P : TRUE\nNext == x' \\in P\n");
+        try tla.writeAll("Inv == x \\in P\n====\n");
+    } else if (kind == 1) {
+        try tla.writeAll("Init == x \\in P\nNext == x' \\in P\n");
+        try tla.writeAll("Inv == ToString(x) # \"p1\"\n====\n");
+    } else if (kind == 2) {
+        try tla.writeAll("Init == x \\in P\nNext == TLCGet(\"level\") < 2 /\\ x' \\in P\n");
+        try tla.writeAll("Inv == x \\in P\n====\n");
+    } else {
+        try tla.writeAll("Init == x \\in P\nNext == x' \\in P\n");
+        try tla.writeAll("V == ToString(x)\nInv == x \\in P\n====\n");
+    }
+    try cfg.writeAll("CONSTANT P = ");
+    try write_model_set(cfg, "p", k);
+    try cfg.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (kind == 3) try cfg.writeAll("VIEW V\n");
+    return false;
+}
+
+fn emit_sym_cex(rng: Random, tla: *Writer, cfg: *Writer) !bool {
+    assert(tla.buffer.len > 0);
+    assert(cfg.buffer.len > 0);
+    const k = rng.intRangeAtMost(u8, 2, 4);
+    const mode = rng.intRangeAtMost(u8, 0, 2);
+    try tla.writeAll("---- MODULE AutoSymCex ----\nEXTENDS Naturals, FiniteSets\n");
+    try tla.writeAll("CONSTANT P\nVARIABLES phase, active\n");
+    try tla.writeAll("Init == phase = [p \\in P |-> \"idle\"] /\\ active = {}\n");
+    try tla.writeAll("Start(p) == phase[p] = \"idle\" /\\ " ++
+        "phase' = [phase EXCEPT ![p] = \"run\"] /\\ active' = active \\cup {{p}}\n");
+    if (mode == 0) {
+        try tla.writeAll("Next == \\E p \\in P : Start(p)\n");
+        try tla.writeAll("Inv == TRUE\n====\n");
+    } else if (mode == 1) {
+        try tla.writeAll("Next == (\\E p \\in P : Start(p)) \\/ UNCHANGED <<phase, active>>\n");
+        try tla.writeAll("Inv == Cardinality(active) < 2\n====\n");
+    } else {
+        try tla.writeAll("Next == (\\E p \\in P : Start(p)) \\/ UNCHANGED <<phase, active>>\n");
+        try tla.writeAll("Inv == Cardinality(active) < 1\n====\n");
+    }
+    try cfg.writeAll("CONSTANT P = ");
+    try write_model_set(cfg, "p", k);
+    try cfg.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    return true;
+}
+
+fn check_auto_sym_case(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const AutoSymCase,
+    stats: *AutoSymStats,
+) ?[]const u8 {
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
+    var base = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .diff_trace = case.diff_trace,
+    });
+    defer base.deinit(gpa);
+    var reduced = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .auto_symmetry = true,
+        .diff_trace = case.diff_trace,
+    });
+    defer reduced.deinit(gpa);
+    if (base.status != reduced.status or base.exit_code() != reduced.exit_code()) {
+        return "auto-symmetry status/exit-code mismatch vs unreduced";
+    }
+    if (!case.expect_active and reduced.auto_sym_active) {
+        return "auto-symmetry falsely activated on asymmetric spec";
+    }
+    if (case.expect_active and !reduced.auto_sym_active) {
+        return "auto-symmetry unexpectedly declined clean symmetric spec";
+    }
+    if (reduced.auto_sym_active and base.status == .ok and reduced.distinct > base.distinct) {
+        return "auto-symmetry expanded distinct states above unreduced";
+    }
+    stats.cases += 1;
+    if (reduced.auto_sym_active) stats.active += 1 else stats.fallback += 1;
+    switch (reduced.status) {
+        .ok => {
+            stats.ok_cases += 1;
+            if (reduced.auto_sym_active and reduced.distinct > 0) {
+                const ratio = @as(f64, @floatFromInt(base.distinct)) /
+                    @as(f64, @floatFromInt(reduced.distinct));
+                if (ratio > stats.max_ratio) stats.max_ratio = ratio;
+                stats.ratio_log_sum += @log(ratio);
+                stats.ratio_count += 1;
+            }
+        },
+        .invariant => stats.inv_cases += 1,
+        .deadlock => stats.deadlock_cases += 1,
+        else => {},
+    }
+    return null;
+}
+
+fn fuzz_auto_sym(
+    io: std.Io,
+    config: *const Config,
+    bufs: *Buffers,
+    out: *Writer,
+) !bool {
+    assert(config.auto_sym_iters > 0);
+    assert(config.auto_sym_iters < 1 << 31);
+    var stats: AutoSymStats = .{};
+    var index: u32 = 0;
+    while (index < config.auto_sym_iters) : (index += 1) {
+        const case = try generate_auto_sym_case(bufs, config.seed +% index);
+        var debug: std.heap.DebugAllocator(.{}) = .init;
+        const why_opt = check_auto_sym_case(debug.allocator(), io, &case, &stats);
+        const leaked = debug.deinit() == .leak;
+        const why = if (leaked) "--auto-symmetry leaked memory" else why_opt;
+        if (why) |reason| {
+            try out.print("\nAUTO-SYMMETRY FUZZ FAILURE (seed {d}, {s}): {s}\n{s}\n{s}\n", .{
+                case.seed, @tagName(case.family), reason, case.tla, case.cfg,
+            });
+            return false;
+        }
+    }
+    const geomean = if (stats.ratio_count > 0)
+        @exp(stats.ratio_log_sum / @as(f64, @floatFromInt(stats.ratio_count)))
+    else
+        1.0;
+    try out.print(
+        "auto-symmetry-fuzz: {d} cases from seed {d}: " ++
+            "0 mismatches, 0 false positives/negatives, 0 leaks\n",
+        .{ stats.cases, config.seed },
+    );
+    try out.print(
+        "  active {d}, fallback {d}, verdicts: ok {d}, invariant {d}, deadlock {d}; " ++
+            "reduction geomean {d:.2}x, max {d:.2}x\n",
+        .{
+            stats.active,    stats.fallback,       stats.ok_cases,
+            stats.inv_cases, stats.deadlock_cases, geomean,
+            stats.max_ratio,
+        },
+    );
+    return true;
+}
+
 // ==================================================================== driver
 
 pub const Config = struct {
@@ -2206,6 +2526,7 @@ pub const Config = struct {
     por_iters: u32 = 0,
     disk_iters: u32 = 0,
     symbolic_iters: u32 = 0,
+    auto_sym_iters: u32 = 0,
     family: ?Family = null,
     tlc_path: ?[]const u8 = null,
     tlc_max: u32 = 15,
@@ -2221,11 +2542,20 @@ const usage =
     \\usage: fuzzer [--seed N] [--iters N] [--por-iters N] [--por-fuzz]
     \\              [--disk-fuzz] [--disk-iters N]
     \\              [--symbolic-fuzz] [--symbolic-iters N]
+    \\              [--auto-symmetry-fuzz] [--auto-sym-iters N]
     \\              [--family small|wide|liveness|negative]
     \\              [--tlc /abs/path/to/tlc] [--tlc-max N] [--work-dir /abs/dir]
     \\              [--verbose] [--dump]
     \\
 ;
+
+fn parse_iter_count(value: []const u8) ConfigError!u32 {
+    assert(value.len <= std.math.maxInt(u32));
+    const n = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+    if (n >= 1 << 31) return error.BadNumber;
+    assert(n < 1 << 31);
+    return n;
+}
 
 pub fn parse_config(argv: []const []const u8) ConfigError!Config {
     assert(argv.len < 1 << 16);
@@ -2254,25 +2584,28 @@ pub fn parse_config(argv: []const []const u8) ConfigError!Config {
             if (config.symbolic_iters == 0) config.symbolic_iters = 200;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--auto-symmetry-fuzz")) {
+            if (config.auto_sym_iters == 0) config.auto_sym_iters = 500;
+            continue;
+        }
         if (i + 1 >= argv.len) return error.MissingValue;
         i += 1;
         const value = argv[i];
         if (std.mem.eql(u8, arg, "--seed")) {
             config.seed = std.fmt.parseUnsigned(u64, value, 0) catch return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--iters")) {
-            config.iters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
-            if (config.iters >= 1 << 31) return error.BadNumber;
+            config.iters = try parse_iter_count(value);
             config.iters_set = true;
         } else if (std.mem.eql(u8, arg, "--por-iters")) {
-            config.por_iters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
-            if (config.por_iters >= 1 << 31) return error.BadNumber;
+            config.por_iters = try parse_iter_count(value);
         } else if (std.mem.eql(u8, arg, "--disk-iters")) {
-            config.disk_iters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
-            if (config.disk_iters >= 1 << 31) return error.BadNumber;
+            config.disk_iters = try parse_iter_count(value);
         } else if (std.mem.eql(u8, arg, "--symbolic-iters")) {
-            config.symbolic_iters = std.fmt.parseUnsigned(u32, value, 10) catch
-                return error.BadNumber;
-            if (config.symbolic_iters >= 1 << 31) return error.BadNumber;
+            config.symbolic_iters = try parse_iter_count(value);
+        } else if (std.mem.eql(u8, arg, "--auto-sym-iters") or
+            std.mem.eql(u8, arg, "--auto-symmetry-iters"))
+        {
+            config.auto_sym_iters = try parse_iter_count(value);
         } else if (std.mem.eql(u8, arg, "--tlc-max")) {
             config.tlc_max = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--family")) {
@@ -2285,8 +2618,8 @@ pub fn parse_config(argv: []const []const u8) ConfigError!Config {
             config.work_dir = value;
         } else return error.UnknownOption;
     }
-    if ((config.por_iters > 0 or config.disk_iters > 0 or config.symbolic_iters > 0) and
-        !config.iters_set)
+    if ((config.por_iters > 0 or config.disk_iters > 0 or config.symbolic_iters > 0 or
+        config.auto_sym_iters > 0) and !config.iters_set)
     {
         config.iters = 0;
     }
@@ -2357,7 +2690,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     };
     assert(config.iters < 1 << 31);
     if (config.iters == 0 and config.por_iters == 0 and config.disk_iters == 0 and
-        config.symbolic_iters == 0) return;
+        config.symbolic_iters == 0 and config.auto_sym_iters == 0) return;
     const bufs = try arena.create(Buffers);
     var passed = true;
     if (config.iters > 0) {
@@ -2380,6 +2713,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     if (passed and config.symbolic_iters > 0) {
         passed = fuzz_symbolic(io, &config, bufs, out) catch |err| {
+            try out.flush();
+            return err;
+        };
+    }
+    if (passed and config.auto_sym_iters > 0) {
+        passed = fuzz_auto_sym(io, &config, bufs, out) catch |err| {
             try out.flush();
             return err;
         };
@@ -2477,6 +2816,29 @@ test "fuzzer: command-line parsing" {
     const sym_cfg = try parse_config(&.{ "--symbolic-fuzz", "--symbolic-iters", "40" });
     try testing.expectEqual(@as(u32, 0), sym_cfg.iters);
     try testing.expectEqual(@as(u32, 40), sym_cfg.symbolic_iters);
+    const asym_cfg = try parse_config(&.{ "--auto-symmetry-fuzz", "--auto-sym-iters", "25" });
+    try testing.expectEqual(@as(u32, 0), asym_cfg.iters);
+    try testing.expectEqual(@as(u32, 25), asym_cfg.auto_sym_iters);
+}
+
+test "fuzzer: 24 --auto-symmetry-fuzz cases agree with unreduced without leaks" {
+    const gpa = testing.allocator;
+    const bufs = try gpa.create(Buffers);
+    defer gpa.destroy(bufs);
+    var stats: AutoSymStats = .{};
+    var i: u32 = 0;
+    while (i < 24) : (i += 1) {
+        const case = try generate_auto_sym_case(bufs, 0xA500 + i);
+        if (check_auto_sym_case(gpa, testing.io, &case, &stats)) |why| {
+            std.debug.print(
+                "AUTO-SYM TEST FAIL seed={d}: {s}\n{s}\n",
+                .{ case.seed, why, case.tla },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(@as(u32, 24), stats.cases);
+    try testing.expect(stats.active > 0 and stats.fallback > 0);
 }
 
 test "fuzzer: 32 Mode B (--por) concurrent cases agree with Mode A without leaks" {

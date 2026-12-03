@@ -16,6 +16,7 @@ const buffer_max = 16 * 1024 * 1024;
 const flag_tier_mask: u32 = 3;
 const flag_no_deadlock: u32 = 4;
 const flag_symbolic: u32 = 8;
+const flag_auto_symmetry: u32 = 16;
 var result_len: usize = 0;
 
 export fn wasm_alloc(len: usize) ?[*]u8 {
@@ -63,6 +64,10 @@ fn json(r: types.CheckResult) ?[*]u8 {
         .symbolic_active = r.symbolic_active,
         .symbolic_proved = r.symbolic_proved,
         .symbolic_k = r.symbolic_k,
+        .auto_sym_active = r.auto_sym_active,
+        .auto_sym_blocks = r.auto_sym_blocks,
+        .auto_sym_elems = r.auto_sym_elems,
+        .auto_sym_fallback = r.auto_sym_fallback_reason,
     }, .{}) catch return null;
     return publish(text);
 }
@@ -86,7 +91,8 @@ export fn wasm_check(
     if (tla_len == 0 or tla_len > buffer_max) return invalid("Invalid TLA+ buffer length");
     if (cfg_len > buffer_max) return invalid("Invalid configuration buffer length");
     if (cfg_len != 0 and cfg_ptr == null) return invalid("Configuration buffer pointer is null");
-    if (flags & ~(flag_tier_mask | flag_no_deadlock | flag_symbolic) != 0) {
+    const known_flags = flag_tier_mask | flag_no_deadlock | flag_symbolic | flag_auto_symmetry;
+    if (flags & ~known_flags != 0) {
         return invalid("Unknown checker flags");
     }
     const cfg = if (cfg_len == 0) null else cfg_ptr.?[0..cfg_len];
@@ -98,6 +104,7 @@ export fn wasm_check(
         .check_deadlock = flags & flag_no_deadlock == 0,
         .tier_mode = mode,
         .symbolic = flags & flag_symbolic != 0,
+        .auto_symmetry = flags & flag_auto_symmetry != 0,
     };
     var result = pipeline.check_buffers(allocator, .failing, tla[0..tla_len], cfg, opts);
     defer result.deinit(allocator);
@@ -264,4 +271,37 @@ test "wasm_check with flag_symbolic proves huge 1..10^9 domain without leaks" {
     try testing.expect(parsed.value.object.get("symbolic_active").?.bool);
     try testing.expect(parsed.value.object.get("symbolic_proved").?.bool);
     try testing.expectEqual(@as(i64, 0), parsed.value.object.get("symbolic_k").?.integer);
+}
+
+test "wasm_check with flag_auto_symmetry collapses symmetric states without leaks" {
+    const source =
+        \\---- MODULE WasmSym ----
+        \\CONSTANT P
+        \\VARIABLE s
+        \\Init == s = [p \in P |-> 0]
+        \\Next == \E p \in P : s' = [s EXCEPT ![p] = 1]
+        \\Inv == \A p \in P : s[p] \in {0, 1}
+        \\====
+    ;
+    const cfg = "CONSTANT P = {p1, p2, p3, p4}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const plain = wasm_check(source.ptr, source.len, cfg.ptr, cfg.len, 0);
+    var p_res = try decode(plain, wasm_result_len());
+    defer p_res.deinit();
+    try testing.expectEqualStrings("ok", p_res.value.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 16), p_res.value.object.get("distinct").?.integer);
+    try testing.expect(!p_res.value.object.get("auto_sym_active").?.bool);
+
+    const sym = wasm_check(source.ptr, source.len, cfg.ptr, cfg.len, flag_auto_symmetry);
+    var s_res = try decode(sym, wasm_result_len());
+    defer s_res.deinit();
+    try testing.expectEqualStrings("ok", s_res.value.object.get("status").?.string);
+    try testing.expectEqual(@as(i64, 5), s_res.value.object.get("distinct").?.integer);
+    try testing.expect(s_res.value.object.get("auto_sym_active").?.bool);
+    try testing.expectEqual(@as(i64, 1), s_res.value.object.get("auto_sym_blocks").?.integer);
+    try testing.expectEqual(@as(i64, 4), s_res.value.object.get("auto_sym_elems").?.integer);
+
+    const bad = wasm_check(source.ptr, source.len, cfg.ptr, cfg.len, 32);
+    var b_res = try decode(bad, wasm_result_len());
+    defer b_res.deinit();
+    try testing.expectEqualStrings("runtime_error", b_res.value.object.get("status").?.string);
 }
