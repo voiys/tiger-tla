@@ -1422,10 +1422,10 @@ const Frontier = struct {
             arena.enums.items[item.slot] = none;
             e.prep = item.prep;
         }
-        arena.entries.shrinkRetainingCapacity(self.curr_entries);
-        arena.fps.shrinkRetainingCapacity(self.curr_entries);
-        arena.enums.shrinkRetainingCapacity(self.curr_entries);
-        arena.ids.shrinkRetainingCapacity(self.curr_ids);
+        value.truncate_list(&arena.entries, self.curr_entries);
+        value.truncate_list(&arena.fps, self.curr_entries);
+        value.truncate_list(&arena.enums, self.curr_entries);
+        value.truncate_list(&arena.ids, self.curr_ids);
         self.temp_remap.clear();
     }
 
@@ -1881,13 +1881,13 @@ const GeneralWorker = struct {
         assert(self.initialized);
         assert(self.env == &self.env_storage);
         self.kept_arena.reset();
-        self.staged_rows.clearRetainingCapacity();
-        self.parents.clearRetainingCapacity();
-        self.succs.clearRetainingCapacity();
-        self.por_ords.clearRetainingCapacity();
-        self.por_keys.clearRetainingCapacity();
-        self.stage_work.clearRetainingCapacity();
-        self.stage_kids.clearRetainingCapacity();
+        value.truncate_list(&self.staged_rows, 0);
+        value.truncate_list(&self.parents, 0);
+        value.truncate_list(&self.succs, 0);
+        value.truncate_list(&self.por_ords, 0);
+        value.truncate_list(&self.por_keys, 0);
+        value.truncate_list(&self.stage_work, 0);
+        value.truncate_list(&self.stage_kids, 0);
         self.stage_remap.clear();
         self.perm_memo.clear();
         self.env.reset_scratch();
@@ -2642,8 +2642,8 @@ const GeneralWorker = struct {
         }
         const cur = ck.row(sid);
         if (ck.por_plan.active()) return self.process_parent_por(ck, sid, cur, deadlock);
-        self.rows.clearRetainingCapacity();
-        self.acts.clearRetainingCapacity();
+        value.truncate_list(&self.rows, 0);
+        value.truncate_list(&self.acts, 0);
         self.expand_actions(cur) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return false,
@@ -2978,7 +2978,7 @@ const Checker = struct {
     perm_candidate: std.ArrayList(ValueId) = .empty,
     possible_hits: std.ArrayList(u64) = .empty,
     hooks: ?TemporalHooks = null,
-    next_live_check: u64 = 2048,
+    next_live_check: u64 = 65536,
     vm: general_ir.VmExec = .{},
     worker_pool: ?*GeneralWorkerPool = null,
     parallel_disabled: bool = false,
@@ -4106,6 +4106,7 @@ const Checker = struct {
             const level_end = self.current_level_end(lvl);
             if (self.can_parallel_level(level_end - self.head)) {
                 if (try self.run_parallel_level(level_end, lvl, deadlock)) |f| return f;
+                if (try self.maybe_periodic_live()) |f| return f;
                 continue;
             }
             const sid = self.head;
@@ -4147,7 +4148,10 @@ const Checker = struct {
         if (comptime builtin.os.tag == .freestanding) return false;
         if (self.opts.workers <= 1 or self.parallel_disabled) return false;
         if (!self.env.compiled.parallel_safe) return false;
-        if (self.hooks != null or self.env.possible.items.len > 0) return false;
+        if (self.hooks) |h| {
+            if (h.on_step_fn != null) return false;
+        }
+        if (self.env.possible.items.len > 0) return false;
         if (self.opts.continue_on_error) return false;
         return frontier_len >= self.parallel_min_frontier;
     }
@@ -4898,8 +4902,8 @@ const Checker = struct {
         assert(sid < level_end and level_end <= self.count());
         if (self.por_plan.active()) return self.expand_por(sid, lvl, level_end);
         const n = self.n;
-        self.rows.clearRetainingCapacity();
-        self.acts.clearRetainingCapacity();
+        value.truncate_list(&self.rows, 0);
+        value.truncate_list(&self.acts, 0);
         var cur = self.row(sid);
         if (self.frontier == null) {
             try self.expand_row.resize(self.gpa, n);

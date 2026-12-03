@@ -4254,12 +4254,12 @@ pub const ModelEnv = struct {
         assert(self.frozen);
         assert(self.drivers.items.len == 0);
         self.abort();
-        self.cells.shrinkRetainingCapacity(self.cells_frozen);
-        self.scopes.shrinkRetainingCapacity(self.scopes_frozen);
-        self.lazy_fns.shrinkRetainingCapacity(self.lazy_frozen);
+        value.truncate_list(&self.cells, self.cells_frozen);
+        value.truncate_list(&self.scopes, self.scopes_frozen);
+        value.truncate_list(&self.lazy_fns, self.lazy_frozen);
         self.lazy_index.clear();
         self.memo.clear();
-        self.goals.clearRetainingCapacity();
+        value.truncate_list(&self.goals, 0);
         self.scope_tmp.clear();
         self.pool.reset_scratch();
     }
@@ -4268,18 +4268,18 @@ pub const ModelEnv = struct {
     pub fn abort(self: *ModelEnv) void {
         assert(self.state_mem.items.len >= 2 * @as(usize, self.var_count()));
         for (self.hos.items) |*h| h.deinit(self.gpa);
-        self.hos.clearRetainingCapacity();
+        value.truncate_list(&self.hos, 0);
         for (self.cursors.items) |*c| c.deinit(self.gpa);
-        self.cursors.clearRetainingCapacity();
-        self.frames.clearRetainingCapacity();
-        self.vstack.clearRetainingCapacity();
-        self.aux.clearRetainingCapacity();
-        self.drivers.clearRetainingCapacity();
-        self.cps.clearRetainingCapacity();
-        self.trail.clearRetainingCapacity();
-        self.enabled_binds.clearRetainingCapacity();
-        self.pool.mem_stack.clearRetainingCapacity();
-        self.state_mem.shrinkRetainingCapacity(2 * @as(usize, self.var_count()));
+        value.truncate_list(&self.cursors, 0);
+        value.truncate_list(&self.frames, 0);
+        value.truncate_list(&self.vstack, 0);
+        value.truncate_list(&self.aux, 0);
+        value.truncate_list(&self.drivers, 0);
+        value.truncate_list(&self.cps, 0);
+        value.truncate_list(&self.trail, 0);
+        value.truncate_list(&self.enabled_binds, 0);
+        value.truncate_list(&self.pool.mem_stack, 0);
+        value.truncate_list(&self.state_mem, 2 * @as(usize, self.var_count()));
         self.cur = 0;
         self.nxt = invalid;
         self.init_mode = false;
@@ -5823,8 +5823,8 @@ pub const ModelEnv = struct {
         assert(self.cells.items.len >= self.cells_frozen);
         assert(v != none);
         const f = self.top();
-        self.vstack.shrinkRetainingCapacity(f.vbase);
-        self.aux.shrinkRetainingCapacity(f.abase);
+        value.truncate_list(&self.vstack, f.vbase);
+        value.truncate_list(&self.aux, f.abase);
         if (!f.lazy and f.op != .force and self.pool.tag(v) == .lazy_fcn) {
             f.* = .{ .op = .force, .vbase = f.vbase, .abase = f.abase, .a = v };
             return;
@@ -7012,6 +7012,10 @@ pub const ModelEnv = struct {
         const n = p.elem_count(t.a);
         while (t.c < n) : (t.c += 1) {
             const x = p.elem_at(t.a, t.c);
+            if (try p.try_fast_contains(t.b, x)) |yes| {
+                if (yes == want_in) try self.aux.append(self.gpa, x);
+                continue;
+            }
             const base = try p.mem_begin(t.b, x);
             switch (try p.mem_step(base, null)) {
                 .done => |yes| if (yes == want_in) try self.aux.append(self.gpa, x),
@@ -7165,6 +7169,9 @@ pub const ModelEnv = struct {
             self.top().step = 4;
             return self.push_op(.force, false, s, 0);
         }
+        if (try self.pool.try_fast_contains(s, x)) |yes| {
+            return self.finish(self.pool.mk_bool(yes == in));
+        }
         const base = try self.pool.mem_begin(s, x);
         switch (try self.pool.mem_step(base, null)) {
             .done => |yes| return self.finish(self.pool.mk_bool(yes == in)),
@@ -7251,6 +7258,10 @@ pub const ModelEnv = struct {
         const n = p.elem_count(t.a);
         while (t.c < n) : (t.c += 1) {
             const x = p.elem_at(t.a, t.c);
+            if (try p.try_fast_contains(t.b, x)) |yes| {
+                if (!yes) return self.finish(p.mk_bool(false));
+                continue;
+            }
             const base = try p.mem_begin(t.b, x);
             switch (try p.mem_step(base, null)) {
                 .done => |yes| if (!yes) return self.finish(p.mk_bool(false)),
@@ -8857,8 +8868,8 @@ pub const ModelEnv = struct {
     fn except_skip(self: *ModelEnv, f: Frame) Error!void {
         assert(f.vbase <= self.vstack.items.len);
         assert(f.op == .eval);
-        self.vstack.shrinkRetainingCapacity(f.vbase);
-        self.aux.shrinkRetainingCapacity(f.abase);
+        value.truncate_list(&self.vstack, f.vbase);
+        value.truncate_list(&self.aux, f.abase);
         const t = self.top();
         t.b = f.b + 1;
         t.c = 0;
@@ -8887,8 +8898,8 @@ pub const ModelEnv = struct {
                 v = try self.lazy_override(g, self.vstack.items[f.vbase + k], v);
             } else v = try self.pool.fcn_replace(g, pos, v);
         }
-        self.vstack.shrinkRetainingCapacity(f.vbase);
-        self.aux.shrinkRetainingCapacity(f.abase);
+        value.truncate_list(&self.vstack, f.vbase);
+        value.truncate_list(&self.aux, f.abase);
         const t = self.top();
         t.a = v;
         t.b = f.b + 1;
@@ -9103,7 +9114,15 @@ pub const ModelEnv = struct {
         const t = self.top();
         while (t.c < n) : (t.c += 1) {
             const x = if (n == 1) arg else p.kid(arg, t.c);
-            const base = try p.mem_begin(self.aux.items[abase + t.c], x);
+            const dom_s = self.aux.items[abase + t.c];
+            if (try p.try_fast_contains(dom_s, x)) |yes| {
+                if (!yes) {
+                    if (soft) return .miss;
+                    return self.not_in_domain(arg);
+                }
+                continue;
+            }
+            const base = try p.mem_begin(dom_s, x);
             switch (try p.mem_step(base, null)) {
                 .done => |yes| if (!yes) {
                     if (soft) return .miss;
@@ -10055,20 +10074,20 @@ pub const ModelEnv = struct {
             .disj => {
                 const alt = self.node_ids(self.node(cp.node).op.args)[cp.idx];
                 if (last) _ = self.cps.pop() else self.cps.items[ci].idx += 1;
-                self.aux.shrinkRetainingCapacity(cp.aux_base);
+                value.truncate_list(&self.aux, cp.aux_base);
                 try self.drv_prepend(di, .expr, alt, cp.env);
             },
             .elems => {
                 const x = self.pool.elem_at(cp.set, cp.idx);
                 if (last) _ = self.cps.pop() else self.cps.items[ci].idx += 1;
-                self.aux.shrinkRetainingCapacity(cp.aux_base);
+                value.truncate_list(&self.aux, cp.aux_base);
                 try self.drv_assign(di, cp.var_idx, x);
             },
             .exists => {
-                self.aux.shrinkRetainingCapacity(cp.aux_base + cp.binders * binder_width);
+                value.truncate_list(&self.aux, cp.aux_base + cp.binders * binder_width);
                 if (!self.binders_next(cp.aux_base, cp.binders, true)) {
                     _ = self.cps.pop();
-                    self.aux.shrinkRetainingCapacity(cp.aux_base);
+                    value.truncate_list(&self.aux, cp.aux_base);
                     return false;
                 }
                 try self.drv_prepend(
@@ -10080,7 +10099,7 @@ pub const ModelEnv = struct {
             },
             .alt_goal => {
                 _ = self.cps.pop();
-                self.aux.shrinkRetainingCapacity(cp.aux_base);
+                value.truncate_list(&self.aux, cp.aux_base);
                 try self.drv_prepend(di, cp.alt_kind, cp.node, cp.env);
             },
         }
@@ -10098,7 +10117,7 @@ pub const ModelEnv = struct {
         assert(di < self.drivers.items.len);
         const d = self.drv(di);
         self.undo_trail(d, d.trail_base);
-        self.cps.shrinkRetainingCapacity(d.cp_base);
+        value.truncate_list(&self.cps, d.cp_base);
         const dd = d.*;
         if (dd.mode == .enabled) {
             self.cur = dd.saved_cur;
@@ -10392,6 +10411,77 @@ pub const ModelEnv = struct {
         try self.end_persistent();
         assert(out == null or out.?.env < self.cells_frozen);
         return out;
+    }
+
+    /// Resolves `root` in `root_env` to a flat left-to-right list of state variable indices when
+    /// it is a variable or (nested) tuple of variables, or returns null for general expressions.
+    pub fn resolve_unchanged_vars(
+        self: *ModelEnv,
+        root: NodeId,
+        env0: u32,
+        out: *[16]u8,
+    ) Error!?u8 {
+        assert(root != invalid);
+        assert(env0 < self.cells.items.len);
+        const Item = struct { node: NodeId, env: u32 };
+        var stack: [64]Item = undefined;
+        var sp: usize = 1;
+        stack[0] = .{ .node = root, .env = env0 };
+        var len: u8 = 0;
+        var steps: u32 = 0;
+        while (sp > 0) : (steps += 1) {
+            if (steps >= 128) return null;
+            sp -= 1;
+            const cur = stack[sp];
+            const e = self.node(cur.node);
+            if (e == .op and e.op.kind == .tuple) {
+                const items = self.node_ids(e.op.args);
+                if (sp + items.len > stack.len) return null;
+                var k = items.len;
+                while (k > 0) {
+                    k -= 1;
+                    stack[sp] = .{ .node = items[k], .env = cur.env };
+                    sp += 1;
+                }
+                continue;
+            }
+            if (e != .ident) return null;
+            const res = self.resolve_ref_cutoff(
+                e.ident.name,
+                e.ident.module_alias,
+                cur.env,
+                &.{},
+                invalid,
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            if (res.skip != 0) return null;
+            if (res.kind == .sym and res.sym.kind == .variable) {
+                const vi = self.var_index.get(res.name) orelse return null;
+                if (vi > std.math.maxInt(u8) or len >= out.len) return null;
+                out[len] = @intCast(vi);
+                len += 1;
+                continue;
+            }
+            if (res.kind == .expr) {
+                if (sp >= stack.len) return null;
+                stack[sp] = .{ .node = res.node, .env = res.env };
+                sp += 1;
+                continue;
+            }
+            if (res.kind == .sym and res.sym.kind == .def) {
+                const alias_set = e.ident.module_alias != invalid;
+                if (self.res_override_in(res, self.scope_of(cur.env), alias_set) != null) {
+                    return null;
+                }
+                const d = self.def_of(res.sym.id);
+                if (d.inst_id != invalid or d.body == invalid or d.params.len != 0) return null;
+                if (sp >= stack.len) return null;
+                stack[sp] = .{ .node = d.body, .env = self.scopes.items[res.scope].root };
+                sp += 1;
+                continue;
+            }
+            return null;
+        }
+        return len;
     }
 
     /// `callee_env` with the parameters of `def` bound to `args` (evaluated lazily in

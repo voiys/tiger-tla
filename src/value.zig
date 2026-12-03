@@ -15,8 +15,20 @@
 //!
 //! No function in this file recurses: every walk over a value uses an explicit stack.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
+
+/// Truncates `list` to `new_len` without ReleaseSafe dead-tail `0xAA` poison memsets.
+pub inline fn truncate_list(list: anytype, new_len: usize) void {
+    assert(new_len <= list.items.len);
+    assert(list.items.len <= list.capacity);
+    if (builtin.mode == .Debug) {
+        list.shrinkRetainingCapacity(new_len);
+    } else {
+        list.items.len = new_len;
+    }
+}
 
 pub const StrId = intern.StrId;
 pub const ValueId = u32;
@@ -140,10 +152,10 @@ pub const Arena = struct {
     pub fn reset(self: *Arena) void {
         assert(self.entries.items.len == self.fps.items.len);
         assert(self.entries.items.len == self.enums.items.len);
-        self.entries.clearRetainingCapacity();
-        self.ids.clearRetainingCapacity();
-        self.fps.clearRetainingCapacity();
-        self.enums.clearRetainingCapacity();
+        truncate_list(&self.entries, 0);
+        truncate_list(&self.ids, 0);
+        truncate_list(&self.fps, 0);
+        truncate_list(&self.enums, 0);
     }
 };
 
@@ -1158,7 +1170,7 @@ pub const ValuePool = struct {
 
     // ---------------------------------------------------------------- raw access
 
-    pub fn is_scratch(id: ValueId) bool {
+    pub inline fn is_scratch(id: ValueId) bool {
         comptime assert(scratch_bit == 1 << 31);
         assert(id != none);
         return id & scratch_bit != 0;
@@ -1185,12 +1197,6 @@ pub const ValuePool = struct {
             assert(idx < self.arenas[k].entries.items.len);
             return .{ .ar = &self.arenas[k], .idx = idx };
         }
-        return self.read_arena_worker(id);
-    }
-
-    noinline fn read_arena_worker(self: *const ValuePool, id: ValueId) ArenaRef {
-        assert(id != none);
-        assert(self.shared_perm != null);
         if (!is_scratch(id)) {
             const ar = self.shared_perm.?;
             assert(id < ar.entries.items.len);
@@ -1227,13 +1233,13 @@ pub const ValuePool = struct {
         return &self.arenas[k];
     }
 
-    fn slot(id: ValueId) u32 {
+    inline fn slot(id: ValueId) u32 {
         comptime assert(scratch_bit != 0);
         assert(id != none);
         return id & ~scratch_bit;
     }
 
-    pub fn get(self: *const ValuePool, id: ValueId) Entry {
+    pub inline fn get(self: *const ValuePool, id: ValueId) Entry {
         assert(id != none);
         const r = self.read_arena(id);
         assert(r.idx < r.ar.entries.items.len);
@@ -1257,13 +1263,13 @@ pub const ValuePool = struct {
         return self.worker_enums.get(id) orelse none;
     }
 
-    pub fn tag(self: *const ValuePool, id: ValueId) Tag {
+    pub inline fn tag(self: *const ValuePool, id: ValueId) Tag {
         assert(id != none);
         return self.get(id).tag;
     }
 
     /// The k-th id stored for an entry (kids, names, or override pairs).
-    pub fn kid(self: *const ValuePool, id: ValueId, k: u32) u32 {
+    pub inline fn kid(self: *const ValuePool, id: ValueId, k: u32) u32 {
         const r = self.read_arena(id);
         const e = r.ar.entries.items[r.idx];
         assert(has_kids(e.tag));
@@ -1271,14 +1277,24 @@ pub const ValuePool = struct {
         return r.ar.ids.items[e.a + k];
     }
 
-    pub fn has_kids(t: Tag) bool {
+    /// Raw slice of kid slots for an entry with kids (valid until the next arena allocation).
+    pub inline fn kids_slice(self: *const ValuePool, id: ValueId) []const u32 {
+        const r = self.read_arena(id);
+        const e = r.ar.entries.items[r.idx];
+        assert(has_kids(e.tag));
+        const n = kid_slots(e);
+        assert(e.a + n <= r.ar.ids.items.len);
+        return r.ar.ids.items[e.a .. e.a + n];
+    }
+
+    pub inline fn has_kids(t: Tag) bool {
         return switch (t) {
             .tuple, .record, .fcn, .set_enum, .rec_set, .cross, .union_set, .lazy_fcn => true,
             else => false,
         };
     }
 
-    fn kid_slots(e: Entry) u32 {
+    inline fn kid_slots(e: Entry) u32 {
         assert(has_kids(e.tag));
         assert(e.n <= std.math.maxInt(u32) / 2);
         return switch (e.tag) {
@@ -1288,7 +1304,7 @@ pub const ValuePool = struct {
     }
 
     /// The range of kid slots that hold value ids (records keep names in the first half).
-    fn value_kid_range(e: Entry) [2]u32 {
+    inline fn value_kid_range(e: Entry) [2]u32 {
         assert(has_kids(e.tag));
         const r: [2]u32 = switch (e.tag) {
             .record, .rec_set => .{ e.n, e.n * 2 },
@@ -1629,9 +1645,10 @@ pub const ValuePool = struct {
         var k: usize = 1;
         while (k < names.len) : (k += 1) assert(names[k - 1] < names[k]);
         const n: u32 = @intCast(names.len);
-        try self.kid_buf.resize(self.gpa, 0);
-        try self.kid_buf.appendSlice(self.gpa, names);
-        try self.kid_buf.appendSlice(self.gpa, vals);
+        truncate_list(&self.kid_buf, 0);
+        try self.kid_buf.ensureTotalCapacity(self.gpa, names.len * 2);
+        self.kid_buf.appendSliceAssumeCapacity(names);
+        self.kid_buf.appendSliceAssumeCapacity(vals);
         const deep = self.all_deep(vals);
         const e: Entry = .{ .tag = .record, .n = n, .deep = deep, .prep = true };
         return self.alloc_from_kid_buf(where, e);
@@ -1640,7 +1657,7 @@ pub const ValuePool = struct {
     fn alloc_from_kid_buf(self: *ValuePool, where: Where, e: Entry) Error!ValueId {
         assert(self.kid_buf.items.len == kid_slots(e));
         const id = try self.alloc(where, e, self.kid_buf.items);
-        self.kid_buf.clearRetainingCapacity();
+        truncate_list(&self.kid_buf, 0);
         assert(self.get(id).tag == e.tag);
         return id;
     }
@@ -1649,6 +1666,39 @@ pub const ValuePool = struct {
     pub fn mk_record(self: *ValuePool, names: []const StrId, vals: []const ValueId) Error!ValueId {
         assert(names.len == vals.len);
         assert(names.len > 0);
+        var sorted = true;
+        var i: usize = 1;
+        while (i < names.len) : (i += 1) {
+            if (names[i - 1] >= names[i]) {
+                sorted = false;
+                break;
+            }
+        }
+        if (sorted) return self.mk_record_sorted(.scratch, names, vals);
+        if (names.len <= 32) {
+            const n = names.len;
+            var order: [32]u32 = undefined;
+            var k: u32 = 0;
+            while (k < n) : (k += 1) order[k] = k;
+            insertion_sort_by_key(order[0..n], names);
+            var sn: [32]StrId = undefined;
+            var sv: [32]ValueId = undefined;
+            for (order[0..n], 0..) |o, idx| {
+                sn[idx] = names[o];
+                sv[idx] = vals[o];
+            }
+            return self.mk_record_sorted(.scratch, sn[0..n], sv[0..n]);
+        }
+        return self.mk_record_large(names, vals);
+    }
+
+    fn mk_record_large(
+        self: *ValuePool,
+        names: []const StrId,
+        vals: []const ValueId,
+    ) Error!ValueId {
+        assert(names.len == vals.len);
+        assert(names.len > 32);
         var order: std.ArrayList(u32) = .empty;
         defer order.deinit(self.gpa);
         var k: u32 = 0;
@@ -1677,14 +1727,20 @@ pub const ValuePool = struct {
         if (dom.len == 0) return self.empty_tuple;
         if (self.is_one_to_n(dom)) return self.mk_tuple_flags(where, vals, 1);
         if (self.all_strings(dom)) {
+            if (dom.len <= 32) {
+                var names: [32]StrId = undefined;
+                for (dom, 0..) |d, idx| names[idx] = self.get(d).a;
+                return self.mk_record_sorted(where, names[0..dom.len], vals);
+            }
             var names: std.ArrayList(StrId) = .empty;
             defer names.deinit(self.gpa);
             for (dom) |d| try names.append(self.gpa, self.get(d).a);
             return self.mk_record_sorted(where, names.items, vals);
         }
-        try self.kid_buf.resize(self.gpa, 0);
-        try self.kid_buf.appendSlice(self.gpa, dom);
-        try self.kid_buf.appendSlice(self.gpa, vals);
+        truncate_list(&self.kid_buf, 0);
+        try self.kid_buf.ensureTotalCapacity(self.gpa, dom.len * 2);
+        self.kid_buf.appendSliceAssumeCapacity(dom);
+        self.kid_buf.appendSliceAssumeCapacity(vals);
         const deep = self.all_deep(dom) and self.all_deep(vals);
         const e: Entry = .{ .tag = .fcn, .n = @intCast(dom.len), .deep = deep, .prep = true };
         return self.alloc_from_kid_buf(where, e);
@@ -1718,7 +1774,38 @@ pub const ValuePool = struct {
     ) Error!ValueId {
         assert(keys.len == vals.len);
         assert(!self.aliases_pool(keys));
-        for (keys) |k| try self.ensure(.deep, k);
+        if (keys.len == 0) return self.empty_tuple;
+        for (keys) |k| {
+            if (!self.get(k).deep) try self.ensure(.deep, k);
+        }
+        if (keys.len == 1) return self.mk_fcn_sorted(.scratch, keys, vals);
+        if (keys.len <= 32) {
+            const n = keys.len;
+            var order: [32]u32 = undefined;
+            var k: u32 = 0;
+            while (k < n) : (k += 1) order[k] = k;
+            try self.merge_sort(order[0..n], keys);
+            var dom: [32]ValueId = undefined;
+            var out: [32]ValueId = undefined;
+            var w: usize = 0;
+            for (order[0..n]) |o| {
+                if (w > 0 and try self.core_cmp(dom[w - 1], keys[o]) == .eq) continue;
+                dom[w] = keys[o];
+                out[w] = vals[o];
+                w += 1;
+            }
+            return self.mk_fcn_sorted(.scratch, dom[0..w], out[0..w]);
+        }
+        return self.mk_fcn_pairs_large(keys, vals);
+    }
+
+    fn mk_fcn_pairs_large(
+        self: *ValuePool,
+        keys: []const ValueId,
+        vals: []const ValueId,
+    ) Error!ValueId {
+        assert(keys.len == vals.len);
+        assert(keys.len > 32);
         var order: std.ArrayList(u32) = .empty;
         defer order.deinit(self.gpa);
         var k: u32 = 0;
@@ -1743,7 +1830,17 @@ pub const ValuePool = struct {
     pub fn mk_set(self: *ValuePool, items: []const ValueId) Error!ValueId {
         assert(!self.aliases_pool(items));
         assert(items.len <= std.math.maxInt(u32));
-        for (items) |x| try self.ensure(.deep, x);
+        if (items.len == 0) return self.empty_set;
+        for (items) |x| {
+            if (!self.get(x).deep) try self.ensure(.deep, x);
+        }
+        if (items.len == 1) return self.mk_set_sorted(.scratch, items);
+        if (items.len <= 32) {
+            var buf: [32]ValueId = undefined;
+            @memcpy(buf[0..items.len], items);
+            const w = try self.sort_dedup_slice(buf[0..items.len]);
+            return self.mk_set_sorted(.scratch, buf[0..w]);
+        }
         var list: std.ArrayList(u32) = .empty;
         defer list.deinit(self.gpa);
         try list.appendSlice(self.gpa, items);
@@ -1783,7 +1880,7 @@ pub const ValuePool = struct {
         };
     }
 
-    pub fn is_raw_set(self: *const ValuePool, id: ValueId) bool {
+    pub inline fn is_raw_set(self: *const ValuePool, id: ValueId) bool {
         assert(id != none);
         const e = self.get(id);
         assert(self.consistent());
@@ -1791,7 +1888,7 @@ pub const ValuePool = struct {
     }
 
     /// True iff `id` is a normalized, strictly-sorted, deep enumerated set.
-    pub fn is_sorted_set(self: *const ValuePool, id: ValueId) bool {
+    pub inline fn is_sorted_set(self: *const ValuePool, id: ValueId) bool {
         assert(id != none);
         assert(self.consistent());
         const e = self.get(id);
@@ -1799,7 +1896,7 @@ pub const ValuePool = struct {
     }
 
     /// Raw slice of element ids for a normalized `.set_enum` (valid until next arena alloc).
-    pub fn set_kids_slice(self: *const ValuePool, id: ValueId) []const ValueId {
+    pub inline fn set_kids_slice(self: *const ValuePool, id: ValueId) []const ValueId {
         assert(id != none);
         const r = self.read_arena(id);
         const e = r.ar.entries.items[r.idx];
@@ -2164,7 +2261,7 @@ pub const ValuePool = struct {
     // ---------------------------------------------------------------- function access
 
     /// Number of points of a tuple, record or function.
-    pub fn fcn_len(self: *const ValuePool, f: ValueId) u32 {
+    pub inline fn fcn_len(self: *const ValuePool, f: ValueId) u32 {
         assert(f != none);
         const e = self.get(f);
         assert(e.tag == .tuple or e.tag == .record or e.tag == .fcn);
@@ -2185,7 +2282,7 @@ pub const ValuePool = struct {
     }
 
     /// The k-th value (0-based, domain order) of a tuple, record or function.
-    pub fn fcn_val_at(self: *const ValuePool, f: ValueId, k: u32) ValueId {
+    pub inline fn fcn_val_at(self: *const ValuePool, f: ValueId, k: u32) ValueId {
         assert(f != none);
         const e = self.get(f);
         assert(k < e.n);
@@ -2210,9 +2307,19 @@ pub const ValuePool = struct {
             },
             .record => {
                 if (ea.tag != .str_v) return null;
-                var k: u32 = 0;
-                while (k < e.n) : (k += 1) {
-                    if (self.kid(f, k) == ea.a) return k;
+                const names = self.kids_slice(f)[0..e.n];
+                if (names.len <= 8) {
+                    for (names, 0..) |nm, k| {
+                        if (nm == ea.a) return @intCast(k);
+                    }
+                    return null;
+                }
+                var lo: usize = 0;
+                var hi: usize = names.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (names[mid] == ea.a) return @intCast(mid);
+                    if (names[mid] < ea.a) lo = mid + 1 else hi = mid;
                 }
                 return null;
             },
@@ -2258,17 +2365,29 @@ pub const ValuePool = struct {
         assert(e.tag == .tuple or e.tag == .record or e.tag == .fcn);
         assert(k < e.n);
         if (self.fcn_val_at(f, k) == v) return f;
-        var kids: std.ArrayList(u32) = .empty;
-        defer kids.deinit(self.gpa);
-        var j: u32 = 0;
-        while (j < kid_slots(e)) : (j += 1) try kids.append(self.gpa, self.kid(f, j));
+        const total = kid_slots(e);
         const at: u32 = if (e.tag == .tuple) k else e.n + k;
-        kids.items[at] = v;
         const r = value_kid_range(e);
         var copy = e;
-        copy.deep = self.all_deep(kids.items[r[0]..r[1]]);
         copy.prep = true;
-        const id = try self.alloc(.scratch, copy, kids.items);
+        if (total <= 64) {
+            var buf: [64]u32 = undefined;
+            @memcpy(buf[0..total], self.kids_slice(f));
+            buf[at] = v;
+            copy.deep = if (e.deep and self.get(v).deep) true else self.all_deep(buf[r[0]..r[1]]);
+            const id = try self.alloc(.scratch, copy, buf[0..total]);
+            assert(self.fcn_val_at(id, k) == v);
+            return id;
+        }
+        truncate_list(&self.kid_buf, 0);
+        try self.kid_buf.ensureTotalCapacity(self.gpa, total);
+        self.kid_buf.appendSliceAssumeCapacity(self.kids_slice(f));
+        self.kid_buf.items[at] = v;
+        copy.deep = if (e.deep and self.get(v).deep)
+            true
+        else
+            self.all_deep(self.kid_buf.items[r[0]..r[1]]);
+        const id = try self.alloc_from_kid_buf(.scratch, copy);
         assert(self.fcn_val_at(id, k) == v);
         return id;
     }
@@ -2281,11 +2400,26 @@ pub const ValuePool = struct {
         switch (e.tag) {
             .tuple => return self.mk_interval(1, e.n),
             .record, .fcn => {
+                if (e.n <= 32) {
+                    var out: [32]ValueId = undefined;
+                    var k: u32 = 0;
+                    while (k < e.n) : (k += 1) out[k] = try self.fcn_dom_at(f, k);
+                    if (!e.deep) {
+                        for (out[0..e.n]) |x| {
+                            if (!self.get(x).deep) try self.ensure(.deep, x);
+                        }
+                    }
+                    return self.mk_set_sorted(.scratch, out[0..e.n]);
+                }
                 var out: std.ArrayList(u32) = .empty;
                 defer out.deinit(self.gpa);
                 var k: u32 = 0;
                 while (k < e.n) : (k += 1) try out.append(self.gpa, try self.fcn_dom_at(f, k));
-                for (out.items) |x| try self.ensure(.deep, x);
+                if (!e.deep) {
+                    for (out.items) |x| {
+                        if (!self.get(x).deep) try self.ensure(.deep, x);
+                    }
+                }
                 return self.mk_set_sorted(.scratch, out.items);
             },
             else => return self.fail_value(
@@ -2327,7 +2461,7 @@ pub const ValuePool = struct {
         assert(id != none);
         if (self.task_done(task, id)) return;
         const base = self.ens_stack.items.len;
-        defer self.ens_stack.shrinkRetainingCapacity(base);
+        defer truncate_list(&self.ens_stack, base);
         try self.ens_stack.append(self.gpa, @intFromEnum(task));
         try self.ens_stack.append(self.gpa, id);
         var steps: u64 = 0;
@@ -2337,19 +2471,19 @@ pub const ValuePool = struct {
             const t: Task = @enumFromInt(self.ens_stack.items[len - 2]);
             const x = self.ens_stack.items[len - 1];
             if (self.task_done(t, x)) {
-                self.ens_stack.shrinkRetainingCapacity(len - 2);
+                truncate_list(&self.ens_stack, len - 2);
                 continue;
             }
             const pushed = try self.push_deps(t, x);
             if (pushed > 0) continue;
             try self.finish_task(t, x);
             assert(self.task_done(t, x));
-            self.ens_stack.shrinkRetainingCapacity(len - 2);
+            truncate_list(&self.ens_stack, len - 2);
         }
         assert(self.task_done(task, id));
     }
 
-    fn task_done(self: *const ValuePool, t: Task, id: ValueId) bool {
+    inline fn task_done(self: *const ValuePool, t: Task, id: ValueId) bool {
         assert(self.consistent());
         assert(id != none);
         const e = self.get(id);
@@ -3320,20 +3454,29 @@ pub const ValuePool = struct {
     // ---------------------------------------------------------------- sorting
 
     /// Sorts deep values under TLC's order and drops duplicates (keeps the first).
-    pub fn sort_dedup(self: *ValuePool, list: *std.ArrayList(u32)) Error!void {
+    pub fn sort_dedup_slice(self: *ValuePool, items: []u32) Error!usize {
         assert(self.consistent());
-        if (list.items.len < 2) return;
-        if (try self.strictly_sorted(list.items)) return;
-        try self.merge_sort(list.items, null);
+        assert(items.len <= std.math.maxInt(u32));
+        if (items.len < 2) return items.len;
+        if (try self.strictly_sorted(items)) return items.len;
+        try self.merge_sort(items, null);
         var w: usize = 1;
         var r: usize = 1;
-        while (r < list.items.len) : (r += 1) {
-            if (try self.core_cmp(list.items[w - 1], list.items[r]) == .eq) continue;
-            list.items[w] = list.items[r];
+        while (r < items.len) : (r += 1) {
+            if (try self.core_cmp(items[w - 1], items[r]) == .eq) continue;
+            items[w] = items[r];
             w += 1;
         }
-        list.shrinkRetainingCapacity(w);
         assert(w >= 1);
+        return w;
+    }
+
+    /// Sorts deep values under TLC's order and drops duplicates (keeps the first).
+    pub fn sort_dedup(self: *ValuePool, list: *std.ArrayList(u32)) Error!void {
+        assert(self.consistent());
+        const w = try self.sort_dedup_slice(list.items);
+        truncate_list(list, w);
+        assert(list.items.len == w);
     }
 
     fn strictly_sorted(self: *ValuePool, items: []const u32) Error!bool {
@@ -3446,15 +3589,29 @@ pub const ValuePool = struct {
         assert(a0 != none);
         assert(b0 != none);
         if (a0 == b0) return .eq;
+        const ea = self.get(a0);
+        const eb = self.get(b0);
+        if (ea.tag == eb.tag) {
+            switch (ea.tag) {
+                .int_v, .bool_v => return std.math.order(ea.i, eb.i),
+                .str_v => return std.math.order(ea.a, eb.a),
+                .model_v => {
+                    try self.check_model_compat(ea.a, eb.a);
+                    return std.math.order(ea.a, eb.a);
+                },
+                else => {},
+            }
+        }
         const base = self.cmp_stack.items.len;
-        defer self.cmp_stack.shrinkRetainingCapacity(base);
-        try self.cmp_stack.append(self.gpa, a0);
-        try self.cmp_stack.append(self.gpa, b0);
+        defer truncate_list(&self.cmp_stack, base);
+        try self.cmp_stack.ensureUnusedCapacity(self.gpa, 2);
+        self.cmp_stack.appendAssumeCapacity(a0);
+        self.cmp_stack.appendAssumeCapacity(b0);
         while (self.cmp_stack.items.len > base) {
             const len = self.cmp_stack.items.len;
             const a = self.cmp_stack.items[len - 2];
             const b = self.cmp_stack.items[len - 1];
-            self.cmp_stack.shrinkRetainingCapacity(len - 2);
+            truncate_list(&self.cmp_stack, len - 2);
             if (a == b) continue;
             const o = try self.cmp_step(a, b);
             if (o != .eq) return o;
@@ -3592,11 +3749,14 @@ pub const ValuePool = struct {
         assert(x != none and y != none);
         assert(xs + count <= kid_slots(self.get(x)));
         assert(ys + count <= kid_slots(self.get(y)));
+        const xk = self.kids_slice(x)[xs .. xs + count];
+        const yk = self.kids_slice(y)[ys .. ys + count];
+        try stack.ensureUnusedCapacity(self.gpa, @as(usize, count) * 2);
         var k: u32 = count;
         while (k > 0) {
             k -= 1;
-            try stack.append(self.gpa, self.kid(x, xs + k));
-            try stack.append(self.gpa, self.kid(y, ys + k));
+            stack.appendAssumeCapacity(xk[k]);
+            stack.appendAssumeCapacity(yk[k]);
         }
     }
 
@@ -3612,9 +3772,10 @@ pub const ValuePool = struct {
         }
         if (ea.tag == .record and eb.tag == .record) {
             if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
-            var k: u32 = 0;
-            while (k < ea.n) : (k += 1) {
-                const o = std.math.order(self.kid(a, k), self.kid(b, k));
+            const an = self.kids_slice(a)[0..ea.n];
+            const bn = self.kids_slice(b)[0..eb.n];
+            for (an, bn) |ka, kb| {
+                const o = std.math.order(ka, kb);
                 if (o != .eq) return o;
             }
             try self.push_pairs_rev(&self.cmp_stack, a, ea.n, b, eb.n, ea.n);
@@ -3645,10 +3806,21 @@ pub const ValuePool = struct {
         if (a == b) return true;
         const ea = self.get(a);
         const eb = self.get(b);
+        if (ea.tag == eb.tag) {
+            switch (ea.tag) {
+                .int_v, .bool_v => return ea.i == eb.i,
+                .str_v => return ea.a == eb.a,
+                .model_v => {
+                    try self.check_model_compat(ea.a, eb.a);
+                    return ea.a == eb.a;
+                },
+                else => {},
+            }
+        }
         if ((ea.tag == .k_subset and ea.b > 0 and eb.tag == .subset) or
             (eb.tag == .k_subset and eb.b > 0 and ea.tag == .subset)) return false;
-        try self.ensure(.deep, a);
-        try self.ensure(.deep, b);
+        if (!ea.deep) try self.ensure(.deep, a);
+        if (!eb.deep) try self.ensure(.deep, b);
         return self.core_eq(a, b);
     }
 
@@ -3668,15 +3840,17 @@ pub const ValuePool = struct {
     fn core_eq(self: *ValuePool, a0: ValueId, b0: ValueId) Error!bool {
         assert(a0 != none);
         assert(b0 != none);
+        if (a0 == b0) return true;
         const base = self.eq_stack.items.len;
-        defer self.eq_stack.shrinkRetainingCapacity(base);
-        try self.eq_stack.append(self.gpa, a0);
-        try self.eq_stack.append(self.gpa, b0);
+        defer truncate_list(&self.eq_stack, base);
+        try self.eq_stack.ensureUnusedCapacity(self.gpa, 2);
+        self.eq_stack.appendAssumeCapacity(a0);
+        self.eq_stack.appendAssumeCapacity(b0);
         while (self.eq_stack.items.len > base) {
             const len = self.eq_stack.items.len;
             const a = self.eq_stack.items[len - 2];
             const b = self.eq_stack.items[len - 1];
-            self.eq_stack.shrinkRetainingCapacity(len - 2);
+            truncate_list(&self.eq_stack, len - 2);
             if (a == b) continue;
             if (!try self.eq_step(a, b)) return false;
         }
@@ -3720,10 +3894,9 @@ pub const ValuePool = struct {
         if (ea.tag != eb.tag) return false;
         if (ea.n != eb.n) return false;
         if (ea.tag == .record) {
-            var k: u32 = 0;
-            while (k < ea.n) : (k += 1) {
-                if (self.kid(a, k) != self.kid(b, k)) return false;
-            }
+            const an = self.kids_slice(a)[0..ea.n];
+            const bn = self.kids_slice(b)[0..eb.n];
+            if (!std.mem.eql(u32, an, bn)) return false;
             try self.push_pairs_rev(&self.eq_stack, a, ea.n, b, eb.n, ea.n);
             return true;
         }
@@ -3805,17 +3978,39 @@ pub const ValuePool = struct {
         filter: struct { handle: u32, val: ValueId },
     };
 
+    /// Fast membership path for `.interval` and sorted `.set_enum`; returns null for other sets.
+    pub fn try_fast_contains(self: *ValuePool, s: ValueId, v: ValueId) Error!?bool {
+        assert(s != none);
+        assert(v != none);
+        const es = self.get(s);
+        if (es.tag == .interval) {
+            const ev = self.get(v);
+            if (ev.tag == .int_v) {
+                const hi = self.interval_hi(s);
+                return ev.i >= es.i and ev.i <= hi;
+            }
+            if (!ev.deep) try self.ensure(.deep, v);
+            return try self.mem_interval(s, v);
+        }
+        if (es.tag == .set_enum and es.b == 0 and es.deep) {
+            if (!self.get(v).deep) try self.ensure(.deep, v);
+            return (try self.bsearch_kids(s, 0, es.n, v)) != null;
+        }
+        return null;
+    }
+
     /// v \in s. Membership goals live on `mem_stack` as (kind, set, value, extra) quadruples;
     /// `or_alt` and `not_mark` entries implement \cup, UNION and \ by backtracking.
     pub fn contains(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
         assert(s != none);
         assert(v != none);
+        if (try self.try_fast_contains(s, v)) |yes| return yes;
         if (!self.is_set(s)) return self.fail_value(
             "Attempted to check membership in the non-set value\n",
             s,
             "",
         );
-        try self.ensure(.deep, v);
+        if (!self.get(v).deep) try self.ensure(.deep, v);
         try self.ensure(.prep, s);
         return self.core_contains(s, v);
     }
@@ -3829,7 +4024,7 @@ pub const ValuePool = struct {
             s,
             "",
         );
-        try self.ensure(.deep, v);
+        if (!self.get(v).deep) try self.ensure(.deep, v);
         try self.ensure(.prep, s);
         const base = self.mem_stack.items.len;
         try self.mem_push(.goal, s, v, 0);
@@ -3842,10 +4037,10 @@ pub const ValuePool = struct {
     pub fn mem_step(self: *ValuePool, base: usize, filter_ok: ?bool) Error!MemStep {
         assert(self.consistent());
         assert(self.mem_stack.items.len >= base);
-        errdefer self.mem_stack.shrinkRetainingCapacity(base);
+        errdefer truncate_list(&self.mem_stack, base);
         if (filter_ok) |ok| {
             if (!ok and !try self.mem_backtrack(base)) {
-                self.mem_stack.shrinkRetainingCapacity(base);
+                truncate_list(&self.mem_stack, base);
                 return .{ .done = false };
             }
         }
@@ -3854,7 +4049,7 @@ pub const ValuePool = struct {
             const kind: Mem = @enumFromInt(self.mem_stack.items[len - 4]);
             const s = self.mem_stack.items[len - 3];
             const v = self.mem_stack.items[len - 2];
-            self.mem_stack.shrinkRetainingCapacity(len - 4);
+            truncate_list(&self.mem_stack, len - 4);
             if (kind == .filter_pred) return .{ .filter = .{ .handle = s, .val = v } };
             const ok = switch (kind) {
                 .goal => try self.mem_goal(s, v),
@@ -3864,7 +4059,7 @@ pub const ValuePool = struct {
             };
             if (ok) continue;
             if (!try self.mem_backtrack(base)) {
-                self.mem_stack.shrinkRetainingCapacity(base);
+                truncate_list(&self.mem_stack, base);
                 return .{ .done = false };
             }
         }
@@ -3884,7 +4079,7 @@ pub const ValuePool = struct {
         assert(s0 != none);
         assert(v0 != none);
         const base = self.mem_stack.items.len;
-        defer self.mem_stack.shrinkRetainingCapacity(base);
+        defer truncate_list(&self.mem_stack, base);
         try self.mem_push(.goal, s0, v0, 0);
         return switch (try self.mem_step(base, null)) {
             .done => |yes| yes,
@@ -3906,7 +4101,7 @@ pub const ValuePool = struct {
             const s = self.mem_stack.items[len - 3];
             const v = self.mem_stack.items[len - 2];
             const extra = self.mem_stack.items[len - 1];
-            self.mem_stack.shrinkRetainingCapacity(len - 4);
+            truncate_list(&self.mem_stack, len - 4);
             switch (kind) {
                 .goal, .filter_pred => {},
                 .or_alt => {
@@ -4264,9 +4459,12 @@ pub const ValuePool = struct {
 
     /// The 128-bit content fingerprint of a value: equal values (`value_eq`) have equal `Fp128`.
     pub fn value_fp(self: *ValuePool, v: ValueId) Error!Fp128 {
-        try self.ensure(.deep, v);
+        assert(v != none);
+        const fast = self.fp_cached(v);
+        if (!fast.is_zero()) return fast;
+        if (!self.get(v).deep) try self.ensure(.deep, v);
         const base = self.fp_stack.items.len;
-        defer self.fp_stack.shrinkRetainingCapacity(base);
+        defer truncate_list(&self.fp_stack, base);
         try self.fp_stack.append(self.gpa, v);
         while (self.fp_stack.items.len > base) {
             const x = self.fp_stack.items[self.fp_stack.items.len - 1];
@@ -4290,7 +4488,7 @@ pub const ValuePool = struct {
         return w;
     }
 
-    pub fn fp_cached(self: *const ValuePool, x: ValueId) Fp128 {
+    pub inline fn fp_cached(self: *const ValuePool, x: ValueId) Fp128 {
         assert(x != none);
         const r = self.read_arena(x);
         assert(r.idx < r.ar.fps.items.len);
@@ -4714,7 +4912,7 @@ pub const ValuePool = struct {
         if (!is_scratch(v)) return v;
         self.pro_map.clear();
         const base = self.pro_stack.items.len;
-        defer self.pro_stack.shrinkRetainingCapacity(base);
+        defer truncate_list(&self.pro_stack, base);
         try self.pro_stack.append(self.gpa, v);
         while (self.pro_stack.items.len > base) {
             const x = self.pro_stack.items[self.pro_stack.items.len - 1];
@@ -4830,7 +5028,7 @@ pub const ValuePool = struct {
         if (!is_scratch(v)) return v;
         if (self.pro_map.get(v)) |p| return p;
         const base = self.pro_stack.items.len;
-        defer self.pro_stack.shrinkRetainingCapacity(base);
+        defer truncate_list(&self.pro_stack, base);
         try self.pro_stack.append(self.gpa, v);
         while (self.pro_stack.items.len > base) {
             const x = self.pro_stack.items[self.pro_stack.items.len - 1];

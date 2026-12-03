@@ -1268,6 +1268,9 @@ const Atom = struct {
     node: NodeId,
     env: u32,
     name: StrId,
+    unchanged_vars: [16]u8 = undefined,
+    unchanged_len: u8 = 0,
+    has_unchanged_vars: bool = false,
 };
 
 const LowerError = liveness.Error || error{Unsupported};
@@ -1680,13 +1683,24 @@ const Lowerer = struct {
             if (a.what == what and a.node == n and a.env == env) break;
         }
         if (index == self.atoms.items.len) {
-            const a: Atom = .{
+            var a: Atom = .{
                 .what = what,
                 .kind = kind,
                 .node = n,
                 .env = env,
                 .name = self.name,
             };
+            if (what == .unchanged) {
+                const resolved = self.env.resolve_unchanged_vars(
+                    n,
+                    env,
+                    &a.unchanged_vars,
+                ) catch |err| return self.eval_failed(err);
+                if (resolved) |ulen| {
+                    a.unchanged_len = ulen;
+                    a.has_unchanged_vars = true;
+                }
+            }
             try self.atoms.append(self.gpa, a);
         }
         return self.pool.add_atom(self.gpa, kind, index);
@@ -1899,6 +1913,16 @@ const LiveCtx = struct {
         assert(a.what == .unchanged);
         assert(a.node != invalid);
         if (cur.ptr == nxt.ptr) return true;
+        if (a.has_unchanged_vars) {
+            for (a.unchanged_vars[0..a.unchanged_len]) |vi| {
+                const cv = cur[vi];
+                const nv = nxt[vi];
+                if (cv == nv) continue;
+                const same = self.env.pool.value_eq(cv, nv) catch |e| return self.failed(e);
+                if (!same) return false;
+            }
+            return true;
+        }
         const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
         const before = self.env.eval_value(p, cur, null) catch |e| return self.failed(e);
         const after = self.env.eval_value(p, nxt, null) catch |e| return self.failed(e);

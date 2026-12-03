@@ -1705,8 +1705,75 @@ const Checker = struct {
     }
 
     /// Evaluates a non-temporal formula at `state` (and along `edge` for action atoms), with
-    /// short-circuiting junctions and an explicit frame stack.
+    /// fast inline paths for leaf atoms/negations and a fixed stack for composite formulas.
     fn eval_pred(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
+        assert(self.pool.level(root) <= level_action);
+        assert(state < self.live.state_count);
+        const rn = self.pool.node(root);
+        switch (rn.kind) {
+            .bool_const => return rn.a == 1,
+            .atom => return self.eval_atom(rn.a, state, edge),
+            .not_op => {
+                const sub = self.pool.node(rn.a);
+                if (sub.kind == .atom) return !(try self.eval_atom(sub.a, state, edge));
+                if (sub.kind == .bool_const) return sub.a == 0;
+            },
+            else => {},
+        }
+        return self.eval_pred_fast(root, state, edge);
+    }
+
+    fn eval_pred_fast(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
+        assert(self.pool.level(root) <= level_action);
+        assert(state < self.live.state_count);
+        var stack: [64]EvalFrame = undefined;
+        var sp: usize = 1;
+        stack[0] = .{ .node = root, .next_kid = 0 };
+        var last: bool = false;
+        var steps: u32 = 0;
+        while (sp > 0) : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            const top = &stack[sp - 1];
+            const n = self.pool.node(top.node);
+            switch (n.kind) {
+                .bool_const => {
+                    last = n.a == 1;
+                    sp -= 1;
+                },
+                .atom => {
+                    last = try self.eval_atom(n.a, state, edge);
+                    sp -= 1;
+                },
+                .not_op => if (top.next_kid == 0) {
+                    if (sp == stack.len) return self.eval_pred_heap(root, state, edge);
+                    top.next_kid = 1;
+                    stack[sp] = .{ .node = n.a, .next_kid = 0 };
+                    sp += 1;
+                } else {
+                    last = !last;
+                    sp -= 1;
+                },
+                .and_op, .or_op => {
+                    assert(n.kids_len >= 2);
+                    const is_and = n.kind == .and_op;
+                    const settled = top.next_kid > 0 and last != is_and;
+                    if (settled or top.next_kid == n.kids_len) {
+                        sp -= 1;
+                    } else {
+                        if (sp == stack.len) return self.eval_pred_heap(root, state, edge);
+                        const kid = self.pool.kids.items[n.kids_start + top.next_kid];
+                        top.next_kid += 1;
+                        stack[sp] = .{ .node = kid, .next_kid = 0 };
+                        sp += 1;
+                    }
+                },
+                .always, .eventually => unreachable,
+            }
+        }
+        return last;
+    }
+
+    fn eval_pred_heap(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
         assert(self.pool.level(root) <= level_action);
         assert(state < self.live.state_count);
         self.eval_stack.clearRetainingCapacity();
@@ -1861,6 +1928,8 @@ fn check_group(chk: *Checker, norm: *const Normalized, group: u32) Error!?Counte
     defer prod.deinit(chk.gpa);
     var class: std.ArrayList(u32) = .empty;
     defer class.deinit(chk.gpa);
+    var search = try Search.init(chk, norm, tab, &prod);
+    defer search.deinit();
     for (norm.pems.items, 0..) |leader, li| {
         if (leader.group != group) continue;
         const ea = norm.range_lits(leader.ea);
@@ -1871,8 +1940,7 @@ fn check_group(chk: *Checker, norm: *const Normalized, group: u32) Error!?Counte
             if (!std.mem.eql(TempId, norm.range_lits(pem.ea), ea)) continue;
             try class.append(chk.gpa, @intCast(pi));
         }
-        var search = try Search.init(chk, norm, tab, &prod, ea, class.items);
-        defer search.deinit();
+        try search.reset(ea, class.items);
         if (try search.run()) |cx| return cx;
     }
     return null;
@@ -1907,8 +1975,11 @@ const Search = struct {
     norm: *const Normalized,
     tab: *const Tableau,
     prod: *const Product,
-    ea: []const TempId,
-    class: []const u32,
+    ea: []const TempId = &.{},
+    class: []const u32 = &.{},
+    ea_state: std.ArrayList(TempId) = .empty,
+    ea_action: std.ArrayList(TempId) = .empty,
+    node_ok_cache: []u8,
     ok_cache: []u8,
     index: []u32,
     low: []u32,
@@ -1935,13 +2006,13 @@ const Search = struct {
         norm: *const Normalized,
         tab: *const Tableau,
         prod: *const Product,
-        ea: []const TempId,
-        class: []const u32,
     ) Error!Search {
-        assert(class.len > 0);
         assert(prod.adj_start.items.len == prod.n_state.items.len + 1);
+        assert(tab.form_ids.items.len > 0);
         const gpa = chk.gpa;
         const n = prod.node_count();
+        const node_ok_cache = try gpa.alloc(u8, n);
+        errdefer gpa.free(node_ok_cache);
         const ok_cache = try gpa.alloc(u8, prod.adj_to.items.len);
         errdefer gpa.free(ok_cache);
         const index = try gpa.alloc(u32, n);
@@ -1955,17 +2026,12 @@ const Search = struct {
         const prev = try gpa.alloc(i64, n);
         errdefer gpa.free(prev);
         const prev_e = try gpa.alloc(u32, n);
-        @memset(ok_cache, 0);
-        @memset(index, invalid_id);
-        @memset(comp, invalid_id);
-        @memset(on_stack, false);
         return .{
             .chk = chk,
             .norm = norm,
             .tab = tab,
             .prod = prod,
-            .ea = ea,
-            .class = class,
+            .node_ok_cache = node_ok_cache,
             .ok_cache = ok_cache,
             .index = index,
             .low = low,
@@ -1976,10 +2042,39 @@ const Search = struct {
         };
     }
 
+    fn reset(self: *Search, ea: []const TempId, class: []const u32) Error!void {
+        assert(class.len > 0);
+        assert(self.index.len == self.prod.node_count());
+        const gpa = self.chk.gpa;
+        self.ea = ea;
+        self.class = class;
+        self.ea_state.clearRetainingCapacity();
+        self.ea_action.clearRetainingCapacity();
+        for (ea) |x| {
+            if (self.chk.pool.level(x) <= level_state) {
+                try self.ea_state.append(gpa, x);
+            } else {
+                try self.ea_action.append(gpa, x);
+            }
+        }
+        if (self.ea_state.items.len > 0) @memset(self.node_ok_cache, 0);
+        if (self.ea_action.items.len > 0) @memset(self.ok_cache, 0);
+        @memset(self.index, invalid_id);
+        @memset(self.comp, invalid_id);
+        @memset(self.on_stack, false);
+        self.next_index = 0;
+        self.comp_count = 0;
+        self.stack.clearRetainingCapacity();
+        self.call_n.clearRetainingCapacity();
+        self.call_j.clearRetainingCapacity();
+        self.targets.clearRetainingCapacity();
+    }
+
     fn deinit(self: *Search) void {
         const gpa = self.chk.gpa;
         assert(self.index.len == self.low.len);
         assert(self.ok_cache.len == self.prod.adj_to.items.len);
+        gpa.free(self.node_ok_cache);
         gpa.free(self.ok_cache);
         gpa.free(self.index);
         gpa.free(self.low);
@@ -1987,6 +2082,8 @@ const Search = struct {
         gpa.free(self.on_stack);
         gpa.free(self.prev);
         gpa.free(self.prev_e);
+        self.ea_state.deinit(gpa);
+        self.ea_action.deinit(gpa);
         self.stack.deinit(gpa);
         self.call_n.deinit(gpa);
         self.call_j.deinit(gpa);
@@ -2000,15 +2097,36 @@ const Search = struct {
         self.cyc_edges.deinit(gpa);
     }
 
+    /// Whether product node `n` satisfies every state-level `<>[]` constraint (cached).
+    fn node_ea_ok(self: *Search, n: u32) Error!bool {
+        assert(n < self.node_ok_cache.len);
+        assert(self.node_ok_cache.len == self.prod.node_count());
+        if (self.ea_state.items.len == 0) return true;
+        const cached = self.node_ok_cache[n];
+        if (cached != 0) return cached == 2;
+        var ok = true;
+        const s = self.prod.n_state.items[n];
+        for (self.ea_state.items) |x| {
+            if (!try self.chk.eval_pred(x, s, null)) {
+                ok = false;
+                break;
+            }
+        }
+        self.node_ok_cache[n] = if (ok) 2 else 1;
+        return ok;
+    }
+
     /// Whether product edge `j` (leaving node `n`) satisfies every `<>[]` constraint (cached).
     fn edge_ok(self: *Search, n: u32, j: u32) Error!bool {
         assert(j >= self.prod.adj_start.items[n]);
         assert(j < self.prod.adj_start.items[n + 1]);
+        if (!try self.node_ea_ok(n)) return false;
+        if (self.ea_action.items.len == 0) return true;
         if (self.ok_cache[j] == 0) {
             var ok = true;
             const s = self.prod.n_state.items[n];
             const e = self.prod.adj_edge.items[j];
-            for (self.ea) |x| {
+            for (self.ea_action.items) |x| {
                 if (!try self.chk.eval_pred(x, s, e)) {
                     ok = false;
                     break;
@@ -2033,6 +2151,11 @@ const Search = struct {
         var root: u32 = 0;
         while (root < n) : (root += 1) {
             if (self.index[root] != invalid_id) continue;
+            if (!try self.node_ea_ok(root)) {
+                self.index[root] = self.next_index;
+                self.next_index += 1;
+                continue;
+            }
             if (try self.visit(root)) |cx| return cx;
         }
         return null;
@@ -2085,6 +2208,7 @@ const Search = struct {
         while (j < end) : (j += 1) {
             if (!try self.edge_ok(n, j)) continue;
             const w = self.prod.adj_to.items[j];
+            if (!try self.node_ea_ok(w)) continue;
             if (self.index[w] == invalid_id) {
                 self.call_j.items[frame] = j + 1;
                 return w;

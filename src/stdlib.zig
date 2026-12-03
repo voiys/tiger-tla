@@ -738,16 +738,16 @@ fn tuple_slice(
 ) Error!void {
     assert(lo <= hi);
     assert(hi <= p.fcn_len(t));
-    var k = lo;
-    while (k < hi) : (k += 1) try out.append(p.gpa, p.kid(t, k));
+    if (lo == hi) return;
+    try out.appendSlice(p.gpa, p.kids_slice(t)[lo..hi]);
 }
 
 pub fn set_elems(p: *ValuePool, s: ValueId, out: *std.ArrayList(ValueId)) Error!void {
     assert(p.consistent());
     const c = try p.elems(s);
     assert(p.tag(c) == .set_enum);
-    var k: u32 = 0;
-    while (k < p.elem_count(c)) : (k += 1) try out.append(p.gpa, p.elem_at(c, k));
+    if (p.elem_count(c) == 0) return;
+    try out.appendSlice(p.gpa, p.set_kids_slice(c));
 }
 
 fn fcn_vals(p: *ValuePool, f: ValueId, out: *std.ArrayList(ValueId)) Error!void {
@@ -898,7 +898,7 @@ fn set_union_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     const nb = p.get(b).n;
     if (nb == 1) return set_union_singleton(p, a, p.kid(b, 0));
     if (na == 1) return set_union_singleton(p, b, p.kid(a, 0));
-    p.set_scratch.clearRetainingCapacity();
+    value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, @as(usize, na) + nb);
     var i: u32 = 0;
     var j: u32 = 0;
@@ -943,7 +943,7 @@ fn set_union_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
     const lb = try p.set_lower_bound(s, x);
     if (lb.found) return s;
     const n = p.get(s).n;
-    p.set_scratch.clearRetainingCapacity();
+    value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, @as(usize, n) + 1);
     const slice = p.set_kids_slice(s);
     p.set_scratch.appendSliceAssumeCapacity(slice[0..lb.pos]);
@@ -978,7 +978,7 @@ fn set_intersect_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     const nb = p.get(b).n;
     if (na == 1) return if ((try p.set_lower_bound(b, p.kid(a, 0))).found) a else p.empty_set;
     if (nb == 1) return if ((try p.set_lower_bound(a, p.kid(b, 0))).found) b else p.empty_set;
-    p.set_scratch.clearRetainingCapacity();
+    value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, @min(na, nb));
     var i: u32 = 0;
     var j: u32 = 0;
@@ -1021,7 +1021,7 @@ fn set_diff_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     const na = p.get(a).n;
     const nb = p.get(b).n;
     if (nb == 1) return set_diff_singleton(p, a, p.kid(b, 0));
-    p.set_scratch.clearRetainingCapacity();
+    value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, na);
     var i: u32 = 0;
     var j: u32 = 0;
@@ -1054,7 +1054,7 @@ fn set_diff_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
     if (!lb.found) return s;
     const n = p.get(s).n;
     if (n == 1) return p.empty_set;
-    p.set_scratch.clearRetainingCapacity();
+    value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, n - 1);
     const slice = p.set_kids_slice(s);
     p.set_scratch.appendSliceAssumeCapacity(slice[0..lb.pos]);
@@ -1064,16 +1064,32 @@ fn set_diff_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
 
 fn filter_by(p: *ValuePool, a: ValueId, b: ValueId, keep_in: bool) Error!ValueId {
     assert(p.consistent());
-    var src: std.ArrayList(ValueId) = .empty;
-    defer src.deinit(p.gpa);
-    try set_elems(p, a, &src);
+    const ca = try p.elems(a);
+    if (!p.get(ca).deep) try p.ensure(.deep, ca);
+    const n = p.elem_count(ca);
+    if (n <= 64) {
+        var out: [64]ValueId = undefined;
+        var w: usize = 0;
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            const x = p.elem_at(ca, k);
+            if (try p.contains(b, x) == keep_in) {
+                out[w] = x;
+                w += 1;
+            }
+        }
+        assert(w <= n);
+        return p.mk_set_sorted(.scratch, out[0..w]);
+    }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
-    for (src.items) |x| {
+    var k: u32 = 0;
+    while (k < n) : (k += 1) {
+        const x = p.elem_at(ca, k);
         if (try p.contains(b, x) == keep_in) try out.append(p.gpa, x);
     }
-    assert(out.items.len <= src.items.len);
-    return p.mk_set(out.items);
+    assert(out.items.len <= n);
+    return p.mk_set_sorted(.scratch, out.items);
 }
 
 /// S \subseteq T (SUBSET A \subseteq SUBSET B iff A \subseteq B).
@@ -1099,11 +1115,11 @@ pub fn subseteq(p: *ValuePool, a0: ValueId, b0: ValueId) Error!ValueId {
         const h1 = p.interval_hi(a);
         return p.mk_bool(h1 < l1 or (l1 >= p.get(b).i and h1 <= p.interval_hi(b)));
     }
-    var src: std.ArrayList(ValueId) = .empty;
-    defer src.deinit(p.gpa);
-    try set_elems(p, a, &src);
-    for (src.items) |x| {
-        if (!try p.contains(b, x)) return p.mk_bool(false);
+    const ca = try p.elems(a);
+    const n = p.elem_count(ca);
+    var k: u32 = 0;
+    while (k < n) : (k += 1) {
+        if (!try p.contains(b, p.elem_at(ca, k))) return p.mk_bool(false);
     }
     return p.mk_bool(true);
 }
@@ -1113,19 +1129,36 @@ pub fn big_union_parts(p: *ValuePool, parts: []const ValueId) Error!ValueId {
     assert(p.consistent());
     assert(parts.len <= std.math.maxInt(u32));
     var all_enum = true;
+    var total: usize = 0;
     for (parts) |x| {
         if (!p.is_set(x)) return p.fail_value(
             "Attempted to apply UNION to a set containing the non-set value ",
             x,
             "",
         );
-        if (p.tag(x) != .set_enum or p.is_raw_set(x)) all_enum = false;
+        if (p.tag(x) != .set_enum or p.is_raw_set(x)) {
+            all_enum = false;
+        } else {
+            total += p.get(x).n;
+        }
     }
     if (parts.len == 1) return parts[0];
     if (!all_enum) return p.mk_union_set(parts);
+    if (total <= 64) {
+        var all: [64]ValueId = undefined;
+        var w: usize = 0;
+        for (parts) |x| {
+            const ks = p.set_kids_slice(x);
+            @memcpy(all[w .. w + ks.len], ks);
+            w += ks.len;
+        }
+        assert(w == total);
+        return p.mk_set(all[0..w]);
+    }
     var all: std.ArrayList(ValueId) = .empty;
     defer all.deinit(p.gpa);
-    for (parts) |x| try set_elems(p, x, &all);
+    try all.ensureTotalCapacity(p.gpa, total);
+    for (parts) |x| all.appendSliceAssumeCapacity(p.set_kids_slice(x));
     return p.mk_set(all.items);
 }
 
@@ -1133,14 +1166,16 @@ pub fn big_union(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
     assert(s != none);
     _ = try set_arg(p, s, "UNION", 0);
+    const src = if (p.is_raw_set(s)) s else try p.elems(s);
+    const n = p.get(src).n;
+    if (n <= 32) {
+        var parts: [32]ValueId = undefined;
+        @memcpy(parts[0..n], p.set_kids_slice(src));
+        return big_union_parts(p, parts[0..n]);
+    }
     var parts: std.ArrayList(ValueId) = .empty;
     defer parts.deinit(p.gpa);
-    if (p.is_raw_set(s)) {
-        var k: u32 = 0;
-        while (k < p.get(s).n) : (k += 1) try parts.append(p.gpa, p.kid(s, k));
-    } else {
-        try set_elems(p, s, &parts);
-    }
+    try parts.appendSlice(p.gpa, p.set_kids_slice(src));
     return big_union_parts(p, parts.items);
 }
 
@@ -1158,10 +1193,18 @@ pub fn seq_concat(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     const m = try seq_arg(p, b, "\\o", 1);
     if (n == 0) return b;
     if (m == 0) return a;
+    const total = @as(usize, n) + m;
+    if (total <= 64) {
+        var out: [64]ValueId = undefined;
+        @memcpy(out[0..n], p.kids_slice(a));
+        @memcpy(out[n..total], p.kids_slice(b));
+        return tuple_of(p, out[0..total]);
+    }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
-    try tuple_slice(p, a, 0, n, &out);
-    try tuple_slice(p, b, 0, m, &out);
+    try out.ensureTotalCapacity(p.gpa, total);
+    out.appendSliceAssumeCapacity(p.kids_slice(a));
+    out.appendSliceAssumeCapacity(p.kids_slice(b));
     return tuple_of(p, out.items);
 }
 
@@ -1179,8 +1222,25 @@ pub fn at_at(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(a != none);
     if (!p.is_fcn_like(a)) return arg_err(p, 0, "@@", "function", a);
     if (!p.is_fcn_like(b)) return arg_err(p, 1, "@@", "function", b);
-    if (p.fcn_len(b) == 0) return a;
-    if (p.fcn_len(a) == 0) return b;
+    const na = p.fcn_len(a);
+    const nb = p.fcn_len(b);
+    if (nb == 0) return a;
+    if (na == 0) return b;
+    const total = @as(usize, na) + nb;
+    if (total <= 32) {
+        var keys: [32]ValueId = undefined;
+        var vals: [32]ValueId = undefined;
+        var w: usize = 0;
+        for ([_]ValueId{ a, b }) |f| {
+            var k: u32 = 0;
+            while (k < p.fcn_len(f)) : (k += 1) {
+                keys[w] = try p.fcn_dom_at(f, k);
+                vals[w] = p.fcn_val_at(f, k);
+                w += 1;
+            }
+        }
+        return p.mk_fcn_pairs(keys[0..w], vals[0..w]);
+    }
     var keys: std.ArrayList(ValueId) = .empty;
     defer keys.deinit(p.gpa);
     var vals: std.ArrayList(ValueId) = .empty;
@@ -1367,10 +1427,18 @@ fn len(p: *ValuePool, s: ValueId) Error!ValueId {
 fn append(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
     assert(p.consistent());
     const n = try seq_arg(p, s, "Append", 0);
+    if (n < 64) {
+        var out: [64]ValueId = undefined;
+        if (n > 0) @memcpy(out[0..n], p.kids_slice(s));
+        out[n] = x;
+        assert(n + 1 <= out.len);
+        return tuple_of(p, out[0 .. n + 1]);
+    }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
-    try tuple_slice(p, s, 0, n, &out);
-    try out.append(p.gpa, x);
+    try out.ensureTotalCapacity(p.gpa, @as(usize, n) + 1);
+    out.appendSliceAssumeCapacity(p.kids_slice(s));
+    out.appendAssumeCapacity(x);
     assert(out.items.len == n + 1);
     return tuple_of(p, out.items);
 }
@@ -1399,6 +1467,14 @@ fn tail(p: *ValuePool, s: ValueId) Error!ValueId {
     }
     const n = try seq_arg(p, s, "Tail", 0);
     if (n == 0) return p.fail("Attempted to apply Tail to the empty sequence.", .{});
+    if (n == 1) return p.empty_tuple;
+    const rem = n - 1;
+    if (rem <= 64) {
+        var out: [64]ValueId = undefined;
+        @memcpy(out[0..rem], p.kids_slice(s)[1..n]);
+        assert(rem + 1 == n);
+        return tuple_of(p, out[0..rem]);
+    }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
     try tuple_slice(p, s, 1, n, &out);
@@ -1438,9 +1514,17 @@ fn sub_seq(p: *ValuePool, s: ValueId, mv: ValueId, nv: ValueId) Error!ValueId {
         try p.msg_print("\n, but instead it is\n{d}", .{if (m < 1) m else n});
         return error.EvalFailed;
     }
+    const lo: u32 = @intCast(m - 1);
+    const hi: u32 = @intCast(n);
+    const cnt = hi - lo;
+    if (cnt <= 64) {
+        var out: [64]ValueId = undefined;
+        @memcpy(out[0..cnt], p.kids_slice(s)[lo..hi]);
+        return tuple_of(p, out[0..cnt]);
+    }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
-    try tuple_slice(p, s, @intCast(m - 1), @intCast(n), &out);
+    try tuple_slice(p, s, lo, hi, &out);
     return tuple_of(p, out.items);
 }
 
