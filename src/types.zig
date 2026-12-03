@@ -103,6 +103,10 @@ pub const CheckOptions = struct {
     checkpoint_mins: u32 = 0,
     checkpoint_levels: u32 = 0,
     fp_index: u8 = 0,
+    /// Visited fingerprint RAM budget in MiB when `-store` is active (0 = default/unbounded).
+    fp_mem_mib: u32 = 0,
+    /// Testing/VOPR override: spill hot `FpSet128` once entry count reaches this limit.
+    fp_spill_threshold: u32 = 0,
 };
 
 pub const OutdegreeStats = struct {

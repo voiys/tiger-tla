@@ -27,6 +27,7 @@ const ModelEnv = eval.ModelEnv;
 const Pred = eval.Pred;
 const none = value.none;
 const no_parent: u32 = std.math.maxInt(u32);
+const disk_seen_id: u32 = no_parent - 1;
 
 pub const BfsError = error{OutOfMemory};
 
@@ -313,6 +314,29 @@ pub const FpSet128 = struct {
         self.deinit(gpa);
         self.* = bigger;
         assert(self.capacity() == cap);
+    }
+
+    pub fn clear(self: *FpSet128) void {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.groups.len >= 1);
+        for (self.groups) |*grp| grp.ctrl = .{0} ** group_width;
+        self.size = 0;
+    }
+
+    pub fn collect_all(
+        self: *const FpSet128,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(value.Fp128),
+    ) error{OutOfMemory}!void {
+        assert(self.groups.len == self.group_mask + 1);
+        const before = out.items.len;
+        try out.ensureUnusedCapacity(gpa, self.size);
+        for (self.groups) |*grp| {
+            for (0..group_width) |lane| {
+                if (grp.ctrl[lane] != 0) out.appendAssumeCapacity(grp.fps[lane]);
+            }
+        }
+        assert(out.items.len == before + self.size);
     }
 };
 
@@ -2103,6 +2127,7 @@ const GeneralWorker = struct {
     curr_epoch: u32 = 1,
     curr_stage_flat: bool = true,
     curr_stage_remap: value.EpochMap(u32, ValueId) = .empty,
+    dedup_scratch: ?disk_store.LookupScratch = null,
     has_shallow: bool = false,
     initialized: bool = false,
 
@@ -2135,6 +2160,10 @@ const GeneralWorker = struct {
         assert(self.env == &self.env_storage);
         assert(self.env_storage.is_worker);
         const gpa = self.gpa;
+        if (self.dedup_scratch) |*ds| {
+            ds.deinit(gpa);
+            self.dedup_scratch = null;
+        }
         self.kept_arena.deinit(gpa);
         self.direct_sym.deinit(gpa);
         self.vm.deinit(gpa);
@@ -3043,6 +3072,7 @@ const GeneralWorker = struct {
         self: *GeneralWorker,
         ck: *const Checker,
         sid: u32,
+        full_level_end: u32,
         cur: []const ValueId,
         comp_idx: u16,
     ) value.Error!WorkerPorAttempt {
@@ -3070,7 +3100,7 @@ const GeneralWorker = struct {
             const hit = self.probe_frozen(ck, t, key) catch |err| {
                 return if (err == error.OutOfMemory) error.OutOfMemory else .failed_parent;
             };
-            if (hit != null) return .empty_or_c3_fail;
+            if (hit != null and hit.? < full_level_end) return .empty_or_c3_fail;
             try self.por_keys.append(self.gpa, key);
         }
         const succ_start: u32 = @intCast(self.succs.items.len);
@@ -3103,13 +3133,14 @@ const GeneralWorker = struct {
         self: *GeneralWorker,
         ck: *const Checker,
         sid: u32,
+        full_level_end: u32,
         cur: []const ValueId,
         deadlock: bool,
     ) value.Error!bool {
         assert(cur.len == self.n);
         assert(ck.por_plan.active());
         for (ck.por_plan.ample_order) |comp_idx| {
-            switch (try self.try_worker_por_component(ck, sid, cur, comp_idx)) {
+            switch (try self.try_worker_por_component(ck, sid, full_level_end, cur, comp_idx)) {
                 .empty_or_c3_fail => {},
                 .committed => return true,
                 .failed_parent => return false,
@@ -3150,6 +3181,7 @@ const GeneralWorker = struct {
         ck: *const Checker,
         lset: ?*AtomicLevelSet,
         sid: u32,
+        full_level_end: u32,
         deadlock: bool,
     ) value.Error!bool {
         assert(sid < ck.count());
@@ -3160,7 +3192,9 @@ const GeneralWorker = struct {
             self.env.reset_scratch();
         }
         const cur = ck.row(sid);
-        if (ck.por_plan.active()) return self.process_parent_por(ck, sid, cur, deadlock);
+        if (ck.por_plan.active()) {
+            return self.process_parent_por(ck, sid, full_level_end, cur, deadlock);
+        }
         value.truncate_list(&self.rows, 0);
         value.truncate_list(&self.acts, 0);
         self.expand_actions(cur) catch |err| switch (err) {
@@ -3376,6 +3410,37 @@ const GeneralWorker = struct {
 
 const WorkerThread = if (builtin.os.tag == .freestanding) void else std.Thread;
 
+const PoolTask = enum(u8) { expand, dedup_disk };
+
+fn encode_store_err(err: disk_store.StoreError) u8 {
+    assert(err != error.OutOfMemory);
+    const code: u8 = switch (err) {
+        error.CorruptChunk => 1,
+        error.BadMagic => 2,
+        error.TruncatedStream => 3,
+        error.CorruptData => 4,
+        error.SignatureMismatch => 5,
+        error.Unsupported => 6,
+        error.IoError => 7,
+        error.OutOfMemory => unreachable,
+    };
+    assert(code >= 1 and code <= 7);
+    return code;
+}
+
+fn decode_store_err(code: u8) disk_store.StoreError {
+    assert(code >= 1 and code <= 7);
+    return switch (code) {
+        1 => error.CorruptChunk,
+        2 => error.BadMagic,
+        3 => error.TruncatedStream,
+        4 => error.CorruptData,
+        5 => error.SignatureMismatch,
+        6 => error.Unsupported,
+        else => error.IoError,
+    };
+}
+
 const GeneralWorkerPool = struct {
     gpa: std.mem.Allocator,
     workers: []GeneralWorker,
@@ -3385,9 +3450,11 @@ const GeneralWorkerPool = struct {
     start: SpinBarrier,
     done: SpinBarrier,
     stopping: bool = false,
+    task: PoolTask = .expand,
     checker: *const Checker = undefined,
     level_start: u32 = 0,
     level_end: u32 = 0,
+    full_level_end: u32 = 0,
     chunk_size: u32 = 32,
     num_chunks: u32 = 0,
     deadlock: bool = false,
@@ -3397,13 +3464,19 @@ const GeneralWorkerPool = struct {
     min_fail_parent: std.atomic.Value(u32) = .init(no_parent),
     need_serial_flag: std.atomic.Value(bool) = .init(false),
     oom_flag: std.atomic.Value(bool) = .init(false),
+    dedup_store: ?*const disk_store.DiskFpStore = null,
+    dedup_queries: []const disk_store.BatchQuery = &.{},
+    dedup_starts: [disk_store.fp_num_partitions + 1]usize = @splat(0),
+    dedup_hits: []bool = &.{},
+    next_part: std.atomic.Value(u32) = .init(0),
+    dedup_err: std.atomic.Value(u8) = .init(0),
 
     fn create(
         gpa: std.mem.Allocator,
         ck: *const Checker,
         count: u32,
     ) BfsError!*GeneralWorkerPool {
-        assert(count >= 2 and count <= max_general_workers);
+        assert(count >= 1 and count <= max_general_workers);
         assert(ck.env.frozen);
         const pool = try gpa.create(GeneralWorkerPool);
         errdefer gpa.destroy(pool);
@@ -3423,7 +3496,7 @@ const GeneralWorkerPool = struct {
     }
 
     fn deinit(self: *GeneralWorkerPool) void {
-        assert(self.workers.len >= 2 and self.workers.len <= max_general_workers);
+        assert(self.workers.len >= 1 and self.workers.len <= max_general_workers);
         self.stop_threads();
         for (self.workers) |*w| w.deinit();
         const gpa = self.gpa;
@@ -3435,8 +3508,9 @@ const GeneralWorkerPool = struct {
 
     fn start_threads(self: *GeneralWorkerPool) BfsError!void {
         assert(self.thread_count == 0);
-        assert(self.workers.len >= 2);
+        assert(self.workers.len >= 1);
         if (comptime builtin.os.tag == .freestanding) return;
+        if (self.workers.len == 1) return;
         self.stopping = false;
         self.thread_gate.store(.pending, .monotonic);
         errdefer {
@@ -3466,6 +3540,19 @@ const GeneralWorkerPool = struct {
         self.thread_count = 0;
     }
 
+    fn dispatch(self: *GeneralWorkerPool, task: PoolTask) void {
+        assert(self.workers.len >= 1);
+        assert(!self.stopping);
+        self.task = task;
+        if (self.workers.len > 1) {
+            self.start.wait();
+            self.run_task(0);
+            self.done.wait();
+        } else {
+            self.run_task(0);
+        }
+    }
+
     fn thread_main(self: *GeneralWorkerPool, id: u32) void {
         if (comptime builtin.os.tag == .freestanding) return;
         assert(id > 0 and id < self.workers.len);
@@ -3474,8 +3561,51 @@ const GeneralWorkerPool = struct {
         while (true) {
             self.start.wait();
             if (self.stopping) return;
-            self.run_worker(id);
+            self.run_task(id);
             self.done.wait();
+        }
+    }
+
+    fn run_task(self: *GeneralWorkerPool, id: u32) void {
+        assert(id < self.workers.len);
+        assert(self.workers.len <= max_general_workers);
+        switch (self.task) {
+            .expand => self.run_worker(id),
+            .dedup_disk => self.run_dedup_worker(id),
+        }
+    }
+
+    fn run_dedup_worker(self: *GeneralWorkerPool, id: u32) void {
+        assert(id < self.workers.len);
+        const store = self.dedup_store.?;
+        const w = &self.workers[id];
+        if (w.dedup_scratch == null) {
+            w.dedup_scratch = disk_store.LookupScratch.init(w.gpa) catch {
+                self.oom_flag.store(true, .release);
+                return;
+            };
+        }
+        while (true) {
+            if (self.oom_flag.load(.acquire) or self.dedup_err.load(.acquire) != 0) break;
+            const pid = self.next_part.fetchAdd(1, .monotonic);
+            if (pid >= disk_store.fp_num_partitions) break;
+            const s = self.dedup_starts[pid];
+            const e = self.dedup_starts[pid + 1];
+            if (s == e) continue;
+            store.lookup_partition_queries(
+                w.gpa,
+                @intCast(pid),
+                self.dedup_queries[s..e],
+                self.dedup_hits,
+                &w.dedup_scratch.?,
+            ) catch |err| {
+                if (err == error.OutOfMemory) {
+                    self.oom_flag.store(true, .release);
+                } else {
+                    _ = self.dedup_err.cmpxchgStrong(0, encode_store_err(err), .acq_rel, .acquire);
+                }
+                return;
+            };
         }
     }
 
@@ -3495,7 +3625,13 @@ const GeneralWorkerPool = struct {
             var sid = p_start;
             while (sid < p_end) : (sid += 1) {
                 if (sid >= self.min_fail_parent.load(.acquire)) break;
-                const ok = w.process_parent(ck, &self.level_set, sid, self.deadlock) catch {
+                const ok = w.process_parent(
+                    ck,
+                    &self.level_set,
+                    sid,
+                    self.full_level_end,
+                    self.deadlock,
+                ) catch {
                     self.oom_flag.store(true, .release);
                     return;
                 };
@@ -3581,8 +3717,64 @@ const Checker = struct {
     disk_written_lvl: u32 = 0,
     disk_reading_lvl: u32 = 0,
     last_ckpt_ms: i64 = 0,
+    total_distinct: u32 = 0,
+    disk_fp: ?disk_store.DiskFpStore = null,
+    fp_budget: ?disk_store.FpBudget = null,
+    fp_spill_limit: u32 = 0,
+    disk_fp_dir: ?[]const u8 = null,
+    trace_log: ?disk_store.DiskTraceLog = null,
+    dedup_queries: std.ArrayList(disk_store.BatchQuery) = .empty,
+    dedup_refs: std.ArrayList(DedupRef) = .empty,
+    dedup_hits: std.ArrayList(bool) = .empty,
+    spill_buf: std.ArrayList(value.Fp128) = .empty,
+
+    const DedupRef = struct { worker_id: u16, succ_idx: u32 };
+    const ckpt_flag_frontier: u8 = 0x01;
+    const ckpt_flag_disk_fp: u8 = 0x02;
+    const ckpt_flag_trace_log: u8 = 0x04;
 
     const disk_batch_max: u32 = 512;
+    const disk_parallel_batch_max: u32 = 4096;
+    const disk_parallel_batch_tight: u32 = 2048;
+    const disk_batch_arena_cap: usize = 65536;
+
+    const InitFpCfg = struct {
+        budget: ?disk_store.FpBudget = null,
+        spill_limit: u32 = 0,
+        init_cap: u64 = 1 << 12,
+        fp_dir: ?[]const u8 = null,
+        trace_log: ?disk_store.DiskTraceLog = null,
+    };
+
+    fn init_fp_cfg(
+        gpa: std.mem.Allocator,
+        env: *const ModelEnv,
+        opts: types.CheckOptions,
+        retain_rows: bool,
+        save_ids: bool,
+    ) BfsError!InitFpCfg {
+        assert(env.frozen);
+        const want = !disk_store.is_wasm and opts.store_dir != null and !retain_rows and
+            !save_ids and env.ctx.io != null and
+            (opts.fp_mem_mib > 0 or opts.fp_spill_threshold > 0);
+        if (!want) return .{};
+        const budget = disk_store.compute_fp_budget(opts.fp_mem_mib, opts.fp_spill_threshold);
+        const init_cap = @max(@as(u64, 64), @min(@as(u64, 1 << 12), budget.hot_cap));
+        const tl = disk_store.DiskTraceLog.init(
+            gpa,
+            env.ctx.io,
+            opts.store_dir.?,
+            "trace.tgrd",
+        ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else unreachable;
+        assert(budget.hot_limit > 0);
+        return .{
+            .budget = budget,
+            .spill_limit = budget.hot_limit,
+            .init_cap = init_cap,
+            .fp_dir = opts.store_dir,
+            .trace_log = tl,
+        };
+    }
 
     fn init(
         gpa: std.mem.Allocator,
@@ -3606,6 +3798,8 @@ const Checker = struct {
         const exact = record or opts.exact_keys;
         const save_ids = exact or hooks != null or por_plan.active();
         const retain_rows = keep_rows or exact or hooks != null or needs_retained_trace(env);
+        var fp_cfg = try init_fp_cfg(gpa, env, opts, retain_rows, save_ids);
+        errdefer if (fp_cfg.trace_log) |*tl| tl.deinit(gpa);
         return .{
             .gpa = gpa,
             .env = env,
@@ -3618,7 +3812,7 @@ const Checker = struct {
             .step = .empty,
             .frontier = if (retain_rows) null else .{},
             .inits = .empty,
-            .fps = try FpSet128.init_mode(gpa, 1 << 12, save_ids),
+            .fps = try FpSet128.init_mode(gpa, fp_cfg.init_cap, save_ids),
             .generated = 0,
             .init_generated = 0,
             .init_distinct = 0,
@@ -3638,6 +3832,10 @@ const Checker = struct {
             .possible_hits = possible_hits,
             .hooks = hooks,
             .por_plan = por_plan,
+            .fp_budget = fp_cfg.budget,
+            .fp_spill_limit = fp_cfg.spill_limit,
+            .disk_fp_dir = fp_cfg.fp_dir,
+            .trace_log = fp_cfg.trace_log,
         };
     }
 
@@ -3659,6 +3857,14 @@ const Checker = struct {
                 disk_store.delete_level_file(gpa, self.env.ctx.io, d, self.disk_reading_lvl);
             }
         }
+        if (self.disk_fp) |*dfp| {
+            dfp.deinit(gpa);
+            self.disk_fp = null;
+        }
+        if (self.trace_log) |*tl| {
+            tl.deinit(gpa);
+            self.trace_log = null;
+        }
         if (self.worker_pool) |pool| pool.deinit();
         if (self.frontier) |*front| front.deinit(self.env, gpa);
         self.por_plan.deinit(gpa);
@@ -3670,7 +3876,8 @@ const Checker = struct {
             &self.perm_work,     &self.perm_keys,      &self.perm_values, &self.perm_order,
             &self.perm_best,     &self.perm_candidate, &self.step,        &self.step_act,
             &self.possible_hits, &self.state_perm,     &self.state_accs,  &self.view_keys,
-            &self.canon_keys,    &self.por_ords,       &self.por_keys,
+            &self.canon_keys,    &self.por_ords,       &self.por_keys,    &self.dedup_queries,
+            &self.dedup_refs,    &self.dedup_hits,     &self.spill_buf,
         }) |list| list.deinit(gpa);
         self.direct_sym.deinit(gpa);
         self.rows.deinit(self.env.gpa);
@@ -3682,8 +3889,13 @@ const Checker = struct {
     }
 
     fn metadata_valid(self: *const Checker) bool {
-        assert(self.parent.items.len <= no_parent);
+        assert(self.total_distinct <= disk_seen_id);
         assert(self.level.items.len == self.act.items.len);
+        if (self.trace_log) |*tl| {
+            return self.frontier != null and self.parent.items.len == 0 and
+                self.step.items.len == 0 and tl.total_count == self.total_distinct;
+        }
+        if (self.parent.items.len != self.total_distinct) return false;
         if (self.frontier != null) {
             if (self.por_plan.active() and self.step_act.items.len != self.step.items.len) {
                 return false;
@@ -3696,8 +3908,102 @@ const Checker = struct {
 
     fn count(self: *const Checker) u32 {
         assert(self.metadata_valid());
-        assert(self.init_distinct <= self.parent.items.len);
-        return @intCast(self.parent.items.len);
+        assert(self.init_distinct <= self.total_distinct);
+        return self.total_distinct;
+    }
+
+    fn has_spilled_fps(self: *const Checker) bool {
+        assert(self.metadata_valid());
+        assert(self.fps.groups.len == self.fps.group_mask + 1);
+        const dfp = self.disk_fp orelse return false;
+        return dfp.on_disk_count > 0;
+    }
+
+    fn spill_hot_fps(self: *Checker) disk_store.StoreError!void {
+        assert(self.fp_spill_limit > 0 and self.fp_budget != null);
+        assert(self.disk_fp_dir != null);
+        if (self.fps.size == 0) return;
+        if (self.disk_fp == null) {
+            self.disk_fp = try disk_store.DiskFpStore.init(
+                self.gpa,
+                self.env.ctx.io,
+                self.disk_fp_dir.?,
+                self.fp_budget.?,
+            );
+        }
+        self.spill_buf.clearRetainingCapacity();
+        try self.fps.collect_all(self.gpa, &self.spill_buf);
+        try self.disk_fp.?.spill_unsorted(self.gpa, self.spill_buf.items);
+        self.spill_buf.clearRetainingCapacity();
+        self.fps.clear();
+        assert(self.fps.size == 0);
+    }
+
+    fn put_fp(
+        self: *Checker,
+        fp: value.Fp128,
+        id: u32,
+        check_disk: bool,
+    ) disk_store.StoreError!?u32 {
+        assert(self.fps.groups.len == self.fps.group_mask + 1);
+        assert(id < disk_seen_id);
+        if (self.disk_fp == null) {
+            const hit = try self.fps.put(self.gpa, fp, id);
+            if (hit != null) return hit;
+            if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
+                try self.spill_hot_fps();
+            }
+            return null;
+        }
+        if (self.fps.get(fp)) |eid| return eid;
+        if (check_disk and try self.disk_fp.?.contains(self.gpa, fp)) return 0;
+        const dup = try self.fps.put(self.gpa, fp, id);
+        assert(dup == null);
+        if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
+            try self.spill_hot_fps();
+        }
+        return null;
+    }
+
+    fn append_trace_rec(
+        self: *Checker,
+        parent: u32,
+        ordinal: u32,
+        act: i32,
+    ) disk_store.StoreError!void {
+        assert(self.total_distinct < disk_seen_id);
+        if (self.trace_log) |*tl| {
+            const sa: u16 = if (self.por_plan.active() and parent != no_parent)
+                @intCast(act)
+            else
+                0;
+            try tl.append(self.gpa, .{ .parent = parent, .ordinal = ordinal, .step_act = sa });
+            self.total_distinct += 1;
+            assert(tl.total_count == self.total_distinct);
+            return;
+        }
+        self.parent.appendAssumeCapacity(parent);
+        if (self.frontier != null and parent != no_parent) {
+            self.step.appendAssumeCapacity(ordinal);
+            if (self.por_plan.active()) self.step_act.appendAssumeCapacity(@intCast(act));
+        }
+        self.total_distinct += 1;
+        assert(self.parent.items.len == self.total_distinct);
+    }
+
+    fn get_trace_rec(self: *const Checker, sid: u32) disk_store.StoreError!disk_store.TraceRec {
+        assert(sid < self.count());
+        assert(self.metadata_valid());
+        if (self.trace_log) |*tl| return tl.get(sid);
+        if (self.frontier != null and sid >= self.init_distinct) {
+            const slot: usize = @intCast(sid - self.init_distinct);
+            return .{
+                .parent = self.parent.items[sid],
+                .ordinal = self.step.items[slot],
+                .step_act = if (self.por_plan.active()) self.step_act.items[slot] else 0,
+            };
+        }
+        return .{ .parent = self.parent.items[sid], .ordinal = 0, .step_act = 0 };
     }
 
     fn row(self: *const Checker, id: u32) []const ValueId {
@@ -4654,6 +4960,8 @@ const Checker = struct {
         }
     }
 
+    const StateStoreError = value.Error || disk_store.StoreError;
+
     fn store_state(
         self: *Checker,
         r: []const ValueId,
@@ -4662,12 +4970,12 @@ const Checker = struct {
         act: i32,
         ordinal: u32,
         key: StateKey,
-    ) value.Error!u32 {
+    ) StateStoreError!u32 {
         const id = self.count();
         assert(r.len == self.n);
         assert(parent == no_parent or parent < id);
         const save_acc = self.can_delta_fp();
-        try self.parent.ensureUnusedCapacity(self.gpa, 1);
+        if (self.trace_log == null) try self.parent.ensureUnusedCapacity(self.gpa, 1);
         if (self.perms.items.len > 0) try self.state_perm.ensureUnusedCapacity(self.gpa, 1);
         if (self.exact_keys_active()) try self.store_exact_key(key);
         errdefer if (self.exact_keys_active()) {
@@ -4681,15 +4989,14 @@ const Checker = struct {
                 if (save_acc) try self.state_accs.ensureUnusedCapacity(self.gpa, 1);
                 try self.store_permanent_row(r);
                 if (save_acc) self.state_accs.appendAssumeCapacity(key.acc);
-                self.init_distinct += 1;
             } else {
-                try self.step.ensureUnusedCapacity(self.gpa, 1);
-                if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
+                if (self.trace_log == null) {
+                    try self.step.ensureUnusedCapacity(self.gpa, 1);
+                    if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
+                }
                 if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
                 try front.store_row(self.env, self.env.gpa, self.gpa, r);
                 if (save_acc) front.next_accs.appendAssumeCapacity(key.acc);
-                self.step.appendAssumeCapacity(ordinal);
-                if (self.por_plan.active()) self.step_act.appendAssumeCapacity(@intCast(act));
             }
         } else {
             try self.level.ensureUnusedCapacity(self.gpa, 1);
@@ -4699,9 +5006,9 @@ const Checker = struct {
             self.level.appendAssumeCapacity(lvl);
             self.act.appendAssumeCapacity(act);
             if (save_acc) self.state_accs.appendAssumeCapacity(key.acc);
-            if (parent == no_parent) self.init_distinct += 1;
         }
-        self.parent.appendAssumeCapacity(parent);
+        try self.append_trace_rec(parent, ordinal, act);
+        if (parent == no_parent) self.init_distinct += 1;
         if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(key.best_perm);
         self.depth = @max(self.depth, lvl);
         assert(self.count() == id + 1);
@@ -4766,13 +5073,16 @@ const Checker = struct {
             const lvl = if (self.frontier) |*front| front.level else self.level.items[self.head];
             if (self.opts.dfid_depth > 0 and lvl >= self.opts.dfid_depth) break;
             const level_end = self.current_level_end(lvl);
-            if (self.can_parallel_level(level_end - self.head)) {
-                if (try self.run_parallel_level(level_end, lvl, deadlock)) |f| return f;
-                if (try self.maybe_save_checkpoint(lvl)) |f| return f;
+            if (try self.prepare_disk_state()) |f| return f;
+            const batch_end = self.current_batch_end(level_end);
+            if (self.can_parallel_level(batch_end - self.head)) {
+                if (try self.run_parallel_level(batch_end, level_end, lvl, deadlock)) |f| return f;
+                if (self.head == level_end) {
+                    if (try self.maybe_save_checkpoint(lvl)) |f| return f;
+                }
                 if (try self.maybe_periodic_live()) |f| return f;
                 continue;
             }
-            if (try self.prepare_disk_state()) |f| return f;
             const sid = self.head;
             self.head += 1;
             self.sync_stats(lvl);
@@ -4936,6 +5246,29 @@ const Checker = struct {
         }
     }
 
+    fn disk_batch_cap(self: *const Checker) u32 {
+        assert(self.metadata_valid());
+        assert(disk_batch_max <= disk_parallel_batch_tight);
+        if (!self.can_parallel_base()) return disk_batch_max;
+        if (self.opts.workers <= 1 and !self.has_spilled_fps()) return disk_batch_max;
+        if (self.opts.fp_spill_threshold > 0) return disk_batch_max;
+        if (self.opts.fp_mem_mib > 0 and self.opts.fp_mem_mib <= 32) {
+            return disk_parallel_batch_tight;
+        }
+        return disk_parallel_batch_max;
+    }
+
+    fn current_batch_end(self: *const Checker, level_end: u32) u32 {
+        assert(self.head < level_end and level_end <= self.count());
+        if (!self.disk_frontier_active()) return level_end;
+        const front = &(self.frontier.?);
+        if (front.level > 1 and self.disk_reader != null) {
+            assert(self.head >= self.disk_batch_first and self.head < self.disk_batch_end);
+            return @min(level_end, self.disk_batch_end);
+        }
+        return @min(level_end, self.head + self.disk_batch_cap());
+    }
+
     fn disk_refill_batch(self: *Checker, front: *Frontier) disk_store.StoreError!void {
         assert(self.disk_reader != null);
         assert(self.head < front.end);
@@ -4947,8 +5280,9 @@ const Checker = struct {
         front.temp_remap.clear();
         try self.expand_row.resize(self.gpa, self.n);
         var loaded: u32 = 0;
-        const limit = @min(disk_batch_max, front.end - self.head);
+        const limit = @min(self.disk_batch_cap(), front.end - self.head);
         while (loaded < limit) : (loaded += 1) {
+            if (loaded >= 64 and arena.entries.items.len >= disk_batch_arena_cap) break;
             const ok = try self.disk_reader.?.next_row(
                 self.gpa,
                 &self.env.pool,
@@ -4961,7 +5295,7 @@ const Checker = struct {
         try self.index_frontier_arena(front);
         self.disk_batch_first = self.head;
         self.disk_batch_end = self.head + loaded;
-        assert(loaded == limit and loaded > 0);
+        assert(loaded > 0 and loaded <= limit);
     }
 
     fn index_frontier_arena(self: *Checker, front: *Frontier) error{OutOfMemory}!void {
@@ -5032,6 +5366,12 @@ const Checker = struct {
     fn save_checkpoint(self: *Checker, dir: []const u8) disk_store.StoreError!void {
         assert(dir.len > 0);
         assert(self.metadata_valid());
+        if (self.disk_fp) |*dfp| {
+            if (dfp.on_disk_count > 0) try dfp.save_checkpoint(self.gpa, dir);
+        }
+        if (self.trace_log) |*tl| {
+            try tl.write_checkpoint_snapshot(self.gpa, dir, "ckpt_trace.tgrd");
+        }
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
         try self.encode_ckpt_header(&out);
@@ -5051,9 +5391,13 @@ const Checker = struct {
     fn encode_ckpt_header(self: *const Checker, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
         assert(self.metadata_valid());
         const gpa = self.gpa;
+        var flags: u8 = 0;
+        if (self.frontier != null) flags |= ckpt_flag_frontier;
+        if (self.has_spilled_fps()) flags |= ckpt_flag_disk_fp;
+        if (self.trace_log != null) flags |= ckpt_flag_trace_log;
         try disk_store.put_u64(gpa, out, self.model_signature());
         try disk_store.put_u32(gpa, out, self.n);
-        try disk_store.put_u8(gpa, out, @intFromBool(self.frontier != null));
+        try disk_store.put_u8(gpa, out, flags);
         try disk_store.put_u64(gpa, out, self.generated);
         try disk_store.put_u64(gpa, out, self.init_generated);
         try disk_store.put_u64(gpa, out, self.init_distinct);
@@ -5074,15 +5418,17 @@ const Checker = struct {
     fn encode_ckpt_meta(self: *const Checker, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
         assert(self.metadata_valid());
         const gpa = self.gpa;
-        for (self.parent.items) |p| try disk_store.put_u32(gpa, out, p);
-        if (self.frontier != null) {
-            try disk_store.put_u32(gpa, out, @intCast(self.step.items.len));
-            for (self.step.items) |s| try disk_store.put_u32(gpa, out, s);
-            try disk_store.put_u32(gpa, out, @intCast(self.step_act.items.len));
-            for (self.step_act.items) |sa| try disk_store.put_u32(gpa, out, sa);
-        } else {
-            for (self.level.items) |l| try disk_store.put_u32(gpa, out, l);
-            for (self.act.items) |a| try disk_store.put_i32(gpa, out, a);
+        if (self.trace_log == null) {
+            for (self.parent.items) |p| try disk_store.put_u32(gpa, out, p);
+            if (self.frontier != null) {
+                try disk_store.put_u32(gpa, out, @intCast(self.step.items.len));
+                for (self.step.items) |s| try disk_store.put_u32(gpa, out, s);
+                try disk_store.put_u32(gpa, out, @intCast(self.step_act.items.len));
+                for (self.step_act.items) |sa| try disk_store.put_u32(gpa, out, sa);
+            } else {
+                for (self.level.items) |l| try disk_store.put_u32(gpa, out, l);
+                for (self.act.items) |a| try disk_store.put_i32(gpa, out, a);
+            }
         }
         try disk_store.put_u32(gpa, out, @intCast(self.state_perm.items.len));
         for (self.state_perm.items) |sp| try disk_store.put_u32(gpa, out, sp);
@@ -5167,6 +5513,32 @@ const Checker = struct {
         }
     }
 
+    fn reset_partial_ckpt(self: *Checker) void {
+        assert(self.n == self.env.var_count());
+        self.head = 0;
+        self.total_distinct = 0;
+        self.init_distinct = 0;
+        self.outdeg_count = 0;
+        self.outdeg_sum = 0;
+        self.parent.clearRetainingCapacity();
+        self.step.clearRetainingCapacity();
+        self.step_act.clearRetainingCapacity();
+        self.level.clearRetainingCapacity();
+        self.act.clearRetainingCapacity();
+        self.states.clearRetainingCapacity();
+        self.state_perm.clearRetainingCapacity();
+        self.outdeg.clearRetainingCapacity();
+        if (self.trace_log) |*tl| {
+            tl.deinit(self.gpa);
+            self.trace_log = null;
+        }
+        if (self.disk_fp) |*dfp| {
+            dfp.deinit(self.gpa);
+            self.disk_fp = null;
+        }
+        assert(self.metadata_valid());
+    }
+
     fn load_checkpoint(self: *Checker, dir: []const u8) BfsError!?Failure {
         assert(dir.len > 0);
         assert(self.count() == 0);
@@ -5179,23 +5551,35 @@ const Checker = struct {
         ) catch |err| return try self.store_failure("Checkpoint recovery failed", err);
         defer self.gpa.free(payload);
         var cur: disk_store.Cursor = .{ .data = payload };
-        self.decode_ckpt_all(&cur) catch |err| {
+        self.decode_ckpt_all(dir, &cur) catch |err| {
+            self.reset_partial_ckpt();
             return try self.store_failure("Checkpoint recovery failed", err);
         };
         if (cur.pos != payload.len) {
+            self.reset_partial_ckpt();
             return try self.store_failure("Checkpoint recovery failed", error.CorruptData);
         }
         assert(self.metadata_valid());
         return null;
     }
 
-    fn decode_ckpt_all(self: *Checker, cur: *disk_store.Cursor) disk_store.StoreError!void {
-        assert(self.count() == 0);
+    fn decode_ckpt_all(
+        self: *Checker,
+        dir: []const u8,
+        cur: *disk_store.Cursor,
+    ) disk_store.StoreError!void {
+        assert(self.count() == 0 and dir.len > 0);
         const sig = try cur.read_u64();
         const n_vars = try cur.read_u32();
-        const is_front = try cur.read_u8();
+        const flags = try cur.read_u8();
+        const valid_mask = ckpt_flag_frontier | ckpt_flag_disk_fp | ckpt_flag_trace_log;
+        if ((flags & ~valid_mask) != 0) return error.CorruptData;
+        const is_front = (flags & ckpt_flag_frontier) != 0;
+        const has_disk_fp = (flags & ckpt_flag_disk_fp) != 0;
+        const has_trace_log = (flags & ckpt_flag_trace_log) != 0;
         if (sig != self.model_signature() or n_vars != self.n or
-            (is_front != 0) != (self.frontier != null)) return error.SignatureMismatch;
+            is_front != (self.frontier != null)) return error.SignatureMismatch;
+        if ((has_disk_fp or has_trace_log) and !is_front) return error.CorruptData;
         self.generated = try cur.read_u64();
         self.init_generated = try cur.read_u64();
         self.init_distinct = try cur.read_u64();
@@ -5208,19 +5592,96 @@ const Checker = struct {
         const ff = try cur.read_u32();
         const fe = try cur.read_u32();
         if (self.head > total or self.init_distinct > total) return error.CorruptData;
-        try self.decode_ckpt_meta(cur, total);
+        try self.decode_ckpt_meta(dir, cur, total, has_trace_log);
+        self.total_distinct = total;
         try self.decode_ckpt_fps(cur);
+        if (has_disk_fp) try self.decode_ckpt_disk_fp(dir);
         try self.decode_ckpt_states(cur, total, fl, ff, fe);
         assert(self.count() == total);
     }
 
+    fn decode_ckpt_disk_fp(self: *Checker, dir: []const u8) disk_store.StoreError!void {
+        assert(dir.len > 0 and self.disk_fp == null);
+        const work_dir = self.opts.store_dir orelse dir;
+        const budget = self.fp_budget orelse disk_store.compute_fp_budget(
+            if (self.opts.fp_mem_mib > 0) self.opts.fp_mem_mib else 64,
+            self.opts.fp_spill_threshold,
+        );
+        const same_dir = std.mem.eql(u8, dir, work_dir);
+        self.disk_fp = try disk_store.DiskFpStore.open_from_manifest(
+            self.gpa,
+            self.env.ctx.io,
+            dir,
+            "ckpt_fp_manifest.tgrd",
+            work_dir,
+            budget,
+            same_dir,
+        );
+        self.fp_budget = budget;
+        self.fp_spill_limit = budget.hot_limit;
+        self.disk_fp_dir = work_dir;
+        assert(self.disk_fp.?.on_disk_count > 0);
+    }
+
     fn decode_ckpt_meta(
+        self: *Checker,
+        dir: []const u8,
+        cur: *disk_store.Cursor,
+        total: u32,
+        has_trace_log: bool,
+    ) disk_store.StoreError!void {
+        assert(self.parent.items.len == 0 and dir.len > 0);
+        const gpa = self.gpa;
+        if (has_trace_log) {
+            if (self.trace_log) |*old| {
+                old.deinit(gpa);
+                self.trace_log = null;
+                const work_dir = self.opts.store_dir orelse dir;
+                self.trace_log = try disk_store.DiskTraceLog.load_from_checkpoint(
+                    gpa,
+                    self.env.ctx.io,
+                    dir,
+                    "ckpt_trace.tgrd",
+                    work_dir,
+                    "trace.tgrd",
+                    total,
+                );
+            } else {
+                try disk_store.DiskTraceLog.load_checkpoint_into_ram(
+                    gpa,
+                    self.env.ctx.io,
+                    dir,
+                    "ckpt_trace.tgrd",
+                    total,
+                    self.init_distinct,
+                    self.por_plan.active(),
+                    &self.parent,
+                    &self.step,
+                    &self.step_act,
+                );
+            }
+        } else {
+            try self.decode_ckpt_ram_trace(cur, total);
+        }
+        const splen = try cur.read_u32();
+        try self.state_perm.resize(gpa, splen);
+        for (self.state_perm.items) |*sp| sp.* = try cur.read_u32();
+        const odlen = try cur.read_u32();
+        try self.outdeg.resize(gpa, odlen);
+        for (self.outdeg.items) |*od| od.* = try cur.read_u32();
+    }
+
+    fn decode_ckpt_ram_trace(
         self: *Checker,
         cur: *disk_store.Cursor,
         total: u32,
     ) disk_store.StoreError!void {
         assert(self.parent.items.len == 0);
         const gpa = self.gpa;
+        if (self.trace_log) |*old| {
+            old.deinit(gpa);
+            self.trace_log = null;
+        }
         try self.parent.resize(gpa, total);
         for (self.parent.items) |*p| p.* = try cur.read_u32();
         if (self.frontier != null) {
@@ -5241,12 +5702,6 @@ const Checker = struct {
             try self.act.resize(gpa, total);
             for (self.act.items) |*a| a.* = try cur.read_i32();
         }
-        const splen = try cur.read_u32();
-        try self.state_perm.resize(gpa, splen);
-        for (self.state_perm.items) |*sp| sp.* = try cur.read_u32();
-        const odlen = try cur.read_u32();
-        try self.outdeg.resize(gpa, odlen);
-        for (self.outdeg.items) |*od| od.* = try cur.read_u32();
         assert(self.parent.items.len == total);
     }
 
@@ -5335,28 +5790,37 @@ const Checker = struct {
         return end;
     }
 
-    fn can_parallel_level(self: *const Checker, frontier_len: u32) bool {
+    fn can_parallel_base(self: *const Checker) bool {
         assert(self.metadata_valid());
+        assert(self.n == self.env.var_count());
         if (comptime builtin.os.tag == .freestanding) return false;
-        if (self.disk_frontier_active()) return false;
-        if (self.opts.workers <= 1 or self.parallel_disabled) return false;
+        if (self.parallel_disabled) return false;
         if (!self.env.compiled.parallel_safe) return false;
         if (self.hooks) |h| {
             if (h.on_step_fn != null) return false;
         }
         if (self.env.possible.items.len > 0) return false;
         if (self.opts.continue_on_error) return false;
+        return true;
+    }
+
+    fn can_parallel_level(self: *const Checker, frontier_len: u32) bool {
+        assert(self.metadata_valid());
+        if (!self.can_parallel_base()) return false;
+        const spilled_disk = self.disk_frontier_active() and self.has_spilled_fps();
+        if (self.opts.workers <= 1 and !spilled_disk) return false;
         return frontier_len >= self.parallel_min_frontier;
     }
 
     fn run_parallel_level(
         self: *Checker,
+        batch_end: u32,
         level_end: u32,
         lvl: u32,
         deadlock: bool,
     ) BfsError!?Failure {
-        assert(level_end > self.head);
-        assert(self.can_parallel_level(level_end - self.head));
+        assert(batch_end > self.head and batch_end <= level_end);
+        assert(self.can_parallel_level(batch_end - self.head));
         const wcount: u32 = @min(self.opts.workers, max_general_workers);
         if (self.worker_pool == null) {
             self.worker_pool = try GeneralWorkerPool.create(self.gpa, self, wcount);
@@ -5372,19 +5836,20 @@ const Checker = struct {
             try w.env.sync_worker(self.env, curr_arena);
             w.curr_stage_flat = w.env.pool.curr_entries <= max_flat_curr_stage;
         }
-        const level_len = level_end - self.head;
+        const batch_len = batch_end - self.head;
         const use_lset = self.env.view == null and !self.has_symmetry() and
             !self.exact_keys_active() and !self.por_plan.active();
-        try pool.level_set.prepare(self.gpa, level_len, use_lset);
+        try pool.level_set.prepare(self.gpa, batch_len, use_lset);
         const target_chunks = wcount * 8;
-        const per_chunk = (level_len + target_chunks - 1) / target_chunks;
+        const per_chunk = (batch_len + target_chunks - 1) / target_chunks;
         const chunk_size: u32 = @intCast(@max(8, @min(64, per_chunk)));
-        const num_chunks: u32 = (level_len + chunk_size - 1) / chunk_size;
+        const num_chunks: u32 = (batch_len + chunk_size - 1) / chunk_size;
         try pool.chunks.resize(self.gpa, num_chunks);
         @memset(pool.chunks.items, .{});
         pool.checker = self;
         pool.level_start = self.head;
-        pool.level_end = level_end;
+        pool.level_end = batch_end;
+        pool.full_level_end = level_end;
         pool.chunk_size = chunk_size;
         pool.num_chunks = num_chunks;
         pool.deadlock = deadlock;
@@ -5392,27 +5857,100 @@ const Checker = struct {
         pool.min_fail_parent.store(no_parent, .monotonic);
         pool.need_serial_flag.store(false, .monotonic);
         pool.oom_flag.store(false, .monotonic);
-        pool.start.wait();
-        pool.run_worker(0);
-        pool.done.wait();
+        pool.dispatch(.expand);
         if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
         if (pool.need_serial_flag.load(.acquire)) {
             self.parallel_disabled = true;
             return null;
         }
-        return self.commit_parallel_level(pool, level_end, lvl, deadlock);
+        return self.commit_parallel_level(pool, batch_end, level_end, lvl, deadlock);
+    }
+
+    fn dedup_parallel_batch_on_disk(
+        self: *Checker,
+        pool: *GeneralWorkerPool,
+        fail_sid: u32,
+    ) disk_store.StoreError!void {
+        assert(self.has_spilled_fps());
+        assert(pool.num_chunks == pool.chunks.items.len);
+        const dfp = &(self.disk_fp.?);
+        self.dedup_queries.clearRetainingCapacity();
+        self.dedup_refs.clearRetainingCapacity();
+        for (pool.chunks.items) |cm| {
+            if (cm.parent_count == 0) continue;
+            const w = &pool.workers[cm.worker_id];
+            const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+            for (ps_slice) |pp| {
+                if (pp.sid >= fail_sid) break;
+                var si: u32 = 0;
+                while (si < pp.succ_len) : (si += 1) {
+                    const sidx = pp.succ_start + si;
+                    const ps = w.succs.items[sidx];
+                    if (ps.old_id != no_parent or ps.row_start == invalid) continue;
+                    if (!dfp.bloom_may_contain(ps.fp)) continue;
+                    if (self.fps.get(ps.fp) != null) continue;
+                    const qi: u32 = @intCast(self.dedup_queries.items.len);
+                    try self.dedup_queries.append(self.gpa, .{ .fp = ps.fp, .out_idx = qi });
+                    try self.dedup_refs.append(self.gpa, .{
+                        .worker_id = cm.worker_id,
+                        .succ_idx = sidx,
+                    });
+                }
+            }
+        }
+        const nq = self.dedup_queries.items.len;
+        if (nq == 0) return;
+        try self.dedup_hits.resize(self.gpa, nq);
+        @memset(self.dedup_hits.items, false);
+        disk_store.sort_and_bucket_queries(self.dedup_queries.items, &pool.dedup_starts);
+        pool.dedup_store = dfp;
+        pool.dedup_queries = self.dedup_queries.items;
+        pool.dedup_hits = self.dedup_hits.items;
+        pool.next_part.store(0, .monotonic);
+        pool.dedup_err.store(0, .monotonic);
+        pool.oom_flag.store(false, .monotonic);
+        pool.dispatch(.dedup_disk);
+        if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
+        const err_code = pool.dedup_err.load(.acquire);
+        if (err_code != 0) return decode_store_err(err_code);
+        for (self.dedup_hits.items, 0..) |hit, qi| {
+            if (!hit) continue;
+            const ref = self.dedup_refs.items[qi];
+            pool.workers[ref.worker_id].succs.items[ref.succ_idx].old_id = disk_seen_id;
+        }
     }
 
     fn commit_parallel_level(
         self: *Checker,
         pool: *GeneralWorkerPool,
+        batch_end: u32,
         level_end: u32,
         lvl: u32,
         deadlock: bool,
     ) BfsError!?Failure {
-        assert(level_end > self.head);
+        assert(batch_end > self.head and batch_end <= level_end);
         assert(pool.num_chunks == pool.chunks.items.len);
         const fail_sid = pool.min_fail_parent.load(.acquire);
+        if (self.has_spilled_fps()) {
+            self.dedup_parallel_batch_on_disk(pool, fail_sid) catch |err| {
+                return try self.store_failure("Disk fingerprint read failed", err);
+            };
+        }
+        if (try self.commit_parallel_chunks_phase(pool, fail_sid, lvl)) |f| return f;
+        if (fail_sid != no_parent) {
+            return self.finish_parallel_fail_sid(fail_sid, level_end, lvl, deadlock);
+        }
+        assert(self.head == batch_end);
+        return self.finish_parallel_batch_end(level_end);
+    }
+
+    fn commit_parallel_chunks_phase(
+        self: *Checker,
+        pool: *GeneralWorkerPool,
+        fail_sid: u32,
+        lvl: u32,
+    ) BfsError!?Failure {
+        assert(pool.num_chunks == pool.chunks.items.len);
         if (self.frontier) |*front| {
             var entry_bases: [max_general_workers]u32 = @splat(0);
             defer {
@@ -5421,7 +5959,9 @@ const Checker = struct {
                 front.temp_remap.clear();
             }
             try self.bulk_merge_worker_arenas(front, pool, &entry_bases);
-            try self.commit_chunks(pool, fail_sid, lvl, &entry_bases);
+            self.commit_chunks(pool, fail_sid, lvl, &entry_bases) catch |err| {
+                return try self.store_failure("Disk store write failed", err);
+            };
         } else {
             for (pool.workers) |*w| {
                 std.mem.swap(ValueArena, &w.env.pool.arenas[1], &w.kept_arena);
@@ -5435,31 +5975,72 @@ const Checker = struct {
                 }
                 self.env.pool.pro_map.clear();
             }
-            try self.commit_chunks(pool, fail_sid, lvl, null);
+            self.commit_chunks(pool, fail_sid, lvl, null) catch |err| {
+                return try self.store_failure("Disk store write failed", err);
+            };
         }
-        if (fail_sid != no_parent) {
-            assert(self.head == fail_sid);
-            self.head += 1;
-            self.sync_stats(lvl);
-            if (try self.expand(fail_sid, lvl, level_end)) |f| return f;
-            if (self.acts.items.len == 0 and deadlock) {
-                return .{
-                    .status = .deadlock,
-                    .message = try self.gpa.dupe(u8, "Deadlock reached."),
-                    .trace_to = fail_sid,
-                };
-            }
-            self.perm_memo.clear();
-            if (self.frontier) |*front| {
-                front.reset_expansion(self.env);
-                if (self.head == front.end) try front.advance(self.env, self.gpa, self.count());
-            } else {
-                self.env.reset_scratch();
-            }
-            return null;
+        assert(self.metadata_valid());
+        return null;
+    }
+
+    fn finish_parallel_fail_sid(
+        self: *Checker,
+        fail_sid: u32,
+        level_end: u32,
+        lvl: u32,
+        deadlock: bool,
+    ) BfsError!?Failure {
+        assert(self.head == fail_sid and fail_sid < level_end);
+        self.head += 1;
+        self.sync_stats(lvl);
+        if (try self.expand(fail_sid, lvl, level_end)) |f| return f;
+        if (self.acts.items.len == 0 and deadlock) {
+            return .{
+                .status = .deadlock,
+                .message = try self.gpa.dupe(u8, "Deadlock reached."),
+                .trace_to = fail_sid,
+            };
         }
-        assert(self.head == level_end);
-        if (self.frontier) |*front| try front.advance(self.env, self.gpa, self.count());
+        self.perm_memo.clear();
+        if (self.frontier) |*front| {
+            front.reset_expansion(self.env);
+            if (self.disk_frontier_active()) {
+                if (self.head == level_end) {
+                    self.disk_advance(front, self.count()) catch |err| {
+                        return try self.store_failure("Disk frontier advance failed", err);
+                    };
+                } else {
+                    self.disk_flush_next(front) catch |err| {
+                        return try self.store_failure("Disk frontier spill failed", err);
+                    };
+                }
+            } else if (self.head == front.end) {
+                try front.advance(self.env, self.gpa, self.count());
+            }
+        } else {
+            self.env.reset_scratch();
+        }
+        return null;
+    }
+
+    fn finish_parallel_batch_end(self: *Checker, level_end: u32) BfsError!?Failure {
+        assert(self.head <= level_end and level_end <= self.count());
+        if (self.frontier) |*front| {
+            if (self.disk_frontier_active()) {
+                if (self.head == level_end) {
+                    self.disk_advance(front, self.count()) catch |err| {
+                        return try self.store_failure("Disk frontier advance failed", err);
+                    };
+                } else {
+                    self.disk_flush_next(front) catch |err| {
+                        return try self.store_failure("Disk frontier spill failed", err);
+                    };
+                }
+            } else if (self.head == level_end) {
+                try front.advance(self.env, self.gpa, self.count());
+            }
+        }
+        assert(self.metadata_valid());
         return null;
     }
 
@@ -5535,10 +6116,11 @@ const Checker = struct {
         fail_sid: u32,
         lvl: u32,
         bulk_bases: ?*const [max_general_workers]u32,
-    ) BfsError!void {
+    ) disk_store.StoreError!void {
         assert(pool.num_chunks == pool.chunks.items.len);
         assert((bulk_bases != null) == (self.frontier != null));
         var last_worker: u16 = std.math.maxInt(u16);
+        var spilled_mid_batch = false;
         for (pool.chunks.items) |cm| {
             if (cm.parent_count == 0) continue;
             if (bulk_bases == null and cm.worker_id != last_worker) {
@@ -5573,7 +6155,15 @@ const Checker = struct {
                             .cache = .data,
                         });
                     }
-                    try self.commit_one_succ(w, pp.sid, ps, lvl, bulk_base, &fresh);
+                    try self.commit_one_succ(
+                        w,
+                        pp.sid,
+                        ps,
+                        lvl,
+                        bulk_base,
+                        &fresh,
+                        &spilled_mid_batch,
+                    );
                 }
                 try self.record_outdegree(fresh);
             }
@@ -5583,14 +6173,16 @@ const Checker = struct {
     fn reserve_chunk_storage(self: *Checker, chunk_succs: u32) BfsError!void {
         assert(chunk_succs > 0);
         assert(self.n == self.env.var_count());
-        try self.parent.ensureUnusedCapacity(self.gpa, chunk_succs);
+        if (self.trace_log == null) try self.parent.ensureUnusedCapacity(self.gpa, chunk_succs);
         if (self.perms.items.len > 0) {
             try self.state_perm.ensureUnusedCapacity(self.gpa, chunk_succs);
         }
         if (self.frontier) |*front| {
-            try self.step.ensureUnusedCapacity(self.gpa, chunk_succs);
-            if (self.por_plan.active()) {
-                try self.step_act.ensureUnusedCapacity(self.gpa, chunk_succs);
+            if (self.trace_log == null) {
+                try self.step.ensureUnusedCapacity(self.gpa, chunk_succs);
+                if (self.por_plan.active()) {
+                    try self.step_act.ensureUnusedCapacity(self.gpa, chunk_succs);
+                }
             }
             if (self.can_delta_fp()) {
                 try front.next_accs.ensureUnusedCapacity(self.gpa, chunk_succs);
@@ -5607,10 +6199,12 @@ const Checker = struct {
         lvl: u32,
         bulk_base: ?u32,
         fresh: *u32,
-    ) BfsError!void {
+        spilled_mid_batch: *bool,
+    ) disk_store.StoreError!void {
         assert(sid < self.head);
         assert(lvl >= 1);
         if (ps.old_id != no_parent) {
+            assert(!self.record or ps.old_id != disk_seen_id);
             if (self.record) try self.add_edge_from_worker(sid, ps.old_id, ps.ai, w, ps.row_start);
             return;
         }
@@ -5621,10 +6215,14 @@ const Checker = struct {
             return;
         }
         const cand = w.staged_rows.items[ps.row_start..][0..self.n];
+        const prev_spills: u64 = if (self.disk_fp) |*dfp| dfp.spill_count else 0;
         const existing = if (self.exact_keys_active())
             try self.find_existing_exact_worker(w, cand, ps)
         else
-            try self.fps.put(self.gpa, ps.fp, self.count());
+            try self.put_fp(ps.fp, self.count(), spilled_mid_batch.*);
+        if (self.disk_fp) |*dfp| {
+            if (dfp.spill_count > prev_spills) spilled_mid_batch.* = true;
+        }
         var id: u32 = undefined;
         if (existing) |eid| {
             id = eid;
@@ -5672,18 +6270,20 @@ const Checker = struct {
         lvl: u32,
         ps: PendingSucc,
         bulk_base: ?u32,
-    ) BfsError!u32 {
+    ) disk_store.StoreError!u32 {
         const id = self.count();
         assert(cand.len == self.n);
         assert(parent < id);
         const save_acc = self.can_delta_fp();
-        try self.parent.ensureUnusedCapacity(self.gpa, 1);
+        if (self.trace_log == null) try self.parent.ensureUnusedCapacity(self.gpa, 1);
         if (self.perms.items.len > 0) try self.state_perm.ensureUnusedCapacity(self.gpa, 1);
         if (self.exact_keys_active()) try self.store_exact_key_from_worker(w, ps);
         if (self.frontier) |*front| {
             const eb = bulk_base.?;
-            try self.step.ensureUnusedCapacity(self.gpa, 1);
-            if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
+            if (self.trace_log == null) {
+                try self.step.ensureUnusedCapacity(self.gpa, 1);
+                if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
+            }
             if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
             try front.next_rows.ensureUnusedCapacity(self.gpa, cand.len);
             for (cand) |vid| {
@@ -5692,8 +6292,6 @@ const Checker = struct {
                 );
             }
             if (save_acc) front.next_accs.appendAssumeCapacity(ps.acc);
-            self.step.appendAssumeCapacity(ps.ordinal);
-            if (self.por_plan.active()) self.step_act.appendAssumeCapacity(@intCast(ps.ai));
         } else {
             try self.level.ensureUnusedCapacity(self.gpa, 1);
             try self.act.ensureUnusedCapacity(self.gpa, 1);
@@ -5703,7 +6301,7 @@ const Checker = struct {
             self.act.appendAssumeCapacity(ps.ai);
             if (save_acc) self.state_accs.appendAssumeCapacity(ps.acc);
         }
-        self.parent.appendAssumeCapacity(parent);
+        try self.append_trace_rec(parent, ps.ordinal, ps.ai);
         if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(ps.best_perm);
         self.depth = @max(self.depth, lvl);
         assert(self.count() == id + 1);
@@ -6087,13 +6685,23 @@ const Checker = struct {
                     return try self.spec_eval_failure(err, "", no_parent, r, -1);
                 }
             else
-                try self.fps.put(self.gpa, key.fp, self.count());
+                self.put_fp(key.fp, self.count(), true) catch |err| {
+                    return try self.store_failure("Disk fingerprint store failed", err);
+                };
             if (existing) |eid| {
                 unseen = false;
                 id = eid;
             } else {
-                id = self.store_state(r, no_parent, 1, -1, 0, key) catch |err| {
-                    return try self.spec_eval_failure(err, "", no_parent, r, -1);
+                id = self.store_state(r, no_parent, 1, -1, 0, key) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return try self.spec_eval_failure(
+                        error.EvalFailed,
+                        "",
+                        no_parent,
+                        r,
+                        -1,
+                    ),
+                    else => |se| return try self.store_failure("Disk store write failed", se),
                 };
                 if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
                 if (self.record) try self.inits.append(self.gpa, id);
@@ -6341,8 +6949,16 @@ const Checker = struct {
                 id = eid;
             } else {
                 const ord = self.por_ords.items[k];
-                id = self.store_state(t, sid, lvl + 1, ai, ord, key) catch |err| {
-                    return try self.spec_eval_failure(err, "", sid, t, ai);
+                id = self.store_state(t, sid, lvl + 1, ai, ord, key) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return try self.spec_eval_failure(
+                        error.EvalFailed,
+                        "",
+                        sid,
+                        t,
+                        ai,
+                    ),
+                    else => |se| return try self.store_failure("Disk store write failed", se),
                 };
                 if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
                 fresh += 1;
@@ -6504,13 +7120,24 @@ const Checker = struct {
                     return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
                 }
             else
-                try self.fps.put(self.gpa, key.fp, self.count());
+                self.put_fp(key.fp, self.count(), true) catch |err| {
+                    return try self.store_failure("Disk fingerprint store failed", err);
+                };
             if (existing) |eid| {
                 unseen = false;
                 id = eid;
             } else {
-                id = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal, key) catch |err| {
-                    return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
+                const stored = self.store_state(x.t, x.sid, x.lvl + 1, x.ai, ordinal, key);
+                id = stored catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return try self.spec_eval_failure(
+                        error.EvalFailed,
+                        "",
+                        x.sid,
+                        x.t,
+                        x.ai,
+                    ),
+                    else => |se| return try self.store_failure("Disk store write failed", se),
                 };
                 if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
                 fresh.* += 1;
@@ -6730,26 +7357,56 @@ const Checker = struct {
         };
         errdefer r.deinit(self.gpa);
         if (r.trace_text == null and (f.trace_to != no_parent or f.extra_row != null)) {
-            r.trace_text = try self.trace_text(f);
+            r.trace_text = self.trace_text(f) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (r.violated_name) |s| self.gpa.free(s);
+                if (r.message) |s| self.gpa.free(s);
+                r.violated_name = null;
+                r.status = .runtime_error;
+                r.message = try std.fmt.allocPrint(
+                    self.gpa,
+                    "Disk trace read failed: {s}.",
+                    .{@errorName(err)},
+                );
+                return r;
+            };
         }
         assert(r.distinct == self.count());
         return r;
     }
 
-    fn trace_text(self: *Checker, f: Failure) BfsError![]const u8 {
+    const TraceStep = struct {
+        sid: u32,
+        ordinal: u32,
+        step_act: u16,
+    };
+
+    fn trace_text(self: *Checker, f: Failure) disk_store.StoreError![]const u8 {
         assert(self.metadata_valid());
-        var ids: std.ArrayList(u32) = .empty;
-        defer ids.deinit(self.gpa);
+        var steps: std.ArrayList(TraceStep) = .empty;
+        defer steps.deinit(self.gpa);
         var i = f.trace_to;
-        while (i != no_parent) : (i = self.parent.items[i]) try ids.append(self.gpa, i);
-        std.mem.reverse(u32, ids.items);
+        while (i != no_parent) {
+            const rec = try self.get_trace_rec(i);
+            try steps.append(self.gpa, .{
+                .sid = i,
+                .ordinal = rec.ordinal,
+                .step_act = rec.step_act,
+            });
+            i = rec.parent;
+        }
+        std.mem.reverse(TraceStep, steps.items);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
-        const total = ids.items.len + @intFromBool(f.extra_row != null);
-        assert(ids.items.len <= self.depth);
-        if (self.frontier != null and ids.items.len > 0) {
-            try self.trace_replay(&out, ids.items, f);
+        const total = steps.items.len + @intFromBool(f.extra_row != null);
+        assert(steps.items.len <= self.depth);
+        if (self.frontier != null and steps.items.len > 0) {
+            try self.trace_replay(&out, steps.items, f);
         } else {
+            var ids: std.ArrayList(u32) = .empty;
+            defer ids.deinit(self.gpa);
+            try ids.ensureTotalCapacity(self.gpa, steps.items.len);
+            for (steps.items) |st| ids.appendAssumeCapacity(st.sid);
             if (self.por_plan.active() and (f.status == .invariant or f.status == .deadlock)) {
                 try self.verify_retained_por_trace(ids.items, f);
             }
@@ -6806,18 +7463,18 @@ const Checker = struct {
     fn trace_replay(
         self: *Checker,
         out: *std.ArrayList(u8),
-        ids: []const u32,
+        steps: []const TraceStep,
         f: Failure,
     ) BfsError!void {
-        assert(ids[0] < self.init_distinct);
+        assert(steps[0].sid < self.init_distinct);
         assert(self.frontier != null);
         const env = self.env;
         const extra = f.extra_row;
-        const start = @as(usize, ids[0]) * self.n;
+        const start = @as(usize, steps[0].sid) * self.n;
         var path: std.ArrayList(ValueId) = .empty;
         defer path.deinit(self.gpa);
         const extra_cnt: usize = @intFromBool(extra != null);
-        const total_vals = std.math.mul(usize, ids.len + extra_cnt, self.n) catch
+        const total_vals = std.math.mul(usize, steps.len + extra_cnt, self.n) catch
             return error.OutOfMemory;
         try path.ensureTotalCapacity(self.gpa, total_vals);
         path.appendSliceAssumeCapacity(self.states.items[start..][0..self.n]);
@@ -6837,7 +7494,7 @@ const Checker = struct {
         }
         var actions: std.ArrayList(i32) = .empty;
         defer actions.deinit(self.gpa);
-        try actions.ensureTotalCapacity(self.gpa, ids.len);
+        try actions.ensureTotalCapacity(self.gpa, steps.len);
         actions.appendAssumeCapacity(-1);
         // Keep the original expansion alive for a failing successor outside the stored path.
         var bindings: ReplayBindings = .{};
@@ -6853,9 +7510,9 @@ const Checker = struct {
                 Frontier.release_arena(&replay_arena, env.gpa);
             }
             env.reset_scratch();
-            try self.trace_replay_steps(ids, &path, &actions);
+            try self.trace_replay_steps(steps, &path, &actions);
         }
-        try self.emit_replayed_trace(out, ids, path.items, actions.items, f);
+        try self.emit_replayed_trace(out, steps.len, path.items, actions.items, f);
         if (want_verify) {
             path.appendSliceAssumeCapacity(extra_perm.items);
             try por.verify_counterexample_trace(env, path.items, f.status, f.violated_inv_idx);
@@ -6865,20 +7522,20 @@ const Checker = struct {
     fn emit_replayed_trace(
         self: *Checker,
         out: *std.ArrayList(u8),
-        ids: []const u32,
+        step_len: usize,
         path_items: []const ValueId,
         action_items: []const i32,
         f: Failure,
     ) BfsError!void {
-        assert(ids.len == action_items.len and ids.len > 0);
-        assert(path_items.len >= ids.len * self.n);
+        assert(step_len == action_items.len and step_len > 0);
+        assert(path_items.len >= step_len * self.n);
         for (action_items, 0..) |action, k| {
             const cur = path_items[k * self.n ..][0..self.n];
             const prev: ?[]const ValueId = if (self.opts.diff_trace and k > 0)
                 path_items[(k - 1) * self.n ..][0..self.n]
             else
                 null;
-            const next = if (k + 1 < ids.len)
+            const next = if (k + 1 < step_len)
                 path_items[(k + 1) * self.n ..][0..self.n]
             else
                 f.extra_row;
@@ -6886,34 +7543,32 @@ const Checker = struct {
         }
         if (f.extra_row) |t| {
             const prev_extra: ?[]const ValueId = if (self.opts.diff_trace)
-                path_items[(ids.len - 1) * self.n ..][0..self.n]
+                path_items[(step_len - 1) * self.n ..][0..self.n]
             else
                 null;
-            try self.trace_state(out, ids.len + 1, f.extra_act, t, null, prev_extra);
+            try self.trace_state(out, step_len + 1, f.extra_act, t, null, prev_extra);
         }
     }
 
     fn trace_replay_steps(
         self: *Checker,
-        ids: []const u32,
+        steps: []const TraceStep,
         path: *std.ArrayList(ValueId),
         actions: *std.ArrayList(i32),
     ) BfsError!void {
-        assert(ids.len > 0);
+        assert(steps.len > 0);
         assert(path.items.len == self.n);
         const env = self.env;
         var rows: std.ArrayList(ValueId) = .empty;
         var acts: std.ArrayList(u32) = .empty;
         defer rows.deinit(env.gpa);
         defer acts.deinit(env.gpa);
-        for (ids[1..], 0..) |sid, k| {
+        for (steps[1..], 0..) |st, k| {
             const cur = path.items[k * self.n ..][0..self.n];
             rows.clearRetainingCapacity();
             acts.clearRetainingCapacity();
-            const slot: usize = @intCast(sid - self.init_distinct);
             if (self.por_plan.active()) {
-                const ai: u32 = self.step_act.items[slot];
-                env.eval_next_one(ai, cur, &rows, &acts) catch |err| switch (err) {
+                env.eval_next_one(st.step_act, cur, &rows, &acts) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.EvalFailed => @panic("Next failed while replaying a counterexample"),
                 };
@@ -6923,7 +7578,7 @@ const Checker = struct {
                     error.EvalFailed => @panic("Next failed while replaying a counterexample"),
                 };
             }
-            const ordinal = self.step.items[slot];
+            const ordinal = st.ordinal;
             if (ordinal >= acts.items.len) @panic("Missing successor while replaying a trace");
             const next = rows.items[@as(usize, ordinal) * self.n ..][0..self.n];
             for (next) |v| path.appendAssumeCapacity(env.pool.promote(v) catch |err| switch (err) {
@@ -8521,4 +9176,202 @@ test "VIEW + SYMMETRY with multi-tier sym_order_weight matches w=1 and w=4" {
     var r4 = try ck.result(try ck.run());
     defer r4.deinit(testing.allocator);
     try expect_results_exact(&r1, &r4);
+}
+
+test "issues #3/#4: parallel -store & forced-spill FpSet128 match in-memory w=1 exactly" {
+    if (comptime disk_store.is_wasm) return;
+    const cases = [_]struct { cfg: []const u8, want: types.CheckStatus }{
+        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n", .want = .ok },
+        .{
+            .cfg = "INIT Init\nNEXT Next\nINVARIANT InvBad\nCHECK_DEADLOCK FALSE\n",
+            .want = .invariant,
+        },
+        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\n", .want = .deadlock },
+        .{
+            .cfg = "INIT Init\nNEXT Next\nPROPERTY ActBad\nCHECK_DEADLOCK FALSE\n",
+            .want = .action_property,
+        },
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fs.path.join(
+        testing.allocator,
+        &.{ ".zig-cache", "tmp", &tmp.sub_path },
+    );
+    defer testing.allocator.free(root_dir);
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    for (cases, 0..) |tc, ci| {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        try parse_test_model(&m, parallel_wide_spec, tc.cfg);
+        m.env.ctx.io = io;
+        var ref = try m.check(.{ .workers = 1 });
+        defer ref.deinit(testing.allocator);
+        try testing.expectEqual(tc.want, ref.status);
+
+        const configs = [_]struct { workers: u32, spill: u32 }{
+            .{ .workers = 1, .spill = 0 },
+            .{ .workers = 4, .spill = 0 },
+            .{ .workers = 1, .spill = 16 },
+            .{ .workers = 4, .spill = 16 },
+            .{ .workers = 8, .spill = 16 },
+        };
+        for (configs, 0..) |cfg_run, ri| {
+            const sdir = try std.fmt.allocPrint(
+                testing.allocator,
+                "{s}/c{d}_r{d}",
+                .{ root_dir, ci, ri },
+            );
+            defer testing.allocator.free(sdir);
+            var ck = try Checker.init(
+                testing.allocator,
+                &m.env,
+                .{
+                    .workers = cfg_run.workers,
+                    .store_dir = sdir,
+                    .fp_spill_threshold = cfg_run.spill,
+                },
+                false,
+                false,
+                null,
+            );
+            defer ck.deinit();
+            ck.parallel_min_frontier = 4;
+            var res = try ck.result(try ck.run());
+            defer res.deinit(testing.allocator);
+            try expect_results_exact(&ref, &res);
+            if (cfg_run.spill > 0 and ref.distinct >= cfg_run.spill) {
+                try testing.expect(ck.disk_fp != null and ck.disk_fp.?.spill_count > 0);
+            }
+        }
+    }
+}
+
+test "issue #3/#4: forced fp=0 spill and parallel checkpoint/recover with spilled FpSet128" {
+    if (comptime disk_store.is_wasm) return;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fs.path.join(
+        testing.allocator,
+        &.{ ".zig-cache", "tmp", &tmp.sub_path },
+    );
+    defer testing.allocator.free(root_dir);
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // 1. Single-state fp==0 spill does not lose or confuse Fp128.zero.
+    {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        const cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n";
+        try parse_test_model(&m, parallel_wide_spec, cfg);
+        m.env.ctx.io = io;
+        const sdir = try std.fmt.allocPrint(testing.allocator, "{s}/zero_fp", .{root_dir});
+        defer testing.allocator.free(sdir);
+        var ck = try Checker.init(
+            testing.allocator,
+            &m.env,
+            .{
+                .workers = 1,
+                .store_dir = sdir,
+                .fp_spill_threshold = 1,
+                .force_zero_fp = true,
+            },
+            false,
+            false,
+            null,
+        );
+        defer ck.deinit();
+        var res = try ck.result(try ck.run());
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.ok, res.status);
+        try testing.expectEqual(@as(u64, 1), res.distinct);
+        try testing.expect(ck.disk_fp != null);
+        try testing.expect(try ck.disk_fp.?.contains(testing.allocator, .zero));
+    }
+
+    // 2. Parallel -store + forced spill + checkpoint at depth 3, then recover with w=1 and w=4.
+    {
+        const deep_spec =
+            \\---- MODULE DeepSpillCkpt ----
+            \\EXTENDS Naturals
+            \\VARIABLES a, b, c
+            \\Init == a \in 0..2 /\ b \in 0..2 /\ c \in 0..2
+            \\Next ==
+            \\  \/ (a < 5 /\ a' = a + 1 /\ UNCHANGED <<b, c>>)
+            \\  \/ (b < 5 /\ b' = b + 1 /\ UNCHANGED <<a, c>>)
+            \\  \/ (c < 5 /\ c' = c + 1 /\ UNCHANGED <<a, b>>)
+            \\InvDeep == a + b + c < 10
+            \\====
+        ;
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        const cfg = "INIT Init\nNEXT Next\nINVARIANT InvDeep\nCHECK_DEADLOCK FALSE\n";
+        try parse_test_model(&m, deep_spec, cfg);
+        m.env.ctx.io = io;
+        var ref = try m.check(.{ .workers = 1 });
+        defer ref.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.invariant, ref.status);
+        try testing.expect(ref.depth >= 4);
+
+        const ckpt_dir = try std.fmt.allocPrint(testing.allocator, "{s}/ckpt_spill", .{root_dir});
+        defer testing.allocator.free(ckpt_dir);
+        {
+            var ck = try Checker.init(
+                testing.allocator,
+                &m.env,
+                .{
+                    .workers = 4,
+                    .store_dir = ckpt_dir,
+                    .checkpoint_dir = ckpt_dir,
+                    .checkpoint_levels = 1,
+                    .dfid_depth = 3,
+                    .fp_spill_threshold = 16,
+                },
+                false,
+                false,
+                null,
+            );
+            defer ck.deinit();
+            ck.parallel_min_frontier = 4;
+            var part = try ck.result(try ck.run());
+            defer part.deinit(testing.allocator);
+            try testing.expectEqual(types.CheckStatus.ok, part.status);
+            try testing.expect(ck.disk_fp != null and ck.disk_fp.?.spill_count > 0);
+        }
+
+        for ([_]u32{ 1, 4 }) |w| {
+            const wdir = try std.fmt.allocPrint(
+                testing.allocator,
+                "{s}/rec_w{d}",
+                .{ root_dir, w },
+            );
+            defer testing.allocator.free(wdir);
+            var ck = try Checker.init(
+                testing.allocator,
+                &m.env,
+                .{
+                    .workers = w,
+                    .store_dir = wdir,
+                    .recover_dir = ckpt_dir,
+                    .fp_spill_threshold = 16,
+                },
+                false,
+                false,
+                null,
+            );
+            defer ck.deinit();
+            ck.parallel_min_frontier = 4;
+            var res = try ck.result(try ck.run());
+            defer res.deinit(testing.allocator);
+            try expect_results_exact(&ref, &res);
+        }
+    }
 }

@@ -79,6 +79,7 @@ pub const CliOptions = struct {
     checkpoint_mins: u32 = 0,
     checkpoint_levels: u32 = 0,
     fp_index: u8 = 0,
+    fp_mem_mib: u32 = 0,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -123,6 +124,7 @@ pub const CliOptions = struct {
             .checkpoint_mins = self.checkpoint_mins,
             .checkpoint_levels = self.checkpoint_levels,
             .fp_index = self.fp_index,
+            .fp_mem_mib = self.fp_mem_mib,
         };
     }
 };
@@ -130,7 +132,7 @@ pub const CliOptions = struct {
 /// TLC options that take one value and do not change the checking result here
 /// (fingerprint/storage tuning, coverage, liveness timing).
 const ignored_with_value = [_][]const u8{
-    "-fpmem", "-fpbits", "-coverage", "-lncheck",
+    "-fpbits", "-coverage", "-lncheck",
 };
 
 /// TLC options without a value that do not change the checking result here.
@@ -158,11 +160,13 @@ const usage =
     \\  -nowarning            suppress warnings
     \\  -cleanup, -noGenerateSpecTE, -metadir DIR   accepted for TLC compatibility
     \\  -store DIR            spill BFS frontier to checksummed 64 KiB chunks in DIR
+    \\  -fpmem N|F, --fp-mem N
+    \\                        fingerprint RAM cap in MiB (or 0<F<1 fraction) with -store
     \\  -checkpoint M         write atomic checkpoints every M minutes (0 disables)
     \\  --checkpoint-levels N write atomic checkpoints every N BFS levels
     \\  -recover DIR          resume checking from a verified checkpoint in DIR
     \\  -dfid N               bound breadth-first search at depth N
-    \\  -fp N, -fpmem N, -fpbits N, -coverage N, -lncheck S
+    \\  -fp N, -fpbits N, -coverage N, -lncheck S
     \\                        accepted for TLC compatibility (no effect on the result)
     \\  --tier auto|general|bitpack|compare   state-storage tier (default: auto)
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
@@ -209,6 +213,27 @@ fn parse_tier(value: []const u8) ParseError!types.TierMode {
     if (std.mem.eql(u8, value, "bitpack")) return .force_bitpack;
     if (std.mem.eql(u8, value, "compare")) return .compare_tiers;
     return error.BadTier;
+}
+
+const fpmem_mib_max: u32 = 1024 * 1024;
+const fpmem_fraction_base_mib: f64 = 4096.0;
+
+fn parse_fpmem(value: []const u8) ParseError!u32 {
+    assert(value.len < std.math.maxInt(u32));
+    assert(fpmem_mib_max >= 1024);
+    if (value.len == 0) return error.BadNumber;
+    if (std.fmt.parseUnsigned(u32, value, 10)) |n| {
+        if (n == 0 or n > fpmem_mib_max) return error.BadNumber;
+        return n;
+    } else |_| {}
+    const f = std.fmt.parseFloat(f64, value) catch return error.BadNumber;
+    if (!std.math.isFinite(f) or f <= 0.0) return error.BadNumber;
+    if (f < 1.0) {
+        const mapped: u32 = @intFromFloat(@round(f * fpmem_fraction_base_mib));
+        return @max(@as(u32, 1), mapped);
+    }
+    if (f > @as(f64, @floatFromInt(fpmem_mib_max))) return error.BadNumber;
+    return @intFromFloat(@round(f));
 }
 
 fn parse_signed_u64(value: []const u8) ParseError!u64 {
@@ -347,6 +372,8 @@ fn apply_valued(
         const idx = std.fmt.parseUnsigned(u8, value, 10) catch return error.BadNumber;
         if (idx >= 131) return error.BadNumber;
         opts.fp_index = idx;
+    } else if (std.mem.eql(u8, arg, "-fpmem") or std.mem.eql(u8, arg, "--fp-mem")) {
+        opts.fp_mem_mib = try parse_fpmem(value);
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
@@ -359,7 +386,8 @@ fn takes_value(arg: []const u8) bool {
     if (is_one_of(arg, &.{
         "-config",  "-workers",    "-metadir",            "--tier", "-depth",
         "-seed",    "-aril",       "-maxSetSize",         "-dfid",  "-store",
-        "-recover", "-checkpoint", "--checkpoint-levels", "-fp",
+        "-recover", "-checkpoint", "--checkpoint-levels", "-fp",    "-fpmem",
+        "--fp-mem",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -1790,4 +1818,28 @@ test "CLI issue #1: -fp option and summary lines on eval/assumption/config error
     };
     try write_report(rep, &cfg_live, "2026-01-01 00:00:00");
     try testing.expect(has(aw.written(), "1 states generated, 1 distinct states found"));
+}
+
+test "CLI issue #3: -fpmem and --fp-mem parse MiB integers, TLC fractions, and reject bad input" {
+    var diag: Diagnostic = .{};
+    const mib = try parse_args(&.{ "-fpmem", "32", "-store", "/tmp/s", "S" }, 4, &diag);
+    try testing.expectEqual(@as(u32, 32), mib.fp_mem_mib);
+    try testing.expectEqual(@as(u32, 32), mib.check_options().fp_mem_mib);
+
+    const alias = try parse_args(&.{ "--fp-mem", "128", "S" }, 4, &diag);
+    try testing.expectEqual(@as(u32, 128), alias.fp_mem_mib);
+    try testing.expectEqual(@as(u32, 128), alias.check_options().fp_mem_mib);
+
+    const frac_q = try parse_args(&.{ "-fpmem", "0.25", "S" }, 4, &diag);
+    try testing.expectEqual(@as(u32, 1024), frac_q.fp_mem_mib);
+    const frac_h = try parse_args(&.{ "-fpmem", "0.5", "S" }, 4, &diag);
+    try testing.expectEqual(@as(u32, 2048), frac_h.fp_mem_mib);
+    const frac_tiny = try parse_args(&.{ "-fpmem", "0.0001", "S" }, 4, &diag);
+    try testing.expectEqual(@as(u32, 1), frac_tiny.fp_mem_mib);
+
+    try testing.expectError(error.BadNumber, parse_args(&.{ "-fpmem", "0", "S" }, 4, &diag));
+    try testing.expectError(error.BadNumber, parse_args(&.{ "-fpmem", "-4", "S" }, 4, &diag));
+    try testing.expectError(error.BadNumber, parse_args(&.{ "-fpmem", "nan", "S" }, 4, &diag));
+    try testing.expectError(error.BadNumber, parse_args(&.{ "-fpmem", "abc", "S" }, 4, &diag));
+    try testing.expectError(error.MissingValue, parse_args(&.{ "S", "-fpmem" }, 4, &diag));
 }
