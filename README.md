@@ -10,11 +10,11 @@
 Catch race conditions, deadlocks, and protocol bugs before they ship. `tiger-tla` runs [TLA+](https://lamport.azurewebsites.net/tla/tla.html) `.tla` and `.cfg` files straight out of one zero-dependency binary — **no JVM, no Rust compiler toolchain, no GPU required**, and **~4 ms startup** so humans and autonomous agents can edit, check, and iterate in a tight loop.
 
 - **Built for real CPU-only servers & coding agents:** Starts in `~4 ms`, fits in a single static binary (`curl | sh`), supports machine-readable `-json` output, and offers `--diff-trace` so counterexamples print only the variables that changed at each step instead of flooding terminals or agent context windows.
-- **46.5 ms vs 13.5 seconds:** On the five-model Apple M4 Max benchmark (`ReleaseSafe`, all `6,174` runtime assertions ON), `tiger-tla` (`-workers auto`) ran **290× faster** than Java TLC (**208×** single-core) and **1.51× faster** than Rust `fasttlc 0.5.0` using **1.70× less peak RAM** (`16.8 MB` vs `28.5 MB` vs `3.25 GB`). On 4-core Linux x86_64 distributed-protocol specs (`ReleaseFast`), it averages **1.58× faster** than Rust `everystate v0.4.6` across 8 complex Tier-2 specs (`PullRaft`, `Disruptor_MPMC`, `Barriers`, `MCBinarySearch`, `MCVoting`, `qrwlock`, `ticketlock`, `MCLamportMutex`). [See measurements](#performance-at-a-glance).
+- **46.1 ms vs 13.5 seconds:** On the five-model Apple M4 Max benchmark (`ReleaseSafe`, all `6,299` runtime assertions ON), `tiger-tla` (`-workers auto`) ran **293× faster** than Java TLC (**210×** single-core) and **1.52× faster** than Rust `fasttlc 0.5.0` using **1.68× less peak RAM** (`16.9 MB` vs `28.5 MB` vs `3.25 GB`). On 4-core Linux x86_64 distributed-protocol specs, it sweeps **8 for 8** against Rust `everystate v0.4.6` across 8 complex Tier-2 specs (`PullRaft`, `Disruptor_MPMC`, `Barriers`, `MCBinarySearch`, `MCVoting`, `qrwlock`, `ticketlock`, `MCLamportMutex`) — averaging **2.30× geomean speedup** (`3.98s` vs `7.89s` total, **1.98×**) in `ReleaseFast`, and **1.64× geomean** (`5.31s` vs `7.89s`, **1.49×**) even in default `ReleaseSafe`. [See measurements](#performance-at-a-glance).
 - **Squeezes every drop out of CPU, RAM, and disk:** Pure-Zig 64 KiB Wyhash64-checksummed disk frontiers (`-store DIR`), atomic checkpoint/resume (`-checkpoint M`, `--checkpoint-levels N`, `-recover DIR`), iterative deepening (`-dfid DEPTH`), and opt-in certified partial-order reduction (`--por`).
-- **Drop-in CLI + C library + 0-Import WASM + PlusCal + CBOR:** TLC-compatible flags, exit codes, and traces, plus `-json`, `-simulate`, `--por` (certified partial-order reduction), a pure-Zig PlusCal translator, pure-Zig RFC 8949 `CBOR` (`116/116` `CBORTests` passing), 48 bundled MIT `CommunityModules`/TLAPS modules, a static C API ([`include/tiger_tla.h`](include/tiger_tla.h)), and 5 verified cross-hardware targets (`aarch64-macos`, `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-windows-gnu`, `wasm32-freestanding` with **0 host imports**).
-- **Audited correctness:** **554 / 573 (96.7%)** official TLC `test-model` return-code parity (**530 / 573** exact state/depth/count matches, ahead of Rust `everystate v0.4.6` at **512 / 573**), **16 / 20** full `CommunityModules` suites passing `100%` (including `116/116` `CBORTests` and `KSubsetAssume`), and **0 semantic mismatches / 0 crashes** across all `206` `tlaplus/Examples` configs.
-- **Built with [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md):** `2,997` functions, `6,174` assertions (`2.06`/fn), zero runtime recursion, explicit bounded stacks & allocators, CI-enforced `zig build style-check`, VOPR fuzzing (`0` mismatches/leaks across `10,000` `--por` cases), and STITCH++ ASan fuzzing (`209k` executions, `0` crashes/leaks/timeouts).
+- **Drop-in CLI + C library + 0-Import WASM + PlusCal + CBOR:** TLC-compatible flags, exit codes, and traces, plus `-json`, `-simulate`, `-fp <0..130>` (all `131` TLC `FP64` polynomials), `--por` (certified partial-order reduction), a pure-Zig PlusCal translator, pure-Zig RFC 8949 `CBOR` (`116/116` `CBORTests` passing), 48 bundled MIT `CommunityModules`/TLAPS modules, a static C API ([`include/tiger_tla.h`](include/tiger_tla.h)), and 5 verified cross-hardware targets (`aarch64-macos`, `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-windows-gnu`, `wasm32-freestanding` with **0 host imports**).
+- **Audited correctness:** **563 / 573 (98.3%)** official TLC `test-model` return-code parity (**547 / 573** strict exact state/depth/count matches, ahead of Rust `everystate v0.4.6` at **512 / 573**; **568 / 573** RC excluding `5` upstream `tla2tools` `#1515` oracle bugs), **`CommunityModules` `AllTests.tla` (`19/19` suites) passing 100%** (**18 / 20** standalone, remaining 2 fail identically in Java TLC), and **0 semantic mismatches / 0 crashes** across all `206` `tlaplus/Examples` configs (**13** solved where Java TLC timed out).
+- **Built with [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md):** `3,037` functions, `6,299` assertions (`2.07`/fn), zero runtime recursion, explicit bounded stacks & allocators, CI-enforced `zig build style-check`, VOPR fuzzing (`0` mismatches/leaks across `5,000` `--por` + `200` TLC cases), and STITCH++ ASan fuzzing (`88.4k` post-merge executions, `0` crashes/leaks/timeouts).
 
 ---
 
@@ -86,41 +86,41 @@ Across the standard 5-model benchmark suite (`Pipeline36`, `Commit`, `GameOfLife
 
 | Engine | Single-Core (`-workers 1`) | Multi-Core (`-workers auto`) | Peak Memory | vs Java TLC (`w=1`) |
 |---|---:|---:|---:|---:|
-| **`tiger-tla` (Zig, `ReleaseSafe`)** | **65.0 ms** | **46.5 ms** | **16.8 MB** | **208×** (`290×` auto) |
+| **`tiger-tla` (Zig, `ReleaseSafe`)** | **64.2 ms** | **46.1 ms** | **16.9 MB** | **210×** (`293×` auto) |
 | `fasttlc 0.5.0` (Rust) | 99.9 ms | 70.2 ms | 28.5 MB | 135× (`192×` auto) |
 | Java `TLC v1.8.0` | 13,506.5 ms | — | 3,245.0 MB | 1× |
 
-On Linux x86_64 (`4 vCPU`, 3-run median, `100%` exact state/depth/rc parity), Wave 12's nondeterministic slot-bytecode VM, bulk parallel arena merge, compiled liveness atoms, and fast `SYMMETRY` deliver **1.58× geomean speedup** at `w=4` (**1.54×** at `w=1`) vs Rust `everystate v0.4.6` (`cargo --release`) across 8 complex Tier-2 distributed-protocol specs:
+On Linux x86_64 (`4 vCPU`, 3-run median, `100%` exact state/depth/rc parity), double-buffered frontiers, epoch-stamped `StageSlot` arenas, adaptive delta fingerprinting, and a flat comptime VM jump table deliver **8 for 8 wins** over Rust `everystate v0.4.6` (`cargo --release`) in **both** `ReleaseFast` (**2.30× geomean**, **1.98×** total time) and default shipping `ReleaseSafe` (**1.64× geomean**, **1.49×** total time, all assertions ON) at `w=4`:
 
-| Spec (4-core Linux x86_64, `w=4`) | `tiger-tla` (`ReleaseFast`) | `tiger-tla` (`ReleaseSafe`) | `everystate v0.4.6` | Speedup (`ReleaseFast` vs ES) |
+| Spec (4-core Linux x86_64, `w=4`) | `tiger-tla` (`ReleaseFast`) | `tiger-tla` (`ReleaseSafe`) | `everystate v0.4.6` | Speedup vs ES (`Fast` / `Safe`) |
 |---|---:|---:|---:|---:|
-| `MCBinarySearch` | **0.560 s** | **0.697 s** | 1.445 s | **2.58×** |
-| `qrwlock` *(safety + liveness)* | **0.135 s** | **0.247 s** | 0.279 s | **2.08×** |
-| `Barriers` | **0.432 s** | **0.507 s** | 0.824 s | **1.91×** |
-| `ticketlock` *(safety + liveness)* | **0.088 s** | **0.114 s** | 0.141 s | **1.60×** |
-| `Disruptor_MPMC` | **0.615 s** | 0.904 s | 0.979 s | **1.59×** |
-| `MCVoting` | **0.283 s** | 0.346 s | 0.402 s | **1.42×** |
-| `PullRaft` *(`SYMMETRY`)* | **1.266 s** | 1.886 s | 1.502 s | **1.19×** |
-| `MCLamportMutex` | 3.531 s *(3.076 s quiet)* | 4.854 s | 2.902 s | 0.82× *(w=1: **1.30×**)* |
-| **8-Spec Total / Geomean (`w=4`)** | **6.910 s** (**1.58×** gm) | 9.555 s | 8.474 s | **1.58× geomean** (`7/8` wins) |
+| `MCBinarySearch` | **0.305 s** | **0.392 s** | 1.291 s | **4.24×** (`3.29×` Safe) |
+| `qrwlock` *(safety + liveness)* | **0.101 s** | **0.163 s** | 0.280 s | **2.77×** (`1.72×` Safe) |
+| `Disruptor_MPMC` | **0.294 s** | **0.435 s** | 0.810 s | **2.76×** (`1.86×` Safe) |
+| `Barriers` | **0.262 s** | **0.362 s** | 0.703 s | **2.68×** (`1.94×` Safe) |
+| `ticketlock` *(safety + liveness)* | **0.053 s** | **0.087 s** | 0.123 s | **2.31×** (`1.41×` Safe) |
+| `MCVoting` | **0.177 s** | **0.232 s** | 0.311 s | **1.76×** (`1.34×` Safe) |
+| `MCLamportMutex` | **1.866 s** | **2.454 s** | 3.142 s | **1.68×** (`1.28×` Safe) |
+| `PullRaft` *(`SYMMETRY`)* | **0.924 s** | **1.180 s** | 1.231 s | **1.33×** (`1.04×` Safe) |
+| **8-Spec Total / Geomean (`w=4`)** | **3.982 s** (**2.30×** gm) | **5.305 s** (**1.64×** gm) | 7.891 s | **1.98×** total (**8/8** wins in both) |
 
 <details>
 <summary>Full per-model benchmarks (M4 Max 9-run median &amp; Linux w=1 breakdown)</summary>
 
-Measured on Wave 12 (`ReleaseSafe`, 9-run medians on Apple M4 Max for `tiger-tla`; existing 9-run `fasttlc 0.5.0` and 1-run Java `TLC v1.8.0` baselines):
+Measured in `ReleaseSafe` (9-run medians on Apple M4 Max for `tiger-tla`; existing 9-run `fasttlc 0.5.0` and 1-run Java `TLC v1.8.0` baselines):
 
 | Model | `tiger-tla` `w=1` (ms / MB) | `tiger-tla` `w=auto` (ms / MB) | `fasttlc 0.5.0` `w=1` / `auto` (ms) | Java `TLC v1.8.0` `w=1` (ms / MB) |
 |---|---:|---:|---:|---:|
-| `Pipeline36` | **12.2** / 8.4 | **11.8** / 8.4 | 10.98 / 10.99 | 888.86 / 388.25 |
-| `Commit` | **23.1** / 16.0 | **12.7** / 16.8 | 42.41 / 23.37 | 4,256.37 / 1,043.27 |
-| `GameOfLife` | **6.3** / 5.4 | **6.3** / 5.4 | 9.12 / 7.36 | 6,718.93 / 3,245.02 |
-| `Philosophers` | **16.0** / 8.2 | **9.6** / 8.7 | 27.97 / 18.40 | 1,290.55 / 559.66 |
-| `Queue` | **7.3** / 5.4 | **6.2** / 6.2 | 9.43 / 10.12 | 351.78 / 219.45 |
-| `Store` *(violates `NoLostUpdates`)* | **4.5** / 4.7 | **4.5** / 4.7 | 5.43 / 5.53 | 255.69 / 127.44 |
-| **5-Perf Total** | **65.0 ms** | **46.5 ms** | 99.91 / 70.24 ms | 13,506.49 ms |
+| `Pipeline36` | **12.1** / 8.1 | **11.8** / 8.4 | 10.98 / 10.99 | 888.86 / 388.25 |
+| `Commit` | **22.3** / 16.1 | **12.8** / 16.9 | 42.41 / 23.37 | 4,256.37 / 1,043.27 |
+| `GameOfLife` | **6.1** / 5.4 | **6.1** / 5.4 | 9.12 / 7.36 | 6,718.93 / 3,245.02 |
+| `Philosophers` | **16.0** / 8.2 | **9.3** / 8.7 | 27.97 / 18.40 | 1,290.55 / 559.66 |
+| `Queue` | **7.6** / 5.4 | **6.1** / 6.2 | 9.43 / 10.12 | 351.78 / 219.45 |
+| `Store` *(violates `NoLostUpdates`)* | **4.7** / 4.8 | **5.1** / 4.8 | 5.43 / 5.53 | 255.69 / 127.44 |
+| **5-Perf Total** | **64.2 ms** | **46.1 ms** | 99.91 / 70.24 ms | 13,506.49 ms |
 
 Linux x86_64 single-core (`w=1`, `ReleaseFast` vs `everystate v0.4.6`, 3-run median):
-- `Barriers`: **1.217 s** vs 2.092 s (**1.72×**) · `MCBinarySearch`: **0.500 s** vs 1.118 s (**2.23×**) · `Disruptor_MPMC`: **1.435 s** vs 2.673 s (**1.86×**) · `qrwlock`: **0.154 s** vs 0.314 s (**2.04×**) · `MCVoting`: **0.770 s** vs 0.900 s (**1.17×**) · `PullRaft`: 4.162 s vs 3.956 s (0.95×) · `ticketlock`: **0.085 s** vs 0.124 s (**1.47×**) · `MCLamportMutex`: **8.328 s** vs 10.825 s (**1.30×**) — **16.65 s total vs 22.01 s (`1.54×` geomean, `7/8` wins)**.
+- `Barriers`: **0.800 s** vs 1.982 s (**2.48×**) · `MCBinarySearch`: **0.339 s** vs 1.049 s (**3.09×**) · `Disruptor_MPMC`: **0.755 s** vs 2.525 s (**3.35×**) · `qrwlock`: **0.107 s** vs 0.333 s (**3.12×**) · `MCVoting`: **0.546 s** vs 0.894 s (**1.64×**) · `PullRaft`: **2.734 s** vs 4.339 s (**1.59×**) · `ticketlock`: **0.068 s** vs 0.122 s (**1.79×**) · `MCLamportMutex`: **5.921 s** vs 11.497 s (**1.94×**) — **`11.270 s` total vs `22.741 s` (`2.28×` geomean, `2.02×` total, `8/8` wins)**; default `ReleaseSafe`: **`15.080 s`** (`1.64×` geomean, `1.51×` total, **`8/8` wins**).
 
 </details>
 
@@ -130,26 +130,26 @@ Linux x86_64 single-core (`w=1`, `ReleaseFast` vs `everystate v0.4.6`, 3-run med
 
 Tested against classic Java `TLC v1.8.0` and Rust `everystate v0.4.6` across the official TLC `test-model` suite, `tlaplus/Examples`, and `CommunityModules`:
 
-- **Official `test-model` (`573` TLC-finished configs):** **554 / 573 (96.7%)** return-code parity and **530 / 573 (92.5%)** exact state/depth/count parity (`531 / 573` with `Github1445l` standalone), ahead of Rust `everystate v0.4.6` (`512 / 573 = 89.4%`), with **0 crashes** (`362.8 s` vs Java TLC's `2,056.1 s`).
-- **`CommunityModules`:** **16 / 20** full upstream test suites passing `100%`, including **`116 / 116` `CBORTests.tla`** via our pure-Zig RFC 8949 `CBOR` implementation ([`src/cbor.zig`](src/cbor.zig)), lazy `KSubset` (`KSubsetAssume` `100%`), `ISO-8859-1` `IOUtils`, and WASM-safe TLC VOS/gzip `IOSerialize`/`IODeserialize`.
-- **`tlaplus/Examples` (`206` pairs):** `CAND_UNSUPPORTED` reduced to `1`, **9** specs solved where Java TLC timed out, and **0 semantic mismatches / 0 crashes**.
+- **Official `test-model` (`573` TLC-finished configs):** **563 / 573 (98.3%)** return-code parity (**568 / 573** excluding `5` upstream `tla2tools` `#1515` oracle bugs), **547 / 573 (95.5%)** strict exact state/depth/count parity (**538 / 573** audit exact), ahead of Rust `everystate v0.4.6` (`512 / 573 = 89.4%`), with **0 crashes** and **0 regressions**.
+- **`CommunityModules`:** **`AllTests.tla` (`-fp 1`, `19/19` suites) passing 100% in 8.56s** and **18 / 20** standalone upstream test suites passing `100%` (remaining 2 fail identically in Java TLC), including all `131` TLC `FP64` polynomials (`-fp <0..130>`), `GraphViz!DotDiGraph`, iterative `VectorClocks!IsCausalOrder`, **`116 / 116` `CBORTests.tla`** via our pure-Zig RFC 8949 `CBOR` implementation ([`src/cbor.zig`](src/cbor.zig)), lazy `KSubset` (`KSubsetAssume` `100%`), `ISO-8859-1` `IOUtils`, and WASM-safe TLC VOS/gzip `IOSerialize`/`IODeserialize`.
+- **`tlaplus/Examples` (`206` pairs):** `145` exact + **13** specs solved where Java TLC timed out (`+2`: `MCEWD687a`, `APtcp`), and **0 semantic mismatches / 0 crashes**.
 
 <details>
-<summary>Full Wave 12 verification gates &amp; cross-hardware matrix</summary>
+<summary>Full verification gates &amp; cross-hardware matrix</summary>
 
-- **Cross-hardware compilation matrix (5/5 verified):**
-  - `aarch64-macos` (`ReleaseSafe`, `4.5 MB` Mach-O)
+- **Cross-hardware compilation matrix (5/5 verified in Release):**
+  - `aarch64-macos` (`ReleaseSafe`, `4.7 MB` Mach-O)
   - `x86_64-linux-musl` (`ReleaseSafe` & `ReleaseFast`, static ELF)
   - `aarch64-linux-musl` (`ReleaseSafe`, static ELF)
-  - `x86_64-windows-gnu` (`ReleaseSafe`, `5.0 MB` PE32+ `.exe`)
-  - `wasm32-freestanding` (`ReleaseSmall`, `1.7 MB`, **0 host imports**)
-- **Unit tests (`zig build test --summary all`):** `262 / 262` passed (`0` memory leaks, including 64 KiB checksummed disk frontier & checkpoint/recover/corruption tests, `--diff-trace`, forced `fp=0` collision, `w=1` vs `w=2,4,8` parallel parity, and `--tier compare`).
-- **TigerStyle checker (`zig build style-check`):** `2,997` functions, `6,174` assertions (`2.06` asserts/fn), `<= 100` cols, `<= 70` lines/fn, zero runtime recursion.
+  - `x86_64-windows-gnu` (`ReleaseSafe`, PE32+ `.exe`)
+  - `wasm32-freestanding` (`ReleaseSmall`, `1.8 MB` / `1,879,135 B`, **0 host imports**)
+- **Unit tests (`zig build test --summary all`):** `266 / 266` passed (`0` memory leaks, including 64 KiB checksummed disk frontier & checkpoint/recover/corruption tests, `--diff-trace`, TLC `FP64` & lazy-fcn/liveness parity tests, forced `fp=0` collision, `w=1` vs `w=2,4,8` parallel parity, and `--tier compare`).
+- **TigerStyle checker (`zig build style-check`):** `3,037` functions, `6,299` assertions (`2.07` asserts/fn), `<= 100` cols, `<= 70` lines/fn, zero runtime recursion.
 - **Adversarial TLC parity audit (`audit-adversarial.mjs`):** `32 / 32` passed (`w=1` and `w=auto` vs Java TLC).
 - **Built-in VOPR differential fuzzers (`--seed 1`):**
   - Mode A (`--iters 200 --tlc`): `200 / 200` passed (`0` mismatches, `0` leaks, `15/15` exact Java TLC matches, widest `500`-bit packed state).
-  - Mode B `--por` (`--por-iters 10000`): `10,000` cases (`29,860` invariant + deadlock checks), `0` mismatches, `0` false positives, `0` leaks, `544` parallel `w=4` parity checks verified, up to `10.80×` reduction.
-- **STITCH++ C-ABI ASan fuzzing (`wave12`, 90s on Linux x86_64):** `209k` executions (`2.3k/s`), `495/2267` edges, `corpus 351`, `0` crashes, `0` leaks, `0` timeouts.
+  - Mode B `--por` (`--por-iters 5000`): `5,000` cases (`14,935` invariant + deadlock checks), `0` mismatches, `0` false positives, `0` leaks, `272` parallel `w=4` parity checks verified, up to `10.800×` reduction.
+- **STITCH++ C-ABI ASan fuzzing (post-merge 60s on Linux x86_64):** `88.4k` executions (`1.5k/s`), `495/2267` edges, `corpus 319`, `0` crashes, `0` leaks, `0` timeouts.
 
 </details>
 
