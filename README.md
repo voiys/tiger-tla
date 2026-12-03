@@ -5,12 +5,13 @@
 [![CI](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml/badge.svg)](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/voiys/tiger-tla)](https://github.com/voiys/tiger-tla/releases/latest)
 
-**Find the state that breaks everything. Fast.** A native TLA+ model checker in Zig, built to tear through state spaces.
+**Find the state that breaks everything. Fast.** A standalone native TLA+ model checker in Zig, built for the hardware every laptop, CI runner, server, and coding agent actually has: **CPU, RAM, and disk**.
 
-Catch race conditions, deadlocks, and protocol bugs before they ship. `tiger-tla` runs supported [TLA+](https://lamport.azurewebsites.net/tla/tla.html) `.tla` and `.cfg` files natively: no JVM, no external dependencies, and no patience for slow model checking.
+Catch race conditions, deadlocks, and protocol bugs before they ship. `tiger-tla` runs [TLA+](https://lamport.azurewebsites.net/tla/tla.html) `.tla` and `.cfg` files straight out of one zero-dependency binary — **no JVM, no Rust compiler toolchain, no GPU required**, and **~4 ms startup** so humans and autonomous agents can edit, check, and iterate in a tight loop.
 
+- **Built for real CPU-only servers & coding agents:** Starts in `~4 ms`, fits in a single static binary (`curl | sh`), supports machine-readable `-json` output, and offers `--diff-trace` so counterexamples print only the variables that changed at each step instead of flooding terminals or agent context windows.
 - **46.5 ms vs 13.5 seconds:** On the five-model Apple M4 Max benchmark (`ReleaseSafe`, all `6,174` runtime assertions ON), `tiger-tla` (`-workers auto`) ran **290× faster** than Java TLC (**208×** single-core) and **1.51× faster** than Rust `fasttlc 0.5.0` using **1.70× less peak RAM** (`16.8 MB` vs `28.5 MB` vs `3.25 GB`). On 4-core Linux x86_64 distributed-protocol specs (`ReleaseFast`), it averages **1.58× faster** than Rust `everystate v0.4.6` across 8 complex Tier-2 specs (`PullRaft`, `Disruptor_MPMC`, `Barriers`, `MCBinarySearch`, `MCVoting`, `qrwlock`, `ticketlock`, `MCLamportMutex`). [See measurements](#performance-at-a-glance).
-- **Beyond-RAM Disk Store, Checkpoints & Diff Traces:** Pure-Zig 64 KiB Wyhash64-checksummed disk frontiers (`-store DIR`), atomic checkpoint/resume (`-checkpoint M`, `--checkpoint-levels N`, `-recover DIR`), iterative deepening (`-dfid DEPTH`), and human-friendly diff-only counterexamples (`--diff-trace`).
+- **Squeezes every drop out of CPU, RAM, and disk:** Pure-Zig 64 KiB Wyhash64-checksummed disk frontiers (`-store DIR`), atomic checkpoint/resume (`-checkpoint M`, `--checkpoint-levels N`, `-recover DIR`), iterative deepening (`-dfid DEPTH`), and opt-in certified partial-order reduction (`--por`).
 - **Drop-in CLI + C library + 0-Import WASM + PlusCal + CBOR:** TLC-compatible flags, exit codes, and traces, plus `-json`, `-simulate`, `--por` (certified partial-order reduction), a pure-Zig PlusCal translator, pure-Zig RFC 8949 `CBOR` (`116/116` `CBORTests` passing), 48 bundled MIT `CommunityModules`/TLAPS modules, a static C API ([`include/tiger_tla.h`](include/tiger_tla.h)), and 5 verified cross-hardware targets (`aarch64-macos`, `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-windows-gnu`, `wasm32-freestanding` with **0 host imports**).
 - **Audited correctness:** **554 / 573 (96.7%)** official TLC `test-model` return-code parity (**530 / 573** exact state/depth/count matches, ahead of Rust `everystate v0.4.6` at **512 / 573**), **16 / 20** full `CommunityModules` suites passing `100%` (including `116/116` `CBORTests` and `KSubsetAssume`), and **0 semantic mismatches / 0 crashes** across all `206` `tlaplus/Examples` configs.
 - **Built with [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md):** `2,997` functions, `6,174` assertions (`2.06`/fn), zero runtime recursion, explicit bounded stacks & allocators, CI-enforced `zig build style-check`, VOPR fuzzing (`0` mismatches/leaks across `10,000` `--por` cases), and STITCH++ ASan fuzzing (`209k` executions, `0` crashes/leaks/timeouts).
@@ -179,6 +180,10 @@ zig build style-check                        # TigerStyle rules (line/fn limits,
 zig build test --summary all                 # Full unit test suite (0 leaks)
 zig build wasm                               # Zero-import wasm32-freestanding build
 zig build fuzz -- --seed 1 --iters 200       # VOPR Mode A differential fuzzer (add --por-fuzz --por-iters 10000 for Mode B)
+
+# Manual-only GitHub Actions (never auto-run on push/tag)
+gh workflow run ci.yml                       # Run full Linux/macOS/Windows/WASM CI on demand
+gh workflow run release.yml -f tag=v0.2.0    # Build, verify & publish a new GitHub Release on demand
 ```
 
 </details>

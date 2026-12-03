@@ -1,13 +1,10 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
 
@@ -183,7 +180,7 @@ jobs:
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ inputs.tag }}
         shell: bash
         run: |
           cat > release_notes.md <<'EOF'
@@ -208,6 +205,7 @@ jobs:
             gh release upload "$TAG_NAME" dist/* --clobber
           else
             gh release create "$TAG_NAME" dist/* \
+              --target "$GITHUB_SHA" \
               --title "tiger-tla $TAG_NAME" \
               --notes-file release_notes.md \
               --generate-notes
