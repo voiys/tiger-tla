@@ -1834,6 +1834,75 @@ fn fuzz_por(
     return true;
 }
 
+// ==================================================================== Disk-spill VOPR parity
+
+fn check_disk_case(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const Case,
+    work_dir: []const u8,
+) !?[]const u8 {
+    assert(case.tla.len > 0 and work_dir.len > 0);
+    var ref = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .tier_mode = .force_general,
+    });
+    defer ref.deinit(gpa);
+    const cwd = std.Io.Dir.cwd();
+    for ([_]u32{ 1, 4 }) |w| {
+        var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const sdir = try std.fmt.bufPrint(&pbuf, "{s}/disk-{d}-w{d}", .{ work_dir, case.seed, w });
+        defer cwd.deleteTree(io, sdir) catch {};
+        var res = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+            .workers = w,
+            .tier_mode = .force_general,
+            .store_dir = sdir,
+            .fp_spill_threshold = 16,
+        });
+        defer res.deinit(gpa);
+        if (res.status != ref.status) return "forced-spill -store verdict differs from RAM";
+        if (res.generated != ref.generated or res.distinct != ref.distinct or
+            res.depth != ref.depth)
+        {
+            return "forced-spill -store state counts/depth differ from RAM";
+        }
+        if (ref.trace_text) |rt| {
+            const st = res.trace_text orelse return "forced-spill -store missing trace";
+            if (!std.mem.eql(u8, rt, st)) return "forced-spill -store trace differs from RAM";
+        }
+    }
+    return null;
+}
+
+fn fuzz_disk(
+    io: std.Io,
+    config: *const Config,
+    bufs: *Buffers,
+    out: *Writer,
+) !bool {
+    assert(config.disk_iters > 0);
+    assert(config.disk_iters < 1 << 31);
+    const families = [_]Family{ .small, .wide, .negative };
+    var index: u32 = 0;
+    while (index < config.disk_iters) : (index += 1) {
+        const fam = config.family orelse families[index % families.len];
+        const case = try generate(bufs, config.seed +% index, fam);
+        var debug: std.heap.DebugAllocator(.{}) = .init;
+        const why_opt = try check_disk_case(debug.allocator(), io, &case, config.work_dir);
+        const leaked = debug.deinit() == .leak;
+        const why = if (leaked) "forced-spill -store leaked memory" else why_opt;
+        if (why) |reason| {
+            try out.print("\nDISK FUZZ FAILURE (seed {d}, {s}): {s}\n{s}\n{s}\n", .{
+                case.seed, @tagName(case.family), reason, case.tla, case.cfg,
+            });
+            return false;
+        }
+    }
+    try out.print("disk-fuzz: {d} forced-spill -store (w=1,w=4) cases from seed {d}: " ++
+        "0 mismatches, 0 leaks\n", .{ config.disk_iters, config.seed });
+    return true;
+}
+
 // ==================================================================== driver
 
 pub const Config = struct {
@@ -1841,6 +1910,7 @@ pub const Config = struct {
     iters: u32 = 100,
     iters_set: bool = false,
     por_iters: u32 = 0,
+    disk_iters: u32 = 0,
     family: ?Family = null,
     tlc_path: ?[]const u8 = null,
     tlc_max: u32 = 15,
@@ -1854,6 +1924,7 @@ pub const ConfigError = error{ MissingValue, BadNumber, BadFamily, UnknownOption
 
 const usage =
     \\usage: fuzzer [--seed N] [--iters N] [--por-iters N] [--por-fuzz]
+    \\              [--disk-fuzz] [--disk-iters N]
     \\              [--family small|wide|liveness|negative]
     \\              [--tlc /abs/path/to/tlc] [--tlc-max N] [--work-dir /abs/dir]
     \\              [--verbose] [--dump]
@@ -1879,6 +1950,10 @@ pub fn parse_config(argv: []const []const u8) ConfigError!Config {
             if (config.por_iters == 0) config.por_iters = 10_000;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--disk-fuzz")) {
+            if (config.disk_iters == 0) config.disk_iters = 200;
+            continue;
+        }
         if (i + 1 >= argv.len) return error.MissingValue;
         i += 1;
         const value = argv[i];
@@ -1891,6 +1966,9 @@ pub fn parse_config(argv: []const []const u8) ConfigError!Config {
         } else if (std.mem.eql(u8, arg, "--por-iters")) {
             config.por_iters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
             if (config.por_iters >= 1 << 31) return error.BadNumber;
+        } else if (std.mem.eql(u8, arg, "--disk-iters")) {
+            config.disk_iters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+            if (config.disk_iters >= 1 << 31) return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--tlc-max")) {
             config.tlc_max = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--family")) {
@@ -1903,7 +1981,7 @@ pub fn parse_config(argv: []const []const u8) ConfigError!Config {
             config.work_dir = value;
         } else return error.UnknownOption;
     }
-    if (config.por_iters > 0 and !config.iters_set) config.iters = 0;
+    if ((config.por_iters > 0 or config.disk_iters > 0) and !config.iters_set) config.iters = 0;
     assert(std.fs.path.isAbsolute(config.work_dir));
     return config;
 }
@@ -1970,7 +2048,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.process.exit(2);
     };
     assert(config.iters < 1 << 31);
-    if (config.iters == 0 and config.por_iters == 0) return;
+    if (config.iters == 0 and config.por_iters == 0 and config.disk_iters == 0) return;
     const bufs = try arena.create(Buffers);
     var passed = true;
     if (config.iters > 0) {
@@ -1981,6 +2059,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     if (passed and config.por_iters > 0) {
         passed = fuzz_por(io, &config, bufs, out, arena) catch |err| {
+            try out.flush();
+            return err;
+        };
+    }
+    if (passed and config.disk_iters > 0) {
+        passed = fuzz_disk(io, &config, bufs, out) catch |err| {
             try out.flush();
             return err;
         };
@@ -2168,4 +2252,25 @@ test "fuzzer: TLC initial-state violations print no counts and are recognized" {
         .tlc = out,
     };
     try testing.expectEqual(@as(?[]const u8, null), tlc_failure(&v));
+}
+
+test "fuzzer: 32 forced-spill -store (w=1, w=4) cases match RAM BFS without leaks" {
+    const gpa = testing.allocator;
+    const bufs = try gpa.create(Buffers);
+    defer gpa.destroy(bufs);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(work_dir);
+    const families = [_]Family{ .small, .wide, .negative };
+    var i: u32 = 0;
+    while (i < 32) : (i += 1) {
+        const case = try generate(bufs, 0xD15C_0000 + i, families[i % families.len]);
+        if (try check_disk_case(gpa, testing.io, &case, work_dir)) |why| {
+            std.debug.print("DISK FUZZ TEST FAIL seed={d}: {s}\n{s}\n", .{
+                case.seed, why, case.tla,
+            });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
