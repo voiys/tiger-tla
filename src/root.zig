@@ -22,6 +22,8 @@ pub const liveness = @import("liveness.zig");
 pub const simulate = @import("simulate.zig");
 pub const conform = @import("conform.zig");
 pub const dump = @import("dump.zig");
+pub const smt = @import("smt.zig");
+pub const symbolic = @import("symbolic.zig");
 pub const pcal = @import("pcal/mod.zig");
 pub const pipeline = @import("pipeline.zig");
 
@@ -50,6 +52,8 @@ test {
     _ = simulate;
     _ = conform;
     _ = dump;
+    _ = smt;
+    _ = symbolic;
     _ = pcal;
     _ = pipeline;
 }

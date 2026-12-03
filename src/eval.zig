@@ -404,6 +404,8 @@ pub const ModelEnv = struct {
     is_worker: bool = false,
     /// Optional cumulative step budget for speculative compilation (null = unlimited).
     step_budget: ?u64 = null,
+    /// When true (`--symbolic`), `split_exists` leaves large existential sets unsplit for SMT.
+    symbolic_setup: bool = false,
 
     pub fn init_in_place(
         target: *ModelEnv,
@@ -463,6 +465,33 @@ pub const ModelEnv = struct {
 
     /// As `init_in_place_io`, also initializing `ctx.rng` before `setup()` so constant-level
     /// expressions evaluated during action splitting (e.g. `RandomElement`) observe `-seed`.
+    pub fn init_in_place_symbolic(
+        target: *ModelEnv,
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+        store: *const AstStore,
+        root_module: ModuleId,
+        cfg: *const ast.CfgSpec,
+        err_out: ?*std.ArrayList(u8),
+        io: ?std.Io,
+        rng_init: ?u64,
+    ) SetupError!void {
+        assert(root_module < store.modules.items.len);
+        assert(store.nodes.items.len == store.locs.items.len);
+        return init_in_place_full(
+            target,
+            gpa,
+            strings,
+            store,
+            root_module,
+            cfg,
+            err_out,
+            io,
+            rng_init,
+            true,
+        );
+    }
+
     pub fn init_in_place_seeded(
         target: *ModelEnv,
         gpa: std.mem.Allocator,
@@ -476,7 +505,36 @@ pub const ModelEnv = struct {
     ) SetupError!void {
         assert(root_module < store.modules.items.len);
         assert(store.nodes.items.len == store.locs.items.len);
+        return init_in_place_full(
+            target,
+            gpa,
+            strings,
+            store,
+            root_module,
+            cfg,
+            err_out,
+            io,
+            rng_init,
+            false,
+        );
+    }
+
+    fn init_in_place_full(
+        target: *ModelEnv,
+        gpa: std.mem.Allocator,
+        strings: *intern.StringPool,
+        store: *const AstStore,
+        root_module: ModuleId,
+        cfg: *const ast.CfgSpec,
+        err_out: ?*std.ArrayList(u8),
+        io: ?std.Io,
+        rng_init: ?u64,
+        symbolic_setup: bool,
+    ) SetupError!void {
+        assert(root_module < store.modules.items.len);
+        assert(store.nodes.items.len == store.locs.items.len);
         target.* = blank(gpa, strings, store, root_module, cfg);
+        target.symbolic_setup = symbolic_setup;
         try target.pool.init_in_place(gpa, strings);
         target.ctx = stdlib.Ctx.init(gpa, &target.pool);
         target.ctx.io = io;
@@ -3952,6 +4010,9 @@ pub const ModelEnv = struct {
         work: *std.ArrayList(u32),
     ) SetupError!bool {
         assert(@as(u64, bounds.start) + bounds.len <= std.math.maxInt(u32));
+        if (self.symbolic_setup and try self.symbolic_skip_exists_split(bounds, env)) {
+            return false;
+        }
         var envs: std.ArrayList(u32) = .empty;
         defer envs.deinit(self.gpa);
         self.all_bindings(bounds, env, &envs) catch |err| switch (err) {
@@ -3969,6 +4030,25 @@ pub const ModelEnv = struct {
         }
         assert(envs.items.len > 0);
         return true;
+    }
+
+    fn symbolic_skip_exists_split(self: *ModelEnv, bounds: RangeSlice, env: u32) SetupError!bool {
+        assert(self.symbolic_setup);
+        assert(@as(u64, bounds.start) + bounds.len <= self.store.bounds.items.len);
+        for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds)) |b| {
+            if (b.set_node == invalid) return true;
+            const s = self.eval(b.set_node, env) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => {
+                    self.abort();
+                    return true;
+                },
+            };
+            if (!self.pool.is_set(s)) return true;
+            const sz = self.pool.known_size(s);
+            if (sz < 0 or sz > 16) return true;
+        }
+        return false;
     }
 
     /// The environments of every binding of `bounds` (first bound variable fastest).
