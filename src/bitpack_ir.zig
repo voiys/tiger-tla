@@ -563,6 +563,73 @@ pub fn DeltaRule(comptime Word: type) type {
     };
 }
 
+pub const GuardKind = enum(u8) {
+    membership,
+    limit_lt,
+    limit_ge,
+    rel_eq,
+    rel_ne,
+    rel_lt,
+    rel_le,
+};
+
+/// 16-byte L1-cache-resident scalar precondition evaluated before rule/action dispatch.
+pub const CompactGuard = struct {
+    imm: u64 = 0,
+    off_a: u16,
+    off_b: u16 = 0,
+    width_a: u8,
+    width_b: u8 = 0,
+    kind: GuardKind,
+    _pad: u8 = 0,
+
+    comptime {
+        assert(@sizeOf(CompactGuard) == 16);
+    }
+
+    pub inline fn matches(self: CompactGuard, comptime Word: type, state: Word) bool {
+        const Ops = PackedOps(Word);
+        assert(!Ops.eql(state, Ops.empty));
+        assert(self.width_a > 0 and self.width_a <= 64);
+        const a = Ops.get_field(state, self.off_a, self.width_a);
+        return switch (self.kind) {
+            .membership => a < 64 and (self.imm >> @as(u6, @intCast(a))) & 1 != 0,
+            .limit_lt => a < self.imm,
+            .limit_ge => a >= self.imm,
+            .rel_eq => a == Ops.get_field(state, self.off_b, self.width_b),
+            .rel_ne => a != Ops.get_field(state, self.off_b, self.width_b),
+            .rel_lt => a < Ops.get_field(state, self.off_b, self.width_b),
+            .rel_le => a <= Ops.get_field(state, self.off_b, self.width_b),
+        };
+    }
+};
+
+pub const CompactRange = struct {
+    start: u16 = 0,
+    len: u8 = 0,
+    has_slow: bool = false,
+};
+
+/// Contiguous L1-resident bitmask + compact scalar pre-filter for delta rules and det actions.
+pub fn FastGuards(comptime Word: type) type {
+    return struct {
+        len: u32 = 0,
+        guard_masks: []const Word = &.{},
+        guard_vals: []const Word = &.{},
+        compact: []const CompactGuard = &.{},
+        ranges: []const CompactRange = &.{},
+    };
+}
+
+/// Incremental check for `\A q \in D : P(f[q])` when an action modifies only `f[p]`.
+pub const ExceptInv = struct {
+    inv_mask: u64,
+    fcn_layout: u32,
+    key_range: ?IntRange = null,
+    domain_keys: Range = .{},
+    body_ops: Range,
+};
+
 pub const DetAction = struct {
     ops: Range,
     pop_grid: ?Range = null,
@@ -570,6 +637,9 @@ pub const DetAction = struct {
     guard: ?u32 = null,
     entry: u32 = 0,
     action_id: u32,
+    inv_mask: u64 = all_invariants,
+    except_layout: ?u16 = null,
+    except_inv_mask: u64 = 0,
 };
 
 pub const InitField = struct {
@@ -658,7 +728,7 @@ pub fn FastPred(comptime Word: type) type {
         reject_patterns: Range,
         reject_table: TruthTable,
 
-        pub fn eval(
+        pub inline fn eval(
             self: *const @This(),
             model: *const CompiledModel(Word),
             state: Word,
@@ -757,13 +827,16 @@ pub fn CompiledModel(comptime Word: type) type {
         /// Each rule is responsible for a complete successor, including singleton variables.
         bit_rules: BitRules(Word) = .{},
         delta_rules: []const DeltaRule(Word) = &.{},
+        delta_guards: FastGuards(Word) = .{},
         rule_updates: []const RuleUpdate(Word) = &.{},
         rule_guards: []const FastPred(Word) = &.{},
         det_actions: []const DetAction = &.{},
+        det_guards: FastGuards(Word) = .{},
         constraints: ?Range = null,
         constraints_fast: ?FastPred(Word) = null,
         invariants: []const Range = &.{},
         invariants_fast: []const ?FastPred(Word) = &.{},
+        except_invs: []const ExceptInv = &.{},
         pattern_masks: []const Word = &.{},
         pattern_values: []const Word = &.{},
         action_masks: []const Word = &.{},
@@ -790,6 +863,7 @@ pub fn CompiledModel(comptime Word: type) type {
 }
 
 pub const all_invariants: u64 = std.math.maxInt(u64);
+pub const no_except_key: u64 = std.math.maxInt(u64);
 
 pub fn Transition(comptime Word: type) type {
     return struct {
@@ -937,6 +1011,8 @@ noinline fn Vm(comptime Word: type) type {
             state: Word = Ops.zero,
             assigned: Word = Ops.zero,
             logical: u64 = 0,
+            except_key: u64 = no_except_key,
+            except_writes: u8 = 0,
         };
 
         const LoopFrame = struct {
@@ -960,6 +1036,9 @@ noinline fn Vm(comptime Word: type) type {
         current: Word,
         state_mask: Word,
         action_id: ?u32 = null,
+        inv_mask: u64 = all_invariants,
+        track_except_layout: ?u16 = null,
+        except_inv_mask: u64 = 0,
         output: Output = .{},
         stack: Stack = .{},
         locals: [16]u64 = undefined,
@@ -1122,8 +1201,19 @@ noinline fn Vm(comptime Word: type) type {
                 },
                 .except_update => |layout| {
                     const value = try stack.pop();
-                    const field = try self.function_field(layout, try stack.pop());
+                    const key = try stack.pop();
+                    const field = try self.function_field(layout, key);
                     try self.assign_field(field, value, true);
+                    if (self.track_except_layout) |tracked| {
+                        if (layout == tracked) {
+                            if (self.output.except_writes == 0) {
+                                self.output.except_key = key;
+                                self.output.except_writes = 1;
+                            } else {
+                                self.output.except_writes = 2;
+                            }
+                        }
+                    }
                 },
                 else => unreachable,
             }
@@ -1502,9 +1592,30 @@ noinline fn Vm(comptime Word: type) type {
                 self.model.required_assignments) return error.Bail;
             assert(self.action_id != null);
             assert(!Ops.eql(self.output.state, Ops.empty));
+            var inv_mask = self.inv_mask;
+            if (self.model.trusted_domains and self.track_except_layout != null and
+                self.except_inv_mask != 0 and self.output.except_writes <= 1)
+            {
+                if (self.output.except_writes == 1) {
+                    try check_except_invs(
+                        Word,
+                        self.model,
+                        self.output.state,
+                        self.track_except_layout.?,
+                        self.output.except_key,
+                        self.except_inv_mask,
+                    );
+                }
+                if (inv_mask == all_invariants) {
+                    const n = self.model.invariants.len;
+                    inv_mask = if (n >= 64) all_invariants else mask64(@intCast(n));
+                }
+                inv_mask &= ~self.except_inv_mask;
+            }
             try emit(context, Transition(Word){
                 .state = self.output.state,
                 .action_id = self.action_id.?,
+                .inv_mask = inv_mask,
             });
             assert(self.emitted < instruction_limit);
             self.emitted += 1;
@@ -1632,7 +1743,33 @@ pub fn validate_model(comptime Word: type, model: *const CompiledModel(Word)) Ba
         },
     };
     try validate_delta_rules(Word, model, mask);
+    try validate_except_invs(Word, model);
     assert(padded % 4 == 0);
+}
+
+fn validate_except_invs(comptime Word: type, model: *const CompiledModel(Word)) Bail!void {
+    assert(model.total_bits < PackedOps(Word).bits);
+    assert(model.invariants.len <= std.math.maxInt(u32));
+    const valid_mask: u64 = if (model.invariants.len >= 64)
+        all_invariants
+    else
+        mask64(@intCast(model.invariants.len));
+    for (model.except_invs) |ei| {
+        if (ei.inv_mask == 0 or ei.inv_mask & ~valid_mask != 0) return error.Bail;
+        if (ei.fcn_layout >= model.functions.len) return error.Bail;
+        _ = try pool_slice(BytecodeOp(Word), model.ops, ei.body_ops);
+        _ = try pool_slice(u64, model.values, ei.domain_keys);
+    }
+    for (model.det_actions) |action| {
+        if (action.except_inv_mask == 0) continue;
+        const layout = action.except_layout orelse return error.Bail;
+        if (layout >= model.functions.len) return error.Bail;
+        var covered: u64 = 0;
+        for (model.except_invs) |ei| {
+            if (ei.fcn_layout == layout) covered |= ei.inv_mask;
+        }
+        if (action.except_inv_mask & ~covered != 0) return error.Bail;
+    }
 }
 
 fn validate_delta_rules(
@@ -1643,8 +1780,27 @@ fn validate_delta_rules(
     const Ops = PackedOps(Word);
     assert(model.total_bits < Ops.bits);
     assert(Ops.eql(mask, Ops.low_mask(model.total_bits)));
-    for (model.delta_rules) |*delta| {
-        if (delta.updates.len == 0 and delta.guards.len == 0) return error.Bail;
+    if (model.delta_guards.len != 0) {
+        try validate_fast_guards(
+            Word,
+            &model.delta_guards,
+            model.delta_rules.len,
+            mask,
+            model.total_bits,
+        );
+    }
+    if (model.det_guards.len != 0) {
+        try validate_fast_guards(
+            Word,
+            &model.det_guards,
+            model.det_actions.len,
+            mask,
+            model.total_bits,
+        );
+    }
+    for (model.delta_rules, 0..) |*delta, idx| {
+        const has_compact = model.delta_guards.len != 0 and model.delta_guards.ranges[idx].len != 0;
+        if (delta.updates.len == 0 and delta.guards.len == 0 and !has_compact) return error.Bail;
         _ = try pool_slice(RuleUpdate(Word), model.rule_updates, delta.updates);
         _ = try pool_slice(FastPred(Word), model.rule_guards, delta.guards);
         const rule = &delta.rule;
@@ -1654,6 +1810,39 @@ fn validate_delta_rules(
         }
         const used = Ops.bit_or(rule.guard_mask, rule.write_set);
         if (!Ops.eql(Ops.bit_and(mask, used), used)) return error.Bail;
+    }
+}
+
+fn validate_fast_guards(
+    comptime Word: type,
+    guards: *const FastGuards(Word),
+    expected: usize,
+    mask: Word,
+    total_bits: u32,
+) Bail!void {
+    const Ops = PackedOps(Word);
+    assert(total_bits < Ops.bits);
+    assert(Ops.eql(mask, Ops.low_mask(total_bits)));
+    if (guards.len != expected) return error.Bail;
+    const padded: u64 = (@as(u64, guards.len) + 3) & ~@as(u64, 3);
+    if (guards.guard_masks.len != padded or guards.guard_vals.len != padded or
+        guards.ranges.len != guards.len) return error.Bail;
+    for (0..guards.len) |i| {
+        const gval = guards.guard_vals[i];
+        if (!Ops.eql(Ops.bit_and(guards.guard_masks[i], gval), gval)) return error.Bail;
+        if (!Ops.eql(Ops.bit_and(mask, guards.guard_masks[i]), guards.guard_masks[i])) {
+            return error.Bail;
+        }
+        const r = guards.ranges[i];
+        if (@as(usize, r.start) + r.len > guards.compact.len) return error.Bail;
+    }
+    for (guards.compact) |cg| {
+        if (cg.width_a == 0 or cg.width_a > 64) return error.Bail;
+        if (@as(u32, cg.off_a) + cg.width_a > total_bits) return error.Bail;
+        if (@intFromEnum(cg.kind) >= @intFromEnum(GuardKind.rel_eq)) {
+            if (cg.width_b == 0 or cg.width_b > 64) return error.Bail;
+            if (@as(u32, cg.off_b) + cg.width_b > total_bits) return error.Bail;
+        }
     }
 }
 
@@ -1891,7 +2080,7 @@ pub fn check_initial(
     }
 }
 
-pub fn check_successor(
+pub inline fn check_successor(
     comptime Word: type,
     model: *const CompiledModel(Word),
     transition: Transition(Word),
@@ -1899,6 +2088,16 @@ pub fn check_successor(
     assert(transition.action_id <= std.math.maxInt(i32));
     assert(model.total_bits < PackedOps(Word).bits);
     if (transition.inv_mask == 0) return;
+    return check_successor_slow(Word, model, transition);
+}
+
+fn check_successor_slow(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    transition: Transition(Word),
+) Bail!void {
+    assert(transition.inv_mask != 0);
+    assert(model.total_bits < PackedOps(Word).bits);
     if (model.trusted_domains and transition.inv_mask != all_invariants) {
         var mask = transition.inv_mask;
         while (mask != 0) {
@@ -1921,6 +2120,65 @@ pub fn check_successor(
     for (0..model.invariants.len) |index| {
         try check_conjunct(Word, model, transition, @intCast(index));
     }
+}
+
+fn check_except_invs(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    layout: u32,
+    key: u64,
+    mask: u64,
+) Bail!void {
+    assert(mask != 0 and key != no_except_key);
+    assert(layout < model.functions.len);
+    for (model.except_invs) |*ei| {
+        if (ei.fcn_layout != layout or mask & ei.inv_mask == 0) continue;
+        if (!try except_key_in_domain(Word, model, ei, key)) continue;
+        const ok = try eval_except_body(Word, model, state, ei.body_ops, key);
+        if (!ok) return error.Bail;
+    }
+}
+
+fn except_key_in_domain(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    ei: *const ExceptInv,
+    key: u64,
+) Bail!bool {
+    assert(ei.fcn_layout < model.functions.len);
+    assert(ei.inv_mask != 0);
+    if (ei.key_range) |kr| {
+        const v = try as_int(key);
+        return v >= kr.lo and v <= kr.hi;
+    }
+    if (ei.domain_keys.len == 0) return true;
+    const keys = try pool_slice(u64, model.values, ei.domain_keys);
+    return std.mem.indexOfScalar(u64, keys, key) != null;
+}
+
+fn eval_except_body(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    range: Range,
+    key: u64,
+) Bail!bool {
+    const Ops = PackedOps(Word);
+    assert(model.total_bits < Ops.bits);
+    assert(!Ops.eql(state, Ops.empty));
+    var vm: Vm(Word) = .{
+        .model = model,
+        .tape = try pool_slice(BytecodeOp(Word), model.ops, range),
+        .current = state,
+        .state_mask = Ops.low_mask(model.total_bits),
+    };
+    vm.locals[0] = key;
+    vm.local_mask = 1;
+    try vm.run({}, reject_emit);
+    if (vm.stack.len != 1) return error.Bail;
+    assert(vm.emitted == 0 and !vm.disabled);
+    return as_bool(try vm.stack.pop());
 }
 
 fn check_conjunct(
@@ -2069,24 +2327,192 @@ pub fn successors(
             });
         }
     }
-    for (model.delta_rules) |*delta| {
-        if (try delta_successor(Word, model, state, delta)) |next| {
-            try emit(context, Transition(Word){
-                .state = next,
-                .action_id = delta.rule.action_id,
-                .inv_mask = delta.rule.check_inv_mask,
-            });
-        }
-    }
-    for (model.det_actions) |action| {
-        if (action.guard) |i| {
-            const Ops = PackedOps(Word);
-            if (!Ops.eql(Ops.bit_and(state, model.action_masks[i]), model.action_values[i])) {
-                continue;
+    if (model.delta_guards.len != 0) {
+        try dispatch_deltas(Word, model, state, context, emit);
+    } else {
+        for (model.delta_rules) |*delta| {
+            if (try delta_successor(Word, model, state, delta)) |next| {
+                try emit(context, Transition(Word){
+                    .state = next,
+                    .action_id = delta.rule.action_id,
+                    .inv_mask = delta.rule.check_inv_mask,
+                });
             }
         }
-        try run_action(Word, model, state, action, context, emit);
     }
+    if (model.det_guards.len != 0) {
+        try dispatch_det_actions(Word, model, state, context, emit);
+    } else {
+        for (model.det_actions) |action| {
+            if (action.guard) |i| {
+                const Ops = PackedOps(Word);
+                if (!Ops.eql(Ops.bit_and(state, model.action_masks[i]), model.action_values[i])) {
+                    continue;
+                }
+            }
+            try run_action(Word, model, state, action, context, emit);
+        }
+    }
+}
+
+pub inline fn compact_guards_match(
+    comptime Word: type,
+    guards: *const FastGuards(Word),
+    index: usize,
+    state: Word,
+) bool {
+    assert(index < guards.ranges.len);
+    assert(!PackedOps(Word).eql(state, PackedOps(Word).empty));
+    const r = guards.ranges[index];
+    if (r.len == 0) return true;
+    for (guards.compact[r.start..][0..r.len]) |cg| {
+        if (!cg.matches(Word, state)) return false;
+    }
+    return true;
+}
+
+inline fn fast_guard_mask_block(
+    comptime Word: type,
+    comptime lanes: u32,
+    guards: *const FastGuards(Word),
+    state: Word,
+    base: u32,
+) std.meta.Int(.unsigned, lanes) {
+    const Vec = @Vector(lanes, Word);
+    const Mask = std.meta.Int(.unsigned, lanes);
+    assert(base < guards.len);
+    assert(base + lanes <= guards.guard_masks.len);
+    const current: Vec = @splat(state);
+    const masks: Vec = guards.guard_masks[base..][0..lanes].*;
+    const vals: Vec = guards.guard_vals[base..][0..lanes].*;
+    const enabled = (current & masks) == vals;
+    var active: Mask = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        active = @bitCast(enabled);
+    } else {
+        inline for (0..lanes) |lane| active |= @as(Mask, @intFromBool(enabled[lane])) << lane;
+    }
+    const count = guards.len - base;
+    if (count < lanes) active &= @intCast(mask64(count));
+    return active;
+}
+
+fn dispatch_deltas(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    const guards = &model.delta_guards;
+    assert(guards.len == model.delta_rules.len);
+    assert(guards.guard_masks.len % 4 == 0);
+    if (Word == u32 or Word == u64) {
+        var base: u32 = 0;
+        if (Word == u32) {
+            while (base < guards.len and guards.guard_masks.len - base >= 8) : (base += 8) {
+                var active = fast_guard_mask_block(Word, 8, guards, state, base);
+                while (active != 0) : (active &= active - 1) {
+                    try emit_delta_at(Word, model, state, base + @ctz(active), context, emit);
+                }
+            }
+        }
+        while (base < guards.len) : (base += 4) {
+            var active = fast_guard_mask_block(Word, 4, guards, state, base);
+            while (active != 0) : (active &= active - 1) {
+                try emit_delta_at(Word, model, state, base + @ctz(active), context, emit);
+            }
+        }
+        return;
+    }
+    const Ops = PackedOps(Word);
+    for (0..guards.len) |index| {
+        if (!Ops.eql(Ops.bit_and(state, guards.guard_masks[index]), guards.guard_vals[index])) {
+            continue;
+        }
+        try emit_delta_at(Word, model, state, index, context, emit);
+    }
+}
+
+inline fn emit_delta_at(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    index: usize,
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    assert(index < model.delta_rules.len);
+    assert(index < model.delta_guards.ranges.len);
+    if (!compact_guards_match(Word, &model.delta_guards, index, state)) return;
+    const delta = &model.delta_rules[index];
+    const has_slow = model.delta_guards.ranges[index].has_slow;
+    if (try delta_body(Word, model, state, delta, has_slow)) |next| {
+        try emit(context, Transition(Word){
+            .state = next,
+            .action_id = delta.rule.action_id,
+            .inv_mask = delta.rule.check_inv_mask,
+        });
+    }
+}
+
+fn dispatch_det_actions(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    context: anytype,
+    comptime emit: anytype,
+) Bail!void {
+    const guards = &model.det_guards;
+    assert(guards.len == model.det_actions.len);
+    assert(guards.guard_masks.len % 4 == 0);
+    if (Word == u32 or Word == u64) {
+        var base: u32 = 0;
+        while (base < guards.len) : (base += 4) {
+            var active = fast_guard_mask_block(Word, 4, guards, state, base);
+            while (active != 0) : (active &= active - 1) {
+                const idx = base + @ctz(active);
+                if (!compact_guards_match(Word, guards, idx, state)) continue;
+                try run_action(Word, model, state, model.det_actions[idx], context, emit);
+            }
+        }
+        return;
+    }
+    const Ops = PackedOps(Word);
+    for (0..guards.len) |idx| {
+        if (!Ops.eql(Ops.bit_and(state, guards.guard_masks[idx]), guards.guard_vals[idx])) {
+            continue;
+        }
+        if (!compact_guards_match(Word, guards, idx, state)) continue;
+        try run_action(Word, model, state, model.det_actions[idx], context, emit);
+    }
+}
+
+pub inline fn delta_body(
+    comptime Word: type,
+    model: *const CompiledModel(Word),
+    state: Word,
+    delta: *const DeltaRule(Word),
+    has_slow: bool,
+) Bail!?Word {
+    const Ops = PackedOps(Word);
+    const rule = &delta.rule;
+    assert(!Ops.eql(state, Ops.empty));
+    assert(Ops.eql(Ops.bit_and(state, rule.guard_mask), rule.guard_val));
+    if (has_slow) {
+        for (model.rule_guards[delta.guards.start..][0..delta.guards.len]) |*guard| {
+            if (!try guard.eval(model, state)) return null;
+        }
+    }
+    var next = Ops.bit_or(Ops.bit_and(state, rule.write_keep), rule.write_set);
+    for (model.rule_updates[delta.updates.start..][0..delta.updates.len]) |*update| {
+        next = switch (update.*) {
+            .field => try update_field(Word, model, state, next, &update.field),
+            .sequence => try update_sequence(Word, model, state, next, &update.sequence),
+            .conditional => try update_conditional(Word, model, state, next, &update.conditional),
+        };
+    }
+    return next;
 }
 
 pub inline fn delta_successor(
@@ -2329,6 +2755,9 @@ fn run_action(
         .current = state,
         .state_mask = PackedOps(Word).low_mask(model.total_bits),
         .action_id = action.action_id,
+        .inv_mask = action.inv_mask,
+        .track_except_layout = action.except_layout,
+        .except_inv_mask = action.except_inv_mask,
     };
     try vm.run(context, emit);
     const Ops = PackedOps(Word);
@@ -2618,4 +3047,145 @@ test "mixed SIMD rules and boolean population grid with nondeterministic emit lo
     try std.testing.expectEqual(@as(u32, 1), emissions.values[1].state);
     try std.testing.expectEqual(@as(u32, 5), emissions.values[2].state);
     try std.testing.expectEqual(@as(u32, 2), emissions.values[2].action_id);
+}
+
+test "FastGuards SIMD pre-filtering matches all CompactGuard kinds on deltas and det actions" {
+    const Word = u32;
+    const ops = [_]BytecodeOp(Word){
+        .{ .unchanged = 0xff },
+        .{ .push = 1 },
+        .{ .assign_field = .{ .offset = 8, .width = 4 } },
+        .emit_state,
+    };
+    const compact = [_]CompactGuard{
+        .{ .off_a = 0, .width_a = 4, .imm = (1 << 2) | (1 << 5), .kind = .membership },
+        .{ .off_a = 0, .width_a = 4, .imm = 4, .kind = .limit_lt },
+        .{ .off_a = 4, .width_a = 4, .imm = 3, .kind = .limit_ge },
+        .{ .off_a = 0, .width_a = 4, .off_b = 4, .width_b = 4, .kind = .rel_eq },
+        .{ .off_a = 0, .width_a = 4, .off_b = 4, .width_b = 4, .kind = .rel_ne },
+        .{ .off_a = 0, .width_a = 4, .off_b = 4, .width_b = 4, .kind = .rel_lt },
+        .{ .off_a = 0, .width_a = 4, .off_b = 4, .width_b = 4, .kind = .rel_le },
+    };
+    const deltas = [_]DeltaRule(Word){
+        .{ .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 0xff,
+            .write_set = 0x100,
+            .check_inv_mask = 0,
+            .action_id = 0,
+        }, .updates = .{}, .guards = .{} },
+        .{ .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 0xff,
+            .write_set = 0x200,
+            .check_inv_mask = 0,
+            .action_id = 1,
+        }, .updates = .{}, .guards = .{} },
+        .{ .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 0xff,
+            .write_set = 0x300,
+            .check_inv_mask = 0,
+            .action_id = 2,
+        }, .updates = .{}, .guards = .{} },
+        .{ .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 0xff,
+            .write_set = 0x400,
+            .check_inv_mask = 0,
+            .action_id = 3,
+        }, .updates = .{}, .guards = .{} },
+        .{ .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 0xff,
+            .write_set = 0x500,
+            .check_inv_mask = 0,
+            .action_id = 4,
+        }, .updates = .{}, .guards = .{} },
+        .{ .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 0xff,
+            .write_set = 0x600,
+            .check_inv_mask = 0,
+            .action_id = 5,
+        }, .updates = .{}, .guards = .{} },
+        .{ .rule = .{
+            .guard_mask = 0,
+            .guard_val = 0,
+            .write_keep = 0xff,
+            .write_set = 0x700,
+            .check_inv_mask = 0,
+            .action_id = 6,
+        }, .updates = .{}, .guards = .{} },
+    };
+    const model: CompiledModel(Word) = .{
+        .total_bits = 12,
+        .init_states = &.{0},
+        .ops = &ops,
+        .delta_rules = &deltas,
+        .delta_guards = .{
+            .len = 7,
+            .guard_masks = &.{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            .guard_vals = &.{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            .compact = &compact,
+            .ranges = &.{
+                .{ .start = 0, .len = 1 },
+                .{ .start = 1, .len = 1 },
+                .{ .start = 2, .len = 1 },
+                .{ .start = 3, .len = 1 },
+                .{ .start = 4, .len = 1 },
+                .{ .start = 5, .len = 1 },
+                .{ .start = 6, .len = 1 },
+            },
+        },
+        .det_actions = &.{.{ .ops = .{ .len = ops.len }, .action_id = 9 }},
+        .det_guards = .{
+            .len = 1,
+            .guard_masks = &.{ 0, 0, 0, 0 },
+            .guard_vals = &.{ 0, 0, 0, 0 },
+            .compact = &.{compact[5]},
+            .ranges = &.{.{ .start = 0, .len = 1 }},
+        },
+    };
+    try validate_model(Word, &model);
+    var em1: TestEmissions(Word) = .{};
+    try successors(Word, &model, 2 | (3 << 4), &em1, TestEmissions(Word).emit);
+    try std.testing.expectEqual(@as(u32, 7), em1.count);
+    var em2: TestEmissions(Word) = .{};
+    try successors(Word, &model, 4 | (4 << 4), &em2, TestEmissions(Word).emit);
+    try std.testing.expectEqual(@as(u32, 3), em2.count);
+    try std.testing.expectEqual(@as(u32, 2), em2.values[0].action_id);
+    try std.testing.expectEqual(@as(u32, 3), em2.values[1].action_id);
+    try std.testing.expectEqual(@as(u32, 6), em2.values[2].action_id);
+}
+
+test "validate_model rejects malformed FastGuards and ExceptInv" {
+    const Word = u32;
+    const bad_fg: CompiledModel(Word) = .{
+        .total_bits = 8,
+        .init_states = &.{0},
+        .det_actions = &.{.{ .ops = .{}, .action_id = 0 }},
+        .det_guards = .{
+            .len = 1,
+            .guard_masks = &.{ 0, 0, 0, 0 },
+            .guard_vals = &.{ 0, 0, 0, 0 },
+            .compact = &.{.{ .off_a = 6, .width_a = 4, .kind = .limit_lt, .imm = 1 }},
+            .ranges = &.{.{ .start = 0, .len = 1 }},
+        },
+    };
+    try std.testing.expectError(error.Bail, validate_model(Word, &bad_fg));
+
+    const bad_ei: CompiledModel(Word) = .{
+        .total_bits = 8,
+        .init_states = &.{0},
+        .invariants = &.{.{}},
+        .except_invs = &.{.{ .inv_mask = 1, .fcn_layout = 0, .body_ops = .{} }},
+    };
+    try std.testing.expectError(error.Bail, validate_model(Word, &bad_ei));
 }
