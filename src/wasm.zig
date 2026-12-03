@@ -15,6 +15,7 @@ else
 const buffer_max = 16 * 1024 * 1024;
 const flag_tier_mask: u32 = 3;
 const flag_no_deadlock: u32 = 4;
+const flag_symbolic: u32 = 8;
 var result_len: usize = 0;
 
 export fn wasm_alloc(len: usize) ?[*]u8 {
@@ -59,6 +60,9 @@ fn json(r: types.CheckResult) ?[*]u8 {
         .violated_name = r.violated_name,
         .trace_text = r.trace_text,
         .message = r.message,
+        .symbolic_active = r.symbolic_active,
+        .symbolic_proved = r.symbolic_proved,
+        .symbolic_k = r.symbolic_k,
     }, .{}) catch return null;
     return publish(text);
 }
@@ -82,7 +86,9 @@ export fn wasm_check(
     if (tla_len == 0 or tla_len > buffer_max) return invalid("Invalid TLA+ buffer length");
     if (cfg_len > buffer_max) return invalid("Invalid configuration buffer length");
     if (cfg_len != 0 and cfg_ptr == null) return invalid("Configuration buffer pointer is null");
-    if (flags & ~(flag_tier_mask | flag_no_deadlock) != 0) return invalid("Unknown checker flags");
+    if (flags & ~(flag_tier_mask | flag_no_deadlock | flag_symbolic) != 0) {
+        return invalid("Unknown checker flags");
+    }
     const cfg = if (cfg_len == 0) null else cfg_ptr.?[0..cfg_len];
     const mode: types.TierMode = @enumFromInt(flags & flag_tier_mask);
     assert(tla_len > 0 and tla_len <= buffer_max);
@@ -91,6 +97,7 @@ export fn wasm_check(
         .workers = 1,
         .check_deadlock = flags & flag_no_deadlock == 0,
         .tier_mode = mode,
+        .symbolic = flags & flag_symbolic != 0,
     };
     var result = pipeline.check_buffers(allocator, .failing, tla[0..tla_len], cfg, opts);
     defer result.deinit(allocator);
@@ -236,4 +243,25 @@ test "repeated wasm_check and wasm_pcal_translate calls do not leak" {
         try testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
         try testing.expectEqual(@as(i64, 2), parsed.value.object.get("distinct").?.integer);
     }
+}
+
+test "wasm_check with flag_symbolic proves huge 1..10^9 domain without leaks" {
+    const source =
+        \\---- MODULE WasmBank ----
+        \\EXTENDS Integers
+        \\VARIABLES a, b
+        \\Init == a \in 1..1000000000 /\ b = 1000000000 - a
+        \\Transfer(amt) == amt <= a /\ a' = a - amt /\ b' = b + amt
+        \\Next == (\E amt \in 1..1000000000 : Transfer(amt)) \/ UNCHANGED <<a, b>>
+        \\Inv == a >= 0 /\ b >= 0 /\ a + b = 1000000000
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const checked = wasm_check(source.ptr, source.len, cfg.ptr, cfg.len, 1 | flag_symbolic);
+    var parsed = try decode(checked, wasm_result_len());
+    defer parsed.deinit();
+    try testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
+    try testing.expect(parsed.value.object.get("symbolic_active").?.bool);
+    try testing.expect(parsed.value.object.get("symbolic_proved").?.bool);
+    try testing.expectEqual(@as(i64, 0), parsed.value.object.get("symbolic_k").?.integer);
 }

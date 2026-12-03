@@ -80,6 +80,8 @@ pub const CliOptions = struct {
     checkpoint_levels: u32 = 0,
     fp_index: u8 = 0,
     fp_mem_mib: u32 = 0,
+    symbolic: bool = false,
+    symbolic_depth: u32 = 32,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -125,6 +127,8 @@ pub const CliOptions = struct {
             .checkpoint_levels = self.checkpoint_levels,
             .fp_index = self.fp_index,
             .fp_mem_mib = self.fp_mem_mib,
+            .symbolic = self.symbolic,
+            .symbolic_depth = self.symbolic_depth,
         };
     }
 };
@@ -170,6 +174,8 @@ const usage =
     \\                        accepted for TLC compatibility (no effect on the result)
     \\  --tier auto|general|bitpack|compare   state-storage tier (default: auto)
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
+    \\  --symbolic            opt-in symbolic BMC + k-induction backend (QF_LIA + Booleans)
+    \\  --symbolic-depth N    max BMC / k-induction unrolling depth (default: 32)
     \\  --exact-keys          verify full state equality on fingerprint hits
     \\  --diff-trace          show only changed variables on counterexample steps 2+
     \\  --help, -help, -h     show this help
@@ -309,6 +315,8 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.exact_keys = true;
     } else if (std.mem.eql(u8, arg, "--por")) {
         opts.por = true;
+    } else if (std.mem.eql(u8, arg, "--symbolic") or std.mem.eql(u8, arg, "-symbolic")) {
+        opts.symbolic = true;
     } else if (std.mem.eql(u8, arg, "--diff-trace")) {
         opts.diff_trace = true;
     } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
@@ -374,6 +382,10 @@ fn apply_valued(
         opts.fp_index = idx;
     } else if (std.mem.eql(u8, arg, "-fpmem") or std.mem.eql(u8, arg, "--fp-mem")) {
         opts.fp_mem_mib = try parse_fpmem(value);
+    } else if (std.mem.eql(u8, arg, "--symbolic-depth") or
+        std.mem.eql(u8, arg, "-symbolic-depth"))
+    {
+        opts.symbolic_depth = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
@@ -384,10 +396,10 @@ fn takes_value(arg: []const u8) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
     if (is_one_of(arg, &.{
-        "-config",  "-workers",    "-metadir",            "--tier", "-depth",
-        "-seed",    "-aril",       "-maxSetSize",         "-dfid",  "-store",
-        "-recover", "-checkpoint", "--checkpoint-levels", "-fp",    "-fpmem",
-        "--fp-mem",
+        "-config",  "-workers",         "-metadir",            "--tier", "-depth",
+        "-seed",    "-aril",            "-maxSetSize",         "-dfid",  "-store",
+        "-recover", "-checkpoint",      "--checkpoint-levels", "-fp",    "-fpmem",
+        "--fp-mem", "--symbolic-depth", "-symbolic-depth",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -819,6 +831,33 @@ fn write_por_notice(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.
     }
 }
 
+fn write_symbolic_notice(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
+    assert(res.symbolic_active);
+    assert(res.symbolic_k <= std.math.maxInt(u32));
+    if (res.status == .ok and res.symbolic_proved) {
+        try rep.msg(
+            2270,
+            Reporter.cls_none,
+            "Symbolic mode (--symbolic): Proved safe for all depths via k-induction (k={d}).",
+            .{res.symbolic_k},
+        );
+    } else if (res.status == .ok) {
+        try rep.msg(
+            2270,
+            Reporter.cls_none,
+            "Symbolic mode (--symbolic): Proved bounded-safe up to k={d}; unbounded proof open.",
+            .{res.symbolic_k},
+        );
+    } else if (res.status == .invariant or res.status == .deadlock) {
+        try rep.msg(
+            2270,
+            Reporter.cls_none,
+            "Symbolic mode (--symbolic): counterexample found and verified via BMC at k={d}.",
+            .{res.symbolic_k},
+        );
+    }
+}
+
 fn write_trace(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
     assert(res.status != .ok);
     const trace = res.trace_text orelse return;
@@ -1030,6 +1069,12 @@ pub fn write_json(w: *std.Io.Writer, res: *const types.CheckResult) std.Io.Write
     } else if (res.por_fallback_reason) |why| {
         try w.writeAll(",\"por_active\":false,\"por_fallback\":");
         try write_json_string(w, why);
+    }
+    if (res.symbolic_active) {
+        try w.print(
+            ",\"symbolic_active\":true,\"symbolic_proved\":{s},\"symbolic_k\":{d}",
+            .{ if (res.symbolic_proved) "true" else "false", res.symbolic_k },
+        );
     }
     try w.writeAll("}\n");
 }
@@ -1345,6 +1390,7 @@ fn run_check(
     }
     const ts = now_timestamp(env.io, &ts_buf);
     if (opts.por and !opts.terse) try write_por_notice(rep, &result);
+    if (result.symbolic_active and !opts.terse) try write_symbolic_notice(rep, &result);
     try write_report(rep, &result, ts);
     try rep.begin(2186, Reporter.cls_none);
     try rep.w.writeAll("Finished in ");
@@ -1842,4 +1888,74 @@ test "CLI issue #3: -fpmem and --fp-mem parse MiB integers, TLC fractions, and r
     try testing.expectError(error.BadNumber, parse_args(&.{ "-fpmem", "nan", "S" }, 4, &diag));
     try testing.expectError(error.BadNumber, parse_args(&.{ "-fpmem", "abc", "S" }, 4, &diag));
     try testing.expectError(error.MissingValue, parse_args(&.{ "S", "-fpmem" }, 4, &diag));
+}
+
+test "CLI issue #5: --symbolic and --symbolic-depth parsing, text report, and JSON output" {
+    const gpa = testing.allocator;
+    var diag: Diagnostic = .{};
+
+    const def_opts = try parse_args(&.{ "--symbolic", "S" }, 4, &diag);
+    try testing.expect(def_opts.symbolic);
+    try testing.expectEqual(@as(u32, 32), def_opts.symbolic_depth);
+    try testing.expect(def_opts.check_options().symbolic);
+    try testing.expectEqual(@as(u32, 32), def_opts.check_options().symbolic_depth);
+
+    const alias_opts = try parse_args(&.{ "-symbolic", "-symbolic-depth", "12", "S" }, 4, &diag);
+    try testing.expect(alias_opts.symbolic);
+    try testing.expectEqual(@as(u32, 12), alias_opts.symbolic_depth);
+
+    const zero_depth = try parse_args(&.{ "--symbolic", "--symbolic-depth", "0", "S" }, 4, &diag);
+    try testing.expectEqual(@as(u32, 0), zero_depth.symbolic_depth);
+
+    try testing.expectError(
+        error.BadNumber,
+        parse_args(&.{ "--symbolic-depth", "-1", "S" }, 4, &diag),
+    );
+    try testing.expectError(
+        error.BadNumber,
+        parse_args(&.{ "--symbolic-depth", "abc", "S" }, 4, &diag),
+    );
+    try testing.expectError(
+        error.MissingValue,
+        parse_args(&.{ "S", "--symbolic-depth" }, 4, &diag),
+    );
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const rep: Reporter = .{ .w = &aw.writer, .tool = false };
+
+    const proved: types.CheckResult = .{
+        .status = .ok,
+        .symbolic_active = true,
+        .symbolic_proved = true,
+        .symbolic_k = 2,
+    };
+    try write_symbolic_notice(rep, &proved);
+    try testing.expect(has(aw.written(), "Proved safe for all depths via k-induction (k=2)."));
+
+    aw.clearRetainingCapacity();
+    try write_json(&aw.writer, &proved);
+    try testing.expect(has(aw.written(), "\"symbolic_active\":true"));
+    try testing.expect(has(aw.written(), "\"symbolic_proved\":true"));
+    try testing.expect(has(aw.written(), "\"symbolic_k\":2"));
+
+    aw.clearRetainingCapacity();
+    const bounded: types.CheckResult = .{
+        .status = .ok,
+        .symbolic_active = true,
+        .symbolic_proved = false,
+        .symbolic_k = 4,
+    };
+    try write_symbolic_notice(rep, &bounded);
+    try testing.expect(has(aw.written(), "Proved bounded-safe up to k=4; unbounded proof open."));
+
+    aw.clearRetainingCapacity();
+    const cex: types.CheckResult = .{
+        .status = .invariant,
+        .symbolic_active = true,
+        .symbolic_proved = false,
+        .symbolic_k = 3,
+    };
+    try write_symbolic_notice(rep, &cex);
+    try testing.expect(has(aw.written(), "counterexample found and verified via BMC at k=3."));
 }

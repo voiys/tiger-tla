@@ -107,6 +107,10 @@ pub const CheckOptions = struct {
     fp_mem_mib: u32 = 0,
     /// Testing/VOPR override: spill hot `FpSet128` once entry count reaches this limit.
     fp_spill_threshold: u32 = 0,
+    /// Opt-in symbolic BMC + k-induction backend (`--symbolic`).
+    symbolic: bool = false,
+    /// Maximum BMC / k-induction unrolling depth (`--symbolic-depth N`, default 32).
+    symbolic_depth: u32 = 32,
 };
 
 pub const OutdegreeStats = struct {
@@ -154,6 +158,12 @@ pub const CheckResult = struct {
     por_invisible: u16 = 0,
     /// Count of states where Mode B committed a proper ample subset instead of full Next.
     por_ample_commits: u64 = 0,
+    /// True when opt-in `--symbolic` BMC + k-induction backend was active.
+    symbolic_active: bool = false,
+    /// True when `--symbolic` proved safety for all depths via k-induction.
+    symbolic_proved: bool = false,
+    /// Depth `k` at which `--symbolic` proved safety, found a counterexample, or bounded BMC.
+    symbolic_k: u32 = 0,
 
     /// The process exit code: TLC exits 75 for an evaluation error with a call stack or during
     /// spec/init/next/property eval and 76 for a direct invariant eval error.
