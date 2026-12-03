@@ -180,6 +180,7 @@ const Tok = enum(u32) {
     times,
     colon,
     ksubset_kw,
+    ksubset_mid,
     cup_kw,
     cap_kw,
     diff_kw,
@@ -189,10 +190,31 @@ const Tok = enum(u32) {
 };
 
 const tok_text = [_][]const u8{
-    "{",      "}",        ", ",              "<<",       ">>",      "[",       "]",
-    " |-> ",  "(",        ")",               " @@ ",     " :> ",    " -> ",    "SUBSET ",
-    "Seq(",   " \\X ",    ": ",              "kSubset(", " \\cup ", " \\cap ", " \\ ",
-    "UNION ", "{x \\in ", "<lazy function>",
+    "{",
+    "}",
+    ", ",
+    "<<",
+    ">>",
+    "[",
+    "]",
+    " |-> ",
+    "(",
+    ")",
+    " @@ ",
+    " :> ",
+    " -> ",
+    "SUBSET ",
+    "Seq(",
+    " \\X ",
+    ": ",
+    "{s \\in SUBSET (",
+    ") : Cardinality(s) = ",
+    " \\cup ",
+    " \\cap ",
+    " \\ ",
+    "UNION ",
+    "{x \\in ",
+    "<lazy function>",
 };
 
 comptime {
@@ -685,7 +707,7 @@ pub const ProductCursor = struct {
         const v = if (self.k == 0)
             p.empty_set
         else
-            try p.mk_set_sorted(.scratch, self.vals.items);
+            try p.mk_set_filtered(self.vals.items);
         var i: u32 = self.k;
         var advanced = false;
         while (i > 0) {
@@ -1585,11 +1607,18 @@ pub const ValuePool = struct {
 
     // ---------------------------------------------------------------- composites
 
+    /// True iff `id` is deep-normalized in this pool (including worker-local flags for perm ids).
+    pub inline fn is_deep(self: *const ValuePool, id: ValueId) bool {
+        assert(self.consistent());
+        assert(id != none);
+        return self.task_done(.deep, id);
+    }
+
     fn all_deep(self: *const ValuePool, items: []const u32) bool {
         assert(self.consistent());
         assert(items.len <= std.math.maxInt(u32));
         for (items) |x| {
-            if (!self.get(x).deep) return false;
+            if (!self.task_done(.deep, x)) return false;
         }
         return true;
     }
@@ -1833,7 +1862,7 @@ pub const ValuePool = struct {
         assert(items.len <= std.math.maxInt(u32));
         if (items.len == 0) return self.empty_set;
         for (items) |x| {
-            if (!self.get(x).deep) try self.ensure(.deep, x);
+            if (!self.is_deep(x)) try self.ensure(.deep, x);
         }
         if (items.len == 1) return self.mk_set_sorted(.scratch, items);
         if (items.len <= 32) {
@@ -1893,7 +1922,7 @@ pub const ValuePool = struct {
         assert(id != none);
         assert(self.consistent());
         const e = self.get(id);
-        return e.tag == .set_enum and e.b == 0 and e.deep;
+        return e.tag == .set_enum and e.b == 0 and self.task_done(.deep, id);
     }
 
     /// Raw slice of element ids for a normalized `.set_enum` (valid until next arena alloc).
@@ -1912,7 +1941,7 @@ pub const ValuePool = struct {
         v: ValueId,
     ) Error!struct { pos: u32, found: bool } {
         assert(self.is_sorted_set(s));
-        assert(self.get(v).deep);
+        assert(self.task_done(.deep, v));
         var lo: u32 = 0;
         var hi: u32 = self.get(s).n;
         while (lo < hi) {
@@ -1930,8 +1959,8 @@ pub const ValuePool = struct {
 
     /// Compares two already-deep values without re-running `ensure(.deep)`.
     pub fn core_cmp_deep(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
-        assert(a != none and self.get(a).deep);
-        assert(b != none and self.get(b).deep);
+        assert(a != none and self.task_done(.deep, a));
+        assert(b != none and self.task_done(.deep, b));
         if (a == b) return .eq;
         return self.core_cmp(a, b);
     }
@@ -1950,6 +1979,15 @@ pub const ValuePool = struct {
         const id = try self.alloc(where, e, items);
         assert(self.get(id).n == items.len);
         return id;
+    }
+
+    /// A set from elements already in distinct order; stays raw when any element is unnormalized.
+    pub fn mk_set_filtered(self: *ValuePool, items: []const ValueId) Error!ValueId {
+        assert(!self.aliases_pool(items));
+        assert(items.len <= std.math.maxInt(u32));
+        if (items.len == 0) return self.empty_set;
+        if (self.all_deep(items)) return self.mk_set_sorted(.scratch, items);
+        return self.mk_set_raw(items);
     }
 
     // ---------------------------------------------------------------- lazy sets
@@ -2156,13 +2194,15 @@ pub const ValuePool = struct {
         return id;
     }
 
-    /// kSubset(k, S). Like fasttlc, only kSubset(0, S) is enumerable.
+    /// kSubset(k, S). Lazy above TLC's 50-element print cutoff; enumerable while within budget.
     pub fn mk_k_subset(self: *ValuePool, k: u32, base: ValueId) Error!ValueId {
         assert(base != none);
         assert(is_set_tag(self.get(base).tag));
         const n = self.known_size(base);
         const size: i64 = if (n < 0) -1 else binomial(n, k);
-        const e: Entry = .{ .tag = .k_subset, .a = base, .b = k, .fin = k == 0, .i = size };
+        const within = size >= 0 and size <= 4_000_000 and sat_mul(size, k) <= 4_000_000;
+        const fin = k == 0 or (self.get(base).fin and n >= 0 and (k > n or within));
+        const e: Entry = .{ .tag = .k_subset, .a = base, .b = k, .fin = fin, .i = size };
         return self.alloc(.scratch, e, &.{});
     }
 
@@ -2213,6 +2253,19 @@ pub const ValuePool = struct {
     ) Error!ValueId {
         assert(keys.len == vals.len);
         assert(handle != none);
+        return self.mk_lazy_fcn_dom(handle, none, keys, vals);
+    }
+
+    /// Lazy function with an optional evaluated domain value stored in `e.i`.
+    pub fn mk_lazy_fcn_dom(
+        self: *ValuePool,
+        handle: u32,
+        dom: ValueId,
+        keys: []const ValueId,
+        vals: []const ValueId,
+    ) Error!ValueId {
+        assert(keys.len == vals.len);
+        assert(handle != none);
         try self.kid_buf.resize(self.gpa, 0);
         try self.kid_buf.appendSlice(self.gpa, keys);
         try self.kid_buf.appendSlice(self.gpa, vals);
@@ -2220,6 +2273,7 @@ pub const ValuePool = struct {
             .tag = .lazy_fcn,
             .n = @intCast(keys.len),
             .b = handle,
+            .i = @intCast(dom),
             .deep = true,
             .prep = true,
         };
@@ -2617,7 +2671,9 @@ pub const ValuePool = struct {
                 try self.worker_flags.put(self.gpa, x, cur | 2);
                 return;
             }
-            if (is_set_tag(e.tag) and e.fin and (e.tag != .set_enum or e.b != 0)) {
+            const skip_mat = (e.tag == .subset and self.known_size(e.a) > subset_enum_max) or
+                (e.tag == .k_subset and e.b > 0 and e.i > 50);
+            if (is_set_tag(e.tag) and e.fin and !skip_mat and (e.tag != .set_enum or e.b != 0)) {
                 const c = try self.materialize(x);
                 assert(self.get(c).tag == .set_enum);
                 try self.worker_enums.put(self.gpa, x, c);
@@ -2630,7 +2686,9 @@ pub const ValuePool = struct {
             self.entry_ptr(x).prep = true;
             return;
         }
-        if (is_set_tag(e.tag) and e.fin and (e.tag != .set_enum or e.b != 0)) {
+        const skip_mat = (e.tag == .subset and self.known_size(e.a) > subset_enum_max) or
+            (e.tag == .k_subset and e.b > 0 and e.i > 50);
+        if (is_set_tag(e.tag) and e.fin and !skip_mat and (e.tag != .set_enum or e.b != 0)) {
             const c = try self.materialize(x);
             assert(self.get(c).tag == .set_enum);
             self.arena_of(x).enums.items[self.local_slot(x)] = c;
@@ -2652,7 +2710,7 @@ pub const ValuePool = struct {
         if (!e.fin) return self.not_enumerable(s);
         try self.ensure(.deep, s);
         const c = self.enum_slot(s);
-        assert(c != none);
+        if (c == none) return self.materialize(s);
         assert(self.get(c).tag == .set_enum);
         return c;
     }
@@ -3173,7 +3231,7 @@ pub const ValuePool = struct {
             .fcn_set => self.mat_fcn_set(x),
             .rec_set, .cross => self.mat_product(x),
             .seq_set => self.mk_set_sorted(self.where_of(x), &.{self.empty_tuple}),
-            .k_subset => self.mk_set_sorted(self.where_of(x), &.{self.empty_set}),
+            .k_subset => self.mat_k_subset(x),
             .cup, .union_set => self.mat_union(x),
             .cap, .diff => self.mat_filter_binary(x),
             else => self.not_enumerable(x),
@@ -3241,6 +3299,20 @@ pub const ValuePool = struct {
         var k: u32 = 0;
         while (k <= n) : (k += 1) try self.mat_combinations(where, b, n, k);
         assert(self.mat_out.items.len == @as(usize, 1) << @intCast(n));
+        return self.set_from_mat_out(where);
+    }
+
+    fn mat_k_subset(self: *ValuePool, x: ValueId) Error!ValueId {
+        assert(x != none);
+        const e = self.get(x);
+        assert(e.tag == .k_subset);
+        const where = self.where_of(x);
+        if (e.b == 0) return self.mk_set_sorted(where, &.{self.empty_set});
+        const b = try self.elems(e.a);
+        const n = self.get(b).n;
+        if (e.b > n) return self.empty_set;
+        self.mat_out.clearRetainingCapacity();
+        try self.mat_combinations(where, b, n, e.b);
         return self.set_from_mat_out(where);
     }
 
@@ -3610,11 +3682,10 @@ pub const ValuePool = struct {
         assert(a != none);
         assert(b != none);
         const ta = self.get(a).tag;
-        const tb = self.get(b).tag;
         self.msg_reset();
-        try self.msg_print("Attempted to compare the {s} ", .{kind_name(ta)});
+        try self.msg_print("Attempted to compare {s} ", .{kind_name(ta)});
         try self.msg_val(a);
-        try self.msg_print(" with the {s} ", .{kind_name(tb)});
+        try self.msg_print(" with non-{s}:\n", .{kind_name(ta)});
         try self.msg_val(b);
         return error.EvalFailed;
     }
@@ -3809,6 +3880,11 @@ pub const ValuePool = struct {
                 try self.cmp_stack.append(self.gpa, eb.a);
                 return .eq;
             }
+            if (ea.b == eb.b and (ea.i > 50 or eb.i > 50)) {
+                try self.cmp_stack.append(self.gpa, ea.a);
+                try self.cmp_stack.append(self.gpa, eb.a);
+                return .eq;
+            }
             const ia = self.get(ea.a).tag;
             const same_base = is_inf(ia) and ia == self.get(eb.a).tag;
             if (same_base and ea.b != eb.b) return std.math.order(ea.b, eb.b);
@@ -3816,8 +3892,15 @@ pub const ValuePool = struct {
         const ka = self.known_size(a);
         const kb = self.known_size(b);
         if (ka >= 0 and kb >= 0 and ka != kb) return std.math.order(ka, kb);
-        if (ea.tag == .k_subset and eb.tag == .subset and !ea.fin and ea.b > 0) return .lt;
-        if (ea.tag == .subset and eb.tag == .k_subset and !eb.fin and eb.b > 0) return .gt;
+        if (ea.tag == .k_subset and eb.tag == .subset and ea.b > 0) return .lt;
+        if (ea.tag == .subset and eb.tag == .k_subset and eb.b > 0) return .gt;
+        if (ea.tag == .subset and eb.tag == .subset and
+            (self.known_size(ea.a) > subset_enum_max or self.known_size(eb.a) > subset_enum_max))
+        {
+            try self.cmp_stack.append(self.gpa, ea.a);
+            try self.cmp_stack.append(self.gpa, eb.a);
+            return .eq;
+        }
         const ca = try self.enum_for_core(a);
         const cb = try self.enum_for_core(b);
         const na = self.get(ca).n;
@@ -3833,11 +3916,20 @@ pub const ValuePool = struct {
         assert(is_set_tag(e.tag));
         if (!e.fin) return self.not_enumerable(s);
         const c = self.cached_enum(s);
-        if (c == none) return self.fail(
+        if (c != none) return c;
+        if (e.tag == .k_subset) {
+            const mat = try self.materialize(s);
+            if (self.is_readonly_id(s)) {
+                try self.worker_enums.put(self.gpa, s, mat);
+            } else {
+                self.arena_of(s).enums.items[self.local_slot(s)] = mat;
+            }
+            return mat;
+        }
+        return self.fail(
             "Internal error: a lazy set was used before it was enumerated.",
             .{},
         );
-        return c;
     }
 
     /// Pushes (x[xs+k], y[ys+k]) for k = count-1 .. 0, so that pair 0 is popped first.
@@ -3924,10 +4016,12 @@ pub const ValuePool = struct {
                 else => {},
             }
         }
+        if (ea.tag == .set_enum and eb.tag == .set_enum and
+            ea.b == 0 and eb.b == 0 and ea.n != eb.n) return false;
         if ((ea.tag == .k_subset and ea.b > 0 and eb.tag == .subset) or
             (eb.tag == .k_subset and eb.b > 0 and ea.tag == .subset)) return false;
-        if (!ea.deep) try self.ensure(.deep, a);
-        if (!eb.deep) try self.ensure(.deep, b);
+        if (!self.is_deep(a)) try self.ensure(.deep, a);
+        if (!self.is_deep(b)) try self.ensure(.deep, b);
         return self.core_eq(a, b);
     }
 
@@ -3935,11 +4029,10 @@ pub const ValuePool = struct {
         assert(a != none);
         assert(b != none);
         const ta = self.get(a).tag;
-        const tb = self.get(b).tag;
         self.msg_reset();
-        try self.msg_print("Attempted to check equality of the {s} ", .{kind_name(ta)});
+        try self.msg_print("Attempted to check equality of {s} ", .{kind_name(ta)});
         try self.msg_val(a);
-        try self.msg_print(" with the {s} ", .{kind_name(tb)});
+        try self.msg_print(" with non-{s}:\n", .{kind_name(ta)});
         try self.msg_val(b);
         return error.EvalFailed;
     }
@@ -4065,6 +4158,24 @@ pub const ValuePool = struct {
             const s1 = @max(0, self.interval_hi(a) - ea.i + 1);
             const s2 = @max(0, self.interval_hi(b) - eb.i + 1);
             return s1 == s2 and (s1 == 0 or ea.i == eb.i);
+        }
+        const ka = self.known_size(a);
+        const kb = self.known_size(b);
+        if (ka >= 0 and kb >= 0 and ka != kb) return false;
+        if ((ea.tag == .k_subset and ea.b > 0 and eb.tag == .subset) or
+            (eb.tag == .k_subset and eb.b > 0 and ea.tag == .subset)) return false;
+        if (ea.tag == .k_subset and eb.tag == .k_subset and ea.b > 0 and eb.b > 0) {
+            if (ea.b != eb.b and ka > 0 and kb > 0) return false;
+            if (ea.b == eb.b) {
+                try self.eq_stack.append(self.gpa, ea.a);
+                try self.eq_stack.append(self.gpa, eb.a);
+                return true;
+            }
+        }
+        if (ea.tag == .subset and eb.tag == .subset) {
+            try self.eq_stack.append(self.gpa, ea.a);
+            try self.eq_stack.append(self.gpa, eb.a);
+            return true;
         }
         if (!ea.fin or !eb.fin) return self.eq_lazy_sets(a, b);
         const ca = try self.enum_for_core(a);
@@ -4999,14 +5110,20 @@ pub const ValuePool = struct {
                 try self.fmt_tok(.subset_kw);
             },
             .fcn_set => {
+                if (self.known_size(e.a) == 0) return out.appendSlice(gpa, "{<<>>}");
+                if (self.known_size(v) == 0) return out.appendSlice(gpa, "{}");
                 try self.fmt_tok(.rbrack);
                 try self.fmt_push(.val, e.b);
                 try self.fmt_tok(.arrow);
                 try self.fmt_push(.val, e.a);
                 try self.fmt_tok(.lbrack);
             },
-            .rec_set => try self.fmt_rec_set(v),
+            .rec_set => {
+                if (self.known_size(v) == 0) return out.appendSlice(gpa, "{}");
+                try self.fmt_rec_set(v);
+            },
             .cross => {
+                if (self.known_size(v) == 0) return out.appendSlice(gpa, "{}");
                 try self.fmt_tok(.rparen);
                 try self.fmt_push_list(v, 0, e.n, .times);
                 try self.fmt_tok(.lparen);
@@ -5057,10 +5174,11 @@ pub const ValuePool = struct {
         const e = self.get(v);
         assert(e.tag == .k_subset);
         if (e.b == 0) return out.appendSlice(self.gpa, "{{}}");
-        try self.fmt_tok(.rparen);
-        try self.fmt_push(.val, e.a);
-        try self.fmt_tok(.comma);
+        if (self.known_size(v) == 0) return out.appendSlice(self.gpa, "{}");
+        try self.fmt_tok(.rbrace);
         try self.fmt_push(.int, e.b);
+        try self.fmt_tok(.ksubset_mid);
+        try self.fmt_push(.val, e.a);
         try self.fmt_tok(.ksubset_kw);
     }
 
@@ -5166,6 +5284,7 @@ pub const ValuePool = struct {
             const r = value_kid_range(e);
             var k = r[0];
             while (k < r[1]) : (k += 1) try list.append(self.gpa, self.kid(src, k));
+            if (e.tag == .lazy_fcn and e.i != none) try list.append(self.gpa, @intCast(e.i));
             return;
         }
         switch (e.tag) {
@@ -5205,6 +5324,9 @@ pub const ValuePool = struct {
             const r = value_kid_range(e);
             k = r[0];
             while (k < r[1]) : (k += 1) kids.items[k] = self.promoted(kids.items[k]);
+            if (e.tag == .lazy_fcn and e.i != none) {
+                e.i = @intCast(self.promoted(@intCast(e.i)));
+            }
         } else switch (e.tag) {
             .subset, .seq_set, .k_subset, .filter_set => e.a = self.promoted(e.a),
             .fcn_set, .cup, .cap, .diff => {
@@ -5559,7 +5681,8 @@ test "TLC order: sizes first, model values smallest, incomparable kinds fail" {
     const s = try t.str("s");
     try testing.expectError(error.EvalFailed, p.value_cmp(x, s));
     try testing.expect(
-        std.mem.indexOf(u8, p.error_text(), "Attempted to compare the integer 1") != null,
+        std.mem.indexOf(u8, p.error_text(), "Attempted to compare integer 1 with non-integer") !=
+            null,
     );
     try testing.expectError(error.EvalFailed, p.value_eq(x, s));
     try testing.expect(!try p.value_eq(m, x));

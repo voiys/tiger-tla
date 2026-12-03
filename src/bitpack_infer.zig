@@ -408,7 +408,7 @@ const Context = struct {
 
     fn elements(self: Context, id: Id, cap: u32) Error![]const Id {
         const p = &self.env.pool;
-        if (!p.enumerable(id)) return error.Bail;
+        if (id == none or !p.is_set(id) or !p.enumerable(id)) return error.Bail;
         const size = p.set_size(id) catch |err| return eval_error(err);
         if (size < 0 or size > cap) return error.Bail;
         const set = p.elems(id) catch |err| return eval_error(err);

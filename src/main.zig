@@ -72,6 +72,7 @@ pub const CliOptions = struct {
     apply_view: bool = false,
     exact_keys: bool = false,
     por: bool = false,
+    dfid_depth: u32 = 0,
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -100,6 +101,7 @@ pub const CliOptions = struct {
             .echo_prints = !self.json and !self.terse,
             .exact_keys = self.exact_keys,
             .por = self.por,
+            .dfid_depth = self.dfid_depth,
         };
     }
 };
@@ -296,6 +298,10 @@ fn apply_valued(
         const n = std.fmt.parseUnsigned(u64, value, 10) catch return error.BadNumber;
         if (n == 0) return error.BadNumber;
         opts.max_set_size = n;
+    } else if (std.mem.eql(u8, arg, "-dfid")) {
+        const d = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        if (d == 0) return error.BadNumber;
+        opts.dfid_depth = d;
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
@@ -307,7 +313,7 @@ fn takes_value(arg: []const u8) bool {
     assert(arg[0] == '-');
     if (is_one_of(arg, &.{
         "-config",     "-workers", "-metadir", "--tier", "-depth", "-seed", "-aril",
-        "-maxSetSize",
+        "-maxSetSize", "-dfid",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }

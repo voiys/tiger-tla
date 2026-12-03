@@ -1542,10 +1542,9 @@ const Compiler = struct {
                 const args = self.env.node_ids(e.op.args);
                 if (sp + args.len > stack.len) break;
                 var k = args.len;
-                while (k > 0) {
+                while (k > 0) : (sp += 1) {
                     k -= 1;
                     stack[sp] = .{ .node = args[k], .env = cur.env };
-                    sp += 1;
                 }
                 continue;
             }
@@ -1555,21 +1554,23 @@ const Compiler = struct {
                 continue;
             }
             if (e == .ident or e == .apply) {
+                const cell_mark = self.env.cells.items.len;
                 const exp = self.env.expand_goal(cur.node, cur.env) catch break;
                 if (exp) |ex| {
-                    stack[sp] = .{ .node = ex.node, .env = ex.env };
-                    sp += 1;
-                    continue;
+                    if (ex.env < self.env.cells_frozen) {
+                        stack[sp] = .{ .node = ex.node, .env = ex.env };
+                        sp += 1;
+                        continue;
+                    }
+                    self.env.cells.shrinkRetainingCapacity(cell_mark);
                 }
             }
-            // Stop as soon as a conjunct touches next-state or action operators.
             const mi = MaskAnalyzer.analyze(self.env, cur.node, cur.env, true);
             if (!mi.closed or !mi.parallel_safe or mi.write != 0 or mi.read_nxt != 0) break;
-            if (e == .op and (e.op.kind == .unchanged or e.op.kind == .or_op or
-                e.op.kind == .disj_list or e.op.kind == .box_act or e.op.kind == .angle_act))
-            {
-                break;
-            }
+            if (e == .op) switch (e.op.kind) {
+                .unchanged, .or_op, .disj_list, .box_act, .angle_act => break,
+                else => {},
+            };
             guards[gcount] = cur;
             gcount += 1;
         }
@@ -5151,6 +5152,7 @@ pub const VmExec = struct {
         }
         try rc.rows.?.appendSlice(rc.pool.gpa, self.nxt_buf[0..rc.n_vars]);
         try rc.acts.?.append(rc.pool.gpa, rc.action_id);
+        while (st.cp > 0 and self.cps[st.cp - 1].trail_len == rc.n_vars) st.cp -= 1;
         return self.backtrack(rc, span, st);
     }
 

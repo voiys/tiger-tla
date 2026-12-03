@@ -901,6 +901,7 @@ const BitpackTier = if (has_bitpack) struct {
     fn run(r: Run) OomError!?types.CheckResult {
         assert(r.env.frozen);
         assert(r.opts.workers >= 1);
+        if (r.opts.dfid_depth > 0) return null;
         var low: Lowered = undefined;
         var has_low = false;
         defer if (has_low) low.deinit(r.gpa);
@@ -1665,6 +1666,21 @@ const Lowerer = struct {
         if (lvl >= liveness.level_temporal) {
             return self.unsupported(item.node, "a temporal formula in this position");
         }
+        if (lvl == liveness.level_constant) {
+            const p: eval.Pred = .{ .name = self.name, .node = item.node, .env = item.env };
+            const maybe = self.env.eval_pred(p, null, null) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => blk: {
+                    self.env.pool.msg_reset();
+                    break :blk null;
+                },
+            };
+            self.env.reset_scratch();
+            if (maybe) |yes| {
+                try self.push(try self.pool.bool_const(self.gpa, yes));
+                return;
+            }
+        }
         const is_state = lvl <= liveness.level_state;
         const kind: liveness.AtomKind = if (is_state) .state_pred else .action_pred;
         try self.push(try self.atom(kind, .pred, item.node, item.env));
@@ -2175,7 +2191,11 @@ const Lowered = struct {
         assert(r.status == .ok);
         assert(live_props.items.len == 0);
         for (props, 0..) |pt, pi| {
-            if (can_split) {
+            const is_live_form = prop_has_liveness(
+                self.lw.env,
+                self.lw.env.live_props.items[pi].node,
+            );
+            if (can_split and !is_live_form) {
                 const tab = liveness.build_safety_tableau(gpa, &self.pool, pt) catch |err| {
                     try live_failure(gpa, err, "", r);
                     return false;
@@ -2196,6 +2216,64 @@ const Lowered = struct {
             try live_props.append(gpa, pt);
         }
         return true;
+    }
+
+    fn prop_has_liveness(env: *const eval.ModelEnv, root: NodeId) bool {
+        assert(root != invalid);
+        assert(env.frozen);
+        var stack: [128]NodeId = undefined;
+        var sp: usize = 0;
+        stack[sp] = root;
+        sp += 1;
+        var steps: u32 = 0;
+        while (sp > 0 and steps < 2048) : (steps += 1) {
+            sp -= 1;
+            const nid = stack[sp];
+            if (nid == invalid or nid >= env.store.nodes.items.len) continue;
+            switch (env.store.nodes.items[nid]) {
+                .op => |o| {
+                    if (o.kind == .eventually or o.kind == .leads_to or
+                        o.kind == .wf or o.kind == .sf) return true;
+                    for (ast.AstStore.get_slice(NodeId, &env.store.node_ids, o.args)) |a| {
+                        if (sp < stack.len) {
+                            stack[sp] = a;
+                            sp += 1;
+                        }
+                    }
+                },
+                .ident => |i| {
+                    if (i.module_alias == invalid) {
+                        if (env.mod_syms.items[env.root_module].get(i.name)) |s| {
+                            if (s.kind == .def and sp < stack.len) {
+                                const b = env.store.defs.items[s.id].body;
+                                if (b != invalid) {
+                                    stack[sp] = b;
+                                    sp += 1;
+                                }
+                            }
+                        }
+                    }
+                },
+                .quant => |q| if (sp < stack.len) {
+                    stack[sp] = q.body;
+                    sp += 1;
+                },
+                .if_expr => |ie| {
+                    for ([_]NodeId{ ie.then_br, ie.else_br }) |br| {
+                        if (sp < stack.len) {
+                            stack[sp] = br;
+                            sp += 1;
+                        }
+                    }
+                },
+                .let_in => |l| if (sp < stack.len) {
+                    stack[sp] = l.body;
+                    sp += 1;
+                },
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn build_live_ir(self: *Lowered, gpa: Allocator, env: *eval.ModelEnv) OomError!void {

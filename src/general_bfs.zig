@@ -3255,7 +3255,7 @@ const Checker = struct {
     perm_candidate: std.ArrayList(ValueId) = .empty,
     possible_hits: std.ArrayList(u64) = .empty,
     hooks: ?TemporalHooks = null,
-    next_live_check: u64 = 65536,
+    next_live_check: u64 = 16384,
     vm: general_ir.VmExec = .{},
     worker_pool: ?*GeneralWorkerPool = null,
     parallel_disabled: bool = false,
@@ -4408,6 +4408,7 @@ const Checker = struct {
         while (self.head < self.count()) {
             if (self.env.ctx.stop_requested) break;
             const lvl = if (self.frontier) |*front| front.level else self.level.items[self.head];
+            if (self.opts.dfid_depth > 0 and lvl >= self.opts.dfid_depth) break;
             const level_end = self.current_level_end(lvl);
             if (self.can_parallel_level(level_end - self.head)) {
                 if (try self.run_parallel_level(level_end, lvl, deadlock)) |f| return f;
@@ -5089,8 +5090,15 @@ const Checker = struct {
         var f = try self.eval_failure(err, prefix, at.sid, at.t, at.ai);
         if (f.status != .runtime_error) return f;
         f.eval_code = types.eval_code_invariant;
-        const is_fp_cmp = std.mem.startsWith(u8, self.env.error_text(), "Attempted to compare ");
-        f.eval_nested = !in_model or is_fp_cmp;
+        const err_txt = self.env.error_text();
+        const is_cmp_or_eq = std.mem.startsWith(u8, err_txt, "Attempted to compare ") or
+            std.mem.startsWith(u8, err_txt, "Attempted to check equality of ");
+        const is_override = std.mem.startsWith(
+            u8,
+            err_txt,
+            "Attempted to apply the operator overridden ",
+        );
+        f.eval_nested = !in_model or (at.sid == no_parent and !is_override) or is_cmp_or_eq;
         // A successor in the model was stored but is not on the queue yet.
         f.queue_adjust = @intFromBool(in_model and at.ai >= 0);
         return f;

@@ -95,6 +95,7 @@ pub const CheckOptions = struct {
     exact_keys: bool = false,
     force_zero_fp: bool = false,
     por: bool = false,
+    dfid_depth: u32 = 0,
 };
 
 pub const OutdegreeStats = struct {

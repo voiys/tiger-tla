@@ -167,6 +167,11 @@ pub const Fn = enum(u16) {
     json_deserialize,
     nd_json_serialize,
     nd_json_deserialize,
+    // CBOR (CommunityModules tlc2.overrides.CBOR)
+    to_cbor,
+    from_cbor,
+    cbor_serialize,
+    cbor_deserialize,
     // IOUtils
     io_env,
     io_exec,
@@ -369,6 +374,10 @@ pub const table = [_]Entry{
     e("JsonDeserialize", .json_deserialize, 1, 0, .impure),
     e("ndJsonSerialize", .nd_json_serialize, 2, 0, .impure),
     e("ndJsonDeserialize", .nd_json_deserialize, 1, 0, .impure),
+    e("ToCBOR", .to_cbor, 1, 0, .pure),
+    e("FromCBOR", .from_cbor, 1, 0, .pure),
+    e("CBORSerialize", .cbor_serialize, 2, 0, .impure),
+    e("CBORDeserialize", .cbor_deserialize, 1, 0, .impure),
     e("IOEnv", .io_env, 0, 0, .pure),
     e("IOExec", .io_exec, 1, 0, .impure),
     e("IOEnvExec", .io_env_exec, 2, 0, .impure),
@@ -939,7 +948,7 @@ fn set_union_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
 
 fn set_union_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
     assert(p.is_sorted_set(s));
-    assert(p.get(x).deep);
+    assert(p.is_deep(x));
     const lb = try p.set_lower_bound(s, x);
     if (lb.found) return s;
     const n = p.get(s).n;
@@ -1049,7 +1058,7 @@ fn set_diff_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
 
 fn set_diff_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
     assert(p.is_sorted_set(s));
-    assert(p.get(x).deep);
+    assert(p.is_deep(x));
     const lb = try p.set_lower_bound(s, x);
     if (!lb.found) return s;
     const n = p.get(s).n;
@@ -1065,7 +1074,7 @@ fn set_diff_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
 fn filter_by(p: *ValuePool, a: ValueId, b: ValueId, keep_in: bool) Error!ValueId {
     assert(p.consistent());
     const ca = try p.elems(a);
-    if (!p.get(ca).deep) try p.ensure(.deep, ca);
+    if (!p.is_deep(ca)) try p.ensure(.deep, ca);
     const n = p.elem_count(ca);
     if (n <= 64) {
         var out: [64]ValueId = undefined;
@@ -1559,9 +1568,53 @@ fn known_empty(p: *const ValuePool, s: ValueId) bool {
     };
 }
 
+fn filter_non_finite_base(p: *const ValuePool, root: ValueId) ?ValueId {
+    assert(root != none);
+    assert(p.consistent());
+    var stack: [64]ValueId = undefined;
+    var sp: usize = 0;
+    stack[sp] = root;
+    sp += 1;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 256) : (steps += 1) {
+        sp -= 1;
+        const cur = stack[sp];
+        const ent = p.get(cur);
+        switch (ent.tag) {
+            .filter_set => if (!p.get(ent.a).fin) return ent.a,
+            .cup => {
+                if (sp + 2 <= stack.len) {
+                    stack[sp] = ent.a;
+                    stack[sp + 1] = ent.b;
+                    sp += 2;
+                }
+            },
+            .union_set => {
+                if (sp + ent.n <= stack.len) {
+                    var k: u32 = 0;
+                    while (k < ent.n) : (k += 1) {
+                        stack[sp] = p.kid(cur, k);
+                        sp += 1;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 fn is_finite_set(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
     const v = try set_arg(p, s, "IsFiniteSet", 0);
+    if (filter_non_finite_base(p, v)) |base| {
+        return p.fail_value(
+            "Attempted to check if expression of form {x \\in S : p(x)} is a finite set, " ++
+                "but cannot check if S:\n",
+            base,
+            "\nis finite.",
+        );
+    }
     const fin = p.enumerable(v) or empty_product(p, v) or (try p.finite_size(v)) != null;
     assert(v != none);
     return p.mk_bool(fin);
@@ -1572,13 +1625,7 @@ fn k_subset_card_overflow(p: *ValuePool, s: ValueId) Error {
     assert(x.tag == .k_subset);
     const n = p.known_size(x.a);
     assert(n >= 0);
-    return p.fail(
-        "Attempted to apply the operator overridden by the Java method\n" ++
-            "public static tlc2.value.impl.IntValue " ++
-            "tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\n" ++
-            "but it produced the following error:\nk={d} and n={d}",
-        .{ x.b, n },
-    );
+    return p.fail("k={d} and n={d}", .{ x.b, n });
 }
 
 fn cardinality(p: *ValuePool, s: ValueId) Error!ValueId {
@@ -1604,10 +1651,20 @@ fn cardinality(p: *ValuePool, s: ValueId) Error!ValueId {
 
 fn to_string(p: *ValuePool, v: ValueId) Error!ValueId {
     assert(p.consistent());
-    if (p.is_raw_set(v)) _ = try p.elems(v);
+    var target = v;
+    if (p.tag(target) == .k_subset) {
+        const ent = p.get(target);
+        const ks = (try p.finite_size(target)) orelse -1;
+        if (ks > value.tlc_int_max) return k_subset_card_overflow(p, target);
+        if (ent.b > 0 and ks > 0 and ks <= 50) {
+            target = try p.mk_k_subset_enum(ent.a, ent.b);
+        }
+    } else if (p.is_raw_set(target)) {
+        _ = try p.elems(target);
+    }
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(p.gpa);
-    try p.format_value(v, &buf);
+    try p.format_value(target, &buf);
     assert(buf.items.len > 0);
     return p.mk_str_text(buf.items);
 }
@@ -2394,7 +2451,7 @@ fn k_subset(p: *ValuePool, kv: ValueId, s: ValueId) Error!ValueId {
     const n = p.elem_count(c);
     if (k > n) return p.empty_set;
     const count = value.binomial(n, @intCast(k));
-    const too_many = count > 4_000_000 or value.sat_mul(count, k) > 4_000_000;
+    const too_many = count > 50 or value.sat_mul(count, k) > 4_000_000;
     if (too_many) return p.mk_k_subset(@intCast(k), s);
     return p.mk_k_subset_enum(c, @intCast(k));
 }

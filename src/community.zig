@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
+const cbor = @import("cbor.zig");
 const intern = @import("intern.zig");
 
 const ValuePool = value.ValuePool;
@@ -133,6 +134,10 @@ pub const overrides = [_]Override{
     ov("Json", "JsonDeserialize", .json_deserialize),
     ov("Json", "ndJsonSerialize", .nd_json_serialize),
     ov("Json", "ndJsonDeserialize", .nd_json_deserialize),
+    ov("CBOR", "ToCBOR", .to_cbor),
+    ov("CBOR", "FromCBOR", .from_cbor),
+    ov("CBOR", "CBORSerialize", .cbor_serialize),
+    ov("CBOR", "CBORDeserialize", .cbor_deserialize),
 };
 
 comptime {
@@ -173,6 +178,7 @@ pub fn is_impure(id: Fn) bool {
     const impure = switch (id) {
         .tlc_get_or_default, .possible_counts => true,
         .json_serialize, .json_deserialize, .nd_json_serialize, .nd_json_deserialize => true,
+        .cbor_serialize, .cbor_deserialize => true,
         .io_exec, .io_env_exec, .io_exec_template, .io_env_exec_template => true,
         .serialize_txt, .deserialize_txt, .io_serialize, .io_deserialize => true,
         .csv_write, .csv_write_record, .csv_read, .csv_records => true,
@@ -214,6 +220,8 @@ pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .chi_square => chi_square(p, args[0], args[1], args[2]),
         .dyadic_reduce => dyadic_reduce(p, args[0]),
         .choose_binom => choose_binom(p, args[0], args[1]),
+        .to_cbor => to_cbor(p, args[0]),
+        .from_cbor => from_cbor(p, args[0]),
         .possible_counts => possible_counts(ctx),
         else => call_io(ctx, id, args),
     };
@@ -249,6 +257,8 @@ fn call_io_hosted(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .csv_records => csv_records(ctx, args[0]),
         .json_serialize, .nd_json_serialize => json_serialize(ctx, id, args[0], args[1]),
         .json_deserialize, .nd_json_deserialize => json_deserialize(ctx, id, args[0]),
+        .cbor_serialize => cbor_serialize(ctx, args[0], args[1]),
+        .cbor_deserialize => cbor_deserialize(ctx, args[0]),
         else => ctx.pool.fail("Internal error: builtin {s} has no native code.", .{@tagName(id)}),
     };
 }
@@ -866,6 +876,33 @@ fn utf8_charset(text: []const u8) bool {
     return false;
 }
 
+fn latin1_charset(text: []const u8) bool {
+    assert(text.len <= std.math.maxInt(u32));
+    const names = [_][]const u8{ "ISO-8859-1", "ISO8859-1", "ISO8859_1", "LATIN1", "LATIN-1" };
+    for (names) |n| {
+        assert(n.len > 0);
+        if (std.ascii.eqlIgnoreCase(n, text)) return true;
+    }
+    return false;
+}
+
+fn latin1_to_utf8(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    assert(raw.len <= io_bytes_max);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, raw.len);
+    for (raw) |b| {
+        if (b < 0x80) {
+            try out.append(gpa, b);
+        } else {
+            try out.append(gpa, 0xC0 | (b >> 6));
+            try out.append(gpa, 0x80 | (b & 0x3F));
+        }
+    }
+    assert(out.items.len >= raw.len);
+    return out.toOwnedSlice(gpa);
+}
+
 /// `Serialize(payload, path, [format |-> "TXT", charset |-> c, openOptions |-> o])`.
 fn serialize_txt(ctx: *Ctx, payload: ValueId, path: ValueId, opts: ValueId) Error!ValueId {
     const p = ctx.pool;
@@ -1436,10 +1473,10 @@ fn deserialize_txt(ctx: *Ctx, path: ValueId, opts: ValueId) Error!ValueId {
     var msg: std.ArrayList(u8) = .empty;
     defer msg.deinit(p.gpa);
     try msg.appendSlice(p.gpa, "Deserialize error reading from the file: ");
-    if (!utf8_charset(p.text_of(charset))) {
-        try msg.print(p.gpa, "java.nio.charset.UnsupportedCharsetException: {s}", .{
-            p.text_of(charset),
-        });
+    const cs_name = p.text_of(charset);
+    const is_latin1 = latin1_charset(cs_name);
+    if (!utf8_charset(cs_name) and !is_latin1) {
+        try msg.print(p.gpa, "java.nio.charset.UnsupportedCharsetException: {s}", .{cs_name});
         return exec_record(p, 1, "", msg.items);
     }
     const bytes = read_file(io, p.gpa, p.text_of(path)) catch |err| {
@@ -1448,6 +1485,11 @@ fn deserialize_txt(ctx: *Ctx, path: ValueId, opts: ValueId) Error!ValueId {
     };
     defer p.gpa.free(bytes);
     assert(bytes.len <= io_bytes_max);
+    if (is_latin1) {
+        const text = try latin1_to_utf8(p.gpa, bytes);
+        defer p.gpa.free(text);
+        return exec_record(p, 0, text, "");
+    }
     return exec_record(p, 0, bytes, "");
 }
 
@@ -1652,6 +1694,111 @@ fn json_deserialize(ctx: *Ctx, id: Fn, path_v: ValueId) Error!ValueId {
     }
     assert(docs.items.len <= bytes.len);
     return p.mk_tuple(docs.items);
+}
+
+// ==================================================================== CBOR
+
+fn to_cbor(p: *ValuePool, v: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(v != none);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(p.gpa);
+    try cbor.encode_bytes(p, v, "ToCBOR", &bytes);
+    const elems = try p.gpa.alloc(ValueId, bytes.items.len);
+    defer p.gpa.free(elems);
+    for (bytes.items, 0..) |b, i| elems[i] = try p.mk_int(b);
+    return p.mk_tuple(elems);
+}
+
+fn cbor_extract_bytes(p: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!bool {
+    assert(p.consistent());
+    assert(v != none);
+    const e = p.get(v);
+    if (e.tag == .tuple) {
+        try out.ensureUnusedCapacity(p.gpa, e.n);
+        for (p.kids_slice(v)[0..e.n]) |el| {
+            const ee = p.get(el);
+            if (ee.tag != .int_v or ee.i < 0 or ee.i > 255) return false;
+            out.appendAssumeCapacity(@intCast(ee.i));
+        }
+        return true;
+    }
+    if (e.tag == .record and e.n == 0) return true;
+    if (e.tag == .fcn) {
+        if (e.n == 0) return true;
+        try out.resize(p.gpa, e.n);
+        var seen = try p.gpa.alloc(bool, e.n);
+        defer p.gpa.free(seen);
+        @memset(seen, false);
+        const dom = p.kids_slice(v)[0..e.n];
+        const rng = p.kids_slice(v)[e.n .. 2 * e.n];
+        for (dom, rng) |dk, rv| {
+            const de = p.get(dk);
+            const re = p.get(rv);
+            if (de.tag != .int_v or de.i < 1 or de.i > e.n) return false;
+            if (re.tag != .int_v or re.i < 0 or re.i > 255) return false;
+            const pos: usize = @intCast(de.i - 1);
+            if (seen[pos]) return false;
+            seen[pos] = true;
+            out.items[pos] = @intCast(re.i);
+        }
+        return true;
+    }
+    return false;
+}
+
+fn from_cbor(p: *ValuePool, v: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(v != none);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(p.gpa);
+    if (!try cbor_extract_bytes(p, v, &bytes)) {
+        return stdlib.one_arg_err(p, "FromCBOR", "sequence of integers in 0..255", v);
+    }
+    return cbor.decode_bytes(p, bytes.items, "FromCBOR");
+}
+
+fn cbor_serialize(ctx: *Ctx, path_v: ValueId, v: ValueId) Error!ValueId {
+    const p = ctx.pool;
+    assert(path_v != none and v != none);
+    const io = try io_of(ctx, "CBORSerialize");
+    if (p.tag(path_v) != .str_v) {
+        return stdlib.arg_err(p, 0, "CBORSerialize", "string", path_v);
+    }
+    const path = try p.gpa.dupe(u8, p.text_of(path_v));
+    defer p.gpa.free(path);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(p.gpa);
+    // Encode the entire value before touching the filesystem so refused values leave files intact.
+    try cbor.encode_bytes(p, v, "CBORSerialize", &bytes);
+    if (std.fs.path.dirname(path)) |parent| {
+        std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    }
+    write_file(io, path, bytes.items, .truncate) catch |err| {
+        return p.fail("CBORSerialize could not write {s}: {s}.", .{ path, @errorName(err) });
+    };
+    return p.mk_bool(true);
+}
+
+fn cbor_deserialize(ctx: *Ctx, path_v: ValueId) Error!ValueId {
+    const p = ctx.pool;
+    assert(path_v != none);
+    const io = try io_of(ctx, "CBORDeserialize");
+    if (p.tag(path_v) != .str_v) {
+        return stdlib.one_arg_err(p, "CBORDeserialize", "string", path_v);
+    }
+    const path = try p.gpa.dupe(u8, p.text_of(path_v));
+    defer p.gpa.free(path);
+    const bytes = read_file(io, p.gpa, path) catch |err| {
+        if (err == error.FileNotFound) {
+            return p.fail("CBORDeserialize could not read {s}: the file does not exist.", .{path});
+        }
+        return p.fail("CBORDeserialize could not read {s}: {s}.", .{ path, @errorName(err) });
+    };
+    defer p.gpa.free(bytes);
+    const prefix = try std.fmt.allocPrint(p.gpa, "CBORDeserialize could not read {s}", .{path});
+    defer p.gpa.free(prefix);
+    return cbor.decode_bytes(p, bytes, prefix);
 }
 
 // ---------------------------------------------------------------- JSON reader

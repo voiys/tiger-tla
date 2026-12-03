@@ -251,6 +251,7 @@ const CpKind = enum(u8) { disj, elems, exists, alt_goal };
 const Cp = struct {
     kind: CpKind,
     goals: u32,
+    goals_len: u32 = 0,
     trail: u32,
     n_assigned: u32,
     node: NodeId = invalid,
@@ -1425,6 +1426,7 @@ pub const ModelEnv = struct {
                 continue;
             };
             assert(self.mod_ready.items[t] and t != into);
+            if (!hidden) self.mod_std_mask.items[into] |= self.mod_std_mask.items[t];
             var it = self.mod_syms.items[t].iterator();
             while (it.next()) |e| {
                 const s = e.value_ptr.*;
@@ -7590,6 +7592,7 @@ pub const ModelEnv = struct {
             const s = self.take();
             if (lazy_ok and self.pool.is_set(s) and !self.pool.enumerable(s)) {
                 self.top().x = 1;
+                if (self.top().d == 0) self.top().d = s;
             } else try self.add_binders(bounds.start + f.c - 1, s);
         }
         if (f.c < bounds.len) {
@@ -8693,12 +8696,12 @@ pub const ModelEnv = struct {
             (try self.cursors.items[t.a].next(&self.pool)) orelse {
                 self.pop_cursor(t.a);
                 const kept = try self.copy_vals(self.aux.items[t.abase..]);
-                return self.finish(try self.pool.mk_set_sorted(.scratch, kept));
+                return self.finish(try self.pool.mk_set_filtered(kept));
             }
         else blk: {
             if (t.b >= self.pool.elem_count(t.a)) {
                 const kept = try self.copy_vals(self.aux.items[t.abase..]);
-                return self.finish(try self.pool.mk_set_sorted(.scratch, kept));
+                return self.finish(try self.pool.mk_set_filtered(kept));
             }
             const v = self.pool.elem_at(t.a, t.b);
             t.b += 1;
@@ -8753,8 +8756,14 @@ pub const ModelEnv = struct {
             );
             const count = try self.eval_bound_sets(f, bounds, true) orelse return;
             if (self.top().x == 1) {
+                const dom: ValueId = if (self.top().d != 0) self.top().d else none;
                 return self.finish(
-                    try self.pool.mk_lazy_fcn(try self.lazy_handle(f.node, f.env), &.{}, &.{}),
+                    try self.pool.mk_lazy_fcn_dom(
+                        try self.lazy_handle(f.node, f.env),
+                        dom,
+                        &.{},
+                        &.{},
+                    ),
                 );
             }
             if (!self.binders_start(f.abase, count)) return self.finish(self.pool.empty_tuple);
@@ -8937,7 +8946,7 @@ pub const ModelEnv = struct {
         try keys.append(self.gpa, key);
         try vals.append(self.gpa, v);
         assert(keys.items.len == e.n + 1);
-        return self.pool.mk_lazy_fcn(e.b, keys.items, vals.items);
+        return self.pool.mk_lazy_fcn_dom(e.b, @intCast(e.i), keys.items, vals.items);
     }
 
     // ---------------------------------------------------------------- lazy functions
@@ -9229,7 +9238,7 @@ pub const ModelEnv = struct {
 
     // ================================================================ enumeration drivers
 
-    const goals_max: u32 = 1 << 18;
+    const goals_max: u32 = 1 << 20;
 
     fn cons_goal(self: *ModelEnv, kind: GoalKind, n: NodeId, env: u32, next: u32) Error!u32 {
         assert(n != invalid);
@@ -9371,6 +9380,7 @@ pub const ModelEnv = struct {
         return .{
             .kind = kind,
             .goals = d.goals,
+            .goals_len = @intCast(self.goals.items.len),
             .trail = tlen,
             .n_assigned = d.n_assigned,
             .aux_base = @intCast(self.aux.items.len),
@@ -10075,6 +10085,8 @@ pub const ModelEnv = struct {
             const cp = self.cps.items[ci];
             self.undo_trail(d, cp.trail);
             assert(d.n_assigned == cp.n_assigned);
+            assert(cp.goals_len <= self.goals.items.len);
+            value.truncate_list(&self.goals, cp.goals_len);
             d.goals = cp.goals;
             if (try self.drv_resume_cp(di, ci, cp)) return;
         }
