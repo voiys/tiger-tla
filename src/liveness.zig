@@ -2576,6 +2576,15 @@ pub const SafetyTracker = struct {
         self.work.deinit(gpa);
     }
 
+    pub fn reset(self: *SafetyTracker) void {
+        assert(self.tab.form_ids.items.len > 0);
+        self.state_parts.clearRetainingCapacity();
+        self.part_nodes.clearRetainingCapacity();
+        self.parents.clearRetainingCapacity();
+        self.work.clearRetainingCapacity();
+        assert(self.parents.count() == 0);
+    }
+
     fn pair_key(state: u32, part: u32) u64 {
         assert(state != invalid_id);
         assert(part != invalid_id);
@@ -2664,6 +2673,15 @@ pub const SafetyMonitor = struct {
         self.edge_nodes.deinit(self.gpa);
         self.atom_cache.deinit(self.gpa);
         self.eval_stack.deinit(self.gpa);
+    }
+
+    pub fn reset(self: *SafetyMonitor) void {
+        assert(self.eval_stack.items.len == 0);
+        self.edge_head.clearRetainingCapacity();
+        self.edge_nodes.clearRetainingCapacity();
+        self.atom_cache.clearRetainingCapacity();
+        for (self.trackers.items) |*tr| tr.reset();
+        assert(self.edge_nodes.items.len == 0);
     }
 
     pub fn add_tracker(self: *SafetyMonitor, prop_idx: u32, tab: Tableau) Error!void {

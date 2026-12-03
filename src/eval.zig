@@ -406,6 +406,12 @@ pub const ModelEnv = struct {
     step_budget: ?u64 = null,
     /// When true (`--symbolic`), `split_exists` leaves large existential sets unsplit for SMT.
     symbolic_setup: bool = false,
+    /// True once all ASSUME declarations passed, avoiding duplicate checks on tier fallback.
+    assumptions_checked: bool = false,
+    /// Synthetic module alias used by `--auto-symmetry` to resolve `Permutations` cleanly.
+    auto_sym_alias: StrId = invalid,
+    /// Original unsplit next-state relation root (preserved for static analyses like auto-sym).
+    next_root: ?Pred = null,
 
     pub fn init_in_place(
         target: *ModelEnv,
@@ -3928,6 +3934,7 @@ pub const ModelEnv = struct {
     fn split_next(self: *ModelEnv, root: NodeId, env0: u32, name0: StrId) SetupError!void {
         assert(root != invalid);
         self.has_next = true;
+        self.next_root = .{ .name = name0, .node = root, .env = env0 };
         var work: std.ArrayList(u32) = .empty;
         defer work.deinit(self.gpa);
         try work.appendSlice(self.gpa, &.{ root, env0, name0, invalid });
@@ -4158,7 +4165,17 @@ pub const ModelEnv = struct {
             );
         }
         if (cfg.view != invalid) self.view = try self.named_pred(cfg.view, "view", 1);
-        if (cfg.alias != invalid) self.alias = try self.named_pred(cfg.alias, "alias", 2);
+        // TLC resolves ALIAS lazily during trace printing and records _ALIASEvalError on failure
+        // rather than failing model setup with exit 151.
+        if (cfg.alias != invalid) {
+            self.alias = self.named_pred(cfg.alias, "alias", 2) catch |err| switch (err) {
+                error.ConfigFailed => blk: {
+                    self.pool.err_msg.clearRetainingCapacity();
+                    break :blk null;
+                },
+                else => return err,
+            };
+        }
         if (cfg.symmetry != invalid) self.symmetry = try self.named_pred(
             cfg.symmetry,
             "symmetry",
@@ -4430,6 +4447,41 @@ pub const ModelEnv = struct {
         assert(self.frames.items.len == 0);
     }
 
+    /// Appends a frozen local value binding chained onto `parent_env` for synthetic predicates.
+    pub fn bind_frozen_val(
+        self: *ModelEnv,
+        parent_env: u32,
+        name: StrId,
+        val: ValueId,
+    ) error{OutOfMemory}!u32 {
+        assert(self.frozen);
+        assert(parent_env < self.cells_frozen);
+        assert(name != invalid and val != none);
+        assert(self.cells.items.len == self.cells_frozen);
+        const sc = self.scope_of(parent_env);
+        const idx: u32 = @intCast(self.cells.items.len);
+        try self.cells.append(self.gpa, .{
+            .kind = .val,
+            .name = name,
+            .next = parent_env,
+            .scope = sc,
+            .a = val,
+        });
+        self.cells_frozen = @intCast(self.cells.items.len);
+        return idx;
+    }
+
+    /// Grows `node_cache` to cover newly synthesized AST nodes after `freeze`.
+    pub fn sync_node_cache(self: *ModelEnv) error{OutOfMemory}!void {
+        assert(self.frozen);
+        assert(self.node_cache.items.len <= self.store.nodes.items.len);
+        const old = self.node_cache.items.len;
+        const target = self.store.nodes.items.len;
+        if (target == old) return;
+        try self.node_cache.resize(self.gpa, target);
+        @memset(self.node_cache.items[old..], .{});
+    }
+
     /// Forgets every value and binding made since setup (call between state expansions).
     pub fn reset_scratch(self: *ModelEnv) void {
         assert(self.frozen);
@@ -4533,6 +4585,13 @@ pub const ModelEnv = struct {
     ) Error!Res {
         assert(name != invalid);
         assert(env < self.cells.items.len);
+        if (alias != invalid and alias == self.auto_sym_alias) {
+            return .{
+                .kind = .builtin,
+                .name = name,
+                .builtin = stdlib.index_of(.permutations),
+            };
+        }
         var r: Res = .{ .kind = .missing, .name = name };
         var alias_std_mask: u32 = 0;
         if (alias != invalid) {
@@ -10646,6 +10705,7 @@ pub const ModelEnv = struct {
     pub fn check_assumptions(self: *ModelEnv) Error!?AssumeFailure {
         assert(self.cells.items.len >= self.cells_frozen);
         assert(self.frames.items.len == 0);
+        if (self.assumptions_checked) return null;
         var order: std.ArrayList(ModuleId) = .empty;
         defer order.deinit(self.gpa);
         try self.assume_modules(&order);
@@ -10659,6 +10719,7 @@ pub const ModelEnv = struct {
                 index += 1;
             }
         }
+        self.assumptions_checked = true;
         assert(self.frames.items.len == 0);
         return null;
     }

@@ -111,6 +111,8 @@ pub const CheckOptions = struct {
     symbolic: bool = false,
     /// Maximum BMC / k-induction unrolling depth (`--symbolic-depth N`, default 32).
     symbolic_depth: u32 = 32,
+    /// Opt-in automatic symmetry detection and reduction (`--auto-symmetry`).
+    auto_symmetry: bool = false,
 };
 
 pub const OutdegreeStats = struct {
@@ -164,6 +166,14 @@ pub const CheckResult = struct {
     symbolic_proved: bool = false,
     /// Depth `k` at which `--symbolic` proved safety, found a counterexample, or bounded BMC.
     symbolic_k: u32 = 0,
+    /// True when opt-in `--auto-symmetry` reduction was active during search.
+    auto_sym_active: bool = false,
+    /// Static or runtime reason `--auto-symmetry` fell back to unreduced checking, or null.
+    auto_sym_fallback_reason: ?[]const u8 = null,
+    /// Number of auto-detected symmetric model-value blocks active during search.
+    auto_sym_blocks: u16 = 0,
+    /// Total count of permuted model values across all active auto-symmetry blocks.
+    auto_sym_elems: u16 = 0,
 
     /// The process exit code: TLC exits 75 for an evaluation error with a call stack or during
     /// spec/init/next/property eval and 76 for a direct invariant eval error.

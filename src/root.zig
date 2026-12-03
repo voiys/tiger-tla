@@ -14,6 +14,7 @@ pub const stdlib = @import("stdlib.zig");
 pub const eval = @import("eval.zig");
 pub const general_ir = @import("general_ir.zig");
 pub const por = @import("por.zig");
+pub const auto_symmetry = @import("auto_symmetry.zig");
 pub const general_bfs = @import("general_bfs.zig");
 pub const bitpack_ir = @import("bitpack_ir.zig");
 pub const bitpack_bfs = @import("bitpack_bfs.zig");
@@ -44,6 +45,7 @@ test {
     _ = eval;
     _ = general_ir;
     _ = por;
+    _ = auto_symmetry;
     _ = general_bfs;
     _ = bitpack_ir;
     _ = bitpack_bfs;
