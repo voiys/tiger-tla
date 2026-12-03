@@ -1866,6 +1866,7 @@ const GeneralWorker = struct {
         const gpa = self.gpa;
         self.kept_arena.deinit(gpa);
         self.direct_sym.deinit(gpa);
+        self.vm.deinit(gpa);
         inline for (.{
             &self.rows,        &self.acts,      &self.por_ords,       &self.por_keys,
             &self.perm_memo,   &self.perm_work, &self.perm_keys,      &self.perm_values,
@@ -2265,14 +2266,7 @@ const GeneralWorker = struct {
         const cm = &self.env.compiled;
         if (cm.view) |cv| {
             if (cv.entry != general_ir.invalid_pc and cv.source_node == v.node) {
-                const res = try self.vm.eval_val(
-                    cm,
-                    cv.entry,
-                    &self.env.pool,
-                    &self.env.ctx,
-                    input,
-                    null,
-                );
+                const res = try self.vm.eval_val(cm, cv.entry, self.env, input, null);
                 switch (res) {
                     .ok => |val| return val,
                     .fallback, .eval_failed => {},
@@ -2294,14 +2288,7 @@ const GeneralWorker = struct {
         if (cp) |c| {
             if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
                 const cm = &self.env.compiled;
-                const res = try self.vm.eval_bool(
-                    cm,
-                    c.entry,
-                    &self.env.pool,
-                    &self.env.ctx,
-                    cur,
-                    nxt,
-                );
+                const res = try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
@@ -2378,8 +2365,7 @@ const GeneralWorker = struct {
             const ar = try self.vm.exec_action(
                 cm,
                 ca.fast_body_entry,
-                &env.pool,
-                &env.ctx,
+                env,
                 cur,
                 self.n,
                 &self.rows,
@@ -2388,14 +2374,7 @@ const GeneralWorker = struct {
             );
             handled = ar == .done;
         } else if (ca.guard_entry != general_ir.invalid_pc) {
-            const gr = try self.vm.eval_bool(
-                cm,
-                ca.guard_entry,
-                &env.pool,
-                &env.ctx,
-                cur,
-                null,
-            );
+            const gr = try self.vm.eval_bool(cm, ca.guard_entry, env, cur, null);
             if (gr == .ok and !gr.ok) return;
         }
         if (!handled) try env.eval_next_one(ai, cur, &self.rows, &self.acts);
@@ -3052,6 +3031,7 @@ const Checker = struct {
         if (self.worker_pool) |pool| pool.deinit();
         if (self.frontier) |*front| front.deinit(self.env, gpa);
         self.por_plan.deinit(gpa);
+        self.vm.deinit(gpa);
         inline for (.{
             &self.states,        &self.parent,         &self.level,       &self.act,
             &self.inits,         &self.outdeg,         &self.edge_from,   &self.edge_to,
@@ -3865,14 +3845,7 @@ const Checker = struct {
         const cm = &self.env.compiled;
         if (cm.view) |cv| {
             if (cv.entry != general_ir.invalid_pc and cv.source_node == v.node) {
-                const res = try self.vm.eval_val(
-                    cm,
-                    cv.entry,
-                    &self.env.pool,
-                    &self.env.ctx,
-                    input,
-                    null,
-                );
+                const res = try self.vm.eval_val(cm, cv.entry, self.env, input, null);
                 switch (res) {
                     .ok => |val| return val,
                     .fallback, .eval_failed => {},
@@ -3894,14 +3867,7 @@ const Checker = struct {
         if (cp) |c| {
             if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
                 const cm = &self.env.compiled;
-                const res = try self.vm.eval_bool(
-                    cm,
-                    c.entry,
-                    &self.env.pool,
-                    &self.env.ctx,
-                    cur,
-                    nxt,
-                );
+                const res = try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
@@ -5076,8 +5042,7 @@ const Checker = struct {
             const ar = try self.vm.exec_action(
                 cm,
                 ca.fast_body_entry,
-                &env.pool,
-                &env.ctx,
+                env,
                 cur,
                 self.n,
                 &self.rows,
@@ -5086,14 +5051,7 @@ const Checker = struct {
             );
             handled = ar == .done;
         } else if (ca.guard_entry != general_ir.invalid_pc) {
-            const gr = try self.vm.eval_bool(
-                cm,
-                ca.guard_entry,
-                &env.pool,
-                &env.ctx,
-                cur,
-                null,
-            );
+            const gr = try self.vm.eval_bool(cm, ca.guard_entry, env, cur, null);
             if (gr == .ok and !gr.ok) return;
         }
         if (!handled) try env.eval_next_one(ai, cur, &self.rows, &self.acts);

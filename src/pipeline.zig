@@ -23,6 +23,7 @@ const module_loader = @import("module_loader.zig");
 const lexer = @import("lexer.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
 const por = @import("por.zig");
 const general_bfs = @import("general_bfs.zig");
 const bitpack_infer = @import("bitpack_infer.zig");
@@ -732,6 +733,7 @@ const Run = struct {
         var rows: std.ArrayList(ValueId) = .empty;
         defer rows.deinit(run.gpa);
         var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = &low };
+        defer hooks_ctx.vm.deinit(run.gpa);
         const hooks: ?general_bfs.TemporalHooks = if (has_low) hooks_ctx.hooks() else null;
         var r = try run.general_search_ext(&graph, &rows, hooks);
         errdefer r.deinit(run.gpa);
@@ -1813,6 +1815,8 @@ const LiveCtx = struct {
     /// graph levels for syncing `TLCGet("level")`/`"distinct"`/`"diameter"` during liveness (K4)
     graph: ?*const types.CsrGraph = null,
     diameter: i64 = 0,
+    live_ir: ?*const general_ir.LiveCompiled = null,
+    vm: ?*general_ir.VmExec = null,
 
     fn evaluator(self: *const LiveCtx) liveness.GraphEvaluator {
         assert(self.rows.len % @max(self.n, 1) == 0);
@@ -1841,7 +1845,7 @@ const LiveCtx = struct {
             self.env.ctx.stats.distinct = @as(i64, s) + 1;
             self.env.ctx.stats.diameter = self.diameter;
         }
-        return self.holds(self.atoms[atom_id], self.row(s), null);
+        return self.holds(atom_id, self.row(s), null);
     }
 
     fn action_atom(
@@ -1863,7 +1867,7 @@ const LiveCtx = struct {
         const a = self.atoms[atom_id];
         const nxt = try self.next_row(src, dst, act_id, edge_csr);
         if (a.what == .unchanged) return self.unchanged(a, self.row(src), nxt);
-        return self.holds(a, self.row(src), nxt);
+        return self.holds(atom_id, self.row(src), nxt);
     }
 
     /// The state a step from `src` to `dst` goes to: under SYMMETRY the pre-canonicalized raw
@@ -1889,14 +1893,50 @@ const LiveCtx = struct {
         return steps.successor(src, dst) catch |err| self.failed(err);
     }
 
+    fn eval_compiled_atom(
+        self: *const LiveCtx,
+        atom_id: u32,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+    ) liveness.EvalError!?bool {
+        assert(cur.len == self.n);
+        assert(atom_id < self.atoms.len);
+        const lc = self.live_ir orelse return null;
+        const vm = self.vm orelse return null;
+        if (atom_id >= lc.atoms.len) return null;
+        const plan = lc.atoms[atom_id];
+        if (plan.entry == general_ir.invalid_pc) return null;
+        const vr = if (plan.is_enabled)
+            vm.exec_enabled(
+                &lc.model,
+                plan.entry,
+                self.env,
+                cur,
+                self.n,
+                plan.changed_vars[0..plan.changed_len],
+            )
+        else
+            vm.eval_bool(&lc.model, plan.entry, self.env, cur, nxt);
+        const res = vr catch return error.OutOfMemory;
+        if (res == .ok) {
+            self.env.pool.reset_scratch();
+            return res.ok;
+        }
+        self.env.pool.err_msg.clearRetainingCapacity();
+        self.env.pool.reset_scratch();
+        return null;
+    }
+
     fn holds(
         self: *const LiveCtx,
-        a: Atom,
+        atom_id: u32,
         cur: []const ValueId,
         nxt: ?[]const ValueId,
     ) liveness.EvalError!bool {
+        const a = self.atoms[atom_id];
         assert(a.what != .unchanged);
         assert(cur.len == self.n);
+        if (try self.eval_compiled_atom(atom_id, cur, nxt)) |ok| return ok;
         const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
         const ok = self.env.eval_pred(p, cur, nxt) catch |err| return self.failed(err);
         self.env.reset_scratch();
@@ -2071,6 +2111,7 @@ const Lowered = struct {
     pool: liveness.TempExprPool,
     lw: Lowerer,
     norm: liveness.Normalized,
+    live_ir: general_ir.LiveCompiled = .empty,
     safety_mon: ?liveness.SafetyMonitor = null,
     tautology_hit: bool = false,
 
@@ -2087,15 +2128,11 @@ const Lowered = struct {
         self.pool = liveness.TempExprPool.init(gpa) catch return error.OutOfMemory;
         self.lw = .{ .gpa = gpa, .env = run.env, .pool = &self.pool, .enabled = run.enabled };
         self.norm = .{};
+        self.live_ir = .empty;
         self.safety_mon = null;
         self.tautology_hit = false;
         var ready = false;
-        defer if (!ready) {
-            if (self.safety_mon) |*mon| mon.deinit();
-            self.norm.deinit(gpa);
-            self.lw.deinit();
-            self.pool.deinit(gpa);
-        };
+        defer if (!ready) self.deinit(gpa);
         var fair: std.ArrayList(TempId) = .empty;
         defer fair.deinit(gpa);
         var props: std.ArrayList(TempId) = .empty;
@@ -2107,7 +2144,37 @@ const Lowered = struct {
         var live_props: std.ArrayList(TempId) = .empty;
         defer live_props.deinit(gpa);
         const can_split = split_safety and fair.items.len == 0;
-        for (props.items, 0..) |pt, pi| {
+        if (!try self.split_props(gpa, can_split, props.items, &live_props, r)) return false;
+        if (live_props.items.len > 0) {
+            self.norm = liveness.normalize_temporal(
+                gpa,
+                &self.pool,
+                fair.items,
+                live_props.items,
+            ) catch |err| {
+                try live_failure(gpa, err, "", r);
+                return false;
+            };
+            self.tautology_hit = self.safety_mon == null and
+                self.norm.is_tautology(&self.pool) and
+                is_direct_prop_tautology(run.env);
+        }
+        try self.build_live_ir(gpa, run.env);
+        ready = true;
+        return true;
+    }
+
+    fn split_props(
+        self: *Lowered,
+        gpa: Allocator,
+        can_split: bool,
+        props: []const TempId,
+        live_props: *std.ArrayList(TempId),
+        r: *types.CheckResult,
+    ) OomError!bool {
+        assert(r.status == .ok);
+        assert(live_props.items.len == 0);
+        for (props, 0..) |pt, pi| {
             if (can_split) {
                 const tab = liveness.build_safety_tableau(gpa, &self.pool, pt) catch |err| {
                     try live_failure(gpa, err, "", r);
@@ -2128,22 +2195,26 @@ const Lowered = struct {
             }
             try live_props.append(gpa, pt);
         }
-        if (live_props.items.len > 0) {
-            self.norm = liveness.normalize_temporal(
-                gpa,
-                &self.pool,
-                fair.items,
-                live_props.items,
-            ) catch |err| {
-                try live_failure(gpa, err, "", r);
-                return false;
-            };
-            self.tautology_hit = self.safety_mon == null and
-                self.norm.is_tautology(&self.pool) and
-                is_direct_prop_tautology(run.env);
-        }
-        ready = true;
         return true;
+    }
+
+    fn build_live_ir(self: *Lowered, gpa: Allocator, env: *eval.ModelEnv) OomError!void {
+        assert(env.frozen);
+        assert(self.live_ir.atoms.len == 0);
+        const atoms = self.lw.atoms.items;
+        if (atoms.len == 0) return;
+        const specs = try gpa.alloc(general_ir.LiveAtomSpec, atoms.len);
+        defer gpa.free(specs);
+        for (atoms, 0..) |a, k| {
+            const kind: general_ir.LiveAtomKind = switch (a.what) {
+                .unchanged => .skip,
+                .enabled => .enabled,
+                .pred => if (a.kind == .action_pred) .action_pred else .state_pred,
+            };
+            specs[k] = .{ .kind = kind, .node = a.node, .env = a.env };
+        }
+        self.live_ir = try general_ir.LiveCompiled.build(gpa, env, specs);
+        env.reset_scratch();
     }
 
     fn is_direct_prop_tautology(env: *eval.ModelEnv) bool {
@@ -2279,6 +2350,7 @@ const Lowered = struct {
     fn deinit(self: *Lowered, gpa: Allocator) void {
         assert(self.lw.pool == &self.pool);
         assert(self.lw.atoms.items.len < invalid);
+        self.live_ir.deinit(gpa);
         if (self.safety_mon) |*mon| mon.deinit();
         self.norm.deinit(gpa);
         self.lw.deinit();
@@ -2294,6 +2366,8 @@ const SafetyAtomCtx = struct {
     n: u32,
     err_text: *std.ArrayList(u8),
     gpa: Allocator,
+    live_ir: ?*const general_ir.LiveCompiled = null,
+    vm: ?*general_ir.VmExec = null,
 
     fn eval_atom(raw: *const anyopaque, state_id: u32, atom_id: u32) liveness.EvalError!bool {
         const self: *const SafetyAtomCtx = @ptrCast(@alignCast(raw));
@@ -2303,6 +2377,29 @@ const SafetyAtomCtx = struct {
             self.extra_row
         else
             self.all_rows[@as(usize, state_id) * self.n ..][0..self.n];
+        if (self.live_ir) |lc| {
+            if (self.vm) |vm| {
+                if (atom_id < lc.atoms.len) {
+                    const plan = lc.atoms[atom_id];
+                    if (plan.entry != general_ir.invalid_pc) {
+                        const vr = if (plan.is_enabled)
+                            vm.exec_enabled(
+                                &lc.model,
+                                plan.entry,
+                                self.env,
+                                r,
+                                self.n,
+                                plan.changed_vars[0..plan.changed_len],
+                            )
+                        else
+                            vm.eval_bool(&lc.model, plan.entry, self.env, r, null);
+                        const res = vr catch return error.OutOfMemory;
+                        if (res == .ok) return res.ok;
+                        self.env.pool.err_msg.clearRetainingCapacity();
+                    }
+                }
+            }
+        }
         const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
         const ok = self.env.eval_pred(p, r, null) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -2319,6 +2416,7 @@ const SafetyAtomCtx = struct {
 const LiveHooksCtx = struct {
     run: Run,
     low: *Lowered,
+    vm: general_ir.VmExec = .{},
 
     fn hooks(self: *LiveHooksCtx) general_bfs.TemporalHooks {
         assert(self.run.env.frozen);
@@ -2365,6 +2463,8 @@ const LiveHooksCtx = struct {
             .n = n,
             .err_text = &err_text,
             .gpa = self.run.gpa,
+            .live_ir = &self.low.live_ir,
+            .vm = &self.vm,
         };
         const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
         const hit = self.low.safety_mon.?.on_init(state_id, ev) catch |err| {
@@ -2400,6 +2500,8 @@ const LiveHooksCtx = struct {
             .n = n,
             .err_text = &err_text,
             .gpa = self.run.gpa,
+            .live_ir = &self.low.live_ir,
+            .vm = &self.vm,
         };
         const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
         const hit = self.low.safety_mon.?.on_step(src_id, dst_id, act, ev) catch |err| {
@@ -2440,6 +2542,8 @@ fn check_safety_graph(
     const n = run.env.var_count();
     var err_text: std.ArrayList(u8) = .empty;
     defer err_text.deinit(run.gpa);
+    var vm: general_ir.VmExec = .{};
+    defer vm.deinit(run.gpa);
     const actx: SafetyAtomCtx = .{
         .env = run.env,
         .atoms = low.lw.atoms.items,
@@ -2448,6 +2552,8 @@ fn check_safety_graph(
         .n = n,
         .err_text = &err_text,
         .gpa = run.gpa,
+        .live_ir = &low.live_ir,
+        .vm = &vm,
     };
     const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
     for (graph.init_indices) |s| {
@@ -2537,6 +2643,8 @@ fn check_rows(
     defer if (has_view) steps.deinit();
     var max_lvl: u32 = 0;
     for (graph.level) |lv| max_lvl = @max(max_lvl, lv);
+    var vm: general_ir.VmExec = .{};
+    defer vm.deinit(gpa);
     const ctx: LiveCtx = .{
         .gpa = gpa,
         .env = run.env,
@@ -2547,6 +2655,8 @@ fn check_rows(
         .steps = if (has_view) &steps else null,
         .graph = graph,
         .diameter = @intCast(max_lvl),
+        .live_ir = &low.live_ir,
+        .vm = &vm,
     };
     const eval_fns = ctx.evaluator();
     const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
@@ -3662,4 +3772,32 @@ test "pipeline: Wave 11A K14 raw sets, lazy kSubset, VIEW lazy values and IODese
     defer r.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r.status);
     try expect_counts(&r, 3, 3, 3);
+}
+
+test "pipeline: Wave 12 compiled liveness atoms (WF/SF/ENABLED) and unsorted record sets" {
+    const tla =
+        \\---- MODULE LiveIR ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, rec
+        \\vars == <<x, rec>>
+        \\Init == x = 0 /\ rec = [z |-> 1, a |-> 2]
+        \\Step == \/ (x < 3 /\ x' = x + 1 /\ rec' = [rec EXCEPT !.z = @ + 1])
+        \\        \/ (x = 3 /\ x' = 0 /\ rec' = [z |-> 1, a |-> 2])
+        \\Skip == x = 1 /\ x' = 1 /\ UNCHANGED rec
+        \\Next == Step \/ Skip
+        \\SpecWF == Init /\ [][Next]_vars /\ WF_vars(Step)
+        \\SpecNoFair == Init /\ [][Next]_vars
+        \\TypeOK == rec \in [z: 1..4, a: {2}]
+        \\ReachesThree == <>(x = 3)
+        \\====
+    ;
+    const cfg_ok = "SPECIFICATION SpecWF\nINVARIANT TypeOK\nPROPERTY ReachesThree\n";
+    var ok = check_text(tla, cfg_ok, .{ .tier_mode = .force_general });
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try expect_counts(&ok, 6, 4, 4);
+    const cfg_bad = "SPECIFICATION SpecNoFair\nINVARIANT TypeOK\nPROPERTY ReachesThree\n";
+    var bad = check_text(tla, cfg_bad, .{ .tier_mode = .force_general });
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 13), bad.exit_code());
 }

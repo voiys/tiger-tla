@@ -810,7 +810,7 @@ pub const ModelEnv = struct {
         return sid;
     }
 
-    fn scope_of(self: *const ModelEnv, env: u32) u32 {
+    pub fn scope_of(self: *const ModelEnv, env: u32) u32 {
         assert(env < self.cells.items.len);
         const s = self.cells.items[env].scope;
         assert(s < self.scopes.items.len);
