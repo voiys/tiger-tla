@@ -738,9 +738,8 @@ const Sim = struct {
             env.loc_text(env.err_node, &msg) catch return error.OutOfMemory;
             try msg.append(self.gpa, ')');
         }
-        const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .runtime_error;
         assert(msg.items.len >= prefix.len);
-        return self.trace_failure(status, null, msg.items, extra);
+        return self.trace_failure(.runtime_error, null, msg.items, extra);
     }
 
     /// A result with the current behaviour (plus `extra`) as its trace.

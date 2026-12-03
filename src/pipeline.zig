@@ -589,6 +589,7 @@ fn set_tlc_config(env: *eval.ModelEnv, opts: types.CheckOptions) void {
     env.ctx.config.deadlock = opts.check_deadlock and env.check_deadlock;
     env.ctx.config.workers = opts.workers;
     env.ctx.echo = opts.echo_prints;
+    env.ctx.config.fingerprint = @intCast(opts.fp_index);
     if (opts.sim_seed_set) env.ctx.config.seed = @bitCast(opts.sim_seed);
 }
 
@@ -743,7 +744,14 @@ const Run = struct {
             try check_rows(run, &low, &graph, rows.items, &r);
         }
         if (r.status == .ok and run.env.live_props.items.len > 0) {
-            if (try postcondition_failure(run.gpa, run.env)) |pf| {
+            if (try postcondition_failure(run.gpa, run.env)) |pf_in| {
+                var pf = pf_in;
+                pf.generated = r.generated;
+                pf.distinct = r.distinct;
+                pf.queue = r.queue;
+                pf.depth = r.depth;
+                pf.init_generated = r.init_generated;
+                pf.init_distinct = r.init_distinct;
                 r.deinit(run.gpa);
                 return pf;
             }
@@ -1383,7 +1391,14 @@ const Lowerer = struct {
         try self.push_item(p.node, p.env);
         var steps: u32 = 0;
         while (self.stack.pop()) |item| : (steps += 1) {
-            if (steps >= lower_steps_max) return self.unsupported(p.node, "formula too large");
+            if (self.stack.items.len >= 512 or steps >= lower_steps_max) {
+                self.err_text.clearRetainingCapacity();
+                try self.err_text.appendSlice(
+                    self.gpa,
+                    "Stack overflow while evaluating the specification (recursion too deep).",
+                );
+                return error.EvalFailed;
+            }
             if (item.exit) try self.combine(item) else try self.enter(item);
         }
         assert(self.results.items.len == base + 1);
@@ -2501,9 +2516,10 @@ const LiveHooksCtx = struct {
     fn hooks(self: *LiveHooksCtx) general_bfs.TemporalHooks {
         assert(self.run.env.frozen);
         assert(self.low.lw.pool == &self.low.pool);
+        const check_init = self.low.safety_mon != null or self.low.lw.atoms.items.len > 0;
         return .{
             .ctx = self,
-            .on_init_fn = if (self.low.safety_mon != null) on_init else null,
+            .on_init_fn = if (check_init) on_init else null,
             .on_step_fn = if (self.low.safety_mon != null) on_step else null,
             .periodic_live_fn = if (self.low.norm.branch_count() > 0) periodic_live else null,
         };
@@ -2547,17 +2563,41 @@ const LiveHooksCtx = struct {
             .vm = &self.vm,
         };
         const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
-        const hit = self.low.safety_mon.?.on_init(state_id, ev) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const msg = try std.fmt.allocPrint(
-                self.run.gpa,
-                "Evaluating a temporal property failed:\n{s}",
-                .{err_text.items},
-            );
-            return .{ .eval_error = msg };
-        };
-        if (hit) |h| return try self.convert_hit(h);
+        if (self.low.safety_mon) |*mon| {
+            const hit = mon.on_init(state_id, ev) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return .{ .eval_error = try format_live_init_err(self.run.gpa, err_text.items) };
+            };
+            if (hit) |h| return try self.convert_hit(h);
+        }
+        if (self.low.norm.branch_count() > 0) {
+            for (self.low.lw.atoms.items, 0..) |a, ai| {
+                if (a.kind == .action_pred) continue;
+                _ = SafetyAtomCtx.eval_atom(&actx, state_id, @intCast(ai)) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return .{
+                        .eval_error = try format_live_init_err(self.run.gpa, err_text.items),
+                    };
+                };
+            }
+        }
         return null;
+    }
+
+    fn format_live_init_err(gpa: Allocator, text: []const u8) OomError![]u8 {
+        assert(text.len < std.math.maxInt(u32));
+        if (std.mem.indexOf(u8, text, "is either undefined or not an operator.") != null) {
+            const dup = try gpa.dupe(u8, text);
+            assert(dup.len == text.len);
+            return dup;
+        }
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "Evaluating a temporal property failed:\n{s}",
+            .{text},
+        );
+        assert(msg.len >= text.len);
+        return msg;
     }
 
     fn on_step(
@@ -4054,4 +4094,229 @@ test "pipeline: Wave 12 --diff-trace prints only changed variables after State 1
     try testing.expect(std.mem.count(u8, dt, "y = 10") == 1);
     try testing.expect(std.mem.indexOf(u8, dt, "x = 1\n") != null);
     try testing.expect(std.mem.indexOf(u8, dt, "x = 2\n") != null);
+}
+
+test "pipeline: issue #1 CommunityModules DotDiGraph FP64, IsCausalOrder, SVG order, known_empty" {
+    const gv_tla =
+        \\---- MODULE GvTest ----
+        \\EXTENDS GraphViz, Integers, Sequences, TLC
+        \\G == [node |-> {1, 2}, edge |-> {<<1, 2>>}]
+        \\VL(x) == ToString(x)
+        \\EL(e) == "e"
+        \\ASSUME DotDiGraph(G, VL, EL) =
+        \\  "digraph MyGraph {-5002151522364771816[label=\"1\"];" \o
+        \\  "-2714544764469681861[label=\"2\"];" \o
+        \\  "-5002151522364771816->-2714544764469681861[label=\"e\"];}"
+        \\====
+    ;
+    var r_gv = check_text(gv_tla, "", .{ .fp_index = 1 });
+    defer r_gv.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_gv.status);
+
+    const vc_tla =
+        \\---- MODULE VcTest ----
+        \\EXTENDS VectorClocks, Sequences, FiniteSets
+        \\Clk(r) == r.clock
+        \\T1 == <<[clock |-> [a |-> 1, b |-> 0]],
+        \\        [clock |-> [a |-> 1, b |-> 1]]>>
+        \\T2 == <<[clock |-> [a |-> 1, b |-> 1]],
+        \\        [clock |-> [a |-> 1, b |-> 0]]>>
+        \\T3 == <<[clock |-> [a |-> 1, b |-> 0]],
+        \\        [clock |-> [a |-> 0, b |-> 1]]>>
+        \\ASSUME IsCausalOrder(T1, Clk)
+        \\ASSUME ~IsCausalOrder(T2, Clk)
+        \\ASSUME IsCausalOrder(T3, Clk)
+        \\ASSUME ~IsFiniteSet([n1 : 1, n2 : {}]) \/ IsFiniteSet([n1 : 1, n2 : {}])
+        \\====
+    ;
+    var r_vc = check_text(vc_tla, "", .{});
+    defer r_vc.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_vc.status);
+
+    // Two-phase string interning: module identifier `id` precedes string literal "xmlns:xlink".
+    const svg_tla =
+        \\---- MODULE SvgOrder ----
+        \\EXTENDS SequencesExt, TLC
+        \\A == "xmlns:xlink" :> "http://x" @@ "id" :> "n1"
+        \\id == 0
+        \\ASSUME SetToSeq(DOMAIN A) = <<"id", "xmlns:xlink">>
+        \\====
+    ;
+    var r_svg = check_text(svg_tla, "", .{});
+    defer r_svg.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_svg.status);
+}
+
+test "pipeline: issue #1 temporal recursion overflow, init stack overflow, liveness init error" {
+    const loop_tla =
+        \\---- MODULE LoopProp ----
+        \\VARIABLE x
+        \\RECURSIVE bad(_)
+        \\bad(u) == IF u THEN [][TRUE]_x ELSE bad(u)
+        \\Spec == x = TRUE /\ [][x' = ~x]_x
+        \\Prop == bad(FALSE)
+        \\====
+    ;
+    var r_loop = check_text(
+        loop_tla,
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        .{},
+    );
+    defer r_loop.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r_loop.status);
+    try testing.expectEqual(@as(u8, 255), r_loop.exit_code());
+
+    const sg_tla =
+        \\---- MODULE StateGuardProp ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\RECURSIVE R(_)
+        \\R(n) == IF x = n THEN <>(x = 1) ELSE R(n + 1)
+        \\Spec == x = 0 /\ [][x' = 1 - x]_x
+        \\Prop == R(0)
+        \\====
+    ;
+    var r_sg = check_text(sg_tla, "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n", .{});
+    defer r_sg.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r_sg.status);
+    try testing.expectEqual(@as(u8, 255), r_sg.exit_code());
+
+    const cyc_tla =
+        \\---- MODULE CycInit ----
+        \\VARIABLE x
+        \\RECURSIVE Init
+        \\Init == Init /\ x = 0
+        \\Next == UNCHANGED x
+        \\====
+    ;
+    var r_cyc = check_text(cyc_tla, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n", .{});
+    defer r_cyc.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r_cyc.status);
+    try testing.expectEqual(@as(u8, 75), r_cyc.exit_code());
+    try testing.expectEqual(@as(u64, 0), r_cyc.generated);
+
+    const cyc_vars_tla =
+        \\---- MODULE CycVars ----
+        \\VARIABLE x
+        \\vars == <<x>>
+        \\ReDefVars == <<vars, x>>
+        \\Init == x = 0
+        \\Next == UNCHANGED x
+        \\Spec == Init /\ [][Next]_vars
+        \\====
+    ;
+    var r_cv = check_text(
+        cyc_vars_tla,
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\nCHECK_DEADLOCK FALSE\n",
+        .{},
+    );
+    defer r_cv.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r_cv.status);
+    try testing.expectEqual(@as(u8, 255), r_cv.exit_code());
+
+    const il_tla =
+        \\---- MODULE InitLiveErr ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == (x = 0 /\ x' = 1) \/ UNCHANGED x
+        \\Spec == Init /\ [][Next]_x
+        \\Inv == x = 0
+        \\Prop == <>~ENABLED (x' > x)
+        \\====
+    ;
+    var r_il = check_text(
+        il_tla,
+        "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        .{},
+    );
+    defer r_il.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.config_error, r_il.status);
+    try testing.expectEqual(@as(u8, 151), r_il.exit_code());
+    try testing.expectEqual(@as(u64, 1), r_il.generated);
+    try testing.expectEqual(@as(u64, 1), r_il.distinct);
+}
+
+test "pipeline: issue #1 lazy fcn OOB format, frozen LET cache, const interval fcn, sim Assert" {
+    const oob_tla =
+        \\---- MODULE LazyOob ----
+        \\EXTENDS Integers, Sequences, TLCExt
+        \\ASSUME LET f == [n \in (-10..0 \cup 0..10) |-> n]
+        \\       IN AssertError("In applying the function\n" \o
+        \\         "( -10 :> -10 @@\n  -9 :> -9 @@\n  -8 :> -8 @@\n  -7 :> -7 @@\n" \o
+        \\         "  -6 :> -6 @@\n  -5 :> -5 @@\n  -4 :> -4 @@\n  -3 :> -3 @@\n" \o
+        \\         "  -2 :> -2 @@\n  -1 :> -1 @@\n  0 :> 0 @@\n  1 :> 1 @@\n" \o
+        \\         "  2 :> 2 @@\n  3 :> 3 @@\n  4 :> 4 @@\n  5 :> 5 @@\n" \o
+        \\         "  6 :> 6 @@\n  7 :> 7 @@\n  8 :> 8 @@\n  9 :> 9 @@\n" \o
+        \\         "  10 :> 10 ),\nthe first argument is:\n-11\nwhich is not in its domain.\n",
+        \\         f[-11])
+        \\====
+    ;
+    var r_oob = check_text(oob_tla, "", .{});
+    defer r_oob.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_oob.status);
+
+    // Pure frozen LET caches across states; impure frozen LET (TLCGet) must NOT cache stale values.
+    const cache_tla =
+        \\---- MODULE FrozenLetCache ----
+        \\EXTENDS Integers, TLC
+        \\VARIABLES x, y
+        \\LazyDefs == [i \in 1..8 |-> [t \in (1..2) \X {0} |-> 0]]
+        \\Init == x = 1 /\ y = 1 /\ TLCSet(1, 11)
+        \\Next == IF x < 8 THEN x' = x + 1 /\ y' = -1 /\ TLCSet(1, x' + 10)
+        \\        ELSE UNCHANGED <<x, y>>
+        \\Spec == Init /\ [][Next]_<<x, y>>
+        \\PureProp == \A P \in {LET K == {9 - i : i \in 1..8} IN {n \in Nat : \E e \in K : e = n}} :
+        \\              [](y < 0 => x \in P)
+        \\ImpureProp == \A P \in {LET C == TLCGet(1) IN {n \in Nat : n = C}} :
+        \\                [](y < 0 => (x + 10) \in P)
+        \\ExceptProp == [](y < 0 => LET F == LazyDefs[x]
+        \\                          IN [F EXCEPT ![<<1, 0>>] = 1][<<1, 0>>] = 1 /\ F = F)
+        \\====
+    ;
+    var r_cache = check_text(
+        cache_tla,
+        "SPECIFICATION Spec\nPROPERTY PureProp\nPROPERTY ImpureProp\n" ++
+            "PROPERTY ExceptProp\nCHECK_DEADLOCK FALSE\n",
+        .{},
+    );
+    defer r_cache.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_cache.status);
+    try testing.expectEqual(@as(u64, 8), r_cache.distinct);
+
+    // Simulate Assert(FALSE, ...) exits 255 (matching TLC SimulationWorker EC.GENERAL).
+    const sim_tla =
+        \\---- MODULE SimAssert ----
+        \\EXTENDS TLC
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == Assert(FALSE, "boom") /\ x' = 1
+        \\====
+    ;
+    var r_sim = check_text(sim_tla, "INIT Init\nNEXT Next\n", .{ .simulate = true, .sim_num = 2 });
+    defer r_sim.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r_sim.status);
+    try testing.expectEqual(@as(u8, 255), r_sim.exit_code());
+
+    // Postcondition failure with liveness preserves state counts.
+    const post_tla =
+        \\---- MODULE PostLiveCounts ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = 1 - x
+        \\Spec == Init /\ [][Next]_x /\ WF_x(Next)
+        \\Live == []<>(x = 1)
+        \\Post == FALSE
+        \\====
+    ;
+    var r_post = check_text(
+        post_tla,
+        "SPECIFICATION Spec\nPROPERTY Live\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        .{},
+    );
+    defer r_post.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.assumption, r_post.status);
+    try testing.expectEqual(@as(u64, 2), r_post.distinct);
+    try testing.expectEqual(@as(u64, 3), r_post.generated);
 }

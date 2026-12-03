@@ -102,6 +102,7 @@ pub const CheckOptions = struct {
     recover_dir: ?[]const u8 = null,
     checkpoint_mins: u32 = 0,
     checkpoint_levels: u32 = 0,
+    fp_index: u8 = 0,
 };
 
 pub const OutdegreeStats = struct {

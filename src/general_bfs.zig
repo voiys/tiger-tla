@@ -3257,6 +3257,7 @@ const Checker = struct {
     possible_hits: std.ArrayList(u64) = .empty,
     hooks: ?TemporalHooks = null,
     next_live_check: u64 = 16384,
+    next_live_gen: u64 = 262144,
     vm: general_ir.VmExec = .{},
     worker_pool: ?*GeneralWorkerPool = null,
     parallel_disabled: bool = false,
@@ -5423,8 +5424,15 @@ const Checker = struct {
         assert(self.metadata_valid());
         const h = self.hooks orelse return null;
         const cb = h.periodic_live_fn orelse return null;
-        if (self.count() < self.next_live_check) return null;
-        self.next_live_check = @max(self.next_live_check * 4, @as(u64, self.count()) * 2);
+        const hit_distinct = self.count() >= self.next_live_check;
+        const hit_gen = self.count() >= 1024 and self.generated >= self.next_live_gen;
+        if (!hit_distinct and !hit_gen) return null;
+        if (hit_distinct) {
+            self.next_live_check = @max(self.next_live_check * 4, @as(u64, self.count()) * 2);
+        }
+        if (hit_gen) {
+            self.next_live_gen = @max(self.next_live_gen * 4, self.generated * 2);
+        }
         var graph = types.CsrGraph.init_empty();
         defer graph.deinit(self.gpa);
         try self.build_graph(&graph);
@@ -5668,13 +5676,15 @@ const Checker = struct {
     fn initial(self: *Checker) BfsError!?Failure {
         assert(self.metadata_valid());
         self.rows.clearRetainingCapacity();
-        self.env.eval_init(&self.rows) catch |err| return try self.spec_eval_failure(
-            err,
-            "",
-            no_parent,
-            null,
-            -1,
-        );
+        self.env.eval_init(&self.rows) catch |err| {
+            var f = try self.spec_eval_failure(err, "", no_parent, null, -1);
+            if (f.status == .runtime_error and
+                std.mem.startsWith(u8, self.env.error_text(), "Stack overflow"))
+            {
+                f.eval_code = types.eval_code_spec;
+            }
+            return f;
+        };
         const n = self.n;
         assert(self.rows.items.len % @max(n, 1) == 0);
         const total = if (n == 0) 0 else self.rows.items.len / n;
@@ -5787,10 +5797,17 @@ const Checker = struct {
     ) BfsError!Failure {
         assert(extra_row.len == self.n);
         switch (hit) {
-            .eval_error => |msg| return .{
-                .status = .runtime_error,
-                .message = msg,
-                .eval_code = types.eval_code_spec,
+            .eval_error => |msg| {
+                const is_undef = std.mem.indexOf(
+                    u8,
+                    msg,
+                    "is either undefined or not an operator.",
+                ) != null;
+                return .{
+                    .status = if (is_undef) .config_error else .runtime_error,
+                    .message = msg,
+                    .eval_code = if (is_undef) 0 else types.eval_code_spec,
+                };
             },
             .violated => |v| {
                 defer self.gpa.free(v.states);

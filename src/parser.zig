@@ -92,7 +92,9 @@ pub fn parse_module_imports(
         const token = parser.peek(0);
         diagnostic.* = .{ .line = token.line, .column = token.col };
     }
-    return parser.module();
+    const root = try parser.module();
+    try parser.intern_pending_strings();
+    return root;
 }
 
 pub const StoreCheckpoint = struct {
@@ -432,6 +434,11 @@ const Frame = union(enum) {
     instance: Instance,
 };
 
+const PendingStr = struct {
+    node: NodeId,
+    token: u32,
+};
+
 const Parser = struct {
     gpa: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -443,6 +450,7 @@ const Parser = struct {
     pos: u32 = 0,
     module_name: ast.StrId = none,
     frames: std.ArrayList(Frame) = .empty,
+    pending_strs: std.ArrayList(PendingStr) = .empty,
     result: Result = undefined,
 
     fn push(self: *Parser, frame: Frame) !void {
@@ -643,12 +651,26 @@ const Parser = struct {
         }
     }
 
+    /// Interns string literals after all identifiers in the module (matching SANY's pass-2
+    /// `StringNode` interning order so record field order matches Java TLC).
+    fn intern_pending_strings(self: *Parser) !void {
+        assert(!self.pool.read_only);
+        assert(self.pending_strs.items.len <= self.tokens.len);
+        for (self.pending_strs.items) |ps| {
+            assert(ps.node < self.store.nodes.items.len);
+            assert(ps.token < self.tokens.len);
+            self.pos = ps.token;
+            const sid = try lexer.decode_string(self.gpa, self.pool, self.tokens[ps.token]);
+            self.store.nodes.items[ps.node] = .{ .str_lit = sid };
+        }
+    }
+
     fn literal(self: *Parser, start: u32, token: lexer.Token) !?NodeId {
         assert(self.pos == start + 1);
         assert(self.tokens[start].kind == token.kind);
         const value: ast.Expr = switch (token.kind) {
             .integer => .{ .int_lit = try lexer.signed_integer(token, false) },
-            .string => .{ .str_lit = try lexer.decode_string(self.gpa, self.pool, token) },
+            .string => .{ .str_lit = none },
             else => if (token.is("TRUE") or token.is("FALSE"))
                 .{ .bool_lit = token.is("TRUE") }
             else if (token.is("@"))
@@ -656,7 +678,11 @@ const Parser = struct {
             else
                 return null,
         };
-        return try self.node(start, value);
+        const id = try self.node(start, value);
+        if (token.kind == .string) {
+            try self.pending_strs.append(self.scratch, .{ .node = id, .token = start });
+        }
+        return id;
     }
 
     fn identifier(self: *Parser, start: u32, text: []const u8) !NodeId {
