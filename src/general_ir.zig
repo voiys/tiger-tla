@@ -4639,7 +4639,7 @@ pub const VmExec = struct {
     loops: [max_vm_loops]LoopFrame = undefined,
     builds: [max_vm_loops]BuildFrame = undefined,
     cps: [max_vm_cps]ChoicePoint = undefined,
-    nxt_buf: [max_mask_vars]ValueId = undefined,
+    nxt_buf: [max_mask_vars]ValueId = .{none} ** max_mask_vars,
     trail: [max_mask_vars]u8 = undefined,
     except_pos: [64]u32 = undefined,
     build_buf: std.ArrayList(ValueId) = .empty,
@@ -4676,7 +4676,7 @@ pub const VmExec = struct {
         nxt: ?[]const ValueId,
     ) error{OutOfMemory}!EvalBoolResult {
         assert(entry < model.code.len);
-        assert(env.pool.consistent());
+        assert(cur.len <= max_mask_vars);
         const rc: RunCtx = .{
             .model = model,
             .pool = &env.pool,
@@ -4702,7 +4702,7 @@ pub const VmExec = struct {
         nxt: ?[]const ValueId,
     ) error{OutOfMemory}!EvalValResult {
         assert(entry < model.code.len);
-        assert(env.pool.consistent());
+        assert(cur.len <= max_mask_vars);
         const rc: RunCtx = .{
             .model = model,
             .pool = &env.pool,
@@ -4734,7 +4734,7 @@ pub const VmExec = struct {
         assert(n_vars <= max_mask_vars and cur.len == n_vars);
         const rows_base = rows.items.len;
         const acts_base = acts.items.len;
-        @memset(self.nxt_buf[0..n_vars], none);
+        assert(n_vars == 0 or self.nxt_buf[0] == none);
         const rc: RunCtx = .{
             .model = model,
             .pool = &env.pool,
@@ -4770,7 +4770,7 @@ pub const VmExec = struct {
     ) error{OutOfMemory}!EvalBoolResult {
         assert(entry < model.code.len);
         assert(n_vars <= max_mask_vars and cur.len == n_vars);
-        @memset(self.nxt_buf[0..n_vars], none);
+        assert(n_vars == 0 or self.nxt_buf[0] == none);
         const rc: RunCtx = .{
             .model = model,
             .pool = &env.pool,
@@ -4799,8 +4799,9 @@ pub const VmExec = struct {
         assert(ca.index_var < cur.len);
         const base = cur[ca.index_var];
         const err_len = pool.err_msg.items.len;
-        defer pool.err_msg.shrinkRetainingCapacity(err_len);
+        defer value.truncate_list(&pool.err_msg, err_len);
         const actual = if (ca.index_key == none) base else blk: {
+            if (pool.fcn_apply_fast(base, ca.index_key)) |v| break :blk v;
             if (!pool.is_fcn_like(base)) return false;
             const pos = pool.fcn_find(base, ca.index_key) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -4809,6 +4810,7 @@ pub const VmExec = struct {
             const p = pos orelse return false;
             break :blk pool.fcn_val_at(base, p);
         };
+        if (actual == ca.index_val) return false;
         const eq = pool.value_eq(actual, ca.index_val) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return false,
@@ -4819,18 +4821,24 @@ pub const VmExec = struct {
     fn run(self: *VmExec, rc: RunCtx, entry: u32) error{OutOfMemory}!RunOutcome {
         assert(entry < rc.model.code.len);
         assert(rc.model.code.len == rc.model.spans.len);
+        assert(rc.pool.empty_set != none);
         self.err_node = invalid;
-        defer {
-            value.truncate_list(&self.build_buf, 0);
-            value.truncate_list(&self.build_keys, 0);
-        }
+        const code = rc.model.code;
         var st: VmState = .{ .base = entry, .pc = entry };
+        defer {
+            while (st.n_assigned > 0) {
+                st.n_assigned -= 1;
+                self.nxt_buf[self.trail[st.n_assigned]] = none;
+            }
+            if (self.build_buf.items.len != 0) value.truncate_list(&self.build_buf, 0);
+            if (self.build_keys.items.len != 0) value.truncate_list(&self.build_keys, 0);
+        }
         var steps: u64 = 0;
         while (steps < max_vm_steps) : (steps += 1) {
-            const inst = rc.model.code[st.pc];
-            const span = rc.model.spans[st.pc];
-            st.pc += 1;
-            if (try self.step_inst(rc, inst, span, &st)) |out| return out;
+            const cur_pc = st.pc;
+            const inst = code[cur_pc];
+            st.pc = cur_pc + 1;
+            if (try self.step_inst(rc, inst, cur_pc, &st)) |out| return out;
         }
         return .fallback;
     }
@@ -4839,12 +4847,25 @@ pub const VmExec = struct {
         self: *VmExec,
         rc: RunCtx,
         inst: Inst,
-        span: NodeId,
+        cur_pc: usize,
         st: *VmState,
     ) error{OutOfMemory}!?RunOutcome {
-        assert(span != invalid);
         assert(st.sp <= max_vm_stack);
-        switch (inst.op) {
+        assert(rc.pool.empty_set != none);
+        return switch (inst.op) {
+            inline else => |op| self.step_op(op, rc, inst, cur_pc, st),
+        };
+    }
+
+    inline fn step_op(
+        self: *VmExec,
+        comptime op: Op,
+        rc: RunCtx,
+        inst: Inst,
+        cur_pc: usize,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        switch (op) {
             .load_const,
             .load_def_cache,
             .load_cur_var,
@@ -4856,7 +4877,7 @@ pub const VmExec = struct {
             .pop,
             .dup,
             => {
-                if (!self.exec_stack_op(rc, inst, st)) return .fallback;
+                if (!self.exec_stack_op(op, rc, inst, st)) return .fallback;
             },
             .jmp => st.pc = st.base + inst.a,
             .jmp_false,
@@ -4867,17 +4888,17 @@ pub const VmExec = struct {
             .not_op,
             .to_bool,
             => {
-                if (!self.exec_bool_op(inst, rc.pool, st.base, &st.pc, &st.sp)) {
-                    self.err_node = span;
+                if (!self.exec_bool_op(op, inst, rc.pool, st.base, &st.pc, &st.sp)) {
+                    self.err_node = rc.model.spans[cur_pc];
                     return .eval_failed;
                 }
             },
             .check_set => if (!rc.pool.is_set(self.stack[st.sp - 1])) {
-                self.err_node = span;
+                self.err_node = rc.model.spans[cur_pc];
                 return .eval_failed;
             },
             .case_fail => {
-                self.err_node = span;
+                self.err_node = rc.model.spans[cur_pc];
                 return .eval_failed;
             },
             .guard_check,
@@ -4887,20 +4908,20 @@ pub const VmExec = struct {
             .choice_disj,
             .choice_iter_init,
             .emit_action,
-            => return self.exec_action_op(rc, inst, span, st),
+            => return self.exec_action_op(op, rc, inst, cur_pc, st),
             .ret_val => return .{ .val = self.stack[st.sp - 1] },
             .ret_bool => {
                 const v = self.stack[st.sp - 1];
                 if (rc.pool.tag(v) != .bool_v) {
-                    self.err_node = span;
+                    self.err_node = rc.model.spans[cur_pc];
                     return .eval_failed;
                 }
                 return .{ .bool_v = rc.pool.bool_of(v) };
             },
             .fallback_ast => return .fallback,
             else => {
-                const vs = try self.exec_val_op(rc, inst, st);
-                if (vs != .ok) return self.fail_outcome(vs, span);
+                const vs = try self.exec_val_op(op, rc, inst, st);
+                if (vs != .ok) return self.fail_outcome(vs, rc.model.spans[cur_pc]);
             },
         }
         return null;
@@ -4946,11 +4967,15 @@ pub const VmExec = struct {
         return .ok;
     }
 
-    fn exec_stack_op(self: *VmExec, rc: RunCtx, inst: Inst, st: *VmState) bool {
-        assert(st.sp <= max_vm_stack);
-        assert(rc.model.code.len == rc.model.spans.len);
+    inline fn exec_stack_op(
+        self: *VmExec,
+        comptime op: Op,
+        rc: RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) bool {
         const sp = &st.sp;
-        switch (inst.op) {
+        switch (op) {
             .load_const => {
                 if (sp.* >= max_vm_stack) return false;
                 self.stack[sp.*] = rc.model.consts[inst.a];
@@ -5006,7 +5031,7 @@ pub const VmExec = struct {
         return true;
     }
 
-    fn backtrack(
+    noinline fn backtrack(
         self: *VmExec,
         rc: RunCtx,
         span: NodeId,
@@ -5065,43 +5090,42 @@ pub const VmExec = struct {
         return null;
     }
 
-    fn exec_action_op(
+    inline fn exec_action_op(
         self: *VmExec,
+        comptime op: Op,
         rc: RunCtx,
         inst: Inst,
-        span: NodeId,
+        cur_pc: usize,
         st: *VmState,
     ) error{OutOfMemory}!?RunOutcome {
-        assert(span != invalid);
-        assert(st.sp <= max_vm_stack);
-        switch (inst.op) {
+        switch (op) {
             .guard_check => {
                 st.sp -= 1;
                 const v = self.stack[st.sp];
                 if (rc.pool.tag(v) != .bool_v) {
-                    self.err_node = span;
+                    self.err_node = rc.model.spans[cur_pc];
                     return .eval_failed;
                 }
-                if (!rc.pool.bool_of(v)) return self.backtrack(rc, span, st);
+                if (!rc.pool.bool_of(v)) return self.backtrack(rc, rc.model.spans[cur_pc], st);
             },
             .assign_nxt => {
                 st.sp -= 1;
                 const val = self.stack[st.sp];
                 const res = try self.exec_assign_nxt(rc.pool, inst.a, val, &st.n_assigned);
                 if (res == .eval_failed) {
-                    self.err_node = span;
+                    self.err_node = rc.model.spans[cur_pc];
                     return .eval_failed;
                 }
-                if (res == .action_done) return self.backtrack(rc, span, st);
+                if (res == .action_done) return self.backtrack(rc, rc.model.spans[cur_pc], st);
             },
             .unchanged_var => {
                 const cur_v = rc.cur[inst.a];
                 const res = try self.exec_assign_nxt(rc.pool, inst.a, cur_v, &st.n_assigned);
                 if (res == .eval_failed) {
-                    self.err_node = span;
+                    self.err_node = rc.model.spans[cur_pc];
                     return .eval_failed;
                 }
-                if (res == .action_done) return self.backtrack(rc, span, st);
+                if (res == .action_done) return self.backtrack(rc, rc.model.spans[cur_pc], st);
             },
             .choice_disj => {
                 if (st.cp >= max_vm_cps) return .fallback;
@@ -5116,15 +5140,17 @@ pub const VmExec = struct {
                 };
                 st.cp += 1;
             },
-            .choice_iter_init => return self.exec_choice_iter_init(rc, inst, span, st),
-            .assign_nxt_in => return self.exec_assign_nxt_in(rc, inst, span, st),
-            .emit_action => return self.exec_emit_action(rc, span, st),
+            .choice_iter_init => {
+                return self.exec_choice_iter_init(rc, inst, rc.model.spans[cur_pc], st);
+            },
+            .assign_nxt_in => return self.exec_assign_nxt_in(rc, inst, rc.model.spans[cur_pc], st),
+            .emit_action => return self.exec_emit_action(rc, rc.model.spans[cur_pc], st),
             else => unreachable,
         }
         return null;
     }
 
-    fn exec_emit_action(
+    noinline fn exec_emit_action(
         self: *VmExec,
         rc: RunCtx,
         span: NodeId,
@@ -5156,7 +5182,7 @@ pub const VmExec = struct {
         return self.backtrack(rc, span, st);
     }
 
-    fn exec_choice_iter_init(
+    noinline fn exec_choice_iter_init(
         self: *VmExec,
         rc: RunCtx,
         inst: Inst,
@@ -5227,7 +5253,7 @@ pub const VmExec = struct {
         return null;
     }
 
-    fn exec_assign_nxt_in(
+    noinline fn exec_assign_nxt_in(
         self: *VmExec,
         rc: RunCtx,
         inst: Inst,
@@ -5340,8 +5366,9 @@ pub const VmExec = struct {
 
     const StepStatus = enum(u8) { ok, fallback, eval_failed };
 
-    fn exec_bool_op(
+    inline fn exec_bool_op(
         self: *VmExec,
+        comptime op: Op,
         inst: Inst,
         pool: *ValuePool,
         base: usize,
@@ -5349,11 +5376,10 @@ pub const VmExec = struct {
         sp: *usize,
     ) bool {
         assert(sp.* > 0);
-        assert(sp.* <= max_vm_stack);
         const v = self.stack[sp.* - 1];
         if (pool.tag(v) != .bool_v) return false;
         const b = pool.bool_of(v);
-        switch (inst.op) {
+        switch (op) {
             .not_op => self.stack[sp.* - 1] = pool.mk_bool(!b),
             .to_bool => {},
             .jmp_false => {
@@ -5387,7 +5413,7 @@ pub const VmExec = struct {
         return true;
     }
 
-    fn exec_assign_nxt(
+    inline fn exec_assign_nxt(
         self: *VmExec,
         pool: *ValuePool,
         var_idx: u16,
@@ -5403,36 +5429,24 @@ pub const VmExec = struct {
             n_assigned.* += 1;
             return .{ .val = val };
         }
+        if (prev == val) return .{ .val = val };
+        return self.exec_assign_nxt_eq(pool, prev, val);
+    }
+
+    noinline fn exec_assign_nxt_eq(
+        self: *VmExec,
+        pool: *ValuePool,
+        prev: ValueId,
+        val: ValueId,
+    ) error{OutOfMemory}!RunOutcome {
+        _ = self;
+        assert(prev != none and val != none);
+        assert(prev != val);
         const eq = pool.value_eq(prev, val) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return .eval_failed,
         };
         return if (eq) .{ .val = val } else .action_done;
-    }
-
-    fn exec_loop_or_build(
-        self: *VmExec,
-        inst: Inst,
-        pool: *ValuePool,
-        st: *VmState,
-    ) error{OutOfMemory}!StepStatus {
-        assert(st.sp <= max_vm_stack);
-        assert(st.lp <= max_vm_loops);
-        return switch (inst.op) {
-            .quant_init => self.exec_quant_init(inst, pool, st),
-            .quant_next => self.exec_quant_next(inst, pool, st),
-            .choose_init => self.exec_choose_init(inst, pool, st),
-            .choose_next => self.exec_choose_next(inst, pool, st),
-            .iter_push => self.exec_iter_push(inst, pool, st),
-            .iter_next => self.exec_iter_next(inst, pool, st),
-            .build_begin,
-            .build_push_filter,
-            .build_push_val,
-            .build_push_kv,
-            .build_end,
-            => self.exec_build_op(inst, pool, st),
-            else => unreachable,
-        };
     }
 
     fn start_loop(
@@ -5495,13 +5509,17 @@ pub const VmExec = struct {
         lf: *LoopFrame,
     ) error{OutOfMemory}!enum(u8) { more, done, eval_failed } {
         assert(lf.slot < max_vm_locals);
-        assert(pool.consistent());
+        assert(pool.empty_set != none);
         if (lf.is_intv) {
             if (lf.cur_i < lf.hi_i) {
                 lf.cur_i += 1;
                 const v = pool.mk_int(lf.cur_i) catch |err| {
                     return if (try map_err(err) == .eval_failed) .eval_failed else .eval_failed;
                 };
+                if (lf.arity == 0) {
+                    self.locals[lf.slot] = v;
+                    return .more;
+                }
                 return if (self.bind_loop_val(pool, lf.slot, lf.arity, v) == .ok)
                     .more
                 else
@@ -5512,6 +5530,10 @@ pub const VmExec = struct {
         lf.idx += 1;
         if (lf.idx < lf.len) {
             const v = pool.elem_at(lf.set_c, lf.idx);
+            if (lf.arity == 0) {
+                self.locals[lf.slot] = v;
+                return .more;
+            }
             return if (self.bind_loop_val(pool, lf.slot, lf.arity, v) == .ok)
                 .more
             else
@@ -5520,7 +5542,7 @@ pub const VmExec = struct {
         return .done;
     }
 
-    fn exec_quant_init(
+    noinline fn exec_quant_init(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
@@ -5580,7 +5602,7 @@ pub const VmExec = struct {
         };
     }
 
-    fn exec_choose_init(
+    noinline fn exec_choose_init(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
@@ -5597,7 +5619,7 @@ pub const VmExec = struct {
         };
     }
 
-    fn exec_choose_next(
+    noinline fn exec_choose_next(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
@@ -5628,7 +5650,7 @@ pub const VmExec = struct {
         };
     }
 
-    fn exec_iter_push(
+    noinline fn exec_iter_push(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
@@ -5671,7 +5693,7 @@ pub const VmExec = struct {
         };
     }
 
-    fn exec_build_op(
+    noinline fn exec_build_op(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
@@ -5726,24 +5748,73 @@ pub const VmExec = struct {
         return .ok;
     }
 
-    fn exec_val_op(
+    inline fn exec_val_op(
         self: *VmExec,
+        comptime op: Op,
         rc: RunCtx,
         inst: Inst,
         st: *VmState,
     ) error{OutOfMemory}!StepStatus {
         const pool = rc.pool;
         const sp = &st.sp;
-        assert(sp.* <= max_vm_stack);
-        assert(st.ep <= self.except_pos.len);
-        switch (inst.op) {
+        switch (op) {
             .eq, .ne => {
                 const b = self.stack[sp.* - 1];
                 const a = self.stack[sp.* - 2];
-                const eq = pool.value_eq(a, b) catch |err| return map_err(err);
+                const eq = if (a == b) true else blk: {
+                    const ea = pool.get(a);
+                    const eb = pool.get(b);
+                    if (ea.tag == eb.tag) {
+                        if (ea.tag == .int_v or ea.tag == .bool_v) break :blk ea.i == eb.i;
+                        if (ea.tag == .str_v or (ea.tag == .model_v and ea.b == eb.b)) {
+                            break :blk ea.a == eb.a;
+                        }
+                    }
+                    break :blk pool.value_eq(a, b) catch |err| return map_err(err);
+                };
                 sp.* -= 1;
-                self.stack[sp.* - 1] = pool.mk_bool(if (inst.op == .eq) eq else !eq);
+                self.stack[sp.* - 1] = pool.mk_bool(if (op == .eq) eq else !eq);
             },
+            .lt, .le, .gt, .ge, .add, .sub, .dot_dot => {
+                return self.exec_arith_fast(op, pool, sp);
+            },
+            .in_set, .not_in_set => return self.exec_membership(op == .in_set, pool, sp),
+            .fcn_apply => {
+                if (inst.a == 1) {
+                    const f = self.stack[sp.* - 2];
+                    const arg = self.stack[sp.* - 1];
+                    if (pool.fcn_apply_fast(f, arg)) |r| {
+                        sp.* -= 1;
+                        self.stack[sp.* - 1] = r;
+                        return .ok;
+                    }
+                }
+                return self.exec_fcn_apply_slow(inst.a, pool, sp);
+            },
+            .field_access => {
+                const rec = self.stack[sp.* - 1];
+                if (pool.record_field_fast(rec, rc.model.field_names[inst.a])) |v| {
+                    self.stack[sp.* - 1] = v;
+                    return .ok;
+                }
+                return self.exec_field_access_slow(rc.model, inst.a, pool, sp);
+            },
+            .call_builtin => return self.exec_builtin_fast(rc, inst, sp),
+            else => return self.exec_val_other(op, rc, inst, st),
+        }
+        return .ok;
+    }
+
+    inline fn exec_val_other(
+        self: *VmExec,
+        comptime op: Op,
+        rc: RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        const pool = rc.pool;
+        const sp = &st.sp;
+        switch (op) {
             .eqv => {
                 const b = self.stack[sp.* - 1];
                 const a = self.stack[sp.* - 2];
@@ -5751,50 +5822,105 @@ pub const VmExec = struct {
                 sp.* -= 1;
                 self.stack[sp.* - 1] = pool.mk_bool(pool.bool_of(a) == pool.bool_of(b));
             },
-            .lt, .le, .gt, .ge, .add, .sub, .mul, .div_floor, .mod_op, .pow_op, .dot_dot => {
-                return self.exec_arith_op(inst.op, pool, sp);
-            },
+            .mul, .div_floor, .mod_op, .pow_op => return self.exec_arith_slow(op, pool, sp),
             .neg => {
                 self.stack[sp.* - 1] = stdlib.negate(pool, self.stack[sp.* - 1]) catch |err| {
                     return map_err(err);
                 };
             },
-            .in_set, .not_in_set => return self.exec_membership(inst.op == .in_set, pool, sp),
-            .subseteq => {
-                const b = self.stack[sp.* - 1];
-                const a = self.stack[sp.* - 2];
-                if (pool.tag(b) == .filter_set or pool.tag(a) == .filter_set) return .fallback;
-                const r = stdlib.subseteq(pool, a, b) catch |err| return map_err(err);
-                sp.* -= 1;
-                self.stack[sp.* - 1] = r;
-            },
+            .subseteq => return self.exec_subseteq(pool, sp),
             .set_cup, .set_cap, .set_diff, .seq_cat, .fcn_single, .fcn_combine, .fcn_set => {
-                return self.exec_binary_stdlib(inst.op, pool, sp);
+                return self.exec_binary_stdlib(op, pool, sp);
             },
-            .powerset, .big_union, .domain => return self.exec_unary_val(inst.op, pool, sp),
-            .call_builtin => {
-                const argc = inst.b;
-                const args = self.stack[sp.* - argc .. sp.*];
-                const r = stdlib.call(rc.ctx, @enumFromInt(inst.a), args) catch |err| {
-                    return map_err(err);
-                };
-                sp.* -= argc;
-                self.stack[sp.*] = r;
-                sp.* += 1;
+            .powerset, .big_union, .domain => return self.exec_unary_val(op, pool, sp),
+            .except_step => return self.exec_except_step(inst, pool, st),
+            .except_unwind => return self.exec_except_unwind(inst, pool, st),
+            .mk_tuple, .mk_set, .mk_record, .mk_rec_set, .cross => {
+                return self.exec_ctor_op(rc.model, inst, pool, sp);
             },
-            else => return self.exec_compound_op(rc.model, inst, pool, st),
+            .quant_init => return self.exec_quant_init(inst, pool, st),
+            .quant_next => return self.exec_quant_next(inst, pool, st),
+            .choose_init => return self.exec_choose_init(inst, pool, st),
+            .choose_next => return self.exec_choose_next(inst, pool, st),
+            .iter_push => return self.exec_iter_push(inst, pool, st),
+            .iter_next => return self.exec_iter_next(inst, pool, st),
+            .build_begin,
+            .build_push_filter,
+            .build_push_val,
+            .build_push_kv,
+            .build_end,
+            => return self.exec_build_op(inst, pool, st),
+            else => unreachable,
         }
         return .ok;
     }
 
-    fn exec_arith_op(
+    noinline fn exec_subseteq(
+        self: *VmExec,
+        pool: *ValuePool,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        assert(sp.* >= 2);
+        assert(pool.empty_set != none);
+        const b = self.stack[sp.* - 1];
+        const a = self.stack[sp.* - 2];
+        if (pool.tag(b) == .filter_set or pool.tag(a) == .filter_set) return .fallback;
+        const r = stdlib.subseteq(pool, a, b) catch |err| return map_err(err);
+        sp.* -= 1;
+        self.stack[sp.* - 1] = r;
+        return .ok;
+    }
+
+    inline fn exec_arith_fast(
+        self: *VmExec,
+        comptime op: Op,
+        pool: *ValuePool,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        assert(sp.* >= 2);
+        assert(pool.empty_set != none);
+        const b = self.stack[sp.* - 1];
+        const a = self.stack[sp.* - 2];
+        const ea = pool.get(a);
+        const eb = pool.get(b);
+        if (ea.tag == .int_v and eb.tag == .int_v) {
+            const r: ValueId = switch (op) {
+                .lt => pool.mk_bool(ea.i < eb.i),
+                .le => pool.mk_bool(ea.i <= eb.i),
+                .gt => pool.mk_bool(ea.i > eb.i),
+                .ge => pool.mk_bool(ea.i >= eb.i),
+                .add => blk: {
+                    const sum = ea.i + eb.i;
+                    if (sum < value.tlc_int_min or sum > value.tlc_int_max) {
+                        return self.exec_arith_slow(op, pool, sp);
+                    }
+                    break :blk pool.mk_int(sum) catch |err| return map_err(err);
+                },
+                .sub => blk: {
+                    const diff = ea.i - eb.i;
+                    if (diff < value.tlc_int_min or diff > value.tlc_int_max) {
+                        return self.exec_arith_slow(op, pool, sp);
+                    }
+                    break :blk pool.mk_int(diff) catch |err| return map_err(err);
+                },
+                .dot_dot => pool.mk_interval(ea.i, eb.i) catch |err| return map_err(err),
+                else => unreachable,
+            };
+            sp.* -= 1;
+            self.stack[sp.* - 1] = r;
+            return .ok;
+        }
+        return self.exec_arith_slow(op, pool, sp);
+    }
+
+    noinline fn exec_arith_slow(
         self: *VmExec,
         op: Op,
         pool: *ValuePool,
         sp: *usize,
     ) error{OutOfMemory}!StepStatus {
         assert(sp.* >= 2);
-        assert(pool.consistent());
+        assert(pool.empty_set != none);
         const b = self.stack[sp.* - 1];
         const a = self.stack[sp.* - 2];
         const fn_id: stdlib.Fn = switch (op) {
@@ -5817,14 +5943,92 @@ pub const VmExec = struct {
         return .ok;
     }
 
-    fn exec_membership(
+    inline fn exec_builtin_fast(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        const argc = inst.b;
+        assert(sp.* >= argc);
+        assert(rc.pool.empty_set != none);
+        const pool = rc.pool;
+        const fn_id: stdlib.Fn = @enumFromInt(inst.a);
+        const base = sp.* - argc;
+        switch (fn_id) {
+            .len => {
+                const s = self.stack[base];
+                if (pool.tag(s) == .tuple) {
+                    self.stack[base] = pool.mk_int(pool.fcn_len(s)) catch |err| return map_err(err);
+                    sp.* = base + 1;
+                    return .ok;
+                }
+            },
+            .head => {
+                const s = self.stack[base];
+                if (pool.tag(s) == .tuple and pool.fcn_len(s) > 0) {
+                    self.stack[base] = pool.kid(s, 0);
+                    sp.* = base + 1;
+                    return .ok;
+                }
+            },
+            .tail => {
+                const s = self.stack[base];
+                if (pool.tag(s) == .tuple and pool.fcn_len(s) > 0) {
+                    self.stack[base] = pool.mk_tuple_tail(s) catch |err| return map_err(err);
+                    sp.* = base + 1;
+                    return .ok;
+                }
+            },
+            .append => {
+                const s = self.stack[base];
+                if (pool.tag(s) == .tuple) {
+                    const x = self.stack[base + 1];
+                    self.stack[base] = pool.mk_tuple_append(s, x) catch |err| return map_err(err);
+                    sp.* = base + 1;
+                    return .ok;
+                }
+            },
+            .cardinality => {
+                const s = self.stack[base];
+                if (pool.is_sorted_set(s)) {
+                    self.stack[base] = pool.mk_int(
+                        pool.elem_count(s),
+                    ) catch |err| return map_err(err);
+                    sp.* = base + 1;
+                    return .ok;
+                }
+            },
+            else => {},
+        }
+        return self.exec_builtin_slow(rc, inst, sp);
+    }
+
+    noinline fn exec_builtin_slow(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        const argc = inst.b;
+        assert(sp.* >= argc);
+        assert(rc.pool.empty_set != none);
+        const args = self.stack[sp.* - argc .. sp.*];
+        const r = stdlib.call(rc.ctx, @enumFromInt(inst.a), args) catch |err| return map_err(err);
+        sp.* -= argc;
+        self.stack[sp.*] = r;
+        sp.* += 1;
+        return .ok;
+    }
+
+    inline fn exec_membership(
         self: *VmExec,
         want_in: bool,
         pool: *ValuePool,
         sp: *usize,
     ) error{OutOfMemory}!StepStatus {
         assert(sp.* >= 2);
-        assert(pool.consistent());
+        assert(pool.empty_set != none);
         const s = self.stack[sp.* - 1];
         const x = self.stack[sp.* - 2];
         if (pool.tag(s) == .lazy_fcn) return .fallback;
@@ -5833,6 +6037,19 @@ pub const VmExec = struct {
             self.stack[sp.* - 1] = pool.mk_bool(yes == want_in);
             return .ok;
         }
+        return self.exec_membership_slow(want_in, pool, s, x, sp);
+    }
+
+    noinline fn exec_membership_slow(
+        self: *VmExec,
+        want_in: bool,
+        pool: *ValuePool,
+        s: ValueId,
+        x: ValueId,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        assert(sp.* >= 2);
+        assert(s != none and x != none);
         const base = pool.mem_begin(s, x) catch |err| return map_err(err);
         const step = pool.mem_step(base, null) catch |err| return map_err(err);
         switch (step) {
@@ -5848,14 +6065,14 @@ pub const VmExec = struct {
         }
     }
 
-    fn exec_binary_stdlib(
+    noinline fn exec_binary_stdlib(
         self: *VmExec,
         op: Op,
         pool: *ValuePool,
         sp: *usize,
     ) error{OutOfMemory}!StepStatus {
         assert(sp.* >= 2);
-        assert(pool.consistent());
+        assert(pool.empty_set != none);
         const b = self.stack[sp.* - 1];
         const a = self.stack[sp.* - 2];
         const r = switch (op) {
@@ -5876,14 +6093,14 @@ pub const VmExec = struct {
         return .ok;
     }
 
-    fn exec_unary_val(
+    noinline fn exec_unary_val(
         self: *VmExec,
         op: Op,
         pool: *ValuePool,
         sp: *usize,
     ) error{OutOfMemory}!StepStatus {
         assert(sp.* >= 1);
-        assert(pool.consistent());
+        assert(pool.empty_set != none);
         const v = self.stack[sp.* - 1];
         const r = switch (op) {
             .powerset => blk: {
@@ -5901,45 +6118,43 @@ pub const VmExec = struct {
         return .ok;
     }
 
-    fn exec_compound_op(
+    noinline fn exec_fcn_apply_slow(
         self: *VmExec,
-        model: *const CompiledModel,
-        inst: Inst,
+        argc: u16,
         pool: *ValuePool,
-        st: *VmState,
+        sp: *usize,
     ) error{OutOfMemory}!StepStatus {
-        assert(st.sp <= max_vm_stack);
-        assert(st.ep <= self.except_pos.len);
-        const sp = &st.sp;
-        switch (inst.op) {
-            .fcn_apply => {
-                const argc = inst.a;
-                const f = self.stack[sp.* - argc - 1];
-                if (pool.tag(f) == .lazy_fcn) return .fallback;
-                const arg = if (argc == 1)
-                    self.stack[sp.* - 1]
-                else
-                    pool.mk_tuple(self.stack[sp.* - argc .. sp.*]) catch |err| return map_err(err);
-                const r = pool.fcn_apply(f, arg) catch |err| return map_err(err);
-                sp.* -= argc;
-                self.stack[sp.* - 1] = r;
-            },
-            .field_access => {
-                const rec = self.stack[sp.* - 1];
-                if (pool.tag(rec) == .lazy_fcn) return .fallback;
-                const key = pool.mk_str(model.field_names[inst.a]) catch |err| return map_err(err);
-                self.stack[sp.* - 1] = pool.fcn_apply(rec, key) catch |err| return map_err(err);
-            },
-            .except_step, .except_unwind => return self.exec_except_op(inst, pool, st),
-            .mk_tuple, .mk_set, .mk_record, .mk_rec_set, .cross => {
-                return self.exec_ctor_op(model, inst, pool, sp);
-            },
-            else => return self.exec_loop_or_build(inst, pool, st),
-        }
+        assert(sp.* > argc);
+        assert(pool.empty_set != none);
+        const f = self.stack[sp.* - argc - 1];
+        if (pool.tag(f) == .lazy_fcn) return .fallback;
+        const arg = if (argc == 1)
+            self.stack[sp.* - 1]
+        else
+            pool.mk_tuple(self.stack[sp.* - argc .. sp.*]) catch |err| return map_err(err);
+        const r = pool.fcn_apply(f, arg) catch |err| return map_err(err);
+        sp.* -= argc;
+        self.stack[sp.* - 1] = r;
         return .ok;
     }
 
-    fn exec_except_op(
+    noinline fn exec_field_access_slow(
+        self: *VmExec,
+        model: *const CompiledModel,
+        field_idx: u16,
+        pool: *ValuePool,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        assert(sp.* >= 1);
+        assert(field_idx < model.field_names.len);
+        const rec = self.stack[sp.* - 1];
+        if (pool.tag(rec) == .lazy_fcn) return .fallback;
+        const key = pool.mk_str(model.field_names[field_idx]) catch |err| return map_err(err);
+        self.stack[sp.* - 1] = pool.fcn_apply(rec, key) catch |err| return map_err(err);
+        return .ok;
+    }
+
+    fn exec_except_step(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
@@ -5947,33 +6162,41 @@ pub const VmExec = struct {
     ) error{OutOfMemory}!StepStatus {
         assert(st.sp >= 2);
         assert(st.ep <= self.except_pos.len);
-        if (inst.op == .except_step) {
-            const key = self.stack[st.sp - 1];
-            const base = self.stack[st.sp - 2];
-            if (pool.tag(base) == .lazy_fcn) return .fallback;
-            if (!pool.is_fcn_like(base)) return .eval_failed;
-            if (st.ep >= self.except_pos.len) return .fallback;
-            const pos = (pool.fcn_find(base, key) catch |err| return map_err(err)) orelse {
-                st.sp -= 1 + inst.c;
-                st.ep -= inst.c;
-                st.pc = st.base + inst.b;
-                return .ok;
-            };
-            const child = pool.fcn_val_at(base, pos);
-            self.except_pos[st.ep] = pos;
-            st.ep += 1;
-            st.sp -= 1;
-            if (inst.flags != 0) {
-                self.locals[inst.a] = child;
-            } else {
-                if (st.sp >= max_vm_stack) return .fallback;
-                self.stack[st.sp] = child;
-                st.sp += 1;
-            }
+        const key = self.stack[st.sp - 1];
+        const base = self.stack[st.sp - 2];
+        if (pool.tag(base) == .lazy_fcn) return .fallback;
+        if (!pool.is_fcn_like(base)) return .eval_failed;
+        if (st.ep >= self.except_pos.len) return .fallback;
+        const pos = pool.fcn_find_fast(base, key) orelse
+            (pool.fcn_find(base, key) catch |err| return map_err(err)) orelse {
+            st.sp -= 1 + inst.c;
+            st.ep -= inst.c;
+            st.pc = st.base + inst.b;
             return .ok;
+        };
+        const child = pool.fcn_val_at(base, pos);
+        self.except_pos[st.ep] = pos;
+        st.ep += 1;
+        st.sp -= 1;
+        if (inst.flags != 0) {
+            self.locals[inst.a] = child;
+        } else {
+            if (st.sp >= max_vm_stack) return .fallback;
+            self.stack[st.sp] = child;
+            st.sp += 1;
         }
+        return .ok;
+    }
+
+    fn exec_except_unwind(
+        self: *VmExec,
+        inst: Inst,
+        pool: *ValuePool,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
         const path_len = inst.a;
         assert(st.sp >= 1 + path_len and st.ep >= path_len);
+        assert(st.ep <= self.except_pos.len);
         st.sp -= 1;
         var v = self.stack[st.sp];
         var k: u16 = 0;
@@ -5989,7 +6212,7 @@ pub const VmExec = struct {
         return .ok;
     }
 
-    fn exec_ctor_op(
+    noinline fn exec_ctor_op(
         self: *VmExec,
         model: *const CompiledModel,
         inst: Inst,
@@ -5997,7 +6220,7 @@ pub const VmExec = struct {
         sp: *usize,
     ) error{OutOfMemory}!StepStatus {
         assert(sp.* >= inst.a);
-        assert(pool.consistent());
+        assert(pool.empty_set != none);
         const n = inst.a;
         const slice = self.stack[sp.* - n .. sp.*];
         if (inst.op == .cross) {
