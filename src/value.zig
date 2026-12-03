@@ -954,6 +954,7 @@ pub const ValuePool = struct {
     set_scratch: std.ArrayList(ValueId),
     /// Non-null only on parallel worker clones; points read-only to the master permanent arena.
     shared_perm: ?*const Arena = null,
+    shared_perm_pool: ?*const ValuePool = null,
     /// Optional read-only current-level frontier arena shared by parallel workers.
     shared_curr: ?*const Arena = null,
     /// Number of entries in `shared_curr` (0 when no shared frontier arena is bound).
@@ -1128,6 +1129,7 @@ pub const ValuePool = struct {
             .kid_buf = .empty,
             .set_scratch = .empty,
             .shared_perm = &master.arenas[0],
+            .shared_perm_pool = master,
             .small_ints_ro = master.small_ints.items,
         };
         errdefer target.deinit_worker();
@@ -1175,6 +1177,7 @@ pub const ValuePool = struct {
         assert(self.shared_perm != null);
         assert(master.shared_perm == null);
         self.shared_perm = &master.arenas[0];
+        self.shared_perm_pool = master;
         self.shared_curr = curr;
         self.curr_entries = if (curr) |c| @intCast(c.entries.items.len) else 0;
         self.need_serial = false;
@@ -1733,7 +1736,7 @@ pub const ValuePool = struct {
         return self.mk_tuple_flags(where, items, 0);
     }
 
-    fn mk_tuple_flags(
+    pub fn mk_tuple_flags(
         self: *ValuePool,
         where: Where,
         items: []const ValueId,
@@ -1820,6 +1823,25 @@ pub const ValuePool = struct {
         truncate_list(&self.kid_buf, 0);
         assert(self.get(id).tag == e.tag);
         return id;
+    }
+
+    /// Lock-free lookup of a 2-field permanent record in the master hash-cons table.
+    pub fn find_perm_record2(
+        self: *const ValuePool,
+        f0: StrId,
+        f1: StrId,
+        v0: ValueId,
+        v1: ValueId,
+    ) ?ValueId {
+        assert(f0 != f1 and v0 != none and v1 != none);
+        assert(!is_scratch(v0) and !is_scratch(v1));
+        const p = self.shared_perm_pool orelse self;
+        if (p.buckets.items.len == 0) return null;
+        if (!p.get(v0).deep or !p.get(v1).deep) return null;
+        const kids: [4]u32 = if (f0 < f1) .{ f0, f1, v0, v1 } else .{ f1, f0, v1, v0 };
+        const e: Entry = .{ .tag = .record, .n = 2, .deep = true, .prep = true };
+        const h = p.struct_hash(e, &kids);
+        return p.intern_find(h, e, &kids);
     }
 
     /// A record from fields in any order (names must be distinct).
@@ -5279,8 +5301,8 @@ pub const ValuePool = struct {
     const K2: u64 = 0xD6E8_FEB8_6659_FD93;
     const K3: u64 = 0x517C_C1B7_2722_0A95;
     const K4: u64 = 0xA076_1D64_78BD_642F;
-    const hash_seed: u64 = 0x243F_6A88_85A3_08D3;
-    const hash_seed2: u64 = 0x1319_8A2E_0370_7344;
+    pub const hash_seed: u64 = 0x243F_6A88_85A3_08D3;
+    pub const hash_seed2: u64 = 0x1319_8A2E_0370_7344;
 
     pub fn mix_add(h: u64, x: u64) u64 {
         comptime {
@@ -5344,7 +5366,7 @@ pub const ValuePool = struct {
         return .{ .lo = lo, .hi = hi };
     }
 
-    inline fn str_hash(self: *ValuePool, s: StrId) Error!Fp128 {
+    pub inline fn str_hash(self: *ValuePool, s: StrId) Error!Fp128 {
         assert(s != intern.invalid_id);
         assert(s < self.strings.count());
         if (s < self.str_hashes.items.len) {

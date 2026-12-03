@@ -1,0 +1,1943 @@
+//! Tier-2 static shape inference, sub-slot flattening, leaf interning, and packed-ID state rows.
+//! Infers fixed variable shapes (scalars, fixed-domain functions, records, fixed tuples) after
+//! Init, flattens them into compact `LeafId` (`u16`) rows, computes exact bit-for-bit `ValuePool`
+//! 128-bit fingerprints directly over the flat row, and triggers sound fallback on shape changes.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const intern = @import("intern.zig");
+const value = @import("value.zig");
+
+const StrId = intern.StrId;
+const ValueId = value.ValueId;
+const ValuePool = value.ValuePool;
+const Fp128 = value.Fp128;
+const none = value.none;
+
+pub const LeafId = u16;
+pub const leaf_none: LeafId = 0xFFFF;
+pub const local_leaf_bit: LeafId = 0x8000;
+pub const max_global_leaves: u32 = 32767;
+pub const max_local_leaves: u32 = 16384;
+pub const max_flat_slots: u16 = 256;
+pub const max_shape_nodes: u16 = 256;
+pub const max_shape_depth: u8 = 3;
+pub const max_dom_len: u16 = 64;
+pub const max_rec_fields: u16 = 32;
+pub const max_vars: u16 = 64;
+
+pub const PackError = error{
+    OutOfMemory,
+    ShapeMismatch,
+    LeafTableFull,
+    EvalFailed,
+};
+
+pub const DomainKind = enum(u8) {
+    int_range,
+    perm_keys,
+    rec_fields,
+    tuple_idx,
+};
+
+pub const ShapeKind = enum(u8) {
+    leaf,
+    fixed_tuple,
+    fixed_record,
+    fixed_fcn,
+};
+
+pub const ShapeNode = struct {
+    kind: ShapeKind = .leaf,
+    dom_kind: DomainKind = .int_range,
+    /// For fixed_tuple/fixed_fcn: all children share the single `child_node`.
+    uniform: bool = true,
+    from_fcn: bool = false,
+    len: u16 = 1,
+    /// Offset relative to parent node (for variable root: absolute slot offset in row).
+    slot_offset: u16 = 0,
+    slot_count: u16 = 1,
+    child_node: u16 = 0,
+    key_start: u16 = 0,
+    fp_start: u16 = 0,
+    int_lo: i64 = 0,
+};
+
+pub const ChildStep = struct {
+    child_node: u16,
+    rel_slot: u16,
+};
+
+/// Immutable variable shape layout inferred from initial state(s).
+pub const PackedSchema = struct {
+    active: bool = false,
+    n_vars: u16 = 0,
+    total_slots: u16 = 0,
+    var_roots: [max_vars]u16 = .{0} ** max_vars,
+    var_slot_start: [max_vars]u16 = .{0} ** max_vars,
+    var_slot_count: [max_vars]u16 = .{0} ** max_vars,
+    slot_var_idx: [max_flat_slots]u8 = .{0} ** max_flat_slots,
+    nodes: []ShapeNode = &.{},
+    dom_keys: []ValueId = &.{},
+    dom_fps: []Fp128 = &.{},
+    field_names: []StrId = &.{},
+
+    pub const empty: PackedSchema = .{};
+
+    pub fn deinit(self: *PackedSchema, gpa: std.mem.Allocator) void {
+        assert(self.n_vars <= max_vars);
+        assert(self.total_slots <= max_flat_slots);
+        if (self.nodes.len > 0) gpa.free(self.nodes);
+        if (self.dom_keys.len > 0) gpa.free(self.dom_keys);
+        if (self.dom_fps.len > 0) gpa.free(self.dom_fps);
+        if (self.field_names.len > 0) gpa.free(self.field_names);
+        self.* = .empty;
+    }
+
+    pub inline fn child_at(self: *const PackedSchema, node_idx: u16, dom_idx: u16) ChildStep {
+        assert(node_idx < self.nodes.len);
+        const nd = self.nodes[node_idx];
+        assert(dom_idx < nd.len);
+        if (nd.uniform) {
+            const c = self.nodes[nd.child_node];
+            return .{ .child_node = nd.child_node, .rel_slot = dom_idx * c.slot_count };
+        }
+        const ci: u16 = nd.child_node + dom_idx;
+        return .{ .child_node = ci, .rel_slot = self.nodes[ci].slot_offset };
+    }
+
+    /// Maps a key `ValueId` to domain index `0..nd.len-1`, or `null` if out-of-domain.
+    pub inline fn lookup_key(
+        self: *const PackedSchema,
+        node_idx: u16,
+        pool: *const ValuePool,
+        key_vid: ValueId,
+    ) ?u16 {
+        assert(node_idx < self.nodes.len);
+        assert(key_vid != none);
+        const nd = self.nodes[node_idx];
+        switch (nd.dom_kind) {
+            .int_range, .tuple_idx => {
+                const e = pool.get(key_vid);
+                if (e.tag != .int_v) return null;
+                const diff = e.i - nd.int_lo;
+                if (diff < 0 or diff >= nd.len) return null;
+                return @intCast(diff);
+            },
+            .rec_fields => {
+                const e = pool.get(key_vid);
+                if (e.tag != .str_v) return null;
+                return self.lookup_field(node_idx, e.a);
+            },
+            .perm_keys => {
+                const keys = self.dom_keys[nd.key_start..][0..nd.len];
+                if (!ValuePool.is_scratch(key_vid)) {
+                    for (keys, 0..) |kv, idx| {
+                        if (kv == key_vid) return @intCast(idx);
+                    }
+                }
+                return lookup_key_scalar_slow(keys, pool, key_vid);
+            },
+        }
+    }
+
+    /// Resolves `(var_idx, key1, key2)` to a flat leaf slot index, or `null` if non-leaf/OOB.
+    pub fn resolve_leaf_slot(
+        self: *const PackedSchema,
+        pool: *const ValuePool,
+        var_idx: u16,
+        key1: ValueId,
+        key2: ValueId,
+    ) ?u16 {
+        assert(self.active);
+        assert(var_idx < self.n_vars);
+        var ni = self.var_roots[var_idx];
+        var slot = self.var_slot_start[var_idx];
+        if (key1 != none) {
+            if (self.nodes[ni].kind == .leaf) return null;
+            const d1 = self.lookup_key(ni, pool, key1) orelse return null;
+            const st1 = self.child_at(ni, d1);
+            ni = st1.child_node;
+            slot += st1.rel_slot;
+            if (key2 != none) {
+                if (self.nodes[ni].kind == .leaf) return null;
+                const d2 = self.lookup_key(ni, pool, key2) orelse return null;
+                const st2 = self.child_at(ni, d2);
+                ni = st2.child_node;
+                slot += st2.rel_slot;
+            }
+        }
+        return if (self.nodes[ni].kind == .leaf) slot else null;
+    }
+
+    /// Resolves `(var_idx, opt_key1, field_str)` to a flat leaf slot, or `null` if non-leaf/OOB.
+    pub fn resolve_field_leaf_slot(
+        self: *const PackedSchema,
+        pool: *const ValuePool,
+        var_idx: u16,
+        key1: ValueId,
+        field: intern.StrId,
+    ) ?u16 {
+        assert(self.active);
+        assert(var_idx < self.n_vars);
+        var ni = self.var_roots[var_idx];
+        var slot = self.var_slot_start[var_idx];
+        if (key1 != none) {
+            if (self.nodes[ni].kind == .leaf) return null;
+            const d1 = self.lookup_key(ni, pool, key1) orelse return null;
+            const st1 = self.child_at(ni, d1);
+            ni = st1.child_node;
+            slot += st1.rel_slot;
+        }
+        if (self.nodes[ni].kind != .fixed_record) return null;
+        const df = self.lookup_field(ni, field) orelse return null;
+        const stf = self.child_at(ni, df);
+        ni = stf.child_node;
+        slot += stf.rel_slot;
+        return if (self.nodes[ni].kind == .leaf) slot else null;
+    }
+
+    /// Returns the domain key `ValueId` for element `elem_idx` of a container node.
+    pub fn slot_key_val(
+        self: *const PackedSchema,
+        pool: *ValuePool,
+        node_idx: u16,
+        elem_idx: u16,
+    ) value.Error!ValueId {
+        assert(node_idx < self.nodes.len);
+        const nd = self.nodes[node_idx];
+        assert(elem_idx < nd.len);
+        return switch (nd.kind) {
+            .fixed_tuple => pool.mk_int(@as(i64, elem_idx) + 1),
+            .fixed_record => pool.mk_str(self.field_names[nd.key_start + elem_idx]),
+            .fixed_fcn => switch (nd.dom_kind) {
+                .int_range => pool.mk_int(nd.int_lo + @as(i64, elem_idx)),
+                .perm_keys => self.dom_keys[nd.key_start + elem_idx],
+                else => unreachable,
+            },
+            .leaf => unreachable,
+        };
+    }
+
+    pub inline fn lookup_field(
+        self: *const PackedSchema,
+        node_idx: u16,
+        field: StrId,
+    ) ?u16 {
+        assert(node_idx < self.nodes.len);
+        assert(field != intern.invalid_id);
+        const nd = self.nodes[node_idx];
+        if (nd.kind != .fixed_record) return null;
+        const names = self.field_names[nd.key_start..][0..nd.len];
+        for (names, 0..) |nm, idx| {
+            if (nm == field) return @intCast(idx);
+        }
+        return null;
+    }
+
+    fn lookup_key_scalar_slow(
+        keys: []const ValueId,
+        pool: *const ValuePool,
+        key_vid: ValueId,
+    ) ?u16 {
+        assert(keys.len <= max_dom_len);
+        assert(key_vid != none);
+        const ek = pool.get(key_vid);
+        for (keys, 0..) |kv, idx| {
+            if (kv == key_vid) return @intCast(idx);
+            const ev = pool.get(kv);
+            if (ev.tag != ek.tag) continue;
+            switch (ev.tag) {
+                .int_v, .bool_v => if (ev.i == ek.i) return @intCast(idx),
+                .str_v => if (ev.a == ek.a) return @intCast(idx),
+                .model_v => if (ev.a == ek.a and ev.b == ek.b) return @intCast(idx),
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// Infers a sound static schema from all initial state rows (row-major `n_vars` stride).
+    pub fn infer_from_inits(
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        init_rows: []const ValueId,
+        n_vars: u32,
+    ) value.Error!PackedSchema {
+        assert(pool.empty_set != none);
+        assert(n_vars == 0 or init_rows.len % n_vars == 0);
+        if (n_vars == 0 or n_vars > max_vars or init_rows.len == 0) return .empty;
+        const n_inits = init_rows.len / n_vars;
+        var b: SchemaBuilder = .{ .gpa = gpa, .pool = pool };
+        defer b.deinit();
+        var schema: PackedSchema = .{ .n_vars = @intCast(n_vars) };
+        var has_compound = false;
+        var v: u16 = 0;
+        while (v < schema.n_vars) : (v += 1) {
+            const root_idx = try b.infer_and_verify_var(
+                init_rows,
+                n_inits,
+                n_vars,
+                v,
+                schema.total_slots,
+            );
+            const nd = b.nodes.items[root_idx];
+            if (nd.kind != .leaf) has_compound = true;
+            schema.var_roots[v] = root_idx;
+            schema.var_slot_start[v] = schema.total_slots;
+            schema.var_slot_count[v] = nd.slot_count;
+            @memset(schema.slot_var_idx[schema.total_slots..][0..nd.slot_count], @intCast(v));
+            schema.total_slots += nd.slot_count;
+        }
+        if (!has_compound and schema.total_slots > 32) return .empty;
+        schema.nodes = try b.nodes.toOwnedSlice(gpa);
+        errdefer gpa.free(schema.nodes);
+        schema.dom_keys = try b.dom_keys.toOwnedSlice(gpa);
+        errdefer gpa.free(schema.dom_keys);
+        schema.dom_fps = try b.dom_fps.toOwnedSlice(gpa);
+        errdefer gpa.free(schema.dom_fps);
+        schema.field_names = try b.field_names.toOwnedSlice(gpa);
+        schema.active = true;
+        return schema;
+    }
+};
+
+const SchemaBuilder = struct {
+    gpa: std.mem.Allocator,
+    pool: *ValuePool,
+    nodes: std.ArrayList(ShapeNode) = .empty,
+    dom_keys: std.ArrayList(ValueId) = .empty,
+    dom_fps: std.ArrayList(Fp128) = .empty,
+    field_names: std.ArrayList(StrId) = .empty,
+
+    fn deinit(self: *SchemaBuilder) void {
+        assert(self.nodes.items.len <= max_shape_nodes);
+        assert(self.dom_keys.items.len <= 2048);
+        self.nodes.deinit(self.gpa);
+        self.dom_keys.deinit(self.gpa);
+        self.dom_fps.deinit(self.gpa);
+        self.field_names.deinit(self.gpa);
+    }
+
+    fn rollback(self: *SchemaBuilder, nn: usize, nk: usize, nf: usize, ns: usize) void {
+        assert(nn <= self.nodes.items.len and nk <= self.dom_keys.items.len);
+        assert(nf <= self.dom_fps.items.len and ns <= self.field_names.items.len);
+        self.nodes.shrinkRetainingCapacity(nn);
+        self.dom_keys.shrinkRetainingCapacity(nk);
+        self.dom_fps.shrinkRetainingCapacity(nf);
+        self.field_names.shrinkRetainingCapacity(ns);
+    }
+
+    fn infer_and_verify_var(
+        self: *SchemaBuilder,
+        init_rows: []const ValueId,
+        n_inits: usize,
+        n_vars: u32,
+        v: u16,
+        slot_start: u16,
+    ) value.Error!u16 {
+        assert(n_inits > 0 and v < n_vars);
+        assert(slot_start < max_flat_slots);
+        const sn = self.nodes.items.len;
+        const sk = self.dom_keys.items.len;
+        const sf = self.dom_fps.items.len;
+        const ss = self.field_names.items.len;
+        const root_idx = try self.infer_var_tree(init_rows[v], slot_start, max_flat_slots);
+        if (self.nodes.items[root_idx].kind != .leaf) {
+            var k: usize = 1;
+            while (k < n_inits) : (k += 1) {
+                if (!self.matches_node(root_idx, init_rows[k * n_vars + v])) {
+                    self.rollback(sn, sk, sf, ss);
+                    return self.add_leaf(slot_start);
+                }
+            }
+        }
+        return root_idx;
+    }
+
+    fn add_leaf(self: *SchemaBuilder, slot_off: u16) error{OutOfMemory}!u16 {
+        assert(self.nodes.items.len < max_shape_nodes);
+        assert(slot_off < max_flat_slots);
+        const idx: u16 = @intCast(self.nodes.items.len);
+        try self.nodes.append(self.gpa, .{
+            .kind = .leaf,
+            .slot_offset = slot_off,
+            .slot_count = 1,
+        });
+        return idx;
+    }
+
+    fn can_flatten_val(self: *const SchemaBuilder, v: ValueId, depth: u8) bool {
+        assert(v != none);
+        assert(depth <= max_shape_depth);
+        if (depth >= max_shape_depth) return false;
+        const e = self.pool.get(v);
+        if (!e.deep or !e.fin) return false;
+        return switch (e.tag) {
+            .tuple => e.n > 0 and e.n <= max_dom_len,
+            .record => e.n > 0 and e.n <= max_rec_fields,
+            .fcn => e.n > 0 and e.n <= max_dom_len and self.all_scalar_dom(v, e.n),
+            else => false,
+        };
+    }
+
+    fn all_scalar_dom(self: *const SchemaBuilder, f: ValueId, n: u32) bool {
+        assert(f != none);
+        assert(n > 0 and n <= max_dom_len);
+        const dom = self.pool.kids_slice(f)[0..n];
+        for (dom) |k| {
+            const ek = self.pool.get(k);
+            switch (ek.tag) {
+                .int_v, .bool_v, .str_v, .model_v => {},
+                else => return false,
+            }
+        }
+        return true;
+    }
+
+    fn infer_var_tree(
+        self: *SchemaBuilder,
+        root_val: ValueId,
+        slot_start: u16,
+        slot_cap: u16,
+    ) value.Error!u16 {
+        assert(root_val != none);
+        assert(slot_start < slot_cap);
+        const save_n = self.nodes.items.len;
+        const save_k = self.dom_keys.items.len;
+        const save_f = self.dom_fps.items.len;
+        const save_s = self.field_names.items.len;
+        const budget = slot_cap - slot_start;
+        if (self.nodes.items.len + 16 >= max_shape_nodes or
+            !self.can_flatten_val(root_val, 0))
+        {
+            return self.add_leaf(slot_start);
+        }
+        if (try self.build_node_iter(root_val, slot_start, budget)) |idx| return idx;
+        self.rollback(save_n, save_k, save_f, save_s);
+        return self.add_leaf(slot_start);
+    }
+
+    const BuildFrame = struct {
+        node_idx: u16,
+        val: ValueId,
+        depth: u8,
+        rel_off: u16,
+        child_budget: u16,
+        next_child: u16,
+    };
+
+    fn build_node_iter(
+        self: *SchemaBuilder,
+        root_val: ValueId,
+        slot_start: u16,
+        budget: u16,
+    ) value.Error!?u16 {
+        assert(root_val != none);
+        assert(budget > 0);
+        const root_idx = (try self.init_node_head(root_val, slot_start, 0, budget)) orelse {
+            return null;
+        };
+        var stack: [max_shape_depth + 2]BuildFrame = undefined;
+        var sp: usize = 1;
+        stack[0] = .{
+            .node_idx = root_idx,
+            .val = root_val,
+            .depth = 0,
+            .rel_off = 0,
+            .child_budget = budget,
+            .next_child = 0,
+        };
+        while (sp > 0) {
+            const fr = &stack[sp - 1];
+            const nd = self.nodes.items[fr.node_idx];
+            if (nd.kind == .leaf) {
+                sp -= 1;
+                continue;
+            }
+            if (nd.uniform) {
+                if (!try self.step_uniform(&stack, &sp)) return null;
+                continue;
+            }
+            if (!try self.step_nonuniform(&stack, &sp)) return null;
+        }
+        return root_idx;
+    }
+
+    fn step_uniform(
+        self: *SchemaBuilder,
+        stack: *[max_shape_depth + 2]BuildFrame,
+        sp: *usize,
+    ) value.Error!bool {
+        assert(sp.* > 0);
+        const fr = &stack[sp.* - 1];
+        const nd = self.nodes.items[fr.node_idx];
+        assert(nd.uniform and nd.len > 0);
+        if (fr.next_child == 0) {
+            fr.next_child = 1;
+            const c_val = self.pool.fcn_val_at(fr.val, 0);
+            const c_budget = fr.child_budget / nd.len;
+            if (c_budget == 0) return false;
+            const c_idx = (try self.init_node_head(
+                c_val,
+                0,
+                fr.depth + 1,
+                c_budget,
+            )) orelse return false;
+            self.nodes.items[fr.node_idx].child_node = c_idx;
+            stack[sp.*] = .{
+                .node_idx = c_idx,
+                .val = c_val,
+                .depth = fr.depth + 1,
+                .rel_off = 0,
+                .child_budget = c_budget,
+                .next_child = 0,
+            };
+            sp.* += 1;
+            return true;
+        }
+        const c_idx = self.nodes.items[fr.node_idx].child_node;
+        const c_cnt = self.nodes.items[c_idx].slot_count;
+        if (!self.all_uniform_match(fr.val, nd.len, c_idx)) return false;
+        const total = @as(u32, nd.len) * @as(u32, c_cnt);
+        if (total > fr.child_budget) return false;
+        self.nodes.items[fr.node_idx].slot_count = @intCast(total);
+        sp.* -= 1;
+        return true;
+    }
+
+    fn step_nonuniform(
+        self: *SchemaBuilder,
+        stack: *[max_shape_depth + 2]BuildFrame,
+        sp: *usize,
+    ) value.Error!bool {
+        assert(sp.* > 0);
+        const fr = &stack[sp.* - 1];
+        const nd = self.nodes.items[fr.node_idx];
+        assert(nd.kind == .fixed_record and !nd.uniform);
+        if (fr.next_child == 0) {
+            if (self.nodes.items.len + nd.len >= max_shape_nodes) return false;
+            const c_base: u16 = @intCast(self.nodes.items.len);
+            self.nodes.items[fr.node_idx].child_node = c_base;
+            var k: u16 = 0;
+            while (k < nd.len) : (k += 1) {
+                try self.nodes.append(self.gpa, .{ .kind = .leaf, .slot_count = 1 });
+            }
+        }
+        const c_base = self.nodes.items[fr.node_idx].child_node;
+        if (fr.next_child > 0) {
+            fr.rel_off += self.nodes.items[c_base + fr.next_child - 1].slot_count;
+            if (fr.rel_off > fr.child_budget) return false;
+        }
+        if (fr.next_child >= nd.len) {
+            self.nodes.items[fr.node_idx].slot_count = fr.rel_off;
+            sp.* -= 1;
+            return true;
+        }
+        const ci = c_base + fr.next_child;
+        const c_val = self.pool.fcn_val_at(fr.val, fr.next_child);
+        const rem_slots = fr.child_budget - fr.rel_off;
+        const rem_fields = nd.len - fr.next_child;
+        if (rem_slots < rem_fields) return false;
+        const c_budget = rem_slots - (rem_fields - 1);
+        fr.next_child += 1;
+        try self.fill_node_in_place(ci, c_val, fr.rel_off, fr.depth + 1, c_budget);
+        if (self.nodes.items[ci].kind != .leaf) {
+            stack[sp.*] = .{
+                .node_idx = ci,
+                .val = c_val,
+                .depth = fr.depth + 1,
+                .rel_off = 0,
+                .child_budget = c_budget,
+                .next_child = 0,
+            };
+            sp.* += 1;
+        }
+        return true;
+    }
+
+    fn init_node_head(
+        self: *SchemaBuilder,
+        v: ValueId,
+        slot_off: u16,
+        depth: u8,
+        budget: u16,
+    ) value.Error!?u16 {
+        assert(v != none);
+        assert(depth <= max_shape_depth);
+        if (self.nodes.items.len >= max_shape_nodes) return null;
+        const idx: u16 = @intCast(self.nodes.items.len);
+        try self.nodes.append(self.gpa, .{ .kind = .leaf, .slot_offset = slot_off });
+        try self.fill_node_in_place(idx, v, slot_off, depth, budget);
+        return idx;
+    }
+
+    fn fill_node_in_place(
+        self: *SchemaBuilder,
+        idx: u16,
+        v: ValueId,
+        slot_off: u16,
+        depth: u8,
+        budget: u16,
+    ) value.Error!void {
+        assert(idx < self.nodes.items.len);
+        assert(v != none);
+        if (!self.can_flatten_val(v, depth) or self.pool.get(v).n > budget) {
+            self.nodes.items[idx] = .{ .kind = .leaf, .slot_offset = slot_off, .slot_count = 1 };
+            return;
+        }
+        const e = self.pool.get(v);
+        switch (e.tag) {
+            .tuple => {
+                self.nodes.items[idx] = .{
+                    .kind = .fixed_tuple,
+                    .dom_kind = .tuple_idx,
+                    .uniform = true,
+                    .from_fcn = e.b != 0,
+                    .len = @intCast(e.n),
+                    .slot_offset = slot_off,
+                    .slot_count = @intCast(e.n),
+                    .int_lo = 1,
+                };
+            },
+            .record => {
+                const ks: u16 = @intCast(self.field_names.items.len);
+                const fs: u16 = @intCast(self.dom_fps.items.len);
+                const names = self.pool.kids_slice(v)[0..e.n];
+                for (names) |nm| {
+                    try self.field_names.append(self.gpa, nm);
+                    try self.dom_fps.append(self.gpa, try self.pool.str_hash(nm));
+                }
+                self.nodes.items[idx] = .{
+                    .kind = .fixed_record,
+                    .dom_kind = .rec_fields,
+                    .uniform = false,
+                    .len = @intCast(e.n),
+                    .slot_offset = slot_off,
+                    .slot_count = @intCast(e.n),
+                    .key_start = ks,
+                    .fp_start = fs,
+                };
+            },
+            .fcn => try self.fill_fcn_node(idx, v, e.n, slot_off),
+            else => unreachable,
+        }
+    }
+
+    fn fill_fcn_node(
+        self: *SchemaBuilder,
+        idx: u16,
+        v: ValueId,
+        n: u32,
+        slot_off: u16,
+    ) value.Error!void {
+        assert(idx < self.nodes.items.len);
+        assert(n > 0 and n <= max_dom_len);
+        const ks: u16 = @intCast(self.dom_keys.items.len);
+        const fs: u16 = @intCast(self.dom_fps.items.len);
+        var is_range = true;
+        var int_lo: i64 = 0;
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            const pdk = try self.pool.promote(self.pool.kid(v, k));
+            const dfp = try self.pool.value_fp(pdk);
+            try self.dom_keys.append(self.gpa, pdk);
+            try self.dom_fps.append(self.gpa, dfp);
+            const ed = self.pool.get(pdk);
+            if (ed.tag != .int_v) {
+                is_range = false;
+            } else if (k == 0) {
+                int_lo = ed.i;
+            } else if (ed.i != int_lo + @as(i64, @intCast(k))) {
+                is_range = false;
+            }
+        }
+        self.nodes.items[idx] = .{
+            .kind = .fixed_fcn,
+            .dom_kind = if (is_range) .int_range else .perm_keys,
+            .uniform = true,
+            .len = @intCast(n),
+            .slot_offset = slot_off,
+            .slot_count = @intCast(n),
+            .key_start = ks,
+            .fp_start = fs,
+            .int_lo = if (is_range) int_lo else 0,
+        };
+    }
+
+    fn all_uniform_match(self: *const SchemaBuilder, parent_v: ValueId, len: u16, c_idx: u16) bool {
+        assert(parent_v != none);
+        assert(c_idx < self.nodes.items.len);
+        var k: u16 = 1;
+        while (k < len) : (k += 1) {
+            if (!self.matches_node(c_idx, self.pool.fcn_val_at(parent_v, k))) return false;
+        }
+        return true;
+    }
+
+    fn matches_node(self: *const SchemaBuilder, root_idx: u16, root_val: ValueId) bool {
+        assert(root_idx < self.nodes.items.len);
+        assert(root_val != none);
+        var stack: [max_shape_depth + 2]struct { ni: u16, val: ValueId, k: u16 } = undefined;
+        var sp: usize = 1;
+        stack[0] = .{ .ni = root_idx, .val = root_val, .k = 0 };
+        while (sp > 0) {
+            const fr = &stack[sp - 1];
+            const nd = self.nodes.items[fr.ni];
+            if (nd.kind == .leaf) {
+                const ev = self.pool.get(fr.val);
+                if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {
+                    return false;
+                }
+                sp -= 1;
+                continue;
+            }
+            if (fr.k == 0 and !self.node_header_matches(nd, fr.val)) return false;
+            if (fr.k >= nd.len) {
+                sp -= 1;
+                continue;
+            }
+            const ci: u16 = if (nd.uniform) nd.child_node else nd.child_node + fr.k;
+            const cv = self.pool.fcn_val_at(fr.val, fr.k);
+            fr.k += 1;
+            stack[sp] = .{ .ni = ci, .val = cv, .k = 0 };
+            sp += 1;
+        }
+        return true;
+    }
+
+    fn node_header_matches(self: *const SchemaBuilder, nd: ShapeNode, v: ValueId) bool {
+        assert(v != none);
+        assert(nd.kind != .leaf);
+        return header_matches_slices(
+            self.pool,
+            nd,
+            v,
+            self.dom_keys.items,
+            self.field_names.items,
+        );
+    }
+};
+
+fn header_matches_slices(
+    pool: *const ValuePool,
+    nd: ShapeNode,
+    v: ValueId,
+    dom_keys: []const ValueId,
+    field_names: []const StrId,
+) bool {
+    assert(v != none);
+    assert(nd.kind != .leaf);
+    const e = pool.get(v);
+    if (!e.deep or !e.fin or e.n != nd.len) return false;
+    switch (nd.kind) {
+        .fixed_tuple => return e.tag == .tuple,
+        .fixed_record => {
+            if (e.tag != .record) return false;
+            const names = field_names[nd.key_start..][0..nd.len];
+            return std.mem.eql(StrId, pool.kids_slice(v)[0..e.n], names);
+        },
+        .fixed_fcn => {
+            if (e.tag != .fcn) return false;
+            const keys = dom_keys[nd.key_start..][0..nd.len];
+            const vdom = pool.kids_slice(v)[0..e.n];
+            for (keys, vdom) |dk, vk| {
+                if (dk == vk) continue;
+                const ed = pool.get(dk);
+                const ev = pool.get(vk);
+                if (ed.tag != ev.tag) return false;
+                switch (ed.tag) {
+                    .int_v, .bool_v => if (ed.i != ev.i) return false,
+                    .str_v => if (ed.a != ev.a) return false,
+                    .model_v => if (ed.a != ev.a or ed.b != ev.b) return false,
+                    else => return false,
+                }
+            }
+            return true;
+        },
+        .leaf => unreachable,
+    }
+}
+
+// ==================================================================== leaf interning
+
+/// Global permanent leaf table owned by `Checker`. Immutable/read-only during parallel worker
+/// expansion; newly discovered leaves are staged in each worker `WorkerLeafBuf` and merged once
+/// per level before commit.
+pub const PackedLeafPool = struct {
+    val_ids: std.ArrayList(ValueId) = .empty,
+    val_fps: std.ArrayList(Fp128) = .empty,
+    perm_to_leaf: std.ArrayList(LeafId) = .empty,
+    fp_buckets: []LeafId = &.{},
+    fp_mask: usize = 0,
+
+    pub const empty: PackedLeafPool = .{};
+
+    pub fn deinit(self: *PackedLeafPool, gpa: std.mem.Allocator) void {
+        assert(self.val_ids.items.len == self.val_fps.items.len);
+        assert(self.fp_buckets.len == 0 or std.math.isPowerOfTwo(self.fp_buckets.len));
+        self.val_ids.deinit(gpa);
+        self.val_fps.deinit(gpa);
+        self.perm_to_leaf.deinit(gpa);
+        if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
+        self.* = .empty;
+    }
+
+    pub inline fn count(self: *const PackedLeafPool) u32 {
+        assert(self.val_ids.items.len == self.val_fps.items.len);
+        assert(self.val_ids.items.len <= max_global_leaves);
+        return @intCast(self.val_ids.items.len);
+    }
+
+    pub inline fn val_of(self: *const PackedLeafPool, lid: LeafId) ValueId {
+        assert((lid & local_leaf_bit) == 0);
+        assert(lid < self.val_ids.items.len);
+        return self.val_ids.items[lid];
+    }
+
+    pub inline fn fp_of(self: *const PackedLeafPool, lid: LeafId) Fp128 {
+        assert((lid & local_leaf_bit) == 0);
+        assert(lid < self.val_fps.items.len);
+        return self.val_fps.items[lid];
+    }
+
+    pub inline fn fast_perm_leaf(self: *const PackedLeafPool, vid: ValueId) ?LeafId {
+        assert(vid != none);
+        assert(self.val_ids.items.len <= max_global_leaves);
+        if (!ValuePool.is_scratch(vid) and vid < self.perm_to_leaf.items.len) {
+            const lid = self.perm_to_leaf.items[vid];
+            if (lid != leaf_none) return lid;
+        }
+        return null;
+    }
+
+    /// Lock-free read-only lookup of a `ValueId` in the frozen global leaf table.
+    pub fn lookup_frozen(
+        self: *const PackedLeafPool,
+        pool: *ValuePool,
+        vid: ValueId,
+    ) value.Error!?LeafId {
+        assert(vid != none);
+        assert(self.val_ids.items.len == self.val_fps.items.len);
+        if (!ValuePool.is_scratch(vid)) {
+            if (vid < self.perm_to_leaf.items.len) {
+                const lid = self.perm_to_leaf.items[vid];
+                if (lid != leaf_none) return lid;
+            }
+        }
+        if (self.fp_buckets.len == 0) return null;
+        const vfp = try pool.value_fp(vid);
+        var slot: usize = @intCast(vfp.lo & self.fp_mask);
+        while (true) {
+            const lid = self.fp_buckets[slot];
+            if (lid == leaf_none) return null;
+            if (self.val_fps.items[lid].eql(vfp)) {
+                if (try pool.value_eq(vid, self.val_ids.items[lid])) return lid;
+            }
+            slot = (slot + 1) & self.fp_mask;
+        }
+    }
+
+    /// Promotes `vid` to master permanent arena (`arenas[0]`) and interns its `LeafId`.
+    pub fn intern_master(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        vid: ValueId,
+    ) PackError!LeafId {
+        assert(vid != none);
+        assert(pool.shared_perm == null);
+        const ev = pool.get(vid);
+        if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {
+            return error.ShapeMismatch;
+        }
+        if (!ValuePool.is_scratch(vid) and vid < self.perm_to_leaf.items.len) {
+            const existing = self.perm_to_leaf.items[vid];
+            if (existing != leaf_none) return existing;
+        }
+        const pvid = try pool.promote(vid);
+        return self.intern_perm(gpa, pool, pvid);
+    }
+
+    /// Interns an already-permanent `ValueId` (in `master.arenas[0]`).
+    pub fn intern_perm(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        pvid: ValueId,
+    ) PackError!LeafId {
+        assert(pvid != none and !ValuePool.is_scratch(pvid));
+        assert(pool.shared_perm == null);
+        if (pvid < self.perm_to_leaf.items.len) {
+            const existing = self.perm_to_leaf.items[pvid];
+            if (existing != leaf_none) return existing;
+        }
+        const vfp = try pool.value_fp(pvid);
+        if (self.fp_buckets.len > 0) {
+            var slot: usize = @intCast(vfp.lo & self.fp_mask);
+            while (true) {
+                const lid = self.fp_buckets[slot];
+                if (lid == leaf_none) break;
+                if (self.val_fps.items[lid].eql(vfp) and
+                    try pool.value_eq(pvid, self.val_ids.items[lid]))
+                {
+                    try self.set_perm_map(gpa, pvid, lid);
+                    return lid;
+                }
+                slot = (slot + 1) & self.fp_mask;
+            }
+        }
+        if (self.val_ids.items.len >= max_global_leaves) return error.LeafTableFull;
+        if (self.fp_buckets.len == 0 or (self.val_ids.items.len + 1) * 2 > self.fp_buckets.len) {
+            try self.grow_fp_buckets(gpa);
+        }
+        const lid: LeafId = @intCast(self.val_ids.items.len);
+        try self.val_ids.ensureUnusedCapacity(gpa, 1);
+        try self.val_fps.ensureUnusedCapacity(gpa, 1);
+        self.val_ids.appendAssumeCapacity(pvid);
+        self.val_fps.appendAssumeCapacity(vfp);
+        self.insert_fp_bucket(vfp, lid);
+        try self.set_perm_map(gpa, pvid, lid);
+        return lid;
+    }
+
+    fn set_perm_map(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        pvid: ValueId,
+        lid: LeafId,
+    ) error{OutOfMemory}!void {
+        assert(!ValuePool.is_scratch(pvid));
+        assert(lid < max_global_leaves);
+        if (pvid >= self.perm_to_leaf.items.len) {
+            const old = self.perm_to_leaf.items.len;
+            const want = @max(@as(usize, pvid) + 1, old * 2 + 256);
+            try self.perm_to_leaf.resize(gpa, want);
+            @memset(self.perm_to_leaf.items[old..], leaf_none);
+        }
+        self.perm_to_leaf.items[pvid] = lid;
+    }
+
+    fn insert_fp_bucket(self: *PackedLeafPool, fp: Fp128, lid: LeafId) void {
+        assert(self.fp_buckets.len > 0 and std.math.isPowerOfTwo(self.fp_buckets.len));
+        assert(lid < max_global_leaves);
+        var slot: usize = @intCast(fp.lo & self.fp_mask);
+        while (self.fp_buckets[slot] != leaf_none) {
+            slot = (slot + 1) & self.fp_mask;
+        }
+        self.fp_buckets[slot] = lid;
+    }
+
+    fn grow_fp_buckets(self: *PackedLeafPool, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        assert(self.val_ids.items.len == self.val_fps.items.len);
+        const cap: usize = if (self.fp_buckets.len == 0) 256 else self.fp_buckets.len * 2;
+        assert(std.math.isPowerOfTwo(cap));
+        const next = try gpa.alloc(LeafId, cap);
+        @memset(next, leaf_none);
+        if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
+        self.fp_buckets = next;
+        self.fp_mask = cap - 1;
+        for (self.val_fps.items, 0..) |fp, idx| {
+            self.insert_fp_bucket(fp, @intCast(idx));
+        }
+    }
+};
+
+/// Per-worker staging buffer for brand-new leaf values discovered during a parallel level.
+/// Leaves already in `PackedLeafPool` resolve lock-free with `lid < local_leaf_bit`; only newly
+/// seen leaf values are appended here and merged into `PackedLeafPool` once per level.
+pub const WorkerLeafBuf = struct {
+    /// Staged ValueIds residing in the worker `kept_arena` (or perm arena), for commit merge.
+    vals: std.ArrayList(ValueId) = .empty,
+    /// Live ValueIds in the worker `pool.arenas[1]` (or perm arena) valid for `cur_epoch`.
+    live_vals: std.ArrayList(ValueId) = .empty,
+    live_epochs: std.ArrayList(u32) = .empty,
+    fps: std.ArrayList(Fp128) = .empty,
+    remap: std.ArrayList(LeafId) = .empty,
+    cur_epoch: u32 = 1,
+
+    pub const empty: WorkerLeafBuf = .{};
+
+    pub fn deinit(self: *WorkerLeafBuf, gpa: std.mem.Allocator) void {
+        assert(self.vals.items.len == self.fps.items.len);
+        assert(self.vals.items.len == self.live_vals.items.len);
+        self.vals.deinit(gpa);
+        self.live_vals.deinit(gpa);
+        self.live_epochs.deinit(gpa);
+        self.fps.deinit(gpa);
+        self.remap.deinit(gpa);
+        self.* = .empty;
+    }
+
+    pub fn reset(self: *WorkerLeafBuf) void {
+        assert(self.vals.items.len == self.fps.items.len);
+        assert(self.vals.items.len == self.live_vals.items.len);
+        self.vals.clearRetainingCapacity();
+        self.live_vals.clearRetainingCapacity();
+        self.live_epochs.clearRetainingCapacity();
+        self.fps.clearRetainingCapacity();
+        self.remap.clearRetainingCapacity();
+        self.cur_epoch = 1;
+    }
+
+    pub fn next_parent(self: *WorkerLeafBuf) void {
+        assert(self.vals.items.len == self.live_epochs.items.len);
+        self.cur_epoch +%= 1;
+        if (self.cur_epoch == 0) {
+            @memset(self.live_epochs.items, 0);
+            self.cur_epoch = 1;
+        }
+        assert(self.cur_epoch != 0);
+    }
+
+    /// Resolves a `LeafId` (global or worker-local) to its `Fp128`.
+    pub inline fn fp_of(
+        leaves: *const PackedLeafPool,
+        wbuf: ?*const WorkerLeafBuf,
+        lid: LeafId,
+    ) Fp128 {
+        assert(lid != leaf_none);
+        if ((lid & local_leaf_bit) == 0) return leaves.fp_of(lid);
+        const wb = wbuf.?;
+        const li: usize = lid & ~local_leaf_bit;
+        assert(li < wb.fps.items.len);
+        return wb.fps.items[li];
+    }
+
+    /// Resolves a `LeafId` (global or worker-local) to its live `ValueId` in `pool`.
+    pub inline fn val_of(
+        leaves: *const PackedLeafPool,
+        wbuf: ?*const WorkerLeafBuf,
+        lid: LeafId,
+    ) ValueId {
+        assert(lid != leaf_none);
+        if ((lid & local_leaf_bit) == 0) return leaves.val_of(lid);
+        const wb = wbuf.?;
+        const li: usize = lid & ~local_leaf_bit;
+        assert(li < wb.live_vals.items.len);
+        assert(wb.live_epochs.items[li] == wb.cur_epoch);
+        return wb.live_vals.items[li];
+    }
+
+    /// Looks up `vid` in `self.vals`; on hit refreshes `live_vals[idx] = vid` for `cur_epoch`.
+    pub fn find_local(
+        self: *WorkerLeafBuf,
+        pool: *ValuePool,
+        staged_arena: *const value.Arena,
+        vid: ValueId,
+        vfp: Fp128,
+    ) value.Error!?LeafId {
+        assert(self.vals.items.len == self.fps.items.len);
+        assert(!vfp.is_zero());
+        for (self.fps.items, 0..) |fp, idx| {
+            if (!fp.eql(vfp)) continue;
+            const sv = self.vals.items[idx];
+            const eq = if (!ValuePool.is_scratch(sv))
+                try pool.value_eq(vid, sv)
+            else
+                try value_eq_kept(pool, staged_arena, vid, sv & ~value.scratch_bit);
+            if (eq) {
+                self.live_vals.items[idx] = vid;
+                self.live_epochs.items[idx] = self.cur_epoch;
+                return local_leaf_bit | @as(LeafId, @intCast(idx));
+            }
+        }
+        return null;
+    }
+
+    pub fn append_local(
+        self: *WorkerLeafBuf,
+        gpa: std.mem.Allocator,
+        staged_vid: ValueId,
+        live_vid: ValueId,
+        vfp: Fp128,
+    ) PackError!LeafId {
+        assert(self.vals.items.len == self.fps.items.len);
+        assert(!vfp.is_zero());
+        if (self.vals.items.len >= max_local_leaves) return error.LeafTableFull;
+        const idx: LeafId = @intCast(self.vals.items.len);
+        try self.vals.ensureUnusedCapacity(gpa, 1);
+        try self.live_vals.ensureUnusedCapacity(gpa, 1);
+        try self.live_epochs.ensureUnusedCapacity(gpa, 1);
+        try self.fps.ensureUnusedCapacity(gpa, 1);
+        self.vals.appendAssumeCapacity(staged_vid);
+        self.live_vals.appendAssumeCapacity(live_vid);
+        self.live_epochs.appendAssumeCapacity(self.cur_epoch);
+        self.fps.appendAssumeCapacity(vfp);
+        return local_leaf_bit | idx;
+    }
+};
+
+/// Structural equality between a live `ValueId` in `pool` and an entry in `kept_arena`.
+fn value_eq_kept(
+    pool: *ValuePool,
+    kept: *const value.Arena,
+    vid: ValueId,
+    kept_slot: u32,
+) value.Error!bool {
+    assert(vid != none);
+    assert(kept_slot < kept.entries.items.len);
+    var stack: [32]struct { a: ValueId, b_slot: u32, is_perm_b: bool } = undefined;
+    var sp: usize = 1;
+    stack[0] = .{ .a = vid, .b_slot = kept_slot, .is_perm_b = false };
+    while (sp > 0) {
+        sp -= 1;
+        const cur = stack[sp];
+        if (cur.is_perm_b) {
+            if (!try pool.value_eq(cur.a, cur.b_slot)) return false;
+            continue;
+        }
+        const ea = pool.get(cur.a);
+        const eb = kept.entries.items[cur.b_slot];
+        if (ea.tag != eb.tag or ea.n != eb.n) return false;
+        switch (ea.tag) {
+            .bool_v, .int_v => if (ea.i != eb.i) return false,
+            .str_v => if (ea.a != eb.a) return false,
+            .model_v => if (ea.a != eb.a or ea.b != eb.b) return false,
+            .tuple, .set_enum, .record, .fcn => {
+                if (ea.tag == .set_enum and (ea.b != 0 or eb.b != 0)) return false;
+                const ak = pool.kids_slice(cur.a);
+                const kcount: usize = if (ea.tag == .record or ea.tag == .fcn)
+                    @as(usize, eb.n) * 2
+                else
+                    eb.n;
+                const bk = kept.ids.items[eb.a..][0..kcount];
+                const first: usize = if (ea.tag == .record) eb.n else 0;
+                if (first > 0 and !std.mem.eql(u32, ak[0..first], bk[0..first])) return false;
+                if (sp + (kcount - first) > stack.len) return false;
+                var k: usize = first;
+                while (k < kcount) : (k += 1) {
+                    const bkid = bk[k];
+                    if (ValuePool.is_scratch(bkid)) {
+                        stack[sp] = .{
+                            .a = ak[k],
+                            .b_slot = bkid & ~value.scratch_bit,
+                            .is_perm_b = false,
+                        };
+                    } else {
+                        stack[sp] = .{ .a = ak[k], .b_slot = bkid, .is_perm_b = true };
+                    }
+                    sp += 1;
+                }
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+// ==================================================================== pack & materialize
+
+/// Packs a `ShapeNode` into `out_slots` using master permanent interning.
+pub fn pack_node_master(
+    schema: *const PackedSchema,
+    leaves: *PackedLeafPool,
+    gpa: std.mem.Allocator,
+    pool: *ValuePool,
+    root_node: u16,
+    root_val: ValueId,
+    out_slots: []LeafId,
+) PackError!void {
+    assert(root_node < schema.nodes.len);
+    assert(root_val != none);
+    var stack: [max_shape_depth + 2]struct { ni: u16, val: ValueId, base: u16, k: u16 } = undefined;
+    var sp: usize = 1;
+    stack[0] = .{ .ni = root_node, .val = root_val, .base = 0, .k = 0 };
+    while (sp > 0) {
+        const fr = &stack[sp - 1];
+        const nd = schema.nodes[fr.ni];
+        if (nd.kind == .leaf) {
+            out_slots[fr.base] = try leaves.intern_master(gpa, pool, fr.val);
+            sp -= 1;
+            continue;
+        }
+        if (fr.k == 0) {
+            if (!header_matches_slices(pool, nd, fr.val, schema.dom_keys, schema.field_names)) {
+                return error.ShapeMismatch;
+            }
+        }
+        if (fr.k >= nd.len) {
+            sp -= 1;
+            continue;
+        }
+        const step = schema.child_at(fr.ni, fr.k);
+        const cv = pool.fcn_val_at(fr.val, fr.k);
+        fr.k += 1;
+        stack[sp] = .{ .ni = step.child_node, .val = cv, .base = fr.base + step.rel_slot, .k = 0 };
+        sp += 1;
+    }
+}
+
+/// Callback interface for interning a leaf value in either master or worker context.
+pub const LeafInterner = struct {
+    ctx: *anyopaque,
+    leaves: *const PackedLeafPool,
+    intern_fn: *const fn (ctx: *anyopaque, pool: *ValuePool, vid: ValueId) PackError!LeafId,
+
+    pub inline fn intern_leaf(
+        self: LeafInterner,
+        pool: *ValuePool,
+        vid: ValueId,
+    ) PackError!LeafId {
+        assert(vid != none);
+        assert(@intFromPtr(self.ctx) != 0);
+        if (self.leaves.fast_perm_leaf(vid)) |lid| return lid;
+        return self.intern_fn(self.ctx, pool, vid);
+    }
+};
+
+/// Packs any `ShapeNode` using an arbitrary `LeafInterner` (master or parallel worker).
+pub fn pack_node(
+    schema: *const PackedSchema,
+    interner: LeafInterner,
+    pool: *ValuePool,
+    root_node: u16,
+    root_val: ValueId,
+    out_slots: []LeafId,
+) PackError!void {
+    assert(root_node < schema.nodes.len);
+    assert(root_val != none);
+    var stack: [max_shape_depth + 2]struct { ni: u16, val: ValueId, base: u16, k: u16 } = undefined;
+    var sp: usize = 1;
+    stack[0] = .{ .ni = root_node, .val = root_val, .base = 0, .k = 0 };
+    while (sp > 0) {
+        const fr = &stack[sp - 1];
+        const nd = schema.nodes[fr.ni];
+        if (nd.kind == .leaf) {
+            out_slots[fr.base] = try interner.intern_leaf(pool, fr.val);
+            sp -= 1;
+            continue;
+        }
+        if (fr.k == 0) {
+            if (!header_matches_slices(pool, nd, fr.val, schema.dom_keys, schema.field_names)) {
+                return error.ShapeMismatch;
+            }
+        }
+        if (fr.k >= nd.len) {
+            sp -= 1;
+            continue;
+        }
+        const step = schema.child_at(fr.ni, fr.k);
+        const cv = pool.fcn_val_at(fr.val, fr.k);
+        fr.k += 1;
+        stack[sp] = .{ .ni = step.child_node, .val = cv, .base = fr.base + step.rel_slot, .k = 0 };
+        sp += 1;
+    }
+}
+
+/// Materializes a `ShapeNode` from `slots` back into a `ValueId` in `pool` scratch arena.
+pub fn materialize_node(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    pool: *ValuePool,
+    root_node: u16,
+    slots: []const LeafId,
+) value.Error!ValueId {
+    assert(root_node < schema.nodes.len);
+    assert(slots.len >= schema.nodes[root_node].slot_count);
+    const root_nd = schema.nodes[root_node];
+    if (root_nd.kind == .leaf) return WorkerLeafBuf.val_of(leaves, wbuf, slots[0]);
+    var frames: [max_shape_depth + 2]struct {
+        ni: u16,
+        base: u16,
+        k: u16,
+        val_start: u16,
+    } = undefined;
+    var vals: [max_flat_slots]ValueId = undefined;
+    var vp: u16 = 0;
+    var sp: usize = 1;
+    frames[0] = .{ .ni = root_node, .base = 0, .k = 0, .val_start = 0 };
+    var last_val: ValueId = none;
+    while (sp > 0) {
+        const fr = &frames[sp - 1];
+        const nd = schema.nodes[fr.ni];
+        if (fr.k < nd.len) {
+            const step = schema.child_at(fr.ni, fr.k);
+            const cnd = schema.nodes[step.child_node];
+            fr.k += 1;
+            if (cnd.kind == .leaf) {
+                vals[vp] = WorkerLeafBuf.val_of(leaves, wbuf, slots[fr.base + step.rel_slot]);
+                vp += 1;
+            } else {
+                frames[sp] = .{
+                    .ni = step.child_node,
+                    .base = fr.base + step.rel_slot,
+                    .k = 0,
+                    .val_start = vp,
+                };
+                sp += 1;
+            }
+            continue;
+        }
+        const slice = vals[fr.val_start..vp];
+        assert(slice.len == nd.len);
+        const built = try build_materialized(schema, pool, nd, slice);
+        vp = fr.val_start;
+        sp -= 1;
+        if (sp == 0) {
+            last_val = built;
+        } else {
+            vals[vp] = built;
+            vp += 1;
+        }
+    }
+    assert(last_val != none);
+    return last_val;
+}
+
+fn build_materialized(
+    schema: *const PackedSchema,
+    pool: *ValuePool,
+    nd: ShapeNode,
+    kids: []const ValueId,
+) value.Error!ValueId {
+    assert(kids.len == nd.len);
+    assert(nd.kind != .leaf);
+    return switch (nd.kind) {
+        .fixed_tuple => pool.mk_tuple_flags(.scratch, kids, @intFromBool(nd.from_fcn)),
+        .fixed_record => pool.mk_record_sorted(
+            .scratch,
+            schema.field_names[nd.key_start..][0..nd.len],
+            kids,
+        ),
+        .fixed_fcn => pool.mk_fcn_sorted(
+            .scratch,
+            schema.dom_keys[nd.key_start..][0..nd.len],
+            kids,
+        ),
+        .leaf => unreachable,
+    };
+}
+
+// ==================================================================== exact fingerprinting
+
+/// Computes the exact bit-for-bit `ValuePool` 128-bit fingerprint of variable `var_idx` directly
+/// from the flat packed `LeafId` row with zero `ValueArena` allocations.
+pub fn fingerprint_var(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    var_idx: u16,
+    row_slots: []const LeafId,
+) Fp128 {
+    assert(var_idx < schema.n_vars);
+    assert(row_slots.len >= schema.total_slots);
+    const root_ni = schema.var_roots[var_idx];
+    const start = schema.var_slot_start[var_idx];
+    const nd = schema.nodes[root_ni];
+    if (wbuf == null) {
+        const gfps = leaves.val_fps.items;
+        if (nd.kind == .leaf) return gfps[row_slots[start]];
+        if (nd.uniform) {
+            const cnd = schema.nodes[nd.child_node];
+            if (cnd.kind == .leaf) {
+                return fp_flat_1d_g(schema, gfps, nd, row_slots[start..]);
+            }
+            if (cnd.uniform and schema.nodes[cnd.child_node].kind == .leaf) {
+                return fp_flat_2d_g(schema, gfps, nd, cnd, row_slots[start..]);
+            }
+        }
+        return fp_node_general(schema, leaves, null, root_ni, row_slots[start..]);
+    }
+    if (nd.kind == .leaf) return WorkerLeafBuf.fp_of(leaves, wbuf, row_slots[start]);
+    if (nd.uniform) {
+        const cnd = schema.nodes[nd.child_node];
+        if (cnd.kind == .leaf) {
+            return fp_flat_1d(schema, leaves, wbuf, nd, row_slots[start..]);
+        }
+        if (cnd.uniform and schema.nodes[cnd.child_node].kind == .leaf) {
+            return fp_flat_2d(schema, leaves, wbuf, nd, cnd, row_slots[start..]);
+        }
+    }
+    return fp_node_general(schema, leaves, wbuf, root_ni, row_slots[start..]);
+}
+
+inline fn fp_flat_1d_g(
+    schema: *const PackedSchema,
+    gfps: []const Fp128,
+    nd: ShapeNode,
+    slots: []const LeafId,
+) Fp128 {
+    assert(nd.kind == .fixed_tuple or nd.kind == .fixed_fcn);
+    assert(slots.len >= nd.len);
+    const tag_word: u64 = if (nd.kind == .fixed_tuple) 5 else 8;
+    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, nd.len) << 4));
+    var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, nd.len) << 5));
+    if (nd.kind == .fixed_tuple) {
+        for (slots[0..nd.len]) |lid| {
+            const vf = gfps[lid];
+            lo = ValuePool.mix_add(lo, vf.lo);
+            hi = ValuePool.mix_add2(hi, vf.hi);
+        }
+    } else {
+        const dfps = schema.dom_fps[nd.fp_start..][0..nd.len];
+        for (slots[0..nd.len], dfps) |lid, kf| {
+            const vf = gfps[lid];
+            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), vf.lo);
+            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), vf.hi);
+        }
+    }
+    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
+}
+
+inline fn fp_flat_2d_g(
+    schema: *const PackedSchema,
+    gfps: []const Fp128,
+    outer: ShapeNode,
+    inner: ShapeNode,
+    slots: []const LeafId,
+) Fp128 {
+    assert(outer.kind == .fixed_tuple or outer.kind == .fixed_fcn);
+    assert(inner.kind == .fixed_tuple or inner.kind == .fixed_fcn);
+    const tag_word: u64 = if (outer.kind == .fixed_tuple) 5 else 8;
+    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, outer.len) << 4));
+    var hi = ValuePool.mix_add2(
+        ValuePool.hash_seed2,
+        (tag_word +% 17) ^ (@as(u64, outer.len) << 5),
+    );
+    const stride = inner.len;
+    if (outer.kind == .fixed_tuple) {
+        var j: u16 = 0;
+        while (j < outer.len) : (j += 1) {
+            const cf = fp_flat_1d_g(schema, gfps, inner, slots[j * stride ..]);
+            lo = ValuePool.mix_add(lo, cf.lo);
+            hi = ValuePool.mix_add2(hi, cf.hi);
+        }
+    } else {
+        const dfps = schema.dom_fps[outer.fp_start..][0..outer.len];
+        var j: u16 = 0;
+        while (j < outer.len) : (j += 1) {
+            const kf = dfps[j];
+            const cf = fp_flat_1d_g(schema, gfps, inner, slots[j * stride ..]);
+            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), cf.lo);
+            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), cf.hi);
+        }
+    }
+    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
+}
+
+inline fn fp_flat_1d(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    nd: ShapeNode,
+    slots: []const LeafId,
+) Fp128 {
+    assert(nd.kind == .fixed_tuple or nd.kind == .fixed_fcn);
+    assert(slots.len >= nd.len);
+    const tag_word: u64 = if (nd.kind == .fixed_tuple) 5 else 8;
+    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, nd.len) << 4));
+    var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, nd.len) << 5));
+    if (nd.kind == .fixed_tuple) {
+        var j: u16 = 0;
+        while (j < nd.len) : (j += 1) {
+            const vf = WorkerLeafBuf.fp_of(leaves, wbuf, slots[j]);
+            lo = ValuePool.mix_add(lo, vf.lo);
+            hi = ValuePool.mix_add2(hi, vf.hi);
+        }
+    } else {
+        const dfps = schema.dom_fps[nd.fp_start..][0..nd.len];
+        var j: u16 = 0;
+        while (j < nd.len) : (j += 1) {
+            const kf = dfps[j];
+            const vf = WorkerLeafBuf.fp_of(leaves, wbuf, slots[j]);
+            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), vf.lo);
+            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), vf.hi);
+        }
+    }
+    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
+}
+
+inline fn fp_flat_2d(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    outer: ShapeNode,
+    inner: ShapeNode,
+    slots: []const LeafId,
+) Fp128 {
+    assert(outer.kind == .fixed_tuple or outer.kind == .fixed_fcn);
+    assert(inner.kind == .fixed_tuple or inner.kind == .fixed_fcn);
+    const tag_word: u64 = if (outer.kind == .fixed_tuple) 5 else 8;
+    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, outer.len) << 4));
+    var hi = ValuePool.mix_add2(
+        ValuePool.hash_seed2,
+        (tag_word +% 17) ^ (@as(u64, outer.len) << 5),
+    );
+    const stride = inner.len;
+    if (outer.kind == .fixed_tuple) {
+        var j: u16 = 0;
+        while (j < outer.len) : (j += 1) {
+            const cf = fp_flat_1d(schema, leaves, wbuf, inner, slots[j * stride ..]);
+            lo = ValuePool.mix_add(lo, cf.lo);
+            hi = ValuePool.mix_add2(hi, cf.hi);
+        }
+    } else {
+        const dfps = schema.dom_fps[outer.fp_start..][0..outer.len];
+        var j: u16 = 0;
+        while (j < outer.len) : (j += 1) {
+            const kf = dfps[j];
+            const cf = fp_flat_1d(schema, leaves, wbuf, inner, slots[j * stride ..]);
+            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), cf.lo);
+            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), cf.hi);
+        }
+    }
+    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
+}
+
+pub inline fn slot_term_lo(slot: usize, fp_lo: u64) u64 {
+    assert(slot < max_flat_slots);
+    assert(fp_lo != 0);
+    const mul: u64 = ((@as(u64, slot) *% 0x9E37_79B9_7F4A_7C15) +% 0xBF58_476D_1CE4_E5B9) | 1;
+    const x = (fp_lo ^ (@as(u64, slot) *% 0x94D0_49BB_1331_11EB)) *% mul;
+    return x ^ (x >> 31);
+}
+
+pub inline fn slot_term_hi(slot: usize, fp_hi: u64) u64 {
+    assert(slot < max_flat_slots);
+    assert(fp_hi != 0);
+    const mul: u64 = ((@as(u64, slot) *% 0x517C_C1B7_2722_0A95) +% 0x94D0_49BB_1331_11EB) | 1;
+    const x = (fp_hi ^ (@as(u64, slot) *% 0xBF58_476D_1CE4_E5B9)) *% mul;
+    return x ^ (x >> 31);
+}
+
+/// Full slot-level XOR accumulator for an initial packed state (all global leaves).
+pub fn slot_fp_full(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    slots: []const LeafId,
+) Fp128 {
+    assert(schema.active);
+    assert(slots.len == schema.total_slots);
+    const gfps = leaves.val_fps.items;
+    var lo: u64 = 0;
+    var hi: u64 = 0;
+    for (slots, 0..) |lid, s| {
+        const vf = gfps[lid];
+        lo ^= slot_term_lo(s, vf.lo);
+        hi ^= slot_term_hi(s, vf.hi);
+    }
+    return .{ .lo = lo, .hi = hi };
+}
+
+pub const SlotStepFp = struct {
+    acc: Fp128,
+    changed_mask: u64,
+};
+
+/// Single-pass transition diff + O(changed_slots) incremental 128-bit XOR fingerprint update.
+pub inline fn slot_fp_delta(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    cur_slots: []const LeafId,
+    nxt_slots: []const LeafId,
+    cur_acc: Fp128,
+) SlotStepFp {
+    assert(schema.active);
+    assert(cur_slots.len == schema.total_slots and nxt_slots.len == schema.total_slots);
+    const gfps = leaves.val_fps.items;
+    const sv = schema.slot_var_idx[0..schema.total_slots];
+    var lo = cur_acc.lo;
+    var hi = cur_acc.hi;
+    var changed: u64 = 0;
+    const has_local = if (wbuf) |wb| wb.vals.items.len > 0 else false;
+    if (!has_local) {
+        for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
+            if (old_lid == new_lid) continue;
+            changed |= (@as(u64, 1) << @intCast(sv[s]));
+            const of = gfps[old_lid];
+            const nf = gfps[new_lid];
+            lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
+            hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
+        }
+    } else {
+        for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
+            if (old_lid == new_lid) continue;
+            changed |= (@as(u64, 1) << @intCast(sv[s]));
+            const of = gfps[old_lid];
+            const nf = WorkerLeafBuf.fp_of(leaves, wbuf, new_lid);
+            lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
+            hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
+        }
+    }
+    return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed };
+}
+
+const FpFrame = struct {
+    ni: u16,
+    base: u16,
+    k: u16,
+    lo: u64,
+    hi: u64,
+};
+
+fn fp_node_general(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    root_ni: u16,
+    slots: []const LeafId,
+) Fp128 {
+    assert(root_ni < schema.nodes.len);
+    assert(slots.len >= schema.nodes[root_ni].slot_count);
+    var stack: [max_shape_depth + 2]FpFrame = undefined;
+    const rnd = schema.nodes[root_ni];
+    var sp: usize = 1;
+    stack[0] = init_fp_frame(root_ni, rnd, 0);
+    var res: Fp128 = .zero;
+    while (sp > 0) {
+        const fr = &stack[sp - 1];
+        const nd = schema.nodes[fr.ni];
+        if (fr.k < nd.len) {
+            const idx = fr.k;
+            const step = schema.child_at(fr.ni, idx);
+            const cnd = schema.nodes[step.child_node];
+            fr.k += 1;
+            if (cnd.kind == .leaf) {
+                const vf = WorkerLeafBuf.fp_of(leaves, wbuf, slots[fr.base + step.rel_slot]);
+                mix_child_fp(schema, nd, idx, vf, &fr.lo, &fr.hi);
+            } else {
+                stack[sp] = init_fp_frame(step.child_node, cnd, fr.base + step.rel_slot);
+                sp += 1;
+            }
+            continue;
+        }
+        res = .{
+            .lo = ValuePool.mix_finish(fr.lo) | 1,
+            .hi = ValuePool.mix_finish2(fr.hi) | 1,
+        };
+        sp -= 1;
+        if (sp > 0) {
+            const p = &stack[sp - 1];
+            const pnd = schema.nodes[p.ni];
+            mix_child_fp(schema, pnd, p.k - 1, res, &p.lo, &p.hi);
+        }
+    }
+    assert(!res.is_zero());
+    return res;
+}
+
+inline fn init_fp_frame(ni: u16, nd: ShapeNode, base: u16) FpFrame {
+    assert(nd.kind != .leaf);
+    assert(nd.len > 0);
+    const tag_word: u64 = switch (nd.kind) {
+        .fixed_tuple => 5,
+        .fixed_record => 6,
+        .fixed_fcn => 8,
+        .leaf => unreachable,
+    };
+    return .{
+        .ni = ni,
+        .base = base,
+        .k = 0,
+        .lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, nd.len) << 4)),
+        .hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, nd.len) << 5)),
+    };
+}
+
+inline fn mix_child_fp(
+    schema: *const PackedSchema,
+    nd: ShapeNode,
+    idx: u16,
+    vf: Fp128,
+    lo: *u64,
+    hi: *u64,
+) void {
+    assert(idx < nd.len);
+    assert(!vf.is_zero());
+    if (nd.kind == .fixed_tuple) {
+        lo.* = ValuePool.mix_add(lo.*, vf.lo);
+        hi.* = ValuePool.mix_add2(hi.*, vf.hi);
+        return;
+    }
+    const kf = schema.dom_fps[nd.fp_start + idx];
+    lo.* = ValuePool.mix_add(ValuePool.mix_add(lo.*, kf.lo), vf.lo);
+    hi.* = ValuePool.mix_add2(ValuePool.mix_add2(hi.*, kf.hi), vf.hi);
+}
+
+// ==================================================================== worker op cache
+
+/// Tiny per-worker L1-resident direct-mapped memo cache for pure permanent-ID leaf operations
+/// (`Tail`, `Append`, `SetCup`, `SetDiff`). Entries map `(perm_a, perm_b) -> perm_res` and are
+/// strictly read-only safe because permanent IDs in `arenas[0]` are immutable.
+pub const WorkerOpCache = struct {
+    const size: usize = 512;
+    const mask: usize = size - 1;
+
+    const Entry = struct {
+        op: u8 = 0,
+        a: ValueId = none,
+        b: ValueId = none,
+        res: ValueId = none,
+    };
+
+    entries: [size]Entry = .{Entry{}} ** size,
+
+    pub const op_tail: u8 = 1;
+    pub const op_append: u8 = 2;
+    pub const op_cup: u8 = 3;
+    pub const op_diff: u8 = 4;
+
+    pub inline fn get(self: *const WorkerOpCache, op: u8, a: ValueId, b: ValueId) ?ValueId {
+        assert(op >= 1 and op <= 4);
+        assert(!ValuePool.is_scratch(a));
+        const idx = hash_key(op, a, b);
+        const e = self.entries[idx];
+        if (e.op == op and e.a == a and e.b == b) return e.res;
+        return null;
+    }
+
+    pub inline fn put(self: *WorkerOpCache, op: u8, a: ValueId, b: ValueId, res: ValueId) void {
+        assert(op >= 1 and op <= 4);
+        assert(!ValuePool.is_scratch(a) and !ValuePool.is_scratch(res));
+        const idx = hash_key(op, a, b);
+        self.entries[idx] = .{ .op = op, .a = a, .b = b, .res = res };
+    }
+
+    pub fn clear(self: *WorkerOpCache) void {
+        assert(self.entries.len == size);
+        assert(std.math.isPowerOfTwo(size));
+        @memset(&self.entries, .{});
+    }
+
+    inline fn hash_key(op: u8, a: ValueId, b: ValueId) usize {
+        assert(op >= 1 and op <= 4);
+        assert(size == mask + 1);
+        const x = (@as(u64, a) *% 0x9E37_79B9_7F4A_7C15) ^
+            (@as(u64, b) *% 0x517C_C1B7_2722_0A95) ^
+            (@as(u64, op) *% 0xBF58_476D_1CE4_E5B9);
+        return @intCast((x ^ (x >> 32)) & mask);
+    }
+};
+
+/// Pure membership test `val in set`; returns `null` when a `filter_set` requires fallback.
+pub fn fast_set_mem(pool: *ValuePool, val: ValueId, set: ValueId) value.Error!?bool {
+    assert(val != none and set != none);
+    assert(pool.empty_set != none);
+    const base = try pool.mem_begin(set, val);
+    while (true) {
+        switch (try pool.mem_step(base, null)) {
+            .done => |b| return b,
+            .filter => {
+                value.truncate_list(&pool.mem_stack, base);
+                return null;
+            },
+        }
+    }
+}
+
+pub const max_range_caches: usize = 32;
+
+/// Per-range-set membership cache indexed by global `LeafId`.
+/// Populated on the master thread before parallel levels so workers read lock-free.
+pub const LeafRangeCache = struct {
+    pub const unknown: u8 = 0;
+    pub const not_member: u8 = 1;
+    pub const is_member: u8 = 2;
+    pub const fallback: u8 = 3;
+
+    rows: [max_range_caches]std.ArrayList(u8) = .{std.ArrayList(u8).empty} ** max_range_caches,
+    num_sets: usize = 0,
+
+    pub const empty: LeafRangeCache = .{};
+
+    pub fn deinit(self: *LeafRangeCache, gpa: std.mem.Allocator) void {
+        assert(self.num_sets <= max_range_caches);
+        for (&self.rows) |*r| r.deinit(gpa);
+        self.* = .empty;
+        assert(self.num_sets == 0);
+    }
+
+    pub inline fn query(self: *const LeafRangeCache, cache_idx: u16, lid: LeafId) u8 {
+        assert(self.num_sets <= max_range_caches);
+        if ((lid & local_leaf_bit) != 0) return unknown;
+        if (cache_idx >= self.num_sets) return unknown;
+        const row = self.rows[cache_idx].items;
+        if (lid >= row.len) return unknown;
+        return row[lid];
+    }
+
+    /// Populates membership entries for all newly interned global leaves.
+    pub fn sync(
+        self: *LeafRangeCache,
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        leaves: *const PackedLeafPool,
+        range_sets: []const ValueId,
+    ) error{OutOfMemory}!void {
+        assert(pool.shared_perm == null);
+        assert(range_sets.len <= max_range_caches);
+        const n_sets = @min(range_sets.len, max_range_caches);
+        const n_leaves: usize = leaves.count();
+        self.num_sets = n_sets;
+        if (n_sets == 0 or n_leaves == 0) return;
+        const err_len = pool.err_msg.items.len;
+        defer pool.err_msg.shrinkRetainingCapacity(err_len);
+        var ri: usize = 0;
+        while (ri < n_sets) : (ri += 1) {
+            const rset = range_sets[ri];
+            const row = &self.rows[ri];
+            if (row.items.len >= n_leaves) continue;
+            const start = row.items.len;
+            try row.ensureTotalCapacity(gpa, n_leaves);
+            var lid: usize = start;
+            while (lid < n_leaves) : (lid += 1) {
+                const lvid = leaves.val_of(@intCast(lid));
+                const st: u8 = blk: {
+                    const m = fast_set_mem(pool, lvid, rset) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.EvalFailed => {
+                            pool.err_msg.shrinkRetainingCapacity(err_len);
+                            break :blk fallback;
+                        },
+                    };
+                    break :blk if (m) |b| (if (b) is_member else not_member) else fallback;
+                };
+                row.appendAssumeCapacity(st);
+            }
+        }
+    }
+};
+
+// ==================================================================== tests
+
+const testing = std.testing;
+
+test "packed_row: schema inference, pack/materialize, and exact Fp128 match across shapes" {
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(testing.allocator);
+    defer strs.deinit(testing.allocator);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(testing.allocator, &strs);
+    defer pool.deinit();
+
+    const n1 = try pool.mk_int(1);
+    const n2 = try pool.mk_int(2);
+    const n3 = try pool.mk_int(3);
+    const n0 = try pool.mk_int(0);
+    const v0 = try pool.promote(
+        try pool.mk_fcn_sorted(.scratch, &.{ n1, n2, n3 }, &.{ n1, n2, n3 }),
+    );
+    const r0 = try pool.mk_fcn_sorted(.scratch, &.{ n1, n2, n3 }, &.{ n0, n1, n2 });
+    const r1 = try pool.mk_fcn_sorted(.scratch, &.{ n1, n2, n3 }, &.{ n2, n0, n1 });
+    const r2 = try pool.mk_fcn_sorted(.scratch, &.{ n1, n2, n3 }, &.{ n1, n2, n0 });
+    const v1 = try pool.promote(
+        try pool.mk_fcn_sorted(.scratch, &.{ n1, n2, n3 }, &.{ r0, r1, r2 }),
+    );
+
+    const fa = try strs.intern(testing.allocator, "a");
+    const fb = try strs.intern(testing.allocator, "b");
+    const s1 = try pool.mk_set(&.{n1});
+    const rec0 = try pool.mk_record(&.{ fa, fb }, &.{ n0, pool.empty_set });
+    const rec1 = try pool.mk_record(&.{ fa, fb }, &.{ n1, s1 });
+    const rec2 = try pool.mk_record(&.{ fa, fb }, &.{ n2, pool.empty_set });
+    const v2 = try pool.promote(try pool.mk_fcn_sorted(
+        .scratch,
+        &.{ n0, n1, n2 },
+        &.{ rec0, rec1, rec2 },
+    ));
+
+    const m1 = try pool.mk_model(try strs.intern(testing.allocator, "m1"));
+    const m2 = try pool.mk_model(try strs.intern(testing.allocator, "m2"));
+    const v3 = try pool.promote(try pool.mk_fcn_sorted(.scratch, &.{ m1, m2 }, &.{ n1, n2 }));
+    const v4 = try pool.promote(s1);
+    pool.reset_scratch();
+
+    const init_row = [_]ValueId{ v0, v1, v2, v3, v4 };
+    var schema = try PackedSchema.infer_from_inits(testing.allocator, &pool, &init_row, 5);
+    defer schema.deinit(testing.allocator);
+    try testing.expect(schema.active);
+    try testing.expectEqual(@as(u16, 21), schema.total_slots);
+
+    var leaves: PackedLeafPool = .empty;
+    defer leaves.deinit(testing.allocator);
+    var slots: [max_flat_slots]LeafId = undefined;
+    for (init_row, 0..) |val, vi| {
+        const st = schema.var_slot_start[vi];
+        const cnt = schema.var_slot_count[vi];
+        try pack_node_master(
+            &schema,
+            &leaves,
+            testing.allocator,
+            &pool,
+            schema.var_roots[vi],
+            val,
+            slots[st..][0..cnt],
+        );
+    }
+
+    for (init_row, 0..) |val, vi| {
+        const expected_fp = try pool.value_fp(val);
+        const packed_fp = fingerprint_var(&schema, &leaves, null, @intCast(vi), slots[0..21]);
+        try testing.expect(expected_fp.eql(packed_fp));
+
+        const st = schema.var_slot_start[vi];
+        const cnt = schema.var_slot_count[vi];
+        const mat = try materialize_node(
+            &schema,
+            &leaves,
+            null,
+            &pool,
+            schema.var_roots[vi],
+            slots[st..][0..cnt],
+        );
+        try testing.expect(try pool.value_eq(val, mat));
+    }
+
+    const bad_v3 = try pool.mk_fcn_sorted(.scratch, &.{ n1, n2 }, &.{ n1, n2 });
+    const res = pack_node_master(
+        &schema,
+        &leaves,
+        testing.allocator,
+        &pool,
+        schema.var_roots[3],
+        bad_v3,
+        slots[schema.var_slot_start[3]..][0..schema.var_slot_count[3]],
+    );
+    try testing.expectError(error.ShapeMismatch, res);
+}
+
+test "packed_row: slot_fp_delta matches slot_fp_full across mutation orders" {
+    const gpa = testing.allocator;
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(gpa);
+    defer strs.deinit(gpa);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(gpa, &strs);
+    defer pool.deinit();
+    const fx = try strs.intern(gpa, "x");
+    const fy = try strs.intern(gpa, "y");
+    const n1 = try pool.mk_int(1);
+    const n2 = try pool.mk_int(2);
+    const r0 = try pool.mk_record_sorted(.scratch, &.{ fx, fy }, &.{ n1, n2 });
+    const f0 = try pool.mk_fcn_sorted(.scratch, &.{ n1, n2 }, &.{ r0, r0 });
+    const p0 = try pool.promote(f0);
+    var schema = try PackedSchema.infer_from_inits(gpa, &pool, &.{p0}, 1);
+    defer schema.deinit(gpa);
+    try testing.expect(schema.active and schema.total_slots == 4);
+    const s1x = schema.resolve_field_leaf_slot(&pool, 0, n1, fx);
+    const s2y = schema.resolve_field_leaf_slot(&pool, 0, n2, fy);
+    try testing.expect(s1x != null and s2y != null and s1x.? != s2y.?);
+    var leaves: PackedLeafPool = .empty;
+    defer leaves.deinit(gpa);
+    var row0: [4]LeafId = undefined;
+    try pack_node_master(&schema, &leaves, gpa, &pool, schema.var_roots[0], p0, &row0);
+    const l9 = try leaves.intern_perm(gpa, &pool, try pool.promote(try pool.mk_int(9)));
+    const l7 = try leaves.intern_perm(gpa, &pool, try pool.promote(try pool.mk_int(7)));
+    const acc0 = slot_fp_full(&schema, &leaves, &row0);
+    var row_a = row0;
+    row_a[s1x.?] = l9;
+    const d_a = slot_fp_delta(&schema, &leaves, null, &row0, &row_a, acc0);
+    var row_ab = row_a;
+    row_ab[s2y.?] = l7;
+    const d_ab = slot_fp_delta(&schema, &leaves, null, &row_a, &row_ab, d_a.acc);
+    var row_b = row0;
+    row_b[s2y.?] = l7;
+    const d_b = slot_fp_delta(&schema, &leaves, null, &row0, &row_b, acc0);
+    const d_ba = slot_fp_delta(&schema, &leaves, null, &row_b, &row_ab, d_b.acc);
+    try testing.expect(d_ab.acc.eql(d_ba.acc));
+    try testing.expect(d_ab.acc.eql(slot_fp_full(&schema, &leaves, &row_ab)));
+    try testing.expectEqual(@as(u64, 1), d_ab.changed_mask);
+}
