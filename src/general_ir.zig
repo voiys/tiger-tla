@@ -50,7 +50,11 @@ pub const Op = enum(u8) {
     load_cur_var_idx2,
     load_cur_var_field,
     load_cur_var_idx1_field,
+    load_cur_var_idx2_field,
     load_cur_slot,
+    check_cur_fcn,
+    bit_test_slot,
+    in_cur_bitset,
     load_local,
     store_local,
     clear_locals,
@@ -111,11 +115,13 @@ pub const Op = enum(u8) {
     mk_rec_set,
     mk_set,
     quant_init,
+    quant_init_bitset,
     quant_next,
     choose_init,
     choose_next,
     build_begin,
     iter_push,
+    iter_push_bitset,
     iter_next,
     build_push_filter,
     build_push_val,
@@ -123,8 +129,10 @@ pub const Op = enum(u8) {
     build_end,
     choice_disj,
     choice_iter_init,
+    choice_iter_bitset,
     guard_check,
     assign_nxt,
+    assign_nxt_set_add,
     assign_nxt_in,
     unchanged_var,
     unchanged_mask,
@@ -153,6 +161,7 @@ pub const ClauseKind = enum(u8) {
     forall_fcn2,
     fcn_set1,
     fcn_set2,
+    subset_univ,
 };
 
 pub const CompiledInvClause = struct {
@@ -219,6 +228,7 @@ pub const CompiledModel = struct {
     inv_clauses: []const CompiledInvClause = &.{},
     range_sets: []const ValueId = &.{},
     var_read_inv_mask: [64]u64 = .{0} ** 64,
+    var_subset_univ: [max_mask_vars]ValueId = .{none} ** max_mask_vars,
     inv_always_check_mask: u64 = 0,
     parallel_safe: bool = false,
 
@@ -251,11 +261,21 @@ pub const CompiledModel = struct {
     }
 };
 
+/// Metadata for a specialized bitset loop. When `mask_off != invalid_u16`,
+/// `bitset_masks[mask_off..][0..cnt]` holds a sound static bitmask of universe
+/// elements that can satisfy leading constant field-equality guards.
+pub const BitsetLoopDesc = struct {
+    vi: u16,
+    mask_off: u16 = invalid_u16,
+};
+
 /// Schema-specialized bytecode for packed-row BFS action execution.
 pub const PackedCode = struct {
     code: []Inst = &.{},
     spans: []NodeId = &.{},
     action_entries: []u32 = &.{},
+    bitset_descs: []BitsetLoopDesc = &.{},
+    bitset_masks: []packed_row.LeafId = &.{},
 
     pub const empty: PackedCode = .{};
 
@@ -265,6 +285,8 @@ pub const PackedCode = struct {
         if (self.code.len > 0) gpa.free(self.code);
         if (self.spans.len > 0) gpa.free(self.spans);
         if (self.action_entries.len > 0) gpa.free(self.action_entries);
+        if (self.bitset_descs.len > 0) gpa.free(self.bitset_descs);
+        if (self.bitset_masks.len > 0) gpa.free(self.bitset_masks);
         self.* = .empty;
     }
 
@@ -272,7 +294,7 @@ pub const PackedCode = struct {
         gpa: std.mem.Allocator,
         model: *const CompiledModel,
         schema: *const packed_row.PackedSchema,
-        pool: *const ValuePool,
+        pool: *ValuePool,
     ) error{OutOfMemory}!PackedCode {
         assert(schema.active);
         assert(model.code.len == model.spans.len);
@@ -281,6 +303,10 @@ pub const PackedCode = struct {
         errdefer out_code.deinit(gpa);
         var out_spans: std.ArrayList(NodeId) = .empty;
         errdefer out_spans.deinit(gpa);
+        var out_descs: std.ArrayList(BitsetLoopDesc) = .empty;
+        errdefer out_descs.deinit(gpa);
+        var out_masks: std.ArrayList(packed_row.LeafId) = .empty;
+        errdefer out_masks.deinit(gpa);
         const entries = try gpa.alloc(u32, model.actions.len);
         errdefer gpa.free(entries);
         @memset(entries, invalid_pc);
@@ -297,15 +323,38 @@ pub const PackedCode = struct {
                 &out_code,
                 &out_spans,
             );
+            if (schema.has_raw_slots and ca.fast_body_len <= 4096) {
+                try attach_bitset_masks(
+                    gpa,
+                    model,
+                    schema,
+                    pool,
+                    out_code.items[entries[ai]..],
+                    &out_descs,
+                    &out_masks,
+                );
+            }
         }
         if (out_code.items.len == 0) {
             gpa.free(entries);
+            out_descs.deinit(gpa);
+            out_masks.deinit(gpa);
             return .empty;
         }
         const code_slice = try out_code.toOwnedSlice(gpa);
         errdefer gpa.free(code_slice);
         const span_slice = try out_spans.toOwnedSlice(gpa);
-        return .{ .code = code_slice, .spans = span_slice, .action_entries = entries };
+        errdefer gpa.free(span_slice);
+        const desc_slice = try out_descs.toOwnedSlice(gpa);
+        errdefer gpa.free(desc_slice);
+        const mask_slice = try out_masks.toOwnedSlice(gpa);
+        return .{
+            .code = code_slice,
+            .spans = span_slice,
+            .action_entries = entries,
+            .bitset_descs = desc_slice,
+            .bitset_masks = mask_slice,
+        };
     }
 
     fn mark_jump_targets(body: []const Inst, is_target: []bool) void {
@@ -328,8 +377,10 @@ pub const PackedCode = struct {
                 .except_step,
                 .except_var_step,
                 .quant_init,
+                .quant_init_bitset,
                 .choose_init,
                 .iter_push,
+                .iter_push_bitset,
                 => if (inst.b <= body.len) {
                     is_target[inst.b] = true;
                 },
@@ -360,8 +411,10 @@ pub const PackedCode = struct {
                 .except_step,
                 .except_var_step,
                 .quant_init,
+                .quant_init_bitset,
                 .choose_init,
                 .iter_push,
+                .iter_push_bitset,
                 => inst.b = old_to_new[inst.b],
                 .quant_next, .choose_next => {
                     inst.a = old_to_new[inst.a];
@@ -374,10 +427,130 @@ pub const PackedCode = struct {
 
     const FoldMatch = struct { inst: Inst, consumed: usize };
 
+    fn try_fold_bitset_const(
+        model: *const CompiledModel,
+        schema: *const packed_row.PackedSchema,
+        pool: *ValuePool,
+        body: []const Inst,
+        is_target: []const bool,
+        i: usize,
+    ) ?FoldMatch {
+        assert(i < body.len);
+        assert(is_target.len == body.len + 1);
+        const cur = body[i];
+        if (cur.op == .load_const and i + 1 < body.len and !is_target[i + 1] and
+            body[i + 1].op == .assign_nxt_set_add and body[i + 1].flags == 0 and
+            body[i + 1].a < schema.n_vars)
+        {
+            const vi = body[i + 1].a;
+            if (schema.bitset_univ_of_var(vi)) |univ| {
+                const k = model.consts[cur.a];
+                if (univ.lookup(pool, k) catch null) |bit| {
+                    return .{
+                        .inst = .{
+                            .op = .assign_nxt_set_add,
+                            .flags = 1,
+                            .a = vi,
+                            .b = bit,
+                        },
+                        .consumed = 2,
+                    };
+                }
+            }
+        }
+        if (cur.op != .load_const or i + 2 >= body.len or
+            is_target[i + 1] or is_target[i + 2] or
+            body[i + 1].op != .load_cur_var or body[i + 1].a >= schema.n_vars or
+            (body[i + 2].op != .in_set and body[i + 2].op != .not_in_set)) return null;
+        const vi = body[i + 1].a;
+        const univ = schema.bitset_univ_of_var(vi) orelse return null;
+        const neg: u8 = @intFromBool(body[i + 2].op == .not_in_set);
+        const k = model.consts[cur.a];
+        const bit_opt = univ.lookup(pool, k) catch return null;
+        if (bit_opt) |bit| {
+            return .{
+                .inst = .{
+                    .op = .bit_test_slot,
+                    .flags = neg,
+                    .a = schema.var_slot_start[vi] + (bit >> 4),
+                    .b = @as(u16, 1) << @intCast(bit & 15),
+                },
+                .consumed = 3,
+            };
+        }
+        return .{
+            .inst = .{
+                .op = .bit_test_slot,
+                .flags = neg,
+                .a = schema.var_slot_start[vi],
+                .b = 0,
+            },
+            .consumed = 3,
+        };
+    }
+
+    fn try_fold_bitset(
+        model: *const CompiledModel,
+        schema: *const packed_row.PackedSchema,
+        pool: *ValuePool,
+        body: []const Inst,
+        is_target: []const bool,
+        i: usize,
+    ) ?FoldMatch {
+        assert(i < body.len);
+        assert(is_target.len == body.len + 1);
+        if (try_fold_bitset_const(model, schema, pool, body, is_target, i)) |m| return m;
+        const cur = body[i];
+        if (cur.op != .load_cur_var or cur.a >= schema.n_vars or
+            i + 1 >= body.len or is_target[i + 1]) return null;
+        const vi = cur.a;
+        if (schema.bitset_univ_of_var(vi) == null) return null;
+        const skip_chk = body[i + 1].op == .check_set and
+            i + 2 < body.len and !is_target[i + 2];
+        const nx_idx = if (skip_chk) i + 2 else i + 1;
+        const cons: usize = if (skip_chk) 3 else 2;
+        const nx = body[nx_idx];
+        return switch (nx.op) {
+            .in_set, .not_in_set => if (skip_chk) null else .{
+                .inst = .{
+                    .op = .in_cur_bitset,
+                    .flags = @intFromBool(nx.op == .not_in_set),
+                    .a = vi,
+                },
+                .consumed = 2,
+            },
+            .choice_iter_init => .{
+                .inst = .{ .op = .choice_iter_bitset, .flags = nx.flags, .a = nx.a, .b = vi },
+                .consumed = cons,
+            },
+            .quant_init => .{
+                .inst = .{
+                    .op = .quant_init_bitset,
+                    .flags = nx.flags,
+                    .a = nx.a,
+                    .b = nx.b,
+                    .c = vi,
+                },
+                .consumed = cons,
+            },
+            .iter_push => .{
+                .inst = .{
+                    .op = .iter_push_bitset,
+                    .flags = nx.flags,
+                    .a = nx.a,
+                    .b = nx.b,
+                    .c = vi,
+                },
+                .consumed = cons,
+            },
+            else => null,
+        };
+    }
+
     fn try_fold_load_or_except(
         model: *const CompiledModel,
         schema: *const packed_row.PackedSchema,
-        pool: *const ValuePool,
+        pool: *ValuePool,
         body: []const Inst,
         is_target: []const bool,
         i: usize,
@@ -385,7 +558,18 @@ pub const PackedCode = struct {
     ) ?FoldMatch {
         assert(i < body.len);
         assert(is_target.len == body.len + 1);
+        if (schema.has_raw_slots) {
+            if (try_fold_bitset(model, schema, pool, body, is_target, i)) |m| return m;
+        }
         const cur = body[i];
+        if (cur.op == .load_cur_var_idx2 and cur.a < schema.n_vars and
+            i + 1 < body.len and !is_target[i + 1] and body[i + 1].op == .field_access)
+        {
+            return .{
+                .inst = .{ .op = .load_cur_var_idx2_field, .a = cur.a, .b = body[i + 1].a },
+                .consumed = 2,
+            };
+        }
         if (cur.op == .load_cur_var and cur.a < schema.n_vars) {
             if (schema.resolve_leaf_slot(pool, cur.a, none, none)) |slot| {
                 return .{ .inst = .{ .op = .load_cur_slot, .a = slot }, .consumed = 1 };
@@ -502,11 +686,247 @@ pub const PackedCode = struct {
         };
     }
 
+    fn try_emit_bitset_build(
+        gpa: std.mem.Allocator,
+        schema: *const packed_row.PackedSchema,
+        body: []const Inst,
+        spans: []const NodeId,
+        is_target: []const bool,
+        i: usize,
+        new_rel: u16,
+        old_to_new: *[4097]u16,
+        out_code: *std.ArrayList(Inst),
+        out_spans: *std.ArrayList(NodeId),
+    ) error{OutOfMemory}!bool {
+        assert(i < body.len);
+        assert(is_target.len == body.len + 1);
+        if (!schema.has_raw_slots or i + 3 >= body.len) return false;
+        if (is_target[i + 1] or is_target[i + 2] or is_target[i + 3]) return false;
+        if (body[i].op != .load_cur_var or body[i].a >= schema.n_vars) return false;
+        if (schema.bitset_univ_of_var(body[i].a) == null) return false;
+        if (body[i + 1].op != .check_set or body[i + 2].op != .build_begin or
+            body[i + 3].op != .iter_push) return false;
+        const vi = body[i].a;
+        const nx = body[i + 3];
+        for (0..4) |d| old_to_new[i + d] = new_rel;
+        try out_code.append(gpa, body[i + 2]);
+        try out_spans.append(gpa, spans[i + 2]);
+        try out_code.append(gpa, .{
+            .op = .iter_push_bitset,
+            .flags = nx.flags,
+            .a = nx.a,
+            .b = nx.b,
+            .c = vi,
+        });
+        try out_spans.append(gpa, spans[i + 3]);
+        return true;
+    }
+
+    fn next_except_var(schema: *const packed_row.PackedSchema, cur_ev: u16, inst: Inst) u16 {
+        assert(schema.active);
+        assert(cur_ev == invalid_u16 or cur_ev < schema.n_vars);
+        if (inst.op == .except_var_begin) {
+            return if (inst.a < schema.n_vars and
+                schema.nodes[schema.var_roots[inst.a]].kind != .leaf)
+                inst.a
+            else
+                invalid_u16;
+        }
+        return switch (inst.op) {
+            .except_var_end,
+            .emit_action,
+            .choice_disj,
+            .choice_iter_init,
+            .choice_iter_bitset,
+            .fallback_ast,
+            .ret_val,
+            .ret_bool,
+            => invalid_u16,
+            else => cur_ev,
+        };
+    }
+
+    fn is_false_exit(out: []const Inst, idx: usize, term_op: Op) bool {
+        assert(idx < out.len);
+        assert(term_op == .guard_check or term_op == .quant_next or term_op == .build_push_filter);
+        const op = out[idx].op;
+        if (op == term_op) return true;
+        if (op != .jmp_false_keep) return false;
+        var cur: usize = out[idx].a;
+        var hops: u8 = 0;
+        while (cur < out.len and hops < 16) : (hops += 1) {
+            if (out[cur].op == term_op) return true;
+            if (out[cur].op != .jmp_false_keep) return false;
+            cur = out[cur].a;
+        }
+        return false;
+    }
+
+    const FieldEqGuard = struct { fi: u16, ci: u16, stop: bool };
+
+    fn match_field_eq_guard(
+        out: []const Inst,
+        p: usize,
+        slot: u16,
+        term_op: Op,
+    ) ?FieldEqGuard {
+        assert(p < out.len);
+        assert(slot < max_vm_locals);
+        if (p + 4 >= out.len or out[p + 3].op != .eq) return null;
+        var fi: u16 = 0;
+        var ci: u16 = 0;
+        if (out[p].op == .load_local and out[p].a == slot and
+            out[p + 1].op == .field_access and out[p + 2].op == .load_const)
+        {
+            fi = out[p + 1].a;
+            ci = out[p + 2].a;
+        } else if (out[p].op == .load_const and
+            out[p + 1].op == .load_local and out[p + 1].a == slot and
+            out[p + 2].op == .field_access)
+        {
+            ci = out[p].a;
+            fi = out[p + 2].a;
+        } else {
+            return null;
+        }
+        if (!is_false_exit(out, p + 4, term_op)) return null;
+        const stop = (out[p + 4].op != .guard_check and out[p + 4].op != .jmp_false_keep);
+        return .{ .fi = fi, .ci = ci, .stop = stop };
+    }
+
+    fn refine_mask_field_eq(
+        pool: *ValuePool,
+        univ: *const packed_row.BitsetUniv,
+        fld: StrId,
+        cval: ValueId,
+        mask: []packed_row.LeafId,
+    ) bool {
+        assert(mask.len > 0 and mask.len <= packed_row.max_bitset_words);
+        assert(fld != invalid and cval != none);
+        var next: [packed_row.max_bitset_words]packed_row.LeafId =
+            .{0} ** packed_row.max_bitset_words;
+        var cur_bit: u16 = 0;
+        while (packed_row.BitsetUniv.next_set_bit(mask, cur_bit)) |b| {
+            const fv = pool.record_field_fast(univ.elems[b], fld) orelse return false;
+            const eq = pool.value_eq(fv, cval) catch return false;
+            if (eq) next[b >> 4] |= @as(packed_row.LeafId, 1) << @intCast(b & 15);
+            cur_bit = b + 1;
+        }
+        @memcpy(mask, next[0..mask.len]);
+        return true;
+    }
+
+    fn build_bitset_mask(
+        gpa: std.mem.Allocator,
+        model: *const CompiledModel,
+        schema: *const packed_row.PackedSchema,
+        pool: *ValuePool,
+        out: []const Inst,
+        pc: usize,
+        vi: u16,
+        slot: u16,
+        term_op: Op,
+        out_masks: *std.ArrayList(packed_row.LeafId),
+    ) error{OutOfMemory}!u16 {
+        assert(pc < out.len and vi < schema.n_vars);
+        assert(slot < max_vm_locals);
+        const univ = schema.bitset_univ_of_var(vi).?;
+        const cnt = schema.var_slot_count[vi];
+        var mask: [packed_row.max_bitset_words]packed_row.LeafId =
+            .{0} ** packed_row.max_bitset_words;
+        for (0..univ.elems.len) |b| {
+            mask[b >> 4] |= @as(packed_row.LeafId, 1) << @intCast(b & 15);
+        }
+        var refined = false;
+        var p: usize = pc + 1;
+        while (p < out.len) {
+            const g = match_field_eq_guard(out, p, slot, term_op) orelse break;
+            if (g.fi >= model.field_names.len or g.ci >= model.consts.len) break;
+            if (!refine_mask_field_eq(
+                pool,
+                univ,
+                model.field_names[g.fi],
+                model.consts[g.ci],
+                mask[0..cnt],
+            )) break;
+            refined = true;
+            if (g.stop) break;
+            p += 5;
+        }
+        if (!refined or out_masks.items.len + cnt >= invalid_u16) return invalid_u16;
+        const off: u16 = @intCast(out_masks.items.len);
+        try out_masks.appendSlice(gpa, mask[0..cnt]);
+        return off;
+    }
+
+    fn attach_bitset_masks(
+        gpa: std.mem.Allocator,
+        model: *const CompiledModel,
+        schema: *const packed_row.PackedSchema,
+        pool: *ValuePool,
+        out: []Inst,
+        out_descs: *std.ArrayList(BitsetLoopDesc),
+        out_masks: *std.ArrayList(packed_row.LeafId),
+    ) error{OutOfMemory}!void {
+        assert(out.len > 0);
+        assert(schema.active);
+        for (out, 0..) |*inst, pc| {
+            var vi: u16 = 0;
+            var slot: u16 = 0;
+            var can_mask = false;
+            var term_op: Op = .guard_check;
+            switch (inst.op) {
+                .choice_iter_bitset => {
+                    vi = inst.b;
+                    slot = inst.a;
+                    can_mask = (inst.flags == 0);
+                    term_op = .guard_check;
+                },
+                .quant_init_bitset => {
+                    vi = inst.c;
+                    slot = inst.a;
+                    can_mask = (inst.flags == 0);
+                    term_op = .quant_next;
+                },
+                .iter_push_bitset => {
+                    vi = inst.c;
+                    slot = inst.a;
+                    can_mask = (inst.flags == 0);
+                    term_op = .build_push_filter;
+                },
+                else => continue,
+            }
+            assert(out_descs.items.len < invalid_u16);
+            const mask_off: u16 = if (can_mask)
+                try build_bitset_mask(
+                    gpa,
+                    model,
+                    schema,
+                    pool,
+                    out,
+                    pc,
+                    vi,
+                    slot,
+                    term_op,
+                    out_masks,
+                )
+            else
+                invalid_u16;
+            const desc_idx: u16 = @intCast(out_descs.items.len);
+            try out_descs.append(gpa, .{ .vi = vi, .mask_off = mask_off });
+            if (inst.op == .choice_iter_bitset) {
+                inst.b = desc_idx;
+            } else {
+                inst.c = desc_idx;
+            }
+        }
+    }
+
     fn specialize_body(
         gpa: std.mem.Allocator,
         model: *const CompiledModel,
         schema: *const packed_row.PackedSchema,
-        pool: *const ValuePool,
+        pool: *ValuePool,
         entry: u32,
         body_len: u32,
         out_code: *std.ArrayList(Inst),
@@ -529,6 +949,21 @@ pub const PackedCode = struct {
         var i: usize = 0;
         while (i < body.len) {
             const new_rel: u16 = @intCast(out_code.items.len - out_base);
+            if (try try_emit_bitset_build(
+                gpa,
+                schema,
+                body,
+                spans,
+                is_target[0 .. body_len + 1],
+                i,
+                new_rel,
+                &old_to_new,
+                out_code,
+                out_spans,
+            )) {
+                i += 4;
+                continue;
+            }
             if (try_fold_load_or_except(
                 model,
                 schema,
@@ -548,18 +983,7 @@ pub const PackedCode = struct {
             old_to_new[i] = new_rel;
             try out_code.append(gpa, inst);
             try out_spans.append(gpa, spans[i]);
-            if (inst.op == .except_var_begin) {
-                cur_ev = if (inst.a < schema.n_vars and
-                    schema.nodes[schema.var_roots[inst.a]].kind != .leaf)
-                    inst.a
-                else
-                    invalid_u16;
-            } else if (inst.op == .except_var_end or inst.op == .emit_action or
-                inst.op == .choice_disj or inst.op == .choice_iter_init or
-                inst.op == .fallback_ast or inst.op == .ret_val or inst.op == .ret_bool)
-            {
-                cur_ev = invalid_u16;
-            }
+            cur_ev = next_except_var(schema, cur_ev, inst);
             i += 1;
         }
         old_to_new[body_len] = @intCast(out_code.items.len - out_base);
@@ -667,6 +1091,84 @@ fn is_vm_pure_builtin(info: stdlib.Info) bool {
     };
 }
 
+fn fold_ast_bin_op(kind: ast.OpKind) ?Op {
+    assert(@intFromEnum(kind) < std.enums.values(ast.OpKind).len);
+    assert(@intFromEnum(Op.add) < std.enums.values(Op).len);
+    return switch (kind) {
+        .add => .add,
+        .sub => .sub,
+        .mul => .mul,
+        .div_floor => .div_floor,
+        .mod_op => .mod_op,
+        .pow_op => .pow_op,
+        .cup => .set_cup,
+        .cap => .set_cap,
+        .set_diff => .set_diff,
+        .seq_cat => .seq_cat,
+        .fcn_combine => .fcn_combine,
+        else => null,
+    };
+}
+
+fn fold_bin_op(env: *const ModelEnv, op_node: NodeId) ?Op {
+    assert(op_node != invalid);
+    assert(env.frozen);
+    if (env.any_shadowed_ops != 0) return null;
+    switch (env.node(op_node)) {
+        .lambda => |lb| {
+            const prms = AstStore.get_slice(ast.Param, &env.store.params, lb.params);
+            if (prms.len != 2 or prms[0].arity != 0 or prms[1].arity != 0) return null;
+            const bo = switch (env.node(lb.body)) {
+                .op => |o| o,
+                else => return null,
+            };
+            const args = env.node_ids(bo.args);
+            if (args.len != 2) return null;
+            const a0 = switch (env.node(args[0])) {
+                .ident => |i| i,
+                else => return null,
+            };
+            const a1 = switch (env.node(args[1])) {
+                .ident => |i| i,
+                else => return null,
+            };
+            if (a0.module_alias != invalid or a1.module_alias != invalid) return null;
+            if (a0.name != prms[0].name or a1.name != prms[1].name) return null;
+            return fold_ast_bin_op(bo.kind);
+        },
+        .ident => |id| {
+            if (id.module_alias != invalid) return null;
+            const map = std.StaticStringMap(Op).initComptime(.{
+                .{ "+", .add },
+                .{ "-", .sub },
+                .{ "*", .mul },
+                .{ "\\div", .div_floor },
+                .{ "%", .mod_op },
+                .{ "^", .pow_op },
+                .{ "\\cup", .set_cup },
+                .{ "\\union", .set_cup },
+                .{ "\\cap", .set_cap },
+                .{ "\\intersect", .set_cap },
+                .{ "\\", .set_diff },
+                .{ "\\o", .seq_cat },
+                .{ "\\circ", .seq_cat },
+                .{ "@@", .fcn_combine },
+            });
+            return map.get(env.name_text(id.name));
+        },
+        else => return null,
+    }
+}
+
+fn is_vm_fold_builtin(env: *const ModelEnv, info: stdlib.Info, args: []const NodeId) bool {
+    assert(info.arity <= 5);
+    assert(env.frozen);
+    const is_fold = info.id == .fold_function_on_set or
+        info.id == .fold_function or info.id == .fold_set;
+    if (!is_fold or args.len != info.arity or args.len < 3) return false;
+    return fold_bin_op(env, args[0]) != null;
+}
+
 fn is_parallel_unsafe_builtin(info: stdlib.Info) bool {
     assert(info.arity <= 5);
     assert(@intFromEnum(info.id) < std.enums.values(stdlib.Fn).len);
@@ -705,6 +1207,171 @@ const MaskWork = struct {
     primed: bool = false,
     count: u16 = 0,
 };
+
+const RecSetExtrema = struct {
+    set_node: NodeId,
+    base_node: NodeId,
+    cmp_op: Op,
+};
+
+fn is_plain_ident(env: *const ModelEnv, n: NodeId, name: StrId) bool {
+    assert(n != invalid and name != invalid);
+    const id = switch (env.node(n)) {
+        .ident => |i| i,
+        else => return false,
+    };
+    return id.module_alias == invalid and id.name == name;
+}
+
+fn is_empty_set_lit(env: *const ModelEnv, n: NodeId) bool {
+    assert(n != invalid);
+    assert(env.store.nodes.items.len > 0);
+    return switch (env.node(n)) {
+        .op => |o| o.kind == .set_enum and o.args.len == 0,
+        else => false,
+    };
+}
+
+fn match_extrema_cmp(
+    env: *const ModelEnv,
+    ie: anytype,
+    n_name: StrId,
+    r_name: StrId,
+) ?Op {
+    assert(n_name != invalid and r_name != invalid);
+    assert(ie.cond != invalid);
+    const co = switch (env.node(ie.cond)) {
+        .op => |o| o,
+        else => return null,
+    };
+    const ca = env.node_ids(co.args);
+    if (ca.len != 2) return null;
+    const n_then = is_plain_ident(env, ie.then_br, n_name) and
+        is_plain_ident(env, ie.else_br, r_name);
+    const r_then = is_plain_ident(env, ie.then_br, r_name) and
+        is_plain_ident(env, ie.else_br, n_name);
+    if (!n_then and !r_then) return null;
+    const lhs_n = is_plain_ident(env, ca[0], n_name) and is_plain_ident(env, ca[1], r_name);
+    const lhs_r = is_plain_ident(env, ca[0], r_name) and is_plain_ident(env, ca[1], n_name);
+    if (!lhs_n and !lhs_r) return null;
+    const flip = (r_then != lhs_r);
+    return switch (co.kind) {
+        .ge => if (flip) .lt else .ge,
+        .gt => if (flip) .le else .gt,
+        .le => if (flip) .gt else .le,
+        .lt => if (flip) .ge else .lt,
+        else => null,
+    };
+}
+
+/// Matches the textbook recursive set-extrema idiom:
+/// `LET F[T \in SUBSET S] == IF T = {} THEN base ELSE LET n == CHOOSE x \in T : TRUE;
+///  r == F[T \ {n}] IN IF n >= r THEN n ELSE r IN F[S]` (for >=, >, <=, <).
+fn match_rec_set_extrema(
+    env: *const ModelEnv,
+    defs_r: ast.RangeSlice,
+    body: NodeId,
+) ?RecSetExtrema {
+    assert(body != invalid);
+    assert(env.frozen);
+    if (env.any_shadowed_ops != 0 or defs_r.len != 1) return null;
+    const did = AstStore.get_slice(DefId, &env.store.def_ids, defs_r)[0];
+    const d = env.def_of(did);
+    if (env.def_params(did).len != 0 or d.body == invalid) return null;
+    const fd = switch (env.node(d.body)) {
+        .fcn_def => |f| f,
+        else => return null,
+    };
+    if (fd.rec_name != d.name or fd.bounds.len != 1) return null;
+    const b = AstStore.get_slice(ast.Bound, &env.store.bounds, fd.bounds)[0];
+    if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return null;
+    const t_name = env.str_ids(b.names)[0];
+    const ps = switch (env.node(b.set_node)) {
+        .op => |o| o,
+        else => return null,
+    };
+    if (ps.kind != .powerset or ps.args.len != 1) return null;
+    const s_node = env.node_ids(ps.args)[0];
+    const bfa = switch (env.node(body)) {
+        .fcn_apply => |fa| fa,
+        else => return null,
+    };
+    const bargs = env.node_ids(bfa.args);
+    if (bargs.len != 1 or !is_plain_ident(env, bfa.fcn, d.name)) return null;
+    const s_id = switch (env.node(s_node)) {
+        .ident => |i| if (i.module_alias == invalid) i.name else return null,
+        else => return null,
+    };
+    if (!is_plain_ident(env, bargs[0], s_id)) return null;
+    return match_rec_set_extrema_body(env, fd.body, d.name, t_name, s_node);
+}
+
+fn match_rec_set_extrema_body(
+    env: *const ModelEnv,
+    fbody: NodeId,
+    f_name: StrId,
+    t_name: StrId,
+    s_node: NodeId,
+) ?RecSetExtrema {
+    assert(fbody != invalid and s_node != invalid);
+    const ie = switch (env.node(fbody)) {
+        .if_expr => |i| i,
+        else => return null,
+    };
+    const co = switch (env.node(ie.cond)) {
+        .op => |o| o,
+        else => return null,
+    };
+    if (co.kind != .eq) return null;
+    const ca = env.node_ids(co.args);
+    if (ca.len != 2) return null;
+    const is_t_empty = (is_plain_ident(env, ca[0], t_name) and is_empty_set_lit(env, ca[1])) or
+        (is_plain_ident(env, ca[1], t_name) and is_empty_set_lit(env, ca[0]));
+    if (!is_t_empty) return null;
+    const il = switch (env.node(ie.else_br)) {
+        .let_in => |l| l,
+        else => return null,
+    };
+    if (il.insts.len != 0 or il.defs.len != 2) return null;
+    const idids = AstStore.get_slice(DefId, &env.store.def_ids, il.defs);
+    if (env.def_params(idids[0]).len != 0 or env.def_params(idids[1]).len != 0) return null;
+    const dn = env.def_of(idids[0]);
+    const dr = env.def_of(idids[1]);
+    if (dn.body == invalid or dr.body == invalid) return null;
+    const ch = switch (env.node(dn.body)) {
+        .choose => |c| c,
+        else => return null,
+    };
+    if (ch.bound.is_tuple or ch.bound.names.len != 1 or ch.bound.set_node == invalid) return null;
+    if (!is_plain_ident(env, ch.bound.set_node, t_name)) return null;
+    if (env.node(ch.body) != .bool_lit or !env.node(ch.body).bool_lit) return null;
+    const rfa = switch (env.node(dr.body)) {
+        .fcn_apply => |fa| fa,
+        else => return null,
+    };
+    const rargs = env.node_ids(rfa.args);
+    if (rargs.len != 1 or !is_plain_ident(env, rfa.fcn, f_name)) return null;
+    const diff = switch (env.node(rargs[0])) {
+        .op => |o| o,
+        else => return null,
+    };
+    if (diff.kind != .set_diff) return null;
+    const da = env.node_ids(diff.args);
+    if (da.len != 2 or !is_plain_ident(env, da[0], t_name)) return null;
+    const sing = switch (env.node(da[1])) {
+        .op => |o| o,
+        else => return null,
+    };
+    if (sing.kind != .set_enum) return null;
+    const sa = env.node_ids(sing.args);
+    if (sa.len != 1 or !is_plain_ident(env, sa[0], dn.name)) return null;
+    const ib = switch (env.node(il.body)) {
+        .if_expr => |i| i,
+        else => return null,
+    };
+    const cmp_op = match_extrema_cmp(env, ib, dn.name, dr.name) orelse return null;
+    return .{ .set_node = s_node, .base_node = ie.then_br, .cmp_op = cmp_op };
+}
 
 const MaskAnalyzer = struct {
     env: *ModelEnv,
@@ -899,6 +1566,10 @@ const MaskAnalyzer = struct {
                 self.push(.{ .kind = .unchanged, .node = args[1], .env = env });
                 self.push(.{ .kind = .action, .node = args[0], .env = env });
             },
+            .cdot => {
+                self.mark_opaque();
+                return;
+            },
             .eq, .in_set, .subseteq => {
                 if (self.as_primed_var(args[0], env)) |vi| {
                     self.record_write(vi);
@@ -1040,7 +1711,7 @@ const MaskAnalyzer = struct {
             self.push(.{ .kind = .expr, .node = args[0], .env = env, .primed = true });
             return;
         }
-        if (kind == .enabled) {
+        if (kind == .enabled or kind == .cdot) {
             self.mark_opaque();
             return;
         }
@@ -1102,6 +1773,13 @@ const MaskAnalyzer = struct {
             self.mark_opaque();
             self.info.parallel_safe = false;
             return;
+        }
+        if (!is_action) {
+            if (match_rec_set_extrema(self.env, defs_r, body)) |ex| {
+                self.push(.{ .kind = .expr, .node = ex.base_node, .env = env, .primed = primed });
+                self.push(.{ .kind = .expr, .node = ex.set_node, .env = env, .primed = primed });
+                return;
+            }
         }
         const dids = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r);
         var names_buf: [32]StrId = undefined;
@@ -1194,17 +1872,21 @@ const MaskAnalyzer = struct {
     ) void {
         assert(name != invalid);
         assert(env < self.env.cells.items.len);
-        for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
         if (alias == invalid) {
             if (self.bound_thunk(name)) |is_thunk| {
+                self.push_args(args, env, primed);
                 if (primed and is_thunk) self.mark_opaque();
                 return;
             }
         }
         const res = self.env.resolve_ref(name, alias, env, args) catch {
+            self.push_args(args, env, primed);
             self.mark_opaque();
             return;
         };
+        const is_fold = res.kind == .builtin and
+            is_vm_fold_builtin(self.env, stdlib.table[res.builtin].info, args);
+        self.push_args(if (is_fold) args[1..] else args, env, primed);
         switch (res.kind) {
             .local => {
                 const cell = self.env.cells.items[res.cell];
@@ -1234,14 +1916,12 @@ const MaskAnalyzer = struct {
             .builtin => {
                 const info = stdlib.table[res.builtin].info;
                 if (is_parallel_unsafe_builtin(info)) self.info.parallel_safe = false;
-                if (info.kind == .impure or info.kind == .higher_order) self.mark_opaque();
-                if (!is_vm_pure_builtin(info) and info.kind != .constant) self.mark_opaque();
+                if (!is_fold and !is_vm_pure_builtin(info) and info.kind != .constant) {
+                    self.mark_opaque();
+                }
             },
             .expr => {
-                if (self.depth >= max_inline_depth) {
-                    self.mark_opaque();
-                    return;
-                }
+                if (self.depth >= max_inline_depth) return self.mark_opaque();
                 self.depth += 1;
                 self.push(.{ .kind = .pop_depth });
                 self.push(.{ .kind = .expr, .node = res.node, .env = res.env, .primed = primed });
@@ -1249,6 +1929,12 @@ const MaskAnalyzer = struct {
             .sym => self.step_sym(res, env, primed),
             else => self.mark_opaque(),
         }
+    }
+
+    fn push_args(self: *MaskAnalyzer, args: []const NodeId, env: u32, primed: bool) void {
+        assert(env < self.env.cells.items.len);
+        assert(args.len <= std.math.maxInt(u32));
+        for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
     }
 
     fn step_local_let(self: *MaskAnalyzer, d: DefId, env: u32, primed: bool) void {
@@ -1459,6 +2145,7 @@ const LexBind = struct {
     kind: LexBindKind,
     prev: u16 = 0,
     slot: u16 = 0,
+    cache_slot: u16 = invalid_u16,
     val: ValueId = none,
     node: NodeId = invalid,
     env: u32 = invalid,
@@ -1521,6 +2208,7 @@ const Compiler = struct {
     flat_bounds: std.ArrayList(FlatBound) = .empty,
     inv_clauses: std.ArrayList(CompiledInvClause) = .empty,
     range_sets: std.ArrayList(ValueId) = .empty,
+    var_subset_univ: [max_mask_vars]ValueId = .{none} ** max_mask_vars,
     inst_cache: [max_inst_cache]InstCacheEntry = undefined,
     inst_cache_len: u16 = 0,
     inst_cache_enabled: bool = false,
@@ -1638,6 +2326,7 @@ const Compiler = struct {
             .inv_clauses = clauses,
             .range_sets = rsets,
             .var_read_inv_mask = var_inv,
+            .var_subset_univ = self.var_subset_univ,
             .inv_always_check_mask = always_mask,
             .parallel_safe = parallel_safe,
         };
@@ -1892,6 +2581,8 @@ const Compiler = struct {
             };
             if (try self.match_fcn_set_clause(&cl, it)) {
                 any_special = true;
+            } else if (try self.match_subset_univ_clause(&cl, it)) {
+                any_special = true;
             } else if (try self.match_forall_fcn_clause(&cl, it)) {
                 any_special = true;
             }
@@ -1952,6 +2643,125 @@ const Compiler = struct {
         cl.dom1 = dom1;
         cl.range_set = rset;
         cl.range_cache_idx = try self.intern_range_set(rset);
+        return true;
+    }
+
+    fn bounded_set_upper(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
+        assert(root != none);
+        assert(cap > 0);
+        var stk: [64]ValueId = undefined;
+        var sp: usize = 1;
+        stk[0] = root;
+        var total: u64 = 0;
+        var steps: u32 = 0;
+        while (sp > 0 and steps < 256) : (steps += 1) {
+            sp -= 1;
+            const id = stk[sp];
+            const e = pool.get(id);
+            switch (e.tag) {
+                .cup => {
+                    if (sp + 2 > stk.len) return null;
+                    stk[sp] = e.a;
+                    stk[sp + 1] = e.b;
+                    sp += 2;
+                },
+                .diff, .cap => {
+                    if (sp + 1 > stk.len) return null;
+                    stk[sp] = e.a;
+                    sp += 1;
+                },
+                .union_set => {
+                    if (sp + e.n > stk.len) return null;
+                    for (0..e.n) |k| {
+                        stk[sp] = pool.kid(id, @intCast(k));
+                        sp += 1;
+                    }
+                },
+                else => {
+                    const sz = pool.known_size(id);
+                    if (sz < 0) return null;
+                    const u: u64 = @intCast(sz);
+                    if (u > cap or total + u > cap) return null;
+                    total += u;
+                },
+            }
+        }
+        return if (sp == 0) total else null;
+    }
+
+    fn eval_promoted_const_set(
+        self: *Compiler,
+        node: NodeId,
+        env_id: u32,
+        max_elems: u16,
+    ) error{OutOfMemory}!?ValueId {
+        assert(node != invalid);
+        assert(env_id < self.env.cells.items.len);
+        const mi = MaskAnalyzer.analyze(self.env, node, env_id, false);
+        if (!mi.parallel_safe or !mi.closed or !mi.pure_total or
+            mi.read_cur != 0 or mi.read_nxt != 0) return null;
+        const raw = (try eval_const_node(self.env, node, env_id)) orelse return null;
+        if (!self.env.pool.is_set(raw) or !self.env.pool.enumerable(raw)) return null;
+        const ub = bounded_set_upper(&self.env.pool, raw, max_elems) orelse return null;
+        if (ub == 0) return null;
+        const en = self.env.pool.elems(raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                self.env.pool.err_msg.clearRetainingCapacity();
+                return null;
+            },
+        };
+        const cnt = self.env.pool.elem_count(en);
+        if (cnt == 0 or cnt > max_elems) return null;
+        return self.env.pool.promote(en) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => blk: {
+                self.env.pool.err_msg.clearRetainingCapacity();
+                break :blk null;
+            },
+        };
+    }
+
+    fn match_subset_univ_clause(
+        self: *Compiler,
+        cl: *CompiledInvClause,
+        it: ClauseItem,
+    ) error{OutOfMemory}!bool {
+        assert(cl.entry != invalid_pc);
+        assert(it.node != invalid);
+        const e = self.env.node(it.node);
+        if (e != .op or (e.op.kind != .in_set and e.op.kind != .subseteq)) return false;
+        const args = self.env.node_ids(e.op.args);
+        if (args.len != 2) return false;
+        const lhs = self.unwrap_pure_node(args[0], it.env);
+        const le = self.env.node(lhs.node);
+        if (le != .ident) return false;
+        const vi = self.resolve_var_id(le.ident.name, le.ident.module_alias, lhs.env) orelse
+            return false;
+        if (vi >= max_mask_vars) return false;
+        var u_node = args[1];
+        var u_env = it.env;
+        if (e.op.kind == .in_set) {
+            const rhs = self.unwrap_pure_node(args[1], it.env);
+            const re = self.env.node(rhs.node);
+            if (re != .op or re.op.kind != .powerset) return false;
+            const pargs = self.env.node_ids(re.op.args);
+            if (pargs.len != 1) return false;
+            u_node = pargs[0];
+            u_env = rhs.env;
+        }
+        const u_set = (try self.eval_promoted_const_set(
+            u_node,
+            u_env,
+            packed_row.max_bitset_elems,
+        )) orelse return false;
+        cl.kind = .subset_univ;
+        cl.target_var = @intCast(vi);
+        cl.range_set = u_set;
+        const prev = self.var_subset_univ[vi];
+        if (prev == none or self.env.pool.get(u_set).n < self.env.pool.get(prev).n) {
+            self.var_subset_univ[vi] = u_set;
+        }
         return true;
     }
 
@@ -3251,6 +4061,17 @@ const Compiler = struct {
                         });
                         return;
                     }
+                    if (self.as_self_set_add(args[1], vi, t.env, t.bind_limit)) |elem_n| {
+                        self.tasks.items[ti].step = 3;
+                        self.tasks.items[ti].aux1 = vi;
+                        try self.push_task(.{
+                            .kind = .expr,
+                            .node = elem_n,
+                            .env = t.env,
+                            .bind_limit = t.bind_limit,
+                        });
+                        return;
+                    }
                 }
                 self.tasks.items[ti].step = 2;
                 self.tasks.items[ti].aux1 = vi;
@@ -3267,6 +4088,11 @@ const Compiler = struct {
         }
         if (t.step == 1) {
             try self.compile_action_guard(ti);
+            return;
+        }
+        if (t.step == 3) {
+            _ = self.tasks.pop();
+            _ = try self.emit(.{ .op = .assign_nxt_set_add, .a = @intCast(t.aux1) }, t.node);
             return;
         }
         _ = self.tasks.pop();
@@ -3484,27 +4310,22 @@ const Compiler = struct {
             });
             return;
         }
-        _ = try self.emit(.{ .op = .check_set }, t.node);
-        _ = try self.emit(.{ .op = .store_local, .a = @intCast(t.aux3 + t.step - 1) }, t.node);
-        if (t.step < bounds.len) {
-            self.tasks.items[ti].step = t.step + 1;
-            try self.push_task(.{
-                .kind = .expr,
-                .node = bounds[t.step].set_node,
-                .env = t.env,
-                .bind_limit = t.bind_limit,
-            });
-            return;
+        const direct = bounds.len == 1 and t.aux2 == 1;
+        if (!direct) {
+            _ = try self.emit(.{ .op = .check_set }, t.node);
+            _ = try self.emit(.{ .op = .store_local, .a = @intCast(t.aux3 + t.step - 1) }, t.node);
+            if (t.step < bounds.len) {
+                self.tasks.items[ti].step = t.step + 1;
+                try self.push_task(.{
+                    .kind = .expr,
+                    .node = bounds[t.step].set_node,
+                    .env = t.env,
+                    .bind_limit = t.bind_limit,
+                });
+                return;
+            }
         }
-        const fbs = self.flat_bounds.items[t.aux1..][0..t.aux2];
-        for (fbs) |fb| {
-            _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, t.node);
-            _ = try self.emit(.{
-                .op = .choice_iter_init,
-                .flags = fb.arity,
-                .a = fb.val_slot,
-            }, t.node);
-        }
+        try self.emit_choice_iters(t.aux1, t.aux2, direct, t.node);
         const br = (try self.bind_flat_bounds(t.aux1, t.aux2, t.bind_limit)) orelse return;
         _ = self.tasks.pop();
         try self.push_task(.{ .kind = .pop_fbounds, .aux1 = t.aux1 });
@@ -3515,6 +4336,26 @@ const Compiler = struct {
             .env = t.env,
             .bind_limit = br.head,
         });
+    }
+
+    fn emit_choice_iters(
+        self: *Compiler,
+        fbase: u32,
+        fcount: u32,
+        direct: bool,
+        span: NodeId,
+    ) error{OutOfMemory}!void {
+        assert(fbase + fcount <= self.flat_bounds.items.len);
+        assert(span != invalid);
+        const fbs = self.flat_bounds.items[fbase..][0..fcount];
+        for (fbs) |fb| {
+            if (!direct) _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, span);
+            _ = try self.emit(.{
+                .op = .choice_iter_init,
+                .flags = fb.arity,
+                .a = fb.val_slot,
+            }, span);
+        }
     }
 
     const PureWork = struct {
@@ -3785,6 +4626,9 @@ const Compiler = struct {
         assert(body != invalid);
         assert(ps.sp <= ps.stack.len);
         if (insts_r.len > 0) return false;
+        if (match_rec_set_extrema(self.env, defs_r, body)) |ex| {
+            return ps.push_nodes(&.{ ex.set_node, ex.base_node }, w);
+        }
         const dids = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r);
         if (ps.bsp + dids.len > ps.bound.len) return false;
         if (dids.len > 0 and !ps.push(.{ .kind = .pop_bound, .count = @intCast(dids.len) })) {
@@ -4096,17 +4940,62 @@ const Compiler = struct {
         return self.resolve_var_id(ie.ident.name, ie.ident.module_alias, env);
     }
 
-    fn as_cur_var_id(self: *Compiler, n: NodeId, env: u32, bind_limit: u16) ?u32 {
-        assert(n != invalid);
-        assert(env < self.env.cells.items.len);
-        const ie = self.env.node(n);
-        if (ie != .ident) return null;
-        if (ie.ident.module_alias == invalid and
-            self.lookup_bind(ie.ident.name, bind_limit) != null)
-        {
-            return null;
+    fn as_cur_var_id(self: *Compiler, n0: NodeId, env0: u32, bl0: u16) ?u32 {
+        assert(n0 != invalid);
+        assert(env0 < self.env.cells.items.len);
+        var n = n0;
+        var env = env0;
+        var bl = bl0;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            const ie = self.env.node(n);
+            if (ie != .ident) return null;
+            if (ie.ident.module_alias == invalid) {
+                if (self.lookup_bind(ie.ident.name, bl)) |lb| {
+                    if (lb.kind != .thunk) return null;
+                    n = lb.node;
+                    env = lb.env;
+                    bl = lb.bind_base;
+                    continue;
+                }
+            }
+            return self.resolve_var_id(ie.ident.name, ie.ident.module_alias, env);
         }
-        return self.resolve_var_id(ie.ident.name, ie.ident.module_alias, env);
+        return null;
+    }
+
+    fn as_self_set_add(
+        self: *Compiler,
+        rhs: NodeId,
+        vi: u32,
+        env_id: u32,
+        bl: u16,
+    ) ?NodeId {
+        assert(rhs != invalid);
+        assert(env_id < self.env.cells.items.len);
+        if (self.env.any_shadowed_ops != 0) return null;
+        const o = switch (self.env.node(rhs)) {
+            .op => |op| op,
+            else => return null,
+        };
+        if (o.kind != .cup) return null;
+        const cargs = self.env.node_ids(o.args);
+        if (cargs.len != 2) return null;
+        if (self.as_cur_var_id(cargs[0], env_id, bl) == vi) {
+            const se = self.env.node(cargs[1]);
+            if (se == .op and se.op.kind == .set_enum) {
+                const sargs = self.env.node_ids(se.op.args);
+                if (sargs.len == 1) return sargs[0];
+            }
+        }
+        if (self.as_cur_var_id(cargs[1], env_id, bl) == vi) {
+            const se = self.env.node(cargs[0]);
+            if (se == .op and se.op.kind == .set_enum) {
+                const sargs = self.env.node_ids(se.op.args);
+                if (sargs.len == 1) return sargs[0];
+            }
+        }
+        return null;
     }
 
     fn as_self_except(self: *Compiler, rhs: NodeId, vi: u32, env: u32, bind_limit: u16) bool {
@@ -4415,14 +5304,28 @@ const Compiler = struct {
                     self.aborted = true;
                     return;
                 }
+                const use_cache = lb.cache_slot != invalid_u16 and !t.primed and
+                    (!t.lazy or self.is_always_eager_let(lb.node));
                 self.inline_depth += 1;
+                if (use_cache) {
+                    const jpc = try self.emit(
+                        .{ .op = .jmp_if_cached, .a = lb.cache_slot, .b = 0 },
+                        t.node,
+                    );
+                    try self.push_task(.{
+                        .kind = .finish_inst_cache,
+                        .node = t.node,
+                        .slot = lb.cache_slot,
+                        .aux1 = jpc,
+                    });
+                }
                 try self.push_task(.{ .kind = .pop_depth });
                 try self.push_task(.{
                     .kind = .expr,
                     .node = lb.node,
                     .env = lb.env,
                     .primed = t.primed,
-                    .lazy = t.lazy,
+                    .lazy = if (use_cache) false else t.lazy,
                     .bind_limit = lb.bind_base,
                 });
             },
@@ -4744,6 +5647,14 @@ const Compiler = struct {
             try self.emit_const_and_pop(cv, t.node);
             return;
         }
+        if (is_vm_fold_builtin(self.env, info, args)) {
+            return self.compile_fold_builtin(ti, info.id, args);
+        }
+        if (info.id == .cardinality and args.len == 1) {
+            if (self.resolve_in_filter(args[0], t.env, t.bind_limit)) |fl| {
+                return self.compile_card_filter(ti, fl);
+            }
+        }
         if (!is_vm_pure_builtin(info)) {
             self.aborted = true;
             return;
@@ -4769,6 +5680,201 @@ const Compiler = struct {
             .a = @intFromEnum(info.id),
             .b = info.arity,
         }, t.node);
+    }
+
+    fn compile_fold_builtin(
+        self: *Compiler,
+        ti: usize,
+        id: stdlib.Fn,
+        args: []const NodeId,
+    ) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        const bin_op = fold_bin_op(self.env, args[0]).?;
+        const t = self.tasks.items[ti];
+        const is_set = id == .fold_set;
+        const is_fcn = id == .fold_function;
+        if (t.step == 0) {
+            const saved = self.next_local;
+            const vbase = self.alloc_locals(3) orelse return;
+            const fvar: u32 = if (!is_set and !is_fcn and !t.primed)
+                (self.as_cur_var_id(args[2], t.env, t.bind_limit) orelse invalid)
+            else
+                invalid;
+            self.tasks.items[ti].slot = saved;
+            self.tasks.items[ti].aux1 = vbase;
+            self.tasks.items[ti].aux2 = fvar;
+            self.tasks.items[ti].step = 1;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = args[1],
+                .env = t.env,
+                .primed = t.primed,
+                .bind_limit = t.bind_limit,
+            });
+            return;
+        }
+        const acc_slot: u16 = @intCast(t.aux1);
+        const fvar = t.aux2;
+        if (t.step == 1) {
+            _ = try self.emit(.{ .op = .store_local, .a = acc_slot }, t.node);
+            if (is_set) {
+                self.tasks.items[ti].step = 3;
+                try self.push_task(.{
+                    .kind = .expr,
+                    .node = args[2],
+                    .env = t.env,
+                    .primed = t.primed,
+                    .bind_limit = t.bind_limit,
+                });
+                return;
+            }
+            if (fvar != invalid) {
+                _ = try self.emit(.{ .op = .check_cur_fcn, .a = @intCast(fvar) }, t.node);
+                self.tasks.items[ti].step = 3;
+                try self.push_task(.{
+                    .kind = .expr,
+                    .node = args[3],
+                    .env = t.env,
+                    .primed = t.primed,
+                    .bind_limit = t.bind_limit,
+                });
+                return;
+            }
+            self.tasks.items[ti].step = 2;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = args[2],
+                .env = t.env,
+                .primed = t.primed,
+                .bind_limit = t.bind_limit,
+            });
+            return;
+        }
+        return self.compile_fold_finish(ti, id, bin_op, args);
+    }
+
+    fn compile_fold_finish(
+        self: *Compiler,
+        ti: usize,
+        id: stdlib.Fn,
+        bin_op: Op,
+        args: []const NodeId,
+    ) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        const t = self.tasks.items[ti];
+        const acc_slot: u16 = @intCast(t.aux1);
+        const key_slot: u16 = acc_slot + 1;
+        const fun_slot: u16 = acc_slot + 2;
+        if (t.step == 2) {
+            if (id == .fold_function) {
+                _ = try self.emit(.{ .op = .dup }, t.node);
+                _ = try self.emit(.{ .op = .store_local, .a = fun_slot }, t.node);
+                _ = try self.emit(.{ .op = .domain, .a = 1 }, t.node);
+            } else {
+                _ = try self.emit(.{ .op = .dup }, t.node);
+                _ = try self.emit(.{ .op = .domain, .a = 1 }, t.node);
+                _ = try self.emit(.{ .op = .pop }, t.node);
+                _ = try self.emit(.{ .op = .store_local, .a = fun_slot }, t.node);
+                self.tasks.items[ti].step = 3;
+                try self.push_task(.{
+                    .kind = .expr,
+                    .node = args[3],
+                    .env = t.env,
+                    .primed = t.primed,
+                    .bind_limit = t.bind_limit,
+                });
+                return;
+            }
+        }
+        _ = try self.emit(.{ .op = .check_set }, t.node);
+        const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = key_slot }, t.node);
+        const loop_pc = self.rel_pc();
+        if (id == .fold_set) {
+            _ = try self.emit(.{ .op = .load_local, .a = key_slot }, t.node);
+        } else if (t.aux2 != invalid) {
+            _ = try self.emit(.{ .op = .load_local, .a = key_slot }, t.node);
+            _ = try self.emit(.{ .op = .load_cur_var_idx1, .a = @intCast(t.aux2) }, t.node);
+        } else {
+            _ = try self.emit(.{ .op = .load_local, .a = fun_slot }, t.node);
+            _ = try self.emit(.{ .op = .load_local, .a = key_slot }, t.node);
+            _ = try self.emit(.{ .op = .fcn_apply, .a = 1 }, t.node);
+        }
+        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
+        _ = try self.emit(.{ .op = bin_op, .a = 2 }, t.node);
+        _ = try self.emit(.{ .op = .store_local, .a = acc_slot }, t.node);
+        _ = try self.emit(.{ .op = .iter_next, .a = loop_pc }, t.node);
+        self.code.items[ipc].b = self.rel_pc();
+        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
+        self.release_locals(t.slot);
+        _ = self.tasks.pop();
+    }
+
+    fn compile_card_filter(
+        self: *Compiler,
+        ti: usize,
+        fl: InFilter,
+    ) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        assert(!fl.bound.is_tuple and fl.bound.names.len == 1 and fl.bound.set_node != invalid);
+        const t = self.tasks.items[ti];
+        if (t.step == 0) {
+            const saved = self.next_local;
+            const vbase = self.alloc_locals(2) orelse return;
+            const zero_v = self.env.pool.mk_int(0) catch {
+                self.aborted = true;
+                return;
+            };
+            const zci = (try self.intern_const(zero_v)) orelse return;
+            _ = try self.emit(.{ .op = .load_const, .a = zci }, t.node);
+            _ = try self.emit(.{ .op = .store_local, .a = vbase }, t.node);
+            self.tasks.items[ti].slot = saved;
+            self.tasks.items[ti].aux1 = vbase;
+            self.tasks.items[ti].step = 1;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = fl.bound.set_node,
+                .env = fl.set_env,
+                .primed = t.primed,
+                .bind_limit = fl.set_bind,
+            });
+            return;
+        }
+        const acc_slot: u16 = @intCast(t.aux1);
+        const vslot: u16 = acc_slot + 1;
+        if (t.step == 1) {
+            _ = try self.emit(.{ .op = .check_set }, t.node);
+            const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = vslot }, t.node);
+            self.tasks.items[ti].aux2 = ipc;
+            self.tasks.items[ti].aux4 = self.rel_pc();
+            const br = (try self.bind_single_bound(fl.bound, vslot, 0, fl.set_bind)) orelse return;
+            self.tasks.items[ti].aux3 = br.base;
+            self.tasks.items[ti].step = 2;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = fl.pred,
+                .env = fl.set_env,
+                .primed = t.primed,
+                .bind_limit = br.head,
+            });
+            return;
+        }
+        self.binds.shrinkRetainingCapacity(t.aux3);
+        const jskip = try self.emit(.{ .op = .jmp_false }, t.node);
+        const one_v = self.env.pool.mk_int(1) catch {
+            self.aborted = true;
+            return;
+        };
+        const oci = (try self.intern_const(one_v)) orelse return;
+        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
+        _ = try self.emit(.{ .op = .load_const, .a = oci }, t.node);
+        _ = try self.emit(.{ .op = .add, .a = 2 }, t.node);
+        _ = try self.emit(.{ .op = .store_local, .a = acc_slot }, t.node);
+        self.code.items[jskip].a = self.rel_pc();
+        _ = try self.emit(.{ .op = .iter_next, .a = @intCast(t.aux4) }, t.node);
+        self.code.items[t.aux2].b = self.rel_pc();
+        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
+        self.release_locals(t.slot);
+        _ = self.tasks.pop();
     }
 
     fn expr_op_to_vm(kind: ast.OpKind) ?Op {
@@ -4946,18 +6052,44 @@ const Compiler = struct {
         set_bind: u16,
     };
 
-    fn resolve_in_filter(self: *Compiler, rhs: NodeId, env: u32, bind_limit: u16) ?InFilter {
-        assert(rhs != invalid);
-        assert(env < self.env.cells.items.len);
+    fn unwrap_thunk(
+        self: *const Compiler,
+        n0: NodeId,
+        env0: u32,
+        bl0: u16,
+    ) ?struct { node: NodeId, env: u32, bl: u16 } {
+        assert(n0 != invalid and env0 < self.env.cells.items.len);
+        var n = n0;
+        var env = env0;
+        var bl = bl0;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            const id = switch (self.env.node(n)) {
+                .ident => |i| i,
+                else => return .{ .node = n, .env = env, .bl = bl },
+            };
+            if (id.module_alias != invalid) return .{ .node = n, .env = env, .bl = bl };
+            const lb = self.lookup_bind(id.name, bl) orelse {
+                return .{ .node = n, .env = env, .bl = bl };
+            };
+            if (lb.kind != .thunk) return null;
+            n = lb.node;
+            env = lb.env;
+            bl = lb.bind_base;
+        }
+        return null;
+    }
+
+    fn resolve_in_filter(self: *Compiler, rhs0: NodeId, env0: u32, bl0: u16) ?InFilter {
+        assert(rhs0 != invalid);
+        assert(env0 < self.env.cells.items.len);
+        const u = self.unwrap_thunk(rhs0, env0, bl0) orelse return null;
+        const rhs = u.node;
+        const env = u.env;
         if (self.env.node(rhs) == .set_filter) {
             const sf = self.env.node(rhs).set_filter;
             if (!sf.bound.is_tuple and sf.bound.names.len == 1 and sf.bound.set_node != invalid) {
-                return .{
-                    .bound = sf.bound,
-                    .pred = sf.pred,
-                    .set_env = env,
-                    .set_bind = bind_limit,
-                };
+                return .{ .bound = sf.bound, .pred = sf.pred, .set_env = env, .set_bind = u.bl };
             }
             return null;
         }
@@ -4965,9 +6097,6 @@ const Compiler = struct {
             .ident => |i| i,
             else => return null,
         };
-        if (id.module_alias == invalid and self.lookup_bind(id.name, bind_limit) != null) {
-            return null;
-        }
         const res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch return null;
         if (res.kind != .sym or res.sym.kind != .def) return null;
         var d = res.sym.id;
@@ -5773,23 +6902,26 @@ const Compiler = struct {
             return;
         }
         if (t.step <= bounds.len) {
-            _ = try self.emit(.{ .op = .check_set }, t.node);
-            _ = try self.emit(.{
-                .op = .store_local,
-                .a = @intCast(t.aux3 + t.step - 1),
-            }, t.node);
-            if (t.step < bounds.len) {
-                self.tasks.items[ti].step = t.step + 1;
-                try self.push_task(.{
-                    .kind = .expr,
-                    .node = bounds[t.step].set_node,
-                    .env = t.env,
-                    .primed = t.primed,
-                    .bind_limit = t.bind_limit,
-                });
-                return;
+            const direct = bounds.len == 1 and t.aux2 == 1;
+            if (!direct) {
+                _ = try self.emit(.{ .op = .check_set }, t.node);
+                _ = try self.emit(.{
+                    .op = .store_local,
+                    .a = @intCast(t.aux3 + t.step - 1),
+                }, t.node);
+                if (t.step < bounds.len) {
+                    self.tasks.items[ti].step = t.step + 1;
+                    try self.push_task(.{
+                        .kind = .expr,
+                        .node = bounds[t.step].set_node,
+                        .env = t.env,
+                        .primed = t.primed,
+                        .bind_limit = t.bind_limit,
+                    });
+                    return;
+                }
             }
-            try self.compile_quant_body(ti, is_forall, body);
+            try self.compile_quant_body(ti, is_forall, body, direct);
             return;
         }
         self.binds.shrinkRetainingCapacity(t.aux3);
@@ -5819,6 +6951,7 @@ const Compiler = struct {
         ti: usize,
         is_forall: bool,
         body: NodeId,
+        direct: bool,
     ) error{OutOfMemory}!void {
         assert(ti < self.tasks.items.len);
         assert(body != invalid);
@@ -5826,7 +6959,7 @@ const Compiler = struct {
         const pbase: u32 = @intCast(self.patches.items.len);
         const fbs = self.flat_bounds.items[t.aux1..][0..t.aux2];
         for (fbs) |fb| {
-            _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, t.node);
+            if (!direct) _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, t.node);
             const init_pc = try self.emit(.{
                 .op = .quant_init,
                 .flags = (fb.arity << 1) | @intFromBool(is_forall),
@@ -5857,7 +6990,7 @@ const Compiler = struct {
         assert(ti < self.tasks.items.len);
         assert(body != invalid);
         const t = self.tasks.items[ti];
-        if (t.lazy or b.set_node == invalid or b.names.len == 0 or
+        if (b.set_node == invalid or b.names.len == 0 or
             (b.is_tuple and b.names.len > 16) or (!b.is_tuple and b.names.len != 1))
         {
             self.aborted = true;
@@ -6117,6 +7250,11 @@ const Compiler = struct {
             self.aborted = true;
             return;
         }
+        if (!is_action) {
+            if (match_rec_set_extrema(self.env, defs_r, body)) |ex| {
+                return self.compile_rec_set_extrema(ti, ex);
+            }
+        }
         const dids = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r);
         const bbase: u32 = @intCast(self.binds.items.len);
         var head = t.bind_limit;
@@ -6142,10 +7280,15 @@ const Compiler = struct {
             })) orelse return;
         }
         for (self.binds.items[bbase..]) |*b| b.bind_base = head;
+        const cbase_opt: ?u16 = if (!t.primed)
+            try self.alloc_let_caches(bbase, head, t.node)
+        else
+            null;
         self.inline_depth += 1;
         _ = self.tasks.pop();
         try self.push_task(.{ .kind = .pop_depth });
         try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
+        if (cbase_opt) |cbase| try self.push_task(.{ .kind = .pop_local, .slot = cbase });
         try self.push_task(.{
             .kind = if (is_action) .action else .expr,
             .node = body,
@@ -6154,6 +7297,117 @@ const Compiler = struct {
             .lazy = !is_action and t.lazy,
             .bind_limit = head,
         });
+    }
+
+    fn is_always_eager_let(self: *const Compiler, node: NodeId) bool {
+        assert(node != invalid);
+        assert(self.env.store.nodes.items.len > 0);
+        return switch (self.env.node(node)) {
+            .set_filter, .set_map, .choose, .quant => true,
+            else => false,
+        };
+    }
+
+    fn is_let_cache_worthy(self: *const Compiler, node: NodeId) bool {
+        assert(node != invalid);
+        assert(self.env.store.nodes.items.len > 0);
+        return switch (self.env.node(node)) {
+            .set_filter, .set_map, .choose, .quant, .let_in, .if_expr => true,
+            .apply => |a| blk: {
+                const info = stdlib.find(self.env.strings.get(a.op_name)) orelse break :blk true;
+                break :blk switch (info.id) {
+                    .fold_set, .fold_function, .fold_function_on_set, .sort_seq => true,
+                    else => false,
+                };
+            },
+            else => false,
+        };
+    }
+
+    fn alloc_let_caches(
+        self: *Compiler,
+        bbase: u32,
+        head: u16,
+        span: NodeId,
+    ) error{OutOfMemory}!?u16 {
+        assert(bbase <= self.binds.items.len);
+        assert(span != invalid);
+        var flags: [32]bool = .{false} ** 32;
+        const slice = self.binds.items[bbase..];
+        const n_chk: usize = @min(slice.len, flags.len);
+        var count: u16 = 0;
+        for (slice[0..n_chk], 0..) |b, idx| {
+            if (b.kind != .thunk or !self.is_let_cache_worthy(b.node)) continue;
+            if (!self.expr_is_pure_guard(b.node, b.env, head)) continue;
+            flags[idx] = true;
+            count += 1;
+        }
+        if (count == 0) return null;
+        if (@as(usize, self.next_local) + count + self.inst_cache_len > max_vm_locals) {
+            return null;
+        }
+        const cbase = self.alloc_locals(count).?;
+        var off: u16 = 0;
+        for (self.binds.items[bbase..][0..n_chk], 0..) |*b, idx| {
+            if (!flags[idx]) continue;
+            b.cache_slot = cbase + off;
+            off += 1;
+        }
+        _ = try self.emit(.{ .op = .clear_locals, .a = cbase, .b = count }, span);
+        return cbase;
+    }
+
+    fn compile_rec_set_extrema(
+        self: *Compiler,
+        ti: usize,
+        ex: RecSetExtrema,
+    ) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        const t = self.tasks.items[ti];
+        if (t.step == 0) {
+            const saved = self.next_local;
+            const vbase = self.alloc_locals(2) orelse return;
+            self.tasks.items[ti].slot = saved;
+            self.tasks.items[ti].aux1 = vbase;
+            self.tasks.items[ti].step = 1;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = ex.base_node,
+                .env = t.env,
+                .primed = t.primed,
+                .bind_limit = t.bind_limit,
+            });
+            return;
+        }
+        const acc_slot: u16 = @intCast(t.aux1);
+        const elem_slot: u16 = acc_slot + 1;
+        if (t.step == 1) {
+            _ = try self.emit(.{ .op = .store_local, .a = acc_slot }, t.node);
+            self.tasks.items[ti].step = 2;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = ex.set_node,
+                .env = t.env,
+                .primed = t.primed,
+                .bind_limit = t.bind_limit,
+            });
+            return;
+        }
+        _ = try self.emit(.{ .op = .check_set }, t.node);
+        const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = elem_slot }, t.node);
+        const loop_pc = self.rel_pc();
+        _ = try self.emit(.{ .op = .load_local, .a = elem_slot }, t.node);
+        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
+        _ = try self.emit(.{ .op = ex.cmp_op }, t.node);
+        const jskip = try self.emit(.{ .op = .jmp_false }, t.node);
+        _ = try self.emit(.{ .op = .load_local, .a = elem_slot }, t.node);
+        _ = try self.emit(.{ .op = .store_local, .a = acc_slot }, t.node);
+        self.code.items[jskip].a = self.rel_pc();
+        _ = try self.emit(.{ .op = .iter_next, .a = loop_pc }, t.node);
+        self.code.items[ipc].b = self.rel_pc();
+        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
+        self.release_locals(t.slot);
+        _ = self.tasks.pop();
     }
 };
 
@@ -6165,6 +7419,7 @@ pub const ActionResult = enum(u8) { done, fallback, eval_failed };
 
 const LoopFrame = struct {
     is_intv: bool,
+    is_bitset: bool = false,
     is_forall: bool,
     slot: u16,
     arity: u8 = 0,
@@ -6181,7 +7436,7 @@ const BuildFrame = struct {
     keys_base: usize,
 };
 
-const CpKind = enum(u8) { disj, iter_set, iter_intv, assign_set, assign_intv };
+const CpKind = enum(u8) { disj, iter_set, iter_intv, iter_bitset, assign_set, assign_intv };
 
 const ChoicePoint = struct {
     kind: CpKind,
@@ -6219,6 +7474,8 @@ pub const PackedExecCtx = struct {
     out_packed_rows: ?*std.ArrayList(packed_row.LeafId) = null,
     code: ?[]const Inst = null,
     spans: ?[]const NodeId = null,
+    bitset_descs: []const BitsetLoopDesc = &.{},
+    bitset_masks: []const packed_row.LeafId = &.{},
     shape_mismatch: bool = false,
 };
 
@@ -6696,7 +7953,11 @@ pub const VmExec = struct {
             .load_cur_var_idx2,
             .load_cur_var_field,
             .load_cur_var_idx1_field,
+            .load_cur_var_idx2_field,
             .load_cur_slot,
+            .check_cur_fcn,
+            .bit_test_slot,
+            .in_cur_bitset,
             => {
                 const r = try self.exec_var_load_op(op, rc, inst, st);
                 if (r != .ok) return self.fail_outcome(r, rc.spans[cur_pc]);
@@ -6741,11 +8002,13 @@ pub const VmExec = struct {
             },
             .guard_check,
             .assign_nxt,
+            .assign_nxt_set_add,
             .assign_nxt_in,
             .unchanged_var,
             .unchanged_mask,
             .choice_disj,
             .choice_iter_init,
+            .choice_iter_bitset,
             .emit_action,
             => return self.exec_action_op(op, rc, inst, cur_pc, st),
             .except_var_begin,
@@ -6936,6 +8199,106 @@ pub const VmExec = struct {
         return .ok;
     }
 
+    noinline fn exec_load_cur_var_idx2_field(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp >= 2);
+        assert(inst.b < rc.model.field_names.len);
+        const k2 = self.stack[st.sp - 1];
+        const k1 = self.stack[st.sp - 2];
+        const fld = rc.model.field_names[inst.b];
+        st.sp -= 1;
+        if (rc.packed_ctx) |pctx| {
+            if (pctx.schema.resolve_idx2_field_leaf_slot(rc.pool, inst.a, k1, k2, fld)) |slot| {
+                self.stack[st.sp - 1] = packed_row.WorkerLeafBuf.val_of(
+                    pctx.leaves,
+                    pctx.wbuf,
+                    pctx.cur_slots[slot],
+                );
+                return .ok;
+            }
+            const r = try self.read_cur_var_packed(pctx, rc.pool, inst.a, st);
+            if (r != .ok) return r;
+            st.sp -= 1;
+            const fv = self.stack[st.sp];
+            const m1 = rc.pool.fcn_apply(fv, k1) catch |err| return map_err(err);
+            const m2 = rc.pool.fcn_apply(m1, k2) catch |err| return map_err(err);
+            self.stack[st.sp - 1] = rc.pool.record_field_fast(m2, fld) orelse
+                (rc.pool.fcn_apply(
+                    m2,
+                    rc.pool.mk_str(fld) catch |err| return map_err(err),
+                ) catch |err| return map_err(err));
+            return .ok;
+        }
+        const m1 = rc.pool.fcn_apply(rc.cur[inst.a], k1) catch |err| return map_err(err);
+        const m2 = rc.pool.fcn_apply(m1, k2) catch |err| return map_err(err);
+        self.stack[st.sp - 1] = rc.pool.record_field_fast(m2, fld) orelse
+            (rc.pool.fcn_apply(
+                m2,
+                rc.pool.mk_str(fld) catch |err| return map_err(err),
+            ) catch |err| return map_err(err));
+        return .ok;
+    }
+
+    noinline fn exec_check_cur_fcn(rc: RunCtx, vi: u16) StepStatus {
+        assert(vi < max_mask_vars);
+        assert(rc.pool.empty_set != none);
+        if (rc.packed_ctx) |pctx| {
+            const nd = pctx.schema.nodes[pctx.schema.var_roots[vi]];
+            if (nd.kind == .fixed_fcn or nd.kind == .fixed_tuple or nd.kind == .fixed_record) {
+                return .ok;
+            }
+            if (nd.kind == .bitset_set) return .fallback;
+            const v = packed_row.WorkerLeafBuf.val_of(
+                pctx.leaves,
+                pctx.wbuf,
+                pctx.cur_slots[pctx.schema.var_slot_start[vi]],
+            );
+            return if (rc.pool.is_fcn_like(v)) .ok else .fallback;
+        }
+        return if (rc.pool.is_fcn_like(rc.cur[vi])) .ok else .fallback;
+    }
+
+    inline fn exec_bit_test_slot(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) StepStatus {
+        const pctx = rc.packed_ctx.?;
+        assert(inst.a < pctx.schema.total_slots);
+        assert(st.sp <= max_vm_stack);
+        if (st.sp >= max_vm_stack) return .fallback;
+        const hit = (pctx.cur_slots[inst.a] & inst.b) != 0;
+        self.stack[st.sp] = rc.pool.mk_bool(hit != (inst.flags != 0));
+        st.sp += 1;
+        return .ok;
+    }
+
+    noinline fn exec_in_cur_bitset(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        const pctx = rc.packed_ctx.?;
+        assert(st.sp > 0);
+        assert(inst.a < pctx.schema.n_vars);
+        const elem = self.stack[st.sp - 1];
+        const univ = pctx.schema.bitset_univ_of_var(inst.a).?;
+        const b_opt = univ.lookup(rc.pool, elem) catch |err| return map_err(err);
+        const hit = if (b_opt) |b| blk: {
+            const start = pctx.schema.var_slot_start[inst.a];
+            const cnt = pctx.schema.var_slot_count[inst.a];
+            break :blk packed_row.BitsetUniv.test_bit(pctx.cur_slots[start..][0..cnt], b);
+        } else false;
+        self.stack[st.sp - 1] = rc.pool.mk_bool(hit != (inst.flags != 0));
+        return .ok;
+    }
+
     inline fn exec_var_load_op(
         self: *VmExec,
         comptime op: Op,
@@ -6972,6 +8335,7 @@ pub const VmExec = struct {
             .load_cur_var_idx1_field => {
                 return self.exec_load_var_idx1_field(rc, inst.a, inst.b, st);
             },
+            .load_cur_var_idx2_field => return self.exec_load_cur_var_idx2_field(rc, inst, st),
             .load_cur_slot => {
                 if (st.sp >= max_vm_stack) return .fallback;
                 const pctx = rc.packed_ctx.?;
@@ -6983,6 +8347,9 @@ pub const VmExec = struct {
                 st.sp += 1;
                 return .ok;
             },
+            .check_cur_fcn => return exec_check_cur_fcn(rc, inst.a),
+            .bit_test_slot => return self.exec_bit_test_slot(rc, inst, st),
+            .in_cur_bitset => return self.exec_in_cur_bitset(rc, inst, st),
             else => unreachable,
         }
     }
@@ -7229,6 +8596,46 @@ pub const VmExec = struct {
         return self.exec_field_access_slow(model, fi, pool, sp);
     }
 
+    inline fn next_bitset_desc_bit(
+        pctx: *const PackedExecCtx,
+        desc_idx: u16,
+        start_bit: u16,
+    ) ?u16 {
+        assert(desc_idx < pctx.bitset_descs.len);
+        const d = pctx.bitset_descs[desc_idx];
+        assert(d.vi < pctx.schema.n_vars);
+        const start = pctx.schema.var_slot_start[d.vi];
+        const cnt = pctx.schema.var_slot_count[d.vi];
+        const words = pctx.cur_slots[start..][0..cnt];
+        if (d.mask_off != invalid_u16) {
+            return packed_row.BitsetUniv.next_set_bit_masked(
+                words,
+                pctx.bitset_masks[d.mask_off..][0..cnt],
+                start_bit,
+            );
+        }
+        return packed_row.BitsetUniv.next_set_bit(words, start_bit);
+    }
+
+    noinline fn backtrack_bitset_step(
+        pctx: *const PackedExecCtx,
+        c: *ChoicePoint,
+        cp: *usize,
+    ) ValueId {
+        const desc_idx: u16 = @intCast(c.set_c);
+        assert(desc_idx < pctx.bitset_descs.len);
+        assert(cp.* > 0);
+        const vi = pctx.bitset_descs[desc_idx].vi;
+        const univ = pctx.schema.bitset_univ_of_var(vi).?;
+        const sv = univ.elems[c.idx];
+        if (next_bitset_desc_bit(pctx, desc_idx, @intCast(c.idx + 1))) |nb| {
+            c.idx = nb;
+        } else {
+            cp.* -= 1;
+        }
+        return sv;
+    }
+
     noinline fn backtrack(
         self: *VmExec,
         rc: RunCtx,
@@ -7287,10 +8694,11 @@ pub const VmExec = struct {
                 if (c.idx >= c.len) st.cp -= 1;
                 break :blk sv;
             },
+            .iter_bitset => backtrack_bitset_step(rc.packed_ctx.?, c, &st.cp),
             .disj => unreachable,
         };
         st.pc = c.alt_pc;
-        if (c.kind == .iter_intv or c.kind == .iter_set) {
+        if (c.kind == .iter_intv or c.kind == .iter_set or c.kind == .iter_bitset) {
             const bs = self.bind_loop_val(rc.pool, c.slot_or_var, c.arity, v);
             if (bs != .ok) return self.fail_outcome(bs, span);
         } else if (rc.packed_ctx) |pctx| {
@@ -7367,15 +8775,13 @@ pub const VmExec = struct {
         cur_pc: usize,
         st: *VmState,
     ) error{OutOfMemory}!?RunOutcome {
+        const span = rc.spans[cur_pc];
         switch (op) {
             .guard_check => {
                 st.sp -= 1;
                 const v = self.stack[st.sp];
-                if (rc.pool.tag(v) != .bool_v) {
-                    self.err_node = rc.spans[cur_pc];
-                    return .eval_failed;
-                }
-                if (!rc.pool.bool_of(v)) return self.backtrack(rc, rc.spans[cur_pc], st);
+                if (rc.pool.tag(v) != .bool_v) return self.fail_outcome(.eval_failed, span);
+                if (!rc.pool.bool_of(v)) return self.backtrack(rc, span, st);
             },
             .assign_nxt => {
                 st.sp -= 1;
@@ -7385,28 +8791,21 @@ pub const VmExec = struct {
                 else
                     try self.exec_assign_nxt(rc.pool, inst.a, val, &st.n_assigned);
                 if (res == .fallback) return .fallback;
-                if (res == .eval_failed) {
-                    self.err_node = rc.spans[cur_pc];
-                    return .eval_failed;
-                }
-                if (res == .action_done) return self.backtrack(rc, rc.spans[cur_pc], st);
+                if (res == .eval_failed) return self.fail_outcome(.eval_failed, span);
+                if (res == .action_done) return self.backtrack(rc, span, st);
             },
             .unchanged_var => {
                 const res = if (rc.packed_ctx) |pctx|
                     self.exec_unchanged_packed(pctx, inst.a, st)
                 else
                     try self.exec_assign_nxt(rc.pool, inst.a, rc.cur[inst.a], &st.n_assigned);
-                if (res == .eval_failed) {
-                    self.err_node = rc.spans[cur_pc];
-                    return .eval_failed;
-                }
-                if (res == .action_done) return self.backtrack(rc, rc.spans[cur_pc], st);
+                if (res == .eval_failed) return self.fail_outcome(.eval_failed, span);
+                if (res == .action_done) return self.backtrack(rc, span, st);
             },
             .unchanged_mask => {
                 const res = self.exec_unchanged_mask_packed(rc.packed_ctx.?, inst, st);
-                if (res == .action_done) return self.backtrack(rc, rc.spans[cur_pc], st);
+                if (res == .action_done) return self.backtrack(rc, span, st);
             },
-
             .choice_disj => {
                 if (st.cp >= max_vm_cps) return .fallback;
                 self.cps[st.cp] = .{
@@ -7420,11 +8819,11 @@ pub const VmExec = struct {
                 };
                 st.cp += 1;
             },
-            .choice_iter_init => {
-                return self.exec_choice_iter_init(rc, inst, rc.spans[cur_pc], st);
-            },
-            .assign_nxt_in => return self.exec_assign_nxt_in(rc, inst, rc.spans[cur_pc], st),
-            .emit_action => return self.exec_emit_action(rc, rc.spans[cur_pc], st),
+            .choice_iter_init => return self.exec_choice_iter_init(rc, inst, span, st),
+            .choice_iter_bitset => return self.exec_choice_iter_bitset(rc, inst, span, st),
+            .assign_nxt_set_add => return self.exec_assign_nxt_set_add(rc, inst, span, st),
+            .assign_nxt_in => return self.exec_assign_nxt_in(rc, inst, span, st),
+            .emit_action => return self.exec_emit_action(rc, span, st),
             else => unreachable,
         }
         return null;
@@ -7470,6 +8869,135 @@ pub const VmExec = struct {
         try rc.acts.?.append(rc.pool.gpa, rc.action_id);
         while (st.cp > 0 and self.cps[st.cp - 1].trail_len == rc.n_vars) st.cp -= 1;
         return self.backtrack(rc, span, st);
+    }
+
+    noinline fn exec_choice_iter_bitset(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(span != invalid);
+        const pctx = rc.packed_ctx.?;
+        const desc_idx = inst.b;
+        assert(desc_idx < pctx.bitset_descs.len);
+        const vi = pctx.bitset_descs[desc_idx].vi;
+        const univ = pctx.schema.bitset_univ_of_var(vi).?;
+        const first_b = next_bitset_desc_bit(pctx, desc_idx, 0) orelse
+            return self.backtrack(rc, span, st);
+        const bs = self.bind_loop_val(rc.pool, inst.a, inst.flags, univ.elems[first_b]);
+        if (bs != .ok) return self.fail_outcome(bs, span);
+        if (next_bitset_desc_bit(pctx, desc_idx, first_b + 1)) |next_b| {
+            if (st.cp >= max_vm_cps) return .fallback;
+            self.cps[st.cp] = .{
+                .kind = .iter_bitset,
+                .alt_pc = @intCast(st.pc),
+                .trail_len = st.n_assigned,
+                .sp = @intCast(st.sp),
+                .lp = @intCast(st.lp),
+                .ep = @intCast(st.ep),
+                .bp = @intCast(st.bp),
+                .slot_or_var = inst.a,
+                .arity = inst.flags,
+                .set_c = desc_idx,
+                .idx = next_b,
+            };
+            st.cp += 1;
+        }
+        return null;
+    }
+
+    noinline fn exec_assign_nxt_set_add(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(span != invalid);
+        const vi = inst.a;
+        if (inst.flags != 0) {
+            const pctx = rc.packed_ctx.?;
+            assert(vi < pctx.schema.n_vars);
+            return self.exec_assign_bitset_bit(rc, pctx, vi, inst.b, span, st);
+        }
+        assert(st.sp > 0);
+        st.sp -= 1;
+        const elem = self.stack[st.sp];
+        if (rc.packed_ctx) |pctx| {
+            if (pctx.schema.bitset_univ_of_var(vi)) |univ| {
+                const b = (univ.lookup(rc.pool, elem) catch |err| {
+                    return self.fail_outcome(try map_err(err), span);
+                }) orelse {
+                    pctx.shape_mismatch = true;
+                    return .fallback;
+                };
+                return self.exec_assign_bitset_bit(rc, pctx, vi, b, span, st);
+            }
+        }
+        return self.exec_assign_set_add_slow(rc, vi, elem, span, st);
+    }
+
+    noinline fn exec_assign_bitset_bit(
+        self: *VmExec,
+        rc: RunCtx,
+        pctx: *PackedExecCtx,
+        vi: u16,
+        b: u16,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(vi < pctx.schema.n_vars);
+        assert(span != invalid);
+        const start = pctx.schema.var_slot_start[vi];
+        const cnt = pctx.schema.var_slot_count[vi];
+        const wi: usize = b >> 4;
+        const mask: packed_row.LeafId = @as(packed_row.LeafId, 1) << @intCast(b & 15);
+        const vbit = @as(u64, 1) << @intCast(vi);
+        if ((st.nxt_packed_mask & vbit) == 0) {
+            self.nxt_packed[start + wi] = pctx.cur_slots[start + wi] | mask;
+            st.nxt_packed_mask |= vbit;
+            self.trail[st.n_assigned] = @intCast(vi);
+            st.n_assigned += 1;
+            return null;
+        }
+        for (0..cnt) |k| {
+            const want = pctx.cur_slots[start + k] | (if (k == wi) mask else 0);
+            if (self.nxt_packed[start + k] != want) return self.backtrack(rc, span, st);
+        }
+        return null;
+    }
+
+    noinline fn exec_assign_set_add_slow(
+        self: *VmExec,
+        rc: RunCtx,
+        vi: u16,
+        elem: ValueId,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(elem != none and span != invalid);
+        const cur_v: ValueId = if (rc.packed_ctx) |pctx| blk: {
+            const r = try self.read_cur_var_packed(pctx, rc.pool, vi, st);
+            if (r != .ok) return self.fail_outcome(r, span);
+            st.sp -= 1;
+            break :blk self.stack[st.sp];
+        } else rc.cur[vi];
+        const s1 = rc.pool.mk_set_raw(&.{elem}) catch |err| {
+            return self.fail_outcome(try map_err(err), span);
+        };
+        const uval = stdlib.set_union(rc.pool, cur_v, s1) catch |err| {
+            return self.fail_outcome(try map_err(err), span);
+        };
+        const res = if (rc.packed_ctx) |pctx|
+            try self.exec_assign_nxt_packed(rc.pool, pctx, vi, uval, st)
+        else
+            try self.exec_assign_nxt(rc.pool, vi, uval, &st.n_assigned);
+        if (res == .fallback) return .fallback;
+        if (res == .eval_failed) return self.fail_outcome(.eval_failed, span);
+        if (res == .action_done) return self.backtrack(rc, span, st);
+        return null;
     }
 
     noinline fn exec_choice_iter_init(
@@ -8209,13 +9737,73 @@ pub const VmExec = struct {
         return .started;
     }
 
+    noinline fn start_bitset_loop(
+        self: *VmExec,
+        pctx: *const PackedExecCtx,
+        pool: *ValuePool,
+        desc_idx: u16,
+        val_slot: u16,
+        arity: u8,
+        is_forall: bool,
+        lp: *usize,
+    ) enum(u8) { started, empty, fallback, eval_failed } {
+        assert(lp.* <= max_vm_loops);
+        assert(desc_idx < pctx.bitset_descs.len);
+        if (lp.* >= max_vm_loops) return .fallback;
+        const vi = pctx.bitset_descs[desc_idx].vi;
+        const univ = pctx.schema.bitset_univ_of_var(vi).?;
+        const first_b = next_bitset_desc_bit(pctx, desc_idx, 0) orelse return .empty;
+        if (self.bind_loop_val(pool, val_slot, arity, univ.elems[first_b]) != .ok) {
+            return .eval_failed;
+        }
+        self.loops[lp.*] = .{
+            .is_intv = false,
+            .is_bitset = true,
+            .is_forall = is_forall,
+            .slot = val_slot,
+            .arity = arity,
+            .set_c = desc_idx,
+            .idx = first_b,
+        };
+        lp.* += 1;
+        return .started;
+    }
+
+    const AdvanceStatus = enum(u8) { more, done, eval_failed };
+
+    noinline fn advance_loop_bitset(
+        self: *VmExec,
+        pool: *ValuePool,
+        pc: *const PackedExecCtx,
+        lf: *LoopFrame,
+    ) AdvanceStatus {
+        const desc_idx: u16 = @intCast(lf.set_c);
+        assert(desc_idx < pc.bitset_descs.len);
+        assert(lf.slot < max_vm_locals);
+        const vi = pc.bitset_descs[desc_idx].vi;
+        const univ = pc.schema.bitset_univ_of_var(vi).?;
+        const nb = next_bitset_desc_bit(pc, desc_idx, @intCast(lf.idx + 1)) orelse return .done;
+        lf.idx = nb;
+        const v = univ.elems[nb];
+        if (lf.arity == 0) {
+            self.locals[lf.slot] = v;
+            return .more;
+        }
+        return if (self.bind_loop_val(pool, lf.slot, lf.arity, v) == .ok)
+            .more
+        else
+            .eval_failed;
+    }
+
     fn advance_loop(
         self: *VmExec,
         pool: *ValuePool,
+        pctx: ?*const PackedExecCtx,
         lf: *LoopFrame,
-    ) error{OutOfMemory}!enum(u8) { more, done, eval_failed } {
+    ) error{OutOfMemory}!AdvanceStatus {
         assert(lf.slot < max_vm_locals);
         assert(pool.empty_set != none);
+        if (lf.is_bitset) return self.advance_loop_bitset(pool, pctx.?, lf);
         if (lf.is_intv) {
             if (lf.cur_i < lf.hi_i) {
                 lf.cur_i += 1;
@@ -8273,10 +9861,42 @@ pub const VmExec = struct {
         };
     }
 
+    noinline fn exec_quant_init_bitset(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) StepStatus {
+        assert(st.lp <= max_vm_loops);
+        const pctx = rc.packed_ctx.?;
+        const is_forall = (inst.flags & 1) != 0;
+        const arity: u8 = inst.flags >> 1;
+        return switch (self.start_bitset_loop(
+            pctx,
+            rc.pool,
+            inst.c,
+            inst.a,
+            arity,
+            is_forall,
+            &st.lp,
+        )) {
+            .started => .ok,
+            .empty => blk: {
+                self.stack[st.sp] = rc.pool.mk_bool(is_forall);
+                st.sp += 1;
+                st.pc = st.base + inst.b;
+                break :blk .ok;
+            },
+            .fallback => .fallback,
+            .eval_failed => .eval_failed,
+        };
+    }
+
     fn exec_quant_next(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
+        pctx: ?*const PackedExecCtx,
         st: *VmState,
     ) error{OutOfMemory}!StepStatus {
         assert(st.sp > 0 and st.lp > 0);
@@ -8293,7 +9913,7 @@ pub const VmExec = struct {
             st.pc = st.base + inst.a;
             return .ok;
         }
-        return switch (try self.advance_loop(pool, lf)) {
+        return switch (try self.advance_loop(pool, pctx, lf)) {
             .more => blk: {
                 st.pc = st.base + inst.b;
                 break :blk .ok;
@@ -8329,6 +9949,7 @@ pub const VmExec = struct {
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
+        pctx: ?*const PackedExecCtx,
         st: *VmState,
     ) error{OutOfMemory}!StepStatus {
         assert(st.sp > 0 and st.lp > 0);
@@ -8344,7 +9965,7 @@ pub const VmExec = struct {
             return .ok;
         }
         const lf = &self.loops[st.lp - 1];
-        return switch (try self.advance_loop(pool, lf)) {
+        return switch (try self.advance_loop(pool, pctx, lf)) {
             .more => blk: {
                 st.pc = st.base + inst.b;
                 break :blk .ok;
@@ -8377,16 +9998,44 @@ pub const VmExec = struct {
         };
     }
 
+    noinline fn exec_iter_push_bitset(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) StepStatus {
+        assert(st.lp <= max_vm_loops);
+        const pctx = rc.packed_ctx.?;
+        return switch (self.start_bitset_loop(
+            pctx,
+            rc.pool,
+            inst.c,
+            inst.a,
+            inst.flags,
+            false,
+            &st.lp,
+        )) {
+            .started => .ok,
+            .empty => blk: {
+                st.pc = st.base + inst.b;
+                break :blk .ok;
+            },
+            .fallback => .fallback,
+            .eval_failed => .eval_failed,
+        };
+    }
+
     fn exec_iter_next(
         self: *VmExec,
         inst: Inst,
         pool: *ValuePool,
+        pctx: ?*const PackedExecCtx,
         st: *VmState,
     ) error{OutOfMemory}!StepStatus {
         assert(st.lp > 0);
         assert(st.lp <= max_vm_loops);
         const lf = &self.loops[st.lp - 1];
-        return switch (try self.advance_loop(pool, lf)) {
+        return switch (try self.advance_loop(pool, pctx, lf)) {
             .more => blk: {
                 st.pc = st.base + inst.a;
                 break :blk .ok;
@@ -8545,11 +10194,13 @@ pub const VmExec = struct {
                 return self.exec_ctor_op(rc.model, inst, pool, sp);
             },
             .quant_init => return self.exec_quant_init(inst, pool, st),
-            .quant_next => return self.exec_quant_next(inst, pool, st),
+            .quant_init_bitset => return self.exec_quant_init_bitset(rc, inst, st),
+            .quant_next => return self.exec_quant_next(inst, pool, rc.packed_ctx, st),
             .choose_init => return self.exec_choose_init(inst, pool, st),
-            .choose_next => return self.exec_choose_next(inst, pool, st),
+            .choose_next => return self.exec_choose_next(inst, pool, rc.packed_ctx, st),
             .iter_push => return self.exec_iter_push(inst, pool, st),
-            .iter_next => return self.exec_iter_next(inst, pool, st),
+            .iter_push_bitset => return self.exec_iter_push_bitset(rc, inst, st),
+            .iter_next => return self.exec_iter_next(inst, pool, rc.packed_ctx, st),
             .build_begin,
             .build_push_filter,
             .build_push_val,
@@ -9424,4 +11075,39 @@ test "general_ir Ordered Emission Oracle: nondet actions, multi-EXCEPT, CASE, CH
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     try check_oracle_model(testing.allocator, tla, cfg, true);
+}
+
+test "waveG: Cardinality(filter), LET cache (with primed ref), and Maximum oracle" {
+    const tla =
+        \\---- MODULE WaveGOracle ----
+        \\EXTENDS Integers, FiniteSets
+        \\VARIABLES f, s, x
+        \\Dom == 1..3
+        \\Maximum(S) ==
+        \\  LET Max[T \in SUBSET S] ==
+        \\    IF T = {} THEN -1
+        \\    ELSE LET n == CHOOSE y \in T : TRUE
+        \\             r == Max[T \ {n}]
+        \\         IN IF n >= r THEN n ELSE r
+        \\  IN Max[S]
+        \\Init == f = [i \in Dom |-> 0] /\ s = {} /\ x = 0
+        \\Step ==
+        \\  \E i \in Dom :
+        \\    /\ f[i] < 2
+        \\    /\ LET flt == {k \in Dom : f[k] > 0}
+        \\           mx == Maximum(flt)
+        \\           c == Cardinality({k \in Dom : f[k] = 0})
+        \\       IN /\ f' = [f EXCEPT ![i] = @ + 1]
+        \\          /\ s' = s \union {i}
+        \\          /\ x' = mx + c + Cardinality(flt) + (IF mx = -1 THEN 0 ELSE mx)
+        \\Next == Step
+        \\Inv == x >= -1 /\ Cardinality({k \in Dom : f[k] >= 0}) = 3
+        \\====
+    ;
+    try check_oracle_model(
+        testing.allocator,
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        true,
+    );
 }
