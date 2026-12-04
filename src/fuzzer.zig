@@ -1111,17 +1111,31 @@ fn tlc_failure(v: *const Verdict) ?[]const u8 {
 }
 
 fn run_tlc(gpa: Allocator, io: std.Io, tlc: *const Tlc, case: *const Case) !TlcObserved {
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
+    return run_tlc_raw(gpa, io, tlc, case.seed, case.tla, case.cfg);
+}
+
+fn run_tlc_raw(
+    gpa: Allocator,
+    io: std.Io,
+    tlc: *const Tlc,
+    seed: u64,
+    tla: []const u8,
+    cfg: []const u8,
+) !TlcObserved {
     assert(std.fs.path.isAbsolute(tlc.path));
     assert(std.fs.path.isAbsolute(tlc.work_dir));
+    assert(tla.len > 0 and cfg.len > 0);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, case.seed });
+    const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, seed });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir_path);
     {
         var dir = try cwd.openDir(io, dir_path, .{});
         defer dir.close(io);
-        try dir.writeFile(io, .{ .sub_path = module_name ++ ".tla", .data = case.tla });
-        try dir.writeFile(io, .{ .sub_path = module_name ++ ".cfg", .data = case.cfg });
+        try dir.writeFile(io, .{ .sub_path = module_name ++ ".tla", .data = tla });
+        try dir.writeFile(io, .{ .sub_path = module_name ++ ".cfg", .data = cfg });
     }
     const argv = [_][]const u8{
         tlc.path,  "-workers",            "1",                   "-cleanup", "-noGenerateSpecTE",
@@ -1149,10 +1163,16 @@ fn run_tlc(gpa: Allocator, io: std.Io, tlc: *const Tlc, case: *const Case) !TlcO
 }
 
 fn delete_case_dir(io: std.Io, tlc: *const Tlc, case: *const Case) !void {
-    assert(std.fs.path.isAbsolute(tlc.work_dir));
     assert(case.tla.len > 0);
+    assert(std.fs.path.isAbsolute(tlc.work_dir));
+    try delete_case_dir_seed(io, tlc, case.seed);
+}
+
+fn delete_case_dir_seed(io: std.Io, tlc: *const Tlc, seed: u64) !void {
+    assert(std.fs.path.isAbsolute(tlc.work_dir));
+    assert(tlc.work_dir.len > 0);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, case.seed });
+    const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, seed });
     try std.Io.Dir.cwd().deleteTree(io, dir_path);
 }
 
@@ -2517,6 +2537,894 @@ fn fuzz_auto_sym(
     return true;
 }
 
+// ==================================================================== VOPR++ synthetic fuzzer
+
+pub const VoprPlusFamily = enum(u8) {
+    rec_except_helper,
+    seq_subset_choose,
+    bags_combo,
+    symmetry_explicit,
+    auto_sym_combo,
+    fairness_liveness,
+};
+
+const vopr_plus_family_count = @typeInfo(VoprPlusFamily).@"enum".fields.len;
+
+pub const VoprPlusFlags = struct {
+    has_symmetry: bool = false,
+    has_view: bool = false,
+    has_action_constraint: bool = false,
+    has_liveness: bool = false,
+};
+
+pub const VoprPlusCase = struct {
+    seed: u64,
+    family: VoprPlusFamily,
+    flags: VoprPlusFlags = .{},
+    tla: []const u8,
+    cfg: []const u8,
+};
+
+pub const VoprPlusStats = struct {
+    cases: u32 = 0,
+    families: [vopr_plus_family_count]u32 = .{0} ** vopr_plus_family_count,
+    statuses: [status_count]u32 = .{0} ** status_count,
+    bitpack_hits: u32 = 0,
+    auto_sym_active: u32 = 0,
+    disk_checks: u32 = 0,
+    w4_checks: u32 = 0,
+    tlc_checks: u32 = 0,
+    with_symmetry: u32 = 0,
+    with_view: u32 = 0,
+    with_action_constraint: u32 = 0,
+    with_liveness: u32 = 0,
+    total_distinct: u64 = 0,
+
+    fn record(
+        self: *VoprPlusStats,
+        case: *const VoprPlusCase,
+        ref: *const types.CheckResult,
+        used_bp: bool,
+        sym_on: bool,
+        tlc_ran: bool,
+    ) void {
+        assert(case.tla.len > 0 and case.cfg.len > 0);
+        assert(ref.distinct <= ref.generated or ref.generated == 0);
+        self.cases += 1;
+        self.families[@intFromEnum(case.family)] += 1;
+        self.statuses[@intFromEnum(ref.status)] += 1;
+        if (used_bp) self.bitpack_hits += 1;
+        if (sym_on) self.auto_sym_active += 1;
+        self.disk_checks += 1;
+        self.w4_checks += 1;
+        if (tlc_ran) self.tlc_checks += 1;
+        if (case.flags.has_symmetry) self.with_symmetry += 1;
+        if (case.flags.has_view) self.with_view += 1;
+        if (case.flags.has_action_constraint) self.with_action_constraint += 1;
+        if (case.flags.has_liveness) self.with_liveness += 1;
+        self.total_distinct += ref.distinct;
+    }
+};
+
+fn write_vp_helper_mod(tw: *Writer, hi: u8) Writer.Error!void {
+    assert(hi >= 1 and hi <= 4);
+    assert(tw.buffer.len >= 1024);
+    try tw.print(
+        "---- MODULE VoprHelper ----\n" ++
+            "EXTENDS Integers\n" ++
+            "CONSTANTS Lo, Hi\n" ++
+            "StepVal(v) == IF v < Hi THEN v + 1 ELSE Lo\n" ++
+            "ClampVal(v) == IF v > Hi THEN Hi ELSE v\n" ++
+            "====\n" ++
+            "H == INSTANCE VoprHelper WITH Lo <- 0, Hi <- {d}\n\n",
+        .{hi},
+    );
+}
+
+fn write_vp_rec_actions(
+    tw: *Writer,
+    hi: u8,
+    use_inst: bool,
+    use_choose: bool,
+    saturate: bool,
+    ood_except: bool,
+) Writer.Error!void {
+    assert(hi >= 1 and hi <= 2);
+    assert(tw.end > 0);
+    const step_expr = if (use_inst)
+        "H!StepVal(@)"
+    else if (hi == 1)
+        "1 - @"
+    else
+        "(IF @ < 2 THEN @ + 1 ELSE 0)";
+    const sat_guard = if (saturate) "tbl[k].a < 1 /\\ " else "";
+    if (use_choose) {
+        try tw.print(
+            "ActNested ==\n" ++
+                "    /\\ LET k == CHOOSE i \\in 1..2 : \\A j \\in 1..2 :\n" ++
+                "                   tbl[i].a < tbl[j].a \\/ " ++
+                "(tbl[i].a = tbl[j].a /\\ i <= j)\n" ++
+                "        IN {s}tbl' = [tbl EXCEPT ![k].a = {s}, ![k].b = ~@]\n" ++
+                "    /\\ rec' = [rec EXCEPT !.x = IF @ < {d} THEN @ + 1 ELSE 0]\n" ++
+                "    /\\ UNCHANGED aux\n\n",
+            .{ sat_guard, step_expr, hi },
+        );
+    } else {
+        try tw.print(
+            "ActNested ==\n" ++
+                "    /\\ \\E k \\in 1..2 : {s}tbl' = " ++
+                "[tbl EXCEPT ![k].a = {s}, ![k].b = ~@]\n" ++
+                "    /\\ rec' = [rec EXCEPT !.x = IF @ < {d} THEN @ + 1 ELSE 0]\n" ++
+                "    /\\ UNCHANGED aux\n\n",
+            .{ sat_guard, step_expr, hi },
+        );
+    }
+    if (saturate) {
+        try tw.writeAll(
+            "ActMulti ==\n" ++
+                "    /\\ aux = 0 /\\ aux' = 1\n" ++
+                "    /\\ tbl' = [tbl EXCEPT ![1].b = ~@, ![2].b = ~@]\n" ++
+                "    /\\ rec' = [rec EXCEPT !.tag = \"q\"]\n\n",
+        );
+    } else {
+        const ood = if (ood_except) ", ![9].a = 0" else "";
+        try tw.print(
+            "ActMulti ==\n" ++
+                "    /\\ LET nv == IF rec.x < {d} THEN rec.x + 1 ELSE 0\n" ++
+                "        IN tbl' = [tbl EXCEPT ![1].a = nv, ![2].b = ~@{s}]\n" ++
+                "    /\\ rec' = [rec EXCEPT !.tag = " ++
+                "IF @ = \"p\" THEN \"q\" ELSE \"p\"]\n" ++
+                "    /\\ aux' = 1 - aux\n\n",
+            .{ hi, ood },
+        );
+    }
+}
+
+fn gen_vp_rec_except(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+    assert(tw.end == 0 and cw.end == 0);
+    const saturate = rng.uintLessThan(u8, 4) == 0;
+    const hi: u8 = if (saturate) 1 else rng.intRangeAtMost(u8, 1, 2);
+    const use_inst = rng.boolean();
+    const use_view = rng.uintLessThan(u8, 3) == 0;
+    const use_act = rng.boolean();
+    const use_choose = rng.boolean();
+    const bug_inv = rng.uintLessThan(u8, 5) == 0;
+    const check_dl = rng.boolean();
+    const ood_except = rng.boolean();
+    try tw.print(
+        "---- MODULE {s} ----\nEXTENDS Integers, FiniteSets\n\n" ++
+            "VARIABLES tbl, rec, aux\n\n",
+        .{module_name},
+    );
+    if (use_inst) try write_vp_helper_mod(tw, hi);
+    try tw.print(
+        "TypeOK ==\n" ++
+            "    /\\ tbl \\in [1..2 -> [a : 0..{d}, b : BOOLEAN]]\n" ++
+            "    /\\ rec \\in [x : 0..{d}, tag : {{\"p\", \"q\"}}]\n" ++
+            "    /\\ aux \\in 0..1\n\n" ++
+            "Init ==\n" ++
+            "    /\\ tbl = [k \\in 1..2 |-> [a |-> 0, b |-> FALSE]]\n" ++
+            "    /\\ rec = [x |-> 0, tag |-> \"p\"]\n" ++
+            "    /\\ aux = 0\n\n",
+        .{ hi, hi },
+    );
+    try write_vp_rec_actions(tw, hi, use_inst, use_choose, saturate, ood_except);
+    try tw.writeAll("Next == ActNested \\/ ActMulti\n");
+    if (use_view) try tw.writeAll("View == <<tbl, rec>>\n");
+    if (use_act) {
+        try tw.print(
+            "ActCons == ~(rec'.x = {d} /\\ aux' = 1 /\\ rec.x = 0)\n",
+            .{hi},
+        );
+    }
+    if (bug_inv) {
+        try tw.print("Inv == ~(tbl[1].a = {d} /\\ rec.x = {d})\n", .{ hi, hi });
+    } else {
+        try tw.print(
+            "Inv == (\\A i \\in DOMAIN tbl : tbl[i].a \\in 0..{d}) /\\ " ++
+                "rec.x \\in 0..{d}\n",
+            .{ hi, hi },
+        );
+    }
+    try tw.writeAll("====\n");
+    try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
+    if (use_view) try cw.writeAll("VIEW View\n");
+    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
+    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    assert(tw.end > 0 and cw.end > 0);
+    return .{ .has_view = use_view, .has_action_constraint = use_act };
+}
+
+fn write_vp_seq_actions(
+    tw: *Writer,
+    seq_max: u8,
+    set_hi: u8,
+    with_rec: bool,
+    saturate: bool,
+) Writer.Error!void {
+    assert(seq_max >= 2 and seq_max <= 3);
+    assert(set_hi >= 2 and set_hi <= 3);
+    if (with_rec) {
+        try tw.print(
+            "ActPush ==\n" ++
+                "    /\\ Len(q) < {d}\n" ++
+                "    /\\ \\E x \\in 1..2 : LET nxt == Append(q, x) IN\n" ++
+                "        /\\ q' = nxt\n" ++
+                "        /\\ s' = UNION {{s, {{x}}}}\n" ++
+                "        /\\ meta' = [meta EXCEPT !.last = Head(nxt)]\n\n" ++
+                "ActPop ==\n" ++
+                "    /\\ Len(q) > 0 {s}\n" ++
+                "    /\\ q' = Tail(q)\n" ++
+                "    /\\ meta' = [meta EXCEPT !.last = Head(q), !.shrunk = TRUE]\n" ++
+                "    /\\ UNCHANGED s\n\n" ++
+                "ActSub ==\n" ++
+                "    /\\ Len(q) >= 2\n" ++
+                "    /\\ LET sub == SubSeq(q, 1, Len(q) - 1) IN\n" ++
+                "        /\\ q' = sub\n" ++
+                "        /\\ s' = s \\ {{q[Len(q)]}}\n" ++
+                "        /\\ meta' = [meta EXCEPT !.shrunk = TRUE]\n\n" ++
+                "ActPick ==\n" ++
+                "    /\\ \\E sub \\in SUBSET (1..{d}) : sub /= {{}} /\\\n" ++
+                "        LET best == CHOOSE x \\in sub : \\A y \\in sub : x <= y IN\n" ++
+                "        /\\ s' = UNION {{s \\ sub, {{best}}}}\n" ++
+                "        /\\ meta' = [meta EXCEPT !.last = best]\n" ++
+                "        /\\ UNCHANGED q\n\n",
+            .{ seq_max, if (saturate) "/\\ ~meta.shrunk" else "", set_hi },
+        );
+    } else {
+        try tw.print(
+            "ActPush ==\n" ++
+                "    /\\ Len(q) < {d}\n" ++
+                "    /\\ \\E x \\in 1..2 : q' = Append(q, x) /\\ " ++
+                "s' = s \\cup {{x}} /\\ last' = x\n\n" ++
+                "ActPop ==\n" ++
+                "    /\\ Len(q) > 0 /\\ q' = Tail(q) /\\ last' = Head(q) /\\ " ++
+                "UNCHANGED s\n\n" ++
+                "ActSub ==\n" ++
+                "    /\\ Len(q) >= 2 /\\ q' = SubSeq(q, 1, Len(q) - 1) /\\ " ++
+                "UNCHANGED <<s, last>>\n\n" ++
+                "ActPick ==\n" ++
+                "    /\\ \\E sub \\in SUBSET (1..{d}) : sub /= {{}} /\\\n" ++
+                "        LET best == CHOOSE x \\in sub : \\A y \\in sub : x <= y IN\n" ++
+                "        s' = UNION {{s \\ sub, {{best}}}} /\\ " ++
+                "last' = best /\\ UNCHANGED q\n\n",
+            .{ seq_max, set_hi },
+        );
+    }
+}
+
+fn gen_vp_seq_subset(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+    assert(tw.end == 0 and cw.end == 0);
+    const with_rec = rng.uintLessThan(u8, 3) != 0;
+    const seq_max: u8 = rng.intRangeAtMost(u8, 2, 3);
+    const set_hi: u8 = if (seq_max == 3) 2 else rng.intRangeAtMost(u8, 2, 3);
+    const use_view = with_rec and rng.uintLessThan(u8, 3) == 0;
+    const use_act = rng.boolean();
+    const bug_inv = rng.uintLessThan(u8, 5) == 0;
+    const saturate = with_rec and rng.uintLessThan(u8, 5) == 0;
+    const check_dl = rng.boolean();
+    try tw.print("---- MODULE {s} ----\nEXTENDS Integers, Sequences, FiniteSets\n\n", .{
+        module_name,
+    });
+    if (with_rec) {
+        try tw.print(
+            "VARIABLES q, s, meta\n\n" ++
+                "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= {d} /\\ s \\subseteq 1..{d} /\\\n" ++
+                "          meta \\in [last : 0..{d}, shrunk : BOOLEAN]\n" ++
+                "Init == q = <<>> /\\ s = {{}} /\\ " ++
+                "meta = [last |-> 0, shrunk |-> FALSE]\n\n",
+            .{ seq_max, set_hi, set_hi },
+        );
+    } else {
+        try tw.print(
+            "VARIABLES q, s, last\n\n" ++
+                "TypeOK ==\n    /\\ q \\in Seq(1..2) /\\ Len(q) <= {d}\n" ++
+                "    /\\ s \\subseteq 1..{d}\n    /\\ last \\in 0..{d}\n" ++
+                "Init == q = <<>> /\\ s = {{}} /\\ last = 0\n\n",
+            .{ seq_max, set_hi, set_hi },
+        );
+    }
+    try write_vp_seq_actions(tw, seq_max, set_hi, with_rec, saturate);
+    const next_line = if (saturate)
+        "Next == ActPush \\/ ActPop\n"
+    else
+        "Next == ActPush \\/ ActPop \\/ ActSub \\/ ActPick\n";
+    try tw.writeAll(next_line);
+    if (use_view) try tw.writeAll("View == <<q, s>>\n");
+    if (use_act) {
+        try tw.print(
+            "ActCons == Len(q') <= {d} /\\ (Len(q) = 0 \\/ Len(q') >= Len(q) - 1)\n",
+            .{seq_max},
+        );
+    }
+    if (bug_inv) {
+        try tw.print("Inv == ~(Len(q) = {d} /\\ Cardinality(s) >= 2)\n", .{seq_max});
+    } else {
+        try tw.print("Inv == Len(q) <= {d} /\\ Cardinality(s) <= {d}\n", .{ seq_max, set_hi });
+    }
+    try tw.writeAll("====\n");
+    try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
+    if (use_view) try cw.writeAll("VIEW View\n");
+    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
+    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    assert(tw.end > 0 and cw.end > 0);
+    return .{ .has_view = use_view, .has_action_constraint = use_act };
+}
+
+fn gen_vp_bags(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+    assert(tw.end == 0 and cw.end == 0);
+    const cap: u8 = rng.intRangeAtMost(u8, 2, 3);
+    const init_nonempty = rng.boolean();
+    const use_view = rng.uintLessThan(u8, 3) == 0;
+    const use_act = rng.boolean();
+    const bug_inv = rng.uintLessThan(u8, 5) == 0;
+    const allow_rem = rng.uintLessThan(u8, 4) != 0;
+    const check_dl = rng.boolean();
+    try tw.print(
+        "---- MODULE {s} ----\nEXTENDS Integers, Sequences, FiniteSets, Bags\n\n" ++
+            "VARIABLES bg, log, info\n\n" ++
+            "Init ==\n    /\\ bg = {s}\n    /\\ log = <<>>\n" ++
+            "    /\\ info = [cnt |-> {d}, non_empty |-> {s}]\n\n" ++
+            "ActAdd ==\n" ++
+            "    /\\ BagCardinality(bg) < {d}\n" ++
+            "    /\\ \\E k \\in 1..2 : LET nb == bg (+) SetToBag({{k}}) IN\n" ++
+            "        /\\ bg' = nb\n" ++
+            "        /\\ log' = IF Len(log) < 2 THEN Append(log, k) " ++
+            "ELSE SubSeq(Append(log, k), 2, 3)\n" ++
+            "        /\\ info' = [info EXCEPT !.cnt = BagCardinality(nb), " ++
+            "!.non_empty = TRUE]\n\n" ++
+            "ActRem ==\n" ++
+            "    /\\ bg /= EmptyBag\n" ++
+            "    /\\ \\E k \\in BagToSet(bg) : LET nb == bg (-) SetToBag({{k}}) IN\n" ++
+            "        /\\ bg' = nb\n" ++
+            "        /\\ log' = IF Len(log) > 0 THEN Tail(log) ELSE <<>>\n" ++
+            "        /\\ info' = [info EXCEPT !.cnt = BagCardinality(nb), " ++
+            "!.non_empty = (nb /= EmptyBag)]\n\n" ++
+            "ActUnion ==\n" ++
+            "    /\\ BagCardinality(bg) < 2\n" ++
+            "    /\\ LET pick == CHOOSE k \\in 1..2 : \\A j \\in 1..2 :\n" ++
+            "                      CopiesIn(k, bg) < CopiesIn(j, bg) \\/\n" ++
+            "                      (CopiesIn(k, bg) = CopiesIn(j, bg) /\\ k <= j)\n" ++
+            "            nb == BagUnion({{bg, SetToBag({{pick}})}})\n" ++
+            "        IN /\\ bg' = nb\n" ++
+            "           /\\ info' = [info EXCEPT !.cnt = BagCardinality(nb), " ++
+            "!.non_empty = TRUE]\n" ++
+            "           /\\ UNCHANGED log\n\n",
+        .{
+            module_name,
+            if (init_nonempty) "SetToBag({1})" else "EmptyBag",
+            @as(u8, if (init_nonempty) 1 else 0),
+            if (init_nonempty) "TRUE" else "FALSE",
+            cap,
+        },
+    );
+    const next_line = if (allow_rem)
+        "Next == ActAdd \\/ ActRem \\/ ActUnion\n"
+    else
+        "Next == ActAdd \\/ ActUnion\n";
+    try tw.writeAll(next_line);
+    if (use_view) try tw.writeAll("View == <<bg, log>>\n");
+    if (use_act) {
+        try tw.print("ActCons == BagCardinality(bg') <= {d} /\\ Len(log') <= 2\n", .{cap});
+    }
+    try tw.print(
+        "Inv ==\n    /\\ IsABag(bg) /\\ EmptyBag \\sqsubseteq bg\n" ++
+            "    /\\ BagToSet(bg) \\subseteq 1..2 /\\ info.cnt = BagCardinality(bg)\n" ++
+            "    /\\ \\A b \\in SubBag(bg) : BagCardinality(b) <= BagCardinality(bg)\n" ++
+            "    /\\ {s}\n====\n",
+        .{if (bug_inv) "BagCardinality(bg) < 2" else "BagCardinality(bg) <= 3"},
+    );
+    try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (use_view) try cw.writeAll("VIEW View\n");
+    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
+    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    assert(tw.end > 0 and cw.end > 0);
+    return .{ .has_view = use_view, .has_action_constraint = use_act };
+}
+
+fn gen_vp_sym_explicit(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+    assert(tw.end == 0 and cw.end == 0);
+    const n_nodes: u8 = rng.intRangeAtMost(u8, 2, 3);
+    const use_view = rng.uintLessThan(u8, 3) == 0;
+    const use_act = rng.boolean();
+    const bug_inv = rng.uintLessThan(u8, 5) == 0;
+    const allow_reset = rng.uintLessThan(u8, 4) != 0;
+    const check_dl = rng.boolean();
+    try tw.print(
+        "---- MODULE {s} ----\nEXTENDS Integers, FiniteSets, TLC\n\n" ++
+            "CONSTANTS Nodes\nVARIABLES st, grp, aux\n\n" ++
+            "Perms == Permutations(Nodes)\n" ++
+            "Init ==\n    /\\ st = [n \\in Nodes |-> [lvl |-> 0, active |-> FALSE]]\n" ++
+            "    /\\ grp = {{}}\n    /\\ aux = 0\n\n" ++
+            "ActBump(n) ==\n    /\\ st[n].lvl < 1\n" ++
+            "    /\\ LET nxt == st[n].lvl + 1 IN\n" ++
+            "        st' = [st EXCEPT ![n].lvl = nxt, ![n].active = TRUE]\n" ++
+            "    /\\ grp' = UNION {{grp, {{n}}}}\n    /\\ aux' = 1 - aux\n\n" ++
+            "ActPair(n, m) ==\n    /\\ n /= m /\\ st[n].active /\\ ~st[m].active\n" ++
+            "    /\\ st' = [st EXCEPT ![n].active = FALSE, ![m].active = TRUE]\n" ++
+            "    /\\ grp' = (grp \\ {{n}}) \\cup {{m}}\n    /\\ UNCHANGED aux\n\n" ++
+            "ActReset(n) ==\n    /\\ st[n].lvl = 1\n" ++
+            "    /\\ st' = [st EXCEPT ![n].lvl = 0, ![n].active = FALSE]\n" ++
+            "    /\\ grp' = grp \\ {{n}}\n    /\\ aux' = 0\n\n",
+        .{module_name},
+    );
+    const next_line = if (allow_reset)
+        "Next == (\\E n \\in Nodes : ActBump(n) \\/ ActReset(n)) " ++
+            "\\/ (\\E n, m \\in Nodes : ActPair(n, m))\n"
+    else
+        "Next == (\\E n \\in Nodes : ActBump(n)) " ++
+            "\\/ (\\E n, m \\in Nodes : ActPair(n, m))\n";
+    try tw.writeAll(next_line);
+    if (use_view) try tw.writeAll("View == <<st, grp>>\n");
+    if (use_act) {
+        try tw.writeAll(
+            "ActCons == Cardinality(grp') <= Cardinality(Nodes) /\\ " ++
+                "~(aux = 1 /\\ aux' = 1 /\\ grp = grp')\n",
+        );
+    }
+    const inv_expr = if (bug_inv)
+        "Cardinality(grp) < Cardinality(Nodes)"
+    else
+        "\\A n \\in Nodes : st[n].lvl \\in 0..1";
+    try tw.print("Inv == {s}\n====\n", .{inv_expr});
+    try cw.writeAll("CONSTANT Nodes = ");
+    try write_model_set(cw, "n", n_nodes);
+    try cw.writeAll("\nSYMMETRY Perms\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (use_view) try cw.writeAll("VIEW View\n");
+    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
+    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    assert(tw.end > 0 and cw.end > 0);
+    return .{ .has_symmetry = true, .has_view = use_view, .has_action_constraint = use_act };
+}
+
+fn gen_vp_auto_sym(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+    assert(tw.end == 0 and cw.end == 0);
+    const n_nodes: u8 = rng.intRangeAtMost(u8, 2, 3);
+    const hi: u8 = if (n_nodes == 3) 1 else 2;
+    const use_act = rng.uintLessThan(u8, 5) < 2;
+    const bug_inv = rng.uintLessThan(u8, 5) == 0;
+    const allow_drop = rng.uintLessThan(u8, 4) != 0;
+    const check_dl = rng.boolean();
+    try tw.print(
+        "---- MODULE {s} ----\nEXTENDS Integers, FiniteSets\n\n" ++
+            "CONSTANTS Nodes\nVARIABLES st, chosen\n\n" ++
+            "Init ==\n    /\\ st = [n \\in Nodes |-> [cnt |-> 0, flag |-> FALSE]]\n" ++
+            "    /\\ chosen = {{}}\n\n" ++
+            "ActInc(n) ==\n    /\\ st[n].cnt < {d}\n" ++
+            "    /\\ LET nxt == st[n].cnt + 1 IN\n" ++
+            "        st' = [st EXCEPT ![n].cnt = nxt, ![n].flag = (nxt = {d})]\n" ++
+            "    /\\ chosen' = UNION {{chosen, {{n}}}}\n\n" ++
+            "ActTransfer(n, m) ==\n    /\\ n /= m /\\ st[n].cnt > 0 /\\ st[m].cnt < {d}\n" ++
+            "    /\\ st' = [st EXCEPT ![n].cnt = @ - 1, ![m].cnt = @ + 1]\n" ++
+            "    /\\ chosen' = chosen \\ {{n}}\n\n" ++
+            "ActDrop(n) ==\n    /\\ n \\in chosen /\\ chosen' = chosen \\ {{n}} /\\ " ++
+            "UNCHANGED st\n\n",
+        .{ module_name, hi, hi, hi },
+    );
+    const next_line = if (allow_drop)
+        "Next == (\\E n \\in Nodes : ActInc(n) \\/ ActDrop(n)) " ++
+            "\\/ (\\E n, m \\in Nodes : ActTransfer(n, m))\n"
+    else
+        "Next == (\\E n \\in Nodes : ActInc(n)) " ++
+            "\\/ (\\E n, m \\in Nodes : ActTransfer(n, m))\n";
+    try tw.writeAll(next_line);
+    if (use_act) try tw.writeAll("ActCons == Cardinality(chosen') <= Cardinality(Nodes)\n");
+    const inv_expr = if (bug_inv)
+        "Cardinality(chosen) < Cardinality(Nodes)"
+    else
+        "\\A n \\in Nodes : st[n].cnt >= 0";
+    try tw.print("Inv == {s}\n====\n", .{inv_expr});
+    try cw.writeAll("CONSTANT Nodes = ");
+    try write_model_set(cw, "n", n_nodes);
+    try cw.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
+    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    assert(tw.end > 0 and cw.end > 0);
+    return .{ .has_action_constraint = use_act };
+}
+
+fn gen_vp_live_packed(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+    assert(tw.end == 0 and cw.end == 0);
+    const use_inst = rng.boolean();
+    const use_act = rng.uintLessThan(u8, 3) == 0;
+    const fair_a = rng.boolean();
+    const strong_b = rng.boolean();
+    const prop_kind = rng.uintLessThan(u8, 4);
+    try tw.print(
+        "---- MODULE {s} ----\nEXTENDS Integers, Sequences, FiniteSets\n\n" ++
+            "VARIABLES pc, q, s, f\nvars == <<pc, q, s, f>>\n\n",
+        .{module_name},
+    );
+    if (use_inst) try write_vp_helper_mod(tw, 2);
+    const inc_pc = if (use_inst) "H!StepVal(pc)" else "(IF pc < 2 THEN pc + 1 ELSE 0)";
+    try tw.print(
+        "TypeOK ==\n    /\\ pc \\in 0..2\n    /\\ q \\in Seq(1..2) /\\ Len(q) <= 2\n" ++
+            "    /\\ s \\subseteq 1..2\n    /\\ f \\in [1..2 -> 0..1]\n\n" ++
+            "Init == pc = 0 /\\ q = <<>> /\\ s = {{}} /\\ f = [k \\in 1..2 |-> 0]\n\n" ++
+            "ActA ==\n    /\\ pc < 2 /\\ pc' = {s}\n" ++
+            "    /\\ q' = IF Len(q) < 2 THEN Append(q, 1) ELSE Tail(q)\n" ++
+            "    /\\ s' = s \\cup {{1}} /\\ f' = [f EXCEPT ![1] = 1 - @]\n\n" ++
+            "ActB ==\n    /\\ pc = 2 /\\ pc' = 0\n" ++
+            "    /\\ q' = IF Len(q) > 0 THEN Tail(q) ELSE <<>>\n" ++
+            "    /\\ s' = s \\ {{1}} /\\ f' = [f EXCEPT ![2] = 1 - @]\n\n" ++
+            "ActIdle == pc' = pc /\\ UNCHANGED <<q, s, f>>\n\n" ++
+            "Next == ActA \\/ ActB \\/ ActIdle\n",
+        .{inc_pc},
+    );
+    try tw.writeAll("Spec == Init /\\ [][Next]_vars");
+    if (fair_a) try tw.writeAll(" /\\ WF_vars(ActA)");
+    if (strong_b) try tw.writeAll(" /\\ SF_vars(ActB)");
+    try tw.writeAll("\n");
+    if (use_act) try tw.writeAll("ActCons == Len(q') <= 2\n");
+    const props = [_][]const u8{
+        "<>(pc = 2)",
+        "[]<>(pc = 0)",
+        "(pc = 1) ~> (pc = 2)",
+        "<>[] (pc \\in 0..2)",
+    };
+    try tw.print("Prop == {s}\n====\n", .{props[prop_kind]});
+    try cw.writeAll("SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n");
+    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
+    assert(tw.end > 0 and cw.end > 0);
+    return .{ .has_action_constraint = use_act, .has_liveness = true };
+}
+
+fn gen_vp_live_rich(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+    assert(tw.end == 0 and cw.end == 0);
+    const use_bags = rng.boolean();
+    const use_inst = rng.boolean();
+    const use_act = rng.uintLessThan(u8, 3) == 0;
+    const fair_a = rng.boolean();
+    const strong_b = rng.boolean();
+    const prop_kind = rng.uintLessThan(u8, 4);
+    try tw.print(
+        "---- MODULE {s} ----\nEXTENDS Integers, Sequences, FiniteSets{s}\n\n" ++
+            "VARIABLES tbl, q, bag_or_set\nvars == <<tbl, q, bag_or_set>>\n\n",
+        .{ module_name, if (use_bags) ", Bags" else "" },
+    );
+    if (use_inst) try write_vp_helper_mod(tw, 1);
+    const step_a = if (use_inst) "H!StepVal(@)" else "1 - @";
+    const init_bs = if (use_bags) "EmptyBag" else "{}";
+    const upd_add = if (use_bags)
+        "IF BagCardinality(bag_or_set) < 2 THEN bag_or_set (+) SetToBag({1}) ELSE bag_or_set"
+    else
+        "UNION {bag_or_set, {1}}";
+    const upd_rem = if (use_bags)
+        "IF BagIn(1, bag_or_set) THEN bag_or_set (-) SetToBag({1}) ELSE EmptyBag"
+    else
+        "bag_or_set \\ {1}";
+    try tw.print(
+        "Init ==\n    /\\ tbl = [k \\in 1..2 |-> [a |-> 0, b |-> FALSE]]\n" ++
+            "    /\\ q = <<>> /\\ bag_or_set = {s}\n\n" ++
+            "ActA ==\n    /\\ LET k == CHOOSE i \\in 1..2 : \\A j \\in 1..2 :\n" ++
+            "                   tbl[i].a < tbl[j].a \\/ " ++
+            "(tbl[i].a = tbl[j].a /\\ i <= j)\n" ++
+            "        IN tbl' = [tbl EXCEPT ![k].a = {s}, ![k].b = ~@]\n" ++
+            "    /\\ q' = IF Len(q) < 2 THEN Append(q, 1) ELSE SubSeq(q, 2, Len(q))\n" ++
+            "    /\\ bag_or_set' = {s}\n\n" ++
+            "ActB ==\n    /\\ Len(q) > 0\n" ++
+            "    /\\ tbl' = [tbl EXCEPT ![1].a = 0, ![2].a = 0]\n" ++
+            "    /\\ q' = Tail(q)\n    /\\ bag_or_set' = {s}\n\n" ++
+            "Next == ActA \\/ ActB\nSpec == Init /\\ [][Next]_vars",
+        .{ init_bs, step_a, upd_add, upd_rem },
+    );
+    if (fair_a) try tw.writeAll(" /\\ WF_vars(ActA)");
+    if (strong_b) try tw.writeAll(" /\\ SF_vars(ActB)");
+    try tw.writeAll("\n");
+    if (use_act) try tw.writeAll("ActCons == Len(q') <= 2\n");
+    const props = [_][]const u8{
+        "<>(tbl[1].a = 1)",
+        "[]<>(Len(q) = 0)",
+        "(Len(q) > 0) ~> (Len(q) = 0)",
+        "<>[] (tbl[1].a \\in 0..1)",
+    };
+    try tw.print("Prop == {s}\nInv == tbl[1].a \\in 0..1 /\\ Len(q) <= 2\n====\n", .{
+        props[prop_kind],
+    });
+    try cw.writeAll("SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n");
+    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
+    assert(tw.end > 0 and cw.end > 0);
+    return .{ .has_action_constraint = use_act, .has_liveness = true };
+}
+
+pub fn generate_vopr_plus(bufs: *Buffers, seed: u64) Writer.Error!VoprPlusCase {
+    assert(bufs.tla.len >= 4096);
+    assert(bufs.cfg.len >= 256);
+    var prng = Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const fam: VoprPlusFamily = @enumFromInt(seed % vopr_plus_family_count);
+    var tw = Writer.fixed(&bufs.tla);
+    var cw = Writer.fixed(&bufs.cfg);
+    const flags = switch (fam) {
+        .rec_except_helper => try gen_vp_rec_except(rng, &tw, &cw),
+        .seq_subset_choose => try gen_vp_seq_subset(rng, &tw, &cw),
+        .bags_combo => try gen_vp_bags(rng, &tw, &cw),
+        .symmetry_explicit => try gen_vp_sym_explicit(rng, &tw, &cw),
+        .auto_sym_combo => try gen_vp_auto_sym(rng, &tw, &cw),
+        .fairness_liveness => if (rng.boolean())
+            try gen_vp_live_packed(rng, &tw, &cw)
+        else
+            try gen_vp_live_rich(rng, &tw, &cw),
+    };
+    const tla = tw.buffered();
+    const cfg = cw.buffered();
+    assert(tla.len > 0 and cfg.len > 0);
+    return .{ .seed = seed, .family = fam, .flags = flags, .tla = tla, .cfg = cfg };
+}
+
+fn vp_same_result(a: *const types.CheckResult, b: *const types.CheckResult) bool {
+    assert(a.distinct <= a.generated or a.generated == 0);
+    assert(b.distinct <= b.generated or b.generated == 0);
+    return a.status == b.status and a.generated == b.generated and
+        a.distinct == b.distinct and a.depth == b.depth;
+}
+
+fn vp_check_tiers(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const VoprPlusCase,
+    ref: *const types.CheckResult,
+    used_bp: *bool,
+) ?[]const u8 {
+    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(ref.status == .ok or ref.status == .invariant or
+        ref.status == .deadlock or ref.status == .property);
+    var cmp = pipeline.check_buffers_outcome(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .tier_mode = .compare_tiers,
+    });
+    defer cmp.result.deinit(gpa);
+    if (cmp.tier_mismatch) return "VOPR++: Tier 1 and Tier 2 disagree (.compare_tiers)";
+    if (!vp_same_result(&cmp.result, ref)) return "VOPR++: .compare_tiers disagrees with general";
+    var auto_res = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .tier_mode = .auto,
+    });
+    defer auto_res.deinit(gpa);
+    if (!vp_same_result(&auto_res, ref)) return "VOPR++: .auto disagrees with general";
+    used_bp.* = cmp.result.used_bitpack or auto_res.used_bitpack;
+    return null;
+}
+
+fn vp_check_parallel(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const VoprPlusCase,
+    ref: *const types.CheckResult,
+    used_bp: bool,
+) ?[]const u8 {
+    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(ref.distinct <= ref.generated or ref.generated == 0);
+    var w4 = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 4,
+        .tier_mode = .force_general,
+    });
+    defer w4.deinit(gpa);
+    if (w4.status != ref.status) return "VOPR++: -workers 4 general verdict disagrees with w=1";
+    if ((ref.status == .ok or ref.status == .property) and !vp_same_result(&w4, ref)) {
+        return "VOPR++: -workers 4 general counts/depth disagree with w=1";
+    }
+    if (used_bp) {
+        var bp4 = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+            .workers = 4,
+            .tier_mode = .auto,
+        });
+        defer bp4.deinit(gpa);
+        if (bp4.status != ref.status) return "VOPR++: -workers 4 bitpack verdict disagrees";
+        if ((ref.status == .ok or ref.status == .property) and !vp_same_result(&bp4, ref)) {
+            return "VOPR++: -workers 4 bitpack counts/depth disagree";
+        }
+    }
+    return null;
+}
+
+fn vp_check_auto_sym(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const VoprPlusCase,
+    ref: *const types.CheckResult,
+    sym_on: *bool,
+) ?[]const u8 {
+    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(ref.distinct <= ref.generated or ref.generated == 0);
+    var asym = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .tier_mode = .auto,
+        .auto_symmetry = true,
+    });
+    defer asym.deinit(gpa);
+    if (asym.status != ref.status) return "VOPR++: --auto-symmetry verdict disagrees with general";
+    if (asym.auto_sym_active) {
+        sym_on.* = true;
+        if (ref.status == .ok and asym.distinct > ref.distinct) {
+            return "VOPR++: --auto-symmetry visited more states than unreduced";
+        }
+    } else if (!vp_same_result(&asym, ref)) {
+        return "VOPR++: --auto-symmetry fallback disagrees with general";
+    }
+    return null;
+}
+
+fn vp_check_disk(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const VoprPlusCase,
+    work_dir: []const u8,
+    ref: *const types.CheckResult,
+) !?[]const u8 {
+    assert(case.tla.len > 0 and work_dir.len > 0);
+    assert(ref.distinct <= ref.generated or ref.generated == 0);
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sdir = try std.fmt.bufPrint(&pbuf, "{s}/vp-disk-{d}", .{ work_dir, case.seed });
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(io, sdir) catch {};
+    var disk = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .tier_mode = .force_general,
+        .store_dir = sdir,
+        .fp_spill_threshold = 16,
+    });
+    defer disk.deinit(gpa);
+    if (!vp_same_result(&disk, ref)) return "VOPR++: -store disagrees with RAM general";
+    return null;
+}
+
+fn vp_check_tlc(
+    gpa: Allocator,
+    io: std.Io,
+    tlc: *const Tlc,
+    case: *const VoprPlusCase,
+    ref: *const types.CheckResult,
+) !?[]const u8 {
+    assert(std.fs.path.isAbsolute(tlc.path));
+    assert(case.tla.len > 0 and case.cfg.len > 0);
+    const t = try run_tlc_raw(gpa, io, tlc, case.seed, case.tla, case.cfg);
+    var why: ?[]const u8 = null;
+    if (t.exit_code != ref.exit_code()) {
+        why = "VOPR++: exit code differs from Java TLC";
+    } else if (t.initial_violation) {
+        if (ref.status != .invariant or ref.depth != 1) {
+            why = "VOPR++: Java TLC failed an initial state";
+        }
+    } else if (t.generated == null or t.distinct == null or t.depth == null) {
+        why = "VOPR++: Java TLC printed no state counts or depth";
+    } else if (t.depth.? != ref.depth) {
+        why = "VOPR++: search depth differs from Java TLC";
+    } else if (ref.status == .ok or ref.status == .property) {
+        if (t.distinct.? != ref.distinct) {
+            why = "VOPR++: distinct states differ from Java TLC";
+        } else if (t.generated.? != ref.generated) {
+            why = "VOPR++: generated states differ from Java TLC";
+        }
+    }
+    if (why == null) try delete_case_dir_seed(io, tlc, case.seed);
+    return why;
+}
+
+pub fn check_vopr_plus_case(
+    gpa: Allocator,
+    io: std.Io,
+    case: *const VoprPlusCase,
+    work_dir: []const u8,
+    tlc_opt: ?*const Tlc,
+    stats: *VoprPlusStats,
+) !?[]const u8 {
+    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(work_dir.len > 0);
+    var ref = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
+        .workers = 1,
+        .tier_mode = .force_general,
+    });
+    defer ref.deinit(gpa);
+    switch (ref.status) {
+        .ok, .invariant, .deadlock, .property => {},
+        else => return "VOPR++: engine failed on valid generated spec",
+    }
+    var used_bp = false;
+    if (vp_check_tiers(gpa, io, case, &ref, &used_bp)) |w| return w;
+    if (vp_check_parallel(gpa, io, case, &ref, used_bp)) |w| return w;
+    var sym_on = false;
+    if (vp_check_auto_sym(gpa, io, case, &ref, &sym_on)) |w| return w;
+    if (try vp_check_disk(gpa, io, case, work_dir, &ref)) |w| return w;
+    if (tlc_opt) |tlc| {
+        if (try vp_check_tlc(gpa, io, tlc, case, &ref)) |w| return w;
+    }
+    stats.record(case, &ref, used_bp, sym_on, tlc_opt != null);
+    return null;
+}
+
+fn tlc_sampled_for(total: u32, tlc_max: u32, has_tlc: bool, index: u32, done: u32) bool {
+    assert(index < total);
+    assert(done <= tlc_max);
+    if (!has_tlc or done >= tlc_max) return false;
+    var stride = @max(total / @max(tlc_max, 1), 1);
+    if (stride > 1 and stride % 2 == 0) stride += 1;
+    return index % stride == 0;
+}
+
+fn print_vopr_plus_summary(w: *Writer, config: *const Config, s: *const VoprPlusStats) !void {
+    assert(s.cases == config.vopr_plus_iters);
+    assert(s.disk_checks == s.cases and s.w4_checks == s.cases);
+    try w.print(
+        "vopr-plus: {d} cases from seed {d}: 0 mismatches, 0 leaks " ++
+            "(distinct total {d}, bitpack {d}, auto-sym active {d}, disk {d}, w=4 {d}, tlc {d})\n",
+        .{
+            s.cases,           config.seed,   s.total_distinct, s.bitpack_hits,
+            s.auto_sym_active, s.disk_checks, s.w4_checks,      s.tlc_checks,
+        },
+    );
+    try w.print(
+        "  families: rec-except {d}, seq-subset {d}, bags {d}, sym {d}, auto-sym {d}, live {d}\n",
+        .{
+            s.families[0], s.families[1], s.families[2],
+            s.families[3], s.families[4], s.families[5],
+        },
+    );
+    try w.print(
+        "  features: SYMMETRY {d}, VIEW {d}, ACTION_CONSTRAINT {d}, WF/SF liveness {d}\n",
+        .{ s.with_symmetry, s.with_view, s.with_action_constraint, s.with_liveness },
+    );
+    try w.print(
+        "  verdicts: ok {d}, invariant {d}, deadlock {d}, property {d}\n",
+        .{
+            s.statuses[@intFromEnum(CheckStatus.ok)],
+            s.statuses[@intFromEnum(CheckStatus.invariant)],
+            s.statuses[@intFromEnum(CheckStatus.deadlock)],
+            s.statuses[@intFromEnum(CheckStatus.property)],
+        },
+    );
+}
+
+fn fuzz_vopr_plus(
+    io: std.Io,
+    config: *const Config,
+    bufs: *Buffers,
+    out: *Writer,
+) !bool {
+    assert(config.vopr_plus_iters > 0);
+    assert(config.vopr_plus_iters < 1 << 31);
+    var stats: VoprPlusStats = .{};
+    const tlc: Tlc = .{ .path = config.tlc_path orelse "/", .work_dir = config.work_dir };
+    var index: u32 = 0;
+    while (index < config.vopr_plus_iters) : (index += 1) {
+        const case = try generate_vopr_plus(bufs, config.seed +% index);
+        const sampled = tlc_sampled_for(
+            config.vopr_plus_iters,
+            config.tlc_max,
+            config.tlc_path != null,
+            index,
+            stats.tlc_checks,
+        );
+        var debug: std.heap.DebugAllocator(.{}) = .init;
+        const tlc_opt: ?*const Tlc = if (sampled) &tlc else null;
+        const why_opt = check_vopr_plus_case(
+            debug.allocator(),
+            io,
+            &case,
+            config.work_dir,
+            tlc_opt,
+            &stats,
+        ) catch |err| {
+            _ = debug.deinit();
+            try out.print("vopr-plus: seed {d}: oracle error: {s}\n", .{
+                case.seed, @errorName(err),
+            });
+            return err;
+        };
+        const leaked = debug.deinit() == .leak;
+        const why = if (leaked) "VOPR++ leaked memory" else why_opt;
+        if (why) |reason| {
+            try out.print("\nVOPR++ FAILURE (seed {d}, {s}): {s}\n{s}\n{s}\n", .{
+                case.seed, @tagName(case.family), reason, case.tla, case.cfg,
+            });
+            return false;
+        }
+        if (config.dump) try out.print("{s}{s}\n", .{ case.tla, case.cfg });
+    }
+    try print_vopr_plus_summary(out, config, &stats);
+    return true;
+}
+
 // ==================================================================== driver
 
 pub const Config = struct {
@@ -2527,6 +3435,7 @@ pub const Config = struct {
     disk_iters: u32 = 0,
     symbolic_iters: u32 = 0,
     auto_sym_iters: u32 = 0,
+    vopr_plus_iters: u32 = 0,
     family: ?Family = null,
     tlc_path: ?[]const u8 = null,
     tlc_max: u32 = 15,
@@ -2543,6 +3452,7 @@ const usage =
     \\              [--disk-fuzz] [--disk-iters N]
     \\              [--symbolic-fuzz] [--symbolic-iters N]
     \\              [--auto-symmetry-fuzz] [--auto-sym-iters N]
+    \\              [--vopr-plus] [--vopr-plus-iters N]
     \\              [--family small|wide|liveness|negative]
     \\              [--tlc /abs/path/to/tlc] [--tlc-max N] [--work-dir /abs/dir]
     \\              [--verbose] [--dump]
@@ -2557,72 +3467,88 @@ fn parse_iter_count(value: []const u8) ConfigError!u32 {
     return n;
 }
 
+fn parse_flag_opt(arg: []const u8, config: *Config) bool {
+    assert(arg.len <= std.math.maxInt(u32));
+    assert(config.iters < 1 << 31);
+    if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
+        config.verbose = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--dump")) {
+        config.verbose = true;
+        config.dump = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--por-fuzz")) {
+        if (config.por_iters == 0) config.por_iters = 10_000;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--disk-fuzz")) {
+        if (config.disk_iters == 0) config.disk_iters = 200;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--symbolic-fuzz")) {
+        if (config.symbolic_iters == 0) config.symbolic_iters = 200;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--auto-symmetry-fuzz")) {
+        if (config.auto_sym_iters == 0) config.auto_sym_iters = 500;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--vopr-plus")) {
+        if (config.vopr_plus_iters == 0) config.vopr_plus_iters = 500;
+        return true;
+    }
+    return false;
+}
+
+fn parse_value_opt(arg: []const u8, value: []const u8, config: *Config) ConfigError!void {
+    assert(arg.len <= std.math.maxInt(u32));
+    assert(value.len <= std.math.maxInt(u32));
+    if (std.mem.eql(u8, arg, "--seed")) {
+        config.seed = std.fmt.parseUnsigned(u64, value, 0) catch return error.BadNumber;
+    } else if (std.mem.eql(u8, arg, "--iters")) {
+        config.iters = try parse_iter_count(value);
+        config.iters_set = true;
+    } else if (std.mem.eql(u8, arg, "--por-iters")) {
+        config.por_iters = try parse_iter_count(value);
+    } else if (std.mem.eql(u8, arg, "--disk-iters")) {
+        config.disk_iters = try parse_iter_count(value);
+    } else if (std.mem.eql(u8, arg, "--symbolic-iters")) {
+        config.symbolic_iters = try parse_iter_count(value);
+    } else if (std.mem.eql(u8, arg, "--auto-sym-iters") or
+        std.mem.eql(u8, arg, "--auto-symmetry-iters"))
+    {
+        config.auto_sym_iters = try parse_iter_count(value);
+    } else if (std.mem.eql(u8, arg, "--vopr-plus-iters")) {
+        config.vopr_plus_iters = try parse_iter_count(value);
+    } else if (std.mem.eql(u8, arg, "--tlc-max")) {
+        config.tlc_max = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+    } else if (std.mem.eql(u8, arg, "--family")) {
+        config.family = std.meta.stringToEnum(Family, value) orelse return error.BadFamily;
+    } else if (std.mem.eql(u8, arg, "--tlc")) {
+        if (!std.fs.path.isAbsolute(value)) return error.NotAbsolute;
+        config.tlc_path = value;
+    } else if (std.mem.eql(u8, arg, "--work-dir")) {
+        if (!std.fs.path.isAbsolute(value)) return error.NotAbsolute;
+        config.work_dir = value;
+    } else return error.UnknownOption;
+}
+
 pub fn parse_config(argv: []const []const u8) ConfigError!Config {
     assert(argv.len < 1 << 16);
     var config: Config = .{};
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
-        if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
-            config.verbose = true;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--dump")) {
-            config.verbose = true;
-            config.dump = true;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--por-fuzz")) {
-            if (config.por_iters == 0) config.por_iters = 10_000;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--disk-fuzz")) {
-            if (config.disk_iters == 0) config.disk_iters = 200;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--symbolic-fuzz")) {
-            if (config.symbolic_iters == 0) config.symbolic_iters = 200;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--auto-symmetry-fuzz")) {
-            if (config.auto_sym_iters == 0) config.auto_sym_iters = 500;
-            continue;
-        }
+        if (parse_flag_opt(arg, &config)) continue;
         if (i + 1 >= argv.len) return error.MissingValue;
         i += 1;
-        const value = argv[i];
-        if (std.mem.eql(u8, arg, "--seed")) {
-            config.seed = std.fmt.parseUnsigned(u64, value, 0) catch return error.BadNumber;
-        } else if (std.mem.eql(u8, arg, "--iters")) {
-            config.iters = try parse_iter_count(value);
-            config.iters_set = true;
-        } else if (std.mem.eql(u8, arg, "--por-iters")) {
-            config.por_iters = try parse_iter_count(value);
-        } else if (std.mem.eql(u8, arg, "--disk-iters")) {
-            config.disk_iters = try parse_iter_count(value);
-        } else if (std.mem.eql(u8, arg, "--symbolic-iters")) {
-            config.symbolic_iters = try parse_iter_count(value);
-        } else if (std.mem.eql(u8, arg, "--auto-sym-iters") or
-            std.mem.eql(u8, arg, "--auto-symmetry-iters"))
-        {
-            config.auto_sym_iters = try parse_iter_count(value);
-        } else if (std.mem.eql(u8, arg, "--tlc-max")) {
-            config.tlc_max = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
-        } else if (std.mem.eql(u8, arg, "--family")) {
-            config.family = std.meta.stringToEnum(Family, value) orelse return error.BadFamily;
-        } else if (std.mem.eql(u8, arg, "--tlc")) {
-            if (!std.fs.path.isAbsolute(value)) return error.NotAbsolute;
-            config.tlc_path = value;
-        } else if (std.mem.eql(u8, arg, "--work-dir")) {
-            if (!std.fs.path.isAbsolute(value)) return error.NotAbsolute;
-            config.work_dir = value;
-        } else return error.UnknownOption;
+        try parse_value_opt(arg, argv[i], &config);
     }
-    if ((config.por_iters > 0 or config.disk_iters > 0 or config.symbolic_iters > 0 or
-        config.auto_sym_iters > 0) and !config.iters_set)
-    {
-        config.iters = 0;
-    }
+    const special = config.por_iters > 0 or config.disk_iters > 0 or config.symbolic_iters > 0 or
+        config.auto_sym_iters > 0 or config.vopr_plus_iters > 0;
+    if (special and !config.iters_set) config.iters = 0;
     assert(std.fs.path.isAbsolute(config.work_dir));
     return config;
 }
@@ -2670,6 +3596,25 @@ fn fuzz(io: std.Io, config: *const Config, bufs: *Buffers, out: *Writer) !bool {
     return true;
 }
 
+fn run_modes(
+    io: std.Io,
+    config: *const Config,
+    bufs: *Buffers,
+    out: *Writer,
+    arena: Allocator,
+) !bool {
+    assert(config.iters < 1 << 31);
+    assert(std.fs.path.isAbsolute(config.work_dir));
+    var passed = true;
+    if (config.iters > 0) passed = try fuzz(io, config, bufs, out);
+    if (passed and config.por_iters > 0) passed = try fuzz_por(io, config, bufs, out, arena);
+    if (passed and config.disk_iters > 0) passed = try fuzz_disk(io, config, bufs, out);
+    if (passed and config.symbolic_iters > 0) passed = try fuzz_symbolic(io, config, bufs, out);
+    if (passed and config.auto_sym_iters > 0) passed = try fuzz_auto_sym(io, config, bufs, out);
+    if (passed and config.vopr_plus_iters > 0) passed = try fuzz_vopr_plus(io, config, bufs, out);
+    return passed;
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     // Spawning Java TLC allocates and needs the environment (the tlc script runs `env bash`).
     var io_threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{ .environ = init.environ });
@@ -2690,39 +3635,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     };
     assert(config.iters < 1 << 31);
     if (config.iters == 0 and config.por_iters == 0 and config.disk_iters == 0 and
-        config.symbolic_iters == 0 and config.auto_sym_iters == 0) return;
+        config.symbolic_iters == 0 and config.auto_sym_iters == 0 and
+        config.vopr_plus_iters == 0) return;
     const bufs = try arena.create(Buffers);
-    var passed = true;
-    if (config.iters > 0) {
-        passed = fuzz(io, &config, bufs, out) catch |err| {
-            try out.flush();
-            return err;
-        };
-    }
-    if (passed and config.por_iters > 0) {
-        passed = fuzz_por(io, &config, bufs, out, arena) catch |err| {
-            try out.flush();
-            return err;
-        };
-    }
-    if (passed and config.disk_iters > 0) {
-        passed = fuzz_disk(io, &config, bufs, out) catch |err| {
-            try out.flush();
-            return err;
-        };
-    }
-    if (passed and config.symbolic_iters > 0) {
-        passed = fuzz_symbolic(io, &config, bufs, out) catch |err| {
-            try out.flush();
-            return err;
-        };
-    }
-    if (passed and config.auto_sym_iters > 0) {
-        passed = fuzz_auto_sym(io, &config, bufs, out) catch |err| {
-            try out.flush();
-            return err;
-        };
-    }
+    const passed = run_modes(io, &config, bufs, out, arena) catch |err| {
+        try out.flush();
+        return err;
+    };
     try out.flush();
     if (!passed) std.process.exit(1);
 }
@@ -2819,6 +3738,12 @@ test "fuzzer: command-line parsing" {
     const asym_cfg = try parse_config(&.{ "--auto-symmetry-fuzz", "--auto-sym-iters", "25" });
     try testing.expectEqual(@as(u32, 0), asym_cfg.iters);
     try testing.expectEqual(@as(u32, 25), asym_cfg.auto_sym_iters);
+    const vp_def = try parse_config(&.{"--vopr-plus"});
+    try testing.expectEqual(@as(u32, 0), vp_def.iters);
+    try testing.expectEqual(@as(u32, 500), vp_def.vopr_plus_iters);
+    const vp_cfg = try parse_config(&.{ "--vopr-plus", "--vopr-plus-iters", "42" });
+    try testing.expectEqual(@as(u32, 0), vp_cfg.iters);
+    try testing.expectEqual(@as(u32, 42), vp_cfg.vopr_plus_iters);
 }
 
 test "fuzzer: 24 --auto-symmetry-fuzz cases agree with unreduced without leaks" {
@@ -2973,4 +3898,68 @@ test "fuzzer: 32 Mode C (--symbolic) cases agree with Mode A without leaks" {
     try testing.expectEqual(@as(u32, 32), stats.cases);
     try testing.expect(stats.ok_proved > 0);
     try testing.expect(stats.inv_found > 0 or stats.dl_found > 0);
+}
+
+test "fuzzer: VOPR++ generator covers all families and rich constructs deterministically" {
+    const gpa = testing.allocator;
+    const a = try gpa.create(Buffers);
+    defer gpa.destroy(a);
+    const b = try gpa.create(Buffers);
+    defer gpa.destroy(b);
+    var seen_fam = [_]u32{0} ** vopr_plus_family_count;
+    var seen_sym: u32 = 0;
+    var seen_view: u32 = 0;
+    var seen_act: u32 = 0;
+    var seen_live: u32 = 0;
+    var seen_bags: u32 = 0;
+    var seen_inst: u32 = 0;
+    var seen_choose: u32 = 0;
+    var seen_subseq: u32 = 0;
+    var i: u32 = 0;
+    while (i < 60) : (i += 1) {
+        const c1 = try generate_vopr_plus(a, 0x7000 + i);
+        const c2 = try generate_vopr_plus(b, 0x7000 + i);
+        try testing.expectEqualStrings(c1.tla, c2.tla);
+        try testing.expectEqualStrings(c1.cfg, c2.cfg);
+        seen_fam[@intFromEnum(c1.family)] += 1;
+        if (c1.flags.has_symmetry) seen_sym += 1;
+        if (c1.flags.has_view) seen_view += 1;
+        if (c1.flags.has_action_constraint) seen_act += 1;
+        if (c1.flags.has_liveness) seen_live += 1;
+        if (std.mem.indexOf(u8, c1.tla, "Bags") != null) seen_bags += 1;
+        if (std.mem.indexOf(u8, c1.tla, "INSTANCE VoprHelper WITH") != null) seen_inst += 1;
+        if (std.mem.indexOf(u8, c1.tla, "CHOOSE ") != null) seen_choose += 1;
+        if (std.mem.indexOf(u8, c1.tla, "SubSeq(") != null) seen_subseq += 1;
+    }
+    for (seen_fam) |n| try testing.expectEqual(@as(u32, 10), n);
+    try testing.expect(seen_sym > 0 and seen_view > 0 and seen_act > 0 and seen_live > 0);
+    try testing.expect(seen_bags > 0 and seen_inst > 0 and seen_choose > 0 and seen_subseq > 0);
+}
+
+test "fuzzer: 24 VOPR++ cases agree across Tier1/Tier2/w4/auto-sym/-store without leaks" {
+    const gpa = testing.allocator;
+    const bufs = try gpa.create(Buffers);
+    defer gpa.destroy(bufs);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(work_dir);
+    var stats: VoprPlusStats = .{};
+    var i: u32 = 0;
+    while (i < 24) : (i += 1) {
+        const case = try generate_vopr_plus(bufs, 0x7100 + i);
+        if (try check_vopr_plus_case(gpa, testing.io, &case, work_dir, null, &stats)) |why| {
+            std.debug.print("VOPR++ TEST FAIL seed={d} ({s}): {s}\n{s}\n{s}\n", .{
+                case.seed, @tagName(case.family), why, case.tla, case.cfg,
+            });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(@as(u32, 24), stats.cases);
+    try testing.expectEqual(@as(u32, 24), stats.disk_checks);
+    try testing.expectEqual(@as(u32, 24), stats.w4_checks);
+    try testing.expect(stats.bitpack_hits > 0);
+    try testing.expect(stats.auto_sym_active > 0);
+    try testing.expect(stats.with_symmetry > 0 and stats.with_liveness > 0);
+    try testing.expect(stats.with_action_constraint > 0);
 }
