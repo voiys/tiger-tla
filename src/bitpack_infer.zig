@@ -2097,7 +2097,10 @@ noinline fn Compiler(comptime Word: type) type {
             const n = self.ctx.expr(t);
             assert(n == .apply);
             const args = self.ctx.args(n.apply.args);
-            const call = builtin_call(self.ctx, t) orelse return self.expr_sum(t, want);
+            const call = builtin_call(self.ctx, t) orelse {
+                if (n.apply.module_alias != none) return error.Bail;
+                return self.expr_sum(t, want);
+            };
             if (args.len != 1) return error.Bail;
             const child = t.with(args[0]);
             switch (call) {
@@ -5991,8 +5994,10 @@ noinline fn Compiler(comptime Word: type) type {
 
         fn expr_sum(self: *Self, t: Term, want: Scalar) Error!void {
             const ctx = self.ctx;
+            assert(t.node < ctx.store.nodes.items.len);
+            assert(ctx.expr(t) == .apply);
             const call = ctx.expr(t).apply;
-            assert(call.module_alias == none);
+            if (call.module_alias != none) return error.Bail;
             if (want != .integer or call.args.len != 2 or self.initial) return error.Bail;
             if (!self.sum_definition(t)) return error.Bail;
             const args = ctx.args(call.args);

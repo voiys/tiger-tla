@@ -39,6 +39,36 @@ int tiger_tla_check_buffers(
     tiger_tla_c_result_t *out_result
 );
 
+#define TIGER_TLA_TRACE_REQUIRE_ALL_ACTIONS 0x01u
+#define TIGER_TLA_TRACE_REQUIRE_ALL_FIELDS  0x02u
+#define TIGER_TLA_TRACE_SKIP_INVARIANTS     0x04u
+#define TIGER_TLA_TRACE_SKIP_CONSTRAINTS    0x08u
+
+typedef struct tiger_tla_trace_result {
+    uint8_t status;
+    uint8_t exit_code;
+    uint8_t reserved[2];
+    uint32_t lines_processed;
+    uint32_t states_matched;
+    uint32_t hidden_steps_used;
+    uint32_t stutter_count;
+    uint32_t diverged_line;
+    char violated_invariant[128];
+    char message[256];
+} tiger_tla_trace_result_t;
+
+int tiger_tla_validate_trace(
+    const char *tla_ptr,
+    size_t tla_len,
+    const char *cfg_ptr,
+    size_t cfg_len,
+    const char *ndjson_ptr,
+    size_t ndjson_len,
+    uint32_t max_hidden_steps,
+    uint32_t flags,
+    tiger_tla_trace_result_t *out_result
+);
+
 #ifdef __cplusplus
 }
 #endif

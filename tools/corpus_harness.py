@@ -207,10 +207,17 @@ def run_tiger(
     cfg_path: str | None,
     workers: int,
     extra_args: list[str],
+    search_paths: list[str],
     timeout_s: float,
     cwd: str,
 ) -> RunOutcome:
     cmd = [tiger_bin, "-workers", str(workers), "-json"]
+    if search_paths:
+        abs_paths = [
+            p if os.path.isabs(p) else os.path.abspath(os.path.join(cwd, p))
+            for p in search_paths
+        ]
+        cmd.append(f"-DTLA-Library={os.pathsep.join(abs_paths)}")
     if cfg_path is not None:
         cmd.extend(["-config", cfg_path])
     for arg in extra_args:
@@ -275,7 +282,7 @@ def run_tlc(
     cwd: str,
 ) -> RunOutcome:
     with tempfile.TemporaryDirectory(prefix="tlc_meta_") as meta_dir:
-        cmd = ["java", "-XX:+UseParallelGC"]
+        cmd = ["java", "-XX:+UseParallelGC", "-Dtlc2.tool.impl.Tool.cdot=true"]
         if search_paths:
             abs_paths = [
                 p if os.path.isabs(p) else os.path.abspath(os.path.join(cwd, p))
@@ -508,6 +515,7 @@ def execute_case(
             cfg_path=os.path.abspath(cfg_path) if cfg_path else None,
             workers=workers,
             extra_args=tc.extra_args,
+            search_paths=tc.search_paths,
             timeout_s=timeout_s,
             cwd=cwd,
         )

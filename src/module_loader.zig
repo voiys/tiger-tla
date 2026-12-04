@@ -57,6 +57,27 @@ pub fn load(
     return load_diag(gpa, io, pool, store, root_path, target, &diag);
 }
 
+pub const SourceSlice = struct {
+    name: []u8,
+    bytes: []u8,
+};
+
+pub const LoadOptions = struct {
+    library_dirs: []const []const u8 = &.{},
+    record_sources: ?*std.ArrayList(SourceSlice) = null,
+};
+
+pub fn free_sources(gpa: std.mem.Allocator, list: *std.ArrayList(SourceSlice)) void {
+    assert(list.items.len <= dir_entries_max);
+    for (list.items) |s| {
+        gpa.free(s.name);
+        gpa.free(s.bytes);
+    }
+    list.deinit(gpa);
+    list.* = .empty;
+    assert(list.items.len == 0);
+}
+
 /// Like `load`, also recording `{module_name, line, column}` in `diag` on failure.
 pub fn load_diag(
     gpa: std.mem.Allocator,
@@ -69,30 +90,48 @@ pub fn load_diag(
 ) !void {
     assert(!pool.read_only);
     assert(store.modules.items.len < none);
+    return load_diag_opts(gpa, io, pool, store, root_path, target, diag, .{});
+}
+
+/// Like `load_diag`, also searching `opts.library_dirs` and optionally recording module sources.
+pub fn load_diag_opts(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pool: *intern.StringPool,
+    store: *ast.AstStore,
+    root_path: []const u8,
+    target: *Loaded,
+    diag: *LoadDiagnostic,
+    opts: LoadOptions,
+) !void {
+    assert(!pool.read_only);
+    assert(store.modules.items.len < none);
     diag.* = .{};
     target.* = .{};
     errdefer target.deinit(gpa);
     const checkpoint = parser.StoreCheckpoint.init(store);
     errdefer checkpoint.restore(store);
+    const saved_sources = if (opts.record_sources) |rs| rs.items.len else 0;
+    errdefer if (opts.record_sources) |rs| shrink_sources(gpa, rs, saved_sources);
     const file = std.fs.path.basename(root_path);
     if (!std.mem.endsWith(u8, file, ".tla")) return error.ExpectedTlaPath;
     const name = file[0 .. file.len - ".tla".len];
     if (name.len == 0) return error.ExpectedTlaPath;
 
-    const dir_path = std.fs.path.dirname(root_path) orelse ".";
-    var search_dir = try open_search_dir(io, dir_path);
-    defer search_dir.dir.close(io);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
+    const dir_path = std.fs.path.dirname(root_path) orelse ".";
+    const dirs = try open_search_dirs(arena.allocator(), io, dir_path, opts.library_dirs);
+    defer close_search_dirs(io, dirs);
     var loader = Loader.init(
         gpa,
         arena.allocator(),
         io,
-        search_dir.dir,
-        search_dir.can_iterate,
+        dirs,
         pool,
         store,
         target,
+        opts.record_sources,
     );
     errdefer {
         diag.line = loader.diagnostic.line;
@@ -102,10 +141,24 @@ pub fn load_diag(
         }
     }
     const root_name = try pool.intern(gpa, name);
-    const root = try loader.read_module(file, root_name);
+    const root = try loader.read_module_in(dirs[0].dir, file, root_name);
     try loader.walk(root);
     target.root = root;
     assert(target.modules.items[target.modules.items.len - 1] == target.root);
+}
+
+fn shrink_sources(
+    gpa: std.mem.Allocator,
+    rs: *std.ArrayList(SourceSlice),
+    saved: usize,
+) void {
+    assert(rs.items.len >= saved);
+    assert(saved <= dir_entries_max);
+    for (rs.items[saved..]) |s| {
+        gpa.free(s.name);
+        gpa.free(s.bytes);
+    }
+    rs.items.len = saved;
 }
 
 /// Loads a root module given as source text (no file system): its dependencies are the modules
@@ -127,7 +180,7 @@ pub fn load_source(
     errdefer checkpoint.restore(store);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var loader = Loader.init(gpa, arena.allocator(), io, null, false, pool, store, target);
+    var loader = Loader.init(gpa, arena.allocator(), io, &.{}, pool, store, target, null);
     errdefer diagnostic.* = loader.diagnostic;
     const root = try loader.parse_source(source, none);
     try loader.walk(root);
@@ -138,7 +191,35 @@ pub fn load_source(
 const SearchDir = struct {
     dir: std.Io.Dir,
     can_iterate: bool,
+    scanned: bool = false,
+    scan_ok: bool = false,
+    tla_modules: std.StringHashMapUnmanaged(void) = .empty,
 };
+
+fn open_search_dirs(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    root_dir_path: []const u8,
+    library_dirs: []const []const u8,
+) ![]SearchDir {
+    assert(root_dir_path.len > 0);
+    assert(library_dirs.len <= 256);
+    var list: std.ArrayList(SearchDir) = .empty;
+    errdefer close_search_dirs(io, list.items);
+    try list.append(scratch, try open_search_dir(io, root_dir_path));
+    for (library_dirs) |lib_path| {
+        if (lib_path.len == 0 or lib_path.len > std.fs.max_path_bytes) continue;
+        const opened = open_search_dir(io, lib_path) catch continue;
+        try list.append(scratch, opened);
+    }
+    return list.items;
+}
+
+fn close_search_dirs(io: std.Io, dirs: []SearchDir) void {
+    assert(dirs.len <= 257);
+    assert(@sizeOf(SearchDir) > 0);
+    for (dirs) |*sd| sd.dir.close(io);
+}
 
 fn open_search_dir(io: std.Io, dir_path: []const u8) !SearchDir {
     assert(dir_path.len > 0);
@@ -185,15 +266,12 @@ const Loader = struct {
     gpa: std.mem.Allocator,
     scratch: std.mem.Allocator,
     io: std.Io,
-    /// the root file's directory; null when the root came as source text
-    dir: ?std.Io.Dir,
-    dir_can_iterate: bool = false,
-    dir_scanned: bool = false,
-    dir_scan_ok: bool = false,
-    dir_tla_modules: std.StringHashMapUnmanaged(void) = .empty,
+    /// Search directories in priority order (root spec dir, then `-DTLA-Library`).
+    search_dirs: []SearchDir,
     pool: *intern.StringPool,
     store: *ast.AstStore,
     target: *Loaded,
+    record_sources: ?*std.ArrayList(SourceSlice) = null,
     imports: parser.Imports,
     first_module: ast.ModuleId,
     states: std.ArrayList(ModuleState) = .empty,
@@ -209,11 +287,11 @@ const Loader = struct {
         gpa: std.mem.Allocator,
         scratch: std.mem.Allocator,
         io: std.Io,
-        dir: ?std.Io.Dir,
-        dir_can_iterate: bool,
+        search_dirs: []SearchDir,
         pool: *intern.StringPool,
         store: *ast.AstStore,
         target: *Loaded,
+        record_sources: ?*std.ArrayList(SourceSlice),
     ) Loader {
         assert(!pool.read_only);
         assert(store.modules.items.len < none);
@@ -221,21 +299,25 @@ const Loader = struct {
             .gpa = gpa,
             .scratch = scratch,
             .io = io,
-            .dir = dir,
-            .dir_can_iterate = dir_can_iterate,
+            .search_dirs = search_dirs,
             .pool = pool,
             .store = store,
             .target = target,
+            .record_sources = record_sources,
             .imports = .{ .allocator = scratch },
             .first_module = @intCast(store.modules.items.len),
         };
     }
 
-    fn read_module(self: *Loader, file: []const u8, name: ast.StrId) !ast.ModuleId {
+    fn read_module_in(
+        self: *Loader,
+        dir: std.Io.Dir,
+        file: []const u8,
+        name: ast.StrId,
+    ) !ast.ModuleId {
         assert(file.len > 0);
         assert(name < self.pool.count());
         self.failed_name = self.pool.get(name);
-        const dir = self.dir orelse return error.FileNotFound;
         const source = try dir.readFileAlloc(
             self.io,
             file,
@@ -265,6 +347,14 @@ const Loader = struct {
             return error.ModuleNameMismatch;
         }
         try self.register_modules(first, module);
+        if (self.record_sources) |rs| {
+            const mod_name = self.pool.get(self.store.modules.items[module].name);
+            const name_copy = try self.gpa.dupe(u8, mod_name);
+            errdefer self.gpa.free(name_copy);
+            const bytes_copy = try self.gpa.dupe(u8, source);
+            errdefer self.gpa.free(bytes_copy);
+            try rs.append(self.gpa, .{ .name = name_copy, .bytes = bytes_copy });
+        }
         return module;
     }
 
@@ -373,9 +463,10 @@ const Loader = struct {
         }
         if (self.scopes.get(.{ .scope = none, .name = name })) |id| return id;
         const name_text = self.pool.get(name);
-        if (self.dir != null and try self.may_exist_on_disk(name_text)) {
+        for (self.search_dirs) |*sd| {
+            if (!try self.may_exist_in_dir(sd, name_text)) continue;
             const file = try std.fmt.allocPrint(self.scratch, "{s}.tla", .{name_text});
-            if (self.read_module(file, name)) |id| {
+            if (self.read_module_in(sd.dir, file, name)) |id| {
                 return id;
             } else |err| switch (err) {
                 error.FileNotFound => {},
@@ -390,13 +481,13 @@ const Loader = struct {
         return try self.resolve_missing(name);
     }
 
-    fn scan_dir(self: *Loader) !void {
-        assert(!self.dir_scanned);
-        assert(self.dir != null);
-        self.dir_scanned = true;
+    fn scan_dir(self: *Loader, sd: *SearchDir) !void {
+        assert(!sd.scanned);
+        assert(self.search_dirs.len > 0);
+        sd.scanned = true;
         if (comptime @import("builtin").os.tag == .freestanding) return;
-        if (!self.dir_can_iterate) return;
-        var iter = self.dir.?.iterate();
+        if (!sd.can_iterate) return;
+        var iter = sd.dir.iterate();
         var seen: u32 = 0;
         while (true) {
             const maybe_entry = iter.next(self.io) catch return;
@@ -409,16 +500,16 @@ const Loader = struct {
             if (stem.len == 0) continue;
             const lowered = try self.scratch.alloc(u8, stem.len);
             _ = ascii_lower_copy(lowered, stem);
-            try self.dir_tla_modules.put(self.scratch, lowered, {});
+            try sd.tla_modules.put(self.scratch, lowered, {});
         }
-        self.dir_scan_ok = true;
+        sd.scan_ok = true;
     }
 
-    fn may_exist_on_disk(self: *Loader, name_text: []const u8) !bool {
-        assert(self.dir != null);
+    fn may_exist_in_dir(self: *Loader, sd: *SearchDir, name_text: []const u8) !bool {
         assert(name_text.len > 0);
-        if (!self.dir_scanned) try self.scan_dir();
-        if (!self.dir_scan_ok) return true;
+        assert(self.search_dirs.len > 0);
+        if (!sd.scanned) try self.scan_dir(sd);
+        if (!sd.scan_ok) return true;
         var stack_buf: [256]u8 = undefined;
         const lowered = if (name_text.len <= stack_buf.len)
             ascii_lower_copy(&stack_buf, name_text)
@@ -426,7 +517,7 @@ const Loader = struct {
             const heap_buf = try self.scratch.alloc(u8, name_text.len);
             break :blk ascii_lower_copy(heap_buf, name_text);
         };
-        return self.dir_tla_modules.contains(lowered);
+        return sd.tla_modules.contains(lowered);
     }
 
     /// A module with no file next to the spec: a sibling module of the root file, else the
@@ -653,4 +744,48 @@ test "local files still override stdlib and bundled modules when directory cache
 
     try std.testing.expectEqual(@as(usize, 1), loaded.builtins.items.len);
     try std.testing.expectEqualStrings("Sequences", pool.get(loaded.builtins.items[0]));
+}
+
+test "load_diag_opts resolves library_dirs subfolders and records raw sources" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "lib/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Main.tla", .data =
+        \\---- MODULE Main ----
+        \\EXTENDS Helper
+        \\Op == HVal
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/sub/Helper.tla", .data =
+        \\---- MODULE Helper ----
+        \\HVal == 99
+        \\====
+    });
+    const path = try tmp_path(gpa, &tmp, "Main.tla");
+    defer gpa.free(path);
+    const lib_path = try tmp_path(gpa, &tmp, "lib/sub");
+    defer gpa.free(lib_path);
+
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var loaded: Loaded = undefined;
+    var diag: LoadDiagnostic = .{};
+    defer diag.deinit(gpa);
+    var sources: std.ArrayList(SourceSlice) = .empty;
+    defer free_sources(gpa, &sources);
+    try load_diag_opts(gpa, io, &pool, &store, path, &loaded, &diag, .{
+        .library_dirs = &.{ "/nonexistent_tla_lib_dir", lib_path },
+        .record_sources = &sources,
+    });
+    defer loaded.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), loaded.modules.items.len);
+    const mod0_name = pool.get(store.modules.items[loaded.modules.items[0]].name);
+    try std.testing.expectEqualStrings("Helper", mod0_name);
+    try std.testing.expectEqual(@as(usize, 2), sources.items.len);
 }

@@ -4939,6 +4939,7 @@ pub const ModelEnv = struct {
             if (self.module_by_name(in.module_name) != null) {
                 sc = try self.inst_scope(ni.?.inst, penv);
                 cur = self.scopes.items[sc].root;
+                std_mask = self.env_std_mask(cur);
             } else if (stdlib.is_std_module(self.name_text(in.module_name))) {
                 std_mask = stdlib.std_module_mask(self.name_text(in.module_name));
             } else {

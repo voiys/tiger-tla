@@ -25,6 +25,8 @@ pub const conform = @import("conform.zig");
 pub const dump = @import("dump.zig");
 pub const smt = @import("smt.zig");
 pub const symbolic = @import("symbolic.zig");
+pub const trace = @import("trace.zig");
+pub const cache = @import("cache.zig");
 pub const pcal = @import("pcal/mod.zig");
 pub const pipeline = @import("pipeline.zig");
 
@@ -56,6 +58,8 @@ test {
     _ = dump;
     _ = smt;
     _ = symbolic;
+    _ = trace;
+    _ = cache;
     _ = pcal;
     _ = pipeline;
 }

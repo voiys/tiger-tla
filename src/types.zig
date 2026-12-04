@@ -113,6 +113,16 @@ pub const CheckOptions = struct {
     symbolic_depth: u32 = 32,
     /// Opt-in automatic symmetry detection and reduction (`--auto-symmetry`).
     auto_symmetry: bool = false,
+    /// Additional EXTENDS/INSTANCE search directories (`-DTLA-Library`, `TLA_LIBRARY`).
+    library_dirs: []const []const u8 = &.{},
+    /// Opt-in explicit inductive invariant prover (`--prove`).
+    prove: bool = false,
+    /// Bounded reachability depth for CTI triage under `--prove` (`--triage-depth N`).
+    triage_depth: u32 = 8,
+    /// Opt-in BLAKE3 verification cache (`--cache`).
+    use_cache: bool = false,
+    /// Cache directory path (`--cache-dir DIR`, default ".tgr_cache").
+    cache_dir: []const u8 = ".tgr_cache",
     /// Skip heap deinitialization on exit for one-shot CLI runs (default false for leak checks).
     skip_teardown: bool = false,
 };

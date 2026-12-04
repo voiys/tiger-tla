@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla");
 const types = tiger_tla.types;
 const pipeline = tiger_tla.pipeline;
+const trace = tiger_tla.trace;
 
 /// Embedded C static libraries must not clobber the host runtime's per-thread `sigaltstack`
 /// (e.g. AddressSanitizer or C/C++ signal handlers) or bloat host TLS by 256 KiB per thread.
@@ -41,6 +42,37 @@ comptime {
     assert(@offsetOf(TigerTlaCResult, "error_message") == 168);
     assert(@sizeOf(TigerTlaCResult) == 424);
 }
+
+/// Mirrors `tiger_tla_trace_result_t`.
+pub const TigerTlaTraceResult = extern struct {
+    status: u8,
+    exit_code: u8,
+    reserved: [2]u8,
+    lines_processed: u32,
+    states_matched: u32,
+    hidden_steps_used: u32,
+    stutter_count: u32,
+    diverged_line: u32,
+    violated_invariant: [128]u8,
+    message: [256]u8,
+};
+
+comptime {
+    assert(@offsetOf(TigerTlaTraceResult, "status") == 0);
+    assert(@offsetOf(TigerTlaTraceResult, "lines_processed") == 4);
+    assert(@offsetOf(TigerTlaTraceResult, "diverged_line") == 20);
+    assert(@offsetOf(TigerTlaTraceResult, "violated_invariant") == 24);
+    assert(@offsetOf(TigerTlaTraceResult, "message") == 152);
+    assert(@sizeOf(TigerTlaTraceResult) == 408);
+}
+
+pub const trace_flag_require_all_actions: u32 = 0x01;
+pub const trace_flag_require_all_fields: u32 = 0x02;
+pub const trace_flag_skip_invariants: u32 = 0x04;
+pub const trace_flag_skip_constraints: u32 = 0x08;
+pub const trace_flags_mask: u32 = 0x0f;
+pub const trace_hidden_steps_max: u32 = 1024;
+pub const rc_bad_trace_args: c_int = -5;
 
 /// The check ran; `out_result` holds its outcome.
 pub const rc_ok: c_int = 0;
@@ -210,6 +242,124 @@ export fn tiger_tla_check_buffers(
     return rc;
 }
 
+const TraceRequest = struct {
+    tla: []const u8,
+    cfg: []const u8,
+    ndjson: []const u8,
+    opts: trace.TraceOptions,
+};
+
+fn validate_trace_args(
+    tla_ptr: ?[*]const u8,
+    tla_len: usize,
+    cfg_ptr: ?[*]const u8,
+    cfg_len: usize,
+    ndjson_ptr: ?[*]const u8,
+    ndjson_len: usize,
+    max_hidden_steps: u32,
+    flags: u32,
+) union(enum) { ok: TraceRequest, rejected: Rejection } {
+    assert(trace_hidden_steps_max == 1024);
+    assert(trace_flags_mask == 0x0f);
+    const tla = buffer(tla_ptr, tla_len, true) orelse return .{ .rejected = .{
+        .code = rc_bad_buffer,
+        .message = "invalid TLA+ buffer: null, empty, or larger than 1 GiB",
+    } };
+    const cfg = buffer(cfg_ptr, cfg_len, false) orelse return .{ .rejected = .{
+        .code = rc_bad_buffer,
+        .message = "invalid config buffer: null with a non-zero length, or larger than 1 GiB",
+    } };
+    const ndjson = buffer(ndjson_ptr, ndjson_len, false) orelse return .{ .rejected = .{
+        .code = rc_bad_buffer,
+        .message = "invalid NDJSON buffer: null with a non-zero length, or larger than 1 GiB",
+    } };
+    if (max_hidden_steps > trace_hidden_steps_max or (flags & ~trace_flags_mask) != 0) {
+        return .{ .rejected = .{
+            .code = rc_bad_trace_args,
+            .message = "invalid trace options: bad flags or max_hidden_steps > 1024",
+        } };
+    }
+    return .{ .ok = .{
+        .tla = tla,
+        .cfg = cfg,
+        .ndjson = ndjson,
+        .opts = .{
+            .max_hidden_steps = max_hidden_steps,
+            .require_all_actions = (flags & trace_flag_require_all_actions) != 0,
+            .require_all_fields = (flags & trace_flag_require_all_fields) != 0,
+            .check_invariants = (flags & trace_flag_skip_invariants) == 0,
+            .check_constraints = (flags & trace_flag_skip_constraints) == 0,
+        },
+    } };
+}
+
+fn reject_trace(out: *TigerTlaTraceResult, rejection: Rejection) c_int {
+    assert(rejection.code < 0);
+    assert(rejection.message.len > 0);
+    out.* = std.mem.zeroes(TigerTlaTraceResult);
+    out.status = @intFromEnum(trace.TraceStatus.runtime_error);
+    out.exit_code = trace.exit_runtime_error;
+    copy_cstr(&out.message, rejection.message);
+    return rejection.code;
+}
+
+pub fn fill_trace_result(out: *TigerTlaTraceResult, res: *const trace.TraceResult) void {
+    assert(res.states_matched <= res.lines_processed or res.lines_processed == 0);
+    assert((res.exit_code == 0) == (res.status == .ok));
+    out.* = std.mem.zeroes(TigerTlaTraceResult);
+    out.status = @intFromEnum(res.status);
+    out.exit_code = res.exit_code;
+    out.lines_processed = res.lines_processed;
+    out.states_matched = res.states_matched;
+    out.hidden_steps_used = res.hidden_steps_used;
+    out.stutter_count = res.stutter_count;
+    out.diverged_line = res.diverged_line;
+    copy_cstr(&out.violated_invariant, res.violated_invariant orelse "");
+    copy_cstr(&out.message, res.message orelse "");
+}
+
+fn run_trace_engine(req: *const TraceRequest, out: *TigerTlaTraceResult) c_int {
+    assert(req.tla.len > 0);
+    assert(req.opts.max_hidden_steps <= trace_hidden_steps_max);
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const gpa = std.heap.smp_allocator;
+    const cfg: ?[]const u8 = if (req.cfg.len == 0) null else req.cfg;
+    var res = trace.validate_ndjson(gpa, io_threaded.io(), req.tla, cfg, req.ndjson, req.opts);
+    defer res.deinit(gpa);
+    fill_trace_result(out, &res);
+    return rc_ok;
+}
+
+export fn tiger_tla_validate_trace(
+    tla_ptr: ?[*]const u8,
+    tla_len: usize,
+    cfg_ptr: ?[*]const u8,
+    cfg_len: usize,
+    ndjson_ptr: ?[*]const u8,
+    ndjson_len: usize,
+    max_hidden_steps: u32,
+    flags: u32,
+    out_result: ?*TigerTlaTraceResult,
+) c_int {
+    const out = out_result orelse return rc_null_result;
+    const rc = switch (validate_trace_args(
+        tla_ptr,
+        tla_len,
+        cfg_ptr,
+        cfg_len,
+        ndjson_ptr,
+        ndjson_len,
+        max_hidden_steps,
+        flags,
+    )) {
+        .rejected => |r| reject_trace(out, r),
+        .ok => |req| run_trace_engine(&req, out),
+    };
+    assert(out.message[out.message.len - 1] == 0);
+    assert(out.violated_invariant[out.violated_invariant.len - 1] == 0);
+    return rc;
+}
+
 // ---- tests ----
 
 const testing = std.testing;
@@ -355,4 +505,92 @@ test "c_api: library disables Zig TLS signal stack and runs multi-worker general
     try testing.expectEqual(rc_ok, r4.rc);
     try testing.expectEqual(r1.out.distinct, r4.out.distinct);
     try testing.expectEqual(@as(u64, 64), r4.out.distinct);
+}
+
+fn call_trace(
+    tla_ptr: ?[*]const u8,
+    tla_len: usize,
+    cfg_ptr: ?[*]const u8,
+    cfg_len: usize,
+    ndjson_ptr: ?[*]const u8,
+    ndjson_len: usize,
+    max_hidden: u32,
+    flags: u32,
+) struct { rc: c_int, out: TigerTlaTraceResult } {
+    assert(tla_len <= buffer_len_max);
+    assert(cfg_len <= buffer_len_max);
+    var out: TigerTlaTraceResult = undefined;
+    const rc = tiger_tla_validate_trace(
+        tla_ptr,
+        tla_len,
+        cfg_ptr,
+        cfg_len,
+        ndjson_ptr,
+        ndjson_len,
+        max_hidden,
+        flags,
+        &out,
+    );
+    return .{ .rc = rc, .out = out };
+}
+
+test "c_api: tiger_tla_validate_trace validates inputs, matching, divergence, and coverage" {
+    const tla =
+        \\---- MODULE CTrace ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Inc == x < 3 /\ x' = x + 1
+        \\Next == Inc \/ UNCHANGED x
+        \\Inv == x <= 3
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const good = "{\"x\":0}\n{\"x\":1}\n{\"x\":2}\n";
+    try testing.expectEqual(
+        rc_null_result,
+        tiger_tla_validate_trace(tla, tla.len, cfg, cfg.len, good, good.len, 0, 0, null),
+    );
+    try testing.expectEqual(
+        rc_bad_buffer,
+        call_trace(null, 0, cfg, cfg.len, good, good.len, 0, 0).rc,
+    );
+    try testing.expectEqual(
+        rc_bad_trace_args,
+        call_trace(tla, tla.len, cfg, cfg.len, good, good.len, 2000, 0).rc,
+    );
+    try testing.expectEqual(
+        rc_bad_trace_args,
+        call_trace(tla, tla.len, cfg, cfg.len, good, good.len, 0, 0x80).rc,
+    );
+
+    const ok = call_trace(tla, tla.len, cfg, cfg.len, good, good.len, 0, 0);
+    try testing.expectEqual(rc_ok, ok.rc);
+    try testing.expectEqual(@as(u8, 0), ok.out.exit_code);
+    try testing.expectEqual(@as(u32, 3), ok.out.states_matched);
+
+    const bridged = "{\"x\":0}\n{\"x\":2}\n";
+    const gap = call_trace(tla, tla.len, cfg, cfg.len, bridged, bridged.len, 1, 0);
+    try testing.expectEqual(rc_ok, gap.rc);
+    try testing.expectEqual(@as(u8, 0), gap.out.exit_code);
+    try testing.expectEqual(@as(u32, 1), gap.out.hidden_steps_used);
+
+    const bad = "{\"x\":0}\n{\"x\":99}\n";
+    const div = call_trace(tla, tla.len, cfg, cfg.len, bad, bad.len, 0, 0);
+    try testing.expectEqual(rc_ok, div.rc);
+    try testing.expectEqual(trace.exit_diverged, div.out.exit_code);
+    try testing.expectEqual(@as(u32, 2), div.out.diverged_line);
+
+    const cov = call_trace(
+        tla,
+        tla.len,
+        cfg,
+        cfg.len,
+        good,
+        good.len,
+        0,
+        trace_flag_require_all_actions,
+    );
+    try testing.expectEqual(rc_ok, cov.rc);
+    try testing.expectEqual(trace.exit_coverage_failed, cov.out.exit_code);
 }

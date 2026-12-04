@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    c_lib.bundle_compiler_rt = true;
     c_lib.installHeader(b.path("include/tiger_tla.h"), "tiger_tla.h");
     b.installArtifact(c_lib);
 

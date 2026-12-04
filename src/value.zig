@@ -2875,6 +2875,7 @@ pub const ValuePool = struct {
     ) Error!?u32 {
         assert(start <= kid_slots(self.get(owner)));
         assert(start + count <= kid_slots(self.get(owner)));
+        if (!self.get(v).deep) try self.ensure(.deep, v);
         const kids = self.kids_slice(owner)[start..][0..count];
         if (count <= 8) {
             for (kids, 0..) |kv, idx| {

@@ -11,10 +11,12 @@ const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla");
 const types = tiger_tla.types;
 
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 /// Exit code for command-line usage errors (TLC and fasttlc use 1).
 pub const exit_usage: u8 = 1;
+
+pub const library_dirs_cap: usize = 16;
 
 const workers_max: u32 = 1024;
 
@@ -84,6 +86,49 @@ pub const CliOptions = struct {
     symbolic: bool = false,
     symbolic_depth: u32 = 32,
     auto_symmetry: bool = false,
+    library_entries: [library_dirs_cap][]const u8 = undefined,
+    library_count: u8 = 0,
+    prove: bool = false,
+    triage_depth: u32 = 8,
+    trace_path: ?[]const u8 = null,
+    max_hidden_steps: u32 = 0,
+    require_all_actions: bool = false,
+    require_all_fields: bool = false,
+    max_stutters: ?u32 = null,
+    use_cache: bool = false,
+    cache_dir: []const u8 = ".tgr_cache",
+
+    pub fn library_dirs(self: *const CliOptions) []const []const u8 {
+        assert(self.library_count <= library_dirs_cap);
+        assert(self.triage_depth <= 1024);
+        return self.library_entries[0..self.library_count];
+    }
+
+    pub fn add_library_list(self: *CliOptions, raw: []const u8) void {
+        assert(self.library_count <= library_dirs_cap);
+        assert(raw.len < std.math.maxInt(u32));
+        const sep: u8 = if (comptime builtin.os.tag == .windows) ';' else ':';
+        var it = std.mem.splitScalar(u8, raw, sep);
+        while (it.next()) |item| {
+            if (item.len == 0) continue;
+            if (self.library_count >= library_dirs_cap) break;
+            self.library_entries[self.library_count] = item;
+            self.library_count += 1;
+        }
+    }
+
+    pub fn trace_options(self: *const CliOptions) tiger_tla.trace.TraceOptions {
+        assert(self.max_hidden_steps <= 1024);
+        assert(self.workers >= 1);
+        return .{
+            .max_hidden_steps = self.max_hidden_steps,
+            .require_all_actions = self.require_all_actions,
+            .require_all_fields = self.require_all_fields,
+            .max_stutters = self.max_stutters,
+            .json_output = self.json,
+            .diff_trace = true,
+        };
+    }
 
     pub fn check_options(self: *const CliOptions) types.CheckOptions {
         assert(self.workers >= 1);
@@ -132,6 +177,11 @@ pub const CliOptions = struct {
             .symbolic = self.symbolic,
             .symbolic_depth = self.symbolic_depth,
             .auto_symmetry = self.auto_symmetry,
+            .library_dirs = self.library_dirs(),
+            .prove = self.prove,
+            .triage_depth = self.triage_depth,
+            .use_cache = self.use_cache,
+            .cache_dir = self.cache_dir,
         };
     }
 };
@@ -179,6 +229,16 @@ const usage =
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
     \\  --symbolic            opt-in symbolic BMC + k-induction backend (QF_LIA + Booleans)
     \\  --symbolic-depth N    max BMC / k-induction unrolling depth (default: 32)
+    \\  --prove               explicit inductive invariant prover (Init => Inv, Inv /\ Next => Inv')
+    \\  --triage-depth N      bounded CTI reachability triage depth for --prove (default: 8)
+    \\  --trace FILE|-        validate an NDJSON execution trace against SPEC (or stdin with -)
+    \\  --max-hidden-steps N  allow up to N hidden BFS steps between trace observations
+    \\  --require-all-actions fail trace coverage if any spec Next disjunct is uncovered
+    \\  --require-all-fields  fail trace if any observed state misses a spec variable
+    \\  --max-stutters N      fail trace coverage if stuttering steps exceed N
+    \\  --cache               opt-in two-stage BLAKE3 verification cache
+    \\  --cache-dir DIR       verification cache directory (default: .tgr_cache, implies --cache)
+    \\  -DTLA-Library=DIRS    additional EXTENDS/INSTANCE module search directories
     \\  --auto-symmetry       opt-in certified automatic symmetry reduction (safety mode)
     \\  --exact-keys          verify full state equality on fingerprint hits
     \\  --diff-trace          show only changed variables on counterexample steps 2+
@@ -186,7 +246,7 @@ const usage =
     \\  -version              show the version
     \\
     \\Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness,
-    \\20 conform mismatch, 21 trace error, 22 conform limit,
+    \\20 conform/trace divergence, 21 trace error, 22 conform limit, 23 coverage failed,
     \\150 parse error, 151 config error, 255 runtime error, 1 usage error.
     \\
 ;
@@ -321,6 +381,14 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.por = true;
     } else if (std.mem.eql(u8, arg, "--symbolic") or std.mem.eql(u8, arg, "-symbolic")) {
         opts.symbolic = true;
+    } else if (std.mem.eql(u8, arg, "--prove") or std.mem.eql(u8, arg, "-prove")) {
+        opts.prove = true;
+    } else if (std.mem.eql(u8, arg, "--require-all-actions")) {
+        opts.require_all_actions = true;
+    } else if (std.mem.eql(u8, arg, "--require-all-fields")) {
+        opts.require_all_fields = true;
+    } else if (std.mem.eql(u8, arg, "--cache") or std.mem.eql(u8, arg, "-cache")) {
+        opts.use_cache = true;
     } else if (std.mem.eql(u8, arg, "--auto-symmetry") or
         std.mem.eql(u8, arg, "-auto-symmetry"))
     {
@@ -331,8 +399,40 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.help = true;
     } else if (is_one_of(arg, &.{ "-version", "--version" })) {
         opts.show_version = true;
+    } else if (std.mem.startsWith(u8, arg, "-DTLA-Library=")) {
+        opts.add_library_list(arg["-DTLA-Library=".len..]);
     } else {
         return is_one_of(arg, &ignored_flags);
+    }
+    return true;
+}
+
+fn apply_ext_valued(arg: []const u8, value: []const u8, opts: *CliOptions) ParseError!bool {
+    assert(arg.len > 0);
+    assert(opts.workers >= 1);
+    if (std.mem.eql(u8, arg, "--symbolic-depth") or std.mem.eql(u8, arg, "-symbolic-depth")) {
+        opts.symbolic_depth = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+    } else if (std.mem.eql(u8, arg, "--triage-depth") or std.mem.eql(u8, arg, "-triage-depth")) {
+        const d = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        if (d > 1024) return error.BadNumber;
+        opts.triage_depth = d;
+    } else if (std.mem.eql(u8, arg, "--trace") or std.mem.eql(u8, arg, "-trace")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.trace_path = value;
+    } else if (std.mem.eql(u8, arg, "--max-hidden-steps")) {
+        const d = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        if (d > 1024) return error.BadNumber;
+        opts.max_hidden_steps = d;
+    } else if (std.mem.eql(u8, arg, "--max-stutters")) {
+        opts.max_stutters = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+    } else if (std.mem.eql(u8, arg, "--cache-dir") or std.mem.eql(u8, arg, "-cache-dir")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.cache_dir = value;
+        opts.use_cache = true;
+    } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
+        opts.add_library_list(value);
+    } else {
+        return is_one_of(arg, &ignored_with_value);
     }
     return true;
 }
@@ -390,12 +490,8 @@ fn apply_valued(
         opts.fp_index = idx;
     } else if (std.mem.eql(u8, arg, "-fpmem") or std.mem.eql(u8, arg, "--fp-mem")) {
         opts.fp_mem_mib = try parse_fpmem(value);
-    } else if (std.mem.eql(u8, arg, "--symbolic-depth") or
-        std.mem.eql(u8, arg, "-symbolic-depth"))
-    {
-        opts.symbolic_depth = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
     } else {
-        return is_one_of(arg, &ignored_with_value);
+        return apply_ext_valued(arg, value, opts);
     }
     return true;
 }
@@ -404,10 +500,12 @@ fn takes_value(arg: []const u8) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
     if (is_one_of(arg, &.{
-        "-config",  "-workers",         "-metadir",            "--tier", "-depth",
-        "-seed",    "-aril",            "-maxSetSize",         "-dfid",  "-store",
-        "-recover", "-checkpoint",      "--checkpoint-levels", "-fp",    "-fpmem",
-        "--fp-mem", "--symbolic-depth", "-symbolic-depth",
+        "-config",    "-workers",         "-metadir",            "--tier",         "-depth",
+        "-seed",      "-aril",            "-maxSetSize",         "-dfid",          "-store",
+        "-recover",   "-checkpoint",      "--checkpoint-levels", "-fp",            "-fpmem",
+        "--fp-mem",   "--symbolic-depth", "-symbolic-depth",     "--triage-depth", "-triage-depth",
+        "--trace",    "-trace",           "--max-hidden-steps",  "--max-stutters", "--cache-dir",
+        "-cache-dir", "-DTLA-Library",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -517,10 +615,28 @@ pub fn parse_command_line(
         java = true;
         rest = rest[1..];
     }
-    if (java) rest = try strip_java_shim(rest, diag);
+    var java_prefix: []const []const u8 = &.{};
+    if (java) {
+        const before = rest.len;
+        rest = try strip_java_shim(rest, diag);
+        const consumed = before - rest.len - 1;
+        java_prefix = (if (std.mem.eql(u8, base, "java") or
+            std.mem.startsWith(u8, base, "tiger-tla-java")) argv else argv[1..])[0..consumed];
+    }
     var opts = try parse_args(rest, cpu_count, diag);
+    collect_shim_libraries(java_prefix, &opts);
     opts.java_shim = java;
     return opts;
+}
+
+fn collect_shim_libraries(jvm_args: []const []const u8, opts: *CliOptions) void {
+    assert(jvm_args.len < std.math.maxInt(u32));
+    assert(opts.library_count <= library_dirs_cap);
+    for (jvm_args) |arg| {
+        if (std.mem.startsWith(u8, arg, "-DTLA-Library=")) {
+            opts.add_library_list(arg["-DTLA-Library=".len..]);
+        }
+    }
 }
 
 pub fn write_parse_error(
@@ -1127,6 +1243,7 @@ pub const RunEnv = struct {
     cpu_count: u32,
     prog_name: []const u8,
     skip_teardown: bool = false,
+    env_library_dirs: []const []const u8 = &.{},
 };
 
 fn now_timestamp(io: std.Io, buf: *[19]u8) []const u8 {
@@ -1174,7 +1291,132 @@ pub fn run_cli(
     }
     var paths = try resolve_paths(gpa, opts.spec.?, opts.config);
     defer if (!env.skip_teardown) paths.deinit(gpa);
-    return run_check(gpa, env, &opts, &paths, runner, w);
+    const merged_libs = try merge_library_dirs(gpa, opts.library_dirs(), env.env_library_dirs);
+    defer if (!env.skip_teardown) gpa.free(merged_libs);
+    if (opts.prove) return run_prove_cli(gpa, env, &opts, &paths, merged_libs, w);
+    if (opts.trace_path != null) return run_trace_cli(gpa, env, &opts, &paths, merged_libs, w);
+    return run_check(gpa, env, &opts, &paths, merged_libs, runner, w);
+}
+
+fn merge_library_dirs(
+    gpa: std.mem.Allocator,
+    cli_dirs: []const []const u8,
+    env_dirs: []const []const u8,
+) ![]const []const u8 {
+    assert(cli_dirs.len <= library_dirs_cap);
+    assert(env_dirs.len < std.math.maxInt(u32));
+    const total = cli_dirs.len + env_dirs.len;
+    const merged = try gpa.alloc([]const u8, total);
+    @memcpy(merged[0..cli_dirs.len], cli_dirs);
+    @memcpy(merged[cli_dirs.len..total], env_dirs);
+    return merged;
+}
+
+fn prove_exit_code(triage: tiger_tla.symbolic.CtiTriage) u8 {
+    assert(@intFromEnum(triage) < 5);
+    assert(types.CheckStatus.invariant.exit_code() == 12);
+    return switch (triage) {
+        .proved => 0,
+        .init_violated, .reachable_bug, .unreachable_strengthen_inv => blk: {
+            break :blk types.CheckStatus.invariant.exit_code();
+        },
+        .unknown => types.CheckStatus.runtime_error.exit_code(),
+    };
+}
+
+fn run_prove_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.prove);
+    assert(paths.spec_path.len > 0);
+    const start = std.Io.Timestamp.now(env.io, .awake);
+    const rep: Reporter = .{ .w = w, .tool = opts.tool };
+    var ts_buf: [19]u8 = undefined;
+    if (!opts.json) {
+        try write_header(rep, opts.workers, env.cpu_count);
+        const started = now_timestamp(env.io, &ts_buf);
+        try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
+        try w.flush();
+    }
+    var check_opts = opts.check_options();
+    check_opts.skip_teardown = env.skip_teardown;
+    check_opts.library_dirs = library_dirs;
+    var res = try tiger_tla.pipeline.prove_file(
+        gpa,
+        env.io,
+        paths.spec_path,
+        paths.config_path,
+        check_opts,
+    );
+    defer if (!env.skip_teardown) res.deinit(gpa);
+    if (opts.json) {
+        const json_text = try res.format_json(gpa);
+        defer if (!env.skip_teardown) gpa.free(json_text);
+        try w.writeAll(json_text);
+        try w.writeByte('\n');
+        return prove_exit_code(res.triage);
+    }
+    const text = try res.format_text(gpa, opts.diff_trace);
+    defer if (!env.skip_teardown) gpa.free(text);
+    try w.writeAll(text);
+    const ts = now_timestamp(env.io, &ts_buf);
+    try rep.begin(2186, Reporter.cls_none);
+    try rep.w.writeAll("Finished in ");
+    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
+    try rep.w.print(" at ({s})", .{ts});
+    try rep.end(2186);
+    return prove_exit_code(res.triage);
+}
+
+fn read_trace_input(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    assert(path.len > 0);
+    assert(path.len <= std.fs.max_path_bytes);
+    const limit: std.Io.Limit = .limited(64 * 1024 * 1024);
+    if (std.mem.eql(u8, path, "-")) {
+        var rbuf: [8192]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(io, &rbuf);
+        return reader.interface.allocRemaining(gpa, limit);
+    }
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, limit);
+}
+
+fn run_trace_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    const trace_path = opts.trace_path.?;
+    assert(trace_path.len > 0);
+    assert(paths.spec_path.len > 0);
+    const ndjson = read_trace_input(gpa, env.io, trace_path) catch |err| {
+        try w.print("Error: cannot read trace {s}: {s}\n", .{ trace_path, @errorName(err) });
+        return tiger_tla.trace.exit_parse_error;
+    };
+    defer if (!env.skip_teardown) gpa.free(ndjson);
+    const t_opts = opts.trace_options();
+    var res = try tiger_tla.pipeline.validate_trace_file(
+        gpa,
+        env.io,
+        paths.spec_path,
+        paths.config_path,
+        library_dirs,
+        ndjson,
+        t_opts,
+    );
+    defer if (!env.skip_teardown) res.deinit(gpa);
+    const out = try tiger_tla.trace.format_result(gpa, &res, t_opts);
+    defer if (!env.skip_teardown) gpa.free(out);
+    try w.writeAll(out);
+    if (out.len > 0 and out[out.len - 1] != '\n') try w.writeByte('\n');
+    return res.exit_code;
 }
 
 fn run_pcal_cli(
@@ -1400,6 +1642,7 @@ fn run_check(
     env: RunEnv,
     opts: *const CliOptions,
     paths: *const SpecPaths,
+    library_dirs: []const []const u8,
     runner: EngineRunner,
     w: *std.Io.Writer,
 ) !u8 {
@@ -1416,6 +1659,7 @@ fn run_check(
     }
     var check_opts = opts.check_options();
     check_opts.skip_teardown = env.skip_teardown;
+    check_opts.library_dirs = library_dirs;
     const request: EngineRequest = .{
         .io = env.io,
         .spec_path = paths.spec_path,
@@ -1499,6 +1743,26 @@ fn needs_cpu_count(argv: []const []const u8) bool {
     return !std.mem.eql(u8, argv[0], "pcal") and !std.mem.eql(u8, argv[0], "conform");
 }
 
+fn collect_env_libraries(
+    arena: std.mem.Allocator,
+    environ: std.process.Environ,
+) ![]const []const u8 {
+    assert(@sizeOf(RunEnv) > 0);
+    assert(library_dirs_cap == 16);
+    const raw = environ.getAlloc(arena, "TLA_LIBRARY") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return &.{},
+        else => return err,
+    };
+    if (raw.len == 0) return &.{};
+    const sep: u8 = if (comptime builtin.os.tag == .windows) ';' else ':';
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, raw, sep);
+    while (it.next()) |item| {
+        if (item.len > 0) try list.append(arena, item);
+    }
+    return list.items;
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var io_threaded: std.Io.Threaded = .init_single_threaded;
     const io = io_threaded.io();
@@ -1515,6 +1779,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try stdout.interface.flush();
         std.process.exit(0);
     }
+    const env_libs = try collect_env_libraries(arena_state.allocator(), init.environ);
     const cpu_count: u32 = if (needs_cpu_count(collected.argv))
         @intCast(@max(try std.Thread.getCpuCount(), 1))
     else
@@ -1525,6 +1790,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .cpu_count = cpu_count,
         .prog_name = collected.prog_name,
         .skip_teardown = true,
+        .env_library_dirs = env_libs,
     };
     const gpa = std.heap.smp_allocator;
     const code = try run_cli(gpa, env, collected.argv, pipeline_runner, &stdout.interface);
@@ -2118,4 +2384,97 @@ test "fast_info_text matches run_cli for version and help and RunEnv defaults sk
     try testing.expect(!env.skip_teardown);
     const defaults: types.CheckOptions = .{};
     try testing.expect(!defaults.skip_teardown);
+}
+
+test "CLI v0.4.0 flags: -DTLA-Library, --prove, --trace, and --cache" {
+    const gpa = testing.allocator;
+    var diag: Diagnostic = .{};
+    const java_opts = try parse_command_line(
+        "java",
+        &.{ "-DTLA-Library=a:b", "tlc2.TLC", "-DTLA-Library=c", "S.tla" },
+        4,
+        &diag,
+    );
+    try testing.expectEqual(@as(usize, 3), java_opts.library_dirs().len);
+    try testing.expectEqualStrings("c", java_opts.library_dirs()[0]);
+    try testing.expectEqualStrings("a", java_opts.library_dirs()[1]);
+    try testing.expectEqualStrings("b", java_opts.library_dirs()[2]);
+
+    const prove_opts = try parse_ok(&.{ "--prove", "--triage-depth", "12", "S.tla" });
+    try testing.expect(prove_opts.prove);
+    try testing.expectEqual(@as(u32, 12), prove_opts.triage_depth);
+    try testing.expectError(
+        error.BadNumber,
+        parse_args(&.{ "--triage-depth", "9999", "S" }, 4, &diag),
+    );
+
+    const tr_opts = try parse_ok(&.{
+        "--trace",
+        "t.ndjson",
+        "--max-hidden-steps",
+        "2",
+        "--require-all-actions",
+        "--require-all-fields",
+        "--max-stutters",
+        "3",
+        "S.tla",
+    });
+    try testing.expectEqualStrings("t.ndjson", tr_opts.trace_path.?);
+    const to = tr_opts.trace_options();
+    try testing.expectEqual(@as(u32, 2), to.max_hidden_steps);
+    try testing.expect(to.require_all_actions);
+    try testing.expect(to.require_all_fields);
+    try testing.expectEqual(@as(?u32, 3), to.max_stutters);
+
+    const c_opts = try parse_ok(&.{ "--cache-dir", "/tmp/c", "S.tla" });
+    try testing.expect(c_opts.use_cache);
+    try testing.expectEqualStrings("/tmp/c", c_opts.cache_dir);
+    try testing.expectError(error.MissingValue, parse_args(&.{ "--cache-dir", "", "S" }, 4, &diag));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/C.tla",
+        .data = "---- MODULE C ----\nK == 3\n====\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "P.tla", .data =
+        \\---- MODULE P ----
+        \\EXTENDS Naturals, C
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < K /\ x' = x + 1
+        \\Inv == x \in 0..K
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "P.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tr.ndjson", .data = "{\"x\":0}\n{\"x\":1}\n" });
+
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_p = try std.fs.path.join(gpa, &.{ base, "P.tla" });
+    defer gpa.free(spec_p);
+    const lib_p = try std.fs.path.join(gpa, &.{ base, "lib" });
+    defer gpa.free(lib_p);
+    const tr_p = try std.fs.path.join(gpa, &.{ base, "tr.ndjson" });
+    defer gpa.free(tr_p);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var env = test_env(io);
+    env.env_library_dirs = &.{lib_p};
+    const p_argv = &.{ "--prove", "-json", spec_p };
+    const p_code = try run_cli(gpa, env, p_argv, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 0), p_code);
+    try testing.expect(has(aw.written(), "\"proved\":true"));
+
+    aw.clearRetainingCapacity();
+    const t_argv = &.{ "--trace", tr_p, "-json", spec_p };
+    const t_code = try run_cli(gpa, env, t_argv, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 0), t_code);
+    try testing.expect(has(aw.written(), "\"status\":\"ok\""));
 }

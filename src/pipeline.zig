@@ -33,6 +33,13 @@ const simulate = @import("simulate.zig");
 const conform = @import("conform.zig");
 const dump = @import("dump.zig");
 const symbolic = @import("symbolic.zig");
+const cache = @import("cache.zig");
+const trace_mod = @import("trace.zig");
+
+const cache_build_version = "0.4.0";
+const cache_stage2_state_cap: u64 = 100_000;
+const cache_max_entries: u32 = 4096;
+const cache_max_bytes: u64 = 512 * 1024 * 1024;
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -143,19 +150,137 @@ pub fn check_conform_file(
     assert(opts.limit > 0);
     const m = try Model.create(gpa);
     defer m.destroy(gpa);
-    if (try load_file(gpa, io, m, spec_path)) |r| return conform_from_setup(gpa, r);
+    if (try prepare_file_env(gpa, io, m, spec_path, cfg_path_opt, .{}, false)) |r| {
+        return conform_from_setup(gpa, r);
+    }
+    return conform.check_trace(gpa, &m.env, trace_src, opts);
+}
+
+/// Explicitly proves an inductive invariant (`--prove`) on `spec_path` + `cfg_path_opt`.
+pub fn prove_file(
+    gpa: Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    cfg_path_opt: ?[]const u8,
+    opts: types.CheckOptions,
+) OomError!symbolic.ProveResult {
+    assert(spec_path.len > 0);
+    assert(opts.triage_depth <= 1024);
+    const m = try Model.create(gpa);
+    defer if (!opts.skip_teardown) m.destroy(gpa);
+    if (try prepare_file_env(gpa, io, m, spec_path, cfg_path_opt, opts, true)) |r| {
+        return try prove_from_setup(gpa, r);
+    }
+    set_tlc_config(&m.env, opts);
+    if (comptime builtin.os.tag != .freestanding) {
+        const secs = std.Io.Timestamp.now(io, .real).toSeconds();
+        if (secs > 0) m.env.ctx.java_time = secs;
+    }
+    return symbolic.prove_model(gpa, &m.env, .{
+        .triage_depth = opts.triage_depth,
+        .diff_trace = opts.diff_trace,
+    });
+}
+
+/// Validates an NDJSON trace buffer against `spec_path` + `cfg_path_opt` (`--trace`).
+pub fn validate_trace_file(
+    gpa: Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    cfg_path_opt: ?[]const u8,
+    library_dirs: []const []const u8,
+    ndjson_buf: []const u8,
+    opts: trace_mod.TraceOptions,
+) OomError!trace_mod.TraceResult {
+    assert(spec_path.len > 0);
+    assert(opts.state_limit >= 1);
+    const m = try Model.create(gpa);
+    defer m.destroy(gpa);
+    const load_opts: types.CheckOptions = .{ .library_dirs = library_dirs };
+    if (try prepare_file_env(gpa, io, m, spec_path, cfg_path_opt, load_opts, false)) |r| {
+        return trace_from_setup(gpa, r);
+    }
+    set_tlc_config(&m.env, load_opts);
+    if (comptime builtin.os.tag != .freestanding) {
+        const secs = std.Io.Timestamp.now(io, .real).toSeconds();
+        if (secs > 0) m.env.ctx.java_time = secs;
+    }
+    return trace_mod.validate_model_ndjson(gpa, &m.env, ndjson_buf, opts);
+}
+
+fn prepare_file_env(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    spec_path: []const u8,
+    cfg_path_opt: ?[]const u8,
+    opts: types.CheckOptions,
+    symbolic_mode: bool,
+) OomError!?types.CheckResult {
+    assert(spec_path.len > 0);
+    assert(!m.env_ready);
+    if (try prepare_model_from_file(gpa, io, m, spec_path, cfg_path_opt, opts, null, null)) |r| {
+        return r;
+    }
+    try synthesize_enabled(gpa, m);
+    return init_env(gpa, io, m, null, symbolic_mode);
+}
+
+fn prepare_model_from_file(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    spec_path: []const u8,
+    cfg_path_opt: ?[]const u8,
+    opts: types.CheckOptions,
+    sources_opt: ?*std.ArrayList(module_loader.SourceSlice),
+    cfg_out: ?*?[]u8,
+) OomError!?types.CheckResult {
+    assert(spec_path.len > 0);
+    assert(m.root == invalid);
+    if (try load_file(gpa, io, m, spec_path, opts, sources_opt)) |r| return r;
     const derived = try default_cfg_path(gpa, spec_path);
     defer gpa.free(derived);
     const cfg_path = cfg_path_opt orelse derived;
     const limit: std.Io.Limit = .limited(cfg_size_max);
     const text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, limit) catch |err| {
-        return conform_from_setup(gpa, try cfg_read_failure(gpa, cfg_path, err));
+        return try cfg_read_failure(gpa, cfg_path, err);
     };
-    defer gpa.free(text);
-    if (try parse_cfg(gpa, m, text)) |r| return conform_from_setup(gpa, r);
-    try synthesize_enabled(gpa, m);
-    if (try init_env(gpa, io, m, null, false)) |r| return conform_from_setup(gpa, r);
-    return conform.check_trace(gpa, &m.env, trace_src, opts);
+    errdefer gpa.free(text);
+    if (try parse_cfg(gpa, m, text)) |r| {
+        gpa.free(text);
+        return r;
+    }
+    if (cfg_out) |out| {
+        out.* = text;
+    } else {
+        gpa.free(text);
+    }
+    return null;
+}
+
+fn prove_from_setup(gpa: Allocator, r: types.CheckResult) OomError!symbolic.ProveResult {
+    assert(r.status != .ok);
+    assert(r.distinct <= r.generated or r.generated == 0);
+    var res = r;
+    defer res.deinit(gpa);
+    const msg = if (res.message) |m| try gpa.dupe(u8, m) else null;
+    return .{ .triage = .unknown, .message = msg };
+}
+
+fn trace_from_setup(gpa: Allocator, r: types.CheckResult) trace_mod.TraceResult {
+    assert(r.status != .ok);
+    assert(r.exit_code() != 0);
+    var res = r;
+    const code = res.exit_code();
+    const st: trace_mod.TraceStatus = switch (res.status) {
+        .parse_error, .config_error => .spec_error,
+        else => .runtime_error,
+    };
+    const msg = res.message;
+    res.message = null;
+    res.deinit(gpa);
+    return .{ .status = st, .exit_code = code, .message = msg };
 }
 
 fn conform_from_setup(gpa: Allocator, r: types.CheckResult) conform.ConformResult {
@@ -263,17 +388,24 @@ fn file_outcome(
     assert(opts.workers >= 1);
     const m = try Model.create(gpa);
     defer if (!opts.skip_teardown) m.destroy(gpa);
-    if (try load_file(gpa, io, m, spec_path)) |r| return .{ .result = r };
-    const derived = try default_cfg_path(gpa, spec_path);
-    defer if (!opts.skip_teardown) gpa.free(derived);
-    const cfg_path = cfg_path_opt orelse derived;
-    const limit: std.Io.Limit = .limited(cfg_size_max);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, limit) catch |err| {
-        return .{ .result = try cfg_read_failure(gpa, cfg_path, err) };
-    };
-    defer if (!opts.skip_teardown) gpa.free(text);
-    if (try parse_cfg(gpa, m, text)) |r| return .{ .result = r };
-    return run_model(gpa, io, m, opts);
+    const want_cache = opts.use_cache and !cache.is_wasm and !opts.simulate;
+    var sources: std.ArrayList(module_loader.SourceSlice) = .empty;
+    defer if (!opts.skip_teardown) module_loader.free_sources(gpa, &sources);
+    var cfg_owned: ?[]u8 = null;
+    defer if (!opts.skip_teardown) if (cfg_owned) |c| gpa.free(c);
+    const src_ptr: ?*std.ArrayList(module_loader.SourceSlice) = if (want_cache) &sources else null;
+    const cfg_ptr: ?*?[]u8 = if (want_cache) &cfg_owned else null;
+    if (try prepare_model_from_file(
+        gpa,
+        io,
+        m,
+        spec_path,
+        cfg_path_opt,
+        opts,
+        src_ptr,
+        cfg_ptr,
+    )) |r| return .{ .result = r };
+    return run_model_ext(gpa, io, m, opts, sources.items, cfg_owned);
 }
 
 /// A spec given as text: modules it uses come from later modules of the same text and from the
@@ -334,13 +466,18 @@ fn load_file(
     io: std.Io,
     m: *Model,
     spec_path: []const u8,
+    opts: types.CheckOptions,
+    sources_opt: ?*std.ArrayList(module_loader.SourceSlice),
 ) OomError!?types.CheckResult {
     assert(spec_path.len > 0);
     assert(m.root == invalid);
     var loaded: module_loader.Loaded = undefined;
     var diag: module_loader.LoadDiagnostic = .{};
     defer diag.deinit(gpa);
-    module_loader.load_diag(gpa, io, &m.strings, &m.store, spec_path, &loaded, &diag) catch |err| {
+    module_loader.load_diag_opts(gpa, io, &m.strings, &m.store, spec_path, &loaded, &diag, .{
+        .library_dirs = opts.library_dirs,
+        .record_sources = sources_opt,
+    }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const mod_label = diag.module_name orelse spec_path;
         if (err == error.FileNotFound) return try failure(
@@ -501,6 +638,19 @@ fn setup_failure(
 fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) OomError!Outcome {
     assert(m.root != invalid);
     assert(opts.workers >= 1);
+    return run_model_ext(gpa, io, m, opts, &.{}, null);
+}
+
+fn run_model_ext(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    opts: types.CheckOptions,
+    sources: []const module_loader.SourceSlice,
+    cfg_bytes: ?[]const u8,
+) OomError!Outcome {
+    assert(m.root != invalid);
+    assert(opts.workers >= 1);
     try synthesize_enabled(gpa, m);
     const rng_init: ?u64 = if (opts.sim_seed_set or opts.simulate) blk: {
         var rng = simulate.Rng.init(opts.sim_seed, opts.sim_aril);
@@ -508,19 +658,35 @@ fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) Oo
     } else null;
     if (try init_env(gpa, io, m, rng_init, opts.symbolic)) |r| return .{ .result = r };
     set_tlc_config(&m.env, opts);
-    if (comptime @import("builtin").os.tag != .freestanding) {
+    if (comptime builtin.os.tag != .freestanding) {
         const secs = std.Io.Timestamp.now(io, .real).toSeconds();
         if (secs > 0) m.env.ctx.java_time = secs;
     }
     if (m.cfg.spec_name == invalid and m.cfg.init_name == invalid) {
         return .{ .result = try constant_only(gpa, m) };
     }
+    if (opts.use_cache and !cache.is_wasm and !opts.simulate) {
+        return run_cached_model(gpa, io, m, opts, sources, cfg_bytes);
+    }
+    return run_uncached_model(gpa, io, m, opts, null);
+}
+
+fn run_uncached_model(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    opts: types.CheckOptions,
+    stage2_out: ?*?cache.Stage2Entry,
+) OomError!Outcome {
+    assert(m.env_ready and m.env.frozen);
+    assert(opts.workers >= 1);
     if (opts.symbolic) {
         return .{ .result = try symbolic.run_symbolic(gpa, &m.env, opts) };
     }
     if (opts.simulate) return run_simulate(gpa, io, m, opts);
     var check = opts;
-    check.record_graph = m.env.live_props.items.len > 0 or opts.dump_path != null;
+    check.record_graph = m.env.live_props.items.len > 0 or opts.dump_path != null or
+        stage2_out != null;
     if (opts.dump_path != null and check.tier_mode == .auto) check.tier_mode = .force_general;
     if (opts.dump_path != null and check.tier_mode == .force_bitpack) {
         return .{ .result = try failure(
@@ -537,8 +703,98 @@ fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) Oo
         .env = &m.env,
         .enabled = &m.enabled,
         .opts = check,
+        .stage2_out = stage2_out,
     };
     return run.search();
+}
+
+fn is_stage2_eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool {
+    assert(env.frozen);
+    assert(opts.workers >= 1);
+    return env.live_props.items.len == 0 and !opts.symbolic and !opts.simulate and
+        opts.dfid_depth == 0 and !opts.por and !opts.auto_symmetry and
+        env.symmetry == null and env.view == null and
+        opts.tier_mode != .compare_tiers and opts.check_deadlock and
+        env.check_deadlock and opts.dump_path == null and
+        env.action_constraints.items.len == 0 and env.constraints.items.len == 0;
+}
+
+fn run_cached_model(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    opts: types.CheckOptions,
+    sources: []const module_loader.SourceSlice,
+    cfg_bytes: ?[]const u8,
+) OomError!Outcome {
+    assert(m.env_ready and m.env.frozen);
+    assert(opts.cache_dir.len > 0);
+    const mod_slices = try gpa.alloc(cache.ModuleSlice, sources.len);
+    defer if (!opts.skip_teardown) gpa.free(mod_slices);
+    for (sources, mod_slices) |s, *dst| dst.* = .{ .name = s.name, .bytes = s.bytes };
+    const has_live = m.env.live_props.items.len > 0;
+    const sem = cache.SemanticsOptions.from_check_options(opts, m.env.symmetry != null, has_live);
+    const key_in: cache.KeyInput = .{
+        .build_version = cache_build_version,
+        .modules = mod_slices,
+        .cfg_bytes = cfg_bytes,
+        .options = sem,
+    };
+    const keys = try cache.compute_keys(gpa, &key_in);
+    switch (try cache.get_stage1(gpa, io, opts.cache_dir, keys.stage1)) {
+        .hit => |entry_in| {
+            var entry = entry_in;
+            defer if (!opts.skip_teardown) entry.deinit(gpa);
+            return .{ .result = try entry.to_check_result(gpa) };
+        },
+        .miss => {},
+    }
+    const stage2_ok = is_stage2_eligible(&m.env, opts);
+    if (stage2_ok) {
+        if (try try_stage2_cache(gpa, io, m, opts, keys)) |res| return .{ .result = res };
+    }
+    var stage2_capture: ?cache.Stage2Entry = null;
+    defer if (!opts.skip_teardown) if (stage2_capture) |*s2| s2.deinit(gpa);
+    var out = try run_uncached_model(gpa, io, m, opts, if (stage2_ok) &stage2_capture else null);
+    errdefer out.result.deinit(gpa);
+    if (out.result.status != .runtime_error and !out.tier_mismatch) {
+        var s1 = try cache.Stage1Entry.from_check_result(gpa, &out.result, keys.invariants);
+        defer if (!opts.skip_teardown) s1.deinit(gpa);
+        _ = try cache.put_stage1(gpa, io, opts.cache_dir, keys.stage1, &s1);
+        if (stage2_capture) |*s2| {
+            if (s2.encoded_rows.len <= 256 * 1024 * 1024) {
+                _ = try cache.put_stage2(gpa, io, opts.cache_dir, keys.stage2, s2);
+            }
+        }
+        _ = try cache.prune_cache(gpa, io, opts.cache_dir, cache_max_entries, cache_max_bytes);
+    }
+    return out;
+}
+
+fn try_stage2_cache(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    opts: types.CheckOptions,
+    keys: cache.CacheKeys,
+) OomError!?types.CheckResult {
+    assert(m.env.frozen);
+    assert(opts.cache_dir.len > 0);
+    switch (try cache.get_stage2(gpa, io, opts.cache_dir, keys.stage2)) {
+        .hit => |entry_in| {
+            var entry = entry_in;
+            defer if (!opts.skip_teardown) entry.deinit(gpa);
+            var res = (try cache.recheck_invariants_from_stage2(gpa, &m.env, &entry)) orelse
+                return null;
+            errdefer res.deinit(gpa);
+            var s1 = try cache.Stage1Entry.from_check_result(gpa, &res, keys.invariants);
+            defer if (!opts.skip_teardown) s1.deinit(gpa);
+            _ = try cache.put_stage1(gpa, io, opts.cache_dir, keys.stage1, &s1);
+            _ = try cache.prune_cache(gpa, io, opts.cache_dir, cache_max_entries, cache_max_bytes);
+            return res;
+        },
+        .miss => return null,
+    }
 }
 
 fn run_with_auto_symmetry(
@@ -752,11 +1008,13 @@ const Run = struct {
     env: *eval.ModelEnv,
     enabled: *const EnabledMap,
     opts: types.CheckOptions,
+    stage2_out: ?*?cache.Stage2Entry = null,
 
     fn search(run: Run) OomError!Outcome {
         assert(run.env.frozen);
         assert(run.opts.record_graph ==
-            (run.env.live_props.items.len > 0 or run.opts.dump_path != null));
+            (run.env.live_props.items.len > 0 or run.opts.dump_path != null or
+                run.stage2_out != null));
         switch (run.opts.tier_mode) {
             .force_general => return .{ .result = try run.general() },
             .auto => {
@@ -851,7 +1109,41 @@ const Run = struct {
                 return pf;
             }
         }
+        if (run.stage2_out) |out_ptr| {
+            if (r.status == .ok and r.distinct <= cache_stage2_state_cap) {
+                try build_stage2_from_rows(
+                    run.gpa,
+                    run.env,
+                    &r,
+                    rows.items,
+                    graph.level[0..graph.state_count],
+                    out_ptr,
+                );
+            }
+        }
         return r;
+    }
+
+    fn build_stage2_from_rows(
+        gpa: Allocator,
+        env: *eval.ModelEnv,
+        r: *const types.CheckResult,
+        rows: []const ValueId,
+        levels: []const u32,
+        out_ptr: *?cache.Stage2Entry,
+    ) OomError!void {
+        assert(r.status == .ok);
+        assert(out_ptr.* == null);
+        const n = env.var_count();
+        const meta: cache.Stage2Meta = .{
+            .generated = r.generated,
+            .distinct = r.distinct,
+            .depth = r.depth,
+            .init_generated = r.init_generated,
+            .init_distinct = r.init_distinct,
+        };
+        const depths: []const u32 = if (n == 0) &.{} else levels;
+        out_ptr.* = try cache.Stage2Entry.from_rows(gpa, env, meta, rows, depths);
     }
 
     fn write_dump(
@@ -1046,7 +1338,38 @@ const BitpackTier = if (has_bitpack) struct {
         defer if (!r.opts.skip_teardown) packed_graph.deinit(r.gpa);
         errdefer result.deinit(r.gpa);
         if (result.status == .ok and has_low) try packed_live(r, &packed_graph, &low, &result);
+        if (r.stage2_out) |out_ptr| {
+            if (result.status == .ok and result.distinct <= cache_stage2_state_cap) {
+                try capture_packed_stage2(r, &packed_graph, &result, out_ptr);
+            }
+        }
         return result;
+    }
+
+    fn capture_packed_stage2(
+        r: Run,
+        pg: *const PackedGraphData,
+        res: *const types.CheckResult,
+        out_ptr: *?cache.Stage2Entry,
+    ) OomError!void {
+        assert(res.status == .ok);
+        assert(pg.graph.state_count == res.distinct);
+        var rows: std.ArrayList(ValueId) = .empty;
+        defer rows.deinit(r.gpa);
+        const all = try r.gpa.alloc(u32, pg.graph.state_count);
+        defer r.gpa.free(all);
+        for (all, 0..) |*s, k| s.* = @intCast(k);
+        var dummy: types.CheckResult = .{ .status = .ok };
+        defer dummy.deinit(r.gpa);
+        if (!try decode_rows(r, pg, all, &rows, &dummy)) return;
+        try Run.build_stage2_from_rows(
+            r.gpa,
+            r.env,
+            res,
+            rows.items,
+            pg.graph.level[0..pg.graph.state_count],
+            out_ptr,
+        );
     }
 
     fn packed_live(
@@ -5098,4 +5421,146 @@ test "pipeline: opt-in --auto-symmetry collapses symmetric states and replays co
     try testing.expectEqual(types.CheckStatus.invariant, cex.status);
     try testing.expect(cex.auto_sym_active);
     try testing.expect(cex.trace_text != null);
+}
+
+test "pipeline: prove_file, validate_trace_file, library_dirs, and two-stage cache" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "libs");
+    try tmp.dir.createDirPath(io, "cache_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "libs/Defs.tla", .data =
+        \\---- MODULE Defs ----
+        \\EXTENDS Naturals
+        \\MaxN == 2
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.tla", .data =
+        \\---- MODULE Spec ----
+        \\EXTENDS Naturals, Defs
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Inc == x < MaxN /\ x' = x + 1
+        \\Next == Inc \/ UNCHANGED x
+        \\InvOk == x \in 0..MaxN
+        \\InvFail == x < 1
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.cfg", .data =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvOk
+        \\
+    });
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_path = try std.fs.path.join(gpa, &.{ base, "Spec.tla" });
+    defer gpa.free(spec_path);
+    const lib_path = try std.fs.path.join(gpa, &.{ base, "libs" });
+    defer gpa.free(lib_path);
+    const cache_path = try std.fs.path.join(gpa, &.{ base, "cache_dir" });
+    defer gpa.free(cache_path);
+
+    // 1. library_dirs + Stage 1/2 cache cold run -> Stage 1 hit -> edit INVARIANT -> Stage 2 hit.
+    const opts1: types.CheckOptions = .{
+        .library_dirs = &.{lib_path},
+        .use_cache = true,
+        .cache_dir = cache_path,
+    };
+    var r1 = check_file(gpa, io, spec_path, null, opts1);
+    defer r1.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    try testing.expectEqual(@as(u64, 3), r1.distinct);
+
+    var r2 = check_file(gpa, io, spec_path, null, opts1);
+    defer r2.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r2.status);
+    try testing.expectEqual(@as(u64, 3), r2.distinct);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.cfg", .data =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvFail
+        \\
+    });
+    var r3 = check_file(gpa, io, spec_path, null, opts1);
+    defer r3.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, r3.status);
+    try testing.expectEqualStrings("InvFail", r3.violated_name.?);
+    try testing.expect(std.mem.indexOf(u8, r3.message.?, "Stage 2 state-space cache") != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.cfg", .data =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvOk
+        \\
+    });
+
+    // 2. prove_file verifies InvOk inductively.
+    var pr = try prove_file(gpa, io, spec_path, null, .{
+        .library_dirs = &.{lib_path},
+        .triage_depth = 4,
+    });
+    defer pr.deinit(gpa);
+    try testing.expectEqual(symbolic.CtiTriage.proved, pr.triage);
+
+    // 3. validate_trace_file replays NDJSON with library_dirs.
+    const ndjson = "{\"x\":0}\n{\"x\":1}\n{\"x\":2}\n";
+    var tr = try validate_trace_file(gpa, io, spec_path, null, &.{lib_path}, ndjson, .{});
+    defer tr.deinit(gpa);
+    try testing.expectEqual(trace_mod.TraceStatus.ok, tr.status);
+    try testing.expectEqual(@as(u32, 3), tr.states_matched);
+}
+
+test "pipeline: named INSTANCE stdlib lookup and lazy set BagIn lookup do not panic or fail" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "InstStd.tla",
+        .data = "---- MODULE InstStd ----\nEXTENDS FiniteSets\n====\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "RootInst.tla",
+        .data =
+        \\---- MODULE RootInst ----
+        \\VARIABLES x, y
+        \\x1 == INSTANCE InstStd
+        \\Init == x = TRUE /\ y = TRUE
+        \\Next == x' = ~x /\ y' = x1!IsFiniteSet({"S"})
+        \\Inv == x => y
+        \\====
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "RootInst.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    });
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const inst_path = try std.fs.path.join(gpa, &.{ base, "RootInst.tla" });
+    defer gpa.free(inst_path);
+
+    for ([_]types.TierMode{ .auto, .force_general }) |tm| {
+        var ri = check_file(gpa, io, inst_path, null, .{ .tier_mode = tm });
+        defer ri.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, ri.status);
+        try testing.expectEqual(@as(u64, 2), ri.distinct);
+    }
+
+    const bag_tla =
+        \\---- MODULE BagLazyKey ----
+        \\EXTENDS Bags
+        \\VARIABLES x, y
+        \\Init == x = TRUE /\ y = TRUE
+        \\Next == x' = ~x /\ y' = BagIn([{"S"} -> {"S"}], [k \in {{[z \in {"Z"} |-> "Z"]}} |-> 1])
+        \\Inv == x => y
+        \\====
+    ;
+    var rb = check_text(bag_tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
+    defer rb.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, rb.status);
+    try testing.expectEqualStrings("Inv", rb.violated_name.?);
 }
