@@ -14,7 +14,12 @@ pub const batch_capacity: u32 = 128;
 pub const prefetch_distance: u32 = 16;
 pub const direct_bits_max: u32 = 22;
 pub const workers_max: u32 = 8;
-const parallel_frontier_min: u32 = 512;
+const parallel_level_min_default: u32 = 512;
+const parallel_spawn_min_default: u32 = 2048;
+const parallel_direct_level_min: u32 = 2048;
+const parallel_direct_spawn_min: u32 = 8192;
+const barrier_spin_limit: u32 = 65536;
+const worker_stack_size: usize = 1024 * 1024;
 const state_capacity_max: u32 = 1 << 26;
 const edge_capacity_max: u32 = 1 << 28;
 const scatter_capacity_max: u32 = 1 << 20;
@@ -28,6 +33,8 @@ pub const Options = struct {
     /// Zero uses the global edge limit when recording a graph.
     edge_capacity: u32 = 0,
     scatter_capacity: u32 = 8192,
+    /// Optional explicit frontier threshold override (0 uses adaptive work-aware defaults).
+    parallel_frontier_min: u32 = 0,
 };
 
 pub const DirectBitSet = struct {
@@ -108,6 +115,7 @@ fn SlabPool(comptime T: type, comptime init_cap: u32, comptime max_cap: u32) typ
             if (self.head) |node| if (self.used < node.items.len) {
                 const ptr = &node.items[self.used];
                 self.used += 1;
+                ptr.* = std.mem.zeroes(T);
                 return ptr;
             };
             return self.refill(gpa, lock);
@@ -132,7 +140,7 @@ fn SlabPool(comptime T: type, comptime init_cap: u32, comptime max_cap: u32) typ
                 errdefer gpa.destroy(n);
                 break :blk .{ n, try gpa.alloc(T, count) };
             };
-            @memset(items, std.mem.zeroes(T));
+            items[0] = std.mem.zeroes(T);
             node.* = .{ .items = items, .next = self.head };
             self.head = node;
             self.used = 1;
@@ -154,8 +162,8 @@ const PagedBitSet = struct {
     const flat_bits_max = 28;
     const max_bits = 35;
 
-    const PagePool = SlabPool(Page, 16, 32);
-    const GroupPool = SlabPool(Group, 4, 16);
+    const PagePool = SlabPool(Page, 16, 256);
+    const GroupPool = SlabPool(Group, 4, 64);
 
     const WorkerPools = struct {
         // Pad to a full 64-byte cache line so worker bump pointers never false-share.
@@ -540,6 +548,7 @@ const SpinBarrier = struct {
     total: u32,
     arrived: std.atomic.Value(u32) = .init(0),
     generation: std.atomic.Value(u32) = .init(0),
+    waiters: std.atomic.Value(u32) = .init(0),
 
     fn init(total: u32) SpinBarrier {
         assert(total > 0);
@@ -556,17 +565,32 @@ const SpinBarrier = struct {
         assert(prev < self.total);
         if (prev + 1 == self.total) {
             self.arrived.store(0, .monotonic);
-            self.generation.store(gen +% 1, .release);
+            self.generation.store(gen +% 1, .seq_cst);
+            if (self.waiters.load(.seq_cst) != 0) {
+                var io_t: std.Io.Threaded = .init_single_threaded;
+                io_t.io().futexWake(u32, &self.generation.raw, std.math.maxInt(u32));
+            }
             return;
         }
         var spins: u32 = 0;
         while (self.generation.load(.acquire) == gen) {
-            if (spins < 2048) {
+            if (spins < barrier_spin_limit) {
                 std.atomic.spinLoopHint();
                 spins += 1;
-            } else {
-                std.Thread.yield() catch {};
+                continue;
             }
+            self.wait_parked(gen);
+        }
+    }
+
+    fn wait_parked(self: *SpinBarrier, gen: u32) void {
+        assert(self.total > 1);
+        assert(self.total <= workers_max);
+        _ = self.waiters.fetchAdd(1, .seq_cst);
+        defer _ = self.waiters.fetchSub(1, .acq_rel);
+        if (self.generation.load(.seq_cst) == gen) {
+            var io_t: std.Io.Threaded = .init_single_threaded;
+            io_t.io().futexWaitUncancelable(u32, &self.generation.raw, gen);
         }
     }
 };
@@ -1351,6 +1375,8 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
         scatter_capacity: u32,
         scatter_grain: u32,
         workers: u32,
+        parallel_level_min: u32,
+        parallel_spawn_min: u32,
         check_deadlock: bool,
         states: []Word,
         outdegree: []u32 = &.{},
@@ -1387,7 +1413,14 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             try ir.validate_model(Word, model);
             var engine: Self = undefined;
             try engine.init(gpa, model, &options);
-            defer engine.deinit(gpa);
+            var completed = false;
+            defer {
+                if (!completed or !options.check.skip_teardown) {
+                    engine.deinit(gpa);
+                } else {
+                    engine.stop_threads();
+                }
+            }
             try engine.search();
             engine.stop_threads();
             assert(engine.state_count <= engine.states.len);
@@ -1409,6 +1442,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 if (engine.state_count == 0) break :value types.CsrGraph.init_empty();
                 break :value try graph.finish_take(gpa, engine.state_count, engine.init_count);
             } else null;
+            completed = true;
             return .{
                 .stats = .{
                     .used_bitpack = true,
@@ -1424,9 +1458,39 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             };
         }
 
+        fn parallel_thresholds(
+            model: *const Model,
+            options: *const Options,
+        ) struct { level_min: u32, spawn_min: u32 } {
+            assert(model.total_bits < Ops.bits);
+            assert(parallel_spawn_min_default >= parallel_level_min_default);
+            if (options.parallel_frontier_min > 0) {
+                return .{
+                    .level_min = options.parallel_frontier_min,
+                    .spawn_min = options.parallel_frontier_min,
+                };
+            }
+            const fast_direct = !options.check.record_graph and
+                model.total_bits <= direct_bits_max and model.ops.len == 0;
+            return .{
+                .level_min = if (fast_direct)
+                    parallel_direct_level_min
+                else
+                    parallel_level_min_default,
+                .spawn_min = if (fast_direct)
+                    parallel_direct_spawn_min
+                else
+                    parallel_spawn_min_default,
+            };
+        }
+
         fn init(self: *Self, gpa: Allocator, model: *const Model, options: *const Options) !void {
-            const workers = try worker_count(options.check);
             const state_cap = try capacity_for(model.total_bits, options);
+            const limits = parallel_thresholds(model, options);
+            const workers = if (state_cap < limits.spawn_min)
+                @as(u32, 1)
+            else
+                try worker_count(options.check);
             const scratch = options.scatter_capacity;
             if (scratch == 0 or scratch > scatter_capacity_max) return error.Bail;
             assert(workers <= workers_max);
@@ -1449,6 +1513,8 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 .scatter_capacity = scratch,
                 .scatter_grain = scratch,
                 .workers = workers,
+                .parallel_level_min = limits.level_min,
+                .parallel_spawn_min = limits.spawn_min,
                 .check_deadlock = options.check.check_deadlock,
                 .states = states,
                 .start = SpinBarrier.init(workers),
@@ -1762,7 +1828,11 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             assert(first < end);
             assert(end <= self.state_count);
             if (comptime is_wasm) return self.serial_level(first, end);
-            if (self.workers == 1 or end - first < parallel_frontier_min) {
+            const threshold = if (self.thread_count == 0)
+                self.parallel_spawn_min
+            else
+                self.parallel_level_min;
+            if (self.workers == 1 or end - first < threshold) {
                 return self.serial_level(first, end);
             }
             if (self.thread_count == 0) {
@@ -1793,7 +1863,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             assert(first < end and end <= self.state_count);
             self.level_cursor.store(first, .release);
             self.level_end = end;
-            self.level_batch = @max(@as(u32, 256), (end - first) / (self.workers * 4));
+            self.level_batch = @max(@as(u32, 128), (end - first) / (self.workers * 4));
             for (self.chunks[0..self.workers]) |*chunk| {
                 chunk.source_start = 0;
                 chunk.source_end = 0;
@@ -1999,7 +2069,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             while (self.thread_count + 1 < self.workers) : (self.thread_count += 1) {
                 const id = self.thread_count + 1;
                 self.threads[self.thread_count] = try std.Thread.spawn(
-                    .{},
+                    .{ .stack_size = worker_stack_size },
                     thread_main,
                     .{ self, id },
                 );
@@ -2673,6 +2743,7 @@ fn parallel_compare(comptime Word: type, model: *const ir.CompiledModel(Word)) !
         .check = .{ .record_graph = true },
         .state_capacity = 4096,
         .scatter_capacity = 128,
+        .parallel_frontier_min = 512,
     };
     var serial = try run(Word, gpa, model, options);
     defer serial.deinit(gpa);
@@ -2814,6 +2885,7 @@ test "parallel invariant bailout joins workers and releases graph storage" {
     try std.testing.expectError(error.Bail, run(Word, gpa, &model, .{
         .check = .{ .workers = 4, .record_graph = true },
         .state_capacity = 2048,
+        .parallel_frontier_min = 512,
     }));
 }
 
@@ -2936,6 +3008,7 @@ test "parallel AtomicWordSet BFS matches serial across mid-level growth and quot
     var parallel = try run(u64, gpa, &model, .{
         .check = .{ .workers = 4, .check_deadlock = false },
         .state_capacity = 4096,
+        .parallel_frontier_min = 512,
     });
     defer parallel.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 2400), serial.stats.distinct);
@@ -2968,6 +3041,7 @@ test "parallel AtomicWordSet BFS matches serial across mid-level growth and quot
     var qp = try run(u32, gpa, &q_model, .{
         .check = .{ .workers = 4, .check_deadlock = false },
         .state_capacity = 4096,
+        .parallel_frontier_min = 512,
     });
     defer qp.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 600), qs.stats.distinct);
@@ -3002,6 +3076,7 @@ test "paged bitmap BFS matches serial across parallel workers and outdegree accu
     var parallel = try run(u32, gpa, &model, .{
         .check = .{ .workers = 4, .check_deadlock = false },
         .state_capacity = 4096,
+        .parallel_frontier_min = 512,
     });
     defer parallel.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 2800), serial.stats.distinct);
@@ -3010,4 +3085,36 @@ test "paged bitmap BFS matches serial across parallel workers and outdegree accu
     try std.testing.expectEqual(serial.stats.depth, parallel.stats.depth);
     try std.testing.expectEqual(serial.stats.outdegree.min, parallel.stats.outdegree.min);
     try std.testing.expectEqual(serial.stats.outdegree.max, parallel.stats.outdegree.max);
+}
+
+test "adaptive thresholds avoid spawning workers on tiny frontiers while matching serial" {
+    const gpa = std.testing.allocator;
+    var inits: [600]u32 = undefined;
+    for (&inits, 0..) |*s, i| s.* = @intCast(i);
+    const model: ir.CompiledModel(u32) = .{
+        .total_bits = 12,
+        .trusted_domains = true,
+        .init_states = &inits,
+        .bit_rules = .{
+            .len = 2,
+            .guard_masks = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .guard_vals = &.{ 0, 0, 0, 0 },
+            .write_keeps = &.{ 0xfff, 0xfff, 0, 0 },
+            .write_sets = &.{ 1 << 10, 1 << 11, 0, 0 },
+            .action_ids = &.{ 0, 1, 0, 0 },
+            .inv_masks = &.{ 0, 0, 0, 0 },
+        },
+    };
+    var serial = try run(u32, gpa, &model, .{
+        .check = .{ .workers = 1, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer serial.deinit(gpa);
+    var auto_res = try run(u32, gpa, &model, .{
+        .check = .{ .workers = 4, .auto_workers = true, .check_deadlock = false },
+        .state_capacity = 4096,
+    });
+    defer auto_res.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 2400), serial.stats.distinct);
+    try std.testing.expectEqualDeep(serial.stats, auto_res.stats);
 }

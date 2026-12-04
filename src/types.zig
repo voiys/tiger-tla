@@ -113,6 +113,8 @@ pub const CheckOptions = struct {
     symbolic_depth: u32 = 32,
     /// Opt-in automatic symmetry detection and reduction (`--auto-symmetry`).
     auto_symmetry: bool = false,
+    /// Skip heap deinitialization on exit for one-shot CLI runs (default false for leak checks).
+    skip_teardown: bool = false,
 };
 
 pub const OutdegreeStats = struct {

@@ -7,6 +7,11 @@ pub fn build(b: *std.Build) void {
         "optimize",
         "Prioritize performance, safety, or binary size (default: ReleaseSafe)",
     ) orelse .ReleaseSafe;
+    const strip = b.option(
+        bool,
+        "strip",
+        "Strip debug info from the CLI binary (keeps ReleaseSafe checks; default: non-Debug)",
+    ) orelse (optimize != .Debug);
 
     const lib_mod = b.addModule("tiger_tla", .{
         .root_source_file = b.path("src/root.zig"),
@@ -20,6 +25,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "tiger_tla", .module = lib_mod },
             },
@@ -57,7 +63,14 @@ pub fn build(b: *std.Build) void {
     const run_lib_tests = b.addRunArtifact(lib_tests);
 
     const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tiger_tla", .module = lib_mod },
+            },
+        }),
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
@@ -108,6 +121,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/wasm.zig"),
             .target = wasm_target,
             .optimize = .ReleaseSmall,
+            .strip = true,
         }),
     });
     wasm_exe.entry = .disabled;
