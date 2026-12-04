@@ -6,6 +6,7 @@
 //! CLI, its formatting and its exit codes are testable without a model.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla");
 const types = tiger_tla.types;
@@ -1125,6 +1126,7 @@ pub const RunEnv = struct {
     io: std.Io,
     cpu_count: u32,
     prog_name: []const u8,
+    skip_teardown: bool = false,
 };
 
 fn now_timestamp(io: std.Io, buf: *[19]u8) []const u8 {
@@ -1171,7 +1173,7 @@ pub fn run_cli(
         return 0;
     }
     var paths = try resolve_paths(gpa, opts.spec.?, opts.config);
-    defer paths.deinit(gpa);
+    defer if (!env.skip_teardown) paths.deinit(gpa);
     return run_check(gpa, env, &opts, &paths, runner, w);
 }
 
@@ -1412,14 +1414,16 @@ fn run_check(
         try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
         try w.flush();
     }
+    var check_opts = opts.check_options();
+    check_opts.skip_teardown = env.skip_teardown;
     const request: EngineRequest = .{
         .io = env.io,
         .spec_path = paths.spec_path,
         .config_path = paths.config_path,
-        .options = opts.check_options(),
+        .options = check_opts,
     };
     var result: types.CheckResult = .{};
-    defer result.deinit(gpa);
+    defer if (!env.skip_teardown) result.deinit(gpa);
     runner.run(gpa, &request, &result) catch |err| {
         result.deinit(gpa);
         result = .{ .status = .runtime_error, .message = try gpa.dupe(u8, @errorName(err)) };
@@ -1441,23 +1445,89 @@ fn run_check(
     return result.exit_code();
 }
 
+const stack_argv_cap: usize = 256;
+
+fn fast_info_text(argv: []const []const u8) ?[]const u8 {
+    assert(argv.len < std.math.maxInt(u32));
+    if (argv.len != 1) return null;
+    assert(argv[0].len < std.math.maxInt(u32));
+    if (is_one_of(argv[0], &.{ "-version", "--version" })) {
+        return "tiger-tla " ++ version ++ "\n";
+    }
+    if (is_one_of(argv[0], &.{ "--help", "-help", "-h" })) {
+        return usage;
+    }
+    return null;
+}
+
+fn collect_argv(
+    args: std.process.Args,
+    stack_buf: *[stack_argv_cap][]const u8,
+    arena: *std.heap.ArenaAllocator,
+) !struct { prog_name: []const u8, argv: []const []const u8 } {
+    assert(stack_buf.len == stack_argv_cap);
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        var it = args.iterate();
+        const prog_name: []const u8 = it.next() orelse "tiger-tla";
+        var count: usize = 0;
+        var overflow = false;
+        while (it.next()) |arg| {
+            if (count < stack_argv_cap) {
+                stack_buf[count] = arg;
+                count += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if (!overflow) {
+            assert(count <= stack_argv_cap);
+            return .{ .prog_name = prog_name, .argv = stack_buf[0..count] };
+        }
+    }
+    const all = try args.toSlice(arena.allocator());
+    assert(all.len >= 1);
+    const argv = try arena.allocator().alloc([]const u8, all.len - 1);
+    for (all[1..], argv) |a, *dst| dst.* = a;
+    return .{ .prog_name = all[0], .argv = argv };
+}
+
+fn needs_cpu_count(argv: []const []const u8) bool {
+    assert(argv.len < std.math.maxInt(u32));
+    if (argv.len == 0) return false;
+    assert(argv[0].len < std.math.maxInt(u32));
+    return !std.mem.eql(u8, argv[0], "pcal") and !std.mem.eql(u8, argv[0], "conform");
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var io_threaded: std.Io.Threaded = .init_single_threaded;
     const io = io_threaded.io();
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const args = try init.args.toSlice(arena_state.allocator());
-    assert(args.len >= 1);
-    const argv = try arena_state.allocator().alloc([]const u8, args.len - 1);
-    for (args[1..], argv) |a, *dst| dst.* = a;
-    const cpu_count: u32 = @intCast(@max(try std.Thread.getCpuCount(), 1));
-    assert(cpu_count >= 1);
+    var stack_buf: [stack_argv_cap][]const u8 = undefined;
+    const collected = try collect_argv(init.args, &stack_buf, &arena_state);
+    assert(collected.prog_name.len > 0);
 
     var buf: [8192]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &buf);
-    const env: RunEnv = .{ .io = io, .cpu_count = cpu_count, .prog_name = args[0] };
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
+    if (fast_info_text(collected.argv)) |text| {
+        try stdout.interface.writeAll(text);
+        try stdout.interface.flush();
+        std.process.exit(0);
+    }
+    const cpu_count: u32 = if (needs_cpu_count(collected.argv))
+        @intCast(@max(try std.Thread.getCpuCount(), 1))
+    else
+        1;
+    assert(cpu_count >= 1);
+    const env: RunEnv = .{
+        .io = io,
+        .cpu_count = cpu_count,
+        .prog_name = collected.prog_name,
+        .skip_teardown = true,
+    };
     const gpa = std.heap.smp_allocator;
-    const code = try run_cli(gpa, env, argv, pipeline_runner, &stdout.interface);
+    const code = try run_cli(gpa, env, collected.argv, pipeline_runner, &stdout.interface);
     try stdout.interface.flush();
     std.process.exit(code);
 }
@@ -2025,4 +2095,27 @@ test "CLI parses --auto-symmetry and formats notice and JSON" {
     try write_json(&aw.writer, &active);
     try testing.expect(has(aw.written(), "\"auto_sym_active\":true"));
     try testing.expect(has(aw.written(), "\"auto_sym_elems\":7"));
+}
+
+test "fast_info_text matches run_cli for version and help and RunEnv defaults skip_teardown false" {
+    try testing.expectEqualStrings(
+        "tiger-tla " ++ version ++ "\n",
+        fast_info_text(&.{"--version"}).?,
+    );
+    try testing.expectEqualStrings(
+        "tiger-tla " ++ version ++ "\n",
+        fast_info_text(&.{"-version"}).?,
+    );
+    try testing.expectEqualStrings(usage, fast_info_text(&.{"--help"}).?);
+    try testing.expectEqualStrings(usage, fast_info_text(&.{"-help"}).?);
+    try testing.expectEqualStrings(usage, fast_info_text(&.{"-h"}).?);
+    try testing.expect(fast_info_text(&.{}) == null);
+    try testing.expect(fast_info_text(&.{ "-workers", "1", "Spec.tla" }) == null);
+    try testing.expect(!needs_cpu_count(&.{"pcal"}));
+    try testing.expect(!needs_cpu_count(&.{"conform"}));
+    try testing.expect(needs_cpu_count(&.{"Spec.tla"}));
+    const env = test_env(testing.io);
+    try testing.expect(!env.skip_teardown);
+    const defaults: types.CheckOptions = .{};
+    try testing.expect(!defaults.skip_teardown);
 }

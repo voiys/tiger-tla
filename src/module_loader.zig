@@ -8,6 +8,7 @@ const bundled = @import("bundled.zig");
 const stdlib = @import("stdlib.zig");
 
 const none = ast.invalid_id;
+const dir_entries_max: u32 = 65536;
 
 pub const Loaded = struct {
     root: ast.ModuleId = none,
@@ -79,14 +80,20 @@ pub fn load_diag(
     if (name.len == 0) return error.ExpectedTlaPath;
 
     const dir_path = std.fs.path.dirname(root_path) orelse ".";
-    var dir = if (std.fs.path.isAbsolute(dir_path))
-        try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
-    else
-        try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-    defer dir.close(io);
+    var search_dir = try open_search_dir(io, dir_path);
+    defer search_dir.dir.close(io);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var loader = Loader.init(gpa, arena.allocator(), io, dir, pool, store, target);
+    var loader = Loader.init(
+        gpa,
+        arena.allocator(),
+        io,
+        search_dir.dir,
+        search_dir.can_iterate,
+        pool,
+        store,
+        target,
+    );
     errdefer {
         diag.line = loader.diagnostic.line;
         diag.column = loader.diagnostic.column;
@@ -120,12 +127,44 @@ pub fn load_source(
     errdefer checkpoint.restore(store);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var loader = Loader.init(gpa, arena.allocator(), io, null, pool, store, target);
+    var loader = Loader.init(gpa, arena.allocator(), io, null, false, pool, store, target);
     errdefer diagnostic.* = loader.diagnostic;
     const root = try loader.parse_source(source, none);
     try loader.walk(root);
     target.root = root;
     assert(target.modules.items[target.modules.items.len - 1] == target.root);
+}
+
+const SearchDir = struct {
+    dir: std.Io.Dir,
+    can_iterate: bool,
+};
+
+fn open_search_dir(io: std.Io, dir_path: []const u8) !SearchDir {
+    assert(dir_path.len > 0);
+    assert(dir_path.len <= std.fs.max_path_bytes);
+    const is_abs = std.fs.path.isAbsolute(dir_path);
+    const iter_dir = if (is_abs)
+        std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true })
+    else
+        std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    if (iter_dir) |d| return .{ .dir = d, .can_iterate = true } else |err| switch (err) {
+        error.AccessDenied => {
+            const d = if (is_abs)
+                try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
+            else
+                try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+            return .{ .dir = d, .can_iterate = false };
+        },
+        else => return err,
+    }
+}
+
+fn ascii_lower_copy(dst: []u8, src: []const u8) []const u8 {
+    assert(src.len > 0);
+    assert(dst.len >= src.len);
+    for (src, dst[0..src.len]) |ch, *out| out.* = std.ascii.toLower(ch);
+    return dst[0..src.len];
 }
 
 const Visit = enum { unseen, active, finished };
@@ -148,6 +187,10 @@ const Loader = struct {
     io: std.Io,
     /// the root file's directory; null when the root came as source text
     dir: ?std.Io.Dir,
+    dir_can_iterate: bool = false,
+    dir_scanned: bool = false,
+    dir_scan_ok: bool = false,
+    dir_tla_modules: std.StringHashMapUnmanaged(void) = .empty,
     pool: *intern.StringPool,
     store: *ast.AstStore,
     target: *Loaded,
@@ -167,6 +210,7 @@ const Loader = struct {
         scratch: std.mem.Allocator,
         io: std.Io,
         dir: ?std.Io.Dir,
+        dir_can_iterate: bool,
         pool: *intern.StringPool,
         store: *ast.AstStore,
         target: *Loaded,
@@ -178,6 +222,7 @@ const Loader = struct {
             .scratch = scratch,
             .io = io,
             .dir = dir,
+            .dir_can_iterate = dir_can_iterate,
             .pool = pool,
             .store = store,
             .target = target,
@@ -328,9 +373,8 @@ const Loader = struct {
         }
         if (self.scopes.get(.{ .scope = none, .name = name })) |id| return id;
         const name_text = self.pool.get(name);
-        if (self.dir != null) {
-            const file = try std.fmt.allocPrint(self.gpa, "{s}.tla", .{name_text});
-            defer self.gpa.free(file);
+        if (self.dir != null and try self.may_exist_on_disk(name_text)) {
+            const file = try std.fmt.allocPrint(self.scratch, "{s}.tla", .{name_text});
             if (self.read_module(file, name)) |id| {
                 return id;
             } else |err| switch (err) {
@@ -344,6 +388,45 @@ const Loader = struct {
             return null;
         }
         return try self.resolve_missing(name);
+    }
+
+    fn scan_dir(self: *Loader) !void {
+        assert(!self.dir_scanned);
+        assert(self.dir != null);
+        self.dir_scanned = true;
+        if (comptime @import("builtin").os.tag == .freestanding) return;
+        if (!self.dir_can_iterate) return;
+        var iter = self.dir.?.iterate();
+        var seen: u32 = 0;
+        while (true) {
+            const maybe_entry = iter.next(self.io) catch return;
+            const entry = maybe_entry orelse break;
+            seen += 1;
+            if (seen > dir_entries_max) return;
+            if (entry.kind == .directory) continue;
+            if (!std.ascii.endsWithIgnoreCase(entry.name, ".tla")) continue;
+            const stem = entry.name[0 .. entry.name.len - ".tla".len];
+            if (stem.len == 0) continue;
+            const lowered = try self.scratch.alloc(u8, stem.len);
+            _ = ascii_lower_copy(lowered, stem);
+            try self.dir_tla_modules.put(self.scratch, lowered, {});
+        }
+        self.dir_scan_ok = true;
+    }
+
+    fn may_exist_on_disk(self: *Loader, name_text: []const u8) !bool {
+        assert(self.dir != null);
+        assert(name_text.len > 0);
+        if (!self.dir_scanned) try self.scan_dir();
+        if (!self.dir_scan_ok) return true;
+        var stack_buf: [256]u8 = undefined;
+        const lowered = if (name_text.len <= stack_buf.len)
+            ascii_lower_copy(&stack_buf, name_text)
+        else blk: {
+            const heap_buf = try self.scratch.alloc(u8, name_text.len);
+            break :blk ascii_lower_copy(heap_buf, name_text);
+        };
+        return self.dir_tla_modules.contains(lowered);
     }
 
     /// A module with no file next to the spec: a sibling module of the root file, else the
@@ -518,4 +601,56 @@ test "load_source resolves bundled CommunityModules and their dependencies" {
     const missing = "---- MODULE R ----\nEXTENDS NotBundled\n====\n";
     const err = load_source(gpa, std.testing.io, &pool, &store, missing, &bad, &diagnostic);
     try std.testing.expectError(error.FileNotFound, err);
+}
+
+test "local files still override stdlib and bundled modules when directory cache is active" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Root.tla", .data =
+        \\---- MODULE Root ----
+        \\EXTENDS Naturals, Sequences, SVG, TLAPS
+        \\Op == LocalNat + LocalSvg
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Naturals.tla", .data =
+        \\---- MODULE Naturals ----
+        \\LocalNat == 42
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "SVG.tla", .data =
+        \\---- MODULE SVG ----
+        \\LocalSvg == 7
+        \\====
+    });
+    const path = try tmp_path(gpa, &tmp, "Root.tla");
+    defer gpa.free(path);
+
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var loaded: Loaded = undefined;
+    try load(gpa, io, &pool, &store, path, &loaded);
+    defer loaded.deinit(gpa);
+
+    const expected = [_][]const u8{ "Naturals", "SVG", "TLAPS", "Root" };
+    try std.testing.expectEqual(expected.len, loaded.modules.items.len);
+    for (loaded.modules.items, expected) |id, name| {
+        try std.testing.expectEqualStrings(name, pool.get(store.modules.items[id].name));
+    }
+    const nat_mod = store.modules.items[loaded.modules.items[0]];
+    const nat_defs = ast.AstStore.get_slice(ast.DefId, &store.def_ids, nat_mod.defs);
+    try std.testing.expectEqual(@as(usize, 1), nat_defs.len);
+    try std.testing.expectEqualStrings("LocalNat", pool.get(store.defs.items[nat_defs[0]].name));
+    const svg_mod = store.modules.items[loaded.modules.items[1]];
+    const svg_defs = ast.AstStore.get_slice(ast.DefId, &store.def_ids, svg_mod.defs);
+    try std.testing.expectEqual(@as(usize, 1), svg_defs.len);
+    try std.testing.expectEqualStrings("LocalSvg", pool.get(store.defs.items[svg_defs[0]].name));
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.builtins.items.len);
+    try std.testing.expectEqualStrings("Sequences", pool.get(loaded.builtins.items[0]));
 }

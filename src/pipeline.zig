@@ -262,16 +262,16 @@ fn file_outcome(
     assert(spec_path.len > 0);
     assert(opts.workers >= 1);
     const m = try Model.create(gpa);
-    defer m.destroy(gpa);
+    defer if (!opts.skip_teardown) m.destroy(gpa);
     if (try load_file(gpa, io, m, spec_path)) |r| return .{ .result = r };
     const derived = try default_cfg_path(gpa, spec_path);
-    defer gpa.free(derived);
+    defer if (!opts.skip_teardown) gpa.free(derived);
     const cfg_path = cfg_path_opt orelse derived;
     const limit: std.Io.Limit = .limited(cfg_size_max);
     const text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, limit) catch |err| {
         return .{ .result = try cfg_read_failure(gpa, cfg_path, err) };
     };
-    defer gpa.free(text);
+    defer if (!opts.skip_teardown) gpa.free(text);
     if (try parse_cfg(gpa, m, text)) |r| return .{ .result = r };
     return run_model(gpa, io, m, opts);
 }
@@ -557,6 +557,7 @@ fn run_with_auto_symmetry(
         opts,
     );
     var run_opts = opts;
+    if (setup.active) run_opts.skip_teardown = false;
     if (setup.skip_bitpack() and run_opts.tier_mode == .auto) {
         run_opts.tier_mode = .force_general;
     }
@@ -626,7 +627,7 @@ fn run_simulate(
     };
     var low: Lowered = undefined;
     var has_low = false;
-    defer if (has_low) low.deinit(gpa);
+    defer if (has_low and !opts.skip_teardown) low.deinit(gpa);
     var sim_ctx: SimLiveCtx = undefined;
     if (m.env.live_props.items.len > 0) {
         var pre: types.CheckResult = .{ .status = .ok };
@@ -802,7 +803,7 @@ const Run = struct {
         assert(run.opts.workers >= 1);
         var low: Lowered = undefined;
         var has_low = false;
-        defer if (has_low) low.deinit(run.gpa);
+        defer if (has_low and !run.opts.skip_teardown) low.deinit(run.gpa);
         if (run.env.live_props.items.len > 0) {
             var pre: types.CheckResult = .{ .status = .ok };
             if (!try low.init_in_place(run, &pre, true)) return pre;
@@ -819,11 +820,11 @@ const Run = struct {
             }
         }
         var graph = types.CsrGraph.init_empty();
-        defer graph.deinit(run.gpa);
+        defer if (!run.opts.skip_teardown) graph.deinit(run.gpa);
         var rows: std.ArrayList(ValueId) = .empty;
-        defer rows.deinit(run.gpa);
+        defer if (!run.opts.skip_teardown) rows.deinit(run.gpa);
         var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = &low };
-        defer hooks_ctx.deinit();
+        defer if (!run.opts.skip_teardown) hooks_ctx.deinit();
         const hooks: ?general_bfs.TemporalHooks = if (has_low) hooks_ctx.hooks() else null;
         var r = try run.general_search_ext(&graph, &rows, hooks);
         errdefer r.deinit(run.gpa);
@@ -962,10 +963,12 @@ const Run = struct {
         defer rows.deinit(run.gpa);
         var gen_run = run;
         gen_run.opts.por = false;
+        gen_run.opts.skip_teardown = false;
         var r = try gen_run.general_search(&graph, &rows);
         errdefer r.deinit(run.gpa);
         var packed_run = run;
         packed_run.opts.record_graph = false;
+        packed_run.opts.skip_teardown = false;
         if (try BitpackTier.run(packed_run)) |p| {
             var packed_result = p;
             defer packed_result.deinit(run.gpa);
@@ -1008,7 +1011,8 @@ const BitpackTier = if (has_bitpack) struct {
             r.opts.checkpoint_mins > 0 or r.opts.checkpoint_levels > 0) return null;
         var low: Lowered = undefined;
         var has_low = false;
-        defer if (has_low) low.deinit(r.gpa);
+        var accepted_final = false;
+        defer if (has_low and (!r.opts.skip_teardown or !accepted_final)) low.deinit(r.gpa);
         if (r.env.live_props.items.len > 0) {
             var pre: types.CheckResult = .{ .status = .ok };
             if (!try low.init_in_place(r, &pre, true)) return pre;
@@ -1036,9 +1040,10 @@ const BitpackTier = if (has_bitpack) struct {
             });
         };
         if (!accepted) return null;
+        accepted_final = true;
         assert(result.used_bitpack);
         if (want == null) return result;
-        defer packed_graph.deinit(r.gpa);
+        defer if (!r.opts.skip_teardown) packed_graph.deinit(r.gpa);
         errdefer result.deinit(r.gpa);
         if (result.status == .ok and has_low) try packed_live(r, &packed_graph, &low, &result);
         return result;
@@ -1054,9 +1059,9 @@ const BitpackTier = if (has_bitpack) struct {
         assert(pg.graph.state_count == result.distinct);
         if (low.safety_mon != null) {
             var rows: std.ArrayList(ValueId) = .empty;
-            defer rows.deinit(r.gpa);
+            defer if (!r.opts.skip_teardown) rows.deinit(r.gpa);
             const all = try r.gpa.alloc(u32, pg.graph.state_count);
-            defer r.gpa.free(all);
+            defer if (!r.opts.skip_teardown) r.gpa.free(all);
             for (all, 0..) |*s, k| s.* = @intCast(k);
             if (!try decode_rows(r, pg, all, &rows, result)) return;
             try check_safety_graph(r, low, &pg.graph, rows.items, result);
@@ -1068,9 +1073,9 @@ const BitpackTier = if (has_bitpack) struct {
             if (try PackedLive.check(r, pg, low, result)) return;
         }
         var rows: std.ArrayList(ValueId) = .empty;
-        defer rows.deinit(r.gpa);
+        defer if (!r.opts.skip_teardown) rows.deinit(r.gpa);
         const all = try r.gpa.alloc(u32, pg.graph.state_count);
-        defer r.gpa.free(all);
+        defer if (!r.opts.skip_teardown) r.gpa.free(all);
         for (all, 0..) |*s, k| s.* = @intCast(k);
         if (!try decode_rows(r, pg, all, &rows, result)) return;
         try check_rows(r, low, &pg.graph, rows.items, result);
@@ -1142,14 +1147,15 @@ const BitpackTier = if (has_bitpack) struct {
             assert(pg.graph.state_count == result.distinct);
             const gpa = r.gpa;
             var compiled: std.ArrayList(Compiled) = .empty;
-            defer {
+            var handled = false;
+            defer if (!handled or !r.opts.skip_teardown) {
                 for (compiled.items) |*c| switch (c.*) {
                     .state => |*a| a.deinit(gpa),
                     .action, .enabled => |*a| a.deinit(gpa),
                     .unchanged => {},
                 };
                 compiled.deinit(gpa);
-            }
+            };
             // Atoms bound by a quantifier, LET, operator arguments or an instance are evaluated
             // with the evaluator (`check_rows`): the packed compiler only knows the root module.
             const root = r.env.root_env();
@@ -1168,14 +1174,19 @@ const BitpackTier = if (has_bitpack) struct {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (bailed) return false;
                 try live_failure(gpa, err, "", result);
+                handled = true;
                 return true;
             };
             switch (verdict) {
-                .satisfied => return true,
+                .satisfied => {
+                    handled = true;
+                    return true;
+                },
                 .violated => |cx_in| {
                     var cx = cx_in;
-                    defer cx.deinit(gpa);
+                    defer if (!r.opts.skip_teardown) cx.deinit(gpa);
                     try report_packed(r, pg, low, &cx, result);
+                    handled = true;
                     return true;
                 },
             }
@@ -2820,9 +2831,9 @@ fn check_safety_graph(
     mon.reset();
     const n = run.env.var_count();
     var err_text: std.ArrayList(u8) = .empty;
-    defer err_text.deinit(run.gpa);
+    defer if (!run.opts.skip_teardown) err_text.deinit(run.gpa);
     var vm: general_ir.VmExec = .{};
-    defer vm.deinit(run.gpa);
+    defer if (!run.opts.skip_teardown) vm.deinit(run.gpa);
     const actx: SafetyAtomCtx = .{
         .env = run.env,
         .atoms = low.lw.atoms.items,
@@ -2919,15 +2930,15 @@ fn check_rows(
     assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     const gpa = run.gpa;
     var err_text: std.ArrayList(u8) = .empty;
-    defer err_text.deinit(gpa);
+    defer if (!run.opts.skip_teardown) err_text.deinit(gpa);
     var steps: ViewSteps = undefined;
     const has_view = run.env.view != null;
     if (has_view) try steps.init(gpa, run.env, graph, rows);
-    defer if (has_view) steps.deinit();
+    defer if (has_view and !run.opts.skip_teardown) steps.deinit();
     var max_lvl: u32 = 0;
     for (graph.level) |lv| max_lvl = @max(max_lvl, lv);
     var vm: general_ir.VmExec = .{};
-    defer vm.deinit(gpa);
+    defer if (!run.opts.skip_teardown) vm.deinit(gpa);
     const ctx: LiveCtx = .{
         .gpa = gpa,
         .env = run.env,
