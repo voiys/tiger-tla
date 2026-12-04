@@ -25,6 +25,9 @@ pub const max_shape_depth: u8 = 3;
 pub const max_dom_len: u16 = 64;
 pub const max_rec_fields: u16 = 32;
 pub const max_vars: u16 = 64;
+pub const max_bitset_elems: u16 = 512;
+pub const max_bitset_words: u16 = max_bitset_elems / 16;
+pub const max_bitset_univs: u8 = 8;
 
 pub const PackError = error{
     OutOfMemory,
@@ -45,6 +48,143 @@ pub const ShapeKind = enum(u8) {
     fixed_tuple,
     fixed_record,
     fixed_fcn,
+    bitset_set,
+};
+
+/// Immutable universe table for a `.bitset_set` variable (`v \in SUBSET U`, `1 <= |U| <= 512`).
+pub const BitsetUniv = struct {
+    univ_set: ValueId = none,
+    elems: []ValueId = &.{},
+    elem_fps: []Fp128 = &.{},
+    fp_buckets: []u16 = &.{},
+    fp_mask: usize = 0,
+    perm_to_bit: []u16 = &.{},
+
+    pub const empty: BitsetUniv = .{};
+    pub const bit_none: u16 = 0xFFFF;
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        univ_set: ValueId,
+    ) value.Error!BitsetUniv {
+        assert(univ_set != none and !ValuePool.is_scratch(univ_set));
+        assert(pool.is_sorted_set(univ_set));
+        const ks = pool.set_kids_slice(univ_set);
+        assert(ks.len >= 1 and ks.len <= max_bitset_elems);
+        const elems = try gpa.dupe(ValueId, ks);
+        errdefer gpa.free(elems);
+        const fps = try gpa.alloc(Fp128, elems.len);
+        errdefer gpa.free(fps);
+        var max_perm: u32 = 0;
+        for (elems, 0..) |eid, idx| {
+            assert(!ValuePool.is_scratch(eid));
+            fps[idx] = try pool.value_fp(eid);
+            if (eid > max_perm) max_perm = eid;
+        }
+        const cap_raw: usize = @max(elems.len * 4, 16);
+        const cap = std.math.ceilPowerOfTwo(usize, cap_raw) catch return error.OutOfMemory;
+        const buckets = try gpa.alloc(u16, cap);
+        errdefer gpa.free(buckets);
+        @memset(buckets, bit_none);
+        const mask = cap - 1;
+        for (fps, 0..) |fp, idx| {
+            var pos: usize = @intCast(fp.lo & mask);
+            while (buckets[pos] != bit_none) : (pos = (pos + 1) & mask) {}
+            buckets[pos] = @intCast(idx);
+        }
+        var p2b: []u16 = &.{};
+        if (max_perm < 65536) {
+            p2b = try gpa.alloc(u16, @as(usize, max_perm) + 1);
+            @memset(p2b, bit_none);
+            for (elems, 0..) |eid, idx| p2b[eid] = @intCast(idx);
+        }
+        return .{
+            .univ_set = univ_set,
+            .elems = elems,
+            .elem_fps = fps,
+            .fp_buckets = buckets,
+            .fp_mask = mask,
+            .perm_to_bit = p2b,
+        };
+    }
+
+    pub fn deinit(self: *BitsetUniv, gpa: std.mem.Allocator) void {
+        assert(self.elems.len == self.elem_fps.len);
+        assert(self.fp_buckets.len == 0 or std.math.isPowerOfTwo(self.fp_buckets.len));
+        if (self.elems.len > 0) gpa.free(self.elems);
+        if (self.elem_fps.len > 0) gpa.free(self.elem_fps);
+        if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
+        if (self.perm_to_bit.len > 0) gpa.free(self.perm_to_bit);
+        self.* = .empty;
+    }
+
+    /// Maps `vid` to its bit index `0..elems.len-1`, or `null` if `vid` is not in the universe.
+    pub fn lookup(self: *const BitsetUniv, pool: *ValuePool, vid: ValueId) value.Error!?u16 {
+        assert(vid != none);
+        assert(self.fp_buckets.len > 0);
+        if (!ValuePool.is_scratch(vid) and vid < self.perm_to_bit.len) {
+            const b = self.perm_to_bit[vid];
+            if (b != bit_none) return b;
+        }
+        const vfp = pool.value_fp(vid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                pool.err_msg.clearRetainingCapacity();
+                return null;
+            },
+        };
+        var pos: usize = @intCast(vfp.lo & self.fp_mask);
+        while (true) : (pos = (pos + 1) & self.fp_mask) {
+            const b = self.fp_buckets[pos];
+            if (b == bit_none) return null;
+            if (!self.elem_fps[b].eql(vfp)) continue;
+            if (try pool.value_eq(vid, self.elems[b])) return b;
+        }
+    }
+
+    pub inline fn test_bit(slots: []const LeafId, bit: u16) bool {
+        const wi: usize = bit >> 4;
+        assert(wi < slots.len);
+        assert(bit < max_bitset_elems);
+        return (slots[wi] & (@as(LeafId, 1) << @intCast(bit & 15))) != 0;
+    }
+
+    pub inline fn next_set_bit(slots: []const LeafId, start_bit: u16) ?u16 {
+        assert(slots.len <= max_bitset_words);
+        const total: u16 = @intCast(slots.len * 16);
+        assert(start_bit <= total);
+        if (start_bit >= total) return null;
+        var wi: usize = start_bit >> 4;
+        var word: u16 = slots[wi] >> @intCast(start_bit & 15);
+        if (word != 0) return start_bit + @as(u16, @ctz(word));
+        wi += 1;
+        while (wi < slots.len) : (wi += 1) {
+            word = slots[wi];
+            if (word != 0) return @as(u16, @intCast(wi * 16)) + @as(u16, @ctz(word));
+        }
+        return null;
+    }
+
+    pub inline fn next_set_bit_masked(
+        slots: []const LeafId,
+        mask: []const LeafId,
+        start_bit: u16,
+    ) ?u16 {
+        assert(slots.len == mask.len and slots.len <= max_bitset_words);
+        const total: u16 = @intCast(slots.len * 16);
+        assert(start_bit <= total);
+        if (start_bit >= total) return null;
+        var wi: usize = start_bit >> 4;
+        var word: u16 = (slots[wi] & mask[wi]) >> @intCast(start_bit & 15);
+        if (word != 0) return start_bit + @as(u16, @ctz(word));
+        wi += 1;
+        while (wi < slots.len) : (wi += 1) {
+            word = slots[wi] & mask[wi];
+            if (word != 0) return @as(u16, @intCast(wi * 16)) + @as(u16, @ctz(word));
+        }
+        return null;
+    }
 };
 
 pub const ShapeNode = struct {
@@ -77,10 +217,13 @@ pub const PackedSchema = struct {
     var_slot_start: [max_vars]u16 = .{0} ** max_vars,
     var_slot_count: [max_vars]u16 = .{0} ** max_vars,
     slot_var_idx: [max_flat_slots]u8 = .{0} ** max_flat_slots,
+    slot_is_raw: [max_flat_slots]bool = .{false} ** max_flat_slots,
+    has_raw_slots: bool = false,
     nodes: []ShapeNode = &.{},
     dom_keys: []ValueId = &.{},
     dom_fps: []Fp128 = &.{},
     field_names: []StrId = &.{},
+    bitset_univs: []BitsetUniv = &.{},
 
     pub const empty: PackedSchema = .{};
 
@@ -91,7 +234,17 @@ pub const PackedSchema = struct {
         if (self.dom_keys.len > 0) gpa.free(self.dom_keys);
         if (self.dom_fps.len > 0) gpa.free(self.dom_fps);
         if (self.field_names.len > 0) gpa.free(self.field_names);
+        for (self.bitset_univs) |*bu| bu.deinit(gpa);
+        if (self.bitset_univs.len > 0) gpa.free(self.bitset_univs);
         self.* = .empty;
+    }
+
+    pub inline fn bitset_univ_of_var(self: *const PackedSchema, vi: u16) ?*const BitsetUniv {
+        assert(self.active);
+        assert(vi < self.n_vars);
+        const nd = self.nodes[self.var_roots[vi]];
+        if (nd.kind != .bitset_set) return null;
+        return &self.bitset_univs[nd.key_start];
     }
 
     pub inline fn child_at(self: *const PackedSchema, node_idx: u16, dom_idx: u16) ChildStep {
@@ -154,13 +307,13 @@ pub const PackedSchema = struct {
         var ni = self.var_roots[var_idx];
         var slot = self.var_slot_start[var_idx];
         if (key1 != none) {
-            if (self.nodes[ni].kind == .leaf) return null;
+            if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
             const d1 = self.lookup_key(ni, pool, key1) orelse return null;
             const st1 = self.child_at(ni, d1);
             ni = st1.child_node;
             slot += st1.rel_slot;
             if (key2 != none) {
-                if (self.nodes[ni].kind == .leaf) return null;
+                if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
                 const d2 = self.lookup_key(ni, pool, key2) orelse return null;
                 const st2 = self.child_at(ni, d2);
                 ni = st2.child_node;
@@ -183,12 +336,43 @@ pub const PackedSchema = struct {
         var ni = self.var_roots[var_idx];
         var slot = self.var_slot_start[var_idx];
         if (key1 != none) {
-            if (self.nodes[ni].kind == .leaf) return null;
+            if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
             const d1 = self.lookup_key(ni, pool, key1) orelse return null;
             const st1 = self.child_at(ni, d1);
             ni = st1.child_node;
             slot += st1.rel_slot;
         }
+        if (self.nodes[ni].kind != .fixed_record) return null;
+        const df = self.lookup_field(ni, field) orelse return null;
+        const stf = self.child_at(ni, df);
+        ni = stf.child_node;
+        slot += stf.rel_slot;
+        return if (self.nodes[ni].kind == .leaf) slot else null;
+    }
+
+    /// Resolves `(var_idx, key1, key2, field_str)` to a flat leaf slot, or `null` if non-leaf/OOB.
+    pub fn resolve_idx2_field_leaf_slot(
+        self: *const PackedSchema,
+        pool: *const ValuePool,
+        var_idx: u16,
+        key1: ValueId,
+        key2: ValueId,
+        field: intern.StrId,
+    ) ?u16 {
+        assert(self.active);
+        assert(var_idx < self.n_vars);
+        var ni = self.var_roots[var_idx];
+        var slot = self.var_slot_start[var_idx];
+        if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
+        const d1 = self.lookup_key(ni, pool, key1) orelse return null;
+        const st1 = self.child_at(ni, d1);
+        ni = st1.child_node;
+        slot += st1.rel_slot;
+        if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
+        const d2 = self.lookup_key(ni, pool, key2) orelse return null;
+        const st2 = self.child_at(ni, d2);
+        ni = st2.child_node;
+        slot += st2.rel_slot;
         if (self.nodes[ni].kind != .fixed_record) return null;
         const df = self.lookup_field(ni, field) orelse return null;
         const stf = self.child_at(ni, df);
@@ -215,7 +399,7 @@ pub const PackedSchema = struct {
                 .perm_keys => self.dom_keys[nd.key_start + elem_idx],
                 else => unreachable,
             },
-            .leaf => unreachable,
+            .leaf, .bitset_set => unreachable,
         };
     }
 
@@ -266,6 +450,18 @@ pub const PackedSchema = struct {
     ) value.Error!PackedSchema {
         assert(pool.empty_set != none);
         assert(n_vars == 0 or init_rows.len % n_vars == 0);
+        return infer_from_inits_with_univs(gpa, pool, init_rows, n_vars, &.{});
+    }
+
+    pub fn infer_from_inits_with_univs(
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        init_rows: []const ValueId,
+        n_vars: u32,
+        subset_univs: []const ValueId,
+    ) value.Error!PackedSchema {
+        assert(pool.empty_set != none);
+        assert(n_vars == 0 or init_rows.len % n_vars == 0);
         if (n_vars == 0 or n_vars > max_vars or init_rows.len == 0) return .empty;
         const n_inits = init_rows.len / n_vars;
         var b: SchemaBuilder = .{ .gpa = gpa, .pool = pool };
@@ -274,7 +470,17 @@ pub const PackedSchema = struct {
         var has_compound = false;
         var v: u16 = 0;
         while (v < schema.n_vars) : (v += 1) {
-            const root_idx = try b.infer_and_verify_var(
+            const univ = if (v < subset_univs.len) subset_univs[v] else none;
+            const rem_vars = schema.n_vars - 1 - v;
+            const root_idx = (try b.try_infer_bitset_var(
+                init_rows,
+                n_inits,
+                n_vars,
+                v,
+                schema.total_slots,
+                max_flat_slots - rem_vars,
+                univ,
+            )) orelse try b.infer_and_verify_var(
                 init_rows,
                 n_inits,
                 n_vars,
@@ -283,6 +489,10 @@ pub const PackedSchema = struct {
             );
             const nd = b.nodes.items[root_idx];
             if (nd.kind != .leaf) has_compound = true;
+            if (nd.kind == .bitset_set) {
+                @memset(schema.slot_is_raw[schema.total_slots..][0..nd.slot_count], true);
+                schema.has_raw_slots = true;
+            }
             schema.var_roots[v] = root_idx;
             schema.var_slot_start[v] = schema.total_slots;
             schema.var_slot_count[v] = nd.slot_count;
@@ -290,6 +500,16 @@ pub const PackedSchema = struct {
             schema.total_slots += nd.slot_count;
         }
         if (!has_compound and schema.total_slots > 32) return .empty;
+        return finish_schema(gpa, &b, &schema);
+    }
+
+    fn finish_schema(
+        gpa: std.mem.Allocator,
+        b: *SchemaBuilder,
+        schema: *PackedSchema,
+    ) error{OutOfMemory}!PackedSchema {
+        assert(schema.n_vars > 0 and schema.total_slots <= max_flat_slots);
+        assert(b.nodes.items.len > 0);
         schema.nodes = try b.nodes.toOwnedSlice(gpa);
         errdefer gpa.free(schema.nodes);
         schema.dom_keys = try b.dom_keys.toOwnedSlice(gpa);
@@ -297,8 +517,10 @@ pub const PackedSchema = struct {
         schema.dom_fps = try b.dom_fps.toOwnedSlice(gpa);
         errdefer gpa.free(schema.dom_fps);
         schema.field_names = try b.field_names.toOwnedSlice(gpa);
+        errdefer gpa.free(schema.field_names);
+        schema.bitset_univs = try b.bitset_univs.toOwnedSlice(gpa);
         schema.active = true;
-        return schema;
+        return schema.*;
     }
 };
 
@@ -309,6 +531,7 @@ const SchemaBuilder = struct {
     dom_keys: std.ArrayList(ValueId) = .empty,
     dom_fps: std.ArrayList(Fp128) = .empty,
     field_names: std.ArrayList(StrId) = .empty,
+    bitset_univs: std.ArrayList(BitsetUniv) = .empty,
 
     fn deinit(self: *SchemaBuilder) void {
         assert(self.nodes.items.len <= max_shape_nodes);
@@ -317,6 +540,56 @@ const SchemaBuilder = struct {
         self.dom_keys.deinit(self.gpa);
         self.dom_fps.deinit(self.gpa);
         self.field_names.deinit(self.gpa);
+        for (self.bitset_univs.items) |*bu| bu.deinit(self.gpa);
+        self.bitset_univs.deinit(self.gpa);
+    }
+
+    fn try_infer_bitset_var(
+        self: *SchemaBuilder,
+        init_rows: []const ValueId,
+        n_inits: usize,
+        n_vars: u32,
+        v: u16,
+        slot_start: u16,
+        slot_cap: u16,
+        univ_set: ValueId,
+    ) value.Error!?u16 {
+        assert(n_inits > 0 and v < n_vars);
+        assert(slot_start < slot_cap);
+        if (univ_set == none or ValuePool.is_scratch(univ_set)) return null;
+        if (self.bitset_univs.items.len >= max_bitset_univs) return null;
+        if (self.nodes.items.len + 1 >= max_shape_nodes) return null;
+        if (!self.pool.is_sorted_set(univ_set)) return null;
+        const n_elems = self.pool.get(univ_set).n;
+        if (n_elems == 0 or n_elems > max_bitset_elems) return null;
+        const n_words: u16 = @intCast((n_elems + 15) / 16);
+        if (slot_start + n_words > slot_cap) return null;
+        var bu = try BitsetUniv.init(self.gpa, self.pool, univ_set);
+        errdefer bu.deinit(self.gpa);
+        var tmp_words: [max_bitset_words]LeafId = undefined;
+        var k: usize = 0;
+        while (k < n_inits) : (k += 1) {
+            const iv = init_rows[k * n_vars + v];
+            pack_bitset_words(&bu, self.pool, iv, tmp_words[0..n_words]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ShapeMismatch, error.LeafTableFull, error.EvalFailed => {
+                    bu.deinit(self.gpa);
+                    return null;
+                },
+            };
+        }
+        const ui: u16 = @intCast(self.bitset_univs.items.len);
+        try self.bitset_univs.append(self.gpa, bu);
+        const ni: u16 = @intCast(self.nodes.items.len);
+        try self.nodes.append(self.gpa, .{
+            .kind = .bitset_set,
+            .uniform = false,
+            .len = @intCast(n_elems),
+            .slot_offset = slot_start,
+            .slot_count = n_words,
+            .key_start = ui,
+        });
+        return ni;
     }
 
     fn rollback(self: *SchemaBuilder, nn: usize, nk: usize, nf: usize, ns: usize) void {
@@ -755,7 +1028,7 @@ fn header_matches_slices(
             }
             return true;
         },
-        .leaf => unreachable,
+        .leaf, .bitset_set => unreachable,
     }
 }
 
@@ -1151,6 +1424,12 @@ pub fn pack_node_master(
             sp -= 1;
             continue;
         }
+        if (nd.kind == .bitset_set) {
+            const bu = &schema.bitset_univs[nd.key_start];
+            try pack_bitset_words(bu, pool, fr.val, out_slots[fr.base..][0..nd.slot_count]);
+            sp -= 1;
+            continue;
+        }
         if (fr.k == 0) {
             if (!header_matches_slices(pool, nd, fr.val, schema.dom_keys, schema.field_names)) {
                 return error.ShapeMismatch;
@@ -1208,6 +1487,12 @@ pub fn pack_node(
             sp -= 1;
             continue;
         }
+        if (nd.kind == .bitset_set) {
+            const bu = &schema.bitset_univs[nd.key_start];
+            try pack_bitset_words(bu, pool, fr.val, out_slots[fr.base..][0..nd.slot_count]);
+            sp -= 1;
+            continue;
+        }
         if (fr.k == 0) {
             if (!header_matches_slices(pool, nd, fr.val, schema.dom_keys, schema.field_names)) {
                 return error.ShapeMismatch;
@@ -1238,6 +1523,13 @@ pub fn materialize_node(
     assert(slots.len >= schema.nodes[root_node].slot_count);
     const root_nd = schema.nodes[root_node];
     if (root_nd.kind == .leaf) return WorkerLeafBuf.val_of(leaves, wbuf, slots[0]);
+    if (root_nd.kind == .bitset_set) {
+        return materialize_bitset_words(
+            &schema.bitset_univs[root_nd.key_start],
+            pool,
+            slots[0..root_nd.slot_count],
+        );
+    }
     var frames: [max_shape_depth + 2]struct {
         ni: u16,
         base: u16,
@@ -1306,8 +1598,79 @@ fn build_materialized(
             schema.dom_keys[nd.key_start..][0..nd.len],
             kids,
         ),
-        .leaf => unreachable,
+        .leaf, .bitset_set => unreachable,
     };
+}
+
+pub fn pack_bitset_words(
+    univ: *const BitsetUniv,
+    pool: *ValuePool,
+    val: ValueId,
+    out_words: []LeafId,
+) PackError!void {
+    assert(val != none);
+    assert(out_words.len == (univ.elems.len + 15) / 16);
+    if (!pool.is_set(val) or !pool.enumerable(val)) return error.ShapeMismatch;
+    @memset(out_words, 0);
+    if (val == pool.empty_set) return;
+    const src = if (pool.is_sorted_set(val) or pool.is_raw_set(val))
+        val
+    else
+        pool.elems(val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return error.EvalFailed,
+        };
+    const ks = pool.set_kids_slice(src);
+    for (ks) |elem| {
+        const bit = (try univ.lookup(pool, elem)) orelse return error.ShapeMismatch;
+        out_words[bit >> 4] |= (@as(LeafId, 1) << @intCast(bit & 15));
+    }
+}
+
+pub fn materialize_bitset_words(
+    univ: *const BitsetUniv,
+    pool: *ValuePool,
+    words: []const LeafId,
+) value.Error!ValueId {
+    assert(words.len == (univ.elems.len + 15) / 16);
+    assert(univ.elems.len <= max_bitset_elems);
+    var items: [max_bitset_elems]ValueId = undefined;
+    var n: usize = 0;
+    for (words, 0..) |w0, wi| {
+        var w = w0;
+        const base: usize = wi * 16;
+        while (w != 0) {
+            const bit: usize = base + @as(usize, @ctz(w));
+            assert(bit < univ.elems.len);
+            items[n] = univ.elems[bit];
+            n += 1;
+            w &= w - 1;
+        }
+    }
+    if (n == 0) return pool.empty_set;
+    return pool.mk_set_filtered(items[0..n]);
+}
+
+pub fn fp_bitset_words(univ: *const BitsetUniv, words: []const LeafId) Fp128 {
+    assert(words.len == (univ.elems.len + 15) / 16);
+    assert(univ.elems.len == univ.elem_fps.len);
+    var cnt: u32 = 0;
+    for (words) |w| cnt += @popCount(w);
+    const tag_word: u64 = 7;
+    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, cnt) << 4));
+    var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, cnt) << 5));
+    for (words, 0..) |w0, wi| {
+        var w = w0;
+        const base: usize = wi * 16;
+        while (w != 0) {
+            const bit: usize = base + @as(usize, @ctz(w));
+            const ef = univ.elem_fps[bit];
+            lo = ValuePool.mix_add(lo, ef.lo);
+            hi = ValuePool.mix_add2(hi, ef.hi);
+            w &= w - 1;
+        }
+    }
+    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
 }
 
 // ==================================================================== exact fingerprinting
@@ -1326,6 +1689,10 @@ pub fn fingerprint_var(
     const root_ni = schema.var_roots[var_idx];
     const start = schema.var_slot_start[var_idx];
     const nd = schema.nodes[root_ni];
+    if (nd.kind == .bitset_set) {
+        const bu = &schema.bitset_univs[nd.key_start];
+        return fp_bitset_words(bu, row_slots[start..][0..nd.slot_count]);
+    }
     if (wbuf == null) {
         const gfps = leaves.val_fps.items;
         if (nd.kind == .leaf) return gfps[row_slots[start]];
@@ -1502,6 +1869,15 @@ pub inline fn slot_term_hi(slot: usize, fp_hi: u64) u64 {
     return x ^ (x >> 31);
 }
 
+inline fn raw_word_fp(w: LeafId) Fp128 {
+    const x: u64 = @as(u64, w) +% 1;
+    assert(x >= 1 and x <= 65536);
+    const lo = (x *% 0x9E37_79B9_7F4A_7C15) | 1;
+    const hi = (x *% 0xBF58_476D_1CE4_E5B9) | 1;
+    assert(lo != 0 and hi != 0);
+    return .{ .lo = lo, .hi = hi };
+}
+
 /// Full slot-level XOR accumulator for an initial packed state (all global leaves).
 pub fn slot_fp_full(
     schema: *const PackedSchema,
@@ -1513,10 +1889,18 @@ pub fn slot_fp_full(
     const gfps = leaves.val_fps.items;
     var lo: u64 = 0;
     var hi: u64 = 0;
-    for (slots, 0..) |lid, s| {
-        const vf = gfps[lid];
-        lo ^= slot_term_lo(s, vf.lo);
-        hi ^= slot_term_hi(s, vf.hi);
+    if (!schema.has_raw_slots) {
+        for (slots, 0..) |lid, s| {
+            const vf = gfps[lid];
+            lo ^= slot_term_lo(s, vf.lo);
+            hi ^= slot_term_hi(s, vf.hi);
+        }
+    } else {
+        for (slots, 0..) |lid, s| {
+            const vf = if (schema.slot_is_raw[s]) raw_word_fp(lid) else gfps[lid];
+            lo ^= slot_term_lo(s, vf.lo);
+            hi ^= slot_term_hi(s, vf.hi);
+        }
     }
     return .{ .lo = lo, .hi = hi };
 }
@@ -1537,6 +1921,9 @@ pub inline fn slot_fp_delta(
 ) SlotStepFp {
     assert(schema.active);
     assert(cur_slots.len == schema.total_slots and nxt_slots.len == schema.total_slots);
+    if (schema.has_raw_slots) {
+        return slot_fp_delta_raw(schema, leaves, wbuf, cur_slots, nxt_slots, cur_acc);
+    }
     const gfps = leaves.val_fps.items;
     const sv = schema.slot_var_idx[0..schema.total_slots];
     var lo = cur_acc.lo;
@@ -1561,6 +1948,39 @@ pub inline fn slot_fp_delta(
             lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
             hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
         }
+    }
+    return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed };
+}
+
+noinline fn slot_fp_delta_raw(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    cur_slots: []const LeafId,
+    nxt_slots: []const LeafId,
+    cur_acc: Fp128,
+) SlotStepFp {
+    assert(schema.active and schema.has_raw_slots);
+    assert(cur_slots.len == schema.total_slots and nxt_slots.len == schema.total_slots);
+    const gfps = leaves.val_fps.items;
+    const sv = schema.slot_var_idx[0..schema.total_slots];
+    var lo = cur_acc.lo;
+    var hi = cur_acc.hi;
+    var changed: u64 = 0;
+    const has_local = if (wbuf) |wb| wb.vals.items.len > 0 else false;
+    for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
+        if (old_lid == new_lid) continue;
+        changed |= (@as(u64, 1) << @intCast(sv[s]));
+        const raw = schema.slot_is_raw[s];
+        const of = if (raw) raw_word_fp(old_lid) else gfps[old_lid];
+        const nf = if (raw)
+            raw_word_fp(new_lid)
+        else if (has_local)
+            WorkerLeafBuf.fp_of(leaves, wbuf, new_lid)
+        else
+            gfps[new_lid];
+        lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
+        hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
     }
     return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed };
 }
@@ -1626,7 +2046,7 @@ inline fn init_fp_frame(ni: u16, nd: ShapeNode, base: u16) FpFrame {
         .fixed_tuple => 5,
         .fixed_record => 6,
         .fixed_fcn => 8,
-        .leaf => unreachable,
+        .leaf, .bitset_set => unreachable,
     };
     return .{
         .ni = ni,
@@ -1968,4 +2388,58 @@ test "packed_row: LeafRangeCache.sync handles shorter EvalFailed err_msg without
     defer cache.deinit(gpa);
     try cache.sync(gpa, &pool, &leaves, &.{str_set});
     try testing.expectEqual(LeafRangeCache.fallback, cache.query(0, lid));
+}
+
+test "packed_row: bitset_set pack, materialize, fp, masked scan, and bit-15 delta" {
+    const gpa = testing.allocator;
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(gpa);
+    defer strs.deinit(gpa);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(gpa, &strs);
+    defer pool.deinit();
+
+    var elems: [20]ValueId = undefined;
+    for (0..20) |i| elems[i] = try pool.mk_int(@intCast(i));
+    const univ = try pool.promote(try pool.mk_set(&elems));
+    const s0 = try pool.promote(try pool.mk_set(&.{ elems[0], elems[15], elems[19] }));
+    const s1 = try pool.promote(try pool.mk_set(&.{ elems[0], elems[19] }));
+    const bad = try pool.promote(try pool.mk_set(&.{try pool.mk_int(99)}));
+    pool.reset_scratch();
+
+    const init_row = [_]ValueId{ s0, elems[0] };
+    const univs = [_]ValueId{ univ, none };
+    var schema = try PackedSchema.infer_from_inits_with_univs(gpa, &pool, &init_row, 2, &univs);
+    defer schema.deinit(gpa);
+    try testing.expect(schema.active and schema.has_raw_slots);
+    try testing.expectEqual(@as(u16, 2), schema.var_slot_count[0]);
+
+    var leaves: PackedLeafPool = .empty;
+    defer leaves.deinit(gpa);
+    var r0: [3]LeafId = undefined;
+    var r1: [3]LeafId = undefined;
+    try pack_node_master(&schema, &leaves, gpa, &pool, schema.var_roots[0], s0, r0[0..2]);
+    try pack_node_master(&schema, &leaves, gpa, &pool, schema.var_roots[1], elems[0], r0[2..3]);
+    try pack_node_master(&schema, &leaves, gpa, &pool, schema.var_roots[0], s1, r1[0..2]);
+    r1[2] = r0[2];
+    try testing.expect((r0[0] & 0x8000) != 0);
+    var r_bad: [2]LeafId = undefined;
+    try testing.expectError(
+        error.ShapeMismatch,
+        pack_node_master(&schema, &leaves, gpa, &pool, schema.var_roots[0], bad, &r_bad),
+    );
+
+    const fp0 = slot_fp_full(&schema, &leaves, &r0);
+    const fp1 = slot_fp_full(&schema, &leaves, &r1);
+    try testing.expect(fingerprint_var(&schema, &leaves, null, 0, &r0).eql(try pool.value_fp(s0)));
+    try testing.expect(fingerprint_var(&schema, &leaves, null, 0, &r1).eql(try pool.value_fp(s1)));
+    const delta = slot_fp_delta(&schema, &leaves, null, &r0, &r1, fp0);
+    try testing.expect(delta.acc.eql(fp1));
+    try testing.expectEqual(@as(u64, 1), delta.changed_mask);
+
+    const mat0 = try materialize_node(&schema, &leaves, null, &pool, schema.var_roots[0], r0[0..2]);
+    try testing.expect(try pool.value_eq(mat0, s0));
+    const mask = [_]LeafId{ 0x8000, 0x0000 };
+    try testing.expectEqual(@as(?u16, 15), BitsetUniv.next_set_bit_masked(r0[0..2], &mask, 0));
+    try testing.expectEqual(@as(?u16, null), BitsetUniv.next_set_bit_masked(r0[0..2], &mask, 16));
 }

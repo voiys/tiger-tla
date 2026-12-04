@@ -3654,7 +3654,7 @@ const GeneralWorker = struct {
         }
         try self.parents.append(self.gpa, .{
             .sid = sid,
-            .gen_count = @intCast(self.acts.items.len),
+            .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.env.cdot_extra_generated,
             .succ_start = succ_start,
             .succ_len = @as(u32, @intCast(self.succs.items.len)) - succ_start,
         });
@@ -4068,6 +4068,8 @@ const GeneralWorker = struct {
             .out_packed_rows = &self.packed_rows,
             .code = if (ck.packed_code.code.len > 0) ck.packed_code.code else null,
             .spans = if (ck.packed_code.spans.len > 0) ck.packed_code.spans else null,
+            .bitset_descs = ck.packed_code.bitset_descs,
+            .bitset_masks = ck.packed_code.bitset_masks,
         };
         const p_entries = ck.packed_code.action_entries;
         if (ck.packed_dispatch.use_masks) {
@@ -4239,7 +4241,7 @@ const GeneralWorker = struct {
         }
         try self.parents.append(self.gpa, .{
             .sid = sid,
-            .gen_count = @intCast(self.acts.items.len),
+            .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.env.cdot_extra_generated,
             .succ_start = succ_start,
             .succ_len = @as(u32, @intCast(self.packed_succs.items.len)) - succ_start,
         });
@@ -4328,26 +4330,19 @@ const GeneralWorker = struct {
                     break :blk false;
                 }
                 if (!cl.need_stage) break :blk true;
-                break :blk self.stage_packed_succ(t_slots, ai, ordinal, cl.slot, key.fp, key.acc);
+                break :blk self.stage_packed_succ(ck, t_slots, ai, ordinal, cl.slot, key);
             },
             .inserted => |slot| blk: {
                 if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, true)) {
                     break :blk false;
                 }
-                break :blk self.stage_packed_succ(t_slots, ai, ordinal, slot, key.fp, key.acc);
+                break :blk self.stage_packed_succ(ck, t_slots, ai, ordinal, slot, key);
             },
             .table_full => blk: {
                 if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, true)) {
                     break :blk false;
                 }
-                break :blk self.stage_packed_succ(
-                    t_slots,
-                    ai,
-                    ordinal,
-                    no_parent,
-                    key.fp,
-                    key.acc,
-                );
+                break :blk self.stage_packed_succ(ck, t_slots, ai, ordinal, no_parent, key);
             },
         };
     }
@@ -4403,20 +4398,21 @@ const GeneralWorker = struct {
 
     fn stage_packed_succ(
         self: *GeneralWorker,
+        ck: *const Checker,
         t_slots: []const packed_row.LeafId,
         ai: i32,
         ordinal: u32,
         fp_slot: u32,
-        fp: value.Fp128,
-        acc: value.Fp128,
+        key: PackedFpKey,
     ) BfsError!bool {
         assert(t_slots.len <= packed_row.max_flat_slots);
         assert(self.initialized);
         const row_start: u32 = @intCast(self.staged_packed.items.len);
         try self.staged_packed.appendSlice(self.gpa, t_slots);
+        const raw = &ck.packed_schema.slot_is_raw;
         var has_local = false;
-        for (t_slots) |lid| {
-            if ((lid & packed_row.local_leaf_bit) != 0) {
+        for (t_slots, 0..) |lid, si| {
+            if (!raw[si] and (lid & packed_row.local_leaf_bit) != 0) {
                 has_local = true;
                 break;
             }
@@ -4427,8 +4423,8 @@ const GeneralWorker = struct {
             .fp_slot = fp_slot,
             .row_start = row_start,
             .has_local_leaf = has_local,
-            .fp = fp,
-            .acc = acc,
+            .fp = key.fp,
+            .acc = key.acc,
         });
         return true;
     }
@@ -4876,7 +4872,7 @@ fn eval_clause_fcn_set_packed(
     if (cl.target_var >= schema.n_vars) return .fallback;
     const root_idx = schema.var_roots[cl.target_var];
     const nd = schema.nodes[root_idx];
-    if (nd.kind == .leaf) return .fallback;
+    if (nd.kind == .leaf or nd.kind == .bitset_set) return .fallback;
     if (cl.kind == .fcn_set1) {
         if (nd.slot_count != nd.len) return .fallback;
     } else {
@@ -5036,6 +5032,12 @@ fn eval_clauses_packed(
         if ((changed_mask & cl.read_cur_mask) == 0) continue;
         const special: IncCheckOutcome = switch (cl.kind) {
             .general => .fallback,
+            .subset_univ => blk: {
+                if (pctx.schema.bitset_univ_of_var(cl.target_var)) |univ| {
+                    if (univ.univ_set == cl.range_set) break :blk .hold;
+                }
+                break :blk .fallback;
+            },
             .fcn_set1, .fcn_set2 => try eval_clause_fcn_set_packed(
                 &env.pool,
                 pctx,
@@ -5288,7 +5290,7 @@ fn eval_clauses_unpacked(
     for (clauses) |cl| {
         if ((dirty & cl.read_cur_mask) == 0) continue;
         const special: IncCheckOutcome = switch (cl.kind) {
-            .general => .fallback,
+            .general, .subset_univ => .fallback,
             .fcn_set1 => try eval_clause_1d_unpacked(vm, env, s_row, t_row, cl),
             .fcn_set2 => try eval_clause_2d_unpacked(vm, env, s_row, t_row, cl),
             .forall_fcn1 => if ((dirty & cl.other_read_mask) == 0)
@@ -7873,11 +7875,12 @@ const Checker = struct {
         const front = &(self.frontier.?);
         const n_inits = self.count();
         if (self.n == 0 or self.n > packed_row.max_vars or n_inits == 0) return;
-        var schema = packed_row.PackedSchema.infer_from_inits(
+        var schema = packed_row.PackedSchema.infer_from_inits_with_univs(
             self.gpa,
             &self.env.pool,
             self.states.items[0 .. n_inits * self.n],
             self.n,
+            &self.env.compiled.var_subset_univ,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return,
@@ -7958,7 +7961,9 @@ const Checker = struct {
         assert(schema.active and n_inits > 0);
         const stride: usize = schema.total_slots;
         assert(init_packed.len == @as(usize, n_inits) * stride);
-        const cap: u64 = @max(@as(u64, n_inits) * 2, 1024);
+        const min_cap: u64 = @max(@as(u64, n_inits) * 2, 1024);
+        const cap: u64 = std.math.ceilPowerOfTwo(u64, min_cap) catch return error.OutOfMemory;
+        assert(std.math.isPowerOfTwo(cap) and cap >= min_cap);
         var fresh = try FpSet128.init_mode(self.gpa, cap, false);
         errdefer fresh.deinit(self.gpa);
         var i: u32 = 0;
@@ -8083,6 +8088,8 @@ const Checker = struct {
             .out_packed_rows = &self.packed_rows,
             .code = if (self.packed_code.code.len > 0) self.packed_code.code else null,
             .spans = if (self.packed_code.spans.len > 0) self.packed_code.spans else null,
+            .bitset_descs = self.packed_code.bitset_descs,
+            .bitset_masks = self.packed_code.bitset_masks,
         };
         const p_entries = self.packed_code.action_entries;
         if (self.packed_dispatch.use_masks) {
@@ -8218,6 +8225,7 @@ const Checker = struct {
         const front = &(self.frontier.?);
         const stride: usize = self.packed_schema.total_slots;
         const cur_acc = self.state_acc(sid);
+        self.generated += self.env.cdot_extra_generated;
         var fresh: u32 = 0;
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
@@ -8846,8 +8854,9 @@ const Checker = struct {
         if (!ps.has_local_leaf) {
             front.next_packed.appendSliceAssumeCapacity(src);
         } else {
-            for (src) |lid| {
-                const glid = if ((lid & packed_row.local_leaf_bit) != 0)
+            for (src, 0..) |lid, si| {
+                const glid = if (!self.packed_schema.slot_is_raw[si] and
+                    (lid & packed_row.local_leaf_bit) != 0)
                     w.leaf_buf.remap.items[lid & ~packed_row.local_leaf_bit]
                 else
                     lid;
@@ -10025,6 +10034,7 @@ const Checker = struct {
         self.expand_actions(cur) catch |err| {
             return try self.spec_eval_failure(err, "", sid, null, -1);
         };
+        self.generated += self.env.cdot_extra_generated;
         var fresh: u32 = 0;
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
@@ -12742,6 +12752,248 @@ test "waveE: FpSet128 atomic_insert_level, strip_uncommitted, and mid-commit gro
     try testing.expect(try fps.commit_or_put(gpa, fp_new, 5, &grew));
     try testing.expect(!try fps.commit_or_put(gpa, fp_new, 10, &grew));
     try testing.expectEqual(@as(u32, 21), fps.size);
+}
+
+test "waveG: rehash_inits_packed handles non-power-of-two n_inits > 512" {
+    const spec =
+        \\---- MODULE RehashNonPow2 ----
+        \\EXTENDS Integers
+        \\VARIABLES x, f
+        \\Init == x \in 1..600 /\ f = [i \in {1, 2} |-> 0]
+        \\Next == x < 600 /\ x' = x + 1 /\ f' = [f EXCEPT ![1] = (@ + 1) % 2]
+        \\Inv == x >= 1 /\ f[1] \in 0..1
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, spec, cfg);
+    var ref = try run_packed_check(&m, 1, true, false, false);
+    defer ref.deinit(testing.allocator);
+    var p1 = try run_packed_check(&m, 1, false, true, false);
+    defer p1.deinit(testing.allocator);
+    var p4 = try run_packed_check(&m, 4, false, true, false);
+    defer p4.deinit(testing.allocator);
+    try expect_results_exact(&ref, &p1);
+    try expect_results_exact(&ref, &p4);
+    try testing.expectEqual(@as(u64, 1199), p1.distinct);
+    try testing.expectEqual(types.CheckStatus.ok, p1.status);
+}
+
+test "waveG: bitset_set packed BFS parity (bit-15, masked loops, idx2_field, Maximum, fallback)" {
+    const spec =
+        \\---- MODULE BitsetParity ----
+        \\EXTENDS Integers
+        \\VARIABLES msgs, a
+        \\Univ == [type : {"a", "b"}, v : 0..9]
+        \\Maximum(S) ==
+        \\  LET Max[T \in SUBSET S] ==
+        \\    IF T = {} THEN -1
+        \\    ELSE LET n == CHOOSE x \in T : TRUE
+        \\             r == Max[T \ {n}]
+        \\         IN IF n >= r THEN n ELSE r
+        \\  IN Max[S]
+        \\Init == msgs = {[type |-> "a", v |-> 0]}
+        \\     /\ a = [i \in {1, 2} |-> [j \in {1, 2} |-> [bal |-> 0]]]
+        \\AddA == msgs' = msgs \union {[type |-> "a", v |-> 8]} /\ UNCHANGED a
+        \\Step ==
+        \\  /\ ~\E m \in msgs : m.type = "b" /\ m.v = 9
+        \\  /\ \E m \in msgs :
+        \\       /\ m.type = "a"
+        \\       /\ a[1][2].bal <= m.v
+        \\       /\ LET s == {k \in msgs : k.type = "a"}
+        \\              mx == Maximum({k.v : k \in s})
+        \\          IN /\ msgs' = msgs \union {[type |-> "b", v |-> mx]}
+        \\             /\ a' = [a EXCEPT ![1][2].bal = mx + 1]
+        \\Next == AddA \/ Step
+        \\Inv == msgs \subseteq Univ /\ a[1][2].bal \in 0..9
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, spec, cfg);
+    var ref = try run_packed_check(&m, 1, true, false, false);
+    defer ref.deinit(testing.allocator);
+    var p1 = try run_packed_check(&m, 1, false, true, false);
+    defer p1.deinit(testing.allocator);
+    var p4 = try run_packed_check(&m, 4, false, true, false);
+    defer p4.deinit(testing.allocator);
+    try expect_results_exact(&ref, &p1);
+    try expect_results_exact(&ref, &p4);
+    try testing.expectEqual(types.CheckStatus.ok, p1.status);
+    try testing.expect(p1.distinct >= 6);
+
+    const spec_bad =
+        \\---- MODULE BitsetBad ----
+        \\EXTENDS Integers
+        \\VARIABLES msgs
+        \\Univ == 0..17
+        \\Init == msgs = {0, 15}
+        \\Next == msgs' = msgs \union {99}
+        \\Inv == msgs \subseteq Univ
+        \\====
+    ;
+    var mb: Model = undefined;
+    _ = try mb.init();
+    defer mb.deinit();
+    try parse_test_model(&mb, spec_bad, cfg);
+    var b_ref = try run_packed_check(&mb, 1, true, false, false);
+    defer b_ref.deinit(testing.allocator);
+    var b_p1 = try run_packed_check(&mb, 1, false, false, false);
+    defer b_p1.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, b_ref.status);
+    try testing.expectEqual(types.CheckStatus.invariant, b_p1.status);
+}
+
+test "waveG: action composition (cdot), lazy filter_set, and UNION monotonic pruning" {
+    const spec_cdot =
+        \\---- MODULE CdotTest ----
+        \\EXTENDS Integers
+        \\VARIABLES x
+        \\Init == x = 0
+        \\Inc == x < 3 /\ x' = x + 1
+        \\Next == (Inc \cdot Inc) \/ (x = 2 /\ x' = 3)
+        \\Inv == x \in {0, 2, 3}
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m1: Model = undefined;
+    _ = try m1.init();
+    defer m1.deinit();
+    try parse_test_model(&m1, spec_cdot, cfg);
+    var r1 = try run_packed_check(&m1, 1, false, false, false);
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    try testing.expectEqual(@as(u64, 3), r1.distinct);
+
+    const spec_filter =
+        \\---- MODULE LazyFilterMemo ----
+        \\EXTENDS Integers, FiniteSets
+        \\VARIABLES x
+        \\F[p \in {1, 2}] == {k \in {p, p + 1} : k > 0}
+        \\Init == x \in F[1] /\ 2 \in F[1]
+        \\Next == x' \in F[2]
+        \\Inv == x \in 1..3
+        \\====
+    ;
+    var m2: Model = undefined;
+    _ = try m2.init();
+    defer m2.deinit();
+    try parse_test_model(&m2, spec_filter, cfg);
+    var r2 = try run_packed_check(&m2, 1, false, false, false);
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r2.status);
+    try testing.expectEqual(@as(u64, 3), r2.distinct);
+
+    const spec_union =
+        \\---- MODULE UnionPrune ----
+        \\EXTENDS Integers, Sequences
+        \\VARIABLES s
+        \\S == {ss \in UNION {[1..n -> 1..4] : n \in 0..5} :
+        \\        \A i, j \in 1..Len(ss) : (i < j) => (ss[i] =< ss[j])}
+        \\Init == s \in S
+        \\Next == UNCHANGED s
+        \\Inv == Len(s) <= 5
+        \\====
+    ;
+    var m3: Model = undefined;
+    _ = try m3.init();
+    defer m3.deinit();
+    try parse_test_model(&m3, spec_union, cfg);
+    var r3 = try run_packed_check(&m3, 1, false, false, false);
+    defer r3.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r3.status);
+    try testing.expectEqual(@as(u64, 126), r3.distinct);
+}
+
+test "waveG: repeated ENABLED releases driver goals and unenumerable set still fails" {
+    const spec_en =
+        \\---- MODULE RepeatedEnabled ----
+        \\EXTENDS Integers
+        \\VARIABLES x
+        \\Init == x \in 1..50
+        \\Step == x > 0 /\ x' = x - 1
+        \\Next == Step
+        \\Prop == <>[](~ENABLED Step)
+        \\====
+    ;
+    const cfg_en = "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+    var m1: Model = undefined;
+    _ = try m1.init();
+    defer m1.deinit();
+    try parse_test_model(&m1, spec_en, cfg_en);
+    var r1 = try run_packed_check(&m1, 1, false, false, false);
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    try testing.expectEqual(@as(u64, 51), r1.distinct);
+
+    const spec_unenum =
+        \\---- MODULE UnenumFilter ----
+        \\EXTENDS Integers
+        \\VARIABLES x
+        \\Bad == {n \in Nat : n < 2}
+        \\Init == x \in Bad
+        \\Next == UNCHANGED x
+        \\====
+    ;
+    const cfg_unenum = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var m2: Model = undefined;
+    _ = try m2.init();
+    defer m2.deinit();
+    try parse_test_model(&m2, spec_unenum, cfg_unenum);
+    var r2 = try run_packed_check(&m2, 1, false, false, false);
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r2.status);
+}
+
+test "waveG: FoldFunctionOnSet and FoldSet bare-operator lambda compile parallel-safe" {
+    const stub_fse =
+        \\---- MODULE FiniteSetsExt ----
+        \\FoldSet(op(_, _), base, S) == base
+        \\====
+    ;
+    const stub_fn =
+        \\---- MODULE Functions ----
+        \\FoldFunctionOnSet(op(_, _), base, f, S) == base
+        \\====
+    ;
+    const spec =
+        \\---- MODULE WaveGFold ----
+        \\EXTENDS Integers, FiniteSetsExt, Functions
+        \\VARIABLES f, x
+        \\Dom == 1..3
+        \\Init == f = [i \in Dom |-> 0] /\ x = 0
+        \\Next == \E i \in Dom :
+        \\  /\ f[i] < 2
+        \\  /\ f' = [f EXCEPT ![i] = @ + 1]
+        \\  /\ x' = FoldFunctionOnSet(+, 0, f, Dom) + FoldSet(+, 0, {k \in Dom : f[k] > 0})
+        \\Inv == FoldFunctionOnSet(+, 0, f, Dom) <= 6 /\ x >= 0
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    const pmod = @import("parser.zig");
+    _ = try pmod.parse_module(testing.allocator, &m.strings, &m.store, stub_fse);
+    _ = try pmod.parse_module(testing.allocator, &m.strings, &m.store, stub_fn);
+    const root = try pmod.parse_module(testing.allocator, &m.strings, &m.store, spec);
+    try @import("cfg_parser.zig").parse(testing.allocator, &m.strings, cfg, &m.cfg);
+    try m.start(root);
+    try testing.expect(m.env.compiled.parallel_safe);
+    var ref = try run_packed_check(&m, 1, true, false, false);
+    defer ref.deinit(testing.allocator);
+    var p1 = try run_packed_check(&m, 1, false, true, false);
+    defer p1.deinit(testing.allocator);
+    var p4 = try run_packed_check(&m, 4, false, true, false);
+    defer p4.deinit(testing.allocator);
+    try expect_results_exact(&ref, &p1);
+    try expect_results_exact(&ref, &p4);
+    try testing.expectEqual(types.CheckStatus.ok, p1.status);
+    try testing.expect(p1.distinct > 20);
 }
 
 test {

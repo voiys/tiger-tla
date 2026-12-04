@@ -1809,6 +1809,7 @@ fn tlc_get(ctx: *Ctx, key: ValueId) Error!ValueId {
         if (std.mem.eql(u8, k, "all")) return tlc_get_all(ctx, false);
         if (std.mem.eql(u8, k, "all:named")) return tlc_get_all(ctx, true);
         if (std.mem.eql(u8, k, "config")) return tlc_config(ctx);
+        if (std.mem.eql(u8, k, "-Dtlc2.tool.impl.Tool.cdot")) return p.mk_str_text("true");
         if (std.mem.startsWith(u8, k, "-D")) return key;
         if (is_tlc_stat_key(k)) {
             if (ctx.in_const_setup) return p.fail_value("TLCGet(", key, ") was undefined.");
@@ -3703,7 +3704,9 @@ test "TLCGet config and -D properties, LongestCommonPrefix" {
     defer t.deinit();
     const p = &t.pool;
     const cdot = try p.mk_str_text("-Dtlc2.tool.impl.Tool.cdot");
-    try testing.expectEqual(cdot, try t.callb("TLCGet", &.{cdot}));
+    try testing.expectEqual(try p.mk_str_text("true"), try t.callb("TLCGet", &.{cdot}));
+    const other_d = try p.mk_str_text("-Dtlc2.tool.impl.Tool.unknown");
+    try testing.expectEqual(other_d, try t.callb("TLCGet", &.{other_d}));
     try testing.expectError(error.EvalFailed, t.callb("TLCGet", &.{try p.mk_str_text("D")}));
     t.ctx.config.deadlock = false;
     t.ctx.config.seed = -7;

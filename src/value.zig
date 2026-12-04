@@ -636,14 +636,9 @@ pub const ProductCursor = struct {
             return;
         }
         const rng = if (range_override != none) range_override else e.b;
-        if (prune.active and n <= 64 and p.get(rng).tag == .interval and
-            p.is_one_to_n(p.set_kids_slice(dom)))
-        {
-            const lo = p.get(rng).i;
-            const hi = p.interval_hi(rng);
-            if (hi < lo) return;
-            if (lo >= tlc_int_min and hi <= tlc_int_max) {
-                try self.init_int_pruned(p.gpa, n, lo, hi, prune);
+        if (prune.active and n <= 64 and p.is_one_to_n(p.set_kids_slice(dom))) {
+            if (p.int_range_bounds(rng)) |rb| {
+                try self.init_int_pruned(p.gpa, n, rb.lo, rb.hi, prune);
                 return;
             }
         }
@@ -2083,6 +2078,37 @@ pub const ValuePool = struct {
     }
 
     /// True when `s` is an unmaterialized structured finite set that `ProductCursor` can stream.
+    /// Returns contiguous integer range bounds `lo..hi` for an `.interval` or sorted contiguous
+    /// integer `.set_enum` within TLC int limits, else `null`.
+    pub fn int_range_bounds(
+        self: *const ValuePool,
+        s: ValueId,
+    ) ?struct { lo: i64, hi: i64 } {
+        assert(s != none);
+        assert(self.consistent());
+        const e = self.get(s);
+        if (e.tag == .interval) {
+            const lo = e.i;
+            const hi = self.interval_hi(s);
+            if (hi < lo or lo < tlc_int_min or hi > tlc_int_max) return null;
+            return .{ .lo = lo, .hi = hi };
+        }
+        if (e.tag == .set_enum and e.n >= 1) {
+            const ks = self.set_kids_slice(s);
+            if (self.get(ks[0]).tag != .int_v) return null;
+            const lo = self.get(ks[0]).i;
+            if (lo < tlc_int_min) return null;
+            for (ks, 0..) |kid_id, idx| {
+                const ke = self.get(kid_id);
+                if (ke.tag != .int_v or ke.i != lo + @as(i64, @intCast(idx))) return null;
+            }
+            const hi = lo + @as(i64, @intCast(e.n - 1));
+            if (hi > tlc_int_max) return null;
+            return .{ .lo = lo, .hi = hi };
+        }
+        return null;
+    }
+
     pub fn should_stream(self: *const ValuePool, s: ValueId) bool {
         assert(s != none);
         assert(self.consistent());
