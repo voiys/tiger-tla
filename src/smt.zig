@@ -46,6 +46,18 @@ pub const LinTerm = struct {
     coeff: i128,
 };
 
+/// Flat handle to a fixed-domain integer array `0..len-1 -> Int` owned by `Solver`.
+pub const FiniteArray = struct {
+    start: u32,
+    len: u32,
+};
+
+/// Flat handle to a characteristic bitvector set over finite domain `0..len-1` owned by `Solver`.
+pub const FiniteSet = struct {
+    start: u32,
+    len: u32,
+};
+
 pub const Budget = struct {
     max_conflicts: u32 = 100_000,
     max_pivots: u32 = 50_000,
@@ -442,6 +454,11 @@ pub const Solver = struct {
     bb_reasons: std.ArrayList(Lit) = .empty,
     pivots_used: u32 = 0,
 
+    // Finite-domain array / set / indicator storage
+    array_slots: std.ArrayList(ArithVar) = .empty,
+    set_lits: std.ArrayList(Lit) = .empty,
+    indicator_cache: std.AutoHashMapUnmanaged(Lit, ArithVar) = .empty,
+
     // Saved concrete model from last `.sat`
     has_model: bool = false,
     saved_bools: std.ArrayList(bool) = .empty,
@@ -478,6 +495,7 @@ pub const Solver = struct {
         while (bit.next()) |list| list.deinit(gpa);
         self.slack_buckets.deinit(gpa);
         self.atom_map.deinit(gpa);
+        self.indicator_cache.deinit(gpa);
         inline for (.{
             &self.vals,         &self.levels,       &self.reasons,     &self.saved_phase,
             &self.activity,     &self.heap,         &self.heap_pos,    &self.clause_lits,
@@ -486,7 +504,7 @@ pub const Solver = struct {
             &self.scope_acts,   &self.eff_assumps,  &self.orig_vars,   &self.svars,
             &self.bound_trail,  &self.atom_of_bvar, &self.slack_terms, &self.slack_defs,
             &self.term_scratch, &self.row_scratch,  &self.bb_stack,    &self.bb_reasons,
-            &self.saved_bools,  &self.saved_ints,
+            &self.array_slots,  &self.set_lits,     &self.saved_bools, &self.saved_ints,
         }) |list| list.deinit(gpa);
     }
 
@@ -963,6 +981,335 @@ pub const Solver = struct {
         const eq = try self.mk_eq(lhs, lhs_c, rhs, rhs_c);
         assert(var_of(eq) < self.vals.items.len);
         return neg(eq);
+    }
+
+    pub fn mk_xor(self: *Solver, a: Lit, b: Lit) Error!Lit {
+        assert(var_of(a) < self.vals.items.len);
+        assert(var_of(b) < self.vals.items.len);
+        return neg(try self.mk_iff(a, b));
+    }
+
+    /// Allocates an uninterpreted finite-domain integer variable constrained to `0 <= v < size`.
+    pub fn new_finite(self: *Solver, domain_size: u32) Error!ArithVar {
+        assert(self.trail_lim.items.len == 0);
+        assert(domain_size >= 1);
+        const v = try self.new_int();
+        const term = [1]LinTerm{.{ .var_id = v, .coeff = 1 }};
+        try self.assert_lit(try self.mk_ge(&term, 0, &.{}, 0));
+        try self.assert_lit(try self.mk_le(&term, 0, &.{}, @as(i128, domain_size) - 1));
+        return v;
+    }
+
+    /// Encodes pairwise distinctness `vars[i] != vars[j]` for all `0 <= i < j < vars.len`.
+    pub fn mk_distinct(self: *Solver, vars: []const ArithVar) Error!Lit {
+        assert(self.trail_lim.items.len == 0);
+        assert(vars.len <= 256);
+        if (vars.len <= 1) return lit_true;
+        var parts: std.ArrayList(Lit) = .empty;
+        defer parts.deinit(self.gpa);
+        var i: usize = 0;
+        while (i < vars.len) : (i += 1) {
+            var j: usize = i + 1;
+            while (j < vars.len) : (j += 1) {
+                if (vars[i] == vars[j]) return lit_false;
+                const ti = [1]LinTerm{.{ .var_id = vars[i], .coeff = 1 }};
+                const tj = [1]LinTerm{.{ .var_id = vars[j], .coeff = 1 }};
+                try parts.append(self.gpa, try self.mk_ne(&ti, 0, &tj, 0));
+            }
+        }
+        return self.mk_and(parts.items);
+    }
+
+    /// Allocates an int variable equal to `t` when `cond` holds, and `e` when `cond` is false.
+    pub fn mk_ite_int(
+        self: *Solver,
+        cond: Lit,
+        t_terms: []const LinTerm,
+        t_c: i128,
+        e_terms: []const LinTerm,
+        e_c: i128,
+    ) Error!ArithVar {
+        assert(self.trail_lim.items.len == 0);
+        assert(var_of(cond) < self.vals.items.len);
+        const out = try self.new_int();
+        const ot = [1]LinTerm{.{ .var_id = out, .coeff = 1 }};
+        if (cond == lit_true) {
+            try self.assert_lit(try self.mk_eq(&ot, 0, t_terms, t_c));
+            return out;
+        }
+        if (cond == lit_false) {
+            try self.assert_lit(try self.mk_eq(&ot, 0, e_terms, e_c));
+            return out;
+        }
+        const eq_t = try self.mk_eq(&ot, 0, t_terms, t_c);
+        const eq_e = try self.mk_eq(&ot, 0, e_terms, e_c);
+        try self.add_clause(&.{ neg(cond), eq_t });
+        try self.add_clause(&.{ cond, eq_e });
+        return out;
+    }
+
+    /// Maps Boolean literal `lit` to an integer `0/1` indicator (`lit => x = 1`, `~lit => x = 0`).
+    pub fn mk_bool_indicator(self: *Solver, lit: Lit) Error!ArithVar {
+        assert(self.trail_lim.items.len == 0);
+        assert(var_of(lit) < self.vals.items.len);
+        if (self.scope_acts.items.len == 0) {
+            if (self.indicator_cache.get(lit)) |cached| return cached;
+        }
+        const v = try self.new_int();
+        const t = [1]LinTerm{.{ .var_id = v, .coeff = 1 }};
+        if (lit == lit_true) {
+            try self.assert_lit(try self.mk_eq(&t, 0, &.{}, 1));
+        } else if (lit == lit_false) {
+            try self.assert_lit(try self.mk_eq(&t, 0, &.{}, 0));
+        } else {
+            try self.assert_lit(try self.mk_ge(&t, 0, &.{}, 0));
+            try self.assert_lit(try self.mk_le(&t, 0, &.{}, 1));
+            const is_one = try self.mk_ge(&t, 0, &.{}, 1);
+            const is_zero = try self.mk_le(&t, 0, &.{}, 0);
+            try self.add_clause(&.{ neg(lit), is_one });
+            try self.add_clause(&.{ lit, is_zero });
+        }
+        if (self.scope_acts.items.len == 0) {
+            try self.indicator_cache.put(self.gpa, lit, v);
+        }
+        return v;
+    }
+
+    // ---------------------------------------------------------------- finite-domain arrays & sets
+
+    pub fn new_int_array(self: *Solver, dom_len: u32) Error!FiniteArray {
+        assert(self.trail_lim.items.len == 0);
+        assert(dom_len <= 256);
+        const start: u32 = @intCast(self.array_slots.items.len);
+        try self.array_slots.ensureUnusedCapacity(self.gpa, dom_len);
+        for (0..dom_len) |_| {
+            self.array_slots.appendAssumeCapacity(try self.new_int());
+        }
+        return .{ .start = start, .len = dom_len };
+    }
+
+    pub fn array_slot(self: *const Solver, arr: FiniteArray, idx: u32) ArithVar {
+        assert(idx < arr.len);
+        assert(@as(usize, arr.start) + arr.len <= self.array_slots.items.len);
+        return self.array_slots.items[arr.start + idx];
+    }
+
+    /// Selects `arr[key]` for symbolic or constant linear `key` in `0..arr.len - 1`.
+    pub fn array_select(
+        self: *Solver,
+        arr: FiniteArray,
+        key_terms: []const LinTerm,
+        key_c: i128,
+    ) Error!ArithVar {
+        assert(self.trail_lim.items.len == 0);
+        assert(@as(usize, arr.start) + arr.len <= self.array_slots.items.len);
+        if (key_terms.len == 0 and key_c >= 0 and key_c < arr.len) {
+            return self.array_slots.items[arr.start + @as(u32, @intCast(key_c))];
+        }
+        const out = try self.new_int();
+        const ot = [1]LinTerm{.{ .var_id = out, .coeff = 1 }};
+        for (0..arr.len) |i| {
+            const slot = self.array_slots.items[arr.start + i];
+            const cond = try self.mk_eq(key_terms, key_c, &.{}, @intCast(i));
+            const st = [1]LinTerm{.{ .var_id = slot, .coeff = 1 }};
+            const eq_i = try self.mk_eq(&ot, 0, &st, 0);
+            try self.add_clause(&.{ neg(cond), eq_i });
+        }
+        return out;
+    }
+
+    /// Functional update `store(arr, key, val)` returning a new `FiniteArray`.
+    pub fn array_store(
+        self: *Solver,
+        arr: FiniteArray,
+        key_terms: []const LinTerm,
+        key_c: i128,
+        val_terms: []const LinTerm,
+        val_c: i128,
+    ) Error!FiniteArray {
+        assert(self.trail_lim.items.len == 0);
+        assert(@as(usize, arr.start) + arr.len <= self.array_slots.items.len);
+        const start: u32 = @intCast(self.array_slots.items.len);
+        try self.array_slots.ensureUnusedCapacity(self.gpa, arr.len);
+        if (key_terms.len == 0) {
+            for (0..arr.len) |i| {
+                if (key_c == @as(i128, @intCast(i))) {
+                    const nv = try self.mk_ite_int(lit_true, val_terms, val_c, &.{}, 0);
+                    self.array_slots.appendAssumeCapacity(nv);
+                } else {
+                    self.array_slots.appendAssumeCapacity(self.array_slots.items[arr.start + i]);
+                }
+            }
+            return .{ .start = start, .len = arr.len };
+        }
+        for (0..arr.len) |i| {
+            const old = self.array_slots.items[arr.start + i];
+            const cond = try self.mk_eq(key_terms, key_c, &.{}, @intCast(i));
+            const ot = [1]LinTerm{.{ .var_id = old, .coeff = 1 }};
+            const nv = try self.mk_ite_int(cond, val_terms, val_c, &ot, 0);
+            self.array_slots.appendAssumeCapacity(nv);
+        }
+        return .{ .start = start, .len = arr.len };
+    }
+
+    pub fn array_eq(self: *Solver, a: FiniteArray, b: FiniteArray) Error!Lit {
+        assert(self.trail_lim.items.len == 0);
+        assert(@as(usize, a.start) + a.len <= self.array_slots.items.len);
+        if (a.len != b.len) return lit_false;
+        var conj: std.ArrayList(Lit) = .empty;
+        defer conj.deinit(self.gpa);
+        try conj.ensureTotalCapacity(self.gpa, a.len);
+        for (0..a.len) |i| {
+            const va = self.array_slots.items[a.start + i];
+            const vb = self.array_slots.items[b.start + i];
+            if (va == vb) continue;
+            const ta = [1]LinTerm{.{ .var_id = va, .coeff = 1 }};
+            const tb = [1]LinTerm{.{ .var_id = vb, .coeff = 1 }};
+            conj.appendAssumeCapacity(try self.mk_eq(&ta, 0, &tb, 0));
+        }
+        return self.mk_and(conj.items);
+    }
+
+    pub fn new_finite_set(self: *Solver, dom_len: u32) Error!FiniteSet {
+        assert(self.trail_lim.items.len == 0);
+        assert(dom_len <= 256);
+        const start: u32 = @intCast(self.set_lits.items.len);
+        try self.set_lits.ensureUnusedCapacity(self.gpa, dom_len);
+        for (0..dom_len) |_| {
+            self.set_lits.appendAssumeCapacity(try self.new_bool());
+        }
+        return .{ .start = start, .len = dom_len };
+    }
+
+    pub fn finite_set_const(self: *Solver, bits: []const Lit) Error!FiniteSet {
+        assert(self.trail_lim.items.len == 0);
+        assert(bits.len <= 256);
+        const start: u32 = @intCast(self.set_lits.items.len);
+        try self.set_lits.appendSlice(self.gpa, bits);
+        return .{ .start = start, .len = @intCast(bits.len) };
+    }
+
+    pub fn finite_set_bit(self: *const Solver, set: FiniteSet, idx: u32) Lit {
+        assert(idx < set.len);
+        assert(@as(usize, set.start) + set.len <= self.set_lits.items.len);
+        return self.set_lits.items[set.start + idx];
+    }
+
+    pub fn finite_set_member(
+        self: *Solver,
+        set: FiniteSet,
+        key_terms: []const LinTerm,
+        key_c: i128,
+    ) Error!Lit {
+        assert(self.trail_lim.items.len == 0);
+        assert(@as(usize, set.start) + set.len <= self.set_lits.items.len);
+        if (key_terms.len == 0) {
+            if (key_c < 0 or key_c >= set.len) return lit_false;
+            return self.set_lits.items[set.start + @as(u32, @intCast(key_c))];
+        }
+        var disj: std.ArrayList(Lit) = .empty;
+        defer disj.deinit(self.gpa);
+        try disj.ensureTotalCapacity(self.gpa, set.len);
+        for (0..set.len) |i| {
+            const bit = self.set_lits.items[set.start + i];
+            if (bit == lit_false) continue;
+            const eq_i = try self.mk_eq(key_terms, key_c, &.{}, @intCast(i));
+            disj.appendAssumeCapacity(try self.mk_and(&.{ eq_i, bit }));
+        }
+        return self.mk_or(disj.items);
+    }
+
+    pub fn finite_set_subset(self: *Solver, a: FiniteSet, b: FiniteSet) Error!Lit {
+        assert(self.trail_lim.items.len == 0);
+        assert(a.len == b.len);
+        var conj: std.ArrayList(Lit) = .empty;
+        defer conj.deinit(self.gpa);
+        try conj.ensureTotalCapacity(self.gpa, a.len);
+        for (0..a.len) |i| {
+            const ba = self.set_lits.items[a.start + i];
+            const bb = self.set_lits.items[b.start + i];
+            conj.appendAssumeCapacity(try self.mk_imp(ba, bb));
+        }
+        return self.mk_and(conj.items);
+    }
+
+    pub fn finite_set_eq(self: *Solver, a: FiniteSet, b: FiniteSet) Error!Lit {
+        assert(self.trail_lim.items.len == 0);
+        assert(a.len == b.len);
+        var conj: std.ArrayList(Lit) = .empty;
+        defer conj.deinit(self.gpa);
+        try conj.ensureTotalCapacity(self.gpa, a.len);
+        for (0..a.len) |i| {
+            const ba = self.set_lits.items[a.start + i];
+            const bb = self.set_lits.items[b.start + i];
+            conj.appendAssumeCapacity(try self.mk_iff(ba, bb));
+        }
+        return self.mk_and(conj.items);
+    }
+
+    pub fn finite_set_union(self: *Solver, a: FiniteSet, b: FiniteSet) Error!FiniteSet {
+        assert(self.trail_lim.items.len == 0);
+        assert(a.len == b.len);
+        const start: u32 = @intCast(self.set_lits.items.len);
+        try self.set_lits.ensureUnusedCapacity(self.gpa, a.len);
+        for (0..a.len) |i| {
+            const ba = self.set_lits.items[a.start + i];
+            const bb = self.set_lits.items[b.start + i];
+            self.set_lits.appendAssumeCapacity(try self.mk_or(&.{ ba, bb }));
+        }
+        return .{ .start = start, .len = a.len };
+    }
+
+    pub fn finite_set_inter(self: *Solver, a: FiniteSet, b: FiniteSet) Error!FiniteSet {
+        assert(self.trail_lim.items.len == 0);
+        assert(a.len == b.len);
+        const start: u32 = @intCast(self.set_lits.items.len);
+        try self.set_lits.ensureUnusedCapacity(self.gpa, a.len);
+        for (0..a.len) |i| {
+            const ba = self.set_lits.items[a.start + i];
+            const bb = self.set_lits.items[b.start + i];
+            self.set_lits.appendAssumeCapacity(try self.mk_and(&.{ ba, bb }));
+        }
+        return .{ .start = start, .len = a.len };
+    }
+
+    pub fn finite_set_diff(self: *Solver, a: FiniteSet, b: FiniteSet) Error!FiniteSet {
+        assert(self.trail_lim.items.len == 0);
+        assert(a.len == b.len);
+        const start: u32 = @intCast(self.set_lits.items.len);
+        try self.set_lits.ensureUnusedCapacity(self.gpa, a.len);
+        for (0..a.len) |i| {
+            const ba = self.set_lits.items[a.start + i];
+            const bb = self.set_lits.items[b.start + i];
+            self.set_lits.appendAssumeCapacity(try self.mk_and(&.{ ba, neg(bb) }));
+        }
+        return .{ .start = start, .len = a.len };
+    }
+
+    /// Returns an `ArithVar` constrained to equal the exact cardinality `|{i : set[i]}|`.
+    pub fn finite_set_card_var(self: *Solver, set: FiniteSet) Error!ArithVar {
+        assert(self.trail_lim.items.len == 0);
+        assert(@as(usize, set.start) + set.len <= self.set_lits.items.len);
+        const card = try self.new_int();
+        const ct = [1]LinTerm{.{ .var_id = card, .coeff = 1 }};
+        try self.assert_lit(try self.mk_ge(&ct, 0, &.{}, 0));
+        try self.assert_lit(try self.mk_le(&ct, 0, &.{}, set.len));
+        var terms: std.ArrayList(LinTerm) = .empty;
+        defer terms.deinit(self.gpa);
+        try terms.ensureTotalCapacity(self.gpa, set.len);
+        var const_ones: i128 = 0;
+        for (0..set.len) |i| {
+            const bit = self.set_lits.items[set.start + i];
+            if (bit == lit_false) continue;
+            if (bit == lit_true) {
+                const_ones += 1;
+                continue;
+            }
+            const ind = try self.mk_bool_indicator(bit);
+            terms.appendAssumeCapacity(.{ .var_id = ind, .coeff = 1 });
+        }
+        try self.assert_lit(try self.mk_eq(&ct, 0, terms.items, const_ones));
+        return card;
     }
 
     fn canonicalize_terms(self: *Solver, terms: []const LinTerm) Error!void {
@@ -2596,6 +2943,18 @@ pub const Solver = struct {
         assert(var_id < self.saved_ints.items.len);
         return self.saved_ints.items[var_id];
     }
+
+    pub fn model_array_int(self: *const Solver, arr: FiniteArray, idx: u32) i128 {
+        assert(self.has_model);
+        assert(idx < arr.len);
+        return self.model_int(self.array_slot(arr, idx));
+    }
+
+    pub fn model_set_bit(self: *const Solver, set: FiniteSet, idx: u32) bool {
+        assert(self.has_model);
+        assert(idx < set.len);
+        return self.model_bool(self.finite_set_bit(set, idx));
+    }
 };
 
 // ==================================================================== unit tests
@@ -2896,4 +3255,150 @@ test "smt: GMI cut solves unbounded modulo-difference UNSAT without B&B divergen
     // And without `r1 >= r2 + 1`, it MUST still be SAT incrementally (cut preserved soundness!).
     try testing.expectEqual(SolveStatus.sat, try s.solve(&.{}));
     try testing.expectEqual(s.model_int(r1), s.model_int(r2));
+}
+
+test "smt: FiniteArray read-over-write axioms, symbolic keys, and array equality" {
+    const gpa = testing.allocator;
+    var s = try Solver.init(gpa);
+    defer s.deinit();
+
+    const a = try s.new_int_array(4);
+    const k = try s.new_finite(4);
+    const j = try s.new_finite(4);
+    const v = try s.new_int();
+    // Unbounded integer value stored at symbolic key k!
+    try s.assert_lit(try s.mk_ge(&.{.{ .var_id = v, .coeff = 1 }}, 0, &.{}, 1_000_000_000));
+    const a2 = try s.array_store(
+        a,
+        &.{.{ .var_id = k, .coeff = 1 }},
+        0,
+        &.{.{ .var_id = v, .coeff = 1 }},
+        0,
+    );
+    // Read-over-write same index: select(store(a, k, v), k) == v must be valid (negation UNSAT).
+    const read_k = try s.array_select(a2, &.{.{ .var_id = k, .coeff = 1 }}, 0);
+    const bad_same = try s.mk_ne(
+        &.{.{ .var_id = read_k, .coeff = 1 }},
+        0,
+        &.{.{ .var_id = v, .coeff = 1 }},
+        0,
+    );
+    try testing.expectEqual(SolveStatus.unsat, try s.solve(&.{bad_same}));
+
+    // Read-over-write different index: j != k => select(store(a, k, v), j) == select(a, j).
+    const read_j_new = try s.array_select(a2, &.{.{ .var_id = j, .coeff = 1 }}, 0);
+    const read_j_old = try s.array_select(a, &.{.{ .var_id = j, .coeff = 1 }}, 0);
+    const j_ne_k = try s.mk_ne(
+        &.{.{ .var_id = j, .coeff = 1 }},
+        0,
+        &.{.{ .var_id = k, .coeff = 1 }},
+        0,
+    );
+    const bad_diff = try s.mk_ne(
+        &.{.{ .var_id = read_j_new, .coeff = 1 }},
+        0,
+        &.{.{ .var_id = read_j_old, .coeff = 1 }},
+        0,
+    );
+    try testing.expectEqual(SolveStatus.unsat, try s.solve(&.{ j_ne_k, bad_diff }));
+
+    // Storing back the existing value yields array equality!
+    const old_k = try s.array_select(a, &.{.{ .var_id = k, .coeff = 1 }}, 0);
+    const a_same = try s.array_store(
+        a,
+        &.{.{ .var_id = k, .coeff = 1 }},
+        0,
+        &.{.{ .var_id = old_k, .coeff = 1 }},
+        0,
+    );
+    const eq_same = try s.array_eq(a, a_same);
+    try testing.expectEqual(SolveStatus.unsat, try s.solve(&.{neg(eq_same)}));
+    try testing.expectEqual(SolveStatus.sat, try s.solve(&.{eq_same}));
+    try testing.expect(s.model_array_int(a2, @intCast(s.model_int(k))) >= 1_000_000_000);
+}
+
+test "smt: FiniteSet union/inter/diff/subset, symbolic membership, and exact cardinality" {
+    const gpa = testing.allocator;
+    var s = try Solver.init(gpa);
+    defer s.deinit();
+
+    const a = try s.new_finite_set(5);
+    const b = try s.new_finite_set(5);
+    const u = try s.finite_set_union(a, b);
+    const inter = try s.finite_set_inter(a, b);
+    const ca = try s.finite_set_card_var(a);
+    const cb = try s.finite_set_card_var(b);
+    const cu = try s.finite_set_card_var(u);
+    const ci = try s.finite_set_card_var(inter);
+
+    // Inclusion-exclusion identity: |A u B| + |A n B| == |A| + |B| must hold unconditionally!
+    const bad_ie = try s.mk_ne(
+        &.{ .{ .var_id = cu, .coeff = 1 }, .{ .var_id = ci, .coeff = 1 } },
+        0,
+        &.{ .{ .var_id = ca, .coeff = 1 }, .{ .var_id = cb, .coeff = 1 } },
+        0,
+    );
+    try testing.expectEqual(SolveStatus.unsat, try s.solve(&.{bad_ie}));
+
+    // |A| >= 3 /\ |B| >= 3 over universe of size 5 => A n B must be non-empty!
+    const a_ge3 = try s.mk_ge(&.{.{ .var_id = ca, .coeff = 1 }}, 0, &.{}, 3);
+    const b_ge3 = try s.mk_ge(&.{.{ .var_id = cb, .coeff = 1 }}, 0, &.{}, 3);
+    const i_eq0 = try s.mk_eq(&.{.{ .var_id = ci, .coeff = 1 }}, 0, &.{}, 0);
+    try testing.expectEqual(SolveStatus.unsat, try s.solve(&.{ a_ge3, b_ge3, i_eq0 }));
+
+    // Symbolic membership & set difference: x \in (A \ B) => x \in A /\ ~(x \in B).
+    const diff = try s.finite_set_diff(a, b);
+    const x = try s.new_finite(5);
+    const in_diff = try s.finite_set_member(diff, &.{.{ .var_id = x, .coeff = 1 }}, 0);
+    const in_b = try s.finite_set_member(b, &.{.{ .var_id = x, .coeff = 1 }}, 0);
+    try testing.expectEqual(SolveStatus.unsat, try s.solve(&.{ in_diff, in_b }));
+
+    // SAT witness: |A| = 3, |B| = 2, A n B = {} => |A u B| = 5.
+    const b_eq2 = try s.mk_eq(&.{.{ .var_id = cb, .coeff = 1 }}, 0, &.{}, 2);
+    try testing.expectEqual(SolveStatus.sat, try s.solve(&.{ a_ge3, b_eq2, i_eq0 }));
+    try testing.expectEqual(@as(i128, 5), s.model_int(cu));
+    var bits_u: u32 = 0;
+    for (0..5) |idx| {
+        if (s.model_set_bit(u, @intCast(idx))) bits_u += 1;
+    }
+    try testing.expectEqual(@as(u32, 5), bits_u);
+}
+
+test "smt: uninterpreted finite sort new_finite + mk_distinct pigeonhole & push/pop indicators" {
+    const gpa = testing.allocator;
+    var s = try Solver.init(gpa);
+    defer s.deinit();
+
+    // 4 distinct elements in a 3-element uninterpreted finite domain -> UNSAT!
+    const c0 = try s.new_finite(3);
+    const c1 = try s.new_finite(3);
+    const c2 = try s.new_finite(3);
+    const c3 = try s.new_finite(3);
+    const d3 = try s.mk_distinct(&.{ c0, c1, c2 });
+    const d4 = try s.mk_distinct(&.{ c0, c1, c2, c3 });
+    try testing.expectEqual(SolveStatus.unsat, try s.solve(&.{d4}));
+    try testing.expectEqual(SolveStatus.sat, try s.solve(&.{d3}));
+    try testing.expect(s.model_int(c0) != s.model_int(c1));
+    try testing.expect(s.model_int(c1) != s.model_int(c2));
+    try testing.expect(s.model_int(c0) != s.model_int(c2));
+
+    // Scoped indicator push/pop must not corrupt subsequent solves.
+    const flag = try s.new_bool();
+    try s.push();
+    const ind_scoped = try s.mk_bool_indicator(flag);
+    try s.assert_lit(flag);
+    try testing.expectEqual(
+        SolveStatus.unsat,
+        try s.solve(&.{try s.mk_eq(&.{.{ .var_id = ind_scoped, .coeff = 1 }}, 0, &.{}, 0)}),
+    );
+    try s.pop();
+    const ind_global = try s.mk_bool_indicator(flag);
+    try testing.expectEqual(
+        SolveStatus.sat,
+        try s.solve(&.{
+            neg(flag),
+            try s.mk_eq(&.{.{ .var_id = ind_global, .coeff = 1 }}, 0, &.{}, 0),
+        }),
+    );
+    try testing.expectEqual(@as(i128, 0), s.model_int(ind_global));
 }
