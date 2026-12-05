@@ -31,32 +31,40 @@
 | [`warpspec`](https://github.com/praveenperera/warpspec) | `v0.1.0` | Generates Rust + `cargo` (CPU / GPU) | 2,891.6 ms *(warm)* / 17.1 s *(cold)* | — | 1,015.5 MB | No | No |
 | [Java `TLC`](https://github.com/tlaplus/tlaplus) | `v1.8.0` | JVM (`tla2tools.jar`) | 4,889.9 ms | 13,506.5 ms | 3,251.1 MB | Yes | No |
 
-### Server: 8-vCPU Linux x86_64 — Same-Machine Benchmarks (AMD EPYC, `-workers auto`)
+### Server: 8-vCPU Linux x86_64 — Same-Machine Benchmarks (`2026-12-04`, AMD EPYC, `-workers 8`)
 
-Tested head-to-head on the exact same machine across **Fast Suite** (`5` models + `Store` bug gate) and **Real-World `tlaplus/Examples`** (`MCLamportMutex`, `Barriers`, `MCVoting`, `MCBinarySearch`):
+Tested head-to-head on the exact same 8-vCPU host (16 GB RAM, Ubuntu Linux x86_64, median of 3 interleaved runs, strict `Java TLC v1.8.0` distinct-state & verdict parity, merged MIT `CommunityModules` + `TLAPS.tla` supplied fairly to every checker). Full 22-checker tables, 1-core runs, peak RSS, and raw JSON live in [`bench/BENCHMARKS_2026-12-04.md`](bench/BENCHMARKS_2026-12-04.md).
 
-| Checker | Version | Fast Suite (`6/6`) | Fast RAM | `tlaplus/Examples` (`4/4`) | Examples RAM |
-|---|---|---:|---:|---:|---:|
-| **`tiger-tla`** | **`v0.3.0`** | **48.8 ms** *(6/6)* | **14.6 MB** | **661.6 ms** *(4/4)* | **76.1 MB** |
-| [`fasttlc`](https://github.com/danialhasan/fasttlc) | `v0.6.0` | 51.7 ms *(6/6)* | 37.6 MB | 2,238.6 ms *(4/4)* | 1,003.4 MB |
-| [`diodor`](https://github.com/enode/diodor) *(`--fingerprint`)* | `v0.1.0` | 621.2 ms *(6/6)* | 50.1 MB | 1/4 *(`MCLamportMutex` 193.5 ms)* | 84.2 MB |
-| [`manyan`](https://github.com/soasme/manyan) *(C11)* | `v0.20.5` | 840.1 ms *(6/6)* | 39.9 MB | 1/4 *(`MCLamportMutex` 1,022.0 ms)* | 103.2 MB |
-| [`everystate`](https://github.com/mattzcarey/everystate) | `v0.4.6` | 1,670.7 ms *(6/6)* | 220.7 MB | 2,253.9 ms *(4/4)* | 1,007.5 MB |
-| [`tlx`](https://github.com/tlaplus-x/tlx) *(Cranelift JIT)* | `v0.2.0` | 5/6 *(auto-symmetry on `Commit`)* | 123.5 MB | 1/4 *(`MCLamportMutex` 547.4 ms)* | 214.0 MB |
-| [Java `TLC`](https://github.com/tlaplus/tlaplus) | `v1.8.0` | 8,739.1 ms *(6/6)* | 1,449.9 MB | 1/4 *(`MCLamportMutex` 5,627.5 ms)* | 1,573.4 MB |
-| [`warpspec`](https://github.com/praveenperera/warpspec) *(warm CPU)* | `v0.1.0` | 17,571.7 ms *(6/6)* | 679.9 MB | 9,526.8 ms *(4/4)* | 964.3 MB |
-| [`spock`](https://github.com/leostera/spock) *(`.spock` ports, CPU `--no-cache`)* | `v0.11.0` | — *(uses `.spock` language)* | — | 610.8 ms *(4/4)* | 110.4 MB |
+| Checker | Version | Fast Suite *(5 exhaustive, `8w` / `1w`)* | Fast RAM | `tlaplus/Examples` *(12 models, `8w`)* | Geomean vs TLC *(Examples)* | Examples RAM max |
+|---|---|---:|---:|---:|---:|---:|
+| **`tiger-tla`** | **`v0.4.0`** | **55.5 ms** / **88.5 ms** *(5/5 + `Store` `2.7 ms`)* | **15.5 MB** | `35,909.6 ms` *(`12/12`)* | `6.98×` | `1,194.7 MB` |
+| [`tla-next`](https://github.com/erdos-ai/tla-next) | `v0.5.0` | `533.1 ms` / `1,653.4 ms` *(5/5; `Store` err)* | `149.2 MB` | **`18,337.4 ms`** *(`12/12`)* | **`11.04×`** | `1,003.9 MB` |
+| [`manyan`](https://github.com/soasme/manyan) *(C11)* | `v0.21.0` | `1,122.0 ms` / `6,067.8 ms` *(5/5 + `Store` `2.1 ms`)* | `40.2 MB` | `26,864.8 ms` *(`12/12`)* | `8.08×` | **`637.3 MB`** |
+| [`everystate`](https://github.com/mattzcarey/everystate) | `v0.4.6+3217e0c` | `1,319.8 ms` / `4,804.0 ms` *(5/5 + `Store` `9.6 ms`)* | `212.5 MB` | `28,151.5 ms` *(`12/12`)* | `5.32×` | `1,334.0 MB` |
+| [`fasttlc`](https://github.com/danialhasan/fasttlc) | `v0.6.0` | `95.8 ms` / `112.5 ms` *(5/5 + `Store` `8.3 ms`)* | `41.6 MB` | `35,411.8 ms` *(`12/12`)* | `4.50×` | `1,875.8 MB` |
+| [`taehoon-tlc-rs`](https://github.com/taehoon1lee/tla-rs) | `v0.0.2` | `7,742.9 ms` *(5/5 + `Store` `2.8 ms`)* | `53.3 MB` | `35,960.4 ms` *(`12/12`)* | `5.78×` | `1,283.0 MB` |
+| [`tlx`](https://github.com/tlaplus-x/tlx) *(Cranelift JIT)* | `main` (`7332c87`) | `4/5` *(auto-sym `836` on `Commit`)* | `120.1 MB` | `11/12` *(`9,616.1 ms*`; auto-sym on `MCVoting`)* | `10.68×` | `699.5 MB` |
+| [`warpspec`](https://github.com/praveenperera/warpspec) *(warm CPU)* | `v0.2.1` | `258.8 ms` / `341.1 ms` *(5/5; cold `11.6 s`)* | `32.0 MB` | `10/12` *(`7,653.5 ms*`; `MCbtree`/`Sailfish` >30s)* | `10.47×` | `477.8 MB` |
+| [`tla-mc`](https://github.com/ddalton/tla-mc) *(`-compile` warm)* | `v0.4.1` | `4/5` *(`Pipeline36` unsupported; cold `91.8 s`)* | `169.8 MB` | `10/12` *(`34,316.2 ms*`; cold `129.2 s`)* | `5.97×` | `5,837.7 MB` |
+| [`irontla`](https://github.com/miolini/irontla) *(LLVM IR)* | `main` (`249124c`) | `3,764.1 ms` *(5/5; `1w` `GameOfLife` >20s)* | `79.1 MB` | `9/12` *(false deadlock `rc=11` on `MCLamportMutex`)* | `6.22×` | `634.3 MB` |
+| [`diodor`](https://github.com/enode/diodor) *(`--fingerprint`)* | `v0.1.0` | `843.5 ms` / `3,122.2 ms` *(5/5 + `Store` `4.6 ms`)* | `50.2 MB` | `7/12` *(`9,951.5 ms*`)* | `10.89×` | `451.1 MB` |
+| [`kripke`](https://github.com/jrobhoward/kripke) | `0.9.2+b526e45` | `5,357.5 ms` *(5/5 + `Store` `6.0 ms`)* | `202.3 MB` | `11/12` *(`39,514.1 ms*`; `cf1s` >30s)* | `3.47×` | `1,651.0 MB` |
+| [`bbcvc/tla-rs`](https://github.com/bbcvc/tla-rs) | `v0.3.0` | `9,481.2 ms` *(5/5 + `Store` `9.5 ms`)* | `4,320.8 MB` | `9/12` *(`42,378.5 ms*`)* | `1.63×` | `144.5 MB` |
+| [Java `TLC`](https://github.com/tlaplus/tlaplus) | `v1.8.0` | `10,642.0 ms` / `19,566.8 ms` *(5/5 + `Store` `450 ms`)* | `1,164.0 MB` | `11/12` *(`82,670.9 ms*`; `cf1s` `60.9 s`)* | `1.00×` | `1,997.2 MB` |
+| [`tlc-static`](https://github.com/yashikota/tlc-static) | `v2026.12.03` | `20,981.8 ms` *(5/5 + `Store` `122 ms`)* | `476.7 MB` | `7/12` *(`48,213.1 ms*`)* | `0.73×` | `758.8 MB` |
+| [`spock`](https://github.com/leostera/spock) *(`.spock` ports, `--no-cache`)* | `v0.12.0` | — *(uses `.spock` language)* | — | `13/13` paired *(`42,371 ms` across 12 + `GameOfLife`)* | — | `1,194.5 MB` |
 
 > **Notes for fairness:**
-> - `tiger-tla` runs in default **`ReleaseSafe`** mode — all `8,876` runtime safety assertions stay **on**.
-> - The 8-checker Server comparison table above preserves our frozen `v0.3.0` same-machine run; the dedicated 8-vCPU Linux `tiger-tla v0.4.0` vs `spock v0.11.0` table below was measured freshly head-to-head on the same 8-vCPU host (`MCLamportMutex` 8w + 1w, `PaxosCommit` `1.65 s` vs `5.81 s`, `EWD998Small` `1.02 s` vs `33.24 s`).
+> - `tiger-tla` runs in default **`ReleaseSafe`** mode — all runtime safety assertions stay **on**.
+> - Also tested on the same machine in [`bench/BENCHMARKS_2026-12-04.md`](bench/BENCHMARKS_2026-12-04.md): `tla-mc` interpreted (`10/12`), `tlaplusplus v1.2.34` (`4/12`), `tla-go` (`2/12`), `tlago` (`1/12`), `fabracht/tla-rs v0.24.11` (`0/12`), and `statehound v0.4.1` (CLI wrapper around `everystate`; rejected `-DTLA-Library`).
+> - On `Store` (an early-stop invariant bug gate, `rc=12`), 1-worker Java TLC and almost all native checkers find the violation at `12` distinct states, whereas 8-worker Java TLC / `tlx` / `tla-mc` queue `13` states due to worker race; Fast Suite totals above sum the 5 deterministic exhaustive models (`Pipeline36`, `Commit`, `GameOfLife`, `Philosophers`, `Queue`) with `Store` listed separately.
 > - `warpspec` and `spock` also support GPU acceleration (`CUDA` / `Metal`); these tables measure CPU-only (`--cpu` / default CPU without `--cache`).
-> - `spock` does not run `.tla` files directly — it uses its own Rust-like `.spock` language (Cranelift JIT); above it runs its official `specs/pairs.json` ports of those 4 `tlaplus/Examples` models with exact matching state counts.
-> - On `tlaplus/Examples`, `diodor`, `tlx`, `manyan`, and bare Java `TLC` failed 3 of 4 specs out of the box because they don't bundle `CommunityModules`/`TLAPS` — though on `MCLamportMutex` (`724K` states), `diodor` (`193.5 ms` / `84.2 MB`) and `tlx` (`547.4 ms`) are notably fast (`tiger-tla v0.3.0`: `260.7 ms` / `48.2 MB`, `917.6 ms` / `38.8 MB` on 1 core).
+> - `spock` does not run `.tla` files directly — it uses its own `.spock` language (Cranelift JIT); above it runs its official `specs/pairs.json` ports with exact matching state counts.
+> - All `1,967` deduplicated permissive TLA+ specifications harvested from 17 open-source checkers & suites (strictly excluding GPL-3.0 / noncommercial repos) live in [`examples/`](examples/) with full attribution in [`examples/THIRD_PARTY_NOTICES.md`](examples/THIRD_PARTY_NOTICES.md).
 > - On a `4.51M`-state `MCLamportMutex` disk-spill stress run (`-store -fpmem 16`), `tiger-tla` held peak RAM flat at **`35.8–42.9 MiB`** (`19–23×` lower than pure RAM) with `2.96×` 8-core speedup.
 
 <details>
-<summary>Per-model M4 Max &amp; 8-core Linux breakdown</summary>
+<summary>Per-model M4 Max &amp; 8-core Linux breakdown (`2026-12-04`)</summary>
 
 **Apple M4 Max** — median wall time in ms (`-workers auto` / `-workers 1` where measured):
 
@@ -69,29 +77,41 @@ Tested head-to-head on the exact same machine across **Fast Suite** (`5` models 
 | `Queue` | **5.3** / **6.6** | 8.1 / 8.0 | 16.4 / 38.2 | 15.3 / 26.5 | 33.6 | 376.6 / 351.8 |
 | **5-Model Total** | **38.8** / **57.7** | 47.8 / 82.4 | 728.6 / 6,701.5 | 2,003.3 / 14,725.5 | 2,891.6 | 4,889.9 / 13,506.5 |
 
-**8-vCPU Linux (AMD EPYC) `tlaplus/Examples`** — same machine, median of 3 warm runs (ms):
+**8-vCPU Linux (AMD EPYC) `tlaplus/Examples` (`12/12` full-pass checkers + highlights)** — median of 3 interleaved runs (ms):
 
-| Model *(distinct states)* | `tiger-tla v0.3.0` | `fasttlc v0.6.0` | `everystate v0.4.6` | `warpspec v0.1.0` | `diodor v0.1.0` | `tlx v0.2.0` | `manyan v0.20.5` | Java `TLC v1.8.0` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `MCLamportMutex` *(724,274)* | 260.7 | 1,100.8 | 1,138.6 | 699.6 | **193.5** | 547.4 | 1,022.0 | 5,627.5 |
-| `Barriers` *(29,279)* | **114.9** | 285.6 | 332.6 | 144.5 | — | — | — | — |
-| `MCVoting` *(77)* | **14.0** | 20.8 | 22.9 | 24.4 | — | — | — | — |
-| `MCBinarySearch` *(27,953)* | **272.0** | 831.4 | 759.8 | 8,658.4 | — | — | — | — |
-| **4-Spec Total** | **661.6** | 2,238.6 | 2,253.9 | 9,526.8 | — | — | — | — |
+| Model *(distinct states)* | `tiger-tla v0.4.0` | `tla-next v0.5.0` | `manyan v0.21.0` | `everystate` *(`3217e0c`)* | `fasttlc v0.6.0` | `taehoon-tlc-rs` | `warpspec v0.2.1` *(warm)* | `tlx` *(`7332c87`)* | Java `TLC v1.8.0` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MCLamportMutex` *(724,274)* | 435.1 | 968.4 | 1,197.0 | 1,493.6 | 1,622.5 | 1,649.8 | **411.8** | 691.9 | 7,986.6 |
+| `Barriers` *(29,279)* | 189.4 | 306.1 | 288.7 | 548.0 | 424.7 | 341.8 | **165.8** | 319.0 | 2,234.8 |
+| `MCVoting` *(6,752)* | 156.3 | **112.6** | 126.1 | 218.7 | 235.2 | 277.2 | 134.7 | *832* *(sym)* | 2,196.4 |
+| `MCBinarySearch` *(27,953)* | **121.5** | 621.9 | 539.7 | 1,004.6 | 1,196.2 | 1,097.2 | 386.6 | 164.3 | 2,507.1 |
+| `MCDisruptor_MPMC` *(112,929)* | 209.5 | **161.9** | 232.5 | 472.6 | 523.7 | 483.2 | 212.7 | 296.7 | 2,491.8 |
+| `PaxosCommit` *(1,321,761)* | 2,995.5 | 3,577.2 | 5,672.8 | 8,096.1 | 9,354.7 | 7,521.3 | **397.3** | 1,456.5 | 25,520.1 |
+| `EWD998Small` *(1,520,618)* | 1,697.3 | 1,326.2 | 2,229.2 | 4,597.2 | 4,198.4 | 1,214.6 | **557.2** | 1,841.3 | 15,359.9 |
+| `MCbtree` *(374,727)* | 2,965.0 | **347.6** | 1,357.5 | 455.5 | 991.9 | 1,087.6 | >30 s | 1,002.9 | 7,249.9 |
+| `FastPaxos` *(25,617)* | 4,899.5 | **462.7** | 619.6 | 1,676.1 | 2,051.8 | 1,287.6 | 1,407.9 | 678.8 | 6,287.2 |
+| `SpanTree` *(1,236)* | 75.5 | 75.2 | **34.0** | 39.5 | 74.1 | 56.8 | 1,949.3 | 106.5 | 1,148.0 |
+| `cf1s_folklore` *(2,057,174)* | 8,316.4 | 9,529.8 | 11,990.5 | 4,292.3 | 9,467.0 | 17,562.0 | **2,030.2** | 2,509.4 | >30 s *(60.9 s)* |
+| `TLCSailfish1` *(109,604)* | 13,848.6 | 847.7 | 2,577.3 | 5,257.3 | 5,271.7 | 3,381.3 | >30 s | **548.9** | 9,689.1 |
+| **12-Spec Total** | `35,909.6` | **`18,337.4`** | `26,864.8` | `28,151.5` | `35,411.8` | `35,960.4` | `10/12` | `11/12` | `11/12` |
 
-**8-vCPU Linux — `tiger-tla v0.4.0` (`.tla`) vs [`spock v0.11.0`](https://github.com/leostera/spock) (`.spock` ports, CPU `--no-cache`)** on the exact same 8-vCPU host (median of 3 runs, all exact state-count matches):
+**8-vCPU Linux — `tiger-tla v0.4.0` (`.tla`) vs [`spock v0.12.0`](https://github.com/leostera/spock) (`.spock` ports, CPU `--no-cache`)** on the exact same 8-vCPU host (median of 3 interleaved runs, `100%` exact state-count matches):
 
-| Model *(distinct states)* | `tiger-tla v0.4.0` | `tiger-tla` RAM | `spock v0.11.0` | `spock` RAM |
+| Model *(distinct states)* | `tiger-tla v0.4.0` | `tiger-tla` RAM | `spock v0.12.0` | `spock` RAM |
 |---|---:|---:|---:|---:|
-| `MCLamportMutex` *(724,274, 8 workers)* | **232.5 ms** | **47.9 MB** | 705.5 ms | 110.2 MB |
-| `MCLamportMutex` *(724,274, 1 worker)* | 1,024.6 ms | **38.9 MB** | **948.7 ms** | 110.2 MB |
-| `Barriers` *(29,279)* | 76.1 ms | **10.6 MB** | **58.8 ms** | 18.7 MB |
-| `MCVoting` *(77)* | **12.4 ms** | **6.6 MB** | 20.1 ms | 10.6 MB |
-| `MCBinarySearch` *(27,953)* | 69.4 ms | **19.2 MB** | **52.0 ms** | 29.5 MB |
-| `GameOfLife` *(65,536)* | **3.3 ms** | **4.9 MB** | 367.0 ms | 56.1 MB |
-| `MCDisruptor_MPMC` *(112,929)* | **104.0 ms** | **16.3 MB** | 159.8 ms | 41.1 MB |
-| `PaxosCommit` *(1,321,761)* | **1,649.5 ms** | **117.1 MB** | 5,808.9 ms | 159.6 MB |
-| `EWD998Small` *(1,520,618)* | **1,016.9 ms** | **92.1 MB** | 33,236.7 ms | 215.0 MB |
+| `MCLamportMutex` *(724,274)* | 435.1 ms | **48.4 MB** | **392.4 ms** | 110.4 MB |
+| `Barriers` *(29,279)* | 189.4 ms | **10.3 MB** | **75.4 ms** | 18.8 MB |
+| `MCVoting` *(6,752)* | 156.3 ms | **10.7 MB** | **55.4 ms** | 15.7 MB |
+| `MCBinarySearch` *(27,953)* | 121.5 ms | **19.3 MB** | **76.7 ms** | 29.6 MB |
+| `GameOfLife` *(65,536)* | **4.8 ms** | **4.6 MB** | 206.7 ms | 56.1 MB |
+| `MCDisruptor_MPMC` *(112,929)* | 209.5 ms | **16.4 MB** | **116.6 ms** | 40.9 MB |
+| `PaxosCommit` *(1,321,761)* | **2,995.5 ms** | **117.3 MB** | 3,553.7 ms | 159.8 MB |
+| `EWD998Small` *(1,520,618)* | **1,697.3 ms** | **92.1 MB** | 17,311.2 ms | 215.1 MB |
+| `MCbtree` *(374,727)* | **2,965.0 ms** | **59.2 MB** | 6,718.8 ms | 347.5 MB |
+| `FastPaxos` *(25,617)* | 4,899.5 ms | **53.5 MB** | **4,078.4 ms** | 245.9 MB |
+| `SpanTree` *(1,236)* | 75.5 ms | **8.8 MB** | **54.2 ms** | 16.4 MB |
+| `cf1s_folklore` *(2,057,174)* | 8,316.4 ms | 1,194.7 MB | **3,877.5 ms** | **1,194.5 MB** |
+| `TLCSailfish1` *(109,604)* | 13,848.6 ms | 138.5 MB | **5,854.4 ms** | **60.2 MB** |
 
 </details>
 

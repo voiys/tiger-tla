@@ -1,0 +1,156 @@
+{
+  "tiger-tla": {
+    "version": "v0.4.0",
+    "sha": "8bd72b6",
+    "repo": "https://github.com/voiys/tiger-tla",
+    "lang": "Zig",
+    "build": "ReleaseSafe binary"
+  },
+  "fasttlc": {
+    "version": "v0.6.0",
+    "sha": "9c4ad7c",
+    "repo": "https://github.com/danialhasan/fasttlc",
+    "lang": "Rust",
+    "build": "cargo --release"
+  },
+  "everystate": {
+    "version": "v0.4.6+3217e0c",
+    "sha": "3217e0c",
+    "repo": "https://github.com/mattzcarey/everystate",
+    "lang": "Rust",
+    "build": "cargo --release (main)"
+  },
+  "tla-next": {
+    "version": "v0.5.0",
+    "sha": "b6eeb225",
+    "repo": "https://github.com/erdos-ai/tla-next",
+    "lang": "Rust",
+    "build": "release binary"
+  },
+  "warpspec-cpu": {
+    "version": "v0.2.1",
+    "sha": "0739857",
+    "repo": "https://github.com/praveenperera/warpspec",
+    "lang": "Rust+JIT",
+    "build": "release binary (--cpu)"
+  },
+  "irontla": {
+    "version": "main+249124c",
+    "sha": "249124c",
+    "repo": "https://github.com/miolini/irontla",
+    "lang": "LLVM IR",
+    "build": "no_std LTO .ll"
+  },
+  "tlx-head": {
+    "version": "v0.2.1+7332c87",
+    "sha": "7332c87",
+    "repo": "https://github.com/tlaplus-x/tlx",
+    "lang": "Rust+JIT",
+    "build": "cargo --release (main)"
+  },
+  "manyan": {
+    "version": "v0.21.0",
+    "sha": "7d0b682d",
+    "repo": "https://github.com/soasme/manyan",
+    "lang": "C11",
+    "build": "release binary"
+  },
+  "tla-mc": {
+    "version": "v0.4.1",
+    "sha": "784e1a2",
+    "repo": "https://github.com/ddalton/tla-mc",
+    "lang": "Rust",
+    "build": "cargo --release (interp)"
+  },
+  "tla-mc-compile": {
+    "version": "v0.4.1",
+    "sha": "784e1a2",
+    "repo": "https://github.com/ddalton/tla-mc",
+    "lang": "Rust+AOT",
+    "build": "cargo --release (-compile)"
+  },
+  "diodor": {
+    "version": "v0.1.0",
+    "sha": "9c6007a",
+    "repo": "https://github.com/enode/diodor",
+    "lang": "Rust",
+    "build": "release binary (--fingerprint)"
+  },
+  "kripke": {
+    "version": "0.9.2+b526e45",
+    "sha": "b526e45",
+    "repo": "https://github.com/jrobhoward/kripke",
+    "lang": "Rust",
+    "build": "cargo --release"
+  },
+  "statehound": {
+    "version": "v0.4.1+3d6aa0c",
+    "sha": "3d6aa0c",
+    "repo": "https://github.com/allthingssecurity/statehound",
+    "lang": "Rust",
+    "build": "cargo --release (everystate+hunters, cache=off)"
+  },
+  "fabracht-tla-rs": {
+    "version": "v0.24.11",
+    "sha": "cdfc1e9",
+    "repo": "https://github.com/fabracht/tla-rs",
+    "lang": "Rust",
+    "build": "release binary (1w)"
+  },
+  "taehoon-tlc-rs": {
+    "version": "v0.0.2",
+    "sha": "5c63f22",
+    "repo": "https://github.com/taehoon1lee/tla-rs",
+    "lang": "Rust",
+    "build": "release binary"
+  },
+  "bbcvc-tla-rs": {
+    "version": "v0.3.0",
+    "sha": "f1f6c66",
+    "repo": "https://github.com/bbcvc/tla-rs",
+    "lang": "Rust",
+    "build": "release binary"
+  },
+  "tlaplusplus": {
+    "version": "v1.2.34 (GPL)",
+    "sha": "865cf7a",
+    "repo": "https://github.com/zoratu/tlaplusplus",
+    "lang": "Rust",
+    "build": "cargo --release (bench only)"
+  },
+  "tlago": {
+    "version": "dev+2d3d8f7",
+    "sha": "2d3d8f7",
+    "repo": "https://github.com/glycerine/tlago",
+    "lang": "Go",
+    "build": "go build"
+  },
+  "tla-go": {
+    "version": "dev+d8cfc22",
+    "sha": "d8cfc22",
+    "repo": "https://github.com/upamune/tla-go",
+    "lang": "Go",
+    "build": "go build"
+  },
+  "tlc-static": {
+    "version": "v2026.12.03",
+    "sha": null,
+    "repo": "https://github.com/yashikota/tlc-static",
+    "lang": "Java/Graal",
+    "build": "static binary"
+  },
+  "java-tlc": {
+    "version": "v1.8.0",
+    "sha": null,
+    "repo": "https://github.com/tlaplus/tlaplus",
+    "lang": "Java 21",
+    "build": "tla2tools.jar + CommunityModules"
+  },
+  "spock": {
+    "version": "v0.12.0",
+    "sha": "0fda750",
+    "repo": "https://github.com/leostera/spock",
+    "lang": "Rust+JIT (.spock)",
+    "build": "release binary (--no-cache)"
+  }
+}

@@ -1,0 +1,8 @@
+---- MODULE FuncLitRuntimeN ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLE n, f
+Init == n = 1 /\ f = [j \in 1..n |-> j]
+Next == n < N /\ n' = n + 1 /\ f' = [j \in 1..n' |-> f[1] + j]
+Inv == \A j \in DOMAIN f : f[j] <= 2 * N
+====
