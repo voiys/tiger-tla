@@ -964,6 +964,8 @@ pub const ValuePool = struct {
     need_serial: bool = false,
     /// Optional cap on set materialization size during speculative compilation (0 = unlimited).
     enum_cap: u32 = 0,
+    /// Monotonic counter bumped on `reset_scratch` so VM caches detect stale scratch IDs.
+    scratch_epoch: u64 = 1,
 
     pub fn init_in_place(
         target: *ValuePool,
@@ -1207,6 +1209,7 @@ pub const ValuePool = struct {
         assert(self.cmp_stack.items.len == 0);
         assert(self.ens_stack.items.len == 0);
         assert(self.mem_stack.items.len == 0);
+        self.scratch_epoch +%= 1;
         self.arenas[1].reset();
         self.worker_enums.clear();
         self.worker_fps.clear();
@@ -2882,21 +2885,13 @@ pub const ValuePool = struct {
                 if (kv == v) return @intCast(idx);
             }
         }
-        const ev = self.get(v);
         var lo: u32 = 0;
         var hi: u32 = count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const kv = kids[mid];
             if (kv == v) return mid;
-            const ek = self.get(kv);
-            const c: std.math.Order = if (ek.tag == ev.tag and
-                (ek.tag == .int_v or ek.tag == .bool_v))
-                std.math.order(ek.i, ev.i)
-            else if (ek.tag == ev.tag and
-                (ek.tag == .str_v or (ek.tag == .model_v and ek.b == ev.b)))
-                std.math.order(ek.a, ev.a)
-            else
+            const c: std.math.Order = self.try_cmp_shallow(kv, v) orelse
                 try self.core_cmp(kv, v);
             switch (c) {
                 .eq => return mid,
@@ -4161,6 +4156,36 @@ pub const ValuePool = struct {
         };
     }
 
+    inline fn try_cmp_scalar_tuple(
+        self: *const ValuePool,
+        a: ValueId,
+        b: ValueId,
+    ) ?std.math.Order {
+        assert(a != none and b != none);
+        if (a == b) return .eq;
+        const ea = self.get(a);
+        const eb = self.get(b);
+        assert(ea.tag != .undef and eb.tag != .undef);
+        if (ea.tag != eb.tag) return null;
+        return switch (ea.tag) {
+            .int_v, .bool_v => std.math.order(ea.i, eb.i),
+            .str_v => std.math.order(ea.a, eb.a),
+            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
+            .tuple => blk: {
+                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
+                if (ea.n > 4) break :blk null;
+                const ak = self.kids_slice(a)[0..ea.n];
+                const bk = self.kids_slice(b)[0..eb.n];
+                for (ak, bk) |va, vb| {
+                    const o = self.try_cmp_scalar(va, vb) orelse break :blk null;
+                    if (o != .eq) break :blk o;
+                }
+                break :blk .eq;
+            },
+            else => null,
+        };
+    }
+
     inline fn try_cmp_slice_inline(
         self: *const ValuePool,
         a: ValueId,
@@ -4174,7 +4199,7 @@ pub const ValuePool = struct {
         const bk = self.kids_slice(b)[b_off..][0..count];
         assert(ak.len == count and bk.len == count);
         for (ak, bk) |va, vb| {
-            const o = self.try_cmp_scalar(va, vb) orelse return null;
+            const o = self.try_cmp_shallow(va, vb) orelse return null;
             if (o != .eq) return o;
         }
         return .eq;
@@ -4190,15 +4215,48 @@ pub const ValuePool = struct {
         const ak = self.kids_slice(a);
         const bk = self.kids_slice(b);
         assert(ak.len == n * 2 and bk.len == n * 2);
-        for (ak[0..n], bk[0..n]) |ka, kb| {
-            const o = std.math.order(ka, kb);
-            if (o != .eq) return o;
+        if (!std.mem.eql(u32, ak[0..n], bk[0..n])) {
+            for (ak[0..n], bk[0..n]) |ka, kb| {
+                const o = std.math.order(ka, kb);
+                if (o != .eq) return o;
+            }
         }
         for (ak[n..], bk[n..]) |va, vb| {
-            const o = self.try_cmp_scalar(va, vb) orelse return null;
+            const o = self.try_cmp_scalar_tuple(va, vb) orelse return null;
             if (o != .eq) return o;
         }
         return .eq;
+    }
+
+    inline fn try_cmp_shallow(self: *const ValuePool, a: ValueId, b: ValueId) ?std.math.Order {
+        assert(a != none and b != none);
+        if (a == b) return .eq;
+        const ea = self.get(a);
+        const eb = self.get(b);
+        assert(ea.tag != .undef and eb.tag != .undef);
+        if (ea.tag != eb.tag) return null;
+        return switch (ea.tag) {
+            .int_v, .bool_v => std.math.order(ea.i, eb.i),
+            .str_v => std.math.order(ea.a, eb.a),
+            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
+            .tuple => blk: {
+                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
+                if (ea.n > 4) break :blk null;
+                const ak = self.kids_slice(a)[0..ea.n];
+                const bk = self.kids_slice(b)[0..eb.n];
+                for (ak, bk) |va, vb| {
+                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
+                    if (o != .eq) break :blk o;
+                }
+                break :blk .eq;
+            },
+            .record => blk: {
+                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
+                if (ea.n > 8) break :blk null;
+                break :blk self.try_cmp_record_inline(a, b, ea.n);
+            },
+            else => null,
+        };
     }
 
     fn cmp_slice_fast(
@@ -4213,7 +4271,7 @@ pub const ValuePool = struct {
         const ak = self.kids_slice(a)[a_off..][0..count];
         const bk = self.kids_slice(b)[b_off..][0..count];
         for (ak, bk, 0..) |va, vb, k| {
-            if (self.try_cmp_scalar(va, vb)) |o| {
+            if (self.try_cmp_shallow(va, vb)) |o| {
                 if (o != .eq) return o;
                 continue;
             }
@@ -4386,9 +4444,11 @@ pub const ValuePool = struct {
         if (ea.tag == .record and eb.tag == .record) {
             const an = self.kids_slice(a)[0..ea.n];
             const bn = self.kids_slice(b)[0..eb.n];
-            for (an, bn) |ka, kb| {
-                const o = std.math.order(ka, kb);
-                if (o != .eq) return o;
+            if (!std.mem.eql(u32, an, bn)) {
+                for (an, bn) |ka, kb| {
+                    const o = std.math.order(ka, kb);
+                    if (o != .eq) return o;
+                }
             }
             return self.cmp_slice_fast(a, ea.n, b, eb.n, ea.n);
         }
@@ -6114,6 +6174,93 @@ pub const ValuePool = struct {
         return self.promote_impl(v, true);
     }
 
+    const LazyCursor = struct {
+        id: ValueId,
+        next: u32,
+        end: u32,
+        extra1: ValueId,
+        extra2: ValueId,
+    };
+
+    /// Returns true if `root` or any reachable child is a `.filter_set` or `.lazy_fcn`
+    /// whose evaluator handle `e.b >= min_handle` (or if the nesting stack overflows).
+    pub fn has_lazy_above(self: *const ValuePool, root: ValueId, min_handle: u32) bool {
+        assert(root != none);
+        assert(self.consistent());
+        const root_e = self.get(root);
+        if ((root_e.tag == .filter_set or root_e.tag == .lazy_fcn) and
+            root_e.b >= min_handle)
+        {
+            return true;
+        }
+        var stk: [256]LazyCursor = undefined;
+        var sp: usize = 0;
+        if (self.lazy_cursor_for(root, root_e)) |cur| {
+            stk[0] = cur;
+            sp = 1;
+        }
+        while (sp > 0) {
+            const top = &stk[sp - 1];
+            const child: ValueId = if (top.next < top.end) blk: {
+                const k = top.next;
+                top.next += 1;
+                break :blk self.kid(top.id, k);
+            } else if (top.extra1 != none) blk: {
+                const c = top.extra1;
+                top.extra1 = none;
+                break :blk c;
+            } else if (top.extra2 != none) blk: {
+                const c = top.extra2;
+                top.extra2 = none;
+                break :blk c;
+            } else {
+                sp -= 1;
+                continue;
+            };
+            const ce = self.get(child);
+            if ((ce.tag == .filter_set or ce.tag == .lazy_fcn) and ce.b >= min_handle) {
+                return true;
+            }
+            if (self.lazy_cursor_for(child, ce)) |cur| {
+                if (sp >= stk.len) return true;
+                stk[sp] = cur;
+                sp += 1;
+            }
+        }
+        return false;
+    }
+
+    fn lazy_cursor_for(self: *const ValuePool, id: ValueId, e: Entry) ?LazyCursor {
+        assert(id != none);
+        assert(self.consistent());
+        if (has_kids(e.tag)) {
+            const r = value_kid_range(e);
+            const extra1: ValueId = if (e.tag == .lazy_fcn and e.i != none)
+                @intCast(e.i)
+            else
+                none;
+            if (r[0] == r[1] and extra1 == none) return null;
+            return .{
+                .id = id,
+                .next = r[0],
+                .end = r[1],
+                .extra1 = extra1,
+                .extra2 = none,
+            };
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset, .filter_set => {
+                assert(e.a != none);
+                return .{ .id = id, .next = 0, .end = 0, .extra1 = e.a, .extra2 = none };
+            },
+            .fcn_set, .cup, .cap, .diff => {
+                assert(e.a != none and e.b != none);
+                return .{ .id = id, .next = 0, .end = 0, .extra1 = e.a, .extra2 = e.b };
+            },
+            else => return null,
+        }
+    }
+
     fn promote_impl(self: *ValuePool, v: ValueId, allow_lazy: bool) Error!ValueId {
         assert(v != none);
         if (!is_scratch(v)) return v;
@@ -6775,4 +6922,28 @@ test "ProductCursor matches materialized elems in exact TLC canonical order" {
     // Partitions of 10 into 4 positive parts: (1,1,1,7),(1,1,2,6),(1,1,3,5),(1,1,4,4),
     // (1,2,2,5),(1,2,3,4),(1,3,3,3),(2,2,2,4),(2,2,3,3) = 9.
     try testing.expectEqual(@as(u32, 9), count);
+}
+
+test "has_lazy_above handles wide sets without false positive" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+
+    var tuples: [300]ValueId = undefined;
+    for (&tuples, 0..) |*slot_id, i| {
+        const x = try p.mk_int(@intCast(i));
+        const y = try p.mk_int(@intCast(i + 1));
+        slot_id.* = try p.mk_tuple(&.{ x, y });
+    }
+    const wide_set = try p.mk_set_sorted(.scratch, &tuples);
+    try testing.expect(!p.has_lazy_above(wide_set, 0));
+
+    var mixed: [300]ValueId = tuples;
+    const base = try p.mk_interval(1, 3);
+    mixed[299] = try p.mk_filter_set(base, 5);
+    const lazy_set = try p.mk_set_raw(&mixed);
+    try testing.expect(p.has_lazy_above(lazy_set, 0));
+    try testing.expect(p.has_lazy_above(lazy_set, 5));
+    try testing.expect(!p.has_lazy_above(lazy_set, 6));
 }

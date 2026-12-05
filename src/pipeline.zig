@@ -2279,6 +2279,7 @@ const LiveCtx = struct {
     diameter: i64 = 0,
     live_ir: ?*const general_ir.LiveCompiled = null,
     vm: ?*general_ir.VmExec = null,
+    atom_bits: []const []const u64 = &.{},
 
     fn evaluator(self: *const LiveCtx) liveness.GraphEvaluator {
         assert(self.rows.len % @max(self.n, 1) == 0);
@@ -2302,6 +2303,11 @@ const LiveCtx = struct {
         const self: *const LiveCtx = @ptrCast(@alignCast(ctx));
         assert(atom_id < self.atoms.len);
         assert(self.atoms[atom_id].what != .unchanged);
+        if (atom_id < self.atom_bits.len and self.atom_bits[atom_id].len > 0) {
+            const w = s >> 6;
+            assert(w < self.atom_bits[atom_id].len);
+            return (self.atom_bits[atom_id][w] & (@as(u64, 1) << @intCast(s & 63))) != 0;
+        }
         if (self.graph) |g| {
             if (s < g.level.len) self.env.ctx.stats.level = g.level[s];
             self.env.ctx.stats.distinct = @as(i64, s) + 1;
@@ -3241,6 +3247,176 @@ fn check_live(
     try check_rows(run, &low, graph, rows, r);
 }
 
+/// Precomputed per-atom bitsets over `0..graph.state_count` states for compiled pure atoms.
+const LiveAtomBits = struct {
+    slices: [][]u64 = &.{},
+
+    fn deinit(self: *LiveAtomBits, gpa: Allocator) void {
+        assert(self.slices.len <= std.math.maxInt(u32));
+        for (self.slices) |sl| {
+            if (sl.len > 0) gpa.free(sl);
+        }
+        if (self.slices.len > 0) gpa.free(self.slices);
+        self.slices = &.{};
+        assert(self.slices.len == 0);
+    }
+};
+
+const LiveAtomJob = struct {
+    gpa: Allocator,
+    master_env: *const eval.ModelEnv,
+    live_ir: *const general_ir.LiveCompiled,
+    rows: []const ValueId,
+    n_vars: u32,
+    state_count: u32,
+    words: u32,
+    n_threads: u32,
+    eligible: []const u32,
+    slices: [][]u64,
+    aborted: std.atomic.Value(bool) = .init(false),
+};
+
+fn eval_live_atom_range(
+    job: *LiveAtomJob,
+    w_env: *eval.ModelEnv,
+    vm: *general_ir.VmExec,
+    w_start: u32,
+    w_end: u32,
+) void {
+    assert(w_start <= w_end and w_end <= job.words);
+    assert(job.n_vars <= general_ir.max_mask_vars);
+    var w: u32 = w_start;
+    while (w < w_end) : (w += 1) {
+        if (job.aborted.load(.acquire)) return;
+        const s_base: u32 = w * 64;
+        const rem: u32 = @min(64, job.state_count - s_base);
+        for (job.eligible) |id| {
+            const plan = job.live_ir.atoms[id];
+            var mask: u64 = 0;
+            var bit: u32 = 0;
+            while (bit < rem) : (bit += 1) {
+                const s = s_base + bit;
+                const row = job.rows[@as(usize, s) * job.n_vars ..][0..job.n_vars];
+                const vr = if (plan.is_enabled)
+                    vm.exec_enabled(
+                        &job.live_ir.model,
+                        plan.entry,
+                        w_env,
+                        row,
+                        job.n_vars,
+                        plan.changed_vars[0..plan.changed_len],
+                    )
+                else
+                    vm.eval_bool(&job.live_ir.model, plan.entry, w_env, row, null);
+                const res = vr catch {
+                    job.aborted.store(true, .release);
+                    return;
+                };
+                if (res != .ok) {
+                    job.aborted.store(true, .release);
+                    return;
+                }
+                if (res.ok) mask |= (@as(u64, 1) << @intCast(bit));
+            }
+            job.slices[id][w] = mask;
+        }
+        w_env.reset_scratch();
+    }
+}
+
+fn live_atom_worker(job: *LiveAtomJob, tid: u32) void {
+    assert(tid < job.n_threads);
+    assert(job.n_threads >= 1);
+    const total_w: u64 = job.words;
+    const w_start: u32 = @intCast((total_w * tid) / job.n_threads);
+    const w_end: u32 = @intCast((total_w * (tid + 1)) / job.n_threads);
+    if (w_start >= w_end or job.aborted.load(.acquire)) return;
+    var w_env: eval.ModelEnv = undefined;
+    eval.ModelEnv.init_worker(&w_env, job.gpa, job.master_env) catch {
+        job.aborted.store(true, .release);
+        return;
+    };
+    defer w_env.deinit_worker();
+    var vm: general_ir.VmExec = .{};
+    defer vm.deinit(job.gpa);
+    eval_live_atom_range(job, &w_env, &vm, w_start, w_end);
+}
+
+fn run_live_atom_job(job: *LiveAtomJob) bool {
+    assert(job.n_threads >= 1 and job.n_threads <= 16);
+    assert(job.words > 0 and job.eligible.len > 0);
+    var threads: [15]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned + 1 < job.n_threads) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(
+            .{},
+            live_atom_worker,
+            .{ job, @as(u32, @intCast(spawned + 1)) },
+        ) catch {
+            job.aborted.store(true, .release);
+            for (threads[0..spawned]) |t| t.join();
+            return false;
+        };
+    }
+    live_atom_worker(job, 0);
+    for (threads[0..spawned]) |t| t.join();
+    return !job.aborted.load(.acquire);
+}
+
+fn build_live_atom_bits(
+    run: Run,
+    low: *const Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+) OomError!LiveAtomBits {
+    assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
+    assert(run.env.frozen);
+    if (comptime (builtin.cpu.arch == .wasm32 or builtin.os.tag == .freestanding)) return .{};
+    const n_vars = run.env.var_count();
+    if (graph.state_count < 4096 or run.opts.workers <= 1 or run.env.is_worker or
+        run.env.view != null or n_vars > general_ir.max_mask_vars or
+        low.live_ir.atoms.len == 0)
+    {
+        return .{};
+    }
+    var eligible: std.ArrayList(u32) = .empty;
+    defer eligible.deinit(run.gpa);
+    for (low.lw.atoms.items, 0..) |a, idx| {
+        if (idx >= low.live_ir.atoms.len or a.what == .unchanged) continue;
+        if (a.kind != .state_pred and a.kind != .enabled_angle) continue;
+        if (low.live_ir.atoms[idx].entry == general_ir.invalid_pc) continue;
+        try eligible.append(run.gpa, @intCast(idx));
+    }
+    if (eligible.items.len == 0) return .{};
+    const words: u32 = @intCast((graph.state_count + 63) / 64);
+    var bits: LiveAtomBits = .{ .slices = try run.gpa.alloc([]u64, low.lw.atoms.items.len) };
+    @memset(bits.slices, &.{});
+    errdefer bits.deinit(run.gpa);
+    for (eligible.items) |id| {
+        bits.slices[id] = try run.gpa.alloc(u64, words);
+        @memset(bits.slices[id], 0);
+    }
+    run.env.reset_scratch();
+    const n_threads: u32 = @intCast(@min(@as(u32, run.opts.workers), @min(words, 16)));
+    var job: LiveAtomJob = .{
+        .gpa = run.gpa,
+        .master_env = run.env,
+        .live_ir = &low.live_ir,
+        .rows = rows,
+        .n_vars = n_vars,
+        .state_count = graph.state_count,
+        .words = words,
+        .n_threads = n_threads,
+        .eligible = eligible.items,
+        .slices = bits.slices,
+    };
+    if (!run_live_atom_job(&job)) {
+        bits.deinit(run.gpa);
+        return .{};
+    }
+    return bits;
+}
+
 /// Checks the lowered formulas with the evaluator over the permanent state rows.
 fn check_rows(
     run: Run,
@@ -3262,6 +3438,8 @@ fn check_rows(
     for (graph.level) |lv| max_lvl = @max(max_lvl, lv);
     var vm: general_ir.VmExec = .{};
     defer if (!run.opts.skip_teardown) vm.deinit(gpa);
+    var atom_bits = try build_live_atom_bits(run, low, graph, rows);
+    defer if (!run.opts.skip_teardown) atom_bits.deinit(gpa);
     const ctx: LiveCtx = .{
         .gpa = gpa,
         .env = run.env,
@@ -3274,6 +3452,7 @@ fn check_rows(
         .diameter = @intCast(max_lvl),
         .live_ir = &low.live_ir,
         .vm = &vm,
+        .atom_bits = atom_bits.slices,
     };
     const eval_fns = ctx.evaluator();
     const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
@@ -5563,4 +5742,46 @@ test "pipeline: named INSTANCE stdlib lookup and lazy set BagIn lookup do not pa
     defer rb.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.invariant, rb.status);
     try testing.expectEqualStrings("Inv", rb.violated_name.?);
+}
+
+test "parameterized INSTANCE guards/invariants and nested lazy fcn_set filter across states" {
+    const gpa = testing.allocator;
+    const param_src =
+        \\---- MODULE ParamInstRegression ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b
+        \\Values == 0..2
+        \\---- MODULE InnerChan ----
+        \\CONSTANT Data
+        \\VARIABLE channel
+        \\TypeOK == channel \in Data
+        \\Send(v) == channel < 2 /\ channel' = v
+        \\====
+        \\Pair(target) == INSTANCE InnerChan WITH Data <- Values, channel <- target
+        \\Init == a = 0 /\ b = 0
+        \\Next == \/ Pair(a)!Send(a + 1) /\ UNCHANGED b
+        \\        \/ Pair(b)!Send(b + 1) /\ UNCHANGED a
+        \\Inv == Pair(a)!TypeOK /\ Pair(b)!TypeOK
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var rp = check_text(param_src, cfg_src, .{});
+    defer rp.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, rp.status);
+    try testing.expectEqual(@as(u64, 9), rp.distinct);
+
+    const filter_src =
+        \\---- MODULE NestedLazyFilter ----
+        \\EXTENDS Naturals
+        \\VARIABLES x
+        \\Caps == [{1, 2} -> {n \in Nat : n > 0}]
+        \\Init == x = 0
+        \\Next == x' = (x + 2) % 6
+        \\Inv == [i \in {1, 2} |-> x + i] \in Caps
+        \\====
+    ;
+    var rf = check_text(filter_src, cfg_src, .{});
+    defer rf.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, rf.status);
+    try testing.expectEqual(@as(u64, 3), rf.distinct);
 }

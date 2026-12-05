@@ -3913,7 +3913,7 @@ pub const ModelEnv = struct {
         }
     }
 
-    const Expansion = struct { node: NodeId, env: u32, name: StrId, def: DefId };
+    pub const Expansion = struct { node: NodeId, env: u32, name: StrId, def: DefId };
 
     /// A use of a user definition (with its arguments bound) as the definition's body, or null.
     /// Configuration overrides by an operator expand to the overriding definition.
@@ -4513,6 +4513,39 @@ pub const ModelEnv = struct {
         self.cdot_extra_generated = 0;
         self.scope_tmp.clear();
         self.pool.reset_scratch();
+    }
+
+    pub const ScratchMark = struct {
+        cells: usize,
+        scopes: usize,
+        lazy: usize,
+    };
+
+    /// Captures the current scratch environment watermarks so transient compiler resolution
+    /// (`expand_goal`, `MaskAnalyzer`) can roll back cells, scopes, and lazy handles together.
+    pub fn mark_scratch(self: *const ModelEnv) ScratchMark {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.scopes.items.len >= self.scopes_frozen);
+        assert(self.lazy_fns.items.len >= self.lazy_frozen);
+        return .{
+            .cells = self.cells.items.len,
+            .scopes = self.scopes.items.len,
+            .lazy = self.lazy_fns.items.len,
+        };
+    }
+
+    /// Restores scratch cells, scopes, and lazy function handles back to `mark`.
+    pub fn restore_scratch_env(self: *ModelEnv, mark: ScratchMark) void {
+        assert(mark.cells >= self.cells_frozen and mark.cells <= self.cells.items.len);
+        assert(mark.scopes >= self.scopes_frozen and mark.scopes <= self.scopes.items.len);
+        assert(mark.lazy >= self.lazy_frozen and mark.lazy <= self.lazy_fns.items.len);
+        const scopes_shrank = mark.scopes < self.scopes.items.len;
+        const lazy_shrank = mark.lazy < self.lazy_fns.items.len;
+        value.truncate_list(&self.cells, mark.cells);
+        value.truncate_list(&self.scopes, mark.scopes);
+        value.truncate_list(&self.lazy_fns, mark.lazy);
+        if (scopes_shrank) self.scope_tmp.clear();
+        if (lazy_shrank) self.lazy_index.clear();
     }
 
     /// Drops whatever the machine was doing (after an error).
@@ -6603,8 +6636,8 @@ pub const ModelEnv = struct {
         if (self.reads_nxt != f.x or self.reads_cur != f.y) return;
         if (@as(u32, @truncate(self.impure_calls)) != f.c) return;
         if (self.cells.items[f.a].kind != .let_val) return;
-        const tag = self.pool.tag(v);
-        if (tag == .lazy_fcn or tag == .filter_set) return;
+        if (self.lazy_fns.items.len > self.lazy_frozen and
+            self.pool.has_lazy_above(v, self.lazy_frozen)) return;
         const kept = self.pool.promote_keep_lazy(v) catch |err| switch (err) {
             error.EvalFailed => return,
             else => |e| return e,
@@ -6618,8 +6651,8 @@ pub const ModelEnv = struct {
         assert(f.a != invalid);
         if (self.is_worker) return;
         if (self.reads_nxt != f.x or self.reads_cur != f.y) return;
-        const tag = self.pool.tag(v);
-        if (tag == .lazy_fcn or tag == .filter_set) return;
+        if (self.lazy_fns.items.len > self.lazy_frozen and
+            self.pool.has_lazy_above(v, self.lazy_frozen)) return;
         const kept = self.pool.promote_keep_lazy(v) catch |err| switch (err) {
             error.EvalFailed => return,
             else => |e| return e,
@@ -6820,7 +6853,10 @@ pub const ModelEnv = struct {
                                 error.EvalFailed => v,
                                 else => |e| return e,
                             };
-                            if (!ValuePool.is_scratch(kept)) {
+                            const has_scratch_lazy =
+                                self.lazy_fns.items.len > self.lazy_frozen and
+                                self.pool.has_lazy_above(kept, self.lazy_frozen);
+                            if (!ValuePool.is_scratch(kept) and !has_scratch_lazy) {
                                 try self.def_cache.put(self.gpa, key, kept);
                             }
                             return self.finish(kept);

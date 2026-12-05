@@ -1,0 +1,1070 @@
+#!/usr/bin/env python3
+"""Repeatable Boat 8-vCPU head-to-head benchmark & autoresearch progression logger.
+
+Usage examples:
+  # Seed the 2026-12-04 baseline into bench/history.{jsonl,tsv} and bench/PROGRESSION.md
+  python3 bench/boat_autoresearch.py --seed-baseline
+
+  # Run a full same-machine benchmark on a fresh Boat 8-vCPU VM (auto-deletes VM on exit)
+  python3 bench/boat_autoresearch.py --tag "wave12-imm-exec" --profile full \\
+      --notes "Phases 1-6: IR RECURSIVE, DirectSym orbit canon, shallow cmp, has_lazy_above cursor"
+
+  # Fast inner-loop autoresearch run (tiger-tla + tla-next live anchor on Boat, ~1 min)
+  python3 bench/boat_autoresearch.py --tag "exp-foo" --profile anchor --notes "try foo"
+
+  # Regenerate bench/history.tsv and bench/PROGRESSION.md offline from bench/history.jsonl
+  python3 bench/boat_autoresearch.py --rebuild-views
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BENCH_DIR = REPO_ROOT / "bench"
+RUNS_DIR = BENCH_DIR / "runs"
+HISTORY_JSONL = BENCH_DIR / "history.jsonl"
+HISTORY_TSV = BENCH_DIR / "history.tsv"
+PROGRESSION_MD = BENCH_DIR / "PROGRESSION.md"
+BASELINE_2026_12_04 = BENCH_DIR / "results_2026-12-04.json"
+DEFAULT_RIVALS_CACHE = Path.home() / ".cache" / "tiger-tla-boat" / "rivals-x86_64-linux.tar.gz"
+ZIG_LINUX_URL = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
+
+EXHAUSTIVE_FAST_MODELS = ["Pipeline36", "Commit", "GameOfLife", "Philosophers", "Queue"]
+SUITE2_MODELS = [
+    "MCLamportMutex",
+    "Barriers",
+    "MCVoting",
+    "MCBinarySearch",
+    "MCDisruptor_MPMC",
+    "PaxosCommit",
+    "EWD998Small",
+    "MCbtree",
+    "FastPaxos",
+    "SpanTree",
+    "cf1s_folklore",
+    "TLCSailfish1",
+]
+IMMEDIATE_CHECKERS = {
+    "tiger-tla",
+    "tla-next",
+    "manyan",
+    "everystate",
+    "fasttlc",
+    "taehoon-tlc-rs",
+    "diodor",
+    "irontla",
+    "tla-mc",
+    "kripke",
+    "bbcvc-tla-rs",
+    "tlaplusplus",
+    "tlago",
+    "tla-go",
+}
+
+REMOTE_RUNNER_PY = r'''#!/usr/bin/env python3
+"""Remote Boat VM benchmark runner for tiger-tla + same-machine rivals."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+WORK = Path("/home/user/bench_work")
+B = WORK / "bin"
+REPOS = WORK / "repos"
+EX = WORK / "examples"
+CM = EX / "community-modules"
+
+DISTINCT_PATTERNS = [
+    re.compile(r"([0-9][0-9,]*)\s+distinct states\s+found", re.I),
+    re.compile(r"distinct_states[\"':=\s]+([0-9][0-9,]*)", re.I),
+    re.compile(r"distinct:\s*([0-9][0-9,]*)", re.I),
+    re.compile(r"found\s+([0-9][0-9,]*)\s+distinct\s+states", re.I),
+]
+GENERATED_PATTERNS = [
+    re.compile(r"([0-9][0-9,]*)\s+states?\s+generated", re.I),
+    re.compile(r"generated_states[\"':=\s]+([0-9][0-9,]*)", re.I),
+]
+SPOCK_DISTINCT_RE = re.compile(r"([0-9][0-9,]*)\s+distinct\s+states", re.I)
+
+CRASH_MARKERS = (
+    "panic:",
+    "panicked at",
+    "reached unreachable",
+    "segmentation fault",
+    "aborted (core dumped)",
+)
+
+FAST_SUITE = [
+    ("Pipeline36", "fast-suite/Pipeline36/Pipeline36.tla", "fast-suite/Pipeline36/Pipeline36.cfg", 20, 0, 4209),
+    ("Commit", "fast-suite/Commit/Commit.tla", "fast-suite/Commit/Commit.cfg", 20, 0, 282251),
+    ("GameOfLife", "fast-suite/GameOfLife/GameOfLife.tla", "fast-suite/GameOfLife/GameOfLife.cfg", 20, 0, 65536),
+    ("Philosophers", "fast-suite/Philosophers/Philosophers.tla", "fast-suite/Philosophers/Philosophers.cfg", 20, 0, 128889),
+    ("Queue", "fast-suite/Queue/Queue.tla", "fast-suite/Queue/Queue.cfg", 20, 0, 44044),
+    ("Store", "fast-suite/Store/Store.tla", "fast-suite/Store/Store.cfg", 20, 12, None),
+]
+
+EXAMPLES_SUITE = [
+    ("MCLamportMutex", "tlaplus-examples/lamport_mutex/MCLamportMutex.tla", "tlaplus-examples/lamport_mutex/MCLamportMutex.cfg", 30, 0, 724274),
+    ("Barriers", "tlaplus-examples/barriers/Barriers.tla", "tlaplus-examples/barriers/Barriers.cfg", 30, 0, 29279),
+    ("MCVoting", "tlaplus-examples/PaxosHowToWinATuringAward/MCVoting.tla", "tlaplus-examples/PaxosHowToWinATuringAward/MCVoting.cfg", 30, 0, 6752),
+    ("MCBinarySearch", "tlaplus-examples/LoopInvariance/MCBinarySearch.tla", "tlaplus-examples/LoopInvariance/MCBinarySearch.cfg", 30, 0, 27953),
+    ("MCDisruptor_MPMC", "tlaplus-examples/Disruptor/MCDisruptor_MPMC.tla", "tlaplus-examples/Disruptor/MCDisruptor_MPMC.cfg", 30, 0, 112929),
+    ("PaxosCommit", "tlaplus-examples/transaction_commit/PaxosCommit.tla", "tlaplus-examples/transaction_commit/PaxosCommit.cfg", 30, 0, 1321761),
+    ("EWD998Small", "tlaplus-examples/ewd998/EWD998.tla", "tlaplus-examples/ewd998/EWD998Small.cfg", 30, 0, 1520618),
+    ("MCbtree", "tlaplus-examples/btree/MCbtree.tla", "tlaplus-examples/btree/MCbtree.cfg", 30, 0, 374727),
+    ("FastPaxos", "tlaplus-examples/SimplifiedFastPaxos/FastPaxos.tla", "tlaplus-examples/SimplifiedFastPaxos/FastPaxos.cfg", 30, 0, 25617),
+    ("SpanTree", "tlaplus-examples/SpanningTree/SpanTree.tla", "tlaplus-examples/SpanningTree/SpanTree.cfg", 30, 0, 1236),
+    ("cf1s_folklore", "tlaplus-examples/cf1s-folklore/cf1s_folklore.tla", "tlaplus-examples/cf1s-folklore/cf1s_folklore.cfg", 30, 0, 2057174),
+    ("TLCSailfish1", "tlaplus-examples/dag-consensus/TLCSailfish1.tla", "tlaplus-examples/dag-consensus/TLCSailfish1.cfg", 30, 0, 109604),
+]
+
+FOCUS_1W_MODELS = [
+    ("MCbtree", "tlaplus-examples/btree/MCbtree.tla", "tlaplus-examples/btree/MCbtree.cfg", 45, 0, 374727),
+    ("FastPaxos", "tlaplus-examples/SimplifiedFastPaxos/FastPaxos.tla", "tlaplus-examples/SimplifiedFastPaxos/FastPaxos.cfg", 45, 0, 25617),
+    ("cf1s_folklore", "tlaplus-examples/cf1s-folklore/cf1s_folklore.tla", "tlaplus-examples/cf1s-folklore/cf1s_folklore.cfg", 60, 0, 2057174),
+    ("TLCSailfish1", "tlaplus-examples/dag-consensus/TLCSailfish1.tla", "tlaplus-examples/dag-consensus/TLCSailfish1.cfg", 90, 0, 109604),
+]
+
+SPOCK_PAIRS = [
+    ("MCLamportMutex", "specs/lamport_mutex.spock", "three_procs", 0, 724274),
+    ("Barriers", "specs/barriers.spock", "six", 0, 29279),
+    ("MCVoting", "specs/voting.spock", "three_ballots", 0, 6752),
+    ("MCBinarySearch", "specs/binary_search.spock", "five_values", 0, 27953),
+    ("GameOfLife", "specs/game_of_life.spock", "four_by_four", 0, 65536),
+    ("MCDisruptor_MPMC", "specs/disruptor_mpmc.spock", "mpmc", 0, 112929),
+    ("PaxosCommit", "specs/paxos_commit.spock", "two_rms", 0, 1321761),
+    ("EWD998Small", "specs/ewd998.spock", "small", 0, 1520618),
+    ("MCbtree", "specs/btree.spock", "mc", 0, 374727),
+    ("FastPaxos", "specs/fast_paxos.spock", "four_replicas", 0, 25617),
+    ("SpanTree", "specs/span_tree.spock", "five_nodes", 0, 1236),
+    ("cf1s_folklore", "specs/cf1s_folklore.spock", "four_procs", 0, 2057174),
+    ("TLCSailfish1", "specs/sailfish.spock", "three_nodes", 0, 109604),
+]
+
+PROFILES = {
+    "tiger-only": {
+        "suite1_8w": ["tiger-tla"],
+        "suite1_1w": ["tiger-tla"],
+        "suite2_8w": ["tiger-tla"],
+        "spock": False,
+    },
+    "anchor": {
+        "suite1_8w": ["tiger-tla", "tla-next"],
+        "suite1_1w": ["tiger-tla", "tla-next"],
+        "suite2_8w": ["tiger-tla", "tla-next"],
+        "spock": False,
+    },
+    "core": {
+        "suite1_8w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor", "taehoon-tlc-rs"],
+        "suite1_1w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor"],
+        "suite2_8w": ["tiger-tla", "tla-next", "manyan", "everystate", "fasttlc", "taehoon-tlc-rs", "diodor"],
+        "spock": False,
+    },
+    "full": {
+        "suite1_8w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor", "taehoon-tlc-rs", "warpspec-cpu", "java-tlc"],
+        "suite1_1w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor", "warpspec-cpu"],
+        "suite2_8w": ["tiger-tla", "tla-next", "manyan", "everystate", "fasttlc", "taehoon-tlc-rs", "diodor", "warpspec-cpu", "java-tlc"],
+        "spock": True,
+    },
+}
+
+
+def parse_counts(text: str):
+    distinct = None
+    generated = None
+    for pat in DISTINCT_PATTERNS:
+        m = pat.findall(text)
+        if m:
+            distinct = int(m[-1].replace(",", ""))
+            break
+    if distinct is None:
+        m = SPOCK_DISTINCT_RE.findall(text)
+        if m:
+            distinct = int(m[-1].replace(",", ""))
+    for pat in GENERATED_PATTERNS:
+        m = pat.findall(text)
+        if m:
+            generated = int(m[-1].replace(",", ""))
+            break
+    return distinct, generated
+
+
+def hw_metadata() -> dict:
+    uname = subprocess.run(["uname", "-srm"], capture_output=True, text=True).stdout.strip()
+    nproc = subprocess.run(["nproc"], capture_output=True, text=True).stdout.strip()
+    lscpu = subprocess.run(["lscpu"], capture_output=True, text=True).stdout
+    cpu_model = next(
+        (ln.split(":", 1)[1].strip() for ln in lscpu.splitlines() if ln.startswith("Model name:")),
+        "unknown",
+    )
+    mem = subprocess.run(["free", "-m"], capture_output=True, text=True).stdout.splitlines()
+    ram_mb = int(mem[1].split()[1]) if len(mem) > 1 else None
+    return {"uname": uname, "cpu_model": cpu_model, "vcpus": int(nproc), "ram_mb": ram_mb}
+
+
+def checker_available(checker: str) -> bool:
+    if checker == "java-tlc":
+        return (B / "tla2tools.jar").exists() and shutil.which("java") is not None
+    if checker == "warpspec-cpu":
+        return (B / "warpspec").exists() and (B / "tla-gpu-gen").exists()
+    return (B / checker).exists()
+
+
+def build_cmd(checker: str, tla: Path, cfg: Path, workers: int, workdir: Path, cache_dir: Path | None = None):
+    env = dict(os.environ)
+    env["PATH"] = f"/usr/bin:/bin:/usr/local/bin:{B}"
+    cm = str(CM)
+    tla_s, cfg_s = str(tla), str(cfg)
+    if checker == "tiger-tla":
+        return [str(B / "tiger-tla"), "-workers", str(workers), f"-DTLA-Library={cm}", "-config", cfg_s, tla_s], env
+    if checker == "fasttlc":
+        return [str(B / "fasttlc"), "-workers", str(workers), f"-DTLA-Library={cm}", "-config", cfg_s, tla_s], env
+    if checker == "everystate":
+        return [str(B / "everystate"), "-workers", str(workers), f"-DTLA-Library={cm}", "-config", cfg_s, tla_s], env
+    if checker == "tla-next":
+        return [str(B / "tla-next"), f"-DTLA-Library={cm}", "tlc2.TLC", "-workers", str(workers), "-config", cfg_s, tla_s], env
+    if checker == "manyan":
+        return [str(B / "manyan"), "-workers", str(workers), f"-DTLA-Library={cm}", "-config", cfg_s, tla_s], env
+    if checker == "taehoon-tlc-rs":
+        return [str(B / "taehoon-tlc-rs"), "--lib", cm, "tlc", "-workers", str(workers), "-config", cfg_s, tla_s], env
+    if checker == "diodor":
+        return [str(B / "diodor"), "check", "--fingerprint", "-w", str(workers), "-I", cm, "-c", cfg_s, tla_s], env
+    if checker == "warpspec-cpu":
+        cmd = [str(B / "warpspec"), "check", "--cpu", "--threads", str(workers), "--lib", cm]
+        if cache_dir:
+            cmd += ["--cache-dir", str(cache_dir)]
+        cmd += [tla_s, cfg_s]
+        return cmd, env
+    if checker == "java-tlc":
+        cp = str(B / "tla2tools.jar")
+        if (B / "CommunityModules-deps.jar").exists():
+            cp += ":" + str(B / "CommunityModules-deps.jar")
+        return [
+            "/usr/bin/java",
+            f"-DTLA-Library={cm}",
+            "-cp", cp,
+            "tlc2.TLC",
+            "-workers", str(workers),
+            "-metadir", str(workdir / "metadir"),
+            "-config", cfg_s,
+            tla_s,
+        ], env
+    raise ValueError(f"unknown checker {checker}")
+
+
+def run_once(cmd: list[str], env: dict, cwd: Path, timeout_s: int, measure_rss: bool = False) -> dict:
+    with tempfile.TemporaryDirectory(prefix="bench_run_") as td:
+        td_path = Path(td)
+        rss_file = td_path / "rss.txt"
+        exec_cmd = ["/usr/bin/time", "-o", str(rss_file), "-f", "%M"] + cmd if measure_rss else cmd
+        t0 = time.perf_counter()
+        try:
+            p = subprocess.run(
+                exec_cmd,
+                cwd=str(cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+            ms = (time.perf_counter() - t0) * 1000.0
+            out = (p.stdout or "") + "\n" + (p.stderr or "")
+            low = out.lower()
+            panicked = any(m in low for m in CRASH_MARKERS)
+            distinct, generated = parse_counts(out)
+            rss_mb = None
+            if measure_rss and rss_file.exists():
+                try:
+                    kb = int(rss_file.read_text().strip().splitlines()[-1])
+                    rss_mb = round(kb / 1024.0, 2)
+                except Exception:
+                    pass
+            return {
+                "ok": (p.returncode in (0, 10, 11, 12, 13)) and not panicked,
+                "rc": p.returncode,
+                "timed_out": False,
+                "panicked": panicked,
+                "ms": round(ms, 2),
+                "rss_mb": rss_mb,
+                "distinct": distinct,
+                "generated": generated,
+                "tail": "\n".join([ln.strip() for ln in out.splitlines() if ln.strip()][-3:])[:220],
+            }
+        except subprocess.TimeoutExpired:
+            ms = (time.perf_counter() - t0) * 1000.0
+            return {
+                "ok": False,
+                "rc": None,
+                "timed_out": True,
+                "panicked": False,
+                "ms": round(ms, 2),
+                "rss_mb": None,
+                "distinct": None,
+                "generated": None,
+                "tail": f"timeout > {timeout_s}s",
+            }
+
+
+def run_checker_once(checker: str, tla: Path, cfg: Path, workers: int, timeout_s: int,
+                     cache_dir: Path | None = None, measure_rss: bool = False) -> dict:
+    with tempfile.TemporaryDirectory(prefix="bench_wd_") as wd:
+        cmd, env = build_cmd(checker, tla, cfg, workers, Path(wd), cache_dir=cache_dir)
+        return run_once(cmd, env, tla.parent, timeout_s, measure_rss=measure_rss)
+
+
+def run_suite(checkers: list[str], models, workers: int, rounds: int, cache_root: Path, tag: str) -> dict:
+    active = [c for c in checkers if checker_available(c)]
+    res = {chk: {} for chk in active}
+    cold_map: dict[tuple[str, str], float | None] = {}
+    failed_early: dict[tuple[str, str], dict] = {}
+    runs_map: dict[tuple[str, str], list[float]] = {(c, m[0]): [] for c in active for m in models}
+    last_map: dict[tuple[str, str], dict] = {}
+
+    if workers == 8 and "warpspec-cpu" in active:
+        for name, tla_rel, cfg_rel, to, _, _ in models:
+            tla, cfg = EX / tla_rel, EX / cfg_rel
+            cdir = cache_root / "warpspec-cpu"
+            r_cold = run_checker_once("warpspec-cpu", tla, cfg, workers, max(to, 90), cache_dir=cdir)
+            cold_map[("warpspec-cpu", name)] = r_cold["ms"] if r_cold["ok"] else None
+            if not r_cold["ok"]:
+                st = "timeout" if r_cold["timed_out"] else ("panic" if r_cold["panicked"] else "error")
+                failed_early[("warpspec-cpu", name)] = {
+                    "status": st, "cold_ms": r_cold["ms"], "ms": None, "rss_mb": None,
+                    "distinct": r_cold["distinct"], "generated": r_cold["generated"],
+                    "rc": r_cold["rc"], "note": r_cold["tail"],
+                }
+                print(f"  COLD warpspec-cpu     {name:18} {st} ({r_cold['ms']}ms)", flush=True)
+            else:
+                print(f"  COLD warpspec-cpu     {name:18} ok ({r_cold['ms']}ms)", flush=True)
+
+    for rnd in range(rounds):
+        print(f"\n=== {tag} ({workers}w) Round {rnd + 1}/{rounds} ===", flush=True)
+        for name, tla_rel, cfg_rel, to, _, _ in models:
+            tla, cfg = EX / tla_rel, EX / cfg_rel
+            for chk in active:
+                if (chk, name) in failed_early:
+                    continue
+                cdir = (cache_root / chk) if chk == "warpspec-cpu" else None
+                eff_to = max(to, 45) if chk == "java-tlc" and name in ("PaxosCommit", "cf1s_folklore") else to
+                r = run_checker_once(chk, tla, cfg, workers, eff_to, cache_dir=cdir)
+                last_map[(chk, name)] = r
+                if not r["ok"]:
+                    st = "timeout" if r["timed_out"] else ("panic" if r["panicked"] else "error")
+                    failed_early[(chk, name)] = {
+                        "status": st, "cold_ms": cold_map.get((chk, name)), "ms": None, "rss_mb": None,
+                        "distinct": r["distinct"], "generated": r["generated"],
+                        "rc": r["rc"], "note": r["tail"],
+                    }
+                    print(f"  R{rnd+1} {chk:16} {name:18} {st:10} {r['tail'][:70]}", flush=True)
+                else:
+                    runs_map[(chk, name)].append(r["ms"])
+
+    print(f"\n=== {tag} ({workers}w) Summary & RSS ===", flush=True)
+    for name, tla_rel, cfg_rel, to, exp_rc, exp_distinct in models:
+        tla, cfg = EX / tla_rel, EX / cfg_rel
+        for chk in active:
+            if (chk, name) in failed_early:
+                res[chk][name] = failed_early[(chk, name)]
+                continue
+            last = last_map[(chk, name)]
+            times = runs_map[(chk, name)]
+            status = "pass"
+            note = ""
+            if last["rc"] != exp_rc:
+                status = "verdict_mismatch"
+                note = f"rc={last['rc']} != expected {exp_rc}"
+            elif exp_distinct is not None and last["distinct"] != exp_distinct:
+                status = "count_mismatch"
+                note = f"distinct={last['distinct']} != expected {exp_distinct}"
+            cdir = (cache_root / chk) if chk == "warpspec-cpu" else None
+            rss_run = (
+                run_checker_once(chk, tla, cfg, workers, to, cache_dir=cdir, measure_rss=True)
+                if status == "pass"
+                else {"rss_mb": None}
+            )
+            res[chk][name] = {
+                "status": status,
+                "ms": round(statistics.median(times), 2),
+                "runs_ms": times,
+                "cold_ms": cold_map.get((chk, name)),
+                "rss_mb": rss_run["rss_mb"],
+                "distinct": last["distinct"],
+                "generated": last["generated"],
+                "rc": last["rc"],
+                "note": note,
+            }
+            print(
+                f"  {chk:16} {name:18} {status:15} med={res[chk][name]['ms']}ms rss={rss_run['rss_mb']}MB {note}",
+                flush=True,
+            )
+    return res
+
+
+def run_spock_suite(rounds: int) -> dict:
+    out = {}
+    spock_bin = B / "spock"
+    spock_dir = REPOS / "spock"
+    if not spock_bin.exists() or not spock_dir.exists():
+        return out
+    for name, spock_rel, model_name, exp_rc, exp_distinct in SPOCK_PAIRS:
+        times = []
+        last = None
+        cmd = [str(spock_bin), "check", "--no-cache", "--workers", "8", "--model", model_name, str(spock_dir / spock_rel)]
+        for _ in range(rounds):
+            r = run_once(cmd, dict(os.environ), spock_dir, 60, measure_rss=False)
+            last = r
+            if not r["ok"]:
+                break
+            times.append(r["ms"])
+        if not last or not last["ok"]:
+            out[name] = {
+                "status": "timeout" if (last and last["timed_out"]) else "error",
+                "ms": None, "rss_mb": None, "distinct": last["distinct"] if last else None,
+                "rc": last["rc"] if last else None, "note": last["tail"] if last else "",
+            }
+            print(f"  SPOCK {name:18} FAIL", flush=True)
+            continue
+        status = "pass"
+        note = ""
+        if last["rc"] != exp_rc:
+            status = "verdict_mismatch"
+            note = f"rc={last['rc']} != {exp_rc}"
+        elif exp_distinct is not None and last["distinct"] != exp_distinct:
+            status = "count_mismatch"
+            note = f"distinct={last['distinct']} != {exp_distinct}"
+        rss_run = run_once(cmd, dict(os.environ), spock_dir, 60, measure_rss=True) if status == "pass" else {"rss_mb": None}
+        out[name] = {
+            "status": status,
+            "ms": round(statistics.median(times), 2),
+            "runs_ms": times,
+            "rss_mb": rss_run["rss_mb"],
+            "distinct": last["distinct"],
+            "rc": last["rc"],
+            "note": note,
+        }
+        print(f"  SPOCK {name:18} {status:14} med={out[name]['ms']}ms rss={out[name]['rss_mb']}MB", flush=True)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--profile", choices=list(PROFILES.keys()), default="core")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--focus-1w", action="store_true")
+    ap.add_argument("--out", default=str(WORK / "run_result.json"))
+    args = ap.parse_args()
+
+    prof = PROFILES[args.profile]
+    hw = hw_metadata()
+    print("Hardware:", hw, flush=True)
+
+    vers = json.loads((WORK / "rivals_versions.json").read_text()) if (WORK / "rivals_versions.json").exists() else {}
+    zig_ver = subprocess.run([str(Path.home() / ".local/bin/zig"), "version"], capture_output=True, text=True).stdout.strip()
+    vers["tiger-tla"] = {"version": "working-tree", "lang": "Zig", "mode": "immediate", "zig": zig_ver}
+
+    cache_root = Path("/tmp/tla_bench_caches")
+    if cache_root.exists():
+        shutil.rmtree(cache_root)
+    cache_root.mkdir(parents=True)
+
+    suite1_8w = run_suite(prof["suite1_8w"], FAST_SUITE, 8, args.rounds, cache_root, "suite1")
+    suite1_1w = run_suite(prof["suite1_1w"], FAST_SUITE, 1, args.rounds, cache_root, "suite1")
+    suite2_8w = run_suite(prof["suite2_8w"], EXAMPLES_SUITE, 8, args.rounds, cache_root, "suite2")
+    suite2_1w_focus = (
+        run_suite(["tiger-tla"], FOCUS_1W_MODELS, 1, 2, cache_root, "suite2-focus")
+        if args.focus_1w
+        else {}
+    )
+    suite3_spock = run_spock_suite(args.rounds) if prof["spock"] else {}
+
+    oracles = {
+        "fast": {m[0]: {"rc": m[4], "distinct": m[5]} for m in FAST_SUITE},
+        "examples": {m[0]: {"rc": m[4], "distinct": m[5]} for m in EXAMPLES_SUITE},
+    }
+    data = {
+        "profile": args.profile,
+        "rounds": args.rounds,
+        "hardware": hw,
+        "versions": vers,
+        "oracles": oracles,
+        "suite1_8w": suite1_8w,
+        "suite1_1w": suite1_1w,
+        "suite2_8w": suite2_8w,
+        "suite2_1w_focus": suite2_1w_focus,
+        "suite3_spock": suite3_spock,
+    }
+    Path(args.out).write_text(json.dumps(data, indent=2) + "\n")
+    print(f"\nWrote {args.out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def sh(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=check)
+
+
+def git_info() -> tuple[str, bool]:
+    sha = sh(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT).stdout.strip()
+    dirty = bool(sh(["git", "status", "--porcelain", "--", "src", "build.zig", "build.zig.zon"], cwd=REPO_ROOT).stdout.strip())
+    return sha, dirty
+
+
+def geomean(vals: list[float]) -> float | None:
+    pos = [v for v in vals if v is not None and v > 0]
+    if not pos:
+        return None
+    return math.exp(sum(math.log(v) for v in pos) / len(pos))
+
+
+def summarize_raw(raw: dict, tlc_fallback: dict | None = None) -> dict:
+    s1_8 = raw.get("suite1_8w", {})
+    s1_1 = raw.get("suite1_1w", {})
+    s2_8 = raw.get("suite2_8w", {})
+    t1_8 = s1_8.get("tiger-tla", {})
+    t1_1 = s1_1.get("tiger-tla", {})
+    t2_8 = s2_8.get("tiger-tla", {})
+
+    def suite_stats(cells: dict, models: list[str]):
+        passed = [m for m in models if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
+        tot = round(sum(cells[m]["ms"] for m in passed), 2) if passed else None
+        rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
+        return len(passed), tot, rss
+
+    s1_8_pass, s1_8_ms, s1_8_rss = suite_stats(t1_8, EXHAUSTIVE_FAST_MODELS)
+    s1_1_pass, s1_1_ms, s1_1_rss = suite_stats(t1_1, EXHAUSTIVE_FAST_MODELS)
+    s2_8_pass, s2_8_ms, s2_8_rss = suite_stats(t2_8, SUITE2_MODELS)
+
+    store_cell = t1_8.get("Store", {})
+    store_rc = store_cell.get("rc")
+    store_ms = store_cell.get("ms")
+
+    tlc_cells = s2_8.get("java-tlc") or (tlc_fallback or {})
+    ratios = []
+    for m in SUITE2_MODELS:
+        tc = t2_8.get(m, {})
+        jc = tlc_cells.get(m, {})
+        if tc.get("status") == "pass" and tc.get("ms") and jc.get("status") == "pass" and jc.get("ms"):
+            ratios.append(jc["ms"] / tc["ms"])
+    gm_tlc = round(geomean(ratios), 2) if ratios else None
+
+    imm_full_pass = []
+    rivals_s2: dict[str, float] = {}
+    for chk, cells in s2_8.items():
+        p_cnt, p_ms, _ = suite_stats(cells, SUITE2_MODELS)
+        if p_cnt == len(SUITE2_MODELS) and p_ms is not None:
+            if chk != "tiger-tla":
+                rivals_s2[chk] = p_ms
+            if chk in IMMEDIATE_CHECKERS:
+                imm_full_pass.append((p_ms, chk))
+    imm_full_pass.sort()
+    rank = next((i + 1 for i, (_, c) in enumerate(imm_full_pass) if c == "tiger-tla"), None)
+
+    tiger_models = {m: t2_8.get(m, {}).get("ms") for m in SUITE2_MODELS}
+    focus_raw = raw.get("suite2_1w_focus", {}).get("tiger-tla", {})
+    focus_ms = {m: cell.get("ms") for m, cell in focus_raw.items() if cell.get("status") == "pass"}
+
+    return {
+        "suite1_8w_pass": s1_8_pass,
+        "suite1_8w_total_ms": s1_8_ms,
+        "suite1_8w_peak_rss_mb": s1_8_rss,
+        "suite1_1w_pass": s1_1_pass,
+        "suite1_1w_total_ms": s1_1_ms,
+        "suite1_1w_peak_rss_mb": s1_1_rss,
+        "store_bug_rc": store_rc,
+        "store_bug_ms": store_ms,
+        "suite2_8w_pass": s2_8_pass,
+        "suite2_8w_total_ms": s2_8_ms,
+        "suite2_8w_peak_rss_mb": s2_8_rss,
+        "suite2_geomean_vs_tlc": gm_tlc,
+        "suite2_immediate_rank": rank,
+        "suite2_immediate_total": len(imm_full_pass),
+        "rivals_suite2_8w_ms": rivals_s2,
+        "tiger_suite2_models_ms": tiger_models,
+        "tiger_suite2_1w_focus_ms": focus_ms,
+    }
+
+
+def load_history() -> list[dict]:
+    if not HISTORY_JSONL.exists():
+        return []
+    rows = []
+    for line in HISTORY_JSONL.read_text().splitlines():
+        line = line.strip()
+        if line:
+            rows.append(json.loads(line))
+    return rows
+
+
+def save_history(entries: list[dict]) -> None:
+    BENCH_DIR.mkdir(parents=True, exist_ok=True)
+    HISTORY_JSONL.write_text("".join(json.dumps(e) + "\n" for e in entries))
+
+
+def write_tsv(entries: list[dict]) -> None:
+    cols = [
+        "timestamp_utc",
+        "git_sha",
+        "dirty",
+        "tag",
+        "profile",
+        "host_cpu",
+        "vcpus",
+        "s1_8w_ms",
+        "s1_1w_ms",
+        "s2_pass",
+        "s2_8w_ms",
+        "s2_vs_base_x",
+        "s2_geomean_tlc",
+        "s2_imm_rank",
+        "s2_rss_mb",
+        "rival_tla_next_ms",
+        "rival_manyan_ms",
+        "rival_everystate_ms",
+        "rival_fasttlc_ms",
+        "m_mcbinary_ms",
+        "m_mcbtree_ms",
+        "m_fastpaxos_ms",
+        "m_cf1s_ms",
+        "m_sailfish_ms",
+        "notes",
+    ]
+    base_s2 = entries[0]["summary"]["suite2_8w_total_ms"] if entries else None
+
+    def fmt(v, nd=1):
+        if v is None:
+            return "-"
+        if isinstance(v, float):
+            return f"{v:.{nd}f}"
+        return str(v)
+
+    lines = ["\t".join(cols)]
+    for e in entries:
+        s = e["summary"]
+        hw = e.get("hardware", {})
+        riv = s.get("rivals_suite2_8w_ms", {})
+        tm = s.get("tiger_suite2_models_ms", {})
+        s2 = s.get("suite2_8w_total_ms")
+        vs_base = (base_s2 / s2) if (base_s2 and s2 and s2 > 0) else None
+        rank_s = f"{s['suite2_immediate_rank']}/{s['suite2_immediate_total']}" if s.get("suite2_immediate_rank") else "-"
+        row = [
+            e["timestamp_utc"],
+            e["git_sha"],
+            "dirty" if e.get("git_dirty") else "clean",
+            e["tag"],
+            e.get("profile", "-"),
+            hw.get("cpu_model", "-"),
+            str(hw.get("vcpus", "-")),
+            fmt(s.get("suite1_8w_total_ms")),
+            fmt(s.get("suite1_1w_total_ms")),
+            f"{s.get('suite2_8w_pass', 0)}/12",
+            fmt(s2),
+            f"{vs_base:.2f}x" if vs_base else "-",
+            f"{s['suite2_geomean_vs_tlc']:.2f}x" if s.get("suite2_geomean_vs_tlc") else "-",
+            rank_s,
+            fmt(s.get("suite2_8w_peak_rss_mb")),
+            fmt(riv.get("tla-next")),
+            fmt(riv.get("manyan")),
+            fmt(riv.get("everystate")),
+            fmt(riv.get("fasttlc")),
+            fmt(tm.get("MCBinarySearch")),
+            fmt(tm.get("MCbtree")),
+            fmt(tm.get("FastPaxos")),
+            fmt(tm.get("cf1s_folklore")),
+            fmt(tm.get("TLCSailfish1")),
+            e.get("notes", "").replace("\t", " ").replace("\n", " "),
+        ]
+        lines.append("\t".join(row))
+    HISTORY_TSV.write_text("\n".join(lines) + "\n")
+
+
+def write_progression_md(entries: list[dict]) -> None:
+    if not entries:
+        return
+    base_s2 = entries[0]["summary"]["suite2_8w_total_ms"]
+    latest = entries[-1]
+    hw = latest.get("hardware", {})
+    lines = [
+        "# tiger-tla Boat Autoresearch Benchmark Log",
+        "",
+        "Same-machine Linux `AMD EPYC` (8 vCPU, 16 GB RAM) progression log on fresh Boat `large` sandboxes (`boat new --type large`).",
+        "Every entry records median-of-3 interleaved timings, peak RSS (`/usr/bin/time -f %M`), and exact `Java TLC v1.8.0` state-count/verdict parity.",
+        "",
+        "## Progression History",
+        "",
+        "| Run | Commit | Tag | Suite 1 (8w) | Suite 1 (1w) | Suite 2 (8w) | vs Baseline | Imm. Rank | Peak RSS | `tla-next` (same VM) | Notes |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for i, e in enumerate(entries, 1):
+        s = e["summary"]
+        s2 = s.get("suite2_8w_total_ms")
+        vs_base = f"{base_s2 / s2:.2f}×" if (base_s2 and s2 and s2 > 0) else "—"
+        rank = f"#{s['suite2_immediate_rank']}/{s['suite2_immediate_total']}" if s.get("suite2_immediate_rank") else "—"
+        sha = f"`{e['git_sha']}`" + ("*" if e.get("git_dirty") else "")
+        s1_8 = f"{s['suite1_8w_total_ms']:.1f} ms" if s.get("suite1_8w_total_ms") is not None else "—"
+        s1_1 = f"{s['suite1_1w_total_ms']:.1f} ms" if s.get("suite1_1w_total_ms") is not None else "—"
+        s2_s = f"**{s2:.1f} ms** ({s['suite2_8w_pass']}/12)" if s2 is not None else "—"
+        rss = f"{s['suite2_8w_peak_rss_mb']:.1f} MB" if s.get("suite2_8w_peak_rss_mb") is not None else "—"
+        tn = s.get("rivals_suite2_8w_ms", {}).get("tla-next")
+        tn_s = f"{tn:.1f} ms" if tn is not None else "—"
+        lines.append(
+            f"| {i} ({e['timestamp_utc'][:10]}) | {sha} | `{e['tag']}` | {s1_8} | {s1_1} | {s2_s} | {vs_base} | {rank} | {rss} | {tn_s} | {e.get('notes', '')} |"
+        )
+
+    lines.extend(["", "## Per-Model `tiger-tla` Suite 2 Progression (8w, ms)", ""])
+    hdr = "| Model | " + " | ".join(f"`{e['tag']}`" for e in entries) + " | Baseline → Latest |"
+    sep = "|---|" + "|".join("---:" for _ in entries) + "|---:|"
+    lines.extend([hdr, sep])
+    for m in SUITE2_MODELS:
+        vals = []
+        for e in entries:
+            v = e["summary"].get("tiger_suite2_models_ms", {}).get(m)
+            vals.append(f"{v:.1f}" if v is not None else "—")
+        v0 = entries[0]["summary"].get("tiger_suite2_models_ms", {}).get(m)
+        vn = entries[-1]["summary"].get("tiger_suite2_models_ms", {}).get(m)
+        sp = f"{v0 / vn:.2f}×" if (v0 and vn and vn > 0) else "—"
+        lines.append(f"| `{m}` | " + " | ".join(vals) + f" | **{sp}** |")
+
+    # Latest same-machine head-to-head table from raw artifact
+    raw_path = REPO_ROOT / latest["raw_file"]
+    if raw_path.exists():
+        raw = json.loads(raw_path.read_text())
+        s2 = raw.get("suite2_8w", {})
+        s1_8 = raw.get("suite1_8w", {})
+        tlc_cells = s2.get("java-tlc", {})
+        if not tlc_cells and BASELINE_2026_12_04.exists():
+            tlc_cells = json.loads(BASELINE_2026_12_04.read_text()).get("suite2_8w", {}).get("java-tlc", {})
+
+        lines.extend([
+            "",
+            f"## Latest Same-Machine Boat Leaderboard (`{latest['tag']}` · {latest['timestamp_utc']})",
+            "",
+            f"- **Host:** `{hw.get('cpu_model', '?')}` · `{hw.get('vcpus', '?')} vCPU` · `{hw.get('ram_mb', '?')} MiB RAM` · `{hw.get('uname', '?')}`",
+            f"- **Raw artifact:** `{latest['raw_file']}`",
+            "",
+            "### Suite 2: Real-World `tlaplus/Examples` (12 Models, 8 Workers)",
+            "",
+            "| Checker | Mode | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |",
+            "|---|---|---:|---:|---:|---:|---|",
+        ])
+        rows = []
+        vers = raw.get("versions", {})
+        for chk, cells in s2.items():
+            passed = [m for m in SUITE2_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
+            tot = sum(cells[m]["ms"] for m in passed) if passed else None
+            ratios = [
+                tlc_cells[m]["ms"] / cells[m]["ms"]
+                for m in passed
+                if tlc_cells.get(m, {}).get("status") == "pass" and tlc_cells[m].get("ms") and cells[m]["ms"] > 0
+            ]
+            gm = geomean(ratios)
+            rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
+            fails = [f"{m}:{cells[m]['status']}" for m in SUITE2_MODELS if cells.get(m, {}).get("status") != "pass"]
+            mode = vers.get(chk, {}).get("mode", "immediate" if chk in IMMEDIATE_CHECKERS else "other")
+            rows.append((len(passed), tot if len(passed) == 12 else float("inf"), tot or float("inf"), chk, mode, gm, rss, fails))
+        rows.sort(key=lambda x: (-x[0], x[1], x[2]))
+        for cnt, _, tot, chk, mode, gm, rss, fails in rows:
+            tot_s = f"{tot:.1f}" if cnt == 12 else (f"{tot:.1f}*" if cnt > 0 else "—")
+            gm_s = f"{gm:.2f}×" if gm else "—"
+            rss_s = f"{rss:.1f}" if rss is not None else "—"
+            note_s = "all exact" if not fails else ", ".join(fails[:3]) + (f" (+{len(fails)-3})" if len(fails) > 3 else "")
+            bold = "**" if chk == "tiger-tla" else ""
+            lines.append(f"| {bold}`{chk}`{bold} | {mode} | {cnt}/12 | {bold}{tot_s}{bold} | {gm_s} | {rss_s} | {note_s} |")
+
+        lines.extend(["", "### Suite 1: Fast Suite (5 Exhaustive Models, 8 Workers)", "", "| Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |", "|---|---:|---:|---:|---|"])
+        s1_rows = []
+        for chk, cells in s1_8.items():
+            passed = [m for m in EXHAUSTIVE_FAST_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
+            tot = sum(cells[m]["ms"] for m in passed) if passed else None
+            rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
+            sc = cells.get("Store", {})
+            store_s = f"rc={sc.get('rc')} ({sc.get('ms')} ms)" if sc.get("rc") == 12 else f"FAIL({sc.get('status')})"
+            s1_rows.append((len(passed), tot if len(passed) == 5 else float("inf"), chk, tot, rss, store_s))
+        s1_rows.sort(key=lambda x: (-x[0], x[1]))
+        for cnt, _, chk, tot, rss, store_s in s1_rows:
+            tot_s = f"{tot:.1f}" if tot is not None else "—"
+            rss_s = f"{rss:.1f}" if rss is not None else "—"
+            bold = "**" if chk == "tiger-tla" else ""
+            lines.append(f"| {bold}`{chk}`{bold} | {cnt}/5 | {bold}{tot_s}{bold} | {rss_s} | {store_s} |")
+
+        if raw.get("suite3_spock"):
+            lines.extend(["", "### Suite 3: Paired vs `spock` (`.spock` vs `.tla`, 8 Workers, `--no-cache`)", "", "| Model | `tiger-tla` (.tla) | `spock` (.spock) | Ratio (`spock/tiger`) |", "|---|---:|---:|---:|"])
+            for m, sc in raw["suite3_spock"].items():
+                tc = s1_8.get("tiger-tla", {}).get("GameOfLife", {}) if m == "GameOfLife" else s2.get("tiger-tla", {}).get(m, {})
+                tms = f"{tc['ms']:.1f} ms" if tc.get("status") == "pass" else "FAIL"
+                sms = f"{sc['ms']:.1f} ms" if sc.get("status") == "pass" else sc.get("status", "FAIL")
+                ratio = f"{sc['ms']/tc['ms']:.2f}×" if (tc.get("status") == "pass" and sc.get("status") == "pass" and tc.get("ms")) else "—"
+                lines.append(f"| `{m}` | {tms} | {sms} | {ratio} |")
+
+    lines.extend([
+        "",
+        "## Running the Next Autoresearch Measurement",
+        "",
+        "```sh",
+        "# Full same-machine comparison on a fresh 8-vCPU Boat VM (auto-deletes VM on completion):",
+        'python3 bench/boat_autoresearch.py --tag "<exp-name>" --profile core --notes "<what changed>"',
+        "",
+        "# Fast inner loop (tiger-tla + tla-next live anchor on a fresh Boat VM):",
+        'python3 bench/boat_autoresearch.py --tag "<exp-name>" --profile anchor --notes "<what changed>"',
+        "```",
+        "",
+    ])
+    PROGRESSION_MD.write_text("\n".join(lines))
+
+
+def seed_baseline() -> None:
+    entries = load_history()
+    if any(e.get("tag") == "v0.4.0-baseline" for e in entries):
+        print("Baseline v0.4.0-baseline already in bench/history.jsonl")
+        write_tsv(entries)
+        write_progression_md(entries)
+        return
+    if not BASELINE_2026_12_04.exists():
+        raise FileNotFoundError(f"Missing baseline file {BASELINE_2026_12_04}")
+    raw = json.loads(BASELINE_2026_12_04.read_text())
+    entry = {
+        "run_id": "2026-12-04T00:00:00Z_v0.4.0-baseline",
+        "timestamp_utc": "2026-12-04T00:00:00Z",
+        "tag": "v0.4.0-baseline",
+        "notes": "22-checker Boat baseline (tiger-tla v0.4.0)",
+        "git_sha": raw.get("versions", {}).get("tiger-tla", {}).get("sha", "8bd72b6"),
+        "git_dirty": False,
+        "profile": "full-22",
+        "boat_snapshot": None,
+        "hardware": raw.get("hardware", {}),
+        "raw_file": "bench/results_2026-12-04.json",
+        "summary": summarize_raw(raw),
+    }
+    entries.insert(0, entry)
+    save_history(entries)
+    write_tsv(entries)
+    write_progression_md(entries)
+    print(f"Seeded v0.4.0-baseline into {HISTORY_JSONL}, {HISTORY_TSV}, {PROGRESSION_MD}")
+
+
+def pack_source_tarball(out_tar: Path) -> None:
+    include_paths = [
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+        "tools",
+        "examples/fast-suite",
+        "examples/tlaplus-examples",
+        "examples/community-modules",
+    ]
+    with tarfile.open(out_tar, "w:gz") as tf:
+        for rel in include_paths:
+            p = REPO_ROOT / rel
+            if not p.exists():
+                continue
+            tf.add(
+                p,
+                arcname=rel,
+                filter=lambda ti: None if (".zig-cache" in ti.name or "/._" in ti.name or Path(ti.name).name.startswith("._")) else ti,
+            )
+
+
+def create_boat_sandbox(name: str) -> str:
+    p = sh(["boat", "new", "--type", "large", "--name", name, "--json"])
+    sandbox_id = None
+    for line in p.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        ev = json.loads(line)
+        if ev.get("id"):
+            sandbox_id = ev["id"]
+    if not sandbox_id:
+        raise RuntimeError(f"Failed to parse sandbox id from boat new output:\n{p.stdout}\n{p.stderr}")
+    return sandbox_id
+
+
+def bootstrap_fresh_sandbox(sandbox_id: str, rivals_cache: Path, need_java: bool) -> None:
+    print(f"Bootstrapping Zig 0.16.0 + tools on {sandbox_id}...", flush=True)
+    extra_pkg = "openjdk-21-jre-headless" if need_java else ""
+    boot_script = f"""
+set -euo pipefail
+mkdir -p /home/user/bench_work/bin /home/user/.local/bin
+sudo apt-get update -qq
+sudo apt-get install -y -qq time lld xz-utils curl {extra_pkg} >/dev/null
+if [ ! -x /home/user/.local/zig-x86_64-linux-0.16.0/zig ]; then
+  curl -fsSL {ZIG_LINUX_URL} | tar -xJ -C /home/user/.local
+fi
+ln -sf /home/user/.local/zig-x86_64-linux-0.16.0/zig /home/user/.local/bin/zig
+/home/user/.local/bin/zig version
+"""
+    bp = subprocess.run(["boat", "exec", "--timeout", "0", sandbox_id, "--", "bash", "-lc", boot_script], text=True)
+    if bp.returncode != 0:
+        raise RuntimeError(f"Bootstrap failed on {sandbox_id}")
+    if rivals_cache.exists():
+        print(f"Uploading cached Linux rivals ({rivals_cache.stat().st_size / (1024 * 1024):.1f} MiB)...", flush=True)
+        sh(["boat", "scp", str(rivals_cache), f"{sandbox_id}:/home/user/rivals-x86_64-linux.tar.gz"])
+        sh(["boat", "exec", "--timeout", "120", sandbox_id, "--", "bash", "-lc",
+            "tar -xzf /home/user/rivals-x86_64-linux.tar.gz -C /home/user/bench_work && chmod +x /home/user/bench_work/bin/*"])
+    else:
+        print(f"Note: rivals cache not found at {rivals_cache}; only tiger-tla will run unless --sandbox has rivals.", flush=True)
+
+
+def run_boat_bench(args) -> None:
+    seed_baseline()
+    sha, dirty = git_info()
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    ts_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts_file = now_utc.strftime("%Y-%m-%d_%H%M%S")
+    safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "-", args.tag).strip("-") or "run"
+
+    created_here = False
+    sandbox_id = args.sandbox
+    if not sandbox_id:
+        print("Creating fresh large (8-vCPU) Boat sandbox...", flush=True)
+        sandbox_id = create_boat_sandbox(f"tiger-bench-{safe_tag}")
+        created_here = True
+        print(f"Ready sandbox: {sandbox_id}", flush=True)
+        bootstrap_fresh_sandbox(sandbox_id, Path(args.rivals_cache), need_java=(args.profile == "full"))
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="boat_pack_") as td:
+            td_p = Path(td)
+            src_tar = td_p / "zig_tla_src.tar.gz"
+            runner_file = td_p / "remote_runner.py"
+            print("Packing local zig-tla source (including uncommitted working tree edits)...", flush=True)
+            pack_source_tarball(src_tar)
+            runner_file.write_text(REMOTE_RUNNER_PY)
+
+            print(f"Uploading source ({src_tar.stat().st_size / 1024:.0f} KiB) and runner to {sandbox_id}...", flush=True)
+            sh(["boat", "scp", str(src_tar), f"{sandbox_id}:/home/user/zig_tla_src.tar.gz"])
+            sh(["boat", "scp", str(runner_file), f"{sandbox_id}:/home/user/bench_work/remote_runner.py"])
+
+            print(f"Building tiger-tla (ReleaseSafe) natively on {sandbox_id}...", flush=True)
+            build_script = """
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+mkdir -p /home/user/zig-tla /home/user/bench_work/bin /home/user/bench_work/examples
+rm -rf /home/user/zig-tla/src /home/user/zig-tla/include /home/user/zig-tla/tools /home/user/zig-tla/examples
+tar -xzf /home/user/zig_tla_src.tar.gz -C /home/user/zig-tla
+rm -rf /home/user/bench_work/examples
+cp -a /home/user/zig-tla/examples /home/user/bench_work/examples
+cd /home/user/zig-tla
+zig build
+cp zig-out/bin/tiger-tla /home/user/bench_work/bin/tiger-tla
+chmod +x /home/user/bench_work/bin/tiger-tla
+ls -lh /home/user/bench_work/bin/tiger-tla
+"""
+            bp = subprocess.run(
+                ["boat", "exec", "--timeout", "0", sandbox_id, "--", "bash", "-lc", build_script],
+                text=True,
+            )
+            if bp.returncode != 0:
+                raise RuntimeError(f"Remote zig build failed with exit code {bp.returncode}")
+
+            focus_flag = "--focus-1w" if args.focus_1w else ""
+            print(f"Running Boat benchmark (profile={args.profile}, rounds={args.rounds})...", flush=True)
+            run_cmd = (
+                f"python3 /home/user/bench_work/remote_runner.py "
+                f"--profile {args.profile} --rounds {args.rounds} {focus_flag} "
+                f"--out /home/user/bench_work/run_result.json"
+            )
+            rp = subprocess.run(
+                ["boat", "exec", "--timeout", "0", sandbox_id, "--", "bash", "-lc", run_cmd],
+                text=True,
+            )
+            if rp.returncode != 0:
+                raise RuntimeError(f"Remote benchmark failed with exit code {rp.returncode}")
+
+            RUNS_DIR.mkdir(parents=True, exist_ok=True)
+            raw_dest = RUNS_DIR / f"{ts_file}_{safe_tag}.json"
+            sh(["boat", "scp", f"{sandbox_id}:/home/user/bench_work/run_result.json", str(raw_dest)])
+            raw = json.loads(raw_dest.read_text())
+            raw["meta"] = {
+                "timestamp_utc": ts_iso,
+                "tag": args.tag,
+                "notes": args.notes,
+                "git_sha": sha,
+                "git_dirty": dirty,
+                "boat_sandbox": sandbox_id,
+            }
+            raw_dest.write_text(json.dumps(raw, indent=2) + "\n")
+
+            tlc_fb = None
+            if BASELINE_2026_12_04.exists():
+                tlc_fb = json.loads(BASELINE_2026_12_04.read_text()).get("suite2_8w", {}).get("java-tlc")
+
+            entry = {
+                "run_id": f"{ts_iso}_{safe_tag}",
+                "timestamp_utc": ts_iso,
+                "tag": args.tag,
+                "notes": args.notes,
+                "git_sha": sha,
+                "git_dirty": dirty,
+                "profile": args.profile,
+                "hardware": raw.get("hardware", {}),
+                "raw_file": str(raw_dest.relative_to(REPO_ROOT)),
+                "summary": summarize_raw(raw, tlc_fallback=tlc_fb),
+            }
+            entries = load_history()
+            entries.append(entry)
+            save_history(entries)
+            write_tsv(entries)
+            write_progression_md(entries)
+            print(f"\nLogged run -> {raw_dest}", flush=True)
+            print(f"Updated -> {HISTORY_JSONL}, {HISTORY_TSV}, {PROGRESSION_MD}", flush=True)
+    finally:
+        if created_here and not args.keep_sandbox:
+            print(f"Deleting Boat sandbox {sandbox_id}...", flush=True)
+            subprocess.run(["boat", "delete", "--yes", sandbox_id], check=False)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Boat 8-vCPU autoresearch benchmark runner & progression logger")
+    ap.add_argument("--seed-baseline", action="store_true", help="Import 2026-12-04 baseline into history logs")
+    ap.add_argument("--rebuild-views", action="store_true", help="Regenerate history.tsv & PROGRESSION.md from history.jsonl")
+    ap.add_argument("--tag", default="", help="Short label for this run (e.g. wave12-imm-exec)")
+    ap.add_argument("--notes", default="", help="One-line description of what changed")
+    ap.add_argument("--profile", choices=["tiger-only", "anchor", "core", "full"], default="core")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--focus-1w", action="store_true", help="Also run 1-worker tiger-tla focus specs")
+    ap.add_argument("--rivals-cache", default=str(DEFAULT_RIVALS_CACHE), help="Local cached Linux x86_64 rivals tarball")
+    ap.add_argument("--sandbox", default="", help="Reuse an existing running Boat sandbox id instead of creating a new one")
+    ap.add_argument("--keep-sandbox", action="store_true", help="Keep newly created Boat sandbox after run")
+    args = ap.parse_args()
+
+    if args.seed_baseline:
+        seed_baseline()
+        return
+    if args.rebuild_views:
+        entries = load_history()
+        write_tsv(entries)
+        write_progression_md(entries)
+        print(f"Rebuilt {HISTORY_TSV} and {PROGRESSION_MD} ({len(entries)} entries)")
+        return
+    if not args.tag:
+        ap.error("--tag is required when running a Boat benchmark")
+    run_boat_bench(args)
+
+
+if __name__ == "__main__":
+    main()
