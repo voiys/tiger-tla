@@ -1,0 +1,64 @@
+name: Deploy WASM Playground (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'src/**'
+      - 'build.zig'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Build zero-import WebAssembly module
+        run: zig build wasm
+
+      - name: Verify 0 host imports
+        run: |
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("zig-out/bin/tiger-tla.wasm"));
+            if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+            console.log("WASM OK: 0 imports");
+          '
+
+      - name: Stage GitHub Pages site
+        run: |
+          mkdir -p _site
+          cp -r docs/* _site/
+          cp zig-out/bin/tiger-tla.wasm _site/tiger-tla.wasm
+          touch _site/.nojekyll
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://voiys.github.io/tiger-tla/sitemap.xml
