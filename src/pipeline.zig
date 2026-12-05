@@ -27,6 +27,7 @@ const general_ir = @import("general_ir.zig");
 const por = @import("por.zig");
 const auto_symmetry = @import("auto_symmetry.zig");
 const general_bfs = @import("general_bfs.zig");
+const packed_row = @import("packed_row.zig");
 const bitpack_infer = @import("bitpack_infer.zig");
 const liveness = @import("liveness.zig");
 const simulate = @import("simulate.zig");
@@ -1081,21 +1082,49 @@ const Run = struct {
         defer if (!run.opts.skip_teardown) graph.deinit(run.gpa);
         var rows: std.ArrayList(ValueId) = .empty;
         defer if (!run.opts.skip_teardown) rows.deinit(run.gpa);
+        var packed_graph: general_bfs.PackedGraph = .empty;
+        defer if (!run.opts.skip_teardown) packed_graph.deinit(run.gpa);
         var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = &low };
         defer if (!run.opts.skip_teardown) hooks_ctx.deinit();
         const hooks: ?general_bfs.TemporalHooks = if (has_low) hooks_ctx.hooks() else null;
-        var r = try run.general_search_ext(&graph, &rows, hooks);
+        const want_packed = run.opts.record_graph and run.opts.dump_path == null and
+            run.stage2_out == null;
+        var r = try run.general_search_packed(
+            &graph,
+            &rows,
+            if (want_packed) &packed_graph else null,
+            hooks,
+        );
         errdefer r.deinit(run.gpa);
         try auto_symmetry.refine_invariant_eval_nested(run.gpa, run.env, &r);
+        const pg_opt: ?*const general_bfs.PackedGraph = if (packed_graph.active())
+            &packed_graph
+        else
+            null;
         if (run.opts.dump_path) |path| try run.write_dump(path, &graph, rows.items, &r);
         if (r.status == .ok and hooks_ctx.pending_hit != null) {
             const hit = hooks_ctx.pending_hit.?;
             hooks_ctx.pending_hit = null;
-            try report_safety_hit(run, rows.items, run.env.var_count(), hit, &r);
+            try report_safety_hit(run, rows.items, pg_opt, run.env.var_count(), hit, &r);
         }
-        if (r.status == .ok and has_low and low.norm.branch_count() > 0) {
-            try check_rows(run, &low, &graph, rows.items, &r);
+        if (r.status == .ok and has_low and
+            ((low.safety_mon != null and !use_online_safety_mon(run, &low)) or
+                low.norm.branch_count() > 0))
+        {
+            try check_temporal_graph(run, &low, &graph, rows.items, pg_opt, &r);
         }
+        return run.finish_general_post(&graph, rows.items, r);
+    }
+
+    fn finish_general_post(
+        run: Run,
+        graph: *const types.CsrGraph,
+        rows: []const ValueId,
+        r_in: types.CheckResult,
+    ) OomError!types.CheckResult {
+        var r = r_in;
+        assert(run.env.frozen);
+        assert(run.opts.workers >= 1);
         if (r.status == .ok and run.env.live_props.items.len > 0) {
             if (try postcondition_failure(run.gpa, run.env)) |pf_in| {
                 var pf = pf_in;
@@ -1115,7 +1144,7 @@ const Run = struct {
                     run.gpa,
                     run.env,
                     &r,
-                    rows.items,
+                    rows,
                     graph.level[0..graph.state_count],
                     out_ptr,
                 );
@@ -1212,6 +1241,28 @@ const Run = struct {
         rows: *std.ArrayList(ValueId),
     ) OomError!types.CheckResult {
         return run.general_search_ext(graph, rows, null);
+    }
+
+    fn general_search_packed(
+        run: Run,
+        graph: *types.CsrGraph,
+        rows: *std.ArrayList(ValueId),
+        packed_graph: ?*general_bfs.PackedGraph,
+        hooks: ?general_bfs.TemporalHooks,
+    ) OomError!types.CheckResult {
+        assert(graph.state_count == 0);
+        assert(rows.items.len == 0);
+        const want: ?*types.CsrGraph = if (run.opts.record_graph) graph else null;
+        const want_rows: ?*std.ArrayList(ValueId) = if (run.opts.record_graph) rows else null;
+        return general_bfs.run_general_bfs_packed(
+            run.gpa,
+            run.env,
+            run.opts,
+            want,
+            want_rows,
+            packed_graph,
+            hooks,
+        );
     }
 
     fn general_search_ext(
@@ -2280,9 +2331,10 @@ const LiveCtx = struct {
     live_ir: ?*const general_ir.LiveCompiled = null,
     vm: ?*general_ir.VmExec = null,
     atom_bits: []const []const u64 = &.{},
+    packed_graph: ?*const general_bfs.PackedGraph = null,
 
     fn evaluator(self: *const LiveCtx) liveness.GraphEvaluator {
-        assert(self.rows.len % @max(self.n, 1) == 0);
+        assert(self.packed_graph != null or self.rows.len % @max(self.n, 1) == 0);
         assert(self.n == self.env.var_count());
         return .{
             .ctx = self,
@@ -2299,6 +2351,55 @@ const LiveCtx = struct {
         return self.rows[start..][0..self.n];
     }
 
+    fn eval_compiled_packed(
+        self: *const LiveCtx,
+        pg: *const general_bfs.PackedGraph,
+        atom_id: u32,
+        src: u32,
+        dst: ?u32,
+    ) liveness.EvalError!?bool {
+        assert(pg.active() and atom_id < self.atoms.len);
+        const lc = self.live_ir orelse return null;
+        const vm = self.vm orelse return null;
+        if (atom_id >= lc.atoms.len) return null;
+        const plan = lc.atoms[atom_id];
+        if (plan.entry == general_ir.invalid_pc or plan.is_enabled) return null;
+        var s_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        var t_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        var pctx: general_ir.PackedExecCtx = .{
+            .schema = &pg.schema,
+            .leaves = &pg.leaves,
+            .cur_slots = pg.read_row(src, &s_slots_buf),
+            .nxt_slots = if (dst) |d| pg.read_row(d, &t_slots_buf) else null,
+        };
+        const res = vm.eval_bool_packed(&lc.model, plan.entry, self.env, &pctx) catch
+            return error.OutOfMemory;
+        if (res == .ok) {
+            self.env.pool.reset_scratch();
+            return res.ok;
+        }
+        self.env.pool.err_msg.clearRetainingCapacity();
+        self.env.pool.reset_scratch();
+        return null;
+    }
+
+    fn packed_unchanged(pg: *const general_bfs.PackedGraph, a: Atom, src: u32, dst: u32) bool {
+        assert(pg.active() and a.has_unchanged_vars);
+        if (src == dst) return true;
+        var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        var t_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        const ss = pg.read_row(src, &s_buf);
+        const ts = pg.read_row(dst, &t_buf);
+        for (a.unchanged_vars[0..a.unchanged_len]) |vi| {
+            const st = pg.schema.var_slot_start[vi];
+            const cnt = pg.schema.var_slot_count[vi];
+            if (!std.mem.eql(packed_row.LeafId, ss[st..][0..cnt], ts[st..][0..cnt])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn state_atom(ctx: *const anyopaque, s: u32, atom_id: u32) liveness.EvalError!bool {
         const self: *const LiveCtx = @ptrCast(@alignCast(ctx));
         assert(atom_id < self.atoms.len);
@@ -2312,6 +2413,13 @@ const LiveCtx = struct {
             if (s < g.level.len) self.env.ctx.stats.level = g.level[s];
             self.env.ctx.stats.distinct = @as(i64, s) + 1;
             self.env.ctx.stats.diameter = self.diameter;
+        }
+        if (self.packed_graph) |pg| {
+            if (try self.eval_compiled_packed(pg, atom_id, s, null)) |ok| return ok;
+            var s_buf: [packed_row.max_vars]ValueId = undefined;
+            const sr = pg.materialize_state(&self.env.pool, s, &s_buf) catch |err|
+                return self.failed(err);
+            return self.holds(atom_id, sr, null);
         }
         return self.holds(atom_id, self.row(s), null);
     }
@@ -2333,6 +2441,29 @@ const LiveCtx = struct {
             self.env.ctx.stats.diameter = self.diameter;
         }
         const a = self.atoms[atom_id];
+        if (self.packed_graph) |pg| {
+            if (a.what == .unchanged and a.has_unchanged_vars) {
+                return packed_unchanged(pg, a, src, dst);
+            }
+            if (a.what != .unchanged) {
+                if (try self.eval_compiled_packed(pg, atom_id, src, dst)) |ok| return ok;
+            }
+            var s_buf: [packed_row.max_vars]ValueId = undefined;
+            var t_buf: [packed_row.max_vars]ValueId = undefined;
+            const sr = pg.materialize_state(&self.env.pool, src, &s_buf) catch |err|
+                return self.failed(err);
+            const tr = if (src == dst)
+                sr
+            else
+                pg.materialize_state(&self.env.pool, dst, &t_buf) catch |err|
+                    return self.failed(err);
+            if (a.what == .unchanged) {
+                const ok = try self.unchanged(a, sr, tr);
+                self.env.reset_scratch();
+                return ok;
+            }
+            return self.holds(atom_id, sr, tr);
+        }
         const nxt = try self.next_row(src, dst, act_id, edge_csr);
         if (a.what == .unchanged) return self.unchanged(a, self.row(src), nxt);
         return self.holds(atom_id, self.row(src), nxt);
@@ -2898,15 +3029,84 @@ const SafetyAtomCtx = struct {
     gpa: Allocator,
     live_ir: ?*const general_ir.LiveCompiled = null,
     vm: ?*general_ir.VmExec = null,
+    packed_graph: ?*const general_bfs.PackedGraph = null,
+    atom_bits: []const []const u64 = &.{},
+    graph: ?*const types.CsrGraph = null,
 
     fn eval_atom(raw: *const anyopaque, state_id: u32, atom_id: u32) liveness.EvalError!bool {
         const self: *const SafetyAtomCtx = @ptrCast(@alignCast(raw));
         assert(atom_id < self.atoms.len);
-        const a = self.atoms[atom_id];
+        if (state_id != liveness.invalid_id and
+            atom_id < self.atom_bits.len and self.atom_bits[atom_id].len > 0)
+        {
+            const w = state_id >> 6;
+            assert(w < self.atom_bits[atom_id].len);
+            return (self.atom_bits[atom_id][w] & (@as(u64, 1) << @intCast(state_id & 63))) != 0;
+        }
+        if (state_id != liveness.invalid_id) {
+            if (self.graph) |g| {
+                if (state_id < g.level.len) self.env.ctx.stats.level = g.level[state_id];
+                self.env.ctx.stats.distinct = @as(i64, state_id) + 1;
+            }
+            if (self.packed_graph) |pg| {
+                return self.eval_atom_packed(pg, state_id, atom_id);
+            }
+        }
         const r = if (state_id == liveness.invalid_id)
             self.extra_row
         else
             self.all_rows[@as(usize, state_id) * self.n ..][0..self.n];
+        return self.eval_atom_row(r, atom_id, false);
+    }
+
+    fn eval_atom_packed(
+        self: *const SafetyAtomCtx,
+        pg: *const general_bfs.PackedGraph,
+        state_id: u32,
+        atom_id: u32,
+    ) liveness.EvalError!bool {
+        assert(pg.active() and atom_id < self.atoms.len);
+        if (self.live_ir) |lc| {
+            if (self.vm) |vm| {
+                if (atom_id < lc.atoms.len) {
+                    const plan = lc.atoms[atom_id];
+                    if (plan.entry != general_ir.invalid_pc and !plan.is_enabled) {
+                        var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+                        var pctx: general_ir.PackedExecCtx = .{
+                            .schema = &pg.schema,
+                            .leaves = &pg.leaves,
+                            .cur_slots = pg.read_row(state_id, &s_buf),
+                        };
+                        const res = vm.eval_bool_packed(
+                            &lc.model,
+                            plan.entry,
+                            self.env,
+                            &pctx,
+                        ) catch return error.OutOfMemory;
+                        if (res == .ok) {
+                            self.env.pool.reset_scratch();
+                            return res.ok;
+                        }
+                        self.env.pool.err_msg.clearRetainingCapacity();
+                        self.env.pool.reset_scratch();
+                    }
+                }
+            }
+        }
+        var buf: [packed_row.max_vars]ValueId = undefined;
+        const r = pg.materialize_state(&self.env.pool, state_id, &buf) catch |err|
+            return self.fail_eval(err);
+        return self.eval_atom_row(r, atom_id, true);
+    }
+
+    fn eval_atom_row(
+        self: *const SafetyAtomCtx,
+        r: []const ValueId,
+        atom_id: u32,
+        reset_after: bool,
+    ) liveness.EvalError!bool {
+        assert(atom_id < self.atoms.len);
+        assert(r.len == self.n);
         if (self.live_ir) |lc| {
             if (self.vm) |vm| {
                 if (atom_id < lc.atoms.len) {
@@ -2924,22 +3124,31 @@ const SafetyAtomCtx = struct {
                         else
                             vm.eval_bool(&lc.model, plan.entry, self.env, r, null);
                         const res = vr catch return error.OutOfMemory;
-                        if (res == .ok) return res.ok;
+                        if (res == .ok) {
+                            if (reset_after) self.env.reset_scratch();
+                            return res.ok;
+                        }
                         self.env.pool.err_msg.clearRetainingCapacity();
                     }
                 }
             }
         }
+        const a = self.atoms[atom_id];
         const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
-        const ok = self.env.eval_pred(p, r, null) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            self.err_text.clearRetainingCapacity();
-            self.err_text.appendSlice(self.gpa, self.env.error_text()) catch {
-                return error.OutOfMemory;
-            };
-            return error.EvalFailed;
-        };
+        const ok = self.env.eval_pred(p, r, null) catch |err| return self.fail_eval(err);
+        if (reset_after) self.env.reset_scratch();
         return ok;
+    }
+
+    fn fail_eval(self: *const SafetyAtomCtx, err: eval.Error) liveness.EvalError {
+        assert(self.env.frozen);
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        self.err_text.clearRetainingCapacity();
+        self.err_text.appendSlice(self.gpa, self.env.error_text()) catch {
+            return error.OutOfMemory;
+        };
+        self.env.reset_scratch();
+        return error.EvalFailed;
     }
 };
 
@@ -2962,12 +3171,15 @@ const LiveHooksCtx = struct {
         assert(self.run.env.frozen);
         assert(self.low.lw.pool == &self.low.pool);
         const check_init = self.low.safety_mon != null or self.low.lw.atoms.items.len > 0;
-        const has_periodic = self.low.norm.branch_count() > 0 or self.low.safety_mon != null;
+        const use_on_step = use_online_safety_mon(self.run, self.low);
+        const has_periodic = self.low.norm.branch_count() > 0 or
+            (self.low.safety_mon != null and !use_on_step);
         return .{
             .ctx = self,
             .on_init_fn = if (check_init) on_init else null,
-            .on_step_fn = if (self.low.safety_mon != null) on_step else null,
+            .on_step_fn = if (use_on_step) on_step else null,
             .periodic_live_fn = if (has_periodic) periodic_live else null,
+            .periodic_live_packed_fn = if (has_periodic) periodic_live_packed else null,
         };
     }
 
@@ -3138,15 +3350,74 @@ const LiveHooksCtx = struct {
         if (self.pending_hit) |hit| {
             self.pending_hit = null;
             self.pending_state = invalid;
-            try report_safety_hit(self.run, all_rows, self.run.env.var_count(), hit, result);
+            try report_safety_hit(
+                self.run,
+                all_rows,
+                null,
+                self.run.env.var_count(),
+                hit,
+                result,
+            );
             return result.status != .ok;
         }
-        if (self.low.norm.branch_count() > 0) {
-            try check_rows(self.run, self.low, graph, all_rows, result);
+        try check_temporal_graph(self.run, self.low, graph, all_rows, null, result);
+        return result.status != .ok;
+    }
+
+    fn periodic_live_packed(
+        raw: *anyopaque,
+        graph: *const types.CsrGraph,
+        packed_graph: *const general_bfs.PackedGraph,
+        result: *types.CheckResult,
+    ) OomError!bool {
+        const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
+        assert(result.status == .ok);
+        assert(packed_graph.active());
+        if (self.pending_hit) |hit| {
+            self.pending_hit = null;
+            self.pending_state = invalid;
+            try report_safety_hit(
+                self.run,
+                &.{},
+                packed_graph,
+                self.run.env.var_count(),
+                hit,
+                result,
+            );
+            return result.status != .ok;
         }
+        try check_temporal_graph(self.run, self.low, graph, &.{}, packed_graph, result);
         return result.status != .ok;
     }
 };
+
+fn use_online_safety_mon(run: Run, low: *const Lowered) bool {
+    assert(run.env.frozen);
+    assert(run.opts.workers >= 1);
+    if (low.safety_mon == null) return false;
+    return !run.opts.record_graph or !run.env.compiled.parallel_safe;
+}
+
+fn check_temporal_graph(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    r: *types.CheckResult,
+) OomError!void {
+    assert(r.status == .ok);
+    assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
+    var atom_bits = try build_live_atom_bits(run, low, graph, rows, packed_graph);
+    defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
+    if (low.safety_mon != null and !use_online_safety_mon(run, low)) {
+        try check_safety_graph_ext(run, low, graph, rows, packed_graph, atom_bits.slices, r);
+        if (r.status != .ok) return;
+    }
+    if (low.norm.branch_count() > 0) {
+        try check_rows_with_bits(run, low, graph, rows, packed_graph, atom_bits.slices, r);
+    }
+}
 
 fn check_safety_graph(
     run: Run,
@@ -3155,9 +3426,20 @@ fn check_safety_graph(
     rows: []const ValueId,
     r: *types.CheckResult,
 ) OomError!void {
+    try check_safety_graph_ext(run, low, graph, rows, null, &.{}, r);
+}
+
+fn check_safety_graph_ext(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    atom_bits: []const []const u64,
+    r: *types.CheckResult,
+) OomError!void {
     assert(r.status == .ok);
     const mon = &(low.safety_mon orelse return);
-    mon.reset();
     const n = run.env.var_count();
     var err_text: std.ArrayList(u8) = .empty;
     defer if (!run.opts.skip_teardown) err_text.deinit(run.gpa);
@@ -3173,29 +3455,30 @@ fn check_safety_graph(
         .gpa = run.gpa,
         .live_ir = &low.live_ir,
         .vm = &vm,
+        .packed_graph = packed_graph,
+        .atom_bits = atom_bits,
+        .graph = graph,
     };
     const ev: liveness.SafetyEval = .{ .ctx = &actx, .eval_atom_fn = SafetyAtomCtx.eval_atom };
-    for (graph.init_indices) |s| {
-        const hit = mon.on_init(s, ev) catch |err| {
-            return live_failure(run.gpa, err, err_text.items, r);
-        };
-        if (hit) |h| return report_safety_hit(run, rows, n, h, r);
-    }
-    var s: u32 = 0;
-    while (s < graph.state_count) : (s += 1) {
-        var e = graph.offsets[s];
-        while (e < graph.offsets[s + 1]) : (e += 1) {
-            const hit = mon.on_step(s, graph.edges[e], graph.edge_acts[e], ev) catch |err| {
-                return live_failure(run.gpa, err, err_text.items, r);
-            };
-            if (hit) |h| return report_safety_hit(run, rows, n, h, r);
+    var all_cached = atom_bits.len >= low.lw.atoms.items.len and atom_bits.len > 0;
+    if (all_cached) {
+        for (low.lw.atoms.items, 0..) |a, ai| {
+            if (a.kind != .action_pred and atom_bits[ai].len == 0) {
+                all_cached = false;
+                break;
+            }
         }
     }
+    const hit = mon.check_graph(graph, ev, all_cached) catch |err| {
+        return live_failure(run.gpa, err, err_text.items, r);
+    };
+    if (hit) |h| return report_safety_hit(run, rows, packed_graph, n, h, r);
 }
 
 fn report_safety_hit(
     run: Run,
     rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
     n: u32,
     hit_in: liveness.SafetyHit,
     r: *types.CheckResult,
@@ -3204,20 +3487,42 @@ fn report_safety_hit(
     defer hit.deinit(run.gpa);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(run.gpa);
+    var cur_buf: [packed_row.max_vars]ValueId = undefined;
+    var prev_buf: [packed_row.max_vars]ValueId = undefined;
+    var nxt_buf: [packed_row.max_vars]ValueId = undefined;
     for (hit.states, hit.actions, 0..) |st, act, i| {
-        const cur = rows[@as(usize, st) * n ..][0..n];
+        const cur: []const ValueId = if (packed_graph) |pg|
+            pg.materialize_state(&run.env.pool, st, &cur_buf) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return set_failure(run.gpa, r, .runtime_error, "{s}", .{run.env.error_text()});
+            }
+        else
+            rows[@as(usize, st) * n ..][0..n];
         const prev: ?[]const ValueId = if (run.opts.diff_trace and i > 0)
-            rows[@as(usize, hit.states[i - 1]) * n ..][0..n]
+            (if (packed_graph) |pg|
+                pg.materialize_state(&run.env.pool, hit.states[i - 1], &prev_buf) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return set_failure(run.gpa, r, .runtime_error, "{s}", .{run.env.error_text()});
+                }
+            else
+                rows[@as(usize, hit.states[i - 1]) * n ..][0..n])
         else
             null;
         const nxt: ?[]const ValueId = if (i + 1 < hit.states.len)
-            rows[@as(usize, hit.states[i + 1]) * n ..][0..n]
+            (if (packed_graph) |pg|
+                pg.materialize_state(&run.env.pool, hit.states[i + 1], &nxt_buf) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return set_failure(run.gpa, r, .runtime_error, "{s}", .{run.env.error_text()});
+                }
+            else
+                rows[@as(usize, hit.states[i + 1]) * n ..][0..n])
         else
             null;
         write_state(run.gpa, run.env, &out, i + 1, act, cur, nxt, prev) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return set_failure(run.gpa, r, .runtime_error, "{s}", .{run.env.error_text()});
         };
+        if (packed_graph != null) run.env.reset_scratch();
     }
     const pname = run.env.name_text(run.env.live_props.items[hit.prop_idx].name);
     try set_failure(run.gpa, r, .invariant, "Temporal property {s} was violated.", .{pname});
@@ -3267,6 +3572,7 @@ const LiveAtomJob = struct {
     master_env: *const eval.ModelEnv,
     live_ir: *const general_ir.LiveCompiled,
     rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph = null,
     n_vars: u32,
     state_count: u32,
     words: u32,
@@ -3275,6 +3581,60 @@ const LiveAtomJob = struct {
     slices: [][]u64,
     aborted: std.atomic.Value(bool) = .init(false),
 };
+
+fn eval_live_atom_one(
+    job: *const LiveAtomJob,
+    w_env: *eval.ModelEnv,
+    vm: *general_ir.VmExec,
+    plan: general_ir.LiveAtomPlan,
+    s: u32,
+) ?bool {
+    assert(s < job.state_count);
+    assert(plan.entry != general_ir.invalid_pc);
+    if (job.packed_graph) |pg| {
+        if (!plan.is_enabled) {
+            var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+            var pctx: general_ir.PackedExecCtx = .{
+                .schema = &pg.schema,
+                .leaves = &pg.leaves,
+                .cur_slots = pg.read_row(s, &s_buf),
+            };
+            const res = vm.eval_bool_packed(&job.live_ir.model, plan.entry, w_env, &pctx) catch
+                return null;
+            if (res == .ok) return res.ok;
+            w_env.pool.err_msg.clearRetainingCapacity();
+        }
+        var mat_buf: [packed_row.max_vars]ValueId = undefined;
+        const row = pg.materialize_state(&w_env.pool, s, &mat_buf) catch return null;
+        const vr = if (plan.is_enabled)
+            vm.exec_enabled(
+                &job.live_ir.model,
+                plan.entry,
+                w_env,
+                row,
+                job.n_vars,
+                plan.changed_vars[0..plan.changed_len],
+            )
+        else
+            vm.eval_bool(&job.live_ir.model, plan.entry, w_env, row, null);
+        const res = vr catch return null;
+        return if (res == .ok) res.ok else null;
+    }
+    const row = job.rows[@as(usize, s) * job.n_vars ..][0..job.n_vars];
+    const vr = if (plan.is_enabled)
+        vm.exec_enabled(
+            &job.live_ir.model,
+            plan.entry,
+            w_env,
+            row,
+            job.n_vars,
+            plan.changed_vars[0..plan.changed_len],
+        )
+    else
+        vm.eval_bool(&job.live_ir.model, plan.entry, w_env, row, null);
+    const res = vr catch return null;
+    return if (res == .ok) res.ok else null;
+}
 
 fn eval_live_atom_range(
     job: *LiveAtomJob,
@@ -3295,28 +3655,11 @@ fn eval_live_atom_range(
             var mask: u64 = 0;
             var bit: u32 = 0;
             while (bit < rem) : (bit += 1) {
-                const s = s_base + bit;
-                const row = job.rows[@as(usize, s) * job.n_vars ..][0..job.n_vars];
-                const vr = if (plan.is_enabled)
-                    vm.exec_enabled(
-                        &job.live_ir.model,
-                        plan.entry,
-                        w_env,
-                        row,
-                        job.n_vars,
-                        plan.changed_vars[0..plan.changed_len],
-                    )
-                else
-                    vm.eval_bool(&job.live_ir.model, plan.entry, w_env, row, null);
-                const res = vr catch {
+                const ok = eval_live_atom_one(job, w_env, vm, plan, s_base + bit) orelse {
                     job.aborted.store(true, .release);
                     return;
                 };
-                if (res != .ok) {
-                    job.aborted.store(true, .release);
-                    return;
-                }
-                if (res.ok) mask |= (@as(u64, 1) << @intCast(bit));
+                if (ok) mask |= (@as(u64, 1) << @intCast(bit));
             }
             job.slices[id][w] = mask;
         }
@@ -3368,12 +3711,13 @@ fn build_live_atom_bits(
     low: *const Lowered,
     graph: *const types.CsrGraph,
     rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
 ) OomError!LiveAtomBits {
-    assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
+    assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     assert(run.env.frozen);
     if (comptime (builtin.cpu.arch == .wasm32 or builtin.os.tag == .freestanding)) return .{};
     const n_vars = run.env.var_count();
-    if (graph.state_count < 4096 or run.opts.workers <= 1 or run.env.is_worker or
+    if (graph.state_count < 4096 or run.env.is_worker or
         run.env.view != null or n_vars > general_ir.max_mask_vars or
         low.live_ir.atoms.len == 0)
     {
@@ -3403,6 +3747,7 @@ fn build_live_atom_bits(
         .master_env = run.env,
         .live_ir = &low.live_ir,
         .rows = rows,
+        .packed_graph = packed_graph,
         .n_vars = n_vars,
         .state_count = graph.state_count,
         .words = words,
@@ -3425,8 +3770,22 @@ fn check_rows(
     rows: []const ValueId,
     r: *types.CheckResult,
 ) OomError!void {
+    var atom_bits = try build_live_atom_bits(run, low, graph, rows, null);
+    defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
+    try check_rows_with_bits(run, low, graph, rows, null, atom_bits.slices, r);
+}
+
+fn check_rows_with_bits(
+    run: Run,
+    low: *const Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    atom_bits: []const []const u64,
+    r: *types.CheckResult,
+) OomError!void {
     assert(r.status == .ok);
-    assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
+    assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     const gpa = run.gpa;
     var err_text: std.ArrayList(u8) = .empty;
     defer if (!run.opts.skip_teardown) err_text.deinit(gpa);
@@ -3438,8 +3797,6 @@ fn check_rows(
     for (graph.level) |lv| max_lvl = @max(max_lvl, lv);
     var vm: general_ir.VmExec = .{};
     defer if (!run.opts.skip_teardown) vm.deinit(gpa);
-    var atom_bits = try build_live_atom_bits(run, low, graph, rows);
-    defer if (!run.opts.skip_teardown) atom_bits.deinit(gpa);
     const ctx: LiveCtx = .{
         .gpa = gpa,
         .env = run.env,
@@ -3452,7 +3809,8 @@ fn check_rows(
         .diameter = @intCast(max_lvl),
         .live_ir = &low.live_ir,
         .vm = &vm,
-        .atom_bits = atom_bits.slices,
+        .atom_bits = atom_bits,
+        .packed_graph = packed_graph,
     };
     const eval_fns = ctx.evaluator();
     const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
@@ -3575,16 +3933,33 @@ fn write_lasso(
     assert(cx.loop_to < @as(i64, @intCast(cx.states.len)));
     const gpa = run.gpa;
     const len = cx.states.len;
+    var cur_buf: [packed_row.max_vars]ValueId = undefined;
+    var prev_buf: [packed_row.max_vars]ValueId = undefined;
+    var nxt_buf: [packed_row.max_vars]ValueId = undefined;
     for (cx.states, cx.actions, 0..) |s, act, i| {
         const prev: ?[]const ValueId = if (run.opts.diff_trace and i > 0)
-            ctx.row(cx.states[i - 1])
+            (if (ctx.packed_graph) |pg|
+                try pg.materialize_state(&run.env.pool, cx.states[i - 1], &prev_buf)
+            else
+                ctx.row(cx.states[i - 1]))
         else
             null;
         const next_state: ?u32 = if (i + 1 < len)
             cx.states[i + 1]
         else if (cx.loop_to >= 0) cx.states[@intCast(cx.loop_to)] else null;
-        const nxt = if (next_state) |t| ctx.row(t) else null;
-        try write_state(gpa, run.env, out, i + 1, act, ctx.row(s), nxt, prev);
+        const nxt: ?[]const ValueId = if (next_state) |t|
+            (if (ctx.packed_graph) |pg|
+                try pg.materialize_state(&run.env.pool, t, &nxt_buf)
+            else
+                ctx.row(t))
+        else
+            null;
+        const cur: []const ValueId = if (ctx.packed_graph) |pg|
+            try pg.materialize_state(&run.env.pool, s, &cur_buf)
+        else
+            ctx.row(s);
+        try write_state(gpa, run.env, out, i + 1, act, cur, nxt, prev);
+        if (ctx.packed_graph != null) run.env.reset_scratch();
     }
     if (cx.loop_to >= 0) {
         try out.print(gpa, "\nBack to state {d}: ", .{cx.loop_to + 1});
@@ -5784,4 +6159,108 @@ test "parameterized INSTANCE guards/invariants and nested lazy fcn_set filter ac
     defer rf.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, rf.status);
     try testing.expectEqual(@as(u64, 3), rf.distinct);
+}
+
+test "wave15: packed-row record-mode liveness and CSR SafetyMonitor parity" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave15PackedLive ----
+        \\EXTENDS Naturals
+        \\VARIABLES st, cnt
+        \\P == {1, 2}
+        \\vars == <<st, cnt>>
+        \\Init == st = [p \in P |-> "init"] /\ cnt = 0
+        \\Adv(p) ==
+        \\  /\ st[p] = "init"
+        \\  /\ st' = [st EXCEPT ![p] = "mid"]
+        \\  /\ cnt' = cnt + 1
+        \\Fin(p) ==
+        \\  /\ st[p] = "mid"
+        \\  /\ st' = [st EXCEPT ![p] = "done"]
+        \\  /\ cnt' = cnt + 1
+        \\Next == (\E p \in P : Adv(p) \/ Fin(p)) \/ (cnt >= 4 /\ UNCHANGED vars)
+        \\SpecSafe == Init /\ [][Next]_vars
+        \\Spec == SpecSafe /\ WF_vars(Next)
+        \\SafeOk == [](st[1] = "done" => [](st[1] # "init"))
+        \\SafeBad == [](st[1] = "mid" => [](st[1] # "done"))
+        \\LiveOk == <>(st[1] = "done" /\ st[2] = "done")
+        \\LiveBad == <>(st[1] = "never")
+        \\====
+    ;
+    const cfg_safe_ok = "SPECIFICATION SpecSafe\nPROPERTY SafeOk\nCHECK_DEADLOCK FALSE\n";
+    var sok1 = check_text(spec, cfg_safe_ok, .{ .tier_mode = .force_general, .workers = 1 });
+    defer sok1.deinit(gpa);
+    var sok4 = check_text(spec, cfg_safe_ok, .{ .tier_mode = .force_general, .workers = 4 });
+    defer sok4.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, sok1.status);
+    try testing.expectEqual(sok1.distinct, sok4.distinct);
+    try testing.expectEqual(sok1.generated, sok4.generated);
+
+    const cfg_ok =
+        "SPECIFICATION Spec\nPROPERTY SafeOk\nPROPERTY LiveOk\nCHECK_DEADLOCK FALSE\n";
+    var ok1 = check_text(spec, cfg_ok, .{ .tier_mode = .force_general, .workers = 1 });
+    defer ok1.deinit(gpa);
+    var ok4 = check_text(spec, cfg_ok, .{ .tier_mode = .force_general, .workers = 4 });
+    defer ok4.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok1.status);
+    try testing.expectEqual(ok1.status, ok4.status);
+    try testing.expectEqual(ok1.distinct, ok4.distinct);
+    try testing.expectEqual(ok1.generated, ok4.generated);
+
+    const cfg_sb = "SPECIFICATION SpecSafe\nPROPERTY SafeBad\nCHECK_DEADLOCK FALSE\n";
+    for ([_]u32{ 1, 4 }) |w| {
+        var r = check_text(spec, cfg_sb, .{ .tier_mode = .force_general, .workers = w });
+        defer r.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.invariant, r.status);
+        try testing.expect(r.safety_temporal);
+        try testing.expectEqualStrings("SafeBad", r.violated_name.?);
+        try testing.expect(r.trace_text != null and r.trace_text.?.len > 0);
+    }
+
+    const cfg_lb = "SPECIFICATION Spec\nPROPERTY LiveBad\nCHECK_DEADLOCK FALSE\n";
+    for ([_]u32{ 1, 4 }) |w| {
+        var r = check_text(
+            spec,
+            cfg_lb,
+            .{ .tier_mode = .force_general, .workers = w, .diff_trace = true },
+        );
+        defer r.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.property, r.status);
+        try testing.expect(r.loop_to != null);
+        try testing.expect(r.trace_text != null and r.trace_text.?.len > 0);
+    }
+
+    // Mid-BFS shape_mismatch fallback in packed record mode preserves liveness verdicts.
+    const fb_spec =
+        \\---- MODULE Wave15PackedLiveFb ----
+        \\EXTENDS Naturals
+        \\VARIABLES box, step
+        \\vars == <<box, step>>
+        \\Init == box = <<0, 1>> /\ step = 0
+        \\Next ==
+        \\  \/ (step = 0 /\ step' = 1 /\ box' = <<1, 2>>)
+        \\  \/ (step = 1 /\ step' = 2 /\ box' = [a |-> 2, b |-> 3])
+        \\  \/ (step = 2 /\ UNCHANGED vars)
+        \\Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+        \\LiveOk == <>(step = 2)
+        \\LiveBad == <>(step = 9)
+        \\====
+    ;
+    var fb_ok = check_text(
+        fb_spec,
+        "SPECIFICATION Spec\nPROPERTY LiveOk\nCHECK_DEADLOCK FALSE\n",
+        .{ .tier_mode = .force_general, .workers = 4 },
+    );
+    defer fb_ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, fb_ok.status);
+    try testing.expectEqual(@as(u64, 3), fb_ok.distinct);
+
+    var fb_bad = check_text(
+        fb_spec,
+        "SPECIFICATION Spec\nPROPERTY LiveBad\nCHECK_DEADLOCK FALSE\n",
+        .{ .tier_mode = .force_general, .workers = 4 },
+    );
+    defer fb_bad.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.property, fb_bad.status);
+    try testing.expect(fb_bad.loop_to != null);
 }

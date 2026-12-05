@@ -41,6 +41,49 @@ pub const TemporalHit = union(enum) {
     eval_error: []const u8,
 };
 
+/// Packed state-row storage returned from `run_general_bfs_packed` when record mode runs packed.
+pub const PackedGraph = struct {
+    schema: packed_row.PackedSchema = .empty,
+    leaves: packed_row.PackedLeafPool = .empty,
+    store: packed_row.PackedRowStore = .empty,
+
+    pub const empty: PackedGraph = .{};
+
+    pub fn active(self: *const PackedGraph) bool {
+        assert(!self.schema.active or self.schema.total_slots > 0);
+        return self.schema.active;
+    }
+
+    pub fn deinit(self: *PackedGraph, gpa: std.mem.Allocator) void {
+        assert(!self.schema.active or self.schema.total_slots > 0);
+        self.store.deinit(gpa);
+        self.leaves.deinit(gpa);
+        self.schema.deinit(gpa);
+        self.* = .empty;
+    }
+
+    pub inline fn read_row(
+        self: *const PackedGraph,
+        s: u32,
+        buf: *[packed_row.max_flat_slots]packed_row.LeafId,
+    ) []const packed_row.LeafId {
+        assert(self.schema.active);
+        return self.store.read_row(s, buf);
+    }
+
+    pub fn materialize_state(
+        self: *const PackedGraph,
+        pool: *value.ValuePool,
+        s: u32,
+        out: *[packed_row.max_vars]ValueId,
+    ) value.Error![]const ValueId {
+        assert(self.schema.active);
+        var buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        const slots = self.store.read_row(s, &buf);
+        return materialize_row_buf(&self.schema, &self.leaves, null, pool, slots, out);
+    }
+};
+
 pub const TemporalHooks = struct {
     ctx: *anyopaque,
     on_init_fn: ?*const fn (
@@ -63,6 +106,12 @@ pub const TemporalHooks = struct {
         ctx: *anyopaque,
         graph: *const types.CsrGraph,
         all_rows: []const ValueId,
+        result: *types.CheckResult,
+    ) BfsError!bool = null,
+    periodic_live_packed_fn: ?*const fn (
+        ctx: *anyopaque,
+        graph: *const types.CsrGraph,
+        packed_graph: *const PackedGraph,
         result: *types.CheckResult,
     ) BfsError!bool = null,
 };
@@ -3269,6 +3318,7 @@ const PendingSucc = struct {
 const PackedPendingSucc = struct {
     ordinal: u32,
     ai: i32,
+    old_id: u32 = no_parent,
     fp_slot: u32,
     row_start: u32,
     has_local_leaf: bool,
@@ -3276,11 +3326,18 @@ const PackedPendingSucc = struct {
     acc: value.Fp128,
 };
 
+const PackedOldEdge = struct {
+    to: u32,
+    ai: i32,
+};
+
 const PendingParent = struct {
     sid: u32,
     gen_count: u32,
     succ_start: u32,
     succ_len: u32,
+    old_start: u32 = 0,
+    old_len: u32 = 0,
     por_ample: bool = false,
 };
 
@@ -3344,6 +3401,7 @@ const GeneralWorker = struct {
     packed_rows: std.ArrayList(packed_row.LeafId) = .empty,
     staged_packed: std.ArrayList(packed_row.LeafId) = .empty,
     packed_succs: std.ArrayList(PackedPendingSucc) = .empty,
+    packed_old_edges: std.ArrayList(PackedOldEdge) = .empty,
     leaf_buf: packed_row.WorkerLeafBuf = .empty,
     op_cache: packed_row.WorkerOpCache = .{},
     packed_shape_mismatch: bool = false,
@@ -3389,12 +3447,12 @@ const GeneralWorker = struct {
         self.direct_sym.deinit(gpa);
         self.vm.deinit(gpa);
         inline for (.{
-            &self.rows,             &self.acts,          &self.por_ords,       &self.por_keys,
-            &self.perm_memo,        &self.perm_work,     &self.perm_keys,      &self.perm_values,
-            &self.perm_order,       &self.perm_best,     &self.perm_candidate, &self.staged_rows,
-            &self.packed_rows,      &self.staged_packed, &self.packed_succs,   &self.parents,
-            &self.succs,            &self.stage_work,    &self.temp_stage,     &self.curr_stage,
-            &self.curr_stage_remap,
+            &self.rows,        &self.acts,             &self.por_ords,       &self.por_keys,
+            &self.perm_memo,   &self.perm_work,        &self.perm_keys,      &self.perm_values,
+            &self.perm_order,  &self.perm_best,        &self.perm_candidate, &self.staged_rows,
+            &self.packed_rows, &self.staged_packed,    &self.packed_succs,   &self.packed_old_edges,
+            &self.parents,     &self.succs,            &self.stage_work,     &self.temp_stage,
+            &self.curr_stage,  &self.curr_stage_remap,
         }) |list| list.deinit(gpa);
         self.env_storage.deinit_worker();
         self.initialized = false;
@@ -3421,6 +3479,7 @@ const GeneralWorker = struct {
         value.truncate_list(&self.staged_rows, 0);
         value.truncate_list(&self.staged_packed, 0);
         value.truncate_list(&self.packed_succs, 0);
+        value.truncate_list(&self.packed_old_edges, 0);
         value.truncate_list(&self.parents, 0);
         value.truncate_list(&self.succs, 0);
         value.truncate_list(&self.por_ords, 0);
@@ -5162,7 +5221,8 @@ const GeneralWorker = struct {
     fn process_parent_packed(
         self: *GeneralWorker,
         ck: *const Checker,
-        afps: *FpSet128,
+        afps: ?*FpSet128,
+        ls: *AtomicLevelSet,
         sid: u32,
         deadlock: bool,
     ) value.Error!bool {
@@ -5173,9 +5233,9 @@ const GeneralWorker = struct {
             self.reset_temp_stage();
             self.env.reset_scratch();
         }
-        const front = &(ck.frontier.?);
         const stride: usize = ck.packed_schema.total_slots;
-        const cur_slots = front.curr_packed.items[(sid - front.first) * stride ..][0..stride];
+        var cur_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        const cur_slots = ck.read_packed_row(sid, &cur_buf);
         value.truncate_list(&self.packed_rows, 0);
         value.truncate_list(&self.acts, 0);
         const exp_ok = self.expand_actions_packed(ck, cur_slots) catch |err| switch (err) {
@@ -5185,21 +5245,36 @@ const GeneralWorker = struct {
         if (!exp_ok) return false;
         if (self.acts.items.len == 0 and deadlock) return false;
         const succ_start: u32 = @intCast(self.packed_succs.items.len);
+        const old_start: u32 = @intCast(self.packed_old_edges.items.len);
         const cur_acc = ck.state_acc(sid);
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
             const t_slots = self.packed_rows.items[k * stride ..][0..stride];
             const ai: i32 = @intCast(self.acts.items[k]);
-            const ok = try self.process_succ_packed(
-                ck,
-                afps,
-                sid,
-                cur_slots,
-                t_slots,
-                cur_acc,
-                ai,
-                @intCast(k),
-            );
+            const ok = if (afps) |a|
+                try self.process_succ_packed(
+                    ck,
+                    a,
+                    sid,
+                    cur_slots,
+                    t_slots,
+                    cur_acc,
+                    ai,
+                    @intCast(k),
+                )
+            else
+                try self.process_succ_packed_record(
+                    ck,
+                    ls,
+                    sid,
+                    cur_slots,
+                    t_slots,
+                    cur_acc,
+                    ai,
+                    @intCast(k),
+                    succ_start,
+                    old_start,
+                );
             if (!ok) return false;
         }
         try self.parents.append(self.gpa, .{
@@ -5207,8 +5282,103 @@ const GeneralWorker = struct {
             .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.env.cdot_extra_generated,
             .succ_start = succ_start,
             .succ_len = @as(u32, @intCast(self.packed_succs.items.len)) - succ_start,
+            .old_start = old_start,
+            .old_len = @as(u32, @intCast(self.packed_old_edges.items.len)) - old_start,
         });
         return true;
+    }
+
+    fn parent_has_old_edge(self: *const GeneralWorker, old_start: u32, old_id: u32) bool {
+        assert(old_start <= self.packed_old_edges.items.len);
+        const existing = self.packed_old_edges.items[old_start..];
+        if (existing.len > 64) return false;
+        for (existing) |oe| {
+            if (oe.to == old_id) return true;
+        }
+        return false;
+    }
+
+    fn parent_has_staged_fp(self: *const GeneralWorker, succ_start: u32, fp: value.Fp128) bool {
+        assert(succ_start <= self.packed_succs.items.len);
+        const existing = self.packed_succs.items[succ_start..];
+        if (existing.len > 64) return false;
+        for (existing) |ps| {
+            if (ps.fp.eql(fp)) return true;
+        }
+        return false;
+    }
+
+    fn stage_packed_edge_only(
+        self: *GeneralWorker,
+        ordinal: u32,
+        ai: i32,
+        succ_start: u32,
+        key: PackedFpKey,
+    ) BfsError!bool {
+        assert(self.initialized);
+        assert(succ_start <= self.packed_succs.items.len);
+        if (self.parent_has_staged_fp(succ_start, key.fp)) return true;
+        try self.packed_succs.append(self.gpa, .{
+            .ordinal = ordinal,
+            .ai = ai,
+            .old_id = no_parent,
+            .fp_slot = no_parent,
+            .row_start = invalid,
+            .has_local_leaf = false,
+            .fp = key.fp,
+            .acc = key.acc,
+        });
+        return true;
+    }
+
+    fn process_succ_packed_record(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        ls: *AtomicLevelSet,
+        sid: u32,
+        s_slots: []const packed_row.LeafId,
+        t_slots: []const packed_row.LeafId,
+        cur_acc: value.Fp128,
+        ai: i32,
+        ordinal: u32,
+        succ_start: u32,
+        old_start: u32,
+    ) value.Error!bool {
+        assert(ck.record and ls.active);
+        assert(s_slots.len == ck.packed_schema.total_slots and t_slots.len == s_slots.len);
+        const sf = packed_row.slot_fp_delta(
+            &ck.packed_schema,
+            &ck.packed_leaves,
+            &self.leaf_buf,
+            s_slots,
+            t_slots,
+            cur_acc,
+        );
+        const cm = sf.changed_mask;
+        const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm)) orelse
+            return false;
+        if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, true);
+        const key: PackedFpKey = .{ .fp = mix128(sf.acc), .acc = sf.acc };
+        if (ck.fps.get(key.fp)) |old_id| {
+            if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, false)) return false;
+            if (!self.parent_has_old_edge(old_start, old_id)) {
+                try self.packed_old_edges.append(self.gpa, .{ .to = old_id, .ai = ai });
+            }
+            return true;
+        }
+        const lh = ls.lookup(key.fp, sid);
+        if (lh.hit) {
+            if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, false)) return false;
+            if (!lh.need_stage) {
+                return self.stage_packed_edge_only(ordinal, ai, succ_start, key);
+            }
+            return self.stage_packed_succ(ck, t_slots, ai, ordinal, no_parent, key);
+        }
+        if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, true)) return false;
+        if (!ls.insert_ok(key.fp, sid)) {
+            return self.stage_packed_edge_only(ordinal, ai, succ_start, key);
+        }
+        return self.stage_packed_succ(ck, t_slots, ai, ordinal, no_parent, key);
     }
 
     fn check_constraints_packed(
@@ -5499,12 +5669,13 @@ const PackedDispatchTable = struct {
         self: *PackedDispatchTable,
         gpa: std.mem.Allocator,
         pool: *value.ValuePool,
+        schema: *const packed_row.PackedSchema,
         leaves: *const packed_row.PackedLeafPool,
         actions: []const general_ir.CompiledAction,
     ) error{OutOfMemory}!void {
         assert(self.use_masks and self.entries.len <= 64);
         assert(self.watched_slots.items.len > 0);
-        const n_leaves: u32 = leaves.count();
+        const n_leaves: u32 = @min(leaves.count(), 32_768);
         if (n_leaves <= self.synced_leaves) return;
         const n_w = self.watched_slots.items.len;
         if (n_leaves > self.mask_stride) {
@@ -5529,10 +5700,12 @@ const PackedDispatchTable = struct {
         const stride: usize = self.mask_stride;
         for (self.entries, actions, 0..) |e, ca, ai| {
             if (e.watch_idx >= n_w) continue;
+            const vbit = @as(u64, 1) << @intCast(schema.slot_var_idx[e.slot]);
             const bit = @as(u64, 1) << @intCast(ai);
             const row_off = @as(usize, e.watch_idx) * stride;
             var lid: u32 = self.synced_leaves;
             while (lid < n_leaves) : (lid += 1) {
+                if ((leaves.var_mask_of(lid) & vbit) == 0) continue;
                 const v = leaves.val_of(@intCast(lid));
                 if (try general_ir.VmExec.eval_dispatch_val_skip(ca, pool, v)) {
                     self.skip_masks.items[row_off + lid] |= bit;
@@ -5546,21 +5719,27 @@ const PackedDispatchTable = struct {
         self: *PackedDispatchTable,
         gpa: std.mem.Allocator,
         pool: *value.ValuePool,
+        schema: *const packed_row.PackedSchema,
         leaves: *const packed_row.PackedLeafPool,
         actions: []const general_ir.CompiledAction,
     ) error{OutOfMemory}!void {
         assert(pool.shared_perm == null);
         assert(self.entries.len == 0 or self.entries.len == actions.len);
-        const n_leaves: usize = leaves.count();
+        const n_leaves: usize = @min(leaves.count(), 32_768);
         if (n_leaves == 0 or self.entries.len == 0) return;
-        if (self.use_masks) return self.sync_masks(gpa, pool, leaves, actions);
+        if (self.use_masks) return self.sync_masks(gpa, pool, schema, leaves, actions);
         for (self.entries, actions) |*e, ca| {
             if (e.slot >= packed_row.max_flat_slots) continue;
             if (e.allow.items.len >= n_leaves) continue;
+            const vbit = @as(u64, 1) << @intCast(schema.slot_var_idx[e.slot]);
             const start = e.allow.items.len;
             try e.allow.ensureTotalCapacity(gpa, n_leaves);
             var lid: usize = start;
             while (lid < n_leaves) : (lid += 1) {
+                if ((leaves.var_mask_of(@intCast(lid)) & vbit) == 0) {
+                    e.allow.appendAssumeCapacity(1);
+                    continue;
+                }
                 const skip = try general_ir.VmExec.eval_dispatch_val_skip(
                     ca,
                     pool,
@@ -5729,7 +5908,7 @@ const LeafPredCache = struct {
     ) error{OutOfMemory}!void {
         assert(env.pool.shared_perm == null);
         assert(schema.active);
-        const n_leaves: usize = leaves.count();
+        const n_leaves: usize = @min(leaves.count(), packed_row.max_leaf_cache_entries);
         if (n_leaves == 0 or self.entries.len == 0) return;
         const err_len = env.pool.err_msg.items.len;
         defer env.pool.restore_err_len(err_len);
@@ -5739,10 +5918,15 @@ const LeafPredCache = struct {
             if (e.allow.items.len >= n_leaves) continue;
             const cl = env.compiled.inv_clauses[e.clause_idx];
             const st = schema.var_slot_start[e.var_idx];
+            const vbit = @as(u64, 1) << @intCast(e.var_idx);
             const start = e.allow.items.len;
             try e.allow.ensureTotalCapacity(gpa, n_leaves);
             var lid: usize = start;
             while (lid < n_leaves) : (lid += 1) {
+                if ((leaves.var_mask_of(@intCast(lid)) & vbit) == 0) {
+                    e.allow.appendAssumeCapacity(unknown);
+                    continue;
+                }
                 slots[st] = @intCast(lid);
                 var pctx: general_ir.PackedExecCtx = .{
                     .schema = schema,
@@ -6705,7 +6889,7 @@ const GeneralWorkerPool = struct {
         while (sid < p_end) : (sid += 1) {
             if (sid >= self.min_fail_parent.load(.acquire)) break;
             const ok = (if (self.packed_mode)
-                w.process_parent_packed(ck, self.atomic_fps.?, sid, self.deadlock)
+                w.process_parent_packed(ck, self.atomic_fps, &self.level_set, sid, self.deadlock)
             else
                 w.process_parent(
                     ck,
@@ -6779,9 +6963,14 @@ const Checker = struct {
     frontier: ?Frontier,
     packed_active: bool = false,
     packed_disabled: bool = false,
+    allow_packed_record: bool = false,
     need_restart_unpacked: bool = false,
     packed_schema: packed_row.PackedSchema = .empty,
     packed_leaves: packed_row.PackedLeafPool = .empty,
+    packed_all: packed_row.PackedRowStore = .empty,
+    record_curr_accs: std.ArrayList(value.Fp128) = .empty,
+    record_next_accs: std.ArrayList(value.Fp128) = .empty,
+    record_accs_first: u32 = 0,
     packed_rows: std.ArrayList(packed_row.LeafId) = .empty,
     packed_op_cache: packed_row.WorkerOpCache = .{},
     leaf_range_cache: packed_row.LeafRangeCache = .empty,
@@ -7021,6 +7210,9 @@ const Checker = struct {
         self.leaf_range_cache.deinit(gpa);
         self.packed_schema.deinit(gpa);
         self.packed_leaves.deinit(gpa);
+        self.packed_all.deinit(gpa);
+        self.record_curr_accs.deinit(gpa);
+        self.record_next_accs.deinit(gpa);
         self.packed_rows.deinit(gpa);
         self.fps.deinit(gpa);
     }
@@ -7038,6 +7230,10 @@ const Checker = struct {
                 return false;
             }
             return self.step.items.len + self.init_distinct == self.parent.items.len;
+        }
+        if (self.packed_active) {
+            return self.level.items.len == self.parent.items.len and
+                self.packed_all.count == self.parent.items.len;
         }
         return self.level.items.len == self.parent.items.len and
             self.states.items.len == self.parent.items.len * self.n;
@@ -7842,6 +8038,9 @@ const Checker = struct {
                 assert(id >= front.first and id < front.end);
                 return front.curr_accs.items[id - front.first];
             }
+        } else if (self.packed_active) {
+            assert(id >= self.record_accs_first);
+            return self.record_curr_accs.items[id - self.record_accs_first];
         }
         return self.state_accs.items[id];
     }
@@ -8227,13 +8426,13 @@ const Checker = struct {
 
     fn reset_for_unpacked(self: *Checker) BfsError!void {
         assert(self.need_restart_unpacked);
-        assert(!self.packed_disabled and self.frontier != null);
+        assert(!self.packed_disabled);
         var fresh = try Checker.init(
             self.gpa,
             self.env,
             self.opts,
             self.record,
-            false,
+            self.record or self.allow_packed_record,
             self.hooks,
         );
         fresh.packed_disabled = true;
@@ -8318,7 +8517,11 @@ const Checker = struct {
             switch (try self.expand_packed(sid, lvl, deadlock)) {
                 .ok => {
                     if (self.head == level_end) {
-                        self.frontier.?.advance_packed(self.gpa, self.count());
+                        if (self.frontier) |*front| {
+                            front.advance_packed(self.gpa, self.count());
+                        } else {
+                            self.advance_record_accs(level_end);
+                        }
                     }
                     return self.maybe_periodic_live();
                 },
@@ -9070,15 +9273,42 @@ const Checker = struct {
         return frontier_len >= self.parallel_min_frontier;
     }
 
+    inline fn read_packed_row(
+        self: *const Checker,
+        sid: u32,
+        buf: *[packed_row.max_flat_slots]packed_row.LeafId,
+    ) []const packed_row.LeafId {
+        assert(self.packed_active);
+        const stride: usize = self.packed_schema.total_slots;
+        if (self.frontier) |*front| {
+            assert(sid >= front.first);
+            return front.curr_packed.items[(sid - front.first) * stride ..][0..stride];
+        }
+        return self.packed_all.read_row(sid, buf);
+    }
+
+    fn advance_record_accs(self: *Checker, next_first: u32) void {
+        assert(self.packed_active and self.frontier == null);
+        value.truncate_list(&self.record_curr_accs, 0);
+        std.mem.swap(std.ArrayList(value.Fp128), &self.record_curr_accs, &self.record_next_accs);
+        self.record_accs_first = next_first;
+        assert(self.record_curr_accs.items.len == self.count() - next_first);
+    }
+
     fn can_init_packed(self: *const Checker) bool {
         assert(self.metadata_valid());
         assert(!self.packed_active);
-        if (self.packed_disabled or self.frontier == null) return false;
+        if (self.packed_disabled) return false;
+        if (self.frontier == null and (!self.record or !self.allow_packed_record)) return false;
+        if (self.hooks) |h| {
+            if (h.on_step_fn != null) return false;
+            if (h.periodic_live_fn != null and h.periodic_live_packed_fn == null) return false;
+        }
         return !(self.disk_frontier_active() or self.opts.store_dir != null or
             self.fp_spill_limit > 0 or self.opts.checkpoint_mins > 0 or
             self.opts.checkpoint_levels > 0 or self.env.view != null or
             self.has_symmetry() or self.por_plan.active() or
-            self.opts.continue_on_error or self.hooks != null or
+            self.opts.continue_on_error or self.opts.dump_path != null or
             self.exact_keys_active() or self.opts.force_zero_fp or
             !self.env.compiled.parallel_safe);
     }
@@ -9087,7 +9317,6 @@ const Checker = struct {
         assert(self.metadata_valid());
         assert(!self.packed_active);
         if (!self.can_init_packed()) return;
-        const front = &(self.frontier.?);
         const n_inits = self.count();
         if (self.n == 0 or self.n > packed_row.max_vars or n_inits == 0) return;
         var schema = packed_row.PackedSchema.infer_from_inits_with_univs(
@@ -9104,19 +9333,56 @@ const Checker = struct {
         errdefer schema.deinit(self.gpa);
         var leaves: packed_row.PackedLeafPool = .empty;
         errdefer leaves.deinit(self.gpa);
+        const dst_list = if (self.frontier) |*front| &front.curr_packed else &self.packed_rows;
+        if (!try self.pack_init_rows(&schema, &leaves, dst_list, n_inits)) {
+            dst_list.clearRetainingCapacity();
+            leaves.deinit(self.gpa);
+            schema.deinit(self.gpa);
+            return;
+        }
+        try self.rehash_inits_packed(&schema, &leaves, dst_list.items, n_inits);
+        if (self.frontier == null) {
+            var store = packed_row.PackedRowStore.init(schema.total_slots, schema.has_raw_slots);
+            errdefer store.deinit(self.gpa);
+            const stride: usize = schema.total_slots;
+            var i: u32 = 0;
+            while (i < n_inits) : (i += 1) {
+                try store.append_row(self.gpa, dst_list.items[i * stride ..][0..stride]);
+            }
+            dst_list.clearRetainingCapacity();
+            self.packed_all = store;
+            self.states.clearAndFree(self.gpa);
+        }
+        self.packed_schema = schema;
+        schema = .empty;
+        self.packed_leaves = leaves;
+        leaves = .empty;
+        self.packed_active = true;
+        try self.init_packed_tables();
+    }
+
+    fn pack_init_rows(
+        self: *Checker,
+        schema: *const packed_row.PackedSchema,
+        leaves: *packed_row.PackedLeafPool,
+        dst_list: *std.ArrayList(packed_row.LeafId),
+        n_inits: u32,
+    ) BfsError!bool {
+        assert(schema.active and n_inits > 0);
         const stride: usize = schema.total_slots;
-        try front.curr_packed.resize(self.gpa, n_inits * stride);
+        assert(stride > 0);
+        try dst_list.resize(self.gpa, n_inits * stride);
         var i: u32 = 0;
         while (i < n_inits) : (i += 1) {
-            const dst = front.curr_packed.items[i * stride ..][0..stride];
+            const dst = dst_list.items[i * stride ..][0..stride];
             const src = self.states.items[i * self.n ..][0..self.n];
             var vi: u16 = 0;
             while (vi < self.n) : (vi += 1) {
                 const st = schema.var_slot_start[vi];
                 const cnt = schema.var_slot_count[vi];
                 packed_row.pack_node_master(
-                    &schema,
-                    &leaves,
+                    schema,
+                    leaves,
                     self.gpa,
                     &self.env.pool,
                     schema.var_roots[vi],
@@ -9124,22 +9390,15 @@ const Checker = struct {
                     dst[st..][0..cnt],
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.ShapeMismatch, error.LeafTableFull, error.EvalFailed => {
-                        front.curr_packed.clearRetainingCapacity();
-                        leaves.deinit(self.gpa);
-                        schema.deinit(self.gpa);
-                        return;
-                    },
+                    error.ShapeMismatch, error.LeafTableFull, error.EvalFailed => return false,
                 };
+                var s: usize = st;
+                while (s < st + cnt) : (s += 1) {
+                    if (!schema.slot_is_raw[s]) leaves.mark_var(dst[s], vi);
+                }
             }
         }
-        try self.rehash_inits_packed(&schema, &leaves, front.curr_packed.items, n_inits);
-        self.packed_schema = schema;
-        schema = .empty;
-        self.packed_leaves = leaves;
-        leaves = .empty;
-        self.packed_active = true;
-        try self.init_packed_tables();
+        return true;
     }
 
     fn init_packed_tables(self: *Checker) BfsError!void {
@@ -9179,16 +9438,25 @@ const Checker = struct {
         const min_cap: u64 = @max(@as(u64, n_inits) * 2, 1024);
         const cap: u64 = std.math.ceilPowerOfTwo(u64, min_cap) catch return error.OutOfMemory;
         assert(std.math.isPowerOfTwo(cap) and cap >= min_cap);
-        var fresh = try FpSet128.init_mode(self.gpa, cap, false);
+        var fresh = try FpSet128.init_mode(self.gpa, cap, self.record);
         errdefer fresh.deinit(self.gpa);
+        if (self.frontier == null) {
+            try self.record_curr_accs.resize(self.gpa, n_inits);
+            self.record_accs_first = 0;
+        }
         var i: u32 = 0;
         while (i < n_inits) : (i += 1) {
             const prow = init_packed[i * stride ..][0..stride];
             const acc = packed_row.slot_fp_full(schema, leaves, prow);
             const fp = mix128(acc);
             _ = try fresh.put(self.gpa, fp, i);
-            self.state_accs.items[i] = acc;
+            if (self.frontier == null) {
+                self.record_curr_accs.items[i] = acc;
+            } else {
+                self.state_accs.items[i] = acc;
+            }
         }
+        if (self.frontier == null) self.state_accs.clearAndFree(self.gpa);
         self.fps.deinit(self.gpa);
         self.fps = fresh;
     }
@@ -9204,11 +9472,13 @@ const Checker = struct {
                 &self.env.pool,
                 &self.packed_leaves,
                 self.env.compiled.range_sets,
+                &self.env.compiled.range_var_masks,
             );
         }
         try self.packed_dispatch.sync(
             self.gpa,
             &self.env.pool,
+            &self.packed_schema,
             &self.packed_leaves,
             self.env.compiled.actions,
         );
@@ -9252,9 +9522,10 @@ const Checker = struct {
         assert(self.packed_active);
         assert(sid < self.count());
         defer self.env.reset_scratch();
-        const front = &(self.frontier.?);
-        const stride: usize = self.packed_schema.total_slots;
-        const cur_slots = front.curr_packed.items[(sid - front.first) * stride ..][0..stride];
+        var cur_copy: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        const raw_cur = self.read_packed_row(sid, &cur_copy);
+        if (raw_cur.ptr != &cur_copy) @memcpy(cur_copy[0..raw_cur.len], raw_cur);
+        const cur_slots = cur_copy[0..raw_cur.len];
         value.truncate_list(&self.packed_rows, 0);
         value.truncate_list(&self.acts, 0);
         try self.sync_leaf_range_cache();
@@ -9437,7 +9708,6 @@ const Checker = struct {
     ) BfsError!PackedExpandResult {
         assert(self.packed_active);
         assert(sid < self.count());
-        const front = &(self.frontier.?);
         const stride: usize = self.packed_schema.total_slots;
         const cur_acc = self.state_acc(sid);
         self.generated += self.env.cdot_extra_generated;
@@ -9448,7 +9718,6 @@ const Checker = struct {
             const t_slots = self.packed_rows.items[k * stride ..][0..stride];
             const ai: i32 = @intCast(self.acts.items[k]);
             if (try self.process_serial_packed_one(
-                front,
                 sid,
                 lvl,
                 cur_slots,
@@ -9521,9 +9790,37 @@ const Checker = struct {
         return null;
     }
 
+    fn store_serial_packed_state(
+        self: *Checker,
+        sid: u32,
+        lvl: u32,
+        t_slots: []const packed_row.LeafId,
+        acc: value.Fp128,
+        ai: i32,
+        ordinal: u32,
+    ) BfsError!u32 {
+        assert(self.packed_active);
+        assert(t_slots.len == self.packed_schema.total_slots);
+        const id = self.count();
+        if (self.frontier) |*front| {
+            try front.next_packed.appendSlice(self.gpa, t_slots);
+            try front.next_accs.append(self.gpa, acc);
+            try self.parent.append(self.gpa, sid);
+            try self.step.append(self.gpa, ordinal);
+        } else {
+            try self.packed_all.append_row(self.gpa, t_slots);
+            try self.record_next_accs.append(self.gpa, acc);
+            try self.parent.append(self.gpa, sid);
+            try self.level.append(self.gpa, lvl + 1);
+            try self.act.append(self.gpa, ai);
+        }
+        self.total_distinct += 1;
+        self.depth = @max(self.depth, lvl + 1);
+        return id;
+    }
+
     fn process_serial_packed_one(
         self: *Checker,
-        front: *Frontier,
         sid: u32,
         lvl: u32,
         s_slots: []const packed_row.LeafId,
@@ -9535,6 +9832,11 @@ const Checker = struct {
     ) BfsError!?Failure {
         assert(self.packed_active);
         assert(s_slots.len == t_slots.len);
+        for (t_slots, 0..) |lid, si| {
+            if (!self.packed_schema.slot_is_raw[si] and lid >= self.leaf_range_synced) {
+                self.packed_leaves.mark_var(lid, self.packed_schema.slot_var_idx[si]);
+            }
+        }
         try self.sync_leaf_range_cache();
         const sf = packed_row.slot_fp_delta(
             &self.packed_schema,
@@ -9557,20 +9859,22 @@ const Checker = struct {
             return f;
         }
         var unseen = true;
-        var key: PackedFpKey = .{ .fp = .zero, .acc = .zero };
         if (in_model) {
-            key = .{ .fp = mix128(sf.acc), .acc = sf.acc };
+            const key: PackedFpKey = .{ .fp = mix128(sf.acc), .acc = sf.acc };
             const hit = try self.fps.put(self.gpa, key.fp, self.count());
             unseen = hit == null;
-            if (unseen) {
-                try front.next_packed.appendSlice(self.gpa, t_slots);
-                try front.next_accs.append(self.gpa, key.acc);
-                try self.parent.append(self.gpa, sid);
-                try self.step.append(self.gpa, ordinal);
-                self.total_distinct += 1;
-                self.depth = @max(self.depth, lvl + 1);
+            const dst_id = if (unseen) blk: {
                 fresh.* += 1;
-            }
+                break :blk try self.store_serial_packed_state(
+                    sid,
+                    lvl,
+                    t_slots,
+                    key.acc,
+                    ai,
+                    ordinal,
+                );
+            } else hit.?;
+            if (self.record) _ = try self.append_edge_meta(sid, dst_id, ai);
         }
         return self.check_serial_packed_preds(
             sid,
@@ -9916,7 +10220,14 @@ const Checker = struct {
         }
         try self.sync_leaf_range_cache();
         const batch_len = batch_end - self.head;
-        try self.fps.prepare_atomic(self.gpa, batch_len);
+        if (!self.record) {
+            try self.fps.prepare_atomic(self.gpa, batch_len);
+            pool.atomic_fps = &self.fps;
+            try pool.level_set.prepare(self.gpa, batch_len, false);
+        } else {
+            pool.atomic_fps = null;
+            try pool.level_set.prepare(self.gpa, batch_len, true);
+        }
         const target_chunks = wcount * 8;
         const per_chunk = (batch_len + target_chunks - 1) / target_chunks;
         const chunk_size: u32 = @intCast(@max(8, @min(256, per_chunk)));
@@ -9924,7 +10235,6 @@ const Checker = struct {
         try pool.chunks.resize(self.gpa, num_chunks);
         @memset(pool.chunks.items, .{});
         pool.checker = self;
-        pool.atomic_fps = &self.fps;
         pool.packed_mode = true;
         pool.level_start = self.head;
         pool.level_end = batch_end;
@@ -10001,15 +10311,23 @@ const Checker = struct {
             self.need_restart_unpacked = true;
             return null;
         }
-        try self.commit_chunks_packed(pool, fail_sid, lvl);
+        if (self.record) {
+            try self.commit_chunks_packed_record(pool, fail_sid, lvl);
+        } else {
+            try self.commit_chunks_packed(pool, fail_sid, lvl);
+        }
         for (pool.workers) |*w| w.reset_level();
         if (fail_sid != no_parent) {
-            try self.fps.strip_uncommitted(self.gpa);
+            if (!self.record) try self.fps.strip_uncommitted(self.gpa);
             return self.finish_parallel_fail_sid_packed(fail_sid, level_end, lvl, deadlock);
         }
         assert(self.head == batch_end);
         if (self.head == level_end) {
-            self.frontier.?.advance_packed(self.gpa, self.count());
+            if (self.frontier) |*front| {
+                front.advance_packed(self.gpa, self.count());
+            } else {
+                self.advance_record_accs(level_end);
+            }
         }
         return null;
     }
@@ -10030,7 +10348,11 @@ const Checker = struct {
             switch (try self.expand_packed(sid, lvl, deadlock)) {
                 .ok => {
                     if (self.head == level_end) {
-                        self.frontier.?.advance_packed(self.gpa, self.count());
+                        if (self.frontier) |*front| {
+                            front.advance_packed(self.gpa, self.count());
+                        } else {
+                            self.advance_record_accs(level_end);
+                        }
                     }
                 },
                 .failure => |f| return f,
@@ -10082,9 +10404,11 @@ const Checker = struct {
             for (src, 0..) |lid, si| {
                 const glid = if (!self.packed_schema.slot_is_raw[si] and
                     (lid & packed_row.local_leaf_bit) != 0)
-                    w.leaf_buf.remap.items[lid & ~packed_row.local_leaf_bit]
-                else
-                    lid;
+                blk: {
+                    const g = w.leaf_buf.remap.items[lid & ~packed_row.local_leaf_bit];
+                    self.packed_leaves.mark_var(g, self.packed_schema.slot_var_idx[si]);
+                    break :blk g;
+                } else lid;
                 front.next_packed.appendAssumeCapacity(glid);
             }
         }
@@ -10142,6 +10466,150 @@ const Checker = struct {
                         lvl,
                         &atomic_grew,
                     )) fresh += 1;
+                }
+                try self.record_outdegree(fresh);
+            }
+        }
+    }
+
+    inline fn remap_packed_row(
+        self: *Checker,
+        w: *const GeneralWorker,
+        ps: PackedPendingSucc,
+        stride: usize,
+        buf: *[packed_row.max_flat_slots]packed_row.LeafId,
+    ) []const packed_row.LeafId {
+        assert(self.packed_active);
+        assert(ps.row_start + stride <= w.staged_packed.items.len);
+        const src = w.staged_packed.items[ps.row_start..][0..stride];
+        if (!ps.has_local_leaf) return src;
+        for (src, 0..) |lid, si| {
+            buf[si] = if (!self.packed_schema.slot_is_raw[si] and
+                (lid & packed_row.local_leaf_bit) != 0)
+            blk: {
+                const g = w.leaf_buf.remap.items[lid & ~packed_row.local_leaf_bit];
+                self.packed_leaves.mark_var(g, self.packed_schema.slot_var_idx[si]);
+                break :blk g;
+            } else lid;
+        }
+        return buf[0..stride];
+    }
+
+    inline fn append_edge_fast(
+        self: *Checker,
+        sid: u32,
+        dst: u32,
+        ai: i32,
+        fast: bool,
+    ) BfsError!void {
+        assert(sid < self.count() and dst < self.count());
+        if (fast) {
+            self.edge_to.appendAssumeCapacity(dst);
+            self.edge_act.appendAssumeCapacity(ai);
+            self.edge_deg.items[sid] += 1;
+            return;
+        }
+        _ = try self.append_edge_meta(sid, dst, ai);
+    }
+
+    fn commit_one_packed_succ_record(
+        self: *Checker,
+        w: *const GeneralWorker,
+        sid: u32,
+        ps: PackedPendingSucc,
+        stride: usize,
+        lvl: u32,
+        fast_edges: bool,
+    ) BfsError!bool {
+        assert(self.packed_active and self.record);
+        assert(sid < self.head);
+        if (ps.row_start == invalid) {
+            const eid = self.fps.get(ps.fp).?;
+            try self.append_edge_fast(sid, eid, ps.ai, fast_edges);
+            return false;
+        }
+        const existing = try self.fps.put(self.gpa, ps.fp, self.count());
+        if (existing) |eid| {
+            try self.append_edge_fast(sid, eid, ps.ai, fast_edges);
+            return false;
+        }
+        const id = self.count();
+        var tmp: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        const row_slots = self.remap_packed_row(w, ps, stride, &tmp);
+        try self.packed_all.append_row(self.gpa, row_slots);
+        try self.record_next_accs.append(self.gpa, ps.acc);
+        try self.parent.append(self.gpa, sid);
+        try self.level.append(self.gpa, lvl + 1);
+        try self.act.append(self.gpa, ps.ai);
+        self.total_distinct += 1;
+        self.depth = @max(self.depth, lvl + 1);
+        try self.append_edge_fast(sid, id, ps.ai, fast_edges);
+        return true;
+    }
+
+    fn commit_chunks_packed_record(
+        self: *Checker,
+        pool: *GeneralWorkerPool,
+        fail_sid: u32,
+        lvl: u32,
+    ) BfsError!void {
+        assert(self.packed_active and self.record);
+        assert(pool.num_chunks == pool.chunks.items.len);
+        const stride: usize = self.packed_schema.total_slots;
+        for (pool.chunks.items) |cm| {
+            if (cm.parent_count == 0) continue;
+            const w = &pool.workers[cm.worker_id];
+            const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+            const first_p = ps_slice[0];
+            const last_p = ps_slice[ps_slice.len - 1];
+            const end_s = last_p.succ_start + last_p.succ_len;
+            const chunk_edges = (end_s - first_p.succ_start) +
+                ((last_p.old_start + last_p.old_len) - first_p.old_start);
+            if (chunk_edges > 0) {
+                try self.edge_to.ensureUnusedCapacity(self.gpa, chunk_edges);
+                try self.edge_act.ensureUnusedCapacity(self.gpa, chunk_edges);
+            }
+            const want_deg = @as(usize, last_p.sid) + 1;
+            if (want_deg > self.edge_deg.items.len) {
+                try self.edge_deg.appendNTimes(self.gpa, 0, want_deg - self.edge_deg.items.len);
+            }
+            for (ps_slice) |pp| {
+                if (pp.sid >= fail_sid) return;
+                assert(pp.sid == self.head);
+                self.head += 1;
+                self.generated += pp.gen_count;
+                const fast_edges = pp.old_len <= 64 and pp.succ_len <= 64;
+                const olds = w.packed_old_edges.items[pp.old_start..][0..pp.old_len];
+                if (fast_edges) {
+                    self.last_edge_from = pp.sid;
+                    self.last_edge_start = self.edge_to.items.len;
+                    for (olds) |oe| {
+                        self.edge_to.appendAssumeCapacity(oe.to);
+                        self.edge_act.appendAssumeCapacity(oe.ai);
+                    }
+                    self.edge_deg.items[pp.sid] += pp.old_len;
+                } else {
+                    for (olds) |oe| _ = try self.append_edge_meta(pp.sid, oe.to, oe.ai);
+                }
+                var fresh: u32 = 0;
+                const ss = w.packed_succs.items[pp.succ_start..][0..pp.succ_len];
+                for (ss, 0..) |ps, s_idx| {
+                    const pf_idx = pp.succ_start + s_idx + 16;
+                    if (pf_idx < end_s) {
+                        const gi: usize = @intCast(
+                            w.packed_succs.items[pf_idx].fp.lo & self.fps.group_mask,
+                        );
+                        @prefetch(&self.fps.groups[gi], .{ .rw = .write, .locality = 1 });
+                    }
+                    const add = try self.commit_one_packed_succ_record(
+                        w,
+                        pp.sid,
+                        ps,
+                        stride,
+                        lvl,
+                        fast_edges,
+                    );
+                    fresh += @intFromBool(add);
                 }
                 try self.record_outdegree(fresh);
             }
@@ -10827,7 +11295,16 @@ const Checker = struct {
             .outdegree = self.outdegree(),
         };
         errdefer res.deinit(self.gpa);
-        if (try cb(h.ctx, &graph, self.states.items, &res)) {
+        const tripped = if (self.packed_active) blk: {
+            const pcb = h.periodic_live_packed_fn orelse break :blk false;
+            const pg: PackedGraph = .{
+                .schema = self.packed_schema,
+                .leaves = self.packed_leaves,
+                .store = self.packed_all,
+            };
+            break :blk try pcb(h.ctx, &graph, &pg, &res);
+        } else try cb(h.ctx, &graph, self.states.items, &res);
+        if (tripped) {
             return .{ .status = res.status, .periodic_result = res };
         }
         res.deinit(self.gpa);
@@ -11821,6 +12298,8 @@ const Checker = struct {
         assert(steps.items.len <= self.depth);
         if (self.frontier != null and steps.items.len > 0) {
             try self.trace_replay(&out, steps.items, f);
+        } else if (self.packed_active and steps.items.len > 0) {
+            try self.trace_packed_recorded(&out, steps.items, f);
         } else {
             var ids: std.ArrayList(u32) = .empty;
             defer ids.deinit(self.gpa);
@@ -11857,6 +12336,42 @@ const Checker = struct {
         }
         assert(total >= 1);
         return out.toOwnedSlice(self.gpa);
+    }
+
+    fn trace_packed_recorded(
+        self: *Checker,
+        out: *std.ArrayList(u8),
+        steps: []const TraceStep,
+        f: Failure,
+    ) BfsError!void {
+        assert(self.packed_active and self.frontier == null);
+        assert(steps.len > 0);
+        const total_vals = std.math.mul(usize, steps.len, self.n) catch
+            return error.OutOfMemory;
+        var path: std.ArrayList(ValueId) = .empty;
+        defer path.deinit(self.gpa);
+        try path.ensureTotalCapacity(self.gpa, total_vals);
+        var actions: std.ArrayList(i32) = .empty;
+        defer actions.deinit(self.gpa);
+        try actions.ensureTotalCapacity(self.gpa, steps.len);
+        var mat_buf: [packed_row.max_vars]ValueId = undefined;
+        var slot_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        for (steps) |st| {
+            const row_vals = materialize_row_buf(
+                &self.packed_schema,
+                &self.packed_leaves,
+                null,
+                &self.env.pool,
+                self.read_packed_row(st.sid, &slot_buf),
+                &mat_buf,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => unreachable,
+            };
+            path.appendSliceAssumeCapacity(row_vals);
+            actions.appendAssumeCapacity(self.act.items[st.sid]);
+        }
+        try self.emit_replayed_trace(out, steps.len, path.items, actions.items, f);
     }
 
     fn verify_retained_por_trace(self: *Checker, ids: []const u32, f: Failure) BfsError!void {
@@ -12195,7 +12710,28 @@ const Checker = struct {
         self.fps.deinit(self.gpa);
         self.outdeg.clearAndFree(self.gpa);
         self.state_accs.clearAndFree(self.gpa);
+        self.record_curr_accs.clearAndFree(self.gpa);
+        self.record_next_accs.clearAndFree(self.gpa);
         self.expand_row.clearAndFree(self.gpa);
+        self.leaf_pred_cache.deinit(self.gpa);
+        self.packed_code.deinit(self.gpa);
+        self.packed_dispatch.deinit(self.gpa);
+        self.leaf_range_cache.deinit(self.gpa);
+        self.packed_rows.clearAndFree(self.gpa);
+    }
+
+    fn take_packed_graph(self: *Checker, n: u32, out: *PackedGraph) BfsError!void {
+        assert(self.packed_active and self.record);
+        assert(self.packed_all.count == n);
+        out.* = .{
+            .schema = self.packed_schema,
+            .leaves = self.packed_leaves,
+            .store = self.packed_all,
+        };
+        self.packed_schema = .empty;
+        self.packed_leaves = .empty;
+        self.packed_all = .empty;
+        self.packed_active = false;
     }
 
     fn take_graph(self: *Checker, n: u32, g: *types.CsrGraph) BfsError!void {
@@ -12280,22 +12816,38 @@ pub fn run_general_bfs_ext(
     out_rows: ?*std.ArrayList(ValueId),
     hooks: ?TemporalHooks,
 ) BfsError!types.CheckResult {
+    return run_general_bfs_packed(gpa, env, opts, graph, out_rows, null, hooks);
+}
+
+pub fn run_general_bfs_packed(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+    opts: types.CheckOptions,
+    graph: ?*types.CsrGraph,
+    out_rows: ?*std.ArrayList(ValueId),
+    out_packed: ?*PackedGraph,
+    hooks: ?TemporalHooks,
+) BfsError!types.CheckResult {
     assert(env.frozen);
     assert(opts.workers >= 1);
     if (out_rows) |rows| assert(rows.items.len == 0);
+    if (out_packed) |pg| assert(!pg.active());
     const record = opts.record_graph or graph != null;
     var ck = try Checker.init(gpa, env, opts, record, record or out_rows != null, hooks);
+    ck.allow_packed_record = out_packed != null;
     defer ck.deinit();
     defer if (env.drivers.items.len == 0) env.reset_scratch();
     const f = try ck.run();
     var r = try ck.result(f);
     errdefer r.deinit(gpa);
     r.used_bitpack = false;
-    if (out_rows != null or graph != null) {
+    if (out_rows != null or graph != null or out_packed != null) {
         const n_states = ck.count();
         ck.release_search_scratch();
         if (graph) |g| try ck.take_graph(n_states, g);
-        if (out_rows) |rows| {
+        if (ck.packed_active) {
+            if (out_packed) |pg| try ck.take_packed_graph(n_states, pg);
+        } else if (out_rows) |rows| {
             // Stored rows are promoted (permanent), so they outlive the scratch resets below.
             rows.* = ck.states;
             ck.states = .empty;
@@ -12305,6 +12857,7 @@ pub fn run_general_bfs_ext(
         ck.init_distinct = 0;
         ck.head = 0;
         ck.states.clearAndFree(gpa);
+        ck.packed_all.deinit(gpa);
         ck.parent.clearAndFree(gpa);
         ck.level.clearAndFree(gpa);
         ck.act.clearAndFree(gpa);
@@ -14588,6 +15141,47 @@ test "wave14: forall_set_grow packed, DirectSym moving nodes, and worker self-lo
     try expect_results_exact(&rr1, &rr4);
     try testing.expectEqual(@as(u64, 6), rr4.distinct);
     try testing.expectEqual(@as(u64, 45), rr4.generated);
+}
+
+test "wave15: const record folding, bitset quant unrolling, and field-in-set mask parity" {
+    const spec =
+        \\---- MODULE Wave15BitsetUnroll ----
+        \\EXTENDS Integers, FiniteSets
+        \\VARIABLES msgs, dec
+        \\Acc == {1, 2, 3}
+        \\Bal == {0, 1}
+        \\Maj == {S \in SUBSET Acc : Cardinality(S) = 2}
+        \\Msg == [type : {"p1b", "p2a"}, acc : Acc, bal : Bal]
+        \\Init == msgs = {[type |-> "p1b", acc |-> 1, bal |-> 0]} /\ dec = FALSE
+        \\Send1b(a, b) ==
+        \\  /\ msgs' = msgs \cup {[type |-> "p1b", acc |-> a, bal |-> b]}
+        \\  /\ UNCHANGED dec
+        \\Phase2a(b) ==
+        \\  /\ ~\E m \in msgs : m.type = "p2a" /\ m.bal = b
+        \\  /\ \E MS \in Maj :
+        \\       /\ \A ac \in MS : [type |-> "p1b", acc |-> ac, bal |-> b] \in msgs
+        \\       /\ \E m \in msgs : m.type = "p1b" /\ m.acc \in MS /\ m.bal = b
+        \\  /\ msgs' = msgs \cup {[type |-> "p2a", acc |-> 1, bal |-> b]}
+        \\  /\ dec' = TRUE
+        \\Next == (\E a \in Acc, b \in Bal : Send1b(a, b)) \/ (\E b \in Bal : Phase2a(b))
+        \\Inv == msgs \subseteq Msg /\ (dec => \E m \in msgs : m.type = "p2a")
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, spec, cfg);
+    var ref = try run_packed_check(&m, 1, true, false, false);
+    defer ref.deinit(testing.allocator);
+    var p1 = try run_packed_check(&m, 1, false, true, false);
+    defer p1.deinit(testing.allocator);
+    var p4 = try run_packed_check(&m, 4, false, true, false);
+    defer p4.deinit(testing.allocator);
+    try expect_results_exact(&ref, &p1);
+    try expect_results_exact(&ref, &p4);
+    try testing.expectEqual(types.CheckStatus.ok, p1.status);
+    try testing.expect(p1.distinct >= 30);
 }
 
 test {

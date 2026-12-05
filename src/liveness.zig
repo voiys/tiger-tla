@@ -2658,6 +2658,7 @@ pub const SafetyMonitor = struct {
     edge_nodes: std.ArrayList(EdgeNode) = .empty,
     atom_cache: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     eval_stack: std.ArrayList(EvalFrame) = .empty,
+    skip_atom_cache: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, pool: *const TempExprPool) SafetyMonitor {
         assert(pool.nodes.items.len < invalid_id);
@@ -2689,6 +2690,73 @@ pub const SafetyMonitor = struct {
         assert(tab.form_ids.items.len > 0);
         assert(prop_idx < invalid_id);
         try self.trackers.append(self.gpa, .{ .prop_idx = prop_idx, .tab = tab });
+    }
+
+    /// Checks all pure-safety trackers directly over a recorded `CsrGraph` in BFS order without
+    /// duplicating graph edges into `edge_head`/`edge_nodes`.
+    pub fn check_graph(
+        self: *SafetyMonitor,
+        graph: *const types.CsrGraph,
+        ev: SafetyEval,
+        skip_atom_cache: bool,
+    ) Error!?SafetyHit {
+        assert(self.trackers.items.len > 0);
+        assert(self.eval_stack.items.len == 0);
+        self.reset();
+        const prev_skip = self.skip_atom_cache;
+        self.skip_atom_cache = skip_atom_cache;
+        defer self.skip_atom_cache = prev_skip;
+        for (self.trackers.items) |*tr| {
+            if (try self.check_tracker_graph(tr, graph, ev)) |hit| return hit;
+        }
+        return null;
+    }
+
+    fn check_tracker_graph(
+        self: *SafetyMonitor,
+        tr: *SafetyTracker,
+        graph: *const types.CsrGraph,
+        ev: SafetyEval,
+    ) Error!?SafetyHit {
+        assert(tr.work.items.len == 0);
+        assert(graph.offsets.len == graph.state_count + 1);
+        for (graph.init_indices) |s| {
+            for (tr.tab.init.items) |p| {
+                if (!try self.particle_holds(&tr.tab, p, s, ev)) continue;
+                if (tr.tab.particles.items[p].next.len == 0) {
+                    tr.work.clearRetainingCapacity();
+                    return try tr.reconstruct(self.gpa, invalid_id, invalid_id, s, -1);
+                }
+                if (try tr.record_pair(self.gpa, s, p, .{
+                    .prev_state = invalid_id,
+                    .prev_part = invalid_id,
+                    .act = -1,
+                })) {
+                    try tr.work.append(self.gpa, .{ .state = s, .part = p });
+                }
+            }
+        }
+        var head: usize = 0;
+        while (head < tr.work.items.len) : (head += 1) {
+            const item = tr.work.items[head];
+            var e = graph.offsets[item.state];
+            const e_end = graph.offsets[item.state + 1];
+            while (e < e_end) : (e += 1) {
+                if (try self.try_transition(
+                    tr,
+                    item.state,
+                    item.part,
+                    graph.edges[e],
+                    graph.edge_acts[e],
+                    ev,
+                )) |hit| {
+                    tr.work.clearRetainingCapacity();
+                    return hit;
+                }
+            }
+        }
+        tr.work.clearRetainingCapacity();
+        return null;
     }
 
     pub fn on_init(
@@ -2883,7 +2951,7 @@ pub const SafetyMonitor = struct {
         assert(atom_index < self.pool.atoms.items.len);
         const info = self.pool.atoms.items[atom_index];
         assert(info.kind != .action_pred);
-        if (state_id != invalid_id) {
+        if (state_id != invalid_id and !self.skip_atom_cache) {
             const key = (@as(u64, state_id) << 32) | atom_index;
             if (self.atom_cache.get(key)) |cached| return cached;
             const v = try ev.eval_atom(state_id, info.ext_id);

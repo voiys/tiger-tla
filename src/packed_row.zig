@@ -1,6 +1,6 @@
 //! Tier-2 static shape inference, sub-slot flattening, leaf interning, and packed-ID state rows.
 //! Infers fixed variable shapes (scalars, fixed-domain functions, records, fixed tuples) after
-//! Init, flattens them into compact `LeafId` (`u16`) rows, computes exact bit-for-bit `ValuePool`
+//! Init, flattens them into compact `LeafId` (`u32`) rows, computes exact bit-for-bit `ValuePool`
 //! 128-bit fingerprints directly over the flat row, and triggers sound fallback on shape changes.
 
 const std = @import("std");
@@ -14,11 +14,12 @@ const ValuePool = value.ValuePool;
 const Fp128 = value.Fp128;
 const none = value.none;
 
-pub const LeafId = u16;
-pub const leaf_none: LeafId = 0xFFFF;
-pub const local_leaf_bit: LeafId = 0x8000;
-pub const max_global_leaves: u32 = 32767;
-pub const max_local_leaves: u32 = 16384;
+pub const LeafId = u32;
+pub const leaf_none: LeafId = 0xFFFF_FFFF;
+pub const local_leaf_bit: LeafId = 0x8000_0000;
+pub const max_global_leaves: u32 = 1 << 24;
+pub const max_local_leaves: u32 = 1 << 20;
+pub const max_leaf_cache_entries: u32 = 131_072;
 pub const max_flat_slots: u16 = 256;
 pub const max_shape_nodes: u16 = 256;
 pub const max_shape_depth: u8 = 3;
@@ -26,7 +27,7 @@ pub const max_dom_len: u16 = 64;
 pub const max_rec_fields: u16 = 32;
 pub const max_vars: u16 = 64;
 pub const max_bitset_elems: u16 = 512;
-pub const max_bitset_words: u16 = max_bitset_elems / 16;
+pub const max_bitset_words: u16 = max_bitset_elems / 32;
 pub const max_bitset_univs: u8 = 8;
 
 pub const PackError = error{
@@ -144,24 +145,24 @@ pub const BitsetUniv = struct {
     }
 
     pub inline fn test_bit(slots: []const LeafId, bit: u16) bool {
-        const wi: usize = bit >> 4;
+        const wi: usize = bit >> 5;
         assert(wi < slots.len);
         assert(bit < max_bitset_elems);
-        return (slots[wi] & (@as(LeafId, 1) << @intCast(bit & 15))) != 0;
+        return (slots[wi] & (@as(LeafId, 1) << @intCast(bit & 31))) != 0;
     }
 
     pub inline fn next_set_bit(slots: []const LeafId, start_bit: u16) ?u16 {
         assert(slots.len <= max_bitset_words);
-        const total: u16 = @intCast(slots.len * 16);
+        const total: u16 = @intCast(slots.len * 32);
         assert(start_bit <= total);
         if (start_bit >= total) return null;
-        var wi: usize = start_bit >> 4;
-        var word: u16 = slots[wi] >> @intCast(start_bit & 15);
+        var wi: usize = start_bit >> 5;
+        var word: LeafId = slots[wi] >> @intCast(start_bit & 31);
         if (word != 0) return start_bit + @as(u16, @ctz(word));
         wi += 1;
         while (wi < slots.len) : (wi += 1) {
             word = slots[wi];
-            if (word != 0) return @as(u16, @intCast(wi * 16)) + @as(u16, @ctz(word));
+            if (word != 0) return @as(u16, @intCast(wi * 32)) + @as(u16, @ctz(word));
         }
         return null;
     }
@@ -172,16 +173,16 @@ pub const BitsetUniv = struct {
         start_bit: u16,
     ) ?u16 {
         assert(slots.len == mask.len and slots.len <= max_bitset_words);
-        const total: u16 = @intCast(slots.len * 16);
+        const total: u16 = @intCast(slots.len * 32);
         assert(start_bit <= total);
         if (start_bit >= total) return null;
-        var wi: usize = start_bit >> 4;
-        var word: u16 = (slots[wi] & mask[wi]) >> @intCast(start_bit & 15);
+        var wi: usize = start_bit >> 5;
+        var word: LeafId = (slots[wi] & mask[wi]) >> @intCast(start_bit & 31);
         if (word != 0) return start_bit + @as(u16, @ctz(word));
         wi += 1;
         while (wi < slots.len) : (wi += 1) {
             word = slots[wi] & mask[wi];
-            if (word != 0) return @as(u16, @intCast(wi * 16)) + @as(u16, @ctz(word));
+            if (word != 0) return @as(u16, @intCast(wi * 32)) + @as(u16, @ctz(word));
         }
         return null;
     }
@@ -562,7 +563,7 @@ const SchemaBuilder = struct {
         if (!self.pool.is_sorted_set(univ_set)) return null;
         const n_elems = self.pool.get(univ_set).n;
         if (n_elems == 0 or n_elems > max_bitset_elems) return null;
-        const n_words: u16 = @intCast((n_elems + 15) / 16);
+        const n_words: u16 = @intCast((n_elems + 31) / 32);
         if (slot_start + n_words > slot_cap) return null;
         var bu = try BitsetUniv.init(self.gpa, self.pool, univ_set);
         errdefer bu.deinit(self.gpa);
@@ -1040,6 +1041,7 @@ fn header_matches_slices(
 pub const PackedLeafPool = struct {
     val_ids: std.ArrayList(ValueId) = .empty,
     val_fps: std.ArrayList(Fp128) = .empty,
+    var_masks: std.ArrayList(u64) = .empty,
     perm_to_leaf: std.ArrayList(LeafId) = .empty,
     fp_buckets: []LeafId = &.{},
     fp_mask: usize = 0,
@@ -1048,12 +1050,26 @@ pub const PackedLeafPool = struct {
 
     pub fn deinit(self: *PackedLeafPool, gpa: std.mem.Allocator) void {
         assert(self.val_ids.items.len == self.val_fps.items.len);
+        assert(self.val_ids.items.len == self.var_masks.items.len);
         assert(self.fp_buckets.len == 0 or std.math.isPowerOfTwo(self.fp_buckets.len));
         self.val_ids.deinit(gpa);
         self.val_fps.deinit(gpa);
+        self.var_masks.deinit(gpa);
         self.perm_to_leaf.deinit(gpa);
         if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
         self.* = .empty;
+    }
+
+    pub inline fn mark_var(self: *PackedLeafPool, lid: LeafId, vi: u16) void {
+        assert((lid & local_leaf_bit) == 0);
+        assert(lid < self.var_masks.items.len and vi < max_vars);
+        self.var_masks.items[lid] |= (@as(u64, 1) << @intCast(vi));
+    }
+
+    pub inline fn var_mask_of(self: *const PackedLeafPool, lid: LeafId) u64 {
+        assert((lid & local_leaf_bit) == 0);
+        assert(lid < self.var_masks.items.len);
+        return self.var_masks.items[lid];
     }
 
     pub inline fn count(self: *const PackedLeafPool) u32 {
@@ -1167,8 +1183,10 @@ pub const PackedLeafPool = struct {
         const lid: LeafId = @intCast(self.val_ids.items.len);
         try self.val_ids.ensureUnusedCapacity(gpa, 1);
         try self.val_fps.ensureUnusedCapacity(gpa, 1);
+        try self.var_masks.ensureUnusedCapacity(gpa, 1);
         self.val_ids.appendAssumeCapacity(pvid);
         self.val_fps.appendAssumeCapacity(vfp);
+        self.var_masks.appendAssumeCapacity(0);
         self.insert_fp_bucket(vfp, lid);
         try self.set_perm_map(gpa, pvid, lid);
         return lid;
@@ -1227,6 +1245,8 @@ pub const WorkerLeafBuf = struct {
     live_epochs: std.ArrayList(u32) = .empty,
     fps: std.ArrayList(Fp128) = .empty,
     remap: std.ArrayList(LeafId) = .empty,
+    fp_buckets: []u32 = &.{},
+    fp_mask: usize = 0,
     cur_epoch: u32 = 1,
 
     pub const empty: WorkerLeafBuf = .{};
@@ -1239,12 +1259,16 @@ pub const WorkerLeafBuf = struct {
         self.live_epochs.deinit(gpa);
         self.fps.deinit(gpa);
         self.remap.deinit(gpa);
+        if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
         self.* = .empty;
     }
 
     pub fn reset(self: *WorkerLeafBuf) void {
         assert(self.vals.items.len == self.fps.items.len);
         assert(self.vals.items.len == self.live_vals.items.len);
+        if (self.vals.items.len > 0 and self.fp_buckets.len > 0) {
+            @memset(self.fp_buckets, leaf_none);
+        }
         self.vals.clearRetainingCapacity();
         self.live_vals.clearRetainingCapacity();
         self.live_epochs.clearRetainingCapacity();
@@ -1302,8 +1326,12 @@ pub const WorkerLeafBuf = struct {
     ) value.Error!?LeafId {
         assert(self.vals.items.len == self.fps.items.len);
         assert(!vfp.is_zero());
-        for (self.fps.items, 0..) |fp, idx| {
-            if (!fp.eql(vfp)) continue;
+        if (self.fp_buckets.len == 0) return null;
+        var slot: usize = @intCast(vfp.lo & self.fp_mask);
+        while (true) : (slot = (slot + 1) & self.fp_mask) {
+            const idx = self.fp_buckets[slot];
+            if (idx == leaf_none) return null;
+            if (!self.fps.items[idx].eql(vfp)) continue;
             const sv = self.vals.items[idx];
             const eq = if (!ValuePool.is_scratch(sv))
                 try pool.value_eq(vid, sv)
@@ -1315,7 +1343,6 @@ pub const WorkerLeafBuf = struct {
                 return local_leaf_bit | @as(LeafId, @intCast(idx));
             }
         }
-        return null;
     }
 
     pub fn append_local(
@@ -1328,6 +1355,9 @@ pub const WorkerLeafBuf = struct {
         assert(self.vals.items.len == self.fps.items.len);
         assert(!vfp.is_zero());
         if (self.vals.items.len >= max_local_leaves) return error.LeafTableFull;
+        if (self.fp_buckets.len == 0 or (self.vals.items.len + 1) * 2 > self.fp_buckets.len) {
+            try self.grow_fp_buckets(gpa);
+        }
         const idx: LeafId = @intCast(self.vals.items.len);
         try self.vals.ensureUnusedCapacity(gpa, 1);
         try self.live_vals.ensureUnusedCapacity(gpa, 1);
@@ -1337,7 +1367,32 @@ pub const WorkerLeafBuf = struct {
         self.live_vals.appendAssumeCapacity(live_vid);
         self.live_epochs.appendAssumeCapacity(self.cur_epoch);
         self.fps.appendAssumeCapacity(vfp);
+        self.insert_fp_bucket(vfp, idx);
         return local_leaf_bit | idx;
+    }
+
+    fn insert_fp_bucket(self: *WorkerLeafBuf, fp: Fp128, idx: u32) void {
+        assert(self.fp_buckets.len > 0 and std.math.isPowerOfTwo(self.fp_buckets.len));
+        assert(idx < max_local_leaves);
+        var slot: usize = @intCast(fp.lo & self.fp_mask);
+        while (self.fp_buckets[slot] != leaf_none) {
+            slot = (slot + 1) & self.fp_mask;
+        }
+        self.fp_buckets[slot] = idx;
+    }
+
+    fn grow_fp_buckets(self: *WorkerLeafBuf, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        assert(self.vals.items.len == self.fps.items.len);
+        const cap: usize = if (self.fp_buckets.len == 0) 64 else self.fp_buckets.len * 2;
+        assert(std.math.isPowerOfTwo(cap));
+        const next = try gpa.alloc(u32, cap);
+        @memset(next, leaf_none);
+        if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
+        self.fp_buckets = next;
+        self.fp_mask = cap - 1;
+        for (self.fps.items, 0..) |fp, idx| {
+            self.insert_fp_bucket(fp, @intCast(idx));
+        }
     }
 };
 
@@ -1609,7 +1664,7 @@ pub fn pack_bitset_words(
     out_words: []LeafId,
 ) PackError!void {
     assert(val != none);
-    assert(out_words.len == (univ.elems.len + 15) / 16);
+    assert(out_words.len == (univ.elems.len + 31) / 32);
     if (!pool.is_set(val) or !pool.enumerable(val)) return error.ShapeMismatch;
     @memset(out_words, 0);
     if (val == pool.empty_set) return;
@@ -1623,7 +1678,7 @@ pub fn pack_bitset_words(
     const ks = pool.set_kids_slice(src);
     for (ks) |elem| {
         const bit = (try univ.lookup(pool, elem)) orelse return error.ShapeMismatch;
-        out_words[bit >> 4] |= (@as(LeafId, 1) << @intCast(bit & 15));
+        out_words[bit >> 5] |= (@as(LeafId, 1) << @intCast(bit & 31));
     }
 }
 
@@ -1632,13 +1687,13 @@ pub fn materialize_bitset_words(
     pool: *ValuePool,
     words: []const LeafId,
 ) value.Error!ValueId {
-    assert(words.len == (univ.elems.len + 15) / 16);
+    assert(words.len == (univ.elems.len + 31) / 32);
     assert(univ.elems.len <= max_bitset_elems);
     var items: [max_bitset_elems]ValueId = undefined;
     var n: usize = 0;
     for (words, 0..) |w0, wi| {
         var w = w0;
-        const base: usize = wi * 16;
+        const base: usize = wi * 32;
         while (w != 0) {
             const bit: usize = base + @as(usize, @ctz(w));
             assert(bit < univ.elems.len);
@@ -1652,7 +1707,7 @@ pub fn materialize_bitset_words(
 }
 
 pub fn fp_bitset_words(univ: *const BitsetUniv, words: []const LeafId) Fp128 {
-    assert(words.len == (univ.elems.len + 15) / 16);
+    assert(words.len == (univ.elems.len + 31) / 32);
     assert(univ.elems.len == univ.elem_fps.len);
     var cnt: u32 = 0;
     for (words) |w| cnt += @popCount(w);
@@ -1661,7 +1716,7 @@ pub fn fp_bitset_words(univ: *const BitsetUniv, words: []const LeafId) Fp128 {
     var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, cnt) << 5));
     for (words, 0..) |w0, wi| {
         var w = w0;
-        const base: usize = wi * 16;
+        const base: usize = wi * 32;
         while (w != 0) {
             const bit: usize = base + @as(usize, @ctz(w));
             const ef = univ.elem_fps[bit];
@@ -1871,7 +1926,7 @@ pub inline fn slot_term_hi(slot: usize, fp_hi: u64) u64 {
 
 inline fn raw_word_fp(w: LeafId) Fp128 {
     const x: u64 = @as(u64, w) +% 1;
-    assert(x >= 1 and x <= 65536);
+    assert(x >= 1 and x <= (@as(u64, std.math.maxInt(LeafId)) + 1));
     const lo = (x *% 0x9E37_79B9_7F4A_7C15) | 1;
     const hi = (x *% 0xBF58_476D_1CE4_E5B9) | 1;
     assert(lo != 0 and hi != 0);
@@ -2186,11 +2241,12 @@ pub const LeafRangeCache = struct {
         pool: *ValuePool,
         leaves: *const PackedLeafPool,
         range_sets: []const ValueId,
+        range_var_masks: *const [max_range_caches]u64,
     ) error{OutOfMemory}!void {
         assert(pool.shared_perm == null);
         assert(range_sets.len <= max_range_caches);
         const n_sets = @min(range_sets.len, max_range_caches);
-        const n_leaves: usize = leaves.count();
+        const n_leaves: usize = @min(leaves.count(), max_leaf_cache_entries);
         self.num_sets = n_sets;
         if (n_sets == 0 or n_leaves == 0) return;
         const err_len = pool.err_msg.items.len;
@@ -2198,12 +2254,17 @@ pub const LeafRangeCache = struct {
         var ri: usize = 0;
         while (ri < n_sets) : (ri += 1) {
             const rset = range_sets[ri];
+            const vmask = range_var_masks[ri];
             const row = &self.rows[ri];
             if (row.items.len >= n_leaves) continue;
             const start = row.items.len;
             try row.ensureTotalCapacity(gpa, n_leaves);
             var lid: usize = start;
             while (lid < n_leaves) : (lid += 1) {
+                if (vmask != 0 and (leaves.var_mask_of(@intCast(lid)) & vmask) == 0) {
+                    row.appendAssumeCapacity(unknown);
+                    continue;
+                }
                 const lvid = leaves.val_of(@intCast(lid));
                 const st: u8 = blk: {
                     const m = fast_set_mem(pool, lvid, rset) catch |err| switch (err) {
@@ -2217,6 +2278,157 @@ pub const LeafRangeCache = struct {
                 };
                 row.appendAssumeCapacity(st);
             }
+        }
+    }
+};
+
+/// Adaptive-width flat storage for all recorded packed state rows (`u8` -> `u16` -> `u32`).
+/// Stores `1 B/slot` while all leaves fit in `0..255`, widening lazily only if larger IDs arrive.
+pub const PackedRowStore = struct {
+    pub const Width = enum(u8) { w8, w16, w32 };
+
+    width: Width = .w8,
+    stride: u16 = 0,
+    count: u32 = 0,
+    b8: std.ArrayList(u8) = .empty,
+    b16: std.ArrayList(u16) = .empty,
+    b32: std.ArrayList(LeafId) = .empty,
+
+    pub const empty: PackedRowStore = .{};
+
+    pub fn init(stride: u16, has_raw_slots: bool) PackedRowStore {
+        assert(stride > 0 and stride <= max_flat_slots);
+        return .{
+            .width = if (has_raw_slots) .w32 else .w8,
+            .stride = stride,
+        };
+    }
+
+    pub fn deinit(self: *PackedRowStore, gpa: std.mem.Allocator) void {
+        assert(self.count == 0 or self.stride > 0);
+        self.b8.deinit(gpa);
+        self.b16.deinit(gpa);
+        self.b32.deinit(gpa);
+        self.* = .empty;
+        assert(self.count == 0);
+    }
+
+    pub fn clear(self: *PackedRowStore) void {
+        assert(self.count == 0 or self.stride > 0);
+        self.b8.clearRetainingCapacity();
+        self.b16.clearRetainingCapacity();
+        self.b32.clearRetainingCapacity();
+        self.count = 0;
+        assert(self.count == 0);
+    }
+
+    pub fn ensure_width(
+        self: *PackedRowStore,
+        gpa: std.mem.Allocator,
+        max_lid: LeafId,
+    ) error{OutOfMemory}!void {
+        assert(self.stride > 0);
+        const want: Width = if (max_lid > 0xFFFF)
+            .w32
+        else if (max_lid > 0xFF)
+            .w16
+        else
+            .w8;
+        if (@intFromEnum(want) <= @intFromEnum(self.width)) return;
+        try self.widen_to(gpa, want);
+    }
+
+    fn widen_to(
+        self: *PackedRowStore,
+        gpa: std.mem.Allocator,
+        target: Width,
+    ) error{OutOfMemory}!void {
+        assert(@intFromEnum(target) > @intFromEnum(self.width));
+        const total = @as(usize, self.count) * self.stride;
+        switch (target) {
+            .w16 => {
+                assert(self.width == .w8 and self.b8.items.len == total);
+                var dst: std.ArrayList(u16) = .empty;
+                errdefer dst.deinit(gpa);
+                try dst.ensureTotalCapacityPrecise(gpa, total);
+                for (self.b8.items) |v| dst.appendAssumeCapacity(v);
+                self.b8.clearAndFree(gpa);
+                self.b16 = dst;
+            },
+            .w32 => {
+                var dst: std.ArrayList(LeafId) = .empty;
+                errdefer dst.deinit(gpa);
+                try dst.ensureTotalCapacityPrecise(gpa, total);
+                if (self.width == .w8) {
+                    assert(self.b8.items.len == total);
+                    for (self.b8.items) |v| dst.appendAssumeCapacity(v);
+                    self.b8.clearAndFree(gpa);
+                } else {
+                    assert(self.width == .w16 and self.b16.items.len == total);
+                    for (self.b16.items) |v| dst.appendAssumeCapacity(v);
+                    self.b16.clearAndFree(gpa);
+                }
+                self.b32 = dst;
+            },
+            .w8 => unreachable,
+        }
+        self.width = target;
+    }
+
+    pub fn append_row(
+        self: *PackedRowStore,
+        gpa: std.mem.Allocator,
+        slots: []const LeafId,
+    ) error{OutOfMemory}!void {
+        assert(slots.len == self.stride and self.stride > 0);
+        if (self.width != .w32) {
+            var hi: LeafId = 0;
+            for (slots) |v| hi |= v;
+            try self.ensure_width(gpa, hi);
+        }
+        switch (self.width) {
+            .w8 => {
+                try self.b8.ensureUnusedCapacity(gpa, slots.len);
+                for (slots) |v| self.b8.appendAssumeCapacity(@intCast(v));
+            },
+            .w16 => {
+                try self.b16.ensureUnusedCapacity(gpa, slots.len);
+                for (slots) |v| self.b16.appendAssumeCapacity(@intCast(v));
+            },
+            .w32 => try self.b32.appendSlice(gpa, slots),
+        }
+        self.count += 1;
+        assert(self.len_slots() == @as(usize, self.count) * self.stride);
+    }
+
+    pub inline fn len_slots(self: *const PackedRowStore) usize {
+        assert(self.stride <= max_flat_slots);
+        return switch (self.width) {
+            .w8 => self.b8.items.len,
+            .w16 => self.b16.items.len,
+            .w32 => self.b32.items.len,
+        };
+    }
+
+    pub inline fn read_row(
+        self: *const PackedRowStore,
+        sid: u32,
+        buf: *[max_flat_slots]LeafId,
+    ) []const LeafId {
+        assert(sid < self.count and self.stride > 0);
+        const off = @as(usize, sid) * self.stride;
+        switch (self.width) {
+            .w8 => {
+                const src = self.b8.items[off..][0..self.stride];
+                for (src, 0..) |v, i| buf[i] = v;
+                return buf[0..self.stride];
+            },
+            .w16 => {
+                const src = self.b16.items[off..][0..self.stride];
+                for (src, 0..) |v, i| buf[i] = v;
+                return buf[0..self.stride];
+            },
+            .w32 => return self.b32.items[off..][0..self.stride],
         }
     }
 };
@@ -2386,11 +2598,12 @@ test "packed_row: LeafRangeCache.sync handles shorter EvalFailed err_msg without
     try pool.msg_text("x" ** 140);
     var cache: LeafRangeCache = .empty;
     defer cache.deinit(gpa);
-    try cache.sync(gpa, &pool, &leaves, &.{str_set});
+    const zero_masks: [max_range_caches]u64 = .{0} ** max_range_caches;
+    try cache.sync(gpa, &pool, &leaves, &.{str_set}, &zero_masks);
     try testing.expectEqual(LeafRangeCache.fallback, cache.query(0, lid));
 }
 
-test "packed_row: bitset_set pack, materialize, fp, masked scan, and bit-15 delta" {
+test "packed_row: bitset_set pack, materialize, fp, masked scan, and bit-31 delta" {
     const gpa = testing.allocator;
     var strs: intern.StringPool = undefined;
     try strs.init_in_place(gpa);
@@ -2399,11 +2612,11 @@ test "packed_row: bitset_set pack, materialize, fp, masked scan, and bit-15 delt
     try pool.init_in_place(gpa, &strs);
     defer pool.deinit();
 
-    var elems: [20]ValueId = undefined;
-    for (0..20) |i| elems[i] = try pool.mk_int(@intCast(i));
+    var elems: [36]ValueId = undefined;
+    for (0..36) |i| elems[i] = try pool.mk_int(@intCast(i));
     const univ = try pool.promote(try pool.mk_set(&elems));
-    const s0 = try pool.promote(try pool.mk_set(&.{ elems[0], elems[15], elems[19] }));
-    const s1 = try pool.promote(try pool.mk_set(&.{ elems[0], elems[19] }));
+    const s0 = try pool.promote(try pool.mk_set(&.{ elems[0], elems[31], elems[35] }));
+    const s1 = try pool.promote(try pool.mk_set(&.{ elems[0], elems[35] }));
     const bad = try pool.promote(try pool.mk_set(&.{try pool.mk_int(99)}));
     pool.reset_scratch();
 
@@ -2422,7 +2635,7 @@ test "packed_row: bitset_set pack, materialize, fp, masked scan, and bit-15 delt
     try pack_node_master(&schema, &leaves, gpa, &pool, schema.var_roots[1], elems[0], r0[2..3]);
     try pack_node_master(&schema, &leaves, gpa, &pool, schema.var_roots[0], s1, r1[0..2]);
     r1[2] = r0[2];
-    try testing.expect((r0[0] & 0x8000) != 0);
+    try testing.expect((r0[0] & local_leaf_bit) != 0);
     var r_bad: [2]LeafId = undefined;
     try testing.expectError(
         error.ShapeMismatch,
@@ -2439,7 +2652,79 @@ test "packed_row: bitset_set pack, materialize, fp, masked scan, and bit-15 delt
 
     const mat0 = try materialize_node(&schema, &leaves, null, &pool, schema.var_roots[0], r0[0..2]);
     try testing.expect(try pool.value_eq(mat0, s0));
-    const mask = [_]LeafId{ 0x8000, 0x0000 };
-    try testing.expectEqual(@as(?u16, 15), BitsetUniv.next_set_bit_masked(r0[0..2], &mask, 0));
-    try testing.expectEqual(@as(?u16, null), BitsetUniv.next_set_bit_masked(r0[0..2], &mask, 16));
+    const mask = [_]LeafId{ local_leaf_bit, 0 };
+    try testing.expectEqual(@as(?u16, 31), BitsetUniv.next_set_bit_masked(r0[0..2], &mask, 0));
+    try testing.expectEqual(@as(?u16, null), BitsetUniv.next_set_bit_masked(r0[0..2], &mask, 32));
+}
+
+fn run_row_store_widen(gpa: std.mem.Allocator) error{OutOfMemory}!void {
+    var st = PackedRowStore.init(3, false);
+    defer st.deinit(gpa);
+    assert(st.width == .w8);
+    try st.append_row(gpa, &.{ 1, 2, 255 });
+    try st.append_row(gpa, &.{ 0, 256, 4096 });
+    assert(st.width == .w16);
+    try st.append_row(gpa, &.{ 7, 70_000, local_leaf_bit | 5 });
+    assert(st.width == .w32 and st.count == 3);
+    var buf: [max_flat_slots]LeafId = undefined;
+    if (!std.mem.eql(LeafId, st.read_row(0, &buf), &.{ 1, 2, 255 })) unreachable;
+    if (!std.mem.eql(LeafId, st.read_row(1, &buf), &.{ 0, 256, 4096 })) unreachable;
+    if (!std.mem.eql(LeafId, st.read_row(2, &buf), &.{ 7, 70_000, local_leaf_bit | 5 })) {
+        unreachable;
+    }
+    var direct = PackedRowStore.init(2, false);
+    defer direct.deinit(gpa);
+    try direct.append_row(gpa, &.{ 3, 4 });
+    try direct.append_row(gpa, &.{ 100_000, 9 });
+    assert(direct.width == .w32 and direct.count == 2);
+}
+
+test "packed_row: PackedRowStore adaptive widening w8->w16->w32 and OOM safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, run_row_store_widen, .{});
+    var raw_st = PackedRowStore.init(2, true);
+    defer raw_st.deinit(testing.allocator);
+    try testing.expectEqual(PackedRowStore.Width.w32, raw_st.width);
+    try raw_st.append_row(testing.allocator, &.{ 10, local_leaf_bit | 1 });
+    var buf: [max_flat_slots]LeafId = undefined;
+    try testing.expectEqualSlices(LeafId, &.{ 10, local_leaf_bit | 1 }, raw_st.read_row(0, &buf));
+    raw_st.clear();
+    try testing.expectEqual(@as(u32, 0), raw_st.count);
+}
+
+test "packed_row: WorkerLeafBuf O(1) hash growth, find_local, reset, and epoch" {
+    const gpa = testing.allocator;
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(gpa);
+    defer strs.deinit(gpa);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(gpa, &strs);
+    defer pool.deinit();
+
+    var wb: WorkerLeafBuf = .empty;
+    defer wb.deinit(gpa);
+    var vids: [160]ValueId = undefined;
+    var fps: [160]Fp128 = undefined;
+    for (0..160) |i| {
+        vids[i] = try pool.promote(try pool.mk_int(@intCast(i + 1000)));
+        fps[i] = try pool.value_fp(vids[i]);
+        const lid = try wb.append_local(gpa, vids[i], vids[i], fps[i]);
+        try testing.expectEqual(local_leaf_bit | @as(LeafId, @intCast(i)), lid);
+    }
+    try testing.expect(wb.fp_buckets.len >= 512);
+    wb.next_parent();
+    for (0..160) |i| {
+        const hit = try wb.find_local(&pool, &pool.arenas[0], vids[i], fps[i]);
+        try testing.expectEqual(local_leaf_bit | @as(LeafId, @intCast(i)), hit.?);
+        try testing.expectEqual(wb.cur_epoch, wb.live_epochs.items[i]);
+    }
+    wb.reset();
+    try testing.expectEqual(@as(usize, 0), wb.vals.items.len);
+    try testing.expectEqual(
+        @as(?LeafId, null),
+        try wb.find_local(&pool, &pool.arenas[0], vids[0], fps[0]),
+    );
+    const lid2 = try wb.append_local(gpa, vids[0], vids[0], fps[0]);
+    try testing.expectEqual(local_leaf_bit, lid2);
+    const hit2 = try wb.find_local(&pool, &pool.arenas[0], vids[0], fps[0]);
+    try testing.expectEqual(lid2, hit2.?);
 }

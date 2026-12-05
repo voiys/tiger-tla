@@ -11,7 +11,7 @@
 
 ## Why tiger-tla?
 
-- **Fastest out of the box:** `#1` among instant-start TLA+ model checkers on real-world benchmarks — nearly **20× faster than Java TLC** on average, with instant startup and zero precompilation step.
+- **Fastest out of the box:** `#1` among instant-start TLA+ model checkers on real-world benchmarks — over **20× faster than Java TLC** on average, with instant startup and zero precompilation step.
 - **Full TLC compatibility:** Works directly with your existing `.tla` and `.cfg` files, PlusCal, standard and community modules, temporal and liveness properties, symmetry, and TLC's CLI flags and exit codes.
 - **One binary, runs anywhere:** Single lightweight executable with zero runtime dependencies. Runs on macOS, Linux, Windows, and WebAssembly — from laptops and coding agents to CI pipelines.
 - **Scales past RAM:** Uses all your CPU cores, spills huge state spaces to disk under a strict memory cap, and supports resumable checkpoints for long-running checks.
@@ -75,11 +75,11 @@ Benchmarks are run head-to-head on the same hardware with identical configs and 
 
 | Checker | Quick Suite *(5 models)* | Real-World `tlaplus/Examples` *(12 models)* | Speedup vs Java TLC | Peak Memory *(Quick / Examples)* |
 |---|---:|---:|---:|---:|
-| **`tiger-tla`** | **46.2 ms** | **9.36 s** | **19.1×** | **15.8 MB / 422 MB** |
-| [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 414.7 ms | 12.63 s | 17.8× | 149 MB / 1,014 MB |
-| [`manyan v0.21.0`](https://github.com/soasme/manyan) | 802.0 ms | 18.14 s | 12.0× | 40.2 MB / 636 MB |
-| [`everystate`](https://github.com/mattzcarey/everystate) | 741.6 ms | 19.37 s | 8.1× | 214 MB / 1,343 MB |
-| [`fasttlc v0.6.0`](https://github.com/danialhasan/fasttlc) | 58.9 ms | 21.91 s | 7.3× | 35.6 MB / 1,881 MB |
+| **`tiger-tla`** | **38.7 ms** | **7.29 s** | **20.7×** | **15.8 MB / 392 MB** |
+| [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 381.1 ms | 11.61 s | 19.9× | 149 MB / 1,038 MB |
+| [`manyan v0.21.0`](https://github.com/soasme/manyan) | 740.4 ms | 16.11 s | 13.4× | 40.2 MB / 638 MB |
+| [`everystate`](https://github.com/mattzcarey/everystate) | 685.1 ms | 17.19 s | 8.9× | 216 MB / 1,352 MB |
+| [`fasttlc v0.6.0`](https://github.com/danialhasan/fasttlc) | 50.7 ms | 19.62 s | 8.1× | 37.6 MB / 1,882 MB |
 | [Java `TLC v1.8.0`](https://github.com/tlaplus/tlaplus) | 10,642 ms | 82.7 s *(11/12, 1 timeout)* | 1.0× | 1.16 GB / 2.00 GB |
 
 > See full per-model numbers, methodology, laptop runs, and the broader 22-checker comparison in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and [`bench/BENCHMARKS_2026-12-04.md`](bench/BENCHMARKS_2026-12-04.md).
