@@ -2869,6 +2869,47 @@ pub const ValuePool = struct {
         }
     }
 
+    pub const PairRange = struct {
+        set: ValueId,
+        lo: u32,
+        hi: u32,
+    };
+
+    inline fn try_cmp_shallow_rhs(
+        self: *const ValuePool,
+        a: ValueId,
+        b: ValueId,
+        eb: Entry,
+        bk: []const u32,
+    ) ?std.math.Order {
+        assert(a != none and b != none);
+        if (a == b) return .eq;
+        const ea = self.get(a);
+        assert(ea.tag != .undef and eb.tag != .undef);
+        if (ea.tag != eb.tag) return null;
+        return switch (ea.tag) {
+            .int_v, .bool_v => std.math.order(ea.i, eb.i),
+            .str_v => std.math.order(ea.a, eb.a),
+            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
+            .tuple => blk: {
+                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
+                if (ea.n > 4) break :blk null;
+                const ak = self.kids_slice(a)[0..ea.n];
+                for (ak, bk) |va, vb| {
+                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
+                    if (o != .eq) break :blk o;
+                }
+                break :blk .eq;
+            },
+            .record => blk: {
+                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
+                if (ea.n > 8) break :blk null;
+                break :blk self.try_cmp_record_inline(a, b, ea.n);
+            },
+            else => null,
+        };
+    }
+
     fn bsearch_kids(
         self: *ValuePool,
         owner: ValueId,
@@ -2885,13 +2926,18 @@ pub const ValuePool = struct {
                 if (kv == v) return @intCast(idx);
             }
         }
+        const ev = self.get(v);
+        const vk: []const u32 = if (ev.tag == .tuple and ev.n <= 4)
+            self.kids_slice(v)[0..ev.n]
+        else
+            &.{};
         var lo: u32 = 0;
         var hi: u32 = count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const kv = kids[mid];
             if (kv == v) return mid;
-            const c: std.math.Order = self.try_cmp_shallow(kv, v) orelse
+            const c: std.math.Order = self.try_cmp_shallow_rhs(kv, v, ev, vk) orelse
                 try self.core_cmp(kv, v);
             switch (c) {
                 .eq => return mid,
@@ -2900,6 +2946,139 @@ pub const ValuePool = struct {
             }
         }
         return null;
+    }
+
+    /// Returns the half-open slice `[lo, hi)` of 2-tuples `<<key, c>>` in a sorted 2-tuple set,
+    /// or `null` if `set_v` is not a fast sorted 2-tuple set or `key` is incomparable with it.
+    pub fn pair_prefix_range(
+        self: *ValuePool,
+        set_v: ValueId,
+        key: ValueId,
+    ) Error!?PairRange {
+        assert(set_v != none and key != none);
+        assert(self.consistent());
+        if (!self.is_set(set_v)) return null;
+        const c = try self.pair_set_enum(set_v) orelse return null;
+        const ec = self.get(c);
+        assert(ec.tag == .set_enum and ec.b == 0);
+        if (ec.n == 0) return .{ .set = c, .lo = 0, .hi = 0 };
+        {
+            const chk = self.kids_slice(c)[0..ec.n];
+            const first = self.get(chk[0]);
+            const last = self.get(chk[ec.n - 1]);
+            if (first.tag != .tuple or first.n != 2 or last.tag != .tuple or last.n != 2) {
+                return null;
+            }
+        }
+        if (!self.get(key).deep) try self.ensure(.deep, key);
+        const kids = self.kids_slice(c)[0..ec.n];
+        const ek = self.get(key);
+        const kk: []const u32 = if (ek.tag == .tuple and ek.n <= 4)
+            self.kids_slice(key)[0..ek.n]
+        else
+            &.{};
+        const err_len = self.err_msg.items.len;
+        const lo = self.pair_lower_bound(kids, key, ek, kk, err_len) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+        if (lo >= ec.n) return .{ .set = c, .lo = 0, .hi = 0 };
+        const lo_k = self.kid(kids[lo], 0);
+        const lo_ord = self.cmp_pair_key(lo_k, key, ek, kk, err_len) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+        if (lo_ord != .eq) return .{ .set = c, .lo = 0, .hi = 0 };
+        const hi = self.pair_upper_bound(kids, lo + 1, key, ek, kk, err_len) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+        return .{ .set = c, .lo = lo, .hi = hi };
+    }
+
+    fn pair_set_enum(self: *ValuePool, set_v: ValueId) Error!?ValueId {
+        assert(set_v != none);
+        assert(self.is_set(set_v));
+        const es = self.get(set_v);
+        if (es.tag == .set_enum and es.b == 0 and es.deep) return set_v;
+        const cached = self.enum_slot(set_v);
+        if (cached != none and self.get(cached).deep) return cached;
+        if (es.fin and (es.tag == .cup or es.tag == .cap or es.tag == .diff or
+            (es.tag == .set_enum and es.b != 0)))
+        {
+            const c = try self.elems(set_v);
+            if (!self.get(c).deep) try self.ensure(.deep, c);
+            return c;
+        }
+        return null;
+    }
+
+    inline fn cmp_pair_key(
+        self: *ValuePool,
+        lhs: ValueId,
+        key: ValueId,
+        ek: Entry,
+        kk: []const u32,
+        err_len: usize,
+    ) Error!std.math.Order {
+        assert(lhs != none and key != none);
+        if (self.try_cmp_shallow_rhs(lhs, key, ek, kk)) |o| return o;
+        return self.core_cmp(lhs, key) catch |err| {
+            if (err == error.EvalFailed) self.restore_err_len(err_len);
+            return err;
+        };
+    }
+
+    fn pair_lower_bound(
+        self: *ValuePool,
+        kids: []const u32,
+        key: ValueId,
+        ek: Entry,
+        kk: []const u32,
+        err_len: usize,
+    ) Error!u32 {
+        assert(kids.len > 0 and key != none);
+        var lo: u32 = 0;
+        var hi: u32 = @intCast(kids.len);
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const k0 = self.kid(kids[mid], 0);
+            const o = try self.cmp_pair_key(k0, key, ek, kk, err_len);
+            if (o == .lt) lo = mid + 1 else hi = mid;
+        }
+        assert(lo <= kids.len);
+        return lo;
+    }
+
+    fn pair_upper_bound(
+        self: *ValuePool,
+        kids: []const u32,
+        start: u32,
+        key: ValueId,
+        ek: Entry,
+        kk: []const u32,
+        err_len: usize,
+    ) Error!u32 {
+        assert(start <= kids.len and key != none);
+        const n: u32 = @intCast(kids.len);
+        const scan_end = @min(n, start + 4);
+        var cur = start;
+        while (cur < scan_end) : (cur += 1) {
+            const k0 = self.kid(kids[cur], 0);
+            const o = try self.cmp_pair_key(k0, key, ek, kk, err_len);
+            if (o != .eq) return cur;
+        }
+        var lo = cur;
+        var hi = n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const k0 = self.kid(kids[mid], 0);
+            const o = try self.cmp_pair_key(k0, key, ek, kk, err_len);
+            if (o == .eq) lo = mid + 1 else hi = mid;
+        }
+        assert(lo >= start and lo <= n);
+        return lo;
     }
 
     // ---------------------------------------------------------------- the ensure driver
@@ -6469,6 +6648,137 @@ pub const ValuePool = struct {
         return id;
     }
 
+    /// Copies a value from `src_pool` (sharing the same permanent arena) into `self`'s scratch
+    /// arena. Permanent values are returned unchanged; caller ensures no lazy nodes (`min=0`).
+    pub fn clone_to_scratch_from(
+        self: *ValuePool,
+        src_pool: *const ValuePool,
+        v: ValueId,
+    ) Error!ValueId {
+        assert(v != none);
+        assert(self.consistent() and src_pool.consistent());
+        assert((self.shared_perm orelse &self.arenas[0]) ==
+            (src_pool.shared_perm orelse &src_pool.arenas[0]));
+        if (!is_scratch(v)) return v;
+        self.pro_map.clear();
+        const base = self.pro_stack.items.len;
+        defer truncate_list(&self.pro_stack, base);
+        try self.pro_stack.append(self.gpa, v);
+        while (self.pro_stack.items.len > base) {
+            const x = self.pro_stack.items[self.pro_stack.items.len - 1];
+            if (!is_scratch(x) or self.pro_map.contains(x)) {
+                _ = self.pro_stack.pop();
+                continue;
+            }
+            const src = clone_src(src_pool, x);
+            if (!is_scratch(src)) {
+                try self.pro_map.put(self.gpa, x, src);
+                _ = self.pro_stack.pop();
+                continue;
+            }
+            if (try self.clone_push_kids(src_pool, src)) continue;
+            const id = try self.clone_build_node(src_pool, x, src);
+            try self.pro_map.put(self.gpa, x, id);
+            _ = self.pro_stack.pop();
+        }
+        return self.cloned_id(v);
+    }
+
+    fn cloned_id(self: *const ValuePool, x: ValueId) ValueId {
+        assert(x != none);
+        if (!is_scratch(x)) return x;
+        const p = self.pro_map.get(x) orelse unreachable;
+        assert(p != none);
+        return p;
+    }
+
+    fn clone_src(src_pool: *const ValuePool, x: ValueId) ValueId {
+        assert(x != none);
+        assert(src_pool.consistent());
+        const e = src_pool.get(x);
+        if ((is_set_tag(e.tag) and e.tag != .set_enum and e.tag != .interval) or
+            (e.tag == .set_enum and e.b != 0))
+        {
+            const c = src_pool.enum_slot(x);
+            if (c != none) return c;
+        }
+        return x;
+    }
+
+    fn clone_push_kids(
+        self: *ValuePool,
+        src_pool: *const ValuePool,
+        src: ValueId,
+    ) Error!bool {
+        assert(src != none and is_scratch(src));
+        const e = src_pool.get(src);
+        assert(e.tag != .filter_set and e.tag != .lazy_fcn);
+        var pushed = false;
+        if (has_kids(e.tag)) {
+            const r = value_kid_range(e);
+            const kids = src_pool.kids_slice(src)[r[0]..r[1]];
+            for (kids) |c| {
+                if (is_scratch(c) and !self.pro_map.contains(c)) {
+                    try self.pro_stack.append(self.gpa, c);
+                    pushed = true;
+                }
+            }
+            return pushed;
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset => {
+                if (is_scratch(e.a) and !self.pro_map.contains(e.a)) {
+                    try self.pro_stack.append(self.gpa, e.a);
+                    pushed = true;
+                }
+            },
+            .fcn_set, .cup, .cap, .diff => {
+                for ([_]ValueId{ e.a, e.b }) |c| {
+                    if (is_scratch(c) and !self.pro_map.contains(c)) {
+                        try self.pro_stack.append(self.gpa, c);
+                        pushed = true;
+                    }
+                }
+            },
+            else => {},
+        }
+        return pushed;
+    }
+
+    fn clone_build_node(
+        self: *ValuePool,
+        src_pool: *const ValuePool,
+        x: ValueId,
+        src: ValueId,
+    ) Error!ValueId {
+        assert(x != none and src != none and is_scratch(src));
+        var e = src_pool.get(src);
+        assert(e.tag != .filter_set and e.tag != .lazy_fcn);
+        const kbase = self.kid_buf.items.len;
+        defer truncate_list(&self.kid_buf, kbase);
+        if (has_kids(e.tag)) {
+            const src_kids = src_pool.kids_slice(src);
+            try self.kid_buf.appendSlice(self.gpa, src_kids);
+            const dst_kids = self.kid_buf.items[kbase..];
+            const r = value_kid_range(e);
+            for (dst_kids[r[0]..r[1]]) |*c| c.* = self.cloned_id(c.*);
+        } else switch (e.tag) {
+            .subset, .seq_set, .k_subset => e.a = self.cloned_id(e.a),
+            .fcn_set, .cup, .cap, .diff => {
+                e.a = self.cloned_id(e.a);
+                e.b = self.cloned_id(e.b);
+            },
+            else => {},
+        }
+        const dst_kids = self.kid_buf.items[kbase..];
+        self.promoted_flags(&e, dst_kids);
+        const id = try self.alloc(.scratch, e, dst_kids);
+        const src_fp = src_pool.fp_cached(src);
+        const fp = if (!src_fp.is_zero()) src_fp else src_pool.fp_cached(x);
+        if (!fp.is_zero()) self.arenas[1].fps.items[self.local_slot(id)] = fp;
+        return id;
+    }
+
     /// A permanent copy has no cached enumerations: lazy sets start shallow again.
     fn promoted_flags(self: *const ValuePool, e: *Entry, kids: []const u32) void {
         assert(kids.len <= std.math.maxInt(u32));
@@ -6946,4 +7256,77 @@ test "has_lazy_above handles wide sets without false positive" {
     try testing.expect(p.has_lazy_above(lazy_set, 0));
     try testing.expect(p.has_lazy_above(lazy_set, 5));
     try testing.expect(!p.has_lazy_above(lazy_set, 6));
+}
+
+test "clone_to_scratch_from copies scratch graphs across worker pools" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const perm_v = try t.pool.promote(try t.pool.mk_tuple(&.{
+        try t.pool.mk_int(10),
+        try t.pool.mk_int(20),
+    }));
+
+    var w1: ValuePool = undefined;
+    try ValuePool.init_worker(&w1, gpa, &t.pool);
+    defer w1.deinit();
+    var w2: ValuePool = undefined;
+    try ValuePool.init_worker(&w2, gpa, &t.pool);
+    defer w2.deinit();
+
+    const s_tup = try w1.mk_tuple(&.{ perm_v, try w1.mk_int(7) });
+    const s_set = try w1.mk_set(&.{ s_tup, try w1.mk_tuple(&.{ perm_v, try w1.mk_int(3) }) });
+    const fp1 = try w1.value_fp(s_set);
+
+    const cloned_perm = try w2.clone_to_scratch_from(&w1, perm_v);
+    try testing.expectEqual(perm_v, cloned_perm);
+    const cloned = try w2.clone_to_scratch_from(&w1, s_set);
+    w1.reset_scratch();
+    const fp2 = try w2.value_fp(cloned);
+    try testing.expect(fp1.eql(fp2));
+    try testing.expectEqual(@as(u32, 2), w2.elem_count(cloned));
+}
+
+test "pair_prefix_range handles sorted pairs, wide degrees, mixed sets, and mismatches" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+
+    var pairs: [8]ValueId = undefined;
+    for (0..6) |k| {
+        pairs[k] = try p.mk_tuple(&.{ try p.mk_int(1), try p.mk_int(@intCast(k + 10)) });
+    }
+    pairs[6] = try p.mk_tuple(&.{ try p.mk_int(2), try p.mk_int(99) });
+    pairs[7] = try p.mk_tuple(&.{ try p.mk_int(3), try p.mk_int(5) });
+    const eset = try p.mk_set(&pairs);
+
+    const r1 = (try p.pair_prefix_range(eset, try p.mk_int(1))).?;
+    try testing.expectEqual(@as(u32, 0), r1.lo);
+    try testing.expectEqual(@as(u32, 6), r1.hi);
+    const r2 = (try p.pair_prefix_range(eset, try p.mk_int(2))).?;
+    try testing.expectEqual(@as(u32, 6), r2.lo);
+    try testing.expectEqual(@as(u32, 7), r2.hi);
+    const r_miss = (try p.pair_prefix_range(eset, try p.mk_int(9))).?;
+    try testing.expectEqual(@as(u32, 0), r_miss.hi - r_miss.lo);
+    const r_empty = (try p.pair_prefix_range(p.empty_set, try p.mk_int(1))).?;
+    try testing.expectEqual(@as(u32, 0), r_empty.hi - r_empty.lo);
+
+    // Incompatible key type returns null with zero err_msg leakage.
+    const err_before = p.err_msg.items.len;
+    const str_key = try t.str("bad");
+    try testing.expectEqual(
+        @as(?ValuePool.PairRange, null),
+        try p.pair_prefix_range(eset, str_key),
+    );
+    try testing.expectEqual(err_before, p.err_msg.items.len);
+
+    // Mixed arity tuple set falls back cleanly (returns null).
+    const t3 = try p.mk_tuple(&.{ try p.mk_int(1), try p.mk_int(2), try p.mk_int(3) });
+    const mixed = try p.mk_set(&.{ pairs[0], t3 });
+    try testing.expectEqual(
+        @as(?ValuePool.PairRange, null),
+        try p.pair_prefix_range(mixed, try p.mk_int(1)),
+    );
 }
