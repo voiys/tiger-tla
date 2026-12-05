@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>tiger-tla — Fast TLA+ &amp; PlusCal Model Checker (Live WebAssembly Playground)</title>
+  <meta name="description" content="Try tiger-tla in your browser: the fastest drop-in TLA+ and PlusCal model checker (28x faster than Java TLC, #1 peak RAM at 392 MB). Runs 100% locally via zero-import WebAssembly with no JVM or backend." />
+  <meta name="keywords" content="TLA+, PlusCal, TLC, model checker, formal verification, distributed systems, concurrency, WebAssembly, Zig, TigerStyle" />
+  <link rel="canonical" href="https://voiys.github.io/tiger-tla/" />
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="favicon.png" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://voiys.github.io/tiger-tla/" />
+  <meta property="og:title" content="tiger-tla — Fastest Drop-In TLA+ Model Checker (Live WASM Playground)" />
+  <meta property="og:description" content="Check TLA+ and PlusCal specs in milliseconds right in your browser. 28x faster than Java TLC, #1 lowest RAM (392 MB), single zero-dependency binary." />
+  <meta property="og:image" content="https://voiys.github.io/tiger-tla/og-image.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="tiger-tla — Fastest Drop-In TLA+ Model Checker" />
+  <meta name="twitter:description" content="Try TLA+ &amp; PlusCal model checking live in WebAssembly. 28x faster than Java TLC, zero JVM, zero precompilation." />
+  <meta name="twitter:image" content="https://voiys.github.io/tiger-tla/og-image.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "tiger-tla",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "macOS, Linux, Windows, WebAssembly",
+    "url": "https://voiys.github.io/tiger-tla/",
+    "codeRepository": "https://github.com/voiys/tiger-tla",
+    "license": "https://opensource.org/licenses/MIT",
+    "description": "Fastest drop-in TLA+ and PlusCal model checker written in Zig. Zero JVM, zero precompilation, full Java TLC parity, disk spilling, symbolic checking, and zero-import WebAssembly.",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="favicon.png" alt="tiger-tla mark" class="brand-mark" width="36" height="36" />
+        <div>
+          <div class="brand-name">tiger-tla <span class="badge-wasm">WASM</span></div>
+          <div class="brand-sub">Fastest drop-in TLA+ &amp; PlusCal model checker · runs 100% locally in your browser</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <a href="https://github.com/voiys/tiger-tla" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/voiys/tiger-tla/blob/main/bench/PROGRESSION.md" target="_blank" rel="noopener">Benchmarks</a>
+        <a href="https://github.com/voiys/tiger-tla/releases/latest" target="_blank" rel="noopener" class="nav-cta">Install CLI</a>
+      </nav>
+    </header>
+
+    <section class="intro-strip">
+      <div class="stat-group">
+        <div class="stat"><strong class="accent">28.0×</strong><span>vs Java TLC</span></div>
+        <div class="stat"><strong>392 MB</strong><span>#1 peak RAM</span></div>
+        <div class="stat"><strong>0 deps</strong><span>Native &amp; WASM</span></div>
+      </div>
+      <div class="install-pill" title="Copy CLI install command">
+        <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/voiys/tiger-tla/main/install.sh | sh</code>
+        <button id="btn-copy-install" type="button" class="btn-mini">Copy</button>
+      </div>
+    </section>
+
+    <section class="toolbar" aria-label="Model checker controls">
+      <div class="toolbar-left">
+        <label class="field-label" for="preset-select">Example</label>
+        <select id="preset-select" aria-label="Select TLA+ example"></select>
+        <span id="preset-note" class="preset-note"></span>
+      </div>
+      <div class="toolbar-right">
+        <label class="toggle"><input type="checkbox" id="opt-deadlock" checked /> Deadlock</label>
+        <label class="toggle"><input type="checkbox" id="opt-symbolic" /> Symbolic</label>
+        <label class="toggle"><input type="checkbox" id="opt-symmetry" /> Auto-Sym</label>
+        <button id="btn-share" type="button" class="btn-secondary">Share link</button>
+        <button id="btn-run" type="button" class="btn-primary" disabled>Loading WASM…</button>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <section class="pane editors">
+        <div class="pane-head">
+          <span>Spec (<code>.tla</code> or PlusCal)</span>
+          <span class="shortcut">⌘/Ctrl + Enter to run</span>
+        </div>
+        <textarea id="tla-editor" spellcheck="false" aria-label="TLA+ specification"></textarea>
+
+        <div class="pane-head cfg-head">
+          <span>Configuration (<code>.cfg</code>)</span>
+          <span id="pcal-indicator" class="pcal-tag" hidden>PlusCal detected · auto-translates</span>
+        </div>
+        <textarea id="cfg-editor" spellcheck="false" aria-label="TLC configuration"></textarea>
+      </section>
+
+      <section class="pane output" aria-live="polite">
+        <div class="pane-head">
+          <span>Verification Result</span>
+          <span id="engine-status" class="engine-status">Booting zero-import WASM…</span>
+        </div>
+
+        <div id="verdict-card" class="verdict neutral">
+          <div class="verdict-top">
+            <span id="verdict-badge" class="verdict-badge">READY</span>
+            <span id="verdict-title" class="verdict-title">Pick an example and click Check Spec</span>
+          </div>
+          <div class="verdict-metrics" id="verdict-metrics">
+            <div><span class="m-label">Time</span><strong id="m-time">—</strong></div>
+            <div><span class="m-label">Distinct</span><strong id="m-distinct">—</strong></div>
+            <div><span class="m-label">Generated</span><strong id="m-generated">—</strong></div>
+            <div><span class="m-label">Depth</span><strong id="m-depth">—</strong></div>
+          </div>
+          <div id="verdict-extra" class="verdict-extra" hidden></div>
+        </div>
+
+        <div class="trace-header">
+          <span id="trace-label">Counterexample / Output</span>
+          <label class="toggle small"><input type="checkbox" id="opt-diff-only" checked /> Highlight changes</label>
+        </div>
+        <div id="trace-view" class="trace-view">
+          <p class="empty-msg">No run yet. All model checking executes locally inside a WebAssembly worker — nothing leaves your device.</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>Engine: <code>tiger-tla.wasm</code> (<code>wasm32-freestanding</code>, 0 host imports, ReleaseSafe assertions enabled).</span>
+      <span>Need multi-core workers, disk spilling (<code>-store</code>), or CI JSON? <a href="https://github.com/voiys/tiger-tla#quickstart" target="_blank" rel="noopener">Get the native CLI →</a></span>
+    </footer>
+  </div>
+
+  <script src="presets.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
