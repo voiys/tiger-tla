@@ -1457,7 +1457,7 @@ pub const LiveGraph = struct {
         errdefer csr_ids.deinit(gpa);
         try to.ensureTotalCapacity(gpa, csr.edges.len + n);
         try act.ensureTotalCapacity(gpa, csr.edges.len + n);
-        try csr_ids.ensureTotalCapacity(gpa, csr.edges.len + n);
+        if (keep_parallel) try csr_ids.ensureTotalCapacity(gpa, csr.edges.len + n);
         var s: u32 = 0;
         while (s < n) : (s += 1) {
             edge_start[s] = @intCast(to.items.len);
@@ -1469,12 +1469,12 @@ pub const LiveGraph = struct {
                 mark[t] = s;
                 to.appendAssumeCapacity(t);
                 act.appendAssumeCapacity(csr.edge_acts[e]);
-                csr_ids.appendAssumeCapacity(e);
+                if (keep_parallel) csr_ids.appendAssumeCapacity(e);
             }
             if (keep_parallel or mark[s] != s) {
                 to.appendAssumeCapacity(s);
                 act.appendAssumeCapacity(-1);
-                csr_ids.appendAssumeCapacity(invalid_id);
+                if (keep_parallel) csr_ids.appendAssumeCapacity(invalid_id);
             }
         }
         edge_start[n] = @intCast(to.items.len);
@@ -1482,12 +1482,13 @@ pub const LiveGraph = struct {
         errdefer gpa.free(edge_to);
         const edge_act = try act.toOwnedSlice(gpa);
         errdefer gpa.free(edge_act);
+        const empty_u32: []u32 = &.{};
         return .{
             .state_count = n,
             .edge_start = edge_start,
             .edge_to = edge_to,
             .edge_act = edge_act,
-            .edge_csr = try csr_ids.toOwnedSlice(gpa),
+            .edge_csr = if (keep_parallel) try csr_ids.toOwnedSlice(gpa) else empty_u32,
         };
     }
 
@@ -1497,7 +1498,7 @@ pub const LiveGraph = struct {
         gpa.free(self.edge_start);
         gpa.free(self.edge_to);
         gpa.free(self.edge_act);
-        gpa.free(self.edge_csr);
+        if (self.edge_csr.len > 0) gpa.free(self.edge_csr);
         self.* = undefined;
     }
 
@@ -1698,7 +1699,7 @@ const Checker = struct {
         if (hit != 0) return hit == 2;
         const dst = self.live.edge_to[edge];
         const act = self.live.edge_act[edge];
-        const csr_e = self.live.edge_csr[edge];
+        const csr_e = if (self.live.edge_csr.len > 0) self.live.edge_csr[edge] else invalid_id;
         const value = try self.evaluator.action_atom(state, dst, act, csr_e, info.ext_id);
         set_2bit(cache.items, edge, if (value) 2 else 1);
         return value;

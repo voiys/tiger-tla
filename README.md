@@ -75,11 +75,11 @@ Benchmarks are run head-to-head on the same hardware with identical configs and 
 
 | Checker | Quick Suite *(5 models)* | Real-World `tlaplus/Examples` *(12 models)* | Speedup vs Java TLC | Peak Memory *(Quick / Examples)* |
 |---|---:|---:|---:|---:|
-| **`tiger-tla v0.5.0`** | **35.1 ms** | **9.45 s** | **19.5×** | **15.6 MB** / 970 MB |
-| [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 369.4 ms | 11.77 s | 18.7× | 150 MB / 1,017 MB |
-| [`manyan v0.21.0`](https://github.com/soasme/manyan) | 772.5 ms | 17.63 s | 12.2× | 40.2 MB / **637 MB** |
-| [`everystate`](https://github.com/mattzcarey/everystate) | 694.9 ms | 19.24 s | 8.3× | 218 MB / 1,361 MB |
-| [`fasttlc v0.6.0`](https://github.com/danialhasan/fasttlc) | 43.4 ms | 21.26 s | 7.5× | 35.5 MB / 1,894 MB |
+| **`tiger-tla`** | **46.2 ms** | **9.36 s** | **19.1×** | **15.8 MB / 422 MB** |
+| [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 414.7 ms | 12.63 s | 17.8× | 149 MB / 1,014 MB |
+| [`manyan v0.21.0`](https://github.com/soasme/manyan) | 802.0 ms | 18.14 s | 12.0× | 40.2 MB / 636 MB |
+| [`everystate`](https://github.com/mattzcarey/everystate) | 741.6 ms | 19.37 s | 8.1× | 214 MB / 1,343 MB |
+| [`fasttlc v0.6.0`](https://github.com/danialhasan/fasttlc) | 58.9 ms | 21.91 s | 7.3× | 35.6 MB / 1,881 MB |
 | [Java `TLC v1.8.0`](https://github.com/tlaplus/tlaplus) | 10,642 ms | 82.7 s *(11/12, 1 timeout)* | 1.0× | 1.16 GB / 2.00 GB |
 
 > See full per-model numbers, methodology, laptop runs, and the broader 22-checker comparison in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and [`bench/BENCHMARKS_2026-12-04.md`](bench/BENCHMARKS_2026-12-04.md).

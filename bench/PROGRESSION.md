@@ -10,52 +10,54 @@ Every entry records median-of-3 interleaved timings, peak RSS (`/usr/bin/time -f
 | 1 (2026-12-04) | `8bd72b6` | `v0.4.0-baseline` | 55.5 ms | 88.5 ms | **35909.6 ms** (12/12) | 1.00× | #5/6 | 1194.7 MB | 18337.4 ms | 22-checker Boat baseline (tiger-tla v0.4.0) |
 | 2 (2026-12-05) | `8135e06`* | `wave12-imm-exec` | 52.4 ms | 80.1 ms | **15801.2 ms** (12/12) | 2.27× | #2/6 | 972.5 MB | 14391.0 ms | Phases 1-6: IR RECURSIVE+memo, DirectSym orbit canon, shallow cmp, O(1) BFS level, has_lazy_above cursor |
 | 3 (2026-12-05) | `9b7b77d`* | `wave13-crush-tlanext` | 35.1 ms | 50.4 ms | **9453.4 ms** (12/12) | 3.80× | #1/6 | 969.5 MB | 11766.0 ms | LET thunk ops + frozen env_thunks (MCbtree 36/36), cross-state Fp128 pure rec_memo, MaskAnalyzer scratch-leak & bool_lit fix, tuple-proj fold, set_enum_subseteq, quant-filter fusion, sorted pair_prefix_range scan, hoisted bsearch_kids |
+| 4 (2026-12-05) | `587ecf4`* | `wave14-imm-ram-disk` | 36.6 ms | 54.0 ms | **8813.6 ms** (12/12) | 4.07× | #1/6 | 422.2 MB | 11827.5 ms | Wave 14: streaming bitmask SUBSET filter (Sailfish), read-footprint InvMemo + RecMemo (packed local leaves + pure let/choose), filtered fold fusion (EWD998), cheapest-first short-circuit, forall_set_grow (packed+unpacked), DirectSym moving-node subset hashing, record-mode RAM crusher (edge_deg + worker self-loop/edge dedup + release_search_scratch + LiveGraph skip edge_csr: cf1s_folklore 2.3x less RAM), 4 KiB checksummed FP disk pages + streaming atomic checkpoints |
+| 5 (2026-12-05) | `587ecf4`* | `wave14-final` | 46.2 ms | 56.8 ms | **9358.2 ms** (12/12) | 3.84× | #1/6 | 422.3 MB | 12627.6 ms | Wave 14 final: strict-subset InvMemo guard + zero-lookup global leaf key + targeted set-comprehension RecMemo + streaming bitmask SUBSET filter + filtered fold fusion + cheapest-first short-circuit + forall_set_grow (packed+unpacked) + DirectSym moving-node hashing + record-mode RAM crusher (422 MB peak) + 4 KiB FP disk pages |
 
 ## Per-Model `tiger-tla` Suite 2 Progression (8w, ms)
 
-| Model | `v0.4.0-baseline` | `wave12-imm-exec` | `wave13-crush-tlanext` | Baseline → Latest |
-|---|---:|---:|---:|---:|
-| `MCLamportMutex` | 435.1 | 326.2 | 245.5 | **1.77×** |
-| `Barriers` | 189.4 | 121.5 | 93.9 | **2.02×** |
-| `MCVoting` | 156.3 | 102.6 | 85.0 | **1.84×** |
-| `MCBinarySearch` | 121.5 | 87.6 | 57.0 | **2.13×** |
-| `MCDisruptor_MPMC` | 209.5 | 139.1 | 103.6 | **2.02×** |
-| `PaxosCommit` | 2995.5 | 2390.6 | 1820.0 | **1.65×** |
-| `EWD998Small` | 1697.3 | 1414.2 | 1071.7 | **1.58×** |
-| `MCbtree` | 2965.0 | 917.4 | 404.6 | **7.33×** |
-| `FastPaxos` | 4899.5 | 460.9 | 492.0 | **9.96×** |
-| `SpanTree` | 75.5 | 45.8 | 39.2 | **1.92×** |
-| `cf1s_folklore` | 8316.4 | 4087.2 | 3219.3 | **2.58×** |
-| `TLCSailfish1` | 13848.6 | 5708.1 | 1821.6 | **7.60×** |
+| Model | `v0.4.0-baseline` | `wave12-imm-exec` | `wave13-crush-tlanext` | `wave14-imm-ram-disk` | `wave14-final` | Baseline → Latest |
+|---|---:|---:|---:|---:|---:|---:|
+| `MCLamportMutex` | 435.1 | 326.2 | 245.5 | 238.4 | 255.0 | **1.71×** |
+| `Barriers` | 189.4 | 121.5 | 93.9 | 87.0 | 92.5 | **2.05×** |
+| `MCVoting` | 156.3 | 102.6 | 85.0 | 167.1 | 77.6 | **2.01×** |
+| `MCBinarySearch` | 121.5 | 87.6 | 57.0 | 68.9 | 70.1 | **1.73×** |
+| `MCDisruptor_MPMC` | 209.5 | 139.1 | 103.6 | 72.9 | 94.7 | **2.21×** |
+| `PaxosCommit` | 2995.5 | 2390.6 | 1820.0 | 1849.5 | 1920.4 | **1.56×** |
+| `EWD998Small` | 1697.3 | 1414.2 | 1071.7 | 989.9 | 996.6 | **1.70×** |
+| `MCbtree` | 2965.0 | 917.4 | 404.6 | 507.4 | 542.1 | **5.47×** |
+| `FastPaxos` | 4899.5 | 460.9 | 492.0 | 417.0 | 425.8 | **11.51×** |
+| `SpanTree` | 75.5 | 45.8 | 39.2 | 47.3 | 48.9 | **1.54×** |
+| `cf1s_folklore` | 8316.4 | 4087.2 | 3219.3 | 3165.7 | 3329.4 | **2.50×** |
+| `TLCSailfish1` | 13848.6 | 5708.1 | 1821.6 | 1202.7 | 1505.1 | **9.20×** |
 
-## Latest Same-Machine Boat Leaderboard (`wave13-crush-tlanext` · 2026-12-05T17:24:43Z)
+## Latest Same-Machine Boat Leaderboard (`wave14-final` · 2026-12-05T20:56:09Z)
 
-- **Host:** `AMD EPYC` · `8 vCPU` · `15991 MiB RAM` · `Linux 6.8.0-117-generic x86_64`
-- **Raw artifact:** `bench/runs/2026-12-05_172443_wave13-crush-tlanext.json`
+- **Host:** `AMD EPYC` · `8 vCPU` · `15990 MiB RAM` · `Linux 6.8.0-117-generic x86_64`
+- **Raw artifact:** `bench/runs/2026-12-05_205609_wave14-final.json`
 
 ### Suite 2: Real-World `tlaplus/Examples` (12 Models, 8 Workers)
 
 | Checker | Mode | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |
 |---|---|---:|---:|---:|---:|---|
-| **`tiger-tla`** | immediate | 12/12 | **9453.4** | 19.46× | 969.5 | all exact |
-| `tla-next` | immediate | 12/12 | 11766.0 | 18.70× | 1017.1 | all exact |
-| `manyan` | immediate | 12/12 | 17633.7 | 12.19× | 636.5 | all exact |
-| `everystate` | immediate | 12/12 | 19240.9 | 8.25× | 1360.5 | all exact |
-| `fasttlc` | immediate | 12/12 | 21261.3 | 7.49× | 1893.5 | all exact |
-| `taehoon-tlc-rs` | immediate | 12/12 | 26719.2 | 7.77× | 1282.9 | all exact |
-| `diodor` | immediate | 7/12 | 7507.9* | 16.20× | 458.6 | Barriers:error, MCVoting:error, MCBinarySearch:error (+2) |
+| **`tiger-tla`** | immediate | 12/12 | **9358.2** | 19.10× | 422.3 | all exact |
+| `tla-next` | immediate | 12/12 | 12627.6 | 17.82× | 1014.1 | all exact |
+| `manyan` | immediate | 12/12 | 18135.2 | 12.04× | 635.5 | all exact |
+| `everystate` | immediate | 12/12 | 19370.5 | 8.08× | 1343.3 | all exact |
+| `fasttlc` | immediate | 12/12 | 21911.1 | 7.28× | 1881.3 | all exact |
+| `taehoon-tlc-rs` | immediate | 12/12 | 31030.0 | 7.13× | 1282.9 | all exact |
+| `diodor` | immediate | 7/12 | 8518.2* | 14.35× | 449.6 | Barriers:error, MCVoting:error, MCBinarySearch:error (+2) |
 
 ### Suite 1: Fast Suite (5 Exhaustive Models, 8 Workers)
 
 | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |
 |---|---:|---:|---:|---|
-| **`tiger-tla`** | 5/5 | **35.1** | 15.6 | rc=12 (1.66 ms) |
-| `fasttlc` | 5/5 | 43.4 | 35.5 | rc=12 (5.19 ms) |
-| `tla-next` | 5/5 | 369.4 | 149.6 | FAIL(error) |
-| `diodor` | 5/5 | 609.8 | 49.0 | rc=12 (3.16 ms) |
-| `everystate` | 5/5 | 694.9 | 217.7 | rc=12 (3.74 ms) |
-| `manyan` | 5/5 | 772.5 | 40.2 | rc=12 (2.49 ms) |
-| `taehoon-tlc-rs` | 5/5 | 4868.2 | 53.4 | rc=12 (1.68 ms) |
+| **`tiger-tla`** | 5/5 | **46.2** | 15.8 | rc=12 (2.22 ms) |
+| `fasttlc` | 5/5 | 58.9 | 35.6 | rc=12 (4.34 ms) |
+| `tla-next` | 5/5 | 414.7 | 148.8 | FAIL(error) |
+| `everystate` | 5/5 | 741.6 | 213.5 | rc=12 (4.24 ms) |
+| `diodor` | 5/5 | 764.9 | 49.9 | rc=12 (3.59 ms) |
+| `manyan` | 5/5 | 802.0 | 40.2 | rc=12 (2.71 ms) |
+| `taehoon-tlc-rs` | 5/5 | 5591.8 | 53.3 | rc=12 (2.47 ms) |
 
 ## Running the Next Autoresearch Measurement
 

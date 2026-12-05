@@ -37,15 +37,18 @@ pub const FileKind = enum(u32) {
 
 pub const fp_num_partitions: usize = 64;
 pub const fp_max_levels: usize = 12;
-pub const fp_per_chunk: usize = chunk_payload_max / 16;
+pub const fp_chunk_size: usize = 4096;
+pub const fp_chunk_payload_max: usize = fp_chunk_size - chunk_header_len;
+pub const fp_per_chunk: usize = fp_chunk_payload_max / 16;
 pub const trace_rec_bytes: usize = 12;
 pub const trace_per_chunk: usize = chunk_payload_max / trace_rec_bytes;
-const fp_manifest_version: u32 = 1;
+const fp_manifest_version: u32 = 2;
 const invalid_chunk_idx: u32 = std.math.maxInt(u32);
 
 comptime {
     assert(chunk_payload_max == 65520);
-    assert(fp_per_chunk * 16 == chunk_payload_max);
+    assert(fp_chunk_payload_max == 4080);
+    assert(fp_per_chunk * 16 == fp_chunk_payload_max);
     assert(trace_per_chunk * trace_rec_bytes == chunk_payload_max);
     assert(std.math.isPowerOfTwo(fp_num_partitions));
     assert(fp_max_levels <= 15);
@@ -690,7 +693,7 @@ fn join_path(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) error{Ou
     return out;
 }
 
-/// Atomically writes a `TGRD0001` 64 KiB checksummed file (`<dir>/<name>.tmp` -> `<dir>/<name>`).
+/// Atomically streams a `TGRD0001` 64 KiB checksummed file via a bounded chunk buffer and fsync.
 pub fn write_atomic_file(
     gpa: std.mem.Allocator,
     io_opt: ?std.Io,
@@ -708,17 +711,35 @@ pub fn write_atomic_file(
     defer gpa.free(final_path);
     const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{final_path});
     defer gpa.free(tmp_path);
-    var framed: std.ArrayList(u8) = .empty;
-    defer framed.deinit(gpa);
-    try encode_chunks(gpa, kind, payload, &framed);
+    const frame_buf = try gpa.create([chunk_size]u8);
+    defer gpa.destroy(frame_buf);
     var file = cwd.createFile(io, tmp_path, .{ .truncate = true }) catch return error.IoError;
-    file.writePositionalAll(io, framed.items, 0) catch {
-        file.close(io);
-        return error.IoError;
-    };
+    var open = true;
+    errdefer if (open) file.close(io);
+    const hdr = format_file_header(kind);
+    file.writePositionalAll(io, &hdr, 0) catch return error.IoError;
+    var file_off: u64 = hdr.len;
+    var off: usize = 0;
+    var idx: u32 = 0;
+    while (off < payload.len) {
+        const take_n = @min(chunk_payload_max, payload.len - off);
+        const slice = payload[off .. off + take_n];
+        const ch = format_chunk_header(@intCast(take_n), idx, chunk_checksum(idx, slice));
+        @memcpy(frame_buf[0..chunk_header_len], &ch);
+        @memcpy(frame_buf[chunk_header_len..][0..take_n], slice);
+        const total = chunk_header_len + take_n;
+        file.writePositionalAll(io, frame_buf[0..total], file_off) catch return error.IoError;
+        file_off += total;
+        off += take_n;
+        idx += 1;
+    }
+    const eof = format_chunk_header(0, idx, eof_checksum(idx));
+    file.writePositionalAll(io, &eof, file_off) catch return error.IoError;
+    file.sync(io) catch return error.IoError;
     file.close(io);
+    open = false;
     std.Io.Dir.rename(cwd, tmp_path, cwd, final_path, io) catch return error.IoError;
-    assert(framed.items.len >= file_header_len + chunk_header_len);
+    assert(file_off >= file_header_len);
 }
 
 /// Reads and checksum-verifies every 64 KiB chunk of `<dir>/<name>`.
@@ -1028,7 +1049,7 @@ pub fn compute_fp_budget(fp_mem_mib: u32, fp_spill_threshold: u32) FpBudget {
     var bloom_bytes: usize = 512;
     while (bloom_bytes * 2 <= per_part_cap) : (bloom_bytes *= 2) {}
     var cache_slots: usize = 4;
-    while (cache_slots < 256 and @as(u64, cache_slots * 2) * chunk_size <= budget_bytes / 8) {
+    while (cache_slots < 4096 and @as(u64, cache_slots * 2) * fp_chunk_size <= budget_bytes / 8) {
         cache_slots *= 2;
     }
     return .{
@@ -1170,26 +1191,25 @@ fn read_verified_fp_chunk(
     chunk_idx: u32,
     num_chunks: u32,
     expect_n: u16,
-    raw_buf: *[chunk_payload_max]u8,
+    raw_buf: *[fp_chunk_size]u8,
     out_fps: *[fp_per_chunk]value.Fp128,
 ) StoreError!void {
     assert(chunk_idx < num_chunks);
     assert(expect_n > 0 and expect_n <= fp_per_chunk);
-    const off: u64 = file_header_len + @as(u64, chunk_idx) * chunk_size;
-    var ch: [chunk_header_len]u8 = undefined;
-    const got = file.readPositionalAll(io, &ch, off) catch return error.IoError;
+    const off: u64 = file_header_len + @as(u64, chunk_idx) * fp_chunk_size;
+    const expect_bytes: usize = @as(usize, expect_n) * 16;
+    const read_bytes = chunk_header_len + expect_bytes;
+    const got = file.readPositionalAll(io, raw_buf[0..read_bytes], off) catch return error.IoError;
     if (got < chunk_header_len) return error.TruncatedStream;
-    const len = std.mem.readInt(u32, ch[0..4], .little);
-    const idx = std.mem.readInt(u32, ch[4..8], .little);
-    const want = std.mem.readInt(u64, ch[8..16], .little);
-    if (idx != chunk_idx or len != @as(u32, expect_n) * 16) return error.CorruptChunk;
-    const payload = raw_buf[0..len];
-    const rlen = file.readPositionalAll(io, payload, off + chunk_header_len) catch
-        return error.IoError;
-    if (rlen < len) return error.TruncatedStream;
+    const len = std.mem.readInt(u32, raw_buf[0..4], .little);
+    const idx = std.mem.readInt(u32, raw_buf[4..8], .little);
+    const want = std.mem.readInt(u64, raw_buf[8..16], .little);
+    if (idx != chunk_idx or len != expect_bytes) return error.CorruptChunk;
+    if (got < read_bytes) return error.TruncatedStream;
+    const payload = raw_buf[chunk_header_len..read_bytes];
     if (chunk_checksum(chunk_idx, payload) != want) return error.CorruptChunk;
     if (chunk_idx + 1 == num_chunks) {
-        try verify_eof_at(io, file, off + chunk_header_len + len, num_chunks);
+        try verify_eof_at(io, file, off + read_bytes, num_chunks);
     }
     decode_fp_payload(payload, out_fps[0..expect_n]);
 }
@@ -1266,6 +1286,7 @@ fn stream_copy_atomic(
         dst.writePositionalAll(io, buf[0..n], off) catch return error.IoError;
         off += n;
     }
+    dst.sync(io) catch return error.IoError;
     dst.close(io);
     dst_open = false;
     std.Io.Dir.rename(cwd, tmp_path, cwd, dst_path, io) catch return error.IoError;
@@ -1297,7 +1318,7 @@ const FpRunWriter = struct {
     file: std.Io.File,
     tmp_path: []u8,
     final_path: []u8,
-    raw_buf: *[chunk_payload_max]u8,
+    raw_buf: *[fp_chunk_size]u8,
     file_off: u64 = file_header_len,
     chunk_idx: u32 = 0,
     buf_count: u16 = 0,
@@ -1323,7 +1344,7 @@ const FpRunWriter = struct {
         errdefer gpa.free(final_path);
         const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{final_path});
         errdefer gpa.free(tmp_path);
-        const raw_buf = try gpa.create([chunk_payload_max]u8);
+        const raw_buf = try gpa.create([fp_chunk_size]u8);
         errdefer gpa.destroy(raw_buf);
         var file = cwd.createFile(io, tmp_path, .{ .truncate = true }) catch return error.IoError;
         const hdr = format_file_header(.fp_partition);
@@ -1364,7 +1385,7 @@ const FpRunWriter = struct {
             self.min_fp = fp;
         }
         if (self.buf_count == 0) try self.chunk_mins.append(gpa, fp);
-        encode_fp_at(self.raw_buf, self.buf_count, fp);
+        encode_fp_at(self.raw_buf[chunk_header_len..], self.buf_count, fp);
         self.buf_count += 1;
         self.last_fp = fp;
         self.count += 1;
@@ -1375,16 +1396,17 @@ const FpRunWriter = struct {
         assert(self.open);
         assert(self.buf_count > 0 and self.buf_count <= fp_per_chunk);
         const n_bytes: u32 = @as(u32, self.buf_count) * 16;
-        const payload = self.raw_buf[0..n_bytes];
+        const payload = self.raw_buf[chunk_header_len..][0..n_bytes];
         const ch = format_chunk_header(
             n_bytes,
             self.chunk_idx,
             chunk_checksum(self.chunk_idx, payload),
         );
-        self.file.writePositionalAll(self.io, &ch, self.file_off) catch return error.IoError;
-        self.file_off += ch.len;
-        self.file.writePositionalAll(self.io, payload, self.file_off) catch return error.IoError;
-        self.file_off += payload.len;
+        @memcpy(self.raw_buf[0..chunk_header_len], &ch);
+        const total = chunk_header_len + n_bytes;
+        self.file.writePositionalAll(self.io, self.raw_buf[0..total], self.file_off) catch
+            return error.IoError;
+        self.file_off += total;
         self.chunk_idx += 1;
         self.buf_count = 0;
     }
@@ -1396,6 +1418,7 @@ const FpRunWriter = struct {
         const eof = format_chunk_header(0, self.chunk_idx, eof_checksum(self.chunk_idx));
         self.file.writePositionalAll(self.io, &eof, self.file_off) catch return error.IoError;
         self.file_off += eof.len;
+        self.file.sync(self.io) catch return error.IoError;
         self.file.close(self.io);
         self.open = false;
         const cwd = std.Io.Dir.cwd();
@@ -1416,7 +1439,7 @@ const FpRunWriter = struct {
 const FpRunReader = struct {
     io: std.Io,
     file: std.Io.File,
-    raw_buf: *[chunk_payload_max]u8,
+    raw_buf: *[fp_chunk_payload_max]u8,
     fps_buf: *[fp_per_chunk]value.Fp128,
     file_off: u64 = file_header_len,
     chunk_idx: u32 = 0,
@@ -1439,7 +1462,7 @@ const FpRunReader = struct {
         defer gpa.free(full);
         var file = try open_verified_file(io, full, .fp_partition);
         errdefer file.close(io);
-        const raw_buf = try gpa.create([chunk_payload_max]u8);
+        const raw_buf = try gpa.create([fp_chunk_payload_max]u8);
         errdefer gpa.destroy(raw_buf);
         const fps_buf = try gpa.create([fp_per_chunk]value.Fp128);
         errdefer gpa.destroy(fps_buf);
@@ -1476,7 +1499,7 @@ const FpRunReader = struct {
         const blen = std.mem.readInt(u32, ch[0..4], .little);
         const idx = std.mem.readInt(u32, ch[4..8], .little);
         const want = std.mem.readInt(u64, ch[8..16], .little);
-        if (idx != self.chunk_idx or blen > chunk_payload_max or (blen % 16) != 0) {
+        if (idx != self.chunk_idx or blen > fp_chunk_payload_max or (blen % 16) != 0) {
             return error.CorruptChunk;
         }
         if (blen == 0) {
@@ -1532,20 +1555,20 @@ fn batch_query_lt(_: void, a: BatchQuery, b: BatchQuery) bool {
 }
 
 pub const LookupScratch = struct {
-    raw: *[chunk_payload_max]u8,
+    raw: *[fp_chunk_size]u8,
     fps: *[fp_per_chunk]value.Fp128,
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!LookupScratch {
-        const raw = try gpa.create([chunk_payload_max]u8);
+        const raw = try gpa.create([fp_chunk_size]u8);
         errdefer gpa.destroy(raw);
         const fps = try gpa.create([fp_per_chunk]value.Fp128);
-        assert(raw.len == chunk_payload_max);
+        assert(raw.len == fp_chunk_size);
         assert(fps.len == fp_per_chunk);
         return .{ .raw = raw, .fps = fps };
     }
 
     pub fn deinit(self: *LookupScratch, gpa: std.mem.Allocator) void {
-        assert(self.raw.len == chunk_payload_max);
+        assert(self.raw.len == fp_chunk_size);
         assert(self.fps.len == fp_per_chunk);
         gpa.destroy(self.raw);
         gpa.destroy(self.fps);
@@ -2871,6 +2894,30 @@ test "disk_store: DiskFpStore detects single-bit flip & truncation on partition 
         error.TruncatedStream,
         DiskFpStore.open_from_manifest(gpa, io, dir, "ckpt_fp_manifest.tgrd", dir, budget, true),
     );
+}
+
+test "disk_store: 4 KiB FP chunk geometry and streaming write_atomic_file across >64 KiB" {
+    if (comptime is_wasm) return;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    try testing.expectEqual(@as(usize, 4096), fp_chunk_size);
+    try testing.expectEqual(@as(usize, 255), fp_per_chunk);
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dir);
+
+    const payload = try gpa.alloc(u8, chunk_payload_max * 2 + 12345);
+    defer gpa.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    try write_atomic_file(gpa, io, dir, "stream_big.tgrd", .checkpoint, payload);
+    const got = try read_verified_file(gpa, io, dir, "stream_big.tgrd", .checkpoint);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u8, payload, got);
 }
 
 test "disk_store: DiskTraceLog spans 64 KiB chunks, round-trips checkpoints, detects corruption" {

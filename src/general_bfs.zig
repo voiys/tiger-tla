@@ -214,12 +214,20 @@ pub const FpSet128 = struct {
     }
 
     pub fn deinit(self: *FpSet128, gpa: std.mem.Allocator) void {
+        if (self.groups.len == 0) {
+            assert(self.ids.len == 0 and self.owner_sids.len == 0);
+            return;
+        }
         assert(self.groups.len == self.group_mask + 1);
         assert(self.ids.len == 0 or self.ids.len == self.groups.len * group_width);
         if (self.owner_sids.len > 0) gpa.free(self.owner_sids);
         gpa.free(self.groups);
         gpa.free(self.ids);
-        self.* = undefined;
+        self.groups = &.{};
+        self.ids = &.{};
+        self.owner_sids = &.{};
+        self.size = 0;
+        self.group_mask = 0;
     }
 
     fn capacity(self: *const FpSet128) usize {
@@ -1005,6 +1013,8 @@ const DirectSym = struct {
     node_h: std.ArrayList(u64) = .empty,
     node_ctx: std.ArrayList(u64) = .empty,
     fp_buf: std.ArrayList(value.Fp128) = .empty,
+    moving_flags: std.ArrayList(u8) = .empty,
+    moving_idx: std.ArrayList(u32) = .empty,
 
     fn active(self: *const DirectSym) bool {
         assert(self.block_count <= max_sym_blocks);
@@ -1063,6 +1073,8 @@ const DirectSym = struct {
         self.node_h.deinit(gpa);
         self.node_ctx.deinit(gpa);
         self.fp_buf.deinit(gpa);
+        self.moving_flags.deinit(gpa);
+        self.moving_idx.deinit(gpa);
         self.* = .{};
     }
 
@@ -2415,6 +2427,69 @@ const DirectSym = struct {
         return mix128(acc);
     }
 
+    fn build_moving_nodes(
+        self: *DirectSym,
+        gpa: std.mem.Allocator,
+        moving_mask: u64,
+    ) BfsError!void {
+        const nodes = self.flat_nodes.items;
+        const chs = self.flat_children.items;
+        assert(nodes.len > 0);
+        assert(moving_mask != 0);
+        try self.moving_flags.resize(gpa, nodes.len);
+        self.moving_idx.clearRetainingCapacity();
+        for (nodes, 0..) |nd, i| {
+            const mv: u8 = switch (nd.kind) {
+                .const_val => 0,
+                .sym_elem => blk: {
+                    const bit = @as(u64, 1) << @intCast(nd.elem_idx);
+                    break :blk @intFromBool((moving_mask & bit) != 0);
+                },
+                .tuple, .record, .set_enum, .fcn => blk: {
+                    var any: u8 = 0;
+                    for (chs[nd.child_start .. nd.child_start + nd.child_len]) |c| {
+                        if (self.moving_flags.items[c] != 0) {
+                            any = 1;
+                            break;
+                        }
+                    }
+                    break :blk any;
+                },
+            };
+            self.moving_flags.items[i] = mv;
+            if (mv != 0) try self.moving_idx.append(gpa, @intCast(i));
+        }
+    }
+
+    fn fp_flat_permuted_subset(
+        self: *DirectSym,
+        fwd: *const [max_sym_elems]u8,
+    ) value.Fp128 {
+        const nodes = self.flat_nodes.items;
+        const fps = self.fp_buf.items;
+        assert(fps.len == nodes.len and nodes.len > 0);
+        assert(self.flat_roots.items.len > 0);
+        for (self.moving_idx.items) |idx| {
+            const nd = nodes[idx];
+            fps[idx] = switch (nd.kind) {
+                .const_val => nd.fp,
+                .sym_elem => blk: {
+                    const target = self.block_off[self.elem_block[nd.elem_idx]] + fwd[nd.elem_idx];
+                    break :blk self.elem_fps[target];
+                },
+                .tuple, .record => self.fp_flat_ordered(nd),
+                .set_enum, .fcn => self.fp_flat_unordered(nd),
+            };
+        }
+        var acc: value.Fp128 = .{ .lo = direct_fp_salt_lo, .hi = direct_fp_salt_hi };
+        for (self.flat_roots.items, 0..) |root_idx, v_idx| {
+            const term = var_term128(@intCast(v_idx), fps[root_idx]);
+            acc.lo ^= term.lo;
+            acc.hi ^= term.hi;
+        }
+        return mix128(acc);
+    }
+
     fn canonical_fp(
         self: *DirectSym,
         checker: anytype,
@@ -2439,6 +2514,13 @@ const DirectSym = struct {
         );
         if (p_used > 256) return null;
         try self.fp_buf.resize(checker.gpa, self.flat_nodes.items.len);
+        var moving_mask: u64 = 0;
+        if (p_used > 1) {
+            for (perm_cells[0..n_perm]) |pc| {
+                for (pc.src[0..pc.len]) |ei| moving_mask |= @as(u64, 1) << @intCast(ei);
+            }
+            if (moving_mask != 0) try self.build_moving_nodes(checker.gpa, moving_mask);
+        }
         var best_fp: value.Fp128 = .{
             .lo = std.math.maxInt(u64),
             .hi = std.math.maxInt(u64),
@@ -2457,7 +2539,10 @@ const DirectSym = struct {
                 apply_cell_perm(pc.len, rem % fac, pc.src[0..pc.len], pc.dst_start, &fwd);
                 rem /= fac;
             }
-            const cand = self.fp_flat_permuted(&fwd);
+            const cand = if (rank == 0 or moving_mask == 0)
+                self.fp_flat_permuted(&fwd)
+            else
+                self.fp_flat_permuted_subset(&fwd);
             if (cand.hi < best_fp.hi or (cand.hi == best_fp.hi and cand.lo < best_fp.lo)) {
                 best_fp = cand;
             }
@@ -3997,7 +4082,11 @@ const GeneralWorker = struct {
         if (cp) |c| {
             if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
                 const cm = &self.env.compiled;
-                const res = try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
+                const res = if (nxt == null and c.masks_closed and c.is_pure_total and
+                    c.read_cur_mask != 0)
+                    try self.vm.eval_bool_memo(cm, c.entry, self.env, cur, c.read_cur_mask)
+                else
+                    try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
@@ -4337,13 +4426,24 @@ const GeneralWorker = struct {
         if (self.acts.items.len == 0 and deadlock) return false;
         const succ_start: u32 = @intCast(self.succs.items.len);
         const n = self.n;
+        var self_staged = false;
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
             const t = self.rows.items[k * n .. (k + 1) * n];
             const ai: i32 = @intCast(self.acts.items[k]);
-            if (!try self.process_succ(ck, null, null, sid, cur, t, ai, self.por_ords.items[k])) {
-                return false;
-            }
+            const ok = try self.process_succ(
+                ck,
+                null,
+                null,
+                sid,
+                cur,
+                t,
+                ai,
+                self.por_ords.items[k],
+                succ_start,
+                &self_staged,
+            );
+            if (!ok) return false;
         }
         try self.parents.append(self.gpa, .{
             .sid = sid,
@@ -4384,11 +4484,23 @@ const GeneralWorker = struct {
         if (self.acts.items.len == 0 and deadlock) return false;
         const succ_start: u32 = @intCast(self.succs.items.len);
         const n = self.n;
+        var self_staged = false;
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
             const t = self.rows.items[k * n .. (k + 1) * n];
             const ai: i32 = @intCast(self.acts.items[k]);
-            const ok = try self.process_succ(ck, afps, lset, sid, cur, t, ai, @intCast(k));
+            const ok = try self.process_succ(
+                ck,
+                afps,
+                lset,
+                sid,
+                cur,
+                t,
+                ai,
+                @intCast(k),
+                succ_start,
+                &self_staged,
+            );
             if (!ok) return false;
         }
         try self.parents.append(self.gpa, .{
@@ -4397,6 +4509,98 @@ const GeneralWorker = struct {
             .succ_start = succ_start,
             .succ_len = @as(u32, @intCast(self.succs.items.len)) - succ_start,
         });
+        return true;
+    }
+
+    fn parent_has_staged(
+        self: *const GeneralWorker,
+        succ_start: u32,
+        old_id: u32,
+        fp: value.Fp128,
+    ) bool {
+        assert(succ_start <= self.succs.items.len);
+        const slice = self.succs.items[succ_start..];
+        if (slice.len > 32) return false;
+        if (old_id != no_parent) {
+            for (slice) |ps| if (ps.old_id == old_id) return true;
+        } else {
+            for (slice) |ps| if (ps.old_id == no_parent and ps.fp.eql(fp)) return true;
+        }
+        return false;
+    }
+
+    fn process_self_succ(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        sid: u32,
+        s: []const ValueId,
+        t: []const ValueId,
+        ai: i32,
+        ordinal: u32,
+        self_staged: *bool,
+    ) value.Error!bool {
+        assert(s.len == self.n and t.len == self.n);
+        assert(sid < ck.count());
+        const env = self.env;
+        if (env.action_constraints.items.len > 0) {
+            const in_model = self.all_hold_compiled(
+                env.action_constraints.items,
+                env.compiled.action_constraints,
+                s,
+                t,
+                null,
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            if (!in_model) return true;
+        }
+        if (env.implied_actions.items.len > 0) {
+            if (!try self.check_succ_preds(s, t, ai, false)) return false;
+        }
+        if (!ck.record) return true;
+        if (ck.opts.dump_path == null) {
+            if (self_staged.*) return true;
+            self_staged.* = true;
+        }
+        try self.succs.append(self.gpa, .{
+            .ordinal = ordinal,
+            .ai = ai,
+            .old_id = sid,
+            .fp = .zero,
+            .acc = .zero,
+            .best_perm = 0,
+            .row_start = 0,
+            .view_val = none,
+            .canon_start = 0,
+        });
+        return true;
+    }
+
+    fn check_succ_constraints(
+        self: *GeneralWorker,
+        s: []const ValueId,
+        t: []const ValueId,
+        in_model: *bool,
+    ) value.Error!bool {
+        assert(s.len == self.n and t.len == self.n);
+        assert(in_model.*);
+        const env = self.env;
+        if (env.constraints.items.len > 0) {
+            in_model.* = self.all_hold_compiled(
+                env.constraints.items,
+                env.compiled.constraints,
+                t,
+                null,
+                s,
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        }
+        if (in_model.* and env.action_constraints.items.len > 0) {
+            in_model.* = self.all_hold_compiled(
+                env.action_constraints.items,
+                env.compiled.action_constraints,
+                s,
+                t,
+                null,
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        }
         return true;
     }
 
@@ -4410,29 +4614,18 @@ const GeneralWorker = struct {
         t: []const ValueId,
         ai: i32,
         ordinal: u32,
+        succ_start: u32,
+        self_staged: *bool,
     ) value.Error!bool {
         assert(s.len == self.n and t.len == self.n);
         assert(sid < ck.count());
-        const env = self.env;
+        if (!ck.has_symmetry() and ck.env.view == null and !ck.exact_keys_active() and
+            ck.hooks == null and std.mem.eql(ValueId, s, t))
+        {
+            return self.process_self_succ(ck, sid, s, t, ai, ordinal, self_staged);
+        }
         var in_model = true;
-        if (env.constraints.items.len > 0) {
-            in_model = self.all_hold_compiled(
-                env.constraints.items,
-                env.compiled.constraints,
-                t,
-                null,
-                s,
-            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
-        }
-        if (in_model and env.action_constraints.items.len > 0) {
-            in_model = self.all_hold_compiled(
-                env.action_constraints.items,
-                env.compiled.action_constraints,
-                s,
-                t,
-                null,
-            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
-        }
+        if (!try self.check_succ_constraints(s, t, &in_model)) return false;
         var old_id: u32 = no_parent;
         var key: Checker.StateKey = .{ .fp = .zero };
         if (in_model) {
@@ -4450,7 +4643,17 @@ const GeneralWorker = struct {
         if (in_model and old_id == no_parent) {
             if (lset) |ls| {
                 if (ls.active) {
-                    return self.process_succ_level_set(ck, ls, sid, s, t, ai, ordinal, key);
+                    return self.process_succ_level_set(
+                        ck,
+                        ls,
+                        sid,
+                        s,
+                        t,
+                        ai,
+                        ordinal,
+                        succ_start,
+                        key,
+                    );
                 }
             }
         }
@@ -4458,6 +4661,12 @@ const GeneralWorker = struct {
         if (!try self.check_succ_preds(s, t, ai, unseen)) return false;
         if (!in_model) return true;
         if (!ck.record and old_id != no_parent) return true;
+        if (ck.record and !ck.has_symmetry() and ck.opts.dump_path == null and
+            ck.env.view == null and !ck.exact_keys_active() and old_id != no_parent and
+            self.parent_has_staged(succ_start, old_id, key.fp))
+        {
+            return true;
+        }
         return self.stage_pending_succ(ck, t, ai, ordinal, old_id, no_parent, key);
     }
 
@@ -4504,6 +4713,7 @@ const GeneralWorker = struct {
         t: []const ValueId,
         ai: i32,
         ordinal: u32,
+        succ_start: u32,
         key: Checker.StateKey,
     ) value.Error!bool {
         assert(ls.active and s.len == self.n and t.len == self.n);
@@ -4513,6 +4723,8 @@ const GeneralWorker = struct {
             if (!try self.check_succ_preds(s, t, ai, false)) return false;
             if (!lh.need_stage) {
                 if (!ck.record) return true;
+                if (ck.opts.dump_path == null and
+                    self.parent_has_staged(succ_start, no_parent, key.fp)) return true;
                 try self.succs.append(self.gpa, .{
                     .ordinal = ordinal,
                     .ai = ai,
@@ -4531,6 +4743,8 @@ const GeneralWorker = struct {
         if (!try self.check_succ_preds(s, t, ai, true)) return false;
         if (!ls.insert_ok(key.fp, sid)) {
             if (!ck.record) return true;
+            if (ck.opts.dump_path == null and
+                self.parent_has_staged(succ_start, no_parent, key.fp)) return true;
             try self.succs.append(self.gpa, .{
                 .ordinal = ordinal,
                 .ai = ai,
@@ -4668,12 +4882,22 @@ const GeneralWorker = struct {
         assert(pctx.schema.active);
         if (cp) |ci| {
             if (ci.source_node == p.node and ci.entry != general_ir.invalid_pc) {
-                const res = try self.vm.eval_bool_packed(
-                    &self.env.compiled,
-                    ci.entry,
-                    self.env,
-                    pctx,
-                );
+                const res = if (pctx.nxt_slots == null and ci.masks_closed and ci.is_pure_total and
+                    ci.read_cur_mask != 0)
+                    try self.vm.eval_bool_packed_memo(
+                        &self.env.compiled,
+                        ci.entry,
+                        self.env,
+                        pctx,
+                        ci.read_cur_mask,
+                    )
+                else
+                    try self.vm.eval_bool_packed(
+                        &self.env.compiled,
+                        ci.entry,
+                        self.env,
+                        pctx,
+                    );
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
@@ -5754,6 +5978,49 @@ fn eval_clause_cached_pred_packed(
     return .hold;
 }
 
+fn eval_clause_special_packed(
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    clause_id: u32,
+    cl: general_ir.CompiledInvClause,
+    pctx: *general_ir.PackedExecCtx,
+    s_slots: []const packed_row.LeafId,
+    range_cache: ?*const packed_row.LeafRangeCache,
+    pred_cache: ?*const LeafPredCache,
+    changed_mask: u64,
+) error{OutOfMemory}!IncCheckOutcome {
+    assert(pctx.schema.active);
+    assert(s_slots.len == pctx.schema.total_slots);
+    return switch (cl.kind) {
+        .general => .fallback,
+        .forall_set_grow => eval_clause_set_grow_packed(vm, env, pctx, s_slots, changed_mask, cl),
+        .subset_univ => if (pctx.schema.bitset_univ_of_var(cl.target_var)) |univ|
+            (if (univ.univ_set == cl.range_set) .hold else .fallback)
+        else
+            .fallback,
+        .fcn_set1, .fcn_set2 => eval_clause_fcn_set_packed(
+            &env.pool,
+            pctx,
+            s_slots,
+            range_cache,
+            cl,
+        ),
+        .forall_fcn1, .forall_fcn2 => blk: {
+            if ((changed_mask & cl.other_read_mask) != 0) break :blk .fallback;
+            if (pred_cache) |pc| {
+                if (pc.row_of(clause_id)) |ent| {
+                    const cr = eval_clause_cached_pred_packed(pctx, s_slots, ent);
+                    if (cr != .fallback) break :blk cr;
+                }
+            }
+            break :blk if (cl.kind == .forall_fcn1)
+                try eval_clause_forall1_packed(vm, env, pctx, s_slots, cl)
+            else
+                try eval_clause_forall2_packed(vm, env, pctx, s_slots, cl);
+        },
+    };
+}
+
 fn eval_clauses_packed(
     vm: *general_ir.VmExec,
     env: *ModelEnv,
@@ -5769,45 +6036,26 @@ fn eval_clauses_packed(
     const clauses = env.compiled.inv_clauses[ci.clause_start..][0..ci.clause_len];
     for (clauses, 0..) |cl, c_off| {
         if ((changed_mask & cl.read_cur_mask) == 0) continue;
-        const special: IncCheckOutcome = switch (cl.kind) {
-            .general => .fallback,
-            .subset_univ => blk: {
-                if (pctx.schema.bitset_univ_of_var(cl.target_var)) |univ| {
-                    if (univ.univ_set == cl.range_set) break :blk .hold;
-                }
-                break :blk .fallback;
-            },
-            .fcn_set1, .fcn_set2 => try eval_clause_fcn_set_packed(
-                &env.pool,
-                pctx,
-                s_slots,
-                range_cache,
-                cl,
-            ),
-            .forall_fcn1 => blk: {
-                if ((changed_mask & cl.other_read_mask) != 0) break :blk .fallback;
-                if (pred_cache) |pc| {
-                    if (pc.row_of(ci.clause_start + @as(u32, @intCast(c_off)))) |ent| {
-                        const cr = eval_clause_cached_pred_packed(pctx, s_slots, ent);
-                        if (cr != .fallback) break :blk cr;
-                    }
-                }
-                break :blk try eval_clause_forall1_packed(vm, env, pctx, s_slots, cl);
-            },
-            .forall_fcn2 => blk: {
-                if ((changed_mask & cl.other_read_mask) != 0) break :blk .fallback;
-                if (pred_cache) |pc| {
-                    if (pc.row_of(ci.clause_start + @as(u32, @intCast(c_off)))) |ent| {
-                        const cr = eval_clause_cached_pred_packed(pctx, s_slots, ent);
-                        if (cr != .fallback) break :blk cr;
-                    }
-                }
-                break :blk try eval_clause_forall2_packed(vm, env, pctx, s_slots, cl);
-            },
-        };
+        const special = try eval_clause_special_packed(
+            vm,
+            env,
+            ci.clause_start + @as(u32, @intCast(c_off)),
+            cl,
+            pctx,
+            s_slots,
+            range_cache,
+            pred_cache,
+            changed_mask,
+        );
         if (special == .hold) continue;
         if (special == .violated) return .violated;
-        const res = try vm.eval_bool_packed(&env.compiled, cl.entry, env, pctx);
+        const res = try vm.eval_bool_packed_memo(
+            &env.compiled,
+            cl.entry,
+            env,
+            pctx,
+            cl.read_cur_mask,
+        );
         switch (res) {
             .ok => |b| if (!b) return .violated,
             .fallback, .eval_failed => return .fallback,
@@ -6015,6 +6263,193 @@ fn unpacked_dirty_mask(
     return dirty;
 }
 
+fn is_sorted_set_subset(
+    pool: *value.ValuePool,
+    sub_id: ValueId,
+    sup_id: ValueId,
+) error{OutOfMemory}!?bool {
+    assert(sub_id != none and sup_id != none);
+    assert(pool.empty_set != none);
+    if (sub_id == sup_id) return true;
+    const se = pool.get(sub_id);
+    const te = pool.get(sup_id);
+    if (se.tag != .set_enum or te.tag != .set_enum or se.b != 0 or te.b != 0) return null;
+    if (se.n > te.n) return false;
+    if (se.n == 0) return true;
+    var si: u32 = 0;
+    var ti: u32 = 0;
+    while (si < se.n and ti < te.n) {
+        const sv = pool.kid(sub_id, si);
+        const tv = pool.kid(sup_id, ti);
+        if (sv == tv) {
+            si += 1;
+            ti += 1;
+            continue;
+        }
+        const c = pool.value_cmp(sv, tv) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+        if (c == .eq) {
+            si += 1;
+            ti += 1;
+        } else if (c == .gt) {
+            ti += 1;
+        } else {
+            return false;
+        }
+    }
+    return si == se.n;
+}
+
+fn resolve_packed_leaf_val(
+    pctx: *const general_ir.PackedExecCtx,
+    lid: packed_row.LeafId,
+) ?ValueId {
+    assert(pctx.schema.active);
+    assert(pctx.leaves.val_ids.items.len == pctx.leaves.val_fps.items.len);
+    if (lid == packed_row.leaf_none) return null;
+    if ((lid & packed_row.local_leaf_bit) == 0) return pctx.leaves.val_of(lid);
+    const wb = pctx.wbuf orelse return null;
+    const li: usize = lid & ~packed_row.local_leaf_bit;
+    if (li >= wb.live_epochs.items.len or wb.live_epochs.items[li] != wb.cur_epoch) return null;
+    return wb.live_vals.items[li];
+}
+
+fn eval_set_grow_elem(
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    t_row: []const ValueId,
+    pctx: ?*general_ir.PackedExecCtx,
+    cl: general_ir.CompiledInvClause,
+    elem: ValueId,
+) error{OutOfMemory}!IncCheckOutcome {
+    assert(elem != none and cl.kind == .forall_set_grow);
+    assert(cl.single_entry != general_ir.invalid_pc);
+    if (cl.dom1 != none) {
+        const excl = (packed_row.fast_set_mem(&env.pool, elem, cl.dom1) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return .fallback,
+        }) orelse return .fallback;
+        if (excl) return .hold;
+    }
+    const res = try vm.eval_bool_with_locals(
+        &env.compiled,
+        cl.single_entry,
+        env,
+        t_row,
+        pctx,
+        &.{elem},
+    );
+    return switch (res) {
+        .ok => |b| if (b) .hold else .violated,
+        .fallback, .eval_failed => .fallback,
+    };
+}
+
+fn eval_set_grow_diff(
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    t_row: []const ValueId,
+    pctx: ?*general_ir.PackedExecCtx,
+    sv: ValueId,
+    tv: ValueId,
+    cl: general_ir.CompiledInvClause,
+) error{OutOfMemory}!IncCheckOutcome {
+    assert(sv != none and tv != none);
+    assert(cl.kind == .forall_set_grow);
+    if (sv == tv) return .hold;
+    const pool = &env.pool;
+    const se = pool.get(sv);
+    const te = pool.get(tv);
+    if (se.tag != .set_enum or te.tag != .set_enum or se.b != 0 or te.b != 0) return .fallback;
+    if (se.n > te.n) return .fallback;
+    var si: u32 = 0;
+    var ti: u32 = 0;
+    while (ti < te.n) {
+        const te_v = pool.kid(tv, ti);
+        if (si < se.n) {
+            const se_v = pool.kid(sv, si);
+            if (se_v == te_v) {
+                si += 1;
+                ti += 1;
+                continue;
+            }
+            const c = pool.value_cmp(se_v, te_v) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return .fallback,
+            };
+            if (c == .eq) {
+                si += 1;
+                ti += 1;
+                continue;
+            }
+            if (c == .lt) return .fallback;
+        }
+        const r = try eval_set_grow_elem(vm, env, t_row, pctx, cl, te_v);
+        ti += 1;
+        if (r != .hold) return r;
+    }
+    return if (si == se.n) .hold else .fallback;
+}
+
+fn eval_clause_set_grow_packed(
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    pctx: *general_ir.PackedExecCtx,
+    s_slots: []const packed_row.LeafId,
+    changed_mask: u64,
+    cl: general_ir.CompiledInvClause,
+) error{OutOfMemory}!IncCheckOutcome {
+    assert(cl.kind == .forall_set_grow);
+    assert(pctx.schema.active);
+    const schema = pctx.schema;
+    if (cl.target_var >= schema.n_vars or schema.var_slot_count[cl.target_var] != 1) {
+        return .fallback;
+    }
+    const tst: usize = schema.var_slot_start[cl.target_var];
+    if (schema.slot_is_raw[tst]) return .fallback;
+    const pool = &env.pool;
+    var om = cl.other_read_mask & changed_mask;
+    while (om != 0) {
+        const w: usize = @intCast(@ctz(om));
+        om &= om - 1;
+        if (w >= schema.n_vars or schema.var_slot_count[w] != 1) return .fallback;
+        const wst: usize = schema.var_slot_start[w];
+        if (schema.slot_is_raw[wst]) return .fallback;
+        const sw = resolve_packed_leaf_val(pctx, s_slots[wst]) orelse return .fallback;
+        const tw = resolve_packed_leaf_val(pctx, pctx.cur_slots[wst]) orelse return .fallback;
+        const ok = (try is_sorted_set_subset(pool, sw, tw)) orelse return .fallback;
+        if (!ok) return .fallback;
+    }
+    if (s_slots[tst] == pctx.cur_slots[tst]) return .hold;
+    const sv = resolve_packed_leaf_val(pctx, s_slots[tst]) orelse return .fallback;
+    const tv = resolve_packed_leaf_val(pctx, pctx.cur_slots[tst]) orelse return .fallback;
+    return eval_set_grow_diff(vm, env, &.{}, pctx, sv, tv, cl);
+}
+
+fn eval_clause_set_grow_unpacked(
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    s_row: []const ValueId,
+    t_row: []const ValueId,
+    dirty: u64,
+    cl: general_ir.CompiledInvClause,
+) error{OutOfMemory}!IncCheckOutcome {
+    assert(cl.kind == .forall_set_grow);
+    assert(cl.target_var < t_row.len and s_row.len == t_row.len);
+    const pool = &env.pool;
+    var om = cl.other_read_mask & dirty;
+    while (om != 0) {
+        const w: usize = @intCast(@ctz(om));
+        om &= om - 1;
+        if (w >= t_row.len) return .fallback;
+        const ok = (try is_sorted_set_subset(pool, s_row[w], t_row[w])) orelse return .fallback;
+        if (!ok) return .fallback;
+    }
+    return eval_set_grow_diff(vm, env, t_row, null, s_row[cl.target_var], t_row[cl.target_var], cl);
+}
+
 fn eval_clauses_unpacked(
     vm: *general_ir.VmExec,
     env: *ModelEnv,
@@ -6040,10 +6475,11 @@ fn eval_clauses_unpacked(
                 try eval_clause_2d_unpacked(vm, env, s_row, t_row, cl)
             else
                 .fallback,
+            .forall_set_grow => try eval_clause_set_grow_unpacked(vm, env, s_row, t_row, dirty, cl),
         };
         if (special == .hold) continue;
         if (special == .violated) return .violated;
-        const res = try vm.eval_bool(&env.compiled, cl.entry, env, t_row, null);
+        const res = try vm.eval_bool_memo(&env.compiled, cl.entry, env, t_row, cl.read_cur_mask);
         switch (res) {
             .ok => |b| if (!b) return .violated,
             .fallback, .eval_failed => return .fallback,
@@ -6368,9 +6804,11 @@ const Checker = struct {
     outdeg_sum: u64,
     expand_row: std.ArrayList(ValueId),
     record: bool,
-    edge_from: std.ArrayList(u32),
+    edge_deg: std.ArrayList(u32),
     edge_to: std.ArrayList(u32),
     edge_act: std.ArrayList(i32),
+    last_edge_from: u32 = no_parent,
+    last_edge_start: usize = 0,
     edge_raw_rows: std.ArrayList(ValueId) = .empty,
     perms: std.ArrayList(PermMap),
     flat_perms: std.ArrayList(FlatPerm) = .empty,
@@ -6515,7 +6953,7 @@ const Checker = struct {
             .outdeg_sum = 0,
             .expand_row = .empty,
             .record = record,
-            .edge_from = .empty,
+            .edge_deg = .empty,
             .edge_to = .empty,
             .edge_act = .empty,
             .perms = .empty,
@@ -6563,7 +7001,7 @@ const Checker = struct {
         self.vm.deinit(gpa);
         inline for (.{
             &self.states,        &self.parent,         &self.level,       &self.act,
-            &self.inits,         &self.outdeg,         &self.edge_from,   &self.edge_to,
+            &self.inits,         &self.outdeg,         &self.edge_deg,    &self.edge_to,
             &self.edge_act,      &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
             &self.perm_work,     &self.perm_keys,      &self.perm_values, &self.perm_order,
             &self.perm_best,     &self.perm_candidate, &self.step,        &self.step_act,
@@ -7569,7 +8007,11 @@ const Checker = struct {
         if (cp) |c| {
             if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
                 const cm = &self.env.compiled;
-                const res = try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
+                const res = if (nxt == null and c.masks_closed and c.is_pure_total and
+                    c.read_cur_mask != 0)
+                    try self.vm.eval_bool_memo(cm, c.entry, self.env, cur, c.read_cur_mask)
+                else
+                    try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
@@ -8055,7 +8497,15 @@ const Checker = struct {
 
     fn current_batch_end(self: *const Checker, level_end: u32) u32 {
         assert(self.head < level_end and level_end <= self.count());
-        if (!self.disk_frontier_active()) return level_end;
+        if (!self.disk_frontier_active()) {
+            if (self.record and self.opts.workers > 1) {
+                return @min(level_end, self.head + 16_384);
+            }
+            if (self.opts.workers > 1 and !self.packed_active) {
+                return @min(level_end, self.head + 65_536);
+            }
+            return level_end;
+        }
         const front = &(self.frontier.?);
         if (front.level > 1 and self.disk_reader != null) {
             assert(self.head >= self.disk_batch_first and self.head < self.disk_batch_end);
@@ -9241,12 +9691,22 @@ const Checker = struct {
         assert(pctx.schema.active);
         if (cp) |ci| {
             if (ci.source_node == p.node and ci.entry != general_ir.invalid_pc) {
-                const res = try self.vm.eval_bool_packed(
-                    &self.env.compiled,
-                    ci.entry,
-                    self.env,
-                    pctx,
-                );
+                const res = if (pctx.nxt_slots == null and ci.masks_closed and ci.is_pure_total and
+                    ci.read_cur_mask != 0)
+                    try self.vm.eval_bool_packed_memo(
+                        &self.env.compiled,
+                        ci.entry,
+                        self.env,
+                        pctx,
+                        ci.read_cur_mask,
+                    )
+                else
+                    try self.vm.eval_bool_packed(
+                        &self.env.compiled,
+                        ci.entry,
+                        self.env,
+                        pctx,
+                    );
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
@@ -10283,6 +10743,31 @@ const Checker = struct {
         }
     }
 
+    fn append_edge_meta(self: *Checker, from: u32, to: u32, ai: i32) BfsError!bool {
+        assert(from < self.count());
+        assert(to < self.count());
+        if (from != self.last_edge_from) {
+            assert(self.last_edge_from == no_parent or from > self.last_edge_from);
+            self.last_edge_from = from;
+            self.last_edge_start = self.edge_to.items.len;
+        }
+        if (!self.has_symmetry() and self.opts.dump_path == null) {
+            const existing = self.edge_to.items[self.last_edge_start..];
+            if (existing.len <= 64) {
+                for (existing) |prev_to| {
+                    if (prev_to == to) return false;
+                }
+            }
+        }
+        if (from >= self.edge_deg.items.len) {
+            try self.edge_deg.appendNTimes(self.gpa, 0, from + 1 - self.edge_deg.items.len);
+        }
+        try self.edge_to.append(self.gpa, to);
+        try self.edge_act.append(self.gpa, ai);
+        self.edge_deg.items[from] += 1;
+        return true;
+    }
+
     fn add_edge_from_worker(
         self: *Checker,
         from: u32,
@@ -10293,9 +10778,7 @@ const Checker = struct {
     ) BfsError!void {
         assert(from < self.count());
         assert(to < self.count());
-        try self.edge_from.append(self.gpa, from);
-        try self.edge_to.append(self.gpa, to);
-        try self.edge_act.append(self.gpa, ai);
+        if (!try self.append_edge_meta(from, to, ai)) return;
         if (self.has_symmetry()) {
             const raw_t = w.staged_rows.items[row_start..][0..self.n];
             for (raw_t) |v| {
@@ -11204,9 +11687,7 @@ const Checker = struct {
     fn add_edge(self: *Checker, from: u32, to: u32, ai: i32, raw_t: []const ValueId) BfsError!void {
         assert(from < self.count());
         assert(to < self.count());
-        try self.edge_from.append(self.gpa, from);
-        try self.edge_to.append(self.gpa, to);
-        try self.edge_act.append(self.gpa, ai);
+        if (!try self.append_edge_meta(from, to, ai)) return;
         if (self.has_symmetry()) {
             assert(raw_t.len == self.n);
             const allow_lazy = self.env.view != null;
@@ -11648,6 +12129,18 @@ const Checker = struct {
         assert(k == p.fcn_len(rec));
     }
 
+    fn fill_offsets(self: *const Checker, n: u32, e: u32, offsets: []u32) void {
+        assert(offsets.len == @as(usize, n) + 1);
+        assert(self.edge_deg.items.len <= n);
+        offsets[0] = 0;
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            const deg = if (k < self.edge_deg.items.len) self.edge_deg.items[k] else 0;
+            offsets[k + 1] = offsets[k] + deg;
+        }
+        assert(offsets[n] == e);
+    }
+
     fn build_graph(self: *Checker, g: *types.CsrGraph) BfsError!void {
         assert(self.record);
         assert(self.frontier == null);
@@ -11676,7 +12169,8 @@ const Checker = struct {
             try self.gpa.dupe(u32, self.edge_raw_rows.items)
         else
             empty_u32;
-        var graph: types.CsrGraph = .{
+        self.fill_offsets(n, e, offsets);
+        const graph: types.CsrGraph = .{
             .state_count = n,
             .init_indices = init_indices,
             .offsets = offsets,
@@ -11687,11 +12181,65 @@ const Checker = struct {
             .in_act = in_act,
             .sym_succ_rows = sym_rows,
         };
-        @memset(graph.offsets, 0);
-        for (self.edge_from.items) |from| graph.offsets[from + 1] += 1;
-        var k: u32 = 0;
-        while (k < n) : (k += 1) graph.offsets[k + 1] += graph.offsets[k];
-        assert(graph.offsets[n] == e);
+        graph.validate();
+        g.* = graph;
+    }
+
+    fn release_search_scratch(self: *Checker) void {
+        assert(self.metadata_valid());
+        assert(self.head <= self.count());
+        if (self.worker_pool) |pool| {
+            pool.deinit();
+            self.worker_pool = null;
+        }
+        self.fps.deinit(self.gpa);
+        self.outdeg.clearAndFree(self.gpa);
+        self.state_accs.clearAndFree(self.gpa);
+        self.expand_row.clearAndFree(self.gpa);
+    }
+
+    fn take_graph(self: *Checker, n: u32, g: *types.CsrGraph) BfsError!void {
+        assert(self.record);
+        assert(self.frontier == null);
+        if (n == 0) {
+            g.* = types.CsrGraph.init_empty();
+            return;
+        }
+        assert(self.parent.items.len == n);
+        assert(self.level.items.len == n and self.act.items.len == n);
+        const e: u32 = @intCast(self.edge_to.items.len);
+        const offsets = try self.gpa.alloc(u32, n + 1);
+        errdefer self.gpa.free(offsets);
+        self.fill_offsets(n, e, offsets);
+        self.edge_deg.clearAndFree(self.gpa);
+        const init_indices = try self.inits.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(init_indices);
+        const edges = try self.edge_to.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(edges);
+        const edge_acts = try self.edge_act.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(edge_acts);
+        const parent = try self.parent.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(parent);
+        const level = try self.level.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(level);
+        const in_act = try self.act.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(in_act);
+        const empty_u32: []u32 = &.{};
+        const sym_rows = if (self.edge_raw_rows.items.len > 0)
+            try self.edge_raw_rows.toOwnedSlice(self.gpa)
+        else
+            empty_u32;
+        const graph: types.CsrGraph = .{
+            .state_count = n,
+            .init_indices = init_indices,
+            .offsets = offsets,
+            .edges = edges,
+            .edge_acts = edge_acts,
+            .parent = parent,
+            .level = level,
+            .in_act = in_act,
+            .sym_succ_rows = sym_rows,
+        };
         graph.validate();
         g.* = graph;
     }
@@ -11743,13 +12291,24 @@ pub fn run_general_bfs_ext(
     var r = try ck.result(f);
     errdefer r.deinit(gpa);
     r.used_bitpack = false;
-    if (out_rows) |rows| {
-        // Stored rows are promoted (permanent), so they outlive the scratch resets below.
-        try rows.appendSlice(gpa, ck.states.items);
-        assert(rows.items.len == @as(usize, ck.count()) * ck.n);
+    if (out_rows != null or graph != null) {
+        const n_states = ck.count();
+        ck.release_search_scratch();
+        if (graph) |g| try ck.take_graph(n_states, g);
+        if (out_rows) |rows| {
+            // Stored rows are promoted (permanent), so they outlive the scratch resets below.
+            rows.* = ck.states;
+            ck.states = .empty;
+            assert(rows.items.len == @as(usize, n_states) * ck.n);
+        }
+        ck.total_distinct = 0;
+        ck.init_distinct = 0;
+        ck.head = 0;
+        ck.states.clearAndFree(gpa);
+        ck.parent.clearAndFree(gpa);
+        ck.level.clearAndFree(gpa);
+        ck.act.clearAndFree(gpa);
     }
-    errdefer if (out_rows) |rows| rows.clearRetainingCapacity();
-    if (graph) |g| try ck.build_graph(g);
     assert(r.generated >= r.distinct or r.status != .ok);
     return r;
 }
@@ -13937,6 +14496,98 @@ test "waveG: FoldFunctionOnSet and FoldSet bare-operator lambda compile parallel
     try expect_results_exact(&ref, &p4);
     try testing.expectEqual(types.CheckStatus.ok, p1.status);
     try testing.expect(p1.distinct > 20);
+}
+
+test "wave14: forall_set_grow packed, DirectSym moving nodes, and worker self-loop dedup" {
+    // 1. Packed forall_set_grow catches violation on newly added element AND shrinking mono var.
+    const spec_grow =
+        \\---- MODULE Wave14Grow ----
+        \\EXTENDS Integers
+        \\VARIABLES vs, es
+        \\Init == vs = {1, 2} /\ es = {<<1, 2>>}
+        \\Next ==
+        \\  \/ (es' = es \cup {<<2, 3>>} /\ vs' = vs)
+        \\  \/ (vs' = vs \cup {3} /\ es' = es)
+        \\Inv == \A e \in es : {e[1], e[2]} \subseteq vs
+        \\====
+    ;
+    const cfg_grow = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var mg: Model = undefined;
+    _ = try mg.init();
+    defer mg.deinit();
+    try parse_test_model(&mg, spec_grow, cfg_grow);
+    var rg_ref = try run_packed_check(&mg, 1, true, false, false);
+    defer rg_ref.deinit(testing.allocator);
+    var rg_p4 = try run_packed_check(&mg, 4, false, true, false);
+    defer rg_p4.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, rg_ref.status);
+    try testing.expectEqual(types.CheckStatus.invariant, rg_p4.status);
+
+    // 2. DirectSym moving-node subset hashing matches serial oracle on mixed fixed/moving vars.
+    const spec_sym =
+        \\---- MODULE Wave14Sym ----
+        \\EXTENDS Integers, TLC
+        \\CONSTANTS A
+        \\VARIABLES fixed, moving
+        \\Sym == Permutations(A)
+        \\Init == fixed = 0 /\ moving = [a \in A |-> 0]
+        \\Next ==
+        \\  \E a \in A :
+        \\    /\ moving[a] < 2
+        \\    /\ moving' = [moving EXCEPT ![a] = @ + 1]
+        \\    /\ fixed' = (fixed + 1) % 3
+        \\====
+    ;
+    const cfg_sym =
+        "CONSTANTS A = {a1, a2, a3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var ms: Model = undefined;
+    _ = try ms.init();
+    defer ms.deinit();
+    try parse_test_model(&ms, spec_sym, cfg_sym);
+    var rs1 = try run_packed_check(&ms, 1, false, false, false);
+    defer rs1.deinit(testing.allocator);
+    var rs4 = try run_packed_check(&ms, 4, false, false, false);
+    defer rs4.deinit(testing.allocator);
+    try expect_results_exact(&rs1, &rs4);
+    try testing.expectEqual(types.CheckStatus.ok, rs1.status);
+
+    // 3. Record-mode worker self-loop + duplicate-edge dedup preserves exact generated & distinct.
+    const spec_rec =
+        \\---- MODULE Wave14SelfDedup ----
+        \\EXTENDS Integers
+        \\VARIABLES x
+        \\Init == x = 0
+        \\Next == \E i \in 1..4 :
+        \\  \/ (x < 5 /\ x' = x + 1)
+        \\  \/ UNCHANGED x
+        \\====
+    ;
+    const cfg_rec = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var mr: Model = undefined;
+    _ = try mr.init();
+    defer mr.deinit();
+    try parse_test_model(&mr, spec_rec, cfg_rec);
+    var g1 = types.CsrGraph.init_empty();
+    defer g1.deinit(testing.allocator);
+    var rr1 = try run_general_bfs(
+        testing.allocator,
+        &mr.env,
+        .{ .workers = 1, .check_deadlock = false },
+        &g1,
+    );
+    defer rr1.deinit(testing.allocator);
+    var g4 = types.CsrGraph.init_empty();
+    defer g4.deinit(testing.allocator);
+    var rr4 = try run_general_bfs(
+        testing.allocator,
+        &mr.env,
+        .{ .workers = 4, .check_deadlock = false },
+        &g4,
+    );
+    defer rr4.deinit(testing.allocator);
+    try expect_results_exact(&rr1, &rr4);
+    try testing.expectEqual(@as(u64, 6), rr4.distinct);
+    try testing.expectEqual(@as(u64, 45), rr4.generated);
 }
 
 test {
