@@ -784,6 +784,14 @@ const Dnf = struct {
             return;
         }
         if (n.level == level_temporal and n.kind == .or_op) {
+            if ((item.lits > 0 or item.pending > 1) and streett_pair(pool, f) != null) {
+                try self.work.append(gpa, .{
+                    .start = item.start,
+                    .lits = item.lits + 1,
+                    .pending = item.pending - 1,
+                });
+                return;
+            }
             const kids = pool.kids_of(f);
             var k: usize = kids.len;
             while (k > 0) {
@@ -832,14 +840,23 @@ const Dnf = struct {
 
 // ---- possible error models and tableau ----
 
+/// A Streett fairness pair `<>[]ea_body \/ []<>ae_body` (e.g. `SF_v(A)`), checked by
+/// iterative SCC pruning instead of `2^k` DNF expansion.
+pub const StreettPair = struct {
+    ea_body: TempId,
+    ae_body: TempId,
+};
+
 /// One disjunct of the negated property: a fair, violating behaviour must satisfy every
-/// `[]<>` state constraint (`ae_state`), every `[]<>` action constraint (`ae_action`) and every
-/// `<>[]` constraint (`ea`, sorted) in a cycle, plus the group's tableau formula.
+/// `[]<>` state constraint (`ae_state`), every `[]<>` action constraint (`ae_action`), every
+/// `<>[]` constraint (`ea`, sorted), and every Streett pair (`streett`) in a cycle, plus the
+/// group's tableau formula.
 pub const Pem = struct {
     group: u32,
     ae_state: Range,
     ae_action: Range,
     ea: Range,
+    streett: Range = .{},
 };
 
 pub const FormKind = enum(u8) {
@@ -937,6 +954,7 @@ pub const Group = struct {
 pub const Normalized = struct {
     root: TempId = invalid_id,
     lits: std.ArrayList(TempId) = .empty,
+    streett: std.ArrayList(StreettPair) = .empty,
     pems: std.ArrayList(Pem) = .empty,
     groups: std.ArrayList(Group) = .empty,
 
@@ -945,6 +963,7 @@ pub const Normalized = struct {
         assert(self.pems.items.len >= self.groups.items.len);
         for (self.groups.items) |*g| g.tableau.deinit(gpa);
         self.lits.deinit(gpa);
+        self.streett.deinit(gpa);
         self.pems.deinit(gpa);
         self.groups.deinit(gpa);
     }
@@ -969,6 +988,12 @@ pub const Normalized = struct {
         assert(r.start + r.len <= self.lits.items.len);
         assert(r.len < invalid_id);
         return self.lits.items[r.start..][0..r.len];
+    }
+
+    pub fn range_streett(self: *const Normalized, r: Range) []const StreettPair {
+        assert(r.start + r.len <= self.streett.items.len);
+        assert(r.len < invalid_id);
+        return self.streett.items[r.start..][0..r.len];
     }
 };
 
@@ -1073,6 +1098,35 @@ fn collect_slot(
     return .{ .start = start, .len = len };
 }
 
+/// Recognises a 2-way Streett disjunction `<>[]p \/ []<>q` over non-temporal `p, q`.
+fn streett_pair(pool: *const TempExprPool, c: TempId) ?StreettPair {
+    const n = pool.node(c);
+    assert(n.level <= level_temporal);
+    if (n.level != level_temporal or n.kind != .or_op) return null;
+    const kids = pool.kids_of(c);
+    if (kids.len != 2) return null;
+    const h0 = pem_slot(pool, kids[0]) orelse return null;
+    const h1 = pem_slot(pool, kids[1]) orelse return null;
+    if (h0.slot == .ea and h1.slot != .ea) return .{ .ea_body = h0.body, .ae_body = h1.body };
+    if (h1.slot == .ea and h0.slot != .ea) return .{ .ea_body = h1.body, .ae_body = h0.body };
+    return null;
+}
+
+fn collect_streett(
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    norm: *Normalized,
+    lits: []const TempId,
+) Error!Range {
+    assert(lits.len < invalid_id);
+    assert(norm.streett.items.len < invalid_id);
+    const start: u32 = @intCast(norm.streett.items.len);
+    for (lits) |c| {
+        if (streett_pair(pool, c)) |sp| try norm.streett.append(gpa, sp);
+    }
+    return .{ .start = start, .len = @intCast(norm.streett.items.len - start) };
+}
+
 fn add_clause(
     gpa: std.mem.Allocator,
     pool: *TempExprPool,
@@ -1086,9 +1140,10 @@ fn add_clause(
     pem.ae_state = try collect_slot(gpa, pool, norm, lits, .ae_state);
     pem.ae_action = try collect_slot(gpa, pool, norm, lits, .ae_action);
     pem.ea = try collect_slot(gpa, pool, norm, lits, .ea);
+    pem.streett = try collect_streett(gpa, pool, norm, lits);
     tfs.clearRetainingCapacity();
     for (lits) |c| {
-        if (pem_slot(pool, c) != null) continue;
+        if (pem_slot(pool, c) != null or streett_pair(pool, c) != null) continue;
         if (try has_action(gpa, pool, c)) return error.ActionOutsideFairness;
         try tfs.append(gpa, c);
     }
@@ -2008,6 +2063,84 @@ const Goal = union(enum) {
     node: u32,
 };
 
+const SubFrame = struct {
+    nodes_start: u32,
+    nodes_len: u32,
+    ea_a_start: u32,
+    ea_a_len: u32,
+};
+
+/// Auxiliary sparse-reset Tarjan workspace for Streett (`SF`) SCC pruning. Allocated lazily
+/// only when a PEM contains at least one Streett pair.
+const SubTarjan = struct {
+    index: []u32 = &.{},
+    low: []u32 = &.{},
+    comp: []u32 = &.{},
+    on_stack: []bool = &.{},
+    member_gen: []u32 = &.{},
+    gen: u32 = 0,
+    next_index: u32 = 0,
+    comp_count: u32 = 0,
+    stack: std.ArrayList(u32) = .empty,
+    call_n: std.ArrayList(u32) = .empty,
+    call_j: std.ArrayList(u32) = .empty,
+    work_nodes: std.ArrayList(u32) = .empty,
+    work_ea_a: std.ArrayList(TempId) = .empty,
+    cur_ea_a: std.ArrayList(TempId) = .empty,
+    frames: std.ArrayList(SubFrame) = .empty,
+    scc_nodes: std.ArrayList(u32) = .empty,
+    scc_ranges: std.ArrayList(Range) = .empty,
+    scc_cids: std.ArrayList(u32) = .empty,
+    viol_s: std.ArrayList(TempId) = .empty,
+    viol_a: std.ArrayList(TempId) = .empty,
+
+    fn ensure_init(self: *SubTarjan, gpa: std.mem.Allocator, n: u32) Error!void {
+        assert(n < invalid_id);
+        if (self.index.len == n) return;
+        assert(self.index.len == 0);
+        const index = try gpa.alloc(u32, n);
+        errdefer gpa.free(index);
+        const low = try gpa.alloc(u32, n);
+        errdefer gpa.free(low);
+        const comp = try gpa.alloc(u32, n);
+        errdefer gpa.free(comp);
+        const on_stack = try gpa.alloc(bool, n);
+        errdefer gpa.free(on_stack);
+        const member_gen = try gpa.alloc(u32, n);
+        @memset(comp, invalid_id);
+        @memset(member_gen, 0);
+        self.index = index;
+        self.low = low;
+        self.comp = comp;
+        self.on_stack = on_stack;
+        self.member_gen = member_gen;
+    }
+
+    fn deinit(self: *SubTarjan, gpa: std.mem.Allocator) void {
+        assert(self.index.len == self.low.len);
+        assert(self.index.len == self.comp.len);
+        if (self.index.len > 0) {
+            gpa.free(self.index);
+            gpa.free(self.low);
+            gpa.free(self.comp);
+            gpa.free(self.on_stack);
+            gpa.free(self.member_gen);
+        }
+        self.stack.deinit(gpa);
+        self.call_n.deinit(gpa);
+        self.call_j.deinit(gpa);
+        self.work_nodes.deinit(gpa);
+        self.work_ea_a.deinit(gpa);
+        self.cur_ea_a.deinit(gpa);
+        self.frames.deinit(gpa);
+        self.scc_nodes.deinit(gpa);
+        self.scc_ranges.deinit(gpa);
+        self.scc_cids.deinit(gpa);
+        self.viol_s.deinit(gpa);
+        self.viol_a.deinit(gpa);
+    }
+};
+
 /// Iterative Tarjan SCC over the product graph restricted to edges satisfying the `ea` class,
 /// fair-component filtering, and lasso reconstruction.
 const Search = struct {
@@ -2024,6 +2157,9 @@ const Search = struct {
     index: []u32,
     low: []u32,
     comp: []u32,
+    active_comp: []const u32,
+    active_ea_a: []const TempId = &.{},
+    sub: SubTarjan = .{},
     on_stack: []bool,
     prev: []i64,
     prev_e: []u32,
@@ -2076,6 +2212,7 @@ const Search = struct {
             .index = index,
             .low = low,
             .comp = comp,
+            .active_comp = comp,
             .on_stack = on_stack,
             .prev = prev,
             .prev_e = prev_e,
@@ -2088,6 +2225,8 @@ const Search = struct {
         const gpa = self.chk.gpa;
         self.ea = ea;
         self.class = class;
+        self.active_comp = self.comp;
+        self.active_ea_a = &.{};
         self.ea_state.clearRetainingCapacity();
         self.ea_action.clearRetainingCapacity();
         for (ea) |x| {
@@ -2124,6 +2263,7 @@ const Search = struct {
         gpa.free(self.prev_e);
         self.ea_state.deinit(gpa);
         self.ea_action.deinit(gpa);
+        self.sub.deinit(gpa);
         self.stack.deinit(gpa);
         self.call_n.deinit(gpa);
         self.call_j.deinit(gpa);
@@ -2178,10 +2318,18 @@ const Search = struct {
     }
 
     fn internal(self: *Search, n: u32, j: u32, cid: u32) Error!bool {
-        assert(cid < self.comp_count + 1);
+        assert(self.active_comp.len == self.index.len);
         assert(j < self.prod.adj_to.items.len);
-        if (self.comp[self.prod.adj_to.items[j]] != cid) return false;
-        return self.edge_ok(n, j);
+        if (self.active_comp[self.prod.adj_to.items[j]] != cid) return false;
+        if (!try self.edge_ok(n, j)) return false;
+        if (self.active_ea_a.len > 0) {
+            const s = self.prod.n_state.items[n];
+            const e = self.prod.adj_edge.items[j];
+            for (self.active_ea_a) |x| {
+                if (!try self.chk.eval_pred(x, s, e)) return false;
+            }
+        }
+        return true;
     }
 
     fn run(self: *Search) Error!?Counterexample {
@@ -2278,22 +2426,294 @@ const Search = struct {
         return cx;
     }
 
+    fn fill_promises(self: *Search, members: []const u32) Error!bool {
+        assert(members.len > 0);
+        assert(self.tab.form_ids.items.len > 0);
+        self.targets.clearRetainingCapacity();
+        for (self.tab.promises.items) |promise| {
+            const m = self.find_promise(members, promise) orelse return false;
+            try self.targets.append(self.chk.gpa, .{ .node = m, .adj = invalid_id });
+        }
+        return true;
+    }
+
     fn check_component(self: *Search, members: []const u32, cid: u32) Error!?Counterexample {
         assert(members.len > 0);
         assert(self.comp[members[0]] == cid);
         if (try self.find_edge(members, cid, null) == null) return null;
-        self.targets.clearRetainingCapacity();
-        for (self.tab.promises.items) |promise| {
-            const m = self.find_promise(members, promise) orelse return null;
-            try self.targets.append(self.chk.gpa, .{ .node = m, .adj = invalid_id });
-        }
+        if (!try self.fill_promises(members)) return null;
         const base = self.targets.items.len;
         for (self.class) |pi| {
+            const pem = self.norm.pems.items[pi];
             self.targets.shrinkRetainingCapacity(base);
-            if (!try self.collect_pem_targets(members, cid, self.norm.pems.items[pi])) continue;
-            return try self.counterexample(cid);
+            if (!try self.collect_pem_targets(members, cid, pem)) continue;
+            if (pem.streett.len == 0) return try self.counterexample(cid);
+            if (try self.check_streett_pairs(members, cid, pem)) {
+                return try self.counterexample(cid);
+            }
+            if (try self.refine_streett(members, pem)) |cx| return cx;
+            if (self.class.len > 1) _ = try self.fill_promises(members);
         }
         return null;
+    }
+
+    fn all_nodes_sat(self: *Search, members: []const u32, pred: TempId) Error!bool {
+        assert(members.len > 0);
+        assert(self.chk.pool.level(pred) <= level_state);
+        for (members) |m| {
+            if (!try self.chk.eval_pred(pred, self.prod.n_state.items[m], null)) return false;
+        }
+        return true;
+    }
+
+    fn all_edges_sat(self: *Search, members: []const u32, cid: u32, pred: TempId) Error!bool {
+        assert(members.len > 0);
+        assert(self.chk.pool.level(pred) <= level_action);
+        for (members) |m| {
+            var j = self.prod.adj_start.items[m];
+            while (j < self.prod.adj_start.items[m + 1]) : (j += 1) {
+                if (!try self.internal(m, j, cid)) continue;
+                const s = self.prod.n_state.items[m];
+                if (!try self.chk.eval_pred(pred, s, self.prod.adj_edge.items[j])) return false;
+            }
+        }
+        return true;
+    }
+
+    fn find_ae_witness(self: *Search, members: []const u32, cid: u32, pred: TempId) Error!?Target {
+        assert(members.len > 0);
+        assert(self.chk.pool.level(pred) <= level_action);
+        if (self.chk.pool.level(pred) <= level_state) {
+            for (members) |m| {
+                if (try self.chk.eval_pred(pred, self.prod.n_state.items[m], null)) {
+                    return .{ .node = m, .adj = invalid_id };
+                }
+            }
+            return null;
+        }
+        return self.find_edge(members, cid, pred);
+    }
+
+    fn check_streett_pairs(self: *Search, members: []const u32, cid: u32, pem: Pem) Error!bool {
+        assert(members.len > 0 and pem.streett.len > 0);
+        assert(pem.group < self.norm.groups.items.len);
+        const gpa = self.chk.gpa;
+        self.sub.viol_s.clearRetainingCapacity();
+        self.sub.viol_a.clearRetainingCapacity();
+        for (self.norm.range_streett(pem.streett)) |sp| {
+            const ea_is_state = self.chk.pool.level(sp.ea_body) <= level_state;
+            if (ea_is_state and try self.all_nodes_sat(members, sp.ea_body)) continue;
+            if (try self.find_ae_witness(members, cid, sp.ae_body)) |t| {
+                try self.targets.append(gpa, t);
+                continue;
+            }
+            if (!ea_is_state and try self.all_edges_sat(members, cid, sp.ea_body)) continue;
+            if (ea_is_state) {
+                try self.sub.viol_s.append(gpa, sp.ea_body);
+            } else {
+                try self.sub.viol_a.append(gpa, sp.ea_body);
+            }
+        }
+        return self.sub.viol_s.items.len == 0 and self.sub.viol_a.items.len == 0;
+    }
+
+    fn push_streett_frame(
+        self: *Search,
+        members: []const u32,
+        base_ea_a: []const TempId,
+    ) Error!void {
+        assert(members.len > 0);
+        assert(self.sub.viol_s.items.len > 0 or self.sub.viol_a.items.len > 0);
+        const gpa = self.chk.gpa;
+        const n_start: u32 = @intCast(self.sub.work_nodes.items.len);
+        for (members) |m| {
+            var keep = true;
+            for (self.sub.viol_s.items) |x| {
+                if (!try self.chk.eval_pred(x, self.prod.n_state.items[m], null)) {
+                    keep = false;
+                    break;
+                }
+            }
+            if (keep) try self.sub.work_nodes.append(gpa, m);
+        }
+        const n_len: u32 = @intCast(self.sub.work_nodes.items.len - n_start);
+        if (n_len == 0) return;
+        const ea_start: u32 = @intCast(self.sub.work_ea_a.items.len);
+        try self.sub.work_ea_a.appendSlice(gpa, base_ea_a);
+        try self.sub.work_ea_a.appendSlice(gpa, self.sub.viol_a.items);
+        const ea_len: u32 = @intCast(self.sub.work_ea_a.items.len - ea_start);
+        try self.sub.frames.append(gpa, .{
+            .nodes_start = n_start,
+            .nodes_len = n_len,
+            .ea_a_start = ea_start,
+            .ea_a_len = ea_len,
+        });
+    }
+
+    fn refine_streett(self: *Search, outer_members: []const u32, pem: Pem) Error!?Counterexample {
+        assert(outer_members.len > 0 and pem.streett.len > 0);
+        assert(self.active_ea_a.len == 0);
+        const gpa = self.chk.gpa;
+        try self.sub.ensure_init(gpa, self.prod.node_count());
+        self.sub.work_nodes.clearRetainingCapacity();
+        self.sub.work_ea_a.clearRetainingCapacity();
+        self.sub.frames.clearRetainingCapacity();
+        try self.push_streett_frame(outer_members, &.{});
+        defer {
+            self.active_comp = self.comp;
+            self.active_ea_a = &.{};
+        }
+        var rounds: u32 = 0;
+        while (self.sub.frames.pop()) |fr| : (rounds += 1) {
+            if (rounds >= steps_max) return error.StepLimitExceeded;
+            self.sub.cur_ea_a.clearRetainingCapacity();
+            try self.sub.cur_ea_a.appendSlice(
+                gpa,
+                self.sub.work_ea_a.items[fr.ea_a_start..][0..fr.ea_a_len],
+            );
+            self.active_comp = self.sub.comp;
+            self.active_ea_a = self.sub.cur_ea_a.items;
+            const nodes = self.sub.work_nodes.items[fr.nodes_start..][0..fr.nodes_len];
+            try self.run_sub_tarjan(nodes);
+            for (self.sub.scc_ranges.items, self.sub.scc_cids.items) |sr, scid| {
+                const sm = self.sub.scc_nodes.items[sr.start..][0..sr.len];
+                if (try self.find_edge(sm, scid, null) == null) continue;
+                if (!try self.fill_promises(sm)) continue;
+                if (!try self.collect_pem_targets(sm, scid, pem)) continue;
+                if (try self.check_streett_pairs(sm, scid, pem)) {
+                    return try self.counterexample(scid);
+                }
+                try self.push_streett_frame(sm, self.sub.cur_ea_a.items);
+            }
+        }
+        return null;
+    }
+
+    fn run_sub_tarjan(self: *Search, nodes: []const u32) Error!void {
+        assert(nodes.len > 0);
+        assert(self.sub.index.len == self.prod.node_count());
+        const sub = &self.sub;
+        if (sub.gen == std.math.maxInt(u32)) {
+            @memset(sub.member_gen, 0);
+            sub.gen = 0;
+        }
+        sub.gen += 1;
+        const gen = sub.gen;
+        for (nodes) |m| {
+            sub.member_gen[m] = gen;
+            sub.index[m] = invalid_id;
+            sub.on_stack[m] = false;
+        }
+        sub.next_index = 0;
+        sub.stack.clearRetainingCapacity();
+        sub.call_n.clearRetainingCapacity();
+        sub.call_j.clearRetainingCapacity();
+        sub.scc_nodes.clearRetainingCapacity();
+        sub.scc_ranges.clearRetainingCapacity();
+        sub.scc_cids.clearRetainingCapacity();
+        for (nodes) |root| {
+            if (sub.index[root] != invalid_id) continue;
+            try self.sub_visit(root, gen);
+        }
+    }
+
+    fn sub_open(self: *Search, n: u32) Error!void {
+        const sub = &self.sub;
+        assert(sub.index[n] == invalid_id);
+        assert(!sub.on_stack[n]);
+        sub.index[n] = sub.next_index;
+        sub.low[n] = sub.next_index;
+        sub.next_index += 1;
+        try sub.stack.append(self.chk.gpa, n);
+        sub.on_stack[n] = true;
+        try sub.call_n.append(self.chk.gpa, n);
+        try sub.call_j.append(self.chk.gpa, self.prod.adj_start.items[n]);
+    }
+
+    fn sub_visit(self: *Search, root: u32, gen: u32) Error!void {
+        const sub = &self.sub;
+        assert(sub.call_n.items.len == 0);
+        assert(sub.member_gen[root] == gen);
+        try self.sub_open(root);
+        var steps: u32 = 0;
+        while (sub.call_n.items.len > 0) : (steps += 1) {
+            if (steps >= steps_max) return error.StepLimitExceeded;
+            const n = sub.call_n.items[sub.call_n.items.len - 1];
+            if (try self.sub_advance(n, gen)) |w| {
+                try self.sub_open(w);
+                continue;
+            }
+            _ = sub.call_n.pop();
+            _ = sub.call_j.pop();
+            if (sub.call_n.items.len > 0) {
+                const parent = sub.call_n.items[sub.call_n.items.len - 1];
+                sub.low[parent] = @min(sub.low[parent], sub.low[n]);
+            }
+            if (sub.low[n] == sub.index[n]) try self.sub_close_comp(n);
+        }
+    }
+
+    fn sub_advance(self: *Search, n: u32, gen: u32) Error!?u32 {
+        const sub = &self.sub;
+        const frame = sub.call_j.items.len - 1;
+        assert(sub.call_n.items[frame] == n);
+        const end = self.prod.adj_start.items[n + 1];
+        var j = sub.call_j.items[frame];
+        assert(j <= end);
+        while (j < end) : (j += 1) {
+            const w = self.prod.adj_to.items[j];
+            if (sub.member_gen[w] != gen) continue;
+            if (!try self.edge_ok(n, j)) continue;
+            if (self.active_ea_a.len > 0) {
+                const s = self.prod.n_state.items[n];
+                const e = self.prod.adj_edge.items[j];
+                var ok = true;
+                for (self.active_ea_a) |x| {
+                    if (!try self.chk.eval_pred(x, s, e)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+            }
+            if (sub.index[w] == invalid_id) {
+                sub.call_j.items[frame] = j + 1;
+                return w;
+            }
+            if (sub.on_stack[w]) sub.low[n] = @min(sub.low[n], sub.index[w]);
+        }
+        sub.call_j.items[frame] = end;
+        return null;
+    }
+
+    fn sub_close_comp(self: *Search, n: u32) Error!void {
+        const sub = &self.sub;
+        assert(sub.on_stack[n]);
+        var start: usize = sub.stack.items.len;
+        while (start > 0) {
+            start -= 1;
+            if (sub.stack.items[start] == n) break;
+        }
+        assert(sub.stack.items[start] == n);
+        if (sub.comp_count >= invalid_id - 1) {
+            @memset(sub.comp, invalid_id);
+            sub.comp_count = 0;
+        }
+        const cid = sub.comp_count;
+        sub.comp_count += 1;
+        const members = sub.stack.items[start..];
+        for (members) |w| {
+            sub.on_stack[w] = false;
+            sub.comp[w] = cid;
+        }
+        const s_start: u32 = @intCast(sub.scc_nodes.items.len);
+        try sub.scc_nodes.appendSlice(self.chk.gpa, members);
+        try sub.scc_ranges.append(self.chk.gpa, .{
+            .start = s_start,
+            .len = @intCast(members.len),
+        });
+        try sub.scc_cids.append(self.chk.gpa, cid);
+        sub.stack.shrinkRetainingCapacity(start);
     }
 
     fn find_promise(self: *const Search, members: []const u32, promise: [2]u32) ?u32 {
@@ -2347,10 +2767,10 @@ const Search = struct {
     }
 
     fn goal_reached(self: *const Search, goal: Goal, n: u32) bool {
-        assert(n < self.comp.len);
-        assert(self.comp.len == self.index.len);
+        assert(n < self.active_comp.len);
+        assert(self.active_comp.len == self.index.len);
         return switch (goal) {
-            .component => |cid| self.comp[n] == cid,
+            .component => |cid| self.active_comp[n] == cid,
             .node => |target| n == target,
         };
     }
@@ -3176,11 +3596,11 @@ test "normalize: WF and SF fairness split into action constraints" {
     try testing.expectEqual(@as(u32, 1), weak.pems.items[0].ea.len);
     var strong = try normalize_temporal(gpa, &pool, &.{sf}, &.{prop});
     defer strong.deinit(gpa);
-    // SF = <>[]~en \/ []<>ang: one PEM per disjunct, both with the same tableau.
-    try testing.expectEqual(@as(usize, 2), strong.pems.items.len);
+    // SF = <>[]~en \/ []<>ang: kept as a single Streett pair on 1 PEM instead of 2^k DNF split.
+    try testing.expectEqual(@as(usize, 1), strong.pems.items.len);
     try testing.expectEqual(@as(u32, 1), strong.branch_count());
-    try testing.expectEqual(@as(u32, 2), strong.pems.items[0].ea.len);
-    try testing.expectEqual(@as(u32, 1), strong.pems.items[1].ae_action.len);
+    try testing.expectEqual(@as(u32, 1), strong.pems.items[0].ea.len);
+    try testing.expectEqual(@as(u32, 1), strong.pems.items[0].streett.len);
     const bare = try pool.always(gpa, ang);
     const outcome = normalize_temporal(gpa, &pool, &.{}, &.{bare});
     try testing.expectError(error.ActionOutsideFairness, outcome);
@@ -3380,4 +3800,51 @@ test "liveness 2-bit packed state and edge caches pack 4 entries per byte across
         (@as(usize, chk.live.edge_count()) + 3) / 4,
         chk.edge_cache[1].items.len,
     );
+}
+
+test "wave18: Streett SCC pruning finds fair sub-SCC lasso across multi-SF pairs without 2^k DNF" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    // Single SCC {0, 1, 2, 3}: 0 <-> 1 (act 0), 1 <-> 2 (act 1), 2 <-> 3 (act 2).
+    // Action 3 (never taken) is enabled at state 0 only; action 4 (never taken) at state 1 only.
+    // Property []<>goal (goal holds nowhere). Pruning removes state 0 (SF_3), then state 1 (SF_4),
+    // leaving fair sub-SCC {2, 3} with cycle 2 <-> 3 (act 2)!
+    var graph = try test_graph(gpa, 4, &.{0}, &.{
+        .{ .src = 0, .dst = 1, .act = 0 },
+        .{ .src = 1, .dst = 0, .act = 0 },
+        .{ .src = 1, .dst = 2, .act = 1 },
+        .{ .src = 2, .dst = 1, .act = 1 },
+        .{ .src = 2, .dst = 3, .act = 2 },
+        .{ .src = 3, .dst = 2, .act = 2 },
+    });
+    defer graph.deinit(gpa);
+    const goal = try pool.add_atom(gpa, .state_pred, 0);
+    const en3 = try pool.add_atom(gpa, .enabled_angle, 0);
+    const en4 = try pool.add_atom(gpa, .enabled_angle, 1);
+    const act3 = try pool.add_atom(gpa, .action_pred, 0);
+    const act4 = try pool.add_atom(gpa, .action_pred, 1);
+    const act2 = try pool.add_atom(gpa, .action_pred, 2);
+    const sf3 = try pool.strong_fair(gpa, en3, act3);
+    const sf4 = try pool.strong_fair(gpa, en4, act4);
+    const act_ea_pair = try pool.disj2(
+        gpa,
+        try pool.eventually(gpa, try pool.always(gpa, act2)),
+        try pool.always(gpa, try pool.eventually(gpa, act3)),
+    );
+    const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
+    var norm = try normalize_temporal(gpa, &pool, &.{ sf3, sf4, act_ea_pair }, &.{prop});
+    defer norm.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), norm.pems.items.len);
+    try testing.expectEqual(@as(u32, 3), norm.pems.items[0].streett.len);
+    const model: TestModel = .{
+        .state_truth = &.{0b0000},
+        .enabled_truth = &.{ 0b0001, 0b0010 },
+        .angle_act = &.{ 3, 4, 2 },
+    };
+    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()));
+    defer cx.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), cx.states[0]);
+    try testing.expect(cx.loop_to >= 0);
+    try testing.expectEqual(@as(i32, 2), cx.loop_action);
 }

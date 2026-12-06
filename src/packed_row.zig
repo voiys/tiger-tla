@@ -17,6 +17,8 @@ const none = value.none;
 pub const LeafId = u32;
 pub const leaf_none: LeafId = 0xFFFF_FFFF;
 pub const local_leaf_bit: LeafId = 0x8000_0000;
+pub const ephem_leaf_bit: LeafId = 0x4000_0000;
+pub const leaf_idx_mask: LeafId = 0x3FFF_FFFF;
 pub const max_global_leaves: u32 = 1 << 24;
 pub const max_local_leaves: u32 = 1 << 20;
 pub const max_leaf_cache_entries: u32 = 131_072;
@@ -442,6 +444,53 @@ pub const PackedSchema = struct {
         return null;
     }
 
+    pub fn var_tree_depth(self: *const PackedSchema, vi: u16) u8 {
+        assert(self.active);
+        assert(vi < self.n_vars);
+        const root = self.var_roots[vi];
+        const rnd = self.nodes[root];
+        if (rnd.kind == .leaf) return 0;
+        if (rnd.kind == .bitset_set) return 1;
+        var stack: [max_shape_depth + 2]struct { ni: u16, d: u8 } = undefined;
+        var sp: usize = 1;
+        stack[0] = .{ .ni = root, .d = 0 };
+        var max_d: u8 = 0;
+        while (sp > 0) {
+            sp -= 1;
+            const cur = stack[sp];
+            const nd = self.nodes[cur.ni];
+            if (nd.kind == .leaf) {
+                if (cur.d > max_d) max_d = cur.d;
+                continue;
+            }
+            if (nd.kind == .bitset_set) {
+                if (cur.d + 1 > max_d) max_d = cur.d + 1;
+                continue;
+            }
+            if (nd.uniform) {
+                assert(sp < stack.len);
+                stack[sp] = .{ .ni = nd.child_node, .d = cur.d + 1 };
+                sp += 1;
+            } else {
+                var k: u16 = 0;
+                while (k < nd.len) : (k += 1) {
+                    const ci = nd.child_node + k;
+                    const cnd = self.nodes[ci];
+                    if (cnd.kind == .leaf) {
+                        if (cur.d + 1 > max_d) max_d = cur.d + 1;
+                    } else if (cnd.kind == .bitset_set) {
+                        if (cur.d + 2 > max_d) max_d = cur.d + 2;
+                    } else {
+                        assert(sp < stack.len);
+                        stack[sp] = .{ .ni = ci, .d = cur.d + 1 };
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        return max_d;
+    }
+
     /// Infers a sound static schema from all initial state rows (row-major `n_vars` stride).
     pub fn infer_from_inits(
         gpa: std.mem.Allocator,
@@ -451,7 +500,7 @@ pub const PackedSchema = struct {
     ) value.Error!PackedSchema {
         assert(pool.empty_set != none);
         assert(n_vars == 0 or init_rows.len % n_vars == 0);
-        return infer_from_inits_with_univs(gpa, pool, init_rows, n_vars, &.{});
+        return infer_from_inits_ext(gpa, pool, init_rows, n_vars, &.{}, null);
     }
 
     pub fn infer_from_inits_with_univs(
@@ -463,31 +512,51 @@ pub const PackedSchema = struct {
     ) value.Error!PackedSchema {
         assert(pool.empty_set != none);
         assert(n_vars == 0 or init_rows.len % n_vars == 0);
+        return infer_from_inits_ext(gpa, pool, init_rows, n_vars, subset_univs, null);
+    }
+
+    pub fn infer_from_inits_ext(
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        init_rows: []const ValueId,
+        n_vars: u32,
+        subset_univs: []const ValueId,
+        var_max_depth: ?*const [max_vars]u8,
+    ) value.Error!PackedSchema {
+        assert(pool.empty_set != none);
+        assert(n_vars == 0 or init_rows.len % n_vars == 0);
         if (n_vars == 0 or n_vars > max_vars or init_rows.len == 0) return .empty;
         const n_inits = init_rows.len / n_vars;
         var b: SchemaBuilder = .{ .gpa = gpa, .pool = pool };
         defer b.deinit();
         var schema: PackedSchema = .{ .n_vars = @intCast(n_vars) };
         var has_compound = false;
+        var any_demoted = false;
         var v: u16 = 0;
         while (v < schema.n_vars) : (v += 1) {
+            const md: u8 = if (var_max_depth) |m| m[v] else max_shape_depth;
+            if (md < max_shape_depth) any_demoted = true;
+            b.cur_max_depth = md;
             const univ = if (v < subset_univs.len) subset_univs[v] else none;
             const rem_vars = schema.n_vars - 1 - v;
-            const root_idx = (try b.try_infer_bitset_var(
-                init_rows,
-                n_inits,
-                n_vars,
-                v,
-                schema.total_slots,
-                max_flat_slots - rem_vars,
-                univ,
-            )) orelse try b.infer_and_verify_var(
-                init_rows,
-                n_inits,
-                n_vars,
-                v,
-                schema.total_slots,
-            );
+            const root_idx = if (md == 0)
+                try b.add_leaf(schema.total_slots)
+            else
+                (try b.try_infer_bitset_var(
+                    init_rows,
+                    n_inits,
+                    n_vars,
+                    v,
+                    schema.total_slots,
+                    max_flat_slots - rem_vars,
+                    univ,
+                )) orelse try b.infer_and_verify_var(
+                    init_rows,
+                    n_inits,
+                    n_vars,
+                    v,
+                    schema.total_slots,
+                );
             const nd = b.nodes.items[root_idx];
             if (nd.kind != .leaf) has_compound = true;
             if (nd.kind == .bitset_set) {
@@ -500,7 +569,7 @@ pub const PackedSchema = struct {
             @memset(schema.slot_var_idx[schema.total_slots..][0..nd.slot_count], @intCast(v));
             schema.total_slots += nd.slot_count;
         }
-        if (!has_compound and schema.total_slots > 32) return .empty;
+        if (!has_compound and (any_demoted or schema.total_slots > 32)) return .empty;
         return finish_schema(gpa, &b, &schema);
     }
 
@@ -528,6 +597,7 @@ pub const PackedSchema = struct {
 const SchemaBuilder = struct {
     gpa: std.mem.Allocator,
     pool: *ValuePool,
+    cur_max_depth: u8 = max_shape_depth,
     nodes: std.ArrayList(ShapeNode) = .empty,
     dom_keys: std.ArrayList(ValueId) = .empty,
     dom_fps: std.ArrayList(Fp128) = .empty,
@@ -644,7 +714,7 @@ const SchemaBuilder = struct {
     fn can_flatten_val(self: *const SchemaBuilder, v: ValueId, depth: u8) bool {
         assert(v != none);
         assert(depth <= max_shape_depth);
-        if (depth >= max_shape_depth) return false;
+        if (depth >= self.cur_max_depth) return false;
         const e = self.pool.get(v);
         if (!e.deep or !e.fin) return false;
         return switch (e.tag) {
@@ -1100,22 +1170,20 @@ pub const PackedLeafPool = struct {
         return null;
     }
 
-    /// Lock-free read-only lookup of a `ValueId` in the frozen global leaf table.
-    pub fn lookup_frozen(
+    /// Lock-free read-only lookup of a `ValueId` with a precomputed `vfp`.
+    pub fn lookup_frozen_fp(
         self: *const PackedLeafPool,
         pool: *ValuePool,
         vid: ValueId,
+        vfp: Fp128,
     ) value.Error!?LeafId {
         assert(vid != none);
         assert(self.val_ids.items.len == self.val_fps.items.len);
-        if (!ValuePool.is_scratch(vid)) {
-            if (vid < self.perm_to_leaf.items.len) {
-                const lid = self.perm_to_leaf.items[vid];
-                if (lid != leaf_none) return lid;
-            }
+        if (!ValuePool.is_scratch(vid) and vid < self.perm_to_leaf.items.len) {
+            const lid = self.perm_to_leaf.items[vid];
+            if (lid != leaf_none) return lid;
         }
         if (self.fp_buckets.len == 0) return null;
-        const vfp = try pool.value_fp(vid);
         var slot: usize = @intCast(vfp.lo & self.fp_mask);
         while (true) {
             const lid = self.fp_buckets[slot];
@@ -1125,6 +1193,23 @@ pub const PackedLeafPool = struct {
             }
             slot = (slot + 1) & self.fp_mask;
         }
+    }
+
+    /// Lock-free read-only lookup of a `ValueId` in the frozen global leaf table.
+    pub fn lookup_frozen(
+        self: *const PackedLeafPool,
+        pool: *ValuePool,
+        vid: ValueId,
+    ) value.Error!?LeafId {
+        assert(vid != none);
+        assert(self.val_ids.items.len == self.val_fps.items.len);
+        if (!ValuePool.is_scratch(vid) and vid < self.perm_to_leaf.items.len) {
+            const lid = self.perm_to_leaf.items[vid];
+            if (lid != leaf_none) return lid;
+        }
+        if (self.fp_buckets.len == 0) return null;
+        const vfp = try pool.value_fp(vid);
+        return self.lookup_frozen_fp(pool, vid, vfp);
     }
 
     /// Promotes `vid` to master permanent arena (`arenas[0]`) and interns its `LeafId`.
@@ -1248,6 +1333,10 @@ pub const WorkerLeafBuf = struct {
     fp_buckets: []u32 = &.{},
     fp_mask: usize = 0,
     cur_epoch: u32 = 1,
+    /// Per-parent ephemeral scratch leaves; promoted to `vals` only when a succ is unseen.
+    ephem_live_vals: std.ArrayList(ValueId) = .empty,
+    ephem_fps: std.ArrayList(Fp128) = .empty,
+    ephem_promoted: std.ArrayList(LeafId) = .empty,
 
     pub const empty: WorkerLeafBuf = .{};
 
@@ -1259,6 +1348,9 @@ pub const WorkerLeafBuf = struct {
         self.live_epochs.deinit(gpa);
         self.fps.deinit(gpa);
         self.remap.deinit(gpa);
+        self.ephem_live_vals.deinit(gpa);
+        self.ephem_fps.deinit(gpa);
+        self.ephem_promoted.deinit(gpa);
         if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
         self.* = .empty;
     }
@@ -1274,11 +1366,21 @@ pub const WorkerLeafBuf = struct {
         self.live_epochs.clearRetainingCapacity();
         self.fps.clearRetainingCapacity();
         self.remap.clearRetainingCapacity();
+        self.clear_ephem();
         self.cur_epoch = 1;
+    }
+
+    pub fn clear_ephem(self: *WorkerLeafBuf) void {
+        assert(self.ephem_live_vals.items.len == self.ephem_fps.items.len);
+        assert(self.ephem_live_vals.items.len == self.ephem_promoted.items.len);
+        self.ephem_live_vals.clearRetainingCapacity();
+        self.ephem_fps.clearRetainingCapacity();
+        self.ephem_promoted.clearRetainingCapacity();
     }
 
     pub fn next_parent(self: *WorkerLeafBuf) void {
         assert(self.vals.items.len == self.live_epochs.items.len);
+        self.clear_ephem();
         self.cur_epoch +%= 1;
         if (self.cur_epoch == 0) {
             @memset(self.live_epochs.items, 0);
@@ -1287,7 +1389,7 @@ pub const WorkerLeafBuf = struct {
         assert(self.cur_epoch != 0);
     }
 
-    /// Resolves a `LeafId` (global or worker-local) to its `Fp128`.
+    /// Resolves a `LeafId` (global, worker-local, or parent-ephemeral) to its `Fp128`.
     pub inline fn fp_of(
         leaves: *const PackedLeafPool,
         wbuf: ?*const WorkerLeafBuf,
@@ -1296,12 +1398,16 @@ pub const WorkerLeafBuf = struct {
         assert(lid != leaf_none);
         if ((lid & local_leaf_bit) == 0) return leaves.fp_of(lid);
         const wb = wbuf.?;
-        const li: usize = lid & ~local_leaf_bit;
+        const li: usize = lid & leaf_idx_mask;
+        if ((lid & ephem_leaf_bit) != 0) {
+            assert(li < wb.ephem_fps.items.len);
+            return wb.ephem_fps.items[li];
+        }
         assert(li < wb.fps.items.len);
         return wb.fps.items[li];
     }
 
-    /// Resolves a `LeafId` (global or worker-local) to its live `ValueId` in `pool`.
+    /// Resolves a `LeafId` (global, worker-local, or parent-ephemeral) to its live `ValueId`.
     pub inline fn val_of(
         leaves: *const PackedLeafPool,
         wbuf: ?*const WorkerLeafBuf,
@@ -1310,10 +1416,51 @@ pub const WorkerLeafBuf = struct {
         assert(lid != leaf_none);
         if ((lid & local_leaf_bit) == 0) return leaves.val_of(lid);
         const wb = wbuf.?;
-        const li: usize = lid & ~local_leaf_bit;
+        const li: usize = lid & leaf_idx_mask;
+        if ((lid & ephem_leaf_bit) != 0) {
+            assert(li < wb.ephem_live_vals.items.len);
+            return wb.ephem_live_vals.items[li];
+        }
         assert(li < wb.live_vals.items.len);
         assert(wb.live_epochs.items[li] == wb.cur_epoch);
         return wb.live_vals.items[li];
+    }
+
+    pub fn find_ephem(
+        self: *const WorkerLeafBuf,
+        pool: *ValuePool,
+        vid: ValueId,
+        vfp: Fp128,
+    ) value.Error!?LeafId {
+        assert(self.ephem_live_vals.items.len == self.ephem_fps.items.len);
+        assert(!vfp.is_zero());
+        for (self.ephem_fps.items, 0..) |efp, ei| {
+            if (!efp.eql(vfp)) continue;
+            if (try pool.value_eq(vid, self.ephem_live_vals.items[ei])) {
+                const prom = self.ephem_promoted.items[ei];
+                if (prom != leaf_none) return prom;
+                return local_leaf_bit | ephem_leaf_bit | @as(LeafId, @intCast(ei));
+            }
+        }
+        return null;
+    }
+
+    pub fn append_ephem(
+        self: *WorkerLeafBuf,
+        gpa: std.mem.Allocator,
+        live_vid: ValueId,
+        vfp: Fp128,
+    ) error{OutOfMemory}!LeafId {
+        assert(self.ephem_live_vals.items.len == self.ephem_fps.items.len);
+        assert(!vfp.is_zero());
+        const ei: LeafId = @intCast(self.ephem_live_vals.items.len);
+        try self.ephem_live_vals.ensureUnusedCapacity(gpa, 1);
+        try self.ephem_fps.ensureUnusedCapacity(gpa, 1);
+        try self.ephem_promoted.ensureUnusedCapacity(gpa, 1);
+        self.ephem_live_vals.appendAssumeCapacity(live_vid);
+        self.ephem_fps.appendAssumeCapacity(vfp);
+        self.ephem_promoted.appendAssumeCapacity(leaf_none);
+        return local_leaf_bit | ephem_leaf_bit | ei;
     }
 
     /// Looks up `vid` in `self.vals`; on hit refreshes `live_vals[idx] = vid` for `cur_epoch`.
@@ -1984,7 +2131,10 @@ pub inline fn slot_fp_delta(
     var lo = cur_acc.lo;
     var hi = cur_acc.hi;
     var changed: u64 = 0;
-    const has_local = if (wbuf) |wb| wb.vals.items.len > 0 else false;
+    const has_local = if (wbuf) |wb|
+        wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0
+    else
+        false;
     if (!has_local) {
         for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
             if (old_lid == new_lid) continue;
@@ -2022,7 +2172,10 @@ noinline fn slot_fp_delta_raw(
     var lo = cur_acc.lo;
     var hi = cur_acc.hi;
     var changed: u64 = 0;
-    const has_local = if (wbuf) |wb| wb.vals.items.len > 0 else false;
+    const has_local = if (wbuf) |wb|
+        wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0
+    else
+        false;
     for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
         if (old_lid == new_lid) continue;
         changed |= (@as(u64, 1) << @intCast(sv[s]));
@@ -2203,7 +2356,7 @@ pub fn fast_set_mem(pool: *ValuePool, val: ValueId, set: ValueId) value.Error!?b
     }
 }
 
-pub const max_range_caches: usize = 32;
+pub const max_range_caches: usize = 64;
 
 /// Per-range-set membership cache indexed by global `LeafId`.
 /// Populated on the master thread before parallel levels so workers read lock-free.

@@ -6760,7 +6760,7 @@ const Lowerer = struct {
         if (e != .op) return false;
         const args = self.env.node_ids(e.op.args);
         if (e.op.kind == .unchanged and args.len == 1) {
-            var vars_buf: [16]u8 = undefined;
+            var vars_buf: [64]u8 = undefined;
             const len = (self.env.resolve_unchanged_vars(args[0], env_id, &vars_buf) catch
                 return error.Unsupported) orelse return error.Unsupported;
             for (vars_buf[0..len]) |vi| {

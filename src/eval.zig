@@ -11287,18 +11287,18 @@ pub const ModelEnv = struct {
         self: *ModelEnv,
         root: NodeId,
         env0: u32,
-        out: *[16]u8,
+        out: []u8,
     ) Error!?u8 {
         assert(root != invalid);
         assert(env0 < self.cells.items.len);
         const Item = struct { node: NodeId, env: u32 };
-        var stack: [64]Item = undefined;
+        var stack: [128]Item = undefined;
         var sp: usize = 1;
         stack[0] = .{ .node = root, .env = env0 };
         var len: u8 = 0;
         var steps: u32 = 0;
         while (sp > 0) : (steps += 1) {
-            if (steps >= 128) return null;
+            if (steps >= 256) return null;
             sp -= 1;
             const cur = stack[sp];
             const e = self.node(cur.node);

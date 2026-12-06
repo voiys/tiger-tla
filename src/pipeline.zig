@@ -1761,7 +1761,7 @@ const Atom = struct {
     node: NodeId,
     env: u32,
     name: StrId,
-    unchanged_vars: [16]u8 = undefined,
+    unchanged_vars: [64]u8 = undefined,
     unchanged_len: u8 = 0,
     has_unchanged_vars: bool = false,
 };
@@ -3725,7 +3725,8 @@ fn build_live_atom_bits(
     assert(run.env.frozen);
     if (comptime (builtin.cpu.arch == .wasm32 or builtin.os.tag == .freestanding)) return .{};
     const n_vars = run.env.var_count();
-    if (graph.state_count < 4096 or run.env.is_worker or
+    const min_states: u32 = if (run.opts.workers > 1) 512 else 4096;
+    if (graph.state_count < min_states or run.env.is_worker or
         run.env.view != null or n_vars > general_ir.max_mask_vars or
         low.live_ir.atoms.len == 0)
     {
@@ -6582,4 +6583,116 @@ test "wave17: parallel multi-group liveness deterministic parity and fault-toler
     try testing.expectEqual(types.CheckStatus.property, bad4.status);
     try testing.expectEqual(bad1.loop_to, bad4.loop_to);
     try testing.expectEqualStrings(bad1.trace_text.?, bad4.trace_text.?);
+}
+
+test "wave18: packed symmetry FlatSlotSym, depth demotion, and 1-field record 2D TypeOK parity" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave18PackedSym ----
+        \\EXTENDS Integers, TLC
+        \\CONSTANTS N, V
+        \\VARIABLES tbl, bag, shape
+        \\Sym == Permutations(N) \cup Permutations(V)
+        \\Init ==
+        \\  /\ tbl = [n \in N |-> [v |-> CHOOSE x \in V : TRUE]]
+        \\  /\ bag = {}
+        \\  /\ shape = [n \in N |-> 0]
+        \\Step(n, v) ==
+        \\  /\ tbl' = [tbl EXCEPT ![n].v = v]
+        \\  /\ bag' = IF n \in bag THEN bag \ {n} ELSE bag \cup {n}
+        \\  /\ shape' = IF shape = [k \in N |-> 0] THEN [n |-> v] ELSE [k \in N |-> 1]
+        \\Next == \E n \in N, v \in V : Step(n, v)
+        \\TypeOK ==
+        \\  /\ \A n \in N : tbl[n] \in [v : V]
+        \\  /\ bag \subseteq N
+        \\BadInv == \A n \in N : tbl[n].v # CHOOSE x \in V : TRUE
+        \\====
+    ;
+    const cfg_ok = "CONSTANTS N = {n1, n2, n3}\n V = {v1, v2}\nSYMMETRY Sym\n" ++
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    var r1 = check_text(spec, cfg_ok, .{ .tier_mode = .force_general, .workers = 1 });
+    defer r1.deinit(gpa);
+    var r4 = check_text(spec, cfg_ok, .{ .tier_mode = .force_general, .workers = 4 });
+    defer r4.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    try testing.expectEqual(types.CheckStatus.ok, r4.status);
+    try testing.expectEqual(r1.distinct, r4.distinct);
+    try testing.expect(r1.distinct > 10);
+
+    const cfg_bad = "CONSTANTS N = {n1, n2}\n V = {v1, v2}\nSYMMETRY Sym\n" ++
+        "INIT Init\nNEXT Next\nINVARIANT BadInv\n";
+    var rb = check_text(spec, cfg_bad, .{ .tier_mode = .force_general, .workers = 4 });
+    defer rb.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, rb.status);
+}
+
+test "wave18: 18-variable WF liveness and multi-SF Streett pruning pass and fail parity" {
+    const gpa = testing.allocator;
+    const spec18 =
+        \\---- MODULE Wave18Live18Vars ----
+        \\EXTENDS Integers
+        \\VARIABLES v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17
+        \\vars == <<v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17>>
+        \\Init == v0=0 /\ v1=0 /\ v2=0 /\ v3=0 /\ v4=0 /\ v5=0 /\ v6=0 /\ v7=0 /\ v8=0
+        \\     /\ v9=0 /\ v10=0 /\ v11=0 /\ v12=0 /\ v13=0 /\ v14=0 /\ v15=0 /\ v16=0 /\ v17=0
+        \\Inc == v0 < 3 /\ v0' = v0 + 1
+        \\    /\ UNCHANGED <<v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17>>
+        \\Done == v0 = 3 /\ UNCHANGED vars
+        \\Next == Inc \/ Done
+        \\Spec == Init /\ [][Next]_vars /\ WF_vars(Inc)
+        \\LiveOk == <>(v0 = 3)
+        \\LiveBad == <>(v0 = 9)
+        \\====
+    ;
+    for ([_]u32{ 1, 4 }) |w| {
+        var ok = check_text(
+            spec18,
+            "SPECIFICATION Spec\nPROPERTY LiveOk\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer ok.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, ok.status);
+        try testing.expectEqual(@as(u64, 4), ok.distinct);
+        var bad = check_text(
+            spec18,
+            "SPECIFICATION Spec\nPROPERTY LiveBad\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer bad.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.property, bad.status);
+    }
+
+    const spec_sf =
+        \\---- MODULE Wave18MultiSF ----
+        \\EXTENDS Integers
+        \\VARIABLES g, d
+        \\vars == <<g, d>>
+        \\K == 1..10
+        \\Init == g = 0 /\ d = FALSE
+        \\Flip == ~d /\ g' = (g + 1) % 2 /\ UNCHANGED d
+        \\Hit(k) == ~d /\ g = 1 /\ k = 1 /\ d' = TRUE /\ UNCHANGED g
+        \\Idle == d /\ UNCHANGED vars
+        \\Next == Flip \/ (\E k \in K : Hit(k)) \/ Idle
+        \\SpecOk == Init /\ [][Next]_vars /\ WF_vars(Flip) /\ \A k \in K : SF_vars(Hit(k))
+        \\SpecBad == Init /\ [][Next]_vars /\ WF_vars(Flip) /\ \A k \in 2..10 : SF_vars(Hit(k))
+        \\Done == <>d
+        \\====
+    ;
+    for ([_]u32{ 1, 4 }) |w| {
+        var ok = check_text(
+            spec_sf,
+            "SPECIFICATION SpecOk\nPROPERTY Done\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer ok.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, ok.status);
+        var bad = check_text(
+            spec_sf,
+            "SPECIFICATION SpecBad\nPROPERTY Done\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer bad.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.property, bad.status);
+        try testing.expect(bad.loop_to != null and bad.loop_to.? >= 0);
+    }
 }
