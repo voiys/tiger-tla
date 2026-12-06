@@ -422,6 +422,32 @@ pub const PackedSchema = struct {
         return null;
     }
 
+    /// Maps a 2-tuple key `(k1, k2)` to domain index `0..nd.len-1` without allocating a tuple.
+    pub fn lookup_key_pair(
+        self: *const PackedSchema,
+        node_idx: u16,
+        pool: *const ValuePool,
+        k1: ValueId,
+        k2: ValueId,
+    ) ?u16 {
+        assert(node_idx < self.nodes.len);
+        assert(k1 != none and k2 != none);
+        const nd = self.nodes[node_idx];
+        if (nd.dom_kind != .perm_keys) return null;
+        const keys = self.dom_keys[nd.key_start..][0..nd.len];
+        for (keys, 0..) |kv, idx| {
+            const ek = pool.get(kv);
+            if (ek.tag != .tuple or ek.n != 2) continue;
+            const ks = pool.kids_slice(kv);
+            if (pool.try_cmp_scalar(ks[0], k1) == .eq and
+                pool.try_cmp_scalar(ks[1], k2) == .eq)
+            {
+                return @intCast(idx);
+            }
+        }
+        return null;
+    }
+
     fn lookup_key_scalar_slow(
         keys: []const ValueId,
         pool: *const ValuePool,
@@ -438,6 +464,18 @@ pub const PackedSchema = struct {
                 .int_v, .bool_v => if (ev.i == ek.i) return @intCast(idx),
                 .str_v => if (ev.a == ek.a) return @intCast(idx),
                 .model_v => if (ev.a == ek.a and ev.b == ek.b) return @intCast(idx),
+                .tuple => if (ev.n == ek.n) {
+                    const ks1 = pool.kids_slice(kv)[0..ev.n];
+                    const ks2 = pool.kids_slice(key_vid)[0..ek.n];
+                    var same = true;
+                    for (ks1, ks2) |a, b| {
+                        if (pool.try_cmp_scalar(a, b) != .eq) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (same) return @intCast(idx);
+                },
                 else => {},
             }
         }

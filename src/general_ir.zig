@@ -107,6 +107,7 @@ pub const Op = enum(u8) {
     case_fail,
     in_set,
     not_in_set,
+    in_domain,
     subseteq,
     set_enum_subseteq,
     set_cup,
@@ -817,11 +818,11 @@ pub const PackedCode = struct {
                 },
                 .consumed = 2,
             },
-            .choice_iter_init => .{
+            .choice_iter_init => if ((nx.flags & domain_loop_flag) != 0) null else .{
                 .inst = .{ .op = .choice_iter_bitset, .flags = nx.flags, .a = nx.a, .b = vi },
                 .consumed = cons,
             },
-            .quant_init => .{
+            .quant_init => if ((nx.flags & domain_loop_flag) != 0) null else .{
                 .inst = .{
                     .op = .quant_init_bitset,
                     .flags = nx.flags,
@@ -831,7 +832,7 @@ pub const PackedCode = struct {
                 },
                 .consumed = cons,
             },
-            .iter_push => .{
+            .iter_push => if ((nx.flags & domain_loop_flag) != 0) null else .{
                 .inst = .{
                     .op = .iter_push_bitset,
                     .flags = nx.flags,
@@ -1009,7 +1010,10 @@ pub const PackedCode = struct {
         if (body[i].op != .load_cur_var or body[i].a >= schema.n_vars) return false;
         if (schema.bitset_univ_of_var(body[i].a) == null) return false;
         if (body[i + 1].op != .check_set or body[i + 2].op != .build_begin or
-            body[i + 3].op != .iter_push) return false;
+            body[i + 3].op != .iter_push or (body[i + 3].flags & domain_loop_flag) != 0)
+        {
+            return false;
+        }
         const vi = body[i].a;
         const nx = body[i + 3];
         for (0..4) |d| old_to_new[i + d] = new_rel;
@@ -1592,6 +1596,145 @@ pub const PackedCode = struct {
         return i + m.consumed;
     }
 
+    fn try_emit_folded_dom_build(
+        schema: *const packed_row.PackedSchema,
+        pool: *ValuePool,
+        body: []const Inst,
+        spans: []const NodeId,
+        is_target: []const bool,
+        i: usize,
+        new_rel: u16,
+        old_to_new: *[4097]u16,
+        out: *BuildOut,
+    ) error{OutOfMemory}!usize {
+        assert(i < body.len and is_target.len == body.len + 1);
+        assert(out.code.items.len == out.spans.items.len);
+        const cur = body[i];
+        if (i + 2 < body.len and !is_target[i + 2] and
+            body[i + 1].op == .build_begin and body[i + 2].op == .iter_push and
+            (body[i + 2].flags & domain_loop_flag) != 0)
+        {
+            const m = (try try_fold_schema_dom(schema, pool, cur, out)) orelse return 0;
+            var ip = body[i + 2];
+            ip.flags &= ~domain_loop_flag;
+            old_to_new[i] = new_rel;
+            old_to_new[i + 1] = new_rel + 1;
+            old_to_new[i + 2] = new_rel + 2;
+            try out.code.appendSlice(out.gpa, &.{ m.inst, body[i + 1], ip });
+            try out.spans.appendSlice(out.gpa, &.{ spans[i], spans[i + 1], spans[i + 2] });
+            return 3;
+        }
+        if (i + 5 < body.len and !is_target[i + 2] and !is_target[i + 3] and
+            !is_target[i + 4] and !is_target[i + 5] and
+            body[i + 1].op == .check_set and body[i + 1].flags == 1 and
+            body[i + 2].op == .store_local and body[i + 3].op == .build_begin and
+            body[i + 4].op == .load_local and body[i + 4].a == body[i + 2].a and
+            body[i + 5].op == .iter_push and (body[i + 5].flags & domain_loop_flag) != 0 and
+            (i + 6 == body.len or body[i + 6].op != .load_local or
+                body[i + 6].a != body[i + 2].a))
+        {
+            const m = (try try_fold_schema_dom(schema, pool, cur, out)) orelse return 0;
+            var ip = body[i + 5];
+            ip.flags &= ~domain_loop_flag;
+            old_to_new[i] = new_rel;
+            old_to_new[i + 1] = new_rel;
+            old_to_new[i + 2] = new_rel;
+            old_to_new[i + 3] = new_rel + 1;
+            old_to_new[i + 4] = new_rel + 1;
+            old_to_new[i + 5] = new_rel + 2;
+            try out.code.appendSlice(out.gpa, &.{ m.inst, body[i + 3], ip });
+            try out.spans.appendSlice(out.gpa, &.{ spans[i], spans[i + 3], spans[i + 5] });
+            return 6;
+        }
+        return 0;
+    }
+
+    fn try_emit_folded_dom_pair(
+        schema: *const packed_row.PackedSchema,
+        pool: *ValuePool,
+        body: []const Inst,
+        spans: []const NodeId,
+        is_target: []const bool,
+        i: usize,
+        new_rel: u16,
+        old_to_new: *[4097]u16,
+        out: *BuildOut,
+    ) error{OutOfMemory}!usize {
+        assert(i < body.len and is_target.len == body.len + 1);
+        assert(out.code.items.len == out.spans.items.len);
+        const cur = body[i];
+        if ((cur.op != .load_cur_var and !(cur.op == .load_cur_var_idx1 and cur.flags == 0)) or
+            cur.a >= schema.n_vars or i + 1 >= body.len or is_target[i + 1]) return 0;
+        const bstep = try try_emit_folded_dom_build(
+            schema,
+            pool,
+            body,
+            spans,
+            is_target,
+            i,
+            new_rel,
+            old_to_new,
+            out,
+        );
+        if (bstep > 0) return bstep;
+        var next = body[i + 1];
+        switch (next.op) {
+            .in_domain => next = .{
+                .op = if (next.flags == 0) .in_set else .not_in_set,
+                .a = 2,
+            },
+            .quant_init, .choose_init, .iter_push, .choice_iter_init => {
+                if ((next.flags & domain_loop_flag) == 0) return 0;
+                next.flags &= ~domain_loop_flag;
+            },
+            else => return 0,
+        }
+        const m = (try try_fold_schema_dom(schema, pool, cur, out)) orelse return 0;
+        old_to_new[i] = new_rel;
+        old_to_new[i + 1] = new_rel + 1;
+        try out.code.appendSlice(out.gpa, &.{ m.inst, next });
+        try out.spans.appendSlice(out.gpa, &.{ spans[i], spans[i + 1] });
+        return 2;
+    }
+
+    fn try_emit_multi_fold(
+        schema: *const packed_row.PackedSchema,
+        pool: *ValuePool,
+        body: []const Inst,
+        spans: []const NodeId,
+        tgt: []const bool,
+        i: usize,
+        new_rel: u16,
+        old_to_new: *[4097]u16,
+        out: *BuildOut,
+    ) error{OutOfMemory}!usize {
+        assert(i < body.len and tgt.len == body.len + 1);
+        assert(out.code.items.len == out.spans.items.len);
+        if (try try_emit_bitset_build(
+            out.gpa,
+            schema,
+            body,
+            spans,
+            tgt,
+            i,
+            new_rel,
+            old_to_new,
+            &out.code,
+            &out.spans,
+        )) return 4;
+        return try_emit_folded_dom_pair(
+            schema,
+            pool,
+            body,
+            spans,
+            tgt,
+            i,
+            new_rel,
+            old_to_new,
+            out,
+        );
+    }
+
     fn specialize_body(
         model: *const CompiledModel,
         schema: *const packed_row.PackedSchema,
@@ -1618,31 +1761,24 @@ pub const PackedCode = struct {
         var i: usize = 0;
         while (i < body.len) {
             const new_rel: u16 = @intCast(out.code.items.len - out_base);
-            if (try try_emit_bitset_build(
-                out.gpa,
+            const ms = try try_emit_multi_fold(
                 schema,
+                pool,
                 body,
                 spans,
                 tgt,
                 i,
                 new_rel,
                 &old_to_new,
-                &out.code,
-                &out.spans,
-            )) {
-                i += 4;
+                out,
+            );
+            if (ms > 0) {
+                i += ms;
                 continue;
             }
-            const fold = (try try_fold_packed_type_or_dom(
-                model,
-                schema,
-                pool,
-                body,
-                tgt,
-                i,
-                out,
-            )) orelse try_fold_load_or_except(model, schema, pool, body, tgt, i, cur_ev);
-            if (fold) |m| {
+            if ((try try_fold_packed_type_or_dom(model, schema, pool, body, tgt, i, out)) orelse
+                try_fold_load_or_except(model, schema, pool, body, tgt, i, cur_ev)) |m|
+            {
                 i = try emit_fold_match(m, i, new_rel, spans, &old_to_new, out);
                 continue;
             }
@@ -2758,14 +2894,14 @@ const MaskAnalyzer = struct {
         assert(self.depth <= max_inline_depth);
         const cell = self.env.cells.items[cell_idx];
         if (cell.kind == .val) return;
-        if (primed) {
-            self.mark_opaque();
-            return;
-        }
         if (cell.kind == .thunk and self.depth < max_inline_depth) {
             self.depth += 1;
             self.push(.{ .kind = .pop_depth });
-            self.push(.{ .kind = .expr, .node = cell.a, .env = cell.b, .primed = false });
+            self.push(.{ .kind = .expr, .node = cell.a, .env = cell.b, .primed = primed });
+            return;
+        }
+        if (primed) {
+            self.mark_opaque();
             return;
         }
         if ((cell.kind == .let_val or cell.kind == .op_let) and self.depth < max_inline_depth) {
@@ -3042,6 +3178,7 @@ const FlatBound = struct {
     set_slot: u16,
     val_slot: u16,
     arity: u8,
+    is_domain: bool = false,
     names: ast.RangeSlice,
     name_idx: u16,
 };
@@ -6128,6 +6265,20 @@ const Compiler = struct {
         }
     }
 
+    fn push_bound_set_expr(self: *Compiler, set_node: NodeId, t: Task) error{OutOfMemory}!void {
+        assert(set_node != invalid);
+        assert(t.env < self.env.cells.items.len);
+        const dom_arg = self.unwrap_domain_arg(set_node);
+        try self.push_task(.{
+            .kind = .expr,
+            .node = dom_arg orelse set_node,
+            .env = t.env,
+            .primed = t.primed,
+            .lazy = dom_arg != null,
+            .bind_limit = t.bind_limit,
+        });
+    }
+
     fn compile_action_quant(
         self: *Compiler,
         ti: usize,
@@ -6162,27 +6313,27 @@ const Compiler = struct {
             tk.aux3 = prep.set_slots_base;
             tk.aux4 = @intFromBool(ps_base != null);
             tk.step = 1;
-            try self.push_task(.{
-                .kind = .expr,
-                .node = ps_base orelse bounds[0].set_node,
-                .env = t.env,
-                .bind_limit = t.bind_limit,
-            });
+            if (ps_base) |ps| {
+                try self.push_task(.{
+                    .kind = .expr,
+                    .node = ps,
+                    .env = t.env,
+                    .bind_limit = t.bind_limit,
+                });
+            } else {
+                try self.push_bound_set_expr(bounds[0].set_node, t);
+            }
             return;
         }
         if (t.aux4 != 0) return self.finish_action_powerset(ti, bounds, body);
         const direct = bounds.len == 1 and t.aux2 == 1;
         if (!direct) {
-            _ = try self.emit(.{ .op = .check_set }, t.node);
+            const is_dom = self.unwrap_domain_arg(bounds[t.step - 1].set_node) != null;
+            _ = try self.emit(.{ .op = .check_set, .flags = @intFromBool(is_dom) }, t.node);
             _ = try self.emit(.{ .op = .store_local, .a = @intCast(t.aux3 + t.step - 1) }, t.node);
             if (t.step < bounds.len) {
                 self.tasks.items[ti].step = t.step + 1;
-                try self.push_task(.{
-                    .kind = .expr,
-                    .node = bounds[t.step].set_node,
-                    .env = t.env,
-                    .bind_limit = t.bind_limit,
-                });
+                try self.push_bound_set_expr(bounds[t.step].set_node, t);
                 return;
             }
         }
@@ -6211,9 +6362,10 @@ const Compiler = struct {
         const fbs = self.flat_bounds.items[fbase..][0..fcount];
         for (fbs) |fb| {
             if (!direct) _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, span);
+            const dflag: u8 = if (fb.is_domain) domain_loop_flag else 0;
             _ = try self.emit(.{
                 .op = .choice_iter_init,
-                .flags = fb.arity,
+                .flags = fb.arity | dflag,
                 .a = fb.val_slot,
             }, span);
         }
@@ -6570,6 +6722,24 @@ const Compiler = struct {
         set_slots_base: u16,
     };
 
+    fn unwrap_domain_arg(self: *const Compiler, root: NodeId) ?NodeId {
+        assert(root != invalid and self.env.frozen);
+        var cur = root;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            switch (self.env.node(cur)) {
+                .label => |lb| cur = lb.body,
+                .op => |o| {
+                    if (o.kind != .domain) return null;
+                    const args = self.env.node_ids(o.args);
+                    return if (args.len == 1) args[0] else null;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
     fn prepare_flat_bounds(
         self: *Compiler,
         bounds: []const ast.Bound,
@@ -6588,6 +6758,7 @@ const Compiler = struct {
                 return null;
             }
             const sslot: u16 = set_base + @as(u16, @intCast(bi));
+            const is_dom = self.unwrap_domain_arg(b.set_node) != null;
             if (b.is_tuple) {
                 if (b.names.len > 16) {
                     self.aborted = true;
@@ -6598,6 +6769,7 @@ const Compiler = struct {
                     .set_slot = sslot,
                     .val_slot = vslot,
                     .arity = @intCast(b.names.len),
+                    .is_domain = is_dom,
                     .names = b.names,
                     .name_idx = 0,
                 });
@@ -6609,6 +6781,7 @@ const Compiler = struct {
                         .set_slot = sslot,
                         .val_slot = vslot,
                         .arity = 0,
+                        .is_domain = is_dom,
                         .names = b.names,
                         .name_idx = k,
                     });
@@ -8190,7 +8363,7 @@ const Compiler = struct {
             .load_cur_var_field,
             .load_cur_var_idx1_field,
             .load_cur_var_idx2_field,
-            => if (inst.flags == 0) inst.a else null,
+            => if ((inst.flags & 1) == 0) inst.a else null,
             else => null,
         };
     }
@@ -8204,7 +8377,7 @@ const Compiler = struct {
             .load_cur_var_field,
             .load_cur_var_idx1_field,
             .load_cur_var_idx2_field,
-            => inst.flags != 0,
+            => (inst.flags & 1) != 0,
             .load_nxt_var,
             .load_cur_slot,
             .bit_test_slot,
@@ -9865,6 +10038,28 @@ const Compiler = struct {
                 self.aborted = true;
                 return;
             }
+            if ((vm_op == .in_set or vm_op == .not_in_set) and args.len == 2) {
+                if (self.unwrap_domain_arg(args[1])) |dom_arg| {
+                    self.tasks.items[ti].step = 2;
+                    try self.push_task(.{
+                        .kind = .expr,
+                        .node = dom_arg,
+                        .env = t.env,
+                        .primed = t.primed,
+                        .lazy = true,
+                        .bind_limit = t.bind_limit,
+                    });
+                    try self.push_task(.{
+                        .kind = .expr,
+                        .node = args[0],
+                        .env = t.env,
+                        .primed = t.primed,
+                        .lazy = false,
+                        .bind_limit = t.bind_limit,
+                    });
+                    return;
+                }
+            }
             self.tasks.items[ti].step = 1;
             var k = args.len;
             while (k > 0) {
@@ -9885,52 +10080,136 @@ const Compiler = struct {
             return;
         }
         _ = self.tasks.pop();
-        _ = try self.emit(.{ .op = vm_op, .a = @intCast(args.len) }, t.node);
+        if (t.step == 2) {
+            _ = try self.emit(.{
+                .op = .in_domain,
+                .flags = @intFromBool(vm_op == .not_in_set),
+            }, t.node);
+        } else {
+            _ = try self.emit(.{ .op = vm_op, .a = @intCast(args.len) }, t.node);
+        }
         assert(self.code.items.len == self.spans.items.len);
     }
 
-    fn short_circuit_arg_cost(env: *const ModelEnv, root: NodeId) u8 {
+    const CostItem = struct { node: NodeId, env: u32, depth: u8 };
+
+    fn push_cost_ref(
+        env: *ModelEnv,
+        name: StrId,
+        alias: StrId,
+        argc: usize,
+        cur: CostItem,
+        stack: *[24]CostItem,
+        sp: *usize,
+        cost: *u8,
+    ) void {
+        assert(name != invalid and cur.env < env.cells.items.len);
+        assert(sp.* <= stack.len);
+        if (cur.depth >= 2 or sp.* >= stack.len) return;
+        const err_len = env.pool.err_msg.items.len;
+        defer env.pool.restore_err_len(err_len);
+        const res = env.resolve_ref(name, alias, cur.env, &.{}) catch return;
+        if (res.kind == .local) {
+            const cell = env.cells.items[res.cell];
+            if (cell.kind == .thunk and cell.a != invalid and cell.b < env.cells.items.len) {
+                stack[sp.*] = .{ .node = cell.a, .env = cell.b, .depth = cur.depth + 1 };
+                sp.* += 1;
+            }
+            return;
+        }
+        if (res.kind == .sym and res.sym.kind == .def) {
+            const d = env.def_of(res.sym.id);
+            const next_env = if (res.env < env.cells.items.len) res.env else cur.env;
+            if (d.body != invalid and !d.is_recursive and env.def_params(res.sym.id).len == argc) {
+                if (argc == 0) cost.* = @min(cost.* +| 1, 15);
+                stack[sp.*] = .{ .node = d.body, .env = next_env, .depth = cur.depth + 1 };
+                sp.* += 1;
+            }
+        }
+    }
+
+    fn push_cost_node(
+        stack: *[24]CostItem,
+        sp: *usize,
+        node: NodeId,
+        env_id: u32,
+        depth: u8,
+    ) void {
+        assert(sp.* <= stack.len);
+        assert(depth <= 4);
+        if (node != invalid and sp.* < stack.len) {
+            stack[sp.*] = .{ .node = node, .env = env_id, .depth = depth };
+            sp.* += 1;
+        }
+    }
+
+    fn step_cost_node(
+        env: *ModelEnv,
+        cur: CostItem,
+        stack: *[24]CostItem,
+        sp: *usize,
+        cost: *u8,
+    ) void {
+        assert(cur.node != invalid and cur.env < env.cells.items.len);
+        assert(sp.* <= stack.len);
+        switch (env.node(cur.node)) {
+            .label => |l| push_cost_node(stack, sp, l.body, cur.env, cur.depth),
+            .ident => |id| push_cost_ref(env, id.name, id.module_alias, 0, cur, stack, sp, cost),
+            .quant, .set_filter, .set_map, .choose, .fcn_def => cost.* = @min(cost.* +| 3, 15),
+            .case_expr => cost.* = @min(cost.* +| 2, 15),
+            .record, .except => cost.* = @min(cost.* +| 1, 15),
+            .let_in => |l| {
+                cost.* = @min(cost.* +| 1, 15);
+                push_cost_node(stack, sp, l.body, cur.env, cur.depth);
+                for (AstStore.get_slice(DefId, &env.store.def_ids, l.defs)) |did| {
+                    push_cost_node(stack, sp, env.def_of(did).body, cur.env, cur.depth);
+                }
+            },
+            .apply => |a| {
+                const txt = env.name_text(a.op_name);
+                const add: u8 = if (std.mem.eql(u8, txt, "Sum") or
+                    std.mem.eql(u8, txt, "FoldFunctionOnSet") or
+                    std.mem.eql(u8, txt, "FoldFunction") or
+                    std.mem.eql(u8, txt, "FoldSet")) 3 else 1;
+                cost.* = @min(cost.* +| add, 15);
+                const a_ids = env.node_ids(a.args);
+                for (a_ids) |c| push_cost_node(stack, sp, c, cur.env, cur.depth);
+                push_cost_ref(env, a.op_name, a.module_alias, a_ids.len, cur, stack, sp, cost);
+            },
+            .op => |o| for (env.node_ids(o.args)) |c| push_cost_node(
+                stack,
+                sp,
+                c,
+                cur.env,
+                cur.depth,
+            ),
+            .if_expr => |i| {
+                cost.* = @min(cost.* +| 1, 15);
+                for ([_]NodeId{ i.cond, i.then_br, i.else_br }) |c| push_cost_node(
+                    stack,
+                    sp,
+                    c,
+                    cur.env,
+                    cur.depth,
+                );
+            },
+            else => {},
+        }
+    }
+
+    fn short_circuit_arg_cost(env: *ModelEnv, root: NodeId, root_env: u32) u8 {
         assert(root != invalid and env.frozen);
-        var stack: [24]NodeId = undefined;
+        assert(root_env < env.cells.items.len);
+        var stack: [24]CostItem = undefined;
         var sp: usize = 1;
-        stack[0] = root;
+        stack[0] = .{ .node = root, .env = root_env, .depth = 0 };
         var cost: u8 = 0;
         var steps: u32 = 0;
-        while (sp > 0 and steps < 32) : (steps += 1) {
+        while (sp > 0 and steps < 48) : (steps += 1) {
             sp -= 1;
-            const nid = stack[sp];
-            if (nid == invalid) continue;
-            switch (env.node(nid)) {
-                .label => |l| if (sp < stack.len) {
-                    stack[sp] = l.body;
-                    sp += 1;
-                },
-                .quant, .set_filter, .set_map, .choose => cost = @min(cost +| 2, 15),
-                .apply => |a| {
-                    const txt = env.name_text(a.op_name);
-                    const add: u8 = if (std.mem.eql(u8, txt, "Sum") or
-                        std.mem.eql(u8, txt, "FoldFunctionOnSet") or
-                        std.mem.eql(u8, txt, "FoldFunction") or
-                        std.mem.eql(u8, txt, "FoldSet")) 2 else 1;
-                    cost = @min(cost +| add, 15);
-                    for (env.node_ids(a.args)) |c| if (sp < stack.len) {
-                        stack[sp] = c;
-                        sp += 1;
-                    };
-                },
-                .op => |o| for (env.node_ids(o.args)) |c| if (sp < stack.len) {
-                    stack[sp] = c;
-                    sp += 1;
-                },
-                .if_expr => |i| {
-                    cost = @min(cost +| 1, 15);
-                    for ([_]NodeId{ i.cond, i.then_br, i.else_br }) |c| if (sp < stack.len) {
-                        stack[sp] = c;
-                        sp += 1;
-                    };
-                },
-                else => {},
-            }
+            const cur = stack[sp];
+            if (cur.node == invalid) continue;
+            step_cost_node(env, cur, &stack, &sp, &cost);
         }
         return cost;
     }
@@ -10001,7 +10280,7 @@ const Compiler = struct {
                 bnames[0..nb],
             );
             if (!mi.closed or !mi.pure_total) return false;
-            costs[i] = short_circuit_arg_cost(self.env, a);
+            costs[i] = short_circuit_arg_cost(self.env, a, t.env);
             out[i] = a;
             if (i > 0 and costs[i] < costs[i - 1]) needs_sort = true;
         }
@@ -10544,6 +10823,36 @@ const Compiler = struct {
         return true;
     }
 
+    fn try_compile_direct_pair_apply(
+        self: *Compiler,
+        ti: usize,
+        fcn: NodeId,
+        args: []const NodeId,
+    ) error{OutOfMemory}!bool {
+        assert(ti < self.tasks.items.len);
+        assert(args.len == 2);
+        const t = self.tasks.items[ti];
+        const vr = self.as_var_ref(fcn, t.env, t.bind_limit, t.primed) orelse return false;
+        self.tasks.items[ti].step = 3;
+        self.tasks.items[ti].aux1 = vr.vi;
+        self.tasks.items[ti].aux2 = 2 | @as(u32, @intFromBool(vr.is_nxt));
+        try self.push_task(.{
+            .kind = .expr,
+            .node = args[1],
+            .env = t.env,
+            .primed = t.primed,
+            .bind_limit = t.bind_limit,
+        });
+        try self.push_task(.{
+            .kind = .expr,
+            .node = args[0],
+            .env = t.env,
+            .primed = t.primed,
+            .bind_limit = t.bind_limit,
+        });
+        return true;
+    }
+
     fn compile_fcn_apply(
         self: *Compiler,
         ti: usize,
@@ -10566,9 +10875,9 @@ const Compiler = struct {
                     self.tasks.items[ti].bind_limit = proj.bl;
                     return;
                 }
-            }
-            if (args.len == 1) {
                 if (try self.try_compile_direct_apply(ti, fcn, args[0])) return;
+            } else if (args.len == 2) {
+                if (try self.try_compile_direct_pair_apply(ti, fcn, args)) return;
             }
             if (try self.try_compile_beta_fcn_apply(ti, fcn, args_r)) return;
             self.tasks.items[ti].step = 1;
@@ -12020,11 +12329,13 @@ const Compiler = struct {
             self.tasks.items[ti].aux2 = prep.fcount;
             self.tasks.items[ti].aux3 = prep.set_slots_base;
             self.tasks.items[ti].step = 1;
+            const dom0 = self.unwrap_domain_arg(bounds[0].set_node);
             try self.push_task(.{
                 .kind = .expr,
-                .node = bounds[0].set_node,
+                .node = dom0 orelse bounds[0].set_node,
                 .env = t.env,
                 .primed = t.primed,
+                .lazy = dom0 != null,
                 .bind_limit = t.bind_limit,
             });
             return;
@@ -12032,16 +12343,19 @@ const Compiler = struct {
         if (t.step <= bounds.len) {
             const direct = bounds.len == 1 and t.aux2 == 1;
             if (!direct) {
-                _ = try self.emit(.{ .op = .check_set }, t.node);
+                const is_dom = self.unwrap_domain_arg(bounds[t.step - 1].set_node) != null;
+                _ = try self.emit(.{ .op = .check_set, .flags = @intFromBool(is_dom) }, t.node);
                 const sslot: u16 = @intCast(t.aux3 + t.step - 1);
                 _ = try self.emit(.{ .op = .store_local, .a = sslot }, t.node);
                 if (t.step < bounds.len) {
                     self.tasks.items[ti].step = t.step + 1;
+                    const dom_k = self.unwrap_domain_arg(bounds[t.step].set_node);
                     try self.push_task(.{
                         .kind = .expr,
-                        .node = bounds[t.step].set_node,
+                        .node = dom_k orelse bounds[t.step].set_node,
                         .env = t.env,
                         .primed = t.primed,
+                        .lazy = dom_k != null,
                         .bind_limit = t.bind_limit,
                     });
                     return;
@@ -12368,9 +12682,10 @@ const Compiler = struct {
         const fbs = self.flat_bounds.items[t.aux1..][0..t.aux2];
         for (fbs) |fb| {
             if (!direct) _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, t.node);
+            const dflag: u8 = if (fb.is_domain) domain_loop_flag else 0;
             const init_pc = try self.emit(.{
                 .op = .quant_init,
-                .flags = (fb.arity << 1) | @intFromBool(is_forall),
+                .flags = (fb.arity << 1) | @intFromBool(is_forall) | dflag,
                 .a = fb.val_slot,
             }, t.node);
             try self.patches.append(self.gpa, init_pc);
@@ -12411,18 +12726,24 @@ const Compiler = struct {
             self.tasks.items[ti].slot = saved;
             self.tasks.items[ti].aux1 = vslot;
             self.tasks.items[ti].step = 1;
+            const dom_arg = self.unwrap_domain_arg(b.set_node);
             try self.push_task(.{
                 .kind = .expr,
-                .node = b.set_node,
+                .node = dom_arg orelse b.set_node,
                 .env = t.env,
                 .primed = t.primed,
+                .lazy = dom_arg != null,
                 .bind_limit = t.bind_limit,
             });
             return;
         }
         const vslot: u16 = @intCast(t.aux1);
         if (t.step == 1) {
-            _ = try self.emit(.{ .op = .choose_init, .flags = arity, .a = vslot }, t.node);
+            const dflag: u8 = if (self.unwrap_domain_arg(b.set_node) != null)
+                domain_loop_flag
+            else
+                0;
+            _ = try self.emit(.{ .op = .choose_init, .flags = arity | dflag, .a = vslot }, t.node);
             self.tasks.items[ti].aux2 = self.rel_pc();
             const br = (try self.bind_single_bound(b, vslot, arity, t.bind_limit)) orelse return;
             self.tasks.items[ti].aux3 = br.base;
@@ -12644,20 +12965,28 @@ const Compiler = struct {
             self.tasks.items[ti].slot = saved;
             self.tasks.items[ti].aux1 = vslot;
             self.tasks.items[ti].step = 1;
+            const dom_arg = self.unwrap_domain_arg(b.set_node);
             try self.push_task(.{
                 .kind = .expr,
-                .node = b.set_node,
+                .node = dom_arg orelse b.set_node,
                 .env = t.env,
                 .primed = t.primed,
+                .lazy = dom_arg != null,
                 .bind_limit = t.bind_limit,
             });
             return;
         }
         const vslot: u16 = @intCast(t.aux1);
         if (t.step == 1) {
-            _ = try self.emit(.{ .op = .check_set }, t.node);
+            const is_dom = self.unwrap_domain_arg(b.set_node) != null;
+            if (!is_dom) _ = try self.emit(.{ .op = .check_set }, t.node);
             _ = try self.emit(.{ .op = .build_begin, .flags = 0 }, t.node);
-            const ipc = try self.emit(.{ .op = .iter_push, .flags = arity, .a = vslot }, t.node);
+            const dflag: u8 = if (is_dom) domain_loop_flag else 0;
+            const ipc = try self.emit(.{
+                .op = .iter_push,
+                .flags = arity | dflag,
+                .a = vslot,
+            }, t.node);
             self.tasks.items[ti].aux2 = ipc;
             self.tasks.items[ti].aux4 = self.rel_pc();
             const br = (try self.bind_single_bound(b, vslot, arity, t.bind_limit)) orelse return;
@@ -12699,28 +13028,33 @@ const Compiler = struct {
             self.tasks.items[ti].aux2 = prep.fcount;
             self.tasks.items[ti].aux3 = prep.set_slots_base;
             self.tasks.items[ti].step = 1;
+            const dom0 = self.unwrap_domain_arg(bounds[0].set_node);
             try self.push_task(.{
                 .kind = .expr,
-                .node = bounds[0].set_node,
+                .node = dom0 orelse bounds[0].set_node,
                 .env = t.env,
                 .primed = t.primed,
+                .lazy = dom0 != null,
                 .bind_limit = t.bind_limit,
             });
             return;
         }
         if (t.step <= bounds.len) {
-            _ = try self.emit(.{ .op = .check_set }, t.node);
+            const is_dom = self.unwrap_domain_arg(bounds[t.step - 1].set_node) != null;
+            _ = try self.emit(.{ .op = .check_set, .flags = @intFromBool(is_dom) }, t.node);
             _ = try self.emit(.{
                 .op = .store_local,
                 .a = @intCast(t.aux3 + t.step - 1),
             }, t.node);
             if (t.step < bounds.len) {
                 self.tasks.items[ti].step = t.step + 1;
+                const dom_k = self.unwrap_domain_arg(bounds[t.step].set_node);
                 try self.push_task(.{
                     .kind = .expr,
-                    .node = bounds[t.step].set_node,
+                    .node = dom_k orelse bounds[t.step].set_node,
                     .env = t.env,
                     .primed = t.primed,
+                    .lazy = dom_k != null,
                     .bind_limit = t.bind_limit,
                 });
                 return;
@@ -12760,9 +13094,10 @@ const Compiler = struct {
         const fbs = self.flat_bounds.items[t.aux1..][0..t.aux2];
         for (fbs) |fb| {
             _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, t.node);
+            const dflag: u8 = if (fb.is_domain) domain_loop_flag else 0;
             const ipc = try self.emit(.{
                 .op = .iter_push,
-                .flags = fb.arity,
+                .flags = fb.arity | dflag,
                 .a = fb.val_slot,
             }, t.node);
             try self.patches.append(self.gpa, ipc);
@@ -12988,6 +13323,7 @@ const Compiler = struct {
             },
             .op => |o| switch (o.kind) {
                 .cup, .cap, .set_diff, .big_union, .powerset, .seq_cat, .fcn_combine => true,
+                .set_enum => o.args.len >= 2,
                 else => false,
             },
             else => false,
@@ -13178,12 +13514,16 @@ pub const EvalBoolResult = union(enum) { ok: bool, fallback, eval_failed };
 pub const EvalValResult = union(enum) { ok: ValueId, fallback, eval_failed };
 pub const ActionResult = enum(u8) { done, fallback, eval_failed };
 
+const domain_loop_flag: u8 = 0x80;
+
 const LoopFrame = struct {
     is_intv: bool,
     is_bitset: bool = false,
     is_pair: bool = false,
     is_seq: bool = false,
     is_seq_rev: bool = false,
+    is_fcn_dom: bool = false,
+    is_rec_dom: bool = false,
     is_forall: bool,
     slot: u16,
     arity: u8 = 0,
@@ -13209,6 +13549,8 @@ const CpKind = enum(u8) {
     iter_intv,
     iter_bitset,
     iter_powerset,
+    iter_fcn_dom,
+    iter_rec_dom,
     assign_set,
     assign_intv,
 };
@@ -13378,6 +13720,8 @@ pub const VmExec = struct {
     rec_memo_gpa: ?std.mem.Allocator = null,
     nested_vm: ?*VmExec = null,
     nested_vm_gpa: ?std.mem.Allocator = null,
+    call0_vals: [64]ValueId = undefined,
+    call0_primed_vals: [64]ValueId = undefined,
     ps_elem_bits: [max_vm_cps][16]u16 = undefined,
     err_node: NodeId = invalid,
 
@@ -13783,7 +14127,7 @@ pub const VmExec = struct {
     }
 
     fn run(self: *VmExec, rc: RunCtx, entry: u32) error{OutOfMemory}!RunOutcome {
-        @setEvalBranchQuota(4000);
+        @setEvalBranchQuota(20000);
         assert(entry < rc.code.len);
         assert(rc.code.len == rc.spans.len);
         assert(rc.pool.empty_set != none);
@@ -13797,43 +14141,46 @@ pub const VmExec = struct {
             }
         }
         var st: VmState = .{ .base = entry, .pc = entry };
-        defer {
-            if (rc.packed_ctx) |pctx| pctx.cur_slots = orig_cur_slots;
-            if (rc.packed_ctx == null) {
-                while (st.n_assigned > 0) {
-                    st.n_assigned -= 1;
-                    self.nxt_buf[self.trail[st.n_assigned]] = none;
-                }
-            }
-            self.except_packed = false;
-            self.except_direct = false;
-            self.except_leaf_depth = 0;
-            if (self.build_buf.items.len != 0) value.truncate_list(&self.build_buf, 0);
-            if (self.build_keys.items.len != 0) value.truncate_list(&self.build_keys, 0);
-        }
+        defer self.cleanup_run(rc, orig_cur_slots, st.n_assigned);
         var steps: u64 = 0;
-        while (steps < max_vm_steps) : (steps += 1) {
-            const cur_pc = st.pc;
-            const inst = rc_active.code[cur_pc];
-            st.pc = cur_pc + 1;
-            if (try self.step_inst(&rc, &rc_active, inst, cur_pc, &st)) |out| return out;
+        var cur_pc: usize = st.pc;
+        var inst: Inst = rc_active.code[cur_pc];
+        st.pc = cur_pc + 1;
+        sw: switch (inst.op) {
+            inline else => |op| {
+                if (try self.step_op(op, &rc, &rc_active, inst, cur_pc, &st)) |out| return out;
+                steps += 1;
+                if (steps >= max_vm_steps) return .fallback;
+                cur_pc = st.pc;
+                inst = rc_active.code[cur_pc];
+                st.pc = cur_pc + 1;
+                continue :sw inst.op;
+            },
         }
-        return .fallback;
     }
 
-    inline fn step_inst(
+    inline fn cleanup_run(
         self: *VmExec,
-        rc_orig: *const RunCtx,
-        rc: *RunCtx,
-        inst: Inst,
-        cur_pc: usize,
-        st: *VmState,
-    ) error{OutOfMemory}!?RunOutcome {
-        assert(st.sp <= max_vm_stack);
+        rc: RunCtx,
+        orig_cur_slots: []const packed_row.LeafId,
+        n_assigned_in: u32,
+    ) void {
+        assert(n_assigned_in <= max_mask_vars);
         assert(rc.pool.empty_set != none);
-        return switch (inst.op) {
-            inline else => |op| self.step_op(op, rc_orig, rc, inst, cur_pc, st),
-        };
+        if (rc.packed_ctx) |pctx| {
+            pctx.cur_slots = orig_cur_slots;
+        } else {
+            var n_asg = n_assigned_in;
+            while (n_asg > 0) {
+                n_asg -= 1;
+                self.nxt_buf[self.trail[n_asg]] = none;
+            }
+        }
+        self.except_packed = false;
+        self.except_direct = false;
+        self.except_leaf_depth = 0;
+        if (self.build_buf.items.len != 0) value.truncate_list(&self.build_buf, 0);
+        if (self.build_keys.items.len != 0) value.truncate_list(&self.build_keys, 0);
     }
 
     inline fn step_op(
@@ -13897,6 +14244,24 @@ pub const VmExec = struct {
         return null;
     }
 
+    inline fn try_call0_cache(self: *VmExec, inst: Inst, st: *VmState) bool {
+        assert(st.sp <= max_vm_stack);
+        assert(inst.op == .call_def);
+        if (inst.a >= 64 or st.primed_swap_depth != 0 or st.sp >= max_vm_stack) return false;
+        const bit = @as(u64, 1) << @intCast(inst.a);
+        if (inst.flags == 0 and (st.call0_mask & bit) != 0) {
+            self.stack[st.sp] = self.call0_vals[inst.a];
+            st.sp += 1;
+            return true;
+        }
+        if (inst.flags != 0 and (st.call0_primed_mask & bit) != 0) {
+            self.stack[st.sp] = self.call0_primed_vals[inst.a];
+            st.sp += 1;
+            return true;
+        }
+        return false;
+    }
+
     inline fn step_op_rest(
         self: *VmExec,
         comptime op: Op,
@@ -13909,9 +14274,13 @@ pub const VmExec = struct {
         assert(cur_pc < rc.spans.len);
         assert(st.sp <= max_vm_stack);
         switch (op) {
-            .check_set => if (!rc.pool.is_set(self.stack[st.sp - 1])) {
-                self.err_node = rc.spans[cur_pc];
-                return .eval_failed;
+            .check_set => {
+                const top = self.stack[st.sp - 1];
+                const ok = if (inst.flags == 0) rc.pool.is_set(top) else rc.pool.is_fcn_like(top);
+                if (!ok) {
+                    self.err_node = rc.spans[cur_pc];
+                    return .eval_failed;
+                }
             },
             .case_fail => {
                 self.err_node = rc.spans[cur_pc];
@@ -13935,7 +14304,10 @@ pub const VmExec = struct {
             .except_var_write,
             .except_var_end,
             => return self.exec_except_var_dispatch(op, rc.*, inst, cur_pc, st),
-            .call_def => return try self.exec_call_def(rc_orig, rc, inst, st),
+            .call_def => {
+                if (self.try_call0_cache(inst, st)) return null;
+                return try self.exec_call_def(rc_orig, rc, inst, st);
+            },
             .eval_enabled => return try self.exec_eval_enabled(rc.*, inst, cur_pc, st),
             .ret_def => try self.exec_ret_def(rc_orig, rc, cur_pc, st),
             .ret_val => return .{ .val = self.stack[st.sp - 1] },
@@ -13970,6 +14342,8 @@ pub const VmExec = struct {
         n_assigned: u32 = 0,
         mat_cur_mask: u64 = 0,
         nxt_packed_mask: u64 = 0,
+        call0_mask: u64 = 0,
+        call0_primed_mask: u64 = 0,
         primed_swap_depth: u8 = 0,
     };
 
@@ -14378,6 +14752,27 @@ pub const VmExec = struct {
         return rc.code[target].op == .ret_def;
     }
 
+    inline fn store_call0(
+        self: *VmExec,
+        rc: *const RunCtx,
+        def_id: u16,
+        primed_swap: bool,
+        res: ValueId,
+        st: *VmState,
+    ) void {
+        assert(def_id < rc.model.rec_defs.len and res != none);
+        const def = rc.model.rec_defs[def_id];
+        if (!def.is_pure or def.arity != 0 or def_id >= 64 or st.primed_swap_depth != 0) return;
+        const bit = @as(u64, 1) << @intCast(def_id);
+        if (!primed_swap) {
+            self.call0_vals[def_id] = res;
+            st.call0_mask |= bit;
+        } else if (rc.acts == null and !rc.enabled_plain) {
+            self.call0_primed_vals[def_id] = res;
+            st.call0_primed_mask |= bit;
+        }
+    }
+
     inline fn apply_primed_swap(
         self: *const VmExec,
         rc: *RunCtx,
@@ -14445,6 +14840,7 @@ pub const VmExec = struct {
                     rc.cur = prev_cur;
                     if (rc.packed_ctx) |pc| pc.cur_slots = prev_cur_slots;
                 }
+                self.store_call0(rc, inst.a, primed_swap, hit, st);
                 st.sp -= arity;
                 self.stack[st.sp] = hit;
                 st.sp += 1;
@@ -14578,6 +14974,7 @@ pub const VmExec = struct {
             rc.cur = fr.prev_cur;
             if (rc.packed_ctx) |pc| pc.cur_slots = fr.prev_cur_slots;
         }
+        self.store_call0(rc, fr.def_id, fr.primed_swap, self.stack[st.sp - 1], st);
         st.pc = fr.ret_pc;
         st.base = fr.prev_base;
         st.local_base = fr.prev_local_base;
@@ -15023,7 +15420,7 @@ pub const VmExec = struct {
                 return .ok;
             },
             .load_cur_var_idx1 => return self.exec_load_var_idx1(rc, inst.a, inst.flags != 0, st),
-            .load_cur_var_idx2 => return self.exec_load_var_idx2(rc, inst.a, inst.flags != 0, st),
+            .load_cur_var_idx2 => return self.exec_load_var_idx2(rc, inst.a, inst.flags, st),
             .load_cur_var_field => {
                 return self.exec_load_var_field(rc, inst.a, inst.b, inst.flags != 0, st);
             },
@@ -15105,7 +15502,7 @@ pub const VmExec = struct {
         return self.apply_one_val(rc.pool, fv, key, &st.sp);
     }
 
-    inline fn exec_load_var_idx2(
+    noinline fn exec_load_var_pair(
         self: *VmExec,
         rc: RunCtx,
         vi: u16,
@@ -15113,6 +15510,78 @@ pub const VmExec = struct {
         st: *VmState,
     ) error{OutOfMemory}!StepStatus {
         assert(st.sp >= 2);
+        assert(rc.pool.empty_set != none);
+        const k2 = self.stack[st.sp - 1];
+        const k1 = self.stack[st.sp - 2];
+        if (rc.packed_ctx) |pctx| {
+            const slots = self.slots_for_var(pctx, vi, is_nxt, st) orelse return .fallback;
+            const schema = pctx.schema;
+            const root = schema.var_roots[vi];
+            const start = schema.var_slot_start[vi];
+            if (schema.nodes[root].kind == .fixed_fcn) {
+                if (schema.lookup_key_pair(root, rc.pool, k1, k2)) |d| {
+                    const step = schema.child_at(root, d);
+                    const off = start + step.rel_slot;
+                    st.sp -= 1;
+                    self.stack[st.sp - 1] = if (schema.nodes[step.child_node].kind == .leaf)
+                        packed_row.WorkerLeafBuf.val_of(pctx.leaves, pctx.wbuf, slots[off])
+                    else
+                        packed_row.materialize_node(
+                            schema,
+                            pctx.leaves,
+                            pctx.wbuf,
+                            rc.pool,
+                            step.child_node,
+                            slots[off..],
+                        ) catch |err| return map_err(err);
+                    return .ok;
+                }
+                const pair = rc.pool.mk_tuple(&.{ k1, k2 }) catch |err| return map_err(err);
+                st.sp -= 1;
+                self.stack[st.sp - 1] = pair;
+                return self.exec_load_var_idx1(rc, vi, is_nxt, st);
+            }
+            if (schema.nodes[root].kind == .leaf) {
+                const leaf_v = packed_row.WorkerLeafBuf.val_of(
+                    pctx.leaves,
+                    pctx.wbuf,
+                    slots[start],
+                );
+                if (rc.pool.fcn_apply_pair_fast(leaf_v, k1, k2)) |r| {
+                    st.sp -= 1;
+                    self.stack[st.sp - 1] = r;
+                    return .ok;
+                }
+                const pair = rc.pool.mk_tuple(&.{ k1, k2 }) catch |err| return map_err(err);
+                st.sp -= 1;
+                return self.apply_one_val(rc.pool, leaf_v, pair, &st.sp);
+            }
+            const pair = rc.pool.mk_tuple(&.{ k1, k2 }) catch |err| return map_err(err);
+            st.sp -= 1;
+            self.stack[st.sp - 1] = pair;
+            return self.exec_load_var_idx1(rc, vi, is_nxt, st);
+        }
+        const fv = self.unpacked_var_val(rc, vi, is_nxt) orelse return .fallback;
+        if (rc.pool.fcn_apply_pair_fast(fv, k1, k2)) |r| {
+            st.sp -= 1;
+            self.stack[st.sp - 1] = r;
+            return .ok;
+        }
+        const pair = rc.pool.mk_tuple(&.{ k1, k2 }) catch |err| return map_err(err);
+        st.sp -= 1;
+        return self.apply_one_val(rc.pool, fv, pair, &st.sp);
+    }
+
+    inline fn exec_load_var_idx2(
+        self: *VmExec,
+        rc: RunCtx,
+        vi: u16,
+        flags: u8,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp >= 2);
+        const is_nxt = (flags & 1) != 0;
+        if ((flags & 2) != 0) return self.exec_load_var_pair(rc, vi, is_nxt, st);
         const k2 = self.stack[st.sp - 1];
         const k1 = self.stack[st.sp - 2];
         if (rc.packed_ctx) |pctx| {
@@ -15417,14 +15886,28 @@ pub const VmExec = struct {
                 if (c.idx >= c.len) st.cp -= 1;
                 break :blk sv;
             },
+            .iter_fcn_dom => blk: {
+                const sv = rc.pool.kid(c.set_c, c.idx);
+                c.idx += 1;
+                if (c.idx >= c.len) st.cp -= 1;
+                break :blk sv;
+            },
+            .iter_rec_dom => blk: {
+                const sv = rc.pool.mk_str(rc.pool.kid(c.set_c, c.idx)) catch |err| {
+                    return self.fail_outcome(try map_err(err), span);
+                };
+                c.idx += 1;
+                if (c.idx >= c.len) st.cp -= 1;
+                break :blk sv;
+            },
             .iter_bitset => backtrack_bitset_step(rc.packed_ctx.?, c, &st.cp),
             .iter_powerset => try self.backtrack_powerset_step(rc, c, &st.cp, span) orelse
                 return .eval_failed,
             .disj => unreachable,
         };
         st.pc = c.alt_pc;
-        if (c.kind == .iter_intv or c.kind == .iter_set or c.kind == .iter_bitset or
-            c.kind == .iter_powerset)
+        if (c.kind == .iter_intv or c.kind == .iter_set or c.kind == .iter_fcn_dom or
+            c.kind == .iter_rec_dom or c.kind == .iter_bitset or c.kind == .iter_powerset)
         {
             const bs = self.bind_loop_val(rc.pool, c.slot_or_var, c.arity, v);
             if (bs != .ok) return self.fail_outcome(bs, span);
@@ -15764,6 +16247,87 @@ pub const VmExec = struct {
         return null;
     }
 
+    noinline fn exec_choice_domain_init(
+        self: *VmExec,
+        rc: RunCtx,
+        slot: u16,
+        arity: u8,
+        obj: ValueId,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(span != invalid and obj != none);
+        const pool = rc.pool;
+        const eo = pool.get(obj);
+        if (eo.tag == .tuple) {
+            if (eo.n == 0) return self.backtrack(rc, span, st);
+            const first = pool.mk_int(1) catch |err| {
+                return self.fail_outcome(try map_err(err), span);
+            };
+            const bs = self.bind_loop_val(pool, slot, arity, first);
+            if (bs != .ok) return self.fail_outcome(bs, span);
+            if (eo.n > 1) {
+                if (st.cp >= max_vm_cps) return .fallback;
+                self.cps[st.cp] = .{
+                    .kind = .iter_intv,
+                    .alt_pc = @intCast(st.pc),
+                    .trail_len = st.n_assigned,
+                    .sp = @intCast(st.sp),
+                    .lp = @intCast(st.lp),
+                    .ep = @intCast(st.ep),
+                    .bp = @intCast(st.bp),
+                    .tp = @intCast(st.tp),
+                    .slot_or_var = slot,
+                    .arity = arity,
+                    .cur_i = 2,
+                    .hi_i = @intCast(eo.n),
+                };
+                st.cp += 1;
+            }
+            return null;
+        }
+        if ((eo.tag == .fcn and eo.deep) or eo.tag == .record) {
+            if (eo.n == 0) return self.backtrack(rc, span, st);
+            const first = if (eo.tag == .fcn)
+                pool.kid(obj, 0)
+            else
+                pool.mk_str(pool.kid(obj, 0)) catch |err| {
+                    return self.fail_outcome(try map_err(err), span);
+                };
+            const bs = self.bind_loop_val(pool, slot, arity, first);
+            if (bs != .ok) return self.fail_outcome(bs, span);
+            if (eo.n > 1) {
+                if (st.cp >= max_vm_cps) return .fallback;
+                self.cps[st.cp] = .{
+                    .kind = if (eo.tag == .fcn) .iter_fcn_dom else .iter_rec_dom,
+                    .alt_pc = @intCast(st.pc),
+                    .trail_len = st.n_assigned,
+                    .sp = @intCast(st.sp),
+                    .lp = @intCast(st.lp),
+                    .ep = @intCast(st.ep),
+                    .bp = @intCast(st.bp),
+                    .tp = @intCast(st.tp),
+                    .slot_or_var = slot,
+                    .arity = arity,
+                    .set_c = obj,
+                    .idx = 1,
+                    .len = eo.n,
+                };
+                st.cp += 1;
+            }
+            return null;
+        }
+        const dom = pool.domain(obj) catch |err| return self.fail_outcome(try map_err(err), span);
+        self.stack[st.sp] = dom;
+        st.sp += 1;
+        return self.exec_choice_iter_init(
+            rc,
+            .{ .op = .choice_iter_init, .flags = arity, .a = slot },
+            span,
+            st,
+        );
+    }
+
     noinline fn exec_choice_iter_init(
         self: *VmExec,
         rc: RunCtx,
@@ -15775,6 +16339,10 @@ pub const VmExec = struct {
         assert(span != invalid);
         st.sp -= 1;
         const s = self.stack[st.sp];
+        const arity: u8 = inst.flags & ~domain_loop_flag;
+        if ((inst.flags & domain_loop_flag) != 0) {
+            return self.exec_choice_domain_init(rc, inst.a, arity, s, span, st);
+        }
         const pool = rc.pool;
         if (!pool.is_set(s)) {
             self.err_node = span;
@@ -15787,7 +16355,7 @@ pub const VmExec = struct {
             const first = pool.mk_int(lo) catch |err| {
                 return self.fail_outcome(try map_err(err), span);
             };
-            const bs = self.bind_loop_val(pool, inst.a, inst.flags, first);
+            const bs = self.bind_loop_val(pool, inst.a, arity, first);
             if (bs != .ok) return self.fail_outcome(bs, span);
             if (lo < hi) {
                 if (st.cp >= max_vm_cps) return .fallback;
@@ -15801,7 +16369,7 @@ pub const VmExec = struct {
                     .bp = @intCast(st.bp),
                     .tp = @intCast(st.tp),
                     .slot_or_var = inst.a,
-                    .arity = inst.flags,
+                    .arity = arity,
                     .cur_i = lo + 1,
                     .hi_i = hi,
                 };
@@ -15813,7 +16381,7 @@ pub const VmExec = struct {
         const c = pool.elems(s) catch |err| return self.fail_outcome(try map_err(err), span);
         const n = pool.elem_count(c);
         if (n == 0) return self.backtrack(rc, span, st);
-        const bs = self.bind_loop_val(pool, inst.a, inst.flags, pool.elem_at(c, 0));
+        const bs = self.bind_loop_val(pool, inst.a, arity, pool.elem_at(c, 0));
         if (bs != .ok) return self.fail_outcome(bs, span);
         if (n > 1) {
             if (st.cp >= max_vm_cps) return .fallback;
@@ -15827,7 +16395,7 @@ pub const VmExec = struct {
                 .bp = @intCast(st.bp),
                 .tp = @intCast(st.tp),
                 .slot_or_var = inst.a,
-                .arity = inst.flags,
+                .arity = arity,
                 .set_c = c,
                 .idx = 1,
                 .len = n,
@@ -16660,6 +17228,66 @@ pub const VmExec = struct {
         };
     }
 
+    const LoopStartStatus = enum(u8) { started, empty, fallback, eval_failed };
+
+    fn start_domain_loop(
+        self: *VmExec,
+        pool: *ValuePool,
+        obj: ValueId,
+        val_slot: u16,
+        arity: u8,
+        is_forall: bool,
+        lp: *usize,
+    ) error{OutOfMemory}!LoopStartStatus {
+        assert(lp.* <= max_vm_loops and obj != none);
+        if (lp.* >= max_vm_loops) return .fallback;
+        const eo = pool.get(obj);
+        if (eo.tag == .tuple) {
+            if (eo.n == 0) return .empty;
+            const first = pool.mk_int(1) catch |err| {
+                return if (try map_err(err) == .eval_failed) .eval_failed else .fallback;
+            };
+            if (self.bind_loop_val(pool, val_slot, arity, first) != .ok) return .eval_failed;
+            self.loops[lp.*] = .{
+                .is_intv = true,
+                .is_forall = is_forall,
+                .slot = val_slot,
+                .arity = arity,
+                .cur_i = 1,
+                .hi_i = @intCast(eo.n),
+            };
+            lp.* += 1;
+            return .started;
+        }
+        if ((eo.tag == .fcn and eo.deep) or eo.tag == .record) {
+            if (eo.n == 0) return .empty;
+            const first = if (eo.tag == .fcn)
+                pool.kid(obj, 0)
+            else
+                pool.mk_str(pool.kid(obj, 0)) catch |err| {
+                    return if (try map_err(err) == .eval_failed) .eval_failed else .fallback;
+                };
+            if (self.bind_loop_val(pool, val_slot, arity, first) != .ok) return .eval_failed;
+            self.loops[lp.*] = .{
+                .is_intv = false,
+                .is_fcn_dom = eo.tag == .fcn,
+                .is_rec_dom = eo.tag == .record,
+                .is_forall = is_forall,
+                .slot = val_slot,
+                .arity = arity,
+                .set_c = obj,
+                .idx = 0,
+                .len = eo.n,
+            };
+            lp.* += 1;
+            return .started;
+        }
+        const dom = pool.domain(obj) catch |err| {
+            return if (try map_err(err) == .eval_failed) .eval_failed else .fallback;
+        };
+        return self.start_loop(pool, dom, val_slot, arity, is_forall, lp);
+    }
+
     fn start_loop(
         self: *VmExec,
         pool: *ValuePool,
@@ -16668,7 +17296,7 @@ pub const VmExec = struct {
         arity: u8,
         is_forall: bool,
         lp: *usize,
-    ) error{OutOfMemory}!enum(u8) { started, empty, fallback, eval_failed } {
+    ) error{OutOfMemory}!LoopStartStatus {
         assert(lp.* <= max_vm_loops);
         assert(s != none);
         if (!pool.is_set(s)) return .eval_failed;
@@ -16808,8 +17436,16 @@ pub const VmExec = struct {
         }
         lf.idx += 1;
         if (lf.idx < lf.len) {
-            const raw = pool.elem_at(lf.set_c, lf.idx);
-            const v = if (lf.is_pair) pool.kid(raw, 1) else raw;
+            const v: ValueId = if (lf.is_fcn_dom)
+                pool.kid(lf.set_c, lf.idx)
+            else if (lf.is_rec_dom)
+                pool.mk_str(pool.kid(lf.set_c, lf.idx)) catch |err| {
+                    return if (try map_err(err) == .eval_failed) .eval_failed else .eval_failed;
+                }
+            else blk: {
+                const raw = pool.elem_at(lf.set_c, lf.idx);
+                break :blk if (lf.is_pair) pool.kid(raw, 1) else raw;
+            };
             if (lf.arity == 0) {
                 self.locals[lf.slot] = v;
                 return .more;
@@ -16914,10 +17550,15 @@ pub const VmExec = struct {
         assert(st.lp <= max_vm_loops);
         st.sp -= 1;
         const s = self.stack[st.sp];
+        const is_dom = (inst.flags & domain_loop_flag) != 0;
         const is_forall = (inst.flags & 1) != 0;
-        const arity: u8 = inst.flags >> 1;
+        const arity: u8 = (inst.flags & ~domain_loop_flag) >> 1;
         const slot = st.local_base + inst.a;
-        return switch (try self.start_loop(pool, s, slot, arity, is_forall, &st.lp)) {
+        const res = if (is_dom)
+            try self.start_domain_loop(pool, s, slot, arity, is_forall, &st.lp)
+        else
+            try self.start_loop(pool, s, slot, arity, is_forall, &st.lp);
+        return switch (res) {
             .started => .ok,
             .empty => blk: {
                 self.stack[st.sp] = pool.mk_bool(is_forall);
@@ -17007,8 +17648,14 @@ pub const VmExec = struct {
         assert(st.lp <= max_vm_loops);
         st.sp -= 1;
         const s = self.stack[st.sp];
+        const is_dom = (inst.flags & domain_loop_flag) != 0;
+        const arity: u8 = inst.flags & ~domain_loop_flag;
         const slot = st.local_base + inst.a;
-        return switch (try self.start_loop(pool, s, slot, inst.flags, false, &st.lp)) {
+        const res = if (is_dom)
+            try self.start_domain_loop(pool, s, slot, arity, false, &st.lp)
+        else
+            try self.start_loop(pool, s, slot, arity, false, &st.lp);
+        return switch (res) {
             .started => .ok,
             .empty, .eval_failed => .eval_failed,
             .fallback => .fallback,
@@ -17057,8 +17704,14 @@ pub const VmExec = struct {
         assert(st.lp <= max_vm_loops);
         st.sp -= 1;
         const s = self.stack[st.sp];
+        const is_dom = (inst.flags & domain_loop_flag) != 0;
+        const arity: u8 = inst.flags & ~domain_loop_flag;
         const slot = st.local_base + inst.a;
-        return switch (try self.start_loop(pool, s, slot, inst.flags, false, &st.lp)) {
+        const res = if (is_dom)
+            try self.start_domain_loop(pool, s, slot, arity, false, &st.lp)
+        else
+            try self.start_loop(pool, s, slot, arity, false, &st.lp);
+        return switch (res) {
             .started => .ok,
             .empty => blk: {
                 st.pc = st.base + inst.b;
@@ -17214,12 +17867,22 @@ pub const VmExec = struct {
                 return self.exec_arith_fast(op, pool, sp);
             },
             .in_set, .not_in_set => return self.exec_membership(op == .in_set, pool, sp),
+            .in_domain => return self.exec_in_domain(inst.flags == 0, pool, sp),
             .fcn_apply => {
                 if (inst.a == 1) {
                     const f = self.stack[sp.* - 2];
                     const arg = self.stack[sp.* - 1];
                     if (pool.fcn_apply_fast(f, arg)) |r| {
                         sp.* -= 1;
+                        self.stack[sp.* - 1] = r;
+                        return .ok;
+                    }
+                } else if (inst.a == 2) {
+                    const f = self.stack[sp.* - 3];
+                    const k1 = self.stack[sp.* - 2];
+                    const k2 = self.stack[sp.* - 1];
+                    if (pool.fcn_apply_pair_fast(f, k1, k2)) |r| {
+                        sp.* -= 2;
                         self.stack[sp.* - 1] = r;
                         return .ok;
                     }
@@ -17291,7 +17954,15 @@ pub const VmExec = struct {
             .build_end,
             => return self.exec_build_op(inst, pool, st),
             .assert_true => return self.exec_assert_true(pool, sp),
-            .check_in_set => return self.exec_check_in_set(pool, sp),
+            .check_in_set => {
+                const s = self.stack[sp.* - 1];
+                const v = self.stack[sp.* - 2];
+                if (try_inline_contains(pool, s, v)) |has| {
+                    sp.* -= 2;
+                    return if (has) .ok else .fallback;
+                }
+                return self.exec_check_in_set(pool, sp);
+            },
             .seq_iter_push => return self.exec_seq_iter_push(inst, pool, st),
             .select_idx_next => return self.exec_select_idx_next(inst, pool, st),
             .sort_begin => return self.exec_sort_begin(inst, pool, st),
@@ -17916,6 +18587,118 @@ pub const VmExec = struct {
         return .ok;
     }
 
+    inline fn exec_in_domain(
+        self: *VmExec,
+        want_in: bool,
+        pool: *ValuePool,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        assert(sp.* >= 2 and pool.empty_set != none);
+        const obj = self.stack[sp.* - 1];
+        const key = self.stack[sp.* - 2];
+        const eo = pool.get(obj);
+        if (eo.tag == .record) {
+            const ek = pool.get(key);
+            if (ek.tag == .str_v) {
+                const hit = pool.record_field_fast(obj, ek.a) != null;
+                sp.* -= 1;
+                self.stack[sp.* - 1] = pool.mk_bool(hit == want_in);
+                return .ok;
+            }
+            if (eo.n == 0 and ek.deep) {
+                sp.* -= 1;
+                self.stack[sp.* - 1] = pool.mk_bool(!want_in);
+                return .ok;
+            }
+        } else if (eo.tag == .tuple) {
+            const ek = pool.get(key);
+            if (ek.tag == .int_v) {
+                const hit = ek.i >= 1 and ek.i <= eo.n;
+                sp.* -= 1;
+                self.stack[sp.* - 1] = pool.mk_bool(hit == want_in);
+                return .ok;
+            }
+        } else if (eo.tag == .fcn and eo.deep) {
+            if (pool.fcn_dom_contains_fast(obj, key)) |hit| {
+                sp.* -= 1;
+                self.stack[sp.* - 1] = pool.mk_bool(hit == want_in);
+                return .ok;
+            }
+        }
+        return self.exec_in_domain_slow(want_in, pool, sp);
+    }
+
+    noinline fn exec_in_domain_slow(
+        self: *VmExec,
+        want_in: bool,
+        pool: *ValuePool,
+        sp: *usize,
+    ) error{OutOfMemory}!StepStatus {
+        assert(sp.* >= 2 and pool.empty_set != none);
+        const obj = self.stack[sp.* - 1];
+        const key = self.stack[sp.* - 2];
+        const eo = pool.get(obj);
+        if (eo.tag == .fcn and eo.deep) {
+            if (eo.n == 0) {
+                if (!pool.get(key).deep) pool.ensure(.deep, key) catch |err| return map_err(err);
+                sp.* -= 1;
+                self.stack[sp.* - 1] = pool.mk_bool(!want_in);
+                return .ok;
+            }
+            const hit = (pool.fcn_find(obj, key) catch |err| return map_err(err)) != null;
+            sp.* -= 1;
+            self.stack[sp.* - 1] = pool.mk_bool(hit == want_in);
+            return .ok;
+        }
+        const dom = pool.domain(obj) catch |err| return map_err(err);
+        self.stack[sp.* - 1] = dom;
+        return self.exec_membership(want_in, pool, sp);
+    }
+
+    inline fn try_inline_contains_scalar(pool: *const ValuePool, s: ValueId, v: ValueId) ?bool {
+        assert(s != none);
+        assert(v != none);
+        const es0 = pool.get(s);
+        if (es0.tag == .interval) {
+            const ev = pool.get(v);
+            if (ev.tag == .int_v) return ev.i >= es0.i and ev.i <= pool.interval_hi(s);
+            return null;
+        }
+        if (es0.tag == .set_enum) {
+            const set_id = if (es0.b == 0) s else blk: {
+                const c = pool.enum_slot(s);
+                break :blk if (c != none) c else s;
+            };
+            const es = pool.get(set_id);
+            if (es.n <= 8) {
+                for (pool.kids_slice(set_id)[0..es.n]) |k| {
+                    if (k == v or pool.try_cmp_scalar(k, v) == .eq) return true;
+                }
+            }
+        }
+        return null;
+    }
+
+    inline fn try_inline_contains(pool: *const ValuePool, s: ValueId, v: ValueId) ?bool {
+        assert(s != none);
+        assert(v != none);
+        if (try_inline_contains_scalar(pool, s, v)) |hit| return hit;
+        const es = pool.get(s);
+        if (es.tag == .rec_set and es.n <= 4) {
+            const ev = pool.get(v);
+            if (ev.tag != .record or ev.n != es.n) return false;
+            const sk = pool.kids_slice(s);
+            const vk = pool.kids_slice(v);
+            if (!std.mem.eql(u32, sk[0..es.n], vk[0..ev.n])) return false;
+            for (sk[es.n .. es.n * 2], vk[ev.n .. ev.n * 2]) |fs, fv| {
+                const ok = try_inline_contains_scalar(pool, fs, fv) orelse return null;
+                if (!ok) return false;
+            }
+            return true;
+        }
+        return null;
+    }
+
     inline fn exec_membership(
         self: *VmExec,
         want_in: bool,
@@ -17926,6 +18709,11 @@ pub const VmExec = struct {
         assert(pool.empty_set != none);
         const s = self.stack[sp.* - 1];
         const x = self.stack[sp.* - 2];
+        if (try_inline_contains(pool, s, x)) |yes| {
+            sp.* -= 1;
+            self.stack[sp.* - 1] = pool.mk_bool(yes == want_in);
+            return .ok;
+        }
         if (pool.tag(s) == .lazy_fcn) return .fallback;
         if (pool.try_fast_contains(s, x) catch |err| return map_err(err)) |yes| {
             sp.* -= 1;
@@ -19110,4 +19898,90 @@ test "wave18: fused primed-var indexing, assign_rhs IF/LET, and lazy cup const f
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
     try check_oracle_model(testing.allocator, tla, cfg, true);
+}
+
+test "wave19: fused in_domain, zero-alloc DOMAIN loops, pair lookup, and call0 cache parity" {
+    const tla =
+        \\---- MODULE Wave19DomainPair ----
+        \\EXTENDS Integers, Sequences
+        \\VARIABLES seq, fcn, rec, grid
+        \\Nodes == {"a", "b"}
+        \\CallSet == [k : 1..2, d : {"Up", "Down"}]
+        \\CheckCall[c \in CallSet] == c.k >= 1
+        \\TotalSeq == IF Len(seq) = 0 THEN 0 ELSE seq[1] + Len(seq)
+        \\Init ==
+        \\  /\ seq = <<1>>
+        \\  /\ fcn = [n \in Nodes |-> 0]
+        \\  /\ rec = [a |-> 1, b |-> 2]
+        \\  /\ grid = [x, y \in Nodes |-> TRUE]
+        \\ActSeq ==
+        \\  /\ Len(seq) < 3
+        \\  /\ \E i \in DOMAIN seq :
+        \\       /\ i \in DOMAIN seq
+        \\       /\ 9 \notin DOMAIN seq
+        \\       /\ seq' = Append(seq, seq[i] + 1)
+        \\       /\ UNCHANGED <<fcn, rec, grid>>
+        \\ActGrid ==
+        \\  /\ \E x \in DOMAIN fcn : \E y \in DOMAIN rec :
+        \\       /\ x \in DOMAIN fcn /\ "z" \notin DOMAIN fcn
+        \\       /\ y \in DOMAIN rec /\ "z" \notin DOMAIN rec
+        \\       /\ grid[x, x] = TRUE
+        \\       /\ grid' = [grid EXCEPT ![x, x] = ~@]
+        \\       /\ fcn' = [k \in DOMAIN fcn |-> IF k = x THEN fcn[k] + 1 ELSE fcn[k]]
+        \\       /\ UNCHANGED <<seq, rec>>
+        \\Next == ActSeq \/ ActGrid
+        \\Inv ==
+        \\  /\ CheckCall[[k |-> 1, d |-> "Up"]]
+        \\  /\ (\A i \in DOMAIN seq : seq[i] >= 1)
+        \\  /\ (\A x \in DOMAIN fcn, y \in DOMAIN rec : fcn[x] >= 0 /\ rec[y] >= 1)
+        \\  /\ (\E k \in DOMAIN rec : rec[k] = 2)
+        \\  /\ (CHOOSE k \in DOMAIN fcn : k = "a") = "a"
+        \\  /\ {i \in DOMAIN seq : seq[i] > 0} = 1..Len(seq)
+        \\  /\ TotalSeq = TotalSeq
+        \\  /\ grid["a", "b"] = TRUE
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    try check_oracle_model(testing.allocator, tla, cfg, true);
+}
+
+test "wave19: in_domain preserves TLC EvalFailed on non-function and incomparable key" {
+    const gpa = testing.allocator;
+    const cases = [_][]const u8{
+        "---- MODULE BadDom1 ----\nVARIABLE x\nInit == x = 1\nNext == x' = x\n" ++
+            "Inv == 1 \\in DOMAIN [a |-> 1]\n====",
+        "---- MODULE BadDom2 ----\nVARIABLE x\nInit == x = 1\nNext == x' = x\n" ++
+            "Inv == 1 \\in DOMAIN x\n====",
+        "---- MODULE BadDom3 ----\nVARIABLE x\nInit == x = 1\nNext == x' = x\n" ++
+            "Inv == \\E k \\in DOMAIN x : TRUE\n====",
+    };
+    for (cases) |tla| {
+        var strings: intern.StringPool = undefined;
+        try intern.StringPool.init_in_place(&strings, gpa);
+        defer strings.deinit(gpa);
+        var store: AstStore = undefined;
+        AstStore.init_in_place(&store);
+        defer store.deinit(gpa);
+        var diag: parser.Diagnostic = .{};
+        const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
+        var cfg: ast.CfgSpec = undefined;
+        try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
+        defer cfg.deinit(gpa);
+        var env: ModelEnv = undefined;
+        try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
+        defer env.deinit();
+        var inits: std.ArrayList(ValueId) = .empty;
+        defer inits.deinit(gpa);
+        try env.eval_init(&inits);
+        var vm: VmExec = .{};
+        defer vm.deinit(gpa);
+        const res = try vm.eval_bool(
+            &env.compiled,
+            env.compiled.invariants[0].entry,
+            &env,
+            inits.items[0..env.var_count()],
+            null,
+        );
+        try testing.expectEqual(EvalBoolResult.eval_failed, res);
+    }
 }

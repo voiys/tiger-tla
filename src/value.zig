@@ -1314,7 +1314,7 @@ pub const ValuePool = struct {
         return &ar.entries.items[s];
     }
 
-    inline fn enum_slot(self: *const ValuePool, id: ValueId) ValueId {
+    pub inline fn enum_slot(self: *const ValuePool, id: ValueId) ValueId {
         const r = self.read_arena(id);
         assert(r.idx < r.ar.enums.items.len);
         const c = r.ar.enums.items[r.idx];
@@ -2627,13 +2627,48 @@ pub const ValuePool = struct {
                 if (kv == arg) return @intCast(k);
             }
         }
-        const ea = self.get(arg);
         var lo: usize = 0;
         var hi: usize = ef.n;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const kv = dom[mid];
             if (kv == arg) return @intCast(mid);
+            const c = self.try_cmp_scalar_tuple(kv, arg) orelse return null;
+            switch (c) {
+                .eq => return @intCast(mid),
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+
+    /// Fast membership test in the domain of a deep `.fcn`. Returns `true`/`false` when
+    /// resolved via scalar order, or `null` when non-scalar / tag-mismatch fallback is needed.
+    pub inline fn fcn_dom_contains_fast(
+        self: *const ValuePool,
+        obj: ValueId,
+        arg: ValueId,
+    ) ?bool {
+        assert(obj != none);
+        assert(arg != none);
+        const ro = self.read_arena(obj);
+        const ef = ro.ar.entries.items[ro.idx];
+        assert(ef.tag == .fcn and ef.deep);
+        if (ef.n == 0) return if (self.get(arg).deep) false else null;
+        const dom = ro.ar.ids.items[ef.a .. ef.a + ef.n];
+        if (ef.n <= 8) {
+            for (dom) |kv| {
+                if (kv == arg) return true;
+            }
+        }
+        const ea = self.get(arg);
+        var lo: usize = 0;
+        var hi: usize = ef.n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const kv = dom[mid];
+            if (kv == arg) return true;
             const ek = self.get(kv);
             const c: std.math.Order = if (ek.tag == ea.tag and
                 (ek.tag == .int_v or ek.tag == .bool_v))
@@ -2644,12 +2679,12 @@ pub const ValuePool = struct {
             else
                 return null;
             switch (c) {
-                .eq => return @intCast(mid),
+                .eq => return true,
                 .lt => lo = mid + 1,
                 .gt => hi = mid,
             }
         }
-        return null;
+        return false;
     }
 
     /// The position of `arg` in the domain of `f`, or null.
@@ -2752,22 +2787,46 @@ pub const ValuePool = struct {
                 if (kv == arg) return kids[ef.n + k];
             }
         }
-        const ea = self.get(arg);
         var lo: usize = 0;
         var hi: usize = ef.n;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const kv = dom[mid];
             if (kv == arg) return kids[ef.n + mid];
+            const c = self.try_cmp_scalar_tuple(kv, arg) orelse return null;
+            switch (c) {
+                .eq => return kids[ef.n + mid],
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+
+    /// Zero-allocation 2-arg function application `f[k1, k2]` for `.fcn` with 2-tuple keys.
+    pub inline fn fcn_apply_pair_fast(
+        self: *const ValuePool,
+        f: ValueId,
+        k1: ValueId,
+        k2: ValueId,
+    ) ?ValueId {
+        assert(f != none);
+        assert(k1 != none and k2 != none);
+        const rf = self.read_arena(f);
+        const ef = rf.ar.entries.items[rf.idx];
+        if (ef.tag != .fcn or ef.n == 0) return null;
+        const kids = rf.ar.ids.items[ef.a .. ef.a + ef.n * 2];
+        const dom = kids[0..ef.n];
+        var lo: usize = 0;
+        var hi: usize = ef.n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const kv = dom[mid];
             const ek = self.get(kv);
-            const c: std.math.Order = if (ek.tag == ea.tag and
-                (ek.tag == .int_v or ek.tag == .bool_v))
-                std.math.order(ek.i, ea.i)
-            else if (ek.tag == ea.tag and
-                (ek.tag == .str_v or (ek.tag == .model_v and ek.b == ea.b)))
-                std.math.order(ek.a, ea.a)
-            else
-                return null;
+            if (ek.tag != .tuple or ek.n != 2) return null;
+            const kk = self.kids_slice(kv);
+            const c1 = self.try_cmp_scalar(kk[0], k1) orelse return null;
+            const c = if (c1 != .eq) c1 else (self.try_cmp_scalar(kk[1], k2) orelse return null);
             switch (c) {
                 .eq => return kids[ef.n + mid],
                 .lt => lo = mid + 1,
@@ -3809,13 +3868,31 @@ pub const ValuePool = struct {
     fn mat_set_enum(self: *ValuePool, x: ValueId) Error!ValueId {
         const e = self.get(x);
         assert(e.tag == .set_enum and e.b != 0);
+        const where = self.where_of(x);
+        if (e.n == 2) {
+            const a = self.kid(x, 0);
+            const b = self.kid(x, 1);
+            if (a == b) return self.mk_set_sorted(where, &.{a});
+            return switch (try self.core_cmp(a, b)) {
+                .eq => self.mk_set_sorted(where, &.{a}),
+                .lt => self.mk_set_sorted(where, &.{ a, b }),
+                .gt => self.mk_set_sorted(where, &.{ b, a }),
+            };
+        }
+        if (e.n <= 32) {
+            var buf: [32]ValueId = undefined;
+            @memcpy(buf[0..e.n], self.kids_slice(x)[0..e.n]);
+            const w = try self.sort_dedup_slice(buf[0..e.n]);
+            assert(w <= e.n);
+            return self.mk_set_sorted(where, buf[0..w]);
+        }
         var list: std.ArrayList(u32) = .empty;
         defer list.deinit(self.gpa);
-        var k: u32 = 0;
-        while (k < e.n) : (k += 1) try list.append(self.gpa, self.kid(x, k));
+        try list.ensureTotalCapacity(self.gpa, e.n);
+        list.appendSliceAssumeCapacity(self.kids_slice(x)[0..e.n]);
         try self.sort_dedup(&list);
         assert(list.items.len <= e.n);
-        return self.mk_set_sorted(self.where_of(x), list.items);
+        return self.mk_set_sorted(where, list.items);
     }
 
     fn mat_interval(self: *ValuePool, x: ValueId) Error!ValueId {
@@ -3843,6 +3920,13 @@ pub const ValuePool = struct {
     fn set_from_mat_out(self: *ValuePool, where: Where) Error!ValueId {
         assert(self.empty_set != none);
         assert(self.mat_out.items.len <= std.math.maxInt(u32));
+        const n = self.mat_out.items.len;
+        if (n <= 32) {
+            var buf: [32]ValueId = undefined;
+            @memcpy(buf[0..n], self.mat_out.items[0..n]);
+            truncate_list(&self.mat_out, 0);
+            return self.mk_set_sorted(where, buf[0..n]);
+        }
         var copy: std.ArrayList(u32) = .empty;
         defer copy.deinit(self.gpa);
         try copy.appendSlice(self.gpa, self.mat_out.items);
@@ -4333,7 +4417,7 @@ pub const ValuePool = struct {
         }
     }
 
-    inline fn try_cmp_scalar(self: *const ValuePool, a: ValueId, b: ValueId) ?std.math.Order {
+    pub inline fn try_cmp_scalar(self: *const ValuePool, a: ValueId, b: ValueId) ?std.math.Order {
         assert(a != none and b != none);
         if (a == b) return .eq;
         const ea = self.get(a);
@@ -4987,9 +5071,15 @@ pub const ValuePool = struct {
                 if (!ev.deep) try self.ensure(.deep, v);
                 return try self.mem_interval(s, v);
             },
-            .set_enum => if (es.b == 0 and es.deep) {
-                if (!self.get(v).deep) try self.ensure(.deep, v);
-                return (try self.bsearch_kids(s, 0, es.n, v)) != null;
+            .set_enum => {
+                const norm = if (es.b == 0) s else self.enum_slot(s);
+                if (norm != none) {
+                    const en = self.get(norm);
+                    if (en.deep) {
+                        if (!self.get(v).deep) try self.ensure(.deep, v);
+                        return (try self.bsearch_kids(norm, 0, en.n, v)) != null;
+                    }
+                }
             },
             .subset => {
                 const ev = self.get(v);
@@ -5409,6 +5499,46 @@ pub const ValuePool = struct {
         return true;
     }
 
+    fn mem_check_slice_set_enum(
+        self: *const ValuePool,
+        set_id: ValueId,
+        es: Entry,
+        vals: []const ValueId,
+    ) ?bool {
+        assert(es.tag == .set_enum);
+        assert(self.empty_set != none);
+        const kids = self.kids_slice(set_id)[0..es.n];
+        if (es.b == 0 and es.deep) {
+            if (es.n == 2 and self.get(kids[0]).tag == .bool_v and
+                self.get(kids[1]).tag == .bool_v)
+            {
+                for (vals) |v| {
+                    if (self.get(v).tag != .bool_v) return null;
+                }
+                return true;
+            }
+            for (vals) |v| {
+                const ok = self.bsearch_enum_fast(kids, v) orelse return null;
+                if (!ok) return false;
+            }
+            return true;
+        }
+        if (es.n <= 8) {
+            for (vals) |v| {
+                var hit = false;
+                for (kids) |k| {
+                    if (k == v or self.try_cmp_scalar(k, v) == .eq) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) return null;
+            }
+            return true;
+        }
+        return null;
+    }
+
     fn mem_check_slice_scalar_leaf(
         self: *const ValuePool,
         s: ValueId,
@@ -5421,6 +5551,9 @@ pub const ValuePool = struct {
             const c = self.enum_slot(s);
             if (c == none) return null;
             break :blk c;
+        } else if (es0.tag == .set_enum and es0.b != 0) blk: {
+            const c = self.enum_slot(s);
+            break :blk if (c != none) c else s;
         } else s;
         const es = self.get(set_id);
         switch (es.tag) {
@@ -5443,34 +5576,15 @@ pub const ValuePool = struct {
                 return true;
             },
             .inf_int, .inf_real => {
-                for (vals) |v| {
-                    if (self.get(v).tag != .int_v) return null;
-                }
+                for (vals) |v| if (self.get(v).tag != .int_v) return null;
                 return true;
             },
             .inf_string => {
-                for (vals) |v| {
-                    if (self.get(v).tag != .str_v) return null;
-                }
+                for (vals) |v| if (self.get(v).tag != .str_v) return null;
                 return true;
             },
             .any_set => return true,
-            .set_enum => if (es.b == 0 and es.deep) {
-                const kids = self.kids_slice(set_id)[0..es.n];
-                if (es.n == 2 and self.get(kids[0]).tag == .bool_v and
-                    self.get(kids[1]).tag == .bool_v)
-                {
-                    for (vals) |v| {
-                        if (self.get(v).tag != .bool_v) return null;
-                    }
-                    return true;
-                }
-                for (vals) |v| {
-                    const ok = self.bsearch_enum_fast(kids, v) orelse return null;
-                    if (!ok) return false;
-                }
-                return true;
-            },
+            .set_enum => return self.mem_check_slice_set_enum(set_id, es, vals),
             else => {},
         }
         return null;

@@ -201,9 +201,11 @@ pub const FpSet128 = struct {
     groups: []FpGroup,
     ids: []u32,
     owner_sids: []std.atomic.Value(u32) = &.{},
-    size: u32,
-    atomic_size: std.atomic.Value(u32) = .init(0),
     group_mask: usize,
+    size: u32,
+    _pad_atomic: [std.atomic.cache_line]u8 = undefined,
+    atomic_size: std.atomic.Value(u32) = .init(0),
+    _pad_atomic_tail: [std.atomic.cache_line]u8 = undefined,
 
     pub const ProbeIter = struct {
         set: *const FpSet128,
@@ -521,7 +523,7 @@ pub const FpSet128 = struct {
         }
     }
 
-    const atomic_batch_sz: u32 = 64;
+    const atomic_batch_sz: u32 = 128;
 
     fn atomic_insert_level(
         self: *FpSet128,
@@ -533,19 +535,21 @@ pub const FpSet128 = struct {
         assert(self.owner_sids.len == self.capacity());
         const limit = self.max_load();
         const guard: usize = max_general_workers * (atomic_batch_sz + 1);
-        if (limit <= guard or @as(usize, self.atomic_size.load(.monotonic)) >= limit - guard) {
-            return switch (self.atomic_lookup(fp, sid)) {
-                .old_level => .old_level,
-                .cur_level => |cl| .{ .cur_level = cl },
-                .miss => .table_full,
-            };
-        }
         const tag = tag_byte(fp);
         var g: usize = @intCast(fp.lo & self.group_mask);
         var step: usize = 0;
         while (true) {
             const grp = &self.groups[g];
-            if (self.atomic_insert_in_group(grp, g, fp, tag, sid, local_ins)) |res| return res;
+            if (self.atomic_insert_in_group(
+                grp,
+                g,
+                fp,
+                tag,
+                sid,
+                limit,
+                guard,
+                local_ins,
+            )) |res| return res;
             step += 1;
             if (step > self.group_mask) return .table_full;
             g = (g + step) & self.group_mask;
@@ -559,6 +563,8 @@ pub const FpSet128 = struct {
         fp: value.Fp128,
         tag: u8,
         sid: u32,
+        limit: usize,
+        guard: usize,
         local_ins: *u32,
     ) ?AtomicInsertResult {
         assert(g <= self.group_mask);
@@ -578,6 +584,9 @@ pub const FpSet128 = struct {
             }
             const empties = match_byte(&ctrl, ctrl_empty);
             if (empties == 0) return null;
+            if (limit <= guard or @as(usize, self.atomic_size.load(.monotonic)) >= limit - guard) {
+                return .table_full;
+            }
             const lane: usize = @intCast(@ctz(empties));
             if (@cmpxchgWeak(
                 u8,
@@ -1082,14 +1091,16 @@ const PackedSymPlan = struct {
     leaf_sym_fps: std.ArrayList(value.Fp128) = .empty,
     synced_leaves: u32 = 0,
     flat_active: bool = false,
-    slot_perm: []u16 = &.{},
+    m_pad: u8 = 0,
+    slot_perm_lo: []u64 = &.{},
+    slot_perm_hi: []u64 = &.{},
     slot_fixed: [packed_row.max_flat_slots]bool = .{false} ** packed_row.max_flat_slots,
     slot_basis: [packed_row.max_flat_slots]value.Fp128 = .{value.Fp128.zero} **
         packed_row.max_flat_slots,
     raw_slot_ui: [packed_row.max_flat_slots]u8 = .{0} ** packed_row.max_flat_slots,
     raw_slot_word: [packed_row.max_flat_slots]u8 = .{0} ** packed_row.max_flat_slots,
-    bit_perm: []u16 = &.{},
-    bit_basis: []value.Fp128 = &.{},
+    bit_perm_lo: []u64 = &.{},
+    bit_perm_hi: []u64 = &.{},
 
     fn deinit(self: *PackedSymPlan, gpa: std.mem.Allocator) void {
         assert(self.m <= max_small_group);
@@ -1101,9 +1112,10 @@ const PackedSymPlan = struct {
         if (self.univ_has_sym.len > 0) gpa.free(self.univ_has_sym);
         if (self.univ_is_sym.len > 0) gpa.free(self.univ_is_sym);
         if (self.univ_fps.len > 0) gpa.free(self.univ_fps);
-        if (self.slot_perm.len > 0) gpa.free(self.slot_perm);
-        if (self.bit_perm.len > 0) gpa.free(self.bit_perm);
-        if (self.bit_basis.len > 0) gpa.free(self.bit_basis);
+        if (self.slot_perm_lo.len > 0) gpa.free(self.slot_perm_lo);
+        if (self.slot_perm_hi.len > 0) gpa.free(self.slot_perm_hi);
+        if (self.bit_perm_lo.len > 0) gpa.free(self.bit_perm_lo);
+        if (self.bit_perm_hi.len > 0) gpa.free(self.bit_perm_hi);
         self.leaf_orbs.deinit(gpa);
         self.leaf_sym_fps.deinit(gpa);
         self.* = .{};
@@ -1401,6 +1413,58 @@ const PackedSymPlan = struct {
         return true;
     }
 
+    fn build_flat_soa(
+        self: *PackedSymPlan,
+        gpa: std.mem.Allocator,
+        schema: *const packed_row.PackedSchema,
+        ts: usize,
+        sperm: []const u16,
+        bperm: []const u16,
+        bbasis: []const value.Fp128,
+    ) error{OutOfMemory}!void {
+        const m: usize = self.m;
+        const m_pad: usize = (m + 3) & ~@as(usize, 3);
+        assert(m >= 2 and m_pad <= max_small_group and sperm.len == ts * m);
+        const slo = try gpa.alloc(u64, ts * m_pad);
+        errdefer gpa.free(slo);
+        const shi = try gpa.alloc(u64, ts * m_pad);
+        errdefer gpa.free(shi);
+        @memset(slo, 0);
+        @memset(shi, 0);
+        for (0..ts) |si| {
+            for (0..m) |p| {
+                const b = self.slot_basis[sperm[si * m + p]];
+                slo[si * m_pad + p] = b.lo;
+                shi[si * m_pad + p] = b.hi;
+            }
+        }
+        const nb = self.univ_is_sym.len;
+        const blo: []u64 = if (nb > 0) try gpa.alloc(u64, nb * m_pad) else &.{};
+        errdefer if (blo.len > 0) gpa.free(blo);
+        const bhi: []u64 = if (nb > 0) try gpa.alloc(u64, nb * m_pad) else &.{};
+        errdefer if (bhi.len > 0) gpa.free(bhi);
+        if (nb > 0) {
+            @memset(blo, 0);
+            @memset(bhi, 0);
+            for (schema.bitset_univs, 0..) |bu, ui| {
+                const uo = self.univ_off[ui];
+                for (0..bu.elems.len) |bi| {
+                    const idx = uo + bi;
+                    for (0..m) |p| {
+                        const term = bbasis[uo + bperm[idx * m + p]];
+                        blo[idx * m_pad + p] = term.lo;
+                        bhi[idx * m_pad + p] = term.hi;
+                    }
+                }
+            }
+        }
+        self.m_pad = @intCast(m_pad);
+        self.slot_perm_lo = slo;
+        self.slot_perm_hi = shi;
+        self.bit_perm_lo = blo;
+        self.bit_perm_hi = bhi;
+    }
+
     fn init_flat_perm(
         self: *PackedSymPlan,
         gpa: std.mem.Allocator,
@@ -1410,35 +1474,28 @@ const PackedSymPlan = struct {
         const ts: usize = schema.total_slots;
         assert(self.active and m >= 2 and ts > 0 and ts <= packed_row.max_flat_slots);
         const sperm = try gpa.alloc(u16, ts * m);
-        errdefer gpa.free(sperm);
+        defer gpa.free(sperm);
         @memset(sperm, 0xFFFF);
         var raw_ui: [packed_row.max_flat_slots]u8 = .{0} ** packed_row.max_flat_slots;
         var raw_word: [packed_row.max_flat_slots]u8 = .{0} ** packed_row.max_flat_slots;
         var vi: u16 = 0;
         while (vi < schema.n_vars) : (vi += 1) {
-            if (!self.walk_flat_var(schema, vi, sperm, &raw_ui, &raw_word)) {
-                gpa.free(sperm);
-                return;
-            }
+            if (!self.walk_flat_var(schema, vi, sperm, &raw_ui, &raw_word)) return;
         }
         var seen: [packed_row.max_flat_slots]u8 = undefined;
         for (0..m) |p| {
             @memset(seen[0..ts], 0);
             for (0..ts) |si| {
                 const d = sperm[si * m + p];
-                if (d >= ts or seen[d] != 0) {
-                    gpa.free(sperm);
-                    return;
-                }
+                if (d >= ts or seen[d] != 0) return;
                 seen[d] = 1;
             }
         }
         var bperm: []u16 = &.{};
+        defer if (bperm.len > 0) gpa.free(bperm);
         var bbasis: []value.Fp128 = &.{};
-        if (!try self.init_flat_bitsets(gpa, schema, &bperm, &bbasis)) {
-            gpa.free(sperm);
-            return;
-        }
+        defer if (bbasis.len > 0) gpa.free(bbasis);
+        if (!try self.init_flat_bitsets(gpa, schema, &bperm, &bbasis)) return;
         for (0..ts) |si| {
             var fixed = true;
             for (0..m) |p| if (sperm[si * m + p] != si) {
@@ -1451,11 +1508,9 @@ const PackedSymPlan = struct {
                 .hi = mix64_b(@as(u64, @intCast(si)) *% 0x517C_C1B7_2722_0A95 ^ 0x534C_4F54_0002),
             };
         }
-        self.slot_perm = sperm;
+        try self.build_flat_soa(gpa, schema, ts, sperm, bperm, bbasis);
         self.raw_slot_ui = raw_ui;
         self.raw_slot_word = raw_word;
-        self.bit_perm = bperm;
-        self.bit_basis = bbasis;
         self.flat_active = true;
     }
 
@@ -1723,6 +1778,7 @@ const DirectSym = struct {
     orbit_parent_sid: u32 = no_parent,
     orbit_parent_level: u64 = 0,
     orbit_parent_acc: [max_small_group]value.Fp128 = .{value.Fp128.zero} ** max_small_group,
+    orbit_parent_flat: FlatAcc = .{},
     orbit_parent_min_fp: value.Fp128 = .zero,
     orbit_parent_slots: [packed_row.max_flat_slots]packed_row.LeafId = undefined,
     orbit_parent_slots_len: u16 = 0,
@@ -4298,6 +4354,29 @@ const DirectSym = struct {
         unreachable;
     }
 
+    const FlatV4 = @Vector(4, u64);
+
+    const FlatAcc = struct {
+        lo: [max_small_group]u64 = .{0} ** max_small_group,
+        hi: [max_small_group]u64 = .{0} ** max_small_group,
+    };
+
+    inline fn mix64_v4(x0: FlatV4) FlatV4 {
+        comptime assert(@bitSizeOf(FlatV4) == 256);
+        var x = x0;
+        x = (x ^ (x >> @as(FlatV4, @splat(30)))) *% @as(FlatV4, @splat(0xBF58_476D_1CE4_E5B9));
+        x = (x ^ (x >> @as(FlatV4, @splat(27)))) *% @as(FlatV4, @splat(0x94D0_49BB_1331_11EB));
+        return x ^ (x >> @as(FlatV4, @splat(31)));
+    }
+
+    inline fn mix64_b_v4(x0: FlatV4) FlatV4 {
+        comptime assert(@bitSizeOf(FlatV4) == 256);
+        var x = x0;
+        x = (x ^ (x >> @as(FlatV4, @splat(32)))) *% @as(FlatV4, @splat(0xD6E8_FEB8_6659_FD93));
+        x = (x ^ (x >> @as(FlatV4, @splat(29)))) *% @as(FlatV4, @splat(0xA076_1D64_78BD_642F));
+        return x ^ (x >> @as(FlatV4, @splat(32)));
+    }
+
     inline fn flat_term(basis: value.Fp128, fp: value.Fp128) value.Fp128 {
         assert(!basis.is_zero());
         return .{
@@ -4306,24 +4385,42 @@ const DirectSym = struct {
         };
     }
 
-    inline fn min_orbit_acc_flat(acc: *const [max_small_group]value.Fp128, m: usize) value.Fp128 {
-        assert(m >= 2 and m <= max_small_group);
-        var best = acc[0];
-        for (1..m) |p| {
-            const c = acc[p];
-            if (c.hi < best.hi or (c.hi == best.hi and c.lo < best.lo)) best = c;
+    inline fn flat_xor_const_all(acc: *FlatAcc, m_pad: usize, dlo: u64, dhi: u64) void {
+        assert(m_pad <= max_small_group and (m_pad & 3) == 0);
+        const vlo: FlatV4 = @splat(dlo);
+        const vhi: FlatV4 = @splat(dhi);
+        var p: usize = 0;
+        while (p < m_pad) : (p += 4) {
+            const alo: FlatV4 = acc.lo[p..][0..4].*;
+            const ahi: FlatV4 = acc.hi[p..][0..4].*;
+            acc.lo[p..][0..4].* = alo ^ vlo;
+            acc.hi[p..][0..4].* = ahi ^ vhi;
         }
-        return mix128(best);
+    }
+
+    inline fn min_orbit_acc_flat(acc: *const FlatAcc, m: usize) value.Fp128 {
+        assert(m >= 2 and m <= max_small_group);
+        var blo = acc.lo[0];
+        var bhi = acc.hi[0];
+        for (1..m) |p| {
+            const chi = acc.hi[p];
+            const clo = acc.lo[p];
+            if (chi < bhi or (chi == bhi and clo < blo)) {
+                blo = clo;
+                bhi = chi;
+            }
+        }
+        return mix128(.{ .lo = blo, .hi = bhi });
     }
 
     inline fn flat_xor_bitset_word(
         plan: *const PackedSymPlan,
         si: usize,
         diff_bits: packed_row.LeafId,
-        acc: *[max_small_group]value.Fp128,
+        acc: *FlatAcc,
     ) void {
-        const m: usize = plan.m;
-        assert(plan.flat_active and m >= 2);
+        const m_pad: usize = plan.m_pad;
+        assert(plan.flat_active and m_pad >= 4 and (m_pad & 3) == 0);
         assert(si < packed_row.max_flat_slots);
         const uo = plan.univ_off[plan.raw_slot_ui[si]];
         const wbase: u32 = @as(u32, plan.raw_slot_word[si]) * 32;
@@ -4331,12 +4428,17 @@ const DirectSym = struct {
         while (w != 0) {
             const bit: u32 = wbase + @ctz(w);
             w &= w - 1;
-            const bperms = plan.bit_perm[@as(usize, uo + bit) * m ..][0..m];
-            const bb = plan.bit_basis.ptr + uo;
-            for (0..m) |p| {
-                const term = bb[bperms[p]];
-                acc[p].lo ^= term.lo;
-                acc[p].hi ^= term.hi;
+            const off = @as(usize, uo + bit) * m_pad;
+            const blo = plan.bit_perm_lo.ptr + off;
+            const bhi = plan.bit_perm_hi.ptr + off;
+            var p: usize = 0;
+            while (p < m_pad) : (p += 4) {
+                const alo: FlatV4 = acc.lo[p..][0..4].*;
+                const ahi: FlatV4 = acc.hi[p..][0..4].*;
+                const tlo: FlatV4 = blo[p..][0..4].*;
+                const thi: FlatV4 = bhi[p..][0..4].*;
+                acc.lo[p..][0..4].* = alo ^ tlo;
+                acc.hi[p..][0..4].* = ahi ^ thi;
             }
         }
     }
@@ -4347,33 +4449,59 @@ const DirectSym = struct {
         lsym: ?*const WorkerLocalSym,
         si: usize,
         lid: packed_row.LeafId,
-        acc: *[max_small_group]value.Fp128,
+        acc: *FlatAcc,
     ) void {
         const m: usize = self.small_m;
-        assert(plan.flat_active and m >= 2);
+        const m_pad: usize = plan.m_pad;
+        assert(plan.flat_active and m >= 2 and m_pad <= max_small_group);
         const orb = packed_leaf_orb(plan, lsym, lid);
-        const perms = plan.slot_perm[si * m ..][0..m];
+        const blo = plan.slot_perm_lo.ptr + si * m_pad;
+        const bhi = plan.slot_perm_hi.ptr + si * m_pad;
         if (orb.src == .const_fp) {
             if (plan.slot_fixed[si]) {
                 const t = flat_term(plan.slot_basis[si], orb.const_fp);
-                for (0..m) |p| {
-                    acc[p].lo ^= t.lo;
-                    acc[p].hi ^= t.hi;
-                }
+                flat_xor_const_all(acc, m_pad, t.lo, t.hi);
                 return;
             }
-            for (0..m) |p| {
-                const t = flat_term(plan.slot_basis[perms[p]], orb.const_fp);
-                acc[p].lo ^= t.lo;
-                acc[p].hi ^= t.hi;
+            const flo: FlatV4 = @splat(orb.const_fp.lo ^ std.math.rotl(u64, orb.const_fp.hi, 17));
+            const fhi: FlatV4 = @splat(orb.const_fp.hi ^ std.math.rotl(u64, orb.const_fp.lo, 29));
+            var p: usize = 0;
+            while (p < m_pad) : (p += 4) {
+                const b_lo: FlatV4 = blo[p..][0..4].*;
+                const b_hi: FlatV4 = bhi[p..][0..4].*;
+                const alo: FlatV4 = acc.lo[p..][0..4].*;
+                const ahi: FlatV4 = acc.hi[p..][0..4].*;
+                acc.lo[p..][0..4].* = alo ^ mix64_v4(b_lo ^ flo);
+                acc.hi[p..][0..4].* = ahi ^ mix64_b_v4(b_hi ^ fhi);
             }
             return;
         }
         const fps = self.packed_orb_slice(plan, lsym, orb);
-        for (0..m) |p| {
-            const t = flat_term(plan.slot_basis[perms[p]], fps[p]);
-            acc[p].lo ^= t.lo;
-            acc[p].hi ^= t.hi;
+        var p: usize = 0;
+        while (p + 4 <= m) : (p += 4) {
+            const flo: FlatV4 = .{
+                fps[p].lo ^ std.math.rotl(u64, fps[p].hi, 17),
+                fps[p + 1].lo ^ std.math.rotl(u64, fps[p + 1].hi, 17),
+                fps[p + 2].lo ^ std.math.rotl(u64, fps[p + 2].hi, 17),
+                fps[p + 3].lo ^ std.math.rotl(u64, fps[p + 3].hi, 17),
+            };
+            const fhi: FlatV4 = .{
+                fps[p].hi ^ std.math.rotl(u64, fps[p].lo, 29),
+                fps[p + 1].hi ^ std.math.rotl(u64, fps[p + 1].lo, 29),
+                fps[p + 2].hi ^ std.math.rotl(u64, fps[p + 2].lo, 29),
+                fps[p + 3].hi ^ std.math.rotl(u64, fps[p + 3].lo, 29),
+            };
+            const b_lo: FlatV4 = blo[p..][0..4].*;
+            const b_hi: FlatV4 = bhi[p..][0..4].*;
+            const alo: FlatV4 = acc.lo[p..][0..4].*;
+            const ahi: FlatV4 = acc.hi[p..][0..4].*;
+            acc.lo[p..][0..4].* = alo ^ mix64_v4(b_lo ^ flo);
+            acc.hi[p..][0..4].* = ahi ^ mix64_b_v4(b_hi ^ fhi);
+        }
+        while (p < m) : (p += 1) {
+            const t = flat_term(.{ .lo = blo[p], .hi = bhi[p] }, fps[p]);
+            acc.lo[p] ^= t.lo;
+            acc.hi[p] ^= t.hi;
         }
     }
 
@@ -4384,32 +4512,37 @@ const DirectSym = struct {
         si: usize,
         old_lid: packed_row.LeafId,
         new_lid: packed_row.LeafId,
-        acc: *[max_small_group]value.Fp128,
+        acc: *FlatAcc,
     ) void {
         const m: usize = self.small_m;
-        assert(plan.flat_active and m >= 2);
+        const m_pad: usize = plan.m_pad;
+        assert(plan.flat_active and m >= 2 and m_pad <= max_small_group);
         const old_o = packed_leaf_orb(plan, lsym, old_lid);
         const new_o = packed_leaf_orb(plan, lsym, new_lid);
-        const perms = plan.slot_perm[si * m ..][0..m];
+        const blo = plan.slot_perm_lo.ptr + si * m_pad;
+        const bhi = plan.slot_perm_hi.ptr + si * m_pad;
         if (old_o.src == .const_fp and new_o.src == .const_fp) {
             if (plan.slot_fixed[si]) {
                 const b = plan.slot_basis[si];
                 const t0 = flat_term(b, old_o.const_fp);
                 const t1 = flat_term(b, new_o.const_fp);
-                const dlo = t0.lo ^ t1.lo;
-                const dhi = t0.hi ^ t1.hi;
-                for (0..m) |p| {
-                    acc[p].lo ^= dlo;
-                    acc[p].hi ^= dhi;
-                }
+                flat_xor_const_all(acc, m_pad, t0.lo ^ t1.lo, t0.hi ^ t1.hi);
                 return;
             }
-            for (0..m) |p| {
-                const b = plan.slot_basis[perms[p]];
-                const t0 = flat_term(b, old_o.const_fp);
-                const t1 = flat_term(b, new_o.const_fp);
-                acc[p].lo ^= t0.lo ^ t1.lo;
-                acc[p].hi ^= t0.hi ^ t1.hi;
+            const o = old_o.const_fp;
+            const n = new_o.const_fp;
+            const olo: FlatV4 = @splat(o.lo ^ std.math.rotl(u64, o.hi, 17));
+            const ohi: FlatV4 = @splat(o.hi ^ std.math.rotl(u64, o.lo, 29));
+            const nlo: FlatV4 = @splat(n.lo ^ std.math.rotl(u64, n.hi, 17));
+            const nhi: FlatV4 = @splat(n.hi ^ std.math.rotl(u64, n.lo, 29));
+            var p: usize = 0;
+            while (p < m_pad) : (p += 4) {
+                const b_lo: FlatV4 = blo[p..][0..4].*;
+                const b_hi: FlatV4 = bhi[p..][0..4].*;
+                const alo: FlatV4 = acc.lo[p..][0..4].*;
+                const ahi: FlatV4 = acc.hi[p..][0..4].*;
+                acc.lo[p..][0..4].* = alo ^ mix64_v4(b_lo ^ olo) ^ mix64_v4(b_lo ^ nlo);
+                acc.hi[p..][0..4].* = ahi ^ mix64_b_v4(b_hi ^ ohi) ^ mix64_b_v4(b_hi ^ nhi);
             }
             return;
         }
@@ -4422,11 +4555,11 @@ const DirectSym = struct {
         else
             null;
         for (0..m) |p| {
-            const b = plan.slot_basis[perms[p]];
+            const b: value.Fp128 = .{ .lo = blo[p], .hi = bhi[p] };
             const t0 = flat_term(b, if (ofps) |fp| fp[p] else old_o.const_fp);
             const t1 = flat_term(b, if (nfps) |fp| fp[p] else new_o.const_fp);
-            acc[p].lo ^= t0.lo ^ t1.lo;
-            acc[p].hi ^= t0.hi ^ t1.hi;
+            acc.lo[p] ^= t0.lo ^ t1.lo;
+            acc.hi[p] ^= t0.hi ^ t1.hi;
         }
     }
 
@@ -4436,12 +4569,13 @@ const DirectSym = struct {
         plan: *const PackedSymPlan,
         lsym: ?*const WorkerLocalSym,
         slots: []const packed_row.LeafId,
-        acc: *[max_small_group]value.Fp128,
+        acc: *FlatAcc,
     ) void {
-        const m: usize = self.small_m;
-        assert(plan.flat_active and m >= 2 and slots.len == schema.total_slots);
+        const m_pad: usize = plan.m_pad;
+        assert(plan.flat_active and m_pad >= 4 and slots.len == schema.total_slots);
         var fixed: value.Fp128 = .{ .lo = direct_fp_salt_lo, .hi = direct_fp_salt_hi };
-        for (0..m) |p| acc[p] = .zero;
+        @memset(acc.lo[0..m_pad], 0);
+        @memset(acc.hi[0..m_pad], 0);
         for (slots, 0..) |lid, si| {
             if (schema.slot_is_raw[si]) {
                 if (lid != 0) flat_xor_bitset_word(plan, si, lid, acc);
@@ -4456,10 +4590,7 @@ const DirectSym = struct {
             }
             self.flat_xor_leaf_one(plan, lsym, si, lid, acc);
         }
-        for (0..m) |p| {
-            acc[p].lo ^= fixed.lo;
-            acc[p].hi ^= fixed.hi;
-        }
+        flat_xor_const_all(acc, m_pad, fixed.lo, fixed.hi);
     }
 
     fn flat_step_parent_acc(
@@ -4469,9 +4600,9 @@ const DirectSym = struct {
         lsym: ?*const WorkerLocalSym,
         s_slots: []const packed_row.LeafId,
     ) void {
-        const m: usize = self.small_m;
+        const m_pad: usize = plan.m_pad;
         const n = s_slots.len;
-        assert(plan.flat_active and m >= 2 and n == schema.total_slots);
+        assert(plan.flat_active and m_pad >= 4 and n == schema.total_slots);
         if (self.orbit_parent_level == self.orbit_level_epoch and
             self.orbit_parent_slots_len == n)
         {
@@ -4487,7 +4618,7 @@ const DirectSym = struct {
                     if (old_lid == new_lid) continue;
                     self.orbit_parent_slots[si] = new_lid;
                     if (schema.slot_is_raw[si]) {
-                        flat_xor_bitset_word(plan, si, old_lid ^ new_lid, &self.orbit_parent_acc);
+                        flat_xor_bitset_word(plan, si, old_lid ^ new_lid, &self.orbit_parent_flat);
                         continue;
                     }
                     if (plan.slot_fixed[si]) {
@@ -4508,19 +4639,21 @@ const DirectSym = struct {
                         si,
                         old_lid,
                         new_lid,
-                        &self.orbit_parent_acc,
+                        &self.orbit_parent_flat,
                     );
                 }
                 if (fixed_delta.lo != 0 or fixed_delta.hi != 0) {
-                    for (0..m) |p| {
-                        self.orbit_parent_acc[p].lo ^= fixed_delta.lo;
-                        self.orbit_parent_acc[p].hi ^= fixed_delta.hi;
-                    }
+                    flat_xor_const_all(
+                        &self.orbit_parent_flat,
+                        m_pad,
+                        fixed_delta.lo,
+                        fixed_delta.hi,
+                    );
                 }
                 return;
             }
         }
-        self.flat_full_acc(schema, plan, lsym, s_slots, &self.orbit_parent_acc);
+        self.flat_full_acc(schema, plan, lsym, s_slots, &self.orbit_parent_flat);
         @memcpy(self.orbit_parent_slots[0..n], s_slots);
         self.orbit_parent_slots_len = @intCast(n);
     }
@@ -4539,7 +4672,7 @@ const DirectSym = struct {
         assert(s_slots.len == schema.total_slots);
         if (plan.flat_active) {
             self.flat_step_parent_acc(schema, plan, lsym, s_slots);
-            self.orbit_parent_min_fp = min_orbit_acc_flat(&self.orbit_parent_acc, m);
+            self.orbit_parent_min_fp = min_orbit_acc_flat(&self.orbit_parent_flat, m);
             self.orbit_parent_sid = sid;
             self.orbit_parent_level = self.orbit_level_epoch;
             return;
@@ -4593,15 +4726,17 @@ const DirectSym = struct {
         t_slots: []const packed_row.LeafId,
     ) PackedOrbitDelta {
         const m: usize = self.small_m;
+        const m_pad: usize = plan.m_pad;
         assert(plan.flat_active and m >= 2 and s_slots.len == schema.total_slots);
         if (self.orbit_parent_sid != sid or self.orbit_parent_level != self.orbit_level_epoch) {
-            self.flat_full_acc(schema, plan, lsym, s_slots, &self.orbit_parent_acc);
-            self.orbit_parent_min_fp = min_orbit_acc_flat(&self.orbit_parent_acc, m);
+            self.flat_step_parent_acc(schema, plan, lsym, s_slots);
+            self.orbit_parent_min_fp = min_orbit_acc_flat(&self.orbit_parent_flat, m);
             self.orbit_parent_sid = sid;
             self.orbit_parent_level = self.orbit_level_epoch;
         }
-        var acc: [max_small_group]value.Fp128 = undefined;
-        @memcpy(acc[0..m], self.orbit_parent_acc[0..m]);
+        var acc: FlatAcc = undefined;
+        @memcpy(acc.lo[0..m_pad], self.orbit_parent_flat.lo[0..m_pad]);
+        @memcpy(acc.hi[0..m_pad], self.orbit_parent_flat.hi[0..m_pad]);
         var changed_mask: u64 = 0;
         const raw = &schema.slot_is_raw;
         const vidx = &schema.slot_var_idx;
@@ -4693,11 +4828,12 @@ const DirectSym = struct {
         const m: usize = self.small_m;
         assert(m >= 2 and m == plan.m);
         assert(slots.len == schema.total_slots);
-        var acc: [max_small_group]value.Fp128 = undefined;
         if (plan.flat_active) {
-            self.flat_full_acc(schema, plan, null, slots, &acc);
-            return min_orbit_acc_flat(&acc, m);
+            var facc: FlatAcc = undefined;
+            self.flat_full_acc(schema, plan, null, slots, &facc);
+            return min_orbit_acc_flat(&facc, m);
         }
+        var acc: [max_small_group]value.Fp128 = undefined;
         for (0..m) |p| acc[p] = .{ .lo = direct_fp_salt_lo, .hi = direct_fp_salt_hi };
         var vi: u16 = 0;
         while (vi < schema.n_vars) : (vi += 1) {
@@ -7497,6 +7633,110 @@ const GeneralWorker = struct {
         return true;
     }
 
+    const PackedBatchItem = struct {
+        key: PackedFpKey,
+        cm: u64,
+    };
+
+    inline fn compute_packed_succ_key(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        sid: u32,
+        s_slots: []const packed_row.LeafId,
+        t_slots: []const packed_row.LeafId,
+        cur_acc: value.Fp128,
+    ) BfsError!PackedBatchItem {
+        assert(s_slots.len == ck.packed_schema.total_slots);
+        assert(t_slots.len == s_slots.len);
+        if (ck.packed_sym.active) {
+            const od = try self.direct_sym.packed_orbit_delta_fp(
+                self.gpa,
+                &ck.packed_schema,
+                &ck.packed_sym,
+                &self.local_sym,
+                sid,
+                s_slots,
+                t_slots,
+            );
+            return .{ .key = .{ .fp = od.fp, .acc = .zero }, .cm = od.changed_mask };
+        }
+        const sf = packed_row.slot_fp_delta(
+            &ck.packed_schema,
+            &ck.packed_leaves,
+            &self.leaf_buf,
+            s_slots,
+            t_slots,
+            cur_acc,
+        );
+        return .{ .key = .{ .fp = mix128(sf.acc), .acc = sf.acc }, .cm = sf.changed_mask };
+    }
+
+    fn process_parent_packed_batch(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        afps: ?*FpSet128,
+        ls: *AtomicLevelSet,
+        sid: u32,
+        cur_slots: []const packed_row.LeafId,
+        cur_acc: value.Fp128,
+        succ_start: u32,
+        old_start: u32,
+    ) value.Error!bool {
+        assert(ck.packed_active);
+        assert(cur_slots.len == ck.packed_schema.total_slots);
+        const stride: usize = ck.packed_schema.total_slots;
+        const total = self.acts.items.len;
+        const batch_cap: usize = 16;
+        var batch: [batch_cap]PackedBatchItem = undefined;
+        const pf_set: *const FpSet128 = afps orelse &ck.fps;
+        var base: usize = 0;
+        while (base < total) : (base += batch_cap) {
+            const count = @min(batch_cap, total - base);
+            for (0..count) |j| {
+                const t_slots = self.packed_rows.items[(base + j) * stride ..][0..stride];
+                const item = try self.compute_packed_succ_key(ck, sid, cur_slots, t_slots, cur_acc);
+                batch[j] = item;
+                if (count > 1) {
+                    const g: usize = @intCast(item.key.fp.lo & pf_set.group_mask);
+                    @prefetch(&pf_set.groups[g], .{ .rw = .read, .locality = 3, .cache = .data });
+                }
+            }
+            for (0..count) |j| {
+                const k = base + j;
+                const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+                const ai: i32 = @intCast(self.acts.items[k]);
+                const ok = if (afps) |a|
+                    try self.process_succ_packed(
+                        ck,
+                        a,
+                        sid,
+                        cur_slots,
+                        t_slots,
+                        batch[j].key,
+                        batch[j].cm,
+                        ai,
+                        @intCast(k),
+                    )
+                else
+                    try self.process_succ_packed_record(
+                        ck,
+                        ls,
+                        sid,
+                        cur_slots,
+                        t_slots,
+                        batch[j].key,
+                        batch[j].cm,
+                        ai,
+                        @intCast(k),
+                        succ_start,
+                        old_start,
+                    );
+                if (!ok) return false;
+            }
+        }
+        return true;
+    }
+
     fn process_parent_packed(
         self: *GeneralWorker,
         ck: *const Checker,
@@ -7514,7 +7754,6 @@ const GeneralWorker = struct {
             self.reset_temp_stage();
             self.env.reset_scratch();
         }
-        const stride: usize = ck.packed_schema.total_slots;
         const cur_slots = ck.read_packed_row(sid, &self.cur_slots_buf);
         value.truncate_list(&self.packed_rows, 0);
         value.truncate_list(&self.acts, 0);
@@ -7527,36 +7766,16 @@ const GeneralWorker = struct {
         const succ_start: u32 = @intCast(self.packed_succs.items.len);
         const old_start: u32 = @intCast(self.packed_old_edges.items.len);
         const cur_acc: value.Fp128 = if (ck.packed_sym.active) .zero else ck.state_acc(sid);
-        var k: usize = 0;
-        while (k < self.acts.items.len) : (k += 1) {
-            const t_slots = self.packed_rows.items[k * stride ..][0..stride];
-            const ai: i32 = @intCast(self.acts.items[k]);
-            const ok = if (afps) |a|
-                try self.process_succ_packed(
-                    ck,
-                    a,
-                    sid,
-                    cur_slots,
-                    t_slots,
-                    cur_acc,
-                    ai,
-                    @intCast(k),
-                )
-            else
-                try self.process_succ_packed_record(
-                    ck,
-                    ls,
-                    sid,
-                    cur_slots,
-                    t_slots,
-                    cur_acc,
-                    ai,
-                    @intCast(k),
-                    succ_start,
-                    old_start,
-                );
-            if (!ok) return false;
-        }
+        if (!try self.process_parent_packed_batch(
+            ck,
+            afps,
+            ls,
+            sid,
+            cur_slots,
+            cur_acc,
+            succ_start,
+            old_start,
+        )) return false;
         try self.parents.append(self.gpa, .{
             .sid = sid,
             .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.env.cdot_extra_generated,
@@ -7618,7 +7837,8 @@ const GeneralWorker = struct {
         sid: u32,
         s_slots: []const packed_row.LeafId,
         t_slots: []const packed_row.LeafId,
-        cur_acc: value.Fp128,
+        key: PackedFpKey,
+        cm: u64,
         ai: i32,
         ordinal: u32,
         succ_start: u32,
@@ -7626,19 +7846,9 @@ const GeneralWorker = struct {
     ) value.Error!bool {
         assert(ck.record and ls.active and !ck.packed_sym.active);
         assert(s_slots.len == ck.packed_schema.total_slots and t_slots.len == s_slots.len);
-        const sf = packed_row.slot_fp_delta(
-            &ck.packed_schema,
-            &ck.packed_leaves,
-            &self.leaf_buf,
-            s_slots,
-            t_slots,
-            cur_acc,
-        );
-        const cm = sf.changed_mask;
         const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm)) orelse
             return false;
         if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, true);
-        const key: PackedFpKey = .{ .fp = mix128(sf.acc), .acc = sf.acc };
         if (ck.fps.get(key.fp)) |old_id| {
             if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, false)) return false;
             if (!self.parent_has_old_edge(old_start, old_id)) {
@@ -7706,38 +7916,13 @@ const GeneralWorker = struct {
         sid: u32,
         s_slots: []const packed_row.LeafId,
         t_slots: []const packed_row.LeafId,
-        cur_acc: value.Fp128,
+        key: PackedFpKey,
+        cm: u64,
         ai: i32,
         ordinal: u32,
     ) value.Error!bool {
         assert(s_slots.len == ck.packed_schema.total_slots);
         assert(t_slots.len == ck.packed_schema.total_slots);
-        var key: PackedFpKey = undefined;
-        var cm: u64 = 0;
-        if (ck.packed_sym.active) {
-            const od = try self.direct_sym.packed_orbit_delta_fp(
-                self.gpa,
-                &ck.packed_schema,
-                &ck.packed_sym,
-                &self.local_sym,
-                sid,
-                s_slots,
-                t_slots,
-            );
-            key = .{ .fp = od.fp, .acc = .zero };
-            cm = od.changed_mask;
-        } else {
-            const sf = packed_row.slot_fp_delta(
-                &ck.packed_schema,
-                &ck.packed_leaves,
-                &self.leaf_buf,
-                s_slots,
-                t_slots,
-                cur_acc,
-            );
-            key = .{ .fp = mix128(sf.acc), .acc = sf.acc };
-            cm = sf.changed_mask;
-        }
         const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm)) orelse
             return false;
         if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, true);
@@ -18217,6 +18402,58 @@ test "wave17: Orbit-Delta DirectSym parity (S2xS3, exact_keys, atomic FP, sym+re
             }
         }
     }
+}
+
+test "wave19: FlatSlotSym SIMD parent delta parity and parallel batch prefetch" {
+    const tla =
+        \\---- MODULE Wave19SymFlat ----
+        \\EXTENDS Integers, TLC
+        \\CONSTANT N
+        \\VARIABLES pc, box, active
+        \\Init ==
+        \\  /\ pc = [n \in N |-> 0]
+        \\  /\ box = [n \in N |-> n]
+        \\  /\ active = {}
+        \\Step(n) ==
+        \\  /\ pc[n] < 2
+        \\  /\ pc' = [pc EXCEPT ![n] = @ + 1]
+        \\  /\ \E m \in N : box' = [box EXCEPT ![n] = m]
+        \\  /\ active' = IF pc[n] = 0 THEN active \cup {n} ELSE active \ {n}
+        \\Next == \E n \in N : Step(n)
+        \\Sym == Permutations(N)
+        \\====
+    ;
+    const cfg = "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, tla, cfg);
+    var r_exact = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+        .exact_keys = true,
+    }, null);
+    defer r_exact.deinit(testing.allocator);
+    var r_1w = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+    }, null);
+    defer r_1w.deinit(testing.allocator);
+    var r_4w = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 4,
+    }, null);
+    defer r_4w.deinit(testing.allocator);
+    var r_rec4 = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 4,
+        .record_graph = true,
+    }, null);
+    defer r_rec4.deinit(testing.allocator);
+    try testing.expect(r_exact.distinct > 50);
+    try testing.expectEqual(r_exact.distinct, r_1w.distinct);
+    try testing.expectEqual(r_exact.distinct, r_4w.distinct);
+    try testing.expectEqual(r_exact.distinct, r_rec4.distinct);
 }
 
 test {
