@@ -1533,6 +1533,45 @@ pub const Verdict = union(enum) {
     violated: Counterexample,
 };
 
+/// Per-worker liveness checker bound to a shared read-only `LiveGraph`.
+pub const GroupRunner = struct {
+    chk: Checker,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        pool: *const TempExprPool,
+        csr: *const types.CsrGraph,
+        live: *const LiveGraph,
+        evaluator: GraphEvaluator,
+    ) Error!GroupRunner {
+        assert(live.state_count == csr.state_count);
+        assert(pool.atoms.items.len < invalid_id);
+        return .{ .chk = try Checker.init(gpa, pool, csr, live, evaluator) };
+    }
+
+    pub fn deinit(self: *GroupRunner) void {
+        assert(self.chk.state_cache.len == self.chk.edge_cache.len);
+        assert(self.chk.live.state_count == self.chk.csr.state_count);
+        self.chk.deinit();
+    }
+
+    pub fn precheck_enabled(self: *GroupRunner) Error!void {
+        assert(self.chk.state_cache.len == self.chk.pool.atoms.items.len);
+        assert(self.chk.live.state_count == self.chk.csr.state_count);
+        return self.chk.precheck_enabled();
+    }
+
+    pub fn check_group(
+        self: *GroupRunner,
+        norm: *const Normalized,
+        group: u32,
+    ) Error!?Counterexample {
+        assert(group < norm.groups.items.len);
+        assert(self.chk.live.state_count == self.chk.csr.state_count);
+        return check_group_inner(&self.chk, norm, group);
+    }
+};
+
 /// Checks the normalised temporal formula against `csr`; the first violating fair cycle wins.
 pub fn check_liveness(
     gpa: std.mem.Allocator,
@@ -1544,12 +1583,14 @@ pub fn check_liveness(
     csr.validate();
     assert(norm.groups.items.len <= norm.pems.items.len);
     if (norm.groups.items.len == 0) return .satisfied;
-    var chk = try Checker.init(gpa, pool, csr, evaluator);
-    defer chk.deinit();
-    try chk.precheck_enabled();
+    var live = try LiveGraph.build(gpa, csr);
+    defer live.deinit(gpa);
+    var runner = try GroupRunner.init(gpa, pool, csr, &live, evaluator);
+    defer runner.deinit();
+    try runner.precheck_enabled();
     var group: u32 = 0;
     while (group < norm.groups.items.len) : (group += 1) {
-        if (try check_group(&chk, norm, group)) |cx| {
+        if (try runner.check_group(norm, group)) |cx| {
             assert(cx.states.len == cx.actions.len);
             assert(cx.states[0] < csr.state_count);
             return .{ .violated = cx };
@@ -1568,7 +1609,7 @@ const Checker = struct {
     pool: *const TempExprPool,
     csr: *const types.CsrGraph,
     evaluator: GraphEvaluator,
-    live: LiveGraph,
+    live: *const LiveGraph,
     state_cache: []std.ArrayList(u8),
     edge_cache: []std.ArrayList(u8),
     eval_stack: std.ArrayList(EvalFrame),
@@ -1577,12 +1618,11 @@ const Checker = struct {
         gpa: std.mem.Allocator,
         pool: *const TempExprPool,
         csr: *const types.CsrGraph,
+        live: *const LiveGraph,
         evaluator: GraphEvaluator,
     ) Error!Checker {
         assert(pool.atoms.items.len < invalid_id);
-        assert(csr.state_count < invalid_id);
-        var live = try LiveGraph.build(gpa, csr);
-        errdefer live.deinit(gpa);
+        assert(live.state_count == csr.state_count);
         const atom_count = pool.atoms.items.len;
         const state_cache = try gpa.alloc(std.ArrayList(u8), atom_count);
         errdefer gpa.free(state_cache);
@@ -1609,7 +1649,6 @@ const Checker = struct {
         self.gpa.free(self.state_cache);
         self.gpa.free(self.edge_cache);
         self.eval_stack.deinit(self.gpa);
-        self.live.deinit(self.gpa);
     }
 
     /// Evaluates every fairness `ENABLED <<A>>_v` atom on every state up front (TLC's order).
@@ -1921,7 +1960,7 @@ fn product_cons(chk: *Checker, prod: *Product, tab: *const Tableau, s: u32, p: u
     return prod.cons[cell] == 2;
 }
 
-fn check_group(chk: *Checker, norm: *const Normalized, group: u32) Error!?Counterexample {
+fn check_group_inner(chk: *Checker, norm: *const Normalized, group: u32) Error!?Counterexample {
     assert(group < norm.groups.items.len);
     const tab = &norm.groups.items[group].tableau;
     assert(tab.form_ids.items.len > 0);
@@ -2434,7 +2473,7 @@ const Search = struct {
     /// Projects the product lasso onto graph states, collapsing repeated (stuttering) states.
     fn project(self: *Search) Error!Counterexample {
         const gpa = self.chk.gpa;
-        const live = &self.chk.live;
+        const live = self.chk.live;
         const n_state = self.prod.n_state.items;
         var states: std.ArrayList(u32) = .empty;
         errdefer states.deinit(gpa);
@@ -3293,7 +3332,9 @@ test "check: action atom in state position fails loudly" {
     defer graph.deinit(gpa);
     const model: TestModel = .{ .state_truth = &.{}, .enabled_truth = &.{}, .angle_act = &.{0} };
     _ = try pool.add_atom(gpa, .action_pred, 0);
-    var chk = try Checker.init(gpa, &pool, &graph, model.evaluator());
+    var live = try LiveGraph.build(gpa, &graph);
+    defer live.deinit(gpa);
+    var chk = try Checker.init(gpa, &pool, &graph, &live, model.evaluator());
     defer chk.deinit();
     const act = try pool.atom(gpa, 0, level_action);
     try testing.expectError(error.ActionInStatePosition, chk.eval_pred(act, 0, null));
@@ -3321,7 +3362,9 @@ test "liveness 2-bit packed state and edge caches pack 4 entries per byte across
         .enabled_truth = &.{},
         .angle_act = &.{1},
     };
-    var chk = try Checker.init(gpa, &pool, &graph, model.evaluator());
+    var live = try LiveGraph.build(gpa, &graph);
+    defer live.deinit(gpa);
+    var chk = try Checker.init(gpa, &pool, &graph, &live, model.evaluator());
     defer chk.deinit();
     for (0..13) |s| {
         const exp = ((model.state_truth[0] >> @intCast(s)) & 1) != 0;

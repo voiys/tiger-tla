@@ -1032,6 +1032,50 @@ const PermCell = struct {
     src: [5]u8 = undefined,
 };
 
+const max_small_group: usize = 24;
+const max_small_elems: usize = 8;
+const orbit_cache_size: usize = 4096;
+const orbit_cache_mask: usize = orbit_cache_size - 1;
+const orbit_sym_tag: u32 = 0x8000_0000;
+
+const OrbitSlot = struct {
+    vid: ValueId = none,
+    epoch: u64 = 0,
+    is_sym: bool = false,
+    const_fp: value.Fp128 = .zero,
+};
+
+const OrbFrame = struct {
+    orig_id: ValueId,
+    norm_id: ValueId,
+    tag: value.Tag,
+    child_count: u32,
+    res_base: u32,
+    fp_base: u32,
+    expanded: bool = false,
+};
+
+const OrbRes = struct {
+    is_sym: bool,
+    const_fp: value.Fp128,
+    fp_off: u32,
+};
+
+inline fn ensure_len_uninit(
+    gpa: std.mem.Allocator,
+    list: anytype,
+    n: usize,
+) BfsError!void {
+    assert(n <= std.math.maxInt(u32));
+    assert(list.items.len <= list.capacity);
+    if (builtin.mode == .Debug) {
+        try list.resize(gpa, n);
+        return;
+    }
+    if (n > list.capacity) try list.ensureTotalCapacity(gpa, n);
+    list.items.len = n;
+}
+
 /// Stabilizer-chain branch-and-bound canonicalizer for direct products of full symmetric groups
 /// `Sym(B_0) x ... x Sym(B_{m-1})` with `|G| >= 2`. Strictly iterative (zero runtime recursion).
 const DirectSym = struct {
@@ -1043,6 +1087,8 @@ const DirectSym = struct {
     elem_block: [max_sym_elems]u8 = .{0} ** max_sym_elems,
     elem_local: [max_sym_elems]u8 = .{0} ** max_sym_elems,
     elem_fps: [max_sym_elems]value.Fp128 = .{value.Fp128.zero} ** max_sym_elems,
+    small_m: u8 = 0,
+    small_elem_fps: [max_small_elems][max_small_group]value.Fp128 = undefined,
     model_lut: std.ArrayList(u8) = .empty,
     cells: [max_sym_elems]SymCell = undefined,
     cell_count: u8 = 0,
@@ -1071,6 +1117,16 @@ const DirectSym = struct {
     order_buf: [max_sym_elems]u8 = .{0} ** max_sym_elems,
     fwd_buf: [max_sym_elems]u8 = .{0} ** max_sym_elems,
     perm_cells_buf: [max_perm_cells]PermCell = undefined,
+    orbit_level_epoch: u64 = 1,
+    orbit_parent_sid: u32 = no_parent,
+    orbit_parent_level: u64 = 0,
+    orbit_parent_acc: [max_small_group]value.Fp128 = .{value.Fp128.zero} ** max_small_group,
+    orbit_parent_vars: std.ArrayList(value.Fp128) = .empty,
+    orbit_slots: []OrbitSlot = &.{},
+    orbit_fps: []value.Fp128 = &.{},
+    orb_stack: std.ArrayList(OrbFrame) = .empty,
+    orb_res: std.ArrayList(OrbRes) = .empty,
+    orb_fp_stk: std.ArrayList(value.Fp128) = .empty,
 
     fn active(self: *const DirectSym) bool {
         assert(self.block_count <= max_sym_blocks);
@@ -1105,6 +1161,8 @@ const DirectSym = struct {
             .elem_block = src.elem_block,
             .elem_local = src.elem_local,
             .elem_fps = src.elem_fps,
+            .small_m = src.small_m,
+            .small_elem_fps = src.small_elem_fps,
         };
         errdefer out.deinit(gpa);
         try out.model_lut.appendSlice(gpa, src.model_lut.items);
@@ -1131,7 +1189,24 @@ const DirectSym = struct {
         self.fp_buf.deinit(gpa);
         self.moving_flags.deinit(gpa);
         self.moving_idx.deinit(gpa);
+        self.orbit_parent_vars.deinit(gpa);
+        if (self.orbit_slots.len > 0) gpa.free(self.orbit_slots);
+        if (self.orbit_fps.len > 0) gpa.free(self.orbit_fps);
+        self.orb_stack.deinit(gpa);
+        self.orb_res.deinit(gpa);
+        self.orb_fp_stk.deinit(gpa);
         self.* = .{};
+    }
+
+    fn begin_level(self: *DirectSym) void {
+        assert(self.block_count <= max_sym_blocks);
+        assert(self.elem_count <= max_sym_elems);
+        self.orbit_parent_sid = no_parent;
+        self.orbit_level_epoch +%= 1;
+        if (self.orbit_level_epoch == 0) {
+            self.orbit_level_epoch = 1;
+            if (self.orbit_slots.len > 0) @memset(self.orbit_slots, .{});
+        }
     }
 
     fn reset(self: *DirectSym) void {
@@ -1139,8 +1214,12 @@ const DirectSym = struct {
         assert(self.elem_count <= max_sym_elems);
         self.block_count = 0;
         self.elem_count = 0;
+        self.small_m = 0;
         self.cell_count = 0;
         self.has_last_win = false;
+        self.orbit_parent_sid = no_parent;
+        self.orbit_level_epoch = 1;
+        if (self.orbit_slots.len > 0) @memset(self.orbit_slots, .{});
         self.model_lut.clearRetainingCapacity();
         self.undo.clearRetainingCapacity();
         self.frames.clearRetainingCapacity();
@@ -1152,13 +1231,43 @@ const DirectSym = struct {
     fn clear_flat_bufs(self: *DirectSym) void {
         assert(self.block_count <= max_sym_blocks);
         assert(self.elem_count <= max_sym_elems);
-        self.flat_nodes.clearRetainingCapacity();
-        self.flat_children.clearRetainingCapacity();
-        self.flat_meta.clearRetainingCapacity();
-        self.flat_roots.clearRetainingCapacity();
-        self.build_stack.clearRetainingCapacity();
-        self.build_out.clearRetainingCapacity();
-        self.build_has_sym.clearRetainingCapacity();
+        value.truncate_list(&self.flat_nodes, 0);
+        value.truncate_list(&self.flat_children, 0);
+        value.truncate_list(&self.flat_meta, 0);
+        value.truncate_list(&self.flat_roots, 0);
+        value.truncate_list(&self.build_stack, 0);
+        value.truncate_list(&self.build_out, 0);
+        value.truncate_list(&self.build_has_sym, 0);
+    }
+
+    fn rebuild_small_group(self: *DirectSym) void {
+        assert(self.block_count <= max_sym_blocks);
+        assert(self.elem_count <= max_sym_elems);
+        var order: u64 = 1;
+        for (0..self.block_count) |b| order = order *| sat_factorial(self.block_len[b]);
+        if (order < 2 or order > max_small_group or self.elem_count > max_small_elems) {
+            self.small_m = 0;
+            return;
+        }
+        self.small_m = @intCast(order);
+        var p: u32 = 0;
+        while (p < order) : (p += 1) {
+            var rem = p;
+            var fwd: [max_sym_elems]u8 = .{0} ** max_sym_elems;
+            for (0..self.block_count) |b| {
+                const off = self.block_off[b];
+                const len = self.block_len[b];
+                const fac: u32 = @intCast(sat_factorial(len));
+                var src: [5]u8 = undefined;
+                for (0..len) |j| src[j] = @intCast(off + j);
+                apply_cell_perm(len, rem % fac, src[0..len], 0, &fwd);
+                rem /= fac;
+            }
+            for (0..self.elem_count) |e| {
+                const target = self.block_off[self.elem_block[e]] + fwd[e];
+                self.small_elem_fps[e][p] = self.elem_fps[target];
+            }
+        }
     }
 
     fn add_block(
@@ -1194,6 +1303,7 @@ const DirectSym = struct {
         }
         self.elem_count += @intCast(strs.len);
         self.block_count += 1;
+        self.rebuild_small_group();
     }
 
     fn find_cell(self: *const DirectSym, block: u8, u: u8) u8 {
@@ -1981,15 +2091,15 @@ const DirectSym = struct {
             break;
         };
         if (!any_sym) {
-            self.flat_nodes.shrinkRetainingCapacity(fr.node_base);
-            self.flat_children.shrinkRetainingCapacity(fr.child_base);
-            self.flat_meta.shrinkRetainingCapacity(fr.meta_base);
+            value.truncate_list(&self.flat_nodes, fr.node_base);
+            value.truncate_list(&self.flat_children, fr.child_base);
+            value.truncate_list(&self.flat_meta, fr.meta_base);
             const nid = try self.emit_flat_node(checker.gpa, .{
                 .kind = .const_val,
                 .fp = try Checker.fingerprint_value(pool, fr.id),
             });
-            self.build_out.shrinkRetainingCapacity(fr.out_base);
-            self.build_has_sym.shrinkRetainingCapacity(fr.out_base);
+            value.truncate_list(&self.build_out, fr.out_base);
+            value.truncate_list(&self.build_has_sym, fr.out_base);
             try self.build_out.append(checker.gpa, nid);
             try self.build_has_sym.append(checker.gpa, false);
             return self.flat_nodes.items.len <= max_flat_nodes;
@@ -2013,8 +2123,8 @@ const DirectSym = struct {
             .child_len = fr.child_count,
             .meta_start = mstart,
         });
-        self.build_out.shrinkRetainingCapacity(fr.out_base);
-        self.build_has_sym.shrinkRetainingCapacity(fr.out_base);
+        value.truncate_list(&self.build_out, fr.out_base);
+        value.truncate_list(&self.build_has_sym, fr.out_base);
         try self.build_out.append(checker.gpa, nid);
         try self.build_has_sym.append(checker.gpa, true);
         return self.flat_nodes.items.len <= max_flat_nodes;
@@ -2037,23 +2147,30 @@ const DirectSym = struct {
                 continue;
             }
             const e0 = pool.get(fr.id);
+            if (e0.tag == .bool_v or e0.tag == .int_v or e0.tag == .str_v or
+                e0.tag == .model_v or e0.tag == .interval)
+            {
+                _ = self.build_stack.pop();
+                _ = try self.flatten_leaf(checker, fr.id, used_mask);
+                if (self.flat_nodes.items.len > max_flat_nodes) return false;
+                continue;
+            }
             if (e0.tag == .undef or e0.tag == .lazy_fcn or e0.tag == .filter_set or !e0.fin) {
                 return false;
             }
-            if (e0.tag == .interval) {
-                const cnt: i64 = @max(0, pool.interval_hi(fr.id) - e0.i + 1);
-                if (@as(u64, @intCast(cnt)) > value.interval_enum_max) return false;
-            }
-            if (value.ValuePool.is_set_tag(e0.tag) and e0.tag != .set_enum and
-                e0.tag != .interval)
-            {
-                if (pool.known_size(fr.id) > @as(i64, @intCast(max_flat_nodes))) return false;
-            }
-            const id = try norm_value(pool, fr.id);
+            const id = if (e0.tag == .tuple or e0.tag == .record or e0.tag == .fcn or
+                (e0.tag == .set_enum and e0.b == 0))
+                fr.id
+            else blk: {
+                if (value.ValuePool.is_set_tag(e0.tag) and e0.tag != .set_enum and
+                    pool.known_size(fr.id) > @as(i64, @intCast(max_flat_nodes)))
+                {
+                    return false;
+                }
+                break :blk try pool.elems(fr.id);
+            };
             const e = pool.get(id);
-            const is_comp = e.tag == .tuple or e.tag == .record or e.tag == .set_enum or
-                e.tag == .fcn;
-            if (!is_comp or e.n == 0) {
+            if (e.n == 0) {
                 _ = self.build_stack.pop();
                 _ = try self.flatten_leaf(checker, id, used_mask);
                 if (self.flat_nodes.items.len > max_flat_nodes) return false;
@@ -2073,9 +2190,9 @@ const DirectSym = struct {
         self.clear_flat_bufs();
         var used_mask: u64 = 0;
         for (r) |root_id| {
-            self.build_stack.clearRetainingCapacity();
-            self.build_out.clearRetainingCapacity();
-            self.build_has_sym.clearRetainingCapacity();
+            value.truncate_list(&self.build_stack, 0);
+            value.truncate_list(&self.build_out, 0);
+            value.truncate_list(&self.build_has_sym, 0);
             if (!(try self.flatten_value(checker, root_id, &used_mask))) return null;
             try self.flat_roots.append(checker.gpa, self.build_out.items[0]);
         }
@@ -2305,8 +2422,8 @@ const DirectSym = struct {
         }
         const n_nodes = self.flat_nodes.items.len;
         assert(n_nodes > 0);
-        try self.node_h.resize(gpa, n_nodes);
-        try self.node_ctx.resize(gpa, n_nodes);
+        try ensure_len_uninit(gpa, &self.node_h, n_nodes);
+        try ensure_len_uninit(gpa, &self.node_ctx, n_nodes);
         var prev_colors: u16 = self.block_count;
         var round: u8 = 0;
         while (round < 6) : (round += 1) {
@@ -2500,8 +2617,8 @@ const DirectSym = struct {
         const chs = self.flat_children.items;
         assert(nodes.len > 0);
         assert(moving_mask != 0);
-        try self.moving_flags.resize(gpa, nodes.len);
-        self.moving_idx.clearRetainingCapacity();
+        try ensure_len_uninit(gpa, &self.moving_flags, nodes.len);
+        value.truncate_list(&self.moving_idx, 0);
         for (nodes, 0..) |nd, i| {
             const mv: u8 = switch (nd.kind) {
                 .const_val => 0,
@@ -2554,7 +2671,506 @@ const DirectSym = struct {
         return mix128(acc);
     }
 
+    fn ensure_orbit_cache(self: *DirectSym, gpa: std.mem.Allocator) BfsError!void {
+        assert(self.small_m >= 2 and self.small_m <= max_small_group);
+        assert(self.elem_count <= max_small_elems);
+        if (self.orbit_slots.len == orbit_cache_size) return;
+        const slots = try gpa.alloc(OrbitSlot, orbit_cache_size);
+        errdefer gpa.free(slots);
+        @memset(slots, .{});
+        const fps = try gpa.alloc(value.Fp128, orbit_cache_size * @as(usize, self.small_m));
+        self.orbit_slots = slots;
+        self.orbit_fps = fps;
+    }
+
+    inline fn orbit_epoch(self: *const DirectSym, pool: *const value.ValuePool, id: ValueId) u64 {
+        assert(id != none);
+        assert(self.orbit_level_epoch > 0);
+        if (!value.ValuePool.is_scratch(id)) return 1;
+        if (pool.curr_entries > 0 and (id & ~value.scratch_bit) < pool.curr_entries) {
+            return 2 +% (self.orbit_level_epoch << 1);
+        }
+        return (@as(u64, 1) << 63) | ((self.orbit_level_epoch << 32) ^ pool.scratch_epoch);
+    }
+
+    inline fn orbit_slot_idx(id: ValueId) usize {
+        assert(id != none);
+        return @as(usize, @truncate((id *% 0x9E37_79B1) >> 20)) & orbit_cache_mask;
+    }
+
+    inline fn orb_res_fp(self: *const DirectSym, r: OrbRes, p: usize) value.Fp128 {
+        assert(p < self.small_m);
+        if (!r.is_sym) return r.const_fp;
+        if ((r.fp_off & orbit_sym_tag) != 0) {
+            return self.small_elem_fps[r.fp_off & ~orbit_sym_tag][p];
+        }
+        return self.orb_fp_stk.items[r.fp_off + p];
+    }
+
+    fn orb_try_fast(
+        self: *DirectSym,
+        gpa: std.mem.Allocator,
+        pool: *value.ValuePool,
+        id: ValueId,
+    ) value.Error!?OrbRes {
+        assert(id != none and self.small_m >= 2);
+        const e = pool.get(id);
+        switch (e.tag) {
+            .bool_v, .int_v, .str_v, .interval => {
+                return .{
+                    .is_sym = false,
+                    .const_fp = try Checker.fingerprint_value(pool, id),
+                    .fp_off = 0,
+                };
+            },
+            .model_v => {
+                if (self.lookup_sym(e.a)) |idx| {
+                    assert(idx < max_small_elems);
+                    return .{ .is_sym = true, .const_fp = .zero, .fp_off = orbit_sym_tag | idx };
+                }
+                return .{
+                    .is_sym = false,
+                    .const_fp = try Checker.fingerprint_value(pool, id),
+                    .fp_off = 0,
+                };
+            },
+            else => {},
+        }
+        const sidx = orbit_slot_idx(id);
+        const slot = self.orbit_slots[sidx];
+        if (slot.vid == id and slot.epoch == self.orbit_epoch(pool, id)) {
+            if (!slot.is_sym) {
+                return .{ .is_sym = false, .const_fp = slot.const_fp, .fp_off = 0 };
+            }
+            const m: usize = self.small_m;
+            const off: u32 = @intCast(self.orb_fp_stk.items.len);
+            try self.orb_fp_stk.appendSlice(gpa, self.orbit_fps[sidx * m ..][0..m]);
+            return .{ .is_sym = true, .const_fp = .zero, .fp_off = off };
+        }
+        return null;
+    }
+
+    fn orb_store_cache(
+        self: *DirectSym,
+        pool: *const value.ValuePool,
+        id: ValueId,
+        is_sym: bool,
+        const_fp: value.Fp128,
+        sym_fps: []const value.Fp128,
+    ) void {
+        assert(id != none and self.orbit_slots.len == orbit_cache_size);
+        const m: usize = self.small_m;
+        const sidx = orbit_slot_idx(id);
+        self.orbit_slots[sidx] = .{
+            .vid = id,
+            .epoch = self.orbit_epoch(pool, id),
+            .is_sym = is_sym,
+            .const_fp = const_fp,
+        };
+        if (is_sym) {
+            assert(sym_fps.len == m);
+            @memcpy(self.orbit_fps[sidx * m ..][0..m], sym_fps);
+        }
+    }
+
+    fn orb_compute_ordered(
+        self: *const DirectSym,
+        pool: *const value.ValuePool,
+        fr: OrbFrame,
+        kids: []const OrbRes,
+        out: *[max_small_group]value.Fp128,
+    ) void {
+        const m: usize = self.small_m;
+        assert(m >= 2 and m <= max_small_group);
+        assert(fr.tag == .tuple or fr.tag == .record);
+        if (fr.tag == .tuple) {
+            const init_lo = mix64(0x5455_504C_4500_0000 ^ @as(u64, kids.len));
+            const init_hi = mix64_b(0x5455_504C_4511_1111 ^ (@as(u64, kids.len) << 7));
+            for (0..m) |p| {
+                var lo = init_lo;
+                var hi = init_hi;
+                for (kids, 0..) |kr, k| {
+                    const cf = self.orb_res_fp(kr, p);
+                    lo = mix64(lo ^ cf.lo ^ (@as(u64, k) *% 0x9E37_79B9_7F4A_7C15));
+                    hi = mix64_b(hi ^ cf.hi ^ (@as(u64, k) *% 0x517C_C1B7_2722_0A95));
+                }
+                out[p] = .{ .lo = lo | 1, .hi = hi | 1 };
+            }
+            return;
+        }
+        const fnames = pool.kids_slice(fr.norm_id)[0..kids.len];
+        const init_lo = mix64(0x5245_434F_5244_0000 ^ @as(u64, kids.len));
+        const init_hi = mix64_b(0x5245_434F_5244_1111 ^ (@as(u64, kids.len) << 7));
+        for (0..m) |p| {
+            var lo = init_lo;
+            var hi = init_hi;
+            for (kids, fnames) |kr, fd| {
+                const cf = self.orb_res_fp(kr, p);
+                lo = mix64(lo ^ cf.lo ^ (@as(u64, fd) *% 0x9E37_79B9_7F4A_7C15));
+                hi = mix64_b(hi ^ cf.hi ^ (@as(u64, fd) *% 0xBF58_476D_1CE4_E5B9));
+            }
+            out[p] = .{ .lo = lo | 1, .hi = hi | 1 };
+        }
+    }
+
+    fn orb_compute_set(
+        self: *const DirectSym,
+        kids: []const OrbRes,
+        out: *[max_small_group]value.Fp128,
+    ) void {
+        const m: usize = self.small_m;
+        assert(m >= 2 and m <= max_small_group);
+        assert(kids.len > 0);
+        var sums: [max_small_group]u128 = .{0} ** max_small_group;
+        var x_lo: [max_small_group]u64 = .{0} ** max_small_group;
+        var x_hi: [max_small_group]u64 = .{0} ** max_small_group;
+        for (kids) |kr| {
+            if (!kr.is_sym) {
+                const mlo = mix64(kr.const_fp.lo ^ 0x5345_5431);
+                const mhi = mix64_b(kr.const_fp.hi ^ 0x5345_5432);
+                const add128 = (@as(u128, mhi) << 64) | mlo;
+                for (0..m) |p| {
+                    sums[p] +%= add128;
+                    x_lo[p] ^= mlo;
+                    x_hi[p] ^= mhi;
+                }
+            } else {
+                for (0..m) |p| {
+                    const cf = self.orb_res_fp(kr, p);
+                    const mlo = mix64(cf.lo ^ 0x5345_5431);
+                    const mhi = mix64_b(cf.hi ^ 0x5345_5432);
+                    sums[p] +%= (@as(u128, mhi) << 64) | mlo;
+                    x_lo[p] ^= mlo;
+                    x_hi[p] ^= mhi;
+                }
+            }
+        }
+        for (0..m) |p| {
+            const slo: u64 = @truncate(sums[p]);
+            const shi: u64 = @truncate(sums[p] >> 64);
+            const fin = mix128(.{
+                .lo = mix64(slo ^ @as(u64, kids.len)) ^ std.math.rotl(u64, x_lo[p], 19),
+                .hi = mix64_b(shi ^ (@as(u64, kids.len) << 11)) ^
+                    std.math.rotl(u64, x_hi[p], 31),
+            });
+            out[p] = .{ .lo = fin.lo | 1, .hi = fin.hi | 1 };
+        }
+    }
+
+    fn orb_compute_fcn(
+        self: *const DirectSym,
+        kids: []const OrbRes,
+        out: *[max_small_group]value.Fp128,
+    ) void {
+        const m: usize = self.small_m;
+        assert(m >= 2 and m <= max_small_group);
+        assert(kids.len >= 2 and (kids.len & 1) == 0);
+        var sums: [max_small_group]u128 = .{0} ** max_small_group;
+        var x_lo: [max_small_group]u64 = .{0} ** max_small_group;
+        var x_hi: [max_small_group]u64 = .{0} ** max_small_group;
+        const half = kids.len / 2;
+        for (kids[0..half], kids[half..kids.len]) |kr, vr| {
+            if (!kr.is_sym and !vr.is_sym) {
+                const plo = mix64(
+                    kr.const_fp.lo ^ std.math.rotl(u64, vr.const_fp.lo, 23) ^ 0x4643_4E31,
+                );
+                const phi = mix64_b(
+                    kr.const_fp.hi ^ std.math.rotl(u64, vr.const_fp.hi, 37) ^ 0x4643_4E32,
+                );
+                const add128 = (@as(u128, phi) << 64) | plo;
+                for (0..m) |p| {
+                    sums[p] +%= add128;
+                    x_lo[p] ^= plo;
+                    x_hi[p] ^= phi;
+                }
+            } else {
+                for (0..m) |p| {
+                    const kf = self.orb_res_fp(kr, p);
+                    const vf = self.orb_res_fp(vr, p);
+                    const plo = mix64(kf.lo ^ std.math.rotl(u64, vf.lo, 23) ^ 0x4643_4E31);
+                    const phi = mix64_b(kf.hi ^ std.math.rotl(u64, vf.hi, 37) ^ 0x4643_4E32);
+                    sums[p] +%= (@as(u128, phi) << 64) | plo;
+                    x_lo[p] ^= plo;
+                    x_hi[p] ^= phi;
+                }
+            }
+        }
+        for (0..m) |p| {
+            const slo: u64 = @truncate(sums[p]);
+            const shi: u64 = @truncate(sums[p] >> 64);
+            const fin = mix128(.{
+                .lo = mix64(slo ^ @as(u64, half)) ^ std.math.rotl(u64, x_lo[p], 29),
+                .hi = mix64_b(shi ^ (@as(u64, half) << 13)) ^ std.math.rotl(u64, x_hi[p], 43),
+            });
+            out[p] = .{ .lo = fin.lo | 1, .hi = fin.hi | 1 };
+        }
+    }
+
+    fn orb_pop_compound(
+        self: *DirectSym,
+        gpa: std.mem.Allocator,
+        pool: *value.ValuePool,
+        fr: OrbFrame,
+    ) value.Error!void {
+        assert(self.orb_res.items.len == fr.res_base + fr.child_count);
+        const kids = self.orb_res.items[fr.res_base..];
+        var any_sym = false;
+        for (kids) |kr| if (kr.is_sym) {
+            any_sym = true;
+            break;
+        };
+        if (!any_sym) {
+            const fp = try Checker.fingerprint_value(pool, fr.norm_id);
+            self.orb_store_cache(pool, fr.orig_id, false, fp, &.{});
+            value.truncate_list(&self.orb_res, fr.res_base);
+            value.truncate_list(&self.orb_fp_stk, fr.fp_base);
+            try self.orb_res.append(gpa, .{ .is_sym = false, .const_fp = fp, .fp_off = 0 });
+            return;
+        }
+        var out: [max_small_group]value.Fp128 = undefined;
+        if (fr.tag == .tuple or fr.tag == .record) {
+            self.orb_compute_ordered(pool, fr, kids, &out);
+        } else if (fr.tag == .set_enum) {
+            self.orb_compute_set(kids, &out);
+        } else {
+            self.orb_compute_fcn(kids, &out);
+        }
+        const m: usize = self.small_m;
+        self.orb_store_cache(pool, fr.orig_id, true, .zero, out[0..m]);
+        value.truncate_list(&self.orb_res, fr.res_base);
+        value.truncate_list(&self.orb_fp_stk, fr.fp_base);
+        const off: u32 = @intCast(self.orb_fp_stk.items.len);
+        try self.orb_fp_stk.appendSlice(gpa, out[0..m]);
+        try self.orb_res.append(gpa, .{ .is_sym = true, .const_fp = .zero, .fp_off = off });
+    }
+
+    fn orb_expand_node(
+        self: *DirectSym,
+        gpa: std.mem.Allocator,
+        pool: *value.ValuePool,
+        orig_id: ValueId,
+    ) value.Error!bool {
+        assert(self.orb_stack.items.len > 0 and orig_id != none);
+        const e0 = pool.get(orig_id);
+        if (e0.tag == .undef or e0.tag == .lazy_fcn or e0.tag == .filter_set or !e0.fin) {
+            return false;
+        }
+        const nid = if (e0.tag == .tuple or e0.tag == .record or e0.tag == .fcn or
+            (e0.tag == .set_enum and e0.b == 0))
+            orig_id
+        else blk: {
+            if (value.ValuePool.is_set_tag(e0.tag) and e0.tag != .set_enum and
+                pool.known_size(orig_id) > @as(i64, @intCast(max_flat_nodes)))
+            {
+                return false;
+            }
+            break :blk try pool.elems(orig_id);
+        };
+        const e = pool.get(nid);
+        if (e.n == 0) {
+            _ = self.orb_stack.pop();
+            const fp = try Checker.fingerprint_value(pool, nid);
+            self.orb_store_cache(pool, orig_id, false, fp, &.{});
+            try self.orb_res.append(gpa, .{ .is_sym = false, .const_fp = fp, .fp_off = 0 });
+            return true;
+        }
+        const cc: u32 = if (e.tag == .fcn) e.n * 2 else e.n;
+        const start: u32 = if (e.tag == .record) e.n else 0;
+        const top = &self.orb_stack.items[self.orb_stack.items.len - 1];
+        top.norm_id = nid;
+        top.tag = e.tag;
+        top.child_count = cc;
+        top.res_base = @intCast(self.orb_res.items.len);
+        top.fp_base = @intCast(self.orb_fp_stk.items.len);
+        top.expanded = true;
+        const kids = pool.kids_slice(nid)[start .. start + cc];
+        try self.orb_stack.ensureUnusedCapacity(gpa, kids.len);
+        var k: usize = kids.len;
+        while (k > 0) {
+            k -= 1;
+            self.orb_stack.appendAssumeCapacity(.{
+                .orig_id = kids[k],
+                .norm_id = none,
+                .tag = .undef,
+                .child_count = 0,
+                .res_base = 0,
+                .fp_base = 0,
+            });
+        }
+        return true;
+    }
+
+    fn orb_eval_value(
+        self: *DirectSym,
+        gpa: std.mem.Allocator,
+        pool: *value.ValuePool,
+        root_id: ValueId,
+    ) value.Error!?OrbRes {
+        assert(root_id != none and self.small_m >= 2);
+        value.truncate_list(&self.orb_stack, 0);
+        value.truncate_list(&self.orb_res, 0);
+        value.truncate_list(&self.orb_fp_stk, 0);
+        if (try self.orb_try_fast(gpa, pool, root_id)) |fast| return fast;
+        try self.orb_stack.append(gpa, .{
+            .orig_id = root_id,
+            .norm_id = none,
+            .tag = .undef,
+            .child_count = 0,
+            .res_base = 0,
+            .fp_base = 0,
+        });
+        var steps: u32 = 0;
+        while (self.orb_stack.items.len > 0) : (steps += 1) {
+            if (steps > max_flat_nodes * 4) return null;
+            const fr = self.orb_stack.items[self.orb_stack.items.len - 1];
+            if (fr.expanded) {
+                _ = self.orb_stack.pop();
+                try self.orb_pop_compound(gpa, pool, fr);
+                continue;
+            }
+            if (try self.orb_try_fast(gpa, pool, fr.orig_id)) |fast| {
+                _ = self.orb_stack.pop();
+                try self.orb_res.append(gpa, fast);
+                continue;
+            }
+            if (!(try self.orb_expand_node(gpa, pool, fr.orig_id))) return null;
+        }
+        assert(self.orb_res.items.len == 1);
+        return self.orb_res.items[0];
+    }
+
+    inline fn min_orbit_acc(acc: *const [max_small_group]value.Fp128, m: usize) value.Fp128 {
+        assert(m >= 2 and m <= max_small_group);
+        var best = mix128(acc[0]);
+        for (1..m) |p| {
+            const cand = mix128(acc[p]);
+            if (cand.hi < best.hi or (cand.hi == best.hi and cand.lo < best.lo)) best = cand;
+        }
+        return best;
+    }
+
+    fn canonical_fp_small(
+        self: *DirectSym,
+        checker: anytype,
+        r: []const ValueId,
+    ) value.Error!?value.Fp128 {
+        assert(r.len == checker.n and self.small_m >= 2);
+        try self.ensure_orbit_cache(checker.gpa);
+        const m: usize = self.small_m;
+        var acc: [max_small_group]value.Fp128 = undefined;
+        for (0..m) |p| acc[p] = .{ .lo = direct_fp_salt_lo, .hi = direct_fp_salt_hi };
+        for (r, 0..) |vid, v_idx| {
+            const orb = (try self.orb_eval_value(checker.gpa, &checker.env.pool, vid)) orelse {
+                return null;
+            };
+            if (!orb.is_sym) {
+                const term = var_term128(@intCast(v_idx), orb.const_fp);
+                for (0..m) |p| {
+                    acc[p].lo ^= term.lo;
+                    acc[p].hi ^= term.hi;
+                }
+            } else {
+                for (0..m) |p| {
+                    const term = var_term128(@intCast(v_idx), self.orb_res_fp(orb, p));
+                    acc[p].lo ^= term.lo;
+                    acc[p].hi ^= term.hi;
+                }
+            }
+        }
+        return min_orbit_acc(&acc, m);
+    }
+
+    fn seed_orbit_parent(
+        self: *DirectSym,
+        checker: anytype,
+        sid: u32,
+        s: []const ValueId,
+    ) value.Error!bool {
+        assert(s.len == checker.n and self.small_m >= 2);
+        try self.ensure_orbit_cache(checker.gpa);
+        const m: usize = self.small_m;
+        try ensure_len_uninit(checker.gpa, &self.orbit_parent_vars, s.len * m);
+        for (0..m) |p| {
+            self.orbit_parent_acc[p] = .{ .lo = direct_fp_salt_lo, .hi = direct_fp_salt_hi };
+        }
+        for (s, 0..) |vid, v_idx| {
+            const orb = (try self.orb_eval_value(checker.gpa, &checker.env.pool, vid)) orelse {
+                self.orbit_parent_sid = no_parent;
+                return false;
+            };
+            const dst = self.orbit_parent_vars.items[v_idx * m ..][0..m];
+            if (!orb.is_sym) {
+                const term = var_term128(@intCast(v_idx), orb.const_fp);
+                for (0..m) |p| {
+                    dst[p] = term;
+                    self.orbit_parent_acc[p].lo ^= term.lo;
+                    self.orbit_parent_acc[p].hi ^= term.hi;
+                }
+            } else {
+                for (0..m) |p| {
+                    const term = var_term128(@intCast(v_idx), self.orb_res_fp(orb, p));
+                    dst[p] = term;
+                    self.orbit_parent_acc[p].lo ^= term.lo;
+                    self.orbit_parent_acc[p].hi ^= term.hi;
+                }
+            }
+        }
+        self.orbit_parent_sid = sid;
+        self.orbit_parent_level = self.orbit_level_epoch;
+        return true;
+    }
+
+    fn canonical_fp_small_delta(
+        self: *DirectSym,
+        checker: anytype,
+        sid: u32,
+        s: []const ValueId,
+        t: []const ValueId,
+    ) value.Error!?value.Fp128 {
+        assert(s.len == checker.n and t.len == checker.n and self.small_m >= 2);
+        const m: usize = self.small_m;
+        if (self.orbit_parent_sid != sid or self.orbit_parent_level != self.orbit_level_epoch or
+            self.orbit_parent_vars.items.len != s.len * m)
+        {
+            if (!(try self.seed_orbit_parent(checker, sid, s))) return null;
+        }
+        var acc: [max_small_group]value.Fp128 = undefined;
+        @memcpy(acc[0..m], self.orbit_parent_acc[0..m]);
+        for (s, t, 0..) |sv, tv, v_idx| {
+            if (sv == tv) continue;
+            const orb = (try self.orb_eval_value(checker.gpa, &checker.env.pool, tv)) orelse {
+                return null;
+            };
+            const old = self.orbit_parent_vars.items[v_idx * m ..][0..m];
+            if (!orb.is_sym) {
+                const nt = var_term128(@intCast(v_idx), orb.const_fp);
+                for (0..m) |p| {
+                    acc[p].lo ^= old[p].lo ^ nt.lo;
+                    acc[p].hi ^= old[p].hi ^ nt.hi;
+                }
+            } else {
+                for (0..m) |p| {
+                    const nt = var_term128(@intCast(v_idx), self.orb_res_fp(orb, p));
+                    acc[p].lo ^= old[p].lo ^ nt.lo;
+                    acc[p].hi ^= old[p].hi ^ nt.hi;
+                }
+            }
+        }
+        return min_orbit_acc(&acc, m);
+    }
+
     fn canonical_fp(
+        self: *DirectSym,
+        checker: anytype,
+        r: []const ValueId,
+    ) value.Error!?value.Fp128 {
+        assert(r.len == checker.n);
+        assert(self.block_count > 0);
+        if (self.small_m >= 2) return self.canonical_fp_small(checker, r);
+        return self.canonical_fp_flat(checker, r);
+    }
+
+    fn canonical_fp_flat(
         self: *DirectSym,
         checker: anytype,
         r: []const ValueId,
@@ -2578,7 +3194,7 @@ const DirectSym = struct {
             &n_perm,
         );
         if (p_used > 256) return null;
-        try self.fp_buf.resize(checker.gpa, self.flat_nodes.items.len);
+        try ensure_len_uninit(checker.gpa, &self.fp_buf, self.flat_nodes.items.len);
         var moving_mask: u64 = 0;
         if (p_used > 1) {
             for (perm_cells[0..n_perm]) |pc| {
@@ -3505,6 +4121,7 @@ const GeneralWorker = struct {
         value.truncate_list(&self.por_keys, 0);
         value.truncate_list(&self.stage_work, 0);
         self.reset_temp_stage();
+        self.direct_sym.begin_level();
         self.curr_epoch +%= 1;
         if (self.curr_epoch == 0) {
             @memset(self.curr_stage.items, .{});
@@ -4381,6 +4998,13 @@ const GeneralWorker = struct {
                 return .{ .fp = mix128(acc), .acc = acc };
             }
         }
+        if (self.direct_sym.small_m >= 2 and !ck.exact_keys_active() and
+            self.env.view == null and !ck.opts.force_zero_fp)
+        {
+            if (try self.direct_sym.canonical_fp_small_delta(self, sid, s, t)) |fp| {
+                return .{ .fp = fp };
+            }
+        }
         const seed_perm: u32 = if (ck.state_perm.items.len > 0) ck.state_perm.items[sid] else 0;
         return self.fingerprint_full(ck, t, seed_perm);
     }
@@ -4697,8 +5321,9 @@ const GeneralWorker = struct {
     ) value.Error!bool {
         assert(s.len == self.n and t.len == self.n);
         assert(sid < ck.count());
-        if (!ck.has_symmetry() and ck.env.view == null and !ck.exact_keys_active() and
-            ck.hooks == null and std.mem.eql(ValueId, s, t))
+        if ((!ck.has_symmetry() or (ck.direct_sym.active() and !ck.record)) and
+            ck.env.view == null and !ck.exact_keys_active() and ck.hooks == null and
+            std.mem.eql(ValueId, s, t))
         {
             return self.process_self_succ(ck, sid, s, t, ai, ordinal, self_staged);
         }
@@ -4795,7 +5420,7 @@ const GeneralWorker = struct {
         key: Checker.StateKey,
     ) value.Error!bool {
         assert(ls.active and s.len == self.n and t.len == self.n);
-        assert(!ck.has_symmetry() and self.env.view == null);
+        assert((!ck.has_symmetry() or ck.direct_sym.active()) and self.env.view == null);
         const lh = ls.lookup(key.fp, sid);
         if (lh.hit) {
             if (!try self.check_succ_preds(s, t, ai, false)) return false;
@@ -5107,6 +5732,7 @@ const GeneralWorker = struct {
             .out_packed_rows = &self.packed_rows,
             .code = if (ck.packed_code.code.len > 0) ck.packed_code.code else null,
             .spans = if (ck.packed_code.spans.len > 0) ck.packed_code.spans else null,
+            .rec_entries = ck.packed_code.rec_entries,
             .bitset_descs = ck.packed_code.bitset_descs,
             .bitset_masks = ck.packed_code.bitset_masks,
         };
@@ -8142,6 +8768,13 @@ const Checker = struct {
                 return .{ .fp = mix128(acc), .acc = acc };
             }
         }
+        if (self.direct_sym.small_m >= 2 and !self.exact_keys_active() and
+            self.env.view == null and !self.opts.force_zero_fp)
+        {
+            if (try self.direct_sym.canonical_fp_small_delta(self, x.sid, x.s, x.t)) |fp| {
+                return .{ .fp = fp };
+            }
+        }
         const seed_perm: u32 = if (self.state_perm.items.len > 0)
             self.state_perm.items[x.sid]
         else
@@ -8591,6 +9224,7 @@ const Checker = struct {
                 }
             } else if (at_level_end) {
                 try front.advance(self.env, self.gpa, self.count());
+                self.direct_sym.begin_level();
             }
         } else {
             self.env.reset_scratch();
@@ -8664,6 +9298,7 @@ const Checker = struct {
             try self.disk_writer.?.append_row(self.gpa, &self.env.pool, row_sl);
         }
         Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+        self.direct_sym.begin_level();
         front.next_has_shallow = false;
         front.next_rows.clearRetainingCapacity();
         front.next_accs.clearRetainingCapacity();
@@ -8689,6 +9324,7 @@ const Checker = struct {
             disk_store.delete_level_file(self.gpa, self.env.ctx.io, dir, self.disk_reading_lvl);
         }
         Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+        self.direct_sym.begin_level();
         front.curr_rows.clearRetainingCapacity();
         front.curr_accs.clearRetainingCapacity();
         front.next_accs.clearRetainingCapacity();
@@ -8961,6 +9597,7 @@ const Checker = struct {
                 std.mem.swap(ValueArena, &dec_arena, &self.env.pool.arenas[1]);
                 defer {
                     Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+                    self.direct_sym.begin_level();
                     std.mem.swap(ValueArena, &dec_arena, &self.env.pool.arenas[1]);
                 }
                 const row_buf = try gpa.alloc(ValueId, n);
@@ -8973,6 +9610,7 @@ const Checker = struct {
                         try disk_store.encode_row(gpa, &self.env.pool, row_buf, out);
                     }
                     Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+                    self.direct_sym.begin_level();
                 }
             } else {
                 var k: usize = 0;
@@ -9603,6 +10241,7 @@ const Checker = struct {
             .out_packed_rows = &self.packed_rows,
             .code = if (self.packed_code.code.len > 0) self.packed_code.code else null,
             .spans = if (self.packed_code.spans.len > 0) self.packed_code.spans else null,
+            .rec_entries = self.packed_code.rec_entries,
             .bitset_descs = self.packed_code.bitset_descs,
             .bitset_masks = self.packed_code.bitset_masks,
         };
@@ -10671,11 +11310,12 @@ const Checker = struct {
         }
         const batch_len = batch_end - self.head;
         const use_atomic_fp = !disk_store.is_wasm and self.env.view == null and
-            !self.has_symmetry() and
+            (!self.has_symmetry() or self.direct_sym.active()) and
             !self.exact_keys_active() and !self.record and !self.por_plan.active() and
             self.fp_spill_limit == 0 and !self.has_spilled_fps() and self.hooks == null;
         if (use_atomic_fp) try self.fps.prepare_atomic(self.gpa, batch_len);
-        const use_lset = !use_atomic_fp and self.env.view == null and !self.has_symmetry() and
+        const use_lset = !use_atomic_fp and self.env.view == null and
+            (!self.has_symmetry() or (self.direct_sym.active() and !self.record)) and
             !self.exact_keys_active() and !self.por_plan.active();
         try pool.level_set.prepare(self.gpa, batch_len, use_lset);
         const target_chunks = wcount * 8;
@@ -10857,6 +11497,7 @@ const Checker = struct {
                 }
             } else if (self.head == front.end) {
                 try front.advance(self.env, self.gpa, self.count());
+                self.direct_sym.begin_level();
             }
         } else {
             self.env.reset_scratch();
@@ -10879,6 +11520,7 @@ const Checker = struct {
                 }
             } else if (self.head == level_end) {
                 try front.advance(self.env, self.gpa, self.count());
+                self.direct_sym.begin_level();
             }
         }
         assert(self.metadata_valid());
@@ -15333,6 +15975,138 @@ test "wave16: Assert and pure LAMBDA stay parallel-safe; failing Assert reports 
     defer m_imp.deinit();
     try parse_test_model(&m_imp, impure_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     try testing.expect(!m_imp.env.compiled.parallel_safe);
+}
+
+test "wave17: Orbit-Delta DirectSym parity (S2xS3, exact_keys, atomic FP, sym+record)" {
+    const spec =
+        \\---- MODULE Wave17OrbitDeltaSym ----
+        \\EXTENDS Integers, TLC
+        \\CONSTANTS A, B
+        \\VARIABLES f, s, r, x
+        \\vars == <<f, s, r, x>>
+        \\Sym == Permutations(A) \cup Permutations(B)
+        \\Init ==
+        \\  /\ f = [a \in A |-> [k |-> a, vals |-> {}]]
+        \\  /\ s = {}
+        \\  /\ r = [b \in B |-> 0]
+        \\  /\ x = 0
+        \\Next ==
+        \\  \/ \E a \in A, b \in B :
+        \\       /\ f' = [f EXCEPT ![a].vals = @ \cup {b}]
+        \\       /\ s' = s \cup {<<a, b>>}
+        \\       /\ r' = [r EXCEPT ![b] = (@ + 1) % 2]
+        \\       /\ x' = (x + 1) % 3
+        \\  \/ \E a \in A :
+        \\       /\ f' = [f EXCEPT ![a].vals = {}]
+        \\       /\ UNCHANGED <<s, r, x>>
+        \\Spec == Init /\ [][Next]_vars
+        \\AlwaysOk == [](x \in 0..2)
+        \\====
+    ;
+    const cfg =
+        \\CONSTANT A = {a1, a2}
+        \\CONSTANT B = {b1, b2, b3}
+        \\INIT Init
+        \\NEXT Next
+        \\SYMMETRY Sym
+        \\CHECK_DEADLOCK FALSE
+        \\
+    ;
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, spec, cfg);
+
+    var r_ex = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+        .exact_keys = true,
+    }, null);
+    defer r_ex.deinit(testing.allocator);
+    var r_fp1 = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+        .exact_keys = false,
+    }, null);
+    defer r_fp1.deinit(testing.allocator);
+    var r_fp4 = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 4,
+        .exact_keys = false,
+    }, null);
+    defer r_fp4.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_ex.status);
+    try testing.expectEqual(r_ex.distinct, r_fp1.distinct);
+    try testing.expectEqual(r_ex.distinct, r_fp4.distinct);
+    try testing.expect(r_ex.distinct >= 20);
+
+    // Also exercise record_graph=true under DirectSym (regression for Ex_BRAF w=8).
+    var r_rec1 = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+        .record_graph = true,
+    }, null);
+    defer r_rec1.deinit(testing.allocator);
+    var r_rec4 = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 4,
+        .record_graph = true,
+    }, null);
+    defer r_rec4.deinit(testing.allocator);
+    try testing.expectEqual(r_ex.distinct, r_rec1.distinct);
+    try testing.expectEqual(r_ex.distinct, r_rec4.distinct);
+
+    // Direct bit-for-bit parity check:
+    // 1) canonical_fp_small_delta == canonical_fp_small on every successor
+    // 2) canonical_fp_small is bit-for-bit invariant under every permutation in S2 x S3.
+    var ck = try Checker.init(
+        testing.allocator,
+        &m.env,
+        .{ .check_deadlock = false, .workers = 1 },
+        false,
+        false,
+        null,
+    );
+    defer ck.deinit();
+    try ck.load_symmetry();
+    try testing.expectEqual(@as(u8, 12), ck.direct_sym.small_m);
+    var inits: std.ArrayList(ValueId) = .empty;
+    defer inits.deinit(testing.allocator);
+    try m.env.eval_init(&inits);
+    const nv = m.env.var_count();
+    const cur = inits.items[0..nv];
+    var succs: std.ArrayList(ValueId) = .empty;
+    defer succs.deinit(testing.allocator);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(testing.allocator);
+    try m.env.eval_next(cur, &succs, &acts);
+    try testing.expect(acts.items.len > 0);
+    const b_perms = [6][3]u8{
+        .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 },
+        .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 },
+    };
+    var perm_buf: [8]ValueId = undefined;
+    var fwd: [max_sym_elems]u8 = .{0} ** max_sym_elems;
+    for (0..acts.items.len) |i| {
+        const nxt = succs.items[i * nv ..][0..nv];
+        const fp_delta = (try ck.direct_sym.canonical_fp_small_delta(&ck, 0, cur, nxt)).?;
+        const fp_full = (try ck.direct_sym.canonical_fp_small(&ck, nxt)).?;
+        try testing.expectEqual(fp_full, fp_delta);
+        for (0..2) |sw| {
+            for (b_perms) |bp| {
+                fwd[0] = @intCast(sw);
+                fwd[1] = @intCast(1 - sw);
+                fwd[2] = bp[0];
+                fwd[3] = bp[1];
+                fwd[4] = bp[2];
+                for (0..nv) |v_idx| {
+                    perm_buf[v_idx] = try ck.direct_sym.permute_fwd(&ck, nxt[v_idx], &fwd);
+                }
+                const fp_perm = (try ck.direct_sym.canonical_fp_small(&ck, perm_buf[0..nv])).?;
+                try testing.expectEqual(fp_full, fp_perm);
+            }
+        }
+    }
 }
 
 test {

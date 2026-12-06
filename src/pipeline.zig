@@ -3581,6 +3581,7 @@ const LiveAtomJob = struct {
     n_threads: u32,
     eligible: []const u32,
     slices: [][]u64,
+    atom_failed: []std.atomic.Value(bool),
     aborted: std.atomic.Value(bool) = .init(false),
 };
 
@@ -3655,17 +3656,20 @@ fn eval_live_atom_range(
         const s_base: u32 = w * 64;
         const rem: u32 = @min(64, job.state_count - s_base);
         for (job.eligible) |id| {
+            if (job.atom_failed[id].load(.acquire)) continue;
             const plan = job.live_ir.atoms[id];
             var mask: u64 = 0;
             var bit: u32 = 0;
+            var ok_all = true;
             while (bit < rem) : (bit += 1) {
                 const ok = eval_live_atom_one(job, w_env, vm, plan, s_base + bit) orelse {
-                    job.aborted.store(true, .release);
-                    return;
+                    job.atom_failed[id].store(true, .release);
+                    ok_all = false;
+                    break;
                 };
                 if (ok) mask |= (@as(u64, 1) << @intCast(bit));
             }
-            job.slices[id][w] = mask;
+            if (ok_all) job.slices[id][w] = mask;
         }
         w_env.reset_scratch();
     }
@@ -3744,6 +3748,9 @@ fn build_live_atom_bits(
         bits.slices[id] = try run.gpa.alloc(u64, words);
         @memset(bits.slices[id], 0);
     }
+    const atom_failed = try run.gpa.alloc(std.atomic.Value(bool), low.lw.atoms.items.len);
+    defer run.gpa.free(atom_failed);
+    for (atom_failed) |*f| f.* = .init(false);
     run.env.reset_scratch();
     const n_threads: u32 = @intCast(@min(@as(u32, run.opts.workers), @min(words, 16)));
     var job: LiveAtomJob = .{
@@ -3758,12 +3765,207 @@ fn build_live_atom_bits(
         .n_threads = n_threads,
         .eligible = eligible.items,
         .slices = bits.slices,
+        .atom_failed = atom_failed,
     };
     if (!run_live_atom_job(&job)) {
         bits.deinit(run.gpa);
         return .{};
     }
-    return bits;
+    return prune_failed_atom_bits(run.gpa, &bits, eligible.items, atom_failed);
+}
+
+fn prune_failed_atom_bits(
+    gpa: Allocator,
+    bits: *LiveAtomBits,
+    eligible: []const u32,
+    atom_failed: []const std.atomic.Value(bool),
+) LiveAtomBits {
+    assert(bits.slices.len == atom_failed.len);
+    assert(eligible.len <= bits.slices.len);
+    var kept: usize = 0;
+    for (eligible) |id| {
+        if (atom_failed[id].load(.acquire)) {
+            gpa.free(bits.slices[id]);
+            bits.slices[id] = &.{};
+        } else {
+            kept += 1;
+        }
+    }
+    if (kept == 0) {
+        bits.deinit(gpa);
+        return .{};
+    }
+    return bits.*;
+}
+
+const LiveGroupJob = struct {
+    gpa: Allocator,
+    master_env: *const eval.ModelEnv,
+    low: *const Lowered,
+    graph: *const types.CsrGraph,
+    live: *const liveness.LiveGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    atom_bits: []const []const u64,
+    n_vars: u32,
+    diameter: i64,
+    next_group: std.atomic.Value(u32) = .init(0),
+    best_group: std.atomic.Value(u32) = .init(invalid),
+    lock: std.atomic.Mutex = .unlocked,
+    win_group: u32 = invalid,
+    win_cx: ?liveness.Counterexample = null,
+    win_err: ?liveness.Error = null,
+    win_err_text: []u8 = &.{},
+
+    fn deinit(self: *LiveGroupJob) void {
+        assert(self.win_group == invalid or self.win_cx != null or self.win_err != null);
+        assert(self.n_vars == self.master_env.var_count());
+        if (self.win_cx) |*cx| cx.deinit(self.gpa);
+        if (self.win_err_text.len > 0) self.gpa.free(self.win_err_text);
+        self.win_cx = null;
+        self.win_err_text = &.{};
+    }
+
+    fn record_result(
+        self: *LiveGroupJob,
+        group: u32,
+        cx_in: ?liveness.Counterexample,
+        err_in: ?liveness.Error,
+        err_msg: []const u8,
+    ) void {
+        assert((cx_in != null) != (err_in != null));
+        assert(group < self.low.norm.groups.items.len);
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        if (group >= self.win_group) {
+            if (cx_in) |c_in| {
+                var c = c_in;
+                c.deinit(self.gpa);
+            }
+            return;
+        }
+        if (self.win_cx) |*prev| prev.deinit(self.gpa);
+        if (self.win_err_text.len > 0) self.gpa.free(self.win_err_text);
+        self.win_group = group;
+        self.win_cx = cx_in;
+        self.win_err = err_in;
+        self.win_err_text = if (err_in != null and err_msg.len > 0)
+            self.gpa.dupe(u8, err_msg) catch &.{}
+        else
+            &.{};
+        self.best_group.store(group, .release);
+    }
+};
+
+fn live_group_worker(job: *LiveGroupJob) void {
+    const total: u32 = @intCast(job.low.norm.groups.items.len);
+    assert(total > 1 and job.live.state_count == job.graph.state_count);
+    var w_env: eval.ModelEnv = undefined;
+    eval.ModelEnv.init_worker(&w_env, job.gpa, job.master_env) catch {
+        job.record_result(0, null, error.OutOfMemory, &.{});
+        return;
+    };
+    defer w_env.deinit_worker();
+    var vm: general_ir.VmExec = .{};
+    defer vm.deinit(job.gpa);
+    var err_text: std.ArrayList(u8) = .empty;
+    defer err_text.deinit(job.gpa);
+    const ctx: LiveCtx = .{
+        .gpa = job.gpa,
+        .env = &w_env,
+        .rows = job.rows,
+        .n = job.n_vars,
+        .atoms = job.low.lw.atoms.items,
+        .err_text = &err_text,
+        .steps = null,
+        .graph = job.graph,
+        .diameter = job.diameter,
+        .live_ir = &job.low.live_ir,
+        .vm = &vm,
+        .atom_bits = job.atom_bits,
+        .packed_graph = job.packed_graph,
+    };
+    var runner = liveness.GroupRunner.init(
+        job.gpa,
+        &job.low.pool,
+        job.graph,
+        job.live,
+        ctx.evaluator(),
+    ) catch |err| {
+        job.record_result(0, null, err, err_text.items);
+        return;
+    };
+    defer runner.deinit();
+    while (true) {
+        const g = job.next_group.fetchAdd(1, .acq_rel);
+        if (g >= total or g >= job.best_group.load(.acquire)) break;
+        err_text.clearRetainingCapacity();
+        const maybe_cx = runner.check_group(&job.low.norm, g) catch |err| {
+            job.record_result(g, null, err, err_text.items);
+            break;
+        };
+        if (maybe_cx) |cx| {
+            job.record_result(g, cx, null, &.{});
+            break;
+        }
+    }
+}
+
+fn check_rows_parallel(
+    run: Run,
+    low: *const Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    atom_bits: []const []const u64,
+    main_ctx: *const LiveCtx,
+    err_text: *std.ArrayList(u8),
+    r: *types.CheckResult,
+) OomError!void {
+    assert(r.status == .ok and low.norm.groups.items.len > 1);
+    assert(run.opts.workers > 1 and !run.env.is_worker);
+    const gpa = run.gpa;
+    var live = liveness.LiveGraph.build(gpa, graph) catch |err|
+        return live_failure(gpa, err, err_text.items, r);
+    defer if (!run.opts.skip_teardown) live.deinit(gpa);
+    {
+        var pre = liveness.GroupRunner.init(
+            gpa,
+            &low.pool,
+            graph,
+            &live,
+            main_ctx.evaluator(),
+        ) catch |err| return live_failure(gpa, err, err_text.items, r);
+        defer pre.deinit();
+        pre.precheck_enabled() catch |err| return live_failure(gpa, err, err_text.items, r);
+    }
+    run.env.reset_scratch();
+    const n_threads: usize = @min(
+        @as(usize, run.opts.workers),
+        @min(low.norm.groups.items.len, 16),
+    );
+    var job: LiveGroupJob = .{
+        .gpa = gpa,
+        .master_env = run.env,
+        .low = low,
+        .graph = graph,
+        .live = &live,
+        .rows = rows,
+        .packed_graph = packed_graph,
+        .atom_bits = atom_bits,
+        .n_vars = run.env.var_count(),
+        .diameter = main_ctx.diameter,
+    };
+    defer job.deinit();
+    var threads: [15]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned + 1 < n_threads) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, live_group_worker, .{&job}) catch break;
+    }
+    live_group_worker(&job);
+    for (threads[0..spawned]) |t| t.join();
+    if (job.win_err) |err| return live_failure(gpa, err, job.win_err_text, r);
+    if (job.win_cx) |*cx| try report_violation(run, main_ctx, cx, r);
 }
 
 /// Checks the lowered formulas with the evaluator over the permanent state rows.
@@ -3816,6 +4018,23 @@ fn check_rows_with_bits(
         .atom_bits = atom_bits,
         .packed_graph = packed_graph,
     };
+    if (comptime !(builtin.cpu.arch == .wasm32 or builtin.os.tag == .freestanding)) {
+        if (run.opts.workers > 1 and low.norm.groups.items.len > 1 and !run.env.is_worker and
+            run.env.compiled.parallel_safe and !has_view)
+        {
+            return check_rows_parallel(
+                run,
+                low,
+                graph,
+                rows,
+                packed_graph,
+                atom_bits,
+                &ctx,
+                &err_text,
+                r,
+            );
+        }
+    }
     const eval_fns = ctx.evaluator();
     const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
         return live_failure(gpa, err, err_text.items, r);
@@ -6308,4 +6527,59 @@ test "wave16: packed liveness ENABLED fallback safety and plain ENABLED A" {
         try testing.expectEqual(types.CheckStatus.property, bad.status);
         try testing.expect(bad.loop_to != null);
     }
+}
+
+test "wave17: parallel multi-group liveness deterministic parity and fault-tolerant atom bits" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave17ParallelLiveness ----
+        \\EXTENDS Integers
+        \\VARIABLES x, y
+        \\vars == <<x, y>>
+        \\N == 1..4
+        \\Step(i) ==
+        \\  /\ x = i
+        \\  /\ y' = i
+        \\  /\ x' = IF i < 4 THEN i + 1 ELSE 1
+        \\Init == x = 1 /\ y = 0
+        \\Next == \E i \in N : Step(i)
+        \\Spec == Init /\ [][Next]_vars /\ \A i \in N : WF_vars(Step(i))
+        \\LiveOk == \A i \in N : (x = i) ~> (y = i)
+        \\LiveBad ==
+        \\  /\ \A i \in 1..2 : (x = i) ~> (y = i)
+        \\  /\ \A i \in 3..4 : (x = i) ~> (y = 9)
+        \\====
+    ;
+    var ok1 = check_text(
+        spec,
+        "SPECIFICATION Spec\nPROPERTY LiveOk\nCHECK_DEADLOCK FALSE\n",
+        .{ .tier_mode = .force_general, .workers = 1 },
+    );
+    defer ok1.deinit(gpa);
+    var ok4 = check_text(
+        spec,
+        "SPECIFICATION Spec\nPROPERTY LiveOk\nCHECK_DEADLOCK FALSE\n",
+        .{ .tier_mode = .force_general, .workers = 4 },
+    );
+    defer ok4.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok1.status);
+    try testing.expectEqual(types.CheckStatus.ok, ok4.status);
+    try testing.expectEqual(ok1.distinct, ok4.distinct);
+
+    var bad1 = check_text(
+        spec,
+        "SPECIFICATION Spec\nPROPERTY LiveBad\nCHECK_DEADLOCK FALSE\n",
+        .{ .tier_mode = .force_general, .workers = 1 },
+    );
+    defer bad1.deinit(gpa);
+    var bad4 = check_text(
+        spec,
+        "SPECIFICATION Spec\nPROPERTY LiveBad\nCHECK_DEADLOCK FALSE\n",
+        .{ .tier_mode = .force_general, .workers = 4 },
+    );
+    defer bad4.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.property, bad1.status);
+    try testing.expectEqual(types.CheckStatus.property, bad4.status);
+    try testing.expectEqual(bad1.loop_to, bad4.loop_to);
+    try testing.expectEqualStrings(bad1.trace_text.?, bad4.trace_text.?);
 }
