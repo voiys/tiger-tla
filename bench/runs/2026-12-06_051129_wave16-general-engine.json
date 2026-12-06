@@ -1,0 +1,2614 @@
+{
+  "profile": "core",
+  "rounds": 3,
+  "hardware": {
+    "uname": "Linux 6.8.0-117-generic x86_64",
+    "cpu_model": "AMD EPYC 4465P 12-Core Processor",
+    "vcpus": 8,
+    "ram_mb": 15991
+  },
+  "versions": {
+    "tla-next": {
+      "version": "v0.5.0",
+      "sha": null,
+      "lang": "Rust",
+      "mode": "immediate",
+      "cli": "TLC2 Version 0.5.0 (rev: tla-ts)"
+    },
+    "manyan": {
+      "version": "v0.21.0",
+      "sha": null,
+      "lang": "C11",
+      "mode": "immediate",
+      "cli": "manyan: unknown option --version"
+    },
+    "everystate": {
+      "version": "v0.4.6+3217e0c",
+      "sha": "3217e0c",
+      "lang": "Rust",
+      "mode": "immediate",
+      "cli": "everystate 0.4.6"
+    },
+    "fasttlc": {
+      "version": "v0.6.0+9c4ad7c",
+      "sha": "9c4ad7c",
+      "lang": "Rust",
+      "mode": "immediate",
+      "cli": "fasttlc 0.6.0"
+    },
+    "taehoon-tlc-rs": {
+      "version": "v0.0.2",
+      "sha": null,
+      "lang": "Rust",
+      "mode": "immediate",
+      "cli": "usage: tlc-rs [--lib DIR]... sany [-error-codes] FILE"
+    },
+    "diodor": {
+      "version": "v0.1.0",
+      "sha": null,
+      "lang": "Rust",
+      "mode": "immediate",
+      "cli": "diodor 0.1.0"
+    },
+    "warpspec-cpu": {
+      "version": "v0.2.1",
+      "sha": null,
+      "lang": "Rust+JIT",
+      "mode": "jit",
+      "cli": "warpspec 0.2.1"
+    },
+    "spock": {
+      "version": "v0.13.0",
+      "sha": "52b3581",
+      "lang": "Rust+JIT (.spock)",
+      "mode": "jit_alt",
+      "cli": "spock 0.13.0"
+    },
+    "java-tlc": {
+      "version": "v1.8.0",
+      "sha": null,
+      "lang": "Java 21",
+      "mode": "oracle"
+    },
+    "tiger-tla": {
+      "version": "working-tree",
+      "lang": "Zig",
+      "mode": "immediate",
+      "zig": "0.16.0"
+    }
+  },
+  "oracles": {
+    "fast": {
+      "Pipeline36": {
+        "rc": 0,
+        "distinct": 4209
+      },
+      "Commit": {
+        "rc": 0,
+        "distinct": 282251
+      },
+      "GameOfLife": {
+        "rc": 0,
+        "distinct": 65536
+      },
+      "Philosophers": {
+        "rc": 0,
+        "distinct": 128889
+      },
+      "Queue": {
+        "rc": 0,
+        "distinct": 44044
+      },
+      "Store": {
+        "rc": 12,
+        "distinct": null
+      }
+    },
+    "examples": {
+      "MCLamportMutex": {
+        "rc": 0,
+        "distinct": 724274
+      },
+      "Barriers": {
+        "rc": 0,
+        "distinct": 29279
+      },
+      "MCVoting": {
+        "rc": 0,
+        "distinct": 6752
+      },
+      "MCBinarySearch": {
+        "rc": 0,
+        "distinct": 27953
+      },
+      "MCDisruptor_MPMC": {
+        "rc": 0,
+        "distinct": 112929
+      },
+      "PaxosCommit": {
+        "rc": 0,
+        "distinct": 1321761
+      },
+      "EWD998Small": {
+        "rc": 0,
+        "distinct": 1520618
+      },
+      "MCbtree": {
+        "rc": 0,
+        "distinct": 374727
+      },
+      "FastPaxos": {
+        "rc": 0,
+        "distinct": 25617
+      },
+      "SpanTree": {
+        "rc": 0,
+        "distinct": 1236
+      },
+      "cf1s_folklore": {
+        "rc": 0,
+        "distinct": 2057174
+      },
+      "TLCSailfish1": {
+        "rc": 0,
+        "distinct": 109604
+      }
+    }
+  },
+  "suite1_8w": {
+    "tiger-tla": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 10.88,
+        "runs_ms": [
+          15.43,
+          10.88,
+          10.7
+        ],
+        "cold_ms": null,
+        "rss_mb": 8.31,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 16.68,
+        "runs_ms": [
+          16.68,
+          14.56,
+          18.12
+        ],
+        "cold_ms": null,
+        "rss_mb": 16.0,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 3.48,
+        "runs_ms": [
+          3.26,
+          4.09,
+          3.48
+        ],
+        "cold_ms": null,
+        "rss_mb": 5.25,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 11.35,
+        "runs_ms": [
+          9.01,
+          14.72,
+          11.35
+        ],
+        "cold_ms": null,
+        "rss_mb": 10.12,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 5.34,
+        "runs_ms": [
+          4.5,
+          5.34,
+          10.68
+        ],
+        "cold_ms": null,
+        "rss_mb": 7.88,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 2.59,
+        "runs_ms": [
+          2.32,
+          2.59,
+          2.86
+        ],
+        "cold_ms": null,
+        "rss_mb": 5.75,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "fasttlc": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 10.03,
+        "runs_ms": [
+          10.03,
+          8.8,
+          11.94
+        ],
+        "cold_ms": null,
+        "rss_mb": 15.39,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 17.56,
+        "runs_ms": [
+          23.66,
+          15.53,
+          17.56
+        ],
+        "cold_ms": null,
+        "rss_mb": 43.46,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 10.63,
+        "runs_ms": [
+          9.52,
+          12.45,
+          10.63
+        ],
+        "cold_ms": null,
+        "rss_mb": 27.6,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 13.95,
+        "runs_ms": [
+          13.95,
+          13.52,
+          23.55
+        ],
+        "cold_ms": null,
+        "rss_mb": 30.46,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 10.93,
+        "runs_ms": [
+          8.43,
+          10.93,
+          12.33
+        ],
+        "cold_ms": null,
+        "rss_mb": 13.39,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 9.5,
+        "runs_ms": [
+          6.36,
+          9.5,
+          10.97
+        ],
+        "cold_ms": null,
+        "rss_mb": 91.55,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "tla-next": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 41.27,
+        "runs_ms": [
+          51.81,
+          35.45,
+          41.27
+        ],
+        "cold_ms": null,
+        "rss_mb": 28.45,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 136.46,
+        "runs_ms": [
+          179.13,
+          124.38,
+          136.46
+        ],
+        "cold_ms": null,
+        "rss_mb": 55.98,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 244.79,
+        "runs_ms": [
+          244.79,
+          252.69,
+          238.53
+        ],
+        "cold_ms": null,
+        "rss_mb": 148.85,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 71.19,
+        "runs_ms": [
+          70.9,
+          71.19,
+          91.64
+        ],
+        "cold_ms": null,
+        "rss_mb": 32.99,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 28.0,
+        "runs_ms": [
+          22.31,
+          28.0,
+          36.08
+        ],
+        "cold_ms": null,
+        "rss_mb": 24.94,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "error",
+        "cold_ms": null,
+        "ms": null,
+        "rss_mb": null,
+        "distinct": null,
+        "generated": null,
+        "rc": 1,
+        "note": "tla-next: not native yet: the engine stopped: an invariant violated: a stop several workers race to"
+      }
+    },
+    "everystate": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 59.03,
+        "runs_ms": [
+          67.57,
+          48.94,
+          59.03
+        ],
+        "cold_ms": null,
+        "rss_mb": 136.3,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 235.67,
+        "runs_ms": [
+          360.2,
+          187.71,
+          235.67
+        ],
+        "cold_ms": null,
+        "rss_mb": 156.84,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 609.83,
+        "runs_ms": [
+          609.83,
+          650.97,
+          596.21
+        ],
+        "cold_ms": null,
+        "rss_mb": 216.25,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 99.01,
+        "runs_ms": [
+          88.69,
+          99.01,
+          99.27
+        ],
+        "cold_ms": null,
+        "rss_mb": 139.5,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 29.5,
+        "runs_ms": [
+          25.0,
+          29.5,
+          35.51
+        ],
+        "cold_ms": null,
+        "rss_mb": 137.71,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 5.85,
+        "runs_ms": [
+          6.38,
+          4.98,
+          5.85
+        ],
+        "cold_ms": null,
+        "rss_mb": 39.76,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "manyan": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 49.32,
+        "runs_ms": [
+          49.32,
+          39.55,
+          54.11
+        ],
+        "cold_ms": null,
+        "rss_mb": 6.88,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 352.98,
+        "runs_ms": [
+          359.84,
+          352.98,
+          333.38
+        ],
+        "cold_ms": null,
+        "rss_mb": 31.5,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 708.93,
+        "runs_ms": [
+          708.93,
+          774.66,
+          704.49
+        ],
+        "cold_ms": null,
+        "rss_mb": 40.23,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 92.13,
+        "runs_ms": [
+          82.13,
+          92.13,
+          96.7
+        ],
+        "cold_ms": null,
+        "rss_mb": 9.0,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 21.89,
+        "runs_ms": [
+          17.05,
+          21.89,
+          27.68
+        ],
+        "cold_ms": null,
+        "rss_mb": 12.62,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 2.77,
+        "runs_ms": [
+          2.77,
+          2.78,
+          2.52
+        ],
+        "cold_ms": null,
+        "rss_mb": 2.38,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "diodor": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 55.72,
+        "runs_ms": [
+          65.45,
+          37.37,
+          55.72
+        ],
+        "cold_ms": null,
+        "rss_mb": 42.5,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 47.98,
+        "runs_ms": [
+          47.98,
+          54.71,
+          43.98
+        ],
+        "cold_ms": null,
+        "rss_mb": 46.12,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 687.63,
+        "runs_ms": [
+          687.63,
+          780.8,
+          664.6
+        ],
+        "cold_ms": null,
+        "rss_mb": 48.75,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 22.21,
+        "runs_ms": [
+          21.12,
+          22.21,
+          24.52
+        ],
+        "cold_ms": null,
+        "rss_mb": 26.62,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 22.06,
+        "runs_ms": [
+          15.69,
+          22.06,
+          31.16
+        ],
+        "cold_ms": null,
+        "rss_mb": 31.25,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 4.54,
+        "runs_ms": [
+          3.75,
+          4.54,
+          5.2
+        ],
+        "cold_ms": null,
+        "rss_mb": 10.62,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "taehoon-tlc-rs": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 94.44,
+        "runs_ms": [
+          112.43,
+          85.69,
+          94.44
+        ],
+        "cold_ms": null,
+        "rss_mb": 25.52,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 671.14,
+        "runs_ms": [
+          671.14,
+          748.31,
+          647.59
+        ],
+        "cold_ms": null,
+        "rss_mb": 44.28,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 4682.58,
+        "runs_ms": [
+          4682.58,
+          4931.15,
+          4443.16
+        ],
+        "cold_ms": null,
+        "rss_mb": 53.38,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 289.72,
+        "runs_ms": [
+          277.43,
+          289.72,
+          328.76
+        ],
+        "cold_ms": null,
+        "rss_mb": 19.51,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 71.66,
+        "runs_ms": [
+          65.13,
+          71.66,
+          74.28
+        ],
+        "cold_ms": null,
+        "rss_mb": 11.91,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 2.83,
+        "runs_ms": [
+          2.51,
+          2.83,
+          3.1
+        ],
+        "cold_ms": null,
+        "rss_mb": 5.0,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    }
+  },
+  "suite1_1w": {
+    "tiger-tla": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 15.3,
+        "runs_ms": [
+          15.3,
+          12.47,
+          17.49
+        ],
+        "cold_ms": null,
+        "rss_mb": 8.31,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 34.21,
+        "runs_ms": [
+          34.21,
+          31.95,
+          34.45
+        ],
+        "cold_ms": null,
+        "rss_mb": 13.38,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 4.25,
+        "runs_ms": [
+          4.25,
+          3.62,
+          5.34
+        ],
+        "cold_ms": null,
+        "rss_mb": 5.25,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 17.01,
+        "runs_ms": [
+          14.81,
+          17.01,
+          25.33
+        ],
+        "cold_ms": null,
+        "rss_mb": 8.12,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 7.28,
+        "runs_ms": [
+          5.45,
+          7.67,
+          7.28
+        ],
+        "cold_ms": null,
+        "rss_mb": 5.62,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 2.84,
+        "runs_ms": [
+          2.47,
+          3.31,
+          2.84
+        ],
+        "cold_ms": null,
+        "rss_mb": 5.75,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "fasttlc": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 13.8,
+        "runs_ms": [
+          13.8,
+          8.56,
+          17.99
+        ],
+        "cold_ms": null,
+        "rss_mb": 15.39,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 45.04,
+        "runs_ms": [
+          42.85,
+          45.56,
+          45.04
+        ],
+        "cold_ms": null,
+        "rss_mb": 19.27,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 11.32,
+        "runs_ms": [
+          9.56,
+          13.52,
+          11.32
+        ],
+        "cold_ms": null,
+        "rss_mb": 11.15,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 28.64,
+        "runs_ms": [
+          26.05,
+          36.56,
+          28.64
+        ],
+        "cold_ms": null,
+        "rss_mb": 14.52,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 9.31,
+        "runs_ms": [
+          9.31,
+          13.59,
+          7.07
+        ],
+        "cold_ms": null,
+        "rss_mb": 13.14,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 3.66,
+        "runs_ms": [
+          3.38,
+          4.84,
+          3.66
+        ],
+        "cold_ms": null,
+        "rss_mb": 15.14,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "tla-next": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 42.99,
+        "runs_ms": [
+          42.99,
+          40.3,
+          55.56
+        ],
+        "cold_ms": null,
+        "rss_mb": 23.08,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 513.05,
+        "runs_ms": [
+          513.05,
+          470.26,
+          551.84
+        ],
+        "cold_ms": null,
+        "rss_mb": 31.36,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 1109.67,
+        "runs_ms": [
+          1057.01,
+          1109.67,
+          1312.3
+        ],
+        "cold_ms": null,
+        "rss_mb": 55.47,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 181.91,
+        "runs_ms": [
+          148.98,
+          193.61,
+          181.91
+        ],
+        "cold_ms": null,
+        "rss_mb": 25.99,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 36.7,
+        "runs_ms": [
+          36.7,
+          51.73,
+          36.58
+        ],
+        "cold_ms": null,
+        "rss_mb": 19.56,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 14.13,
+        "runs_ms": [
+          11.16,
+          18.74,
+          14.13
+        ],
+        "cold_ms": null,
+        "rss_mb": 17.8,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "everystate": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 52.9,
+        "runs_ms": [
+          52.9,
+          50.69,
+          66.12
+        ],
+        "cold_ms": null,
+        "rss_mb": 23.19,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 594.02,
+        "runs_ms": [
+          594.02,
+          585.33,
+          627.92
+        ],
+        "cold_ms": null,
+        "rss_mb": 46.98,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 3421.46,
+        "runs_ms": [
+          2955.83,
+          3421.46,
+          3465.29
+        ],
+        "cold_ms": null,
+        "rss_mb": 46.93,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 192.87,
+        "runs_ms": [
+          177.38,
+          222.83,
+          192.87
+        ],
+        "cold_ms": null,
+        "rss_mb": 26.36,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 57.89,
+        "runs_ms": [
+          57.89,
+          71.02,
+          57.43
+        ],
+        "cold_ms": null,
+        "rss_mb": 23.05,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 4.75,
+        "runs_ms": [
+          3.56,
+          5.96,
+          4.75
+        ],
+        "cold_ms": null,
+        "rss_mb": 17.04,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "manyan": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 92.13,
+        "runs_ms": [
+          80.1,
+          92.96,
+          92.13
+        ],
+        "cold_ms": null,
+        "rss_mb": 7.12,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 2165.69,
+        "runs_ms": [
+          2120.58,
+          2165.69,
+          2357.81
+        ],
+        "cold_ms": null,
+        "rss_mb": 16.76,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 3806.44,
+        "runs_ms": [
+          2948.05,
+          4309.6,
+          3806.44
+        ],
+        "cold_ms": null,
+        "rss_mb": 28.8,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 403.68,
+        "runs_ms": [
+          403.68,
+          466.67,
+          396.5
+        ],
+        "cold_ms": null,
+        "rss_mb": 6.99,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 41.18,
+        "runs_ms": [
+          38.16,
+          53.93,
+          41.18
+        ],
+        "cold_ms": null,
+        "rss_mb": 4.07,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 2.0,
+        "runs_ms": [
+          2.0,
+          2.79,
+          1.91
+        ],
+        "cold_ms": null,
+        "rss_mb": 2.5,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    },
+    "diodor": {
+      "Pipeline36": {
+        "status": "pass",
+        "ms": 52.9,
+        "runs_ms": [
+          52.56,
+          52.9,
+          58.12
+        ],
+        "cold_ms": null,
+        "rss_mb": 30.25,
+        "distinct": 4209,
+        "generated": 18605,
+        "rc": 0,
+        "note": ""
+      },
+      "Commit": {
+        "status": "pass",
+        "ms": 147.54,
+        "runs_ms": [
+          147.54,
+          112.92,
+          187.56
+        ],
+        "cold_ms": null,
+        "rss_mb": 34.38,
+        "distinct": 282251,
+        "generated": 2304538,
+        "rc": 0,
+        "note": ""
+      },
+      "GameOfLife": {
+        "status": "pass",
+        "ms": 2434.05,
+        "runs_ms": [
+          2312.48,
+          3038.93,
+          2434.05
+        ],
+        "cold_ms": null,
+        "rss_mb": 43.5,
+        "distinct": 65536,
+        "generated": 131072,
+        "rc": 0,
+        "note": ""
+      },
+      "Philosophers": {
+        "status": "pass",
+        "ms": 49.47,
+        "runs_ms": [
+          39.68,
+          56.21,
+          49.47
+        ],
+        "cold_ms": null,
+        "rss_mb": 20.75,
+        "distinct": 128889,
+        "generated": 524551,
+        "rc": 0,
+        "note": ""
+      },
+      "Queue": {
+        "status": "pass",
+        "ms": 51.58,
+        "runs_ms": [
+          45.34,
+          64.09,
+          51.58
+        ],
+        "cold_ms": null,
+        "rss_mb": 15.0,
+        "distinct": 44044,
+        "generated": 87361,
+        "rc": 0,
+        "note": ""
+      },
+      "Store": {
+        "status": "pass",
+        "ms": 3.73,
+        "runs_ms": [
+          3.73,
+          4.28,
+          3.58
+        ],
+        "cold_ms": null,
+        "rss_mb": 10.0,
+        "distinct": 12,
+        "generated": 13,
+        "rc": 12,
+        "note": ""
+      }
+    }
+  },
+  "suite2_8w": {
+    "tiger-tla": {
+      "MCLamportMutex": {
+        "status": "pass",
+        "ms": 402.36,
+        "runs_ms": [
+          402.36,
+          468.32,
+          368.4
+        ],
+        "cold_ms": null,
+        "rss_mb": 55.66,
+        "distinct": 724274,
+        "generated": 2729079,
+        "rc": 0,
+        "note": ""
+      },
+      "Barriers": {
+        "status": "pass",
+        "ms": 139.4,
+        "runs_ms": [
+          139.4,
+          149.18,
+          120.09
+        ],
+        "cold_ms": null,
+        "rss_mb": 12.2,
+        "distinct": 29279,
+        "generated": 104515,
+        "rc": 0,
+        "note": ""
+      },
+      "MCVoting": {
+        "status": "pass",
+        "ms": 84.9,
+        "runs_ms": [
+          84.9,
+          86.26,
+          74.99
+        ],
+        "cold_ms": null,
+        "rss_mb": 14.64,
+        "distinct": 6752,
+        "generated": 41017,
+        "rc": 0,
+        "note": ""
+      },
+      "MCBinarySearch": {
+        "status": "pass",
+        "ms": 74.53,
+        "runs_ms": [
+          82.92,
+          74.53,
+          71.11
+        ],
+        "cold_ms": null,
+        "rss_mb": 20.93,
+        "distinct": 27953,
+        "generated": 34383,
+        "rc": 0,
+        "note": ""
+      },
+      "MCDisruptor_MPMC": {
+        "status": "pass",
+        "ms": 115.76,
+        "runs_ms": [
+          165.4,
+          115.76,
+          89.51
+        ],
+        "cold_ms": null,
+        "rss_mb": 21.09,
+        "distinct": 112929,
+        "generated": 422781,
+        "rc": 0,
+        "note": ""
+      },
+      "PaxosCommit": {
+        "status": "pass",
+        "ms": 2358.82,
+        "runs_ms": [
+          1986.04,
+          2358.82,
+          2473.81
+        ],
+        "cold_ms": null,
+        "rss_mb": 149.14,
+        "distinct": 1321761,
+        "generated": 16375079,
+        "rc": 0,
+        "note": ""
+      },
+      "EWD998Small": {
+        "status": "pass",
+        "ms": 1059.4,
+        "runs_ms": [
+          1310.81,
+          1059.4,
+          907.45
+        ],
+        "cold_ms": null,
+        "rss_mb": 107.62,
+        "distinct": 1520618,
+        "generated": 11238019,
+        "rc": 0,
+        "note": ""
+      },
+      "MCbtree": {
+        "status": "pass",
+        "ms": 362.29,
+        "runs_ms": [
+          449.28,
+          362.29,
+          328.38
+        ],
+        "cold_ms": null,
+        "rss_mb": 71.27,
+        "distinct": 374727,
+        "generated": 2820091,
+        "rc": 0,
+        "note": ""
+      },
+      "FastPaxos": {
+        "status": "pass",
+        "ms": 548.52,
+        "runs_ms": [
+          604.51,
+          548.52,
+          401.88
+        ],
+        "cold_ms": null,
+        "rss_mb": 37.85,
+        "distinct": 25617,
+        "generated": 320053,
+        "rc": 0,
+        "note": ""
+      },
+      "SpanTree": {
+        "status": "pass",
+        "ms": 29.84,
+        "runs_ms": [
+          33.63,
+          29.84,
+          19.91
+        ],
+        "cold_ms": null,
+        "rss_mb": 9.5,
+        "distinct": 1236,
+        "generated": 10278,
+        "rc": 0,
+        "note": ""
+      },
+      "cf1s_folklore": {
+        "status": "pass",
+        "ms": 3016.92,
+        "runs_ms": [
+          3016.92,
+          3238.96,
+          2185.85
+        ],
+        "cold_ms": null,
+        "rss_mb": 392.13,
+        "distinct": 2057174,
+        "generated": 22438432,
+        "rc": 0,
+        "note": ""
+      },
+      "TLCSailfish1": {
+        "status": "pass",
+        "ms": 1000.66,
+        "runs_ms": [
+          1158.14,
+          1000.66,
+          868.52
+        ],
+        "cold_ms": null,
+        "rss_mb": 84.85,
+        "distinct": 109604,
+        "generated": 314144,
+        "rc": 0,
+        "note": ""
+      }
+    },
+    "tla-next": {
+      "MCLamportMutex": {
+        "status": "pass",
+        "ms": 756.35,
+        "runs_ms": [
+          756.35,
+          877.91,
+          718.83
+        ],
+        "cold_ms": null,
+        "rss_mb": 235.06,
+        "distinct": 724274,
+        "generated": 2729079,
+        "rc": 0,
+        "note": ""
+      },
+      "Barriers": {
+        "status": "pass",
+        "ms": 168.9,
+        "runs_ms": [
+          168.9,
+          227.89,
+          161.51
+        ],
+        "cold_ms": null,
+        "rss_mb": 89.3,
+        "distinct": 29279,
+        "generated": 104515,
+        "rc": 0,
+        "note": ""
+      },
+      "MCVoting": {
+        "status": "pass",
+        "ms": 93.74,
+        "runs_ms": [
+          93.74,
+          95.87,
+          85.42
+        ],
+        "cold_ms": null,
+        "rss_mb": 70.58,
+        "distinct": 6752,
+        "generated": 41017,
+        "rc": 0,
+        "note": ""
+      },
+      "MCBinarySearch": {
+        "status": "pass",
+        "ms": 490.39,
+        "runs_ms": [
+          486.28,
+          505.76,
+          490.39
+        ],
+        "cold_ms": null,
+        "rss_mb": 503.32,
+        "distinct": 27953,
+        "generated": 34383,
+        "rc": 0,
+        "note": ""
+      },
+      "MCDisruptor_MPMC": {
+        "status": "pass",
+        "ms": 124.92,
+        "runs_ms": [
+          124.92,
+          136.2,
+          98.64
+        ],
+        "cold_ms": null,
+        "rss_mb": 56.49,
+        "distinct": 112929,
+        "generated": 422781,
+        "rc": 0,
+        "note": ""
+      },
+      "PaxosCommit": {
+        "status": "pass",
+        "ms": 2838.35,
+        "runs_ms": [
+          2987.67,
+          2838.35,
+          2673.04
+        ],
+        "cold_ms": null,
+        "rss_mb": 1008.19,
+        "distinct": 1321761,
+        "generated": 16959159,
+        "rc": 0,
+        "note": ""
+      },
+      "EWD998Small": {
+        "status": "pass",
+        "ms": 1116.52,
+        "runs_ms": [
+          1487.2,
+          1116.52,
+          1020.77
+        ],
+        "cold_ms": null,
+        "rss_mb": 252.36,
+        "distinct": 1520618,
+        "generated": 11238019,
+        "rc": 0,
+        "note": ""
+      },
+      "MCbtree": {
+        "status": "pass",
+        "ms": 273.02,
+        "runs_ms": [
+          335.15,
+          273.02,
+          196.12
+        ],
+        "cold_ms": null,
+        "rss_mb": 83.0,
+        "distinct": 374727,
+        "generated": 2820091,
+        "rc": 0,
+        "note": ""
+      },
+      "FastPaxos": {
+        "status": "pass",
+        "ms": 445.72,
+        "runs_ms": [
+          554.91,
+          445.72,
+          382.29
+        ],
+        "cold_ms": null,
+        "rss_mb": 136.34,
+        "distinct": 25617,
+        "generated": 320053,
+        "rc": 0,
+        "note": ""
+      },
+      "SpanTree": {
+        "status": "pass",
+        "ms": 46.81,
+        "runs_ms": [
+          52.49,
+          46.81,
+          33.1
+        ],
+        "cold_ms": null,
+        "rss_mb": 25.91,
+        "distinct": 1236,
+        "generated": 10278,
+        "rc": 0,
+        "note": ""
+      },
+      "cf1s_folklore": {
+        "status": "pass",
+        "ms": 8726.66,
+        "runs_ms": [
+          9013.37,
+          8726.66,
+          6879.25
+        ],
+        "cold_ms": null,
+        "rss_mb": 501.85,
+        "distinct": 2057174,
+        "generated": 22438432,
+        "rc": 0,
+        "note": ""
+      },
+      "TLCSailfish1": {
+        "status": "pass",
+        "ms": 671.1,
+        "runs_ms": [
+          736.37,
+          671.1,
+          589.25
+        ],
+        "cold_ms": null,
+        "rss_mb": 279.22,
+        "distinct": 109604,
+        "generated": 314144,
+        "rc": 0,
+        "note": ""
+      }
+    },
+    "manyan": {
+      "MCLamportMutex": {
+        "status": "pass",
+        "ms": 959.12,
+        "runs_ms": [
+          959.12,
+          1071.53,
+          923.82
+        ],
+        "cold_ms": null,
+        "rss_mb": 103.5,
+        "distinct": 724274,
+        "generated": 2729079,
+        "rc": 0,
+        "note": ""
+      },
+      "Barriers": {
+        "status": "pass",
+        "ms": 209.86,
+        "runs_ms": [
+          209.86,
+          231.29,
+          195.68
+        ],
+        "cold_ms": null,
+        "rss_mb": 11.0,
+        "distinct": 29279,
+        "generated": 104515,
+        "rc": 0,
+        "note": ""
+      },
+      "MCVoting": {
+        "status": "pass",
+        "ms": 92.45,
+        "runs_ms": [
+          92.45,
+          104.79,
+          83.6
+        ],
+        "cold_ms": null,
+        "rss_mb": 5.62,
+        "distinct": 6752,
+        "generated": 41017,
+        "rc": 0,
+        "note": ""
+      },
+      "MCBinarySearch": {
+        "status": "pass",
+        "ms": 423.4,
+        "runs_ms": [
+          423.4,
+          427.09,
+          396.22
+        ],
+        "cold_ms": null,
+        "rss_mb": 115.15,
+        "distinct": 27953,
+        "generated": 34383,
+        "rc": 0,
+        "note": ""
+      },
+      "MCDisruptor_MPMC": {
+        "status": "pass",
+        "ms": 173.33,
+        "runs_ms": [
+          173.33,
+          213.44,
+          166.69
+        ],
+        "cold_ms": null,
+        "rss_mb": 10.12,
+        "distinct": 112929,
+        "generated": 422781,
+        "rc": 0,
+        "note": ""
+      },
+      "PaxosCommit": {
+        "status": "pass",
+        "ms": 5212.7,
+        "runs_ms": [
+          6207.43,
+          5212.7,
+          4738.7
+        ],
+        "cold_ms": null,
+        "rss_mb": 226.62,
+        "distinct": 1321761,
+        "generated": 16959159,
+        "rc": 0,
+        "note": ""
+      },
+      "EWD998Small": {
+        "status": "pass",
+        "ms": 1858.11,
+        "runs_ms": [
+          2255.32,
+          1858.11,
+          1786.06
+        ],
+        "cold_ms": null,
+        "rss_mb": 105.0,
+        "distinct": 1520618,
+        "generated": 11238019,
+        "rc": 0,
+        "note": ""
+      },
+      "MCbtree": {
+        "status": "pass",
+        "ms": 1376.85,
+        "runs_ms": [
+          1505.93,
+          1376.85,
+          1177.64
+        ],
+        "cold_ms": null,
+        "rss_mb": 65.12,
+        "distinct": 374727,
+        "generated": 2820091,
+        "rc": 0,
+        "note": ""
+      },
+      "FastPaxos": {
+        "status": "pass",
+        "ms": 534.06,
+        "runs_ms": [
+          616.95,
+          534.06,
+          490.66
+        ],
+        "cold_ms": null,
+        "rss_mb": 15.88,
+        "distinct": 25617,
+        "generated": 320053,
+        "rc": 0,
+        "note": ""
+      },
+      "SpanTree": {
+        "status": "pass",
+        "ms": 29.02,
+        "runs_ms": [
+          34.64,
+          29.02,
+          20.46
+        ],
+        "cold_ms": null,
+        "rss_mb": 3.75,
+        "distinct": 1236,
+        "generated": 10278,
+        "rc": 0,
+        "note": ""
+      },
+      "cf1s_folklore": {
+        "status": "pass",
+        "ms": 9142.31,
+        "runs_ms": [
+          9142.31,
+          10003.35,
+          7899.79
+        ],
+        "cold_ms": null,
+        "rss_mb": 638.24,
+        "distinct": 2057174,
+        "generated": 22438432,
+        "rc": 0,
+        "note": ""
+      },
+      "TLCSailfish1": {
+        "status": "pass",
+        "ms": 2013.22,
+        "runs_ms": [
+          2313.84,
+          2013.22,
+          1898.41
+        ],
+        "cold_ms": null,
+        "rss_mb": 41.38,
+        "distinct": 109604,
+        "generated": 314144,
+        "rc": 0,
+        "note": ""
+      }
+    },
+    "everystate": {
+      "MCLamportMutex": {
+        "status": "pass",
+        "ms": 1267.73,
+        "runs_ms": [
+          1267.73,
+          1321.64,
+          1207.48
+        ],
+        "cold_ms": null,
+        "rss_mb": 207.16,
+        "distinct": 724274,
+        "generated": 2729079,
+        "rc": 0,
+        "note": ""
+      },
+      "Barriers": {
+        "status": "pass",
+        "ms": 358.32,
+        "runs_ms": [
+          358.32,
+          374.02,
+          337.14
+        ],
+        "cold_ms": null,
+        "rss_mb": 162.41,
+        "distinct": 29279,
+        "generated": 104515,
+        "rc": 0,
+        "note": ""
+      },
+      "MCVoting": {
+        "status": "pass",
+        "ms": 208.61,
+        "runs_ms": [
+          226.72,
+          177.72,
+          208.61
+        ],
+        "cold_ms": null,
+        "rss_mb": 135.25,
+        "distinct": 6752,
+        "generated": 41017,
+        "rc": 0,
+        "note": ""
+      },
+      "MCBinarySearch": {
+        "status": "pass",
+        "ms": 795.1,
+        "runs_ms": [
+          795.1,
+          842.06,
+          782.59
+        ],
+        "cold_ms": null,
+        "rss_mb": 1008.48,
+        "distinct": 27953,
+        "generated": 34383,
+        "rc": 0,
+        "note": ""
+      },
+      "MCDisruptor_MPMC": {
+        "status": "pass",
+        "ms": 405.92,
+        "runs_ms": [
+          415.63,
+          405.92,
+          363.76
+        ],
+        "cold_ms": null,
+        "rss_mb": 142.44,
+        "distinct": 112929,
+        "generated": 422781,
+        "rc": 0,
+        "note": ""
+      },
+      "PaxosCommit": {
+        "status": "pass",
+        "ms": 7285.69,
+        "runs_ms": [
+          8528.04,
+          7285.69,
+          6341.13
+        ],
+        "cold_ms": null,
+        "rss_mb": 803.16,
+        "distinct": 1321761,
+        "generated": 16959159,
+        "rc": 0,
+        "note": ""
+      },
+      "EWD998Small": {
+        "status": "pass",
+        "ms": 3227.38,
+        "runs_ms": [
+          4011.11,
+          3227.38,
+          3035.17
+        ],
+        "cold_ms": null,
+        "rss_mb": 241.39,
+        "distinct": 1520618,
+        "generated": 11238019,
+        "rc": 0,
+        "note": ""
+      },
+      "MCbtree": {
+        "status": "pass",
+        "ms": 407.03,
+        "runs_ms": [
+          493.05,
+          407.03,
+          328.69
+        ],
+        "cold_ms": null,
+        "rss_mb": 191.23,
+        "distinct": 374727,
+        "generated": 2820091,
+        "rc": 0,
+        "note": ""
+      },
+      "FastPaxos": {
+        "status": "pass",
+        "ms": 1693.89,
+        "runs_ms": [
+          1884.48,
+          1693.89,
+          1378.31
+        ],
+        "cold_ms": null,
+        "rss_mb": 1349.31,
+        "distinct": 25617,
+        "generated": 320053,
+        "rc": 0,
+        "note": ""
+      },
+      "SpanTree": {
+        "status": "pass",
+        "ms": 19.8,
+        "runs_ms": [
+          30.22,
+          19.8,
+          14.13
+        ],
+        "cold_ms": null,
+        "rss_mb": 119.66,
+        "distinct": 1236,
+        "generated": 10278,
+        "rc": 0,
+        "note": ""
+      },
+      "cf1s_folklore": {
+        "status": "pass",
+        "ms": 3264.68,
+        "runs_ms": [
+          3378.27,
+          3264.68,
+          3033.33
+        ],
+        "cold_ms": null,
+        "rss_mb": 748.96,
+        "distinct": 2057174,
+        "generated": 22438432,
+        "rc": 0,
+        "note": ""
+      },
+      "TLCSailfish1": {
+        "status": "pass",
+        "ms": 4225.5,
+        "runs_ms": [
+          5239.03,
+          4225.5,
+          4140.89
+        ],
+        "cold_ms": null,
+        "rss_mb": 196.66,
+        "distinct": 109604,
+        "generated": 314144,
+        "rc": 0,
+        "note": ""
+      }
+    },
+    "fasttlc": {
+      "MCLamportMutex": {
+        "status": "pass",
+        "ms": 1347.32,
+        "runs_ms": [
+          1347.32,
+          1368.31,
+          1121.45
+        ],
+        "cold_ms": null,
+        "rss_mb": 204.46,
+        "distinct": 724274,
+        "generated": 2729079,
+        "rc": 0,
+        "note": ""
+      },
+      "Barriers": {
+        "status": "pass",
+        "ms": 316.97,
+        "runs_ms": [
+          316.97,
+          351.76,
+          295.05
+        ],
+        "cold_ms": null,
+        "rss_mb": 152.04,
+        "distinct": 29279,
+        "generated": 104515,
+        "rc": 0,
+        "note": ""
+      },
+      "MCVoting": {
+        "status": "pass",
+        "ms": 244.0,
+        "runs_ms": [
+          244.0,
+          260.69,
+          217.05
+        ],
+        "cold_ms": null,
+        "rss_mb": 136.07,
+        "distinct": 6752,
+        "generated": 41017,
+        "rc": 0,
+        "note": ""
+      },
+      "MCBinarySearch": {
+        "status": "pass",
+        "ms": 817.52,
+        "runs_ms": [
+          817.52,
+          842.93,
+          722.39
+        ],
+        "cold_ms": null,
+        "rss_mb": 1001.33,
+        "distinct": 27953,
+        "generated": 34383,
+        "rc": 0,
+        "note": ""
+      },
+      "MCDisruptor_MPMC": {
+        "status": "pass",
+        "ms": 387.65,
+        "runs_ms": [
+          387.65,
+          400.05,
+          344.87
+        ],
+        "cold_ms": null,
+        "rss_mb": 130.2,
+        "distinct": 112929,
+        "generated": 422781,
+        "rc": 0,
+        "note": ""
+      },
+      "PaxosCommit": {
+        "status": "pass",
+        "ms": 6817.03,
+        "runs_ms": [
+          8621.33,
+          6817.03,
+          5895.21
+        ],
+        "cold_ms": null,
+        "rss_mb": 1256.4,
+        "distinct": 1321761,
+        "generated": 16959159,
+        "rc": 0,
+        "note": ""
+      },
+      "EWD998Small": {
+        "status": "pass",
+        "ms": 3279.22,
+        "runs_ms": [
+          3774.17,
+          3279.22,
+          3018.31
+        ],
+        "cold_ms": null,
+        "rss_mb": 240.03,
+        "distinct": 1520618,
+        "generated": 11238019,
+        "rc": 0,
+        "note": ""
+      },
+      "MCbtree": {
+        "status": "pass",
+        "ms": 767.66,
+        "runs_ms": [
+          989.04,
+          767.66,
+          655.89
+        ],
+        "cold_ms": null,
+        "rss_mb": 161.97,
+        "distinct": 374727,
+        "generated": 2820091,
+        "rc": 0,
+        "note": ""
+      },
+      "FastPaxos": {
+        "status": "pass",
+        "ms": 1831.84,
+        "runs_ms": [
+          1952.62,
+          1831.84,
+          1451.49
+        ],
+        "cold_ms": null,
+        "rss_mb": 1335.0,
+        "distinct": 25617,
+        "generated": 320053,
+        "rc": 0,
+        "note": ""
+      },
+      "SpanTree": {
+        "status": "pass",
+        "ms": 39.08,
+        "runs_ms": [
+          44.37,
+          39.08,
+          25.16
+        ],
+        "cold_ms": null,
+        "rss_mb": 113.86,
+        "distinct": 1236,
+        "generated": 10278,
+        "rc": 0,
+        "note": ""
+      },
+      "cf1s_folklore": {
+        "status": "pass",
+        "ms": 4981.08,
+        "runs_ms": [
+          6283.43,
+          4981.08,
+          4766.89
+        ],
+        "cold_ms": null,
+        "rss_mb": 1873.85,
+        "distinct": 2057174,
+        "generated": 22438432,
+        "rc": 0,
+        "note": ""
+      },
+      "TLCSailfish1": {
+        "status": "pass",
+        "ms": 4332.08,
+        "runs_ms": [
+          5295.5,
+          4332.08,
+          4137.09
+        ],
+        "cold_ms": null,
+        "rss_mb": 185.86,
+        "distinct": 109604,
+        "generated": 314144,
+        "rc": 0,
+        "note": ""
+      }
+    },
+    "taehoon-tlc-rs": {
+      "MCLamportMutex": {
+        "status": "pass",
+        "ms": 1366.07,
+        "runs_ms": [
+          1366.07,
+          1391.73,
+          1223.3
+        ],
+        "cold_ms": null,
+        "rss_mb": 63.14,
+        "distinct": 724274,
+        "generated": 2729079,
+        "rc": 0,
+        "note": ""
+      },
+      "Barriers": {
+        "status": "pass",
+        "ms": 278.48,
+        "runs_ms": [
+          281.93,
+          278.48,
+          267.5
+        ],
+        "cold_ms": null,
+        "rss_mb": 18.14,
+        "distinct": 29279,
+        "generated": 104515,
+        "rc": 0,
+        "note": ""
+      },
+      "MCVoting": {
+        "status": "pass",
+        "ms": 245.86,
+        "runs_ms": [
+          244.65,
+          251.2,
+          245.86
+        ],
+        "cold_ms": null,
+        "rss_mb": 8.84,
+        "distinct": 6752,
+        "generated": 41017,
+        "rc": 0,
+        "note": ""
+      },
+      "MCBinarySearch": {
+        "status": "pass",
+        "ms": 772.23,
+        "runs_ms": [
+          772.23,
+          792.96,
+          667.47
+        ],
+        "cold_ms": null,
+        "rss_mb": 123.5,
+        "distinct": 27953,
+        "generated": 34383,
+        "rc": 0,
+        "note": ""
+      },
+      "MCDisruptor_MPMC": {
+        "status": "pass",
+        "ms": 456.64,
+        "runs_ms": [
+          456.64,
+          466.09,
+          425.02
+        ],
+        "cold_ms": null,
+        "rss_mb": 18.21,
+        "distinct": 112929,
+        "generated": 422781,
+        "rc": 0,
+        "note": ""
+      },
+      "PaxosCommit": {
+        "status": "pass",
+        "ms": 7703.38,
+        "runs_ms": [
+          7703.38,
+          6783.42,
+          8266.32
+        ],
+        "cold_ms": null,
+        "rss_mb": 202.22,
+        "distinct": 1321761,
+        "generated": 16959159,
+        "rc": 0,
+        "note": ""
+      },
+      "EWD998Small": {
+        "status": "pass",
+        "ms": 1189.54,
+        "runs_ms": [
+          1241.8,
+          1130.73,
+          1189.54
+        ],
+        "cold_ms": null,
+        "rss_mb": 149.02,
+        "distinct": 1520618,
+        "generated": 11238019,
+        "rc": 0,
+        "note": ""
+      },
+      "MCbtree": {
+        "status": "pass",
+        "ms": 1139.19,
+        "runs_ms": [
+          1275.07,
+          1139.19,
+          940.0
+        ],
+        "cold_ms": null,
+        "rss_mb": 152.75,
+        "distinct": 374727,
+        "generated": 2820091,
+        "rc": 0,
+        "note": ""
+      },
+      "FastPaxos": {
+        "status": "pass",
+        "ms": 1283.18,
+        "runs_ms": [
+          1319.79,
+          1283.18,
+          986.33
+        ],
+        "cold_ms": null,
+        "rss_mb": 28.6,
+        "distinct": 25617,
+        "generated": 320053,
+        "rc": 0,
+        "note": ""
+      },
+      "SpanTree": {
+        "status": "pass",
+        "ms": 45.29,
+        "runs_ms": [
+          54.17,
+          45.29,
+          31.66
+        ],
+        "cold_ms": null,
+        "rss_mb": 8.12,
+        "distinct": 1236,
+        "generated": 10278,
+        "rc": 0,
+        "note": ""
+      },
+      "cf1s_folklore": {
+        "status": "pass",
+        "ms": 13948.72,
+        "runs_ms": [
+          17349.61,
+          13948.72,
+          13169.89
+        ],
+        "cold_ms": null,
+        "rss_mb": 1283.14,
+        "distinct": 2057174,
+        "generated": 22438432,
+        "rc": 0,
+        "note": ""
+      },
+      "TLCSailfish1": {
+        "status": "pass",
+        "ms": 3112.07,
+        "runs_ms": [
+          3285.5,
+          3112.07,
+          2834.32
+        ],
+        "cold_ms": null,
+        "rss_mb": 705.41,
+        "distinct": 109604,
+        "generated": 314144,
+        "rc": 0,
+        "note": ""
+      }
+    },
+    "diodor": {
+      "MCLamportMutex": {
+        "status": "pass",
+        "ms": 204.63,
+        "runs_ms": [
+          204.63,
+          222.88,
+          195.89
+        ],
+        "cold_ms": null,
+        "rss_mb": 83.38,
+        "distinct": 724274,
+        "generated": 2729079,
+        "rc": 0,
+        "note": ""
+      },
+      "Barriers": {
+        "status": "error",
+        "cold_ms": null,
+        "ms": null,
+        "rss_mb": null,
+        "distinct": null,
+        "generated": null,
+        "rc": 3,
+        "note": "Error: unsupported: /home/user/bench_work/examples/tlaplus-examples/barriers/Barriers.tla:261:5: unsupported module declaration at \"BY\""
+      },
+      "MCVoting": {
+        "status": "error",
+        "cold_ms": null,
+        "ms": null,
+        "rss_mb": null,
+        "distinct": null,
+        "generated": null,
+        "rc": 3,
+        "note": "Error: unsupported: /home/user/bench_work/examples/tlaplus-examples/PaxosHowToWinATuringAward/Voting.tla:246:3: unsupported module declaration at \"BY\""
+      },
+      "MCBinarySearch": {
+        "status": "error",
+        "cold_ms": null,
+        "ms": null,
+        "rss_mb": null,
+        "distinct": null,
+        "generated": null,
+        "rc": 3,
+        "note": "Error: unsupported: /home/user/bench_work/examples/tlaplus-examples/LoopInvariance/BinarySearch.tla:30:5: unsupported ASSUME/PROVE fact bodies at \"ASSUME\""
+      },
+      "MCDisruptor_MPMC": {
+        "status": "pass",
+        "ms": 308.25,
+        "runs_ms": [
+          283.6,
+          328.29,
+          308.25
+        ],
+        "cold_ms": null,
+        "rss_mb": 93.88,
+        "distinct": 112929,
+        "generated": 422781,
+        "rc": 0,
+        "note": ""
+      },
+      "PaxosCommit": {
+        "status": "pass",
+        "ms": 6587.08,
+        "runs_ms": [
+          7202.95,
+          6587.08,
+          5436.32
+        ],
+        "cold_ms": null,
+        "rss_mb": 452.02,
+        "distinct": 1321761,
+        "generated": 16375079,
+        "rc": 0,
+        "note": ""
+      },
+      "EWD998Small": {
+        "status": "error",
+        "cold_ms": null,
+        "ms": null,
+        "rss_mb": null,
+        "distinct": null,
+        "generated": null,
+        "rc": 3,
+        "note": "Error: unsupported: /home/user/bench_work/examples/community-modules/TLAPS.tla:163:1: unsupported module declaration at \"OBVIOUS\""
+      },
+      "MCbtree": {
+        "status": "pass",
+        "ms": 910.18,
+        "runs_ms": [
+          1105.45,
+          910.18,
+          735.98
+        ],
+        "cold_ms": null,
+        "rss_mb": 150.75,
+        "distinct": 374727,
+        "generated": 2820091,
+        "rc": 0,
+        "note": ""
+      },
+      "FastPaxos": {
+        "status": "pass",
+        "ms": 342.36,
+        "runs_ms": [
+          359.55,
+          342.36,
+          231.9
+        ],
+        "cold_ms": null,
+        "rss_mb": 83.38,
+        "distinct": 25617,
+        "generated": 320053,
+        "rc": 0,
+        "note": ""
+      },
+      "SpanTree": {
+        "status": "pass",
+        "ms": 69.78,
+        "runs_ms": [
+          80.46,
+          69.78,
+          44.59
+        ],
+        "cold_ms": null,
+        "rss_mb": 35.5,
+        "distinct": 1236,
+        "generated": 10278,
+        "rc": 0,
+        "note": ""
+      },
+      "cf1s_folklore": {
+        "status": "timeout",
+        "cold_ms": null,
+        "ms": null,
+        "rss_mb": null,
+        "distinct": null,
+        "generated": null,
+        "rc": null,
+        "note": "timeout > 30s"
+      },
+      "TLCSailfish1": {
+        "status": "pass",
+        "ms": 568.8,
+        "runs_ms": [
+          661.91,
+          568.8,
+          506.76
+        ],
+        "cold_ms": null,
+        "rss_mb": 158.25,
+        "distinct": 109604,
+        "generated": 314144,
+        "rc": 0,
+        "note": ""
+      }
+    }
+  },
+  "suite2_1w_focus": {},
+  "suite3_spock": {},
+  "meta": {
+    "timestamp_utc": "2026-12-06T05:11:29Z",
+    "tag": "wave16-general-engine",
+    "notes": "Wave 16: DirectSym >=2 + singleton fp fix, Assert/LAMBDA parallel, compiled Assert/beta-fcn/HO-seq/rec-fcn/ENABLED, ReleaseSafe memset elim, general memo",
+    "git_sha": "198f072",
+    "git_dirty": true,
+    "boat_sandbox": "bx_4brnvxrj"
+  }
+}

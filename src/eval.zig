@@ -2507,7 +2507,7 @@ pub const ModelEnv = struct {
         return e == .op and e.op.kind == .enabled;
     }
 
-    fn lookup_sym_with_parent(self: *const ModelEnv, m0: ModuleId, name: StrId) ?Sym {
+    pub fn lookup_sym_with_parent(self: *const ModelEnv, m0: ModuleId, name: StrId) ?Sym {
         assert(m0 < self.mod_syms.items.len);
         assert(name != invalid);
         var m = m0;

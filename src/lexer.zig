@@ -204,7 +204,7 @@ const Scanner = struct {
         assert(self.offset <= self.source.len);
         assert(self.line > 0);
         while (self.offset < self.source.len) {
-            try self.skip_trivia();
+            self.skip_preamble_trivia();
             if (self.offset == self.source.len) return;
             if (self.starts("----")) {
                 var end = self.offset + 4;
@@ -214,6 +214,31 @@ const Scanner = struct {
             } else {
                 self.advance(1);
             }
+        }
+    }
+
+    fn skip_preamble_trivia(self: *Scanner) void {
+        assert(self.offset <= self.source.len);
+        assert(self.line > 0);
+        while (self.offset < self.source.len) {
+            const byte = self.at(self.offset);
+            if (std.ascii.isWhitespace(byte)) {
+                self.advance(1);
+            } else if (self.starts("\\*")) {
+                while (self.offset < self.source.len and self.at(self.offset) != '\n') {
+                    self.advance(1);
+                }
+            } else if (self.starts("(*")) {
+                const save_off = self.offset;
+                const save_line = self.line;
+                const save_col = self.col;
+                self.skip_block() catch {
+                    self.offset = save_off;
+                    self.line = save_line;
+                    self.col = save_col;
+                    self.advance(2);
+                };
+            } else break;
         }
     }
 
@@ -573,4 +598,15 @@ test "module framing ignores header text in comments and trailing prose" {
     try std.testing.expectEqual(.end, tokens[tokens.len - 3].kind);
     try std.testing.expectEqual(.end, tokens[tokens.len - 2].kind);
     try std.testing.expectEqual(.eof, tokens[tokens.len - 1].kind);
+
+    // Unclosed `(*` preamble lines before `---- MODULE` are ignored as free-form prose.
+    const preamble_tokens = try lex(gpa,
+        \\(* Licensed to the Apache Software Foundation
+        \\(* under one or more agreements.
+        \\---- MODULE PreambleOk ----
+        \\X == 1
+        \\====
+    , .module);
+    defer gpa.free(preamble_tokens);
+    try std.testing.expectEqualStrings("PreambleOk", preamble_tokens[2].text);
 }

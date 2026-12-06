@@ -966,6 +966,13 @@ pub const ValuePool = struct {
     enum_cap: u32 = 0,
     /// Monotonic counter bumped on `reset_scratch` so VM caches detect stale scratch IDs.
     scratch_epoch: u64 = 1,
+    /// Upper bound (`max_handle + 1`) of lazy handles allocated in scratch since `reset_scratch`.
+    scratch_lazy_end: u32 = 0,
+    /// Upper bound (`max_handle + 1`) of lazy handles promoted into the permanent arena.
+    perm_lazy_end: u32 = 0,
+    /// Reusable scratch buffers for packed-row materialization (avoids per-call stack `memset`).
+    mat_vals: [256]ValueId = .{none} ** 256,
+    mat_bitset: [512]ValueId = .{none} ** 512,
 
     pub fn init_in_place(
         target: *ValuePool,
@@ -1128,6 +1135,7 @@ pub const ValuePool = struct {
             .shared_perm = &master.arenas[0],
             .shared_perm_pool = master,
             .small_ints_ro = master.small_ints.items,
+            .perm_lazy_end = master.perm_lazy_end,
         };
         errdefer target.deinit_worker();
         try target.str_vals.appendSlice(gpa, master.str_vals.items);
@@ -1177,6 +1185,7 @@ pub const ValuePool = struct {
         self.shared_perm_pool = master;
         self.shared_curr = curr;
         self.curr_entries = if (curr) |c| @intCast(c.entries.items.len) else 0;
+        self.perm_lazy_end = master.perm_lazy_end;
         self.need_serial = false;
         if (master.str_vals.items.len > self.str_vals.items.len) {
             self.str_vals.clearRetainingCapacity();
@@ -1210,6 +1219,7 @@ pub const ValuePool = struct {
         assert(self.ens_stack.items.len == 0);
         assert(self.mem_stack.items.len == 0);
         self.scratch_epoch +%= 1;
+        self.scratch_lazy_end = 0;
         self.arenas[1].reset();
         self.worker_enums.clear();
         self.worker_fps.clear();
@@ -2455,6 +2465,7 @@ pub const ValuePool = struct {
             .fin = false,
             .deep = true,
         };
+        if (handle + 1 > self.scratch_lazy_end) self.scratch_lazy_end = handle + 1;
         return self.alloc(.scratch, e, &.{});
     }
 
@@ -2493,6 +2504,7 @@ pub const ValuePool = struct {
             .deep = true,
             .prep = true,
         };
+        if (handle + 1 > self.scratch_lazy_end) self.scratch_lazy_end = handle + 1;
         return self.alloc_from_kid_buf(.scratch, e);
     }
 
@@ -6366,18 +6378,30 @@ pub const ValuePool = struct {
     pub fn has_lazy_above(self: *const ValuePool, root: ValueId, min_handle: u32) bool {
         assert(root != none);
         assert(self.consistent());
+        if (self.perm_lazy_end <= min_handle) {
+            if (self.scratch_lazy_end <= min_handle) return false;
+            if (!is_scratch(root)) return false;
+        }
         const root_e = self.get(root);
         if ((root_e.tag == .filter_set or root_e.tag == .lazy_fcn) and
             root_e.b >= min_handle)
         {
             return true;
         }
+        const first = self.lazy_cursor_for(root, root_e) orelse return false;
+        return self.has_lazy_above_walk(first, min_handle);
+    }
+
+    noinline fn has_lazy_above_walk(
+        self: *const ValuePool,
+        first: LazyCursor,
+        min_handle: u32,
+    ) bool {
+        assert(first.id != none);
+        assert(self.consistent());
         var stk: [256]LazyCursor = undefined;
-        var sp: usize = 0;
-        if (self.lazy_cursor_for(root, root_e)) |cur| {
-            stk[0] = cur;
-            sp = 1;
-        }
+        stk[0] = first;
+        var sp: usize = 1;
         while (sp > 0) {
             const top = &stk[sp - 1];
             const child: ValueId = if (top.next < top.end) blk: {
@@ -6552,6 +6576,9 @@ pub const ValuePool = struct {
         const src_fp = self.fp_cached(src);
         const fp = if (!src_fp.is_zero()) src_fp else self.fp_cached(x);
         const id = try self.alloc(.perm, e, kids.items);
+        if ((e.tag == .filter_set or e.tag == .lazy_fcn) and e.b + 1 > self.perm_lazy_end) {
+            self.perm_lazy_end = e.b + 1;
+        }
         self.arenas[0].fps.items[slot(id)] = fp;
         try self.intern_insert(h, id);
         return id;
@@ -6643,6 +6670,9 @@ pub const ValuePool = struct {
         const src_fp = src_pool.fp_cached(src);
         const fp = if (!src_fp.is_zero()) src_fp else src_pool.fp_cached(x);
         const id = try self.alloc(.perm, e, kids.items);
+        if ((e.tag == .filter_set or e.tag == .lazy_fcn) and e.b + 1 > self.perm_lazy_end) {
+            self.perm_lazy_end = e.b + 1;
+        }
         self.arenas[0].fps.items[slot(id)] = fp;
         try self.intern_insert(h, id);
         return id;
@@ -7329,4 +7359,39 @@ test "pair_prefix_range handles sorted pairs, wide degrees, mixed sets, and mism
         @as(?ValuePool.PairRange, null),
         try p.pair_prefix_range(mixed, try p.mk_int(1)),
     );
+}
+
+test "wave16: has_lazy_above watermarks track scratch and perm lazy values" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+
+    const s_plain = try p.mk_set(&.{ try p.mk_int(1), try p.mk_int(2) });
+    try testing.expectEqual(@as(u32, 0), p.perm_lazy_end);
+    try testing.expectEqual(@as(u32, 0), p.scratch_lazy_end);
+    try testing.expect(!p.has_lazy_above(s_plain, 0));
+
+    // Scratch filter_set advances scratch_lazy_end and is found through wrapping containers.
+    const f_scr = try p.mk_filter_set(s_plain, 5);
+    const wrap = try p.mk_tuple(&.{ try p.mk_int(0), f_scr });
+    try testing.expectEqual(@as(u32, 6), p.scratch_lazy_end);
+    try testing.expect(p.has_lazy_above(wrap, 0));
+    try testing.expect(p.has_lazy_above(wrap, 5));
+    try testing.expect(!p.has_lazy_above(wrap, 6));
+    try testing.expect(!p.has_lazy_above(p.empty_set, 0));
+
+    // Resetting scratch clears scratch_lazy_end.
+    p.reset_scratch();
+    try testing.expectEqual(@as(u32, 0), p.scratch_lazy_end);
+    try testing.expect(!p.has_lazy_above(p.empty_set, 0));
+
+    // Perm filter_set updates perm_lazy_end and survives reset_scratch.
+    const base_p = try p.promote(try p.mk_interval(1, 3));
+    const f_scr2 = try p.mk_filter_set(base_p, 3);
+    const f_perm = try p.promote_keep_lazy(f_scr2);
+    try testing.expect(p.perm_lazy_end >= 4);
+    p.reset_scratch();
+    try testing.expect(p.has_lazy_above(f_perm, 3));
+    try testing.expect(!p.has_lazy_above(f_perm, 4));
 }

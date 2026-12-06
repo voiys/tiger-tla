@@ -2513,6 +2513,7 @@ const LiveCtx = struct {
                 cur,
                 self.n,
                 plan.changed_vars[0..plan.changed_len],
+                plan.enabled_plain,
             )
         else
             vm.eval_bool(&lc.model, plan.entry, self.env, cur, nxt);
@@ -2522,7 +2523,7 @@ const LiveCtx = struct {
             return res.ok;
         }
         self.env.pool.err_msg.clearRetainingCapacity();
-        self.env.pool.reset_scratch();
+        if (self.packed_graph == null) self.env.pool.reset_scratch();
         return null;
     }
 
@@ -3120,6 +3121,7 @@ const SafetyAtomCtx = struct {
                                 r,
                                 self.n,
                                 plan.changed_vars[0..plan.changed_len],
+                                plan.enabled_plain,
                             )
                         else
                             vm.eval_bool(&lc.model, plan.entry, self.env, r, null);
@@ -3614,6 +3616,7 @@ fn eval_live_atom_one(
                 row,
                 job.n_vars,
                 plan.changed_vars[0..plan.changed_len],
+                plan.enabled_plain,
             )
         else
             vm.eval_bool(&job.live_ir.model, plan.entry, w_env, row, null);
@@ -3629,6 +3632,7 @@ fn eval_live_atom_one(
             row,
             job.n_vars,
             plan.changed_vars[0..plan.changed_len],
+            plan.enabled_plain,
         )
     else
         vm.eval_bool(&job.live_ir.model, plan.entry, w_env, row, null);
@@ -6263,4 +6267,45 @@ test "wave15: packed-row record-mode liveness and CSR SafetyMonitor parity" {
     defer fb_bad.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.property, fb_bad.status);
     try testing.expect(fb_bad.loop_to != null);
+}
+
+test "wave16: packed liveness ENABLED fallback safety and plain ENABLED A" {
+    const gpa = testing.allocator;
+    // Regression for ElevatorLiveMed ReleaseSafe panic (packed_graph != null + ENABLED fallback)
+    // and plain `ENABLED A` without `<<A>>_vars` in temporal properties (Mongo_RaftMongo).
+    const spec =
+        \\---- MODULE Wave16PackedLiveEnabled ----
+        \\EXTENDS Integers
+        \\VARIABLES st, done
+        \\vars == <<st, done>>
+        \\Step ==
+        \\  /\ ~done
+        \\  /\ st' = [st EXCEPT !.v = IF st.v < 2 THEN st.v + 1 ELSE st.v]
+        \\  /\ done' = (st.v = 2)
+        \\Init == st = [v |-> 0] /\ done = FALSE
+        \\Next == Step \/ (done /\ UNCHANGED vars)
+        \\Spec == Init /\ [][Next]_vars /\ WF_vars(Step)
+        \\LiveOk == <>(\neg ENABLED Step)
+        \\LiveBad == <>(st.v = 9)
+        \\====
+    ;
+    for ([_]u32{ 1, 4 }) |w| {
+        var ok = check_text(
+            spec,
+            "SPECIFICATION Spec\nPROPERTY LiveOk\nCHECK_DEADLOCK FALSE\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer ok.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, ok.status);
+        try testing.expectEqual(@as(u64, 4), ok.distinct);
+
+        var bad = check_text(
+            spec,
+            "SPECIFICATION Spec\nPROPERTY LiveBad\nCHECK_DEADLOCK FALSE\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer bad.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.property, bad.status);
+        try testing.expect(bad.loop_to != null);
+    }
 }

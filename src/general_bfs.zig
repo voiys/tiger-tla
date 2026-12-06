@@ -916,7 +916,7 @@ fn try_sort_model_set(pool: *const value.ValuePool, vals: []ValueId) bool {
 }
 
 const sym_group_max: usize = 1 << 16;
-const direct_sym_threshold: u64 = 120;
+const direct_sym_threshold: u64 = 1;
 const max_sym_blocks: usize = 8;
 const max_sym_elems: usize = 64;
 
@@ -963,7 +963,7 @@ const RefineResult = union(enum) {
 
 fn sat_factorial(n: usize) u64 {
     assert(n <= max_sym_elems);
-    assert(direct_sym_threshold == 120);
+    assert(direct_sym_threshold >= 1);
     var acc: u64 = 1;
     var k: u64 = 2;
     while (k <= n) : (k += 1) acc = acc *| k;
@@ -1033,7 +1033,7 @@ const PermCell = struct {
 };
 
 /// Stabilizer-chain branch-and-bound canonicalizer for direct products of full symmetric groups
-/// `Sym(B_0) x ... x Sym(B_{m-1})` with `|G| > 120`. Strictly iterative (zero runtime recursion).
+/// `Sym(B_0) x ... x Sym(B_{m-1})` with `|G| >= 2`. Strictly iterative (zero runtime recursion).
 const DirectSym = struct {
     block_count: u8 = 0,
     block_off: [max_sym_blocks]u8 = .{0} ** max_sym_blocks,
@@ -1064,6 +1064,13 @@ const DirectSym = struct {
     fp_buf: std.ArrayList(value.Fp128) = .empty,
     moving_flags: std.ArrayList(u8) = .empty,
     moving_idx: std.ArrayList(u32) = .empty,
+    sig_lo_buf: [max_sym_elems]u64 = .{0} ** max_sym_elems,
+    sig_hi_buf: [max_sym_elems]u64 = .{0} ** max_sym_elems,
+    color_buf: [max_sym_elems]u16 = .{0} ** max_sym_elems,
+    new_color_buf: [max_sym_elems]u16 = .{0} ** max_sym_elems,
+    order_buf: [max_sym_elems]u8 = .{0} ** max_sym_elems,
+    fwd_buf: [max_sym_elems]u8 = .{0} ** max_sym_elems,
+    perm_cells_buf: [max_perm_cells]PermCell = undefined,
 
     fn active(self: *const DirectSym) bool {
         assert(self.block_count <= max_sym_blocks);
@@ -2228,7 +2235,7 @@ const DirectSym = struct {
     }
 
     fn sort_and_recolor_blocks(
-        self: *const DirectSym,
+        self: *DirectSym,
         used_mask: u64,
         color: *[max_sym_elems]u16,
         sig_lo: *const [max_sym_elems]u64,
@@ -2236,7 +2243,8 @@ const DirectSym = struct {
         order: *[max_sym_elems]u8,
     ) struct { num_colors: u16, has_used_tie: bool } {
         assert(self.block_count > 0 and self.elem_count <= max_sym_elems);
-        var new_color: [max_sym_elems]u16 = .{0} ** max_sym_elems;
+        const new_color = &self.new_color_buf;
+        @memset(new_color[0..self.elem_count], 0);
         var next_c: u16 = 0;
         var has_tie = false;
         for (0..self.block_count) |b| {
@@ -2273,7 +2281,7 @@ const DirectSym = struct {
             }
             next_c += 1;
         }
-        color.* = new_color;
+        @memcpy(color[0..self.elem_count], new_color[0..self.elem_count]);
         assert(next_c >= self.block_count);
         return .{ .num_colors = next_c, .has_used_tie = has_tie };
     }
@@ -2287,10 +2295,12 @@ const DirectSym = struct {
     ) BfsError!void {
         assert(self.block_count > 0 and self.elem_count <= max_sym_elems);
         for (0..self.elem_count) |idx| color[idx] = self.elem_block[idx];
-        var sig_lo: [max_sym_elems]u64 = .{0} ** max_sym_elems;
-        var sig_hi: [max_sym_elems]u64 = .{0} ** max_sym_elems;
+        const sig_lo = &self.sig_lo_buf;
+        const sig_hi = &self.sig_hi_buf;
         if (used_mask == 0) {
-            _ = self.sort_and_recolor_blocks(used_mask, color, &sig_lo, &sig_hi, order);
+            @memset(sig_lo[0..self.elem_count], 0);
+            @memset(sig_hi[0..self.elem_count], 0);
+            _ = self.sort_and_recolor_blocks(used_mask, color, sig_lo, sig_hi, order);
             return;
         }
         const n_nodes = self.flat_nodes.items.len;
@@ -2301,8 +2311,8 @@ const DirectSym = struct {
         var round: u8 = 0;
         while (round < 6) : (round += 1) {
             self.refine_bottom_up(color);
-            self.refine_top_down(&sig_lo, &sig_hi);
-            const res = self.sort_and_recolor_blocks(used_mask, color, &sig_lo, &sig_hi, order);
+            self.refine_top_down(sig_lo, sig_hi);
+            const res = self.sort_and_recolor_blocks(used_mask, color, sig_lo, sig_hi, order);
             if (!res.has_used_tie) break;
             if (round > 0 and res.num_colors == prev_colors) break;
             prev_colors = res.num_colors;
@@ -2423,9 +2433,12 @@ const DirectSym = struct {
                 x_lo ^= mlo;
                 x_hi ^= mhi;
             }
+            const sum_lo: u64 = @truncate(sum128);
+            const sum_hi: u64 = @truncate(sum128 >> 64);
             const fin = mix128(.{
-                .lo = @as(u64, @truncate(sum128)) ^ x_lo ^ @as(u64, nd.child_len),
-                .hi = @as(u64, @truncate(sum128 >> 64)) ^ x_hi ^ (@as(u64, nd.child_len) << 11),
+                .lo = mix64(sum_lo ^ @as(u64, nd.child_len)) ^ std.math.rotl(u64, x_lo, 19),
+                .hi = mix64_b(sum_hi ^ (@as(u64, nd.child_len) << 11)) ^
+                    std.math.rotl(u64, x_hi, 31),
             });
             return .{ .lo = fin.lo | 1, .hi = fin.hi | 1 };
         }
@@ -2444,9 +2457,11 @@ const DirectSym = struct {
             x_lo ^= plo;
             x_hi ^= phi;
         }
+        const sum_lo: u64 = @truncate(sum128);
+        const sum_hi: u64 = @truncate(sum128 >> 64);
         const fin = mix128(.{
-            .lo = @as(u64, @truncate(sum128)) ^ x_lo ^ @as(u64, half),
-            .hi = @as(u64, @truncate(sum128 >> 64)) ^ x_hi ^ (@as(u64, half) << 13),
+            .lo = mix64(sum_lo ^ @as(u64, half)) ^ std.math.rotl(u64, x_lo, 29),
+            .hi = mix64_b(sum_hi ^ (@as(u64, half) << 13)) ^ std.math.rotl(u64, x_hi, 43),
         });
         return .{ .lo = fin.lo | 1, .hi = fin.hi | 1 };
     }
@@ -2547,18 +2562,19 @@ const DirectSym = struct {
         assert(r.len == checker.n);
         assert(self.block_count > 0);
         const used_mask = (try self.flatten_row(checker, r)) orelse return null;
-        var color: [max_sym_elems]u16 = .{0} ** max_sym_elems;
-        var order: [max_sym_elems]u8 = undefined;
-        try self.refine_colors(checker.gpa, used_mask, &color, &order);
-        var fwd: [max_sym_elems]u8 = .{0} ** max_sym_elems;
-        var perm_cells: [max_perm_cells]PermCell = undefined;
+        const color = &self.color_buf;
+        const order = &self.order_buf;
+        try self.refine_colors(checker.gpa, used_mask, color, order);
+        const fwd = &self.fwd_buf;
+        @memset(fwd[0..self.elem_count], 0);
+        const perm_cells = &self.perm_cells_buf;
         var n_perm: usize = 0;
         const p_used = self.build_perm_cells(
             used_mask,
-            &color,
-            &order,
-            &fwd,
-            &perm_cells,
+            color,
+            order,
+            fwd,
+            perm_cells,
             &n_perm,
         );
         if (p_used > 256) return null;
@@ -2585,13 +2601,13 @@ const DirectSym = struct {
                     5 => 120,
                     else => unreachable,
                 };
-                apply_cell_perm(pc.len, rem % fac, pc.src[0..pc.len], pc.dst_start, &fwd);
+                apply_cell_perm(pc.len, rem % fac, pc.src[0..pc.len], pc.dst_start, fwd);
                 rem /= fac;
             }
             const cand = if (rank == 0 or moving_mask == 0)
-                self.fp_flat_permuted(&fwd)
+                self.fp_flat_permuted(fwd)
             else
-                self.fp_flat_permuted_subset(&fwd);
+                self.fp_flat_permuted_subset(fwd);
             if (cand.hi < best_fp.hi or (cand.hi == best_fp.hi and cand.lo < best_fp.lo)) {
                 best_fp = cand;
             }
@@ -3408,6 +3424,9 @@ const GeneralWorker = struct {
     has_shallow: bool = false,
     local_atomic_ins: u32 = 0,
     initialized: bool = false,
+    cur_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined,
+    mat_cur_buf: [packed_row.max_vars]ValueId = undefined,
+    mat_nxt_buf: [packed_row.max_vars]ValueId = undefined,
 
     fn init_in_place(
         self: *GeneralWorker,
@@ -4963,15 +4982,13 @@ const GeneralWorker = struct {
                 }
             }
         }
-        var cur_buf: [packed_row.max_vars]ValueId = undefined;
-        var nxt_buf: [packed_row.max_vars]ValueId = undefined;
         const cur_row = try materialize_row_buf(
             pctx.schema,
             pctx.leaves,
             pctx.wbuf,
             &self.env.pool,
             pctx.cur_slots,
-            &cur_buf,
+            &self.mat_cur_buf,
         );
         const nxt_row: ?[]const ValueId = if (pctx.nxt_slots) |ns|
             try materialize_row_buf(
@@ -4980,7 +4997,7 @@ const GeneralWorker = struct {
                 pctx.wbuf,
                 &self.env.pool,
                 ns,
-                &nxt_buf,
+                &self.mat_nxt_buf,
             )
         else
             null;
@@ -5173,14 +5190,13 @@ const GeneralWorker = struct {
     ) value.Error!bool {
         assert(ck.packed_active);
         assert(ai < self.env.actions.items.len);
-        var cur_buf: [packed_row.max_vars]ValueId = undefined;
         const cur_row = try materialize_row_buf(
             &ck.packed_schema,
             &ck.packed_leaves,
             &self.leaf_buf,
             &self.env.pool,
             cur_slots,
-            &cur_buf,
+            &self.mat_cur_buf,
         );
         value.truncate_list(&self.rows, 0);
         const acts_before = self.acts.items.len;
@@ -5234,8 +5250,7 @@ const GeneralWorker = struct {
             self.env.reset_scratch();
         }
         const stride: usize = ck.packed_schema.total_slots;
-        var cur_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
-        const cur_slots = ck.read_packed_row(sid, &cur_buf);
+        const cur_slots = ck.read_packed_row(sid, &self.cur_slots_buf);
         value.truncate_list(&self.packed_rows, 0);
         value.truncate_list(&self.acts, 0);
         const exp_ok = self.expand_actions_packed(ck, cur_slots) catch |err| switch (err) {
@@ -7515,6 +7530,18 @@ const Checker = struct {
                 if (!push_sym_nodes_rev(&stack, &sp, &.{e.label.body}, cur.env)) return null;
                 continue;
             }
+            if (e == .if_expr) {
+                const cond = env.eval_value(
+                    .{ .name = root.name, .node = e.if_expr.cond, .env = cur.env },
+                    null,
+                    null,
+                ) catch return null;
+                if (env.pool.tag(cond) != .bool_v) return null;
+                const br = if (env.pool.bool_of(cond)) e.if_expr.then_br else e.if_expr.else_br;
+                if (!push_sym_nodes_rev(&stack, &sp, &.{br}, cur.env)) return null;
+                continue;
+            }
+            if (e == .op and e.op.kind == .set_enum and e.op.args.len == 0) continue;
             if (e == .op and e.op.kind == .cup) {
                 if (!push_sym_nodes_rev(&stack, &sp, env.node_ids(e.op.args), cur.env)) return null;
                 continue;
@@ -7557,6 +7584,8 @@ const Checker = struct {
         assert(p.node != invalid);
         assert(!self.direct_sym.active());
         const env = self.env;
+        const err_len = env.pool.err_msg.items.len;
+        defer env.pool.restore_err_len(err_len);
         var set_nodes: [max_sym_blocks]SymSetNode = undefined;
         const n_sets = (try extract_direct_perm_sets(env, p, &set_nodes)) orelse return false;
         var total_order: u64 = 1;
@@ -7698,7 +7727,7 @@ const Checker = struct {
     }
 
     /// SYMMETRY: closes the generator permutations under composition into the symmetry group,
-    /// or installs the direct-product stabilizer-chain fast path when `|G| > 120`.
+    /// or installs the direct-product stabilizer-chain fast path when `|G| >= 2`.
     fn load_symmetry(self: *Checker) value.Error!void {
         assert(self.metadata_valid());
         const p = self.env.symmetry orelse return;
@@ -15182,6 +15211,128 @@ test "wave15: const record folding, bitset quant unrolling, and field-in-set mas
     try expect_results_exact(&ref, &p4);
     try testing.expectEqual(types.CheckStatus.ok, p1.status);
     try testing.expect(p1.distinct >= 30);
+}
+
+test "wave16: DirectSym fp_flat_unordered distinguishes singletons and small groups" {
+    const spec =
+        \\---- MODULE Wave16DirectSymSingleton ----
+        \\EXTENDS Integers, TLC
+        \\CONSTANT Nodes
+        \\VARIABLES net, fcn
+        \\Sym == IF Nodes /= {} THEN Permutations(Nodes) ELSE {}
+        \\Init ==
+        \\  /\ net = [n \in Nodes |-> {}]
+        \\  /\ fcn = [n \in Nodes |-> [k \in {n} |-> [v |-> 0]]]
+        \\Next ==
+        \\  \E a \in Nodes, b \in Nodes, t \in 1..3 :
+        \\    \/ /\ net' = [net EXCEPT ![a] = {[from |-> b, now |-> t]}]
+        \\       /\ UNCHANGED fcn
+        \\    \/ /\ fcn' = [fcn EXCEPT ![a] = [k \in {b} |-> [v |-> t]]]
+        \\       /\ UNCHANGED net
+        \\====
+    ;
+    const cfg =
+        "CONSTANT Nodes = {n1, n2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, spec, cfg);
+
+    var r_ex = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+        .exact_keys = true,
+    }, null);
+    defer r_ex.deinit(testing.allocator);
+    var r_fp1 = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+        .exact_keys = false,
+    }, null);
+    defer r_fp1.deinit(testing.allocator);
+    var r_fp4 = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 4,
+        .exact_keys = false,
+    }, null);
+    defer r_fp4.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_ex.status);
+    try testing.expectEqual(r_ex.distinct, r_fp1.distinct);
+    try testing.expectEqual(r_ex.distinct, r_fp4.distinct);
+    try testing.expect(r_ex.distinct >= 40);
+}
+
+test "wave16: Assert and pure LAMBDA stay parallel-safe; failing Assert reports rc=14" {
+    const ok_spec =
+        \\---- MODULE Wave16ParAssertLambda ----
+        \\EXTENDS Integers, Sequences, TLC
+        \\VARIABLE s
+        \\Init == s = <<1, 2, 3>>
+        \\Next ==
+        \\  /\ Assert(Len(s) >= 1, "non-empty")
+        \\  /\ \E v \in 1..3 :
+        \\       LET f == SelectSeq(Append(s, v), LAMBDA x : x <= 3) IN
+        \\       Len(f) <= 4 /\ s' = f
+        \\====
+    ;
+    var m_ok: Model = undefined;
+    _ = try m_ok.init();
+    defer m_ok.deinit();
+    try parse_test_model(&m_ok, ok_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    try testing.expect(m_ok.env.compiled.parallel_safe);
+    var r1 = try run_general_bfs(
+        testing.allocator,
+        &m_ok.env,
+        .{ .check_deadlock = false, .workers = 1 },
+        null,
+    );
+    defer r1.deinit(testing.allocator);
+    var r4 = try run_general_bfs(
+        testing.allocator,
+        &m_ok.env,
+        .{ .check_deadlock = false, .workers = 4 },
+        null,
+    );
+    defer r4.deinit(testing.allocator);
+    try expect_results_exact(&r1, &r4);
+    try testing.expectEqual(types.CheckStatus.ok, r4.status);
+
+    const fail_spec =
+        \\---- MODULE Wave16FailAssert ----
+        \\EXTENDS Integers, TLC
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 3 /\ Assert(x < 2, "boom") /\ x' = x + 1
+        \\====
+    ;
+    var m_fail: Model = undefined;
+    _ = try m_fail.init();
+    defer m_fail.deinit();
+    try parse_test_model(&m_fail, fail_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    try testing.expect(m_fail.env.compiled.parallel_safe);
+    var rf4 = try run_general_bfs(
+        testing.allocator,
+        &m_fail.env,
+        .{ .check_deadlock = false, .workers = 4 },
+        null,
+    );
+    defer rf4.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.assertion, rf4.status);
+    try testing.expect(rf4.trace_text != null and rf4.trace_text.?.len > 0);
+
+    const impure_spec =
+        \\---- MODULE Wave16ImpureLambda ----
+        \\EXTENDS Integers, Sequences, TLC
+        \\VARIABLE s
+        \\Init == s = <<1, 2>>
+        \\Next == s' = SelectSeq(s, LAMBDA x : TLCSet(1, x) /\ x > 0)
+        \\====
+    ;
+    var m_imp: Model = undefined;
+    _ = try m_imp.init();
+    defer m_imp.deinit();
+    try parse_test_model(&m_imp, impure_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    try testing.expect(!m_imp.env.compiled.parallel_safe);
 }
 
 test {

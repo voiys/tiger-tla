@@ -1591,7 +1591,7 @@ pub fn materialize_node(
         k: u16,
         val_start: u16,
     } = undefined;
-    var vals: [max_flat_slots]ValueId = undefined;
+    const vals = &pool.mat_vals;
     var vp: u16 = 0;
     var sp: usize = 1;
     frames[0] = .{ .ni = root_node, .base = 0, .k = 0, .val_start = 0 };
@@ -1689,7 +1689,7 @@ pub fn materialize_bitset_words(
 ) value.Error!ValueId {
     assert(words.len == (univ.elems.len + 31) / 32);
     assert(univ.elems.len <= max_bitset_elems);
-    var items: [max_bitset_elems]ValueId = undefined;
+    const items = &pool.mat_bitset;
     var n: usize = 0;
     for (words, 0..) |w0, wi| {
         var w = w0;
