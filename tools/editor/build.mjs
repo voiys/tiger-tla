@@ -1,12 +1,16 @@
-import { rollup } from "/tmp/cm6-bundle/node_modules/rollup/dist/es/rollup.js";
-import nodeResolve from "/tmp/cm6-bundle/node_modules/@rollup/plugin-node-resolve/dist/es/index.js";
-import { minify } from "/tmp/cm6-bundle/node_modules/terser/dist/bundle.min.js";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const nodeModules = path.resolve(process.env.CM6_NODE_MODULES || path.join(__dirname, "node_modules"));
+const { rollup } = await import(pathToFileURL(path.join(nodeModules, "rollup/dist/es/rollup.js")).href);
+const { default: nodeResolve } = await import(
+  pathToFileURL(path.join(nodeModules, "@rollup/plugin-node-resolve/dist/es/index.js")).href
+);
+const { minify } = await import(pathToFileURL(path.join(nodeModules, "terser/dist/bundle.min.js")).href);
+
 const entry = path.resolve(__dirname, "editor.mjs");
 const miniMarked = path.resolve(__dirname, "mini-marked.mjs");
 const outPath = path.resolve(__dirname, "../../docs/editor.bundle.js");
@@ -23,7 +27,7 @@ const bundle = await rollup({
     },
     nodeResolve({
       browser: true,
-      modulePaths: ["/tmp/cm6-bundle/node_modules"],
+      modulePaths: [nodeModules],
     }),
   ],
   onwarn(warning, warn) {

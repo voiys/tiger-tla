@@ -125,6 +125,14 @@ pub const CheckOptions = struct {
     cache_dir: []const u8 = ".tgr_cache",
     /// Skip heap deinitialization on exit for one-shot CLI runs (default false for leak checks).
     skip_teardown: bool = false,
+    /// Optional bounded state-graph capture limit for in-memory JSON export (0 disables capture).
+    capture_graph_max: u32 = 0,
+
+    pub fn wants_exact_graph(self: CheckOptions) bool {
+        assert(self.workers >= 1);
+        assert(self.capture_graph_max < std.math.maxInt(u32));
+        return self.dump_path != null or self.capture_graph_max > 0;
+    }
 };
 
 pub const OutdegreeStats = struct {
@@ -186,6 +194,8 @@ pub const CheckResult = struct {
     auto_sym_blocks: u16 = 0,
     /// Total count of permuted model values across all active auto-symmetry blocks.
     auto_sym_elems: u16 = 0,
+    /// Optional bounded state graph + BFS depth histogram captured when `capture_graph_max > 0`.
+    graph_export: ?*GraphExport = null,
 
     /// The process exit code: TLC exits 75 for an evaluation error with a call stack or during
     /// spec/init/next/property eval and 76 for a direct invariant eval error.
@@ -203,6 +213,10 @@ pub const CheckResult = struct {
         if (self.violated_name) |s| gpa.free(s);
         if (self.message) |s| gpa.free(s);
         if (self.trace_text) |s| gpa.free(s);
+        if (self.graph_export) |ge| {
+            ge.deinit(gpa);
+            gpa.destroy(ge);
+        }
         self.* = .{};
     }
 };
@@ -270,6 +284,37 @@ pub const CsrGraph = struct {
         assert(self.edge_acts.len == edge_count);
     }
 };
+
+/// Bounded in-memory state graph + level histogram exported to callers (e.g. WASM visualizer).
+pub const GraphExport = struct {
+    vars: [][]u8 = &.{},
+    actions: [][]u8 = &.{},
+    states_text: [][]u8 = &.{},
+    graph: CsrGraph = CsrGraph.init_empty(),
+    level_counts: []u32 = &.{},
+
+    pub fn deinit(self: *GraphExport, gpa: std.mem.Allocator) void {
+        self.graph.validate();
+        assert(self.states_text.len == 0 or self.states_text.len == self.graph.state_count);
+        free_owned_strings(gpa, self.vars);
+        free_owned_strings(gpa, self.actions);
+        free_owned_strings(gpa, self.states_text);
+        self.graph.deinit(gpa);
+        if (self.level_counts.len > 0) gpa.free(self.level_counts);
+        self.* = .{};
+    }
+};
+
+fn free_owned_strings(gpa: std.mem.Allocator, list: [][]u8) void {
+    assert(list.len < std.math.maxInt(u32));
+    var freed: usize = 0;
+    for (list) |item| {
+        gpa.free(item);
+        freed += 1;
+    }
+    assert(freed == list.len);
+    if (list.len > 0) gpa.free(list);
+}
 
 test "CheckStatus exit codes match TLC specification" {
     try std.testing.expectEqual(@as(u8, 0), CheckStatus.ok.exit_code());

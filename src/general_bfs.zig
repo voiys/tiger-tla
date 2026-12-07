@@ -7147,7 +7147,7 @@ const GeneralWorker = struct {
             if (!try self.check_succ_preds(s, t, ai, false)) return false;
         }
         if (!ck.record) return true;
-        if (ck.opts.dump_path == null) {
+        if (!ck.opts.wants_exact_graph()) {
             if (self_staged.*) return true;
             self_staged.* = true;
         }
@@ -7253,7 +7253,7 @@ const GeneralWorker = struct {
         if (!try self.check_succ_preds(s, t, ai, unseen)) return false;
         if (!in_model) return true;
         if (!ck.record and old_id != no_parent) return true;
-        if (ck.record and !ck.has_symmetry() and ck.opts.dump_path == null and
+        if (ck.record and !ck.has_symmetry() and !ck.opts.wants_exact_graph() and
             ck.env.view == null and !ck.exact_keys_active() and old_id != no_parent and
             self.parent_has_staged(succ_start, old_id, key.fp))
         {
@@ -7315,7 +7315,7 @@ const GeneralWorker = struct {
             if (!try self.check_succ_preds(s, t, ai, false)) return false;
             if (!lh.need_stage) {
                 if (!ck.record) return true;
-                if (ck.opts.dump_path == null and
+                if (!ck.opts.wants_exact_graph() and
                     self.parent_has_staged(succ_start, no_parent, key.fp)) return true;
                 try self.succs.append(self.gpa, .{
                     .ordinal = ordinal,
@@ -7335,7 +7335,7 @@ const GeneralWorker = struct {
         if (!try self.check_succ_preds(s, t, ai, true)) return false;
         if (!ls.insert_ok(key.fp, sid)) {
             if (!ck.record) return true;
-            if (ck.opts.dump_path == null and
+            if (!ck.opts.wants_exact_graph() and
                 self.parent_has_staged(succ_start, no_parent, key.fp)) return true;
             try self.succs.append(self.gpa, .{
                 .ordinal = ordinal,
@@ -12764,7 +12764,7 @@ const Checker = struct {
             self.fp_spill_limit > 0 or self.opts.checkpoint_mins > 0 or
             self.opts.checkpoint_levels > 0 or self.env.view != null or
             bad_sym or self.por_plan.active() or
-            self.opts.continue_on_error or self.opts.dump_path != null or
+            self.opts.continue_on_error or self.opts.wants_exact_graph() or
             self.exact_keys_active() or self.opts.force_zero_fp or
             !self.env.compiled.parallel_safe);
     }
@@ -14999,12 +14999,23 @@ const Checker = struct {
     fn append_edge_meta(self: *Checker, from: u32, to: u32, ai: i32) BfsError!bool {
         assert(from < self.count());
         assert(to < self.count());
+        if (self.opts.capture_graph_max > 0 and self.opts.dump_path == null and
+            self.env.live_props.items.len == 0 and self.count() > self.opts.capture_graph_max)
+        {
+            if (self.edge_to.items.len > 0) {
+                self.edge_to.clearAndFree(self.gpa);
+                self.edge_act.clearAndFree(self.gpa);
+                self.edge_deg.clearAndFree(self.gpa);
+                self.edge_raw_rows.clearAndFree(self.gpa);
+            }
+            return false;
+        }
         if (from != self.last_edge_from) {
             assert(self.last_edge_from == no_parent or from > self.last_edge_from);
             self.last_edge_from = from;
             self.last_edge_start = self.edge_to.items.len;
         }
-        if (!self.has_symmetry() and self.opts.dump_path == null) {
+        if (!self.has_symmetry() and !self.opts.wants_exact_graph()) {
             const existing = self.edge_to.items[self.last_edge_start..];
             if (existing.len <= 64) {
                 for (existing) |prev_to| {

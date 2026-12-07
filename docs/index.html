@@ -4,8 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>tiger-tla playground</title>
-  <meta name="description" content="Check TLA+ and PlusCal specs in your browser with tiger-tla, a model checker that runs without Java." />
-  <meta name="keywords" content="TLA+, PlusCal, TLC, model checker, formal verification, distributed systems, concurrency, WebAssembly, Zig, LSP" />
+  <meta name="description" content="Check TLA+ and PlusCal specs and step through the state graph and counterexamples." />
+  <meta name="keywords" content="TLA+, PlusCal, TLC, model checker, formal verification, distributed systems, concurrency" />
+  <meta name="color-scheme" content="light dark" />
   <link rel="canonical" href="https://voiys.github.io/tiger-tla/" />
   <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="favicon.png" />
@@ -13,14 +14,14 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://voiys.github.io/tiger-tla/" />
   <meta property="og:title" content="tiger-tla playground" />
-  <meta property="og:description" content="Check TLA+ and PlusCal specs in your browser with tiger-tla, a model checker that runs without Java." />
+  <meta property="og:description" content="Check TLA+ and PlusCal specs and step through the state graph and counterexamples." />
   <meta property="og:image" content="https://voiys.github.io/tiger-tla/og-image.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
 
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="tiger-tla playground" />
-  <meta name="twitter:description" content="Check TLA+ and PlusCal specs in your browser with tiger-tla, a model checker that runs without Java." />
+  <meta name="twitter:description" content="Check TLA+ and PlusCal specs and step through the state graph and counterexamples." />
   <meta name="twitter:image" content="https://voiys.github.io/tiger-tla/og-image.png" />
 
   <script type="application/ld+json">
@@ -29,11 +30,11 @@
     "@type": "SoftwareApplication",
     "name": "tiger-tla",
     "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "macOS, Linux, Windows, WebAssembly",
+    "operatingSystem": "macOS, Linux, Windows",
     "url": "https://voiys.github.io/tiger-tla/",
     "codeRepository": "https://github.com/voiys/tiger-tla",
     "license": "https://opensource.org/licenses/MIT",
-    "description": "A TLA+ and PlusCal model checker written in Zig. Runs existing TLC specs and configs without Java.",
+    "description": "A TLA+ and PlusCal model checker. Runs existing TLC specs and configs.",
     "offers": {
       "@type": "Offer",
       "price": "0",
@@ -43,105 +44,173 @@
   </script>
 
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="visualizer.css" />
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <a class="brand" href="https://github.com/voiys/tiger-tla">
-        <img src="favicon.png" alt="" class="brand-mark" width="28" height="28" />
-        <span class="brand-name">tiger-tla</span>
-      </a>
-      <nav class="nav">
-        <a href="https://github.com/voiys/tiger-tla#quickstart">Install</a>
-        <a href="https://github.com/voiys/tiger-tla/blob/main/docs/LSP.md">Editor LSP</a>
-        <a href="https://github.com/voiys/tiger-tla/blob/main/bench/PROGRESSION.md">Benchmarks</a>
-        <a href="https://github.com/voiys/tiger-tla">GitHub</a>
-      </nav>
-    </header>
+  <a class="skip-link" href="#verdict">Skip to result</a>
 
-    <section class="toolbar" aria-label="Model checker controls">
-      <div class="toolbar-left">
-        <span class="field-label">Example</span>
-        <div class="preset-picker" id="preset-picker">
-          <button id="preset-trigger" type="button" class="preset-trigger" aria-haspopup="listbox" aria-expanded="false">
-            <span id="preset-trigger-label">Loading…</span>
-            <span class="preset-caret" aria-hidden="true">▾</span>
-          </button>
-          <div id="preset-menu" class="preset-menu" hidden>
-            <div class="preset-search-wrap">
-              <input id="preset-search" type="search" placeholder="Search examples…" aria-label="Search examples" autocomplete="off" />
-            </div>
-            <div id="preset-list" class="preset-list" role="listbox" aria-label="Examples"></div>
+  <header id="topbar" class="topbar">
+    <a class="brand" href="https://github.com/voiys/tiger-tla">
+      <img src="favicon.png" alt="" class="brand-mark" width="20" height="20" />
+      <span class="brand-name">tiger-tla</span>
+    </a>
+
+    <button id="examples-button" type="button" class="btn" aria-haspopup="dialog" aria-controls="examples-dialog">
+      <span>Examples</span>
+      <kbd id="examples-kbd" class="kbd">Ctrl+K</kbd>
+    </button>
+
+    <div class="topbar-run">
+      <div class="options" role="group" aria-label="Check options">
+        <label class="option"><input type="checkbox" id="opt-deadlock" checked /><span>Check deadlock</span></label>
+        <label class="option"><input type="checkbox" id="opt-symbolic" /><span>Symbolic</span></label>
+        <label class="option"><input type="checkbox" id="opt-symmetry" /><span>Symmetry</span></label>
+      </div>
+      <div class="actions">
+        <button id="share-button" type="button" class="btn">Copy link</button>
+        <button id="check-button" type="button" class="btn btn-primary">Check</button>
+      </div>
+    </div>
+
+    <nav class="nav" aria-label="Project">
+      <button id="install-button" type="button" class="nav-link" popovertarget="install">Install</button>
+      <a class="nav-link" href="https://github.com/voiys/tiger-tla/blob/main/bench/PROGRESSION.md">Benchmarks</a>
+      <a class="nav-link" href="https://github.com/voiys/tiger-tla">GitHub</a>
+      <button id="shortcuts-button" type="button" class="nav-link" popovertarget="shortcuts">Shortcuts</button>
+    </nav>
+  </header>
+
+  <main id="workspace" class="workspace">
+    <h1 class="sr-only">tiger-tla playground</h1>
+
+    <section id="editors" class="editors" aria-label="Spec and config">
+      <div class="pane pane-tla">
+        <div class="pane-head">
+          <h2 id="tla-heading" class="pane-title">Spec</h2>
+          <div class="pane-meta">
+            <span id="spec-diag-status" class="diag-status" hidden></span>
+            <p id="spec-source" class="pane-note"></p>
           </div>
         </div>
-        <span id="preset-note" class="preset-note"></span>
+        <div id="tla-editor-slot" class="editor-slot">
+          <textarea id="tla-editor" class="editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-labelledby="tla-heading"></textarea>
+        </div>
       </div>
-      <div class="toolbar-right">
-        <label class="toggle"><input type="checkbox" id="opt-deadlock" checked /> Check deadlock</label>
-        <label class="toggle"><input type="checkbox" id="opt-symbolic" /> Symbolic</label>
-        <label class="toggle"><input type="checkbox" id="opt-symmetry" /> Symmetry</label>
-        <button id="btn-share" type="button" class="btn-secondary">Copy link</button>
-        <button id="btn-run" type="button" class="btn-primary" disabled>Loading…</button>
+
+      <div id="split-editors" class="splitter splitter-y" role="separator" tabindex="0"
+           aria-orientation="horizontal" aria-label="Resize spec and config"
+           aria-valuemin="0" aria-valuemax="100" aria-valuenow="68"></div>
+
+      <div class="pane pane-cfg">
+        <div class="pane-head">
+          <h2 id="cfg-heading" class="pane-title">Config</h2>
+          <div class="pane-meta">
+            <span id="cfg-diag-status" class="diag-status" hidden></span>
+            <p id="pluscal-note" class="pane-note" hidden>PlusCal is translated before checking</p>
+          </div>
+        </div>
+        <div id="cfg-editor-slot" class="editor-slot">
+          <textarea id="cfg-editor" class="editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-labelledby="cfg-heading"></textarea>
+        </div>
       </div>
     </section>
 
-    <div id="preset-hint" class="preset-hint" hidden></div>
+    <div id="split-main" class="splitter splitter-x" role="separator" tabindex="0"
+         aria-orientation="vertical" aria-label="Resize editors and result"
+         aria-valuemin="0" aria-valuemax="100" aria-valuenow="40"></div>
 
-    <main class="workspace">
-      <section class="pane editors">
-        <div class="pane-head">
-          <span>Spec</span>
-          <span class="pane-meta">
-            <span id="spec-diag-status" class="diag-status" hidden></span>
-            <span class="pane-hint">⌘/Ctrl + Enter to check</span>
-          </span>
+    <section id="results" class="results" aria-label="Result">
+      <div id="verdict" class="verdict" data-status="idle" data-tone="neutral" tabindex="-1">
+        <div class="verdict-line">
+          <span id="verdict-glyph" class="verdict-glyph" aria-hidden="true" hidden></span>
+          <h2 id="verdict-title" class="verdict-title">Pick an example or write a spec, then Check</h2>
         </div>
-        <div id="tla-editor" class="code-host"></div>
-
-        <div class="pane-head cfg-head">
-          <span>Config</span>
-          <span class="pane-meta">
-            <span id="cfg-diag-status" class="diag-status" hidden></span>
-            <span id="pcal-indicator" class="pane-hint" hidden>PlusCal is translated before checking</span>
-          </span>
+        <dl id="verdict-metrics" class="metrics">
+          <div class="metric"><dt>Time</dt><dd id="m-time"><data value="">–</data></dd></div>
+          <div class="metric"><dt>Distinct states</dt><dd id="m-distinct"><data value="">–</data></dd></div>
+          <div class="metric"><dt>Generated</dt><dd id="m-generated"><data value="">–</data></dd></div>
+          <div class="metric"><dt>Depth</dt><dd id="m-depth"><data value="">–</data></dd></div>
+        </dl>
+        <button id="steps-toggle" type="button" class="steps-toggle" aria-expanded="true" aria-controls="outcome-steps" hidden>Hide steps</button>
+        <div id="verdict-detail" class="verdict-detail" hidden></div>
+      </div>
+      <div id="outcome" class="outcome">
+        <div id="viz-graph-slot" class="slot slot-graph"></div>
+        <div id="split-results" class="splitter splitter-y" role="separator" tabindex="0"
+             aria-orientation="horizontal" aria-label="Resize graph and trace"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="64"></div>
+        <div id="outcome-steps" class="outcome-steps">
+          <div id="viz-timeline-slot" class="slot slot-timeline"></div>
+          <div id="trace-slot" class="slot slot-trace"></div>
         </div>
-        <div id="cfg-editor" class="code-host"></div>
-      </section>
+      </div>
+    </section>
+  </main>
 
-      <section class="pane output" aria-live="polite">
-        <div class="pane-head">
-          <span>Result</span>
-          <span id="engine-status" class="pane-hint">Loading…</span>
-        </div>
+  <dialog id="examples-dialog" class="examples" aria-label="Examples">
+    <div class="examples-head">
+      <label class="sr-only" for="examples-search">Search examples</label>
+      <input id="examples-search" class="examples-search" type="text" role="combobox" inputmode="search" enterkeyhint="go"
+             placeholder="Search examples" autocomplete="off" autocapitalize="off" spellcheck="false"
+             aria-autocomplete="list" aria-expanded="true" aria-controls="examples-list" />
+      <button id="examples-close" type="button" class="btn btn-small btn-quiet">Close</button>
+    </div>
+    <div id="examples-list" class="examples-list" role="listbox" aria-label="Examples"></div>
+    <div id="examples-empty" class="examples-empty" hidden>
+      <p id="examples-empty-text"></p>
+      <button id="examples-clear" type="button" class="btn btn-small">Clear search</button>
+    </div>
+    <p class="examples-hint" aria-hidden="true">
+      <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> move</span>
+      <span><kbd class="kbd">Enter</kbd> load and check</span>
+      <span><kbd class="kbd">Esc</kbd> close</span>
+    </p>
+  </dialog>
 
-        <div id="verdict-card" class="verdict neutral">
-          <div id="verdict-title" class="verdict-title">No result yet</div>
-          <div class="verdict-metrics" id="verdict-metrics">
-            <div><span class="m-label">Time</span><strong id="m-time">—</strong></div>
-            <div><span class="m-label">Distinct states</span><strong id="m-distinct">—</strong></div>
-            <div><span class="m-label">Generated</span><strong id="m-generated">—</strong></div>
-            <div><span class="m-label">Depth</span><strong id="m-depth">—</strong></div>
-          </div>
-          <div id="verdict-extra" class="verdict-extra" hidden></div>
-        </div>
-
-        <div class="trace-header">
-          <span>Trace</span>
-          <label class="toggle"><input type="checkbox" id="opt-diff-only" checked /> Highlight changes</label>
-        </div>
-        <div id="trace-view" class="trace-view"></div>
-      </section>
-    </main>
-
-    <footer class="foot">
-      <span>For bigger specs, the command-line version uses every core and can keep the state space on disk.</span>
-      <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/voiys/tiger-tla/main/install.sh | sh</code>
-      <button id="btn-copy-install" type="button" class="btn-secondary btn-small">Copy</button>
-    </footer>
+  <div id="shortcuts" class="popover shortcuts" popover role="dialog" aria-labelledby="shortcuts-title">
+    <div class="popover-head">
+      <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+      <button type="button" class="btn btn-small btn-quiet" popovertarget="shortcuts" popovertargetaction="hide">Close</button>
+    </div>
+    <dl class="shortcuts-list">
+      <div><dt>Check</dt><dd><kbd class="kbd" data-mod>Ctrl</kbd><kbd class="kbd">Enter</kbd></dd></div>
+      <div><dt>Open examples</dt><dd><kbd class="kbd" data-mod>Ctrl</kbd><kbd class="kbd">K</kbd></dd></div>
+      <div><dt>Previous or next step</dt><dd><kbd class="kbd">←</kbd><kbd class="kbd">→</kbd></dd></div>
+      <div><dt>First or last step</dt><dd><kbd class="kbd">Home</kbd><kbd class="kbd">End</kbd></dd></div>
+      <div><dt>Play or pause the trace</dt><dd><kbd class="kbd">Space</kbd></dd></div>
+      <div><dt>Close a dialog or clear the selection</dt><dd><kbd class="kbd">Esc</kbd></dd></div>
+    </dl>
+    <h3>In the graph</h3>
+    <dl class="shortcuts-list">
+      <div><dt>Move between states</dt><dd><kbd class="kbd">←</kbd><kbd class="kbd">→</kbd><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd></dd></div>
+      <div><dt>Select the focused state</dt><dd><kbd class="kbd">Enter</kbd></dd></div>
+      <div><dt>Zoom in or out</dt><dd><kbd class="kbd">+</kbd><kbd class="kbd">−</kbd></dd></div>
+      <div><dt>Fit the graph</dt><dd><kbd class="kbd">0</kbd></dd></div>
+    </dl>
+    <h3>On a pane divider</h3>
+    <dl class="shortcuts-list">
+      <div><dt>Resize</dt><dd><kbd class="kbd">←</kbd><kbd class="kbd">→</kbd><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd></dd></div>
+      <div><dt>Smallest or largest</dt><dd><kbd class="kbd">Home</kbd><kbd class="kbd">End</kbd></dd></div>
+      <div><dt>Reset</dt><dd>Double-click</dd></div>
+    </dl>
   </div>
 
+  <div id="install" class="popover install" popover role="dialog" aria-labelledby="install-title">
+    <div class="popover-head">
+      <h2 id="install-title">Install the command-line version</h2>
+      <button type="button" class="btn btn-small btn-quiet" popovertarget="install" popovertargetaction="hide">Close</button>
+    </div>
+    <p class="install-text">For bigger specs, the command-line version uses every core and can keep the state space on disk.</p>
+    <div class="install-row">
+      <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/<wbr>voiys/<wbr>tiger-tla/<wbr>main/<wbr>install.sh | sh</code>
+      <button id="install-copy" type="button" class="btn btn-small" aria-label="Copy install command">Copy</button>
+    </div>
+    <p class="install-text"><a href="https://github.com/voiys/tiger-tla#quickstart">Other ways to install</a></p>
+  </div>
+
+  <div id="live" class="sr-only" role="status" aria-live="polite"></div>
+
   <script src="editor.bundle.js"></script>
-  <script src="presets.js"></script>
-  <script src="app.js"></script>
+  <script type="module" src="shell.js"></script>
 </body>
 </html>

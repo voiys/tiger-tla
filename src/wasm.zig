@@ -18,6 +18,8 @@ const flag_tier_mask: u32 = 3;
 const flag_no_deadlock: u32 = 4;
 const flag_symbolic: u32 = 8;
 const flag_auto_symmetry: u32 = 16;
+const flag_graph: u32 = 32;
+const wasm_graph_max_states: u32 = 5000;
 var result_len: usize = 0;
 var lsp_server: ?lsp.Server = null;
 
@@ -51,9 +53,57 @@ fn publish(bytes: []u8) [*]u8 {
     return bytes.ptr;
 }
 
+const JsonGraph = struct {
+    state_count: u32,
+    init_indices: []const u32,
+    offsets: []const u32,
+    edges: []const u32,
+    edge_acts: []const i32,
+    parent: []const i64,
+    level: []const u32,
+    in_act: []const i32,
+};
+
+fn build_signed_parents(raw: []const u32) ![]i64 {
+    assert(raw.len < std.math.maxInt(u32));
+    const out = try allocator.alloc(i64, raw.len);
+    for (raw, 0..) |p, i| {
+        out[i] = if (p == std.math.maxInt(u32)) -1 else @intCast(p);
+    }
+    assert(out.len == raw.len);
+    return out;
+}
+
 fn json(r: types.CheckResult) ?[*]u8 {
     assert(r.distinct <= r.generated or r.generated == 0);
     assert(r.init_distinct <= r.init_generated or r.init_generated == 0);
+    var parents_buf: ?[]i64 = null;
+    defer if (parents_buf) |buf| allocator.free(buf);
+    var json_graph: ?JsonGraph = null;
+    var vars_opt: ?[]const []const u8 = null;
+    var acts_opt: ?[]const []const u8 = null;
+    var states_opt: ?[]const []const u8 = null;
+    var levels_opt: ?[]const u32 = null;
+    if (r.graph_export) |ge| {
+        vars_opt = ge.vars;
+        levels_opt = ge.level_counts;
+        if (ge.graph.state_count > 0) {
+            const p = build_signed_parents(ge.graph.parent) catch return null;
+            parents_buf = p;
+            acts_opt = ge.actions;
+            states_opt = ge.states_text;
+            json_graph = .{
+                .state_count = ge.graph.state_count,
+                .init_indices = ge.graph.init_indices,
+                .offsets = ge.graph.offsets,
+                .edges = ge.graph.edges,
+                .edge_acts = ge.graph.edge_acts,
+                .parent = p,
+                .level = ge.graph.level,
+                .in_act = ge.graph.in_act,
+            };
+        }
+    }
     const text = std.json.Stringify.valueAlloc(allocator, .{
         .status = @tagName(r.status),
         .exit_code = r.exit_code(),
@@ -70,7 +120,12 @@ fn json(r: types.CheckResult) ?[*]u8 {
         .auto_sym_blocks = r.auto_sym_blocks,
         .auto_sym_elems = r.auto_sym_elems,
         .auto_sym_fallback = r.auto_sym_fallback_reason,
-    }, .{}) catch return null;
+        .vars = vars_opt,
+        .actions = acts_opt,
+        .states_text = states_opt,
+        .graph = json_graph,
+        .level_counts = levels_opt,
+    }, .{ .emit_null_optional_fields = false }) catch return null;
     return publish(text);
 }
 
@@ -93,7 +148,8 @@ export fn wasm_check(
     if (tla_len == 0 or tla_len > buffer_max) return invalid("Invalid TLA+ buffer length");
     if (cfg_len > buffer_max) return invalid("Invalid configuration buffer length");
     if (cfg_len != 0 and cfg_ptr == null) return invalid("Configuration buffer pointer is null");
-    const known_flags = flag_tier_mask | flag_no_deadlock | flag_symbolic | flag_auto_symmetry;
+    const known_flags =
+        flag_tier_mask | flag_no_deadlock | flag_symbolic | flag_auto_symmetry | flag_graph;
     if (flags & ~known_flags != 0) {
         return invalid("Unknown checker flags");
     }
@@ -107,6 +163,7 @@ export fn wasm_check(
         .tier_mode = mode,
         .symbolic = flags & flag_symbolic != 0,
         .auto_symmetry = flags & flag_auto_symmetry != 0,
+        .capture_graph_max = if (flags & flag_graph != 0) wasm_graph_max_states else 0,
     };
     var result = pipeline.check_buffers(allocator, .failing, tla[0..tla_len], cfg, opts);
     defer result.deinit(allocator);
@@ -265,7 +322,7 @@ test "repeated wasm_check and wasm_pcal_translate calls do not leak" {
     const cfg = "SPECIFICATION Spec\n";
     var i: usize = 0;
     while (i < 5) : (i += 1) {
-        const ptr = wasm_pcal_translate(source.ptr, source.len, 0) orelse return error.Failed;
+        const ptr = wasm_pcal_translate(source.ptr, source.len) orelse return error.Failed;
         const len = wasm_result_len();
         defer wasm_free(ptr, len);
         const checked = wasm_check(ptr, len, cfg.ptr, cfg.len, 1);
@@ -324,8 +381,47 @@ test "wasm_check with flag_auto_symmetry collapses symmetric states without leak
     try testing.expectEqual(@as(i64, 1), s_res.value.object.get("auto_sym_blocks").?.integer);
     try testing.expectEqual(@as(i64, 4), s_res.value.object.get("auto_sym_elems").?.integer);
 
-    const bad = wasm_check(source.ptr, source.len, cfg.ptr, cfg.len, 32);
+    const bad = wasm_check(source.ptr, source.len, cfg.ptr, cfg.len, 64);
     var b_res = try decode(bad, wasm_result_len());
     defer b_res.deinit();
     try testing.expectEqualStrings("runtime_error", b_res.value.object.get("status").?.string);
+}
+
+test "wasm_check with flag_graph exports CsrGraph, states_text and level_counts" {
+    const ok_ptr = wasm_check(module, module.len, cfg_ok, cfg_ok.len, flag_graph);
+    var ok_res = try decode(ok_ptr, wasm_result_len());
+    defer ok_res.deinit();
+    try testing.expectEqualStrings("ok", ok_res.value.object.get("status").?.string);
+    const g = ok_res.value.object.get("graph").?.object;
+    try testing.expectEqual(@as(i64, 4), g.get("state_count").?.integer);
+    try testing.expectEqual(@as(usize, 5), g.get("offsets").?.array.items.len);
+    try testing.expectEqual(@as(i64, -1), g.get("parent").?.array.items[0].integer);
+    const st_arr = ok_res.value.object.get("states_text").?.array.items;
+    const lv_arr = ok_res.value.object.get("level_counts").?.array.items;
+    try testing.expectEqual(@as(usize, 4), st_arr.len);
+    try testing.expectEqual(@as(usize, 4), lv_arr.len);
+    try testing.expectEqualStrings("x", ok_res.value.object.get("vars").?.array.items[0].string);
+
+    const viol_ptr = wasm_check(module, module.len, cfg_bad, cfg_bad.len, flag_graph);
+    var viol_res = try decode(viol_ptr, wasm_result_len());
+    defer viol_res.deinit();
+    try testing.expectEqualStrings("invariant", viol_res.value.object.get("status").?.string);
+    const vg = viol_res.value.object.get("graph").?.object;
+    try testing.expect(vg.get("state_count").?.integer >= 3);
+    try testing.expect(viol_res.value.object.get("trace_text").?.string.len > 0);
+}
+
+test "pipeline capture_graph_max omits huge CSR but keeps level_counts" {
+    const opts: types.CheckOptions = .{
+        .workers = 1,
+        .capture_graph_max = 2,
+    };
+    var res = pipeline.check_buffers(testing.allocator, .failing, module, cfg_ok, opts);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, res.status);
+    const ge = res.graph_export.?;
+    try testing.expectEqual(@as(u32, 0), ge.graph.state_count);
+    try testing.expectEqual(@as(usize, 0), ge.states_text.len);
+    try testing.expectEqual(@as(usize, 4), ge.level_counts.len);
+    try testing.expectEqual(@as(usize, 1), ge.vars.len);
 }

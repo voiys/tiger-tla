@@ -395,6 +395,16 @@ class PlaygroundWorkspace extends Workspace {
     if (idx >= 0) this.files.splice(idx, 1);
     if (this.client.connected) this.client.didClose(uri);
   }
+  connected() {
+    for (const file of this.files) {
+      const view = file.getView();
+      const plugin = view && LSPPlugin.get(view);
+      if (view) file.doc = view.state.doc;
+      if (plugin) plugin.clear();
+      file.version += 1;
+      this.client.didOpen(file);
+    }
+  }
   async displayFile(uri) {
     const view = this.views.get(uri) || null;
     if (view) view.focus();
@@ -457,12 +467,12 @@ function makeDiagnosticsHandler(onDiagnostics) {
       return d;
     };
 
+    const seq = (seqByUri.get(uri) || 0) + 1;
+    seqByUri.set(uri, seq);
     view.dispatch(setDiagnostics(view.state, rawDiags.map((d) => mapDiag(d, null))));
 
     // Fetch quick-fix codeActions for diagnostics asynchronously.
     if (rawDiags.length === 0) return true;
-    const seq = (seqByUri.get(uri) || 0) + 1;
-    seqByUri.set(uri, seq);
     const snapDoc = doc;
     Promise.all(
       rawDiags.map(async (item) => {
@@ -648,7 +658,7 @@ function createPlaygroundWorkspace(opts) {
           bracketMatching(),
           autocompletion({ activateOnTyping: true }),
           lintGutter(),
-          linter(() => []),
+          linter(null),
           langExt,
           syntaxHighlighting(neutralHighlight),
           semanticDecosField,
@@ -669,6 +679,11 @@ function createPlaygroundWorkspace(opts) {
         ],
       }),
     });
+    const acObserver = new MutationObserver(() => {
+      const ul = view.dom.querySelector(".cm-tooltip-autocomplete > ul:not([tabindex])");
+      if (ul) ul.setAttribute("tabindex", "0");
+    });
+    acObserver.observe(view.dom, { childList: true, subtree: true });
     return view;
   }
 
@@ -700,16 +715,39 @@ function createPlaygroundWorkspace(opts) {
     }
   }
 
+  let connectedFlag = false;
+
+  function disconnectClient() {
+    connectedFlag = false;
+    try {
+      client.disconnect();
+    } catch (_) {}
+    client.transport = null;
+  }
+
+  function connectClient(transport) {
+    if (connectedFlag || client.transport) disconnectClient();
+    connectedFlag = true;
+    client.connect(transport);
+    client.initializing
+      .then(() => {
+        if (connectedFlag) refreshAllSemantics();
+      })
+      .catch(() => {});
+  }
+
   return {
     SPEC_URI,
     CFG_URI,
     client,
     tlaView,
     cfgView,
-    connect(transport) {
-      client.connect(transport);
-      client.initializing.then(() => refreshAllSemantics()).catch(() => {});
+    isConnected() {
+      return connectedFlag && !!client.transport;
     },
+    disconnect: disconnectClient,
+    connect: connectClient,
+    reconnect: connectClient,
     getTla() {
       return tlaView.state.doc.toString();
     },
@@ -723,7 +761,7 @@ function createPlaygroundWorkspace(opts) {
       cfgView.dispatch({
         changes: { from: 0, to: cfgView.state.doc.length, insert: cfg || "" },
       });
-      if (client.connected) {
+      if (connectedFlag && client.connected) {
         client.sync();
         refreshAllSemantics();
       }

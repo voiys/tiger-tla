@@ -1,0 +1,385 @@
+/* tiger-tla workbench visualizer (WP-B). Uses only the tokens of CONTRACT §2; no colour literals. */
+
+.viz {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text);
+  min-width: 0;
+  box-sizing: border-box;
+}
+.viz *, .viz *::before { box-sizing: border-box; }
+.viz [hidden] { display: none; }
+.viz-num { font-variant-numeric: tabular-nums; }
+.viz-sub { color: var(--muted); }
+.viz-quiet { margin: 0; padding: var(--space-3); color: var(--muted); }
+.viz-sr {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.viz-icon { display: block; }
+
+.viz :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+.viz-btn {
+  font: inherit;
+  color: var(--text);
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  background: var(--bg);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.viz-btn-icon { width: 28px; padding: 0; display: inline-grid; place-items: center; font-weight: 600; }
+.viz-btn:active { background: var(--surface-2); }
+/* A pressed mode button is not the primary action: a quiet fill with a strong border, not the solid --text fill. */
+.viz-btn[aria-pressed="true"] { background: var(--surface-2); color: var(--text); border-color: var(--text); }
+.viz-btn:disabled, .viz-btn[aria-disabled="true"] { color: var(--muted); border-color: var(--line); background: var(--bg); cursor: default; }
+@media (hover: hover) {
+  .viz-btn:hover { background: var(--surface); }
+  .viz-btn[aria-pressed="true"]:hover { background: var(--surface-2); }
+  .viz-btn[aria-disabled="true"]:hover { background: var(--bg); }
+}
+@media (pointer: coarse) {
+  .viz-btn { min-height: 40px; padding: 0 var(--space-3); }
+  .viz-btn-icon { width: 40px; padding: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .viz-btn { transition: background-color var(--dur-fast) var(--ease-out), scale var(--dur-fast) var(--ease-out); }
+  .viz-btn:not(:disabled):not([aria-disabled="true"]):active { scale: 0.96; }
+}
+
+/* ---------------------------------------------------------------- graph pane: one open canvas */
+
+.viz-graphpane {
+  position: relative; height: 100%; min-height: 0; overflow: hidden;
+  container-type: inline-size; background: var(--bg);
+}
+.viz-graphpane:focus-visible { outline-offset: -2px; }
+/* Message views (no canvas) can be taller than the slot: they scroll, centred when they fit. */
+.viz-graphpane:is([data-mode="empty"], [data-mode="error"], [data-mode="symbolic"], [data-mode="summary"], [data-mode="failed"]) {
+  display: flex; flex-direction: column; overflow-y: auto;
+}
+.viz-graphpane:is([data-mode="empty"], [data-mode="error"], [data-mode="symbolic"], [data-mode="summary"], [data-mode="failed"]) > * { margin: auto; }
+.viz-empty { padding: var(--space-4); color: var(--muted); text-align: center; }
+.viz-empty p { margin: 0; }
+
+.viz-graph {
+  position: absolute; inset: 0; display: block; width: 100%; height: 100%;
+  touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab;
+}
+/* Narrow viewports stack the page: one finger scrolls it, two fingers move the graph (graph/canvas.js). */
+@media (max-width: 899.98px) {
+  .viz-graph { touch-action: pan-x pan-y; }
+}
+.viz-graph:focus-visible { outline-offset: -3px; }
+.viz-graph.is-dragging { cursor: grabbing; }
+.viz-graph.is-moving .viz-hit { pointer-events: none; }
+
+/* ---- nodes: fixed-size station marks */
+
+.viz-node { cursor: pointer; }
+.viz .viz-node:focus, .viz .viz-node:focus-visible { outline: none; }   /* the ring is .viz-ring-focus, concentric with the mark */
+.viz-ring-focus, .viz-ring-sel { fill: none; stroke: none; pointer-events: none; }
+/* Focus is dashed so it never reads as the (solid) selection ring when the two are on different nodes. */
+.viz-node:focus-visible .viz-ring-focus { stroke: var(--focus); stroke-width: 2.5; stroke-dasharray: 4 2.5; }
+.viz-node.is-selected .viz-ring-sel { stroke: var(--graph-selected); stroke-width: 2.25; }
+.viz-hit { fill: none; stroke: none; pointer-events: all; }
+.viz-mark { fill: var(--graph-node); stroke: var(--graph-node-stroke); stroke-width: 1.5; }
+.viz-ring-init { fill: none; stroke: var(--graph-node-stroke); stroke-width: 1.25; }
+.viz-bar { fill: var(--graph-node-stroke); }
+.viz-bar.is-accent { fill: var(--graph-path); }
+.viz-tick { fill: none; stroke: var(--graph-edge); stroke-width: 1.25; stroke-linecap: round; }
+.viz-numeral {
+  font: 700 10.5px var(--font-mono); font-variant-numeric: tabular-nums;
+  fill: var(--bg); text-anchor: middle; pointer-events: none;
+}
+.viz-walknum { display: none; font-size: 10px; }
+/* Counter-scaled below zoom 1 by view.js (--num-s), around the glyph's own centre. */
+.viz-numeral { transform-box: fill-box; transform-origin: center; transform: scale(var(--num-s, 1)); }
+.viz-numeral.is-cap { transform: scale(var(--num-s-cap, 1)); }
+
+.viz-node.is-next .viz-mark { stroke: var(--graph-selected); }
+.viz-node.is-selected .viz-mark { fill: var(--surface); stroke: var(--graph-selected); }
+.viz-node.is-walk .viz-mark,
+.viz-node.is-walk.is-selected .viz-mark { fill: var(--graph-selected); stroke: var(--graph-selected); }
+.viz-node.is-walk .viz-ring-init { stroke: var(--graph-selected); }
+.viz-node.is-walk .viz-walknum { display: block; }
+.viz-node.is-path .viz-mark,
+.viz-node.is-path.is-selected .viz-mark { fill: var(--graph-path); stroke: var(--graph-path); }
+.viz-node.is-path .viz-ring-init { stroke: var(--graph-path); }
+@media (hover: hover) {
+  .viz-node:hover:not(.is-path):not(.is-walk) .viz-mark { fill: var(--surface-2); }
+}
+
+/* ---- edges: one neutral stroke; accent only on the counterexample */
+
+.viz-edge { fill: none; stroke: var(--graph-edge); stroke-width: 1.25; stroke-linecap: round; pointer-events: none; }
+.viz-arrow { fill: var(--graph-edge); stroke: none; pointer-events: none; }
+.viz-edge.is-out { stroke: var(--graph-selected); }
+.viz-arrow.is-out { fill: var(--graph-selected); }
+.viz-edge.is-revealed { stroke: var(--graph-selected); stroke-width: 1.5; }
+.viz-arrow.is-revealed { fill: var(--graph-selected); }
+.viz-edge.is-hl { stroke: var(--graph-selected); stroke-width: 2; }
+.viz-arrow.is-hl { fill: var(--graph-selected); }
+.viz-edge.is-walk { stroke: var(--graph-selected); stroke-width: 2.25; }
+.viz-arrow.is-walk { fill: var(--graph-selected); }
+.viz-edge.is-path { stroke: var(--graph-path); stroke-width: 2.5; }
+.viz-arrow.is-path { fill: var(--graph-path); }
+.viz-edge.is-path.is-hl { stroke-width: 3.25; }
+
+/* ---- tiers. Macro: strokes keep their screen width, background arrowheads go. */
+
+.viz-graph[data-tier="macro"] :is(.viz-edge, .viz-mark, .viz-ring-init, .viz-ring-sel, .viz-ring-focus, .viz-tick) { vector-effect: non-scaling-stroke; }
+.viz-graph[data-tier="macro"] .viz-arrow:not(.is-path, .is-revealed, .is-hl, .is-walk) { display: none; }
+.viz-graph.is-tiny .viz-numeral { display: none; }
+.viz-graph.is-tiny .viz-arrow, .viz-graph.is-tiny .viz-tick { display: none; }
+
+/* ---- labels: constant size on screen, a halo in the page colour under every one */
+
+.viz-labels { pointer-events: none; }
+.viz-caption, .viz-elabel {
+  font: 11px var(--font-mono); fill: var(--graph-label);
+  paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round;
+}
+/* Captions of counterexample steps read in the text colour; the selected one and the last step are bold.
+   Accent is kept for the path's action names. */
+.viz-caption.is-accent { fill: var(--text); }
+.viz-caption.is-strong { fill: var(--text); font-weight: 600; }
+.viz-elabel.is-accent { fill: var(--graph-path); font-weight: 600; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .viz-node.is-new, .viz-edge.is-new, .viz-arrow.is-new { animation: viz-fade 150ms var(--ease-out); }
+  .viz-key, .viz-inspector[data-state="open"] { animation: viz-pop 150ms var(--ease-out); }
+}
+@keyframes viz-fade { from { opacity: 0; } }
+@keyframes viz-pop { from { opacity: 0; scale: 0.98; } }
+
+/* ---------------------------------------------------------------- overlays: solid, hairline, no blur */
+
+.viz-controls, .viz-inspector, .viz-key, .viz-readout { position: absolute; z-index: 1; }
+/* The bottom sheet takes the whole bottom edge; the controls go (and leave the tab order) until it closes. */
+.viz-graphpane.is-sheet-open .viz-controls { visibility: hidden; }
+
+.viz-controls { right: 12px; bottom: 12px; display: flex; align-items: flex-end; gap: var(--space-2); }
+.viz-controls-mode, .viz-controls-zoom { display: flex; gap: var(--space-1); }
+/* The walk and whole-graph buttons stack above the zoom cluster when the row would reach the pane's centre. */
+@container (max-width: 899.98px) {
+  .viz-controls { flex-direction: column; }
+}
+/* Narrow panes: the bottom overlays sit above the shell's tab at the bottom centre of the slot. */
+@container (max-width: 479.98px) {
+  .viz-controls, .viz-inspector[data-dock="bl"] { bottom: 32px; }
+  .viz-key-note { margin: var(--space-2) 0 0; color: var(--muted); font-size: 12px; }
+.viz-key { bottom: 68px; }
+}
+@media (pointer: coarse) {
+  @container (max-width: 479.98px) {
+    .viz-controls, .viz-inspector[data-dock="bl"] { bottom: 40px; }
+    .viz-key { bottom: 88px; }
+  }
+}
+
+.viz-inspector {
+  left: 12px; bottom: 12px;
+  background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--radius-m);
+  font-size: 12px;
+}
+.viz-inspector[data-state="pill"] { max-width: min(340px, calc(100% - 160px)); }
+.viz-inspector[data-state="open"] {
+  display: flex; flex-direction: column;
+  width: min(260px, 38%); max-height: min(220px, 48%); transform-origin: left bottom;
+}
+.viz-inspector[data-dock="tl"] { top: 12px; bottom: auto; transform-origin: left top; }
+.viz-inspector[data-dock="tr"] { top: 12px; bottom: auto; left: auto; right: 12px; transform-origin: right top; }
+.viz-inspector[data-dock="sheet"] { left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 45%; z-index: 2; }
+.viz-insp-bar { flex: none; display: flex; align-items: center; min-height: 26px; }
+.viz-insp-head { flex: 1 1 auto; min-width: 0; margin: 0; padding: 0 var(--space-2); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.viz-insp-head strong { font-weight: 600; color: var(--text); }
+/* The pill keeps its first field ("Step 3 of 7") whole; only the rest may shorten, and it goes on narrow stages. */
+.viz-inspector[data-state="pill"] .viz-insp-head { display: flex; }
+.viz-inspector[data-state="pill"] .viz-insp-head strong { flex: none; }
+.viz-inspector[data-state="pill"] .viz-insp-head span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+@container (max-width: 479.98px) { .viz-inspector[data-state="pill"] .viz-insp-head span { display: none; } }
+.viz-inspector[data-state="open"] .viz-insp-bar { border-bottom: 1px solid var(--line); }
+.viz-inspector[data-state="open"] .viz-insp-head { white-space: normal; padding-block: 5px; }
+.viz-insp-btn {
+  flex: none; align-self: stretch; min-height: 26px; padding: 0 var(--space-2);
+  border: 0; border-left: 1px solid var(--line); border-radius: 0 5px 5px 0;
+  background: none; font: inherit; font-weight: 600; color: var(--text); cursor: pointer;
+}
+.viz-insp-x { display: inline-grid; place-items: center; width: 28px; padding: 0; border-left: 0; border-radius: 0 5px 0 0; }
+.viz-insp-btn:focus-visible { outline-offset: -2px; }
+@media (hover: hover) { .viz-insp-btn:hover { background: var(--surface); } }
+@media (pointer: coarse) { .viz-insp-btn, .viz-insp-bar { min-height: 38px; } .viz-insp-x { width: 40px; } }
+.viz-insp-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-2); }
+.viz-insp-body:focus-visible { outline-offset: -2px; }
+.viz-insp-body p { margin: 0; }
+.viz-kv { display: block; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.viz-kv .viz-k, .viz-kv .viz-eq { color: var(--muted); }
+.viz-insp-vals .viz-kv { padding: 1px 4px; border-radius: 3px; }
+.viz-insp-vals .viz-kv.is-changed { background: var(--accent-soft); }
+/* The accent tint means "went wrong": a passing walk marks its changed values in a neutral tint. */
+.viz-inspector.is-walk .viz-insp-vals .viz-kv.is-changed { background: var(--surface-2); }
+.viz-insp-notes { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: var(--space-1); color: var(--muted); }
+.viz-insp-acts { font-family: var(--font-mono); color: var(--text); overflow-wrap: anywhere; }
+.viz-insp-note .viz-btn { margin-left: var(--space-1); }
+
+.viz-key {
+  right: 12px; bottom: 48px; z-index: 3; max-width: calc(100% - 24px);
+  padding: var(--space-3); background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--radius-m);
+  transform-origin: right bottom;
+}
+@media (pointer: coarse) { .viz-key { bottom: 60px; } }
+.viz-key-title { margin: 0 0 var(--space-2); font-weight: 600; }
+.viz-key-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); color: var(--muted); }
+.viz-key-list li { display: flex; align-items: center; gap: var(--space-2); }
+.viz-kg { flex: none; }
+.viz-kg-node { fill: var(--graph-node); stroke: var(--graph-node-stroke); stroke-width: 1.5; }
+.viz-kg-ring { fill: none; stroke: var(--graph-node-stroke); stroke-width: 1.25; }
+.viz-kg-path { fill: var(--graph-path); }
+.viz-kg-walk { fill: var(--graph-selected); }
+.viz-kg-num { font: 700 9.5px var(--font-mono); font-variant-numeric: tabular-nums; fill: var(--bg); }
+.viz-kg-bar { fill: var(--graph-node-stroke); }
+.viz-kg-bar.is-accent { fill: var(--graph-path); }
+.viz-kg-loop { fill: none; stroke: var(--graph-path); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.viz-kg-tick { fill: none; stroke: var(--graph-edge); stroke-width: 1.25; stroke-linecap: round; }
+
+.viz-readout {
+  left: 12px; top: 12px; max-width: calc(100% - 24px);
+  display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-1);
+  font-size: 12px; color: var(--muted); pointer-events: none;
+}
+.viz-readout > * { pointer-events: auto; }
+.viz-readout p { margin: 0; }
+.viz-cue { background: var(--bg); padding: 1px 4px; margin-left: -4px; border-radius: 3px; }
+.viz-sym {
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: 6px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-m);
+  color: var(--text);
+}
+
+/* depth wave: states per BFS depth */
+.viz-wave { display: flex; flex-direction: column; gap: var(--space-1); width: 100%; max-width: 560px; }
+.viz-wave-bars { display: flex; align-items: flex-end; gap: 1px; height: 140px; }
+.viz-wave-bars.is-tight { gap: 0; }
+.viz-wave-bars[role="slider"] { cursor: crosshair; touch-action: pan-y; }
+.viz-wave-bar { display: block; flex: 1 1 0; min-width: 0; background: var(--line-strong); }
+.viz-wave-bar.is-mark { background: var(--accent); }
+.viz-wave-bar.is-current { background: var(--text); }
+.viz-wave-readout { margin: 0; color: var(--text); }
+.viz-wave-axis { display: flex; justify-content: space-between; gap: var(--space-2); color: var(--muted); font-size: 12px; }
+.viz-wave.is-compact { width: 180px; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-s); }
+.viz-wave.is-compact .viz-wave-bars { height: 34px; gap: 0; }
+.viz-wave.is-compact.is-pick .viz-wave-bars { cursor: pointer; }
+
+/* message panels: parse / config error, proof, summary */
+.viz-panel { display: flex; flex-direction: column; align-items: center; gap: var(--space-3); width: 100%; max-width: 46rem; padding: var(--space-5) var(--space-4); text-align: center; }
+.viz-panel > * { flex: none; }
+.viz-panel p { margin: 0; }
+.viz-title { margin: 0; font-size: 16px; line-height: 1.3; font-weight: 600; text-wrap: balance; }
+.viz-lead { font-size: 14px; overflow-wrap: anywhere; text-wrap: balance; }
+.viz-code { font-family: var(--font-mono); font-size: 0.95em; overflow-wrap: anywhere; }
+.viz-error-msg {
+  margin: 0; align-self: stretch; text-align: left;
+  padding: var(--space-3);
+  background: var(--surface); border-radius: var(--radius-m);
+  font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.viz-proof-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-5); align-self: stretch; }
+.viz-proof-steps li { flex: 1 1 15rem; max-width: 20rem; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
+.viz-proof-steps strong { font-weight: 600; }
+.viz-proof-steps p { overflow-wrap: anywhere; color: var(--muted); }
+.viz-proof-art { max-width: 100%; }
+.viz-proof-state { fill: var(--bg); stroke: var(--line-strong); stroke-width: 1.5; }
+.viz-proof-state.is-any { stroke-dasharray: 3 3; }
+.viz-proof-state.is-target { stroke: var(--text); stroke-width: 2; }
+.viz-proof-ring { fill: none; stroke: var(--line-strong); stroke-width: 1.25; }
+.viz-proof-tick { fill: none; stroke: var(--text); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.viz-proof-arrow { fill: none; stroke: var(--line-strong); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---------------------------------------------------------------- timeline */
+
+.viz-timeline { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.viz-tl-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--line); }
+.viz-transport { display: flex; gap: var(--space-1); }
+.viz-step-counter { display: inline-block; width: 16ch; height: 20px; line-height: 20px; white-space: nowrap; contain: strict; }
+.viz-scrub { flex: 1 1 8rem; min-width: 6rem; height: 28px; margin: 0; accent-color: var(--text); contain: strict; }
+.viz-tl-note { color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+.viz-tl-scroll { display: flex; align-items: flex-start; flex: 0 1 auto; height: var(--viz-tl-h); min-height: 4.5rem; overflow: auto; contain: strict; }
+.viz-tl-scroll:focus-visible { outline-offset: -2px; }
+.viz-tl-names { position: sticky; left: 0; z-index: 2; flex: 0 0 var(--viz-tl-names); width: var(--viz-tl-names); background: var(--bg); border-right: 1px solid var(--line); }
+.viz-tl-corner, .viz-tl-head {
+  position: sticky; top: 0; z-index: 1;
+  height: 30px; padding: 0 7px;
+  background: var(--bg); border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.viz-tl-corner { line-height: 29px; color: var(--muted); font-size: 12px; }
+/* Every lane cell carries the row hairline, so changed (tinted) and unchanged cells sit on one continuous grid. */
+.viz-tl-name, .viz-tl-cell { height: 26px; padding: 0 7px; border-bottom: 1px solid var(--line); font: 12px/25px var(--font-mono); white-space: nowrap; }
+.viz-tl-name { color: var(--muted); }
+.viz-tl-track { display: flex; flex: 0 0 auto; }
+.viz-tl-spacer { flex: 0 0 auto; height: 1px; }
+.viz-tl-col { flex: 0 0 auto; width: var(--viz-tl-w); contain: layout style; }
+.viz-tl-head {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+  font: 12px var(--font-mono); color: var(--text); text-align: left; cursor: pointer;
+}
+@media (hover: hover) { .viz-tl-head:hover { background: var(--surface); } }
+.viz-tl-n { font: 600 11px var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+.viz-tl-col.is-hl .viz-tl-head { background: var(--surface-2); }
+.viz-tl-col.is-loop .viz-tl-head { border-top: 2px solid var(--accent); }
+.viz-tl-cell { position: relative; overflow: hidden; }
+.viz-tl-cell.is-changed { background: var(--accent-soft); }
+.viz-timeline.is-walk .viz-tl-cell.is-changed { background: var(--surface-2); }
+.viz-tl-wide { display: none; }
+.viz-tl-wide.is-same, .viz-tl-old, .viz-tl-key { color: var(--muted); }
+.viz-tl-col.is-active { width: calc(var(--viz-tl-w) * 2); border-inline: 2px solid var(--text); }
+.viz-tl-col.is-active .viz-tl-head { border-top: 2px solid var(--text); padding: 0 5px; }
+.viz-tl-col.is-active .viz-tl-cell { padding: 0 5px; }
+.viz-tl-col.is-active .viz-tl-cell:last-child { border-bottom: 2px solid var(--text); line-height: 24px; }
+.viz-tl-col.is-active .viz-tl-wide { display: inline; }
+.viz-tl-col.is-active .viz-tl-narrow { display: none; }
+
+.viz-tl-rest { flex: none; margin: 0; padding: var(--space-1) 7px; color: var(--muted); font-size: 12px; }
+
+/* ---------------------------------------------------------------- trace list */
+
+.viz-trace { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.viz-trace-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-3); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--line); }
+.viz-trace-title { margin: 0; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.viz-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; cursor: pointer; white-space: nowrap; }
+.viz-check { width: 16px; height: 16px; margin: 0; accent-color: var(--text); }
+.viz-trace-list { list-style: none; margin: 0; padding: var(--space-1) 0; flex: 1 1 auto; min-height: 0; overflow: auto; }
+.viz-trace-list li.is-loop { border-left: 2px solid var(--accent); }
+.viz-trace-row, .viz-trace-back {
+  display: flex; align-items: baseline; gap: var(--space-3); width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0; border-radius: 0; background: none;
+  font: inherit; color: inherit; text-align: left; cursor: pointer;
+}
+@media (hover: hover) { .viz-trace-row:hover, .viz-trace-back:hover { background: var(--surface); } }
+.viz-trace-row.is-active { background: var(--surface); outline: 1.5px solid var(--text); outline-offset: -2px; }
+.viz-trace-row:focus-visible, .viz-trace-back:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
+.viz-trace-n { flex: 0 0 3ch; text-align: right; color: var(--muted); }
+.viz-trace-body { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.viz-trace-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); }
+.viz-trace-action { font-family: var(--font-mono); font-weight: 600; overflow-wrap: anywhere; }
+.viz-trace-row.is-hl .viz-trace-action { text-decoration: underline; text-underline-offset: 3px; }
+.viz-trace-plain { font-weight: 600; }
+.viz-trace-detail, .viz-trace-none { color: var(--muted); font-size: 12px; }
+.viz-trace-vars, .viz-trace-same { display: flex; flex-direction: column; }
+.viz-trace-same { display: none; }
+.viz-trace.show-same .viz-trace-same { display: flex; }
+.viz-kv.is-same .viz-v { color: var(--muted); }
+.viz-trace-note { padding: var(--space-1) var(--space-3); color: var(--muted); font-size: 12px; }
+.viz-trace-note.is-loop { color: var(--text); font-weight: 600; }
+.viz-trace-back { display: block; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.viz-trace-more { color: var(--muted); font-size: 12px; }
+.viz-trace.show-same .viz-trace-more { display: none; }
+

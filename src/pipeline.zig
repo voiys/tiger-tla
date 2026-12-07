@@ -523,8 +523,17 @@ fn cfg_read_failure(gpa: Allocator, path: []const u8, err: anyerror) OomError!ty
 fn parse_cfg(gpa: Allocator, m: *Model, text: []const u8) OomError!?types.CheckResult {
     assert(m.root != invalid);
     assert(!m.strings.read_only);
-    cfg_parser.parse(gpa, &m.strings, text, &m.cfg) catch |err| {
+    var diag: cfg_parser.Diagnostic = .{};
+    cfg_parser.parse_diagnostic(gpa, &m.strings, text, &m.cfg, &diag) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (diag.line > 0) {
+            return try failure(
+                gpa,
+                .config_error,
+                "TLC found an error in the configuration file at line {d}, col {d}: {s}.",
+                .{ diag.line, diag.column, @errorName(err) },
+            );
+        }
         return try failure(
             gpa,
             .config_error,
@@ -532,8 +541,6 @@ fn parse_cfg(gpa: Allocator, m: *Model, text: []const u8) OomError!?types.CheckR
             .{@errorName(err)},
         );
     };
-    // A configuration without INIT or SPECIFICATION is judged once the model is set up
-    // (`constant_only`): TLC accepts it for a model without variables.
     return null;
 }
 
@@ -686,9 +693,9 @@ fn run_uncached_model(
     }
     if (opts.simulate) return run_simulate(gpa, io, m, opts);
     var check = opts;
-    check.record_graph = m.env.live_props.items.len > 0 or opts.dump_path != null or
-        stage2_out != null;
-    if (opts.dump_path != null and check.tier_mode == .auto) check.tier_mode = .force_general;
+    const want_exact = opts.wants_exact_graph();
+    check.record_graph = m.env.live_props.items.len > 0 or want_exact or stage2_out != null;
+    if (want_exact and check.tier_mode == .auto) check.tier_mode = .force_general;
     if (opts.dump_path != null and check.tier_mode == .force_bitpack) {
         return .{ .result = try failure(
             gpa,
@@ -1014,7 +1021,7 @@ const Run = struct {
     fn search(run: Run) OomError!Outcome {
         assert(run.env.frozen);
         assert(run.opts.record_graph ==
-            (run.env.live_props.items.len > 0 or run.opts.dump_path != null or
+            (run.env.live_props.items.len > 0 or run.opts.wants_exact_graph() or
                 run.stage2_out != null));
         switch (run.opts.tier_mode) {
             .force_general => return .{ .result = try run.general() },
@@ -1087,7 +1094,7 @@ const Run = struct {
         var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = &low };
         defer if (!run.opts.skip_teardown) hooks_ctx.deinit();
         const hooks: ?general_bfs.TemporalHooks = if (has_low) hooks_ctx.hooks() else null;
-        const want_packed = run.opts.record_graph and run.opts.dump_path == null and
+        const want_packed = run.opts.record_graph and !run.opts.wants_exact_graph() and
             run.stage2_out == null;
         var r = try run.general_search_packed(
             &graph,
@@ -1118,11 +1125,12 @@ const Run = struct {
 
     fn finish_general_post(
         run: Run,
-        graph: *const types.CsrGraph,
+        graph: *types.CsrGraph,
         rows: []const ValueId,
         r_in: types.CheckResult,
     ) OomError!types.CheckResult {
         var r = r_in;
+        errdefer r.deinit(run.gpa);
         assert(run.env.frozen);
         assert(run.opts.workers >= 1);
         if (r.status == .ok and run.env.live_props.items.len > 0) {
@@ -1135,7 +1143,7 @@ const Run = struct {
                 pf.init_generated = r.init_generated;
                 pf.init_distinct = r.init_distinct;
                 r.deinit(run.gpa);
-                return pf;
+                r = pf;
             }
         }
         if (run.stage2_out) |out_ptr| {
@@ -1150,7 +1158,80 @@ const Run = struct {
                 );
             }
         }
+        if (run.opts.capture_graph_max > 0 and graph.state_count > 0) {
+            r.graph_export = try capture_graph_export(
+                run.gpa,
+                run.env,
+                graph,
+                rows,
+                run.opts.capture_graph_max,
+            );
+        }
         return r;
+    }
+
+    fn capture_graph_export(
+        gpa: Allocator,
+        env: *eval.ModelEnv,
+        graph: *types.CsrGraph,
+        rows: []const ValueId,
+        cap: u32,
+    ) OomError!*types.GraphExport {
+        assert(cap > 0);
+        assert(graph.state_count > 0);
+        const ge = try gpa.create(types.GraphExport);
+        ge.* = .{};
+        errdefer {
+            ge.deinit(gpa);
+            gpa.destroy(ge);
+        }
+        ge.level_counts = try count_graph_levels(gpa, graph.level[0..graph.state_count]);
+        ge.vars = try copy_var_names(gpa, env);
+        if (graph.state_count <= cap) {
+            const states_text = if (env.var_count() == 0)
+                try dump.empty_states(gpa, graph.state_count)
+            else
+                try dump.format_general_states(gpa, env, rows);
+            errdefer dump.free_texts(gpa, states_text);
+            const actions = try dump.general_action_names(gpa, env);
+            ge.states_text = states_text;
+            ge.actions = actions;
+            ge.graph = graph.*;
+            graph.* = types.CsrGraph.init_empty();
+        }
+        return ge;
+    }
+
+    fn count_graph_levels(gpa: Allocator, levels: []const u32) OomError![]u32 {
+        assert(levels.len > 0);
+        var max_lvl: u32 = 0;
+        for (levels) |lvl| {
+            if (lvl > max_lvl) max_lvl = lvl;
+        }
+        assert(max_lvl > 0);
+        const counts = try gpa.alloc(u32, max_lvl);
+        @memset(counts, 0);
+        for (levels) |lvl| {
+            if (lvl > 0 and lvl <= max_lvl) counts[lvl - 1] += 1;
+        }
+        return counts;
+    }
+
+    fn copy_var_names(gpa: Allocator, env: *const eval.ModelEnv) OomError![][]u8 {
+        const n = env.vars.items.len;
+        assert(n < std.math.maxInt(u32));
+        if (n == 0) return &.{};
+        const out = try gpa.alloc([]u8, n);
+        var done: usize = 0;
+        errdefer {
+            for (out[0..done]) |s| gpa.free(s);
+            gpa.free(out);
+        }
+        while (done < n) : (done += 1) {
+            out[done] = try gpa.dupe(u8, env.name_text(env.vars.items[done]));
+        }
+        assert(done == n);
+        return out;
     }
 
     fn build_stage2_from_rows(
@@ -1329,6 +1410,15 @@ const Run = struct {
         if (run.opts.dump_path) |path| try run.write_dump(path, &graph, rows.items, &r);
         if (r.status == .ok and run.env.live_props.items.len > 0) {
             try run.general_live(&graph, rows.items, &r);
+        }
+        if (run.opts.capture_graph_max > 0 and graph.state_count > 0) {
+            r.graph_export = try capture_graph_export(
+                run.gpa,
+                run.env,
+                &graph,
+                rows.items,
+                run.opts.capture_graph_max,
+            );
         }
         return .{ .result = r };
     }

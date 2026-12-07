@@ -5,6 +5,7 @@ const decoder = new TextDecoder();
 const FLAG_NO_DEADLOCK = 4;
 const FLAG_SYMBOLIC = 8;
 const FLAG_AUTO_SYMMETRY = 16;
+const FLAG_GRAPH = 32;
 
 let wasm = null;
 const pendingLsp = [];
@@ -106,6 +107,7 @@ function runCheck(msg) {
     if (!msg.deadlock) flags |= FLAG_NO_DEADLOCK;
     if (msg.symbolic) flags |= FLAG_SYMBOLIC;
     if (msg.symmetry) flags |= FLAG_AUTO_SYMMETRY;
+    if (msg.graph !== false) flags |= FLAG_GRAPH;
 
     const resPtr = wasm.wasm_check(tlaPtr, tlaBytes.length, cfgPtr, cfgBytes.length, flags);
     const resLen = wasm.wasm_result_len();
@@ -137,7 +139,9 @@ self.onmessage = (ev) => {
     }
     try {
       handleLsp(msg.payload);
-    } catch (_) {}
+    } catch (err) {
+      console.error("tiger-tla lsp:", err);
+    }
   } else if (msg.type === "lsp_reset") {
     if (wasm && wasm.wasm_lsp_reset) wasm.wasm_lsp_reset();
   } else if (msg.type === "check") {

@@ -4,6 +4,11 @@ const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const lexer = @import("lexer.zig");
 
+pub const Diagnostic = struct {
+    line: u32 = 0,
+    column: u32 = 0,
+};
+
 /// Initializes target on success. The caller owns its allocations.
 pub fn parse(
     gpa: std.mem.Allocator,
@@ -12,6 +17,21 @@ pub fn parse(
     target: *ast.CfgSpec,
 ) !void {
     assert(!pool.read_only);
+    assert(source.len <= lexer.source_size_max);
+    var diag: Diagnostic = .{};
+    return parse_diagnostic(gpa, pool, source, target, &diag);
+}
+
+/// Initializes target on success and records line/column on failure.
+pub fn parse_diagnostic(
+    gpa: std.mem.Allocator,
+    pool: *intern.StringPool,
+    source: []const u8,
+    target: *ast.CfgSpec,
+    diagnostic: *Diagnostic,
+) !void {
+    assert(!pool.read_only);
+    diagnostic.* = .{};
     ast.CfgSpec.init_in_place(target);
     errdefer {
         target.deinit(gpa);
@@ -20,6 +40,10 @@ pub fn parse(
     const tokens = try lexer.lex(gpa, source, .config);
     defer gpa.free(tokens);
     var parser: Parser = .{ .gpa = gpa, .pool = pool, .tokens = tokens };
+    errdefer {
+        const tok = parser.peek();
+        diagnostic.* = .{ .line = tok.line, .column = tok.col };
+    }
     while (parser.peek().kind != .eof) {
         const section = parser.section() orelse return error.ExpectedConfigSection;
         parser.pos += 1;

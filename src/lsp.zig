@@ -115,7 +115,7 @@ pub const Server = struct {
             if (id != null) try self.push_error(id, -32600, "Missing method", out_msgs);
             return;
         };
-        if (method_val != .string) {
+        if (method_val != .string or method_val.string.len == 0) {
             try self.push_error(id, -32600, "Invalid method", out_msgs);
             return;
         }
@@ -624,11 +624,16 @@ fn read_framed_message(gpa: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
     var headers_seen: u32 = 0;
     while (headers_seen < 64) : (headers_seen += 1) {
         header_line.clearRetainingCapacity();
+        var saw_nl = false;
         while (header_line.items.len < 4096) {
             const b = try reader.takeByte();
-            if (b == '\n') break;
+            if (b == '\n') {
+                saw_nl = true;
+                break;
+            }
             if (b != '\r') try header_line.append(gpa, b);
         }
+        if (!saw_nl) return error.InvalidHeader;
         if (header_line.items.len == 0) break;
         if (std.ascii.startsWithIgnoreCase(header_line.items, "Content-Length:")) {
             const raw = std.mem.trim(u8, header_line.items["Content-Length:".len..], " \t");
@@ -908,4 +913,56 @@ test "10000-frame simulated-typist partial-edit fuzzer: 0 panics, 0 leaks, >=95%
     try testing.expect(total_defs_seen > 0);
     const recovery_pct = (recovered_defs_seen * 100) / total_defs_seen;
     try testing.expect(recovery_pct >= 95);
+}
+
+test "lsp adversarial fixes: empty method, oversized header, and quick-fix preservation" {
+    const gpa = testing.allocator;
+    var srv = Server.init(gpa);
+    defer srv.deinit();
+
+    // C3: empty method must return JSON-RPC -32600 error, never abort.
+    const empty_res = try srv.handle_batch_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\"}");
+    defer gpa.free(empty_res);
+    try testing.expect(std.mem.indexOf(u8, empty_res, "-32600") != null);
+
+    // M5: header line >= 4096 bytes without newline must fail with InvalidHeader.
+    var long_hdr: [4200]u8 = undefined;
+    @memset(&long_hdr, 'A');
+    long_hdr[4199] = '\n';
+    var fbs = std.Io.Reader.fixed(&long_hdr);
+    try testing.expectError(error.InvalidHeader, read_framed_message(gpa, &fbs));
+
+    // H4: arity quick-fix preserves existing arguments; unchanged wraps IF/THEN/ELSE.
+    const spec =
+        \\---- MODULE QfTest ----
+        \\EXTENDS Sequences
+        \\VARIABLES x, y
+        \\Init == x = <<1>> /\ y = 0
+        \\Step ==
+        \\  IF Len(x, x) = 1
+        \\  THEN x' = <<2>>
+        \\  ELSE x' = <<1>>
+        \\====
+    ;
+    const open_msg = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"file:///QfTest.tla\",\"languageId\":\"tlaplus\"," ++
+            "\"version\":1,\"text\":{f}}}}}}}",
+        .{std.json.fmt(spec, .{})},
+    );
+    defer gpa.free(open_msg);
+    const open_out = try srv.handle_batch_json(open_msg);
+    defer gpa.free(open_out);
+
+    const ca_req =
+        \\{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{
+        \\"textDocument":{"uri":"file:///QfTest.tla"},
+        \\"range":{"start":{"line":4,"character":0},"end":{"line":7,"character":16}},
+        \\"context":{"diagnostics":[]}}}
+    ;
+    const ca_out = try srv.handle_batch_json(ca_req);
+    defer gpa.free(ca_out);
+    try testing.expect(std.mem.indexOf(u8, ca_out, "Len(x)") != null);
+    try testing.expect(std.mem.indexOf(u8, ca_out, ") /\\\\ UNCHANGED y") != null);
 }

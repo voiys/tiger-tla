@@ -797,8 +797,9 @@ fn append_comp_item(
         try lsp_text.append_json_string(gpa, out, detail);
     }
     if (doc_str.len > 0) {
-        try out.appendSlice(gpa, ",\"documentation\":");
+        try out.appendSlice(gpa, ",\"documentation\":{\"kind\":\"markdown\",\"value\":");
         try lsp_text.append_json_string(gpa, out, doc_str);
+        try out.append(gpa, '}');
     }
     try out.append(gpa, '}');
 }
@@ -1228,11 +1229,108 @@ fn emit_unchanged_fix(
     defer gpa.free(expr);
     const title = try std.fmt.allocPrint(gpa, "Add UNCHANGED {s}", .{expr});
     defer gpa.free(title);
+    const def_raw = doc.text[d.fix_span.start..d.fix_span.end];
+    const eq_rel = std.mem.indexOf(u8, def_raw, "==");
+    if (eq_rel) |rel| {
+        const body_off = d.fix_span.start + rel + 2;
+        if (conj_bullet_indent(doc.text, body_off, d.fix_span.end)) |indent| {
+            const edit_txt = try std.fmt.allocPrint(gpa, "\n{s}/\\ UNCHANGED {s}", .{
+                indent, expr,
+            });
+            defer gpa.free(edit_txt);
+            const ins = doc.analysis.line_index.byte_to_pos(doc.text, d.fix_span.end);
+            const r: Range = .{ .start = ins, .end = ins };
+            try append_quickfix(gpa, title, doc.uri, r, edit_txt, first, out);
+            return;
+        }
+        const raw_body = doc.text[body_off..d.fix_span.end];
+        const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+        const has_nl = std.mem.indexOfScalar(u8, trimmed, '\n') != null;
+        const edit_txt = if (has_nl)
+            try std.fmt.allocPrint(gpa, " (\n{s}\n) /\\ UNCHANGED {s}", .{
+                std.mem.trim(u8, raw_body, "\r\n"), expr,
+            })
+        else
+            try std.fmt.allocPrint(gpa, " ({s}) /\\ UNCHANGED {s}", .{ trimmed, expr });
+        defer gpa.free(edit_txt);
+        const r = doc.analysis.line_index.span_to_range(doc.text, .{
+            .start = @intCast(body_off),
+            .end = d.fix_span.end,
+        });
+        try append_quickfix(gpa, title, doc.uri, r, edit_txt, first, out);
+        return;
+    }
     const edit_txt = try std.fmt.allocPrint(gpa, "\n  /\\ UNCHANGED {s}", .{expr});
     defer gpa.free(edit_txt);
     const ins = doc.analysis.line_index.byte_to_pos(doc.text, d.fix_span.end);
-    const r: Range = .{ .start = ins, .end = ins };
-    try append_quickfix(gpa, title, doc.uri, r, edit_txt, first, out);
+    try append_quickfix(gpa, title, doc.uri, .{ .start = ins, .end = ins }, edit_txt, first, out);
+}
+
+fn conj_bullet_indent(text: []const u8, body_off: usize, body_end: usize) ?[]const u8 {
+    assert(body_off <= body_end);
+    assert(body_end <= text.len);
+    var p = body_off;
+    while (p < body_end and (text[p] == ' ' or text[p] == '\t' or text[p] == '\r')) : (p += 1) {}
+    if (p >= body_end or text[p] != '\n') return null;
+    const line_start = p + 1;
+    var q = line_start;
+    while (q < body_end and (text[q] == ' ' or text[q] == '\t')) : (q += 1) {}
+    if (q + 2 > body_end or !std.mem.eql(u8, text[q .. q + 2], "/\\")) return null;
+    const indent_len = q - line_start;
+    var scan = q + 2;
+    while (scan < body_end) : (scan += 1) {
+        if (text[scan] != '\n') continue;
+        var k = scan + 1;
+        while (k < body_end and (text[k] == ' ' or text[k] == '\t')) : (k += 1) {}
+        if (k + 2 <= body_end and k - (scan + 1) <= indent_len and
+            std.mem.eql(u8, text[k .. k + 2], "\\/")) return null;
+    }
+    return text[line_start..q];
+}
+
+fn split_call_args(
+    gpa: std.mem.Allocator,
+    inner: []const u8,
+) !std.ArrayList([]const u8) {
+    assert(inner.len <= lsp_text.max_doc_bytes);
+    var args: std.ArrayList([]const u8) = .empty;
+    errdefer args.deinit(gpa);
+    const trimmed_all = std.mem.trim(u8, inner, " \t\r\n");
+    if (trimmed_all.len == 0) return args;
+    var depth: u32 = 0;
+    var in_str = false;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < inner.len) : (i += 1) {
+        const c = inner[i];
+        if (in_str) {
+            if (c == '\\' and i + 1 < inner.len) {
+                i += 1;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '(' or c == '[' or c == '{') {
+            depth += 1;
+        } else if ((c == ')' or c == ']' or c == '}') and depth > 0) {
+            depth -= 1;
+        } else if (c == '<' and i + 1 < inner.len and inner[i + 1] == '<') {
+            depth += 1;
+            i += 1;
+        } else if (c == '>' and i + 1 < inner.len and inner[i + 1] == '>' and depth > 0) {
+            depth -= 1;
+            i += 1;
+        } else if (c == ',' and depth == 0) {
+            try args.append(gpa, std.mem.trim(u8, inner[start..i], " \t\r\n"));
+            start = i + 1;
+        }
+    }
+    try args.append(gpa, std.mem.trim(u8, inner[start..], " \t\r\n"));
+    assert(args.items.len > 0);
+    return args;
 }
 
 fn emit_arity_fix(
@@ -1248,7 +1346,10 @@ fn emit_arity_fix(
     const expected = std.fmt.parseUnsigned(u32, d.fix_data[0..colon], 10) catch return;
     const raw = doc.text[d.fix_span.start..d.fix_span.end];
     const open = std.mem.indexOfScalar(u8, raw, '(') orelse return;
+    const close = std.mem.lastIndexOfScalar(u8, raw, ')') orelse raw.len;
     const op_name = raw[0..open];
+    var existing = try split_call_args(gpa, if (close > open) raw[open + 1 .. close] else "");
+    defer existing.deinit(gpa);
     var repl: std.ArrayList(u8) = .empty;
     defer repl.deinit(gpa);
     try repl.appendSlice(gpa, op_name);
@@ -1256,7 +1357,11 @@ fn emit_arity_fix(
         try repl.append(gpa, '(');
         for (0..expected) |k| {
             if (k > 0) try repl.appendSlice(gpa, ", ");
-            try repl.print(gpa, "arg{d}", .{k + 1});
+            if (k < existing.items.len and existing.items[k].len > 0) {
+                try repl.appendSlice(gpa, existing.items[k]);
+            } else {
+                try repl.print(gpa, "arg{d}", .{k + 1});
+            }
         }
         try repl.append(gpa, ')');
     }
