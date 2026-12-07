@@ -1,5 +1,5 @@
 name: 'Setup & Run tiger-tla'
-description: 'Install the fastest drop-in TLA+ & PlusCal model checker (SHA-256 verified) and optionally check a spec in CI.'
+description: 'Install tiger-tla, a TLA+ and PlusCal model checker, and optionally check a spec.'
 author: 'voiys'
 
 branding:
