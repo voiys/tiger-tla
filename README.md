@@ -7,27 +7,21 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-black.svg)](LICENSE)
 [![WASM Playground](https://img.shields.io/badge/try%20live-WASM%20playground-e8320a.svg)](https://voiys.github.io/tiger-tla/)
 
-**The fastest drop-in TLA+ & PlusCal model checker.**
+`tiger-tla` is a [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and PlusCal model checker that runs your existing `.tla` and `.cfg` files without Java. It accepts TLC's command-line flags and exit codes, so it can replace `tla2tools.jar` in scripts, CI and editors.
 
-`tiger-tla` is a standalone, zero-JVM [TLA+](https://lamport.azurewebsites.net/tla/tla.html) model checker and drop-in replacement for Java TLC (`tla2tools.jar`). Drop it in wherever you run TLC to catch concurrency bugs, race conditions, and deadlocks in milliseconds — with no JVM, no compiler toolchain, and no wait time.
+[Try it in the browser](https://voiys.github.io/tiger-tla/)
 
-**[Try tiger-tla live in your browser (100% local WebAssembly) →](https://voiys.github.io/tiger-tla/)**
-
-## Why tiger-tla?
-
-- **Fastest out of the box:** `#1` among instant-start TLA+ model checkers on real-world benchmarks — **28× faster than Java TLC** on average, with instant startup and zero precompilation step.
-- **Full TLC compatibility:** Works directly with your existing `.tla` and `.cfg` files, PlusCal, standard and community modules, temporal and liveness properties, symmetry, and TLC's CLI flags and exit codes.
-- **One binary, runs anywhere:** Single lightweight executable with zero runtime dependencies. Runs on macOS, Linux, Windows, and WebAssembly — from laptops and AI coding agents to GitHub Actions CI.
-- **Scales past RAM:** Uses all your CPU cores, `#1` lowest peak memory usage, spills huge state spaces to disk under a strict memory cap, and supports resumable checkpoints for long-running checks.
-- **Built for real workflows:** Minimal diff-only counterexample traces (`--diff-trace`), structured JSON output for editors and agents (`-json`), fast caching across edits, execution trace validation, and symbolic checking for unbounded specs.
-
----
+- Checks the 12 `tlaplus/Examples` models in our benchmark in 4.4 s. The next-fastest checker takes 10.9 s, and Java TLC needs 83 s for 11 of them and times out on the 12th. It also has the lowest peak memory of the group.
+- Supports PlusCal, the standard and community modules, liveness and other temporal properties, and symmetry.
+- Ships as a single binary for macOS, Linux and Windows, plus a WebAssembly build.
+- Uses every core, can spill the state space to disk under a memory cap, and can resume from checkpoints.
+- Prints diff-only counterexample traces (`--diff-trace`) and JSON output (`-json`), caches results across edits, validates execution traces, and has a symbolic mode for unbounded specs.
 
 ## Quickstart
 
 ### Install
 
-Prebuilt binaries with SHA-256 checksums are published on [GitHub Releases](https://github.com/voiys/tiger-tla/releases/latest) for macOS, Linux, Windows, and WebAssembly:
+Binaries and SHA-256 checksums for each release are on [GitHub Releases](https://github.com/voiys/tiger-tla/releases/latest).
 
 ```sh
 # macOS & Linux
@@ -50,36 +44,36 @@ mise use ubi:voiys/tiger-tla
 ### Run
 
 ```sh
-# Check a spec across all CPU cores (picks up Spec.cfg automatically)
+# Check a spec on all cores (reads Spec.cfg if present)
 tiger-tla -workers auto Spec.tla
 
-# Show only what changed at each step of a counterexample trace
+# Print only what changed at each step of a counterexample
 tiger-tla --diff-trace Spec.tla
 
-# Structured JSON output for CI, scripts, and coding agents
+# JSON output
 tiger-tla -json Spec.tla
 
-# Reuse previous runs when editing invariants
+# Reuse earlier results when only invariants changed
 tiger-tla --cache Spec.tla
 
-# Spill large state spaces to disk with a memory cap and resumable checkpoints
+# Keep the state space on disk under a memory cap, checkpoint every 15 minutes, resume later
 tiger-tla -workers auto -store /tmp/tla-state -fpmem 64 -checkpoint 15 Spec.tla
 tiger-tla -workers auto -recover /tmp/tla-state Spec.tla
 
 # Validate an execution trace against a spec
 tiger-tla --trace trace.ndjson Spec.tla
 
-# Symbolic checking and inductive invariant proofs for unbounded specs
+# Symbolic checking and inductive invariant proofs
 tiger-tla --symbolic Spec.tla
 tiger-tla --prove Spec.tla
 
-# Drop-in shim for existing Java TLC scripts & editor integrations
+# Accepts the Java TLC invocation unchanged
 tiger-tla java -cp tla2tools.jar tlc2.TLC -workers auto Spec.tla
 ```
 
-### Readable Counterexamples (`--diff-trace`)
+### Counterexamples with `--diff-trace`
 
-Instead of dumping every unchanged variable at every state, `--diff-trace` shows only what changed:
+After the initial state, each step lists only the variables that changed:
 
 ```text
 Error: Invariant NoLostUpdate is violated.
@@ -102,9 +96,7 @@ State 5: <Write("w2") line 18 of module LostUpdate>
 pc = [w1 |-> "done", w2 |-> "done"]
 ```
 
-### Use in GitHub Actions
-
-Drop `tiger-tla` into any CI workflow with zero Java setup:
+### GitHub Actions
 
 ```yaml
 - uses: voiys/tiger-tla@main
@@ -113,36 +105,28 @@ Drop `tiger-tla` into any CI workflow with zero Java setup:
     args: -workers auto --diff-trace
 ```
 
----
-
 ## Benchmarks
 
-Benchmarks are run head-to-head on the same hardware with identical configs and verified against Java TLC for exact state counts and verdicts. Full reproducible results, per-model breakdowns, and release-over-release history are available in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and updated as we go.
+All checkers ran on the same 8-vCPU AMD EPYC Linux VM with identical configs, median of 3 runs, 8 workers. Every result matched Java TLC's distinct-state count and verdict.
 
-**8-vCPU Linux (same machine, median of 3 runs, `100%` exact TLC parity):**
-
-| Checker | Quick Suite *(5 models)* | Real-World `tlaplus/Examples` *(12 models)* | Speedup vs Java TLC | Peak Memory *(Quick / Examples)* |
+| Checker | Quick Suite *(5 models)* | `tlaplus/Examples` *(12 models)* | Geomean vs Java TLC | Peak Memory *(Quick / Examples)* |
 |---|---:|---:|---:|---:|
-| **`tiger-tla`** | **39.1 ms** | **6.08 s** | **28.0×** | **16.2 MB / 392 MB** |
-| [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 443.2 ms | 11.14 s | 20.4× | 148 MB / 1,033 MB |
-| [`manyan v0.21.0`](https://github.com/soasme/manyan) | 888.3 ms | 15.85 s | 13.7× | 40.2 MB / 637 MB |
-| [`everystate`](https://github.com/mattzcarey/everystate) | 823.0 ms | 17.16 s | 8.9× | 218 MB / 1,343 MB |
-| [`fasttlc v0.6.0`](https://github.com/danialhasan/fasttlc) | 56.9 ms | 19.47 s | 8.0× | 37.6 MB / 1,882 MB |
+| **`tiger-tla`** | **42.0 ms** | **4.42 s** | **38.2×** | **16.5 MB / 394 MB** |
+| [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 431.2 ms | 10.88 s | 20.8× | 147 MB / 991 MB |
+| [`manyan v0.21.0`](https://github.com/soasme/manyan) | 880.3 ms | 15.39 s | 14.0× | 40.2 MB / 638 MB |
+| [`everystate`](https://github.com/mattzcarey/everystate) | 840.1 ms | 16.94 s | 9.0× | 219 MB / 1,357 MB |
+| [`fasttlc v0.6.0`](https://github.com/danialhasan/fasttlc) | 52.1 ms | 19.54 s | 8.0× | 35.6 MB / 1,883 MB |
 | [Java `TLC v1.8.0`](https://github.com/tlaplus/tlaplus) | 10,642 ms | 82.7 s *(11/12, 1 timeout)* | 1.0× | 1.16 GB / 2.00 GB |
 
-> See full per-model numbers, methodology, laptop runs, and the broader 22-checker comparison in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and [`bench/BENCHMARKS_2026-12-04.md`](bench/BENCHMARKS_2026-12-04.md).
+Java TLC was timed in an earlier run on the same VM type. Per-model numbers, the run-by-run history and the raw JSON are in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and [`bench/runs/`](bench/runs/).
 
----
+## Correctness
 
-## Correctness First
-
-A fast model checker only matters if you can trust its answers. `tiger-tla` is continuously tested against the official TLA+ Foundation validation suites, Java TLC's own test suite, CommunityModules, and differential fuzzing against Java TLC. Runtime safety assertions stay enabled in release builds so performance never comes at the expense of correctness.
-
----
+`tiger-tla` is tested against the TLA+ Foundation validation suites, Java TLC's own test suite and CommunityModules, and fuzzed differentially against Java TLC. Release builds keep runtime assertions on.
 
 ## Build from Source
 
-Requires **Zig 0.16.0** (zero external dependencies):
+Needs Zig 0.16.0 and nothing else:
 
 ```sh
 git clone https://github.com/voiys/tiger-tla.git
@@ -151,8 +135,6 @@ zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/tiger-tla -workers auto Spec.tla
 ```
 
----
-
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
