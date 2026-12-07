@@ -83,6 +83,160 @@ NEXT Next
 INVARIANT NoLostUpdate`
   },
   {
+    id: "philosophers",
+    name: "Dining philosophers",
+    note: "Everyone takes the left fork first, so all three can end up holding one fork each.",
+    deadlock: true,
+    symbolic: false,
+    symmetry: false,
+    tla: `---- MODULE DiningPhilosophers ----
+EXTENDS Naturals
+
+N == 3
+Seats == 0..(N - 1)
+Left(s) == s
+Right(s) == (s + 1) % N
+Free == N
+
+VARIABLES state, fork
+
+Init ==
+  /\\ state = [s \\in Seats |-> "thinking"]
+  /\\ fork = [f \\in Seats |-> Free]
+
+\\* Everyone reaches for the left fork first, then the right one.
+TakeLeft(s) ==
+  /\\ state[s] = "thinking"
+  /\\ fork[Left(s)] = Free
+  /\\ fork' = [fork EXCEPT ![Left(s)] = s]
+  /\\ state' = [state EXCEPT ![s] = "has_left"]
+
+TakeRight(s) ==
+  /\\ state[s] = "has_left"
+  /\\ fork[Right(s)] = Free
+  /\\ fork' = [fork EXCEPT ![Right(s)] = s]
+  /\\ state' = [state EXCEPT ![s] = "eating"]
+
+PutDown(s) ==
+  /\\ state[s] = "eating"
+  /\\ fork' = [fork EXCEPT ![Left(s)] = Free, ![Right(s)] = Free]
+  /\\ state' = [state EXCEPT ![s] = "thinking"]
+
+Next == \\E s \\in Seats : TakeLeft(s) \\/ TakeRight(s) \\/ PutDown(s)
+====`,
+    cfg: `INIT Init
+NEXT Next`
+  },
+  {
+    id: "two-phase-commit",
+    name: "Two-phase commit",
+    note: "Three participants. No one commits while another aborts.",
+    deadlock: false,
+    symbolic: false,
+    symmetry: false,
+    tla: `---- MODULE TwoPhaseCommit ----
+CONSTANT Participants
+
+VARIABLES pState, cState, prepared, msgs
+
+vars == <<pState, cState, prepared, msgs>>
+
+Init ==
+  /\\ pState = [p \\in Participants |-> "working"]
+  /\\ cState = "init"
+  /\\ prepared = {}
+  /\\ msgs = {}
+
+Prepare(p) ==
+  /\\ pState[p] = "working"
+  /\\ pState' = [pState EXCEPT ![p] = "prepared"]
+  /\\ msgs' = msgs \\cup {[type |-> "prepared", from |-> p]}
+  /\\ UNCHANGED <<cState, prepared>>
+
+\\* A participant may also give up before preparing.
+Refuse(p) ==
+  /\\ pState[p] = "working"
+  /\\ pState' = [pState EXCEPT ![p] = "aborted"]
+  /\\ UNCHANGED <<cState, prepared, msgs>>
+
+RecvPrepared(p) ==
+  /\\ cState = "init"
+  /\\ [type |-> "prepared", from |-> p] \\in msgs
+  /\\ prepared' = prepared \\cup {p}
+  /\\ UNCHANGED <<pState, cState, msgs>>
+
+Commit ==
+  /\\ cState = "init"
+  /\\ prepared = Participants
+  /\\ cState' = "committed"
+  /\\ msgs' = msgs \\cup {[type |-> "commit"]}
+  /\\ UNCHANGED <<pState, prepared>>
+
+Abort ==
+  /\\ cState = "init"
+  /\\ cState' = "aborted"
+  /\\ msgs' = msgs \\cup {[type |-> "abort"]}
+  /\\ UNCHANGED <<pState, prepared>>
+
+RecvDecision(p) ==
+  \\/ /\\ [type |-> "commit"] \\in msgs
+     /\\ pState' = [pState EXCEPT ![p] = "committed"]
+     /\\ UNCHANGED <<cState, prepared, msgs>>
+  \\/ /\\ [type |-> "abort"] \\in msgs
+     /\\ pState[p] # "committed"
+     /\\ pState' = [pState EXCEPT ![p] = "aborted"]
+     /\\ UNCHANGED <<cState, prepared, msgs>>
+
+Next ==
+  \\/ Commit \\/ Abort
+  \\/ \\E p \\in Participants : Prepare(p) \\/ Refuse(p) \\/ RecvPrepared(p) \\/ RecvDecision(p)
+
+\\* No participant commits while another aborts.
+Consistent ==
+  \\A p, q \\in Participants : ~(pState[p] = "committed" /\\ pState[q] = "aborted")
+====`,
+    cfg: `CONSTANT Participants = {p1, p2, p3}
+INIT Init
+NEXT Next
+INVARIANT Consistent
+CHECK_DEADLOCK FALSE`
+  },
+  {
+    id: "starvation",
+    name: "Starvation",
+    note: "Weak fairness isn't enough here: one process can wait forever while the other keeps taking the lock.",
+    deadlock: false,
+    symbolic: false,
+    symmetry: false,
+    tla: `---- MODULE Starvation ----
+\\* Two processes share a lock. Whoever is waiting when it frees up may grab it,
+\\* so a fast process can keep winning while the other waits forever.
+Procs == {"a", "b"}
+
+VARIABLES pc, lock
+
+vars == <<pc, lock>>
+
+Init == pc = [p \\in Procs |-> "idle"] /\\ lock = "free"
+
+Want(p) == pc[p] = "idle" /\\ pc' = [pc EXCEPT ![p] = "waiting"] /\\ UNCHANGED lock
+
+Enter(p) ==
+  /\\ pc[p] = "waiting" /\\ lock = "free"
+  /\\ lock' = p /\\ pc' = [pc EXCEPT ![p] = "critical"]
+
+Leave(p) == pc[p] = "critical" /\\ lock' = "free" /\\ pc' = [pc EXCEPT ![p] = "idle"]
+
+Next == \\E p \\in Procs : Want(p) \\/ Enter(p) \\/ Leave(p)
+
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)
+
+NoStarvation == \\A p \\in Procs : pc[p] = "waiting" ~> pc[p] = "critical"
+====`,
+    cfg: `SPECIFICATION Spec
+PROPERTY NoStarvation`
+  },
+  {
     id: "pluscal-peterson",
     name: "Peterson's mutex (PlusCal)",
     note: "Mutual exclusion holds.",

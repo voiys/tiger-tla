@@ -66,7 +66,7 @@
     const lines = traceText.replace(/\r\n/g, "\n").split("\n");
     let current = null;
     for (const line of lines) {
-      const m = line.match(/^State\s+(\d+):(.*)$/);
+      const m = line.match(/^(?:State\s+\d+:|Back to state\s+\d+:|\d+:\s*Stuttering|Stuttering)/);
       if (m) {
         current = { header: line.trim(), vars: [] };
         blocks.push(current);

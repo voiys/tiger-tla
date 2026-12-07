@@ -17,6 +17,10 @@
 - Uses every core, can spill the state space to disk under a memory cap, and can resume from checkpoints.
 - Prints diff-only counterexample traces (`--diff-trace`) and JSON output (`-json`), caches results across edits, validates execution traces, and has a symbolic mode for unbounded specs.
 
+![Java TLC and tiger-tla checking the same spec in a terminal](assets/java-vs-tiger-tla.gif)
+
+Java TLC (nightly 2026.11.28) and tiger-tla from `main` checking `MCLamportMutex` from `tlaplus/Examples` on an Apple M4 Max. Both find 724,274 distinct states. TLC takes 6.6 s and tiger-tla 0.64 s. The recording script is [`assets/java-vs-tiger-tla.tape`](assets/java-vs-tiger-tla.tape).
+
 ## Quickstart
 
 ### Install
