@@ -7,7 +7,11 @@ on:
       - 'docs/**'
       - 'src/**'
       - 'build.zig'
+      - 'README.md'
+      - 'bench/sync_release_assets.py'
       - '.github/workflows/pages.yml'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -44,6 +48,7 @@ jobs:
         run: |
           mkdir -p _site
           cp -r docs/* _site/
+          python3 bench/sync_release_assets.py --no-png --docs-dir _site
           cp zig-out/bin/tiger-tla.wasm _site/tiger-tla.wasm
           touch _site/.nojekyll
 
