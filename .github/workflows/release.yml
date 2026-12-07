@@ -177,16 +177,13 @@ jobs:
           sha256sum tiger-tla-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Sync packaging & benchmark assets for release
+      - name: Sync packaging & playground metadata for release
         env:
           TAG_NAME: ${{ inputs.tag }}
         shell: bash
         run: |
           python3 packaging/gen_homebrew_formula.py "$TAG_NAME" dist/SHA256SUMS.txt
-          python3 bench/sync_release_assets.py --tag "$TAG_NAME"
-          if [ -f assets/benchmark-card.png ]; then
-            cp assets/benchmark-card.png dist/tiger-tla-benchmarks.png
-          fi
+          python3 bench/sync_release_assets.py --no-png --tag "$TAG_NAME"
 
       - name: Publish Release
         env:
@@ -222,7 +219,7 @@ jobs:
               --generate-notes
           fi
 
-      - name: Commit synced packaging & benchmark assets to main
+      - name: Commit synced packaging & playground metadata to main
         if: github.ref == 'refs/heads/main'
         env:
           TAG_NAME: ${{ inputs.tag }}
@@ -230,12 +227,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add flake.nix packaging/homebrew/tiger-tla.rb assets/benchmark-card.png docs/stats.json docs/index.html
+          git add flake.nix packaging/homebrew/tiger-tla.rb docs/stats.json docs/index.html
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): sync packaging & benchmark assets for ${TAG_NAME}"
+            git commit -m "chore(release): sync packaging & playground metadata for ${TAG_NAME}"
             git fetch origin main
             git rebase origin/main
             git push origin HEAD:main
           else
-            echo "No packaging or benchmark asset updates needed."
+            echo "No packaging or playground updates needed."
           fi
