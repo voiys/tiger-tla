@@ -23,6 +23,60 @@ pub const max_global_leaves: u32 = 1 << 24;
 pub const max_local_leaves: u32 = 1 << 20;
 pub const max_leaf_cache_entries: u32 = 131_072;
 pub const max_flat_slots: u16 = 256;
+pub const SlotMask = [4]u64;
+
+pub const slot_mask_empty: SlotMask = .{ 0, 0, 0, 0 };
+pub const slot_mask_all: SlotMask = .{
+    std.math.maxInt(u64),
+    std.math.maxInt(u64),
+    std.math.maxInt(u64),
+    std.math.maxInt(u64),
+};
+
+pub inline fn slot_mask_set(m: *SlotMask, si: usize) void {
+    assert(si < max_flat_slots);
+    assert(m.len == 4);
+    m[si >> 6] |= (@as(u64, 1) << @intCast(si & 63));
+}
+
+pub inline fn slot_mask_has(m: SlotMask, si: usize) bool {
+    assert(si < max_flat_slots);
+    assert(m.len == 4);
+    return (m[si >> 6] & (@as(u64, 1) << @intCast(si & 63))) != 0;
+}
+
+pub inline fn slot_mask_disjoint(a: SlotMask, b: SlotMask) bool {
+    assert(a.len == 4);
+    assert(b.len == 4);
+    return ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) == 0;
+}
+
+pub inline fn slot_mask_is_all(m: SlotMask) bool {
+    assert(m.len == 4);
+    assert(@sizeOf(SlotMask) == 32);
+    return (m[0] & m[1] & m[2] & m[3]) == std.math.maxInt(u64);
+}
+
+pub fn slot_mask_add_range(m: *SlotMask, start: usize, cnt: usize) void {
+    assert(start + cnt <= max_flat_slots);
+    assert(m.len == 4);
+    var i: usize = 0;
+    while (i < cnt) : (i += 1) slot_mask_set(m, start + i);
+}
+
+pub fn slot_mask_from_var_mask(schema: *const PackedSchema, vmask: u64) SlotMask {
+    assert(schema.active);
+    assert(schema.total_slots <= max_flat_slots);
+    var out = slot_mask_empty;
+    var rem = vmask;
+    while (rem != 0) {
+        const vi: usize = @intCast(@ctz(rem));
+        rem &= rem - 1;
+        if (vi >= schema.n_vars) continue;
+        slot_mask_add_range(&out, schema.var_slot_start[vi], schema.var_slot_count[vi]);
+    }
+    return out;
+}
 pub const max_shape_nodes: u16 = 256;
 pub const max_shape_depth: u8 = 3;
 pub const max_dom_len: u16 = 64;
@@ -274,9 +328,14 @@ pub const PackedSchema = struct {
         const nd = self.nodes[node_idx];
         switch (nd.dom_kind) {
             .int_range, .tuple_idx => {
-                const e = pool.get(key_vid);
-                if (e.tag != .int_v) return null;
-                const diff = e.i - nd.int_lo;
+                const iv = if (ValuePool.is_small_int(key_vid))
+                    ValuePool.small_int_of(key_vid)
+                else blk: {
+                    const e = pool.get(key_vid);
+                    if (e.tag != .int_v) return null;
+                    break :blk e.i;
+                };
+                const diff = iv - nd.int_lo;
                 if (diff < 0 or diff >= nd.len) return null;
                 return @intCast(diff);
             },
@@ -607,7 +666,8 @@ pub const PackedSchema = struct {
             @memset(schema.slot_var_idx[schema.total_slots..][0..nd.slot_count], @intCast(v));
             schema.total_slots += nd.slot_count;
         }
-        if (!has_compound and (any_demoted or schema.total_slots > 32)) return .empty;
+        if (schema.total_slots == 0 or schema.total_slots > max_flat_slots) return .empty;
+        if (!has_compound and any_demoted) return .empty;
         return finish_schema(gpa, &b, &schema);
     }
 
@@ -1174,6 +1234,12 @@ pub const PackedLeafPool = struct {
         self.var_masks.items[lid] |= (@as(u64, 1) << @intCast(vi));
     }
 
+    pub inline fn mark_var_mask(self: *PackedLeafPool, lid: LeafId, mask: u64) void {
+        assert((lid & local_leaf_bit) == 0);
+        assert(lid < self.var_masks.items.len);
+        self.var_masks.items[lid] |= mask;
+    }
+
     pub inline fn var_mask_of(self: *const PackedLeafPool, lid: LeafId) u64 {
         assert((lid & local_leaf_bit) == 0);
         assert(lid < self.var_masks.items.len);
@@ -1368,6 +1434,7 @@ pub const WorkerLeafBuf = struct {
     live_epochs: std.ArrayList(u32) = .empty,
     fps: std.ArrayList(Fp128) = .empty,
     remap: std.ArrayList(LeafId) = .empty,
+    var_masks: std.ArrayList(u64) = .empty,
     fp_buckets: []u32 = &.{},
     fp_mask: usize = 0,
     cur_epoch: u32 = 1,
@@ -1386,6 +1453,7 @@ pub const WorkerLeafBuf = struct {
         self.live_epochs.deinit(gpa);
         self.fps.deinit(gpa);
         self.remap.deinit(gpa);
+        self.var_masks.deinit(gpa);
         self.ephem_live_vals.deinit(gpa);
         self.ephem_fps.deinit(gpa);
         self.ephem_promoted.deinit(gpa);
@@ -1404,6 +1472,7 @@ pub const WorkerLeafBuf = struct {
         self.live_epochs.clearRetainingCapacity();
         self.fps.clearRetainingCapacity();
         self.remap.clearRetainingCapacity();
+        self.var_masks.clearRetainingCapacity();
         self.clear_ephem();
         self.cur_epoch = 1;
     }
@@ -2148,6 +2217,7 @@ pub fn slot_fp_full(
 pub const SlotStepFp = struct {
     acc: Fp128,
     changed_mask: u64,
+    dirty_mask: SlotMask = slot_mask_empty,
 };
 
 /// Single-pass transition diff + O(changed_slots) incremental 128-bit XOR fingerprint update.
@@ -2169,6 +2239,7 @@ pub inline fn slot_fp_delta(
     var lo = cur_acc.lo;
     var hi = cur_acc.hi;
     var changed: u64 = 0;
+    var dmask = slot_mask_empty;
     const has_local = if (wbuf) |wb|
         wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0
     else
@@ -2177,6 +2248,7 @@ pub inline fn slot_fp_delta(
         for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
             if (old_lid == new_lid) continue;
             changed |= (@as(u64, 1) << @intCast(sv[s]));
+            slot_mask_set(&dmask, s);
             const of = gfps[old_lid];
             const nf = gfps[new_lid];
             lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
@@ -2186,13 +2258,14 @@ pub inline fn slot_fp_delta(
         for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
             if (old_lid == new_lid) continue;
             changed |= (@as(u64, 1) << @intCast(sv[s]));
+            slot_mask_set(&dmask, s);
             const of = gfps[old_lid];
             const nf = WorkerLeafBuf.fp_of(leaves, wbuf, new_lid);
             lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
             hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
         }
     }
-    return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed };
+    return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed, .dirty_mask = dmask };
 }
 
 noinline fn slot_fp_delta_raw(
@@ -2210,6 +2283,7 @@ noinline fn slot_fp_delta_raw(
     var lo = cur_acc.lo;
     var hi = cur_acc.hi;
     var changed: u64 = 0;
+    var dmask = slot_mask_empty;
     const has_local = if (wbuf) |wb|
         wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0
     else
@@ -2217,6 +2291,7 @@ noinline fn slot_fp_delta_raw(
     for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
         if (old_lid == new_lid) continue;
         changed |= (@as(u64, 1) << @intCast(sv[s]));
+        slot_mask_set(&dmask, s);
         const raw = schema.slot_is_raw[s];
         const of = if (raw) raw_word_fp(old_lid) else gfps[old_lid];
         const nf = if (raw)
@@ -2228,7 +2303,7 @@ noinline fn slot_fp_delta_raw(
         lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
         hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
     }
-    return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed };
+    return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed, .dirty_mask = dmask };
 }
 
 const FpFrame = struct {

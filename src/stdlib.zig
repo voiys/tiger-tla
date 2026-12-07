@@ -1240,6 +1240,14 @@ pub fn at_at(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     const nb = p.fcn_len(b);
     if (nb == 0) return a;
     if (na == 0) return b;
+    if (nb == 1 and p.tag(a) == .fcn) {
+        const kb = try p.fcn_dom_at(b, 0);
+        return p.fcn_at_at_singleton(a, kb, p.fcn_val_at(b, 0), false);
+    }
+    if (na == 1 and p.tag(b) == .fcn) {
+        const ka = try p.fcn_dom_at(a, 0);
+        return p.fcn_at_at_singleton(b, ka, p.fcn_val_at(a, 0), true);
+    }
     const total = @as(usize, na) + nb;
     if (total <= 32) {
         var keys: [32]ValueId = undefined;
