@@ -32,6 +32,13 @@ pub const trace = @import("trace.zig");
 pub const cache = @import("cache.zig");
 pub const pcal = @import("pcal/mod.zig");
 pub const pipeline = @import("pipeline.zig");
+pub const lsp_text = @import("lsp_text.zig");
+pub const lsp_lex = @import("lsp_lex.zig");
+pub const lsp_catalog = @import("lsp_catalog.zig");
+pub const lsp_analyze_ast = @import("lsp_analyze_ast.zig");
+pub const lsp_analyze = @import("lsp_analyze.zig");
+pub const lsp_features = @import("lsp_features.zig");
+pub const lsp = @import("lsp.zig");
 
 test {
     _ = intern;
@@ -68,4 +75,11 @@ test {
     _ = cache;
     _ = pcal;
     _ = pipeline;
+    _ = lsp_text;
+    _ = lsp_lex;
+    _ = lsp_catalog;
+    _ = lsp_analyze_ast;
+    _ = lsp_analyze;
+    _ = lsp_features;
+    _ = lsp;
 }

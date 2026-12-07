@@ -202,6 +202,7 @@ const usage =
     \\Usage: tiger-tla [options] SPEC[.tla]
     \\       tiger-tla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
     \\       tiger-tla conform [options] SPEC[.tla] TRACE
+    \\       tiger-tla lsp
     \\       tiger-tla java [jvm options] tlc2.TLC [options] SPEC[.tla]
     \\
     \\  -config FILE          configuration file (default: SPEC.cfg)
@@ -1281,6 +1282,9 @@ pub fn run_cli(
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "conform")) {
         return run_conform_cli(gpa, env.io, argv[1..], w);
     }
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "lsp")) {
+        return run_lsp_cli(gpa, env.io, argv[1..], w);
+    }
     var diag: Diagnostic = .{};
     const opts = parse_command_line(env.prog_name, argv, env.cpu_count, &diag) catch |err| {
         try write_parse_error(w, err, diag);
@@ -1516,6 +1520,27 @@ fn write_file_path(io: std.Io, path: []const u8, data: []const u8) !void {
     try dir.writeFile(io, .{ .sub_path = base, .data = data });
 }
 
+fn run_lsp_cli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(argv.len < std.math.maxInt(u32));
+    assert(exit_usage == 1);
+    for (argv) |arg| {
+        if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
+            try w.writeAll(
+                "Usage: tiger-tla lsp\n  Start the TLA+/PlusCal LSP 3.17 server on stdio.\n",
+            );
+            return 0;
+        }
+        try w.print("Error: unsupported lsp option {s}\n", .{arg});
+        return exit_usage;
+    }
+    return tiger_tla.lsp.run_stdio(gpa, io);
+}
+
 fn run_conform_cli(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1745,7 +1770,9 @@ fn needs_cpu_count(argv: []const []const u8) bool {
     assert(argv.len < std.math.maxInt(u32));
     if (argv.len == 0) return false;
     assert(argv[0].len < std.math.maxInt(u32));
-    return !std.mem.eql(u8, argv[0], "pcal") and !std.mem.eql(u8, argv[0], "conform");
+    return !std.mem.eql(u8, argv[0], "pcal") and
+        !std.mem.eql(u8, argv[0], "conform") and
+        !std.mem.eql(u8, argv[0], "lsp");
 }
 
 fn collect_env_libraries(

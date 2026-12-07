@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const types = @import("types.zig");
 const pipeline = @import("pipeline.zig");
 const pcal = @import("pcal/mod.zig");
+const lsp = @import("lsp.zig");
 const assert = std.debug.assert;
 
 pub const std_options_debug_io: std.Io = .failing;
@@ -18,6 +19,7 @@ const flag_no_deadlock: u32 = 4;
 const flag_symbolic: u32 = 8;
 const flag_auto_symmetry: u32 = 16;
 var result_len: usize = 0;
+var lsp_server: ?lsp.Server = null;
 
 export fn wasm_alloc(len: usize) ?[*]u8 {
     if (len == 0 or len > buffer_max) return null;
@@ -123,6 +125,28 @@ export fn wasm_pcal_translate(src_ptr: ?[*]const u8, src_len: usize) ?[*]u8 {
     };
     assert(result.cfg == null);
     return publish(result.output);
+}
+
+/// Handles one JSON-RPC 2.0 / LSP 3.17 message and returns a JSON array of outgoing messages.
+export fn wasm_lsp_handle(req_ptr: ?[*]const u8, req_len: usize) ?[*]u8 {
+    result_len = 0;
+    const req = req_ptr orelse return null;
+    if (req_len == 0 or req_len > buffer_max) return null;
+    assert(req_len <= buffer_max);
+    assert(result_len == 0);
+    if (lsp_server == null) lsp_server = lsp.Server.init(allocator);
+    const out = lsp_server.?.handle_batch_json(req[0..req_len]) catch return null;
+    return publish(out);
+}
+
+/// Resets and frees the in-memory WASM LSP server workspace.
+export fn wasm_lsp_reset() void {
+    assert(result_len <= std.math.maxInt(isize));
+    if (lsp_server) |*srv| {
+        srv.deinit();
+        lsp_server = null;
+    }
+    assert(lsp_server == null);
 }
 
 const testing = std.testing;

@@ -1,0 +1,735 @@
+import { EditorState, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
+import {
+  EditorView,
+  Decoration,
+  ViewPlugin,
+  keymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  drawSelection,
+} from "@codemirror/view";
+import {
+  StreamLanguage,
+  HighlightStyle,
+  syntaxHighlighting,
+  bracketMatching,
+} from "@codemirror/language";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { autocompletion, completionKeymap } from "@codemirror/autocomplete";
+import { setDiagnostics, lintGutter, linter } from "@codemirror/lint";
+import {
+  LSPClient,
+  LSPPlugin,
+  Workspace,
+  serverCompletion,
+  hoverTooltips,
+  signatureHelp,
+  jumpToDefinition,
+  jumpToDefinitionKeymap,
+  findReferencesKeymap,
+  serverDiagnostics,
+} from "@codemirror/lsp-client";
+import { tags } from "@lezer/highlight";
+
+// ---- Frame-0 Lexical Highlighting (TLA+, PlusCal, and .cfg) ----
+
+const TLA_KEYWORDS = new Set([
+  "MODULE", "EXTENDS", "INSTANCE", "WITH", "LOCAL", "RECURSIVE",
+  "VARIABLES", "VARIABLE", "CONSTANTS", "CONSTANT", "ASSUME", "ASSUMPTION",
+  "AXIOM", "THEOREM", "PROPOSITION", "LEMMA", "COROLLARY", "LET", "IN",
+  "IF", "THEN", "ELSE", "CASE", "OTHER", "CHOOSE", "DOMAIN", "SUBSET",
+  "UNION", "ENABLED", "UNCHANGED", "LAMBDA", "EXCEPT", "BY", "OBVIOUS",
+  "OMITTED", "PROOF", "QED", "HAVE", "TAKE", "WITNESS", "PICK", "SUFFICES",
+  "PROVE", "DEFINE", "DEF", "DEFS", "USE", "HIDE", "ONLY", "NEW", "STATE",
+  "ACTION", "TEMPORAL", "BOOLEAN", "STRING",
+]);
+
+const PCAL_KEYWORDS = new Set([
+  "algorithm", "fair", "variables", "variable", "define", "macro",
+  "procedure", "process", "begin", "end", "if", "then", "else", "elsif",
+  "either", "or", "while", "with", "do", "await", "when", "skip", "call",
+  "return", "goto", "print", "assert", "self", "pc", "stack", "Done",
+  "BOOLEAN", "STRING", "DOMAIN", "SUBSET", "UNION", "CHOOSE", "IF",
+  "THEN", "ELSE", "LET", "IN", "CASE", "OTHER", "EXCEPT", "UNCHANGED",
+  "ENABLED", "LAMBDA",
+]);
+
+const CFG_KEYWORDS = new Set([
+  "CONSTANT", "CONSTANTS", "INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES",
+  "CONSTRAINT", "CONSTRAINTS", "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS",
+  "SPECIFICATION", "INIT", "NEXT", "SYMMETRY", "VIEW", "ALIAS",
+  "POSTCONDITION", "POSTCONDITIONS", "_POSSIBLE", "_RL_REWARD", "CHECK_DEADLOCK",
+]);
+
+function scanTlaStream(stream, state) {
+  if (state.inPcal) {
+    if (stream.match("*)")) {
+      state.inPcal = false;
+      state.commentDepth = 0;
+      return "comment";
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match("\\*")) {
+      stream.skipToEnd();
+      return "comment";
+    }
+    if (stream.match("(*")) {
+      state.pcalCommentDepth += 1;
+      return "comment";
+    }
+    if (state.pcalCommentDepth > 0) {
+      while (!stream.eol()) {
+        if (stream.match("(*")) state.pcalCommentDepth += 1;
+        else if (stream.match("*)")) {
+          state.pcalCommentDepth -= 1;
+          if (state.pcalCommentDepth === 0) break;
+        } else stream.next();
+      }
+      return "comment";
+    }
+    if (stream.match(/^--(?:algorithm|fair)\b/)) return "keyword";
+    if (stream.match(/^"(?:[^"\\]|\\.)*"?/)) return "string";
+    if (stream.match(/^[0-9]+/)) return "number";
+    if (stream.match(/^\\[A-Za-z]+/)) return "operator";
+    if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*/)) {
+      const w = stream.current();
+      if (w === "TRUE" || w === "FALSE") return "bool";
+      if (PCAL_KEYWORDS.has(w)) return "keyword";
+      if (/^\s*:(?![=:])/.test(stream.string.slice(stream.pos))) return "labelName";
+      return "variableName";
+    }
+    if (stream.match(/^(?:\/\\|\\\/|:=|==|=>|<=>|~>|\|->|->|<-|\/=|<=|>=|<<|>>|\[\]|<>|\|\||::|[+\-*/%=<>~#.@:,;()[\]{}|!])/)) {
+      return "operator";
+    }
+    stream.next();
+    return null;
+  }
+
+  if (state.commentDepth > 0) {
+    if (state.commentDepth === 1 && stream.match(/^\s*--(?:fair\s+)?algorithm\b/)) {
+      state.inPcal = true;
+      return "keyword";
+    }
+    while (!stream.eol()) {
+      if (state.commentDepth === 1 && stream.match(/^--(?:fair\s+)?algorithm\b/, false)) {
+        return "comment";
+      }
+      if (stream.match("(*")) state.commentDepth += 1;
+      else if (stream.match("*)")) {
+        state.commentDepth -= 1;
+        if (state.commentDepth === 0) break;
+      } else {
+        stream.next();
+      }
+    }
+    return "comment";
+  }
+
+  if (stream.eatSpace()) return null;
+  if (stream.match("\\*")) {
+    stream.skipToEnd();
+    return "comment";
+  }
+  if (stream.match("(*")) {
+    const rest = stream.string.slice(stream.pos);
+    if (/^\s*--(?:fair\s+)?algorithm\b/.test(rest)) {
+      state.commentDepth = 1;
+      state.inPcal = true;
+      return "comment";
+    }
+    state.commentDepth = 1;
+    while (!stream.eol() && state.commentDepth > 0) {
+      if (stream.match("(*")) state.commentDepth += 1;
+      else if (stream.match("*)")) state.commentDepth -= 1;
+      else stream.next();
+    }
+    return "comment";
+  }
+  if (stream.match(/^-{4,}/) || stream.match(/^={4,}/)) return "meta";
+  if (stream.match(/^"(?:[^"\\]|\\.)*"?/)) return "string";
+  if (stream.match(/^\\[bB][01]+/) || stream.match(/^\\[oO][0-7]+/) || stream.match(/^\\[hH][0-9a-fA-F]+/)) {
+    return "number";
+  }
+  if (stream.match(/^[0-9]+/)) return "number";
+  if (stream.match(/^(?:WF_|SF_)/)) return "keyword";
+  if (stream.match(/^\\[A-Za-z]+/)) return "operator";
+  if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*'/)) return "variableName.special";
+  if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*/)) {
+    const w = stream.current();
+    if (w === "TRUE" || w === "FALSE") return "bool";
+    if (TLA_KEYWORDS.has(w)) return "keyword";
+    if (/^\s*(?:\([^)]*\))?\s*==/.test(stream.string.slice(stream.pos))) return "variableName.definition";
+    return "variableName";
+  }
+  if (stream.match(/^(?:\/\\|\\\/|<=>|-\+->|\|->|>>_|\]_|=>|~>|->|<-|==|=<|<=|>=|\/=|\.\.|:=|::|:>|<:|@@|<<|>>|\[\]|<>|[∧∨¬∈∉⇒≡⇔≠≤≥∪∩⊆×∀∃□◇↦→←≜⟨⟩∘÷⊂⊃⊇↝‥⋅+\-*/%=<>~#'!@.,:;()[\]{}|\\])/)) {
+    return "operator";
+  }
+  stream.next();
+  return null;
+}
+
+const tlaLanguage = StreamLanguage.define({
+  name: "tlaplus",
+  startState: () => ({ commentDepth: 0, inPcal: false, pcalCommentDepth: 0 }),
+  token: scanTlaStream,
+  languageData: { commentTokens: { line: "\\*", block: { open: "(*", close: "*)" } } },
+});
+
+const cfgLanguage = StreamLanguage.define({
+  name: "tlaplus-cfg",
+  startState: () => ({ commentDepth: 0 }),
+  token(stream, state) {
+    if (state.commentDepth > 0) {
+      while (!stream.eol() && state.commentDepth > 0) {
+        if (stream.match("(*")) state.commentDepth += 1;
+        else if (stream.match("*)")) state.commentDepth -= 1;
+        else stream.next();
+      }
+      return "comment";
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match("\\*")) {
+      stream.skipToEnd();
+      return "comment";
+    }
+    if (stream.match("(*")) {
+      state.commentDepth = 1;
+      return "comment";
+    }
+    if (stream.match(/^"(?:[^"\\]|\\.)*"?/)) return "string";
+    if (stream.match(/^[0-9]+/)) return "number";
+    if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*/)) {
+      const w = stream.current();
+      if (w === "TRUE" || w === "FALSE") return "bool";
+      if (CFG_KEYWORDS.has(w)) return "keyword";
+      return "variableName";
+    }
+    if (stream.match(/^(?:<-|=|[{}(),!])/)) return "operator";
+    stream.next();
+    return null;
+  },
+  languageData: { commentTokens: { line: "\\*" } },
+});
+
+// ---- Lexical Highlight Style (uses CSS vars for neutral light/dark parity) ----
+
+const neutralHighlight = HighlightStyle.define([
+  { tag: tags.keyword, class: "cm-tok-kw" },
+  { tag: tags.bool, class: "cm-tok-bool" },
+  { tag: tags.comment, class: "cm-tok-comment" },
+  { tag: tags.string, class: "cm-tok-str" },
+  { tag: tags.number, class: "cm-tok-num" },
+  { tag: tags.operator, class: "cm-tok-op" },
+  { tag: tags.meta, class: "cm-tok-meta" },
+  { tag: tags.labelName, class: "cm-tok-label" },
+  { tag: tags.special(tags.variableName), class: "cm-lsp-var-primed" },
+  { tag: tags.definition(tags.variableName), class: "cm-lsp-fn" },
+  { tag: tags.variableName, class: "cm-tok-ident" },
+]);
+
+// ---- LSP Semantic Tokens Overlay ----
+
+const setSemanticDecos = StateEffect.define();
+
+const semanticDecosField = StateField.define({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const e of tr.effects) {
+      if (e.is(setSemanticDecos)) next = e.value;
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+const SEM_MARKS = {
+  ns: Decoration.mark({ class: "cm-lsp-ns" }),
+  kw: Decoration.mark({ class: "cm-lsp-kw" }),
+  var: Decoration.mark({ class: "cm-lsp-var" }),
+  varPrimed: Decoration.mark({ class: "cm-lsp-var-primed" }),
+  const: Decoration.mark({ class: "cm-lsp-const" }),
+  fn: Decoration.mark({ class: "cm-lsp-fn" }),
+  fnStd: Decoration.mark({ class: "cm-lsp-fn-std" }),
+  param: Decoration.mark({ class: "cm-lsp-param" }),
+  op: Decoration.mark({ class: "cm-lsp-op" }),
+  num: Decoration.mark({ class: "cm-lsp-num" }),
+  str: Decoration.mark({ class: "cm-lsp-str" }),
+  comment: Decoration.mark({ class: "cm-lsp-comment" }),
+  prop: Decoration.mark({ class: "cm-lsp-prop" }),
+  label: Decoration.mark({ class: "cm-lsp-label" }),
+};
+
+function markForSemanticToken(typeIdx, mods) {
+  switch (typeIdx) {
+    case 0: return SEM_MARKS.ns;
+    case 1: return SEM_MARKS.kw;
+    case 2: return (mods & 8) ? SEM_MARKS.varPrimed : SEM_MARKS.var;
+    case 3: return SEM_MARKS.const;
+    case 4: return (mods & 16) ? SEM_MARKS.fnStd : SEM_MARKS.fn;
+    case 5: return SEM_MARKS.param;
+    case 6: return SEM_MARKS.op;
+    case 7: return SEM_MARKS.num;
+    case 8: return SEM_MARKS.str;
+    case 9: return SEM_MARKS.comment;
+    case 10: return SEM_MARKS.prop;
+    case 11: return SEM_MARKS.label;
+    default: return null;
+  }
+}
+
+function decodeSemanticTokens(doc, data) {
+  if (!Array.isArray(data) || data.length === 0) return Decoration.none;
+  const builder = new RangeSetBuilder();
+  let line = 0;
+  let ch = 0;
+  let lastEnd = 0;
+  for (let i = 0; i + 4 < data.length; i += 5) {
+    const dLine = data[i];
+    const dChar = data[i + 1];
+    const len = data[i + 2];
+    const typeIdx = data[i + 3];
+    const mods = data[i + 4];
+    line += dLine;
+    ch = dLine === 0 ? ch + dChar : dChar;
+    if (line + 1 > doc.lines || len <= 0) continue;
+    const lineObj = doc.line(line + 1);
+    const from = Math.min(lineObj.from + ch, lineObj.to);
+    const to = Math.min(from + len, lineObj.to);
+    if (to <= from || from < lastEnd) continue;
+    const mark = markForSemanticToken(typeIdx, mods);
+    if (mark) {
+      builder.add(from, to, mark);
+      lastEnd = to;
+    }
+  }
+  return builder.finish();
+}
+
+function createSemanticTokensPlugin(uri) {
+  return ViewPlugin.fromClass(
+    class {
+      constructor(view) {
+        this.view = view;
+        this.timer = 0;
+        this.seq = 0;
+        this.schedule(10);
+      }
+      update(update) {
+        if (update.docChanged) this.schedule(35);
+      }
+      schedule(delay) {
+        if (this.timer) clearTimeout(this.timer);
+        this.timer = setTimeout(() => this.refresh(), delay);
+      }
+      async refresh() {
+        const plugin = LSPPlugin.get(this.view);
+        if (!plugin || !plugin.client.connected) return;
+        const seq = ++this.seq;
+        try {
+          await plugin.client.initializing;
+          plugin.client.sync();
+          const snapDoc = this.view.state.doc;
+          const res = await plugin.client.request("textDocument/semanticTokens/full", {
+            textDocument: { uri },
+          });
+          if (seq !== this.seq || this.view.state.doc !== snapDoc) return;
+          const decos = decodeSemanticTokens(snapDoc, res && res.data);
+          this.view.dispatch({ effects: setSemanticDecos.of(decos) });
+        } catch (_) {}
+      }
+      destroy() {
+        if (this.timer) clearTimeout(this.timer);
+      }
+    }
+  );
+}
+
+// ---- Multi-File Playground Workspace + Diagnostics + Quick-Fixes ----
+
+class PlaygroundWorkspace extends Workspace {
+  constructor(client) {
+    super(client);
+    this.files = [];
+    this.views = new Map();
+  }
+  syncFiles() {
+    const result = [];
+    for (const file of this.files) {
+      const view = file.getView();
+      const plugin = view && LSPPlugin.get(view);
+      if (plugin && !plugin.unsyncedChanges.empty) {
+        result.push({
+          file,
+          prevDoc: file.doc,
+          changes: plugin.unsyncedChanges,
+        });
+        file.doc = view.state.doc;
+        file.version += 1;
+        plugin.clear();
+      }
+    }
+    return result;
+  }
+  openFile(uri, languageId, view) {
+    this.views.set(uri, view);
+    let file = this.getFile(uri);
+    if (!file) {
+      file = {
+        uri,
+        languageId,
+        version: 1,
+        doc: view.state.doc,
+        getView: () => this.views.get(uri) || null,
+      };
+      this.files.push(file);
+    }
+    if (this.client.connected) this.client.didOpen(file);
+  }
+  closeFile(uri) {
+    this.views.delete(uri);
+    const idx = this.files.findIndex((f) => f.uri === uri);
+    if (idx >= 0) this.files.splice(idx, 1);
+    if (this.client.connected) this.client.didClose(uri);
+  }
+  async displayFile(uri) {
+    const view = this.views.get(uri) || null;
+    if (view) view.focus();
+    return view;
+  }
+}
+
+function lspSeverity(sev) {
+  if (sev === 1) return "error";
+  if (sev === 2) return "warning";
+  return "info";
+}
+
+function posToOffset(doc, pos) {
+  const lineNum = Math.max(1, Math.min(doc.lines, (pos.line | 0) + 1));
+  const line = doc.line(lineNum);
+  return Math.max(line.from, Math.min(line.to, line.from + (pos.character | 0)));
+}
+
+function applyWorkspaceEdit(workspace, edit) {
+  if (!edit || !edit.changes) return;
+  for (const [uri, edits] of Object.entries(edit.changes)) {
+    const file = workspace.getFile(uri);
+    const view = file && file.getView();
+    if (!view || !Array.isArray(edits) || edits.length === 0) continue;
+    const doc = view.state.doc;
+    const changes = edits.map((e) => ({
+      from: posToOffset(doc, e.range.start),
+      to: posToOffset(doc, e.range.end),
+      insert: e.newText,
+    }));
+    view.dispatch({ changes });
+  }
+}
+
+function makeDiagnosticsHandler(onDiagnostics) {
+  const seqByUri = new Map();
+  return (client, params) => {
+    const uri = params && params.uri;
+    const file = uri && client.workspace.getFile(uri);
+    const view = file && file.getView();
+    const plugin = view && LSPPlugin.get(view);
+    if (!view || !plugin) return false;
+
+    const rawDiags = Array.isArray(params.diagnostics) ? params.diagnostics : [];
+    if (onDiagnostics) onDiagnostics(uri, rawDiags);
+
+    const doc = view.state.doc;
+    const mapDiag = (item, actions) => {
+      const from = posToOffset(doc, item.range.start);
+      const to = Math.max(from, posToOffset(doc, item.range.end));
+      const d = {
+        from,
+        to,
+        severity: lspSeverity(item.severity ?? 1),
+        source: item.source || "tiger-tla",
+        message: item.message,
+      };
+      if (actions && actions.length > 0) d.actions = actions;
+      return d;
+    };
+
+    view.dispatch(setDiagnostics(view.state, rawDiags.map((d) => mapDiag(d, null))));
+
+    // Fetch quick-fix codeActions for diagnostics asynchronously.
+    if (rawDiags.length === 0) return true;
+    const seq = (seqByUri.get(uri) || 0) + 1;
+    seqByUri.set(uri, seq);
+    const snapDoc = doc;
+    Promise.all(
+      rawDiags.map(async (item) => {
+        try {
+          const actions = await client.request("textDocument/codeAction", {
+            textDocument: { uri },
+            range: item.range,
+            context: { diagnostics: [item], only: ["quickfix"] },
+          });
+          if (!Array.isArray(actions) || actions.length === 0) return mapDiag(item, null);
+          const cmActions = actions
+            .filter((a) => a && a.title && a.edit)
+            .map((a) => ({
+              name: a.title,
+              apply() {
+                applyWorkspaceEdit(client.workspace, a.edit);
+              },
+            }));
+          return mapDiag(item, cmActions);
+        } catch (_) {
+          return mapDiag(item, null);
+        }
+      })
+    ).then((enriched) => {
+      if (seqByUri.get(uri) !== seq || view.state.doc !== snapDoc) return;
+      view.dispatch(setDiagnostics(view.state, enriched));
+    });
+    return true;
+  };
+}
+
+// ---- Theme (inherits playground CSS custom properties) ----
+
+const playgroundTheme = EditorView.theme({
+  "&": {
+    height: "100%",
+    backgroundColor: "var(--bg)",
+    color: "var(--text)",
+    fontSize: "13px",
+  },
+  ".cm-scroller": {
+    fontFamily: "var(--mono)",
+    lineHeight: "1.52",
+    overflow: "auto",
+  },
+  ".cm-content": {
+    padding: "8px 0",
+    caretColor: "var(--accent)",
+  },
+  ".cm-line": {
+    padding: "0 10px 0 6px",
+  },
+  ".cm-gutters": {
+    backgroundColor: "var(--surface)",
+    color: "var(--muted)",
+    borderRight: "1px solid var(--line)",
+    userSelect: "none",
+  },
+  ".cm-activeLineGutter": {
+    backgroundColor: "var(--active-line)",
+    color: "var(--text)",
+  },
+  ".cm-activeLine": {
+    backgroundColor: "var(--active-line)",
+  },
+  ".cm-cursor, .cm-dropCursor": {
+    borderLeftColor: "var(--accent)",
+    borderLeftWidth: "2px",
+  },
+  "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": {
+    backgroundColor: "var(--selection-bg)",
+  },
+  ".cm-tooltip": {
+    backgroundColor: "var(--bg)",
+    color: "var(--text)",
+    border: "1px solid var(--line)",
+    borderRadius: "6px",
+    boxShadow: "0 4px 16px rgba(0, 0, 0, 0.14)",
+    fontSize: "12.5px",
+  },
+  ".cm-tooltip-hover": {
+    maxWidth: "460px",
+    padding: "6px 10px",
+  },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected]": {
+    backgroundColor: "var(--accent)",
+    color: "#ffffff",
+  },
+  ".cm-diagnostic-error": {
+    borderLeft: "3px solid var(--err)",
+  },
+  ".cm-diagnostic-warning": {
+    borderLeft: "3px solid var(--warn)",
+  },
+  ".cm-diagnosticAction": {
+    backgroundColor: "var(--surface)",
+    color: "var(--text)",
+    border: "1px solid var(--line)",
+    borderRadius: "4px",
+    padding: "2px 7px",
+    marginLeft: "6px",
+    cursor: "pointer",
+    fontSize: "11.5px",
+  },
+  ".cm-diagnosticAction:hover": {
+    borderColor: "var(--accent)",
+    color: "var(--accent)",
+  },
+  ".cm-lintRange-error": {
+    backgroundImage: "none",
+    textDecoration: "underline wavy var(--err)",
+    textUnderlineOffset: "2px",
+  },
+  ".cm-lintRange-warning": {
+    backgroundImage: "none",
+    textDecoration: "underline wavy var(--warn)",
+    textUnderlineOffset: "2px",
+  },
+});
+
+const SPEC_URI = "file:///playground/Spec.tla";
+const CFG_URI = "file:///playground/Spec.cfg";
+
+function createPlaygroundWorkspace(opts) {
+  let workspaceRef = null;
+  const semPlugins = [];
+
+  const client = new LSPClient({
+    rootUri: "file:///playground",
+    timeout: 5000,
+    workspace: (c) => {
+      workspaceRef = new PlaygroundWorkspace(c);
+      return workspaceRef;
+    },
+    notificationHandlers: {
+      "textDocument/publishDiagnostics": makeDiagnosticsHandler(opts.onDiagnostics),
+    },
+    extensions: [
+      serverCompletion(),
+      hoverTooltips({ hoverTime: 220 }),
+      signatureHelp(),
+      serverDiagnostics(),
+      keymap.of([...jumpToDefinitionKeymap, ...findReferencesKeymap]),
+    ],
+  });
+
+  const runKey = keymap.of([
+    {
+      key: "Mod-Enter",
+      run: () => {
+        if (opts.onRunCheck) opts.onRunCheck();
+        return true;
+      },
+    },
+  ]);
+
+  const cmdClickDef = EditorView.domEventHandlers({
+    mousedown(ev, view) {
+      if (!(ev.metaKey || ev.ctrlKey) || ev.button !== 0) return false;
+      const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
+      if (pos == null) return false;
+      view.dispatch({ selection: { anchor: pos } });
+      jumpToDefinition(view);
+      ev.preventDefault();
+      return true;
+    },
+  });
+
+  function makeView(parent, docText, uri, langId, langExt, onChange, ariaLabel) {
+    const semPlugin = createSemanticTokensPlugin(uri);
+    semPlugins.push(semPlugin);
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: docText || "",
+        extensions: [
+          runKey,
+          lineNumbers(),
+          highlightActiveLineGutter(),
+          highlightActiveLine(),
+          history(),
+          drawSelection(),
+          bracketMatching(),
+          autocompletion({ activateOnTyping: true }),
+          lintGutter(),
+          linter(() => []),
+          langExt,
+          syntaxHighlighting(neutralHighlight),
+          semanticDecosField,
+          semPlugin,
+          playgroundTheme,
+          client.plugin(uri, langId),
+          cmdClickDef,
+          EditorView.contentAttributes.of({ "aria-label": ariaLabel }),
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged && onChange) onChange(u.state.doc.toString());
+          }),
+          keymap.of([
+            ...defaultKeymap,
+            ...historyKeymap,
+            ...completionKeymap,
+            indentWithTab,
+          ]),
+        ],
+      }),
+    });
+    return view;
+  }
+
+  const tlaView = makeView(
+    opts.tlaParent,
+    opts.initialTla,
+    SPEC_URI,
+    "tlaplus",
+    tlaLanguage,
+    opts.onTlaChange,
+    "TLA+ specification"
+  );
+  const cfgView = makeView(
+    opts.cfgParent,
+    opts.initialCfg,
+    CFG_URI,
+    "tlaplus-cfg",
+    cfgLanguage,
+    opts.onCfgChange,
+    "TLC configuration"
+  );
+
+  function refreshAllSemantics() {
+    for (const view of [tlaView, cfgView]) {
+      for (const sp of semPlugins) {
+        const inst = view.plugin(sp);
+        if (inst) inst.schedule(15);
+      }
+    }
+  }
+
+  return {
+    SPEC_URI,
+    CFG_URI,
+    client,
+    tlaView,
+    cfgView,
+    connect(transport) {
+      client.connect(transport);
+      client.initializing.then(() => refreshAllSemantics()).catch(() => {});
+    },
+    getTla() {
+      return tlaView.state.doc.toString();
+    },
+    getCfg() {
+      return cfgView.state.doc.toString();
+    },
+    setDocs(tla, cfg) {
+      tlaView.dispatch({
+        changes: { from: 0, to: tlaView.state.doc.length, insert: tla || "" },
+      });
+      cfgView.dispatch({
+        changes: { from: 0, to: cfgView.state.doc.length, insert: cfg || "" },
+      });
+      if (client.connected) {
+        client.sync();
+        refreshAllSemantics();
+      }
+    },
+    refreshAllSemantics,
+  };
+}
+
+window.TigerTlaEditor = { createPlaygroundWorkspace };

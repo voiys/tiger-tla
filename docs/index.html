@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>tiger-tla playground</title>
   <meta name="description" content="Check TLA+ and PlusCal specs in your browser with tiger-tla, a model checker that runs without Java." />
-  <meta name="keywords" content="TLA+, PlusCal, TLC, model checker, formal verification, distributed systems, concurrency, WebAssembly, Zig" />
+  <meta name="keywords" content="TLA+, PlusCal, TLC, model checker, formal verification, distributed systems, concurrency, WebAssembly, Zig, LSP" />
   <link rel="canonical" href="https://voiys.github.io/tiger-tla/" />
   <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="favicon.png" />
@@ -53,6 +53,7 @@
       </a>
       <nav class="nav">
         <a href="https://github.com/voiys/tiger-tla#quickstart">Install</a>
+        <a href="https://github.com/voiys/tiger-tla/blob/main/docs/LSP.md">Editor LSP</a>
         <a href="https://github.com/voiys/tiger-tla/blob/main/bench/PROGRESSION.md">Benchmarks</a>
         <a href="https://github.com/voiys/tiger-tla">GitHub</a>
       </nav>
@@ -60,8 +61,19 @@
 
     <section class="toolbar" aria-label="Model checker controls">
       <div class="toolbar-left">
-        <label class="field-label" for="preset-select">Example</label>
-        <select id="preset-select"></select>
+        <span class="field-label">Example</span>
+        <div class="preset-picker" id="preset-picker">
+          <button id="preset-trigger" type="button" class="preset-trigger" aria-haspopup="listbox" aria-expanded="false">
+            <span id="preset-trigger-label">Loading…</span>
+            <span class="preset-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="preset-menu" class="preset-menu" hidden>
+            <div class="preset-search-wrap">
+              <input id="preset-search" type="search" placeholder="Search examples…" aria-label="Search examples" autocomplete="off" />
+            </div>
+            <div id="preset-list" class="preset-list" role="listbox" aria-label="Examples"></div>
+          </div>
+        </div>
         <span id="preset-note" class="preset-note"></span>
       </div>
       <div class="toolbar-right">
@@ -73,19 +85,27 @@
       </div>
     </section>
 
+    <div id="preset-hint" class="preset-hint" hidden></div>
+
     <main class="workspace">
       <section class="pane editors">
         <div class="pane-head">
           <span>Spec</span>
-          <span class="pane-hint">⌘/Ctrl + Enter to check</span>
+          <span class="pane-meta">
+            <span id="spec-diag-status" class="diag-status" hidden></span>
+            <span class="pane-hint">⌘/Ctrl + Enter to check</span>
+          </span>
         </div>
-        <textarea id="tla-editor" spellcheck="false" aria-label="TLA+ specification"></textarea>
+        <div id="tla-editor" class="code-host"></div>
 
         <div class="pane-head cfg-head">
           <span>Config</span>
-          <span id="pcal-indicator" class="pane-hint" hidden>PlusCal is translated before checking</span>
+          <span class="pane-meta">
+            <span id="cfg-diag-status" class="diag-status" hidden></span>
+            <span id="pcal-indicator" class="pane-hint" hidden>PlusCal is translated before checking</span>
+          </span>
         </div>
-        <textarea id="cfg-editor" spellcheck="false" aria-label="TLC configuration"></textarea>
+        <div id="cfg-editor" class="code-host"></div>
       </section>
 
       <section class="pane output" aria-live="polite">
@@ -120,6 +140,7 @@
     </footer>
   </div>
 
+  <script src="editor.bundle.js"></script>
   <script src="presets.js"></script>
   <script src="app.js"></script>
 </body>

@@ -2,11 +2,21 @@
   const presets = window.TIGER_TLA_PRESETS || [];
   const $ = (id) => document.getElementById(id);
 
-  const presetSelect = $("preset-select");
+  const presetPicker = $("preset-picker");
+  const presetTrigger = $("preset-trigger");
+  const presetTriggerLabel = $("preset-trigger-label");
+  const presetMenu = $("preset-menu");
+  const presetSearch = $("preset-search");
+  const presetList = $("preset-list");
   const presetNote = $("preset-note");
-  const tlaEditor = $("tla-editor");
-  const cfgEditor = $("cfg-editor");
+  const presetHint = $("preset-hint");
+
+  const tlaHost = $("tla-editor");
+  const cfgHost = $("cfg-editor");
   const pcalIndicator = $("pcal-indicator");
+  const specDiagStatus = $("spec-diag-status");
+  const cfgDiagStatus = $("cfg-diag-status");
+
   const optDeadlock = $("opt-deadlock");
   const optSymbolic = $("opt-symbolic");
   const optSymmetry = $("opt-symmetry");
@@ -30,6 +40,8 @@
   let wasmReady = false;
   let runSeq = 0;
   let lastResult = null;
+  let activePresetId = presets[0]?.id || "";
+  const lspHandlers = new Set();
 
   function fmtNum(n) {
     if (typeof n !== "number" || !Number.isFinite(n)) return "—";
@@ -43,23 +55,173 @@
     return `${(ms / 1000).toFixed(2)} s`;
   }
 
-  function updatePlusCalBadge() {
-    pcalIndicator.hidden = !/--(?:fair\s+)?algorithm\b/.test(tlaEditor.value);
+  function updatePlusCalBadge(src) {
+    pcalIndicator.hidden = !/--(?:fair\s+)?algorithm\b/.test(src || "");
+  }
+
+  function updateDiagStatus(el, diags) {
+    if (!diags || diags.length === 0) {
+      el.hidden = true;
+      el.textContent = "";
+      el.classList.remove("has-error");
+      return;
+    }
+    let errs = 0;
+    let warns = 0;
+    for (const d of diags) {
+      if ((d.severity ?? 1) === 1) errs += 1;
+      else warns += 1;
+    }
+    const parts = [];
+    if (errs > 0) parts.push(`${errs} ${errs === 1 ? "error" : "errors"}`);
+    if (warns > 0) parts.push(`${warns} ${warns === 1 ? "warning" : "warnings"}`);
+    el.textContent = parts.join(", ");
+    el.classList.toggle("has-error", errs > 0);
+    el.hidden = false;
+  }
+
+  const editor = window.TigerTlaEditor.createPlaygroundWorkspace({
+    tlaParent: tlaHost,
+    cfgParent: cfgHost,
+    initialTla: presets[0]?.tla || "",
+    initialCfg: presets[0]?.cfg || "",
+    onTlaChange: (src) => updatePlusCalBadge(src),
+    onCfgChange: () => {},
+    onRunCheck: () => runModelCheck(),
+    onDiagnostics: (uri, diags) => {
+      if (uri.endsWith(".cfg")) updateDiagStatus(cfgDiagStatus, diags);
+      else updateDiagStatus(specDiagStatus, diags);
+    },
+  });
+
+  window.__tigerPlayground = { editor };
+
+  // ---- Searchable Categorized Example Picker ----
+
+  function renderPresetList(query) {
+    presetList.textContent = "";
+    const q = (query || "").trim().toLowerCase();
+    const groups = new Map();
+    for (const p of presets) {
+      const hay = `${p.name} ${p.category || ""} ${p.note || ""} ${p.hint || ""} ${p.id}`.toLowerCase();
+      if (q && !hay.includes(q)) continue;
+      const cat = p.category || "Examples";
+      if (!groups.has(cat)) groups.set(cat, []);
+      groups.get(cat).push(p);
+    }
+    if (groups.size === 0) {
+      const empty = document.createElement("div");
+      empty.className = "preset-empty";
+      empty.textContent = "No matching examples.";
+      presetList.appendChild(empty);
+      return;
+    }
+    for (const [cat, list] of groups.entries()) {
+      const heading = document.createElement("div");
+      heading.className = "preset-group-label";
+      heading.textContent = cat;
+      presetList.appendChild(heading);
+
+      for (const p of list) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "preset-item" + (p.id === activePresetId ? " selected" : "");
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", p.id === activePresetId ? "true" : "false");
+        item.dataset.presetId = p.id;
+
+        const title = document.createElement("span");
+        title.className = "preset-item-title";
+        title.textContent = p.name;
+        item.appendChild(title);
+
+        if (p.note) {
+          const sub = document.createElement("span");
+          sub.className = "preset-item-sub";
+          sub.textContent = p.note;
+          item.appendChild(sub);
+        }
+
+        item.addEventListener("click", () => {
+          closePresetMenu();
+          window.history.replaceState(null, "", `#preset=${encodeURIComponent(p.id)}`);
+          loadPreset(p.id, true);
+        });
+        presetList.appendChild(item);
+      }
+    }
+  }
+
+  function openPresetMenu() {
+    presetMenu.hidden = false;
+    presetTrigger.setAttribute("aria-expanded", "true");
+    presetSearch.value = "";
+    renderPresetList("");
+    presetSearch.focus();
+  }
+
+  function closePresetMenu() {
+    presetMenu.hidden = true;
+    presetTrigger.setAttribute("aria-expanded", "false");
+  }
+
+  presetTrigger.addEventListener("click", () => {
+    if (presetMenu.hidden) openPresetMenu();
+    else closePresetMenu();
+  });
+
+  presetSearch.addEventListener("input", () => renderPresetList(presetSearch.value));
+
+  presetSearch.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closePresetMenu();
+      presetTrigger.focus();
+    } else if (ev.key === "Enter") {
+      const first = presetList.querySelector(".preset-item");
+      if (first) {
+        ev.preventDefault();
+        first.click();
+      }
+    }
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (!presetMenu.hidden && !presetPicker.contains(ev.target)) {
+      closePresetMenu();
+    }
+  });
+
+  function setHint(hintText) {
+    if (hintText && hintText.trim().length > 0) {
+      presetHint.textContent = "";
+      const label = document.createElement("strong");
+      label.textContent = "Try fixing it: ";
+      presetHint.appendChild(label);
+      presetHint.appendChild(document.createTextNode(hintText));
+      presetHint.hidden = false;
+    } else {
+      presetHint.textContent = "";
+      presetHint.hidden = true;
+    }
   }
 
   function loadPreset(id, shouldRun) {
     const p = presets.find((x) => x.id === id) || presets[0];
     if (!p) return;
-    presetSelect.value = p.id;
-    presetNote.textContent = p.note;
-    tlaEditor.value = p.tla;
-    cfgEditor.value = p.cfg;
+    activePresetId = p.id;
+    presetTriggerLabel.textContent = p.name;
+    presetNote.textContent = p.note || "";
+    setHint(p.hint || "");
+    editor.setDocs(p.tla, p.cfg);
     optDeadlock.checked = p.deadlock;
     optSymbolic.checked = p.symbolic;
     optSymmetry.checked = p.symmetry;
-    updatePlusCalBadge();
+    updatePlusCalBadge(p.tla);
     if (shouldRun && wasmReady) runModelCheck();
   }
+
+  // ---- Trace & Verdict Rendering (preserves 871b3f0 invariants) ----
 
   function parseTrace(traceText) {
     const blocks = [];
@@ -174,9 +336,7 @@
 
     const extras = [];
     if (res.translated_pluscal) extras.push("Translated from PlusCal");
-    if (res.symbolic_active) {
-      extras.push(`Symbolic, k = ${res.symbolic_k}`);
-    }
+    if (res.symbolic_active) extras.push(`Symbolic, k = ${res.symbolic_k}`);
     if (res.auto_sym_active) {
       extras.push(`Symmetry: ${res.auto_sym_blocks} group(s), ${res.auto_sym_elems} elements`);
     }
@@ -200,21 +360,21 @@
     worker.postMessage({
       type: "check",
       id: runSeq,
-      tla: tlaEditor.value,
-      cfg: cfgEditor.value,
+      tla: editor.getTla(),
+      cfg: editor.getCfg(),
       deadlock: optDeadlock.checked,
       symbolic: optSymbolic.checked,
-      symmetry: optSymmetry.checked
+      symmetry: optSymmetry.checked,
     });
   }
 
   function encodeShareState() {
     const payload = JSON.stringify({
-      tla: tlaEditor.value,
-      cfg: cfgEditor.value,
+      tla: editor.getTla(),
+      cfg: editor.getCfg(),
       d: optDeadlock.checked ? 1 : 0,
       s: optSymbolic.checked ? 1 : 0,
-      y: optSymmetry.checked ? 1 : 0
+      y: optSymmetry.checked ? 1 : 0,
     });
     const bytes = new TextEncoder().encode(payload);
     let bin = "";
@@ -237,13 +397,14 @@
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         const data = JSON.parse(new TextDecoder().decode(bytes));
-        tlaEditor.value = data.tla || "";
-        cfgEditor.value = data.cfg || "";
+        editor.setDocs(data.tla || "", data.cfg || "");
         optDeadlock.checked = data.d !== 0;
         optSymbolic.checked = data.s === 1;
         optSymmetry.checked = data.y === 1;
+        presetTriggerLabel.textContent = "Shared spec";
         presetNote.textContent = "From a shared link";
-        updatePlusCalBadge();
+        setHint("");
+        updatePlusCalBadge(data.tla || "");
         return true;
       } catch (_) {
         return false;
@@ -252,23 +413,10 @@
     return false;
   }
 
-  for (const p of presets) {
-    const opt = document.createElement("option");
-    opt.value = p.id;
-    opt.textContent = p.name;
-    presetSelect.appendChild(opt);
-  }
-
   if (!tryLoadFromHash()) {
     loadPreset(presets[0]?.id, false);
   }
 
-  presetSelect.addEventListener("change", () => {
-    window.history.replaceState(null, "", `#preset=${encodeURIComponent(presetSelect.value)}`);
-    loadPreset(presetSelect.value, true);
-  });
-
-  tlaEditor.addEventListener("input", updatePlusCalBadge);
   optDiffOnly.addEventListener("change", () => renderTrace(lastResult));
   optDeadlock.addEventListener("change", runModelCheck);
   optSymbolic.addEventListener("change", runModelCheck);
@@ -305,6 +453,18 @@
   });
 
   worker = new Worker("worker.js");
+  const lspTransport = {
+    send(message) {
+      worker.postMessage({ type: "lsp", payload: message });
+    },
+    subscribe(handler) {
+      lspHandlers.add(handler);
+    },
+    unsubscribe(handler) {
+      lspHandlers.delete(handler);
+    },
+  };
+
   worker.onerror = (ev) => {
     engineStatus.textContent = "Failed to load";
     btnRun.textContent = "Unavailable";
@@ -313,16 +473,20 @@
       exit_code: 1,
       message: ev.message || "",
       elapsed_ms: 0,
-      load_failed: true
+      load_failed: true,
     });
   };
+
   worker.onmessage = (ev) => {
     const msg = ev.data;
-    if (msg.type === "ready") {
+    if (msg.type === "lsp") {
+      for (const h of lspHandlers) h(msg.payload);
+    } else if (msg.type === "ready") {
       wasmReady = true;
       engineStatus.textContent = "";
       btnRun.disabled = false;
       btnRun.textContent = "Check";
+      editor.connect(lspTransport);
       runModelCheck();
     } else if (msg.type === "result") {
       if (msg.id !== runSeq) return;
@@ -333,7 +497,13 @@
     } else if (msg.type === "error") {
       engineStatus.textContent = "Failed to load";
       btnRun.textContent = "Unavailable";
-      renderResult({ status: "runtime_error", exit_code: 1, message: msg.message, elapsed_ms: 0, load_failed: true });
+      renderResult({
+        status: "runtime_error",
+        exit_code: 1,
+        message: msg.message,
+        elapsed_ms: 0,
+        load_failed: true,
+      });
     }
   };
 })();

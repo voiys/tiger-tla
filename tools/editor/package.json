@@ -1,0 +1,16 @@
+{
+  "name": "tiger-tla-playground-editor",
+  "private": true,
+  "type": "module",
+  "description": "Local CodeMirror 6 + @codemirror/lsp-client bundle for the tiger-tla browser playground",
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.18.0",
+    "@codemirror/commands": "^6.8.0",
+    "@codemirror/language": "^6.11.0",
+    "@codemirror/lint": "^6.8.0",
+    "@codemirror/lsp-client": "^6.0.0",
+    "@codemirror/state": "^6.5.0",
+    "@codemirror/view": "^6.36.0",
+    "@lezer/highlight": "^1.2.1"
+  }
+}

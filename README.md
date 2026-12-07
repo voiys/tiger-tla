@@ -71,6 +71,9 @@ tiger-tla --trace trace.ndjson Spec.tla
 tiger-tla --symbolic Spec.tla
 tiger-tla --prove Spec.tla
 
+# Start the built-in LSP 3.17 server over stdio (see docs/LSP.md for VS Code, Neovim, Helix, Zed)
+tiger-tla lsp
+
 # Accepts the Java TLC invocation unchanged
 tiger-tla java -cp tla2tools.jar tlc2.TLC -workers auto Spec.tla
 ```

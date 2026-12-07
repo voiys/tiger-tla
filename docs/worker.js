@@ -1,4 +1,4 @@
-// Zero-import WebAssembly worker for tiger-tla.wasm.
+// Zero-import WebAssembly worker for tiger-tla.wasm (model checker + LSP 3.17).
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -7,6 +7,7 @@ const FLAG_SYMBOLIC = 8;
 const FLAG_AUTO_SYMMETRY = 16;
 
 let wasm = null;
+const pendingLsp = [];
 
 async function initWasm() {
   const response = await fetch("tiger-tla.wasm");
@@ -16,6 +17,9 @@ async function initWasm() {
   const bytes = await response.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, {});
   wasm = instance.exports;
+  while (pendingLsp.length > 0) {
+    handleLsp(pendingLsp.shift());
+  }
   self.postMessage({ type: "ready", bytes: bytes.byteLength });
 }
 
@@ -36,6 +40,29 @@ function readAndFree(ptr, len) {
 
 function hasPlusCal(src) {
   return /--(?:fair\s+)?algorithm\b/.test(src);
+}
+
+function handleLsp(payload) {
+  if (!wasm || !wasm.wasm_lsp_handle) return;
+  const reqBytes = encoder.encode(payload);
+  const reqPtr = allocBytes(reqBytes);
+  let outText = "";
+  try {
+    const outPtr = wasm.wasm_lsp_handle(reqPtr, reqBytes.length);
+    const outLen = wasm.wasm_result_len();
+    outText = readAndFree(outPtr, outLen);
+  } finally {
+    if (reqPtr) wasm.wasm_free(reqPtr, reqBytes.length);
+  }
+  if (!outText) return;
+  const list = JSON.parse(outText);
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      self.postMessage({ type: "lsp", payload: JSON.stringify(item) });
+    }
+  } else if (list && typeof list === "object") {
+    self.postMessage({ type: "lsp", payload: JSON.stringify(list) });
+  }
 }
 
 function runCheck(msg) {
@@ -103,7 +130,17 @@ function runCheck(msg) {
 
 self.onmessage = (ev) => {
   const msg = ev.data;
-  if (msg.type === "check") {
+  if (msg.type === "lsp") {
+    if (!wasm) {
+      pendingLsp.push(msg.payload);
+      return;
+    }
+    try {
+      handleLsp(msg.payload);
+    } catch (_) {}
+  } else if (msg.type === "lsp_reset") {
+    if (wasm && wasm.wasm_lsp_reset) wasm.wasm_lsp_reset();
+  } else if (msg.type === "check") {
     try {
       const result = runCheck(msg);
       self.postMessage({ type: "result", id: msg.id, result });
