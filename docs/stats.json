@@ -1,7 +1,7 @@
 {
-  "release": "v0.6.0",
-  "speedup_vs_tlc": "28.0\u00d7",
-  "quick_suite": "39.1 ms",
-  "suite2_total": "6.08 s",
-  "peak_ram": "392 MB"
+  "release": "v0.7.0",
+  "speedup_vs_tlc": "38.2\u00d7",
+  "quick_suite": "42.0 ms",
+  "suite2_total": "4.42 s",
+  "peak_ram": "394 MB"
 }

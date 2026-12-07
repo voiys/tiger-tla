@@ -11,19 +11,19 @@
       sources = {
         aarch64-darwin = {
           asset = "tiger-tla-aarch64-macos";
-          sha256 = "sha256-wMzt++r9m1K/a1rUrd7vAl3CinXPBlgxGReA/yKOPPs=";
+          sha256 = "sha256-pq6wA6LAIncwWOYktwGqg87i6Hq6G12OgZ8BoD0Nb+g=";
         };
         x86_64-darwin = {
           asset = "tiger-tla-x86_64-macos";
-          sha256 = "sha256-zr/ZXYvlFBPbINKt0YEaRLhSsTiD1+KjDfBpK4eoj6M=";
+          sha256 = "sha256-RcSsOhQD697Mper1kzKX47h095/LD2usoYqD+kr4t2A=";
         };
         x86_64-linux = {
           asset = "tiger-tla-x86_64-linux-musl";
-          sha256 = "sha256-SkZYgn361SIrU4kX2V7ckbd6oWIj8fdMUurB9LPFCaY=";
+          sha256 = "sha256-v+fwpKkwwm9ojx2WyF7XQ+dkQNR6DTqVg8N7vpuYHeY=";
         };
         aarch64-linux = {
           asset = "tiger-tla-aarch64-linux-musl";
-          sha256 = "sha256-iefU2jVfQ6zNMOAO5wwxeeDzPs9t1LEKXdgU4zRa0r8=";
+          sha256 = "sha256-jZV5LWn5Y4MjiYLWky0SI8WuNXbUzdlJvbfvzHcCg/k=";
         };
       };
       forAllSystems = f: nixpkgs.lib.genAttrs (builtins.attrNames sources) (system: f system);
