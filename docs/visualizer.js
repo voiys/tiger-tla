@@ -313,7 +313,7 @@ function shortDetail(detail) {
 /** The one line shown in the timeline slot when there are no steps; the trace slot stays empty. */
 function emptyNote(ctx) {
   if (!ctx.model) return null;
-  return ctx.explorable ? "Steps you walk appear here." : "No trace for this result.";
+  return ctx.explorable ? "Click any state on the graph to step through it." : "No failing path — all rules held.";
 }
 
 // ------------------------------------------------------------------ timeline view
@@ -503,14 +503,14 @@ function createTimelineView(ctx, mount) {
     const transport = h("div", { class: "viz-transport", role: "group", "aria-label": walk ? "Walk steps" : "Trace steps" },
       mk("first", "First step", "first"), mk("prev", "Previous step", "prev"), mk("play", "Play", "play"), mk("next", "Next step", "next"), mk("last", "Last step", "last"));
     playBtn = buttons.play;
-    if (walk || n < 2) { playBtn.setAttribute("aria-disabled", "true"); playBtn.title = walk ? "Autoplay runs on counterexample traces" : "Play"; }
+    if (walk || n < 2) { playBtn.setAttribute("aria-disabled", "true"); playBtn.title = walk ? "Autoplay runs on failing paths" : "Play"; }
     transport.addEventListener("click", onTransport);
     counter = h("output", { class: "viz-step-counter viz-num", "aria-live": "off" });
     scrub = h("input", { type: "range", id: "step-scrubber", class: "viz-scrub", min: 1, max: n, step: 1, value: active + 1, "aria-label": walk ? "Walk step" : "Trace step" });
     if (n < 2) scrub.disabled = true;
     scrub.addEventListener("input", () => ctx.goStep(+scrub.value - 1, "timeline"));
     const note = seq.loop_to !== null ? h("span", { class: "viz-tl-note viz-num" }, `Repeats from step ${seq.loop_to + 1}`)
-      : seq.stuttering ? h("span", { class: "viz-tl-note" }, "May stutter here forever") : null;
+      : seq.stuttering ? h("span", { class: "viz-tl-note" }, "Can stay idle here forever") : null;
     pane.appendChild(h("div", { class: "viz-tl-bar" }, transport, counter, scrub, note));
 
     const names = h("div", { class: "viz-tl-names" }, h("div", { class: "viz-tl-corner" }, "Variable"),
@@ -589,10 +589,10 @@ function createTraceView(ctx, mount) {
   function headText() {
     const n = seq.steps.length, steps = `${fmt(n)} ${n === 1 ? "step" : "steps"}`;
     if (seq.kind === "walk") return `Your walk: ${steps}`;
-    if (seq.kind === "deadlock") return `Path to the deadlock: ${steps}`;
-    if (seq.loop_to !== null) return `Counterexample: ${steps}, then steps ${seq.loop_to + 1} to ${n} repeat forever`;
-    if (seq.stuttering) return `Counterexample: ${steps}, then nothing more has to happen`;
-    return `Counterexample: ${steps}`;
+    if (seq.kind === "deadlock") return `Path to stuck state: ${steps}`;
+    if (seq.loop_to !== null) return `Failing path: ${steps}, then steps ${seq.loop_to + 1} to ${n} loop forever`;
+    if (seq.stuttering) return `Failing path: ${steps}, then nothing has to happen`;
+    return `Failing path: ${steps}`;
   }
 
   function render(nextSeq, nextActive) {
@@ -625,8 +625,8 @@ function createTraceView(ctx, mount) {
         back.addEventListener("blur", () => ctx.restoreHighlight("trace"));
       }
       list.appendChild(h("li", { class: "is-loop" }, back));
-    } else if (seq.stuttering) list.appendChild(h("li", { class: "viz-trace-note" }, "May stutter here forever"));
-    else if (seq.kind === "deadlock") list.appendChild(h("li", { class: "viz-trace-note" }, "Deadlock: no action is enabled in this state."));
+    } else if (seq.stuttering) list.appendChild(h("li", { class: "viz-trace-note" }, "Can stay idle here forever"));
+    else if (seq.kind === "deadlock") list.appendChild(h("li", { class: "viz-trace-note" }, "Stuck: no next action can run from this state."));
     pane.appendChild(list);
     pane.classList.toggle("show-same", ctx.showSame);
     if (ctx.showSame) fillSame();

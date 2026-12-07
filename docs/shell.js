@@ -22,6 +22,8 @@ const secFormat = new Intl.NumberFormat("en-US", { style: "unit", unit: "second"
 
 const el = {
   topbar: $("topbar"),
+  prevExample: $("prev-example"),
+  nextExample: $("next-example"),
   examplesButton: $("examples-button"),
   examplesKbd: $("examples-kbd"),
   examplesDialog: $("examples-dialog"),
@@ -228,11 +230,41 @@ function gotoLine(name, line, col) {
 
 let PRESETS = [];
 let PRESET_GROUPS = [];
+let DEFAULT_PRESET_ID = null;
 let findPreset = () => null;
 let viz = null;
 
 let activePreset = null;   // the preset last loaded into the editors, or null
 let sourceLabel = "";      // shown beside "Spec" when no preset is active
+
+function neighborPreset(delta) {
+  if (PRESETS.length === 0) return null;
+  const idx = activePreset ? PRESETS.findIndex((p) => p.id === activePreset.id) : -1;
+  if (idx < 0) return PRESETS[delta > 0 ? 0 : PRESETS.length - 1];
+  return PRESETS[(idx + delta + PRESETS.length) % PRESETS.length];
+}
+
+function updateExampleStepper() {
+  const prev = neighborPreset(-1);
+  const next = neighborPreset(1);
+  if (prev) {
+    const label = `Previous example: ${prev.name}`;
+    el.prevExample.setAttribute("aria-label", label);
+    el.prevExample.title = label;
+  }
+  if (next) {
+    const label = `Next example: ${next.name}`;
+    el.nextExample.setAttribute("aria-label", label);
+    el.nextExample.title = label;
+  }
+}
+
+function stepExample(delta) {
+  const target = neighborPreset(delta);
+  if (!target) return;
+  loadPreset(target.id, { run: false });
+  check({ reveal: true });
+}
 
 function options() {
   return { deadlock: el.optDeadlock.checked, symbolic: el.optSymbolic.checked, symmetry: el.optSymmetry.checked };
@@ -283,6 +315,7 @@ function loadPreset(id, { run = true, updateUrl = true } = {}) {
   sourceLabel = "";
   fillEditors(preset);
   updateSourceNote();
+  updateExampleStepper();
   if (updateUrl) window.history.replaceState(null, "", `${pagePath()}#preset=${encodeURIComponent(preset.id)}`);
   if (run) check();
   return preset;
@@ -373,62 +406,63 @@ function describe(model) {
       const symmetric = r.auto_sym_active || !!model.symmetry;
       if (proved) {
         const names = invariantNames(model);
-        const subject = names.length === 1 ? `Invariant ${names[0]}` : names.length > 1 ? `${numberFormat.format(names.length)} invariants` : "Invariants";
-        // The engine reports k = 0 when the invariant is inductive on its own; a zero reads as a
-        // fault, so the depth is only named when it is at least 1.
-        out.title = Number.isInteger(symbolicK) && symbolicK >= 1
-          ? `${subject} proved by k-induction, k = ${numberFormat.format(symbolicK)}`
-          : `${subject} proved by induction`;
-        notes.push("Holds at every depth, so the states were not enumerated.");
+        const subject = names.length === 1 ? `Rule ${names[0]}` : names.length > 1 ? `${numberFormat.format(names.length)} rules` : "All rules";
+        out.title = `${subject} proved for every size`;
+        notes.push(
+          Number.isInteger(symbolicK) && symbolicK >= 1
+            ? `Holds for every possible starting value (proof depth k = ${numberFormat.format(symbolicK)}), so states were not listed.`
+            : "Holds for every possible starting value, so states were not listed.",
+        );
       } else if (symmetric) {
         const canonical = model.symmetry && Number.isFinite(model.symmetry.canonical_distinct) ? model.symmetry.canonical_distinct : r.distinct;
         const raw = model.symmetry && Number.isFinite(model.symmetry.raw_distinct) ? model.symmetry.raw_distinct : null;
-        out.title = `No errors in ${count(canonical, "symmetry class", "symmetry classes")}`;
+        out.title = `All rules held across ${count(canonical, "unique shape", "unique shapes")}`;
         if (raw !== null) out.title += ` (${count(raw, "state", "states")})`;
         if (r.auto_sym_blocks > 0) {
-          notes.push(`Symmetry found ${count(r.auto_sym_blocks, "group", "groups")} of interchangeable values (${count(r.auto_sym_elems, "value", "values")}).`);
+          notes.push(`Symmetry merged ${count(r.auto_sym_blocks, "group", "groups")} of interchangeable values (${count(r.auto_sym_elems, "value", "values")}).`);
         }
       } else {
-        out.title = `No errors in ${count(r.distinct, "state", "states")}`;
-        if (r.symbolic_active) notes.push(r.symbolic_k >= 1 ? `Checked symbolically, k = ${numberFormat.format(r.symbolic_k)}.` : "Checked symbolically.");
+        out.title = `All rules held across ${count(r.distinct, "state", "states")}`;
+        if (r.symbolic_active) notes.push(r.symbolic_k >= 1 ? `Checked symbolically to depth k = ${numberFormat.format(r.symbolic_k)}.` : "Checked symbolically.");
       }
       break;
     }
     case "invariant":
-      out.title = `Invariant ${name ?? ""}`.trim() + " violated" + (facts.steps > 0 ? ` at step ${numberFormat.format(facts.steps)}` : "");
+      out.title = (name ? `Rule ${name}` : "A rule") + " broken" + (facts.steps > 0 ? ` at step ${numberFormat.format(facts.steps)}` : "");
       break;
     case "deadlock":
-      out.title = facts.steps > 0 ? `Deadlock after ${count(facts.steps, "step", "steps")}` : "Deadlock reached";
+      out.title = facts.steps > 0 ? `Got stuck after ${count(facts.steps, "step", "steps")}` : "Got stuck — no next move";
+      notes.push("No next action is allowed from this state.");
       break;
     case "property": {
-      const subject = name ?? "Temporal property";
+      const subject = name ?? "Expected outcome";
       if (facts.steps > 0 && facts.loopTo !== null) {
         const from = facts.loopTo + 1;
         out.title = from >= facts.steps
-          ? `${subject} violated: step ${numberFormat.format(facts.steps)} repeats forever`
-          : `${subject} violated: steps ${numberFormat.format(from)}–${numberFormat.format(facts.steps)} repeat forever`;
+          ? `${subject} never happened: step ${numberFormat.format(facts.steps)} loops forever`
+          : `${subject} never happened: steps ${numberFormat.format(from)}–${numberFormat.format(facts.steps)} loop forever`;
       } else if (facts.steps > 0 && facts.stuttering) {
-        out.title = `${subject} violated: nothing changes after step ${numberFormat.format(facts.steps)}`;
+        out.title = `${subject} never happened: stuck idle after step ${numberFormat.format(facts.steps)}`;
       } else {
-        out.title = `${subject} violated`;
+        out.title = `${subject} never happened`;
       }
       break;
     }
     case "action_property":
-      out.title = `Action property ${name ?? ""}`.trim() + " violated" + (facts.steps > 0 ? ` at step ${numberFormat.format(facts.steps)}` : "");
+      out.title = (name ? `Step rule ${name}` : "A step rule") + " broken" + (facts.steps > 0 ? ` at step ${numberFormat.format(facts.steps)}` : "");
       break;
     case "assumption":
-      out.title = name ? `Assumption ${name} is false` : "An assumption is false";
+      out.title = name ? `Starting rule ${name} is false` : "A starting rule is false";
       out.message = r.message;
       break;
     case "assertion":
-      out.title = facts.steps > 0 ? `Assertion failed at step ${numberFormat.format(facts.steps)}` : "Assertion failed";
+      out.title = facts.steps > 0 ? `Check failed at step ${numberFormat.format(facts.steps)}` : "Check failed";
       out.message = r.message;
       break;
     case "tautology":
       out.tone = "error";
       out.glyph = "error";
-      out.title = name ? `Property ${name} is a tautology` : "A property is a tautology";
+      out.title = name ? `Check ${name} is always true` : "A check is always true";
       out.message = r.message;
       break;
     case "parse_error":
@@ -577,13 +611,19 @@ function renderEngineFailed(message) {
 
 function renderModelVerdict(model, extraNotes = []) {
   const view = describe(model);
+  const presetTakeaway = (!ERROR_STATUSES.has(model.result.status) && activePreset && activePreset.note && presetIsUnedited())
+    ? [activePreset.note]
+    : [];
+  const filteredViewNotes = presetTakeaway.length > 0 && model.result.status === "deadlock"
+    ? view.notes.filter((n) => n !== "No next action is allowed from this state.")
+    : view.notes;
   renderVerdict({
     status: model.result.status,
     tone: view.tone,
     glyph: view.glyph,
     title: view.title,
     message: view.message,
-    notes: [...view.notes, ...extraNotes],
+    notes: [...presetTakeaway, ...filteredViewNotes, ...extraNotes],
     result: model.result,
   });
 }
@@ -996,6 +1036,8 @@ function wireExamples() {
   el.checkButton.setAttribute("aria-keyshortcuts", IS_MAC ? "Meta+Enter" : "Control+Enter");
   for (const kbd of document.querySelectorAll("kbd[data-mod]")) kbd.textContent = IS_MAC ? "⌘" : "Ctrl";
 
+  el.prevExample.addEventListener("click", () => stepExample(-1));
+  el.nextExample.addEventListener("click", () => stepExample(1));
   el.examplesButton.addEventListener("click", openExamples);
   el.examplesClose.addEventListener("click", () => el.examplesDialog.close());
   el.examplesSearch.addEventListener("input", renderExamples);
@@ -1266,7 +1308,7 @@ function wire() {
 async function start() {
   const query = new URLSearchParams(window.location.search);
   const hash = new URLSearchParams(window.location.hash.slice(1));
-  const fallback = PRESETS[0] ?? null;
+  const fallback = (DEFAULT_PRESET_ID && findPreset(DEFAULT_PRESET_ID)) || PRESETS[0] || null;
   const loadFallback = (run, notes = []) => {
     if (!fallback) { renderIdle(notes); return; }
     loadPreset(fallback.id, { run: false, updateUrl: false });
@@ -1393,7 +1435,9 @@ async function boot() {
     viz = visualizer;
     PRESETS = presets.PRESETS;
     PRESET_GROUPS = presets.PRESET_GROUPS;
+    DEFAULT_PRESET_ID = presets.DEFAULT_PRESET_ID ?? null;
     findPreset = presets.findPreset;
+    updateExampleStepper();
     visualizer.createVisualizer({ bus, graphEl: el.graphSlot, timelineEl: el.timelineSlot, traceEl: el.traceSlot });
     cmWorkspace = mountCodeMirrorWorkspace();
 

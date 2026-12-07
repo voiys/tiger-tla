@@ -55,16 +55,24 @@
       <span class="brand-name">tiger-tla</span>
     </a>
 
-    <button id="examples-button" type="button" class="btn" aria-haspopup="dialog" aria-controls="examples-dialog">
-      <span>Examples</span>
-      <kbd id="examples-kbd" class="kbd">Ctrl+K</kbd>
-    </button>
+    <div class="example-nav" role="group" aria-label="Examples">
+      <button id="prev-example" type="button" class="btn btn-icon" aria-label="Previous example" title="Previous example">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+      </button>
+      <button id="examples-button" type="button" class="btn" aria-haspopup="dialog" aria-controls="examples-dialog">
+        <span>Examples</span>
+        <kbd id="examples-kbd" class="kbd">Ctrl+K</kbd>
+      </button>
+      <button id="next-example" type="button" class="btn btn-icon" aria-label="Next example" title="Next example">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+      </button>
+    </div>
 
     <div class="topbar-run">
       <div class="options" role="group" aria-label="Check options">
-        <label class="option"><input type="checkbox" id="opt-deadlock" checked /><span>Check deadlock</span></label>
-        <label class="option"><input type="checkbox" id="opt-symbolic" /><span>Symbolic</span></label>
-        <label class="option"><input type="checkbox" id="opt-symmetry" /><span>Symmetry</span></label>
+        <label class="option" title="Report states where no next move is possible (deadlock)"><input type="checkbox" id="opt-deadlock" checked /><span>Check deadlock</span></label>
+        <label class="option" title="Try a symbolic proof instead of listing every state"><input type="checkbox" id="opt-symbolic" /><span>Symbolic</span></label>
+        <label class="option" title="Merge interchangeable values to shrink the state graph"><input type="checkbox" id="opt-symmetry" /><span>Symmetry</span></label>
       </div>
       <div class="actions">
         <button id="share-button" type="button" class="btn">Copy link</button>

@@ -16,7 +16,7 @@ const DODGE = 16;            // the open panel keeps this far from the selected 
 const SHEET_BELOW = 640;     // pane narrower than this: the open inspector is a bottom sheet
 
 const KEY_WORDS = {
-  init: "Initial state", path: "Counterexample step", deadlock: "Deadlock (no next state)", sink: "No next state",
+  init: "Starting state", path: "Failing path step", deadlock: "Stuck (no next move)", sink: "No next move",
   loop: "Repeats forever", walk: "Your walk", frontier: "More next states, not drawn yet",
 };
 function keyGlyph(name) {

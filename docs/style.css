@@ -359,6 +359,56 @@ dd {
   border-radius: var(--radius-s);
 }
 
+.example-nav {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.example-nav > .btn {
+  border-radius: 0;
+}
+
+.example-nav > .btn + .btn {
+  margin-inline-start: -1px;
+}
+
+.example-nav > .btn:first-child {
+  border-start-start-radius: var(--radius-m);
+  border-end-start-radius: var(--radius-m);
+}
+
+.example-nav > .btn:last-child {
+  border-start-end-radius: var(--radius-m);
+  border-end-end-radius: var(--radius-m);
+}
+
+.example-nav > .btn:hover,
+.example-nav > .btn:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+
+.btn-icon {
+  min-width: 30px;
+  padding: 0 var(--space-2);
+  color: var(--muted);
+}
+
+.btn-icon:hover {
+  color: var(--text);
+}
+
+.btn-icon svg {
+  display: block;
+}
+
+@media (pointer: coarse) {
+  .btn-icon {
+    min-width: 44px;
+    padding: 0;
+  }
+}
+
 .topbar-run {
   display: flex;
   flex-wrap: wrap;
@@ -634,7 +684,7 @@ dd {
 }
 
 .verdict-detail p {
-  max-width: 72ch;
+  max-width: 92ch;
   text-wrap: pretty;
 }
 

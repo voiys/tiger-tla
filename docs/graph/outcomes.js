@@ -87,24 +87,24 @@ function proofGlyphs(kind, k) {
 export function proofView(model) {
   const r = model.result || {}, sym = model.symbolic || { k: r.symbolic_k ?? 0, proved: !!r.symbolic_proved, invariant: null };
   const k = sym.k ?? 0;
-  const inv = sym.invariant || "the invariant";
-  const invEl = () => (sym.invariant ? h("code", { class: "viz-code" }, sym.invariant) : "the invariant");
+  const inv = sym.invariant || "the rule";
+  const invEl = () => (sym.invariant ? h("code", { class: "viz-code" }, sym.invariant) : "the rule");
   if (!sym.proved) {
     return h("div", { class: "viz-panel viz-proof" },
-      h("p", { class: "viz-lead" }, `The induction on ${inv} did not close at depth ${k}, and no counterexample was found.`));
+      h("p", { class: "viz-lead" }, `The proof on ${inv} did not close at depth ${k}, and no failing path was found.`));
   }
   const baseText = k === 0
-    ? ["Every initial state satisfies ", invEl(), "."]
-    : ["Init and every path of up to ", h("span", { class: "viz-num" }, String(sym.base_ok_through ?? k)), ` ${k === 1 ? "step" : "steps"} from it satisfy `, invEl(), "."];
+    ? ["Every starting state passes ", invEl(), "."]
+    : ["Every starting state and the first ", h("span", { class: "viz-num" }, String(sym.base_ok_through ?? k)), ` ${k === 1 ? "step" : "steps"} pass `, invEl(), "."];
   const stepText = k <= 1
-    ? ["From any state that satisfies ", invEl(), ", every next state satisfies it too."]
-    : ["After any ", h("span", { class: "viz-num" }, String(k)), " consecutive states that satisfy ", invEl(), ", the next state satisfies it too."];
+    ? ["From any state that passes ", invEl(), ", every next step passes it too."]
+    : ["After any ", h("span", { class: "viz-num" }, String(k)), " consecutive states that pass ", invEl(), ", the next step passes it too."];
   return h("div", { class: "viz-panel viz-proof" },
-    h("p", { class: "viz-lead" }, invEl(), " holds in every reachable state, however large the domains are."),
+    h("p", { class: "viz-lead" }, invEl(), " holds in every reachable state, no matter how large the inputs get."),
     h("ol", { class: "viz-proof-steps" },
-      h("li", null, proofGlyphs("base", k), h("div", null, h("strong", null, "Base case"), h("p", null, baseText))),
-      h("li", null, proofGlyphs("step", k), h("div", null, h("strong", null, "Inductive step"), h("p", null, stepText)))),
-    k >= 1 ? h("p", { class: "viz-sub" }, "Induction depth k = ", h("span", { class: "viz-num" }, String(k))) : null);
+      h("li", null, proofGlyphs("base", k), h("div", null, h("strong", null, "Starts safe"), h("p", null, baseText))),
+      h("li", null, proofGlyphs("step", k), h("div", null, h("strong", null, "Every step stays safe"), h("p", null, stepText)))),
+    k >= 1 ? h("p", { class: "viz-sub" }, "Proof depth k = ", h("span", { class: "viz-num" }, String(k))) : null);
 }
 
 /** Where the error is and a way to get there. The message itself is the verdict's job (shell). */

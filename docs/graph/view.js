@@ -130,7 +130,7 @@ export function createGraphView(ctx, mount) {
     renderer.setLayout(L, A);
     prevAnchors = new Map(); placedNow = [];
     const shown = L.nodes.length, total = ctx.d.g ? ctx.d.n : shown;
-    svgEl.setAttribute("aria-label", mode === "trace" ? `Counterexample path, ${shown} ${shown === 1 ? "state" : "states"}`
+    svgEl.setAttribute("aria-label", mode === "trace" ? `Failing path, ${shown} ${shown === 1 ? "state" : "states"}`
       : shown === total ? `State graph, ${shown} ${shown === 1 ? "state" : "states"}` : `State graph, ${shown} of ${total} states drawn`);
   }
 
@@ -171,7 +171,7 @@ export function createGraphView(ctx, mount) {
     if (L.nodes.some((x) => x.frontier > 0)) items.push("frontier");
     overlays.setKey(items);
 
-    const cue = mode === "trace" ? "Counterexample path only"
+    const cue = mode === "trace" ? "Failing path only"
       : ctx.explorable && !ctx.explore && !whole ? "Select a next state to walk from Init" : null;
     const spec = {};
     if (m.symmetry) spec.symmetry = m.symmetry;
@@ -181,7 +181,7 @@ export function createGraphView(ctx, mount) {
       let mark = null;
       if (t && d.traceOnGraph && t.kind !== "liveness") {
         const depth = d.g.level[t.steps[t.steps.length - 1].state] - d.levelMin + 1;
-        if (depth <= m.level_counts.length) mark = { depth, word: t.kind === "deadlock" ? "Deadlock" : "Violation" };
+        if (depth <= m.level_counts.length) mark = { depth, word: t.kind === "deadlock" ? "Stuck" : "Rule broken" };
       }
       // A static picture: the bars are too small to be a control (the full wave in a summary is a slider).
       spec.wave = { counts: m.level_counts, mark, onPick: null };
@@ -217,7 +217,7 @@ export function createGraphView(ctx, mount) {
     if (step >= 0) parts.push(ctx.explore ? `Walk step ${step + 1}` : `Step ${step + 1} of ${ctx.seq.steps.length}`);
     if (nd.state !== null && nd.state !== undefined) parts.push(`Depth ${nd.rank + 1}`);
     if (nd.init) parts.push("Initial state");
-    if (nd.deadlock) parts.push("Deadlock");
+    if (nd.deadlock) parts.push("Stuck");
     else if (nd.stopBar) parts.push("No next state");
     // Folded transitions that leave this state, by class (the selected node shows exactly these on the graph).
     const hc = { back: 0, same: 0, cross: 0 };
@@ -235,7 +235,7 @@ export function createGraphView(ctx, mount) {
         const changed = step > 0 && ctx.seq ? ctx.seq.rows[step].cells : null;
         const names = vals ? d.vars.filter((v) => v in vals) : [];
         const notes = [];
-        if (nd.deadlock) notes.push({ text: "No action is enabled from this state" });
+        if (nd.deadlock) notes.push({ text: "No next action can run from this state" });
         if (hc.back) notes.push({ text: `${hc.back} ${hc.back === 1 ? "transition returns" : "transitions return"} to earlier states (shown on graph)` });
         if (hc.same) notes.push({ text: `${hc.same} ${hc.same === 1 ? "transition goes" : "transitions go"} to the same depth (shown on graph)` });
         if (hc.cross) notes.push({ text: `${hc.cross} more ${hc.cross === 1 ? "transition goes" : "transitions go"} to the next depth (shown on graph)` });
@@ -243,7 +243,7 @@ export function createGraphView(ctx, mount) {
         const t = d.trace;
         if (t && nd.steps.includes(t.steps.length)) {
           if (t.loop_to !== null && t.loop_to !== undefined) notes.push({ text: `Returns to step ${t.loop_to + 1} on`, mono: t.loop_action || "an unnamed action", accent: true });
-          else if (t.stuttering) notes.push({ text: "May stutter here forever" });
+          else if (t.stuttering) notes.push({ text: "Can stay idle here forever" });
         }
         return {
           vals: names.map((v) => ({ k: v, v: vals[v], changed: !!(changed && changed.has(v)) })),
