@@ -18,7 +18,6 @@
   const engineStatus = $("engine-status");
 
   const verdictCard = $("verdict-card");
-  const verdictBadge = $("verdict-badge");
   const verdictTitle = $("verdict-title");
   const verdictExtra = $("verdict-extra");
   const mTime = $("m-time");
@@ -133,12 +132,12 @@
     pre.className = "raw-pre";
     if (res.status === "ok") {
       if (res.symbolic_proved) {
-        pre.textContent = `Inductively proved across the full state space (k = ${res.symbolic_k ?? 0}). No counterexample exists.`;
+        pre.textContent = `Proved inductively (k = ${res.symbolic_k ?? 0}).`;
       } else {
-        pre.textContent = `No violations found across ${fmtNum(res.distinct)} distinct states (${fmtNum(res.generated)} generated, depth ${fmtNum(res.depth)}).`;
+        pre.textContent = `No errors in ${fmtNum(res.distinct)} distinct states.`;
       }
     } else {
-      pre.textContent = res.message || `Checker finished with status: ${res.status} (exit code ${res.exit_code}).`;
+      pre.textContent = res.message || `Stopped with exit code ${res.exit_code} (${res.status}).`;
     }
     traceView.appendChild(pre);
   }
@@ -149,25 +148,18 @@
     verdictCard.className = "verdict " + (ok ? "ok" : "fail");
 
     if (ok) {
-      verdictBadge.textContent = res.symbolic_proved ? "PROVED" : "PASS";
-      verdictTitle.textContent = res.symbolic_proved
-        ? "Invariant inductively proved (symbolic)"
-        : "Model checking completed — no errors found";
+      verdictTitle.textContent = res.symbolic_proved ? "Invariant proved inductively" : "No errors found";
     } else if (res.status === "invariant" || res.status === "invariant_violation" || res.exit_code === 12) {
-      verdictBadge.textContent = "COUNTEREXAMPLE";
       verdictTitle.textContent = res.violated_name
         ? `Invariant ${res.violated_name} violated`
         : "Invariant violated";
     } else if (res.status === "deadlock" || res.exit_code === 11) {
-      verdictBadge.textContent = "DEADLOCK";
       verdictTitle.textContent = "Deadlock reached";
     } else if (res.status === "liveness_violation" || res.exit_code === 13) {
-      verdictBadge.textContent = "LIVENESS";
       verdictTitle.textContent = res.violated_name
         ? `Temporal property ${res.violated_name} violated`
         : "Liveness property violated";
     } else {
-      verdictBadge.textContent = (res.status || "ERROR").toUpperCase().replace(/_/g, " ");
       verdictTitle.textContent = res.message || `Exited with code ${res.exit_code}`;
     }
 
@@ -177,12 +169,12 @@
     mDepth.textContent = fmtNum(res.depth);
 
     const extras = [];
-    if (res.translated_pluscal) extras.push("PlusCal translated in WASM");
+    if (res.translated_pluscal) extras.push("Translated from PlusCal");
     if (res.symbolic_active) {
-      extras.push(res.symbolic_proved ? `Symbolic proof (k=${res.symbolic_k})` : `Symbolic active (k=${res.symbolic_k})`);
+      extras.push(`Symbolic, k = ${res.symbolic_k}`);
     }
     if (res.auto_sym_active) {
-      extras.push(`Auto-symmetry active (${res.auto_sym_blocks} group, ${res.auto_sym_elems} elems)`);
+      extras.push(`Symmetry: ${res.auto_sym_blocks} group(s), ${res.auto_sym_elems} elements`);
     }
     if (extras.length > 0) {
       verdictExtra.hidden = false;
@@ -199,7 +191,7 @@
     runSeq += 1;
     btnRun.disabled = true;
     btnRun.textContent = "Checking…";
-    engineStatus.textContent = "Running in WASM worker…";
+    engineStatus.textContent = "Checking…";
 
     worker.postMessage({
       type: "check",
@@ -246,7 +238,7 @@
         optDeadlock.checked = data.d !== 0;
         optSymbolic.checked = data.s === 1;
         optSymmetry.checked = data.y === 1;
-        presetNote.textContent = "Loaded from shared URL";
+        presetNote.textContent = "From a shared link";
         updatePlusCalBadge();
         return true;
       } catch (_) {
@@ -292,30 +284,30 @@
     window.history.replaceState(null, "", `#spec=${encoded}`);
     try {
       await navigator.clipboard.writeText(url);
-      btnShare.textContent = "Copied!";
-      setTimeout(() => (btnShare.textContent = "Share link"), 1500);
+      btnShare.textContent = "Copied";
+      setTimeout(() => (btnShare.textContent = "Copy link"), 1500);
     } catch (_) {
-      btnShare.textContent = "URL updated";
-      setTimeout(() => (btnShare.textContent = "Share link"), 1500);
+      btnShare.textContent = "Link is in the address bar";
+      setTimeout(() => (btnShare.textContent = "Copy link"), 1500);
     }
   });
 
   btnCopyInstall.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(installCmd.textContent.trim());
-      btnCopyInstall.textContent = "Copied!";
+      btnCopyInstall.textContent = "Copied";
       setTimeout(() => (btnCopyInstall.textContent = "Copy"), 1500);
     } catch (_) {}
   });
 
   worker = new Worker("worker.js");
   worker.onerror = (ev) => {
-    engineStatus.textContent = "Worker error";
+    engineStatus.textContent = "Failed to load";
     btnRun.textContent = "Unavailable";
     renderResult({
       status: "runtime_error",
       exit_code: 1,
-      message: ev.message || "Failed to initialize WebAssembly worker.",
+      message: ev.message || "The checker failed to load.",
       elapsed_ms: 0
     });
   };
@@ -323,19 +315,18 @@
     const msg = ev.data;
     if (msg.type === "ready") {
       wasmReady = true;
-      const mb = (msg.bytes / (1024 * 1024)).toFixed(2);
-      engineStatus.textContent = `WASM ready (${mb} MB, 0 imports)`;
+      engineStatus.textContent = "";
       btnRun.disabled = false;
-      btnRun.textContent = "Check Spec";
+      btnRun.textContent = "Check";
       runModelCheck();
     } else if (msg.type === "result") {
       if (msg.id !== runSeq) return;
       btnRun.disabled = false;
-      btnRun.textContent = "Check Spec";
-      engineStatus.textContent = `Checked in ${fmtMs(msg.result.elapsed_ms)}`;
+      btnRun.textContent = "Check";
+      engineStatus.textContent = `Took ${fmtMs(msg.result.elapsed_ms)}`;
       renderResult(msg.result);
     } else if (msg.type === "error") {
-      engineStatus.textContent = "WASM failed to load";
+      engineStatus.textContent = "Failed to load";
       btnRun.textContent = "Unavailable";
       renderResult({ status: "runtime_error", exit_code: 1, message: msg.message, elapsed_ms: 0 });
     }

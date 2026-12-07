@@ -1,8 +1,8 @@
 window.TIGER_TLA_PRESETS = [
   {
     id: "diehard",
-    name: "Die Hard (Water Jugs) — Counterexample",
-    note: "Finds the shortest 6-step path to 4 gallons in ~1 ms",
+    name: "Die Hard water jugs",
+    note: "The invariant fails: the trace is the shortest way to measure 4 gallons.",
     deadlock: true,
     symbolic: false,
     symmetry: false,
@@ -39,8 +39,8 @@ INVARIANT NotSolved`
   },
   {
     id: "race",
-    name: "Lost Update Race Condition — Bug Catcher",
-    note: "Two workers increment a shared counter without a lock",
+    name: "Lost update",
+    note: "Two workers increment a shared counter without a lock.",
     deadlock: false,
     symbolic: false,
     symmetry: false,
@@ -84,8 +84,8 @@ INVARIANT NoLostUpdate`
   },
   {
     id: "pluscal-peterson",
-    name: "Peterson's Mutex (PlusCal) — Verified Safe",
-    note: "Auto-translates PlusCal in WASM and proves mutual exclusion",
+    name: "Peterson's mutex (PlusCal)",
+    note: "Mutual exclusion holds.",
     deadlock: true,
     symbolic: false,
     symmetry: false,
@@ -113,8 +113,8 @@ INVARIANT MutualExclusion`
   },
   {
     id: "symbolic-bank",
-    name: "Unbounded Bank (1..10^9) — Symbolic Proof",
-    note: "Proves invariant over 1 billion states in milliseconds via --symbolic",
+    name: "Bank transfers",
+    note: "Too many states to enumerate. Symbolic checking proves the invariant instead.",
     deadlock: false,
     symbolic: true,
     symmetry: false,
@@ -144,8 +144,8 @@ INVARIANT TotalConserved`
   },
   {
     id: "auto-symmetry",
-    name: "Symmetric Quorum Votes — Auto-Symmetry",
-    note: "Toggle Auto-Sym to watch 6,561 states collapse to 45!",
+    name: "Quorum votes",
+    note: "With Symmetry on, 6,561 states reduce to 45.",
     deadlock: false,
     symbolic: false,
     symmetry: true,

@@ -192,9 +192,9 @@ jobs:
         shell: bash
         run: |
           cat > release_notes.md <<'EOF'
-          Pre-built, zero-dependency **ReleaseSafe** binaries (all runtime safety checks and assertions enabled) for macOS, Linux, Windows, and zero-import WebAssembly.
+          Binaries for macOS, Linux, Windows and WebAssembly.
 
-          ### Quick Install
+          ### Install
 
           **macOS & Linux:**
           ```sh

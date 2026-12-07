@@ -532,7 +532,6 @@ def render_png(chrome: str, html_str: str, out_png: Path, width: int, height: in
 def sync_docs_html(docs_dir: Path, data: dict, tag: str | None) -> None:
     tiger = data["tiger"]
     speedup = tiger["speedup_str"]
-    speedup_ascii = speedup.replace("×", "x")
     peak_ram = tiger["suite2_ram_str"]
 
     stats_payload = {
@@ -544,64 +543,20 @@ def sync_docs_html(docs_dir: Path, data: dict, tag: str | None) -> None:
     }
     (docs_dir / "stats.json").write_text(json.dumps(stats_payload, indent=2) + "\n", encoding="utf-8")
 
-    index_path = docs_dir / "index.html"
-    if not index_path.exists():
-        return
-    src = index_path.read_text(encoding="utf-8")
-    src = re.sub(
-        r'(<strong[^>]*id="stat-speedup"[^>]*>)[^<]*(</strong>)',
-        rf"\g<1>{html.escape(speedup)}\g<2>",
-        src,
-    )
-    src = re.sub(
-        r'(<strong[^>]*id="stat-ram"[^>]*>)[^<]*(</strong>)',
-        rf"\g<1>{html.escape(peak_ram)}\g<2>",
-        src,
-    )
-    src = re.sub(
-        r'(<meta name="description" content=")[^"]*(")',
-        (
-            r"\g<1>Try tiger-tla in your browser: the fastest drop-in TLA+ and PlusCal model "
-            f"checker ({html.escape(speedup_ascii)} faster than Java TLC, #1 peak RAM at "
-            f"{html.escape(peak_ram)}). Runs 100% locally via zero-import WebAssembly with no JVM or backend."
-            r"\g<2>"
-        ),
-        src,
-    )
-    src = re.sub(
-        r'(<meta property="og:description" content=")[^"]*(")',
-        (
-            r"\g<1>Check TLA+ and PlusCal specs in milliseconds right in your browser. "
-            f"{html.escape(speedup_ascii)} faster than Java TLC, #1 lowest RAM ({html.escape(peak_ram)}), "
-            r"single zero-dependency binary.\g<2>"
-        ),
-        src,
-    )
-    src = re.sub(
-        r'(<meta name="twitter:description" content=")[^"]*(")',
-        (
-            r"\g<1>Try TLA+ &amp; PlusCal model checking live in WebAssembly. "
-            f"{html.escape(speedup_ascii)} faster than Java TLC, zero JVM, instant start."
-            r"\g<2>"
-        ),
-        src,
-    )
-    index_path.write_text(src, encoding="utf-8")
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default=None, help="Optional release tag (e.g. v0.6.0)")
     parser.add_argument("--docs-dir", default="docs", help="Docs directory to update")
     parser.add_argument("--social", action="store_true", help="Also regenerate assets/social-preview.png & docs/og-image.png")
-    parser.add_argument("--no-png", action="store_true", help="Only sync docs/stats.json and docs/index.html")
+    parser.add_argument("--no-png", action="store_true", help="Only sync docs/stats.json")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
     data = parse_readme_benchmarks(root / "README.md")
     docs_dir = (root / args.docs_dir).resolve()
     sync_docs_html(docs_dir, data, args.tag)
-    print(f"Synced {docs_dir / 'index.html'} and {docs_dir / 'stats.json'} ({data['tiger']['speedup_str']}, {data['tiger']['suite2_ram_str']})")
+    print(f"Synced {docs_dir / 'stats.json'} ({data['tiger']['speedup_str']}, {data['tiger']['suite2_ram_str']})")
 
     if args.no_png:
         return 0

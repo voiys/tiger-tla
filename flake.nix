@@ -1,5 +1,5 @@
 {
-  description = "tiger-tla — The fastest drop-in TLA+ & PlusCal model checker";
+  description = "tiger-tla, a TLA+ and PlusCal model checker";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -61,7 +61,7 @@
             '';
 
             meta = with pkgs.lib; {
-              description = "Fastest drop-in TLA+ & PlusCal model checker";
+              description = "TLA+ and PlusCal model checker, compatible with TLC";
               homepage = "https://github.com/voiys/tiger-tla";
               license = licenses.mit;
               mainProgram = "tiger-tla";

@@ -1,5 +1,5 @@
 class TigerTla < Formula
-  desc "Fastest drop-in TLA+ & PlusCal model checker (zero JVM, single binary)"
+  desc "TLA+ and PlusCal model checker, compatible with TLC"
   homepage "https://github.com/voiys/tiger-tla"
   version "0.6.0"
   license "MIT"
