@@ -137,7 +137,7 @@
         pre.textContent = `No errors in ${fmtNum(res.distinct)} distinct states.`;
       }
     } else {
-      pre.textContent = res.message || `Stopped with exit code ${res.exit_code} (${res.status}).`;
+      pre.textContent = res.message || "No details from the checker.";
     }
     traceView.appendChild(pre);
   }
@@ -159,11 +159,15 @@
       verdictTitle.textContent = res.violated_name
         ? `Temporal property ${res.violated_name} violated`
         : "Liveness property violated";
+    } else if (res.load_failed) {
+      verdictTitle.textContent = "The checker failed to load";
+    } else if (res.status === "parse_error") {
+      verdictTitle.textContent = "Parse error";
     } else {
-      verdictTitle.textContent = res.message || `Exited with code ${res.exit_code}`;
+      verdictTitle.textContent = `Stopped with exit code ${res.exit_code}`;
     }
 
-    mTime.textContent = fmtMs(res.elapsed_ms);
+    mTime.textContent = res.elapsed_ms > 0 ? fmtMs(res.elapsed_ms) : "—";
     mDistinct.textContent = fmtNum(res.distinct);
     mGenerated.textContent = fmtNum(res.generated);
     mDepth.textContent = fmtNum(res.depth);
@@ -307,8 +311,9 @@
     renderResult({
       status: "runtime_error",
       exit_code: 1,
-      message: ev.message || "The checker failed to load.",
-      elapsed_ms: 0
+      message: ev.message || "",
+      elapsed_ms: 0,
+      load_failed: true
     });
   };
   worker.onmessage = (ev) => {
@@ -323,12 +328,12 @@
       if (msg.id !== runSeq) return;
       btnRun.disabled = false;
       btnRun.textContent = "Check";
-      engineStatus.textContent = `Took ${fmtMs(msg.result.elapsed_ms)}`;
+      engineStatus.textContent = msg.result.elapsed_ms > 0 ? `Took ${fmtMs(msg.result.elapsed_ms)}` : "";
       renderResult(msg.result);
     } else if (msg.type === "error") {
       engineStatus.textContent = "Failed to load";
       btnRun.textContent = "Unavailable";
-      renderResult({ status: "runtime_error", exit_code: 1, message: msg.message, elapsed_ms: 0 });
+      renderResult({ status: "runtime_error", exit_code: 1, message: msg.message, elapsed_ms: 0, load_failed: true });
     }
   };
 })();

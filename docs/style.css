@@ -50,14 +50,16 @@ a { color: inherit; }
   display: flex;
   flex-direction: column;
   gap: 12px;
-  min-height: 100vh;
+  height: 100vh;
+  min-height: 560px;
 }
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 16px;
+  gap: 6px 16px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--line);
 }
@@ -72,6 +74,7 @@ a { color: inherit; }
 .brand-name {
   font-size: 17px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .nav {
@@ -143,10 +146,10 @@ select, button {
 .workspace {
   display: grid;
   grid-template-columns: 1.05fr 0.95fr;
+  grid-template-rows: minmax(0, 1fr);
   gap: 12px;
-  flex: 1;
-  min-height: 500px;
-  max-height: calc(100vh - 150px);
+  flex: 1 1 0;
+  min-height: 0;
 }
 
 .pane {
@@ -189,10 +192,11 @@ textarea {
   tab-size: 2;
 }
 
-#tla-editor { flex: 1; min-height: 330px; }
-#cfg-editor { height: 110px; }
+#tla-editor { flex: 1; min-height: 120px; }
+#cfg-editor { height: 110px; flex-shrink: 0; }
 
 .verdict {
+  flex-shrink: 0;
   padding: 12px;
   border-bottom: 1px solid var(--line);
 }
@@ -200,6 +204,7 @@ textarea {
 .verdict-title {
   font-size: 16px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .verdict.ok .verdict-title { color: var(--ok); }
@@ -231,6 +236,7 @@ textarea {
 }
 
 .trace-header {
+  flex-shrink: 0;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -249,7 +255,7 @@ textarea {
   font-size: 12.5px;
   line-height: 1.55;
   overflow: auto;
-  min-height: 240px;
+  min-height: 0;
 }
 
 .trace-step {
@@ -306,8 +312,11 @@ textarea {
 @media (max-width: 960px) {
   .workspace {
     grid-template-columns: 1fr;
-    max-height: none;
+    grid-template-rows: none;
+    flex: none;
   }
+  .shell { height: auto; }
   #tla-editor { min-height: 260px; }
+  .trace-view { min-height: 160px; max-height: 70vh; }
   .verdict-metrics { grid-template-columns: repeat(2, 1fr); }
 }
