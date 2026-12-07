@@ -9,9 +9,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla");
+const localtime = @import("localtime.zig");
 const types = tiger_tla.types;
 
-pub const version = "0.6.0";
+pub const version = "0.7.0";
 
 /// Exit code for command-line usage errors (TLC and fasttlc use 1).
 pub const exit_usage: u8 = 1;
@@ -1244,13 +1245,17 @@ pub const RunEnv = struct {
     prog_name: []const u8,
     skip_teardown: bool = false,
     env_library_dirs: []const []const u8 = &.{},
+    /// Time zone for printed timestamps. TLC prints local time; tests keep UTC.
+    zone: *const localtime.Zone = &localtime.Zone.utc,
 };
 
-fn now_timestamp(io: std.Io, buf: *[19]u8) []const u8 {
-    const secs = std.Io.Timestamp.now(io, .real).toSeconds();
+fn now_timestamp(env: RunEnv, buf: *[19]u8) []const u8 {
+    const secs = std.Io.Timestamp.now(env.io, .real).toSeconds();
     assert(secs >= 0);
     assert(secs < 1 << 40);
-    return format_timestamp(buf, @intCast(secs));
+    const local = secs + env.zone.offset(secs);
+    assert(local >= 0);
+    return format_timestamp(buf, @intCast(local));
 }
 
 fn elapsed_since(io: std.Io, start: std.Io.Timestamp) u64 {
@@ -1339,7 +1344,7 @@ fn run_prove_cli(
     var ts_buf: [19]u8 = undefined;
     if (!opts.json) {
         try write_header(rep, opts.workers, env.cpu_count);
-        const started = now_timestamp(env.io, &ts_buf);
+        const started = now_timestamp(env, &ts_buf);
         try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
         try w.flush();
     }
@@ -1364,7 +1369,7 @@ fn run_prove_cli(
     const text = try res.format_text(gpa, opts.diff_trace);
     defer if (!env.skip_teardown) gpa.free(text);
     try w.writeAll(text);
-    const ts = now_timestamp(env.io, &ts_buf);
+    const ts = now_timestamp(env, &ts_buf);
     try rep.begin(2186, Reporter.cls_none);
     try rep.w.writeAll("Finished in ");
     try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
@@ -1653,7 +1658,7 @@ fn run_check(
     var ts_buf: [19]u8 = undefined;
     if (!opts.json) {
         try write_header(rep, opts.workers, env.cpu_count);
-        const started = now_timestamp(env.io, &ts_buf);
+        const started = now_timestamp(env, &ts_buf);
         try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
         try w.flush();
     }
@@ -1676,7 +1681,7 @@ fn run_check(
         try write_json(w, &result);
         return result.exit_code();
     }
-    const ts = now_timestamp(env.io, &ts_buf);
+    const ts = now_timestamp(env, &ts_buf);
     if (opts.por and !opts.terse) try write_por_notice(rep, &result);
     if (opts.auto_symmetry and !opts.terse) try write_auto_sym_notice(rep, &result);
     if (result.symbolic_active and !opts.terse) try write_symbolic_notice(rep, &result);
@@ -1763,6 +1768,21 @@ fn collect_env_libraries(
     return list.items;
 }
 
+fn load_zone(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    environ: std.process.Environ,
+) !localtime.Zone {
+    const tz: ?[]const u8 = environ.getAlloc(arena, "TZ") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => null,
+        else => return err,
+    };
+    const zone = localtime.load(io, arena, tz);
+    assert(!(zone.windows and zone.tzif != null));
+    assert(zone.windows == (builtin.os.tag == .windows));
+    return zone;
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var io_threaded: std.Io.Threaded = .init_single_threaded;
     const io = io_threaded.io();
@@ -1780,6 +1800,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.process.exit(0);
     }
     const env_libs = try collect_env_libraries(arena_state.allocator(), init.environ);
+    const zone = try load_zone(io, arena_state.allocator(), init.environ);
     const cpu_count: u32 = if (needs_cpu_count(collected.argv))
         @intCast(@max(try std.Thread.getCpuCount(), 1))
     else
@@ -1791,6 +1812,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .prog_name = collected.prog_name,
         .skip_teardown = true,
         .env_library_dirs = env_libs,
+        .zone = &zone,
     };
     const gpa = std.heap.smp_allocator;
     const code = try run_cli(gpa, env, collected.argv, pipeline_runner, &stdout.interface);
@@ -2049,6 +2071,10 @@ test "json: keys, escaping and loop_to" {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 9), parsed.value.object.get("distinct").?.integer);
+}
+
+test {
+    _ = localtime;
 }
 
 test "format helpers: commas, probability, timestamp, duration" {

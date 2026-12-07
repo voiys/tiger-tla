@@ -191,7 +191,12 @@ jobs:
           TAG_NAME: ${{ inputs.tag }}
         shell: bash
         run: |
-          cat > release_notes.md <<'EOF'
+          : > release_notes.md
+          if [ -f ".github/release-notes/$TAG_NAME.md" ]; then
+            cat ".github/release-notes/$TAG_NAME.md" >> release_notes.md
+            echo >> release_notes.md
+          fi
+          cat >> release_notes.md <<'EOF'
           Binaries for macOS, Linux, Windows and WebAssembly.
 
           ### Install

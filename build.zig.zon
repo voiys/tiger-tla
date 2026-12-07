@@ -1,6 +1,6 @@
 .{
     .name = .tiger_tla,
-    .version = "0.6.0",
+    .version = "0.7.0",
     .fingerprint = 0x22b3c8d7c7087877,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
