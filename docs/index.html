@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>tiger-tla — Fast TLA+ &amp; PlusCal Model Checker (Live WebAssembly Playground)</title>
-  <meta name="description" content="Try tiger-tla in your browser: the fastest drop-in TLA+ and PlusCal model checker (28x faster than Java TLC, #1 peak RAM at 392 MB). Runs 100% locally via zero-import WebAssembly with no JVM or backend." />
+  <meta name="description" content="Try tiger-tla in your browser: the fastest drop-in TLA+ and PlusCal model checker (28.0x faster than Java TLC, #1 peak RAM at 392 MB). Runs 100% locally via zero-import WebAssembly with no JVM or backend." />
   <meta name="keywords" content="TLA+, PlusCal, TLC, model checker, formal verification, distributed systems, concurrency, WebAssembly, Zig, TigerStyle" />
   <link rel="canonical" href="https://voiys.github.io/tiger-tla/" />
   <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
@@ -13,14 +13,14 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://voiys.github.io/tiger-tla/" />
   <meta property="og:title" content="tiger-tla — Fastest Drop-In TLA+ Model Checker (Live WASM Playground)" />
-  <meta property="og:description" content="Check TLA+ and PlusCal specs in milliseconds right in your browser. 28x faster than Java TLC, #1 lowest RAM (392 MB), single zero-dependency binary." />
+  <meta property="og:description" content="Check TLA+ and PlusCal specs in milliseconds right in your browser. 28.0x faster than Java TLC, #1 lowest RAM (392 MB), single zero-dependency binary." />
   <meta property="og:image" content="https://voiys.github.io/tiger-tla/og-image.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
 
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="tiger-tla — Fastest Drop-In TLA+ Model Checker" />
-  <meta name="twitter:description" content="Try TLA+ &amp; PlusCal model checking live in WebAssembly. 28x faster than Java TLC, zero JVM, zero precompilation." />
+  <meta name="twitter:description" content="Try TLA+ &amp; PlusCal model checking live in WebAssembly. 28.0x faster than Java TLC, zero JVM, instant start." />
   <meta name="twitter:image" content="https://voiys.github.io/tiger-tla/og-image.png" />
 
   <script type="application/ld+json">
@@ -63,8 +63,8 @@
 
     <section class="intro-strip">
       <div class="stat-group">
-        <div class="stat"><strong class="accent">28.0×</strong><span>vs Java TLC</span></div>
-        <div class="stat"><strong>392 MB</strong><span>#1 peak RAM</span></div>
+        <div class="stat"><strong id="stat-speedup" class="accent">28.0×</strong><span>vs Java TLC</span></div>
+        <div class="stat"><strong id="stat-ram">392 MB</strong><span>#1 peak RAM</span></div>
         <div class="stat"><strong>0 deps</strong><span>Native &amp; WASM</span></div>
       </div>
       <div class="install-pill" title="Copy CLI install command">
