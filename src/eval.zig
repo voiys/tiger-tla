@@ -711,6 +711,7 @@ pub const ModelEnv = struct {
         assert(master.frozen and !master.is_worker);
         self.def_cache = master.def_cache;
         self.scope_cache = master.scope_cache;
+        self.compiled = master.compiled;
         self.ctx.stats = master.ctx.stats;
         if (master.cells_frozen > self.cells_frozen) {
             self.cells.clearRetainingCapacity();

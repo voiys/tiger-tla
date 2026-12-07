@@ -42,9 +42,16 @@ pub const JitCtx = extern struct {
     global_leaf_vals: usize = 0,
     perm_entries: usize = 0,
     perm_ids: usize = 0,
+    curr_entries: usize = 0,
+    curr_ids: usize = 0,
+    curr_len: u32 = 0,
+    curr_pad: u32 = 0,
     nxt_packed: usize = 0,
     nxt_buf: usize = 0,
+    nxt_slots_ptr: usize = 0,
+    // Contiguous 72-byte zero-reset block (9 x u64) cleared in one SIMD memset per exec_run.
     nxt_packed_mask: u64 = 0,
+    call0_mask: u64 = 0,
     n_assigned: u32 = 0,
     cp: u32 = 0,
     lp: u32 = 0,
@@ -53,13 +60,19 @@ pub const JitCtx = extern struct {
     tp: u32 = 0,
     outcome_tag: u32 = out_none,
     outcome_val: u32 = 0,
+    local_base: u32 = 0,
+    primed_depth: u32 = 0,
+    except_is_leaf: u32 = 0,
+    except_touched: u32 = 0,
+    tier_b_used: u32 = 0,
+    st_inited: u32 = 0,
     steps_rem: i64 = @intCast(general_ir.max_vm_steps),
     nxt_copied: u32 = 1,
     stride: u32 = 0,
     n_vars: u32 = 0,
     action_id: u32 = 0,
     p2l_len: u32 = 0,
-    local_base: u32 = 0,
+    entry_pc: u32 = 0,
     p2l_ptr: usize = 0,
     out_rows_ptr: usize = 0,
     acts_ptr: usize = 0,
@@ -78,14 +91,7 @@ pub const JitCtx = extern struct {
     jit_ptr: usize = 0,
     code_base: usize = 0,
     pc_to_off_ptr: usize = 0,
-    call0_mask: u64 = 0,
-    primed_depth: u32 = 0,
-    except_is_leaf: u32 = 0,
     except_dst: usize = 0,
-    except_touched: u32 = 0,
-    tier_b_used: u32 = 0,
-    st_inited: u32 = 0,
-    entry_pc: u32 = 0,
 };
 
 pub const CodeBuf = struct {
@@ -123,6 +129,7 @@ noinline fn init_static_ctx(vm: *VmExec, ctx: *JitCtx) void {
 
 inline fn setup_packed_ctx(ctx: *JitCtx, rc: *const RunCtx, pctx: *general_ir.PackedExecCtx) void {
     ctx.cur_ptr = @intFromPtr(pctx.cur_slots.ptr);
+    ctx.nxt_slots_ptr = if (pctx.nxt_slots) |ns| @intFromPtr(ns.ptr) else 0;
     ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
     ctx.type_cache_ptr = if (pctx.type_cache) |tc| @intFromPtr(tc) else 0;
     if (rc.acts != null or rc.enabled_plain) {
@@ -165,35 +172,35 @@ pub inline fn exec_run(
     const perm_ar = rc.pool.shared_perm orelse &rc.pool.arenas[0];
     ctx.perm_entries = @intFromPtr(perm_ar.entries.items.ptr);
     ctx.perm_ids = @intFromPtr(perm_ar.ids.items.ptr);
+    if (rc.pool.shared_curr) |ca| {
+        ctx.curr_entries = @intFromPtr(ca.entries.items.ptr);
+        ctx.curr_ids = @intFromPtr(ca.ids.items.ptr);
+        ctx.curr_len = rc.pool.curr_entries;
+    } else {
+        ctx.curr_len = 0;
+    }
+    comptime {
+        assert(@offsetOf(JitCtx, "steps_rem") - @offsetOf(JitCtx, "nxt_packed_mask") == 72);
+    }
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
-    ctx.nxt_packed_mask = 0;
-    ctx.n_assigned = 0;
-    ctx.cp = 0;
-    ctx.lp = 0;
-    ctx.bp = 0;
-    ctx.ep = 0;
-    ctx.tp = 0;
-    ctx.outcome_tag = out_none;
-    ctx.local_base = 0;
-    ctx.call0_mask = 0;
-    ctx.primed_depth = 0;
-    ctx.except_is_leaf = 0;
-    ctx.except_touched = 0;
-    ctx.tier_b_used = 0;
-    ctx.st_inited = 0;
+    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
     ctx.entry_pc = entry;
     ctx.steps_rem = @intCast(general_ir.max_vm_steps);
     ctx.rc_orig_ptr = @intFromPtr(rc);
     ctx.rc_ptr = @intFromPtr(rc);
-    ctx.jit_ptr = @intFromPtr(jit);
-    ctx.code_base = @intFromPtr(jit.code_ptr.?);
-    ctx.pc_to_off_ptr = @intFromPtr(jit.pc_to_off.ptr);
+    const jit_addr = @intFromPtr(jit);
+    if (ctx.jit_ptr != jit_addr) {
+        ctx.jit_ptr = jit_addr;
+        ctx.code_base = @intFromPtr(jit.code_ptr.?);
+        ctx.pc_to_off_ptr = @intFromPtr(jit.pc_to_off.ptr);
+    }
     const orig_cur_slots: []const packed_row.LeafId = if (rc.packed_ctx) |pctx| blk: {
         setup_packed_ctx(ctx, rc, pctx);
         break :blk pctx.cur_slots;
     } else blk: {
         ctx.cur_ptr = @intFromPtr(rc.cur.ptr);
+        ctx.nxt_slots_ptr = if (rc.nxt) |nr| @intFromPtr(nr.ptr) else 0;
         ctx.nxt_copied = 1;
         ctx.stride = 0;
         ctx.out_rows_ptr = 0;
@@ -467,7 +474,7 @@ pub fn jit_op_binary_stdlib(ctx: *JitCtx, op_u32: u32) callconv(.c) u32 {
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
     assert(sp >= 2);
-    const st = vm.exec_binary_stdlib_jit(@enumFromInt(op_u32), rc.*, rc.pool, &sp) catch {
+    const st = vm.exec_binary_stdlib_jit(@enumFromInt(op_u32), rc, rc.pool, &sp) catch {
         ctx.outcome_tag = out_oom;
         return 1;
     };
@@ -530,12 +537,52 @@ pub fn jit_op_stack_misc(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     const inst: Inst = @bitCast(inst_bits);
     var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
     assert(sp <= general_ir.max_vm_stack);
-    const st = vm.exec_stack_misc_jit(rc.*, inst, &sp) catch {
+    const st = vm.exec_stack_misc_jit(rc, inst, &sp) catch {
         ctx.outcome_tag = out_oom;
         return 1;
     };
     ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
     refresh_perm(ctx, rc.pool);
+    return status_to_u32(ctx, st);
+}
+
+pub fn jit_try_call_memo(ctx: *JitCtx, def_id: u32) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    assert(sp <= general_ir.max_vm_stack and def_id < rc.model.rec_defs.len);
+    const hit = (vm.try_rec_memo_hit_jit(rc, @intCast(def_id), &sp) catch {
+        ctx.outcome_tag = out_oom;
+        return 2;
+    }) orelse return 1;
+    ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+    if (rc.model.rec_defs[def_id].arity == 0 and def_id < 64 and ctx.primed_depth == 0) {
+        vm.call0_vals[def_id] = hit;
+        ctx.call0_mask |= (@as(u64, 1) << @intCast(def_id));
+    }
+    refresh_perm(ctx, rc.pool);
+    return 0;
+}
+
+pub fn jit_op_eval_enabled(ctx: *JitCtx, inst_bits: u64, abs_pc: u32) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    const inst: Inst = @bitCast(inst_bits);
+    var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    assert(sp <= general_ir.max_vm_stack and abs_pc < rc.spans.len);
+    const st = vm.exec_eval_enabled_jit(rc, inst, abs_pc, &sp) catch {
+        ctx.outcome_tag = out_oom;
+        return 1;
+    };
+    ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+    refresh_perm(ctx, rc.pool);
+    if (rc.packed_ctx) |pctx| {
+        ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
+        if (pctx.interner != null) {
+            ctx.p2l_ptr = @intFromPtr(pctx.leaves.perm_to_leaf.items.ptr);
+            ctx.p2l_len = @intCast(pctx.leaves.perm_to_leaf.items.len);
+        }
+    }
     return status_to_u32(ctx, st);
 }
 
@@ -550,7 +597,7 @@ pub fn jit_op_load_var(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     st.sp = (ctx.sp_ptr - ctx.stack_base) >> 2;
     st.nxt_packed_mask = ctx.nxt_packed_mask;
     assert(st.sp <= general_ir.max_vm_stack);
-    const res = vm.exec_var_load_jit(rc.*, inst, st) catch {
+    const res = vm.exec_var_load_jit(rc, inst, st) catch {
         ctx.outcome_tag = out_oom;
         return 1;
     };
@@ -676,7 +723,8 @@ pub fn jit_op_except(ctx: *JitCtx, pc: u32) callconv(.c) usize {
     ctx.except_touched = 1;
     sync_to_vm(ctx, st);
     st.pc = pc + 1;
-    const maybe = vm.exec_except_jit(rc.*, rc.code[pc], pc, st) catch {
+    const inst = rc.code[pc];
+    const maybe = vm.exec_except_jit(rc, inst, pc, st) catch {
         ctx.outcome_tag = out_oom;
         return 0;
     };
@@ -684,7 +732,20 @@ pub fn jit_op_except(ctx: *JitCtx, pc: u32) callconv(.c) usize {
         sync_from_vm(ctx, vm, rc, st);
         return record_outcome(ctx, out);
     }
-    return finish_tier_b(ctx, vm, rc_orig, rc, st, jit);
+    const target = finish_tier_b(ctx, vm, rc_orig, rc, st, jit);
+    if (target != 0 and vm.except_packed and vm.except_leaf_depth == 0) {
+        if (rc.packed_ctx) |pctx| {
+            if ((inst.op == .except_var_step or inst.op == .except_var_slot) and
+                st.pc == pc + 1)
+            {
+                const nd = vm.except_nodes[inst.c];
+                if (nd == general_ir.invalid_u16 or pctx.schema.nodes[nd].kind == .leaf) {
+                    ctx.except_is_leaf = 1;
+                }
+            }
+        }
+    }
+    return target;
 }
 
 pub fn jit_op_action(ctx: *JitCtx, pc: u32) callconv(.c) usize {
@@ -700,7 +761,7 @@ pub fn jit_op_action(ctx: *JitCtx, pc: u32) callconv(.c) usize {
     st.pc = pc + 1;
     ctx.steps_rem -= 1;
     if (ctx.steps_rem <= 0) return record_outcome(ctx, .fallback);
-    const maybe = vm.exec_action_jit(rc.*, rc.code[pc], pc, st) catch {
+    const maybe = vm.exec_action_jit(rc, rc.code[pc], pc, st) catch {
         ctx.outcome_tag = out_oom;
         return 0;
     };
@@ -723,7 +784,7 @@ pub fn jit_op_loop(ctx: *JitCtx, pc: u32) callconv(.c) usize {
     st.pc = pc + 1;
     ctx.steps_rem -= 1;
     if (ctx.steps_rem <= 0) return record_outcome(ctx, .fallback);
-    const maybe = vm.exec_loop_jit(rc.*, rc.code[pc], pc, st) catch {
+    const maybe = vm.exec_loop_jit(rc, rc.code[pc], pc, st) catch {
         ctx.outcome_tag = out_oom;
         return 0;
     };

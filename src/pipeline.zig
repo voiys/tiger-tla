@@ -911,7 +911,7 @@ fn run_simulate(
 
 const SimLiveCtx = struct {
     run: Run,
-    low: *const Lowered,
+    low: *Lowered,
 
     fn check_trace(
         raw: *anyopaque,
@@ -2371,6 +2371,7 @@ const LiveCtx = struct {
             .leaves = &pg.leaves,
             .cur_slots = pg.read_row(src, &s_slots_buf),
             .nxt_slots = if (dst) |d| pg.read_row(d, &t_slots_buf) else null,
+            .live_jit = if (lc.packed_jit.buf.code_ptr != null) &lc.packed_jit else null,
         };
         const res = vm.eval_bool_packed(&lc.model, plan.entry, self.env, &pctx) catch
             return error.OutOfMemory;
@@ -3077,6 +3078,10 @@ const SafetyAtomCtx = struct {
                             .schema = &pg.schema,
                             .leaves = &pg.leaves,
                             .cur_slots = pg.read_row(state_id, &s_buf),
+                            .live_jit = if (lc.packed_jit.buf.code_ptr != null)
+                                &lc.packed_jit
+                            else
+                                null,
                         };
                         const res = vm.eval_bool_packed(
                             &lc.model,
@@ -3410,6 +3415,13 @@ fn check_temporal_graph(
 ) OomError!void {
     assert(r.status == .ok);
     assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
+    if (graph.state_count >= 512) {
+        try low.live_ir.ensure_jit(
+            run.gpa,
+            &run.env.pool,
+            if (packed_graph) |pg| &pg.schema else null,
+        );
+    }
     var atom_bits = try build_live_atom_bits(run, low, graph, rows, packed_graph);
     defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
     if (low.safety_mon != null and !use_online_safety_mon(run, low)) {
@@ -3601,6 +3613,10 @@ fn eval_live_atom_one(
                 .schema = &pg.schema,
                 .leaves = &pg.leaves,
                 .cur_slots = pg.read_row(s, &s_buf),
+                .live_jit = if (job.live_ir.packed_jit.buf.code_ptr != null)
+                    &job.live_ir.packed_jit
+                else
+                    null,
             };
             const res = vm.eval_bool_packed(&job.live_ir.model, plan.entry, w_env, &pctx) catch
                 return null;
@@ -3972,11 +3988,14 @@ fn check_rows_parallel(
 /// Checks the lowered formulas with the evaluator over the permanent state rows.
 fn check_rows(
     run: Run,
-    low: *const Lowered,
+    low: *Lowered,
     graph: *const types.CsrGraph,
     rows: []const ValueId,
     r: *types.CheckResult,
 ) OomError!void {
+    if (graph.state_count >= 512) {
+        try low.live_ir.ensure_jit(run.gpa, &run.env.pool, null);
+    }
     var atom_bits = try build_live_atom_bits(run, low, graph, rows, null);
     defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
     try check_rows_with_bits(run, low, graph, rows, null, atom_bits.slices, r);

@@ -733,6 +733,20 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 2);
     }
 
+    pub fn shl_cl32(self: *Asm, dst: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15);
+        try self.emit_rex(0, 0, 0, dst.hi(), false);
+        try self.emit2(0xD3, modrm(3, 4, dst.lo()));
+        assert(self.buf.items.len >= 2);
+    }
+
+    pub fn not_r32(self: *Asm, dst: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15);
+        try self.emit_rex(0, 0, 0, dst.hi(), false);
+        try self.emit2(0xF7, modrm(3, 2, dst.lo()));
+        assert(self.buf.items.len >= 2);
+    }
+
     pub fn bsf32(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
         assert(@intFromEnum(dst) <= 15 and @intFromEnum(src) <= 15);
         try self.emit_rex(0, dst.hi(), 0, src.hi(), false);
@@ -899,4 +913,9 @@ test "x64_asm encodes ALU, branches, and patch_rel32" {
     try testing.expectEqual(@as(u32, 12), target);
     try testing.expectEqualSlices(u8, &.{ 0x0F, 0x82, 0x06, 0x00, 0x00, 0x00 }, a.buf.items[0..6]);
     try testing.expectEqualSlices(u8, &.{ 0x81, 0xC0, 0x09, 0x04, 0x00, 0x00 }, a.buf.items[6..12]);
+
+    a.buf.clearRetainingCapacity();
+    try a.shl_cl32(.rdx);
+    try a.not_r32(.rdx);
+    try testing.expectEqualSlices(u8, &.{ 0xD3, 0xE2, 0xF7, 0xD2 }, a.buf.items);
 }

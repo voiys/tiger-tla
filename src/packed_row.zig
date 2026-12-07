@@ -2244,28 +2244,101 @@ pub inline fn slot_fp_delta(
         wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0
     else
         false;
-    if (!has_local) {
-        for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
-            if (old_lid == new_lid) continue;
-            changed |= (@as(u64, 1) << @intCast(sv[s]));
-            slot_mask_set(&dmask, s);
-            const of = gfps[old_lid];
-            const nf = gfps[new_lid];
-            lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
-            hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
-        }
-    } else {
-        for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
-            if (old_lid == new_lid) continue;
-            changed |= (@as(u64, 1) << @intCast(sv[s]));
-            slot_mask_set(&dmask, s);
-            const of = gfps[old_lid];
-            const nf = WorkerLeafBuf.fp_of(leaves, wbuf, new_lid);
-            lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
-            hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
+    var s_base: usize = 0;
+    while (s_base + 8 <= cur_slots.len) : (s_base += 8) {
+        const va: @Vector(8, u32) = cur_slots[s_base..][0..8].*;
+        const vb: @Vector(8, u32) = nxt_slots[s_base..][0..8].*;
+        var diff: u8 = @bitCast(va != vb);
+        while (diff != 0) {
+            const s = s_base + @ctz(diff);
+            diff &= diff - 1;
+            apply_slot_delta(
+                gfps,
+                leaves,
+                wbuf,
+                has_local,
+                sv[s],
+                s,
+                cur_slots[s],
+                nxt_slots[s],
+                &lo,
+                &hi,
+                &changed,
+                &dmask,
+            );
         }
     }
+    while (s_base < cur_slots.len) : (s_base += 1) {
+        if (cur_slots[s_base] == nxt_slots[s_base]) continue;
+        apply_slot_delta(
+            gfps,
+            leaves,
+            wbuf,
+            has_local,
+            sv[s_base],
+            s_base,
+            cur_slots[s_base],
+            nxt_slots[s_base],
+            &lo,
+            &hi,
+            &changed,
+            &dmask,
+        );
+    }
     return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed, .dirty_mask = dmask };
+}
+
+inline fn apply_slot_delta(
+    gfps: []const Fp128,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    has_local: bool,
+    vi: u8,
+    s: usize,
+    old_lid: LeafId,
+    new_lid: LeafId,
+    lo: *u64,
+    hi: *u64,
+    changed: *u64,
+    dmask: *SlotMask,
+) void {
+    assert(old_lid != new_lid and s < max_flat_slots);
+    changed.* |= (@as(u64, 1) << @intCast(vi));
+    slot_mask_set(dmask, s);
+    const of = gfps[old_lid];
+    const nf = if (has_local) WorkerLeafBuf.fp_of(leaves, wbuf, new_lid) else gfps[new_lid];
+    lo.* ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
+    hi.* ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
+}
+
+inline fn apply_slot_delta_raw(
+    schema: *const PackedSchema,
+    gfps: []const Fp128,
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+    has_local: bool,
+    vi: u8,
+    s: usize,
+    old_lid: LeafId,
+    new_lid: LeafId,
+    lo: *u64,
+    hi: *u64,
+    changed: *u64,
+    dmask: *SlotMask,
+) void {
+    assert(old_lid != new_lid and s < max_flat_slots);
+    changed.* |= (@as(u64, 1) << @intCast(vi));
+    slot_mask_set(dmask, s);
+    const raw = schema.slot_is_raw[s];
+    const of = if (raw) raw_word_fp(old_lid) else gfps[old_lid];
+    const nf = if (raw)
+        raw_word_fp(new_lid)
+    else if (has_local)
+        WorkerLeafBuf.fp_of(leaves, wbuf, new_lid)
+    else
+        gfps[new_lid];
+    lo.* ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
+    hi.* ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
 }
 
 noinline fn slot_fp_delta_raw(
@@ -2288,20 +2361,48 @@ noinline fn slot_fp_delta_raw(
         wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0
     else
         false;
-    for (cur_slots, nxt_slots, 0..) |old_lid, new_lid, s| {
-        if (old_lid == new_lid) continue;
-        changed |= (@as(u64, 1) << @intCast(sv[s]));
-        slot_mask_set(&dmask, s);
-        const raw = schema.slot_is_raw[s];
-        const of = if (raw) raw_word_fp(old_lid) else gfps[old_lid];
-        const nf = if (raw)
-            raw_word_fp(new_lid)
-        else if (has_local)
-            WorkerLeafBuf.fp_of(leaves, wbuf, new_lid)
-        else
-            gfps[new_lid];
-        lo ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
-        hi ^= slot_term_hi(s, of.hi) ^ slot_term_hi(s, nf.hi);
+    var s_base: usize = 0;
+    while (s_base + 8 <= cur_slots.len) : (s_base += 8) {
+        const va: @Vector(8, u32) = cur_slots[s_base..][0..8].*;
+        const vb: @Vector(8, u32) = nxt_slots[s_base..][0..8].*;
+        var diff: u8 = @bitCast(va != vb);
+        while (diff != 0) {
+            const s = s_base + @ctz(diff);
+            diff &= diff - 1;
+            apply_slot_delta_raw(
+                schema,
+                gfps,
+                leaves,
+                wbuf,
+                has_local,
+                sv[s],
+                s,
+                cur_slots[s],
+                nxt_slots[s],
+                &lo,
+                &hi,
+                &changed,
+                &dmask,
+            );
+        }
+    }
+    while (s_base < cur_slots.len) : (s_base += 1) {
+        if (cur_slots[s_base] == nxt_slots[s_base]) continue;
+        apply_slot_delta_raw(
+            schema,
+            gfps,
+            leaves,
+            wbuf,
+            has_local,
+            sv[s_base],
+            s_base,
+            cur_slots[s_base],
+            nxt_slots[s_base],
+            &lo,
+            &hi,
+            &changed,
+            &dmask,
+        );
     }
     return .{ .acc = .{ .lo = lo, .hi = hi }, .changed_mask = changed, .dirty_mask = dmask };
 }
@@ -2420,9 +2521,11 @@ pub const WorkerOpCache = struct {
     pub const op_append: u8 = 2;
     pub const op_cup: u8 = 3;
     pub const op_diff: u8 = 4;
+    pub const op_cup_elem: u8 = 5;
+    pub const op_diff_elem: u8 = 6;
 
     pub inline fn get(self: *const WorkerOpCache, op: u8, a: ValueId, b: ValueId) ?ValueId {
-        assert(op >= 1 and op <= 4);
+        assert(op >= 1 and op <= 6);
         assert(!ValuePool.is_scratch(a));
         const idx = hash_key(op, a, b);
         const e = self.entries[idx];
@@ -2431,7 +2534,7 @@ pub const WorkerOpCache = struct {
     }
 
     pub inline fn put(self: *WorkerOpCache, op: u8, a: ValueId, b: ValueId, res: ValueId) void {
-        assert(op >= 1 and op <= 4);
+        assert(op >= 1 and op <= 6);
         assert(!ValuePool.is_scratch(a) and !ValuePool.is_scratch(res));
         const idx = hash_key(op, a, b);
         self.entries[idx] = .{ .op = op, .a = a, .b = b, .res = res };
@@ -2444,7 +2547,7 @@ pub const WorkerOpCache = struct {
     }
 
     inline fn hash_key(op: u8, a: ValueId, b: ValueId) usize {
-        assert(op >= 1 and op <= 4);
+        assert(op >= 1 and op <= 6);
         assert(size == mask + 1);
         const x = (@as(u64, a) *% 0x9E37_79B9_7F4A_7C15) ^
             (@as(u64, b) *% 0x517C_C1B7_2722_0A95) ^

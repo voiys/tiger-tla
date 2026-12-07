@@ -4569,10 +4569,96 @@ const DirectSym = struct {
             self.packed_orb_slice(plan, lsym, new_o)
         else
             null;
-        for (0..m) |p| {
+        flat_xor_orb_delta_v4(m, blo, bhi, ofps, old_o.const_fp, nfps, new_o.const_fp, acc);
+    }
+
+    inline fn load_orb_v4(fps: ?[*]const value.Fp128, cfp: value.Fp128, p: usize) [2]FlatV4 {
+        if (fps) |fp| {
+            return .{
+                .{
+                    fp[p].lo ^ std.math.rotl(u64, fp[p].hi, 17),
+                    fp[p + 1].lo ^ std.math.rotl(u64, fp[p + 1].hi, 17),
+                    fp[p + 2].lo ^ std.math.rotl(u64, fp[p + 2].hi, 17),
+                    fp[p + 3].lo ^ std.math.rotl(u64, fp[p + 3].hi, 17),
+                },
+                .{
+                    fp[p].hi ^ std.math.rotl(u64, fp[p].lo, 29),
+                    fp[p + 1].hi ^ std.math.rotl(u64, fp[p + 1].lo, 29),
+                    fp[p + 2].hi ^ std.math.rotl(u64, fp[p + 2].lo, 29),
+                    fp[p + 3].hi ^ std.math.rotl(u64, fp[p + 3].lo, 29),
+                },
+            };
+        }
+        return .{
+            @splat(cfp.lo ^ std.math.rotl(u64, cfp.hi, 17)),
+            @splat(cfp.hi ^ std.math.rotl(u64, cfp.lo, 29)),
+        };
+    }
+
+    inline fn load_orb_slice_v4(fp: [*]const value.Fp128, p: usize) [2]FlatV4 {
+        comptime assert(@sizeOf(FlatV4) == 32);
+        assert(p + 4 <= max_small_group);
+        return .{
+            .{
+                fp[p].lo ^ std.math.rotl(u64, fp[p].hi, 17),
+                fp[p + 1].lo ^ std.math.rotl(u64, fp[p + 1].hi, 17),
+                fp[p + 2].lo ^ std.math.rotl(u64, fp[p + 2].hi, 17),
+                fp[p + 3].lo ^ std.math.rotl(u64, fp[p + 3].hi, 17),
+            },
+            .{
+                fp[p].hi ^ std.math.rotl(u64, fp[p].lo, 29),
+                fp[p + 1].hi ^ std.math.rotl(u64, fp[p + 1].lo, 29),
+                fp[p + 2].hi ^ std.math.rotl(u64, fp[p + 2].lo, 29),
+                fp[p + 3].hi ^ std.math.rotl(u64, fp[p + 3].lo, 29),
+            },
+        };
+    }
+
+    inline fn flat_xor_orb_delta_v4(
+        m: usize,
+        blo: [*]const u64,
+        bhi: [*]const u64,
+        ofps: ?[*]const value.Fp128,
+        ocfp: value.Fp128,
+        nfps: ?[*]const value.Fp128,
+        ncfp: value.Fp128,
+        acc: *FlatAcc,
+    ) void {
+        assert(m >= 2 and m <= max_small_group);
+        assert(ofps != null or nfps != null);
+        var p: usize = 0;
+        if (ofps != null and nfps != null) {
+            const ofp = ofps.?;
+            const nfp = nfps.?;
+            while (p + 4 <= m) : (p += 4) {
+                const ov = load_orb_slice_v4(ofp, p);
+                const nv = load_orb_slice_v4(nfp, p);
+                const b_lo: FlatV4 = blo[p..][0..4].*;
+                const b_hi: FlatV4 = bhi[p..][0..4].*;
+                const alo: FlatV4 = acc.lo[p..][0..4].*;
+                const ahi: FlatV4 = acc.hi[p..][0..4].*;
+                acc.lo[p..][0..4].* = alo ^ mix64_v4(b_lo ^ ov[0]) ^ mix64_v4(b_lo ^ nv[0]);
+                acc.hi[p..][0..4].* = ahi ^ mix64_b_v4(b_hi ^ ov[1]) ^ mix64_b_v4(b_hi ^ nv[1]);
+            }
+        } else {
+            const fp = ofps orelse nfps.?;
+            const cfp = if (ofps == null) ocfp else ncfp;
+            const clo: FlatV4 = @splat(cfp.lo ^ std.math.rotl(u64, cfp.hi, 17));
+            const chi: FlatV4 = @splat(cfp.hi ^ std.math.rotl(u64, cfp.lo, 29));
+            while (p + 4 <= m) : (p += 4) {
+                const fv = load_orb_slice_v4(fp, p);
+                const b_lo: FlatV4 = blo[p..][0..4].*;
+                const b_hi: FlatV4 = bhi[p..][0..4].*;
+                const alo: FlatV4 = acc.lo[p..][0..4].*;
+                const ahi: FlatV4 = acc.hi[p..][0..4].*;
+                acc.lo[p..][0..4].* = alo ^ mix64_v4(b_lo ^ fv[0]) ^ mix64_v4(b_lo ^ clo);
+                acc.hi[p..][0..4].* = ahi ^ mix64_b_v4(b_hi ^ fv[1]) ^ mix64_b_v4(b_hi ^ chi);
+            }
+        }
+        while (p < m) : (p += 1) {
             const b: value.Fp128 = .{ .lo = blo[p], .hi = bhi[p] };
-            const t0 = flat_term(b, if (ofps) |fp| fp[p] else old_o.const_fp);
-            const t1 = flat_term(b, if (nfps) |fp| fp[p] else new_o.const_fp);
+            const t0 = flat_term(b, if (ofps) |fp| fp[p] else ocfp);
+            const t1 = flat_term(b, if (nfps) |fp| fp[p] else ncfp);
             acc.lo[p] ^= t0.lo ^ t1.lo;
             acc.hi[p] ^= t0.hi ^ t1.hi;
         }
@@ -4754,18 +4840,43 @@ const DirectSym = struct {
         var dmask = packed_row.slot_mask_empty;
         const raw = &schema.slot_is_raw;
         const vidx = &schema.slot_var_idx;
-        for (s_slots, t_slots, 0..) |sl, tl, si| {
+        var s_base: usize = 0;
+        while (s_base + 8 <= s_slots.len) : (s_base += 8) {
+            const va: @Vector(8, u32) = s_slots[s_base..][0..8].*;
+            const vb: @Vector(8, u32) = t_slots[s_base..][0..8].*;
+            var diff: u8 = @bitCast(va != vb);
+            while (diff != 0) {
+                const si = s_base + @ctz(diff);
+                diff &= diff - 1;
+                if (changed_mask == 0) {
+                    @memcpy(acc.lo[0..m_pad], self.orbit_parent_flat.lo[0..m_pad]);
+                    @memcpy(acc.hi[0..m_pad], self.orbit_parent_flat.hi[0..m_pad]);
+                }
+                changed_mask |= @as(u64, 1) << @intCast(vidx[si]);
+                packed_row.slot_mask_set(&dmask, si);
+                const sl = s_slots[si];
+                const tl = t_slots[si];
+                if (raw[si]) {
+                    flat_xor_bitset_word(plan, si, sl ^ tl, acc);
+                } else {
+                    self.flat_xor_leaf_delta(plan, lsym, si, sl, tl, acc);
+                }
+            }
+        }
+        while (s_base < s_slots.len) : (s_base += 1) {
+            const sl = s_slots[s_base];
+            const tl = t_slots[s_base];
             if (sl == tl) continue;
             if (changed_mask == 0) {
                 @memcpy(acc.lo[0..m_pad], self.orbit_parent_flat.lo[0..m_pad]);
                 @memcpy(acc.hi[0..m_pad], self.orbit_parent_flat.hi[0..m_pad]);
             }
-            changed_mask |= @as(u64, 1) << @intCast(vidx[si]);
-            packed_row.slot_mask_set(&dmask, si);
-            if (raw[si]) {
-                flat_xor_bitset_word(plan, si, sl ^ tl, acc);
+            changed_mask |= @as(u64, 1) << @intCast(vidx[s_base]);
+            packed_row.slot_mask_set(&dmask, s_base);
+            if (raw[s_base]) {
+                flat_xor_bitset_word(plan, s_base, sl ^ tl, acc);
             } else {
-                self.flat_xor_leaf_delta(plan, lsym, si, sl, tl, acc);
+                self.flat_xor_leaf_delta(plan, lsym, s_base, sl, tl, acc);
             }
         }
         if (changed_mask == 0) return .{ .fp = self.orbit_parent_min_fp, .changed_mask = 0 };
@@ -11776,6 +11887,7 @@ const Checker = struct {
             const level_end = self.current_level_end(lvl);
             if (try self.prepare_disk_state()) |f| return f;
             const batch_end = self.current_batch_end(level_end);
+            try self.maybe_compile_jit(batch_end - self.head);
             if (self.can_parallel_level(batch_end - self.head)) {
                 const par_f = if (self.packed_active)
                     try self.run_parallel_level_packed(batch_end, level_end, lvl, deadlock)
@@ -11793,6 +11905,50 @@ const Checker = struct {
         }
         self.sync_stats(self.depth);
         return self.finish_ok();
+    }
+
+    fn active_jit_tried(self: *const Checker) bool {
+        assert(self.metadata_valid());
+        assert(self.n == self.env.var_count());
+        return if (self.packed_active)
+            self.packed_code.jit_tried
+        else
+            self.env.compiled.jit_tried;
+    }
+
+    fn fold_worker_interp_steps(self: *Checker, pool: *GeneralWorkerPool) void {
+        assert(self.metadata_valid());
+        assert(pool.workers.len <= max_general_workers);
+        if (self.active_jit_tried()) return;
+        for (pool.workers) |*w| {
+            self.vm.interp_steps += w.vm.interp_steps;
+            w.vm.interp_steps = 0;
+        }
+    }
+
+    fn maybe_compile_jit(self: *Checker, frontier_len: u32) BfsError!void {
+        assert(self.metadata_valid());
+        if (self.active_jit_tried()) return;
+        const jit_step_thresh: u64 = 300_000;
+        const jit_state_thresh: u32 = 4096;
+        const jit_frontier_thresh: u32 = 1024;
+        if (self.vm.interp_steps < jit_step_thresh and
+            self.count() < jit_state_thresh and
+            frontier_len < jit_frontier_thresh)
+        {
+            return;
+        }
+        assert(self.env.frozen);
+        if (self.packed_active) {
+            try self.packed_code.ensure_jit(
+                self.gpa,
+                &self.env.compiled,
+                &self.env.pool,
+                &self.packed_schema,
+            );
+        } else {
+            try self.env.compiled.ensure_jit(self.gpa, &self.env.pool);
+        }
     }
 
     fn step_serial_state(
@@ -13733,6 +13889,7 @@ const Checker = struct {
         pool.oom_flag.store(false, .monotonic);
         pool.dispatch(.expand);
         pool.packed_mode = false;
+        self.fold_worker_interp_steps(pool);
         if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
         if (pool.shape_mismatch_flag.load(.acquire) or pool.need_serial_flag.load(.acquire)) {
             if (pool.shape_mismatch_flag.load(.acquire) and !pool.need_serial_flag.load(.acquire)) {
@@ -14293,6 +14450,7 @@ const Checker = struct {
         pool.need_serial_flag.store(false, .monotonic);
         pool.oom_flag.store(false, .monotonic);
         pool.dispatch(.expand);
+        self.fold_worker_interp_steps(pool);
         if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
         if (pool.need_serial_flag.load(.acquire)) {
             if (use_atomic_fp) try self.fps.strip_uncommitted(self.gpa);
@@ -19117,6 +19275,61 @@ test "wave19: FlatSlotSym SIMD parent delta parity and parallel batch prefetch" 
     try testing.expectEqual(r_exact.distinct, r_1w.distinct);
     try testing.expectEqual(r_exact.distinct, r_4w.distinct);
     try testing.expectEqual(r_exact.distinct, r_rec4.distinct);
+}
+
+test "wave21 r3 unpacked parallel shared_curr jit" {
+    const tla =
+        \\---- MODULE W21R3Unpacked ----
+        \\EXTENDS Integers, Sequences, FiniteSets
+        \\VARIABLES nodes, active, dyn
+        \\Init ==
+        \\  /\ nodes = [i \in {1, 2, 3} |-> [term |-> 0, log |-> <<1>>]]
+        \\  /\ active = {}
+        \\  /\ dyn = [k |-> 0]
+        \\Next ==
+        \\  \E i \in {1, 2, 3} :
+        \\    \/ /\ Len(nodes[i].log) < 3
+        \\       /\ nodes' = [nodes EXCEPT ![i].term = nodes[i].term + 1,
+        \\                                 ![i].log = Append(nodes[i].log, Head(nodes[i].log) + 1)]
+        \\       /\ active' = active \cup {i}
+        \\       /\ dyn' = IF i = 1 THEN [k |-> nodes[i].term]
+        \\                        ELSE [a |-> i, b |-> Len(nodes[i].log)]
+        \\    \/ /\ i \in active
+        \\       /\ nodes' = nodes
+        \\       /\ active' = active \ {i}
+        \\       /\ dyn' = [k |-> Cardinality(active)]
+        \\Inv == \A i \in {1, 2, 3} :
+        \\  /\ nodes[i].term <= 4
+        \\  /\ Len(nodes[i].log) <= 3
+        \\  /\ Head(nodes[i].log) = 1
+        \\  /\ Cardinality(active) <= 3
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var m1: Model = undefined;
+    _ = try m1.init();
+    defer m1.deinit();
+    try parse_test_model(&m1, tla, cfg);
+    var r1 = try run_general_bfs(testing.allocator, &m1.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+        .exact_keys = true,
+    }, null);
+    defer r1.deinit(testing.allocator);
+
+    var m4: Model = undefined;
+    _ = try m4.init();
+    defer m4.deinit();
+    try parse_test_model(&m4, tla, cfg);
+    try m4.env.compiled.ensure_jit(testing.allocator, &m4.env.pool);
+    var r4 = try run_general_bfs(testing.allocator, &m4.env, .{
+        .check_deadlock = false,
+        .workers = 4,
+    }, null);
+    defer r4.deinit(testing.allocator);
+    try testing.expect(r1.distinct > 50);
+    try testing.expectEqual(r1.distinct, r4.distinct);
+    try testing.expectEqual(r1.generated, r4.generated);
 }
 
 test {

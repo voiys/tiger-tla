@@ -18,52 +18,53 @@ Every entry records median-of-3 interleaved timings, peak RSS (`/usr/bin/time -f
 | 9 (2026-12-06) | `58cb81e`* | `wave18-packed-sym-flat-typeok-liveness` | 70.5 ms | 60.4 ms | **8895.0 ms** (12/12) | 4.04× | #1/6 | 392.3 MB | 15005.3 ms | Wave 18: packed Orbit-Delta/FlatSlotSym + adjacent-parent delta, per-var depth demotion, primed 0-arg memo & fused primed-var indexing, PackedCode TypeOK & inv_memo coexistence & lazy cup const-fold/fast membership, Streett SCC pruning & 64-var WF liveness |
 | 10 (2026-12-06) | `6e290d4`* | `wave19-threaded-vm-simd-sym-domain-prefetch` | 84.4 ms | 118.0 ms | **11382.8 ms** (12/12) | 3.15× | #1/6 | 392.6 MB | 20924.7 ms | Wave 19: threaded VM switch, SIMD FlatSlotSym delta, fused in_domain + zero-alloc DOMAIN loops, FpSet128 isolation + prefetch dedup, fast 2-arg pair lookup + rec_set contains + primed thunk cost ordering |
 | 11 (2026-12-07) | `fcca4f1`* | `wave20-superstack-jit-zeromat-bfs` | 122.0 ms | 157.8 ms | **9536.6 ms** (12/12) | 3.77× | #1/6 | 392.9 MB | 20588.5 ms | Wave 20 Superstack: pure-Zig x86_64 native JIT (x64_asm/jit_rt/jit_x64) + Exp 2 zero-mat/ENABLED/canonical-ID value algebra + Exp 3 parallel 2-phase packed commit/zero-memset DirectSym/slot-granular incremental invariants |
+| 12 (2026-12-07) | `4a5f21f`* | `wave21-lazy-jit-liveness-tos-cache` | 42.0 ms | 52.4 ms | **4420.1 ms** (12/12) | 8.12× | #1/6 | 393.5 MB | 10880.2 ms | Wave 21: lazy JIT startup, liveness atom JIT, 2-reg TOS caching + P6/P7/P8 peepholes, shared_curr JIT resolution, WorkerOpCache singleton unwrap, branch-free FlatV4 DirectSym |
 
 ## Per-Model `tiger-tla` Suite 2 Progression (8w, ms)
 
-| Model | `v0.4.0-baseline` | `wave12-imm-exec` | `wave13-crush-tlanext` | `wave14-imm-ram-disk` | `wave14-final` | `wave15-packed-live-u32-bitset` | `wave16-general-engine` | `wave17-sym-hoist-live-packed` | `wave18-packed-sym-flat-typeok-liveness` | `wave19-threaded-vm-simd-sym-domain-prefetch` | `wave20-superstack-jit-zeromat-bfs` | Baseline → Latest |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `MCLamportMutex` | 435.1 | 326.2 | 245.5 | 238.4 | 255.0 | 313.0 | 402.4 | 281.6 | 408.6 | 600.9 | 400.4 | **1.09×** |
-| `Barriers` | 189.4 | 121.5 | 93.9 | 87.0 | 92.5 | 89.5 | 139.4 | 87.5 | 107.5 | 135.2 | 102.6 | **1.85×** |
-| `MCVoting` | 156.3 | 102.6 | 85.0 | 167.1 | 77.6 | 70.0 | 84.9 | 60.0 | 68.1 | 103.9 | 88.5 | **1.76×** |
-| `MCBinarySearch` | 121.5 | 87.6 | 57.0 | 68.9 | 70.1 | 61.5 | 74.5 | 54.3 | 80.1 | 128.4 | 124.2 | **0.98×** |
-| `MCDisruptor_MPMC` | 209.5 | 139.1 | 103.6 | 72.9 | 94.7 | 90.6 | 115.8 | 66.0 | 134.6 | 196.7 | 177.1 | **1.18×** |
-| `PaxosCommit` | 2995.5 | 2390.6 | 1820.0 | 1849.5 | 1920.4 | 1648.5 | 2358.8 | 1514.7 | 2355.6 | 2676.7 | 2115.6 | **1.42×** |
-| `EWD998Small` | 1697.3 | 1414.2 | 1071.7 | 989.9 | 996.6 | 1005.1 | 1059.4 | 720.8 | 1180.8 | 1493.0 | 1024.2 | **1.66×** |
-| `MCbtree` | 2965.0 | 917.4 | 404.6 | 507.4 | 542.1 | 523.0 | 362.3 | 284.3 | 344.2 | 429.7 | 334.0 | **8.88×** |
-| `FastPaxos` | 4899.5 | 460.9 | 492.0 | 417.0 | 425.8 | 398.7 | 548.5 | 228.3 | 314.0 | 386.7 | 356.7 | **13.74×** |
-| `SpanTree` | 75.5 | 45.8 | 39.2 | 47.3 | 48.9 | 44.3 | 29.8 | 20.8 | 32.9 | 34.9 | 32.6 | **2.31×** |
-| `cf1s_folklore` | 8316.4 | 4087.2 | 3219.3 | 3165.7 | 3329.4 | 2074.2 | 3016.9 | 1998.9 | 2760.0 | 3824.0 | 3471.7 | **2.40×** |
-| `TLCSailfish1` | 13848.6 | 5708.1 | 1821.6 | 1202.7 | 1505.1 | 969.7 | 1000.7 | 767.4 | 1108.7 | 1372.7 | 1308.9 | **10.58×** |
+| Model | `v0.4.0-baseline` | `wave12-imm-exec` | `wave13-crush-tlanext` | `wave14-imm-ram-disk` | `wave14-final` | `wave15-packed-live-u32-bitset` | `wave16-general-engine` | `wave17-sym-hoist-live-packed` | `wave18-packed-sym-flat-typeok-liveness` | `wave19-threaded-vm-simd-sym-domain-prefetch` | `wave20-superstack-jit-zeromat-bfs` | `wave21-lazy-jit-liveness-tos-cache` | Baseline → Latest |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MCLamportMutex` | 435.1 | 326.2 | 245.5 | 238.4 | 255.0 | 313.0 | 402.4 | 281.6 | 408.6 | 600.9 | 400.4 | 196.2 | **2.22×** |
+| `Barriers` | 189.4 | 121.5 | 93.9 | 87.0 | 92.5 | 89.5 | 139.4 | 87.5 | 107.5 | 135.2 | 102.6 | 52.0 | **3.64×** |
+| `MCVoting` | 156.3 | 102.6 | 85.0 | 167.1 | 77.6 | 70.0 | 84.9 | 60.0 | 68.1 | 103.9 | 88.5 | 43.4 | **3.60×** |
+| `MCBinarySearch` | 121.5 | 87.6 | 57.0 | 68.9 | 70.1 | 61.5 | 74.5 | 54.3 | 80.1 | 128.4 | 124.2 | 49.2 | **2.47×** |
+| `MCDisruptor_MPMC` | 209.5 | 139.1 | 103.6 | 72.9 | 94.7 | 90.6 | 115.8 | 66.0 | 134.6 | 196.7 | 177.1 | 54.0 | **3.88×** |
+| `PaxosCommit` | 2995.5 | 2390.6 | 1820.0 | 1849.5 | 1920.4 | 1648.5 | 2358.8 | 1514.7 | 2355.6 | 2676.7 | 2115.6 | 1052.5 | **2.85×** |
+| `EWD998Small` | 1697.3 | 1414.2 | 1071.7 | 989.9 | 996.6 | 1005.1 | 1059.4 | 720.8 | 1180.8 | 1493.0 | 1024.2 | 489.0 | **3.47×** |
+| `MCbtree` | 2965.0 | 917.4 | 404.6 | 507.4 | 542.1 | 523.0 | 362.3 | 284.3 | 344.2 | 429.7 | 334.0 | 162.7 | **18.23×** |
+| `FastPaxos` | 4899.5 | 460.9 | 492.0 | 417.0 | 425.8 | 398.7 | 548.5 | 228.3 | 314.0 | 386.7 | 356.7 | 175.3 | **27.95×** |
+| `SpanTree` | 75.5 | 45.8 | 39.2 | 47.3 | 48.9 | 44.3 | 29.8 | 20.8 | 32.9 | 34.9 | 32.6 | 17.1 | **4.43×** |
+| `cf1s_folklore` | 8316.4 | 4087.2 | 3219.3 | 3165.7 | 3329.4 | 2074.2 | 3016.9 | 1998.9 | 2760.0 | 3824.0 | 3471.7 | 1466.0 | **5.67×** |
+| `TLCSailfish1` | 13848.6 | 5708.1 | 1821.6 | 1202.7 | 1505.1 | 969.7 | 1000.7 | 767.4 | 1108.7 | 1372.7 | 1308.9 | 662.8 | **20.89×** |
 
-## Latest Same-Machine Boat Leaderboard (`wave20-superstack-jit-zeromat-bfs` · 2026-12-07T09:46:48Z)
+## Latest Same-Machine Boat Leaderboard (`wave21-lazy-jit-liveness-tos-cache` · 2026-12-07T14:10:28Z)
 
-- **Host:** `AMD EPYC` · `8 vCPU` · `15990 MiB RAM` · `Linux 6.8.0-117-generic x86_64`
-- **Raw artifact:** `bench/runs/2026-12-07_094648_wave20-superstack-jit-zeromat-bfs.json`
+- **Host:** `AMD EPYC` · `8 vCPU` · `15991 MiB RAM` · `Linux 6.8.0-117-generic x86_64`
+- **Raw artifact:** `bench/runs/2026-12-07_141028_wave21-lazy-jit-liveness-tos-cache.json`
 
 ### Suite 2: Real-World `tlaplus/Examples` (12 Models, 8 Workers)
 
 | Checker | Mode | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |
 |---|---|---:|---:|---:|---:|---|
-| **`tiger-tla`** | immediate | 12/12 | **9536.6** | 17.75× | 392.9 | all exact |
-| `tla-next` | immediate | 12/12 | 20588.5 | 10.38× | 987.6 | all exact |
-| `manyan` | immediate | 12/12 | 29520.0 | 6.95× | 637.0 | all exact |
-| `everystate` | immediate | 12/12 | 31731.8 | 4.68× | 1346.8 | all exact |
-| `fasttlc` | immediate | 12/12 | 35617.1 | 4.43× | 1876.3 | all exact |
-| `taehoon-tlc-rs` | immediate | 12/12 | 46186.7 | 4.78× | 1283.0 | all exact |
-| `diodor` | immediate | 7/12 | 12969.4* | 9.27× | 454.4 | Barriers:error, MCVoting:error, MCBinarySearch:error (+2) |
+| **`tiger-tla`** | immediate | 12/12 | **4420.1** | 38.15× | 393.5 | all exact |
+| `tla-next` | immediate | 12/12 | 10880.2 | 20.78× | 990.5 | all exact |
+| `manyan` | immediate | 12/12 | 15390.6 | 14.02× | 637.8 | all exact |
+| `everystate` | immediate | 12/12 | 16943.8 | 9.00× | 1356.9 | all exact |
+| `fasttlc` | immediate | 12/12 | 19542.5 | 7.97× | 1883.4 | all exact |
+| `taehoon-tlc-rs` | immediate | 12/12 | 24896.2 | 8.35× | 1282.9 | all exact |
+| `diodor` | immediate | 7/12 | 6618.2* | 17.42× | 451.1 | Barriers:error, MCVoting:error, MCBinarySearch:error (+2) |
 
 ### Suite 1: Fast Suite (5 Exhaustive Models, 8 Workers)
 
 | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |
 |---|---:|---:|---:|---|
-| **`tiger-tla`** | 5/5 | **122.0** | 16.6 | rc=12 (3.33 ms) |
-| `fasttlc` | 5/5 | 122.6 | 35.5 | rc=12 (8.76 ms) |
-| `tla-next` | 5/5 | 833.6 | 147.7 | FAIL(error) |
-| `diodor` | 5/5 | 1190.4 | 49.8 | rc=12 (8.79 ms) |
-| `everystate` | 5/5 | 1438.1 | 191.8 | rc=12 (8.03 ms) |
-| `manyan` | 5/5 | 1462.8 | 40.2 | rc=12 (4.59 ms) |
-| `taehoon-tlc-rs` | 5/5 | 9323.4 | 53.4 | rc=12 (5.04 ms) |
+| **`tiger-tla`** | 5/5 | **42.0** | 16.5 | rc=12 (2.17 ms) |
+| `fasttlc` | 5/5 | 52.1 | 35.6 | rc=12 (8.28 ms) |
+| `tla-next` | 5/5 | 431.2 | 147.1 | FAIL(error) |
+| `diodor` | 5/5 | 683.6 | 49.6 | rc=12 (4.65 ms) |
+| `everystate` | 5/5 | 840.1 | 219.3 | rc=12 (7.48 ms) |
+| `manyan` | 5/5 | 880.3 | 40.2 | rc=12 (2.98 ms) |
+| `taehoon-tlc-rs` | 5/5 | 5249.1 | 53.4 | rc=12 (2.29 ms) |
 
 ## Running the Next Autoresearch Measurement
 
