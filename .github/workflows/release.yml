@@ -24,7 +24,8 @@ jobs:
             asset: tiger-tla-aarch64-macos
             archive: tar.gz
             smoke: unix
-          - os: macos-latest
+          # Cross-compiled with no smoke test, so it doesn't need a scarce macOS runner.
+          - os: ubuntu-latest
             target: x86_64-macos
             asset: tiger-tla-x86_64-macos
             archive: tar.gz
