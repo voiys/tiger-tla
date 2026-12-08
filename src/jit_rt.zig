@@ -34,6 +34,9 @@ pub const out_action_done: u32 = 3;
 pub const out_fallback: u32 = 4;
 pub const out_eval_failed: u32 = 5;
 pub const out_oom: u32 = 6;
+pub const out_batch_step: u32 = 7;
+pub const out_batch_uncompiled: u32 = 8;
+pub const out_batch_all_done: u32 = 9;
 const err_hi: u64 = @as(u64, 1) << 32;
 
 pub const JitBitsetDesc = extern struct {
@@ -110,6 +113,19 @@ pub const JitCtx = extern struct {
     pc_to_off_ptr: usize = 0,
     bs_descs_ptr: usize = 0,
     except_dst: usize = 0,
+    // Appended x86_64 fast-path fields (strictly after `except_dst` for ARM64 ABI stability).
+    nxt_dirty: u32 = 0,
+    ev_dirty: u32 = 0,
+    stutter_ok: u32 = 0,
+    stutter_count: u32 = 0,
+    batch_active: u32 = 0,
+    batch_entries_len: u32 = 0,
+    batch_stutter_base: u32 = 0,
+    batch_pad: u32 = 0,
+    batch_mask: u64 = 0,
+    batch_entries_ptr: usize = 0,
+    batch_rows_base: usize = 0,
+    batch_acts_base: usize = 0,
 };
 
 pub const CodeBuf = struct {
@@ -118,6 +134,7 @@ pub const CodeBuf = struct {
     pc_to_off: []u32 = &.{},
     bs_descs: []JitBitsetDesc = &.{},
     code_src_ptr: usize = 0,
+    batch_tramp_off: u32 = invalid_pc,
 
     pub inline fn entry_addr(self: *const CodeBuf, pc: u32) ?usize {
         if (comptime !supported) return null;
@@ -130,6 +147,7 @@ pub const CodeBuf = struct {
 };
 
 const TrampolineFn = *const fn (ctx: *JitCtx, target_addr: usize) callconv(.c) void;
+const BatchTrampFn = *const fn (ctx: *JitCtx) callconv(.c) void;
 
 noinline fn init_static_ctx(vm: *VmExec, ctx: *JitCtx) void {
     const sbase = @intFromPtr(&vm.stack[0]);
@@ -225,6 +243,11 @@ pub inline fn exec_run(
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
     @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    ctx.nxt_dirty = 0;
+    ctx.ev_dirty = 0;
+    ctx.stutter_ok = 0;
+    ctx.stutter_count = 0;
+    ctx.batch_active = 0;
     ctx.entry_pc = entry;
     ctx.steps_rem = @intCast(general_ir.max_vm_steps);
     ctx.rc_orig_ptr = @intFromPtr(rc);
@@ -259,6 +282,272 @@ pub inline fn exec_run(
     }
     const rc_final: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     return decode_outcome(vm, rc_final, ctx);
+}
+
+pub inline fn exec_bool_packed(
+    vm: *VmExec,
+    rc: *const RunCtx,
+    entry: u32,
+    jit: *const CodeBuf,
+    target_addr: usize,
+) error{OutOfMemory}!RunOutcome {
+    assert(entry < rc.code.len and rc.packed_ctx != null);
+    assert(target_addr != 0 and rc.acts == null);
+    const ctx = &vm.jit_ctx;
+    if (ctx.vm_ptr == 0) init_static_ctx(vm, ctx);
+    vm.err_node = intern.invalid_id;
+    const pool = rc.pool;
+    const perm_ar = pool.shared_perm orelse &pool.arenas[0];
+    ctx.perm_entries = @intFromPtr(perm_ar.entries.items.ptr);
+    ctx.perm_ids = @intFromPtr(perm_ar.ids.items.ptr);
+    ctx.scratch_entries = @intFromPtr(pool.arenas[1].entries.items.ptr);
+    ctx.scratch_ids = @intFromPtr(pool.arenas[1].ids.items.ptr);
+    if (pool.shared_curr) |ca| {
+        ctx.curr_entries = @intFromPtr(ca.entries.items.ptr);
+        ctx.curr_ids = @intFromPtr(ca.ids.items.ptr);
+        ctx.curr_len = pool.curr_entries;
+    } else {
+        ctx.curr_len = 0;
+    }
+    const pctx = rc.packed_ctx.?;
+    ctx.cur_ptr = @intFromPtr(pctx.cur_slots.ptr);
+    ctx.nxt_slots_ptr = if (pctx.nxt_slots) |ns| @intFromPtr(ns.ptr) else 0;
+    ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
+    ctx.type_cache_ptr = if (pctx.type_cache) |tc| @intFromPtr(tc) else 0;
+    ctx.sp_ptr = ctx.stack_base;
+    ctx.locals_ptr = ctx.all_locals_ptr;
+    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    ctx.nxt_copied = 1;
+    ctx.stride = 0;
+    ctx.out_rows_ptr = 0;
+    ctx.acts_ptr = 0;
+    ctx.p2l_len = 0;
+    ctx.enabled_mode = 0;
+    ctx.batch_active = 0;
+    ctx.entry_pc = entry;
+    ctx.steps_rem = @intCast(general_ir.max_vm_steps);
+    const rc_addr = @intFromPtr(rc);
+    ctx.rc_orig_ptr = rc_addr;
+    ctx.rc_ptr = rc_addr;
+    const jit_addr = @intFromPtr(jit);
+    if (ctx.jit_ptr != jit_addr) {
+        ctx.jit_ptr = jit_addr;
+        ctx.code_base = @intFromPtr(jit.code_ptr.?);
+        ctx.pc_to_off_ptr = @intFromPtr(jit.pc_to_off.ptr);
+        ctx.bs_descs_ptr = if (jit.bs_descs.len > 0) @intFromPtr(jit.bs_descs.ptr) else 0;
+    }
+    const tramp: TrampolineFn = @ptrCast(jit.code_ptr.?);
+    tramp(ctx, target_addr);
+    if (ctx.tier_b_used != 0) {
+        vm.cleanup_run(rc.*, pctx.cur_slots, ctx.n_assigned);
+    }
+    const rc_final: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    return decode_outcome(vm, rc_final, ctx);
+}
+
+pub const PackedActionBatch = struct {
+    vm: *VmExec,
+    rc: RunCtx,
+    jit: *const CodeBuf,
+    tramp: TrampolineFn,
+    orig_cur_slots: []const packed_row.LeafId,
+    stutter_ok: u32,
+};
+
+pub inline fn prepare_packed_actions(
+    vm: *VmExec,
+    model: *const general_ir.CompiledModel,
+    pool: *ValuePool,
+    eval_ctx: *stdlib.Ctx,
+    def_cache: *const std.AutoHashMapUnmanaged(u64, ValueId),
+    pctx: *general_ir.PackedExecCtx,
+    n_vars: u32,
+    acts: *std.ArrayList(u32),
+    jit: *const CodeBuf,
+    stutter_ok: bool,
+) PackedActionBatch {
+    assert(pctx.schema.active and jit.code_ptr != null);
+    assert(n_vars <= general_ir.max_mask_vars);
+    const ctx = &vm.jit_ctx;
+    if (ctx.vm_ptr == 0) init_static_ctx(vm, ctx);
+    const use_code = pctx.code orelse model.code;
+    const use_spans = pctx.spans orelse model.spans;
+    const perm_ar = pool.shared_perm orelse &pool.arenas[0];
+    ctx.perm_entries = @intFromPtr(perm_ar.entries.items.ptr);
+    ctx.perm_ids = @intFromPtr(perm_ar.ids.items.ptr);
+    ctx.scratch_entries = @intFromPtr(pool.arenas[1].entries.items.ptr);
+    ctx.scratch_ids = @intFromPtr(pool.arenas[1].ids.items.ptr);
+    if (pool.shared_curr) |ca| {
+        ctx.curr_entries = @intFromPtr(ca.entries.items.ptr);
+        ctx.curr_ids = @intFromPtr(ca.ids.items.ptr);
+        ctx.curr_len = pool.curr_entries;
+    } else {
+        ctx.curr_len = 0;
+    }
+    const jit_addr = @intFromPtr(jit);
+    if (ctx.jit_ptr != jit_addr) {
+        ctx.jit_ptr = jit_addr;
+        ctx.code_base = @intFromPtr(jit.code_ptr.?);
+        ctx.pc_to_off_ptr = @intFromPtr(jit.pc_to_off.ptr);
+        ctx.bs_descs_ptr = if (jit.bs_descs.len > 0) @intFromPtr(jit.bs_descs.ptr) else 0;
+    }
+    const batch: PackedActionBatch = .{
+        .vm = vm,
+        .rc = .{
+            .model = model,
+            .code = use_code,
+            .spans = use_spans,
+            .pool = pool,
+            .ctx = eval_ctx,
+            .def_cache = def_cache,
+            .cur = &.{},
+            .n_vars = n_vars,
+            .acts = acts,
+            .action_id = 0,
+            .packed_ctx = pctx,
+        },
+        .jit = jit,
+        .tramp = @ptrCast(jit.code_ptr.?),
+        .orig_cur_slots = pctx.cur_slots,
+        .stutter_ok = @intFromBool(stutter_ok),
+    };
+    setup_packed_ctx(ctx, &batch.rc, pctx);
+    ctx.stutter_ok = batch.stutter_ok;
+    return batch;
+}
+
+pub inline fn exec_prepared_action(
+    batch: *PackedActionBatch,
+    entry: u32,
+    target_addr: usize,
+    action_id: u32,
+) error{OutOfMemory}!RunOutcome {
+    const vm = batch.vm;
+    const ctx = &vm.jit_ctx;
+    assert(entry < batch.rc.code.len and target_addr != 0);
+    assert(ctx.vm_ptr == @intFromPtr(vm));
+    vm.err_node = intern.invalid_id;
+    batch.rc.action_id = action_id;
+    const pool = batch.rc.pool;
+    if (pool.shared_perm == null) {
+        ctx.perm_entries = @intFromPtr(pool.arenas[0].entries.items.ptr);
+        ctx.perm_ids = @intFromPtr(pool.arenas[0].ids.items.ptr);
+        const pctx = batch.rc.packed_ctx.?;
+        ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
+        ctx.p2l_ptr = @intFromPtr(pctx.leaves.perm_to_leaf.items.ptr);
+        ctx.p2l_len = @intCast(pctx.leaves.perm_to_leaf.items.len);
+    }
+    ctx.scratch_entries = @intFromPtr(pool.arenas[1].entries.items.ptr);
+    ctx.scratch_ids = @intFromPtr(pool.arenas[1].ids.items.ptr);
+    ctx.sp_ptr = ctx.stack_base;
+    ctx.locals_ptr = ctx.all_locals_ptr;
+    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    ctx.nxt_copied = 0;
+    ctx.nxt_dirty = 0;
+    ctx.ev_dirty = 0;
+    ctx.stutter_count = 0;
+    ctx.batch_active = 0;
+    ctx.action_id = action_id;
+    ctx.entry_pc = entry;
+    ctx.steps_rem = @intCast(general_ir.max_vm_steps);
+    const rc_addr = @intFromPtr(&batch.rc);
+    ctx.rc_orig_ptr = rc_addr;
+    ctx.rc_ptr = rc_addr;
+    batch.tramp(ctx, target_addr);
+    if (ctx.tier_b_used != 0 or ctx.except_touched != 0) {
+        vm.cleanup_run(batch.rc, batch.orig_cur_slots, ctx.n_assigned);
+    }
+    const rc_final: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    return decode_outcome(vm, rc_final, ctx);
+}
+
+pub const BatchStepResult = union(enum) {
+    done,
+    fallback_ai: u32,
+    uncompiled_ai: u32,
+    eval_failed,
+};
+
+inline fn reset_batch_action_ctx(batch: *PackedActionBatch, ctx: *JitCtx) void {
+    const pool = batch.rc.pool;
+    assert(ctx.vm_ptr == @intFromPtr(batch.vm));
+    assert(ctx.batch_active != 0);
+    if (pool.shared_perm == null) {
+        ctx.perm_entries = @intFromPtr(pool.arenas[0].entries.items.ptr);
+        ctx.perm_ids = @intFromPtr(pool.arenas[0].ids.items.ptr);
+        const pctx = batch.rc.packed_ctx.?;
+        ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
+        ctx.p2l_ptr = @intFromPtr(pctx.leaves.perm_to_leaf.items.ptr);
+        ctx.p2l_len = @intCast(pctx.leaves.perm_to_leaf.items.len);
+    }
+    ctx.scratch_entries = @intFromPtr(pool.arenas[1].entries.items.ptr);
+    ctx.scratch_ids = @intFromPtr(pool.arenas[1].ids.items.ptr);
+    ctx.sp_ptr = ctx.stack_base;
+    ctx.locals_ptr = ctx.all_locals_ptr;
+    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    ctx.nxt_copied = 0;
+    ctx.nxt_dirty = 0;
+    ctx.ev_dirty = 0;
+    const rc_addr = @intFromPtr(&batch.rc);
+    ctx.rc_orig_ptr = rc_addr;
+    ctx.rc_ptr = rc_addr;
+}
+
+pub fn exec_prepared_batch_step(
+    batch: *PackedActionBatch,
+    entries: []const u32,
+    mask: *u64,
+    stutter_out: *u32,
+) error{OutOfMemory}!BatchStepResult {
+    const vm = batch.vm;
+    const ctx = &vm.jit_ctx;
+    assert(batch.jit.batch_tramp_off != invalid_pc and batch.jit.code_ptr != null);
+    assert(ctx.vm_ptr == @intFromPtr(vm));
+    const btramp: BatchTrampFn = @ptrFromInt(
+        @intFromPtr(batch.jit.code_ptr.?) + batch.jit.batch_tramp_off,
+    );
+    vm.err_node = intern.invalid_id;
+    ctx.batch_active = 1;
+    ctx.batch_entries_ptr = @intFromPtr(entries.ptr);
+    ctx.batch_entries_len = @intCast(entries.len);
+    ctx.batch_mask = mask.*;
+    ctx.stutter_count = 0;
+    while (ctx.batch_mask != 0) {
+        reset_batch_action_ctx(batch, ctx);
+        btramp(ctx);
+        const tag = ctx.outcome_tag;
+        if (tag == out_batch_all_done) break;
+        if (tag == out_batch_step or tag == out_action_done) {
+            vm.cleanup_run(batch.rc, batch.orig_cur_slots, ctx.n_assigned);
+            continue;
+        }
+        mask.* = ctx.batch_mask;
+        ctx.batch_active = 0;
+        if (tag == out_batch_uncompiled) {
+            stutter_out.* += ctx.stutter_count;
+            return .{ .uncompiled_ai = ctx.action_id };
+        }
+        const pctx = batch.rc.packed_ctx.?;
+        value.truncate_list(pctx.out_packed_rows.?, ctx.batch_rows_base);
+        value.truncate_list(batch.rc.acts.?, ctx.batch_acts_base);
+        stutter_out.* += ctx.batch_stutter_base;
+        if (ctx.tier_b_used != 0 or ctx.except_touched != 0) {
+            vm.cleanup_run(batch.rc, batch.orig_cur_slots, ctx.n_assigned);
+        }
+        if (tag == out_oom) return error.OutOfMemory;
+        if (tag == out_eval_failed) {
+            const rc_final: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+            if (vm.err_node == intern.invalid_id and ctx.outcome_val < rc_final.spans.len) {
+                vm.err_node = rc_final.spans[ctx.outcome_val];
+            }
+            return .eval_failed;
+        }
+        return .{ .fallback_ai = ctx.action_id };
+    }
+    mask.* = 0;
+    ctx.batch_active = 0;
+    stutter_out.* += ctx.stutter_count;
+    return .done;
 }
 
 inline fn decode_outcome(
@@ -476,11 +765,39 @@ pub fn jit_op_membership(ctx: *JitCtx, want_in_u32: u32, x: u32, s: u32) callcon
     assert(x != none and s != none);
     const pool = rc.pool;
     const want_in = want_in_u32 != 0;
-    if (VmExec.try_inline_contains(pool, s, x)) |yes| return @intFromBool(yes == want_in);
-    if (pool.tag(s) == .lazy_fcn) {
-        ctx.outcome_tag = out_fallback;
-        return err_hi;
+    const es = pool.get(s);
+    switch (es.tag) {
+        .set_enum => if (es.b == 0 and es.deep) {
+            if (pool.get(x).deep) {
+                const has = pool.bsearch_set_enum_deep(s, es.n, x) catch |err|
+                    return fail_u64(ctx, err);
+                return @intFromBool(has == want_in);
+            }
+        },
+        .interval => {
+            const ev = pool.get(x);
+            if (ev.tag == .int_v) {
+                const yes = ev.i >= es.i and ev.i <= pool.interval_hi(s);
+                return @intFromBool(yes == want_in);
+            }
+        },
+        .inf_nat => {
+            const ev = pool.get(x);
+            if (ev.tag == .int_v) return @intFromBool((ev.i >= 0) == want_in);
+        },
+        .inf_int, .inf_real => {
+            if (pool.get(x).tag == .int_v) return @intFromBool(want_in);
+        },
+        .inf_string => {
+            if (pool.get(x).tag == .str_v) return @intFromBool(want_in);
+        },
+        .lazy_fcn => {
+            ctx.outcome_tag = out_fallback;
+            return err_hi;
+        },
+        else => {},
     }
+    if (VmExec.try_inline_contains(pool, s, x)) |yes| return @intFromBool(yes == want_in);
     const fast = pool.try_fast_contains(s, x) catch |err| return fail_u64(ctx, err);
     if (fast) |yes| {
         refresh_perm(ctx, pool);
@@ -774,6 +1091,16 @@ pub fn jit_op_load_var(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
 fn sync_to_vm(ctx: *JitCtx, st: *VmState) void {
     assert(ctx.sp_ptr >= ctx.stack_base and ctx.sp_ptr <= ctx.stack_end);
     ctx.tier_b_used = 1;
+    if (ctx.nxt_copied != 0) ctx.nxt_dirty = 1;
+    ctx.ev_dirty = 1;
+    if (ctx.batch_active != 0) {
+        const rc_mut: *RunCtx = @ptrFromInt(ctx.rc_ptr);
+        rc_mut.action_id = ctx.action_id;
+        if (ctx.rc_orig_ptr != ctx.rc_ptr) {
+            const orig_mut: *RunCtx = @ptrFromInt(ctx.rc_orig_ptr);
+            orig_mut.action_id = ctx.action_id;
+        }
+    }
     st.sp = (ctx.sp_ptr - ctx.stack_base) >> 2;
     st.nxt_packed_mask = ctx.nxt_packed_mask;
     st.n_assigned = ctx.n_assigned;
@@ -990,6 +1317,20 @@ pub fn jit_backtrack(ctx: *JitCtx, pc: u32) callconv(.c) usize {
     const jit: *const CodeBuf = @ptrFromInt(ctx.jit_ptr);
     assert(pc < rc.spans.len);
     ensure_nxt_copied(ctx);
+    if (vm.except_packed and vm.except_direct) {
+        if (rc.packed_ctx) |pctx| {
+            if (ctx.ev_dirty != 0) {
+                const vi = vm.except_var;
+                const st_idx = pctx.schema.var_slot_start[vi];
+                const cnt = pctx.schema.var_slot_count[vi];
+                @memcpy(vm.nxt_packed[st_idx..][0..cnt], pctx.cur_slots[st_idx..][0..cnt]);
+            }
+        }
+        vm.except_packed = false;
+        vm.except_direct = false;
+        ctx.except_touched = 0;
+        ctx.ev_dirty = 0;
+    }
     sync_to_vm(ctx, st);
     ctx.steps_rem -= 1;
     if (ctx.steps_rem <= 0) return record_outcome(ctx, .fallback);
@@ -1002,4 +1343,51 @@ pub fn jit_backtrack(ctx: *JitCtx, pc: u32) callconv(.c) usize {
         return record_outcome(ctx, out);
     }
     return finish_tier_b(ctx, vm, rc_orig, rc, st, jit);
+}
+
+/// Zero-sync Tier A helper for `.pair_quant_init` and `.pair_iter_push`.
+/// Returns 0 = started, 1 = empty, 2 = error/fallback (`ctx.outcome_tag` populated).
+pub fn jit_op_pair_loop(
+    ctx: *JitCtx,
+    edges: u32,
+    key: u32,
+    slot_flags: u32,
+) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    const pool = rc.pool;
+    assert(edges != none and key != none);
+    assert(ctx.lp <= general_ir.max_vm_loops);
+    var lp: usize = ctx.lp;
+    const slot_a: u16 = @intCast(slot_flags & 0xFFFF);
+    const is_forall = (slot_flags >> 16) != 0;
+    const slot: u16 = @intCast(ctx.local_base + slot_a);
+    const res = vm.start_pair_loop_pub(pool, edges, key, slot, is_forall, &lp) catch {
+        ctx.outcome_tag = out_oom;
+        return 2;
+    };
+    ctx.lp = @intCast(lp);
+    refresh_perm(ctx, pool);
+    return switch (res) {
+        .started => 0,
+        .empty => 1,
+        .fallback => blk: {
+            ctx.outcome_tag = out_fallback;
+            break :blk 2;
+        },
+        .eval_failed => blk: {
+            ctx.outcome_tag = out_eval_failed;
+            break :blk 2;
+        },
+    };
+}
+
+/// Fast Tier A helper for `.mk_tuple` of arity 2 (`<<a, b>>`).
+pub fn jit_op_mk_tuple2(ctx: *JitCtx, a: u32, b: u32) callconv(.c) u64 {
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    assert(a != none);
+    assert(b != none);
+    const id = rc.pool.mk_tuple2_scratch(a, b) catch |err| return fail_u64(ctx, err);
+    refresh_perm(ctx, rc.pool);
+    return id;
 }

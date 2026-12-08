@@ -181,6 +181,15 @@ pub const Arena = struct {
         return self.reserve_one_slow(gpa, kids_len);
     }
 
+    fn grow_arena_cap(cur: usize, need: usize) usize {
+        assert(need > 0);
+        assert(cur < need);
+        if (cur == 0) return @max(need, 64);
+        const mult: usize = if (cur < 256) 2 else 4;
+        const grown = cur *| mult;
+        return if (grown < need) need else grown;
+    }
+
     noinline fn reserve_one_slow(
         self: *Arena,
         gpa: std.mem.Allocator,
@@ -188,10 +197,30 @@ pub const Arena = struct {
     ) error{OutOfMemory}!void {
         assert(self.entries.items.len == self.fps.items.len);
         assert(self.entries.items.len == self.enums.items.len);
-        try self.ids.ensureUnusedCapacity(gpa, kids_len);
-        try self.entries.ensureUnusedCapacity(gpa, 1);
-        try self.fps.ensureUnusedCapacity(gpa, 1);
-        try self.enums.ensureUnusedCapacity(gpa, 1);
+        const need_n = self.entries.items.len + 1;
+        const need_k = self.ids.items.len + kids_len;
+        if (need_k > self.ids.capacity) {
+            try self.ids.ensureTotalCapacityPrecise(
+                gpa,
+                grow_arena_cap(self.ids.capacity, need_k),
+            );
+        }
+        if (need_n > self.entries.capacity) {
+            const cap = grow_arena_cap(self.entries.capacity, need_n);
+            try self.entries.ensureTotalCapacityPrecise(gpa, cap);
+            if (self.fps.capacity < cap) try self.fps.ensureTotalCapacityPrecise(gpa, cap);
+            if (self.enums.capacity < cap) try self.enums.ensureTotalCapacityPrecise(gpa, cap);
+            return;
+        }
+        if (need_n > self.fps.capacity) {
+            try self.fps.ensureTotalCapacityPrecise(gpa, grow_arena_cap(self.fps.capacity, need_n));
+        }
+        if (need_n > self.enums.capacity) {
+            try self.enums.ensureTotalCapacityPrecise(
+                gpa,
+                grow_arena_cap(self.enums.capacity, need_n),
+            );
+        }
     }
 };
 
@@ -1776,6 +1805,34 @@ pub const ValuePool = struct {
         return self.mk_tuple_flags(where, items, 0);
     }
 
+    /// Fast direct scratch allocation for a 2-tuple `<<a, b>>`.
+    pub fn mk_tuple2_scratch(self: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+        assert(a != none);
+        assert(b != none);
+        const ar = &self.arenas[1];
+        assert(ar.entries.items.len == ar.fps.items.len);
+        const total = self.curr_entries + ar.entries.items.len;
+        if (total >= arena_entries_max) {
+            return self.fail("The value arena is full ({d} values).", .{total});
+        }
+        try ar.reserve_one(self.gpa, 2);
+        const off: u32 = @intCast(ar.ids.items.len);
+        ar.ids.appendAssumeCapacity(a);
+        ar.ids.appendAssumeCapacity(b);
+        const deep = self.get(a).deep and self.get(b).deep;
+        const s: u32 = @intCast(total);
+        ar.entries.appendAssumeCapacity(.{
+            .tag = .tuple,
+            .n = 2,
+            .a = off,
+            .deep = deep,
+            .prep = true,
+        });
+        ar.fps.appendAssumeCapacity(.zero);
+        ar.enums.appendAssumeCapacity(none);
+        return s | scratch_bit;
+    }
+
     pub fn mk_tuple_flags(
         self: *ValuePool,
         where: Where,
@@ -2189,19 +2246,9 @@ pub const ValuePool = struct {
     ) Error!struct { pos: u32, found: bool } {
         assert(self.is_sorted_set(s));
         assert(self.task_done(.deep, v));
-        var lo: u32 = 0;
-        var hi: u32 = self.get(s).n;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const elem = self.kid(s, mid);
-            if (elem == v) return .{ .pos = mid, .found = true };
-            switch (try self.core_cmp(elem, v)) {
-                .eq => return .{ .pos = mid, .found = true },
-                .lt => lo = mid + 1,
-                .gt => hi = mid,
-            }
-        }
-        return .{ .pos = lo, .found = false };
+        const kids = self.set_kids_slice(s);
+        const r = try self.bsearch_slice_pos(kids, (s & scratch_bit) == 0, v);
+        return .{ .pos = r.pos, .found = r.found };
     }
 
     /// Compares two already-deep values without re-running `ensure(.deep)`.
@@ -3139,6 +3186,209 @@ pub const ValuePool = struct {
         };
     }
 
+    const PairScalarKey = struct {
+        k0: ValueId,
+        k1: ValueId,
+        e0: Entry,
+        e1: Entry,
+    };
+
+    inline fn is_scalar_tag(t: Tag) bool {
+        return t == .int_v or t == .bool_v or t == .str_v or t == .model_v;
+    }
+
+    inline fn cmp_scalar_entries(ea: Entry, eb: Entry) ?std.math.Order {
+        assert(ea.tag != .undef);
+        assert(eb.tag != .undef);
+        if (ea.tag != eb.tag) {
+            if (ea.tag == .model_v and ea.b == 0) return .lt;
+            if (eb.tag == .model_v and eb.b == 0) return .gt;
+            return null;
+        }
+        return switch (ea.tag) {
+            .int_v, .bool_v => std.math.order(ea.i, eb.i),
+            .str_v => std.math.order(ea.a, eb.a),
+            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
+            else => null,
+        };
+    }
+
+    inline fn make_pair_scalar_key(
+        self: *const ValuePool,
+        ek: Entry,
+        kk: []const u32,
+    ) ?PairScalarKey {
+        assert(ek.tag != .undef);
+        assert(self.empty_set != none);
+        if (ek.tag != .tuple or ek.n != 2 or kk.len != 2) return null;
+        const e0 = self.get(kk[0]);
+        const e1 = self.get(kk[1]);
+        if (!is_scalar_tag(e0.tag) or !is_scalar_tag(e1.tag)) return null;
+        return .{ .k0 = kk[0], .k1 = kk[1], .e0 = e0, .e1 = e1 };
+    }
+
+    inline fn cmp_perm_tuple2_key(
+        pe: []const Entry,
+        pi: []const u32,
+        a: ValueId,
+        key: ValueId,
+        pk: PairScalarKey,
+    ) ?std.math.Order {
+        assert((a & scratch_bit) == 0);
+        assert(pk.k0 != none and pk.k1 != none);
+        if (a == key) return .eq;
+        const ea = pe[a];
+        if (ea.tag != .tuple) return null;
+        if (ea.n != 2) return std.math.order(ea.n, @as(u32, 2));
+        const a0 = pi[ea.a];
+        if (a0 != pk.k0) {
+            const o0 = if (is_small_int(a0) and is_small_int(pk.k0))
+                std.math.order(a0, pk.k0)
+            else
+                cmp_scalar_entries(pe[a0], pk.e0) orelse return null;
+            if (o0 != .eq) return o0;
+        }
+        const a1 = pi[ea.a + 1];
+        if (a1 == pk.k1) return .eq;
+        if (is_small_int(a1) and is_small_int(pk.k1)) return std.math.order(a1, pk.k1);
+        return cmp_scalar_entries(pe[a1], pk.e1);
+    }
+
+    inline fn scan_kids_eq_simd(kids: []const u32, v: ValueId) ?u32 {
+        assert(v != none);
+        assert(kids.len <= 32);
+        const needle: @Vector(4, u32) = @splat(v);
+        var idx: u32 = 0;
+        const n: u32 = @intCast(kids.len);
+        while (idx + 4 <= n) : (idx += 4) {
+            const chunk: @Vector(4, u32) = kids[idx..][0..4].*;
+            const mask: u4 = @bitCast(chunk == needle);
+            if (mask != 0) return idx + @ctz(mask);
+        }
+        while (idx < n) : (idx += 1) {
+            if (kids[idx] == v) return idx;
+        }
+        return null;
+    }
+
+    const BsearchPos = struct { pos: u32, found: bool };
+
+    fn bsearch_perm_tuple2_pos(
+        self: *ValuePool,
+        kids: []const u32,
+        v: ValueId,
+        pk: PairScalarKey,
+    ) Error!BsearchPos {
+        assert(v != none);
+        assert(pk.k0 != none and pk.k1 != none);
+        const perm_ar = self.shared_perm orelse &self.arenas[0];
+        const pe = perm_ar.entries.items;
+        const pi = perm_ar.ids.items;
+        var lo: u32 = 0;
+        var hi: u32 = @intCast(kids.len);
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const kv = kids[mid];
+            const c = cmp_perm_tuple2_key(pe, pi, kv, v, pk) orelse
+                try self.core_cmp(kv, v);
+            switch (c) {
+                .eq => return .{ .pos = mid, .found = true },
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        assert(lo <= kids.len);
+        return .{ .pos = lo, .found = false };
+    }
+
+    fn bsearch_perm_scalar_pos(
+        self: *ValuePool,
+        kids: []const u32,
+        v: ValueId,
+        ev: Entry,
+    ) Error!BsearchPos {
+        assert(v != none);
+        assert(is_scalar_tag(ev.tag));
+        const perm_ar = self.shared_perm orelse &self.arenas[0];
+        const pe = perm_ar.entries.items;
+        var lo: u32 = 0;
+        var hi: u32 = @intCast(kids.len);
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const kv = kids[mid];
+            if (kv == v) return .{ .pos = mid, .found = true };
+            const c = if (is_small_int(kv) and is_small_int(v))
+                std.math.order(kv, v)
+            else
+                cmp_scalar_entries(pe[kv], ev) orelse try self.core_cmp(kv, v);
+            switch (c) {
+                .eq => return .{ .pos = mid, .found = true },
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        assert(lo <= kids.len);
+        return .{ .pos = lo, .found = false };
+    }
+
+    fn bsearch_slice_pos(
+        self: *ValuePool,
+        kids: []const u32,
+        is_perm_set: bool,
+        v: ValueId,
+    ) Error!BsearchPos {
+        assert(v != none);
+        assert(self.empty_set != none);
+        if (kids.len == 0) return .{ .pos = 0, .found = false };
+        const ev = self.get(v);
+        const vk: []const u32 = if ((ev.tag == .tuple and ev.n <= 4) or
+            (ev.tag == .set_enum and ev.b == 0 and ev.n <= 8))
+            self.kids_slice(v)[0..ev.n]
+        else
+            &.{};
+        if (is_perm_set) {
+            if (self.make_pair_scalar_key(ev, vk)) |pk| {
+                return self.bsearch_perm_tuple2_pos(kids, v, pk);
+            }
+            if (is_scalar_tag(ev.tag)) {
+                return self.bsearch_perm_scalar_pos(kids, v, ev);
+            }
+        }
+        var lo: u32 = 0;
+        var hi: u32 = @intCast(kids.len);
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const kv = kids[mid];
+            if (kv == v) return .{ .pos = mid, .found = true };
+            const c: std.math.Order = self.try_cmp_shallow_rhs(kv, v, ev, vk) orelse
+                try self.core_cmp(kv, v);
+            switch (c) {
+                .eq => return .{ .pos = mid, .found = true },
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return .{ .pos = lo, .found = false };
+    }
+
+    /// Fast membership check `v \in s` for already-deep normalized `.set_enum` `s` and deep `v`.
+    pub fn bsearch_set_enum_deep(
+        self: *ValuePool,
+        s: ValueId,
+        count: u32,
+        v: ValueId,
+    ) Error!bool {
+        assert(s != none and v != none);
+        assert(self.get(s).tag == .set_enum and self.get(s).b == 0 and self.get(s).deep);
+        if (count == 0) return false;
+        const kids = self.kids_slice(s)[0..count];
+        const is_perm = (s & scratch_bit) == 0;
+        if (count <= 24 and (!is_perm or (v & scratch_bit) == 0)) {
+            if (scan_kids_eq_simd(kids, v) != null) return true;
+        }
+        return (try self.bsearch_slice_pos(kids, is_perm, v)).found;
+    }
+
     fn bsearch_kids(
         self: *ValuePool,
         owner: ValueId,
@@ -3148,34 +3398,15 @@ pub const ValuePool = struct {
     ) Error!?u32 {
         assert(start <= kid_slots(self.get(owner)));
         assert(start + count <= kid_slots(self.get(owner)));
+        if (count == 0) return null;
         if (!self.get(v).deep) try self.ensure(.deep, v);
         const kids = self.kids_slice(owner)[start..][0..count];
-        if (count <= 8 and ((owner & scratch_bit) != 0 or (v & scratch_bit) == 0)) {
-            for (kids, 0..) |kv, idx| {
-                if (kv == v) return @intCast(idx);
-            }
+        const is_perm = (owner & scratch_bit) == 0;
+        if (count <= 24 and (!is_perm or (v & scratch_bit) == 0)) {
+            if (scan_kids_eq_simd(kids, v)) |idx| return idx;
         }
-        const ev = self.get(v);
-        const vk: []const u32 = if ((ev.tag == .tuple and ev.n <= 4) or
-            (ev.tag == .set_enum and ev.b == 0 and ev.n <= 8))
-            self.kids_slice(v)[0..ev.n]
-        else
-            &.{};
-        var lo: u32 = 0;
-        var hi: u32 = count;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const kv = kids[mid];
-            if (kv == v) return mid;
-            const c: std.math.Order = self.try_cmp_shallow_rhs(kv, v, ev, vk) orelse
-                try self.core_cmp(kv, v);
-            switch (c) {
-                .eq => return mid,
-                .lt => lo = mid + 1,
-                .gt => hi = mid,
-            }
-        }
-        return null;
+        const res = try self.bsearch_slice_pos(kids, is_perm, v);
+        return if (res.found) res.pos else null;
     }
 
     /// Returns the half-open slice `[lo, hi)` of 2-tuples `<<key, c>>` in a sorted 2-tuple set,
@@ -3342,6 +3573,19 @@ pub const ValuePool = struct {
         const pi = perm_ar.ids.items;
         var lo: u32 = 0;
         var hi: u32 = @intCast(kids.len);
+        if (is_perm_set) {
+            if (self.make_pair_scalar_key(ek, kk)) |pk| {
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    const k0 = pi[pe[kids[mid]].a];
+                    const o = cmp_perm_tuple2_key(pe, pi, k0, key, pk) orelse
+                        try self.cmp_pair_key(k0, key, ek, kk, err_len);
+                    if (o == .lt) lo = mid + 1 else hi = mid;
+                }
+                assert(lo <= kids.len);
+                return lo;
+            }
+        }
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const elem = kids[mid];
@@ -3368,6 +3612,21 @@ pub const ValuePool = struct {
         const pe = perm_ar.entries.items;
         const pi = perm_ar.ids.items;
         const n: u32 = @intCast(kids.len);
+        if (is_perm_set) {
+            if (self.make_pair_scalar_key(ek, kk)) |pk| {
+                return self.pair_upper_bound_perm_tuple2(
+                    kids,
+                    pe,
+                    pi,
+                    start,
+                    key,
+                    ek,
+                    kk,
+                    pk,
+                    err_len,
+                );
+            }
+        }
         const scan_end = @min(n, start + 4);
         var cur = start;
         while (cur < scan_end) : (cur += 1) {
@@ -3383,6 +3642,42 @@ pub const ValuePool = struct {
             const elem = kids[mid];
             const k0 = if (is_perm_set) pi[pe[elem].a] else self.kid(elem, 0);
             const o = try self.cmp_pair_key(k0, key, ek, kk, err_len);
+            if (o == .eq) lo = mid + 1 else hi = mid;
+        }
+        assert(lo >= start and lo <= n);
+        return lo;
+    }
+
+    fn pair_upper_bound_perm_tuple2(
+        self: *ValuePool,
+        kids: []const u32,
+        pe: []const Entry,
+        pi: []const u32,
+        start: u32,
+        key: ValueId,
+        ek: Entry,
+        kk: []const u32,
+        pk: PairScalarKey,
+        err_len: usize,
+    ) Error!u32 {
+        assert(start <= kids.len);
+        assert(pk.k0 != none and pk.k1 != none);
+        const n: u32 = @intCast(kids.len);
+        const scan_end = @min(n, start + 4);
+        var cur = start;
+        while (cur < scan_end) : (cur += 1) {
+            const k0 = pi[pe[kids[cur]].a];
+            const o = cmp_perm_tuple2_key(pe, pi, k0, key, pk) orelse
+                try self.cmp_pair_key(k0, key, ek, kk, err_len);
+            if (o != .eq) return cur;
+        }
+        var lo = cur;
+        var hi = n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const k0 = pi[pe[kids[mid]].a];
+            const o = cmp_perm_tuple2_key(pe, pi, k0, key, pk) orelse
+                try self.cmp_pair_key(k0, key, ek, kk, err_len);
             if (o == .eq) lo = mid + 1 else hi = mid;
         }
         assert(lo >= start and lo <= n);
@@ -4777,7 +5072,7 @@ pub const ValuePool = struct {
         return .eq;
     }
 
-    inline fn try_cmp_shallow(self: *const ValuePool, a: ValueId, b: ValueId) ?std.math.Order {
+    pub inline fn try_cmp_shallow(self: *const ValuePool, a: ValueId, b: ValueId) ?std.math.Order {
         assert(a != none and b != none);
         if (a == b) return .eq;
         if ((is_small_int(a) and is_small_int(b)) or (is_bool(a) and is_bool(b))) {
@@ -5404,29 +5699,65 @@ pub const ValuePool = struct {
         return self.try_fast_contains_single(s, v);
     }
 
-    fn try_fast_contains_single(self: *ValuePool, s: ValueId, v: ValueId) Error!?bool {
+    fn try_fast_contains_leaf(self: *ValuePool, s: ValueId, v: ValueId) Error!?bool {
         assert(s != none);
         assert(v != none);
         const es = self.get(s);
         switch (es.tag) {
             .interval => {
                 const ev = self.get(v);
-                if (ev.tag == .int_v) {
-                    const hi = self.interval_hi(s);
-                    return ev.i >= es.i and ev.i <= hi;
-                }
+                if (ev.tag == .int_v) return ev.i >= es.i and ev.i <= self.interval_hi(s);
                 if (!ev.deep) try self.ensure(.deep, v);
                 return try self.mem_interval(s, v);
             },
+            .inf_nat => {
+                const ev = self.get(v);
+                if (ev.tag == .int_v) return ev.i >= 0;
+                if (ev.tag == .model_v and ev.b == 0) return false;
+            },
+            .inf_int, .inf_real => {
+                const ev = self.get(v);
+                if (ev.tag == .int_v) return true;
+                if (ev.tag == .model_v and ev.b == 0) return false;
+            },
+            .inf_string => {
+                const ev = self.get(v);
+                if (ev.tag == .str_v) return true;
+                if (ev.tag == .model_v and ev.b == 0) return false;
+            },
+            .any_set => return true,
             .set_enum => {
                 const norm = if (es.b == 0) s else self.enum_slot(s);
                 if (norm != none) {
                     const en = self.get(norm);
                     if (en.deep) {
                         if (!self.get(v).deep) try self.ensure(.deep, v);
-                        return (try self.bsearch_kids(norm, 0, en.n, v)) != null;
+                        return try self.bsearch_set_enum_deep(norm, en.n, v);
                     }
                 }
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    fn try_fast_contains_single(self: *ValuePool, s: ValueId, v: ValueId) Error!?bool {
+        assert(s != none);
+        assert(v != none);
+        const es = self.get(s);
+        switch (es.tag) {
+            .interval, .inf_nat, .inf_int, .inf_real, .inf_string, .any_set, .set_enum => {
+                return self.try_fast_contains_leaf(s, v);
+            },
+            .diff => {
+                const in_b = (try self.try_fast_contains_leaf(es.b, v)) orelse return null;
+                if (in_b) return false;
+                return self.try_fast_contains_leaf(es.a, v);
+            },
+            .cap => {
+                const in_a = (try self.try_fast_contains_leaf(es.a, v)) orelse return null;
+                if (!in_a) return false;
+                return self.try_fast_contains_leaf(es.b, v);
             },
             .subset => {
                 const ev = self.get(v);
@@ -6323,6 +6654,57 @@ pub const ValuePool = struct {
         fallback,
     };
 
+    inline fn try_fp_tuple_leaf(self: *ValuePool, c: ValueId) Error!?Fp128 {
+        assert(c != none);
+        assert(self.empty_set != none);
+        const fast = self.fp_cached(c);
+        if (!fast.is_zero()) return fast;
+        const r = self.read_arena(c);
+        const e = r.ar.entries.items[r.idx];
+        if (!e.deep) return null;
+        if (e.tag == .int_v) {
+            const w = int_fp(e.i);
+            try self.cache_fp(c, w);
+            return w;
+        }
+        if (e.tag != .tuple or e.n > 4) return null;
+        var lo = mix_add(hash_seed, 5 ^ (@as(u64, e.n) << 4));
+        var hi = mix_add2(hash_seed2, (5 +% 17) ^ (@as(u64, e.n) << 5));
+        for (r.ar.ids.items[e.a .. e.a + e.n]) |k| {
+            const kf = self.fp_cached(k);
+            if (kf.is_zero()) return null;
+            lo = mix_add(lo, kf.lo);
+            hi = mix_add2(hi, kf.hi);
+        }
+        const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        try self.cache_fp(c, w);
+        return w;
+    }
+
+    inline fn try_fp_elem_inline(self: *ValuePool, c: ValueId) Error!?Fp128 {
+        assert(c != none);
+        assert(self.empty_set != none);
+        const r = self.read_arena(c);
+        const e = r.ar.entries.items[r.idx];
+        if (!e.deep) return null;
+        if (e.tag == .int_v) {
+            const w = int_fp(e.i);
+            try self.cache_fp(c, w);
+            return w;
+        }
+        if (e.tag != .tuple or e.n > 4) return null;
+        var lo = mix_add(hash_seed, 5 ^ (@as(u64, e.n) << 4));
+        var hi = mix_add2(hash_seed2, (5 +% 17) ^ (@as(u64, e.n) << 5));
+        for (r.ar.ids.items[e.a .. e.a + e.n]) |k| {
+            const kf = (try self.try_fp_tuple_leaf(k)) orelse return null;
+            lo = mix_add(lo, kf.lo);
+            hi = mix_add2(hi, kf.hi);
+        }
+        const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        try self.cache_fp(c, w);
+        return w;
+    }
+
     fn try_fp_direct(self: *ValuePool, v: ValueId) Error!DirectFpRes {
         assert(v != none);
         assert(self.empty_set != none);
@@ -6340,9 +6722,15 @@ pub const ValuePool = struct {
                 const tag_word: u64 = if (e.tag == .tuple) 5 else 7;
                 var lo = mix_add(hash_seed, tag_word ^ (@as(u64, e.n) << 4));
                 var hi = mix_add2(hash_seed2, (tag_word +% 17) ^ (@as(u64, e.n) << 5));
+                const perm_fps = (self.shared_perm orelse &self.arenas[0]).fps.items;
                 for (r.ar.ids.items[e.a .. e.a + e.n]) |c| {
-                    const kf = self.fp_cached(c);
-                    if (kf.is_zero()) return .{ .need = c };
+                    var kf = if ((c & scratch_bit) == 0) perm_fps[c] else self.fp_cached(c);
+                    if (kf.is_zero()) {
+                        kf = self.fp_cached(c);
+                        if (kf.is_zero()) {
+                            kf = (try self.try_fp_elem_inline(c)) orelse return .{ .need = c };
+                        }
+                    }
                     lo = mix_add(lo, kf.lo);
                     hi = mix_add2(hi, kf.hi);
                 }

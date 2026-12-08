@@ -755,6 +755,14 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 3);
     }
 
+    pub fn bsf64(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15 and @intFromEnum(src) <= 15);
+        try self.emit_rex(1, dst.hi(), 0, src.hi(), true);
+        try self.emit2(0x0F, 0xBC);
+        try self.emit1(modrm(3, dst.lo(), src.lo()));
+        assert(self.buf.items.len >= 4);
+    }
+
     pub fn setcc(self: *Asm, cc: Cc, dst: Reg) error{OutOfMemory}!void {
         assert(@intFromEnum(dst) <= 15);
         try self.emit_rex(0, 0, 0, dst.hi(), @intFromEnum(dst) >= 4);
@@ -861,6 +869,32 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
+    pub fn btr_rr64(self: *Asm, dst: Reg, bit_reg: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15 and @intFromEnum(bit_reg) <= 15);
+        try self.emit_rex(1, bit_reg.hi(), 0, dst.hi(), true);
+        try self.emit2(0x0F, 0xB3);
+        try self.emit1(modrm(3, bit_reg.lo(), dst.lo()));
+        assert(self.buf.items.len >= 4);
+    }
+
+    pub fn movdqu_xm(self: *Asm, xmm: u3, base: Reg, disp: i32) error{OutOfMemory}!void {
+        assert(@intFromEnum(base) <= 15);
+        try self.emit1(0xF3);
+        try self.emit_rex(0, 0, 0, base.hi(), false);
+        try self.emit2(0x0F, 0x6F);
+        try self.emit_modrm_disp(xmm, base, disp);
+        assert(self.buf.items.len >= 4);
+    }
+
+    pub fn movdqu_mx(self: *Asm, base: Reg, disp: i32, xmm: u3) error{OutOfMemory}!void {
+        assert(@intFromEnum(base) <= 15);
+        try self.emit1(0xF3);
+        try self.emit_rex(0, 0, 0, base.hi(), false);
+        try self.emit2(0x0F, 0x7F);
+        try self.emit_modrm_disp(xmm, base, disp);
+        assert(self.buf.items.len >= 4);
+    }
+
     pub fn mov_rm16_zx_sib(
         self: *Asm,
         dst: Reg,
@@ -925,4 +959,27 @@ test "x64_asm encodes ALU, branches, and patch_rel32" {
     try a.shl_cl32(.rdx);
     try a.not_r32(.rdx);
     try testing.expectEqualSlices(u8, &.{ 0xD3, 0xE2, 0xF7, 0xD2 }, a.buf.items);
+
+    a.buf.clearRetainingCapacity();
+    // movdqu xmm0, [r12 + 16] -> F3 41 0F 6F 44 24 10
+    try a.movdqu_xm(0, .r12, 16);
+    try testing.expectEqualSlices(
+        u8,
+        &.{ 0xF3, 0x41, 0x0F, 0x6F, 0x44, 0x24, 0x10 },
+        a.buf.items,
+    );
+    a.buf.clearRetainingCapacity();
+    // movdqu [rdi], xmm0 -> F3 0F 7F 07
+    try a.movdqu_mx(.rdi, 0, 0);
+    try testing.expectEqualSlices(u8, &.{ 0xF3, 0x0F, 0x7F, 0x07 }, a.buf.items);
+
+    a.buf.clearRetainingCapacity();
+    // bsf rcx, rax -> 48 0F BC C8; btr r8, rax -> 49 0F B3 C0
+    try a.bsf64(.rcx, .rax);
+    try a.btr_rr64(.r8, .rax);
+    try testing.expectEqualSlices(
+        u8,
+        &.{ 0x48, 0x0F, 0xBC, 0xC8, 0x49, 0x0F, 0xB3, 0xC0 },
+        a.buf.items,
+    );
 }

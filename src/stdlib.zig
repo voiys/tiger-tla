@@ -904,24 +904,61 @@ pub fn set_union(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     return p.mk_set(list.items);
 }
 
+inline fn cmp_deep_fast(p: *ValuePool, va: ValueId, vb: ValueId) Error!std.math.Order {
+    assert(va != none);
+    assert(vb != none);
+    if (va == vb) return .eq;
+    if (p.try_cmp_shallow(va, vb)) |o| return o;
+    return p.core_cmp_deep(va, vb);
+}
+
+fn set_concat_sorted(p: *ValuePool, first: []const ValueId, second: []const ValueId) Error!ValueId {
+    assert(first.len > 0 and second.len > 0);
+    assert(p.consistent());
+    value.truncate_list(&p.set_scratch, 0);
+    try p.set_scratch.ensureTotalCapacity(p.gpa, first.len + second.len);
+    p.set_scratch.appendSliceAssumeCapacity(first);
+    p.set_scratch.appendSliceAssumeCapacity(second);
+    return p.mk_set_sorted(.scratch, p.set_scratch.items);
+}
+
 fn set_union_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(p.is_sorted_set(a));
     assert(p.is_sorted_set(b));
     if (a == b) return a;
-    const na = p.get(a).n;
-    const nb = p.get(b).n;
-    if (nb == 1) return set_union_singleton(p, a, p.kid(b, 0));
-    if (na == 1) return set_union_singleton(p, b, p.kid(a, 0));
+    const ka = p.set_kids_slice(a);
+    const kb = p.set_kids_slice(b);
+    const na: u32 = @intCast(ka.len);
+    const nb: u32 = @intCast(kb.len);
+    if (nb == 1) return set_union_singleton(p, a, kb[0]);
+    if (na == 1) return set_union_singleton(p, b, ka[0]);
+    if (try cmp_deep_fast(p, ka[na - 1], kb[0]) == .lt) return set_concat_sorted(p, ka, kb);
+    if (try cmp_deep_fast(p, kb[nb - 1], ka[0]) == .lt) return set_concat_sorted(p, kb, ka);
     value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, @as(usize, na) + nb);
     var i: u32 = 0;
     var j: u32 = 0;
     var took_a_only = false;
     var took_b_only = false;
+    if (na >= nb * 4) {
+        const lb = try p.set_lower_bound(a, kb[0]);
+        i = lb.pos;
+        if (i > 0) {
+            p.set_scratch.appendSliceAssumeCapacity(ka[0..i]);
+            took_a_only = true;
+        }
+    } else if (nb >= na * 4) {
+        const lb = try p.set_lower_bound(b, ka[0]);
+        j = lb.pos;
+        if (j > 0) {
+            p.set_scratch.appendSliceAssumeCapacity(kb[0..j]);
+            took_b_only = true;
+        }
+    }
     while (i < na and j < nb) {
-        const va = p.kid(a, i);
-        const vb = p.kid(b, j);
-        switch (try p.core_cmp_deep(va, vb)) {
+        const va = ka[i];
+        const vb = kb[j];
+        switch (try cmp_deep_fast(p, va, vb)) {
             .eq => {
                 p.set_scratch.appendAssumeCapacity(va);
                 i += 1;
@@ -940,10 +977,10 @@ fn set_union_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
         }
     }
     if (i < na) {
-        p.set_scratch.appendSliceAssumeCapacity(p.set_kids_slice(a)[i..na]);
+        p.set_scratch.appendSliceAssumeCapacity(ka[i..na]);
         took_a_only = true;
     } else if (j < nb) {
-        p.set_scratch.appendSliceAssumeCapacity(p.set_kids_slice(b)[j..nb]);
+        p.set_scratch.appendSliceAssumeCapacity(kb[j..nb]);
         took_b_only = true;
     }
     if (!took_b_only) return a;
@@ -984,22 +1021,48 @@ pub fn set_intersect(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     return filter_by(p, a, b, true);
 }
 
+fn set_intersect_small(
+    p: *ValuePool,
+    small: ValueId,
+    ks: []const ValueId,
+    large: ValueId,
+    nl: u32,
+) Error!ValueId {
+    assert(p.is_sorted_set(small));
+    assert(p.is_sorted_set(large));
+    value.truncate_list(&p.set_scratch, 0);
+    try p.set_scratch.ensureTotalCapacity(p.gpa, ks.len);
+    for (ks) |x| {
+        if (try p.bsearch_set_enum_deep(large, nl, x)) p.set_scratch.appendAssumeCapacity(x);
+    }
+    const out_len = p.set_scratch.items.len;
+    if (out_len == 0) return p.empty_set;
+    if (out_len == ks.len) return small;
+    return p.mk_set_sorted(.scratch, p.set_scratch.items);
+}
+
 fn set_intersect_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(p.is_sorted_set(a));
     assert(p.is_sorted_set(b));
     if (a == b) return a;
-    const na = p.get(a).n;
-    const nb = p.get(b).n;
-    if (na == 1) return if ((try p.set_lower_bound(b, p.kid(a, 0))).found) a else p.empty_set;
-    if (nb == 1) return if ((try p.set_lower_bound(a, p.kid(b, 0))).found) b else p.empty_set;
+    const ka = p.set_kids_slice(a);
+    const kb = p.set_kids_slice(b);
+    const na: u32 = @intCast(ka.len);
+    const nb: u32 = @intCast(kb.len);
+    if (na == 1) return if (try p.bsearch_set_enum_deep(b, nb, ka[0])) a else p.empty_set;
+    if (nb == 1) return if (try p.bsearch_set_enum_deep(a, na, kb[0])) b else p.empty_set;
+    if (try cmp_deep_fast(p, ka[na - 1], kb[0]) == .lt) return p.empty_set;
+    if (try cmp_deep_fast(p, kb[nb - 1], ka[0]) == .lt) return p.empty_set;
+    if (na >= nb * 4) return set_intersect_small(p, b, kb, a, na);
+    if (nb >= na * 4) return set_intersect_small(p, a, ka, b, nb);
     value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, @min(na, nb));
     var i: u32 = 0;
     var j: u32 = 0;
     while (i < na and j < nb) {
-        const va = p.kid(a, i);
-        const vb = p.kid(b, j);
-        switch (try p.core_cmp_deep(va, vb)) {
+        const va = ka[i];
+        const vb = kb[j];
+        switch (try cmp_deep_fast(p, va, vb)) {
             .eq => {
                 p.set_scratch.appendAssumeCapacity(va);
                 i += 1;
@@ -1032,17 +1095,26 @@ fn set_diff_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
     assert(p.is_sorted_set(a));
     assert(p.is_sorted_set(b));
     if (a == b) return p.empty_set;
-    const na = p.get(a).n;
-    const nb = p.get(b).n;
-    if (nb == 1) return set_diff_singleton(p, a, p.kid(b, 0));
+    const ka = p.set_kids_slice(a);
+    const kb = p.set_kids_slice(b);
+    const na: u32 = @intCast(ka.len);
+    const nb: u32 = @intCast(kb.len);
+    if (nb == 1) return set_diff_singleton(p, a, kb[0]);
+    if (try cmp_deep_fast(p, ka[na - 1], kb[0]) == .lt) return a;
+    if (try cmp_deep_fast(p, kb[nb - 1], ka[0]) == .lt) return a;
     value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, na);
     var i: u32 = 0;
     var j: u32 = 0;
+    if (na >= nb * 4) {
+        const lb = try p.set_lower_bound(a, kb[0]);
+        i = lb.pos;
+        if (i > 0) p.set_scratch.appendSliceAssumeCapacity(ka[0..i]);
+    }
     while (i < na and j < nb) {
-        const va = p.kid(a, i);
-        const vb = p.kid(b, j);
-        switch (try p.core_cmp_deep(va, vb)) {
+        const va = ka[i];
+        const vb = kb[j];
+        switch (try cmp_deep_fast(p, va, vb)) {
             .eq => {
                 i += 1;
                 j += 1;
@@ -1054,7 +1126,7 @@ fn set_diff_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
             .gt => j += 1,
         }
     }
-    if (i < na) p.set_scratch.appendSliceAssumeCapacity(p.set_kids_slice(a)[i..na]);
+    if (i < na) p.set_scratch.appendSliceAssumeCapacity(ka[i..na]);
     const out_len = p.set_scratch.items.len;
     if (out_len == 0) return p.empty_set;
     if (out_len == na) return a;
@@ -1064,15 +1136,20 @@ fn set_diff_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
 fn set_diff_singleton(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
     assert(p.is_sorted_set(s));
     assert(p.is_deep(x));
-    const lb = try p.set_lower_bound(s, x);
-    if (!lb.found) return s;
-    const n = p.get(s).n;
+    const slice = p.set_kids_slice(s);
+    const n: u32 = @intCast(slice.len);
+    const pos: u32 = if (n > 0 and slice[0] == x)
+        0
+    else blk: {
+        const lb = try p.set_lower_bound(s, x);
+        if (!lb.found) return s;
+        break :blk lb.pos;
+    };
     if (n == 1) return p.empty_set;
     value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, n - 1);
-    const slice = p.set_kids_slice(s);
-    p.set_scratch.appendSliceAssumeCapacity(slice[0..lb.pos]);
-    p.set_scratch.appendSliceAssumeCapacity(slice[lb.pos + 1 .. n]);
+    p.set_scratch.appendSliceAssumeCapacity(slice[0..pos]);
+    p.set_scratch.appendSliceAssumeCapacity(slice[pos + 1 .. n]);
     return p.mk_set_sorted(.scratch, p.set_scratch.items);
 }
 

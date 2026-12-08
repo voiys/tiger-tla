@@ -410,6 +410,7 @@ pub const PackedCode = struct {
     clause_entries: []u32 = &.{},
     clause_single_entries: []u32 = &.{},
     clause_type_check: []u16 = &.{},
+    clause_cheap_jit: []bool = &.{},
     clause_slot_masks: []packed_row.SlotMask = &.{},
     inv_slot_masks: []packed_row.SlotMask = &.{},
     con_slot_masks: []packed_row.SlotMask = &.{},
@@ -439,6 +440,7 @@ pub const PackedCode = struct {
         if (self.clause_entries.len > 0) gpa.free(self.clause_entries);
         if (self.clause_single_entries.len > 0) gpa.free(self.clause_single_entries);
         if (self.clause_type_check.len > 0) gpa.free(self.clause_type_check);
+        if (self.clause_cheap_jit.len > 0) gpa.free(self.clause_cheap_jit);
         if (self.clause_slot_masks.len > 0) gpa.free(self.clause_slot_masks);
         if (self.inv_slot_masks.len > 0) gpa.free(self.inv_slot_masks);
         if (self.con_slot_masks.len > 0) gpa.free(self.con_slot_masks);
@@ -698,6 +700,29 @@ pub const PackedCode = struct {
         return id;
     }
 
+    fn is_cheap_jit_clause(slice: []const Inst) bool {
+        assert(slice.len > 0);
+        assert(slice.len <= std.math.maxInt(u32));
+        if (slice.len > 128) return false;
+        for (slice) |inst| {
+            switch (inst.op) {
+                .call_def,
+                .build_begin,
+                .set_cup,
+                .set_diff,
+                .set_cap,
+                .call_builtin,
+                .choose_init,
+                .pair_quant_init,
+                .pair_iter_push,
+                .set_enum_subseteq,
+                => return false,
+                else => {},
+            }
+        }
+        return true;
+    }
+
     fn build_clause_entries(
         model: *const CompiledModel,
         schema: *const packed_row.PackedSchema,
@@ -715,6 +740,8 @@ pub const PackedCode = struct {
         @memset(res.clause_single_entries, invalid_pc);
         res.clause_type_check = try out.gpa.alloc(u16, n);
         @memset(res.clause_type_check, invalid_u16);
+        res.clause_cheap_jit = try out.gpa.alloc(bool, n);
+        @memset(res.clause_cheap_jit, false);
         res.clause_slot_masks = try out.gpa.alloc(packed_row.SlotMask, n);
         for (model.inv_clauses, 0..) |cl, ci| {
             var pe: u32 = invalid_pc;
@@ -724,6 +751,7 @@ pub const PackedCode = struct {
                 plen = @as(u32, @intCast(out.code.items.len)) - pe;
                 res.clause_entries[ci] = pe;
                 const slice = out.code.items[pe..][0..plen];
+                res.clause_cheap_jit[ci] = is_cheap_jit_clause(slice);
                 if (slice.len == 2 and slice[0].op == .check_packed_type and
                     slice[0].flags == 0 and slice[1].op == .ret_bool)
                 {
@@ -19187,6 +19215,28 @@ pub const VmExec = struct {
             .cur = &.{},
             .packed_ctx = pctx,
         };
+        if (comptime jit_rt.supported) {
+            if (!self.disable_jit) {
+                if (pctx.pcode) |pc| {
+                    if (@intFromPtr(code.ptr) == pc.jit.buf.code_src_ptr) {
+                        if (pc.jit.buf.entry_addr(entry)) |taddr| {
+                            return switch (try jit_rt.exec_bool_packed(
+                                self,
+                                &rc,
+                                entry,
+                                &pc.jit.buf,
+                                taddr,
+                            )) {
+                                .bool_v => |b| .{ .ok = b },
+                                .fallback => .fallback,
+                                .eval_failed => .eval_failed,
+                                else => unreachable,
+                            };
+                        }
+                    }
+                }
+            }
+        }
         return switch (try self.run(&rc, entry)) {
             .bool_v => |b| .{ .ok = b },
             .fallback => .fallback,
@@ -19259,6 +19309,97 @@ pub const VmExec = struct {
         };
         const out = try self.run(&rc, entry);
         if (out == .action_done) return .done;
+        value.truncate_list(out_rows, rows_base);
+        value.truncate_list(acts, acts_base);
+        return switch (out) {
+            .fallback => .fallback,
+            .eval_failed => .eval_failed,
+            else => unreachable,
+        };
+    }
+
+    pub const PackedActionBatch = jit_rt.PackedActionBatch;
+    pub const BatchStepResult = jit_rt.BatchStepResult;
+
+    pub inline fn batch_has_native_loop(batch: *const PackedActionBatch) bool {
+        assert(batch.jit.code_ptr != null);
+        return batch.jit.batch_tramp_off != invalid_pc;
+    }
+
+    pub inline fn exec_action_batch_mask(
+        batch: *PackedActionBatch,
+        entries: []const u32,
+        mask: *u64,
+        stutter_out: *u32,
+    ) error{OutOfMemory}!BatchStepResult {
+        assert(batch.jit.batch_tramp_off != invalid_pc);
+        assert(batch.rc.packed_ctx != null);
+        return jit_rt.exec_prepared_batch_step(batch, entries, mask, stutter_out);
+    }
+
+    pub inline fn prepare_action_batch(
+        self: *VmExec,
+        model: *const CompiledModel,
+        env: *ModelEnv,
+        pctx: *PackedExecCtx,
+        n_vars: u32,
+        acts: *std.ArrayList(u32),
+        stutter_ok: bool,
+    ) ?PackedActionBatch {
+        assert(pctx.schema.active and n_vars <= max_mask_vars);
+        if (comptime !jit_rt.supported) return null;
+        if (self.disable_jit) return null;
+        const pcode = pctx.pcode orelse return null;
+        const use_code = pctx.code orelse model.code;
+        if (pcode.jit.buf.code_ptr == null or
+            @intFromPtr(use_code.ptr) != pcode.jit.buf.code_src_ptr)
+        {
+            return null;
+        }
+        return jit_rt.prepare_packed_actions(
+            self,
+            model,
+            &env.pool,
+            &env.ctx,
+            &env.def_cache,
+            pctx,
+            n_vars,
+            acts,
+            &pcode.jit.buf,
+            stutter_ok,
+        );
+    }
+
+    pub inline fn exec_action_batch_one(
+        batch: *PackedActionBatch,
+        entry: u32,
+        action_id: u32,
+        stutter_out: *u32,
+    ) error{OutOfMemory}!ActionResult {
+        assert(entry < batch.rc.code.len);
+        assert(batch.rc.packed_ctx != null);
+        const pctx = batch.rc.packed_ctx.?;
+        const out_rows = pctx.out_packed_rows.?;
+        const acts = batch.rc.acts.?;
+        const rows_base = out_rows.items.len;
+        const acts_base = acts.items.len;
+        const target_addr = batch.jit.entry_addr(entry) orelse {
+            batch.rc.action_id = action_id;
+            const out = try batch.vm.run_interp(&batch.rc, entry);
+            if (out == .action_done) return .done;
+            value.truncate_list(out_rows, rows_base);
+            value.truncate_list(acts, acts_base);
+            return switch (out) {
+                .fallback => .fallback,
+                .eval_failed => .eval_failed,
+                else => unreachable,
+            };
+        };
+        const out = try jit_rt.exec_prepared_action(batch, entry, target_addr, action_id);
+        if (out == .action_done) {
+            stutter_out.* += batch.vm.jit_ctx.stutter_count;
+            return .done;
+        }
         value.truncate_list(out_rows, rows_base);
         value.truncate_list(acts, acts_base);
         return switch (out) {
@@ -23575,6 +23716,22 @@ pub const VmExec = struct {
         return .done;
     }
 
+    pub const PairLoopStart = enum(u8) { started, empty, fallback, eval_failed };
+
+    pub fn start_pair_loop_pub(
+        self: *VmExec,
+        pool: *ValuePool,
+        edges: ValueId,
+        key: ValueId,
+        val_slot: u16,
+        is_forall: bool,
+        lp: *usize,
+    ) error{OutOfMemory}!PairLoopStart {
+        assert(edges != none);
+        assert(key != none);
+        return self.start_pair_loop(pool, edges, key, val_slot, is_forall, lp);
+    }
+
     fn start_pair_loop(
         self: *VmExec,
         pool: *ValuePool,
@@ -23583,7 +23740,7 @@ pub const VmExec = struct {
         val_slot: u16,
         is_forall: bool,
         lp: *usize,
-    ) error{OutOfMemory}!enum(u8) { started, empty, fallback, eval_failed } {
+    ) error{OutOfMemory}!PairLoopStart {
         assert(lp.* <= max_vm_loops);
         assert(edges != none and key != none);
         if (!pool.is_set(edges)) return .eval_failed;
@@ -24631,6 +24788,23 @@ pub const VmExec = struct {
         if (!pool.is_set(s)) return .eval_failed;
         const base = sp.* - count - 1;
         var ok = true;
+        const es = pool.get(s);
+        if (es.tag == .set_enum and es.b == 0 and es.deep) {
+            for (self.stack[base..][0..count]) |elem| {
+                if (!pool.get(elem).deep) {
+                    pool.ensure(.deep, elem) catch |err| return map_err(err);
+                }
+                const has = pool.bsearch_set_enum_deep(s, es.n, elem) catch |err|
+                    return map_err(err);
+                if (!has) {
+                    ok = false;
+                    break;
+                }
+            }
+            sp.* = base + 1;
+            self.stack[base] = pool.mk_bool(ok);
+            return .ok;
+        }
         for (self.stack[base..][0..count]) |elem| {
             const fast = pool.try_fast_contains(s, elem) catch |err| return map_err(err);
             const has = if (fast) |y| y else blk: {

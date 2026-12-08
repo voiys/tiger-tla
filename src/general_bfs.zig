@@ -5881,6 +5881,7 @@ const GeneralWorker = struct {
     vm: general_ir.VmExec = .{},
     rows: std.ArrayList(ValueId) = .empty,
     acts: std.ArrayList(u32) = .empty,
+    stutter_count: u32 = 0,
     por_ords: std.ArrayList(u32) = .empty,
     por_keys: std.ArrayList(Checker.StateKey) = .empty,
     perms: []const PermMap = &.{},
@@ -5995,6 +5996,19 @@ const GeneralWorker = struct {
         if (self.temp_epoch == 0) {
             @memset(self.temp_stage.items, .{});
             self.temp_epoch = 1;
+        }
+    }
+
+    fn reserve_packed_level(
+        self: *GeneralWorker,
+        per_w: usize,
+        total_slots: usize,
+    ) error{OutOfMemory}!void {
+        assert(self.initialized);
+        assert(total_slots > 0);
+        const want_p = per_w + per_w / 8 + 16;
+        if (self.parents.capacity < want_p) {
+            try self.parents.ensureTotalCapacityPrecise(self.gpa, want_p);
         }
     }
 
@@ -7464,12 +7478,16 @@ const GeneralWorker = struct {
         const ctx: *WorkerInternCtx = @ptrCast(@alignCast(ctx_ptr));
         assert(vid != none);
         assert(ctx.w.initialized);
-        if (try ctx.leaves.lookup_frozen(pool, vid)) |lid| return lid;
+        if (!value.ValuePool.is_scratch(vid) and vid < ctx.leaves.perm_to_leaf.items.len) {
+            const lid = ctx.leaves.perm_to_leaf.items[vid];
+            if (lid != packed_row.leaf_none) return lid;
+        }
         const ev = pool.get(vid);
         if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {
             return error.ShapeMismatch;
         }
         const vfp = try pool.value_fp(vid);
+        if (try ctx.leaves.lookup_frozen_fp(pool, vid, vfp)) |lid| return lid;
         if (try ctx.w.leaf_buf.find_local(pool, &ctx.w.kept_arena, vid, vfp)) |lid| return lid;
         if (try ctx.w.leaf_buf.find_ephem(pool, vid, vfp)) |lid| return lid;
         if (value.ValuePool.is_scratch(vid) and ctx.w.leaf_buf.ephem_fps.items.len < 256) {
@@ -7707,7 +7725,6 @@ const GeneralWorker = struct {
         assert(cur_slots.len == ck.packed_schema.total_slots);
         const env = self.env;
         const cm = &env.compiled;
-        const schema = &ck.packed_schema;
         var ictx: WorkerInternCtx = .{ .w = self, .leaves = &ck.packed_leaves };
         const interner: packed_row.LeafInterner = .{
             .ctx = @ptrCast(&ictx),
@@ -7715,7 +7732,7 @@ const GeneralWorker = struct {
             .intern_fn = intern_leaf_worker_cb,
         };
         var pctx: general_ir.PackedExecCtx = .{
-            .schema = schema,
+            .schema = &ck.packed_schema,
             .leaves = &ck.packed_leaves,
             .wbuf = &self.leaf_buf,
             .interner = interner,
@@ -7731,37 +7748,130 @@ const GeneralWorker = struct {
             .pcode = if (ck.packed_code.code.len > 0) &ck.packed_code else null,
             .type_cache = if (ck.packed_code.type_sets.len > 0) &ck.packed_type_cache else null,
         };
+        return self.expand_actions_packed_dispatch(ck, cm, cur_slots, interner, &pctx);
+    }
+
+    fn expand_actions_packed_dispatch(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        cm: *const general_ir.CompiledModel,
+        cur_slots: []const packed_row.LeafId,
+        interner: packed_row.LeafInterner,
+        pctx: *general_ir.PackedExecCtx,
+    ) value.Error!bool {
+        assert(ck.packed_active and cur_slots.len == ck.packed_schema.total_slots);
+        const n_acts = self.env.actions.items.len;
         const p_entries = ck.packed_code.action_entries;
-        if (ck.packed_dispatch.use_masks) {
-            var active = ck.packed_dispatch.active_mask(cur_slots, env.actions.items.len);
+        var batch_opt = self.vm.prepare_action_batch(
+            cm,
+            self.env,
+            pctx,
+            self.n,
+            &self.acts,
+            ck.can_fast_stutter(),
+        );
+        const batch_ptr: ?*general_ir.VmExec.PackedActionBatch = if (batch_opt != null)
+            &batch_opt.?
+        else
+            null;
+        if (n_acts <= 64) {
+            var active = ck.packed_dispatch.compute_active_mask(cur_slots, n_acts);
+            if (batch_ptr) |bp| {
+                if (general_ir.VmExec.batch_has_native_loop(bp) and p_entries.len > 0) {
+                    return self.run_native_action_batch(
+                        ck,
+                        cm,
+                        p_entries,
+                        cur_slots,
+                        interner,
+                        pctx,
+                        bp,
+                        &active,
+                    );
+                }
+            }
             while (active != 0) {
                 const ai: usize = @intCast(@ctz(active));
                 active &= active - 1;
-                const ok = try self.run_one_action_packed(
+                if (!try self.run_one_action_packed(
                     ck,
                     cm,
                     p_entries,
                     ai,
                     cur_slots,
                     interner,
-                    &pctx,
-                );
-                if (!ok) return false;
+                    pctx,
+                    batch_ptr,
+                )) return false;
             }
             return true;
         }
-        for (0..env.actions.items.len) |ai| {
+        for (0..n_acts) |ai| {
             if (ck.packed_dispatch.should_skip(ai, cur_slots)) continue;
-            const ok = try self.run_one_action_packed(
+            if (!try self.run_one_action_packed(
                 ck,
                 cm,
                 p_entries,
                 ai,
                 cur_slots,
                 interner,
-                &pctx,
+                pctx,
+                batch_ptr,
+            )) return false;
+        }
+        return true;
+    }
+
+    fn run_native_action_batch(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        cm: *const general_ir.CompiledModel,
+        p_entries: []const u32,
+        cur_slots: []const packed_row.LeafId,
+        interner: packed_row.LeafInterner,
+        pctx: *general_ir.PackedExecCtx,
+        bp: *general_ir.VmExec.PackedActionBatch,
+        active: *u64,
+    ) value.Error!bool {
+        assert(ck.packed_active and p_entries.len > 0);
+        while (active.* != 0) {
+            const res = try general_ir.VmExec.exec_action_batch_mask(
+                bp,
+                p_entries,
+                active,
+                &self.stutter_count,
             );
-            if (!ok) return false;
+            switch (res) {
+                .done => return true,
+                .uncompiled_ai => |ai| {
+                    if (!try self.run_one_action_packed(
+                        ck,
+                        cm,
+                        p_entries,
+                        ai,
+                        cur_slots,
+                        interner,
+                        pctx,
+                        bp,
+                    )) return false;
+                },
+                .fallback_ai => |ai| {
+                    if (pctx.shape_mismatch) {
+                        self.packed_shape_mismatch = true;
+                        self.packed_mismatch_mask |= pctx.mismatch_var_mask;
+                        return false;
+                    }
+                    if (!try self.expand_action_packed_fallback(ck, ai, cur_slots, interner)) {
+                        return false;
+                    }
+                },
+                .eval_failed => {
+                    const ai = bp.vm.jit_ctx.action_id;
+                    if (!try self.expand_action_packed_fallback(ck, ai, cur_slots, interner)) {
+                        return false;
+                    }
+                },
+            }
         }
         return true;
     }
@@ -7775,20 +7885,29 @@ const GeneralWorker = struct {
         cur_slots: []const packed_row.LeafId,
         interner: packed_row.LeafInterner,
         pctx: *general_ir.PackedExecCtx,
+        batch_ptr: ?*general_ir.VmExec.PackedActionBatch,
     ) value.Error!bool {
         assert(ai < cm.actions.len);
         assert(ck.packed_active);
         const entry = if (ai < p_entries.len) p_entries[ai] else cm.actions[ai].fast_body_entry;
         if (entry != general_ir.invalid_pc) {
-            const ar = try self.vm.exec_action_packed(
-                cm,
-                entry,
-                self.env,
-                pctx,
-                self.n,
-                &self.acts,
-                @intCast(ai),
-            );
+            const ar = if (batch_ptr) |bp|
+                try general_ir.VmExec.exec_action_batch_one(
+                    bp,
+                    entry,
+                    @intCast(ai),
+                    &self.stutter_count,
+                )
+            else
+                try self.vm.exec_action_packed(
+                    cm,
+                    entry,
+                    self.env,
+                    pctx,
+                    self.n,
+                    &self.acts,
+                    @intCast(ai),
+                );
             if (pctx.shape_mismatch) {
                 self.packed_shape_mismatch = true;
                 self.packed_mismatch_mask |= pctx.mismatch_var_mask;
@@ -8091,12 +8210,13 @@ const GeneralWorker = struct {
         const cur_slots = ck.read_packed_row(sid, &self.cur_slots_buf);
         value.truncate_list(&self.packed_rows, 0);
         value.truncate_list(&self.acts, 0);
+        self.stutter_count = 0;
         const exp_ok = self.expand_actions_packed(ck, cur_slots) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return false,
         };
         if (!exp_ok) return false;
-        if (self.acts.items.len == 0 and deadlock) return false;
+        if (self.acts.items.len + self.stutter_count == 0 and deadlock) return false;
         const succ_start: u32 = @intCast(self.packed_succs.items.len);
         const old_start: u32 = @intCast(self.packed_old_edges.items.len);
         const cur_acc: value.Fp128 = if (ck.packed_sym.active) .zero else ck.state_acc(sid);
@@ -8115,7 +8235,8 @@ const GeneralWorker = struct {
         if (olen > 64 or slen > 64) self.had_high_deg = true;
         try self.parents.append(self.gpa, .{
             .sid = sid,
-            .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.env.cdot_extra_generated,
+            .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.stutter_count +
+                self.env.cdot_extra_generated,
             .succ_start = succ_start,
             .succ_len = slen,
             .old_start = old_start,
@@ -8351,6 +8472,26 @@ const GeneralWorker = struct {
         };
     }
 
+    inline fn check_fast_constraints(
+        ck: *const Checker,
+        t_slots: []const packed_row.LeafId,
+        dmask: packed_row.SlotMask,
+    ) ?bool {
+        assert(ck.fast_constraints_only);
+        assert(t_slots.len == ck.packed_schema.total_slots);
+        if (packed_row.slot_mask_disjoint(dmask, ck.fast_con_mask)) return true;
+        for (ck.fast_con_slots) |fc| {
+            if (!packed_row.slot_mask_has(dmask, fc.slot)) continue;
+            const st = LeafPredCache.query(
+                &ck.leaf_pred_cache.entries[fc.pred_row],
+                t_slots[fc.slot],
+            );
+            if (st == LeafPredCache.violated) return false;
+            if (st != LeafPredCache.hold) return null;
+        }
+        return true;
+    }
+
     fn process_succ_packed(
         self: *GeneralWorker,
         ck: *const Checker,
@@ -8368,7 +8509,9 @@ const GeneralWorker = struct {
         assert(s_slots.len == ck.packed_schema.total_slots);
         assert(t_slots.len == ck.packed_schema.total_slots);
         if (seen_cached) return true;
-        if (ck.env.constraints.items.len > 0 and ck.pure_state_constraints_only) {
+        if (ck.env.constraints.items.len > 0 and ck.pure_state_constraints_only and
+            !ck.fast_constraints_only)
+        {
             if (try self.try_lookup_seen_before_constraints(
                 ck,
                 afps,
@@ -8380,8 +8523,13 @@ const GeneralWorker = struct {
                 ordinal,
             )) |done| return done;
         }
-        const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
-            return false;
+        const in_model: bool = if (ck.fast_constraints_only)
+            check_fast_constraints(ck, t_slots, dmask) orelse
+                ((try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
+                    return false)
+        else
+            (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
+                return false;
         if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true);
         return switch (afps.atomic_insert_level(key.fp, sid, &self.local_atomic_ins)) {
             .old_level => blk: {
@@ -8751,6 +8899,27 @@ const PackedDispatchTable = struct {
         return active;
     }
 
+    inline fn compute_active_mask(
+        self: *const PackedDispatchTable,
+        cur_slots: []const packed_row.LeafId,
+        n_actions: usize,
+    ) u64 {
+        assert(n_actions <= 64);
+        assert(self.entries.len == 0 or self.entries.len >= n_actions);
+        if (self.use_masks) return self.active_mask(cur_slots, n_actions);
+        if (self.entries.len == 0) {
+            return if (n_actions == 64)
+                std.math.maxInt(u64)
+            else
+                (@as(u64, 1) << @intCast(n_actions)) - 1;
+        }
+        var active: u64 = 0;
+        for (0..n_actions) |ai| {
+            if (!self.should_skip(ai, cur_slots)) active |= (@as(u64, 1) << @intCast(ai));
+        }
+        return active;
+    }
+
     inline fn should_skip(
         self: *const PackedDispatchTable,
         ai: usize,
@@ -8768,6 +8937,7 @@ const PackedDispatchTable = struct {
 const LeafPredEntry = struct {
     clause_idx: u32 = 0,
     var_idx: u16 = 0,
+    single_slot: u16 = general_ir.invalid_u16,
     is_2d: bool = false,
     k1: ValueId = none,
     k2: ValueId = none,
@@ -8838,6 +9008,7 @@ const LeafPredCache = struct {
         schema: *const packed_row.PackedSchema,
         pool: *value.ValuePool,
         clauses: []const general_ir.CompiledInvClause,
+        pcode: *const general_ir.PackedCode,
     ) error{OutOfMemory}!void {
         assert(schema.active and self.entries.len == 0);
         if (clauses.len == 0) return;
@@ -8847,6 +9018,7 @@ const LeafPredCache = struct {
         var list: std.ArrayList(LeafPredEntry) = .empty;
         errdefer list.deinit(gpa);
         for (clauses, 0..) |cl, ci| {
+            if (try try_add_single_slot_clause(gpa, schema, pcode, cl, ci, map, &list)) continue;
             if (!cl.value_only or cl.single_entry == general_ir.invalid_pc) continue;
             if (cl.target_var >= schema.n_vars) continue;
             const root_ni = schema.var_roots[cl.target_var];
@@ -8888,6 +9060,35 @@ const LeafPredCache = struct {
         }
         self.entries = try list.toOwnedSlice(gpa);
         self.clause_to_row = map;
+    }
+
+    fn try_add_single_slot_clause(
+        gpa: std.mem.Allocator,
+        schema: *const packed_row.PackedSchema,
+        pcode: *const general_ir.PackedCode,
+        cl: general_ir.CompiledInvClause,
+        ci: usize,
+        map: []u16,
+        list: *std.ArrayList(LeafPredEntry),
+    ) error{OutOfMemory}!bool {
+        assert(schema.active and ci < map.len);
+        if (cl.kind != .general or cl.entry == general_ir.invalid_pc) return false;
+        if (ci >= pcode.clause_entries.len or ci >= pcode.clause_slot_masks.len) return false;
+        if (pcode.clause_entries[ci] == general_ir.invalid_pc) return false;
+        if (ci < pcode.clause_type_check.len and
+            pcode.clause_type_check[ci] != general_ir.invalid_u16) return false;
+        const slot = packed_row.slot_mask_single(pcode.clause_slot_masks[ci]) orelse return false;
+        if (slot >= schema.total_slots or schema.slot_is_raw[slot]) return false;
+        const vi = schema.slot_var_idx[slot];
+        if (vi >= schema.n_vars) return false;
+        if (cl.read_cur_mask != (@as(u64, 1) << @intCast(vi))) return false;
+        map[ci] = @intCast(list.items.len);
+        try list.append(gpa, .{
+            .clause_idx = @intCast(ci),
+            .var_idx = vi,
+            .single_slot = slot,
+        });
+        return true;
     }
 
     fn sync(
@@ -8940,13 +9141,20 @@ const LeafPredCache = struct {
         assert(schema.active and e.allow.items.len < n_leaves);
         const err_len = env.pool.err_msg.items.len;
         const cl = env.compiled.inv_clauses[e.clause_idx];
-        const use_pc = pcode.code.len > 0 and e.clause_idx < pcode.clause_single_entries.len and
-            pcode.clause_single_entries[e.clause_idx] != general_ir.invalid_pc;
-        const entry = if (use_pc)
+        const is_single = e.single_slot != general_ir.invalid_u16;
+        const use_pc = if (is_single)
+            (pcode.code.len > 0 and e.clause_idx < pcode.clause_entries.len and
+                pcode.clause_entries[e.clause_idx] != general_ir.invalid_pc)
+        else
+            (pcode.code.len > 0 and e.clause_idx < pcode.clause_single_entries.len and
+                pcode.clause_single_entries[e.clause_idx] != general_ir.invalid_pc);
+        const entry = if (is_single)
+            (if (use_pc) pcode.clause_entries[e.clause_idx] else cl.entry)
+        else if (use_pc)
             pcode.clause_single_entries[e.clause_idx]
         else
             cl.single_entry;
-        const st = schema.var_slot_start[e.var_idx];
+        const st = if (is_single) e.single_slot else schema.var_slot_start[e.var_idx];
         const vbit = @as(u64, 1) << @intCast(e.var_idx);
         const start = e.allow.items.len;
         try e.allow.ensureTotalCapacity(gpa, n_leaves);
@@ -8972,14 +9180,10 @@ const LeafPredCache = struct {
                 continue;
             }
             slots[st] = @intCast(lid);
-            const res = try vm.eval_bool_with_locals(
-                &env.compiled,
-                entry,
-                env,
-                &.{},
-                &pctx,
-                locals,
-            );
+            const res = if (is_single)
+                try vm.eval_bool_packed(&env.compiled, entry, env, &pctx)
+            else
+                try vm.eval_bool_with_locals(&env.compiled, entry, env, &.{}, &pctx, locals);
             env.pool.restore_err_len(err_len);
             const code: u8 = switch (res) {
                 .ok => |b| if (b) hold else violated,
@@ -9587,6 +9791,57 @@ fn eval_clause_forall_packed_dispatch(
         eval_clause_forall2_packed(vm, env, pctx, s_slots, clause_id, cl);
 }
 
+inline fn eval_clause_general_cached(
+    pctx: *const general_ir.PackedExecCtx,
+    pred_cache: ?*const LeafPredCache,
+    cid: u32,
+) IncCheckOutcome {
+    assert(pctx.schema.active);
+    const pc = pred_cache orelse return .fallback;
+    const ent = pc.row_of(cid) orelse return .fallback;
+    if (ent.single_slot == general_ir.invalid_u16) return .fallback;
+    return switch (LeafPredCache.query(ent, pctx.cur_slots[ent.single_slot])) {
+        LeafPredCache.hold => .hold,
+        LeafPredCache.violated => .violated,
+        else => .fallback,
+    };
+}
+
+inline fn eval_clause_general_vm(
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    pctx: *general_ir.PackedExecCtx,
+    cl: general_ir.CompiledInvClause,
+    cid: u32,
+    cheaps: []const bool,
+) error{OutOfMemory}!IncCheckOutcome {
+    assert(pctx.schema.active);
+    const use_pc = pctx.code != null and pctx.pcode != null and
+        cid < pctx.pcode.?.clause_entries.len and
+        pctx.pcode.?.clause_entries[cid] != general_ir.invalid_pc;
+    const entry = if (use_pc) pctx.pcode.?.clause_entries[cid] else cl.entry;
+    var saved_code: ?[]const general_ir.Inst = null;
+    var saved_spans: ?[]const ast.NodeId = null;
+    if (!use_pc and pctx.code != null) {
+        saved_code = pctx.code;
+        saved_spans = pctx.spans;
+        pctx.code = null;
+        pctx.spans = null;
+    }
+    defer if (saved_code != null) {
+        pctx.code = saved_code;
+        pctx.spans = saved_spans;
+    };
+    const res = if (use_pc and cid < cheaps.len and cheaps[cid])
+        try vm.eval_bool_packed(&env.compiled, entry, env, pctx)
+    else
+        try vm.eval_bool_packed_memo(&env.compiled, entry, env, pctx, cl.read_cur_mask);
+    return switch (res) {
+        .ok => |b| if (b) .hold else .violated,
+        .fallback, .eval_failed => .fallback,
+    };
+}
+
 fn eval_clauses_packed(
     vm: *general_ir.VmExec,
     env: *ModelEnv,
@@ -9603,11 +9858,17 @@ fn eval_clauses_packed(
     const clauses = env.compiled.inv_clauses[ci.clause_start..][0..ci.clause_len];
     const slot_masks = if (pctx.pcode) |pc| pc.clause_slot_masks else &[_]packed_row.SlotMask{};
     const tcs = if (pctx.pcode) |pc| pc.clause_type_check else &[_]u16{};
+    const cheaps = if (pctx.pcode) |pc| pc.clause_cheap_jit else &[_]bool{};
     for (clauses, 0..) |cl, c_off| {
         if ((changed_mask & cl.read_cur_mask) == 0) continue;
         const cid = ci.clause_start + @as(u32, @intCast(c_off));
         const cmask = if (cid < slot_masks.len) slot_masks[cid] else packed_row.slot_mask_all;
         if (packed_row.slot_mask_disjoint(dirty_mask, cmask)) continue;
+        if (cl.kind == .general) {
+            const cr = eval_clause_general_cached(pctx, pred_cache, cid);
+            if (cr == .hold) continue;
+            if (cr == .violated) return .violated;
+        }
         const special: IncCheckOutcome = if (cl.kind == .general and
             (cid >= tcs.len or tcs[cid] == general_ir.invalid_u16))
             .fallback
@@ -9626,33 +9887,8 @@ fn eval_clauses_packed(
             );
         if (special == .hold) continue;
         if (special == .violated) return .violated;
-        const use_pc = pctx.code != null and pctx.pcode != null and
-            cid < pctx.pcode.?.clause_entries.len and
-            pctx.pcode.?.clause_entries[cid] != general_ir.invalid_pc;
-        const entry = if (use_pc) pctx.pcode.?.clause_entries[cid] else cl.entry;
-        var saved_code: ?[]const general_ir.Inst = null;
-        var saved_spans: ?[]const ast.NodeId = null;
-        if (!use_pc and pctx.code != null) {
-            saved_code = pctx.code;
-            saved_spans = pctx.spans;
-            pctx.code = null;
-            pctx.spans = null;
-        }
-        defer if (saved_code != null) {
-            pctx.code = saved_code;
-            pctx.spans = saved_spans;
-        };
-        const res = try vm.eval_bool_packed_memo(
-            &env.compiled,
-            entry,
-            env,
-            pctx,
-            cl.read_cur_mask,
-        );
-        switch (res) {
-            .ok => |b| if (!b) return .violated,
-            .fallback, .eval_failed => return .fallback,
-        }
+        const gr = try eval_clause_general_vm(vm, env, pctx, cl, cid, cheaps);
+        if (gr != .hold) return gr;
     }
     return .hold;
 }
@@ -10641,6 +10877,11 @@ const GeneralWorkerPool = struct {
     }
 };
 
+const FastConSlot = struct {
+    slot: u16,
+    pred_row: u16,
+};
+
 const Checker = struct {
     gpa: std.mem.Allocator,
     env: *ModelEnv,
@@ -10657,6 +10898,9 @@ const Checker = struct {
     packed_disabled: bool = false,
     allow_packed_record: bool = false,
     pure_state_constraints_only: bool = false,
+    fast_constraints_only: bool = false,
+    fast_con_slots: []FastConSlot = &.{},
+    fast_con_mask: packed_row.SlotMask = packed_row.slot_mask_empty,
     seed_rows: ?[]const ValueId = null,
     max_distinct_cap: u32 = 0,
     hit_distinct_cap: bool = false,
@@ -10907,6 +11151,7 @@ const Checker = struct {
         self.perms.deinit(gpa);
         self.flat_perms.deinit(gpa);
         self.leaf_pred_cache.deinit(gpa);
+        if (self.fast_con_slots.len > 0) gpa.free(self.fast_con_slots);
         self.packed_sym.deinit(gpa);
         self.packed_code.deinit(gpa);
         self.packed_dispatch.deinit(gpa);
@@ -13314,9 +13559,58 @@ const Checker = struct {
             &self.packed_schema,
             &self.env.pool,
             self.env.compiled.inv_clauses,
+            &self.packed_code,
         );
+        try self.build_fast_con_slots();
         const synced = try self.sync_leaf_range_cache();
         assert(synced);
+    }
+
+    fn build_fast_con_slots(self: *Checker) error{OutOfMemory}!void {
+        assert(self.packed_active);
+        assert(self.env.frozen);
+        self.fast_constraints_only = false;
+        self.fast_con_mask = packed_row.slot_mask_empty;
+        if (self.fast_con_slots.len > 0) {
+            self.gpa.free(self.fast_con_slots);
+            self.fast_con_slots = &.{};
+        }
+        if (!self.pure_state_constraints_only or self.env.constraints.items.len == 0 or
+            self.env.action_constraints.items.len > 0) return;
+        var list: std.ArrayList(FastConSlot) = .empty;
+        defer list.deinit(self.gpa);
+        var mask = packed_row.slot_mask_empty;
+        for (self.env.constraints.items, 0..) |c, i| {
+            const ci = self.env.compiled.constraints[i];
+            if (ci.source_node != c.node or !ci.masks_closed or !ci.is_pure_total) return;
+            if (ci.all_covered) continue;
+            if (ci.clause_len == 0) return;
+            const clauses = self.env.compiled.inv_clauses[ci.clause_start..][0..ci.clause_len];
+            for (clauses, 0..) |_, off| {
+                const cid = ci.clause_start + @as(u32, @intCast(off));
+                if (cid >= self.leaf_pred_cache.clause_to_row.len) return;
+                const row_idx = self.leaf_pred_cache.clause_to_row[cid];
+                if (row_idx == general_ir.invalid_u16) return;
+                const ent = self.leaf_pred_cache.entries[row_idx];
+                if (ent.single_slot != general_ir.invalid_u16) {
+                    try list.append(self.gpa, .{ .slot = ent.single_slot, .pred_row = row_idx });
+                    packed_row.slot_mask_set(&mask, ent.single_slot);
+                } else {
+                    const st = self.packed_schema.var_slot_start[ent.var_idx];
+                    const cnt = self.packed_schema.var_slot_count[ent.var_idx];
+                    var k: u16 = 0;
+                    while (k < cnt) : (k += 1) {
+                        const s = st + k;
+                        try list.append(self.gpa, .{ .slot = s, .pred_row = row_idx });
+                        packed_row.slot_mask_set(&mask, s);
+                    }
+                }
+            }
+        }
+        if (list.items.len == 0) return;
+        self.fast_con_slots = try list.toOwnedSlice(self.gpa);
+        self.fast_con_mask = mask;
+        self.fast_constraints_only = true;
     }
 
     fn rehash_inits_packed(
@@ -13495,7 +13789,12 @@ const Checker = struct {
             .leaves = &self.packed_leaves,
             .intern_fn = intern_leaf_master_cb,
         };
-        const exp_res = try self.expand_actions_packed_master(cur_slots, interner);
+        var stutter_count: u32 = 0;
+        const exp_res = try self.expand_actions_packed_master(
+            cur_slots,
+            interner,
+            &stutter_count,
+        );
         switch (exp_res) {
             .ok => {},
             .shape_mismatch => {
@@ -13504,14 +13803,26 @@ const Checker = struct {
             },
             .eval_err => |f| return .{ .failure = f },
         }
-        if (self.acts.items.len == 0 and deadlock) {
+        if (self.acts.items.len + stutter_count == 0 and deadlock) {
             return .{ .failure = .{
                 .status = .deadlock,
                 .message = try self.gpa.dupe(u8, "Deadlock reached."),
                 .trace_to = sid,
             } };
         }
+        self.generated += stutter_count;
         return self.commit_serial_packed_succs(sid, lvl, cur_slots);
+    }
+
+    inline fn can_fast_stutter(self: *const Checker) bool {
+        assert(self.packed_active);
+        assert(self.n <= general_ir.max_mask_vars);
+        return !self.record and self.trace_log == null and self.opts.capture_graph_max == 0 and
+            (self.hooks == null or self.hooks.?.on_step_fn == null) and
+            self.env.constraints.items.len == 0 and
+            self.env.action_constraints.items.len == 0 and
+            self.env.implied_actions.items.len == 0 and
+            self.env.view == null;
     }
 
     const MasterExpRes = union(enum) { ok, shape_mismatch, eval_err: Failure };
@@ -13520,6 +13831,7 @@ const Checker = struct {
         self: *Checker,
         cur_slots: []const packed_row.LeafId,
         interner: packed_row.LeafInterner,
+        stutter_out: *u32,
     ) BfsError!MasterExpRes {
         assert(self.packed_active);
         assert(cur_slots.len == self.packed_schema.total_slots);
@@ -13541,9 +13853,52 @@ const Checker = struct {
             .pcode = if (self.packed_code.code.len > 0) &self.packed_code else null,
             .type_cache = if (self.packed_code.type_sets.len > 0) &self.packed_type_cache else null,
         };
+        return self.expand_actions_packed_master_dispatch(
+            cm,
+            cur_slots,
+            interner,
+            &pctx,
+            stutter_out,
+        );
+    }
+
+    fn expand_actions_packed_master_dispatch(
+        self: *Checker,
+        cm: *const general_ir.CompiledModel,
+        cur_slots: []const packed_row.LeafId,
+        interner: packed_row.LeafInterner,
+        pctx: *general_ir.PackedExecCtx,
+        stutter_out: *u32,
+    ) BfsError!MasterExpRes {
+        assert(self.packed_active and cur_slots.len == self.packed_schema.total_slots);
+        const n_acts = self.env.actions.items.len;
         const p_entries = self.packed_code.action_entries;
-        if (self.packed_dispatch.use_masks) {
-            var active = self.packed_dispatch.active_mask(cur_slots, env.actions.items.len);
+        var batch_opt = self.vm.prepare_action_batch(
+            cm,
+            self.env,
+            pctx,
+            self.n,
+            &self.acts,
+            self.can_fast_stutter(),
+        );
+        const bp: ?*general_ir.VmExec.PackedActionBatch = if (batch_opt != null)
+            &batch_opt.?
+        else
+            null;
+        if (n_acts <= 64) {
+            var active = self.packed_dispatch.compute_active_mask(cur_slots, n_acts);
+            if (bp) |b| if (general_ir.VmExec.batch_has_native_loop(b) and p_entries.len > 0) {
+                return self.run_native_action_batch_master(
+                    cm,
+                    p_entries,
+                    cur_slots,
+                    interner,
+                    pctx,
+                    b,
+                    &active,
+                    stutter_out,
+                );
+            };
             while (active != 0) {
                 const ai: usize = @intCast(@ctz(active));
                 active &= active - 1;
@@ -13553,13 +13908,15 @@ const Checker = struct {
                     ai,
                     cur_slots,
                     interner,
-                    &pctx,
+                    pctx,
+                    bp,
+                    stutter_out,
                 );
                 if (r != .ok) return r;
             }
             return .ok;
         }
-        for (0..env.actions.items.len) |ai| {
+        for (0..n_acts) |ai| {
             if (self.packed_dispatch.should_skip(ai, cur_slots)) continue;
             const r = try self.run_one_action_packed_master(
                 cm,
@@ -13567,9 +13924,63 @@ const Checker = struct {
                 ai,
                 cur_slots,
                 interner,
-                &pctx,
+                pctx,
+                bp,
+                stutter_out,
             );
             if (r != .ok) return r;
+        }
+        return .ok;
+    }
+
+    fn run_native_action_batch_master(
+        self: *Checker,
+        cm: *const general_ir.CompiledModel,
+        p_entries: []const u32,
+        cur_slots: []const packed_row.LeafId,
+        interner: packed_row.LeafInterner,
+        pctx: *general_ir.PackedExecCtx,
+        bp: *general_ir.VmExec.PackedActionBatch,
+        active: *u64,
+        stutter_out: *u32,
+    ) BfsError!MasterExpRes {
+        assert(self.packed_active and p_entries.len > 0);
+        while (active.* != 0) {
+            const res = try general_ir.VmExec.exec_action_batch_mask(
+                bp,
+                p_entries,
+                active,
+                stutter_out,
+            );
+            switch (res) {
+                .done => return .ok,
+                .uncompiled_ai => |ai| {
+                    const r = try self.run_one_action_packed_master(
+                        cm,
+                        p_entries,
+                        ai,
+                        cur_slots,
+                        interner,
+                        pctx,
+                        bp,
+                        stutter_out,
+                    );
+                    if (r != .ok) return r;
+                },
+                .fallback_ai => |ai| {
+                    if (pctx.shape_mismatch) {
+                        self.packed_mismatch_mask |= pctx.mismatch_var_mask;
+                        return .shape_mismatch;
+                    }
+                    const r = try self.expand_action_packed_master_fb(ai, cur_slots, interner);
+                    if (r != .ok) return r;
+                },
+                .eval_failed => {
+                    const ai = bp.vm.jit_ctx.action_id;
+                    const r = try self.expand_action_packed_master_fb(ai, cur_slots, interner);
+                    if (r != .ok) return r;
+                },
+            }
         }
         return .ok;
     }
@@ -13582,20 +13993,30 @@ const Checker = struct {
         cur_slots: []const packed_row.LeafId,
         interner: packed_row.LeafInterner,
         pctx: *general_ir.PackedExecCtx,
+        batch_ptr: ?*general_ir.VmExec.PackedActionBatch,
+        stutter_out: *u32,
     ) BfsError!MasterExpRes {
         assert(ai < cm.actions.len);
         assert(self.packed_active);
         const entry = if (ai < p_entries.len) p_entries[ai] else cm.actions[ai].fast_body_entry;
         if (entry != general_ir.invalid_pc) {
-            const ar = try self.vm.exec_action_packed(
-                cm,
-                entry,
-                self.env,
-                pctx,
-                self.n,
-                &self.acts,
-                @intCast(ai),
-            );
+            const ar = if (batch_ptr) |bp|
+                try general_ir.VmExec.exec_action_batch_one(
+                    bp,
+                    entry,
+                    @intCast(ai),
+                    stutter_out,
+                )
+            else
+                try self.vm.exec_action_packed(
+                    cm,
+                    entry,
+                    self.env,
+                    pctx,
+                    self.n,
+                    &self.acts,
+                    @intCast(ai),
+                );
             if (pctx.shape_mismatch) {
                 self.packed_mismatch_mask |= pctx.mismatch_var_mask;
                 return .shape_mismatch;
@@ -14239,15 +14660,17 @@ const Checker = struct {
             self.worker_pool = try GeneralWorkerPool.create(self.gpa, self, wcount);
         }
         const pool = self.worker_pool.?;
+        const batch_len = batch_end - self.head;
+        const per_w: usize = (batch_len + wcount - 1) / wcount;
         for (pool.workers) |*w| {
             w.reset_level();
+            try w.reserve_packed_level(per_w, self.packed_schema.total_slots);
             try w.env.sync_worker(self.env, null);
         }
         if (!try self.sync_leaf_range_cache()) {
             self.need_restart_unpacked = true;
             return null;
         }
-        const batch_len = batch_end - self.head;
         if (!self.record or self.can_use_atomic_record()) {
             try self.fps.prepare_atomic(self.gpa, batch_len);
             pool.atomic_fps = &self.fps;
@@ -17056,6 +17479,12 @@ const Checker = struct {
         self.record_next_accs.clearAndFree(self.gpa);
         self.expand_row.clearAndFree(self.gpa);
         self.leaf_pred_cache.deinit(self.gpa);
+        if (self.fast_con_slots.len > 0) {
+            self.gpa.free(self.fast_con_slots);
+            self.fast_con_slots = &.{};
+        }
+        self.fast_con_mask = packed_row.slot_mask_empty;
+        self.fast_constraints_only = false;
         self.packed_code.deinit(self.gpa);
         self.packed_dispatch.deinit(self.gpa);
         self.packed_type_cache.deinit(self.gpa);

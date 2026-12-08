@@ -177,8 +177,21 @@ const off_tcache: i32 = @intCast(@offsetOf(JitCtx, "type_cache_ptr"));
 const off_ev_leaf: i32 = @intCast(@offsetOf(JitCtx, "except_is_leaf"));
 const off_ev_dst: i32 = @intCast(@offsetOf(JitCtx, "except_dst"));
 const off_ev_touched: i32 = @intCast(@offsetOf(JitCtx, "except_touched"));
+const off_tb_used: i32 = @intCast(@offsetOf(JitCtx, "tier_b_used"));
+const off_epc: i32 = @intCast(@offsetOf(JitCtx, "entry_pc"));
 const off_en_mode: i32 = @intCast(@offsetOf(JitCtx, "enabled_mode"));
 const off_bs_descs: i32 = @intCast(@offsetOf(JitCtx, "bs_descs_ptr"));
+const off_nxt_dirty: i32 = @intCast(@offsetOf(JitCtx, "nxt_dirty"));
+const off_ev_dirty: i32 = @intCast(@offsetOf(JitCtx, "ev_dirty"));
+const off_stutter_ok: i32 = @intCast(@offsetOf(JitCtx, "stutter_ok"));
+const off_stutter_cnt: i32 = @intCast(@offsetOf(JitCtx, "stutter_count"));
+const off_batch_active: i32 = @intCast(@offsetOf(JitCtx, "batch_active"));
+const off_batch_elen: i32 = @intCast(@offsetOf(JitCtx, "batch_entries_len"));
+const off_batch_sbase: i32 = @intCast(@offsetOf(JitCtx, "batch_stutter_base"));
+const off_batch_mask: i32 = @intCast(@offsetOf(JitCtx, "batch_mask"));
+const off_batch_eptr: i32 = @intCast(@offsetOf(JitCtx, "batch_entries_ptr"));
+const off_batch_rbase: i32 = @intCast(@offsetOf(JitCtx, "batch_rows_base"));
+const off_batch_abase: i32 = @intCast(@offsetOf(JitCtx, "batch_acts_base"));
 
 pub const NativeJit = struct {
     buf: rt.CodeBuf = .{},
@@ -421,9 +434,12 @@ const JitCompiler = struct {
     exit_fallback_pos: u32 = 0,
     shared_err_exit_pos: u32 = 0,
     shared_copy_nxt_pos: u32 = 0,
+    shared_ev_mat_pos: u32 = 0,
     shared_resolve_scratch_pos: u32 = 0,
     shared_next_bitset_pos: u32 = 0,
     shared_guard_fail_pos: u32 = 0,
+    batch_tramp_pos: u32 = invalid_pc,
+    batch_after_action_pos: u32 = 0,
     unit_base: u32 = 0,
     unit_len: u32 = 0,
     cur_ev: u16 = invalid_u16,
@@ -474,6 +490,8 @@ const JitCompiler = struct {
         try self.a.ret();
 
         self.exit_action_done_pos = self.a.pos();
+        try self.a.alu_mi32(.cmp, .rbx, off_batch_active, 0);
+        const j_batch_done = try self.a.jcc_rel32(.ne);
         try self.a.mov_mi32(.rbx, off_otag, rt.out_action_done);
         const p1 = try self.a.jmp_rel32();
         self.a.patch_rel32(p1, self.exit_epilogue_pos);
@@ -489,19 +507,217 @@ const JitCompiler = struct {
         const p3 = try self.a.jmp_rel32();
         self.a.patch_rel32(p3, self.exit_epilogue_pos);
 
-        // shared_copy_nxt: copies cur_slots[0..stride] into nxt_packed. Clobbers rdi, rsi, rcx.
+        // shared_copy_nxt: copies cur_slots[0..stride] into nxt_packed. Clobbers rax,rdi,rsi,rcx.
         self.shared_copy_nxt_pos = self.a.pos();
         try self.a.mov_rm64(.rdi, .rbx, off_nxtp);
-        try self.a.mov_rr64(.rsi, .r12);
-        try self.a.mov_rm32(.rcx, .rbx, off_stride);
-        try self.a.rep_movsd();
+        if (self.schema) |sc| {
+            try self.emit_copy_dwords_fixed(.rdi, 0, .r12, 0, sc.total_slots);
+        } else {
+            try self.a.mov_rr64(.rsi, .r12);
+            try self.a.mov_rm32(.rcx, .rbx, off_stride);
+            try self.emit_copy_dwords_dyn();
+        }
         try self.a.mov_mi32(.rbx, off_ncopied, 1);
         try self.a.ret();
 
+        try self.emit_shared_ev_materialize();
         try self.emit_shared_resolve_scratch();
         try self.emit_shared_next_bitset();
         try self.emit_shared_guard_fail();
+        try self.emit_batch_tramp(j_batch_done);
         assert(self.shared_guard_fail_pos > self.shared_next_bitset_pos);
+    }
+
+    /// Materializes lazy direct EXCEPT target into nxt_packed[var_start..] on first dirty write.
+    /// Entry: r10 = vm_ptr. Preserves r10, rsi, rdx; returns r9 = ctx.except_dst.
+    fn emit_shared_ev_materialize(self: *JitCompiler) error{OutOfMemory}!void {
+        assert(self.shared_copy_nxt_pos > 0 and self.code.len > 0);
+        self.shared_ev_mat_pos = self.a.pos();
+        try self.a.cmp_mi8(.r10, vm_off_ev_direct, 0);
+        const j_buf = try self.a.jcc_rel32(.e);
+        try self.a.mov_rr64(.r11, .rsi);
+        try self.emit_ensure_nxt_copied();
+        try self.a.mov_rr64(.rsi, .r11);
+        try self.a.mov_rm16_zx(.rax, .r10, vm_off_ev_var);
+        try self.a.mov_rm64(.r8, .rbx, off_vstarts);
+        try self.a.mov_rm16_zx_sib(.rax, .r8, .rax, 1, 0);
+        try self.a.mov_rm64(.r9, .rbx, off_nxtp);
+        try self.a.lea64_sib(.r9, .r9, .rax, 2, 0);
+        try self.a.mov_mr64(.rbx, off_ev_dst, .r9);
+        try self.a.mov_mi32(.rbx, off_ev_dirty, 1);
+        try self.a.ret();
+        self.a.patch_rel32(j_buf, self.a.pos());
+        try self.a.mov_rm64(.r9, .rbx, off_ev_dst);
+        try self.a.mov_mi32(.rbx, off_ev_dirty, 1);
+        try self.a.ret();
+    }
+
+    fn emit_batch_tramp(self: *JitCompiler, j_batch_done: u32) error{OutOfMemory}!void {
+        assert(self.exit_epilogue_pos > 0 and self.code.len > 0);
+        self.batch_tramp_pos = self.a.pos();
+        try self.a.push_r(.rbx);
+        try self.a.push_r(.rbp);
+        try self.a.push_r(.r12);
+        try self.a.push_r(.r13);
+        try self.a.push_r(.r14);
+        try self.a.push_r(.r15);
+        try self.a.alu_ri64(.sub, .rsp, 8);
+        try self.a.mov_rr64(.rbx, .rdi);
+        try self.emit_load_pinned();
+        const next_pos = self.a.pos();
+        try self.emit_batch_next_action(next_pos);
+        self.batch_after_action_pos = self.a.pos();
+        self.a.patch_rel32(j_batch_done, self.batch_after_action_pos);
+        try self.emit_batch_after_action(next_pos);
+    }
+
+    fn emit_batch_next_action(self: *JitCompiler, _: u32) error{OutOfMemory}!void {
+        assert(self.exit_epilogue_pos > 0 and self.code.len > 0);
+        try self.a.mov_rm64(.rax, .rbx, off_batch_mask);
+        try self.a.test_rr64(.rax, .rax);
+        const j_done = try self.a.jcc_rel32(.e);
+        try self.a.bsf64(.rcx, .rax);
+        try self.a.lea64(.rdx, .rax, -1);
+        try self.a.alu_rr64(.and_op, .rax, .rdx);
+        try self.a.mov_mr64(.rbx, off_batch_mask, .rax);
+        try self.a.mov_mr32(.rbx, off_actid, .rcx);
+        try self.a.alu_rm32(.cmp, .rcx, .rbx, off_batch_elen);
+        const j_unc1 = try self.a.jcc_rel32(.ae);
+        try self.a.mov_rm64(.rdx, .rbx, off_batch_eptr);
+        try self.a.mov_rm32_sib(.rax, .rdx, .rcx, 2, 0);
+        try self.a.alu_ri32(.cmp, .rax, -1);
+        const j_unc2 = try self.a.jcc_rel32(.e);
+        try self.a.mov_mr32(.rbx, off_epc, .rax);
+        try self.a.mov_rm64(.r8, .rbx, off_p2o);
+        try self.a.mov_rm32_sib(.rdx, .r8, .rax, 2, 0);
+        try self.a.alu_ri32(.cmp, .rdx, -1);
+        const j_unc3 = try self.a.jcc_rel32(.e);
+        try self.a.mov_rm64(.r8, .rbx, off_orows);
+        try self.a.mov_rm64(.rax, .r8, al_off_len);
+        try self.a.mov_mr64(.rbx, off_batch_rbase, .rax);
+        try self.a.mov_rm64(.r9, .rbx, off_acts);
+        try self.a.mov_rm64(.rax, .r9, al_off_len);
+        try self.a.mov_mr64(.rbx, off_batch_abase, .rax);
+        try self.a.mov_rm32(.rax, .rbx, off_stutter_cnt);
+        try self.a.mov_mr32(.rbx, off_batch_sbase, .rax);
+        try self.a.mov_rm64(.rbp, .rbx, off_pent);
+        try self.a.mov_rm64(.r15, .rbx, off_gleaf);
+        try self.a.mov_rm64(.r13, .rbx, off_sbase);
+        try self.a.mov_mi32(.rbx, off_otag, rt.out_none);
+        try self.a.mov_ri32(.rax, @intCast(general_ir.max_vm_steps));
+        try self.a.mov_mr64(.rbx, off_steps, .rax);
+        try self.a.alu_rm64(.add, .rdx, .rbx, off_cbase);
+        try self.a.jmp_r(.rdx);
+        const unc_pos = self.a.pos();
+        for ([_]u32{ j_unc1, j_unc2, j_unc3 }) |jp| self.a.patch_rel32(jp, unc_pos);
+        try self.a.mov_mi32(.rbx, off_otag, rt.out_batch_uncompiled);
+        self.a.patch_rel32(try self.a.jmp_rel32(), self.exit_epilogue_pos);
+        self.a.patch_rel32(j_done, self.a.pos());
+        try self.a.mov_mi32(.rbx, off_otag, rt.out_batch_all_done);
+        self.a.patch_rel32(try self.a.jmp_rel32(), self.exit_epilogue_pos);
+    }
+
+    fn emit_batch_after_action(self: *JitCompiler, next_pos: u32) error{OutOfMemory}!void {
+        assert(next_pos > 0 and self.exit_epilogue_pos > 0);
+        try self.a.mov_rm32(.rax, .rbx, off_tb_used);
+        try self.a.alu_rm32(.or_op, .rax, .rbx, off_ev_touched);
+        const j_clean = try self.a.jcc_rel32(.ne);
+        try self.a.mov_rm32(.rax, .rbx, off_nasg);
+        try self.a.alu_rm32(.or_op, .rax, .rbx, off_ncopied);
+        try self.a.alu_rm32(.or_op, .rax, .rbx, off_cp);
+        try self.a.alu_rm32(.or_op, .rax, .rbx, off_lp);
+        try self.a.alu_rm32(.or_op, .rax, .rbx, off_tp);
+        self.a.patch_rel32(try self.a.jcc_rel32(.e), next_pos);
+        try self.a.alu_rr32(.xor_op, .rax, .rax);
+        try self.a.mov_mr64(.rbx, off_nmask, .rax);
+        try self.a.mov_mr32(.rbx, off_nasg, .rax);
+        try self.a.mov_mr32(.rbx, off_cp, .rax);
+        try self.a.mov_mr32(.rbx, off_lp, .rax);
+        try self.a.mov_mr32(.rbx, off_tp, .rax);
+        try self.a.mov_mr32(.rbx, off_ncopied, .rax);
+        try self.a.mov_mr32(.rbx, off_nxt_dirty, .rax);
+        try self.a.mov_mr32(.rbx, off_ev_dirty, .rax);
+        self.a.patch_rel32(try self.a.jmp_rel32(), next_pos);
+        self.a.patch_rel32(j_clean, self.a.pos());
+        try self.a.mov_mi32(.rbx, off_otag, rt.out_batch_step);
+        self.a.patch_rel32(try self.a.jmp_rel32(), self.exit_epilogue_pos);
+    }
+
+    /// Copies `cnt` u32 dwords from `[src + src_off]` to `[dst + dst_off]`.
+    /// Clobbers `rcx` (and `rax, rsi, rdi` when `cnt > 64`) and `xmm0, xmm1`.
+    fn emit_copy_dwords_fixed(
+        self: *JitCompiler,
+        dst: x64.Reg,
+        dst_off: i32,
+        src: x64.Reg,
+        src_off: i32,
+        cnt: u32,
+    ) error{OutOfMemory}!void {
+        assert(cnt <= packed_row.max_flat_slots);
+        assert(dst != src or dst_off != src_off or cnt == 0);
+        if (cnt == 0) return;
+        if (cnt > 64) {
+            if (dst != .rdi or dst_off != 0) try self.a.lea64(.rdi, dst, dst_off);
+            if (src != .rsi or src_off != 0) try self.a.lea64(.rsi, src, src_off);
+            try self.a.mov_ri32(.rcx, cnt);
+            return self.emit_copy_dwords_dyn();
+        }
+        var off: i32 = 0;
+        var rem: u32 = cnt;
+        while (rem >= 8) : ({
+            rem -= 8;
+            off += 32;
+        }) {
+            try self.a.movdqu_xm(0, src, src_off + off);
+            try self.a.movdqu_xm(1, src, src_off + off + 16);
+            try self.a.movdqu_mx(dst, dst_off + off, 0);
+            try self.a.movdqu_mx(dst, dst_off + off + 16, 1);
+        }
+        if (rem >= 4) {
+            try self.a.movdqu_xm(0, src, src_off + off);
+            try self.a.movdqu_mx(dst, dst_off + off, 0);
+            rem -= 4;
+            off += 16;
+        }
+        if (rem >= 2) {
+            try self.a.mov_rm64(.rcx, src, src_off + off);
+            try self.a.mov_mr64(dst, dst_off + off, .rcx);
+            rem -= 2;
+            off += 8;
+        }
+        if (rem == 1) {
+            try self.a.mov_rm32(.rcx, src, src_off + off);
+            try self.a.mov_mr32(dst, dst_off + off, .rcx);
+        }
+    }
+
+    /// Copies `ecx` u32 dwords from `[rsi]` to `[rdi]`. Clobbers `rax, rcx, rsi, rdi, xmm0`.
+    fn emit_copy_dwords_dyn(self: *JitCompiler) error{OutOfMemory}!void {
+        assert(self.a.pos() > 0 and self.code.len > 0);
+        try self.a.alu_ri32(.cmp, .rcx, 4);
+        const j_lt4 = try self.a.jcc_rel32(.b);
+        const lp4 = self.a.pos();
+        try self.a.movdqu_xm(0, .rsi, 0);
+        try self.a.movdqu_mx(.rdi, 0, 0);
+        try self.a.alu_ri64(.add, .rsi, 16);
+        try self.a.alu_ri64(.add, .rdi, 16);
+        try self.a.alu_ri32(.sub, .rcx, 4);
+        try self.a.alu_ri32(.cmp, .rcx, 4);
+        self.a.patch_rel32(try self.a.jcc_rel32(.ae), lp4);
+        self.a.patch_rel32(j_lt4, self.a.pos());
+        try self.a.alu_ri32(.cmp, .rcx, 2);
+        const j_lt2 = try self.a.jcc_rel32(.b);
+        try self.a.mov_rm64(.rax, .rsi, 0);
+        try self.a.mov_mr64(.rdi, 0, .rax);
+        try self.a.alu_ri64(.add, .rsi, 8);
+        try self.a.alu_ri64(.add, .rdi, 8);
+        try self.a.alu_ri32(.sub, .rcx, 2);
+        self.a.patch_rel32(j_lt2, self.a.pos());
+        try self.a.test_rr32(.rcx, .rcx);
+        const j_done = try self.a.jcc_rel32(.e);
+        try self.a.mov_rm32(.rax, .rsi, 0);
+        try self.a.mov_mr32(.rdi, 0, .rax);
+        self.a.patch_rel32(j_done, self.a.pos());
     }
 
     /// shared_resolve_scratch(eax = scratch ValueId) -> r8 = &entry, r9 = ids_base.
@@ -605,12 +821,24 @@ const JitCompiler = struct {
         assert(self.a.pos() > 0 and self.code.len > 0);
         // On entry: r9 = &cps[cp-1], edx = n_assigned, r10d = c.trail_len.
         // Guaranteed: edx > r10d and stride != 0.
+        try self.a.test_rr32(.r10, .r10);
+        const j_part = try self.a.jcc_rel32(.ne);
+        try self.a.alu_rr32(.xor_op, .rax, .rax);
+        try self.a.mov_mr64(.rbx, off_nmask, .rax);
+        try self.a.mov_mr32(.rbx, off_nasg, .rax);
+        try self.a.mov_mr32(.rbx, off_ncopied, .rax);
+        try self.a.mov_mr32(.rbx, off_nxt_dirty, .rax);
+        const j_done = try self.a.jmp_rel32();
+
+        self.a.patch_rel32(j_part, self.a.pos());
         try self.a.mov_rm64(.r11, .rbx, off_trail);
         const lp = self.a.pos();
         try self.a.alu_ri32(.sub, .rdx, 1);
         try self.a.mov_rm8_zx_sib(.rax, .r11, .rdx, 0, 0);
-        try self.a.btr_mr64(.rbx, off_nmask, .rax);
-        try self.a.alu_mi32(.cmp, .rbx, off_ncopied, 0);
+        try self.a.mov_rm64(.r8, .rbx, off_nmask);
+        try self.a.btr_rr64(.r8, .rax);
+        try self.a.mov_mr64(.rbx, off_nmask, .r8);
+        try self.a.alu_mi32(.cmp, .rbx, off_nxt_dirty, 0);
         const j_skip = try self.a.jcc_rel32(.e);
         try self.a.mov_rm64(.r8, .rbx, off_vstarts);
         try self.a.mov_rm16_zx_sib(.r8, .r8, .rax, 1, 0);
@@ -619,12 +847,22 @@ const JitCompiler = struct {
         try self.a.mov_rm64(.rdi, .rbx, off_nxtp);
         try self.a.lea64_sib(.rdi, .rdi, .r8, 2, 0);
         try self.a.lea64_sib(.rsi, .r12, .r8, 2, 0);
-        try self.a.rep_movsd();
+        try self.emit_copy_dwords_dyn();
         self.a.patch_rel32(j_skip, self.a.pos());
         try self.a.alu_rr32(.cmp, .rdx, .r10);
         const j_more = try self.a.jcc_rel32(.a);
         self.a.patch_rel32(j_more, lp);
         try self.a.mov_mr32(.rbx, off_nasg, .rdx);
+        self.a.patch_rel32(j_done, self.a.pos());
+    }
+
+    fn emit_bt_jump_alt(self: *JitCompiler) error{OutOfMemory}!void {
+        assert(self.a.pos() > 0 and self.code.len > 0);
+        try self.a.mov_rm32(.rax, .r9, cp_off_alt);
+        try self.a.mov_rm64(.r8, .rbx, off_p2o);
+        try self.a.mov_rm32_sib(.rax, .r8, .rax, 2, 0);
+        try self.a.alu_rm64(.add, .rax, .rbx, off_cbase);
+        try self.a.jmp_r(.rax);
     }
 
     fn emit_bt_dispatch_kind(self: *JitCompiler) error{OutOfMemory}!void {
@@ -633,9 +871,9 @@ const JitCompiler = struct {
         try self.a.mov_rm8_zx(.rcx, .r9, cp_off_kind);
         try self.a.test_rr32(.rcx, .rcx);
         const j_not_disj = try self.a.jcc_rel32(.ne);
-        // .disj: pop cp
+        // .disj: pop cp, dedicated indirect branch for BTB separation.
         try self.a.alu_mi32(.sub, .rbx, off_cp, 1);
-        const j_go1 = try self.a.jmp_rel32();
+        try self.emit_bt_jump_alt();
 
         self.a.patch_rel32(j_not_disj, self.a.pos());
         try self.a.alu_ri32(.cmp, .rcx, 1);
@@ -657,7 +895,8 @@ const JitCompiler = struct {
         try self.a.alu_rm32(.cmp, .rdx, .r9, cp_off_len);
         const j_keep1 = try self.a.jcc_rel32(.b);
         try self.a.alu_mi32(.sub, .rbx, off_cp, 1);
-        const j_go2 = try self.a.jmp_rel32();
+        self.a.patch_rel32(j_keep1, self.a.pos());
+        try self.emit_bt_jump_alt();
 
         self.a.patch_rel32(j_intv, self.a.pos());
         try self.a.alu_ri32(.cmp, .rcx, 2);
@@ -675,21 +914,14 @@ const JitCompiler = struct {
         const j_go3 = try self.a.jmp_rel32();
         self.a.patch_rel32(j_pop2, self.a.pos());
         try self.a.alu_mi32(.sub, .rbx, off_cp, 1);
-        const j_go4 = try self.a.jmp_rel32();
+        self.a.patch_rel32(j_go3, self.a.pos());
+        try self.emit_bt_jump_alt();
 
         // .iter_bitset (kind == 3): yield elems[c.idx], advance via shared_next_bitset.
         self.a.patch_rel32(j_bs, self.a.pos());
         const j_go5 = try self.emit_bt_dispatch_bitset();
-
-        const go_pos = self.a.pos();
-        for ([_]u32{ j_go1, j_keep1, j_go2, j_go3, j_go4, j_go5 }) |jp| {
-            self.a.patch_rel32(jp, go_pos);
-        }
-        try self.a.mov_rm32(.rax, .r9, cp_off_alt);
-        try self.a.mov_rm64(.r8, .rbx, off_p2o);
-        try self.a.mov_rm32_sib(.rax, .r8, .rax, 2, 0);
-        try self.a.alu_rm64(.add, .rax, .rbx, off_cbase);
-        try self.a.jmp_r(.rax);
+        self.a.patch_rel32(j_go5, self.a.pos());
+        try self.emit_bt_jump_alt();
     }
 
     fn emit_bt_dispatch_bitset(self: *JitCompiler) error{OutOfMemory}!u32 {
@@ -757,6 +989,8 @@ const JitCompiler = struct {
 
         try self.a.alu_mi32(.cmp, .rbx, off_bp, 0);
         const js1 = try self.a.jcc_rel32(.ne);
+        try self.a.alu_mi32(.cmp, .rbx, off_ev_touched, 0);
+        const js_ev = try self.a.jcc_rel32(.ne);
         try self.a.alu_ri32(.sub, .rax, 1);
         try self.a.imul_rri32(.r9, .rax, cp_size);
         try self.a.alu_rm64(.add, .r9, .rbx, off_vm);
@@ -789,7 +1023,7 @@ const JitCompiler = struct {
         try self.emit_bt_dispatch_kind();
 
         const slow_pos = self.a.pos();
-        for ([_]u32{ js1, js2, js3, vjs[0], vjs[1], vjs[2], vjs[3], js8 }) |jp| {
+        for ([_]u32{ js1, js_ev, js2, js3, vjs[0], vjs[1], vjs[2], vjs[3], js8 }) |jp| {
             self.a.patch_rel32(jp, slow_pos);
         }
         try self.a.mov_mr64(.rbx, off_sp, .r13);
@@ -1760,6 +1994,7 @@ const JitCompiler = struct {
             try self.a.imul_rri32(.r8, .r8, @bitCast(packed_row.BitsetUniv.rec_hash_prime));
         }
         try self.a.mov_ri64(.r9, @intFromPtr(univ.rec_slots.ptr));
+        try self.a.mov_ri64(.r10, @intFromPtr(univ.rec_vals.ptr));
         try self.a.mov_rr32(.rdx, .r8);
         try self.a.alu_ri32(.and_op, .rdx, @bitCast(univ.rec_mask));
         const probe_lp = self.a.pos();
@@ -1780,12 +2015,11 @@ const JitCompiler = struct {
         j_nexts[n_next] = try self.a.jcc_rel32(.ne);
         n_next += 1;
         try self.a.mov_rm32(.rsi, .rdi, rbs_off_voff);
-        try self.a.mov_ri64(.r10, @intFromPtr(univ.rec_vals.ptr));
-        try self.a.lea64_sib(.r10, .r10, .rsi, 2, 0);
+        try self.a.lea64_sib(.r11, .r10, .rsi, 2, 0);
         for (0..n) |k| {
             const stk_off: i32 = -@as(i32, @intCast((n - perm[k]) * 4));
             try self.a.mov_rm32(.rax, .r13, stk_off);
-            try self.a.alu_rm32(.cmp, .rax, .r10, @as(i32, @intCast(k)) * 4);
+            try self.a.alu_rm32(.cmp, .rax, .r11, @as(i32, @intCast(k)) * 4);
             j_nexts[n_next] = try self.a.jcc_rel32(.ne);
             n_next += 1;
         }
@@ -1847,22 +2081,25 @@ const JitCompiler = struct {
         }
         const bit: u64 = @as(u64, 1) << @intCast(vi);
         try self.a.mov_rr32(.r8, .rcx);
-        try self.emit_ensure_nxt_copied();
-        try self.a.mov_rr32(.rdx, .r8);
-        try self.a.shift_ri32(.shr, .rdx, 5);
-        try self.a.mov_rr32(.rcx, .r8);
+        try self.a.shift_ri32(.shr, .r8, 5);
         try self.a.alu_ri32(.and_op, .rcx, 31);
         try self.a.mov_ri32(.rsi, 1);
         try self.a.shl_cl32(.rsi);
-        try self.a.mov_rm32_sib(.rax, .r12, .rdx, 2, start_b);
+        try self.a.mov_rm32_sib(.rax, .r12, .r8, 2, start_b);
+        try self.a.mov_rr32(.r9, .rax);
         if ((op1.flags & 2) != 0) {
             try self.a.not_r32(.rsi);
-            try self.a.alu_rr32(.and_op, .rax, .rsi);
+            try self.a.alu_rr32(.and_op, .r9, .rsi);
         } else {
-            try self.a.alu_rr32(.or_op, .rax, .rsi);
+            try self.a.alu_rr32(.or_op, .r9, .rsi);
         }
-        try self.a.mov_rm64(.r9, .rbx, off_nxtp);
-        try self.a.mov_mr32_sib(.r9, .rdx, 2, start_b, .rax);
+        try self.a.alu_rr32(.cmp, .rax, .r9);
+        const j_same = try self.a.jcc_rel32(.e);
+        try self.emit_ensure_nxt_copied();
+        try self.a.mov_rm64(.r10, .rbx, off_nxtp);
+        try self.a.mov_mr32_sib(.r10, .r8, 2, start_b, .r9);
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
+        self.a.patch_rel32(j_same, self.a.pos());
         try self.a.mov_ri64(.r10, bit);
         try self.a.alu_mr64(.or_op, .rbx, off_nmask, .r10);
         try self.a.mov_rm32(.rdx, .rbx, off_nasg);
@@ -2042,6 +2279,7 @@ const JitCompiler = struct {
             n_miss += 1;
         }
         try self.emit_ensure_nxt_copied();
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
         try self.a.mov_rm64(.r9, .rbx, off_nxtp);
         try self.a.mov_rm64(.r8, .rbx, off_p2l_ptr);
         for (lvids[0..cnt], 0..) |lv, k| {
@@ -2337,7 +2575,14 @@ const JitCompiler = struct {
             .call_builtin => return self.emit_builtin_op(inst, abs_pc, rel),
             .check_in_set => return self.emit_check_in_set(inst, abs_pc, rel),
             .check_set => return self.emit_check_set(inst, abs_pc, rel),
-            .mk_tuple,
+            .mk_tuple => if (inst.a == 2)
+                return self.emit_mk_tuple2(abs_pc)
+            else
+                return self.emit_tier_a_inst_stack(
+                    @intFromPtr(&rt.jit_op_stack_misc),
+                    inst,
+                    abs_pc,
+                ),
             .mk_record,
             .mk_rec_set,
             .mk_set,
@@ -2405,6 +2650,7 @@ const JitCompiler = struct {
                 return self.emit_loop_op(inst, abs_pc, rel),
             .pair_quant_init,
             .pair_iter_push,
+            => return self.emit_pair_loop_init(inst, abs_pc, rel),
             .seq_iter_push,
             .select_idx_next,
             .sort_begin,
@@ -2436,6 +2682,19 @@ const JitCompiler = struct {
             .abs_pc = abs_pc,
             .rel_pc = abs_pc - self.unit_base,
         });
+    }
+
+    fn emit_mk_tuple2(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
+        assert(abs_pc < self.code.len);
+        assert(self.shared_err_exit_pos > 0);
+        try self.flush_tos();
+        try self.a.mov_rm32(.rdx, .r13, -4);
+        try self.a.mov_rm32(.rsi, .r13, -8);
+        try self.a.alu_ri64(.sub, .r13, 8);
+        try self.a.mov_rr64(.rdi, .rbx);
+        try self.a.call_abs(@intFromPtr(&rt.jit_op_mk_tuple2));
+        try self.emit_check_u64_err(abs_pc);
+        try self.tos_push_reg(.rax);
     }
 
     fn emit_tier_a_u32_stack(
@@ -4484,31 +4743,24 @@ const JitCompiler = struct {
         try self.a.mov_mi8(.r10, vm_off_ev_packed, 1);
         try self.a.mov_mi32(.rbx, off_ev_touched, 1);
         try self.a.mov_mi32(.rbx, off_ev_leaf, 0);
+        try self.a.mov_mi32(.rbx, off_ev_dirty, 0);
 
-        try self.a.alu_mi32(.cmp, .rbx, off_cp, 0);
-        const j_buf1 = try self.a.jcc_rel32(.ne);
         try self.a.mov_ri64(.rax, bit);
         try self.a.test_mr64(.rbx, off_nmask, .rax);
-        const j_buf2 = try self.a.jcc_rel32(.ne);
+        const j_buf = try self.a.jcc_rel32(.ne);
 
-        // Direct into nxt_packed[start..]
-        try self.emit_ensure_nxt_copied();
+        // Lazy direct EXCEPT: read from cur_slots[start..], materialize nxt_packed on first write.
         try self.a.mov_mi8(.r10, vm_off_ev_direct, 1);
-        try self.a.mov_rm64(.r9, .rbx, off_nxtp);
-        if (start_b != 0) try self.a.alu_ri64(.add, .r9, start_b);
+        try self.a.lea64(.r9, .r12, start_b);
         try self.a.mov_mr64(.rbx, off_ev_dst, .r9);
         const j_done = try self.a.jmp_rel32();
 
-        // Buffered into vm.except_buf[0..cnt] (cp > 0 or already assigned!)
-        const buf_pos = self.a.pos();
-        self.a.patch_rel32(j_buf1, buf_pos);
-        self.a.patch_rel32(j_buf2, buf_pos);
+        // Buffered into vm.except_buf[0..cnt] (already assigned).
+        self.a.patch_rel32(j_buf, self.a.pos());
         try self.a.mov_mi8(.r10, vm_off_ev_direct, 0);
         try self.a.lea64(.rdi, .r10, vm_off_ev_buf);
         try self.a.mov_mr64(.rbx, off_ev_dst, .rdi);
-        try self.a.lea64(.rsi, .r12, start_b);
-        try self.a.mov_ri32(.rcx, cnt);
-        try self.a.rep_movsd();
+        try self.emit_copy_dwords_fixed(.rdi, 0, .r12, start_b, cnt);
         self.a.patch_rel32(j_done, self.a.pos());
     }
 
@@ -4728,6 +4980,10 @@ const JitCompiler = struct {
         const j3 = try self.a.jcc_rel32(.ne);
         for ([_]u32{ j1, j2, j3 }) |jp| try self.push_cold_at(.tier_b_except, jp, abs_pc, rel);
 
+        try self.a.alu_mi32(.cmp, .rbx, off_ev_dirty, 0);
+        const j_mat = try self.a.jcc_rel32(.ne);
+        self.a.patch_rel32(try self.a.call_rel32(), self.shared_ev_mat_pos);
+        self.a.patch_rel32(j_mat, self.a.pos());
         try self.a.mov_rm16_zx(.rdx, .r10, vm_off_ev_slots + @as(i32, depth - 1) * 2);
         try self.a.mov_rm64(.r9, .rbx, off_ev_dst);
         try self.a.lea64_sib(.r9, .r9, .rdx, 2, 0);
@@ -4758,6 +5014,7 @@ const JitCompiler = struct {
         }
         try self.a.alu_ri64(.sub, .r13, @intCast(n * 4));
         try self.a.mov_mi32(.rbx, off_ev_leaf, 0);
+        try self.a.mov_mi32(.rbx, off_ev_dirty, 1);
     }
 
     fn emit_ev_write(
@@ -4786,7 +5043,14 @@ const JitCompiler = struct {
         try self.a.mov_rm64(.r10, .rbx, off_vm);
         try self.a.mov_rm16_zx(.rdx, .r10, vm_off_ev_slots + @as(i32, inst.a - 1) * 2);
         try self.a.mov_rm64(.r9, .rbx, off_ev_dst);
+        try self.a.alu_rm32_sib(.cmp, .rsi, .r9, .rdx, 2, 0);
+        const j_same = try self.a.jcc_rel32(.e);
+        try self.a.alu_mi32(.cmp, .rbx, off_ev_dirty, 0);
+        const j_mat = try self.a.jcc_rel32(.ne);
+        self.a.patch_rel32(try self.a.call_rel32(), self.shared_ev_mat_pos);
+        self.a.patch_rel32(j_mat, self.a.pos());
         try self.a.mov_mr32_sib(.r9, .rdx, 2, 0, .rsi);
+        self.a.patch_rel32(j_same, self.a.pos());
         try self.a.mov_mi32(.rbx, off_ev_leaf, 0);
         try self.push_cold(.{
             .kind = .tier_b_except,
@@ -4841,14 +5105,21 @@ const JitCompiler = struct {
         try self.a.mov_ri64(.rax, bit);
         try self.a.test_mr64(.rbx, off_nmask, .rax);
         const j2 = try self.a.jcc_rel32(.ne);
+        try self.a.alu_mi32(.cmp, .rbx, off_ev_dirty, 0);
+        const j_clean_buf = try self.a.jcc_rel32(.e);
         try self.emit_ensure_nxt_copied();
         try self.a.mov_rm64(.rdi, .rbx, off_nxtp);
         if (start_b != 0) try self.a.alu_ri64(.add, .rdi, start_b);
         try self.a.lea64(.rsi, .r10, vm_off_ev_buf);
-        try self.a.mov_ri32(.rcx, cnt);
-        try self.a.rep_movsd();
+        try self.emit_copy_dwords_fixed(.rdi, 0, .rsi, 0, cnt);
 
-        self.a.patch_rel32(j_dir, self.a.pos());
+        const dir_pos = self.a.pos();
+        self.a.patch_rel32(j_dir, dir_pos);
+        self.a.patch_rel32(j_clean_buf, dir_pos);
+        try self.a.alu_mi32(.cmp, .rbx, off_ev_dirty, 0);
+        const j_no_dirty = try self.a.jcc_rel32(.e);
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
+        self.a.patch_rel32(j_no_dirty, self.a.pos());
         try self.a.mov_mi8(.r10, vm_off_ev_packed, 0);
         try self.a.mov_mi8(.r10, vm_off_ev_direct, 0);
         try self.a.mov_mi32(.rbx, off_ev_leaf, 0);
@@ -5041,6 +5312,54 @@ const JitCompiler = struct {
         }
     }
 
+    const BitsetBounds = struct { lo: u32, hi: u32, single_mask: u32 };
+
+    fn bitset_mask_bounds(
+        pc: *const PackedCode,
+        sc: *const PackedSchema,
+        desc_idx: u16,
+    ) BitsetBounds {
+        assert(desc_idx < pc.bitset_descs.len and sc.active);
+        const desc = pc.bitset_descs[desc_idx];
+        const cnt: u32 = sc.var_slot_count[desc.vi];
+        if (desc.mask_off == invalid_u16) {
+            return .{ .lo = 0, .hi = cnt, .single_mask = 0xFFFF_FFFF };
+        }
+        const masks = pc.bitset_masks[desc.mask_off..][0..cnt];
+        var lo: u32 = cnt;
+        var hi: u32 = 0;
+        for (masks, 0..) |m, wi| {
+            if (m != 0) {
+                if (lo == cnt) lo = @intCast(wi);
+                hi = @intCast(wi + 1);
+            }
+        }
+        if (lo >= hi) return .{ .lo = 0, .hi = 0, .single_mask = 0 };
+        return .{ .lo = lo, .hi = hi, .single_mask = if (lo + 1 == hi) masks[lo] else 0 };
+    }
+
+    fn emit_choice_iter_bitset_push_cp(
+        self: *JitCompiler,
+        inst: Inst,
+        abs_pc: u32,
+    ) error{OutOfMemory}!void {
+        assert(abs_pc + 1 < self.code.len and self.exit_fallback_pos > 0);
+        try self.a.mov_rm32(.rsi, .rbx, off_cp);
+        try self.a.alu_ri32(.cmp, .rsi, 64);
+        const j_full = try self.a.jcc_rel32(.ae);
+        self.a.patch_rel32(j_full, self.exit_fallback_pos);
+        try self.a.imul_rri32(.rcx, .rsi, cp_size);
+        try self.a.alu_rm64(.add, .rcx, .rbx, off_vm);
+        try self.a.alu_ri64(.add, .rcx, vm_off_cps);
+        try self.emit_fill_cp_header(3, abs_pc + 1);
+        try self.a.mov_mi16(.rcx, cp_off_slot, inst.a);
+        try self.a.mov_mi8(.rcx, cp_off_arity, 0);
+        try self.a.mov_mi32(.rcx, cp_off_set_c, inst.b);
+        try self.a.mov_mr32(.rcx, cp_off_idx, .r9);
+        try self.a.alu_ri32(.add, .rsi, 1);
+        try self.a.mov_mr32(.rbx, off_cp, .rsi);
+    }
+
     fn emit_choice_iter_bitset(
         self: *JitCompiler,
         inst: Inst,
@@ -5058,15 +5377,46 @@ const JitCompiler = struct {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
         }
         const desc = pc.bitset_descs[inst.b];
-        if (sc.bitset_univ_of_var(desc.vi) == null) {
+        const univ = sc.bitset_univ_of_var(desc.vi) orelse {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
+        };
+        const bnd = bitset_mask_bounds(pc, sc, inst.b);
+        if (bnd.lo >= bnd.hi) {
+            try self.push_cold_at(.guard_fail, try self.a.jmp_rel32(), abs_pc, rel);
+            return;
+        }
+        if (bnd.lo + 1 == bnd.hi and @as(usize, bnd.lo) * 32 < univ.elems.len) {
+            const slot_i: i32 = @as(i32, sc.var_slot_start[desc.vi]) + @as(i32, @intCast(bnd.lo));
+            try self.a.mov_rm32(.rax, .r12, slot_i * 4);
+            if (bnd.single_mask != 0xFFFF_FFFF) {
+                try self.a.alu_ri32(.and_op, .rax, @bitCast(bnd.single_mask));
+            }
+            try self.a.test_rr32(.rax, .rax);
+            try self.push_cold_at(.guard_fail, try self.a.jcc_rel32(.e), abs_pc, rel);
+            try self.a.bsf32(.rcx, .rax);
+            const eptr = @intFromPtr(univ.elems.ptr) + @as(usize, bnd.lo) * 32 * @sizeOf(ValueId);
+            try self.a.mov_ri64(.r8, eptr);
+            try self.a.mov_rm32_sib(.rdx, .r8, .rcx, 2, 0);
+            try self.a.mov_rm64(.r11, .rbx, off_all_loc);
+            try self.a.mov_mr32(.r11, @as(i32, inst.a) * 4, .rdx);
+            try self.a.lea32(.rdx, .rax, -1);
+            try self.a.alu_rr32(.and_op, .rax, .rdx);
+            const j_single = try self.a.jcc_rel32(.e);
+            try self.a.bsf32(.r9, .rax);
+            if (bnd.lo > 0) try self.a.alu_ri32(.add, .r9, @intCast(bnd.lo * 32));
+            try self.emit_choice_iter_bitset_push_cp(inst, abs_pc);
+            self.a.patch_rel32(j_single, self.a.pos());
+            return;
         }
         try self.a.mov_ri32(.rax, inst.b);
-        try self.a.alu_rr32(.xor_op, .rcx, .rcx);
+        if (bnd.lo == 0) {
+            try self.a.alu_rr32(.xor_op, .rcx, .rcx);
+        } else {
+            try self.a.mov_ri32(.rcx, bnd.lo * 32);
+        }
         self.a.patch_rel32(try self.a.call_rel32(), self.shared_next_bitset_pos);
         try self.a.test_rr32(.rax, .rax);
-        const j_empty = try self.a.jcc_rel32(.s);
-        try self.push_cold_at(.guard_fail, j_empty, abs_pc, rel);
+        try self.push_cold_at(.guard_fail, try self.a.jcc_rel32(.s), abs_pc, rel);
         try self.a.mov_rm64(.r11, .rbx, off_all_loc);
         try self.a.mov_mr32(.r11, @as(i32, inst.a) * 4, .rdx);
         try self.a.lea32(.rcx, .rax, 1);
@@ -5075,35 +5425,33 @@ const JitCompiler = struct {
         try self.a.test_rr32(.rax, .rax);
         const j_single = try self.a.jcc_rel32(.s);
         try self.a.mov_rr32(.r9, .rax);
-        try self.a.mov_rm32(.rsi, .rbx, off_cp);
-        try self.a.alu_ri32(.cmp, .rsi, 64);
-        const j_full = try self.a.jcc_rel32(.ae);
-        self.a.patch_rel32(j_full, self.exit_fallback_pos);
-        try self.a.imul_rri32(.rcx, .rsi, cp_size);
-        try self.a.alu_rm64(.add, .rcx, .rbx, off_vm);
-        try self.a.alu_ri64(.add, .rcx, vm_off_cps);
-        try self.emit_fill_cp_header(3, abs_pc + 1);
-        try self.a.mov_mi16(.rcx, cp_off_slot, inst.a);
-        try self.a.mov_mi8(.rcx, cp_off_arity, 0);
-        try self.a.mov_mi32(.rcx, cp_off_set_c, inst.b);
-        try self.a.mov_mr32(.rcx, cp_off_idx, .r9);
-        try self.a.alu_ri32(.add, .rsi, 1);
-        try self.a.mov_mr32(.rbx, off_cp, .rsi);
+        try self.emit_choice_iter_bitset_push_cp(inst, abs_pc);
         self.a.patch_rel32(j_single, self.a.pos());
     }
 
     fn emit_emit_action(self: *JitCompiler, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
         assert(abs_pc < self.code.len and rel < self.unit_len);
         assert(self.code.len > 0);
-        if (self.schema == null) {
+        const sc = self.schema orelse {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
-        }
+        };
         try self.a.mov_rm64(.r8, .rbx, off_orows);
         try self.a.test_rr64(.r8, .r8);
         const j1 = try self.a.jcc_rel32(.e);
         try self.a.mov_rm32(.rax, .rbx, off_nasg);
         try self.a.alu_rm32(.cmp, .rax, .rbx, off_nvars);
         const j2 = try self.a.jcc_rel32(.ne);
+        // Zero-copy stuttering fast-path: if no slot differed from cur_slots and stutter_ok != 0.
+        try self.a.alu_mi32(.cmp, .rbx, off_nxt_dirty, 0);
+        const j_dirty1 = try self.a.jcc_rel32(.ne);
+        try self.a.alu_mi32(.cmp, .rbx, off_stutter_ok, 0);
+        const j_dirty2 = try self.a.jcc_rel32(.e);
+        try self.a.alu_mi32(.add, .rbx, off_stutter_cnt, 1);
+        const j_stutter = try self.a.jmp_rel32();
+
+        const dirty_pos = self.a.pos();
+        self.a.patch_rel32(j_dirty1, dirty_pos);
+        self.a.patch_rel32(j_dirty2, dirty_pos);
         try self.a.mov_rm64(.rdx, .r8, al_off_len);
         try self.a.mov_rm32(.rcx, .rbx, off_stride);
         try self.a.lea64_sib(.r11, .rdx, .rcx, 0, 0);
@@ -5114,14 +5462,11 @@ const JitCompiler = struct {
         try self.a.alu_rm64(.cmp, .r10, .r9, al_off_cap);
         const j4 = try self.a.jcc_rel32(.ae);
 
-        // Ensure nxt_packed has cur_slots (handles all-UNCHANGED actions!).
         try self.emit_ensure_nxt_copied();
-        // Copy nxt_packed[0..stride] into out_packed_rows[len..len+stride].
         try self.a.mov_rm64(.rdi, .r8, al_off_ptr);
         try self.a.lea64_sib(.rdi, .rdi, .rdx, 2, 0);
         try self.a.mov_rm64(.rsi, .rbx, off_nxtp);
-        try self.a.mov_rm32(.rcx, .rbx, off_stride);
-        try self.a.rep_movsd();
+        try self.emit_copy_dwords_fixed(.rdi, 0, .rsi, 0, sc.total_slots);
         try self.a.mov_mr64(.r8, al_off_len, .r11);
 
         try self.a.mov_rm64(.rdi, .r9, al_off_ptr);
@@ -5129,6 +5474,7 @@ const JitCompiler = struct {
         try self.a.mov_mr32_sib(.rdi, .r10, 2, 0, .rax);
         try self.a.alu_ri64(.add, .r10, 1);
         try self.a.mov_mr64(.r9, al_off_len, .r10);
+        self.a.patch_rel32(j_stutter, self.a.pos());
         try self.emit_emit_action_finish(abs_pc);
         self.a.patch_rel32(j1, self.a.pos());
         try self.emit_emit_action_enabled(abs_pc, rel);
@@ -5293,17 +5639,22 @@ const JitCompiler = struct {
         try self.a.mov_ri64(.r10, bit);
         try self.a.test_mr64(.rbx, off_nmask, .r10);
         const j_dup = try self.a.jcc_rel32(.ne);
-        try self.emit_ensure_nxt_copied();
         const slot_off: i32 = (@as(i32, sc.var_slot_start[inst.a]) + @as(i32, inst.b >> 5)) * 4;
         const bmask: u32 = @as(u32, 1) << @intCast(inst.b & 31);
         try self.a.mov_rm32(.rax, .r12, slot_off);
+        try self.a.mov_rr32(.r8, .rax);
         if (is_del) {
-            try self.a.alu_ri32(.and_op, .rax, @bitCast(~bmask));
+            try self.a.alu_ri32(.and_op, .r8, @bitCast(~bmask));
         } else {
-            try self.a.alu_ri32(.or_op, .rax, @bitCast(bmask));
+            try self.a.alu_ri32(.or_op, .r8, @bitCast(bmask));
         }
+        try self.a.alu_rr32(.cmp, .rax, .r8);
+        const j_same = try self.a.jcc_rel32(.e);
+        try self.emit_ensure_nxt_copied();
         try self.a.mov_rm64(.r9, .rbx, off_nxtp);
-        try self.a.mov_mr32(.r9, slot_off, .rax);
+        try self.a.mov_mr32(.r9, slot_off, .r8);
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
+        self.a.patch_rel32(j_same, self.a.pos());
         try self.a.alu_mr64(.or_op, .rbx, off_nmask, .r10);
         try self.a.mov_rm32(.rdx, .rbx, off_nasg);
         try self.a.mov_rm64(.r8, .rbx, off_trail);
@@ -5341,25 +5692,28 @@ const JitCompiler = struct {
         try self.a.mov_rm16_zx_sib(.rcx, .r8, .rax, 1, 0);
         try self.a.alu_ri32(.cmp, .rcx, packed_row.BitsetUniv.bit_none);
         const j4 = try self.a.jcc_rel32(.e);
-        try self.a.mov_rr32(.r8, .rcx);
-        try self.emit_ensure_nxt_copied();
         try self.a.alu_ri64(.sub, .r13, 4);
-        try self.a.mov_rr32(.rdx, .r8);
-        try self.a.shift_ri32(.shr, .rdx, 5);
-        try self.a.mov_rr32(.rcx, .r8);
+        try self.a.mov_rr32(.r8, .rcx);
+        try self.a.shift_ri32(.shr, .r8, 5);
         try self.a.alu_ri32(.and_op, .rcx, 31);
         try self.a.mov_ri32(.rsi, 1);
         try self.a.shl_cl32(.rsi);
         const start_b: i32 = @as(i32, sc.var_slot_start[vi]) * 4;
-        try self.a.mov_rm32_sib(.rax, .r12, .rdx, 2, start_b);
+        try self.a.mov_rm32_sib(.rax, .r12, .r8, 2, start_b);
+        try self.a.mov_rr32(.r9, .rax);
         if (is_del) {
             try self.a.not_r32(.rsi);
-            try self.a.alu_rr32(.and_op, .rax, .rsi);
+            try self.a.alu_rr32(.and_op, .r9, .rsi);
         } else {
-            try self.a.alu_rr32(.or_op, .rax, .rsi);
+            try self.a.alu_rr32(.or_op, .r9, .rsi);
         }
-        try self.a.mov_rm64(.r9, .rbx, off_nxtp);
-        try self.a.mov_mr32_sib(.r9, .rdx, 2, start_b, .rax);
+        try self.a.alu_rr32(.cmp, .rax, .r9);
+        const j_same = try self.a.jcc_rel32(.e);
+        try self.emit_ensure_nxt_copied();
+        try self.a.mov_rm64(.r10, .rbx, off_nxtp);
+        try self.a.mov_mr32_sib(.r10, .r8, 2, start_b, .r9);
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
+        self.a.patch_rel32(j_same, self.a.pos());
         try self.a.mov_ri64(.r10, bit);
         try self.a.alu_mr64(.or_op, .rbx, off_nmask, .r10);
         try self.a.mov_rm32(.rdx, .rbx, off_nasg);
@@ -5395,6 +5749,7 @@ const JitCompiler = struct {
         try self.a.test_mr64(.rbx, off_nmask, .r10);
         try self.push_cold_at(.tier_b_action, try self.a.jcc_rel32(.ne), abs_pc, rel);
         try self.emit_ensure_nxt_copied();
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
         try self.a.mov_rm64(.r9, .rbx, off_nxtp);
         if (start_b != 0) try self.a.alu_ri64(.add, .r9, start_b);
         for (0..n) |k| {
@@ -5449,7 +5804,6 @@ const JitCompiler = struct {
         try self.a.mov_ri64(.rcx, bit);
         try self.a.test_mr64(.rbx, off_nmask, .rcx);
         const j1 = try self.a.jcc_rel32(.ne);
-        try self.emit_ensure_nxt_copied();
         try self.tos_load_1(.rax);
         try self.a.test_rr32(.rax, .rax);
         const j2 = try self.a.jcc_rel32(.s);
@@ -5461,8 +5815,15 @@ const JitCompiler = struct {
         const j4 = try self.a.jcc_rel32(.e);
         const store_pos = self.a.pos();
         try self.tos_pop_1_commit();
+        const slot_b: i32 = @as(i32, sc.var_slot_start[vi]) * 4;
+        try self.a.alu_rm32(.cmp, .rsi, .r12, slot_b);
+        const j_same = try self.a.jcc_rel32(.e);
+        try self.a.mov_rr32(.r8, .rsi);
+        try self.emit_ensure_nxt_copied();
         try self.a.mov_rm64(.r9, .rbx, off_nxtp);
-        try self.a.mov_mr32(.r9, @as(i32, sc.var_slot_start[vi]) * 4, .rsi);
+        try self.a.mov_mr32(.r9, slot_b, .r8);
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
+        self.a.patch_rel32(j_same, self.a.pos());
         try self.a.mov_ri64(.rcx, bit);
         try self.a.alu_mr64(.or_op, .rbx, off_nmask, .rcx);
         try self.a.mov_rm32(.rdx, .rbx, off_nasg);
@@ -5640,6 +6001,41 @@ const JitCompiler = struct {
     }
 
     const LoopMode = enum(u8) { quant, iter, choose };
+
+    fn emit_pair_loop_init(
+        self: *JitCompiler,
+        inst: Inst,
+        abs_pc: u32,
+        rel: u32,
+    ) error{OutOfMemory}!void {
+        assert(abs_pc < self.code.len and rel < self.unit_len);
+        assert(inst.op == .pair_quant_init or inst.op == .pair_iter_push);
+        if (inst.b >= self.unit_len) {
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
+        }
+        const is_quant = inst.op == .pair_quant_init;
+        const is_fa: u32 = if (is_quant) (inst.flags & 1) else 0;
+        const slot_flags: u32 = @as(u32, inst.a) | (is_fa << 16);
+        try self.flush_tos();
+        try self.a.mov_rm32(.rsi, .r13, -4);
+        try self.a.mov_rm32(.rdx, .r13, -8);
+        try self.a.alu_ri64(.sub, .r13, 8);
+        try self.a.mov_mr64(.rbx, off_sp, .r13);
+        try self.a.mov_rr64(.rdi, .rbx);
+        try self.a.mov_ri32(.rcx, slot_flags);
+        try self.a.call_abs(@intFromPtr(&rt.jit_op_pair_loop));
+        try self.a.mov_rm64(.rbp, .rbx, off_pent);
+        try self.a.test_rr32(.rax, .rax);
+        const j_started = try self.a.jcc_rel32(.e);
+        try self.a.alu_ri32(.cmp, .rax, 1);
+        try self.push_cold_at(.err_ret, try self.a.jcc_rel32(.ne), abs_pc, rel);
+        if (is_quant) {
+            try self.a.mov_mi32(.r13, 0, is_fa);
+            try self.a.alu_ri64(.add, .r13, 4);
+        }
+        try self.emit_jump_to_rel(rel, inst.b);
+        self.a.patch_rel32(j_started, self.a.pos());
+    }
 
     fn emit_loop_op(self: *JitCompiler, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
         assert(abs_pc < self.code.len and rel < self.unit_len);
@@ -5907,8 +6303,21 @@ const JitCompiler = struct {
         }
         try self.a.alu_mi32(.cmp, .rbx, off_lp, @intCast(general_ir.max_vm_loops));
         try self.push_cold_at(.tier_b_loop, try self.a.jcc_rel32(.ae), abs_pc, rel);
+        const bnd = bitset_mask_bounds(pc, sc, inst.c);
+        if (bnd.lo >= bnd.hi) {
+            if (is_quant) {
+                try self.a.mov_ri32(.rax, is_fa);
+                try self.emit_stack_push_eax();
+            }
+            try self.emit_jump_to_rel(rel, inst.b);
+            return;
+        }
         try self.a.mov_ri32(.rax, inst.c);
-        try self.a.alu_rr32(.xor_op, .rcx, .rcx);
+        if (bnd.lo == 0) {
+            try self.a.alu_rr32(.xor_op, .rcx, .rcx);
+        } else {
+            try self.a.mov_ri32(.rcx, bnd.lo * 32);
+        }
         self.a.patch_rel32(try self.a.call_rel32(), self.shared_next_bitset_pos);
         try self.a.test_rr32(.rax, .rax);
         const j_ne = try self.a.jcc_rel32(.ns);
@@ -6450,6 +6859,7 @@ fn compile_units(
         .pc_to_off = pc_to_off,
         .bs_descs = bs_descs,
         .code_src_ptr = @intFromPtr(code.ptr),
+        .batch_tramp_off = comp.batch_tramp_pos,
     };
 }
 
@@ -6466,6 +6876,11 @@ fn build_jit_bitset_descs(
     const out = try gpa.alloc(rt.JitBitsetDesc, pc.bitset_descs.len);
     for (pc.bitset_descs, 0..) |d, i| {
         const univ = sc.bitset_univ_of_var(d.vi);
+        var cnt: u32 = sc.var_slot_count[d.vi];
+        if (d.mask_off != invalid_u16) {
+            const masks = pc.bitset_masks[d.mask_off..][0..cnt];
+            while (cnt > 0 and masks[cnt - 1] == 0) cnt -= 1;
+        }
         out[i] = .{
             .elems_ptr = if (univ) |u| @intFromPtr(u.elems.ptr) else 0,
             .mask_ptr = if (d.mask_off != invalid_u16)
@@ -6473,7 +6888,7 @@ fn build_jit_bitset_descs(
             else
                 0,
             .slot_start = sc.var_slot_start[d.vi],
-            .slot_count = sc.var_slot_count[d.vi],
+            .slot_count = cnt,
         };
     }
     return out;

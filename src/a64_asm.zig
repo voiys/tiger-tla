@@ -170,6 +170,14 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
+    pub fn stp_post(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
+        assert(rt1 != .sp_zr and rt2 != .sp_zr);
+        const imm7 = enc_pair_imm7(imm);
+        const w = 0xA8800000 | (imm7 << 15) | (rt2.enc() << 10) | (base.enc() << 5) | rt1.enc();
+        try self.emit(w);
+        assert(self.buf.items.len >= 4);
+    }
+
     pub fn ldp_post(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
         assert(rt1 != .sp_zr and rt2 != .sp_zr);
         const imm7 = enc_pair_imm7(imm);
@@ -655,6 +663,12 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
+    pub fn bic_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
+        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
+        try self.emit(0x0A200000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
+        assert(self.buf.items.len >= 4);
+    }
+
     pub fn tst_rr64(self: *Asm, rn: Reg, rm: Reg) error{OutOfMemory}!void {
         assert(rn != .sp_zr and rm != .sp_zr);
         try self.emit(0xEA00001F | (rm.enc() << 16) | (rn.enc() << 5));
@@ -997,8 +1011,9 @@ test "a64_asm: branches, shifts, bit ops, and patching" {
     a.patch_cond(j1);
     a.patch_tb(j2);
     const j3 = try a.b_placeholder();
-    try a.nop();
+    try a.bic_rr32(.x0, .x1, .x2);
     a.patch_b(j3);
+    try a.stp_post(.x9, .x10, .x8, 16);
 
     const words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, a.buf.items));
     try testing.expectEqual(@as(u32, 0xB40000C0), words[0]); // cbz x0, +24 (+6 insns)
@@ -1008,4 +1023,6 @@ test "a64_asm: branches, shifts, bit ops, and patching" {
     try testing.expectEqual(@as(u32, 0xDAC01042), words[4]); // clz x2, x2
     try testing.expectEqual(@as(u32, 0x1A9F17E3), words[5]); // cset w3, eq (csinc w3, wzr, wzr, ne)
     try testing.expectEqual(@as(u32, 0x14000002), words[6]); // b +8 (+2 insns)
+    try testing.expectEqual(@as(u32, 0x0A220020), words[7]); // bic w0, w1, w2
+    try testing.expectEqual(@as(u32, 0xA8812909), words[8]); // stp x9, x10, [x8], #16
 }
