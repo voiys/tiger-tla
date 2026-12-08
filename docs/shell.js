@@ -38,6 +38,10 @@ const el = {
   shareButton: $("share-button"),
   optionsButton: $("options-button"),
   optionsDot: $("options-dot"),
+  benchmarksButton: $("benchmarks-button"),
+  benchmarksDialog: $("benchmarks-dialog"),
+  benchmarksBody: $("benchmarks-body"),
+  benchmarksClose: $("benchmarks-close"),
   shortcutsPopover: $("shortcuts"),
   optDeadlock: $("opt-deadlock"),
   optSymbolic: $("opt-symbolic"),
@@ -1269,7 +1273,7 @@ function onGlobalKeydown(ev) {
     return;
   }
   // The dialog and the shortcuts popover handle their own keys (the platform closes them on Esc).
-  if (el.examplesDialog.open || document.querySelector("[popover]:popover-open")) return;
+  if (el.examplesDialog.open || el.benchmarksDialog.open || document.querySelector("[popover]:popover-open")) return;
   if (mod || ev.altKey || isTypingTarget(ev.target)) return;
 
   if (ev.key === "[") { ev.preventDefault(); stepExample(-1); return; }
@@ -1330,6 +1334,21 @@ function syncTraceFocusability() {
 
 function wire() {
   wireExamples();
+
+  el.benchmarksButton.addEventListener("click", () => {
+    if (el.benchmarksDialog.open) return;
+    el.benchmarksDialog.showModal();
+    import("./benchmarks.js")
+      .then((m) => m.mountBenchmarks(el.benchmarksBody))
+      .catch(() => { el.benchmarksBody.textContent = "Could not load benchmarks."; });
+  });
+  el.benchmarksClose.addEventListener("click", () => el.benchmarksDialog.close());
+  el.benchmarksDialog.addEventListener("click", (ev) => {
+    if (ev.target === el.benchmarksDialog) el.benchmarksDialog.close();
+  });
+  el.benchmarksDialog.addEventListener("close", () => {
+    if (!document.activeElement || document.activeElement === document.body) el.benchmarksButton.focus();
+  });
 
   el.checkPlayButton.addEventListener("click", () => checkAndPlay());
   el.checkButton.addEventListener("click", () => check({ reveal: true }));

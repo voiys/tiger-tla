@@ -8,6 +8,7 @@ on:
       - 'src/**'
       - 'build.zig'
       - 'README.md'
+      - 'bench/PROGRESSION.md'
       - 'bench/sync_release_assets.py'
       - '.github/workflows/pages.yml'
   release:
@@ -48,6 +49,7 @@ jobs:
         run: |
           mkdir -p _site
           cp -r docs/* _site/
+          cp bench/PROGRESSION.md _site/PROGRESSION.md
           python3 bench/sync_release_assets.py --no-png --docs-dir _site
           cp zig-out/bin/tiger-tla.wasm _site/tiger-tla.wasm
           touch _site/.nojekyll

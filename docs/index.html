@@ -110,11 +110,11 @@
           </svg>
         </button>
 
-        <a class="icon-btn" href="https://github.com/voiys/tiger-tla/blob/main/bench/PROGRESSION.md" aria-label="Benchmarks" title="Benchmarks">
+        <button id="benchmarks-button" type="button" class="icon-btn" aria-haspopup="dialog" aria-controls="benchmarks-dialog" aria-label="Benchmarks" title="Benchmarks">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <path d="M3.5 13V9M8 13V3.5M12.5 13V6.5"/>
           </svg>
-        </a>
+        </button>
 
         <a class="icon-btn" href="https://github.com/voiys/tiger-tla" aria-label="GitHub" title="GitHub">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true" focusable="false">
@@ -218,6 +218,14 @@
       <span><kbd class="kbd">Enter</kbd> load and check</span>
       <span><kbd class="kbd">Esc</kbd> close</span>
     </p>
+  </dialog>
+
+  <dialog id="benchmarks-dialog" class="examples bench-dialog" aria-labelledby="benchmarks-title">
+    <div class="bench-head">
+      <h2 id="benchmarks-title">Benchmarks</h2>
+      <button id="benchmarks-close" type="button" class="btn btn-small btn-quiet">Close</button>
+    </div>
+    <div id="benchmarks-body" class="bench-body"></div>
   </dialog>
 
   <div id="check-options" class="popover options-popover" popover role="dialog" aria-labelledby="options-title">
