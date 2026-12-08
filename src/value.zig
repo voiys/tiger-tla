@@ -2216,7 +2216,7 @@ pub const ValuePool = struct {
     pub fn mk_set_sorted(self: *ValuePool, where: Where, items: []const ValueId) Error!ValueId {
         assert(items.len <= std.math.maxInt(u32));
         if (items.len == 0) return self.empty_set;
-        assert(self.all_deep(items));
+        assert(self.get(items[0]).deep and self.get(items[items.len - 1]).deep);
         const e: Entry = .{
             .tag = .set_enum,
             .n = @intCast(items.len),
@@ -3124,6 +3124,17 @@ pub const ValuePool = struct {
                 if (ea.n > 8) break :blk null;
                 break :blk self.try_cmp_record_inline(a, b, ea.n);
             },
+            .set_enum => blk: {
+                if (ea.b != 0 or eb.b != 0) break :blk null;
+                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
+                if (ea.n > 8) break :blk null;
+                const ak = self.kids_slice(a)[0..ea.n];
+                for (ak, bk) |va, vb| {
+                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
+                    if (o != .eq) break :blk o;
+                }
+                break :blk .eq;
+            },
             else => null,
         };
     }
@@ -3139,13 +3150,14 @@ pub const ValuePool = struct {
         assert(start + count <= kid_slots(self.get(owner)));
         if (!self.get(v).deep) try self.ensure(.deep, v);
         const kids = self.kids_slice(owner)[start..][0..count];
-        if (count <= 8) {
+        if (count <= 8 and ((owner & scratch_bit) != 0 or (v & scratch_bit) == 0)) {
             for (kids, 0..) |kv, idx| {
                 if (kv == v) return @intCast(idx);
             }
         }
         const ev = self.get(v);
-        const vk: []const u32 = if (ev.tag == .tuple and ev.n <= 4)
+        const vk: []const u32 = if ((ev.tag == .tuple and ev.n <= 4) or
+            (ev.tag == .set_enum and ev.b == 0 and ev.n <= 8))
             self.kids_slice(v)[0..ev.n]
         else
             &.{};
@@ -3191,15 +3203,18 @@ pub const ValuePool = struct {
         if (!self.get(key).deep) try self.ensure(.deep, key);
         const kids = self.kids_slice(c)[0..ec.n];
         const ek = self.get(key);
-        const kk: []const u32 = if (ek.tag == .tuple and ek.n <= 4)
+        const kk: []const u32 = if ((ek.tag == .tuple and ek.n <= 4) or
+            (ek.tag == .set_enum and ek.b == 0 and ek.n <= 8))
             self.kids_slice(key)[0..ek.n]
         else
             &.{};
+        const is_perm_set = (c & scratch_bit) == 0;
         const err_len = self.err_msg.items.len;
-        const lo = self.pair_lower_bound(kids, key, ek, kk, err_len) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EvalFailed => return null,
-        };
+        const lo = self.pair_lower_bound(kids, is_perm_set, key, ek, kk, err_len) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
         if (lo >= ec.n) return .{ .set = c, .lo = 0, .hi = 0 };
         const lo_k = self.kid(kids[lo], 0);
         const lo_ord = self.cmp_pair_key(lo_k, key, ek, kk, err_len) catch |err| switch (err) {
@@ -3207,7 +3222,15 @@ pub const ValuePool = struct {
             error.EvalFailed => return null,
         };
         if (lo_ord != .eq) return .{ .set = c, .lo = 0, .hi = 0 };
-        const hi = self.pair_upper_bound(kids, lo + 1, key, ek, kk, err_len) catch |err|
+        const hi = self.pair_upper_bound(
+            kids,
+            is_perm_set,
+            lo + 1,
+            key,
+            ek,
+            kk,
+            err_len,
+        ) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.EvalFailed => return null,
@@ -3307,17 +3330,22 @@ pub const ValuePool = struct {
     fn pair_lower_bound(
         self: *ValuePool,
         kids: []const u32,
+        is_perm_set: bool,
         key: ValueId,
         ek: Entry,
         kk: []const u32,
         err_len: usize,
     ) Error!u32 {
         assert(kids.len > 0 and key != none);
+        const perm_ar = self.shared_perm orelse &self.arenas[0];
+        const pe = perm_ar.entries.items;
+        const pi = perm_ar.ids.items;
         var lo: u32 = 0;
         var hi: u32 = @intCast(kids.len);
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const k0 = self.kid(kids[mid], 0);
+            const elem = kids[mid];
+            const k0 = if (is_perm_set) pi[pe[elem].a] else self.kid(elem, 0);
             const o = try self.cmp_pair_key(k0, key, ek, kk, err_len);
             if (o == .lt) lo = mid + 1 else hi = mid;
         }
@@ -3328,6 +3356,7 @@ pub const ValuePool = struct {
     fn pair_upper_bound(
         self: *ValuePool,
         kids: []const u32,
+        is_perm_set: bool,
         start: u32,
         key: ValueId,
         ek: Entry,
@@ -3335,11 +3364,15 @@ pub const ValuePool = struct {
         err_len: usize,
     ) Error!u32 {
         assert(start <= kids.len and key != none);
+        const perm_ar = self.shared_perm orelse &self.arenas[0];
+        const pe = perm_ar.entries.items;
+        const pi = perm_ar.ids.items;
         const n: u32 = @intCast(kids.len);
         const scan_end = @min(n, start + 4);
         var cur = start;
         while (cur < scan_end) : (cur += 1) {
-            const k0 = self.kid(kids[cur], 0);
+            const elem = kids[cur];
+            const k0 = if (is_perm_set) pi[pe[elem].a] else self.kid(elem, 0);
             const o = try self.cmp_pair_key(k0, key, ek, kk, err_len);
             if (o != .eq) return cur;
         }
@@ -3347,7 +3380,8 @@ pub const ValuePool = struct {
         var hi = n;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const k0 = self.kid(kids[mid], 0);
+            const elem = kids[mid];
+            const k0 = if (is_perm_set) pi[pe[elem].a] else self.kid(elem, 0);
             const o = try self.cmp_pair_key(k0, key, ek, kk, err_len);
             if (o == .eq) lo = mid + 1 else hi = mid;
         }
@@ -4780,6 +4814,18 @@ pub const ValuePool = struct {
                 const ak = ra.ar.ids.items[ea.a..][0 .. ea.n * 2];
                 const bk = rb.ar.ids.items[eb.a..][0 .. eb.n * 2];
                 break :blk self.try_cmp_record_slices(ak, bk, ea.n);
+            },
+            .set_enum => blk: {
+                if (ea.b != 0 or eb.b != 0) break :blk null;
+                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
+                if (ea.n > 8) break :blk null;
+                const ak = ra.ar.ids.items[ea.a..][0..ea.n];
+                const bk = rb.ar.ids.items[eb.a..][0..eb.n];
+                for (ak, bk) |va, vb| {
+                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
+                    if (o != .eq) break :blk o;
+                }
+                break :blk .eq;
             },
             else => null,
         };
@@ -6344,7 +6390,7 @@ pub const ValuePool = struct {
     fn try_fp_step_or_push(
         self: *ValuePool,
         v: ValueId,
-        stack: *[16]ValueId,
+        stack: *[64]ValueId,
         sp: *usize,
     ) Error!NestedFpRes {
         assert(v != none);
@@ -6384,7 +6430,7 @@ pub const ValuePool = struct {
     inline fn push_uncached_kids(
         self: *const ValuePool,
         kids: []const ValueId,
-        stack: *[16]ValueId,
+        stack: *[64]ValueId,
         sp: *usize,
     ) NestedFpRes {
         assert(kids.len > 0);
@@ -6404,7 +6450,7 @@ pub const ValuePool = struct {
         v: ValueId,
         ar: *const Arena,
         e: Entry,
-        stack: *[16]ValueId,
+        stack: *[64]ValueId,
         sp: *usize,
     ) Error!NestedFpRes {
         assert(e.tag == .fcn);
@@ -6434,7 +6480,7 @@ pub const ValuePool = struct {
         v: ValueId,
         ar: *const Arena,
         e: Entry,
-        stack: *[16]ValueId,
+        stack: *[64]ValueId,
         sp: *usize,
     ) Error!NestedFpRes {
         assert(e.tag == .record);
@@ -6459,7 +6505,7 @@ pub const ValuePool = struct {
     noinline fn try_fp_nested(self: *ValuePool, v: ValueId, first_need: ValueId) Error!?Fp128 {
         assert(v != none and first_need != none);
         assert(self.empty_set != none);
-        var stack: [16]ValueId = undefined;
+        var stack: [64]ValueId = undefined;
         var sp: usize = 2;
         stack[0] = v;
         stack[1] = first_need;
@@ -7086,37 +7132,45 @@ pub const ValuePool = struct {
         return x;
     }
 
-    fn promote_children(self: *ValuePool, src: ValueId, list: *std.ArrayList(u32)) Error!void {
-        assert(src != none);
-        const e = self.get(src);
-        list.clearRetainingCapacity();
-        if (has_kids(e.tag)) {
-            const r = value_kid_range(e);
-            var k = r[0];
-            while (k < r[1]) : (k += 1) try list.append(self.gpa, self.kid(src, k));
-            if (e.tag == .lazy_fcn and e.i != none) try list.append(self.gpa, @intCast(e.i));
-            return;
-        }
-        switch (e.tag) {
-            .subset, .seq_set, .k_subset, .filter_set => try list.append(self.gpa, e.a),
-            .fcn_set, .cup, .cap, .diff => try list.appendSlice(self.gpa, &.{ e.a, e.b }),
-            else => {},
-        }
-        assert(list.items.len <= 2);
-    }
-
     fn promote_push_kids(self: *ValuePool, src: ValueId) Error!bool {
         assert(src != none);
         assert(self.consistent());
-        var kids: std.ArrayList(u32) = .empty;
-        defer kids.deinit(self.gpa);
-        try self.promote_children(src, &kids);
+        const e = self.get(src);
         var pushed = false;
-        for (kids.items) |c| {
-            if (is_scratch(c) and !self.pro_map.contains(c)) {
-                try self.pro_stack.append(self.gpa, c);
-                pushed = true;
+        if (has_kids(e.tag)) {
+            const r = value_kid_range(e);
+            const kids = self.kids_slice(src)[r[0]..r[1]];
+            for (kids) |c| {
+                if (is_scratch(c) and !self.pro_map.contains(c)) {
+                    try self.pro_stack.append(self.gpa, c);
+                    pushed = true;
+                }
             }
+            if (e.tag == .lazy_fcn and e.i != none) {
+                const c: ValueId = @intCast(e.i);
+                if (is_scratch(c) and !self.pro_map.contains(c)) {
+                    try self.pro_stack.append(self.gpa, c);
+                    pushed = true;
+                }
+            }
+            return pushed;
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset, .filter_set => {
+                if (is_scratch(e.a) and !self.pro_map.contains(e.a)) {
+                    try self.pro_stack.append(self.gpa, e.a);
+                    pushed = true;
+                }
+            },
+            .fcn_set, .cup, .cap, .diff => {
+                for ([_]ValueId{ e.a, e.b }) |c| {
+                    if (is_scratch(c) and !self.pro_map.contains(c)) {
+                        try self.pro_stack.append(self.gpa, c);
+                        pushed = true;
+                    }
+                }
+            },
+            else => {},
         }
         return pushed;
     }
@@ -7126,14 +7180,14 @@ pub const ValuePool = struct {
         assert(src != none);
         if (!is_scratch(src)) return src;
         var e = self.get(src);
-        var kids: std.ArrayList(u32) = .empty;
-        defer kids.deinit(self.gpa);
+        const kbase = self.kid_buf.items.len;
+        defer truncate_list(&self.kid_buf, kbase);
         if (has_kids(e.tag)) {
-            var k: u32 = 0;
-            while (k < kid_slots(e)) : (k += 1) try kids.append(self.gpa, self.kid(src, k));
+            const sk = self.kids_slice(src);
+            try self.kid_buf.appendSlice(self.gpa, sk);
+            const dst_kids = self.kid_buf.items[kbase..];
             const r = value_kid_range(e);
-            k = r[0];
-            while (k < r[1]) : (k += 1) kids.items[k] = self.promoted(kids.items[k]);
+            for (dst_kids[r[0]..r[1]]) |*c| c.* = self.promoted(c.*);
             if (e.tag == .lazy_fcn and e.i != none) {
                 e.i = @intCast(self.promoted(@intCast(e.i)));
             }
@@ -7145,16 +7199,21 @@ pub const ValuePool = struct {
             },
             else => {},
         }
-        self.promoted_flags(&e, kids.items);
-        const h = self.struct_hash(e, kids.items);
-        if (self.intern_find(h, e, kids.items)) |found| return found;
+        const kids = self.kid_buf.items[kbase..];
+        self.promoted_flags(&e, kids);
+        const h = self.struct_hash(e, kids);
+        if (self.intern_find(h, e, kids)) |found| return found;
         const src_fp = self.fp_cached(src);
         const fp = if (!src_fp.is_zero()) src_fp else self.fp_cached(x);
-        const id = try self.alloc(.perm, e, kids.items);
+        const id = try self.alloc(.perm, e, kids);
         if ((e.tag == .filter_set or e.tag == .lazy_fcn) and e.b + 1 > self.perm_lazy_end) {
             self.perm_lazy_end = e.b + 1;
         }
-        self.arenas[0].fps.items[slot(id)] = fp;
+        if (!fp.is_zero()) {
+            self.arenas[0].fps.items[slot(id)] = fp;
+        } else if (e.deep) {
+            _ = try self.try_fp_direct(id);
+        }
         try self.intern_insert(h, id);
         return id;
     }
@@ -7191,24 +7250,35 @@ pub const ValuePool = struct {
     ) Error!bool {
         assert(src != none);
         assert(self.shared_perm == null);
-        var kids: std.ArrayList(u32) = .empty;
-        defer kids.deinit(self.gpa);
         const e = src_pool.get(src);
+        var pushed = false;
         if (has_kids(e.tag)) {
             const r = value_kid_range(e);
-            var k = r[0];
-            while (k < r[1]) : (k += 1) try kids.append(self.gpa, src_pool.kid(src, k));
-        } else switch (e.tag) {
-            .subset, .seq_set, .k_subset, .filter_set => try kids.append(self.gpa, e.a),
-            .fcn_set, .cup, .cap, .diff => try kids.appendSlice(self.gpa, &.{ e.a, e.b }),
-            else => {},
-        }
-        var pushed = false;
-        for (kids.items) |c| {
-            if (is_scratch(c) and !self.pro_map.contains(c)) {
-                try self.pro_stack.append(self.gpa, c);
-                pushed = true;
+            const kids = src_pool.kids_slice(src)[r[0]..r[1]];
+            for (kids) |c| {
+                if (is_scratch(c) and !self.pro_map.contains(c)) {
+                    try self.pro_stack.append(self.gpa, c);
+                    pushed = true;
+                }
             }
+            return pushed;
+        }
+        switch (e.tag) {
+            .subset, .seq_set, .k_subset, .filter_set => {
+                if (is_scratch(e.a) and !self.pro_map.contains(e.a)) {
+                    try self.pro_stack.append(self.gpa, e.a);
+                    pushed = true;
+                }
+            },
+            .fcn_set, .cup, .cap, .diff => {
+                for ([_]ValueId{ e.a, e.b }) |c| {
+                    if (is_scratch(c) and !self.pro_map.contains(c)) {
+                        try self.pro_stack.append(self.gpa, c);
+                        pushed = true;
+                    }
+                }
+            },
+            else => {},
         }
         return pushed;
     }
@@ -7223,14 +7293,14 @@ pub const ValuePool = struct {
         assert(self.shared_perm == null);
         if (!is_scratch(src)) return src;
         var e = src_pool.get(src);
-        var kids: std.ArrayList(u32) = .empty;
-        defer kids.deinit(self.gpa);
+        const kbase = self.kid_buf.items.len;
+        defer truncate_list(&self.kid_buf, kbase);
         if (has_kids(e.tag)) {
-            var k: u32 = 0;
-            while (k < kid_slots(e)) : (k += 1) try kids.append(self.gpa, src_pool.kid(src, k));
+            const sk = src_pool.kids_slice(src);
+            try self.kid_buf.appendSlice(self.gpa, sk);
+            const dst_kids = self.kid_buf.items[kbase..];
             const r = value_kid_range(e);
-            k = r[0];
-            while (k < r[1]) : (k += 1) kids.items[k] = self.promoted(kids.items[k]);
+            for (dst_kids[r[0]..r[1]]) |*c| c.* = self.promoted(c.*);
         } else switch (e.tag) {
             .subset, .seq_set, .k_subset, .filter_set => e.a = self.promoted(e.a),
             .fcn_set, .cup, .cap, .diff => {
@@ -7239,16 +7309,21 @@ pub const ValuePool = struct {
             },
             else => {},
         }
-        self.promoted_flags(&e, kids.items);
-        const h = self.struct_hash(e, kids.items);
-        if (self.intern_find(h, e, kids.items)) |found| return found;
+        const kids = self.kid_buf.items[kbase..];
+        self.promoted_flags(&e, kids);
+        const h = self.struct_hash(e, kids);
+        if (self.intern_find(h, e, kids)) |found| return found;
         const src_fp = src_pool.fp_cached(src);
         const fp = if (!src_fp.is_zero()) src_fp else src_pool.fp_cached(x);
-        const id = try self.alloc(.perm, e, kids.items);
+        const id = try self.alloc(.perm, e, kids);
         if ((e.tag == .filter_set or e.tag == .lazy_fcn) and e.b + 1 > self.perm_lazy_end) {
             self.perm_lazy_end = e.b + 1;
         }
-        self.arenas[0].fps.items[slot(id)] = fp;
+        if (!fp.is_zero()) {
+            self.arenas[0].fps.items[slot(id)] = fp;
+        } else if (e.deep) {
+            _ = try self.try_fp_direct(id);
+        }
         try self.intern_insert(h, id);
         return id;
     }

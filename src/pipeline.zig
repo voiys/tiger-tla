@@ -1084,6 +1084,7 @@ const Run = struct {
                 );
                 return pre;
             }
+            if (try run.try_init_pruned_general(&low)) |pruned| return pruned;
         }
         var graph = types.CsrGraph.init_empty();
         defer if (!run.opts.skip_teardown) graph.deinit(run.gpa);
@@ -1375,6 +1376,315 @@ const Run = struct {
         assert(r.status == .ok);
         assert(graph.state_count == r.distinct);
         try check_live(run, graph, rows, r);
+    }
+
+    const InitSafetyTask = struct {
+        seed_start: u32,
+        seed_len: u32,
+        bad_state: TempId,
+    };
+
+    const init_prune_max_inits: usize = 4096;
+
+    fn can_try_init_prune(run: Run, low: *const Lowered) bool {
+        assert(run.env.frozen);
+        assert(run.opts.workers >= 1);
+        if (low.safety_mon != null or low.norm.groups.items.len == 0) return false;
+        if (run.opts.wants_exact_graph() or run.stage2_out != null) return false;
+        if (run.opts.recover_dir != null or run.opts.store_dir != null) return false;
+        if (run.opts.checkpoint_mins > 0 or run.opts.checkpoint_levels > 0) return false;
+        if (run.opts.dfid_depth > 0 or run.opts.continue_on_error) return false;
+        if (run.env.view != null or run.env.symmetry != null) return false;
+        if (run.env.drivers.items.len > 0 or run.env.possible.items.len > 0) return false;
+        if (run.env.init_preds.items.len == 0 or run.env.actions.items.len == 0) return false;
+        if (run.env.var_count() == 0 or run.env.ctx.reg_keys.items.len > 0) return false;
+        return true;
+    }
+
+    fn eval_init_atoms_ok(
+        run: Run,
+        low: *const Lowered,
+        vm: *general_ir.VmExec,
+        row: []const ValueId,
+        err_text: *std.ArrayList(u8),
+    ) OomError!bool {
+        assert(run.env.frozen);
+        assert(row.len == run.env.var_count());
+        const actx: SafetyAtomCtx = .{
+            .env = run.env,
+            .atoms = low.lw.atoms.items,
+            .all_rows = &.{},
+            .extra_row = row,
+            .n = run.env.var_count(),
+            .err_text = err_text,
+            .gpa = run.gpa,
+            .live_ir = &low.live_ir,
+            .vm = vm,
+        };
+        for (low.lw.atoms.items, 0..) |a, ai| {
+            if (a.kind == .action_pred) continue;
+            _ = SafetyAtomCtx.eval_atom(&actx, liveness.invalid_id, @intCast(ai)) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return false;
+            };
+        }
+        return true;
+    }
+
+    fn collect_init_prune_rows(
+        run: Run,
+        low: *const Lowered,
+        in_model_rows: *std.ArrayList(ValueId),
+    ) OomError!bool {
+        assert(run.env.frozen and in_model_rows.items.len == 0);
+        const n = run.env.var_count();
+        assert(n > 0);
+        const saved_echo = run.env.ctx.echo;
+        const saved_print = run.env.ctx.print_log.items.len;
+        const saved_regs = run.env.ctx.reg_keys.items.len;
+        run.env.ctx.echo = false;
+        defer {
+            run.env.ctx.echo = saved_echo;
+            run.env.ctx.print_log.shrinkRetainingCapacity(saved_print);
+            run.env.reset_scratch();
+        }
+        if (try assumption_failure(run.gpa, run.env)) |af_in| {
+            var af = af_in;
+            af.deinit(run.gpa);
+            return false;
+        }
+        var raw: std.ArrayList(ValueId) = .empty;
+        defer raw.deinit(run.gpa);
+        run.env.eval_init(&raw) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            run.env.pool.msg_reset();
+            return false;
+        };
+        if (run.env.ctx.reg_keys.items.len != saved_regs or run.env.ctx.stop_requested) {
+            return false;
+        }
+        const total = raw.items.len / n;
+        if (total == 0 or total > init_prune_max_inits) return false;
+        var vm: general_ir.VmExec = .{};
+        defer vm.deinit(run.gpa);
+        var err_text: std.ArrayList(u8) = .empty;
+        defer err_text.deinit(run.gpa);
+        var k: usize = 0;
+        while (k < total) : (k += 1) {
+            const row = raw.items[k * n ..][0..n];
+            if (!try eval_init_atoms_ok(run, low, &vm, row, &err_text)) return false;
+            var in_model = true;
+            for (run.env.constraints.items) |c| {
+                const ok = run.env.eval_pred(c, row, null) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    run.env.pool.msg_reset();
+                    return false;
+                };
+                if (!ok) {
+                    in_model = false;
+                    break;
+                }
+            }
+            if (!in_model) continue;
+            for (row) |v| {
+                const p = run.env.pool.promote(v) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    run.env.pool.msg_reset();
+                    return false;
+                };
+                try in_model_rows.append(run.gpa, p);
+            }
+        }
+        return in_model_rows.items.len > 0 and run.env.ctx.reg_keys.items.len == saved_regs;
+    }
+
+    fn plan_init_prune_tasks(
+        run: Run,
+        low: *const Lowered,
+        in_model_rows: []const ValueId,
+        tasks: *std.ArrayList(InitSafetyTask),
+        task_seeds: *std.ArrayList(ValueId),
+    ) OomError!bool {
+        assert(run.env.frozen and in_model_rows.len > 0);
+        const n = run.env.var_count();
+        const n_inits: u32 = @intCast(in_model_rows.len / n);
+        assert(n_inits > 0);
+        var vm: general_ir.VmExec = .{};
+        defer vm.deinit(run.gpa);
+        var err_text: std.ArrayList(u8) = .empty;
+        defer err_text.deinit(run.gpa);
+        const actx: SafetyAtomCtx = .{
+            .env = run.env,
+            .atoms = low.lw.atoms.items,
+            .all_rows = in_model_rows,
+            .extra_row = &.{},
+            .n = n,
+            .err_text = &err_text,
+            .gpa = run.gpa,
+            .live_ir = &low.live_ir,
+            .vm = &vm,
+        };
+        const ev: liveness.SafetyEval = .{
+            .ctx = &actx,
+            .eval_atom_fn = SafetyAtomCtx.eval_atom,
+        };
+        var matched: std.ArrayList(u32) = .empty;
+        defer matched.deinit(run.gpa);
+        for (low.norm.groups.items) |*g| {
+            matched.clearRetainingCapacity();
+            var si: u32 = 0;
+            while (si < n_inits) : (si += 1) {
+                const hit = liveness.tableau_matches_state(
+                    &low.pool,
+                    &g.tableau,
+                    si,
+                    ev,
+                ) catch |e| {
+                    if (e == error.OutOfMemory) return error.OutOfMemory;
+                    return false;
+                };
+                if (hit) try matched.append(run.gpa, si);
+            }
+            if (matched.items.len == 0) continue;
+            const bad = liveness.match_init_safety_tf(&low.pool, g.tf) orelse return false;
+            if (matched.items.len * 2 > n_inits) return false;
+            const start: u32 = @intCast(task_seeds.items.len);
+            for (matched.items) |ms| {
+                try task_seeds.appendSlice(run.gpa, in_model_rows[@as(usize, ms) * n ..][0..n]);
+            }
+            try tasks.append(run.gpa, .{
+                .seed_start = start,
+                .seed_len = @intCast(task_seeds.items.len - start),
+                .bad_state = bad,
+            });
+        }
+        return true;
+    }
+
+    fn verify_init_safety_task(
+        run: Run,
+        low: *Lowered,
+        seeds: []const ValueId,
+        bad_state: TempId,
+        sub_cap: u32,
+    ) OomError!bool {
+        assert(run.env.frozen and seeds.len > 0);
+        assert(sub_cap >= 1);
+        var sub_opts = run.opts;
+        sub_opts.record_graph = true;
+        sub_opts.check_deadlock = false;
+        sub_opts.dump_path = null;
+        sub_opts.capture_graph_max = 0;
+        sub_opts.skip_teardown = false;
+        var sub_graph = types.CsrGraph.init_empty();
+        defer sub_graph.deinit(run.gpa);
+        var sub_rows: std.ArrayList(ValueId) = .empty;
+        defer sub_rows.deinit(run.gpa);
+        var sub_pg: general_bfs.PackedGraph = .empty;
+        defer sub_pg.deinit(run.gpa);
+        var hit_cap = false;
+        var sub_r = try general_bfs.run_general_bfs_seeds(
+            run.gpa,
+            run.env,
+            sub_opts,
+            &sub_graph,
+            &sub_rows,
+            &sub_pg,
+            seeds,
+            sub_cap,
+            &hit_cap,
+        );
+        defer sub_r.deinit(run.gpa);
+        if (hit_cap or sub_r.status != .ok) return false;
+        const pg_opt: ?*const general_bfs.PackedGraph = if (sub_pg.active()) &sub_pg else null;
+        return run.scan_sub_graph_bad_state(low, &sub_graph, sub_rows.items, pg_opt, bad_state);
+    }
+
+    fn scan_sub_graph_bad_state(
+        run: Run,
+        low: *Lowered,
+        sub_graph: *const types.CsrGraph,
+        sub_rows: []const ValueId,
+        pg_opt: ?*const general_bfs.PackedGraph,
+        bad_state: TempId,
+    ) OomError!bool {
+        assert(run.env.frozen);
+        assert(bad_state < low.pool.nodes.items.len);
+        if (sub_graph.state_count >= 512) {
+            try low.live_ir.ensure_jit(
+                run.gpa,
+                &run.env.pool,
+                if (pg_opt) |pg| &pg.schema else null,
+            );
+        }
+        var vm: general_ir.VmExec = .{};
+        defer vm.deinit(run.gpa);
+        var err_text: std.ArrayList(u8) = .empty;
+        defer err_text.deinit(run.gpa);
+        const actx: SafetyAtomCtx = .{
+            .env = run.env,
+            .atoms = low.lw.atoms.items,
+            .all_rows = sub_rows,
+            .extra_row = &.{},
+            .n = run.env.var_count(),
+            .err_text = &err_text,
+            .gpa = run.gpa,
+            .live_ir = &low.live_ir,
+            .vm = &vm,
+            .packed_graph = pg_opt,
+            .graph = sub_graph,
+        };
+        const ev: liveness.SafetyEval = .{
+            .ctx = &actx,
+            .eval_atom_fn = SafetyAtomCtx.eval_atom,
+        };
+        var s: u32 = 0;
+        while (s < sub_graph.state_count) : (s += 1) {
+            const bad_hit = liveness.eval_state_temp(&low.pool, bad_state, s, ev) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return false;
+            };
+            if (bad_hit) return false;
+        }
+        return true;
+    }
+
+    /// Initial-state tableau pruning + `P => []Q` initial-gated safety decomposition (W23-4B).
+    /// When every liveness group is either dead at `Init` or `P /\ <>R` over a small subset of
+    /// `Init`, runs the main BFS without recording the state graph (`record_graph = false`) and
+    /// verifies each `P /\ <>R` by a tiny seeded sub-BFS. On any hit, cap, or error, returns null
+    /// so the caller falls back to the full recorded liveness check with 100% exact parity.
+    fn try_init_pruned_general(run: Run, low: *Lowered) OomError!?types.CheckResult {
+        assert(run.env.frozen);
+        assert(!low.is_tautology());
+        if (!run.can_try_init_prune(low)) return null;
+        var in_model_rows: std.ArrayList(ValueId) = .empty;
+        defer in_model_rows.deinit(run.gpa);
+        if (!try run.collect_init_prune_rows(low, &in_model_rows)) return null;
+        var tasks: std.ArrayList(InitSafetyTask) = .empty;
+        defer tasks.deinit(run.gpa);
+        var task_seeds: std.ArrayList(ValueId) = .empty;
+        defer task_seeds.deinit(run.gpa);
+        if (!try run.plan_init_prune_tasks(low, in_model_rows.items, &tasks, &task_seeds)) {
+            return null;
+        }
+        var main_opts = run.opts;
+        main_opts.record_graph = false;
+        var r = try general_bfs.run_general_bfs(run.gpa, run.env, main_opts, null);
+        errdefer r.deinit(run.gpa);
+        try auto_symmetry.refine_invariant_eval_nested(run.gpa, run.env, &r);
+        var empty_graph = types.CsrGraph.init_empty();
+        if (r.status != .ok) return try run.finish_general_post(&empty_graph, &.{}, r);
+        const cap_u64 = @max(@as(u64, 4096), r.distinct / 2);
+        const sub_cap: u32 = @intCast(@min(cap_u64, std.math.maxInt(u32) - 1));
+        for (tasks.items) |t| {
+            const seeds = task_seeds.items[t.seed_start..][0..t.seed_len];
+            if (!try run.verify_init_safety_task(low, seeds, t.bad_state, sub_cap)) {
+                r.deinit(run.gpa);
+                return null;
+            }
+        }
+        return try run.finish_general_post(&empty_graph, &.{}, r);
     }
 
     /// Runs both tiers and requires identical safety results before checking liveness.
@@ -6872,5 +7182,54 @@ test "wave18: 18-variable WF liveness and multi-SF Streett pruning pass and fail
         defer bad.deinit(gpa);
         try testing.expectEqual(types.CheckStatus.property, bad.status);
         try testing.expect(bad.loop_to != null and bad.loop_to.? >= 0);
+    }
+}
+
+test "wave23: initial-state tableau pruning and P => []Q decomposition parity" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave23InitPrune ----
+        \\EXTENDS Integers
+        \\VARIABLES x, mode
+        \\vars == <<x, mode>>
+        \\Init == mode \in {0, 1, 2, 3} /\ x = mode
+        \\Step == /\ x < 6
+        \\        /\ x' = IF mode = 0 THEN (IF x < 2 THEN x + 1 ELSE x) ELSE x + 1
+        \\        /\ UNCHANGED mode
+        \\Next == Step \/ UNCHANGED vars
+        \\Spec == Init /\ [][Next]_vars /\ WF_vars(Step)
+        \\SafeOk == (mode = 0) => [](x <= 2)
+        \\DeadLive == (mode = 1) => <>(x >= 1)
+        \\SafeBad == (mode = 2) => [](x <= 3)
+        \\LiveBad == (mode = 0) => <>(x = 5)
+        \\====
+    ;
+    for ([_]u32{ 1, 4 }) |w| {
+        var ok = check_text(
+            spec,
+            "SPECIFICATION Spec\nPROPERTIES SafeOk DeadLive\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer ok.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, ok.status);
+        try testing.expectEqual(@as(u64, 18), ok.distinct);
+
+        var bad_safe = check_text(
+            spec,
+            "SPECIFICATION Spec\nPROPERTIES SafeBad DeadLive\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer bad_safe.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.property, bad_safe.status);
+        try testing.expectEqual(@as(u64, 18), bad_safe.distinct);
+
+        var bad_live = check_text(
+            spec,
+            "SPECIFICATION Spec\nPROPERTIES SafeOk LiveBad\n",
+            .{ .tier_mode = .force_general, .workers = w },
+        );
+        defer bad_live.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.property, bad_live.status);
+        try testing.expect(bad_live.loop_to != null);
     }
 }

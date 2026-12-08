@@ -20,8 +20,9 @@ const VmState = VmExec.VmState;
 const RunOutcome = general_ir.RunOutcome;
 const StepStatus = VmExec.StepStatus;
 
-pub const supported: bool = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
-pub const page_size: usize = 4096;
+pub const supported: bool = (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) or
+    (builtin.cpu.arch == .aarch64 and (builtin.os.tag == .macos or builtin.os.tag == .linux));
+pub const page_size: usize = std.heap.page_size_min;
 pub const invalid_pc: u32 = general_ir.invalid_pc;
 pub const small_int_base: u32 = 9;
 const none: ValueId = value.none;
@@ -565,21 +566,119 @@ pub fn jit_op_advance_bitset(ctx: *JitCtx) callconv(.c) u32 {
 pub fn jit_op_build(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
-    const st = ensure_st(ctx);
-    ctx.tier_b_used = 1;
+    const pool = rc.pool;
     const inst: Inst = @bitCast(inst_bits);
-    st.sp = (ctx.sp_ptr - ctx.stack_base) >> 2;
-    st.bp = ctx.bp;
-    st.local_base = @intCast(ctx.local_base);
-    assert(st.bp <= general_ir.max_vm_loops);
-    const res = vm.exec_build_jit(inst, rc.pool, st) catch {
-        ctx.outcome_tag = out_oom;
+    const sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    assert(ctx.bp <= general_ir.max_vm_loops and sp <= general_ir.max_vm_stack);
+    return switch (inst.op) {
+        .build_begin => blk: {
+            if (ctx.bp >= general_ir.max_vm_loops) {
+                ctx.outcome_tag = out_fallback;
+                break :blk 1;
+            }
+            ctx.tier_b_used = 1;
+            vm.builds[ctx.bp] = .{
+                .kind = inst.flags,
+                .buf_base = vm.build_buf.items.len,
+                .keys_base = vm.build_keys.items.len,
+            };
+            ctx.bp += 1;
+            break :blk 0;
+        },
+        .build_push_filter, .build_push_val, .build_push_kv => jit_op_build_push(
+            ctx,
+            vm,
+            pool,
+            inst,
+            sp,
+        ),
+        .build_end => jit_op_build_end(ctx, vm, pool, sp),
+        else => blk: {
+            ctx.outcome_tag = out_fallback;
+            break :blk 1;
+        },
+    };
+}
+
+fn jit_op_build_push(
+    ctx: *JitCtx,
+    vm: *VmExec,
+    pool: *ValuePool,
+    inst: Inst,
+    sp_in: usize,
+) u32 {
+    assert(sp_in >= 1 and ctx.bp > 0);
+    const bgpa = vm.build_gpa orelse pool.gpa;
+    vm.build_gpa = bgpa;
+    switch (inst.op) {
+        .build_push_filter => {
+            const sp = sp_in - 1;
+            ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+            const bv = vm.stack[sp];
+            if (bv > 1) {
+                if (pool.tag(bv) != .bool_v) {
+                    ctx.outcome_tag = out_eval_failed;
+                    return 1;
+                }
+                if (!pool.bool_of(bv)) return 0;
+            } else if (bv == 0) return 0;
+            vm.build_buf.append(bgpa, vm.locals[ctx.local_base + inst.a]) catch {
+                ctx.outcome_tag = out_oom;
+                return 1;
+            };
+        },
+        .build_push_val => {
+            const sp = sp_in - 1;
+            ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+            vm.build_buf.append(bgpa, vm.stack[sp]) catch {
+                ctx.outcome_tag = out_oom;
+                return 1;
+            };
+        },
+        .build_push_kv => {
+            assert(sp_in >= 2);
+            const sp = sp_in - 2;
+            ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+            vm.build_keys.append(bgpa, vm.stack[sp]) catch {
+                ctx.outcome_tag = out_oom;
+                return 1;
+            };
+            vm.build_buf.append(bgpa, vm.stack[sp + 1]) catch {
+                ctx.outcome_tag = out_oom;
+                return 1;
+            };
+        },
+        else => unreachable,
+    }
+    return 0;
+}
+
+fn jit_op_build_end(ctx: *JitCtx, vm: *VmExec, pool: *ValuePool, sp: usize) u32 {
+    assert(ctx.bp > 0 and sp <= general_ir.max_vm_stack);
+    ctx.bp -= 1;
+    const bf = vm.builds[ctx.bp];
+    const vals = vm.build_buf.items[bf.buf_base..];
+    const keys = vm.build_keys.items[bf.keys_base..];
+    const res = switch (bf.kind) {
+        0 => pool.mk_set_sorted(.scratch, vals),
+        1 => pool.mk_set(vals),
+        2 => pool.mk_fcn_sorted(.scratch, keys, vals),
+        3 => pool.mk_tuple(vals),
+        else => unreachable,
+    } catch |err| {
+        ctx.outcome_tag = if (err == error.OutOfMemory) out_oom else out_eval_failed;
         return 1;
     };
-    ctx.sp_ptr = ctx.stack_base + st.sp * @sizeOf(ValueId);
-    ctx.bp = @intCast(st.bp);
-    refresh_perm(ctx, rc.pool);
-    return status_to_u32(ctx, res);
+    value.truncate_list(&vm.build_buf, bf.buf_base);
+    value.truncate_list(&vm.build_keys, bf.keys_base);
+    if (sp >= general_ir.max_vm_stack) {
+        ctx.outcome_tag = out_fallback;
+        return 1;
+    }
+    vm.stack[sp] = res;
+    ctx.sp_ptr = ctx.stack_base + (sp + 1) * @sizeOf(ValueId);
+    refresh_perm(ctx, pool);
+    return 0;
 }
 
 pub fn jit_op_unary_val(ctx: *JitCtx, op_u32: u32) callconv(.c) u32 {

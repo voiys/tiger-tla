@@ -5917,6 +5917,10 @@ const GeneralWorker = struct {
         .cm = 0,
         .dmask = packed_row.slot_mask_empty,
     }} ** 16,
+    seen_fp_cache: []value.Fp128 = &.{},
+    seen_probes: u32 = 0,
+    seen_hits: u32 = 0,
+    seen_disabled: bool = false,
     leaf_buf: packed_row.WorkerLeafBuf = .empty,
     local_sym: WorkerLocalSym = .{},
     op_cache: packed_row.WorkerOpCache = .{},
@@ -5970,6 +5974,8 @@ const GeneralWorker = struct {
         self.direct_sym.deinit(gpa);
         self.vm.deinit(gpa);
         self.outdeg.deinit(gpa);
+        if (self.seen_fp_cache.len > 0) gpa.free(self.seen_fp_cache);
+        self.seen_fp_cache = &.{};
         inline for (.{
             &self.rows,        &self.acts,             &self.por_ords,       &self.por_keys,
             &self.perm_memo,   &self.perm_work,        &self.perm_keys,      &self.perm_values,
@@ -7851,10 +7857,55 @@ const GeneralWorker = struct {
         return true;
     }
 
+    const seen_cache_len: usize = 4096;
+
+    fn ensure_seen_fp_cache(self: *GeneralWorker) BfsError!void {
+        assert(self.initialized);
+        assert(seen_cache_len & (seen_cache_len - 1) == 0);
+        if (self.seen_fp_cache.len != 0) return;
+        const buf = try self.gpa.alloc(value.Fp128, seen_cache_len);
+        @memset(buf, .zero);
+        self.seen_fp_cache = buf;
+    }
+
+    inline fn seen_cache_hit(self: *GeneralWorker, fp: value.Fp128) bool {
+        assert(self.initialized);
+        if (self.seen_disabled or self.seen_fp_cache.len == 0 or fp.is_zero()) return false;
+        self.seen_probes += 1;
+        const idx = @as(usize, @truncate(fp.lo)) & (seen_cache_len - 1);
+        if (self.seen_fp_cache[idx].eql(fp)) {
+            self.seen_hits += 1;
+            return true;
+        }
+        if (self.seen_probes == 2048) {
+            if (self.seen_hits * 7 < self.seen_probes) self.seen_disabled = true;
+            self.seen_probes = 0;
+            self.seen_hits = 0;
+        }
+        return false;
+    }
+
+    inline fn seen_cache_put(self: *GeneralWorker, fp: value.Fp128) void {
+        assert(self.initialized);
+        if (self.seen_disabled or self.seen_fp_cache.len == 0 or fp.is_zero()) return;
+        const idx = @as(usize, @truncate(fp.lo)) & (seen_cache_len - 1);
+        self.seen_fp_cache[idx] = fp;
+    }
+
+    fn invalidate_seen_cache(self: *GeneralWorker) void {
+        assert(self.initialized);
+        assert(self.seen_fp_cache.len == 0 or self.seen_fp_cache.len == seen_cache_len);
+        if (self.seen_fp_cache.len > 0) @memset(self.seen_fp_cache, .zero);
+        self.seen_probes = 0;
+        self.seen_hits = 0;
+        self.seen_disabled = false;
+    }
+
     const PackedBatchItem = struct {
         key: PackedFpKey,
         cm: u64,
         dmask: packed_row.SlotMask,
+        seen_cached: bool = false,
     };
 
     inline fn compute_packed_succ_key(
@@ -7943,6 +7994,7 @@ const GeneralWorker = struct {
                 item.dmask,
                 ai,
                 @intCast(k),
+                item.seen_cached,
             );
         }
         return self.process_succ_packed_record(
@@ -7978,17 +8030,28 @@ const GeneralWorker = struct {
         const total = self.acts.items.len;
         const batch_cap: usize = self.packed_batch.len;
         const pf_set: *const FpSet128 = afps orelse &ck.fps;
+        const fast_safety = !ck.record and afps != null and ck.pure_state_constraints_only and
+            !self.had_table_full;
+        const use_seen = fast_safety and !self.seen_disabled;
+        if (use_seen and self.seen_fp_cache.len == 0) try self.ensure_seen_fp_cache();
         var base: usize = 0;
         while (base < total) : (base += batch_cap) {
             const count = @min(batch_cap, total - base);
             for (0..count) |j| {
                 const t_slots = self.packed_rows.items[(base + j) * stride ..][0..stride];
-                const item = try self.compute_packed_succ_key(ck, sid, cur_slots, t_slots, cur_acc);
-                self.packed_batch[j] = item;
-                if (count > 1) {
+                var item = try self.compute_packed_succ_key(ck, sid, cur_slots, t_slots, cur_acc);
+                const is_dup = fast_safety and
+                    (item.cm == 0 or (use_seen and self.seen_cache_hit(item.key.fp)));
+                if (is_dup) {
+                    item.seen_cached = true;
+                } else if (count > 1) {
                     const g: usize = @intCast(item.key.fp.lo & pf_set.group_mask);
-                    @prefetch(&pf_set.groups[g], .{ .rw = .read, .locality = 3, .cache = .data });
+                    const gp: [*]const u8 = @ptrCast(&pf_set.groups[g]);
+                    @prefetch(gp, .{ .rw = .read, .locality = 3, .cache = .data });
+                    @prefetch(gp + 64, .{ .rw = .read, .locality = 3, .cache = .data });
+                    @prefetch(gp + 128, .{ .rw = .read, .locality = 3, .cache = .data });
                 }
+                self.packed_batch[j] = item;
             }
             for (0..count) |j| {
                 const ok = try self.process_one_batch_succ(
@@ -8249,6 +8312,45 @@ const GeneralWorker = struct {
         return in_model;
     }
 
+    fn try_lookup_seen_before_constraints(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        afps: *FpSet128,
+        sid: u32,
+        t_slots: []const packed_row.LeafId,
+        key: PackedFpKey,
+        dmask: packed_row.SlotMask,
+        ai: i32,
+        ordinal: u32,
+    ) value.Error!?bool {
+        assert(ck.pure_state_constraints_only);
+        assert(t_slots.len == ck.packed_schema.total_slots);
+        return switch (afps.atomic_lookup(key.fp, sid)) {
+            .old_level => blk: {
+                self.seen_cache_put(key.fp);
+                break :blk true;
+            },
+            .cur_level => |cl| blk: {
+                if (!cl.need_stage) {
+                    self.seen_cache_put(key.fp);
+                    break :blk true;
+                }
+                const ok = try self.stage_packed_succ(
+                    ck,
+                    t_slots,
+                    dmask,
+                    ai,
+                    ordinal,
+                    cl.slot,
+                    key,
+                );
+                if (ok) self.seen_cache_put(key.fp);
+                break :blk ok;
+            },
+            .miss => null,
+        };
+    }
+
     fn process_succ_packed(
         self: *GeneralWorker,
         ck: *const Checker,
@@ -8261,18 +8363,37 @@ const GeneralWorker = struct {
         dmask: packed_row.SlotMask,
         ai: i32,
         ordinal: u32,
+        seen_cached: bool,
     ) value.Error!bool {
         assert(s_slots.len == ck.packed_schema.total_slots);
         assert(t_slots.len == ck.packed_schema.total_slots);
+        if (seen_cached) return true;
+        if (ck.env.constraints.items.len > 0 and ck.pure_state_constraints_only) {
+            if (try self.try_lookup_seen_before_constraints(
+                ck,
+                afps,
+                sid,
+                t_slots,
+                key,
+                dmask,
+                ai,
+                ordinal,
+            )) |done| return done;
+        }
         const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
             return false;
         if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true);
         return switch (afps.atomic_insert_level(key.fp, sid, &self.local_atomic_ins)) {
-            .old_level => self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false),
+            .old_level => blk: {
+                const ok = try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false);
+                if (ok and ck.pure_state_constraints_only) self.seen_cache_put(key.fp);
+                break :blk ok;
+            },
             .cur_level => |cl| blk: {
                 if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false)) {
                     break :blk false;
                 }
+                if (ck.pure_state_constraints_only) self.seen_cache_put(key.fp);
                 if (!cl.need_stage) break :blk true;
                 break :blk self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, cl.slot, key);
             },
@@ -8280,6 +8401,7 @@ const GeneralWorker = struct {
                 if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true)) {
                     break :blk false;
                 }
+                if (ck.pure_state_constraints_only) self.seen_cache_put(key.fp);
                 break :blk self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, slot, key);
             },
             .table_full => blk: {
@@ -8842,9 +8964,10 @@ const LeafPredCache = struct {
         };
         const locals_buf = [_]ValueId{ e.k1, e.k2 };
         const locals: []const ValueId = if (e.is_2d) locals_buf[0..2] else locals_buf[0..1];
+        const check_all = n_leaves <= 512;
         var lid: usize = start;
         while (lid < n_leaves) : (lid += 1) {
-            if ((leaves.var_mask_of(@intCast(lid)) & vbit) == 0) {
+            if (!check_all and (leaves.var_mask_of(@intCast(lid)) & vbit) == 0) {
                 e.allow.appendAssumeCapacity(unknown);
                 continue;
             }
@@ -10533,6 +10656,10 @@ const Checker = struct {
     packed_active: bool = false,
     packed_disabled: bool = false,
     allow_packed_record: bool = false,
+    pure_state_constraints_only: bool = false,
+    seed_rows: ?[]const ValueId = null,
+    max_distinct_cap: u32 = 0,
+    hit_distinct_cap: bool = false,
     need_restart_unpacked: bool = false,
     packed_var_max_depth: [packed_row.max_vars]u8 = .{packed_row.max_shape_depth} **
         packed_row.max_vars,
@@ -11154,7 +11281,8 @@ const Checker = struct {
         var total_elems: usize = 0;
         var seen_strs: std.AutoHashMapUnmanaged(intern.StrId, void) = .empty;
         defer seen_strs.deinit(self.gpa);
-        errdefer self.direct_sym.reset();
+        var ok = false;
+        defer if (!ok) self.direct_sym.reset();
         var block_buf: [max_sym_elems]intern.StrId = undefined;
         for (set_nodes[0..n_sets]) |sn| {
             const pred: Pred = .{ .name = p.name, .node = sn.node, .env = sn.env };
@@ -11179,10 +11307,8 @@ const Checker = struct {
             total_elems += cnt;
             total_order = total_order *| sat_factorial(cnt);
         }
-        if (total_order <= direct_sym_threshold or !self.direct_sym.active()) {
-            self.direct_sym.reset();
-            return false;
-        }
+        if (total_order <= direct_sym_threshold or !self.direct_sym.active()) return false;
+        ok = true;
         return true;
     }
 
@@ -12065,6 +12191,8 @@ const Checker = struct {
             self.hooks,
         );
         fresh.allow_packed_record = self.allow_packed_record;
+        fresh.seed_rows = self.seed_rows;
+        fresh.max_distinct_cap = self.max_distinct_cap;
         fresh.parallel_min_frontier = self.parallel_min_frontier;
         fresh.parallel_disabled = self.parallel_disabled;
         if (can_demote) {
@@ -12114,6 +12242,10 @@ const Checker = struct {
             !self.opts.continue_on_error;
         while (self.head < self.count()) {
             if (self.need_restart_unpacked) return self.finish_ok();
+            if (self.max_distinct_cap > 0 and self.count() > self.max_distinct_cap) {
+                self.hit_distinct_cap = true;
+                break;
+            }
             if (self.env.ctx.stop_requested) break;
             const lvl = if (self.frontier) |*front| front.level else self.level.items[self.head];
             if (self.opts.dfid_depth > 0 and lvl >= self.opts.dfid_depth) break;
@@ -13065,7 +13197,23 @@ const Checker = struct {
         self.packed_sym = sym_plan;
         sym_plan = .{};
         self.packed_active = true;
+        self.pure_state_constraints_only = self.compute_pure_state_constraints_only();
         try self.init_packed_tables();
+    }
+
+    fn compute_pure_state_constraints_only(self: *const Checker) bool {
+        assert(self.packed_active);
+        assert(self.env.frozen);
+        if (self.exact_keys_active()) return false;
+        if (self.env.action_constraints.items.len > 0) return false;
+        if (self.env.implied_actions.items.len > 0) return false;
+        if (self.env.constraints.items.len == 0) return true;
+        if (self.env.compiled.constraints.len < self.env.constraints.items.len) return false;
+        for (self.env.constraints.items, 0..) |c, i| {
+            const ci = self.env.compiled.constraints[i];
+            if (ci.source_node != c.node or !ci.masks_closed or !ci.is_pure_total) return false;
+        }
+        return true;
     }
 
     fn init_packed_sym_plan(
@@ -14068,6 +14216,15 @@ const Checker = struct {
         return self.violation_at(status, p, sid, new_id, t_row, ai, in_model and unseen);
     }
 
+    inline fn can_use_atomic_record(self: *const Checker) bool {
+        assert(self.packed_active);
+        assert(self.metadata_valid());
+        return self.record and !self.packed_sym.active and
+            !self.has_symmetry() and !self.opts.wants_exact_graph() and
+            self.opts.capture_graph_max == 0 and self.trace_log == null and
+            (self.hooks == null or self.hooks.?.on_step_fn == null);
+    }
+
     fn run_parallel_level_packed(
         self: *Checker,
         batch_end: u32,
@@ -14091,10 +14248,7 @@ const Checker = struct {
             return null;
         }
         const batch_len = batch_end - self.head;
-        const use_atomic_record = self.record and !self.packed_sym.active and
-            !self.has_symmetry() and !self.opts.wants_exact_graph() and
-            self.opts.capture_graph_max == 0 and self.trace_log == null and self.hooks == null;
-        if (!self.record or use_atomic_record) {
+        if (!self.record or self.can_use_atomic_record()) {
             try self.fps.prepare_atomic(self.gpa, batch_len);
             pool.atomic_fps = &self.fps;
             try pool.level_set.prepare(self.gpa, batch_len, false);
@@ -14254,7 +14408,14 @@ const Checker = struct {
         } else {
             try self.commit_chunks_packed(pool, fail_sid, lvl);
         }
-        for (pool.workers) |*w| w.reset_level();
+        var any_full = false;
+        for (pool.workers) |*w| {
+            if (w.had_table_full) any_full = true;
+            w.reset_level();
+        }
+        if (fail_sid != no_parent or any_full) {
+            for (pool.workers) |*w| w.invalidate_seen_cache();
+        }
         if (fail_sid != no_parent) {
             if (!self.record) try self.fps.strip_uncommitted(self.gpa);
             return self.finish_parallel_fail_sid_packed(fail_sid, level_end, lvl, deadlock);
@@ -14379,7 +14540,10 @@ const Checker = struct {
     ) bool {
         assert(self.packed_active and self.record);
         if (pool.atomic_fps == null or pool.num_chunks < 2) return false;
-        if (self.trace_log != null or self.hooks != null or self.opts.capture_graph_max > 0) {
+        if (self.trace_log != null or
+            (self.hooks != null and self.hooks.?.on_step_fn != null) or
+            self.opts.capture_graph_max > 0)
+        {
             return false;
         }
         var total_work: usize = 0;
@@ -15672,15 +15836,20 @@ const Checker = struct {
     fn initial(self: *Checker) BfsError!?Failure {
         assert(self.metadata_valid());
         self.rows.clearRetainingCapacity();
-        self.env.eval_init(&self.rows) catch |err| {
-            var f = try self.spec_eval_failure(err, "", no_parent, null, -1);
-            if (f.status == .runtime_error and
-                std.mem.startsWith(u8, self.env.error_text(), "Stack overflow"))
-            {
-                f.eval_code = types.eval_code_spec;
-            }
-            return f;
-        };
+        if (self.seed_rows) |sr| {
+            assert(sr.len % @max(self.n, 1) == 0);
+            try self.rows.appendSlice(self.gpa, sr);
+        } else {
+            self.env.eval_init(&self.rows) catch |err| {
+                var f = try self.spec_eval_failure(err, "", no_parent, null, -1);
+                if (f.status == .runtime_error and
+                    std.mem.startsWith(u8, self.env.error_text(), "Stack overflow"))
+                {
+                    f.eval_code = types.eval_code_spec;
+                }
+                return f;
+            };
+        }
         const n = self.n;
         assert(self.rows.items.len % @max(n, 1) == 0);
         const total = if (n == 0) 0 else self.rows.items.len / n;
@@ -17005,14 +17174,76 @@ pub fn run_general_bfs_packed(
 ) BfsError!types.CheckResult {
     assert(env.frozen);
     assert(opts.workers >= 1);
+    var dummy_cap = false;
+    return run_general_bfs_impl(
+        gpa,
+        env,
+        opts,
+        graph,
+        out_rows,
+        out_packed,
+        hooks,
+        null,
+        0,
+        &dummy_cap,
+    );
+}
+
+/// Runs a general BFS seeded from explicit promoted rows `seed_rows` instead of `Init`.
+/// Stops early and sets `hit_cap_out.* = true` if `max_distinct_cap > 0` is exceeded.
+pub fn run_general_bfs_seeds(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+    opts: types.CheckOptions,
+    graph: ?*types.CsrGraph,
+    out_rows: ?*std.ArrayList(ValueId),
+    out_packed: ?*PackedGraph,
+    seed_rows: []const ValueId,
+    max_distinct_cap: u32,
+    hit_cap_out: *bool,
+) BfsError!types.CheckResult {
+    assert(env.frozen);
+    assert(seed_rows.len > 0);
+    return run_general_bfs_impl(
+        gpa,
+        env,
+        opts,
+        graph,
+        out_rows,
+        out_packed,
+        null,
+        seed_rows,
+        max_distinct_cap,
+        hit_cap_out,
+    );
+}
+
+fn run_general_bfs_impl(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+    opts: types.CheckOptions,
+    graph: ?*types.CsrGraph,
+    out_rows: ?*std.ArrayList(ValueId),
+    out_packed: ?*PackedGraph,
+    hooks: ?TemporalHooks,
+    seed_rows: ?[]const ValueId,
+    max_distinct_cap: u32,
+    hit_cap_out: *bool,
+) BfsError!types.CheckResult {
+    assert(env.frozen);
+    assert(opts.workers >= 1);
     if (out_rows) |rows| assert(rows.items.len == 0);
     if (out_packed) |pg| assert(!pg.active());
+    hit_cap_out.* = false;
     const record = opts.record_graph or graph != null;
     var ck = try Checker.init(gpa, env, opts, record, record or out_rows != null, hooks);
     ck.allow_packed_record = out_packed != null;
+    ck.seed_rows = seed_rows;
+    ck.max_distinct_cap = max_distinct_cap;
     defer ck.deinit();
     defer if (env.drivers.items.len == 0) env.reset_scratch();
     const f = try ck.run();
+    hit_cap_out.* = ck.hit_distinct_cap;
     var r = try ck.result(f);
     errdefer r.deinit(gpa);
     r.used_bitpack = false;

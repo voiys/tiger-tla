@@ -2021,6 +2021,7 @@ fn check_group_inner(chk: *Checker, norm: *const Normalized, group: u32) Error!?
     assert(tab.form_ids.items.len > 0);
     var prod = try build_product(chk, tab);
     defer prod.deinit(chk.gpa);
+    if (prod.init_nodes.items.len == 0) return null;
     var class: std.ArrayList(u32) = .empty;
     defer class.deinit(chk.gpa);
     var search = try Search.init(chk, norm, tab, &prod);
@@ -2997,6 +2998,104 @@ pub const SafetyEval = struct {
         return self.eval_atom_fn(self.ctx, state_id, atom_id);
     }
 };
+
+/// Evaluates a state-level temporal node (`pool.level(root) <= level_state`) at `state_id`
+/// using a fixed stack (zero heap allocations).
+pub fn eval_state_temp(
+    pool: *const TempExprPool,
+    root: TempId,
+    state_id: u32,
+    ev: SafetyEval,
+) Error!bool {
+    assert(root < pool.nodes.items.len);
+    assert(pool.level(root) <= level_state);
+    var stack: [64]EvalFrame = undefined;
+    var sp: usize = 1;
+    stack[0] = .{ .node = root, .next_kid = 0 };
+    var last = false;
+    var steps: u32 = 0;
+    while (sp > 0) : (steps += 1) {
+        if (steps >= steps_max) return error.StepLimitExceeded;
+        const top = &stack[sp - 1];
+        const n = pool.node(top.node);
+        switch (n.kind) {
+            .bool_const => {
+                last = n.a == 1;
+                sp -= 1;
+            },
+            .atom => {
+                const info = pool.atoms.items[n.a];
+                if (info.kind == .action_pred) return error.ActionInStatePosition;
+                last = try ev.eval_atom(state_id, info.ext_id);
+                sp -= 1;
+            },
+            .not_op => if (top.next_kid == 0) {
+                if (sp == stack.len) return error.StepLimitExceeded;
+                top.next_kid = 1;
+                stack[sp] = .{ .node = n.a, .next_kid = 0 };
+                sp += 1;
+            } else {
+                last = !last;
+                sp -= 1;
+            },
+            .and_op, .or_op => {
+                assert(n.kids_len >= 2);
+                const is_and = n.kind == .and_op;
+                if ((top.next_kid > 0 and last != is_and) or top.next_kid == n.kids_len) {
+                    sp -= 1;
+                } else {
+                    if (sp == stack.len) return error.StepLimitExceeded;
+                    const kid = pool.kids.items[n.kids_start + top.next_kid];
+                    top.next_kid += 1;
+                    stack[sp] = .{ .node = kid, .next_kid = 0 };
+                    sp += 1;
+                }
+            },
+            .always, .eventually => unreachable,
+        }
+    }
+    return last;
+}
+
+/// Returns true iff at least one initial particle of `tab` is consistent with `state_id`.
+pub fn tableau_matches_state(
+    pool: *const TempExprPool,
+    tab: *const Tableau,
+    state_id: u32,
+    ev: SafetyEval,
+) Error!bool {
+    assert(tab.form_ids.items.len > 0);
+    assert(pool.nodes.items.len < invalid_id);
+    for (tab.init.items) |p| {
+        var ok = true;
+        for (tab.preds_of(p)) |pred| {
+            if (pool.level(pred) > level_state) return error.ActionInStatePosition;
+            if (!try eval_state_temp(pool, pred, state_id, ev)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+/// If a group's negated residual formula `tf` requires reaching a state predicate `R` (`<>R`
+/// alone or as a conjunct of `tf`), returns `R`. When no state reachable from the initial states
+/// matching `tab` satisfies `R`, the group cannot have any violating behavior (under any fairness).
+pub fn match_init_safety_tf(pool: *const TempExprPool, tf: TempId) ?TempId {
+    assert(tf < pool.nodes.items.len);
+    assert(pool.nodes.items.len < invalid_id);
+    const n = pool.node(tf);
+    if (n.kind == .eventually and pool.level(n.a) <= level_state) return n.a;
+    if (n.kind == .and_op) {
+        for (pool.kids_of(tf)) |k| {
+            const kn = pool.node(k);
+            if (kn.kind == .eventually and pool.level(kn.a) <= level_state) return kn.a;
+        }
+    }
+    return null;
+}
 
 pub const SafetyHit = struct {
     prop_idx: u32,

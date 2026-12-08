@@ -2681,6 +2681,7 @@ pub const WorkerOpCache = struct {
 pub fn fast_set_mem(pool: *ValuePool, val: ValueId, set: ValueId) value.Error!?bool {
     assert(val != none and set != none);
     assert(pool.empty_set != none);
+    if (try pool.try_fast_contains(set, val)) |yes| return yes;
     const base = try pool.mem_begin(set, val);
     while (true) {
         switch (try pool.mem_step(base, null)) {
@@ -2749,9 +2750,12 @@ pub const LeafRangeCache = struct {
             if (row.items.len >= n_leaves) continue;
             const start = row.items.len;
             try row.ensureTotalCapacity(gpa, n_leaves);
+            const check_all = n_leaves <= 512;
             var lid: usize = start;
             while (lid < n_leaves) : (lid += 1) {
-                if (vmask != 0 and (leaves.var_mask_of(@intCast(lid)) & vmask) == 0) {
+                if (!check_all and vmask != 0 and
+                    (leaves.var_mask_of(@intCast(lid)) & vmask) == 0)
+                {
                     row.appendAssumeCapacity(unknown);
                     continue;
                 }

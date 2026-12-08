@@ -8,6 +8,7 @@
 //!
 //! Zero runtime recursion: both compilation and static analysis use explicit bounded worklists.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const intern = @import("intern.zig");
@@ -16,7 +17,10 @@ const stdlib = @import("stdlib.zig");
 const eval = @import("eval.zig");
 const packed_row = @import("packed_row.zig");
 const jit_rt = @import("jit_rt.zig");
-const jit_x64 = @import("jit_x64.zig");
+const jit_backend = if (builtin.cpu.arch == .aarch64)
+    @import("jit_a64.zig")
+else
+    @import("jit_x64.zig");
 const module_loader = @import("module_loader.zig");
 
 const AstStore = ast.AstStore;
@@ -322,7 +326,7 @@ pub const CompiledModel = struct {
     var_subset_univ: [max_mask_vars]ValueId = .{none} ** max_mask_vars,
     inv_always_check_mask: u64 = 0,
     parallel_safe: bool = false,
-    jit: jit_x64.NativeJit = .empty,
+    jit: jit_backend.NativeJit = .empty,
     jit_tried: bool = false,
 
     pub const empty: CompiledModel = .{};
@@ -366,7 +370,7 @@ pub const CompiledModel = struct {
         assert(pool.empty_set != none);
         if (self.jit_tried or self.jit.buf.code_ptr != null) return;
         self.jit_tried = true;
-        self.jit = try jit_x64.NativeJit.build_model(gpa, self, pool);
+        self.jit = try jit_backend.NativeJit.build_model(gpa, self, pool);
     }
 };
 
@@ -416,7 +420,7 @@ pub const PackedCode = struct {
     type_sets: []ValueId = &.{},
     type_var_masks: [packed_row.max_range_caches]u64 = .{0} ** packed_row.max_range_caches,
     extra_consts: []ValueId = &.{},
-    jit: jit_x64.NativeJit = .empty,
+    jit: jit_backend.NativeJit = .empty,
     jit_tried: bool = false,
 
     pub const empty: PackedCode = .{};
@@ -580,7 +584,7 @@ pub const PackedCode = struct {
         assert(pool.empty_set != none);
         if (self.jit_tried or self.jit.buf.code_ptr != null or self.code.len == 0) return;
         self.jit_tried = true;
-        self.jit = try jit_x64.NativeJit.build_packed(gpa, model, pool, self, schema);
+        self.jit = try jit_backend.NativeJit.build_packed(gpa, model, pool, self, schema);
     }
 
     fn build_action_entries(
@@ -3074,7 +3078,7 @@ pub const LiveAtomPlan = struct {
 pub const LiveCompiled = struct {
     model: CompiledModel = .empty,
     atoms: []LiveAtomPlan = &.{},
-    packed_jit: jit_x64.NativeJit = .empty,
+    packed_jit: jit_backend.NativeJit = .empty,
     packed_schema_ptr: usize = 0,
     jit_tried: bool = false,
 
@@ -3105,7 +3109,7 @@ pub const LiveCompiled = struct {
         if (!self.jit_tried) {
             self.jit_tried = true;
             self.model.jit_tried = true;
-            self.model.jit = try jit_x64.NativeJit.build_live(
+            self.model.jit = try jit_backend.NativeJit.build_live(
                 gpa,
                 &self.model,
                 self.atoms,
@@ -3118,7 +3122,7 @@ pub const LiveCompiled = struct {
             if (sc.active and self.packed_schema_ptr != sp) {
                 self.packed_jit.deinit(gpa);
                 self.packed_schema_ptr = sp;
-                self.packed_jit = try jit_x64.NativeJit.build_live(
+                self.packed_jit = try jit_backend.NativeJit.build_live(
                     gpa,
                     &self.model,
                     self.atoms,
@@ -18716,7 +18720,7 @@ pub const PackedExecCtx = struct {
     bitset_descs: []const BitsetLoopDesc = &.{},
     bitset_masks: []const packed_row.LeafId = &.{},
     pcode: ?*const PackedCode = null,
-    live_jit: ?*const jit_x64.NativeJit = null,
+    live_jit: ?*const jit_backend.NativeJit = null,
     type_cache: ?*const packed_row.LeafRangeCache = null,
     shape_mismatch: bool = false,
     mismatch_var_mask: u64 = 0,
@@ -20136,10 +20140,21 @@ pub const VmExec = struct {
                 if (vi >= pc.schema.n_vars) return false;
                 const st: usize = pc.schema.var_slot_start[vi];
                 const cnt: usize = pc.schema.var_slot_count[vi];
-                for (0..cnt) |k| {
+                var k: usize = 0;
+                while (k < cnt) : (k += 1) {
                     const si = st + k;
                     const lid = pc.cur_slots[si];
                     if (pc.schema.slot_is_raw[si] or (lid & packed_row.local_leaf_bit) == 0) {
+                        if (k + 1 < cnt) {
+                            const lid2 = pc.cur_slots[si + 1];
+                            if (pc.schema.slot_is_raw[si + 1] or
+                                (lid2 & packed_row.local_leaf_bit) == 0)
+                            {
+                                mix_fp_u64(h, @as(u64, lid) | (@as(u64, lid2) << 32));
+                                k += 1;
+                                continue;
+                            }
+                        }
                         mix_fp_u64(h, lid);
                     } else {
                         if (lid == packed_row.leaf_none or pc.wbuf == null) return false;
@@ -20437,7 +20452,15 @@ pub const VmExec = struct {
             self.inv_memo_hits[site] >>= 1;
         }
         const probes = self.inv_memo_probes[site];
-        if (probes >= 64 and @as(u32, self.inv_memo_hits[site]) * 5 < probes) return null;
+        const has_jit = if (pctx) |p| blk: {
+            if (p.pcode) |pc| break :blk pc.jit.buf.entry_addr(entry) != null;
+            break :blk model.jit.buf.entry_addr(entry) != null;
+        } else model.jit.buf.entry_addr(entry) != null;
+        if (has_jit) {
+            if (probes >= 32 and @as(u32, self.inv_memo_hits[site]) * 2 < probes) return null;
+        } else {
+            if (probes >= 64 and @as(u32, self.inv_memo_hits[site]) * 5 < probes) return null;
+        }
         var key: value.Fp128 = .{
             .lo = (@as(u64, entry) +% 0x9E37_79B9_7F4A_7C15) *% 0xBF58_476D_1CE4_E5B9,
             .hi = (@as(u64, @intFromBool(pctx != null)) << 1) | @intFromBool(is_packed),
@@ -20519,6 +20542,30 @@ pub const VmExec = struct {
         return res;
     }
 
+    inline fn is_cheap_jit_entry(code: []const Inst, entry: u32) bool {
+        assert(entry < code.len);
+        const limit = @min(code.len, @as(usize, entry) + 20);
+        var i: usize = entry;
+        while (i < limit) : (i += 1) {
+            switch (code[i].op) {
+                .ret_bool, .ret_val => return true,
+                .quant_init,
+                .quant_init_bitset,
+                .pair_quant_init,
+                .choose_init,
+                .call_def,
+                .build_begin,
+                .set_cup,
+                .set_diff,
+                .set_cap,
+                .call_builtin,
+                => return false,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     pub fn eval_bool_packed_memo(
         self: *VmExec,
         model: *const CompiledModel,
@@ -20531,6 +20578,13 @@ pub const VmExec = struct {
         assert(entry < code.len);
         assert(pctx.schema.active);
         if (!inv_mask_is_strict_subset(pctx.schema.n_vars, read_mask)) {
+            return self.eval_bool_packed(model, entry, env, pctx);
+        }
+        const has_jit = if (pctx.pcode) |pc|
+            pc.jit.buf.entry_addr(entry) != null
+        else
+            model.jit.buf.entry_addr(entry) != null;
+        if (has_jit and is_cheap_jit_entry(code, entry)) {
             return self.eval_bool_packed(model, entry, env, pctx);
         }
         var slot: u16 = 0;

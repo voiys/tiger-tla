@@ -4,6 +4,7 @@
 //! inline `set_enum`/`interval`/`bitset` quantifiers, inline `field_access`/`fcn_apply`/`in_set`,
 //! and direct Tier A / Tier B specialized helpers (zero `step_op_dyn`, zero `zig_probe_stack`).
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const value = @import("value.zig");
 const stdlib = @import("stdlib.zig");
@@ -23,7 +24,7 @@ const LoopFrame = general_ir.LoopFrame;
 const ChoicePoint = general_ir.ChoicePoint;
 const JitCtx = rt.JitCtx;
 
-pub const supported: bool = rt.supported;
+pub const supported: bool = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
 pub const exec_run = rt.exec_run;
 const page_size: usize = rt.page_size;
 const invalid_pc: u32 = rt.invalid_pc;
