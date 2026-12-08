@@ -35,6 +35,18 @@ pub const out_eval_failed: u32 = 5;
 pub const out_oom: u32 = 6;
 const err_hi: u64 = @as(u64, 1) << 32;
 
+pub const JitBitsetDesc = extern struct {
+    elems_ptr: usize = 0,
+    mask_ptr: usize = 0,
+    slot_start: u32 = 0,
+    slot_count: u32 = 0,
+    pad: u64 = 0,
+};
+
+comptime {
+    if (supported) assert(@sizeOf(JitBitsetDesc) == 32);
+}
+
 pub const JitCtx = extern struct {
     cur_ptr: usize = 0,
     sp_ptr: usize = 0,
@@ -44,6 +56,8 @@ pub const JitCtx = extern struct {
     perm_ids: usize = 0,
     curr_entries: usize = 0,
     curr_ids: usize = 0,
+    scratch_entries: usize = 0,
+    scratch_ids: usize = 0,
     curr_len: u32 = 0,
     curr_pad: u32 = 0,
     nxt_packed: usize = 0,
@@ -73,6 +87,8 @@ pub const JitCtx = extern struct {
     action_id: u32 = 0,
     p2l_len: u32 = 0,
     entry_pc: u32 = 0,
+    enabled_mode: u32 = 0,
+    enabled_pad: u32 = 0,
     p2l_ptr: usize = 0,
     out_rows_ptr: usize = 0,
     acts_ptr: usize = 0,
@@ -91,6 +107,7 @@ pub const JitCtx = extern struct {
     jit_ptr: usize = 0,
     code_base: usize = 0,
     pc_to_off_ptr: usize = 0,
+    bs_descs_ptr: usize = 0,
     except_dst: usize = 0,
 };
 
@@ -98,6 +115,7 @@ pub const CodeBuf = struct {
     code_ptr: ?[*]align(page_size) u8 = null,
     code_len: usize = 0,
     pc_to_off: []u32 = &.{},
+    bs_descs: []JitBitsetDesc = &.{},
     code_src_ptr: usize = 0,
 
     pub inline fn entry_addr(self: *const CodeBuf, pc: u32) ?usize {
@@ -132,7 +150,7 @@ inline fn setup_packed_ctx(ctx: *JitCtx, rc: *const RunCtx, pctx: *general_ir.Pa
     ctx.nxt_slots_ptr = if (pctx.nxt_slots) |ns| @intFromPtr(ns.ptr) else 0;
     ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
     ctx.type_cache_ptr = if (pctx.type_cache) |tc| @intFromPtr(tc) else 0;
-    if (rc.acts != null or rc.enabled_plain) {
+    if (rc.acts != null or rc.enabled_plain or rc.enabled_vars != null) {
         ctx.nxt_copied = 0;
         ctx.stride = pctx.schema.total_slots;
         ctx.n_vars = rc.n_vars;
@@ -149,13 +167,32 @@ inline fn setup_packed_ctx(ctx: *JitCtx, rc: *const RunCtx, pctx: *general_ir.Pa
             rc.enabled_vars == null and !rc.enabled_plain;
         ctx.out_rows_ptr = if (can_emit) @intFromPtr(pctx.out_packed_rows.?) else 0;
         ctx.acts_ptr = if (can_emit) @intFromPtr(rc.acts.?) else 0;
+        ctx.enabled_mode = compute_enabled_mode(rc);
     } else {
         ctx.nxt_copied = 1;
         ctx.stride = 0;
         ctx.out_rows_ptr = 0;
         ctx.acts_ptr = 0;
         ctx.p2l_len = 0;
+        ctx.enabled_mode = 0;
     }
+}
+
+inline fn compute_enabled_mode(rc: *const RunCtx) u32 {
+    assert(rc.n_vars <= general_ir.max_mask_vars);
+    assert(rc.code.len == rc.spans.len);
+    if (rc.enabled_plain) return 2;
+    const evars = rc.enabled_vars orelse return 0;
+    if (rc.n_vars == 0 or rc.n_vars > 64 or evars.len < rc.n_vars) return 0;
+    var mask: u64 = 0;
+    for (evars) |vi| {
+        if (vi < 64) mask |= @as(u64, 1) << @intCast(vi);
+    }
+    const full: u64 = if (rc.n_vars == 64)
+        std.math.maxInt(u64)
+    else
+        (@as(u64, 1) << @intCast(rc.n_vars)) - 1;
+    return if (mask == full) 1 else 0;
 }
 
 pub inline fn exec_run(
@@ -172,6 +209,8 @@ pub inline fn exec_run(
     const perm_ar = rc.pool.shared_perm orelse &rc.pool.arenas[0];
     ctx.perm_entries = @intFromPtr(perm_ar.entries.items.ptr);
     ctx.perm_ids = @intFromPtr(perm_ar.ids.items.ptr);
+    ctx.scratch_entries = @intFromPtr(rc.pool.arenas[1].entries.items.ptr);
+    ctx.scratch_ids = @intFromPtr(rc.pool.arenas[1].ids.items.ptr);
     if (rc.pool.shared_curr) |ca| {
         ctx.curr_entries = @intFromPtr(ca.entries.items.ptr);
         ctx.curr_ids = @intFromPtr(ca.ids.items.ptr);
@@ -194,6 +233,7 @@ pub inline fn exec_run(
         ctx.jit_ptr = jit_addr;
         ctx.code_base = @intFromPtr(jit.code_ptr.?);
         ctx.pc_to_off_ptr = @intFromPtr(jit.pc_to_off.ptr);
+        ctx.bs_descs_ptr = if (jit.bs_descs.len > 0) @intFromPtr(jit.bs_descs.ptr) else 0;
     }
     const orig_cur_slots: []const packed_row.LeafId = if (rc.packed_ctx) |pctx| blk: {
         setup_packed_ctx(ctx, rc, pctx);
@@ -206,6 +246,7 @@ pub inline fn exec_run(
         ctx.out_rows_ptr = 0;
         ctx.acts_ptr = 0;
         ctx.type_cache_ptr = 0;
+        ctx.enabled_mode = 0;
         break :blk &.{};
     };
     const tramp: TrampolineFn = @ptrCast(jit.code_ptr.?);
@@ -249,6 +290,8 @@ inline fn refresh_perm(ctx: *JitCtx, pool: *const ValuePool) void {
         ctx.perm_entries = @intFromPtr(pool.arenas[0].entries.items.ptr);
         ctx.perm_ids = @intFromPtr(pool.arenas[0].ids.items.ptr);
     }
+    ctx.scratch_entries = @intFromPtr(pool.arenas[1].entries.items.ptr);
+    ctx.scratch_ids = @intFromPtr(pool.arenas[1].ids.items.ptr);
 }
 
 inline fn ensure_nxt_copied(ctx: *JitCtx) void {
@@ -453,6 +496,27 @@ pub fn jit_op_membership(ctx: *JitCtx, want_in_u32: u32, x: u32, s: u32) callcon
             break :blk err_hi;
         },
     };
+}
+
+pub fn jit_op_pair_in_set(
+    ctx: *JitCtx,
+    want_in_u32: u32,
+    a: u32,
+    b: u32,
+    s: u32,
+) callconv(.c) u64 {
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    assert(a != none and b != none and s != none);
+    const pool = rc.pool;
+    const want_in = want_in_u32 != 0;
+    const fast = pool.pair_contains_fast(s, a, b) catch |err| return fail_u64(ctx, err);
+    if (fast) |yes| {
+        refresh_perm(ctx, pool);
+        return @intFromBool(yes == want_in);
+    }
+    const tup = pool.mk_tuple(&.{ a, b }) catch |err| return fail_u64(ctx, err);
+    refresh_perm(ctx, pool);
+    return jit_op_membership(ctx, want_in_u32, tup, s);
 }
 
 pub fn jit_op_in_domain(ctx: *JitCtx, want_in_u32: u32) callconv(.c) u32 {

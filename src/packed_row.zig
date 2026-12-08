@@ -108,6 +108,25 @@ pub const ShapeKind = enum(u8) {
     bitset_set,
 };
 
+/// Compact L1-resident hash slot mapping a record's `(shape_id, sorted field ValueIds)` to its
+/// bitset index in a `BitsetUniv`. Avoids allocating temporary records in `ValuePool`.
+pub const RecBitSlot = extern struct {
+    hash: u32 = 0,
+    vals_off: u32 = 0,
+    bit_idx: u16 = BitsetUniv.bit_none,
+    shape_id: u16 = 0,
+    pad: u32 = 0,
+};
+
+pub const RecShape = struct {
+    names: [8]StrId = .{0} ** 8,
+    n_fields: u8 = 0,
+};
+
+comptime {
+    assert(@sizeOf(RecBitSlot) == 16);
+}
+
 /// Immutable universe table for a `.bitset_set` variable (`v \in SUBSET U`, `1 <= |U| <= 512`).
 pub const BitsetUniv = struct {
     univ_set: ValueId = none,
@@ -116,9 +135,35 @@ pub const BitsetUniv = struct {
     fp_buckets: []u16 = &.{},
     fp_mask: usize = 0,
     perm_to_bit: []u16 = &.{},
+    rec_shapes: []RecShape = &.{},
+    rec_slots: []RecBitSlot = &.{},
+    rec_vals: []ValueId = &.{},
+    rec_mask: u32 = 0,
 
     pub const empty: BitsetUniv = .{};
     pub const bit_none: u16 = 0xFFFF;
+    pub const rec_hash_seed: u32 = 0x811c9dc5;
+    pub const rec_hash_prime: u32 = 0x01000193;
+
+    pub inline fn hash_rec_vals(shape_id: u16, vals: []const ValueId) u32 {
+        assert(vals.len >= 1 and vals.len <= 8);
+        assert(rec_hash_prime == 0x01000193);
+        var h: u32 = (rec_hash_seed ^ shape_id) *% rec_hash_prime;
+        for (vals) |v| h = (h ^ v) *% rec_hash_prime;
+        return h;
+    }
+
+    pub fn find_rec_shape(self: *const BitsetUniv, sorted_names: []const StrId) ?u16 {
+        assert(sorted_names.len >= 1 and sorted_names.len <= 8);
+        assert(self.rec_shapes.len <= max_bitset_elems);
+        for (self.rec_shapes, 0..) |sh, idx| {
+            if (sh.n_fields != sorted_names.len) continue;
+            if (std.mem.eql(StrId, sh.names[0..sh.n_fields], sorted_names)) {
+                return @intCast(idx);
+            }
+        }
+        return null;
+    }
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -156,7 +201,7 @@ pub const BitsetUniv = struct {
             @memset(p2b, bit_none);
             for (elems, 0..) |eid, idx| p2b[eid] = @intCast(idx);
         }
-        return .{
+        var univ: BitsetUniv = .{
             .univ_set = univ_set,
             .elems = elems,
             .elem_fps = fps,
@@ -164,6 +209,79 @@ pub const BitsetUniv = struct {
             .fp_mask = mask,
             .perm_to_bit = p2b,
         };
+        errdefer univ.deinit(gpa);
+        try univ.init_rec_table(gpa, pool);
+        return univ;
+    }
+
+    fn init_rec_table(
+        self: *BitsetUniv,
+        gpa: std.mem.Allocator,
+        pool: *const ValuePool,
+    ) error{OutOfMemory}!void {
+        assert(self.elems.len >= 1 and self.elems.len <= max_bitset_elems);
+        assert(self.rec_slots.len == 0);
+        var shapes: std.ArrayList(RecShape) = .empty;
+        defer shapes.deinit(gpa);
+        var vals: std.ArrayList(ValueId) = .empty;
+        errdefer vals.deinit(gpa);
+        var rec_count: usize = 0;
+        for (self.elems) |eid| {
+            const kids = pool.record_kids(eid) orelse continue;
+            const nf = kids.len / 2;
+            if (nf >= 1 and nf <= 8) rec_count += 1;
+        }
+        if (rec_count == 0) return;
+        const cap_raw: usize = @max(rec_count * 4, 16);
+        const cap = std.math.ceilPowerOfTwo(usize, cap_raw) catch return error.OutOfMemory;
+        const slots = try gpa.alloc(RecBitSlot, cap);
+        errdefer gpa.free(slots);
+        @memset(slots, .{});
+        const rmask: u32 = @intCast(cap - 1);
+        for (self.elems, 0..) |eid, bit_idx| {
+            const kids = pool.record_kids(eid) orelse continue;
+            const nf = kids.len / 2;
+            if (nf == 0 or nf > 8) continue;
+            const fnames = kids[0..nf];
+            const fvals = kids[nf..][0..nf];
+            const sid = try find_or_add_shape(gpa, &shapes, fnames);
+            const voff: u32 = @intCast(vals.items.len);
+            try vals.appendSlice(gpa, fvals);
+            const h = hash_rec_vals(sid, fvals);
+            var pos: u32 = h & rmask;
+            while (slots[pos].bit_idx != bit_none) : (pos = (pos + 1) & rmask) {}
+            slots[pos] = .{
+                .hash = h,
+                .vals_off = voff,
+                .bit_idx = @intCast(bit_idx),
+                .shape_id = sid,
+            };
+        }
+        self.rec_shapes = try shapes.toOwnedSlice(gpa);
+        self.rec_slots = slots;
+        self.rec_vals = try vals.toOwnedSlice(gpa);
+        self.rec_mask = rmask;
+    }
+
+    fn find_or_add_shape(
+        gpa: std.mem.Allocator,
+        shapes: *std.ArrayList(RecShape),
+        fnames: []const StrId,
+    ) error{OutOfMemory}!u16 {
+        assert(fnames.len >= 1 and fnames.len <= 8);
+        assert(shapes.items.len <= max_bitset_elems);
+        for (shapes.items, 0..) |sh, idx| {
+            if (sh.n_fields == fnames.len and
+                std.mem.eql(StrId, sh.names[0..sh.n_fields], fnames))
+            {
+                return @intCast(idx);
+            }
+        }
+        var sh: RecShape = .{ .n_fields = @intCast(fnames.len) };
+        @memcpy(sh.names[0..fnames.len], fnames);
+        const idx: u16 = @intCast(shapes.items.len);
+        try shapes.append(gpa, sh);
+        return idx;
     }
 
     pub fn deinit(self: *BitsetUniv, gpa: std.mem.Allocator) void {
@@ -173,6 +291,9 @@ pub const BitsetUniv = struct {
         if (self.elem_fps.len > 0) gpa.free(self.elem_fps);
         if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
         if (self.perm_to_bit.len > 0) gpa.free(self.perm_to_bit);
+        if (self.rec_shapes.len > 0) gpa.free(self.rec_shapes);
+        if (self.rec_slots.len > 0) gpa.free(self.rec_slots);
+        if (self.rec_vals.len > 0) gpa.free(self.rec_vals);
         self.* = .empty;
     }
 
@@ -2768,6 +2889,43 @@ pub const PackedRowStore = struct {
         }
         self.count += 1;
         assert(self.len_slots() == @as(usize, self.count) * self.stride);
+    }
+
+    /// Reserves `extra` rows at the current width for parallel disjoint writes via `write_row`.
+    pub fn reserve_rows(
+        self: *PackedRowStore,
+        gpa: std.mem.Allocator,
+        extra: u32,
+    ) error{OutOfMemory}!void {
+        assert(self.stride > 0 and self.stride <= max_flat_slots);
+        if (extra == 0) return;
+        const next_count = self.count + extra;
+        const total = @as(usize, next_count) * self.stride;
+        switch (self.width) {
+            .w8 => try self.b8.resize(gpa, total),
+            .w16 => try self.b16.resize(gpa, total),
+            .w32 => try self.b32.resize(gpa, total),
+        }
+        self.count = next_count;
+        assert(self.len_slots() == total);
+    }
+
+    /// Writes `slots` into reserved row `sid`. Safe for concurrent writes to distinct `sid`s.
+    pub inline fn write_row(self: *PackedRowStore, sid: u32, slots: []const LeafId) void {
+        assert(sid < self.count and slots.len == self.stride);
+        assert(self.stride > 0 and self.stride <= max_flat_slots);
+        const off = @as(usize, sid) * self.stride;
+        switch (self.width) {
+            .w8 => {
+                const dst = self.b8.items[off..][0..self.stride];
+                for (slots, 0..) |v, i| dst[i] = @intCast(v);
+            },
+            .w16 => {
+                const dst = self.b16.items[off..][0..self.stride];
+                for (slots, 0..) |v, i| dst[i] = @intCast(v);
+            },
+            .w32 => @memcpy(self.b32.items[off..][0..self.stride], slots),
+        }
     }
 
     pub inline fn len_slots(self: *const PackedRowStore) usize {

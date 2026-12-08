@@ -39,7 +39,7 @@ pub const max_vm_stack: usize = 512;
 const max_unit_locals: usize = 192;
 const max_vm_locals: usize = 1024;
 const max_vm_calls: usize = 128;
-const max_vm_thunks: usize = 64;
+pub const max_vm_thunks: usize = 64;
 const max_rec_defs: usize = 256;
 const rec_memo_size: usize = 8192;
 const rec_memo_mask: usize = rec_memo_size - 1;
@@ -1100,6 +1100,7 @@ pub const PackedCode = struct {
                 .imp_check,
                 .choice_disj,
                 .iter_next,
+                .sort_step,
                 => if (inst.a <= body.len) {
                     is_target[inst.a] = true;
                 },
@@ -1113,6 +1114,8 @@ pub const PackedCode = struct {
                 .iter_push,
                 .iter_push_bitset,
                 .pair_iter_push,
+                .seq_iter_push,
+                .sort_begin,
                 => if (inst.b <= body.len) {
                     is_target[inst.b] = true;
                 },
@@ -1122,7 +1125,7 @@ pub const PackedCode = struct {
                 .except_var_begin => if (inst.flags == 1 and inst.b <= body.len) {
                     is_target[inst.b] = true;
                 },
-                .quant_next, .choose_next => {
+                .quant_next, .choose_next, .select_idx_next => {
                     if (inst.a <= body.len) is_target[inst.a] = true;
                     if (inst.b <= body.len) is_target[inst.b] = true;
                 },
@@ -1144,6 +1147,7 @@ pub const PackedCode = struct {
                 .imp_check,
                 .choice_disj,
                 .iter_next,
+                .sort_step,
                 => inst.a = old_to_new[inst.a],
                 .jmp_if_cached,
                 .load_or_call_thunk,
@@ -1155,6 +1159,8 @@ pub const PackedCode = struct {
                 .iter_push,
                 .iter_push_bitset,
                 .pair_iter_push,
+                .seq_iter_push,
+                .sort_begin,
                 => inst.b = old_to_new[inst.b],
                 .choose_init => if ((inst.flags & 0x40) == 0) {
                     inst.b = old_to_new[inst.b];
@@ -1162,7 +1168,7 @@ pub const PackedCode = struct {
                 .except_var_begin => if (inst.flags == 1) {
                     inst.b = old_to_new[inst.b];
                 },
-                .quant_next, .choose_next => {
+                .quant_next, .choose_next, .select_idx_next => {
                     inst.a = old_to_new[inst.a];
                     inst.b = old_to_new[inst.b];
                 },
@@ -2734,6 +2740,7 @@ pub const PackedCode = struct {
             .imp_check,
             .choice_disj,
             .iter_next,
+            .sort_step,
             => bi.a,
             .jmp_if_cached,
             .except_step,
@@ -2744,6 +2751,8 @@ pub const PackedCode = struct {
             .iter_push,
             .iter_push_bitset,
             .pair_iter_push,
+            .seq_iter_push,
+            .sort_begin,
             => bi.b,
             .choose_init => if ((bi.flags & 0x40) == 0) bi.b else invalid,
             .except_var_begin => if (bi.flags == 1) bi.b else invalid,
@@ -2756,6 +2765,8 @@ pub const PackedCode = struct {
         for (body, 0..) |bi, bp| {
             if (bp >= i and bp < i_end) continue;
             if (bi.op == .load_or_call_thunk and bi.b == k) return true;
+            if ((bi.op == .quant_next or bi.op == .choose_next or bi.op == .select_idx_next) and
+                (bi.a == k or bi.b == k)) return true;
             if (inst_jmp_target(bi) == k) return true;
         }
         return false;
@@ -19016,6 +19027,40 @@ pub const VmExec = struct {
         };
     }
 
+    pub fn exec_enabled_packed(
+        self: *VmExec,
+        model: *const CompiledModel,
+        entry: u32,
+        env: *ModelEnv,
+        pctx: *PackedExecCtx,
+        n_vars: u32,
+        changed_vars: []const u8,
+        enabled_plain: bool,
+    ) error{OutOfMemory}!EvalBoolResult {
+        assert(entry < model.code.len);
+        assert(n_vars <= max_mask_vars and pctx.schema.active);
+        const rc: RunCtx = .{
+            .model = model,
+            .code = model.code,
+            .spans = model.spans,
+            .pool = &env.pool,
+            .ctx = &env.ctx,
+            .def_cache = &env.def_cache,
+            .cur = &.{},
+            .n_vars = n_vars,
+            .enabled_vars = if (enabled_plain) null else changed_vars,
+            .enabled_plain = enabled_plain,
+            .packed_ctx = pctx,
+        };
+        return switch (try self.run(&rc, entry)) {
+            .bool_v => |b| .{ .ok = b },
+            .action_done => .{ .ok = false },
+            .fallback => .fallback,
+            .eval_failed => .eval_failed,
+            else => unreachable,
+        };
+    }
+
     /// Returns `true` iff `cur` provably fails the action's leading dispatch equality filter.
     pub fn eval_dispatch_val_skip(
         ca: CompiledAction,
@@ -19282,7 +19327,7 @@ pub const VmExec = struct {
         var rc_active = rc;
         const orig_cur_slots = if (rc.packed_ctx) |pctx| pctx.cur_slots else &.{};
         if (rc.packed_ctx) |pctx| {
-            if (rc.acts != null or rc.enabled_plain) {
+            if (rc.acts != null or rc.enabled_plain or rc.enabled_vars != null) {
                 const stride: usize = pctx.schema.total_slots;
                 @memcpy(self.nxt_packed[0..stride], pctx.cur_slots[0..stride]);
             }
@@ -20550,7 +20595,7 @@ pub const VmExec = struct {
         if (!primed_swap) {
             self.call0_vals[def_id] = res;
             st.call0_mask |= bit;
-        } else if (rc.acts == null and !rc.enabled_plain) {
+        } else if (rc.acts == null and !rc.enabled_plain and rc.enabled_vars == null) {
             self.call0_primed_vals[def_id] = res;
             st.call0_primed_mask |= bit;
         }
@@ -21843,6 +21888,23 @@ pub const VmExec = struct {
         if (rc.enabled_plain) return .{ .bool_v = true };
         if (st.n_assigned != rc.n_vars) return .fallback;
         if (rc.enabled_vars) |evars| {
+            if (rc.packed_ctx) |pctx| {
+                var changed = false;
+                for (evars) |vi| {
+                    const start = pctx.schema.var_slot_start[vi];
+                    const cnt = pctx.schema.var_slot_count[vi];
+                    if (!std.mem.eql(
+                        packed_row.LeafId,
+                        pctx.cur_slots[start..][0..cnt],
+                        self.nxt_packed[start..][0..cnt],
+                    )) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (changed) return .{ .bool_v = true };
+                return self.backtrack(rc, span, st);
+            }
             var changed = false;
             for (evars) |vi| {
                 const cv = rc.cur[vi];
@@ -27181,4 +27243,144 @@ test "wave21 r3 shared_curr rec_field/apply1/builtins and singleton op cache" {
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     try check_jit_vs_interp_model(testing.allocator, tla, cfg);
     try check_jit_vs_interp_packed(testing.allocator, tla, cfg);
+}
+
+test "wave22 differential: jit_x64 bitset, rec-bitset, depth-3 EXCEPT, scratch loops" {
+    const tla =
+        \\---- MODULE W22JitDiff ----
+        \\EXTENDS Integers, Sequences, FiniteSets
+        \\VARIABLES msgs, st, tok, vs, es
+        \\Msgs == [t : {"a", "b"}, k : 1..20]
+        \\Init ==
+        \\  /\ msgs = {[t |-> "a", k |-> 1], [t |-> "b", k |-> 18]}
+        \\  /\ st = [i \in {1, 2} |-> [j \in {1, 2} |-> [bal |-> 0, val |-> 0]]]
+        \\  /\ tok = [pos |-> 1, q |-> 0]
+        \\  /\ vs = {<<>>, <<1, 1>>, <<2, 1>>}
+        \\  /\ es = {<<<<1, 1>>, <<>>>>, <<<<2, 1>>, <<>>>>}
+        \\Send ==
+        \\  \E m \in msgs :
+        \\    \/ /\ m.t = "a"
+        \\       /\ [t |-> "b", k |-> m.k] \notin msgs
+        \\       /\ msgs' = msgs \cup {[t |-> "b", k |-> m.k]}
+        \\       /\ st' = [st EXCEPT ![1][1].bal = m.k, ![1][1].val = m.k + 1]
+        \\       /\ tok' = [pos |-> 2, q |-> 0]
+        \\       /\ UNCHANGED <<vs, es>>
+        \\    \/ /\ m.t = "b"
+        \\       /\ LET filt == {v \in vs : v /= <<>> /\ v[2] = 1}
+        \\          IN  \E v \in filt :
+        \\                /\ <<v, <<>>>> \in es
+        \\                /\ <<3, 2>> \notin vs
+        \\                /\ vs' = vs \cup {<<3, 2>>}
+        \\                /\ es' = es \cup {<<<<3, 2>>, v>>}
+        \\                /\ UNCHANGED <<msgs, st, tok>>
+        \\Next == Send
+        \\Inv ==
+        \\  /\ msgs \in SUBSET Msgs
+        \\  /\ \E m \in msgs : m.k >= 18
+        \\  /\ \A v \in vs \ {<<>>} :
+        \\       \A c \in {c \in vs : <<v, c>> \in es} : (c = <<>> \/ c[2] = 1)
+        \\  /\ tok.pos \in {1, 2}
+        \\  /\ ({x \in vs : x /= <<>>} /= {})
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    try check_jit_vs_interp_model(testing.allocator, tla, cfg);
+    try check_jit_vs_interp_packed(testing.allocator, tla, cfg);
+}
+
+test "wave22 differential: jit_x64 packed ENABLED matches interp" {
+    const tla =
+        \\---- MODULE W22PackedEnabled ----
+        \\EXTENDS Integers
+        \\VARIABLES x, y
+        \\vars == <<x, y>>
+        \\Init == x = 0 /\ y = 0
+        \\Inc == x < 1 /\ x' = x + 1 /\ y' = y
+        \\Stut == x = 1 /\ x' = x /\ y' = y
+        \\Next == Inc \/ Stut
+        \\EnInc == ENABLED <<Inc>>_vars
+        \\EnStutV == ENABLED <<Stut>>_vars
+        \\EnStutP == ENABLED Stut
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT EnInc\nINVARIANT EnStutV\nINVARIANT EnStutP\n";
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(testing.allocator);
+    defer strs.deinit(testing.allocator);
+    var store: AstStore = undefined;
+    AstStore.init_in_place(&store);
+    defer store.deinit(testing.allocator);
+    var diag: parser.Diagnostic = .{};
+    const root = try parser.parse_module_diagnostic(testing.allocator, &strs, &store, tla, &diag);
+    var cspec: ast.CfgSpec = undefined;
+    try cfg_parser.parse(testing.allocator, &strs, cfg, &cspec);
+    defer cspec.deinit(testing.allocator);
+    var env: ModelEnv = undefined;
+    try ModelEnv.init_in_place(&env, testing.allocator, &strs, &store, root, &cspec);
+    defer env.deinit();
+    const inv = env.invariants.items;
+    const specs = [_]LiveAtomSpec{
+        .{ .kind = .enabled, .node = inv[0].node, .env = inv[0].env },
+        .{ .kind = .enabled, .node = inv[1].node, .env = inv[1].env },
+        .{ .kind = .enabled, .node = inv[2].node, .env = inv[2].env },
+    };
+    var lc = try LiveCompiled.build(testing.allocator, &env, &specs);
+    defer lc.deinit(testing.allocator);
+    const n0 = try env.pool.promote(try env.pool.mk_int(0));
+    const n1 = try env.pool.promote(try env.pool.mk_int(1));
+    const s0 = &[_]ValueId{ n0, n0 };
+    const s1 = &[_]ValueId{ n1, n0 };
+    var schema = try packed_row.PackedSchema.infer_from_inits(testing.allocator, &env.pool, s0, 2);
+    defer schema.deinit(testing.allocator);
+    try lc.ensure_jit(testing.allocator, &env.pool, &schema);
+    var leaves: packed_row.PackedLeafPool = .empty;
+    defer leaves.deinit(testing.allocator);
+    var lctx: TestLeafCtx = .{ .leaves = &leaves, .gpa = testing.allocator };
+    const interner: packed_row.LeafInterner = .{
+        .ctx = &lctx,
+        .leaves = &leaves,
+        .intern_fn = TestLeafCtx.intern_fn,
+    };
+    var sl0: [2]packed_row.LeafId = undefined;
+    var sl1: [2]packed_row.LeafId = undefined;
+    try pack_test_row(&schema, interner, &env.pool, s0, &sl0);
+    try pack_test_row(&schema, interner, &env.pool, s1, &sl1);
+    var vm_jit: VmExec = .{ .disable_jit = false };
+    defer vm_jit.deinit(testing.allocator);
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(testing.allocator);
+    const states = [_][]const packed_row.LeafId{ &sl0, &sl1 };
+    const expected = [_][3]bool{ .{ true, false, false }, .{ false, false, true } };
+    for (states, 0..) |sl, si| {
+        var pctx: PackedExecCtx = .{
+            .schema = &schema,
+            .leaves = &leaves,
+            .cur_slots = sl,
+            .interner = interner,
+            .live_jit = &lc.packed_jit,
+        };
+        for (0..3) |ai| {
+            const p = lc.atoms[ai];
+            const rj = try vm_jit.exec_enabled_packed(
+                &lc.model,
+                p.entry,
+                &env,
+                &pctx,
+                2,
+                p.changed_vars[0..p.changed_len],
+                p.enabled_plain,
+            );
+            const ri = try vm_int.exec_enabled_packed(
+                &lc.model,
+                p.entry,
+                &env,
+                &pctx,
+                2,
+                p.changed_vars[0..p.changed_len],
+                p.enabled_plain,
+            );
+            try testing.expectEqual(ri, rj);
+            try testing.expectEqual(EvalBoolResult{ .ok = expected[si][ai] }, rj);
+        }
+    }
 }

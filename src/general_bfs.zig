@@ -182,14 +182,14 @@ const AtomicCurHit = struct {
 };
 
 const AtomicLookupResult = union(enum) {
-    old_level,
+    old_level: u32,
     cur_level: AtomicCurHit,
     miss,
 };
 
 const AtomicInsertResult = union(enum) {
     inserted: u32,
-    old_level,
+    old_level: u32,
     cur_level: AtomicCurHit,
     table_full,
 };
@@ -455,7 +455,7 @@ pub const FpSet128 = struct {
         batch_len: u32,
     ) BfsError!void {
         assert(self.groups.len == self.group_mask + 1);
-        assert(self.ids.len == 0);
+        assert(self.ids.len == 0 or self.ids.len == self.capacity());
         const guard: usize = max_general_workers * (atomic_batch_sz + 1);
         const headroom: usize = @min(@as(usize, batch_len) * 2, 131072) + guard;
         while (self.max_load() <= guard * 2 or
@@ -489,8 +489,10 @@ pub const FpSet128 = struct {
             const lane: usize = @intCast(@ctz(hits));
             hits &= hits - 1;
             if (grp.fps[lane].eql(fp)) {
-                if ((ctrl[lane] & ctrl_level_bit) == 0) return .old_level;
                 const slot: u32 = @intCast(g * group_width + lane);
+                if ((ctrl[lane] & ctrl_level_bit) == 0) {
+                    return .{ .old_level = if (self.ids.len > 0) self.ids[slot] else 0 };
+                }
                 const cur_owner = self.owner_sids[slot].load(.monotonic);
                 if (sid >= cur_owner) {
                     return .{ .cur_level = .{ .slot = slot, .need_stage = false } };
@@ -577,7 +579,7 @@ pub const FpSet128 = struct {
             }
             if (self.atomic_match_in_group(grp, g, ctrl, fp, tag, sid)) |hit| {
                 return switch (hit) {
-                    .old_level => .old_level,
+                    .old_level => |old_id| .{ .old_level = old_id },
                     .cur_level => |cl| .{ .cur_level = cl },
                     .miss => unreachable,
                 };
@@ -760,15 +762,17 @@ pub const FpSet128 = struct {
 
     fn strip_uncommitted(self: *FpSet128, gpa: std.mem.Allocator) BfsError!void {
         assert(self.groups.len == self.group_mask + 1);
-        assert(self.ids.len == 0);
+        const save_ids = self.ids.len != 0;
+        assert(!save_ids or self.ids.len == self.capacity());
         const cap: u64 = @intCast(self.capacity());
-        var clean = try init_mode(gpa, cap, false);
+        var clean = try init_mode(gpa, cap, save_ids);
         errdefer clean.deinit(gpa);
-        for (self.groups) |*grp| {
+        for (self.groups, 0..) |*grp, g| {
             for (0..group_width) |lane| {
                 const c = grp.ctrl[lane];
                 if (c >= ctrl_present_bit and (c & ctrl_level_bit) == 0) {
-                    clean.place_empty(grp.fps[lane], 0);
+                    const oid = if (save_ids) self.ids[g * group_width + lane] else 0;
+                    clean.place_empty(grp.fps[lane], oid);
                 }
             }
         }
@@ -5846,6 +5850,8 @@ const ChunkMeta = struct {
     won_count: u32 = 0,
     gen_count: u64 = 0,
     dst_offset: u32 = 0,
+    edge_count: u32 = 0,
+    edge_offset: usize = 0,
 };
 
 const StageSlot = struct {
@@ -5917,6 +5923,7 @@ const GeneralWorker = struct {
     packed_shape_mismatch: bool = false,
     packed_mismatch_mask: u64 = 0,
     had_table_full: bool = false,
+    had_high_deg: bool = false,
     has_shallow: bool = false,
     local_atomic_ins: u32 = 0,
     initialized: bool = false,
@@ -5994,6 +6001,7 @@ const GeneralWorker = struct {
         self.packed_shape_mismatch = false;
         self.packed_mismatch_mask = 0;
         self.had_table_full = false;
+        self.had_high_deg = false;
         self.has_shallow = false;
         self.local_atomic_ins = 0;
         self.outdeg_count = 0;
@@ -7908,6 +7916,22 @@ const GeneralWorker = struct {
         const t_slots = self.packed_rows.items[k * stride ..][0..stride];
         const ai: i32 = @intCast(self.acts.items[k]);
         if (afps) |a| {
+            if (ck.record) {
+                return self.process_succ_packed_record_atomic(
+                    ck,
+                    a,
+                    sid,
+                    cur_slots,
+                    t_slots,
+                    item.key,
+                    item.cm,
+                    item.dmask,
+                    ai,
+                    @intCast(k),
+                    succ_start,
+                    old_start,
+                );
+            }
             return self.process_succ_packed(
                 ck,
                 a,
@@ -8023,13 +8047,16 @@ const GeneralWorker = struct {
             succ_start,
             old_start,
         )) return false;
+        const slen: u32 = @as(u32, @intCast(self.packed_succs.items.len)) - succ_start;
+        const olen: u32 = @as(u32, @intCast(self.packed_old_edges.items.len)) - old_start;
+        if (olen > 64 or slen > 64) self.had_high_deg = true;
         try self.parents.append(self.gpa, .{
             .sid = sid,
             .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.env.cdot_extra_generated,
             .succ_start = succ_start,
-            .succ_len = @as(u32, @intCast(self.packed_succs.items.len)) - succ_start,
+            .succ_len = slen,
             .old_start = old_start,
-            .old_len = @as(u32, @intCast(self.packed_old_edges.items.len)) - old_start,
+            .old_len = olen,
         });
         return true;
     }
@@ -8059,6 +8086,7 @@ const GeneralWorker = struct {
         ordinal: u32,
         ai: i32,
         succ_start: u32,
+        fp_slot: u32,
         key: PackedFpKey,
     ) BfsError!bool {
         assert(self.initialized);
@@ -8068,13 +8096,68 @@ const GeneralWorker = struct {
             .ordinal = ordinal,
             .ai = ai,
             .old_id = no_parent,
-            .fp_slot = no_parent,
+            .fp_slot = fp_slot,
             .row_start = invalid,
             .has_local_leaf = false,
             .fp = key.fp,
             .acc = key.acc,
         });
         return true;
+    }
+
+    fn process_succ_packed_record_atomic(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        afps: *FpSet128,
+        sid: u32,
+        s_slots: []const packed_row.LeafId,
+        t_slots: []const packed_row.LeafId,
+        key: PackedFpKey,
+        cm: u64,
+        dmask: packed_row.SlotMask,
+        ai: i32,
+        ordinal: u32,
+        succ_start: u32,
+        old_start: u32,
+    ) value.Error!bool {
+        assert(ck.record and !ck.packed_sym.active and afps.ids.len == afps.capacity());
+        assert(s_slots.len == ck.packed_schema.total_slots and t_slots.len == s_slots.len);
+        const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
+            return false;
+        if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true);
+        return switch (afps.atomic_insert_level(key.fp, sid, &self.local_atomic_ins)) {
+            .old_level => |old_id| blk: {
+                if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false)) {
+                    break :blk false;
+                }
+                if (!self.parent_has_old_edge(old_start, old_id)) {
+                    try self.packed_old_edges.append(self.gpa, .{ .to = old_id, .ai = ai });
+                }
+                break :blk true;
+            },
+            .cur_level => |cl| blk: {
+                if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false)) {
+                    break :blk false;
+                }
+                if (!cl.need_stage) {
+                    break :blk self.stage_packed_edge_only(ordinal, ai, succ_start, cl.slot, key);
+                }
+                break :blk self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, cl.slot, key);
+            },
+            .inserted => |slot| blk: {
+                if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true)) {
+                    break :blk false;
+                }
+                break :blk self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, slot, key);
+            },
+            .table_full => blk: {
+                self.had_table_full = true;
+                if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true)) {
+                    break :blk false;
+                }
+                break :blk self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key);
+            },
+        };
     }
 
     fn process_succ_packed_record(
@@ -8112,13 +8195,13 @@ const GeneralWorker = struct {
                 return false;
             }
             if (!lh.need_stage) {
-                return self.stage_packed_edge_only(ordinal, ai, succ_start, key);
+                return self.stage_packed_edge_only(ordinal, ai, succ_start, no_parent, key);
             }
             return self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key);
         }
         if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true)) return false;
         if (!ls.insert_ok(key.fp, sid)) {
-            return self.stage_packed_edge_only(ordinal, ai, succ_start, key);
+            return self.stage_packed_edge_only(ordinal, ai, succ_start, no_parent, key);
         }
         return self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key);
     }
@@ -9897,7 +9980,15 @@ fn eval_clauses_unpacked(
 
 const WorkerThread = if (builtin.os.tag == .freestanding) void else std.Thread;
 
-const PoolTask = enum(u8) { expand, dedup_disk, commit_count_packed, commit_scatter_packed };
+const PoolTask = enum(u8) {
+    expand,
+    dedup_disk,
+    commit_count_packed,
+    commit_scatter_packed,
+    commit_count_packed_record,
+    commit_scatter_record_states,
+    commit_scatter_record_edges,
+};
 
 fn encode_store_err(err: disk_store.StoreError) u8 {
     assert(err != error.OutOfMemory);
@@ -9966,6 +10057,14 @@ const GeneralWorkerPool = struct {
     commit_next_accs: []value.Fp128 = &.{},
     commit_parent: []u32 = &.{},
     commit_step: []u32 = &.{},
+    commit_packed_all: ?*packed_row.PackedRowStore = null,
+    commit_state_base: u32 = 0,
+    commit_lvl: u32 = 0,
+    commit_level: []u32 = &.{},
+    commit_act: []i32 = &.{},
+    commit_edge_to: []u32 = &.{},
+    commit_edge_act: []i32 = &.{},
+    commit_edge_deg: []u32 = &.{},
 
     fn create(
         gpa: std.mem.Allocator,
@@ -10070,6 +10169,9 @@ const GeneralWorkerPool = struct {
             .dedup_disk => self.run_dedup_worker(id),
             .commit_count_packed => self.run_commit_count_packed(id),
             .commit_scatter_packed => self.run_commit_scatter_packed(id),
+            .commit_count_packed_record => self.run_commit_count_packed_record(id),
+            .commit_scatter_record_states => self.run_commit_scatter_record_states(id),
+            .commit_scatter_record_edges => self.run_commit_scatter_record_edges(id),
         }
     }
 
@@ -10205,6 +10307,137 @@ const GeneralWorkerPool = struct {
                 }
             }
             assert(out_idx == cm.dst_offset + cm.won_count);
+        }
+    }
+
+    fn run_commit_count_packed_record(self: *GeneralWorkerPool, id: u32) void {
+        assert(id < self.workers.len);
+        const afps = self.atomic_fps.?;
+        const rng = self.commit_chunk_range(id);
+        const my_w = &self.workers[id];
+        for (self.chunks.items[rng.s..rng.e]) |*cm| {
+            if (cm.parent_count == 0) continue;
+            const w = &self.workers[cm.worker_id];
+            const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+            const end_s = ps_slice[ps_slice.len - 1].succ_start +
+                ps_slice[ps_slice.len - 1].succ_len;
+            var chunk_won: u32 = 0;
+            var chunk_gen: u64 = 0;
+            var chunk_edges: u32 = 0;
+            for (ps_slice) |pp| {
+                chunk_gen += pp.gen_count;
+                chunk_edges += pp.old_len + pp.succ_len;
+                var fresh: u32 = 0;
+                const ss = w.packed_succs.items[pp.succ_start..][0..pp.succ_len];
+                for (ss, 0..) |*ps, s_idx| {
+                    const pf_idx = pp.succ_start + s_idx + 24;
+                    if (pf_idx < end_s) {
+                        const pf = w.packed_succs.items[pf_idx];
+                        if (pf.row_start != invalid and pf.fp_slot != no_parent) {
+                            @prefetch(
+                                &afps.owner_sids[pf.fp_slot],
+                                .{ .rw = .read, .locality = 1 },
+                            );
+                            @prefetch(&afps.groups[pf.fp_slot / group_width], .{
+                                .rw = .write,
+                                .locality = 1,
+                            });
+                        }
+                    }
+                    assert(ps.fp_slot != no_parent);
+                    if (ps.row_start != invalid and afps.commit_slot_parallel(ps.fp_slot, pp.sid)) {
+                        ps.old_id = 1;
+                        fresh += 1;
+                    }
+                }
+                chunk_won += fresh;
+                my_w.record_outdeg_local(fresh) catch {
+                    self.oom_flag.store(true, .release);
+                    return;
+                };
+            }
+            cm.won_count = chunk_won;
+            cm.gen_count = chunk_gen;
+            cm.edge_count = chunk_edges;
+        }
+    }
+
+    fn run_commit_scatter_record_states(self: *GeneralWorkerPool, id: u32) void {
+        assert(id < self.workers.len);
+        const ck = self.checker;
+        const afps = self.atomic_fps.?;
+        const store = self.commit_packed_all.?;
+        const stride: usize = ck.packed_schema.total_slots;
+        const raw = &ck.packed_schema.slot_is_raw;
+        const rng = self.commit_chunk_range(id);
+        var tmp: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        for (self.chunks.items[rng.s..rng.e]) |cm| {
+            if (cm.won_count == 0) continue;
+            const w = &self.workers[cm.worker_id];
+            const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+            var out_idx: u32 = cm.dst_offset;
+            for (ps_slice) |pp| {
+                const ss = w.packed_succs.items[pp.succ_start..][0..pp.succ_len];
+                for (ss) |ps| {
+                    if (ps.old_id != 1) continue;
+                    const new_id = self.commit_state_base + out_idx;
+                    const src = w.staged_packed.items[ps.row_start..][0..stride];
+                    const row = if (!ps.has_local_leaf) src else blk: {
+                        for (src, 0..) |lid, si| {
+                            tmp[si] = if (!raw[si] and (lid & packed_row.local_leaf_bit) != 0)
+                                w.leaf_buf.remap.items[lid & ~packed_row.local_leaf_bit]
+                            else
+                                lid;
+                        }
+                        break :blk tmp[0..stride];
+                    };
+                    store.write_row(new_id, row);
+                    self.commit_next_accs[out_idx] = ps.acc;
+                    self.commit_parent[out_idx] = pp.sid;
+                    self.commit_level[out_idx] = self.commit_lvl;
+                    self.commit_act[out_idx] = ps.ai;
+                    afps.ids[ps.fp_slot] = new_id;
+                    out_idx += 1;
+                }
+            }
+            assert(out_idx == cm.dst_offset + cm.won_count);
+        }
+    }
+
+    fn run_commit_scatter_record_edges(self: *GeneralWorkerPool, id: u32) void {
+        assert(id < self.workers.len);
+        const afps = self.atomic_fps.?;
+        const rng = self.commit_chunk_range(id);
+        for (self.chunks.items[rng.s..rng.e]) |cm| {
+            if (cm.parent_count == 0) continue;
+            const w = &self.workers[cm.worker_id];
+            const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+            const end_s = ps_slice[ps_slice.len - 1].succ_start +
+                ps_slice[ps_slice.len - 1].succ_len;
+            var e_idx: usize = cm.edge_offset;
+            for (ps_slice) |pp| {
+                const olds = w.packed_old_edges.items[pp.old_start..][0..pp.old_len];
+                for (olds) |oe| {
+                    self.commit_edge_to[e_idx] = oe.to;
+                    self.commit_edge_act[e_idx] = oe.ai;
+                    e_idx += 1;
+                }
+                const ss = w.packed_succs.items[pp.succ_start..][0..pp.succ_len];
+                for (ss, 0..) |ps, s_idx| {
+                    const pf_idx = pp.succ_start + s_idx + 24;
+                    if (pf_idx < end_s) {
+                        const pf_slot = w.packed_succs.items[pf_idx].fp_slot;
+                        @prefetch(&afps.ids[pf_slot], .{ .rw = .read, .locality = 1 });
+                    }
+                    const dst_id = afps.ids[ps.fp_slot];
+                    assert(dst_id >= self.commit_state_base);
+                    self.commit_edge_to[e_idx] = dst_id;
+                    self.commit_edge_act[e_idx] = ps.ai;
+                    e_idx += 1;
+                }
+                self.commit_edge_deg[pp.sid] = pp.old_len + pp.succ_len;
+            }
+            assert(e_idx == cm.edge_offset + cm.edge_count);
         }
     }
 
@@ -13858,7 +14091,10 @@ const Checker = struct {
             return null;
         }
         const batch_len = batch_end - self.head;
-        if (!self.record) {
+        const use_atomic_record = self.record and !self.packed_sym.active and
+            !self.has_symmetry() and !self.opts.wants_exact_graph() and
+            self.opts.capture_graph_max == 0 and self.trace_log == null and self.hooks == null;
+        if (!self.record or use_atomic_record) {
             try self.fps.prepare_atomic(self.gpa, batch_len);
             pool.atomic_fps = &self.fps;
             try pool.level_set.prepare(self.gpa, batch_len, false);
@@ -14003,7 +14239,14 @@ const Checker = struct {
             return null;
         }
         if (self.record) {
-            try self.commit_chunks_packed_record(pool, fail_sid, lvl);
+            if (fail_sid == no_parent and pool.workers.len > 1 and
+                self.can_parallel_commit_packed_record(pool))
+            {
+                try self.commit_chunks_packed_record_parallel(pool, lvl);
+            } else {
+                if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
+                try self.commit_chunks_packed_record(pool, fail_sid, lvl);
+            }
         } else if (fail_sid == no_parent and pool.workers.len > 1 and
             self.can_parallel_commit_packed(pool))
         {
@@ -14128,6 +14371,102 @@ const Checker = struct {
             staged_total += w.packed_succs.items.len;
         }
         return staged_total >= 256;
+    }
+
+    fn can_parallel_commit_packed_record(
+        self: *const Checker,
+        pool: *const GeneralWorkerPool,
+    ) bool {
+        assert(self.packed_active and self.record);
+        if (pool.atomic_fps == null or pool.num_chunks < 2) return false;
+        if (self.trace_log != null or self.hooks != null or self.opts.capture_graph_max > 0) {
+            return false;
+        }
+        var total_work: usize = 0;
+        for (pool.workers) |*w| {
+            if (w.had_table_full or w.had_high_deg) return false;
+            total_work += w.packed_succs.items.len + w.packed_old_edges.items.len;
+        }
+        return total_work >= 256;
+    }
+
+    fn scatter_packed_record_states(
+        self: *Checker,
+        pool: *GeneralWorkerPool,
+        total_won: u32,
+        lvl: u32,
+    ) BfsError!void {
+        assert(self.packed_active and self.record and total_won > 0);
+        assert(self.packed_all.count == self.count());
+        if (self.packed_leaves.count() > 0) {
+            try self.packed_all.ensure_width(self.gpa, @intCast(self.packed_leaves.count() - 1));
+        }
+        const old_states = self.count();
+        const old_accs = self.record_next_accs.items.len;
+        const old_parent = self.parent.items.len;
+        const old_level = self.level.items.len;
+        const old_act = self.act.items.len;
+        try self.packed_all.reserve_rows(self.gpa, total_won);
+        try self.record_next_accs.resize(self.gpa, old_accs + total_won);
+        try self.parent.resize(self.gpa, old_parent + total_won);
+        try self.level.resize(self.gpa, old_level + total_won);
+        try self.act.resize(self.gpa, old_act + total_won);
+        pool.commit_packed_all = &self.packed_all;
+        pool.commit_state_base = old_states;
+        pool.commit_lvl = lvl + 1;
+        pool.commit_next_accs = self.record_next_accs.items[old_accs..];
+        pool.commit_parent = self.parent.items[old_parent..];
+        pool.commit_level = self.level.items[old_level..];
+        pool.commit_act = self.act.items[old_act..];
+        self.fps.size += total_won;
+        self.total_distinct += total_won;
+        self.depth = @max(self.depth, lvl + 1);
+        pool.dispatch(.commit_scatter_record_states);
+    }
+
+    fn commit_chunks_packed_record_parallel(
+        self: *Checker,
+        pool: *GeneralWorkerPool,
+        lvl: u32,
+    ) BfsError!void {
+        assert(self.packed_active and self.record and pool.atomic_fps != null);
+        assert(pool.num_chunks == pool.chunks.items.len);
+        pool.oom_flag.store(false, .monotonic);
+        pool.dispatch(.commit_count_packed_record);
+        if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
+        var total_won: u32 = 0;
+        var total_edges: usize = 0;
+        var total_gen: u64 = 0;
+        var total_parents: u32 = 0;
+        for (pool.chunks.items) |*cm| {
+            cm.dst_offset = total_won;
+            cm.edge_offset = total_edges;
+            total_won += cm.won_count;
+            total_edges += cm.edge_count;
+            total_gen += cm.gen_count;
+            total_parents += cm.parent_count;
+        }
+        self.head += total_parents;
+        self.generated += total_gen;
+        try self.merge_worker_outdegrees(pool);
+        pool.commit_state_base = self.count();
+        if (total_won > 0) try self.scatter_packed_record_states(pool, total_won, lvl);
+        if (self.head > self.edge_deg.items.len) {
+            try self.edge_deg.appendNTimes(self.gpa, 0, self.head - self.edge_deg.items.len);
+        }
+        if (total_edges > 0) {
+            const old_edges = self.edge_to.items.len;
+            try self.edge_to.resize(self.gpa, old_edges + total_edges);
+            try self.edge_act.resize(self.gpa, old_edges + total_edges);
+            pool.commit_edge_to = self.edge_to.items[old_edges..];
+            pool.commit_edge_act = self.edge_act.items[old_edges..];
+            pool.commit_edge_deg = self.edge_deg.items;
+            pool.dispatch(.commit_scatter_record_edges);
+        }
+        if (self.head > 0) {
+            self.last_edge_from = self.head - 1;
+            self.last_edge_start = self.edge_to.items.len;
+        }
     }
 
     fn merge_worker_outdegrees(self: *Checker, pool: *const GeneralWorkerPool) BfsError!void {
@@ -19527,6 +19866,114 @@ test "wave22: trace replay matches compiled streaming SUBSET successor order" {
     try testing.expect(r4.status == .invariant);
     try testing.expect(r4.trace_text != null);
     try testing.expectEqual(r1.depth, r4.depth);
+}
+
+test "wave22: parallel packed record commit matches 1w exact states, edges, and strip_uncommitted" {
+    const gpa = testing.allocator;
+    // 1. FpSet128.strip_uncommitted preserves saved IDs when save_ids == true.
+    var fps = try FpSet128.init_mode(gpa, 64, true);
+    defer fps.deinit(gpa);
+    const fp1: value.Fp128 = .{ .lo = 0x101, .hi = 0x202 };
+    const fp2: value.Fp128 = .{ .lo = 0x303, .hi = 0x404 };
+    try testing.expect(try fps.put(gpa, fp1, 7) == null);
+    try fps.prepare_atomic(gpa, 8);
+    var local_ins: u32 = 0;
+    try testing.expectEqual(
+        AtomicInsertResult{ .old_level = 7 },
+        fps.atomic_insert_level(fp1, 1, &local_ins),
+    );
+    try testing.expect(fps.atomic_insert_level(fp2, 1, &local_ins) == .inserted);
+    try fps.strip_uncommitted(gpa);
+    try testing.expectEqual(@as(?u32, 7), fps.get(fp1));
+    try testing.expectEqual(@as(?u32, null), fps.get(fp2));
+
+    // 2. Parallel packed record BFS (> 256 succs/level) matches 1w exact state & edge counts.
+    const tla =
+        \\---- MODULE W22ParRecord ----
+        \\EXTENDS Integers
+        \\VARIABLES x, y
+        \\Init == x \in 0..19 /\ y = 0
+        \\Next ==
+        \\  \/ /\ x < 19 /\ x' = x + 1 /\ y' = (y + 1) % 25
+        \\  \/ /\ x > 0 /\ x' = x - 1 /\ y' = y
+        \\  \/ /\ y < 24 /\ x' = x /\ y' = y + 1
+        \\Inv == x \in 0..19 /\ y \in 0..24
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m1: Model = undefined;
+    _ = try m1.init();
+    defer m1.deinit();
+    try parse_test_model(&m1, tla, cfg);
+    var c1 = try Checker.init(
+        gpa,
+        &m1.env,
+        .{ .check_deadlock = false, .workers = 1 },
+        true,
+        true,
+        null,
+    );
+    defer c1.deinit();
+    c1.allow_packed_record = true;
+    const f1 = try c1.run();
+    try testing.expect(f1.status == .ok);
+    try testing.expect(c1.packed_active);
+
+    var m4: Model = undefined;
+    _ = try m4.init();
+    defer m4.deinit();
+    try parse_test_model(&m4, tla, cfg);
+    var c4 = try Checker.init(
+        gpa,
+        &m4.env,
+        .{ .check_deadlock = false, .workers = 4 },
+        true,
+        true,
+        null,
+    );
+    defer c4.deinit();
+    c4.allow_packed_record = true;
+    c4.parallel_min_frontier = 16;
+    const f4 = try c4.run();
+    try testing.expect(f4.status == .ok);
+    try testing.expect(c4.packed_active);
+    try testing.expectEqual(c1.count(), c4.count());
+    try testing.expectEqual(c1.generated, c4.generated);
+    try testing.expectEqual(c1.edge_to.items.len, c4.edge_to.items.len);
+    try testing.expectEqualSlices(u32, c1.edge_deg.items, c4.edge_deg.items);
+}
+
+test "wave22: PackedCode remaps SortSeq and SelectSeq jump targets" {
+    const tla =
+        \\---- MODULE W22PackedHoSeq ----
+        \\EXTENDS Integers, Sequences, TLC
+        \\VARIABLES x, inbox
+        \\Init == x = 0 /\ inbox = [i \in {0, 1} |-> <<1, 2>>]
+        \\Next == x < 2 /\ x' = x + 1 /\ inbox' = inbox
+        \\Inv ==
+        \\  /\ x \in Any
+        \\  /\ SortSeq(<<x, 1>>, <) \in {<<0, 1>>, <<1, 1>>, <<1, 2>>}
+        \\  /\ Len(SelectSeq(inbox[0], LAMBDA v : v > 1)) = 1
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, tla, cfg);
+    var c = try Checker.init(
+        testing.allocator,
+        &m.env,
+        .{ .check_deadlock = false, .workers = 2 },
+        false,
+        false,
+        null,
+    );
+    defer c.deinit();
+    const f = try c.run();
+    try testing.expect(f.status == .ok);
+    try testing.expect(c.packed_active);
+    try testing.expectEqual(@as(u32, 3), c.count());
 }
 
 test {

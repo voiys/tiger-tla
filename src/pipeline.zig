@@ -3687,32 +3687,98 @@ const LiveAtomJob = struct {
     aborted: std.atomic.Value(bool) = .init(false),
 };
 
+const LiveInternCtx = struct {
+    gpa: Allocator,
+    leaves: *const packed_row.PackedLeafPool,
+    wbuf: *packed_row.WorkerLeafBuf,
+};
+
+fn intern_leaf_live_cb(
+    ctx_ptr: *anyopaque,
+    pool: *value.ValuePool,
+    vid: ValueId,
+) packed_row.PackError!packed_row.LeafId {
+    const ctx: *LiveInternCtx = @ptrCast(@alignCast(ctx_ptr));
+    assert(vid != value.none);
+    assert(@intFromPtr(ctx.wbuf) != 0);
+    if (try ctx.leaves.lookup_frozen(pool, vid)) |lid| return lid;
+    const ev = pool.get(vid);
+    if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {
+        return error.ShapeMismatch;
+    }
+    const vfp = try pool.value_fp(vid);
+    if (try ctx.wbuf.find_ephem(pool, vid, vfp)) |lid| return lid;
+    if (ctx.wbuf.ephem_fps.items.len >= 256) return error.ShapeMismatch;
+    return ctx.wbuf.append_ephem(ctx.gpa, vid, vfp);
+}
+
+fn eval_live_atom_packed(
+    job: *const LiveAtomJob,
+    pg: *const general_bfs.PackedGraph,
+    w_env: *eval.ModelEnv,
+    vm: *general_ir.VmExec,
+    wbuf: *packed_row.WorkerLeafBuf,
+    plan: general_ir.LiveAtomPlan,
+    s: u32,
+) ?bool {
+    assert(s < job.state_count);
+    assert(plan.entry != general_ir.invalid_pc);
+    var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+    const ljit = if (job.live_ir.packed_jit.buf.code_ptr != null) &job.live_ir.packed_jit else null;
+    if (!plan.is_enabled) {
+        var pctx: general_ir.PackedExecCtx = .{
+            .schema = &pg.schema,
+            .leaves = &pg.leaves,
+            .cur_slots = pg.read_row(s, &s_buf),
+            .live_jit = ljit,
+        };
+        const res = vm.eval_bool_packed(&job.live_ir.model, plan.entry, w_env, &pctx) catch
+            return null;
+        if (res == .ok) return res.ok;
+        w_env.pool.err_msg.clearRetainingCapacity();
+        return null;
+    }
+    defer wbuf.clear_ephem();
+    var ictx: LiveInternCtx = .{ .gpa = job.gpa, .leaves = &pg.leaves, .wbuf = wbuf };
+    const interner: packed_row.LeafInterner = .{
+        .ctx = @ptrCast(&ictx),
+        .leaves = &pg.leaves,
+        .intern_fn = intern_leaf_live_cb,
+    };
+    var pctx: general_ir.PackedExecCtx = .{
+        .schema = &pg.schema,
+        .leaves = &pg.leaves,
+        .wbuf = wbuf,
+        .interner = interner,
+        .cur_slots = pg.read_row(s, &s_buf),
+        .live_jit = ljit,
+    };
+    const res = vm.exec_enabled_packed(
+        &job.live_ir.model,
+        plan.entry,
+        w_env,
+        &pctx,
+        job.n_vars,
+        plan.changed_vars[0..plan.changed_len],
+        plan.enabled_plain,
+    ) catch return null;
+    if (res == .ok and !pctx.shape_mismatch) return res.ok;
+    w_env.pool.err_msg.clearRetainingCapacity();
+    return null;
+}
+
 fn eval_live_atom_one(
     job: *const LiveAtomJob,
     w_env: *eval.ModelEnv,
     vm: *general_ir.VmExec,
+    wbuf: *packed_row.WorkerLeafBuf,
     plan: general_ir.LiveAtomPlan,
     s: u32,
 ) ?bool {
     assert(s < job.state_count);
     assert(plan.entry != general_ir.invalid_pc);
     if (job.packed_graph) |pg| {
-        if (!plan.is_enabled) {
-            var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
-            var pctx: general_ir.PackedExecCtx = .{
-                .schema = &pg.schema,
-                .leaves = &pg.leaves,
-                .cur_slots = pg.read_row(s, &s_buf),
-                .live_jit = if (job.live_ir.packed_jit.buf.code_ptr != null)
-                    &job.live_ir.packed_jit
-                else
-                    null,
-            };
-            const res = vm.eval_bool_packed(&job.live_ir.model, plan.entry, w_env, &pctx) catch
-                return null;
-            if (res == .ok) return res.ok;
-            w_env.pool.err_msg.clearRetainingCapacity();
-        }
+        if (eval_live_atom_packed(job, pg, w_env, vm, wbuf, plan, s)) |ok| return ok;
         var mat_buf: [packed_row.max_vars]ValueId = undefined;
         const row = pg.materialize_state(&w_env.pool, s, &mat_buf) catch return null;
         const vr = if (plan.is_enabled)
@@ -3751,6 +3817,7 @@ fn eval_live_atom_range(
     job: *LiveAtomJob,
     w_env: *eval.ModelEnv,
     vm: *general_ir.VmExec,
+    wbuf: *packed_row.WorkerLeafBuf,
     w_start: u32,
     w_end: u32,
 ) void {
@@ -3768,7 +3835,7 @@ fn eval_live_atom_range(
             var bit: u32 = 0;
             var ok_all = true;
             while (bit < rem) : (bit += 1) {
-                const ok = eval_live_atom_one(job, w_env, vm, plan, s_base + bit) orelse {
+                const ok = eval_live_atom_one(job, w_env, vm, wbuf, plan, s_base + bit) orelse {
                     job.atom_failed[id].store(true, .release);
                     ok_all = false;
                     break;
@@ -3796,7 +3863,9 @@ fn live_atom_worker(job: *LiveAtomJob, tid: u32) void {
     defer w_env.deinit_worker();
     var vm: general_ir.VmExec = .{};
     defer vm.deinit(job.gpa);
-    eval_live_atom_range(job, &w_env, &vm, w_start, w_end);
+    var wbuf: packed_row.WorkerLeafBuf = .{};
+    defer wbuf.deinit(job.gpa);
+    eval_live_atom_range(job, &w_env, &vm, &wbuf, w_start, w_end);
 }
 
 fn run_live_atom_job(job: *LiveAtomJob) bool {

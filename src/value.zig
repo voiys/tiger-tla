@@ -3215,6 +3215,62 @@ pub const ValuePool = struct {
         return .{ .set = c, .lo = lo, .hi = hi };
     }
 
+    /// Zero-allocation test `<<a, b>> \in set_v` for sorted 2-tuple sets (even mixed with `<<>>`).
+    /// Returns `null` when `set_v` is non-enum/non-tuple or elements are incomparable.
+    pub fn pair_contains_fast(
+        self: *ValuePool,
+        set_v: ValueId,
+        a: ValueId,
+        b: ValueId,
+    ) Error!?bool {
+        assert(set_v != none and a != none and b != none);
+        assert(self.consistent());
+        if (!self.is_set(set_v)) return null;
+        const c = (try self.pair_set_enum(set_v)) orelse return null;
+        const ec = self.get(c);
+        assert(ec.tag == .set_enum and ec.b == 0);
+        if (ec.n == 0) return false;
+        if (!self.get(a).deep) try self.ensure(.deep, a);
+        if (!self.get(b).deep) try self.ensure(.deep, b);
+        const kids = self.kids_slice(c)[0..ec.n];
+        const ea = self.get(a);
+        const eb = self.get(b);
+        const ak: []const u32 = if (ea.tag == .tuple and ea.n <= 4)
+            self.kids_slice(a)[0..ea.n]
+        else
+            &.{};
+        const bk: []const u32 = if (eb.tag == .tuple and eb.n <= 4)
+            self.kids_slice(b)[0..eb.n]
+        else
+            &.{};
+        const err_len = self.err_msg.items.len;
+        var lo: usize = 0;
+        var hi: usize = ec.n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const el = kids[mid];
+            const eel = self.get(el);
+            if (eel.tag != .tuple) return null;
+            const ord: std.math.Order = if (eel.n != 2)
+                std.math.order(eel.n, @as(u32, 2))
+            else blk: {
+                const o0 = self.cmp_pair_key(self.kid(el, 0), a, ea, ak, err_len) catch |err| {
+                    return if (err == error.OutOfMemory) error.OutOfMemory else null;
+                };
+                if (o0 != .eq) break :blk o0;
+                break :blk self.cmp_pair_key(self.kid(el, 1), b, eb, bk, err_len) catch |err| {
+                    return if (err == error.OutOfMemory) error.OutOfMemory else null;
+                };
+            };
+            switch (ord) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => return true,
+            }
+        }
+        return false;
+    }
+
     fn pair_set_enum(self: *ValuePool, set_v: ValueId) Error!?ValueId {
         assert(set_v != none);
         assert(self.is_set(set_v));

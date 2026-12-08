@@ -846,6 +846,13 @@ pub const Asm = struct {
         assert(self.buf.items[before] == 0xF3);
     }
 
+    pub fn repe_cmpsd(self: *Asm) error{OutOfMemory}!void {
+        const before = self.buf.items.len;
+        try self.emit2(0xF3, 0xA7);
+        assert(self.buf.items.len == before + 2);
+        assert(self.buf.items[before] == 0xF3);
+    }
+
     pub fn btr_mr64(self: *Asm, base: Reg, disp: i32, bit_reg: Reg) error{OutOfMemory}!void {
         assert(@intFromEnum(base) <= 15 and @intFromEnum(bit_reg) <= 15);
         try self.emit_rex(1, bit_reg.hi(), 0, base.hi(), true);
