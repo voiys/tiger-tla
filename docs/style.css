@@ -429,6 +429,8 @@ dd {
 }
 
 .btn-run-play {
+  min-width: 86px;
+  justify-content: center;
   gap: 6px;
   padding: 0 11px;
 }
@@ -687,15 +689,24 @@ dd {
 
 /* ---------- Verdict ---------- */
 
-/* Title and metrics share a row when both fit; otherwise the metrics drop below the title. */
+/* Deterministic 3-row grid: title+toggle, metrics+stale badge, single-line detail.
+   Prevents wrapping jumps when digits or title length change, and holds height steady across checks. */
 .verdict {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-2) var(--space-5);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--space-3);
+  row-gap: var(--space-1);
   padding: var(--space-3) var(--space-4);
   min-width: 0;
+}
+
+.verdict[data-checking="true"] .verdict-line,
+.verdict[data-checking="true"] .metrics {
+  opacity: 0.65;
+  transition-property: opacity;
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-out);
 }
 
 .verdict:focus-visible {
@@ -703,7 +714,8 @@ dd {
 }
 
 .verdict-line {
-  flex: 1 1 auto;
+  grid-column: 1;
+  grid-row: 1;
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
@@ -717,6 +729,11 @@ dd {
   height: 20px;
   /* Centre the glyph on the first line of the title. */
   margin-block-start: calc((1.125rem * 1.3 - 20px) / 2);
+}
+
+.verdict-glyph[hidden] {
+  display: inline-flex !important;
+  visibility: hidden;
 }
 
 .verdict-glyph svg {
@@ -751,14 +768,21 @@ dd {
 }
 
 .verdict-detail {
-  flex: 1 1 100%;
+  grid-column: 1 / -1;
+  grid-row: 3;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: var(--space-1);
   min-width: 0;
+  min-height: 1.45em;
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+
+.verdict-detail[hidden] {
+  display: flex !important;
+  visibility: hidden;
 }
 
 .verdict-detail p {
@@ -775,16 +799,27 @@ dd {
   margin-block-start: var(--space-1);
 }
 
-/* One quiet line of label–value pairs, so the header stays short and the graph keeps the room. */
+/* One quiet line of label–value pairs on row 2, so title length and digit count never rewrap the header. */
 .metrics {
-  flex: 0 1 auto;
+  grid-column: 1 / -1;
+  grid-row: 2;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 0 var(--space-4);
   min-width: 0;
-  /* Share the title's baseline when both are on one row (title line 23.4px, this line 21px). */
-  padding-block-start: 2px;
+}
+
+.verdict-stale-pill {
+  margin-inline-start: auto;
+  visibility: hidden;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.verdict[data-stale="true"] .verdict-stale-pill {
+  visibility: visible;
 }
 
 .metric {
@@ -800,10 +835,15 @@ dd {
 }
 
 .metric dd {
+  min-width: 3ch;
   font-size: 0.875rem;
   font-weight: 500;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
+}
+
+#m-time {
+  min-width: 7.5ch;
 }
 
 .metric data {
@@ -833,10 +873,10 @@ dd {
    edge of the graph belong to the graph's own controls, so nothing of the shell is placed there,
    and the button costs the graph no height. */
 .steps-toggle {
-  flex: none;
-  /* 24px tall on a 21px line of metrics: the difference is taken out of the margins. */
-  margin-block: -1px -2px;
-  margin-inline-start: auto;
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  min-width: 92px;
   min-height: 1.5rem;
   padding: 0 var(--space-3);
   border: 1px solid var(--line-strong);
@@ -845,12 +885,17 @@ dd {
   color: var(--text);
   font-size: 0.75rem;
   line-height: 1;
+  text-align: center;
   white-space: nowrap;
   cursor: pointer;
 }
 
 .steps-toggle[hidden] {
-  display: none;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .results[data-steps-hidden] .outcome-steps {
@@ -878,6 +923,10 @@ dd {
   overscroll-behavior: contain;
 }
 
+.slot-trace:empty {
+  display: none;
+}
+
 .slot-trace:focus-visible {
   outline-offset: -2px;
 }
@@ -890,6 +939,7 @@ dd {
   width: min(36rem, calc(100% - 2 * var(--space-4)));
   max-width: none;
   max-height: min(34rem, 76dvh);
+  flex-direction: column;
   padding: 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-l);
@@ -906,7 +956,6 @@ dd {
 
 .examples[open] {
   display: flex;
-  flex-direction: column;
   opacity: 1;
   transition-duration: var(--dur-med);
 }
@@ -1529,18 +1578,15 @@ dd {
 
 .cm-live-action-name,
 .cm-live-action-ref {
-  background-color: color-mix(in srgb, var(--syn-fn) 9%, transparent);
+  background-color: color-mix(in srgb, var(--syn-fn) 10%, transparent);
   box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--syn-fn) 60%, transparent);
   border-radius: 2px;
-  padding: 0 2px;
-  font-weight: 600;
 }
 
 .cm-live-var-hit {
-  background-color: color-mix(in srgb, var(--syn-var) 10%, transparent);
+  background-color: color-mix(in srgb, var(--syn-var) 11%, transparent);
   box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--syn-var) 55%, transparent);
   border-radius: 2px;
-  padding: 0 1px;
 }
 
 .cm-live-violated-line {

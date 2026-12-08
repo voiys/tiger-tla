@@ -64,6 +64,7 @@
         <span>Examples</span>
         <kbd id="examples-kbd" class="kbd">Ctrl+K</kbd>
       </button>
+      <script>if(/mac|iphone|ipad|ipod/i.test(navigator.userAgentData?.platform||navigator.platform||""))document.getElementById("examples-kbd").textContent="⌘K";</script>
       <button id="next-example" type="button" class="btn btn-step" aria-label="Next example" title="Next example (])" aria-keyshortcuts="]">
         <kbd class="kbd">]</kbd>
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
@@ -179,7 +180,7 @@
          aria-orientation="vertical" aria-label="Resize editors and result"
          aria-valuemin="0" aria-valuemax="100" aria-valuenow="40"></div>
 
-    <section id="results" class="results" aria-label="Result">
+    <section id="results" class="results" aria-label="Result" data-steps>
       <div id="verdict" class="verdict" data-status="idle" data-tone="neutral" tabindex="-1">
         <div class="verdict-line">
           <span id="verdict-glyph" class="verdict-glyph" aria-hidden="true" hidden></span>
@@ -190,9 +191,10 @@
           <div class="metric"><dt>Distinct states</dt><dd id="m-distinct"><data value="">–</data></dd></div>
           <div class="metric"><dt>Generated</dt><dd id="m-generated"><data value="">–</data></dd></div>
           <div class="metric"><dt>Depth</dt><dd id="m-depth"><data value="">–</data></dd></div>
+          <div class="metric verdict-stale-pill" aria-hidden="true"><span>Edited</span></div>
         </dl>
         <button id="steps-toggle" type="button" class="steps-toggle" aria-expanded="true" aria-controls="outcome-steps" hidden>Hide steps</button>
-        <div id="verdict-detail" class="verdict-detail" hidden></div>
+        <div id="verdict-detail" class="verdict-detail"></div>
       </div>
       <div id="outcome" class="outcome">
         <div id="viz-graph-slot" class="slot slot-graph"></div>

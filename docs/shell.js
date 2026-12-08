@@ -568,10 +568,13 @@ function renderMetrics(result) {
 }
 
 let stopTimer = 0;
+let checkUiTimer = 0;
 
 // view: { status, tone, glyph?, title, message?, notes?, actions?: [{label, run}], result? }
 function renderVerdict(view, { quiet = false } = {}) {
   window.clearTimeout(stopTimer);
+  window.clearTimeout(checkUiTimer);
+  delete el.verdict.dataset.checking;
   el.verdict.dataset.status = view.status;
   el.verdict.dataset.tone = view.tone;
   delete el.verdict.dataset.stale;
@@ -645,22 +648,37 @@ function addVerdictNote(text, key) {
 }
 
 function renderIdle(notes = []) {
+  el.results.removeAttribute("data-steps");
+  el.stepsToggle.hidden = true;
   renderVerdict({ status: "idle", tone: "neutral", title: "Pick an example or write a spec, then Check", notes }, { quiet: notes.length === 0 });
 }
 
 function renderChecking({ stoppable }) {
-  renderVerdict({ status: "checking", tone: "neutral", title: "Checking…" });
-  if (stoppable) {
-    // Most checks finish in a few milliseconds; only offer Stop once one is clearly taking a while.
-    stopTimer = window.setTimeout(() => {
-      if (el.verdict.dataset.status !== "checking") return;
-      el.verdictDetail.append(actionButton({ label: "Stop", run: stopCheck }));
-      el.verdictDetail.hidden = false;
-    }, 700);
+  window.clearTimeout(stopTimer);
+  window.clearTimeout(checkUiTimer);
+  const hasPrevious = el.verdict.dataset.status && el.verdict.dataset.status !== "idle" && el.verdict.dataset.status !== "checking";
+  const showCheckingState = () => {
+    renderVerdict({ status: "checking", tone: "neutral", title: "Checking…" });
+    if (stoppable) {
+      stopTimer = window.setTimeout(() => {
+        if (el.verdict.dataset.status !== "checking") return;
+        el.verdictDetail.append(actionButton({ label: "Stop", run: stopCheck }));
+        el.verdictDetail.hidden = false;
+      }, 540);
+    }
+  };
+  if (hasPrevious && stoppable) {
+    // Sub-160 ms checks complete without collapsing the verdict header or shifting the graph below.
+    el.verdict.dataset.checking = "true";
+    checkUiTimer = window.setTimeout(showCheckingState, 160);
+    return;
   }
+  showCheckingState();
 }
 
 function renderEngineFailed(message) {
+  el.results.removeAttribute("data-steps");
+  el.stepsToggle.hidden = true;
   renderVerdict({
     status: "engine-failed",
     tone: "error",
@@ -700,7 +718,6 @@ function markStale() {
   const status = el.verdict.dataset.status;
   if (status === "idle" || status === "checking" || el.verdict.dataset.stale) return;
   el.verdict.dataset.stale = "true";
-  addVerdictNote("Edited since this check. Check again to update the result.", "stale");
 }
 
 // ---------- Engine ----------
@@ -905,10 +922,23 @@ function syncCheckPlayButton(playing) {
   el.checkPlayButton.title = playing ? "Pause playback (Space)" : "Check and play step-by-step";
 }
 
+function modelExpectsSteps(model) {
+  if (!model || !model.result) return false;
+  if (ERROR_STATUSES.has(model.result.status)) return false;
+  if (model.trace && Array.isArray(model.trace.steps) && model.trace.steps.length > 0) return true;
+  const g = model.graph;
+  if (g && g.state_count > 1 && !model.result.symbolic_proved) return true;
+  return false;
+}
+
 function showModel(model, notes = []) {
   if (!model || !model.result || typeof model.result.status !== "string") {
     throw new Error("shell: a model needs result.status");
   }
+  // Set the grid mode before bus.setModel so graph.render() measures the final slot height synchronously.
+  const expectSteps = modelExpectsSteps(model);
+  el.results.toggleAttribute("data-steps", expectSteps);
+  el.stepsToggle.hidden = !expectSteps;
   renderModelVerdict(model, notes);
   bus.setModel(model, "shell");
 }
@@ -1130,8 +1160,11 @@ function chooseExample(index) {
 function openExamples() {
   if (el.examplesDialog.open) return;
   el.examplesSearch.value = "";
-  el.examplesDialog.showModal();
   renderExamples();
+  el.examplesDialog.showModal();
+  if (activeExample >= 0 && exampleOptions[activeExample]) {
+    exampleOptions[activeExample].node.scrollIntoView({ block: "nearest" });
+  }
   el.examplesSearch.focus();
 }
 
@@ -1448,8 +1481,8 @@ function wire() {
 
   // The graph shares the column with the step controls and the trace only while there are steps
   // to show (CONTRACT §6: the timeline's transport buttons). Without them the graph takes the room.
-  let stepsSync = 0;
   const syncSteps = () => {
+    if (!bus.get().model && el.results.hasAttribute("data-steps")) return;
     const hasSteps = !!el.timelineSlot.querySelector("[data-transport]");
     if (hasSteps === el.results.hasAttribute("data-steps")) return;
     el.results.toggleAttribute("data-steps", hasSteps);
@@ -1471,10 +1504,7 @@ function wire() {
     setStepsHidden(!el.results.hasAttribute("data-steps-hidden"), { save: true });
   });
   setStepsHidden(storageGet("steps-hidden") === "1", { save: false });
-  new MutationObserver(() => {
-    cancelAnimationFrame(stepsSync);
-    stepsSync = requestAnimationFrame(syncSteps);
-  }).observe(el.timelineSlot, { childList: true, subtree: true });
+  new MutationObserver(syncSteps).observe(el.timelineSlot, { childList: true, subtree: true });
   syncSteps();
 }
 

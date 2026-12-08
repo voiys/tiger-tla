@@ -165,8 +165,8 @@
 
 .viz-controls { right: 12px; bottom: 12px; display: flex; align-items: flex-end; gap: var(--space-2); }
 .viz-controls-mode, .viz-controls-zoom { display: flex; gap: var(--space-1); }
-/* The walk and whole-graph buttons stack above the zoom cluster when the row would reach the pane's centre. */
-@container (max-width: 899.98px) {
+/* Stack walk/whole controls above zoom only on truly narrow panes so desktop walks never jump. */
+@container (max-width: 440px) {
   .viz-controls { flex-direction: column; }
 }
 /* Narrow panes: the bottom overlays sit above the shell's tab at the bottom centre of the slot. */
@@ -187,7 +187,7 @@
   background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--radius-m);
   font-size: 12px;
 }
-.viz-inspector[data-state="pill"] { max-width: min(340px, calc(100% - 160px)); }
+.viz-inspector[data-state="pill"] { width: min(280px, calc(100% - 160px)); }
 .viz-inspector[data-state="open"] {
   display: flex; flex-direction: column;
   width: min(260px, 38%); max-height: min(220px, 48%); transform-origin: left bottom;
@@ -214,7 +214,7 @@
 .viz-insp-btn:focus-visible { outline-offset: -2px; }
 @media (hover: hover) { .viz-insp-btn:hover { background: var(--surface); } }
 @media (pointer: coarse) { .viz-insp-btn, .viz-insp-bar { min-height: 38px; } .viz-insp-x { width: 40px; } }
-.viz-insp-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-2); }
+.viz-insp-body { flex: 1 1 auto; min-height: 76px; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-2); }
 .viz-insp-body:focus-visible { outline-offset: -2px; }
 .viz-insp-body p { margin: 0; }
 .viz-kv { display: block; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -305,7 +305,7 @@
 .viz-timeline { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .viz-tl-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--line); }
 .viz-transport { display: flex; align-items: center; gap: var(--space-1); }
-.viz-pace-btn { min-width: 36px; padding: 0 7px; font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.viz-pace-btn { min-width: 46px; padding: 0 7px; font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); }
 .viz-pace-btn:hover { color: var(--text); }
 .viz-quiet-group { display: inline-flex; align-items: stretch; }
 .viz-quiet-group > .viz-btn { border-radius: 0; height: 28px; min-height: 28px; }
@@ -351,7 +351,7 @@
 .viz-timeline.is-walk .viz-tl-cell.is-changed { background: var(--surface-2); }
 .viz-tl-wide { display: none; }
 .viz-tl-wide.is-same, .viz-tl-old, .viz-tl-key { color: var(--muted); }
-.viz-tl-col.is-active { width: calc(var(--viz-tl-w) * 2); border-inline: 2px solid var(--text); }
+.viz-tl-col.is-active { border-inline: 2px solid var(--text); }
 .viz-tl-col.is-active .viz-tl-head { border-top: 2px solid var(--text); padding: 0 5px; }
 .viz-tl-col.is-active .viz-tl-cell { padding: 0 5px; }
 .viz-tl-col.is-active .viz-tl-cell:last-child { border-bottom: 2px solid var(--text); line-height: 24px; }

@@ -366,12 +366,12 @@ function createTimelineView(ctx, mount) {
     return col;
   }
 
-  /** The active column is twice as wide and spells out "old -> new". Filled the first time a column is active. */
+  /** The active column keeps a fixed width and spells out "old -> new" to avoid column shifting. */
   function fillWide(col, i) {
     if (col._wide) return;
     col._wide = true;
     const st = seq.steps[i], row = seq.rows[i];
-    const avail = W * 2 - 20, arrow = " → ", arrowW = textWidth(arrow, font);
+    const avail = W - 16, arrow = " → ", arrowW = textWidth(arrow, font);
     lanes.forEach((v, j) => {
       const cell = col.children[j + 1], c = row.cells.get(v);
       if (c) {
@@ -415,8 +415,8 @@ function createTimelineView(ctx, mount) {
     if (!seq || !scroller) return;
     const t0 = performance.now();
     const w = Math.max(0, viewW - NAMES), sl = scroller.scrollLeft, left = active * W;
-    if (left < sl || left + W * 2 > sl + w) {
-      scroller.scrollLeft = Math.max(0, left - Math.max(0, (w - W * 2) / 2));
+    if (left < sl || left + W > sl + w) {
+      scroller.scrollLeft = Math.max(0, left - Math.max(0, (w - W) / 2));
       rewindow();
     }
     ctx.addStepMs(performance.now() - t0);
@@ -483,12 +483,15 @@ function createTimelineView(ctx, mount) {
     }
   }
 
+  let cachedMono = "";
   function measure() {
-    const cs = getComputedStyle(pane);
-    const mono = cs.getPropertyValue("--font-mono").trim() || "monospace";
-    font = `12px ${mono}`; numFont = `600 11px ${mono}`;
+    if (!cachedMono) {
+      const cs = getComputedStyle(pane);
+      cachedMono = cs.getPropertyValue("--font-mono").trim() || "monospace";
+    }
+    font = `12px ${cachedMono}`; numFont = `600 11px ${cachedMono}`;
     const narrow = viewW > 0 && viewW < 440;
-    W = narrow ? 88 : 116; NAMES = narrow ? 76 : 112;
+    W = narrow ? 104 : 148; NAMES = narrow ? 76 : 112;
   }
 
   function teardown() {

@@ -118,9 +118,19 @@ export function createGraphView(ctx, mount) {
     svgEl.addEventListener("focusin", guard(onFocusIn));
     svgEl.addEventListener("focusout", guard(onFocusOut));
     pane.addEventListener("keydown", guard(onPaneKey));
+    // Measure viewport and frame synchronously BEFORE first paint so .viz-world never flashes at (0,0,1).
+    const rect = pane.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      vp = { w: rect.width, h: rect.height };
+      svgEl.style.width = `${vp.w}px`;
+      svgEl.style.height = `${vp.h}px`;
+      syncAll("init");
+      frame();
+    } else {
+      syncAll("init");
+    }
     ro = new ResizeObserver(guard(onResize));
     ro.observe(pane);
-    syncAll("init");
   }
 
   /** Takes a fresh layout: indexes it and rebuilds the SVG. */
@@ -227,7 +237,7 @@ export function createGraphView(ctx, mount) {
       if (!p || A.keyOf(p.u) !== nd.key) continue;
       if (p.cls === "self") { if (!p.virtual) selfPair = p; } else if (p.cls in hc) hc[p.cls]++;
     }
-    const open = userOpen !== null ? userOpen : vp.w >= SHEET_BELOW && (A.path ? !nd.onPath : userPicked);
+    const open = userOpen !== null ? userOpen : false;
     return {
       key: nd.key, strong: parts[0] || "State", rest: parts.length > 1 ? " · " + parts.slice(1).join(" · ") : "", open,
       body() {
@@ -292,14 +302,22 @@ export function createGraphView(ctx, mount) {
   function onResize(entries) {
     const r = entries[entries.length - 1].contentRect;
     const first = !vp.w || !vp.h;
+    if (!first && Math.abs(r.width - vp.w) < 0.5 && Math.abs(r.height - vp.h) < 0.5) return;
+    const prevW = vp.w, prevH = vp.h;
     vp = { w: r.width, h: r.height };
     // Pixel size, not 100%: a percent-sized <svg> lays out all of its text again whenever anything
     // else in the results area changes size (measured: 2.7 ms against 1.0 ms per step on 200 steps).
     if (vp.w && vp.h) { svgEl.style.width = `${vp.w}px`; svgEl.style.height = `${vp.h}px`; }
     if (!L || !vp.w || !vp.h) return;
     overlays.invalidate();
-    if (first || (!pinned && !canvas.userMoved())) frame();
-    else { dodge(); placeNow(); }
+    if (first) {
+      frame();
+    } else if (!pinned && !canvas.userMoved() && (Math.abs(vp.w - prevW) > 40 || Math.abs(vp.h - prevH) > 40)) {
+      frame();
+    } else {
+      dodge();
+      placeNow();
+    }
   }
 
   /** First frame (plan §4.10): shows the failure, or opens the state space from Init. */
