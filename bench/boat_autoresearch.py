@@ -58,6 +58,8 @@ SUITE2_MODELS = [
 ]
 IMMEDIATE_CHECKERS = {
     "tiger-tla",
+    "tlx-head",
+    "warpspec-cold",
     "tla-next",
     "manyan",
     "everystate",
@@ -174,15 +176,21 @@ PROFILES = {
         "spock": False,
     },
     "core": {
-        "suite1_8w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor", "taehoon-tlc-rs"],
-        "suite1_1w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor"],
-        "suite2_8w": ["tiger-tla", "tla-next", "manyan", "everystate", "fasttlc", "taehoon-tlc-rs", "diodor"],
+        "suite1_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor", "taehoon-tlc-rs"],
+        "suite1_1w": ["tiger-tla", "tlx-head", "warpspec-cold", "fasttlc", "tla-next", "everystate", "manyan", "diodor"],
+        "suite2_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "tla-next", "manyan", "everystate", "fasttlc", "tla-mc", "taehoon-tlc-rs", "diodor"],
         "spock": False,
     },
+    "rivals": {
+        "suite1_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor", "taehoon-tlc-rs"],
+        "suite1_1w": ["tiger-tla", "tlx-head", "warpspec-cold", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor"],
+        "suite2_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "tla-next", "manyan", "everystate", "fasttlc", "tla-mc", "taehoon-tlc-rs", "diodor"],
+        "spock": True,
+    },
     "full": {
-        "suite1_8w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor", "taehoon-tlc-rs", "warpspec-cpu", "java-tlc"],
-        "suite1_1w": ["tiger-tla", "fasttlc", "tla-next", "everystate", "manyan", "diodor", "warpspec-cpu"],
-        "suite2_8w": ["tiger-tla", "tla-next", "manyan", "everystate", "fasttlc", "taehoon-tlc-rs", "diodor", "warpspec-cpu", "java-tlc"],
+        "suite1_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor", "taehoon-tlc-rs", "java-tlc"],
+        "suite1_1w": ["tiger-tla", "tlx-head", "warpspec-cold", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor"],
+        "suite2_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "tla-next", "manyan", "everystate", "fasttlc", "tla-mc", "taehoon-tlc-rs", "diodor", "java-tlc"],
         "spock": True,
     },
 }
@@ -224,8 +232,8 @@ def hw_metadata() -> dict:
 def checker_available(checker: str) -> bool:
     if checker == "java-tlc":
         return (B / "tla2tools.jar").exists() and shutil.which("java") is not None
-    if checker == "warpspec-cpu":
-        return (B / "warpspec").exists() and (B / "tla-gpu-gen").exists()
+    if checker in ("warpspec-cpu", "warpspec-cold", "warpspec-warm"):
+        return (B / "warpspec").exists()
     return (B / checker).exists()
 
 
@@ -248,7 +256,13 @@ def build_cmd(checker: str, tla: Path, cfg: Path, workers: int, workdir: Path, c
         return [str(B / "taehoon-tlc-rs"), "--lib", cm, "tlc", "-workers", str(workers), "-config", cfg_s, tla_s], env
     if checker == "diodor":
         return [str(B / "diodor"), "check", "--fingerprint", "-w", str(workers), "-I", cm, "-c", cfg_s, tla_s], env
-    if checker == "warpspec-cpu":
+    if checker == "tlx-head":
+        return [str(B / "tlx-head"), "check", tla_s, "-config", cfg_s, "-workers", str(workers), "-noautosymmetry", "-I", cm], env
+    if checker == "tla-mc":
+        return [str(B / "tla-mc"), "-workers", str(workers), "-lib", cm, "-config", cfg_s, tla_s], env
+    if checker == "warpspec-cold":
+        return [str(B / "warpspec"), "check", "--cpu", "--no-cache", "--threads", str(workers), "--lib", cm, tla_s, cfg_s], env
+    if checker in ("warpspec-cpu", "warpspec-warm"):
         cmd = [str(B / "warpspec"), "check", "--cpu", "--threads", str(workers), "--lib", cm]
         if cache_dir:
             cmd += ["--cache-dir", str(cache_dir)]
@@ -341,22 +355,23 @@ def run_suite(checkers: list[str], models, workers: int, rounds: int, cache_root
     runs_map: dict[tuple[str, str], list[float]] = {(c, m[0]): [] for c in active for m in models}
     last_map: dict[tuple[str, str], dict] = {}
 
-    if workers == 8 and "warpspec-cpu" in active:
-        for name, tla_rel, cfg_rel, to, _, _ in models:
-            tla, cfg = EX / tla_rel, EX / cfg_rel
-            cdir = cache_root / "warpspec-cpu"
-            r_cold = run_checker_once("warpspec-cpu", tla, cfg, workers, max(to, 90), cache_dir=cdir)
-            cold_map[("warpspec-cpu", name)] = r_cold["ms"] if r_cold["ok"] else None
-            if not r_cold["ok"]:
-                st = "timeout" if r_cold["timed_out"] else ("panic" if r_cold["panicked"] else "error")
-                failed_early[("warpspec-cpu", name)] = {
-                    "status": st, "cold_ms": r_cold["ms"], "ms": None, "rss_mb": None,
-                    "distinct": r_cold["distinct"], "generated": r_cold["generated"],
-                    "rc": r_cold["rc"], "note": r_cold["tail"],
-                }
-                print(f"  COLD warpspec-cpu     {name:18} {st} ({r_cold['ms']}ms)", flush=True)
-            else:
-                print(f"  COLD warpspec-cpu     {name:18} ok ({r_cold['ms']}ms)", flush=True)
+    for warm_chk in ("warpspec-cpu", "warpspec-warm"):
+        if workers == 8 and warm_chk in active:
+            for name, tla_rel, cfg_rel, to, _, _ in models:
+                tla, cfg = EX / tla_rel, EX / cfg_rel
+                cdir = cache_root / warm_chk
+                r_cold = run_checker_once(warm_chk, tla, cfg, workers, max(to, 90), cache_dir=cdir)
+                cold_map[(warm_chk, name)] = r_cold["ms"] if r_cold["ok"] else None
+                if not r_cold["ok"]:
+                    st = "timeout" if r_cold["timed_out"] else ("panic" if r_cold["panicked"] else "error")
+                    failed_early[(warm_chk, name)] = {
+                        "status": st, "cold_ms": r_cold["ms"], "ms": None, "rss_mb": None,
+                        "distinct": r_cold["distinct"], "generated": r_cold["generated"],
+                        "rc": r_cold["rc"], "note": r_cold["tail"],
+                    }
+                    print(f"  COLD {warm_chk:16} {name:18} {st} ({r_cold['ms']}ms)", flush=True)
+                else:
+                    print(f"  COLD {warm_chk:16} {name:18} ok ({r_cold['ms']}ms)", flush=True)
 
     for rnd in range(rounds):
         print(f"\n=== {tag} ({workers}w) Round {rnd + 1}/{rounds} ===", flush=True)
@@ -365,7 +380,7 @@ def run_suite(checkers: list[str], models, workers: int, rounds: int, cache_root
             for chk in active:
                 if (chk, name) in failed_early:
                     continue
-                cdir = (cache_root / chk) if chk == "warpspec-cpu" else None
+                cdir = (cache_root / chk) if chk in ("warpspec-cpu", "warpspec-warm") else None
                 eff_to = max(to, 45) if chk == "java-tlc" and name in ("PaxosCommit", "cf1s_folklore") else to
                 r = run_checker_once(chk, tla, cfg, workers, eff_to, cache_dir=cdir)
                 last_map[(chk, name)] = r
@@ -397,7 +412,7 @@ def run_suite(checkers: list[str], models, workers: int, rounds: int, cache_root
             elif exp_distinct is not None and last["distinct"] != exp_distinct:
                 status = "count_mismatch"
                 note = f"distinct={last['distinct']} != expected {exp_distinct}"
-            cdir = (cache_root / chk) if chk == "warpspec-cpu" else None
+            cdir = (cache_root / chk) if chk in ("warpspec-cpu", "warpspec-warm") else None
             rss_run = (
                 run_checker_once(chk, tla, cfg, workers, to, cache_dir=cdir, measure_rss=True)
                 if status == "pass"
@@ -889,7 +904,7 @@ def pack_source_tarball(out_tar: Path) -> None:
 
 
 def create_boat_sandbox(name: str) -> str:
-    p = sh(["boat", "new", "--type", "large", "--name", name, "--json"])
+    p = sh(["boat", "new", "--type", "large", "--ttl", "7200", "--name", name, "--json"])
     sandbox_id = None
     for line in p.stdout.splitlines():
         line = line.strip()
@@ -1044,7 +1059,7 @@ def main() -> None:
     ap.add_argument("--rebuild-views", action="store_true", help="Regenerate history.tsv & PROGRESSION.md from history.jsonl")
     ap.add_argument("--tag", default="", help="Short label for this run (e.g. wave12-imm-exec)")
     ap.add_argument("--notes", default="", help="One-line description of what changed")
-    ap.add_argument("--profile", choices=["tiger-only", "anchor", "core", "full"], default="core")
+    ap.add_argument("--profile", choices=["tiger-only", "anchor", "core", "rivals", "full"], default="core")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--focus-1w", action="store_true", help="Also run 1-worker tiger-tla focus specs")
     ap.add_argument("--rivals-cache", default=str(DEFAULT_RIVALS_CACHE), help="Local cached Linux x86_64 rivals tarball")
