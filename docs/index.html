@@ -110,6 +110,13 @@
           </svg>
         </button>
 
+        <button id="learn-button" type="button" class="icon-btn" aria-haspopup="dialog" aria-controls="learn-dialog" aria-label="Learn TLA+ by example" title="Learn TLA+ by example">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M2.5 3.5h3.5a2 2 0 0 1 2 2v7.5a1.5 1.5 0 0 0-1.5-1.5h-4z"/>
+            <path d="M13.5 3.5H10a2 2 0 0 0-2 2v7.5a1.5 1.5 0 0 1 1.5-1.5h4z"/>
+          </svg>
+        </button>
+
         <button id="benchmarks-button" type="button" class="icon-btn" aria-haspopup="dialog" aria-controls="benchmarks-dialog" aria-label="Benchmarks" title="Benchmarks">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <path d="M3.5 13V9M8 13V3.5M12.5 13V6.5"/>
@@ -218,6 +225,14 @@
       <span><kbd class="kbd">Enter</kbd> load and check</span>
       <span><kbd class="kbd">Esc</kbd> close</span>
     </p>
+  </dialog>
+
+  <dialog id="learn-dialog" class="examples bench-dialog" aria-labelledby="learn-title">
+    <div class="bench-head">
+      <h2 id="learn-title">Learn TLA+ by example</h2>
+      <button id="learn-close" type="button" class="btn btn-small btn-quiet">Close</button>
+    </div>
+    <div id="learn-body" class="bench-body"></div>
   </dialog>
 
   <dialog id="benchmarks-dialog" class="examples bench-dialog" aria-labelledby="benchmarks-title">

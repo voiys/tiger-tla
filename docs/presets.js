@@ -225,7 +225,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE DieHard ----\nEXTENDS Naturals\nVARIABLES small, big\n\nInit == small = 0 /\\ big = 0\n\nFillSmall  == small' = 3 /\\ big' = big\nFillBig    == big' = 5 /\\ small' = small\nEmptySmall == small' = 0 /\\ big' = big\nEmptyBig   == big' = 0 /\\ small' = small\n\nSmallToBig ==\n  IF small + big <= 5\n  THEN big' = small + big /\\ small' = 0\n  ELSE big' = 5 /\\ small' = small - (5 - big)\n\nBigToSmall ==\n  IF small + big <= 3\n  THEN small' = small + big /\\ big' = 0\n  ELSE small' = 3 /\\ big' = big - (3 - small)\n\nNext ==\n  \\/ FillSmall \\/ FillBig \\/ EmptySmall \\/ EmptyBig\n  \\/ SmallToBig \\/ BigToSmall\n\nNotSolved == big # 4\n====",
-    "cfg": "INIT Init\nNEXT Next\nINVARIANT NotSolved"
+    "cfg": "INIT Init\nNEXT Next\nINVARIANT NotSolved",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/DieHard"
+    }
   },
   {
     "id": "river",
@@ -247,7 +251,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE Hanoi ----\nEXTENDS Naturals, Sequences\nCONSTANT NumDisks\nVARIABLE peg\n\nPegs == {1, 2, 3}\nDisks == 1..NumDisks\n\nInit == peg = [p \\in Pegs |-> IF p = 1 THEN [i \\in 1..NumDisks |-> i] ELSE <<>>]\n\nCanMove(from, to) ==\n  /\\ from # to\n  /\\ peg[from] # <<>>\n  /\\ IF peg[to] = <<>> THEN TRUE ELSE Head(peg[from]) < Head(peg[to])\n\nMove(from, to) ==\n  /\\ CanMove(from, to)\n  /\\ peg' = [peg EXCEPT ![from] = Tail(@), ![to] = <<Head(peg[from])>> \\o @]\n\nNext == \\E a, b \\in Pegs : Move(a, b)\n\nLegalPegs ==\n  \\A p \\in Pegs : \\A i \\in 1..Len(peg[p]) :\n    \\A j \\in (i + 1)..Len(peg[p]) : peg[p][i] < peg[p][j]\n\nNotSolved == Len(peg[3]) # NumDisks\n====",
-    "cfg": "CONSTANT NumDisks = 3\nINIT Init\nNEXT Next\nINVARIANT LegalPegs\nINVARIANT NotSolved"
+    "cfg": "CONSTANT NumDisks = 3\nINIT Init\nNEXT Next\nINVARIANT LegalPegs\nINVARIANT NotSolved",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/tower_of_hanoi"
+    }
   },
   {
     "id": "bounded-counter",
@@ -302,7 +310,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE DiningPhilosophers ----\nEXTENDS Naturals\n\nNumSeats == 3\nSeats == 0..(NumSeats - 1)\nLeft(s) == s\nRight(s) == (s + 1) % NumSeats\nFree == NumSeats\n\nVARIABLES state, fork\n\nInit ==\n  /\\ state = [s \\in Seats |-> \"thinking\"]\n  /\\ fork = [f \\in Seats |-> Free]\n\n\\* Everyone reaches for the left fork first, then the right one.\nTakeLeft(s) ==\n  /\\ state[s] = \"thinking\"\n  /\\ fork[Left(s)] = Free\n  /\\ fork' = [fork EXCEPT ![Left(s)] = s]\n  /\\ state' = [state EXCEPT ![s] = \"has_left\"]\n\nTakeRight(s) ==\n  /\\ state[s] = \"has_left\"\n  /\\ fork[Right(s)] = Free\n  /\\ fork' = [fork EXCEPT ![Right(s)] = s]\n  /\\ state' = [state EXCEPT ![s] = \"eating\"]\n\nPutDown(s) ==\n  /\\ state[s] = \"eating\"\n  /\\ fork' = [fork EXCEPT ![Left(s)] = Free, ![Right(s)] = Free]\n  /\\ state' = [state EXCEPT ![s] = \"thinking\"]\n\nNext == \\E s \\in Seats : TakeLeft(s) \\/ TakeRight(s) \\/ PutDown(s)\n====",
-    "cfg": "INIT Init\nNEXT Next"
+    "cfg": "INIT Init\nNEXT Next",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/DiningPhilosophers"
+    }
   },
   {
     "id": "starved-elevator",
@@ -335,7 +347,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE Starvation ----\n\\* Two processes share a lock. Whoever is waiting when it frees up may grab it,\n\\* so a fast process can keep winning while the other waits forever.\nWorkers == {\"alice\", \"bob\"}\n\nVARIABLES status, lock\n\nvars == <<status, lock>>\n\nInit == status = [p \\in Workers |-> \"idle\"] /\\ lock = \"free\"\n\nWant(p) == status[p] = \"idle\" /\\ status' = [status EXCEPT ![p] = \"waiting\"] /\\ UNCHANGED lock\n\nEnter(p) ==\n  /\\ status[p] = \"waiting\" /\\ lock = \"free\"\n  /\\ lock' = p /\\ status' = [status EXCEPT ![p] = \"critical\"]\n\nLeave(p) == status[p] = \"critical\" /\\ lock' = \"free\" /\\ status' = [status EXCEPT ![p] = \"idle\"]\n\nNext == \\E p \\in Workers : Want(p) \\/ Enter(p) \\/ Leave(p)\n\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n\nNoStarvation == \\A p \\in Workers : status[p] = \"waiting\" ~> status[p] = \"critical\"\n====",
-    "cfg": "SPECIFICATION Spec\nPROPERTY NoStarvation"
+    "cfg": "SPECIFICATION Spec\nPROPERTY NoStarvation",
+    "ref": {
+      "label": "Learn TLA+: Temporal logic",
+      "url": "https://learntla.com/core/temporal-logic.html"
+    }
   },
   {
     "id": "starvation-fixed",
@@ -346,7 +362,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE FairLock ----\nWorkers == {\"alice\", \"bob\"}\n\nVARIABLES status, lock\nvars == <<status, lock>>\n\nInit == status = [p \\in Workers |-> \"idle\"] /\\ lock = \"free\"\n\nWant(p) == status[p] = \"idle\" /\\ status' = [status EXCEPT ![p] = \"waiting\"] /\\ UNCHANGED lock\n\nEnter(p) ==\n  /\\ status[p] = \"waiting\" /\\ lock = \"free\"\n  /\\ lock' = p /\\ status' = [status EXCEPT ![p] = \"critical\"]\n\nLeave(p) == status[p] = \"critical\" /\\ lock' = \"free\" /\\ status' = [status EXCEPT ![p] = \"idle\"]\n\nNext == \\E p \\in Workers : Want(p) \\/ Enter(p) \\/ Leave(p)\n\nSpec ==\n  /\\ Init\n  /\\ [][Next]_vars\n  /\\ \\A p \\in Workers : SF_vars(Enter(p)) /\\ WF_vars(Leave(p))\n\nNoStarvation == \\A p \\in Workers : status[p] = \"waiting\" ~> status[p] = \"critical\"\n====",
-    "cfg": "SPECIFICATION Spec\nPROPERTY NoStarvation"
+    "cfg": "SPECIFICATION Spec\nPROPERTY NoStarvation",
+    "ref": {
+      "label": "Learn TLA+: Temporal logic",
+      "url": "https://learntla.com/core/temporal-logic.html"
+    }
   },
   {
     "id": "channel-delivery",
@@ -357,7 +377,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE ChannelDelivery ----\nEXTENDS Naturals\nCONSTANT MaxMessages\nVARIABLES sent, inFlight, acknowledged\n\nvars == <<sent, inFlight, acknowledged>>\n\nInit == sent = 0 /\\ inFlight = {} /\\ acknowledged = {}\n\nSend ==\n  /\\ sent < MaxMessages\n  /\\ sent' = sent + 1\n  /\\ inFlight' = inFlight \\cup {sent + 1}\n  /\\ UNCHANGED acknowledged\n\nDeliver(m) ==\n  /\\ m \\in inFlight\n  /\\ inFlight' = inFlight \\ {m}\n  /\\ acknowledged' = acknowledged \\cup {m}\n  /\\ UNCHANGED sent\n\nNext == Send \\/ (\\E m \\in 1..MaxMessages : Deliver(m))\n\nSpec == Init /\\ [][Next]_vars /\\ \\A m \\in 1..MaxMessages : WF_vars(Deliver(m))\n\nEventuallyAcknowledged == \\A m \\in 1..MaxMessages : (m \\in inFlight) ~> (m \\in acknowledged)\n====",
-    "cfg": "CONSTANT MaxMessages = 3\nSPECIFICATION Spec\nPROPERTY EventuallyAcknowledged\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANT MaxMessages = 3\nSPECIFICATION Spec\nPROPERTY EventuallyAcknowledged\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "Learn TLA+: Temporal logic",
+      "url": "https://learntla.com/core/temporal-logic.html"
+    }
   },
   {
     "id": "race",
@@ -368,7 +392,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE LostUpdate ----\nEXTENDS Naturals\nCONSTANT Workers\nVARIABLES counter, phase, local\n\nInit ==\n  /\\ counter = 0\n  /\\ phase = [p \\in Workers |-> \"read\"]\n  /\\ local = [p \\in Workers |-> 0]\n\nRead(p) ==\n  /\\ phase[p] = \"read\"\n  /\\ local' = [local EXCEPT ![p] = counter]\n  /\\ phase' = [phase EXCEPT ![p] = \"write\"]\n  /\\ UNCHANGED counter\n\nWrite(p) ==\n  /\\ phase[p] = \"write\"\n  /\\ counter' = local[p] + 1\n  /\\ phase' = [phase EXCEPT ![p] = \"done\"]\n  /\\ UNCHANGED local\n\nDone ==\n  /\\ \\A p \\in Workers : phase[p] = \"done\"\n  /\\ UNCHANGED <<counter, phase, local>>\n\nNext ==\n  \\/ (\\E p \\in Workers : Read(p) \\/ Write(p))\n  \\/ Done\n\nNoLostUpdate ==\n  (\\A p \\in Workers : phase[p] = \"done\") => counter = 2\n====",
-    "cfg": "CONSTANT Workers = {\"worker1\", \"worker2\"}\nINIT Init\nNEXT Next\nINVARIANT NoLostUpdate"
+    "cfg": "CONSTANT Workers = {\"worker1\", \"worker2\"}\nINIT Init\nNEXT Next\nINVARIANT NoLostUpdate",
+    "ref": {
+      "label": "Learn TLA+: Concurrency",
+      "url": "https://learntla.com/core/concurrency.html"
+    }
   },
   {
     "id": "mesi",
@@ -390,7 +418,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE TicketLock ----\nEXTENDS Naturals\nCONSTANTS Threads, MaxTicket\nVARIABLES nextTicket, serving, myTicket, status\n\nInit ==\n  /\\ nextTicket = 0\n  /\\ serving = 0\n  /\\ myTicket = [t \\in Threads |-> 0]\n  /\\ status = [t \\in Threads |-> \"idle\"]\n\nTakeTicket(t) ==\n  /\\ status[t] = \"idle\"\n  /\\ nextTicket < MaxTicket\n  /\\ myTicket' = [myTicket EXCEPT ![t] = nextTicket]\n  /\\ nextTicket' = nextTicket + 1\n  /\\ status' = [status EXCEPT ![t] = \"waiting\"]\n  /\\ UNCHANGED serving\n\nEnterCritical(t) ==\n  /\\ status[t] = \"waiting\"\n  /\\ myTicket[t] = serving\n  /\\ status' = [status EXCEPT ![t] = \"critical\"]\n  /\\ UNCHANGED <<nextTicket, serving, myTicket>>\n\nLeaveCritical(t) ==\n  /\\ status[t] = \"critical\"\n  /\\ serving' = serving + 1\n  /\\ status' = [status EXCEPT ![t] = \"idle\"]\n  /\\ UNCHANGED <<nextTicket, myTicket>>\n\nStutter ==\n  /\\ nextTicket = MaxTicket\n  /\\ serving = MaxTicket\n  /\\ UNCHANGED <<nextTicket, serving, myTicket, status>>\n\nNext == (\\E t \\in Threads : TakeTicket(t) \\/ EnterCritical(t) \\/ LeaveCritical(t)) \\/ Stutter\n\nMutualExclusion ==\n  \\A a, b \\in Threads : (status[a] = \"critical\" /\\ status[b] = \"critical\") => a = b\n====",
-    "cfg": "CONSTANTS\n  Threads = {thread1, thread2, thread3}\n  MaxTicket = 3\nINIT Init\nNEXT Next\nINVARIANT MutualExclusion"
+    "cfg": "CONSTANTS\n  Threads = {thread1, thread2, thread3}\n  MaxTicket = 3\nINIT Init\nNEXT Next\nINVARIANT MutualExclusion",
+    "ref": {
+      "label": "Learn TLA+: Concurrency",
+      "url": "https://learntla.com/core/concurrency.html"
+    }
   },
   {
     "id": "bounded-queue",
@@ -401,7 +433,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE BoundedQueue ----\nEXTENDS Naturals, Sequences\nCONSTANTS Items, Capacity, MaxReceived\nVARIABLES queue, received\n\nInit ==\n  /\\ queue = <<>>\n  /\\ received = <<>>\n\nProduce(item) ==\n  /\\ Len(queue) < Capacity\n  /\\ Len(received) + Len(queue) < MaxReceived\n  /\\ queue' = Append(queue, item)\n  /\\ UNCHANGED received\n\nConsume ==\n  /\\ queue # <<>>\n  /\\ received' = Append(received, Head(queue))\n  /\\ queue' = Tail(queue)\n\nDone ==\n  /\\ queue = <<>>\n  /\\ Len(received) = MaxReceived\n  /\\ UNCHANGED <<queue, received>>\n\nNext == (\\E item \\in Items : Produce(item)) \\/ Consume \\/ Done\n\nQueueValid ==\n  /\\ queue \\in Seq(Items)\n  /\\ Len(queue) <= Capacity\n  /\\ Len(received) <= MaxReceived\n====",
-    "cfg": "CONSTANTS\n  Items = {\"a\", \"b\"}\n  Capacity = 2\n  MaxReceived = 3\nINIT Init\nNEXT Next\nINVARIANT QueueValid"
+    "cfg": "CONSTANTS\n  Items = {\"a\", \"b\"}\n  Capacity = 2\n  MaxReceived = 3\nINIT Init\nNEXT Next\nINVARIANT QueueValid",
+    "ref": {
+      "label": "Learn TLA+: Operators",
+      "url": "https://learntla.com/core/operators.html"
+    }
   },
   {
     "id": "barrier-sync",
@@ -412,7 +448,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE BarrierSync ----\nEXTENDS Integers\nCONSTANT NumWorkers\nVARIABLE status\n\nvars == <<status>>\nWorkers == 1..NumWorkers\n\nInit == status = [p \\in Workers |-> \"arriving\"]\n\nArrive(p) ==\n  /\\ status[p] = \"arriving\"\n  /\\ status' = [status EXCEPT ![p] = \"waiting\"]\n\nReleaseAll ==\n  /\\ \\A p \\in Workers : status[p] = \"waiting\"\n  /\\ status' = [p \\in Workers |-> \"arriving\"]\n\nNext == (\\E p \\in Workers : Arrive(p)) \\/ ReleaseAll\n\nSpec == Init /\\ [][Next]_vars\n\nValidStatus == status \\in [Workers -> {\"arriving\", \"waiting\"}]\n\nNoEarlyRelease ==\n  [][\\A p, q \\in Workers : (status[p] = \"arriving\" /\\ status[q] = \"waiting\") => status'[q] = \"waiting\"]_vars\n====",
-    "cfg": "CONSTANT NumWorkers = 3\nSPECIFICATION Spec\nINVARIANT ValidStatus\nPROPERTY NoEarlyRelease"
+    "cfg": "CONSTANT NumWorkers = 3\nSPECIFICATION Spec\nINVARIANT ValidStatus\nPROPERTY NoEarlyRelease",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/barriers"
+    }
   },
   {
     "id": "two-phase-commit",
@@ -423,7 +463,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE TwoPhaseCommit ----\nCONSTANT Participants\n\nVARIABLES participantState, coordinatorState, prepared, messages\n\nvars == <<participantState, coordinatorState, prepared, messages>>\n\nInit ==\n  /\\ participantState = [p \\in Participants |-> \"working\"]\n  /\\ coordinatorState = \"init\"\n  /\\ prepared = {}\n  /\\ messages = {}\n\nPrepare(p) ==\n  /\\ participantState[p] = \"working\"\n  /\\ participantState' = [participantState EXCEPT ![p] = \"prepared\"]\n  /\\ messages' = messages \\cup {[type |-> \"prepared\", from |-> p]}\n  /\\ UNCHANGED <<coordinatorState, prepared>>\n\n\\* A participant may also give up before preparing.\nRefuse(p) ==\n  /\\ participantState[p] = \"working\"\n  /\\ participantState' = [participantState EXCEPT ![p] = \"aborted\"]\n  /\\ UNCHANGED <<coordinatorState, prepared, messages>>\n\nReceivePrepared(p) ==\n  /\\ coordinatorState = \"init\"\n  /\\ [type |-> \"prepared\", from |-> p] \\in messages\n  /\\ prepared' = prepared \\cup {p}\n  /\\ UNCHANGED <<participantState, coordinatorState, messages>>\n\nCommit ==\n  /\\ coordinatorState = \"init\"\n  /\\ prepared = Participants\n  /\\ coordinatorState' = \"committed\"\n  /\\ messages' = messages \\cup {[type |-> \"commit\"]}\n  /\\ UNCHANGED <<participantState, prepared>>\n\nAbort ==\n  /\\ coordinatorState = \"init\"\n  /\\ coordinatorState' = \"aborted\"\n  /\\ messages' = messages \\cup {[type |-> \"abort\"]}\n  /\\ UNCHANGED <<participantState, prepared>>\n\nReceiveDecision(p) ==\n  \\/ /\\ [type |-> \"commit\"] \\in messages\n     /\\ participantState' = [participantState EXCEPT ![p] = \"committed\"]\n     /\\ UNCHANGED <<coordinatorState, prepared, messages>>\n  \\/ /\\ [type |-> \"abort\"] \\in messages\n     /\\ participantState[p] # \"committed\"\n     /\\ participantState' = [participantState EXCEPT ![p] = \"aborted\"]\n     /\\ UNCHANGED <<coordinatorState, prepared, messages>>\n\nNext ==\n  \\/ Commit \\/ Abort\n  \\/ \\E p \\in Participants : Prepare(p) \\/ Refuse(p) \\/ ReceivePrepared(p) \\/ ReceiveDecision(p)\n\n\\* No participant commits while another aborts.\nConsistent ==\n  \\A p, q \\in Participants : ~(participantState[p] = \"committed\" /\\ participantState[q] = \"aborted\")\n====",
-    "cfg": "CONSTANT Participants = {node1, node2, node3}\nINIT Init\nNEXT Next\nINVARIANT Consistent\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANT Participants = {node1, node2, node3}\nINIT Init\nNEXT Next\nINVARIANT Consistent\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/transaction_commit"
+    }
   },
   {
     "id": "tpc-buggy",
@@ -434,7 +478,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE TwoPhaseBuggy ----\nCONSTANT Participants\nVARIABLES participantState, coordinatorState, prepared, messages\n\nInit ==\n  /\\ participantState = [p \\in Participants |-> \"working\"]\n  /\\ coordinatorState = \"init\"\n  /\\ prepared = {}\n  /\\ messages = {}\n\nPrepare(p) ==\n  /\\ participantState[p] = \"working\"\n  /\\ participantState' = [participantState EXCEPT ![p] = \"prepared\"]\n  /\\ messages' = messages \\cup {[type |-> \"prepared\", from |-> p]}\n  /\\ UNCHANGED <<coordinatorState, prepared>>\n\nRefuse(p) ==\n  /\\ participantState[p] = \"working\"\n  /\\ participantState' = [participantState EXCEPT ![p] = \"aborted\"]\n  /\\ UNCHANGED <<coordinatorState, prepared, messages>>\n\nReceivePrepared(p) ==\n  /\\ coordinatorState = \"init\"\n  /\\ [type |-> \"prepared\", from |-> p] \\in messages\n  /\\ prepared' = prepared \\cup {p}\n  /\\ UNCHANGED <<participantState, coordinatorState, messages>>\n\n\\* Bug: commits when prepared is non-empty instead of waiting for all participants.\nCommit ==\n  /\\ coordinatorState = \"init\"\n  /\\ prepared # {}\n  /\\ coordinatorState' = \"committed\"\n  /\\ messages' = messages \\cup {[type |-> \"commit\"]}\n  /\\ UNCHANGED <<participantState, prepared>>\n\nReceiveCommit(p) ==\n  /\\ [type |-> \"commit\"] \\in messages\n  /\\ participantState[p] = \"prepared\"\n  /\\ participantState' = [participantState EXCEPT ![p] = \"committed\"]\n  /\\ UNCHANGED <<coordinatorState, prepared, messages>>\n\nNext ==\n  \\/ Commit\n  \\/ \\E p \\in Participants : Prepare(p) \\/ Refuse(p) \\/ ReceivePrepared(p) \\/ ReceiveCommit(p)\n\nConsistent ==\n  \\A p, q \\in Participants : ~(participantState[p] = \"committed\" /\\ participantState[q] = \"aborted\")\n====",
-    "cfg": "CONSTANT Participants = {node1, node2}\nINIT Init\nNEXT Next\nINVARIANT Consistent\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANT Participants = {node1, node2}\nINIT Init\nNEXT Next\nINVARIANT Consistent\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/transaction_commit"
+    }
   },
   {
     "id": "lease-lock",
@@ -456,7 +504,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE RaftElection ----\nEXTENDS Naturals, FiniteSets\n\\* Leader election for one Raft term. A node that times out becomes a candidate\n\\* and votes for itself. If every node has voted and nobody has a majority, the\n\\* vote is split and the election starts over.\nNodes == {\"n1\", \"n2\", \"n3\"}\n\nVARIABLES role, votedFor\n\nvars == <<role, votedFor>>\n\nInit ==\n  /\\ role = [n \\in Nodes |-> \"follower\"]\n  /\\ votedFor = [n \\in Nodes |-> \"none\"]\n\nVotes(c) == {n \\in Nodes : votedFor[n] = c}\nMajority(c) == 2 * Cardinality(Votes(c)) > Cardinality(Nodes)\n\nTimeout(n) ==\n  /\\ role[n] = \"follower\" /\\ votedFor[n] = \"none\"\n  /\\ role' = [role EXCEPT ![n] = \"candidate\"]\n  /\\ votedFor' = [votedFor EXCEPT ![n] = n]\n\nGrant(n, c) ==\n  /\\ role[c] = \"candidate\" /\\ votedFor[n] = \"none\"\n  /\\ votedFor' = [votedFor EXCEPT ![n] = c]\n  /\\ UNCHANGED role\n\nWin(c) ==\n  /\\ role[c] = \"candidate\" /\\ Majority(c)\n  /\\ role' = [role EXCEPT ![c] = \"leader\"]\n  /\\ UNCHANGED votedFor\n\nSplitVote ==\n  /\\ \\A n \\in Nodes : votedFor[n] # \"none\"\n  /\\ \\A c \\in Nodes : ~Majority(c)\n  /\\ role' = [n \\in Nodes |-> \"follower\"]\n  /\\ votedFor' = [n \\in Nodes |-> \"none\"]\n\nNext ==\n  \\/ SplitVote\n  \\/ \\E n \\in Nodes : Timeout(n) \\/ Win(n)\n  \\/ \\E n, c \\in Nodes : Grant(n, c)\n\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n\nAtMostOneLeader == Cardinality({n \\in Nodes : role[n] = \"leader\"}) <= 1\n\nElectsLeader == <>(\\E n \\in Nodes : role[n] = \"leader\")\n====",
-    "cfg": "SPECIFICATION Spec\nINVARIANT AtMostOneLeader\nPROPERTY ElectsLeader\nCHECK_DEADLOCK FALSE"
+    "cfg": "SPECIFICATION Spec\nINVARIANT AtMostOneLeader\nPROPERTY ElectsLeader\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/raft"
+    }
   },
   {
     "id": "paxos-voting",
@@ -467,7 +519,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE PaxosVoting ----\nEXTENDS Integers, FiniteSets\nCONSTANTS Acceptors, Values, MaxBallot\nVARIABLES maxBallot, votes\n\nBallots == 0..MaxBallot\nQuorums == {Q \\in SUBSET Acceptors : 2 * Cardinality(Q) > Cardinality(Acceptors)}\n\nInit ==\n  /\\ maxBallot = [a \\in Acceptors |-> -1]\n  /\\ votes  = [a \\in Acceptors |-> {}]\n\nVotedFor(a, b, v) == <<b, v>> \\in votes[a]\n\nDidNotVoteIn(a, b) == \\A v \\in Values : ~VotedFor(a, b, v)\n\nSafeAt(b, v) ==\n  \\E Q \\in Quorums :\n    /\\ \\A a \\in Q : maxBallot[a] >= b\n    /\\ \\/ \\A a \\in Q : \\A c \\in 0..(b - 1) : DidNotVoteIn(a, c)\n       \\/ \\E c \\in 0..(b - 1) :\n            /\\ \\E a \\in Q : VotedFor(a, c, v)\n            /\\ \\A a \\in Q : \\A d \\in (c + 1)..(b - 1) : DidNotVoteIn(a, d)\n\nIncreaseMaxBallot(a, b) ==\n  /\\ b > maxBallot[a]\n  /\\ maxBallot' = [maxBallot EXCEPT ![a] = b]\n  /\\ UNCHANGED votes\n\nVoteFor(a, b, v) ==\n  /\\ maxBallot[a] <= b\n  /\\ \\A vt \\in votes[a] : vt[1] # b\n  /\\ \\A c \\in Acceptors : \\A w \\in Values : VotedFor(c, b, w) => w = v\n  /\\ SafeAt(b, v)\n  /\\ votes' = [votes EXCEPT ![a] = @ \\cup {<<b, v>>}]\n  /\\ maxBallot' = [maxBallot EXCEPT ![a] = b]\n\nNext ==\n  \\E a \\in Acceptors, b \\in Ballots :\n    IncreaseMaxBallot(a, b) \\/ (\\E v \\in Values : VoteFor(a, b, v))\n\nChosen(v) == \\E b \\in Ballots, Q \\in Quorums : \\A a \\in Q : VotedFor(a, b, v)\nAgreement == \\A v1, v2 \\in Values : (Chosen(v1) /\\ Chosen(v2)) => v1 = v2\n====",
-    "cfg": "CONSTANTS\n  Acceptors = {a1, a2, a3}\n  Values = {v1, v2}\n  MaxBallot = 1\nINIT Init\nNEXT Next\nINVARIANT Agreement\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANTS\n  Acceptors = {a1, a2, a3}\n  Values = {v1, v2}\n  MaxBallot = 1\nINIT Init\nNEXT Next\nINVARIANT Agreement\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/Paxos"
+    }
   },
   {
     "id": "leader-election",
@@ -478,7 +534,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE LeaderElection ----\nEXTENDS Naturals, FiniteSets\nCONSTANTS Servers, MaxTerm\nVARIABLES term, votedFor, role, votesGranted\n\nTerms == 1..MaxTerm\nQuorums == {Q \\in SUBSET Servers : 2 * Cardinality(Q) > Cardinality(Servers)}\n\nInit ==\n  /\\ term = [s \\in Servers |-> 1]\n  /\\ votedFor = [s \\in Servers |-> \"none\"]\n  /\\ role = [s \\in Servers |-> \"follower\"]\n  /\\ votesGranted = [s \\in Servers |-> {}]\n\nStartElection(s) ==\n  /\\ role[s] = \"follower\"\n  /\\ term[s] < MaxTerm\n  /\\ term' = [term EXCEPT ![s] = @ + 1]\n  /\\ role' = [role EXCEPT ![s] = \"candidate\"]\n  /\\ votedFor' = [votedFor EXCEPT ![s] = s]\n  /\\ votesGranted' = [votesGranted EXCEPT ![s] = {s}]\n\nGrantVote(v, c) ==\n  /\\ role[c] = \"candidate\"\n  /\\ term[v] <= term[c]\n  /\\ (term[v] < term[c] \\/ votedFor[v] \\in {\"none\", c})\n  /\\ term' = [term EXCEPT ![v] = term[c]]\n  /\\ votedFor' = [votedFor EXCEPT ![v] = c]\n  /\\ role' = [role EXCEPT ![v] = IF term[v] < term[c] THEN \"follower\" ELSE @]\n  /\\ votesGranted' = [votesGranted EXCEPT ![c] = @ \\cup {v}]\n\nBecomeLeader(c) ==\n  /\\ role[c] = \"candidate\"\n  /\\ votesGranted[c] \\in Quorums\n  /\\ role' = [role EXCEPT ![c] = \"leader\"]\n  /\\ UNCHANGED <<term, votedFor, votesGranted>>\n\nNext ==\n  \\E s \\in Servers :\n    StartElection(s) \\/ BecomeLeader(s) \\/ (\\E c \\in Servers : GrantVote(s, c))\n\nOneLeaderPerTerm ==\n  \\A a, b \\in Servers :\n    (role[a] = \"leader\" /\\ role[b] = \"leader\" /\\ term[a] = term[b]) => a = b\n====",
-    "cfg": "CONSTANTS\n  Servers = {s1, s2, s3}\n  MaxTerm = 2\nINIT Init\nNEXT Next\nINVARIANT OneLeaderPerTerm\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANTS\n  Servers = {s1, s2, s3}\n  MaxTerm = 2\nINIT Init\nNEXT Next\nINVARIANT OneLeaderPerTerm\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/raft"
+    }
   },
   {
     "id": "alternating-bit",
@@ -500,7 +560,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE TokenRing ----\nEXTENDS Naturals\n\\* Dijkstra's self-stabilizing token ring. Three nodes each hold a counter.\n\\* Node 1 holds a token when its counter equals the last node's; any other node\n\\* holds one when its counter differs from its left neighbour's.\nNumNodes == 3\nModulus == 3\n\nVARIABLES counter, faulted\n\nvars == <<counter, faulted>>\n\nInit == counter = <<0, 0, 0>> /\\ faulted = FALSE\n\nHasToken(i) == IF i = 1 THEN counter[1] = counter[NumNodes] ELSE counter[i] # counter[i - 1]\n\nPass(i) ==\n  /\\ HasToken(i)\n  /\\ counter' = [counter EXCEPT ![i] = IF i = 1 THEN (counter[1] + 1) % Modulus ELSE counter[i - 1]]\n  /\\ UNCHANGED faulted\n\n\\* One fault, at any time, overwrites one counter with a wrong value.\nFault(i, v) ==\n  /\\ ~faulted /\\ v # counter[i]\n  /\\ counter' = [counter EXCEPT ![i] = v]\n  /\\ faulted' = TRUE\n\nNext == \\E i \\in 1..NumNodes : Pass(i) \\/ \\E v \\in 0..(Modulus - 1) : Fault(i, v)\n\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n\nOneToken == \\E i \\in 1..NumNodes : HasToken(i) /\\ \\A j \\in 1..NumNodes : HasToken(j) => j = i\n\n\\* After the fault the ring gets back to one token and keeps exactly one.\nStabilizes == <>[]OneToken\n====",
-    "cfg": "SPECIFICATION Spec\nPROPERTY Stabilizes"
+    "cfg": "SPECIFICATION Spec\nPROPERTY Stabilizes",
+    "ref": {
+      "label": "tlaplus/Examples (EWD426)",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/ewd426"
+    }
   },
   {
     "id": "ewd998",
@@ -511,7 +575,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE EWD998Small ----\nEXTENDS Integers\nCONSTANT NumNodes\n\nNode == 0..(NumNodes - 1)\nColor == {\"white\", \"black\"}\n\nVARIABLES active, color, counter, pending, token\n\nInit ==\n  /\\ active \\in [Node -> BOOLEAN]\n  /\\ color = [i \\in Node |-> \"white\"]\n  /\\ counter = [i \\in Node |-> 0]\n  /\\ pending = [i \\in Node |-> 0]\n  /\\ token = [pos |-> 0, q |-> 0, color |-> \"black\"]\n\nInitiateProbe ==\n  /\\ token.pos = 0\n  /\\ (token.color = \"black\" \\/ color[0] = \"black\" \\/ counter[0] + token.q > 0)\n  /\\ token' = [pos |-> NumNodes - 1, q |-> 0, color |-> \"white\"]\n  /\\ color' = [color EXCEPT ![0] = \"white\"]\n  /\\ UNCHANGED <<active, counter, pending>>\n\nPassToken(i) ==\n  /\\ ~active[i]\n  /\\ token.pos = i\n  /\\ token' = [pos |-> i - 1, q |-> token.q + counter[i],\n               color |-> IF color[i] = \"black\" THEN \"black\" ELSE token.color]\n  /\\ color' = [color EXCEPT ![i] = \"white\"]\n  /\\ UNCHANGED <<active, counter, pending>>\n\nSendMessage(i) ==\n  /\\ active[i]\n  /\\ counter[i] < 1\n  /\\ counter' = [counter EXCEPT ![i] = @ + 1]\n  /\\ \\E j \\in Node \\ {i} : pending' = [pending EXCEPT ![j] = @ + 1]\n  /\\ UNCHANGED <<active, color, token>>\n\nReceiveMessage(i) ==\n  /\\ pending[i] > 0\n  /\\ pending' = [pending EXCEPT ![i] = @ - 1]\n  /\\ counter' = [counter EXCEPT ![i] = @ - 1]\n  /\\ color' = [color EXCEPT ![i] = \"black\"]\n  /\\ active' = [active EXCEPT ![i] = TRUE]\n  /\\ UNCHANGED token\n\nDeactivate(i) ==\n  /\\ active[i]\n  /\\ active' = [active EXCEPT ![i] = FALSE]\n  /\\ UNCHANGED <<color, counter, pending, token>>\n\nNext ==\n  \\/ InitiateProbe\n  \\/ \\E i \\in Node \\ {0} : PassToken(i)\n  \\/ \\E i \\in Node : SendMessage(i) \\/ ReceiveMessage(i) \\/ Deactivate(i)\n\nTerminationDetected ==\n  token.pos = 0 /\\ token.color = \"white\" /\\ token.q + counter[0] = 0 /\\ color[0] = \"white\" /\\ ~active[0]\n\nTerminated == \\A i \\in Node : ~active[i] /\\ pending[i] = 0\n\nSafety == TerminationDetected => Terminated\n====",
-    "cfg": "CONSTANT NumNodes = 2\nINIT Init\nNEXT Next\nINVARIANT Safety\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANT NumNodes = 2\nINIT Init\nNEXT Next\nINVARIANT Safety\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/ewd998"
+    }
   },
   {
     "id": "lamport-mutex",
@@ -522,7 +590,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE LamportMutexSmall ----\nEXTENDS Naturals, Sequences\nCONSTANTS NumNodes, MaxClock\n\nNodes == 1..NumNodes\n\nVARIABLES clock, requestTime, acks, network, inCritical\n\nInit ==\n  /\\ clock = [p \\in Nodes |-> 1]\n  /\\ requestTime = [p \\in Nodes |-> [q \\in Nodes |-> 0]]\n  /\\ acks = [p \\in Nodes |-> {}]\n  /\\ network = [p \\in Nodes |-> [q \\in Nodes |-> <<>>]]\n  /\\ inCritical = {}\n\nBeats(p, q) ==\n  requestTime[p][q] = 0 \\/ requestTime[p][p] < requestTime[p][q] \\/ (requestTime[p][p] = requestTime[p][q] /\\ p < q)\n\nBroadcast(s, m) ==\n  [r \\in Nodes |-> IF s = r THEN network[s][r] ELSE Append(network[s][r], m)]\n\nRequest(p) ==\n  /\\ requestTime[p][p] = 0\n  /\\ clock[p] <= MaxClock\n  /\\ requestTime' = [requestTime EXCEPT ![p][p] = clock[p]]\n  /\\ network' = [network EXCEPT ![p] = Broadcast(p, [type |-> \"requestTime\", clock |-> clock[p]])]\n  /\\ acks' = [acks EXCEPT ![p] = {p}]\n  /\\ UNCHANGED <<clock, inCritical>>\n\nReceiveRequest(p, q) ==\n  /\\ network[q][p] # <<>>\n  /\\ LET m == Head(network[q][p])\n     IN /\\ m.type = \"requestTime\"\n        /\\ requestTime' = [requestTime EXCEPT ![p][q] = m.clock]\n        /\\ clock' = [clock EXCEPT ![p] = IF m.clock > clock[p] THEN m.clock + 1 ELSE @ + 1]\n        /\\ network' = [network EXCEPT ![q][p] = Tail(@),\n                                      ![p][q] = Append(@, [type |-> \"acks\", clock |-> 0])]\n        /\\ UNCHANGED <<acks, inCritical>>\n\nReceiveAck(p, q) ==\n  /\\ network[q][p] # <<>>\n  /\\ Head(network[q][p]).type = \"acks\"\n  /\\ acks' = [acks EXCEPT ![p] = @ \\cup {q}]\n  /\\ network' = [network EXCEPT ![q][p] = Tail(@)]\n  /\\ UNCHANGED <<clock, requestTime, inCritical>>\n\nEnter(p) ==\n  /\\ p \\notin inCritical\n  /\\ acks[p] = Nodes\n  /\\ \\A q \\in Nodes \\ {p} : Beats(p, q)\n  /\\ inCritical' = inCritical \\cup {p}\n  /\\ UNCHANGED <<clock, requestTime, acks, network>>\n\nExit(p) ==\n  /\\ p \\in inCritical\n  /\\ inCritical' = inCritical \\ {p}\n  /\\ network' = [network EXCEPT ![p] = Broadcast(p, [type |-> \"rel\", clock |-> 0])]\n  /\\ requestTime' = [requestTime EXCEPT ![p][p] = 0]\n  /\\ acks' = [acks EXCEPT ![p] = {}]\n  /\\ UNCHANGED clock\n\nReceiveRelease(p, q) ==\n  /\\ network[q][p] # <<>>\n  /\\ Head(network[q][p]).type = \"rel\"\n  /\\ requestTime' = [requestTime EXCEPT ![p][q] = 0]\n  /\\ network' = [network EXCEPT ![q][p] = Tail(@)]\n  /\\ UNCHANGED <<clock, acks, inCritical>>\n\nNext ==\n  \\E p \\in Nodes :\n    \\/ Request(p) \\/ Enter(p) \\/ Exit(p)\n    \\/ \\E q \\in Nodes \\ {p} : ReceiveRequest(p, q) \\/ ReceiveAck(p, q) \\/ ReceiveRelease(p, q)\n\nClockConstraint == \\A p \\in Nodes : clock[p] <= MaxClock\n\nMutualExclusion == \\A p, q \\in inCritical : p = q\n====",
-    "cfg": "CONSTANTS\n  NumNodes = 2\n  MaxClock = 2\nINIT Init\nNEXT Next\nCONSTRAINT ClockConstraint\nINVARIANT MutualExclusion\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANTS\n  NumNodes = 2\n  MaxClock = 2\nINIT Init\nNEXT Next\nCONSTRAINT ClockConstraint\nINVARIANT MutualExclusion\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/lamport_mutex"
+    }
   },
   {
     "id": "span-tree",
@@ -533,7 +605,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE SpanTreeSmall ----\nEXTENDS Integers, FiniteSets\nCONSTANTS Nodes, Edges, Root, MaxDistance\n\nNeighbors(n) == {m \\in Nodes : {m, n} \\in Edges}\n\nVARIABLES parent, distance\nvars == <<parent, distance>>\n\nInit ==\n  /\\ parent = [n \\in Nodes |-> n]\n  /\\ distance = [n \\in Nodes |-> IF n = Root THEN 0 ELSE MaxDistance]\n\nRelax(n, m) ==\n  /\\ m \\in Neighbors(n)\n  /\\ distance[m] + 1 < distance[n]\n  /\\ distance' = [distance EXCEPT ![n] = distance[m] + 1]\n  /\\ parent'  = [parent  EXCEPT ![n] = m]\n\nNext == \\E n, m \\in Nodes : Relax(n, m)\n\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n\nValidTree == parent \\in [Nodes -> Nodes] /\\ distance \\in [Nodes -> 0..MaxDistance]\n\nTreeConverged ==\n  \\A n \\in Nodes :\n    n = Root \\/ (parent[n] \\in Neighbors(n) /\\ distance[n] = distance[parent[n]] + 1)\n\nEventuallyConverged == <>TreeConverged\n====",
-    "cfg": "CONSTANTS\n  Nodes = {a, b, c, d}\n  Edges = {{a, b}, {b, c}, {c, d}, {a, d}}\n  Root = a\n  MaxDistance = 4\nSPECIFICATION Spec\nINVARIANT ValidTree\nPROPERTY EventuallyConverged\nCHECK_DEADLOCK FALSE"
+    "cfg": "CONSTANTS\n  Nodes = {a, b, c, d}\n  Edges = {{a, b}, {b, c}, {c, d}, {a, d}}\n  Root = a\n  MaxDistance = 4\nSPECIFICATION Spec\nINVARIANT ValidTree\nPROPERTY EventuallyConverged\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "tlaplus/Examples",
+      "url": "https://github.com/tlaplus/Examples/tree/master/specifications/SpanningTree"
+    }
   },
   {
     "id": "pluscal-peterson",
@@ -544,7 +620,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE Peterson ----\nEXTENDS Naturals\n\n(* --algorithm Peterson {\n  variables flag = [i \\in {0, 1} |-> FALSE], turn = 0;\n  process (Worker \\in {0, 1})\n  {\n    loop: while (TRUE) {\n      raiseFlag: flag[self] := TRUE;\n      yieldTurn: turn := 1 - self;\n      waitTurn:  await (flag[1 - self] = FALSE) \\/ (turn = self);\n      critical:  skip;\n      release:   flag[self] := FALSE;\n    }\n  }\n} *)\n\nMutualExclusion == ~(pc[0] = \"critical\" /\\ pc[1] = \"critical\")\n====\n",
-    "cfg": "SPECIFICATION Spec\nINVARIANT MutualExclusion"
+    "cfg": "SPECIFICATION Spec\nINVARIANT MutualExclusion",
+    "ref": {
+      "label": "PlusCal manual",
+      "url": "https://lamport.azurewebsites.net/tla/p-manual.pdf"
+    }
   },
   {
     "id": "pluscal-naive-lock",
@@ -555,7 +635,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE NaiveLock ----\nEXTENDS Naturals\n\n(* --algorithm NaiveLock {\n  variable flag = [i \\in {0, 1} |-> FALSE];\n  process (Worker \\in {0, 1})\n  {\n    loop: while (TRUE) {\n      checkFree: await flag[1 - self] = FALSE;\n      raiseFlag: flag[self] := TRUE;\n      critical:  skip;\n      release:   flag[self] := FALSE;\n    }\n  }\n} *)\n\nMutualExclusion == ~(pc[0] = \"critical\" /\\ pc[1] = \"critical\")\n====\n",
-    "cfg": "SPECIFICATION Spec\nINVARIANT MutualExclusion"
+    "cfg": "SPECIFICATION Spec\nINVARIANT MutualExclusion",
+    "ref": {
+      "label": "PlusCal manual",
+      "url": "https://lamport.azurewebsites.net/tla/p-manual.pdf"
+    }
   },
   {
     "id": "pluscal-euclid",
@@ -566,7 +650,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE EuclidGCD ----\nEXTENDS Naturals\n\n(* --algorithm EuclidGCD\nvariables x = 12, y = 8;\nbegin\n  Loop:\n    while x # y do\n      if x > y then\n        x := x - y;\n      else\n        y := y - x;\n      end if;\n    end while;\nend algorithm; *)\n\nCorrectResult == (pc = \"Done\") => (x = 4 /\\ y = 4)\n====",
-    "cfg": "SPECIFICATION Spec\nINVARIANT CorrectResult\nCHECK_DEADLOCK FALSE"
+    "cfg": "SPECIFICATION Spec\nINVARIANT CorrectResult\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "PlusCal manual",
+      "url": "https://lamport.azurewebsites.net/tla/p-manual.pdf"
+    }
   },
   {
     "id": "pluscal-bank",
@@ -577,7 +665,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": false,
     "tla": "---- MODULE BankATM ----\nEXTENDS Integers\n\n(* --algorithm BankATM {\n  variable balance = 10;\n  process (ATM \\in {1, 2})\n  variable amt = 7;\n  {\n    check:\n      if (balance >= amt) {\n        deduct: balance := balance - amt;\n      }\n  }\n} *)\n\nNoOverdraft == balance >= 0\n====",
-    "cfg": "SPECIFICATION Spec\nINVARIANT NoOverdraft\nCHECK_DEADLOCK FALSE"
+    "cfg": "SPECIFICATION Spec\nINVARIANT NoOverdraft\nCHECK_DEADLOCK FALSE",
+    "ref": {
+      "label": "PlusCal manual",
+      "url": "https://lamport.azurewebsites.net/tla/p-manual.pdf"
+    }
   },
   {
     "id": "symbolic-bank",
@@ -588,7 +680,11 @@ export const PRESETS = [
     "symbolic": true,
     "symmetry": false,
     "tla": "---- MODULE SymbolicBank ----\nEXTENDS Integers\nVARIABLES alice, bob\n\nInit ==\n  /\\ alice \\in 1..1000000000\n  /\\ bob = 1000000000 - alice\n\nTransfer(amt) ==\n  /\\ amt <= alice\n  /\\ alice' = alice - amt\n  /\\ bob' = bob + amt\n\nNext ==\n  \\/ (\\E amt \\in 1..1000000000 : Transfer(amt))\n  \\/ UNCHANGED <<alice, bob>>\n\nTotalConserved ==\n  alice >= 0 /\\ bob >= 0 /\\ alice + bob = 1000000000\n====",
-    "cfg": "INIT Init\nNEXT Next\nINVARIANT TotalConserved"
+    "cfg": "INIT Init\nNEXT Next\nINVARIANT TotalConserved",
+    "ref": {
+      "label": "Lamport's TLA+ course",
+      "url": "https://lamport.azurewebsites.net/tla/learning.html"
+    }
   },
   {
     "id": "symbolic-token-bucket",
@@ -599,7 +695,11 @@ export const PRESETS = [
     "symbolic": true,
     "symmetry": false,
     "tla": "---- MODULE TokenBucket ----\nEXTENDS Integers\nVARIABLE tokens\n\nCapacity == 1000000\n\nInit == tokens \\in 0..Capacity\n\nRefill ==\n  \\E n \\in 1..1000 :\n    tokens' = IF tokens + n <= Capacity THEN tokens + n ELSE Capacity\n\nConsume ==\n  \\E cost \\in 1..500 :\n    /\\ tokens >= cost\n    /\\ tokens' = tokens - cost\n\nNext == Refill \\/ Consume \\/ UNCHANGED tokens\n\nInRange == tokens >= 0 /\\ tokens <= Capacity\n====",
-    "cfg": "INIT Init\nNEXT Next\nINVARIANT InRange"
+    "cfg": "INIT Init\nNEXT Next\nINVARIANT InRange",
+    "ref": {
+      "label": "Lamport's TLA+ course",
+      "url": "https://lamport.azurewebsites.net/tla/learning.html"
+    }
   },
   {
     "id": "symbolic-overflow",
@@ -610,7 +710,11 @@ export const PRESETS = [
     "symbolic": true,
     "symmetry": false,
     "tla": "---- MODULE UnsafeAccum ----\nEXTENDS Integers\nVARIABLE level\n\nInit == level = 0\n\nStep ==\n  /\\ level <= 800000\n  /\\ level' = level + 350000\n\nNext == Step \\/ UNCHANGED level\n\nWithinLimit == level <= 1000000\n====",
-    "cfg": "INIT Init\nNEXT Next\nINVARIANT WithinLimit"
+    "cfg": "INIT Init\nNEXT Next\nINVARIANT WithinLimit",
+    "ref": {
+      "label": "Lamport's TLA+ course",
+      "url": "https://lamport.azurewebsites.net/tla/learning.html"
+    }
   },
   {
     "id": "auto-symmetry",
@@ -621,7 +725,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": true,
     "tla": "---- MODULE SymVotes ----\nCONSTANT Nodes\nVARIABLE state\n\nInit == state = [n \\in Nodes |-> \"idle\"]\n\nVote(n, v) ==\n  /\\ state[n] = \"idle\"\n  /\\ state' = [state EXCEPT ![n] = v]\n\nNext ==\n  \\/ (\\E n \\in Nodes : Vote(n, \"yes\") \\/ Vote(n, \"no\"))\n  \\/ UNCHANGED state\n\nTypeOK == \\A n \\in Nodes : state[n] \\in {\"idle\", \"yes\", \"no\"}\n====",
-    "cfg": "CONSTANT Nodes = {n1, n2, n3, n4, n5, n6, n7, n8}\nINIT Init\nNEXT Next\nINVARIANT TypeOK"
+    "cfg": "CONSTANT Nodes = {n1, n2, n3, n4, n5, n6, n7, n8}\nINIT Init\nNEXT Next\nINVARIANT TypeOK",
+    "ref": {
+      "label": "Learn TLA+: Core TLA+",
+      "url": "https://learntla.com/core/tla.html"
+    }
   },
   {
     "id": "auto-symmetry-locks",
@@ -632,7 +740,11 @@ export const PRESETS = [
     "symbolic": false,
     "symmetry": true,
     "tla": "---- MODULE SymLockServer ----\nCONSTANT Clients\nVARIABLES clientState, lockHolder\n\nInit ==\n  /\\ clientState = [c \\in Clients |-> \"idle\"]\n  /\\ lockHolder = \"none\"\n\nRequest(c) ==\n  /\\ clientState[c] = \"idle\"\n  /\\ clientState' = [clientState EXCEPT ![c] = \"waiting\"]\n  /\\ UNCHANGED lockHolder\n\nGrant(c) ==\n  /\\ clientState[c] = \"waiting\"\n  /\\ lockHolder = \"none\"\n  /\\ lockHolder' = c\n  /\\ clientState' = [clientState EXCEPT ![c] = \"holding\"]\n\nRelease(c) ==\n  /\\ clientState[c] = \"holding\"\n  /\\ lockHolder = c\n  /\\ lockHolder' = \"none\"\n  /\\ clientState' = [clientState EXCEPT ![c] = \"idle\"]\n\nNext == \\E c \\in Clients : Request(c) \\/ Grant(c) \\/ Release(c)\n\nMutualExclusion ==\n  \\A a, b \\in Clients : (clientState[a] = \"holding\" /\\ clientState[b] = \"holding\") => a = b\n====",
-    "cfg": "CONSTANT Clients = {c1, c2, c3, c4, c5}\nINIT Init\nNEXT Next\nINVARIANT MutualExclusion"
+    "cfg": "CONSTANT Clients = {c1, c2, c3, c4, c5}\nINIT Init\nNEXT Next\nINVARIANT MutualExclusion",
+    "ref": {
+      "label": "Learn TLA+: Core TLA+",
+      "url": "https://learntla.com/core/tla.html"
+    }
   }
 ];
 

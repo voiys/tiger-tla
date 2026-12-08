@@ -38,6 +38,10 @@ const el = {
   shareButton: $("share-button"),
   optionsButton: $("options-button"),
   optionsDot: $("options-dot"),
+  learnButton: $("learn-button"),
+  learnDialog: $("learn-dialog"),
+  learnBody: $("learn-body"),
+  learnClose: $("learn-close"),
   benchmarksButton: $("benchmarks-button"),
   benchmarksDialog: $("benchmarks-dialog"),
   benchmarksBody: $("benchmarks-body"),
@@ -589,7 +593,27 @@ function renderVerdict(view, { quiet = false } = {}) {
   }
   for (const note of view.notes ?? []) {
     const p = document.createElement("p");
-    p.textContent = note;
+    if (typeof note === "string") {
+      p.textContent = note;
+    } else if (note && typeof note === "object") {
+      p.append(document.createTextNode(note.text ?? ""));
+      if (note.ref && note.ref.url) {
+        const a = document.createElement("a");
+        a.className = "verdict-ref-link";
+        a.href = note.ref.url;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = `${note.ref.label} ↗`;
+        p.append(a);
+      } else if (note.learnTab) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "verdict-ref-link";
+        b.textContent = note.learnLabel || "Syntax guide";
+        b.addEventListener("click", () => openLearn(note.learnTab));
+        p.append(b);
+      }
+    }
     detail.push(p);
   }
   for (const action of view.actions ?? []) detail.push(actionButton(action));
@@ -648,8 +672,13 @@ function renderEngineFailed(message) {
 
 function renderModelVerdict(model, extraNotes = []) {
   const view = describe(model);
-  const presetTakeaway = (!ERROR_STATUSES.has(model.result.status) && activePreset && activePreset.note && presetIsUnedited())
-    ? [activePreset.note]
+  const showPresetNote = !ERROR_STATUSES.has(model.result.status) && activePreset && activePreset.note && presetIsUnedited();
+  const presetTakeaway = showPresetNote
+    ? [activePreset.ref
+        ? { text: activePreset.note, ref: activePreset.ref }
+        : (activePreset.group === "everyday" || activePreset.group === "bugs" || activePreset.group === "stuck" || activePreset.group === "loops")
+          ? { text: activePreset.note, learnTab: "syntax", learnLabel: "Syntax guide" }
+          : activePreset.note]
     : [];
   const filteredViewNotes = presetTakeaway.length > 0 && model.result.status === "deadlock"
     ? view.notes.filter((n) => n !== "No next action is allowed from this state.")
@@ -1273,7 +1302,7 @@ function onGlobalKeydown(ev) {
     return;
   }
   // The dialog and the shortcuts popover handle their own keys (the platform closes them on Esc).
-  if (el.examplesDialog.open || el.benchmarksDialog.open || document.querySelector("[popover]:popover-open")) return;
+  if (el.examplesDialog.open || el.benchmarksDialog.open || el.learnDialog.open || document.querySelector("[popover]:popover-open")) return;
   if (mod || ev.altKey || isTypingTarget(ev.target)) return;
 
   if (ev.key === "[") { ev.preventDefault(); stepExample(-1); return; }
@@ -1332,8 +1361,31 @@ function syncTraceFocusability() {
 
 // ---------- Boot ----------
 
+function openLearn(initialTab = "lessons") {
+  if (!el.learnDialog.open) el.learnDialog.showModal();
+  import("./learn.js")
+    .then((m) => m.mountLearn(el.learnBody, {
+      initialTab,
+      onPickExample: (id, play) => {
+        el.learnDialog.close();
+        loadPreset(id, { run: false });
+        check({ reveal: true, autoplay: !!play });
+      },
+    }))
+    .catch(() => { el.learnBody.textContent = "Could not load the learning guide."; });
+}
+
 function wire() {
   wireExamples();
+
+  el.learnButton.addEventListener("click", () => openLearn("lessons"));
+  el.learnClose.addEventListener("click", () => el.learnDialog.close());
+  el.learnDialog.addEventListener("click", (ev) => {
+    if (ev.target === el.learnDialog) el.learnDialog.close();
+  });
+  el.learnDialog.addEventListener("close", () => {
+    if (!document.activeElement || document.activeElement === document.body) el.learnButton.focus();
+  });
 
   el.benchmarksButton.addEventListener("click", () => {
     if (el.benchmarksDialog.open) return;
