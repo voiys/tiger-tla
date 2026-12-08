@@ -2547,8 +2547,8 @@ fn dyadic_reduce(p: *ValuePool, r: ValueId) Error!ValueId {
     if (p.tag(r) != .record) return stdlib.one_arg_err(p, "Reduce", "record", r);
     const num = try int_field(p, r, "num", "Reduce");
     const den = try int_field(p, r, "den", "Reduce");
+    if (num == 0 and den == 0) return p.fail("Reduce: division by zero (the gcd of 0 and 0).", .{});
     const g = std.math.gcd(@abs(num), @abs(den));
-    if (g == 0) return p.fail("Reduce: division by zero (the gcd of 0 and 0).", .{});
     if (g == 1) return r;
     const gi: i64 = @intCast(g);
     const vals = [_]ValueId{ try p.mk_int(@divTrunc(den, gi)), try p.mk_int(@divTrunc(num, gi)) };

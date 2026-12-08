@@ -10079,6 +10079,43 @@ const Compiler = struct {
         return ps.sp == 0;
     }
 
+    fn pure_push_bind(self: *Compiler, ps: *PureState, lb: LexBind, depth: u8) bool {
+        assert(ps.sp <= ps.stack.len);
+        assert(depth <= max_inline_depth);
+        if (lb.kind == .slot or lb.kind == .const_val or lb.cache_slot != invalid_u16) return true;
+        if (depth >= max_inline_depth) return false;
+        const body: NodeId = switch (lb.kind) {
+            .thunk => lb.node,
+            .let_def, .op_def => blk: {
+                const def = self.env.def_of(lb.def_id);
+                if (def.body == invalid or def.is_recursive or
+                    self.env.def_impure.items[lb.def_id])
+                {
+                    return false;
+                }
+                if (!self.pure_push_params(ps, lb.def_id)) return false;
+                break :blk def.body;
+            },
+            .op_lambda => blk: {
+                if (lb.node == invalid) return false;
+                const lm = switch (self.env.node(lb.node)) {
+                    .lambda => |l| l,
+                    else => return false,
+                };
+                if (!ps.push_bound_names(self.env.str_ids(lm.params))) return false;
+                break :blk lm.body;
+            },
+            .rec_fcn, .slot, .const_val => return false,
+        };
+        if (body == invalid) return false;
+        return ps.push(.{
+            .node = body,
+            .env = lb.env,
+            .bind = lb.bind_base,
+            .depth = depth + 1,
+        });
+    }
+
     fn pure_push_ref(
         self: *Compiler,
         ps: *PureState,
@@ -10093,19 +10130,7 @@ const Compiler = struct {
         if (alias == invalid) {
             if (ps.is_bound(name)) return true;
             if (self.lookup_bind(name, w.bind)) |lb| {
-                if (lb.kind == .slot or lb.kind == .const_val or lb.cache_slot != invalid_u16) {
-                    return true;
-                }
-                if (w.depth >= max_inline_depth) return false;
-                if (lb.kind == .let_def) {
-                    if (!self.pure_push_params(ps, lb.def_id)) return false;
-                }
-                return ps.push(.{
-                    .node = lb.node,
-                    .env = lb.env,
-                    .bind = lb.bind_base,
-                    .depth = w.depth + 1,
-                });
+                return self.pure_push_bind(ps, lb, w.depth);
             }
         }
         const res = self.env.resolve_ref(name, alias, w.env, args) catch return false;
@@ -13231,6 +13256,10 @@ const Compiler = struct {
                 .env = t.env,
                 .bind_limit = t.bind_limit,
             };
+            return;
+        }
+        if (t.env >= self.env.cells_frozen) {
+            self.aborted = true;
             return;
         }
         const caps = self.collect_captured_binds(args[0], t.bind_limit, 4, invalid) orelse {
@@ -18451,7 +18480,8 @@ const Compiler = struct {
     ) error{OutOfMemory}!bool {
         assert(ti < self.tasks.items.len and body != invalid);
         const t = self.tasks.items[ti];
-        if (t.primed or defs_r.len != 1 or self.rec_defs.items.len >= max_rec_defs) return false;
+        if (t.primed or defs_r.len != 1 or t.env >= self.env.cells_frozen or
+            self.rec_defs.items.len >= max_rec_defs) return false;
         const did = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r)[0];
         const d = self.env.def_of(did);
         if (self.env.def_params(did).len != 0 or d.body == invalid) return false;

@@ -16280,6 +16280,41 @@ const Checker = struct {
         }
     }
 
+    fn expand_replay_action(
+        self: *Checker,
+        ai: u32,
+        cur: []const ValueId,
+        rows: *std.ArrayList(ValueId),
+        acts: *std.ArrayList(u32),
+    ) value.Error!void {
+        assert(cur.len == self.n);
+        assert(ai < self.env.actions.items.len);
+        const env = self.env;
+        const cm = &env.compiled;
+        const ca = cm.actions[ai];
+        if (ca.index_var != general_ir.invalid_u16) {
+            if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return;
+        }
+        var handled = false;
+        if (ca.fast_body_entry != general_ir.invalid_pc) {
+            const ar = try self.vm.exec_action(
+                cm,
+                ca.fast_body_entry,
+                env,
+                cur,
+                self.n,
+                rows,
+                acts,
+                ai,
+            );
+            handled = ar == .done;
+        } else if (ca.guard_entry != general_ir.invalid_pc) {
+            const gr = try self.vm.eval_bool(cm, ca.guard_entry, env, cur, null);
+            if (gr == .ok and !gr.ok) return;
+        }
+        if (!handled) try env.eval_next_one(ai, cur, rows, acts);
+    }
+
     fn trace_replay_steps(
         self: *Checker,
         steps: []const TraceStep,
@@ -16298,15 +16333,18 @@ const Checker = struct {
             rows.clearRetainingCapacity();
             acts.clearRetainingCapacity();
             if (self.por_plan.active()) {
-                env.eval_next_one(st.step_act, cur, &rows, &acts) catch |err| switch (err) {
+                self.expand_replay_action(st.step_act, cur, &rows, &acts) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.EvalFailed => @panic("Next failed while replaying a counterexample"),
                 };
             } else {
-                env.eval_next(cur, &rows, &acts) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.EvalFailed => @panic("Next failed while replaying a counterexample"),
-                };
+                for (0..env.actions.items.len) |ai| {
+                    const idx: u32 = @intCast(ai);
+                    self.expand_replay_action(idx, cur, &rows, &acts) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.EvalFailed => @panic("Next failed while replaying a counterexample"),
+                    };
+                }
             }
             const ordinal = st.ordinal;
             if (ordinal >= acts.items.len) @panic("Missing successor while replaying a trace");
@@ -19341,6 +19379,154 @@ test "wave21 r3 unpacked parallel shared_curr jit" {
     try testing.expect(r1.distinct > 50);
     try testing.expectEqual(r1.distinct, r4.distinct);
     try testing.expectEqual(r1.generated, r4.generated);
+}
+
+test "wave22: higher-order action op_def/op_lambda purity does not panic" {
+    const tla =
+        \\---- MODULE W22HoPurity ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLES q, n
+        \\MapSeq(s, Op(_)) == [i \in DOMAIN s |-> Op(s[i])]
+        \\Inc(x) == x + 1
+        \\NextInc(x) == x + n'
+        \\Doubled == MapSeq(q, LAMBDA x : 2 * x)
+        \\Bumped == MapSeq(q, Inc)
+        \\Shifted == MapSeq(q, LAMBDA x : x + n')
+        \\Pushed == MapSeq(q, NextInc)
+        \\Init == q = <<1, 2>> /\ n = 0
+        \\Next == /\ n < 3
+        \\        /\ n' = n + 1
+        \\        /\ q' = IF Len(Shifted) = Len(Pushed) /\ Shifted = Pushed
+        \\                THEN Append(Doubled, n + 1)
+        \\                ELSE q
+        \\Inv == \A i \in DOMAIN q : Doubled[i] = 2 * q[i] /\ Bumped[i] = q[i] + 1
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, tla, cfg);
+    var r = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+    }, null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.status == .ok);
+    try testing.expectEqual(@as(u64, 4), r.distinct);
+    try testing.expectEqual(@as(u64, 4), r.generated);
+}
+
+test "wave22: DyadicRationals Reduce(0, 0) fails cleanly without gcd panic" {
+    const tla =
+        \\---- MODULE W22DyrReduceZero ----
+        \\EXTENDS DyadicRationals, Integers
+        \\VARIABLE x
+        \\Init == x = 2
+        \\Next == x > 0 /\ x' = x - 1
+        \\Inv == x > 0 \/ Half([num |-> 0, den |-> x]) = Zero
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, tla, cfg);
+    var r = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+    }, null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.status == .runtime_error);
+    try testing.expectEqual(@as(u64, 3), r.distinct);
+}
+
+test "wave22: nested parameterized INSTANCE ENABLED guards scratch env cells" {
+    const tla =
+        \\---- MODULE W22InstNested ----
+        \\EXTENDS Naturals
+        \\---- MODULE Level2 ----
+        \\EXTENDS Naturals
+        \\CONSTANT c2
+        \\VARIABLE v2
+        \\Step2 == v2' = v2 + c2
+        \\CanStep2 == ENABLED Step2
+        \\====
+        \\---- MODULE Level1 ----
+        \\EXTENDS Naturals
+        \\CONSTANT c1
+        \\VARIABLE v1
+        \\J(p2) == INSTANCE Level2 WITH c2 <- c1 * 10 + p2, v2 <- v1 + 1
+        \\====
+        \\VARIABLE x
+        \\I(p1) == INSTANCE Level1 WITH c1 <- p1, v1 <- x
+        \\Init == x = 0
+        \\Next == x < 3 /\ x' = x + 1
+        \\Inv == I(1)!J(2)!CanStep2
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, tla, cfg);
+    var r = try run_general_bfs(testing.allocator, &m.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+    }, null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.status == .ok);
+    try testing.expectEqual(@as(u64, 4), r.distinct);
+}
+
+test "wave22: trace replay matches compiled streaming SUBSET successor order" {
+    const tla =
+        \\---- MODULE W22SubsetReplay ----
+        \\EXTENDS FiniteSets
+        \\VARIABLES east, west, boat
+        \\People == {"m1", "m2", "c1", "c2"}
+        \\Init == east = People /\ west = {} /\ boat = "E"
+        \\Next ==
+        \\  IF boat = "E"
+        \\  THEN \E g \in SUBSET east :
+        \\         /\ Cardinality(g) \in {1, 2}
+        \\         /\ east' = east \ g
+        \\         /\ west' = west \cup g
+        \\         /\ boat' = "W"
+        \\  ELSE \E g \in SUBSET west :
+        \\         /\ Cardinality(g) \in {1, 2}
+        \\         /\ west' = west \ g
+        \\         /\ east' = east \cup g
+        \\         /\ boat' = "E"
+        \\Inv == west /= People
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var m1: Model = undefined;
+    _ = try m1.init();
+    defer m1.deinit();
+    try parse_test_model(&m1, tla, cfg);
+    var r1 = try run_general_bfs(testing.allocator, &m1.env, .{
+        .check_deadlock = false,
+        .workers = 1,
+    }, null);
+    defer r1.deinit(testing.allocator);
+    try testing.expect(r1.status == .invariant);
+    try testing.expect(r1.trace_text != null);
+    try testing.expect(r1.trace_text.?.len > 0);
+
+    var m4: Model = undefined;
+    _ = try m4.init();
+    defer m4.deinit();
+    try parse_test_model(&m4, tla, cfg);
+    var r4 = try run_general_bfs(testing.allocator, &m4.env, .{
+        .check_deadlock = false,
+        .workers = 4,
+    }, null);
+    defer r4.deinit(testing.allocator);
+    try testing.expect(r4.status == .invariant);
+    try testing.expect(r4.trace_text != null);
+    try testing.expectEqual(r1.depth, r4.depth);
 }
 
 test {
