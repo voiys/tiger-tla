@@ -336,8 +336,9 @@ export function createGraphView(ctx, mount) {
     }
     if (hlName !== null) for (const id of L.byAction.get(hlName) || []) highlightEdgeIds.add(id);
     const walkedKeys = new Set(ctx.explore ? ctx.explore.path.slice(0, ctx.explore.cursor + 1).map((p) => String(p.state)) : []);
-    // tinyGraph stays off: tree-edge labels on small graphs are cut (plan §6.3 item 5); the approved mock has none.
-    return { selectedKey: selKey, neighbourKeys, walkedKeys, highlightEdgeIds, tinyGraph: false };
+    // Label non-overlapping edges on small passing graphs so every transition reads at a glance.
+    const tinyGraph = !A.path && L.nodes.length <= 12;
+    return { selectedKey: selKey, neighbourKeys, walkedKeys, highlightEdgeIds, tinyGraph };
   }
   /** Captions of walked states say what changed from the walk's previous step, not from the BFS parent
    *  (the layout's caption): a walk can reach a state along a different transition than BFS did. */

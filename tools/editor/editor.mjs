@@ -2,6 +2,7 @@ import { EditorState, StateEffect, StateField, RangeSetBuilder } from "@codemirr
 import {
   EditorView,
   Decoration,
+  WidgetType,
   ViewPlugin,
   keymap,
   lineNumbers,
@@ -504,6 +505,264 @@ function makeDiagnosticsHandler(onDiagnostics) {
   };
 }
 
+// ---- Live Canvas <-> Editor State Binding ----
+
+const setLiveDecosEffect = StateEffect.define();
+
+const liveDecosField = StateField.define({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    if (tr.docChanged) return Decoration.none;
+    for (const e of tr.effects) {
+      if (e.is(setLiveDecosEffect)) return e.value;
+    }
+    return decos;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+class InlineStateWidget extends WidgetType {
+  constructor(text, kind) {
+    super();
+    this.text = text;
+    this.kind = kind;
+  }
+  eq(other) {
+    return other.text === this.text && other.kind === this.kind;
+  }
+  toDOM() {
+    const span = document.createElement("span");
+    span.className = `cm-live-badge cm-live-badge-${this.kind}`;
+    span.setAttribute("aria-hidden", "true");
+    span.textContent = this.text;
+    return span;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+function stripActionArgs(name) {
+  if (!name) return null;
+  const idx = String(name).indexOf("(");
+  return (idx >= 0 ? String(name).slice(0, idx) : String(name)).trim() || null;
+}
+
+function parseDefBlocks(doc) {
+  const blocks = new Map();
+  const order = [];
+  const varLines = [];
+  let current = null;
+  let lastNonBlank = 0;
+
+  for (let ln = 1; ln <= doc.lines; ln++) {
+    const line = doc.line(ln);
+    const raw = line.text;
+    const trimmed = raw.trim();
+
+    if (/^====/.test(trimmed)) {
+      if (current) {
+        current.endLine = Math.max(current.startLine, lastNonBlank);
+        current = null;
+      }
+      break;
+    }
+    if (/^\s*VARIABLES?\b/.test(raw)) {
+      if (current) {
+        current.endLine = Math.max(current.startLine, lastNonBlank);
+        current = null;
+      }
+      varLines.push(ln);
+      continue;
+    }
+    const defMatch = raw.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?\s*==/);
+    if (defMatch) {
+      if (current) current.endLine = Math.max(current.startLine, lastNonBlank);
+      const name = defMatch[1];
+      current = {
+        name,
+        startLine: ln,
+        endLine: ln,
+        nameFrom: line.from,
+        nameTo: line.from + name.length,
+      };
+      blocks.set(name, current);
+      order.push(current);
+      lastNonBlank = ln;
+      continue;
+    }
+    // Also recognize PlusCal labels (`labelName:`) for PlusCal presets.
+    const labelMatch = raw.match(/^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:(?!=)/);
+    if (labelMatch && !blocks.has(labelMatch[1])) {
+      const name = labelMatch[1];
+      const col = raw.indexOf(name);
+      blocks.set(name, {
+        name,
+        startLine: ln,
+        endLine: ln,
+        nameFrom: line.from + col,
+        nameTo: line.from + col + name.length,
+      });
+    }
+    if (trimmed.length > 0 && !trimmed.startsWith("\\*")) lastNonBlank = ln;
+  }
+  if (current) current.endLine = Math.max(current.startLine, lastNonBlank);
+  return { blocks, order, varLines };
+}
+
+function findIdentRangesOnLine(line, nameSet, includePrimed) {
+  const out = [];
+  const text = line.text;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && text[i + 1] === "*") break;
+    if (ch === "(" && text[i + 1] === "*") {
+      const end = text.indexOf("*)", i + 2);
+      if (end < 0) break;
+      i = end + 2;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === "\\") i++;
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_") {
+      const start = i;
+      i++;
+      while (i < text.length && /[A-Za-z0-9_]/.test(text[i])) i++;
+      const word = text.slice(start, i);
+      let end = i;
+      if (includePrimed && text[end] === "'") end++;
+      if (nameSet.has(word)) {
+        out.push({ from: line.from + start, to: line.from + end });
+      }
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+
+function compactValues(keys, stateValues, maxChars) {
+  if (!stateValues || !keys || keys.length === 0) return "";
+  const parts = [];
+  let len = 0;
+  for (const k of keys) {
+    if (!(k in stateValues)) continue;
+    const raw = String(stateValues[k]).replace(/\s+/g, " ").trim();
+    const val = raw.length > 22 ? raw.slice(0, 21) + "…" : raw;
+    const piece = `${k} = ${val}`;
+    if (parts.length > 0 && len + piece.length + 2 > maxChars) {
+      parts.push("…");
+      break;
+    }
+    parts.push(piece);
+    len += piece.length + 2;
+  }
+  return parts.join(", ");
+}
+
+function buildLiveDecorations(doc, payload) {
+  if (!payload) return { decos: Decoration.none, scrollPos: null };
+  const { blocks, varLines } = parseDefBlocks(doc);
+  const items = [];
+  let scrollPos = null;
+
+  const baseAction = stripActionArgs(payload.actionName);
+  const actionBlock = baseAction ? blocks.get(baseAction) : null;
+  const changedSet = new Set(Array.isArray(payload.changedVars) ? payload.changedVars : []);
+  const vals = payload.stateValues || {};
+
+  // 1. Live snapshot widget + changed-var highlights on VARIABLES lines.
+  if (varLines.length > 0) {
+    for (const ln of varLines) {
+      const line = doc.line(ln);
+      if (changedSet.size > 0) {
+        for (const r of findIdentRangesOnLine(line, changedSet, false)) {
+          items.push(Decoration.mark({ class: "cm-live-var-hit" }).range(r.from, r.to));
+        }
+      }
+    }
+    const allKeys = Object.keys(vals);
+    const snapText = compactValues(allKeys, vals, 60);
+    if (snapText && !payload.isHoverPreview) {
+      const lastVarLine = doc.line(varLines[varLines.length - 1]);
+      items.push(
+        Decoration.widget({
+          widget: new InlineStateWidget(snapText, "state"),
+          side: 1,
+        }).range(lastVarLine.to)
+      );
+    }
+  }
+
+  // 2. Active action definition block + changed variable tokens + delta pill.
+  if (actionBlock) {
+    const lineCls = payload.isHoverPreview ? "cm-live-action-line is-preview" : "cm-live-action-line";
+    for (let ln = actionBlock.startLine; ln <= actionBlock.endLine; ln++) {
+      const line = doc.line(ln);
+      items.push(Decoration.line({ class: lineCls }).range(line.from));
+      if (changedSet.size > 0) {
+        for (const r of findIdentRangesOnLine(line, changedSet, true)) {
+          items.push(Decoration.mark({ class: "cm-live-var-hit" }).range(r.from, r.to));
+        }
+      }
+    }
+    items.push(Decoration.mark({ class: "cm-live-action-name" }).range(actionBlock.nameFrom, actionBlock.nameTo));
+    scrollPos = doc.line(actionBlock.startLine).from;
+
+    if (!payload.isHoverPreview && changedSet.size > 0 && baseAction !== "Init") {
+      const deltaText = compactValues([...changedSet], vals, 48);
+      if (deltaText) {
+        const hdrLine = doc.line(actionBlock.startLine);
+        items.push(
+          Decoration.widget({
+            widget: new InlineStateWidget(`→ ${deltaText}`, "delta"),
+            side: 1,
+          }).range(hdrLine.to)
+        );
+      }
+    }
+
+    // Also highlight the action's dispatch mention inside Next == ...
+    const nextBlock = blocks.get("Next");
+    if (nextBlock && baseAction !== "Init" && baseAction !== "Next") {
+      const actSet = new Set([baseAction]);
+      for (let ln = nextBlock.startLine; ln <= nextBlock.endLine; ln++) {
+        for (const r of findIdentRangesOnLine(doc.line(ln), actSet, false)) {
+          items.push(Decoration.mark({ class: "cm-live-action-ref" }).range(r.from, r.to));
+        }
+      }
+    }
+  }
+
+  // 3. Violated rule block on the breaking step.
+  const brokenName = payload.violatedName ? stripActionArgs(payload.violatedName) : null;
+  const brokenBlock = brokenName ? blocks.get(brokenName) : null;
+  if (brokenBlock && !payload.isHoverPreview) {
+    for (let ln = brokenBlock.startLine; ln <= brokenBlock.endLine; ln++) {
+      items.push(Decoration.line({ class: "cm-live-violated-line" }).range(doc.line(ln).from));
+    }
+    const hdrLine = doc.line(brokenBlock.startLine);
+    items.push(
+      Decoration.widget({
+        widget: new InlineStateWidget("× broken here", "broken"),
+        side: 1,
+      }).range(hdrLine.to)
+    );
+  }
+
+  return { decos: Decoration.set(items, true), scrollPos };
+}
+
 // ---- Theme (inherits playground CSS custom properties) ----
 
 const playgroundTheme = EditorView.theme({
@@ -627,7 +886,50 @@ function createPlaygroundWorkspace(opts) {
         return true;
       },
     },
+    {
+      key: "Mod-Shift-Enter",
+      run: () => {
+        if (opts.onRunCheckPlay) opts.onRunCheckPlay();
+        return true;
+      },
+    },
   ]);
+
+  let lastHoverAction = null;
+  const actionHoverHandlers = EditorView.domEventHandlers({
+    mousemove(ev, view) {
+      if (!opts.onHoverAction) return false;
+      const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
+      let found = null;
+      if (pos != null) {
+        const line = view.state.doc.lineAt(pos);
+        const col = pos - line.from;
+        const text = line.text;
+        if (col >= 0 && col < text.length && /[A-Za-z0-9_]/.test(text[col])) {
+          let s = col, e = col;
+          while (s > 0 && /[A-Za-z0-9_]/.test(text[s - 1])) s--;
+          while (e < text.length && /[A-Za-z0-9_]/.test(text[e])) e++;
+          const word = text.slice(s, e);
+          if (word && word !== "Init" && word !== "Next" && word !== "Spec" && word !== "vars") {
+            const { blocks } = parseDefBlocks(view.state.doc);
+            if (blocks.has(word)) found = word;
+          }
+        }
+      }
+      if (found !== lastHoverAction) {
+        lastHoverAction = found;
+        opts.onHoverAction(found);
+      }
+      return false;
+    },
+    mouseleave() {
+      if (lastHoverAction !== null) {
+        lastHoverAction = null;
+        if (opts.onHoverAction) opts.onHoverAction(null);
+      }
+      return false;
+    },
+  });
 
   const cmdClickDef = EditorView.domEventHandlers({
     mousedown(ev, view) {
@@ -641,7 +943,7 @@ function createPlaygroundWorkspace(opts) {
     },
   });
 
-  function makeView(parent, docText, uri, langId, langExt, onChange, ariaLabel) {
+  function makeView(parent, docText, uri, langId, langExt, onChange, ariaLabel, extraExts = []) {
     const semPlugin = createSemanticTokensPlugin(uri);
     semPlugins.push(semPlugin);
     const view = new EditorView({
@@ -666,6 +968,7 @@ function createPlaygroundWorkspace(opts) {
           playgroundTheme,
           client.plugin(uri, langId),
           cmdClickDef,
+          ...extraExts,
           EditorView.contentAttributes.of({ "aria-label": ariaLabel }),
           EditorView.updateListener.of((u) => {
             if (u.docChanged && onChange) onChange(u.state.doc.toString());
@@ -694,7 +997,8 @@ function createPlaygroundWorkspace(opts) {
     "tlaplus",
     tlaLanguage,
     opts.onTlaChange,
-    "TLA+ specification"
+    "TLA+ specification",
+    [liveDecosField, actionHoverHandlers]
   );
   const cfgView = makeView(
     opts.cfgParent,
@@ -765,6 +1069,14 @@ function createPlaygroundWorkspace(opts) {
         client.sync();
         refreshAllSemantics();
       }
+    },
+    setLiveHighlight(payload) {
+      const { decos, scrollPos } = buildLiveDecorations(tlaView.state.doc, payload);
+      const effects = [setLiveDecosEffect.of(decos)];
+      if (scrollPos != null && payload && !payload.isHoverPreview && !tlaView.hasFocus) {
+        effects.push(EditorView.scrollIntoView(scrollPos, { y: "center" }));
+      }
+      tlaView.dispatch({ effects });
     },
     refreshAllSemantics,
   };

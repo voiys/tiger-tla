@@ -22,6 +22,7 @@ export function createBus() {
     selectedStateId: null,
     highlightedAction: null,
     playing: false,
+    playSpeed: 1,
     exploring: false, // true while the user walks a passing model from Init (no trace)
   };
   const subs = new Set();
@@ -47,6 +48,10 @@ export function createBus() {
 
   function steps() {
     return state.model && state.model.trace ? state.model.trace.steps : [];
+  }
+
+  function canPlay() {
+    return steps().length > 1 || !!(state.model && state.model.graph && state.model.graph.state_count > 1);
   }
 
   return {
@@ -89,7 +94,11 @@ export function createBus() {
     },
 
     highlightAction(name, source = "unknown") { apply({ highlightedAction: name ?? null }, source); },
-    setPlaying(on, source = "unknown") { apply({ playing: !!on && steps().length > 1 }, source); },
+    setPlaying(on, source = "unknown") { apply({ playing: !!on && canPlay() }, source); },
+    setPlaySpeed(speed, source = "unknown") {
+      const valid = speed === 0.5 || speed === 1 || speed === 2 ? speed : 1;
+      apply({ playSpeed: valid }, source);
+    },
     setExploring(on, source = "unknown") { apply({ exploring: !!on }, source); },
   };
 }

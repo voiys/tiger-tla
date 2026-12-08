@@ -388,24 +388,37 @@ dd {
   z-index: 1;
 }
 
-.btn-icon {
-  min-width: 30px;
-  padding: 0 var(--space-2);
+.btn-step {
+  gap: 4px;
+  padding: 0 7px;
   color: var(--muted);
 }
 
-.btn-icon:hover {
+.btn-step:hover:not(:disabled) {
   color: var(--text);
 }
 
-.btn-icon svg {
+.btn-step:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.btn-step svg,
+.btn-play-glyph {
   display: block;
+  flex-shrink: 0;
+}
+
+@media (max-width: 479.98px) {
+  .btn-step .kbd {
+    display: none;
+  }
 }
 
 @media (pointer: coarse) {
-  .btn-icon {
+  .btn-step {
     min-width: 44px;
-    padding: 0;
+    padding: 0 var(--space-2);
   }
 }
 
@@ -1344,6 +1357,70 @@ dd {
 .cm-tooltip-hover p {
   margin: 0;
   line-height: 1.45;
+}
+
+/* Live canvas <-> editor binding highlights */
+.cm-live-action-line {
+  background-color: color-mix(in srgb, var(--syn-fn) 7%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--syn-fn);
+}
+
+.cm-live-action-line.is-preview {
+  background-color: color-mix(in srgb, var(--syn-fn) 4.5%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--syn-fn) 65%, transparent);
+}
+
+.cm-live-action-name,
+.cm-live-action-ref {
+  background-color: color-mix(in srgb, var(--syn-fn) 9%, transparent);
+  box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--syn-fn) 60%, transparent);
+  border-radius: 2px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
+.cm-live-var-hit {
+  background-color: color-mix(in srgb, var(--syn-var) 10%, transparent);
+  box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--syn-var) 55%, transparent);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.cm-live-violated-line {
+  background-color: var(--accent-soft);
+  box-shadow: inset 2.5px 0 0 var(--accent);
+}
+
+.cm-live-badge {
+  display: inline-block;
+  margin-inline-start: 14px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-style: normal;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: baseline;
+  user-select: none;
+  pointer-events: none;
+}
+
+.cm-live-badge-state {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.cm-live-badge-delta {
+  background: color-mix(in srgb, var(--syn-fn) 14%, var(--surface));
+  color: var(--text);
+}
+
+.cm-live-badge-broken {
+  background: var(--bg);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  font-weight: 600;
 }
 
 .cm-tooltip-hover code {

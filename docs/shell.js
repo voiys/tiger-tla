@@ -33,6 +33,7 @@ const el = {
   examplesEmptyText: $("examples-empty-text"),
   examplesClear: $("examples-clear"),
   examplesClose: $("examples-close"),
+  checkPlayButton: $("check-play-button"),
   checkButton: $("check-button"),
   shareButton: $("share-button"),
   optDeadlock: $("opt-deadlock"),
@@ -241,19 +242,37 @@ function neighborPreset(delta) {
   if (PRESETS.length === 0) return null;
   const idx = activePreset ? PRESETS.findIndex((p) => p.id === activePreset.id) : -1;
   if (idx < 0) return PRESETS[delta > 0 ? 0 : PRESETS.length - 1];
-  return PRESETS[(idx + delta + PRESETS.length) % PRESETS.length];
+  const next = idx + delta;
+  if (next < 0 || next >= PRESETS.length) return null;
+  return PRESETS[next];
 }
 
 function updateExampleStepper() {
+  const total = PRESETS.length;
+  const idx = activePreset ? PRESETS.findIndex((p) => p.id === activePreset.id) : -1;
+  const atFirst = total === 0 || idx === 0;
+  const atLast = total === 0 || idx === total - 1;
   const prev = neighborPreset(-1);
   const next = neighborPreset(1);
-  if (prev) {
-    const label = `Previous example: ${prev.name}`;
+
+  el.prevExample.disabled = atFirst;
+  if (atFirst) {
+    const label = total > 0 ? `First example (1 of ${total})` : "No previous example";
+    el.prevExample.setAttribute("aria-label", label);
+    el.prevExample.title = label;
+  } else if (prev) {
+    const label = `Previous example (${idx} of ${total}): ${prev.name} ([)`;
     el.prevExample.setAttribute("aria-label", label);
     el.prevExample.title = label;
   }
-  if (next) {
-    const label = `Next example: ${next.name}`;
+
+  el.nextExample.disabled = atLast;
+  if (atLast) {
+    const label = total > 0 ? `Last example (${total} of ${total})` : "No next example";
+    el.nextExample.setAttribute("aria-label", label);
+    el.nextExample.title = label;
+  } else if (next) {
+    const label = `Next example (${idx + 2} of ${total}): ${next.name} (])`;
     el.nextExample.setAttribute("aria-label", label);
     el.nextExample.title = label;
   }
@@ -743,7 +762,7 @@ function ensureEngine() {
   };
 }
 
-function check({ reveal = false, notes = [] } = {}) {
+function check({ reveal = false, notes = [], autoplay = false } = {}) {
   const tla = editors.tla.getText();
   const cfg = editors.cfg.getText();
   if (tla.trim() === "") {
@@ -758,7 +777,7 @@ function check({ reveal = false, notes = [] } = {}) {
   const preset = presetIsUnedited()
     && opts.deadlock === !!activePreset.deadlock && opts.symbolic === !!activePreset.symbolic && opts.symmetry === !!activePreset.symmetry
     ? activePreset : null;
-  jobs.set(id, { tla, cfg, preset, notes, title: activePreset ? activePreset.name : null });
+  jobs.set(id, { tla, cfg, preset, notes, autoplay: !!autoplay, title: activePreset ? activePreset.name : null });
   const message = { type: "check", id, tla, cfg, ...opts };
   renderChecking({ stoppable: true });
   ensureEngine();
@@ -806,6 +825,34 @@ async function handleResult(result, job, id) {
     if (fixture) model = viz.mergeFixtureGraph(model, fixture);
   }
   showModel(model, notes);
+  if (job.autoplay) {
+    window.setTimeout(() => {
+      if (id !== runSeq) return;
+      bus.setPlaying(true, "shell");
+    }, 180);
+  }
+}
+
+function checkAndPlay() {
+  const st = bus.get();
+  if (st.playing) {
+    bus.setPlaying(false, "shell");
+    return;
+  }
+  const hasPlayable = !!(st.model && ((st.model.trace && st.model.trace.steps.length > 1) || (st.model.graph && st.model.graph.state_count > 1)));
+  if (hasPlayable && !el.verdict.dataset.stale && el.verdict.dataset.status !== "idle" && el.verdict.dataset.status !== "checking") {
+    if (st.model.trace && st.activeStep >= st.model.trace.steps.length - 1) bus.setActiveStep(0, "shell");
+    bus.setPlaying(true, "shell");
+    return;
+  }
+  check({ reveal: true, autoplay: true });
+}
+
+function syncCheckPlayButton(playing) {
+  const label = playing ? "Pause" : "Check & play";
+  const path = playing ? "M4 3h2.8v10H4zm5.2 0H12v10H9.2z" : "M4.5 3.2 12.5 8 4.5 12.8z";
+  el.checkPlayButton.innerHTML = `<svg class="btn-play-glyph" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true" focusable="false"><path d="${path}"/></svg><span>${label}</span>`;
+  el.checkPlayButton.setAttribute("aria-pressed", String(!!playing));
 }
 
 function showModel(model, notes = []) {
@@ -1179,7 +1226,8 @@ function onGlobalKeydown(ev) {
   if (mod && ev.key === "Enter") {
     ev.preventDefault();
     if (el.examplesDialog.open) el.examplesDialog.close();
-    check({ reveal: true });
+    if (ev.shiftKey) checkAndPlay();
+    else check({ reveal: true });
     return;
   }
   if (mod && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "k") {
@@ -1187,12 +1235,21 @@ function onGlobalKeydown(ev) {
     toggleExamples();
     return;
   }
+  if (ev.altKey && !mod && !el.examplesDialog.open && (ev.key === "[" || ev.key === "]")) {
+    ev.preventDefault();
+    stepExample(ev.key === "[" ? -1 : 1);
+    return;
+  }
   // The dialog and the shortcuts popover handle their own keys (the platform closes them on Esc).
   if (el.examplesDialog.open || document.querySelector("[popover]:popover-open")) return;
   if (mod || ev.altKey || isTypingTarget(ev.target)) return;
 
+  if (ev.key === "[") { ev.preventDefault(); stepExample(-1); return; }
+  if (ev.key === "]") { ev.preventDefault(); stepExample(1); return; }
+
   const state = bus.get();
   const steps = state.model && state.model.trace ? state.model.trace.steps.length : 0;
+  const playableGraph = !!(state.model && state.model.graph && state.model.graph.state_count > 1);
 
   if (ev.key === "Escape") {
     if (state.playing) bus.setPlaying(false, "keys");
@@ -1201,7 +1258,7 @@ function onGlobalKeydown(ev) {
     return;
   }
   if (ev.key === " " || ev.key === "Spacebar") {
-    if (activatesOnSpace(ev.target) || steps < 2) return;
+    if (activatesOnSpace(ev.target) || (steps < 2 && !playableGraph)) return;
     ev.preventDefault();
     bus.setPlaying(!state.playing, "keys");
     return;
@@ -1241,6 +1298,7 @@ function syncTraceFocusability() {
 function wire() {
   wireExamples();
 
+  el.checkPlayButton.addEventListener("click", () => checkAndPlay());
   el.checkButton.addEventListener("click", () => check({ reveal: true }));
   el.shareButton.addEventListener("click", () => { copyShareLink().catch(reportFailure); });
   el.installCopy.addEventListener("click", () => { copyInstallCommand().catch(reportFailure); });
@@ -1385,6 +1443,13 @@ function mountCodeMirrorWorkspace() {
       if (el.examplesDialog.open) el.examplesDialog.close();
       check({ reveal: true });
     },
+    onRunCheckPlay: () => {
+      if (el.examplesDialog.open) el.examplesDialog.close();
+      checkAndPlay();
+    },
+    onHoverAction: (name) => {
+      bus.highlightAction(name, "editor");
+    },
     onDiagnostics: (uri, diags) => {
       if (uri.endsWith(".cfg")) updateDiagStatus(el.cfgDiagStatus, diags);
       else updateDiagStatus(el.specDiagStatus, diags);
@@ -1438,8 +1503,31 @@ async function boot() {
     DEFAULT_PRESET_ID = presets.DEFAULT_PRESET_ID ?? null;
     findPreset = presets.findPreset;
     updateExampleStepper();
-    visualizer.createVisualizer({ bus, graphEl: el.graphSlot, timelineEl: el.timelineSlot, traceEl: el.traceSlot });
+    const savedSpeed = Number.parseFloat(storageGet("play-speed") ?? "");
+    if (savedSpeed === 0.5 || savedSpeed === 1 || savedSpeed === 2) bus.setPlaySpeed(savedSpeed, "boot");
+    bus.subscribe((st, changed) => {
+      if (changed.includes("playing")) syncCheckPlayButton(st.playing);
+      if (changed.includes("playSpeed")) storageSet("play-speed", String(st.playSpeed));
+    });
+    syncCheckPlayButton(false);
+
+    let lastLiveStep = null;
+    visualizer.createVisualizer({
+      bus,
+      graphEl: el.graphSlot,
+      timelineEl: el.timelineSlot,
+      traceEl: el.traceSlot,
+      onLiveStep: (payload) => {
+        lastLiveStep = payload;
+        if (cmWorkspace && typeof cmWorkspace.setLiveHighlight === "function") {
+          cmWorkspace.setLiveHighlight(payload);
+        }
+      },
+    });
     cmWorkspace = mountCodeMirrorWorkspace();
+    if (cmWorkspace && lastLiveStep && typeof cmWorkspace.setLiveHighlight === "function") {
+      cmWorkspace.setLiveHighlight(lastLiveStep);
+    }
 
     window.tigerWorkbench = {
       bus,

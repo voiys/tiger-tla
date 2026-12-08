@@ -56,14 +56,16 @@
     </a>
 
     <div class="example-nav" role="group" aria-label="Examples">
-      <button id="prev-example" type="button" class="btn btn-icon" aria-label="Previous example" title="Previous example">
+      <button id="prev-example" type="button" class="btn btn-step" aria-label="Previous example" title="Previous example ([)" aria-keyshortcuts="[">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+        <kbd class="kbd">[</kbd>
       </button>
       <button id="examples-button" type="button" class="btn" aria-haspopup="dialog" aria-controls="examples-dialog">
         <span>Examples</span>
         <kbd id="examples-kbd" class="kbd">Ctrl+K</kbd>
       </button>
-      <button id="next-example" type="button" class="btn btn-icon" aria-label="Next example" title="Next example">
+      <button id="next-example" type="button" class="btn btn-step" aria-label="Next example" title="Next example (])" aria-keyshortcuts="]">
+        <kbd class="kbd">]</kbd>
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
       </button>
     </div>
@@ -76,6 +78,10 @@
       </div>
       <div class="actions">
         <button id="share-button" type="button" class="btn">Copy link</button>
+        <button id="check-play-button" type="button" class="btn" title="Check and step through live">
+          <svg class="btn-play-glyph" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true" focusable="false"><path d="M4.5 3.2 12.5 8 4.5 12.8z"/></svg>
+          <span>Check &amp; play</span>
+        </button>
         <button id="check-button" type="button" class="btn btn-primary">Check</button>
       </div>
     </div>
@@ -182,10 +188,12 @@
     </div>
     <dl class="shortcuts-list">
       <div><dt>Check</dt><dd><kbd class="kbd" data-mod>Ctrl</kbd><kbd class="kbd">Enter</kbd></dd></div>
+      <div><dt>Check &amp; play</dt><dd><kbd class="kbd" data-mod>Ctrl</kbd><kbd class="kbd">Shift</kbd><kbd class="kbd">Enter</kbd></dd></div>
       <div><dt>Open examples</dt><dd><kbd class="kbd" data-mod>Ctrl</kbd><kbd class="kbd">K</kbd></dd></div>
+      <div><dt>Previous or next example</dt><dd><kbd class="kbd">[</kbd><kbd class="kbd">]</kbd></dd></div>
       <div><dt>Previous or next step</dt><dd><kbd class="kbd">←</kbd><kbd class="kbd">→</kbd></dd></div>
       <div><dt>First or last step</dt><dd><kbd class="kbd">Home</kbd><kbd class="kbd">End</kbd></dd></div>
-      <div><dt>Play or pause the trace</dt><dd><kbd class="kbd">Space</kbd></dd></div>
+      <div><dt>Play or pause steps</dt><dd><kbd class="kbd">Space</kbd></dd></div>
       <div><dt>Close a dialog or clear the selection</dt><dd><kbd class="kbd">Esc</kbd></dd></div>
     </dl>
     <h3>In the graph</h3>

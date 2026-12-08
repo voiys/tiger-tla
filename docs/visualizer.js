@@ -18,7 +18,18 @@ import { createGraphView } from "./graph/view.js";
 export { parseStateText };
 
 const SCHEMA = "tiger-tla.graph/1";
-const PLAY_MS = 600;
+const PLAY_SPEEDS = [
+  { speed: 0.5, ms: 1800, label: "0.5×", title: "Slow pace (1.8s per step) — click to change" },
+  { speed: 1, ms: 1050, label: "1×", title: "Normal pace (1.0s per step) — click to change" },
+  { speed: 2, ms: 450, label: "2×", title: "Fast pace (0.45s per step) — click to change" },
+];
+function speedInfo(speed) {
+  return PLAY_SPEEDS.find((p) => p.speed === speed) || PLAY_SPEEDS[1];
+}
+function nextSpeed(speed) {
+  const i = PLAY_SPEEDS.findIndex((p) => p.speed === speed);
+  return PLAY_SPEEDS[(i + 1 + PLAY_SPEEDS.length) % PLAY_SPEEDS.length].speed;
+}
 
 // ------------------------------------------------------------------ TLA+ text parsing
 
@@ -326,7 +337,7 @@ function createTimelineView(ctx, mount) {
   mount.replaceChildren(pane);
   let seq = null, active = 0, n = 0, lanes = [];
   let W = 116, NAMES = 112, font = "", numFont = "";
-  let scroller = null, track = null, spL = null, spR = null, counter = null, scrub = null, playBtn = null, buttons = {};
+  let scroller = null, track = null, spL = null, spR = null, counter = null, scrub = null, playBtn = null, paceBtn = null, buttons = {};
   let cache = new Map(), mounted = new Map(), activeCol = null, hlName = null;
   let viewW = 0, followRaf = 0, scrollRaf = 0, ro = null, followSource = "";
 
@@ -438,9 +449,22 @@ function createTimelineView(ctx, mount) {
 
   function setPlaying(on) {
     if (!playBtn) return;
-    playBtn.replaceChildren(icon(on ? "pause" : "play"));
+    const isQuietBtn = playBtn.classList.contains("viz-quiet-play");
+    if (isQuietBtn) {
+      playBtn.replaceChildren(icon(on ? "pause" : "play"), h("span", null, on ? "Pause" : "Play"));
+    } else {
+      playBtn.replaceChildren(icon(on ? "pause" : "play"));
+    }
     playBtn.setAttribute("aria-label", on ? "Pause" : "Play");
     playBtn.title = on ? "Pause" : "Play";
+  }
+
+  function setPace(speed) {
+    if (!paceBtn) return;
+    const info = speedInfo(speed);
+    paceBtn.textContent = info.label;
+    paceBtn.setAttribute("aria-label", `Playback pace: ${info.label}`);
+    paceBtn.title = info.title;
   }
 
   function onTransport(e) {
@@ -451,9 +475,10 @@ function createTimelineView(ctx, mount) {
     else if (k === "prev") ctx.goStep(active - 1, "timeline");
     else if (k === "next") ctx.goStep(active + 1, "timeline");
     else if (k === "last") ctx.goStep(n - 1, "timeline");
+    else if (k === "pace") bus.setPlaySpeed(nextSpeed(bus.get().playSpeed), "timeline");
     else if (k === "play") {
       const playing = bus.get().playing;
-      if (!playing && active === n - 1) ctx.goStep(0, "timeline");
+      if (!playing && seq && active === n - 1 && !ctx.explore) ctx.goStep(0, "timeline");
       bus.setPlaying(!playing, "timeline");
     }
   }
@@ -470,7 +495,7 @@ function createTimelineView(ctx, mount) {
     if (ro) { ro.disconnect(); ro = null; }
     if (followRaf) { cancelAnimationFrame(followRaf); followRaf = 0; }
     if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
-    cache = new Map(); mounted = new Map(); activeCol = null; scroller = track = null; playBtn = null;
+    cache = new Map(); mounted = new Map(); activeCol = null; scroller = track = null; playBtn = null; paceBtn = null;
   }
 
   function render(nextSeq, nextActive) {
@@ -481,7 +506,22 @@ function createTimelineView(ctx, mount) {
     const quiet = seq ? null : emptyNote(ctx);
     if (!seq && !quiet) { mount.replaceChildren(); return; }
     if (pane.parentNode !== mount) mount.replaceChildren(pane);
-    if (!seq) { pane.appendChild(h("p", { class: "viz-quiet" }, quiet)); return; }
+    if (!seq) {
+      if (ctx.explorable && ctx.d && ctx.d.n > 1) {
+        const pb = h("button", { type: "button", class: "viz-btn viz-quiet-play", "data-transport": "play", "aria-label": "Play", title: "Step through the graph automatically (Space)" }, icon("play"), h("span", null, "Play"));
+        const sp = h("button", { type: "button", class: "viz-btn viz-pace-btn", "data-transport": "pace" });
+        playBtn = pb;
+        paceBtn = sp;
+        setPace(bus.get().playSpeed);
+        const grp = h("div", { class: "viz-quiet-group", role: "group", "aria-label": "Playback" }, pb, sp);
+        const row = h("div", { class: "viz-tl-bar viz-quiet-row" }, grp, h("p", { class: "viz-quiet" }, "or click any state on the graph to walk through it."));
+        row.addEventListener("click", onTransport);
+        pane.appendChild(row);
+      } else {
+        pane.appendChild(h("p", { class: "viz-quiet" }, quiet));
+      }
+      return;
+    }
     n = seq.steps.length; active = Math.max(0, Math.min(n - 1, nextActive));
     // Lanes: a trace hides the variables that never change in it unless "Show unchanged" is on. A walk keeps
     // them all, since any of them may change at the next step.
@@ -500,10 +540,14 @@ function createTimelineView(ctx, mount) {
       buttons[k] = b;
       return b;
     };
+    const spBtn = h("button", { type: "button", class: "viz-btn viz-pace-btn", "data-transport": "pace" });
+    paceBtn = spBtn;
     const transport = h("div", { class: "viz-transport", role: "group", "aria-label": walk ? "Walk steps" : "Trace steps" },
-      mk("first", "First step", "first"), mk("prev", "Previous step", "prev"), mk("play", "Play", "play"), mk("next", "Next step", "next"), mk("last", "Last step", "last"));
+      mk("first", "First step", "first"), mk("prev", "Previous step", "prev"), mk("play", "Play", "play"), mk("next", "Next step", "next"), mk("last", "Last step", "last"), spBtn);
     playBtn = buttons.play;
-    if (walk || n < 2) { playBtn.setAttribute("aria-disabled", "true"); playBtn.title = walk ? "Autoplay runs on failing paths" : "Play"; }
+    const canAutoPlay = (!walk && n >= 2) || (walk && ctx.explorable && ctx.d && ctx.d.n > 1);
+    if (!canAutoPlay) { playBtn.setAttribute("aria-disabled", "true"); playBtn.title = "Play"; }
+    setPace(bus.get().playSpeed);
     transport.addEventListener("click", onTransport);
     counter = h("output", { class: "viz-step-counter viz-num", "aria-live": "off" });
     scrub = h("input", { type: "range", id: "step-scrubber", class: "viz-scrub", min: 1, max: n, step: 1, value: active + 1, "aria-label": walk ? "Walk step" : "Trace step" });
@@ -539,7 +583,7 @@ function createTimelineView(ctx, mount) {
     setPlaying(bus.get().playing);
   }
 
-  return { render, setActive, setHighlight, setPlaying, destroy() { teardown(); mount.replaceChildren(); } };
+  return { render, setActive, setHighlight, setPlaying, setPace, destroy() { teardown(); mount.replaceChildren(); } };
 }
 
 // ------------------------------------------------------------------ trace list view
@@ -691,7 +735,7 @@ function createTraceView(ctx, mount) {
 // ------------------------------------------------------------------ controller
 
 /** Subscribes to the bus and renders bus.get().model into the three mount elements. */
-export function createVisualizer({ bus, graphEl, timelineEl, traceEl } = {}) {
+export function createVisualizer({ bus, graphEl, timelineEl, traceEl, onLiveStep = null } = {}) {
   if (!bus || typeof bus.subscribe !== "function") throw new Error("createVisualizer: bus is required");
   for (const [name, el] of [["graphEl", graphEl], ["timelineEl", timelineEl], ["traceEl", traceEl]]) {
     if (!(el instanceof Element)) throw new Error(`createVisualizer: ${name} must be an element`);
@@ -738,6 +782,58 @@ export function createVisualizer({ bus, graphEl, timelineEl, traceEl } = {}) {
     if (typeof window.reportError === "function") window.reportError(err); else setTimeout(() => { throw err; }, 0);
   }
 
+  function emitLiveStep(source) {
+    if (typeof onLiveStep !== "function") return;
+    if (!ctx.model || !ctx.d) { onLiveStep(null); return; }
+    const st = bus.get();
+    const hl = st.highlightedAction;
+    if (source === "editor") return;
+    if (ctx.seq) {
+      const idx = Math.max(0, Math.min(ctx.seq.steps.length - 1, ctx.seqActive()));
+      const step = ctx.seq.steps[idx];
+      const stepAct = idx === 0 ? "Init" : (step.action || null);
+      const isHoverPreview = !!(hl && hl !== step.action && (source === "graph" || source === "timeline" || source === "trace"));
+      const changedVars = idx === 0
+        ? ctx.seq.vars.filter((v) => v in step.values)
+        : [...ctx.seq.rows[idx].cells.keys()];
+      const violatedName = (!ctx.explore && idx === ctx.seq.steps.length - 1 && ctx.model.result && ctx.model.result.status === "invariant")
+        ? (ctx.model.result.violated_name || null) : null;
+      onLiveStep({
+        actionName: isHoverPreview ? hl : stepAct,
+        changedVars: isHoverPreview ? [] : changedVars,
+        stateValues: step.values || {},
+        violatedName: isHoverPreview ? null : violatedName,
+        isHoverPreview,
+        stepIndex: idx,
+        totalSteps: ctx.seq.steps.length,
+      });
+      return;
+    }
+    if (ctx.explorable && st.selectedStateId !== null && st.selectedStateId !== undefined) {
+      const id = st.selectedStateId;
+      const isInit = ctx.d.inits.has(id);
+      const p = ctx.d.g.parent[id];
+      const stepAct = isInit ? "Init" : (p >= 0 ? ctx.d.actName(ctx.d.g.in_act[id]) : null);
+      const isHoverPreview = !!(hl && hl !== stepAct);
+      const values = ctx.d.valuesOf(id) || {};
+      const parentVals = (!isInit && p >= 0) ? (ctx.d.valuesOf(p) || {}) : null;
+      const changedVars = parentVals
+        ? ctx.d.vars.filter((v) => values[v] !== parentVals[v])
+        : ctx.d.vars.filter((v) => v in values);
+      onLiveStep({
+        actionName: isHoverPreview ? hl : stepAct,
+        changedVars: isHoverPreview ? [] : changedVars,
+        stateValues: values,
+        violatedName: null,
+        isHoverPreview,
+        stepIndex: 0,
+        totalSteps: 1,
+      });
+      return;
+    }
+    onLiveStep(hl ? { actionName: hl, changedVars: [], stateValues: {}, violatedName: null, isHoverPreview: true } : null);
+  }
+
   function loadModel(model) {
     stopPlay();
     ctx.model = model; ctx.explore = null; ctx.seq = null; ctx.explorable = false;
@@ -752,6 +848,7 @@ export function createVisualizer({ bus, graphEl, timelineEl, traceEl } = {}) {
     const at = bus.get().activeStep;
     timeline.render(ctx.seq, at);
     trace.render(ctx.seq, at);
+    emitLiveStep("model");
   }
 
   // ---- walking a passing model
@@ -785,6 +882,7 @@ export function createVisualizer({ bus, graphEl, timelineEl, traceEl } = {}) {
     else { timeline.setActive(ex.cursor, source); trace.setActive(ex.cursor, source); }
     graph.setSelection(source);
     graph.setWalk();
+    emitLiveStep(source);
   }
   ctx.walkTo = (id, action, source) => {
     if (!ctx.explorable || id === null || id === undefined) return;
@@ -823,16 +921,74 @@ export function createVisualizer({ bus, graphEl, timelineEl, traceEl } = {}) {
     graph.setSelection("init"); graph.setWalk();
   }
 
-  // ---- autoplay
+  // ---- autoplay (supports both failing traces and passing explorable graphs)
+
+  function buildAutoTour(d) {
+    if (!d || !d.g || !d.g.init_indices.length) return [];
+    const init = d.g.init_indices[0];
+    const limit = Math.min(24, Math.max(d.n + 1, 6));
+    const visited = new Set([init]);
+    const tour = [{ state: init, action: null }];
+    let cur = init;
+    for (let step = 0; step < limit; step++) {
+      const succs = d.succsOf(cur).filter((sc) => sc.to !== cur);
+      if (succs.length === 0) break;
+      const fresh = succs.find((sc) => !visited.has(sc.to));
+      if (fresh) {
+        visited.add(fresh.to);
+        tour.push({ state: fresh.to, action: fresh.acts[0] ?? null });
+        cur = fresh.to;
+      } else {
+        const backToInit = tour.length >= 2 ? succs.find((sc) => sc.to === init) : null;
+        if (backToInit) tour.push({ state: init, action: backToInit.acts[0] ?? null });
+        break;
+      }
+    }
+    return tour;
+  }
 
   function stopPlay() { if (playTimer) { clearInterval(playTimer); playTimer = 0; } }
   function startPlay() {
     stopPlay();
-    playTimer = setInterval(() => {
-      const st = bus.get();
-      if (!st.playing || !st.model || !st.model.trace) { stopPlay(); return; }
-      bus.setActiveStep(st.activeStep + 1, "timeline");
-    }, PLAY_MS);
+    const ms = speedInfo(bus.get().playSpeed).ms;
+    if (ctx.model && ctx.model.trace && ctx.model.trace.steps.length > 1) {
+      if (bus.get().activeStep >= ctx.model.trace.steps.length - 1) bus.setActiveStep(0, "timeline");
+      playTimer = setInterval(() => {
+        const st = bus.get();
+        if (!st.playing || !st.model || !st.model.trace) { stopPlay(); return; }
+        bus.setActiveStep(st.activeStep + 1, "timeline");
+      }, ms);
+      return;
+    }
+    if (ctx.explorable && ctx.d && ctx.d.n > 1) {
+      const tour = buildAutoTour(ctx.d);
+      if (tour.length < 2) { bus.setPlaying(false, "timeline"); return; }
+      const ex = ctx.explore;
+      const atEnd = !ex || !ex.tour || ex.cursor >= ex.tour.length - 1;
+      if (atEnd) {
+        ctx.explore = { path: [tour[0]], cursor: 0, tour };
+        syncWalk("timeline", true);
+      }
+      playTimer = setInterval(() => {
+        const st = bus.get();
+        if (!st.playing || !ctx.explore || !ctx.explore.tour) { stopPlay(); return; }
+        const curEx = ctx.explore;
+        if (curEx.cursor < curEx.path.length - 1) {
+          curEx.cursor++;
+          syncWalk("timeline", false);
+        } else if (curEx.path.length < curEx.tour.length) {
+          curEx.path.push(curEx.tour[curEx.path.length]);
+          curEx.cursor = curEx.path.length - 1;
+          syncWalk("timeline", true);
+        }
+        if (curEx.cursor >= curEx.tour.length - 1) {
+          stopPlay();
+          bus.setPlaying(false, "timeline");
+        }
+      }, ms);
+      return;
+    }
+    bus.setPlaying(false, "timeline");
   }
 
   function onBus(state, changed, source) {
@@ -854,8 +1010,13 @@ export function createVisualizer({ bus, graphEl, timelineEl, traceEl } = {}) {
         timeline.setHighlight(state.highlightedAction);
         trace.setHighlight(state.highlightedAction);
       }
+      if (changed.includes("playSpeed")) {
+        timeline.setPace(state.playSpeed);
+        if (state.playing) startPlay();
+      }
       if (changed.includes("playing")) { timeline.setPlaying(state.playing); if (state.playing) startPlay(); else stopPlay(); }
       if (changed.includes("exploring") && !state.exploring && ctx.explore && !internal) endWalk();
+      if (stepped || changed.includes("selectedStateId") || changed.includes("highlightedAction")) emitLiveStep(source);
       if (stepped) perf.lastStepMs = performance.now() - t0;
     } catch (err) { fail(err); }
   }
