@@ -70,28 +70,67 @@
       </button>
     </div>
 
-    <div class="topbar-run">
-      <div class="options" role="group" aria-label="Check options">
-        <label class="option" title="Report states where no next move is possible (deadlock)"><input type="checkbox" id="opt-deadlock" checked /><span>Check deadlock</span></label>
-        <label class="option" title="Try a symbolic proof instead of listing every state"><input type="checkbox" id="opt-symbolic" /><span>Symbolic</span></label>
-        <label class="option" title="Merge interchangeable values to shrink the state graph"><input type="checkbox" id="opt-symmetry" /><span>Symmetry</span></label>
-      </div>
-      <div class="actions">
-        <button id="share-button" type="button" class="btn">Copy link</button>
-        <button id="check-play-button" type="button" class="btn" title="Check and step through live">
-          <svg class="btn-play-glyph" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true" focusable="false"><path d="M4.5 3.2 12.5 8 4.5 12.8z"/></svg>
-          <span>Check &amp; play</span>
+    <div class="topbar-end">
+      <div class="run-cluster" role="group" aria-label="Run">
+        <button id="options-button" type="button" class="icon-btn icon-btn-bordered" popovertarget="check-options" aria-label="Checker options" title="Checker options">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M2.5 4.5h3M9.5 4.5h4M2.5 11.5h7M13.5 11.5h0"/>
+            <circle cx="7.5" cy="4.5" r="2"/>
+            <circle cx="11.5" cy="11.5" r="2"/>
+          </svg>
+          <span id="options-dot" class="icon-dot" hidden></span>
         </button>
-        <button id="check-button" type="button" class="btn btn-primary">Check</button>
-      </div>
-    </div>
 
-    <nav class="nav" aria-label="Project">
-      <button id="install-button" type="button" class="nav-link" popovertarget="install">Install</button>
-      <a class="nav-link" href="https://github.com/voiys/tiger-tla/blob/main/bench/PROGRESSION.md">Benchmarks</a>
-      <a class="nav-link" href="https://github.com/voiys/tiger-tla">GitHub</a>
-      <button id="shortcuts-button" type="button" class="nav-link" popovertarget="shortcuts">Shortcuts</button>
-    </nav>
+        <div class="run-split">
+          <button id="check-play-button" type="button" class="btn btn-run-play" title="Check and play step-by-step">
+            <svg class="btn-play-glyph" viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true" focusable="false"><path d="M4.5 3.2 12.5 8 4.5 12.8z"/></svg>
+            <span>Play</span>
+          </button>
+          <button id="check-button" type="button" class="btn btn-primary">Check</button>
+        </div>
+      </div>
+
+      <span class="topbar-sep" aria-hidden="true"></span>
+
+      <nav class="topbar-tools" aria-label="Tools and links">
+        <button id="share-button" type="button" class="icon-btn" aria-label="Copy share link" title="Copy share link">
+          <svg class="icon-share-link" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M6.8 9.2a3.2 3.2 0 0 0 4.5 0l2-2a3.2 3.2 0 0 0-4.5-4.5l-1.1 1.1"/>
+            <path d="M9.2 6.8a3.2 3.2 0 0 0-4.5 0l-2 2a3.2 3.2 0 0 0 4.5 4.5l1.1-1.1"/>
+          </svg>
+          <svg class="icon-share-done" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M3.5 8.5 6.5 11.5 12.5 4.5"/>
+          </svg>
+        </button>
+
+        <button id="install-button" type="button" class="icon-btn" popovertarget="install" aria-label="Install CLI" title="Install CLI">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M3 4.5 6.5 8 3 11.5"/>
+            <path d="M8 11.5h5"/>
+          </svg>
+        </button>
+
+        <a class="icon-btn" href="https://github.com/voiys/tiger-tla/blob/main/bench/PROGRESSION.md" aria-label="Benchmarks" title="Benchmarks">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M3.5 13V9M8 13V3.5M12.5 13V6.5"/>
+          </svg>
+        </a>
+
+        <a class="icon-btn" href="https://github.com/voiys/tiger-tla" aria-label="GitHub" title="GitHub">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true" focusable="false">
+            <path d="M8 1.2a6.8 6.8 0 0 0-2.15 13.25c.34.06.46-.15.46-.33v-1.26c-1.88.41-2.28-.8-2.28-.8-.31-.78-.75-.99-.75-.99-.62-.42.05-.41.05-.41.68.05 1.04.7 1.04.7.61 1.04 1.59.74 1.98.57.06-.44.24-.74.43-.91-1.5-.17-3.08-.75-3.08-3.34 0-.74.26-1.34.7-1.82-.07-.17-.3-.86.07-1.79 0 0 .57-.18 1.87.7a6.5 6.5 0 0 1 3.4 0c1.3-.88 1.87-.7 1.87-.7.37.93.14 1.62.07 1.79.44.48.7 1.08.7 1.82 0 2.6-1.58 3.17-3.09 3.33.24.21.46.63.46 1.27v1.88c0 .18.12.4.47.33A6.8 6.8 0 0 0 8 1.2Z"/>
+          </svg>
+        </a>
+
+        <button id="shortcuts-button" type="button" class="icon-btn" popovertarget="shortcuts" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" aria-keyshortcuts="?">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="8" cy="8" r="6.25"/>
+            <path d="M6.2 6.2a1.85 1.85 0 0 1 3.55.65c0 1.2-1.75 1.45-1.75 2.55"/>
+            <circle cx="8" cy="11.8" r="0.65" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+      </nav>
+    </div>
   </header>
 
   <main id="workspace" class="workspace">
@@ -181,6 +220,36 @@
     </p>
   </dialog>
 
+  <div id="check-options" class="popover options-popover" popover role="dialog" aria-labelledby="options-title">
+    <div class="popover-head">
+      <h2 id="options-title">Checker options</h2>
+      <button type="button" class="btn btn-small btn-quiet" popovertarget="check-options" popovertargetaction="hide">Done</button>
+    </div>
+    <div class="options-list" role="group" aria-label="Check options">
+      <label class="switch-row" for="opt-deadlock">
+        <span class="switch-copy">
+          <span class="switch-label">Check deadlock</span>
+          <span class="switch-desc">Flag states where no next move is allowed.</span>
+        </span>
+        <input type="checkbox" id="opt-deadlock" class="switch-input" checked />
+      </label>
+      <label class="switch-row" for="opt-symbolic">
+        <span class="switch-copy">
+          <span class="switch-label">Symbolic proof</span>
+          <span class="switch-desc">Prove rules across huge or unbounded inputs.</span>
+        </span>
+        <input type="checkbox" id="opt-symbolic" class="switch-input" />
+      </label>
+      <label class="switch-row" for="opt-symmetry">
+        <span class="switch-copy">
+          <span class="switch-label">Symmetry reduction</span>
+          <span class="switch-desc">Merge interchangeable values to shrink the graph.</span>
+        </span>
+        <input type="checkbox" id="opt-symmetry" class="switch-input" />
+      </label>
+    </div>
+  </div>
+
   <div id="shortcuts" class="popover shortcuts" popover role="dialog" aria-labelledby="shortcuts-title">
     <div class="popover-head">
       <h2 id="shortcuts-title">Keyboard shortcuts</h2>
@@ -194,6 +263,7 @@
       <div><dt>Previous or next step</dt><dd><kbd class="kbd">←</kbd><kbd class="kbd">→</kbd></dd></div>
       <div><dt>First or last step</dt><dd><kbd class="kbd">Home</kbd><kbd class="kbd">End</kbd></dd></div>
       <div><dt>Play or pause steps</dt><dd><kbd class="kbd">Space</kbd></dd></div>
+      <div><dt>Keyboard shortcuts</dt><dd><kbd class="kbd">?</kbd></dd></div>
       <div><dt>Close a dialog or clear the selection</dt><dd><kbd class="kbd">Esc</kbd></dd></div>
     </dl>
     <h3>In the graph</h3>

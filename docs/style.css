@@ -356,34 +356,53 @@ dd {
 
 .brand-mark {
   flex-shrink: 0;
-  border-radius: var(--radius-s);
+  border-radius: 5px;
+  outline: 1px solid rgb(0 0 0 / 0.1);
+  outline-offset: -1px;
 }
 
-.example-nav {
+@media (prefers-color-scheme: dark) {
+  .brand-mark {
+    outline-color: rgb(255 255 255 / 0.14);
+  }
+}
+
+:root[data-theme="dark"] .brand-mark {
+  outline-color: rgb(255 255 255 / 0.14);
+}
+
+.example-nav,
+.run-split {
   display: inline-flex;
   align-items: stretch;
 }
 
-.example-nav > .btn {
+.example-nav > .btn,
+.run-split > .btn {
   border-radius: 0;
 }
 
-.example-nav > .btn + .btn {
+.example-nav > .btn + .btn,
+.run-split > .btn + .btn {
   margin-inline-start: -1px;
 }
 
-.example-nav > .btn:first-child {
+.example-nav > .btn:first-child,
+.run-split > .btn:first-child {
   border-start-start-radius: var(--radius-m);
   border-end-start-radius: var(--radius-m);
 }
 
-.example-nav > .btn:last-child {
+.example-nav > .btn:last-child,
+.run-split > .btn:last-child {
   border-start-end-radius: var(--radius-m);
   border-end-end-radius: var(--radius-m);
 }
 
 .example-nav > .btn:hover,
-.example-nav > .btn:focus-visible {
+.example-nav > .btn:focus-visible,
+.run-split > .btn:hover,
+.run-split > .btn:focus-visible {
   position: relative;
   z-index: 1;
 }
@@ -409,6 +428,11 @@ dd {
   flex-shrink: 0;
 }
 
+.btn-run-play {
+  gap: 6px;
+  padding: 0 11px;
+}
+
 @media (max-width: 479.98px) {
   .btn-step .kbd {
     display: none;
@@ -422,100 +446,141 @@ dd {
   }
 }
 
-.topbar-run {
+.topbar-end {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: var(--space-2) var(--space-5);
+  gap: var(--space-2) var(--space-3);
   min-width: 0;
   margin-inline-start: auto;
 }
 
-.options {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0 var(--space-4);
-  min-width: 0;
-}
-
-.option {
+.run-cluster {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.option input {
-  flex-shrink: 0;
-  width: 16px;
-  height: 16px;
-  margin: 0;
-  accent-color: var(--text);
-  cursor: pointer;
-}
-
-.actions {
-  display: flex;
   align-items: center;
   gap: var(--space-2);
 }
 
-.nav {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0 var(--space-4);
-  min-width: 0;
+.topbar-sep {
+  display: block;
+  width: 1px;
+  height: 18px;
+  background: var(--line);
+  flex-shrink: 0;
 }
 
-.nav-link {
+.topbar-tools {
   display: inline-flex;
   align-items: center;
-  min-height: 32px;
-  /* Room for the focus ring; the negative margin keeps the text on the bar's edge. */
-  padding: 0 var(--space-1);
-  margin-inline: calc(-1 * var(--space-1));
-  border: 0;
-  border-radius: var(--radius-s);
-  background: none;
+  gap: 2px;
+}
+
+.icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-m);
+  background: transparent;
   color: var(--muted);
-  font: inherit;
   text-decoration: none;
-  white-space: nowrap;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition-property: color;
+  transition-property: background-color, border-color, color, transform;
   transition-duration: var(--dur-fast);
   transition-timing-function: var(--ease-out);
 }
 
-.nav-link:active {
-  color: var(--text);
+/* Invisible hit-area expansion (40x40 on pointer, 44x44 on coarse touch). */
+.icon-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+.icon-btn svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.icon-btn-bordered {
+  border-color: var(--line);
+  background: var(--bg);
 }
 
 @media (hover: hover) {
-  .nav-link:hover {
+  .icon-btn:hover {
+    background: var(--surface-2);
     color: var(--text);
-    text-decoration: underline;
-    text-underline-offset: 3px;
+  }
+
+  .icon-btn-bordered:hover {
+    border-color: var(--line-strong);
+    background: var(--surface-2);
+    color: var(--text);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .btn:active:not(:disabled),
+  .icon-btn:active:not(:disabled) {
+    transform: scale(0.97);
   }
 }
 
 @media (pointer: coarse) {
-  .nav-link {
-    min-height: 44px;
+  .icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  .icon-btn::after {
+    inset: -2px;
   }
 }
 
-@media (max-width: 899.98px) {
-  .topbar-run {
+.icon-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--bg);
+  pointer-events: none;
+}
+
+#share-button .icon-share-done {
+  display: none;
+}
+
+#share-button[data-copied="true"] {
+  color: var(--ok);
+}
+
+#share-button[data-copied="true"] .icon-share-link {
+  display: none;
+}
+
+#share-button[data-copied="true"] .icon-share-done {
+  display: block;
+}
+
+@media (max-width: 699.98px) {
+  .topbar-end {
     flex-basis: 100%;
     justify-content: space-between;
     margin-inline-start: 0;
+  }
+
+  .topbar-sep {
+    display: none;
   }
 }
 
@@ -1064,6 +1129,98 @@ dd {
   color: var(--muted);
   font-size: 0.8125rem;
   font-weight: 500;
+}
+
+/* Checker options popover with tactile custom switches */
+.options-popover {
+  width: min(21rem, calc(100vw - 2 * var(--space-4)));
+}
+
+.options-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-2);
+  margin-inline: calc(-1 * var(--space-2));
+  border-radius: var(--radius-m);
+  cursor: pointer;
+  transition-property: background-color;
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-out);
+}
+
+@media (hover: hover) {
+  .switch-row:hover {
+    background: var(--surface);
+  }
+}
+
+.switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.switch-label {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.switch-desc {
+  font-size: 0.75rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.switch-input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex-shrink: 0;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface-2);
+  cursor: pointer;
+  transition-property: background-color, border-color;
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-out);
+}
+
+.switch-input::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--muted);
+  transition-property: transform, background-color;
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-out);
+}
+
+.switch-input:checked {
+  border-color: var(--text);
+  background: var(--text);
+}
+
+.switch-input:checked::before {
+  background: var(--bg);
+  transform: translateX(14px);
 }
 
 .shortcuts-list > div {

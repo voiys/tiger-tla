@@ -36,6 +36,9 @@ const el = {
   checkPlayButton: $("check-play-button"),
   checkButton: $("check-button"),
   shareButton: $("share-button"),
+  optionsButton: $("options-button"),
+  optionsDot: $("options-dot"),
+  shortcutsPopover: $("shortcuts"),
   optDeadlock: $("opt-deadlock"),
   optSymbolic: $("opt-symbolic"),
   optSymmetry: $("opt-symmetry"),
@@ -316,6 +319,17 @@ function fillEditors({ tla, cfg, deadlock, symbolic, symmetry }) {
   el.optDeadlock.checked = !!deadlock;
   el.optSymbolic.checked = !!symbolic;
   el.optSymmetry.checked = !!symmetry;
+  syncOptionsIndicator();
+}
+
+function syncOptionsIndicator() {
+  const active = [];
+  if (el.optSymbolic.checked) active.push("Symbolic");
+  if (el.optSymmetry.checked) active.push("Symmetry");
+  el.optionsDot.hidden = active.length === 0;
+  const label = active.length > 0 ? `Checker options (${active.join(", ")} on)` : "Checker options";
+  el.optionsButton.setAttribute("aria-label", label);
+  el.optionsButton.title = label;
 }
 
 // The page path without the one-shot loading parameters, so that a reload shows what the address
@@ -849,10 +863,11 @@ function checkAndPlay() {
 }
 
 function syncCheckPlayButton(playing) {
-  const label = playing ? "Pause" : "Check & play";
+  const label = playing ? "Pause" : "Play";
   const path = playing ? "M4 3h2.8v10H4zm5.2 0H12v10H9.2z" : "M4.5 3.2 12.5 8 4.5 12.8z";
-  el.checkPlayButton.innerHTML = `<svg class="btn-play-glyph" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true" focusable="false"><path d="${path}"/></svg><span>${label}</span>`;
+  el.checkPlayButton.innerHTML = `<svg class="btn-play-glyph" viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true" focusable="false"><path d="${path}"/></svg><span>${label}</span>`;
   el.checkPlayButton.setAttribute("aria-pressed", String(!!playing));
+  el.checkPlayButton.title = playing ? "Pause playback (Space)" : "Check and play step-by-step";
 }
 
 function showModel(model, notes = []) {
@@ -942,16 +957,29 @@ function flashLabel(button, text) {
   }, 1600));
 }
 
+let shareFlashTimer = 0;
+function flashShareCopied(message) {
+  el.shareButton.dataset.copied = "true";
+  el.shareButton.setAttribute("aria-label", message);
+  el.shareButton.title = message;
+  announce(message);
+  window.clearTimeout(shareFlashTimer);
+  shareFlashTimer = window.setTimeout(() => {
+    delete el.shareButton.dataset.copied;
+    el.shareButton.setAttribute("aria-label", "Copy share link");
+    el.shareButton.title = "Copy share link";
+  }, 1600);
+}
+
 async function copyShareLink() {
   const encoded = encodeShareState();
   const url = `${window.location.origin}${window.location.pathname}#spec=${encoded}`;
   window.history.replaceState(null, "", `${pagePath()}#spec=${encoded}`);
   try {
     await navigator.clipboard.writeText(url);
-    flashLabel(el.shareButton, "Copied");
+    flashShareCopied("Share link copied");
   } catch (err) {
-    // The link is already in the address bar, so say that instead of failing silently.
-    flashLabel(el.shareButton, "Link is in the address bar");
+    flashShareCopied("Share link is in the address bar");
   }
 }
 
@@ -1246,6 +1274,11 @@ function onGlobalKeydown(ev) {
 
   if (ev.key === "[") { ev.preventDefault(); stepExample(-1); return; }
   if (ev.key === "]") { ev.preventDefault(); stepExample(1); return; }
+  if (ev.key === "?") {
+    ev.preventDefault();
+    if (typeof el.shortcutsPopover.togglePopover === "function") el.shortcutsPopover.togglePopover();
+    return;
+  }
 
   const state = bus.get();
   const steps = state.model && state.model.trace ? state.model.trace.steps.length : 0;
@@ -1303,8 +1336,12 @@ function wire() {
   el.shareButton.addEventListener("click", () => { copyShareLink().catch(reportFailure); });
   el.installCopy.addEventListener("click", () => { copyInstallCommand().catch(reportFailure); });
   for (const input of [el.optDeadlock, el.optSymbolic, el.optSymmetry]) {
-    input.addEventListener("change", () => check());
+    input.addEventListener("change", () => {
+      syncOptionsIndicator();
+      check();
+    });
   }
+  syncOptionsIndicator();
 
   setupSplitter({ handle: el.splitMain, container: el.workspace, axis: "x", name: "main", minA: 280, minB: 360 });
   setupSplitter({ handle: el.splitEditors, container: el.editors, axis: "y", name: "editors", minA: 96, minB: 88 });
