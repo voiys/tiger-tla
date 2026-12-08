@@ -198,6 +198,10 @@ async function fetchBenchmarks() {
   throw new Error("Could not load PROGRESSION.md");
 }
 
+export function prefetchBenchmarks() {
+  fetchBenchmarks().catch(() => {});
+}
+
 export async function mountBenchmarks(bodyEl) {
   bodyEl.replaceChildren(h("p", { class: "bench-loading" }, "Loading latest benchmark results…"));
   try {

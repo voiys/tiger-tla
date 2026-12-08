@@ -245,6 +245,8 @@ let PRESET_GROUPS = [];
 let DEFAULT_PRESET_ID = null;
 let findPreset = () => null;
 let viz = null;
+let learnMod = null;
+let benchmarksMod = null;
 
 let activePreset = null;   // the preset last loaded into the editors, or null
 let sourceLabel = "";      // shown beside "Spec" when no preset is active
@@ -1363,16 +1365,27 @@ function syncTraceFocusability() {
 
 function openLearn(initialTab = "lessons") {
   if (!el.learnDialog.open) el.learnDialog.showModal();
+  const mount = (m) => m.mountLearn(el.learnBody, {
+    initialTab,
+    onPickExample: (id, play) => {
+      el.learnDialog.close();
+      loadPreset(id, { run: false });
+      check({ reveal: true, autoplay: !!play });
+    },
+  });
+  if (learnMod) { mount(learnMod); return; }
   import("./learn.js")
-    .then((m) => m.mountLearn(el.learnBody, {
-      initialTab,
-      onPickExample: (id, play) => {
-        el.learnDialog.close();
-        loadPreset(id, { run: false });
-        check({ reveal: true, autoplay: !!play });
-      },
-    }))
+    .then((m) => { learnMod = m; mount(m); })
     .catch(() => { el.learnBody.textContent = "Could not load the learning guide."; });
+}
+
+function openBenchmarks() {
+  if (el.benchmarksDialog.open) return;
+  el.benchmarksDialog.showModal();
+  if (benchmarksMod) { benchmarksMod.mountBenchmarks(el.benchmarksBody); return; }
+  import("./benchmarks.js")
+    .then((m) => { benchmarksMod = m; m.mountBenchmarks(el.benchmarksBody); })
+    .catch(() => { el.benchmarksBody.textContent = "Could not load benchmarks."; });
 }
 
 function wire() {
@@ -1387,13 +1400,7 @@ function wire() {
     if (!document.activeElement || document.activeElement === document.body) el.learnButton.focus();
   });
 
-  el.benchmarksButton.addEventListener("click", () => {
-    if (el.benchmarksDialog.open) return;
-    el.benchmarksDialog.showModal();
-    import("./benchmarks.js")
-      .then((m) => m.mountBenchmarks(el.benchmarksBody))
-      .catch(() => { el.benchmarksBody.textContent = "Could not load benchmarks."; });
-  });
+  el.benchmarksButton.addEventListener("click", () => openBenchmarks());
   el.benchmarksClose.addEventListener("click", () => el.benchmarksDialog.close());
   el.benchmarksDialog.addEventListener("click", (ev) => {
     if (ev.target === el.benchmarksDialog) el.benchmarksDialog.close();
@@ -1604,8 +1611,16 @@ function mountCodeMirrorWorkspace() {
 async function boot() {
   wire();
   try {
-    const [visualizer, presets] = await Promise.all([import("./visualizer.js"), import("./presets.js")]);
+    const [visualizer, presets, learn, benchmarks] = await Promise.all([
+      import("./visualizer.js"),
+      import("./presets.js"),
+      import("./learn.js").catch(() => null),
+      import("./benchmarks.js").catch(() => null),
+    ]);
     viz = visualizer;
+    learnMod = learn;
+    benchmarksMod = benchmarks;
+    if (benchmarksMod && typeof benchmarksMod.prefetchBenchmarks === "function") benchmarksMod.prefetchBenchmarks();
     PRESETS = presets.PRESETS;
     PRESET_GROUPS = presets.PRESET_GROUPS;
     DEFAULT_PRESET_ID = presets.DEFAULT_PRESET_ID ?? null;
