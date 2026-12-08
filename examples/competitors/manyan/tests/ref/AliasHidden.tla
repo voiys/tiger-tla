@@ -1,0 +1,3 @@
+---- MODULE AliasHidden ----
+EXTENDS Alias
+====

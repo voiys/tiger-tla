@@ -1,7 +1,7 @@
 ---- MODULE InternSym ----
-\* SYMMETRY over model values inside a set of sets too wide for a bitset. A sparse set,
-\* whose slots SYMMETRY cannot permute, would pack it, so the variable is held as
-\* interned handles and canonicalized by permuting them
+\* SYMMETRY over model values inside a set of sets too wide for a bitset. It packs as a
+\* sparse set, whose members SYMMETRY permutes and sorts again in their slots, so it stays
+\* on the GPU instead of being held as interned handles
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANT P
