@@ -12,7 +12,7 @@ const Position = lsp_text.Position;
 const Range = lsp_text.Range;
 const DocView = lsp_feat.DocView;
 
-pub const server_version = "0.8.0";
+pub const server_version = "0.9.0";
 const max_rpc_bytes: usize = 16 * 1024 * 1024;
 
 pub const Document = struct {
