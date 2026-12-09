@@ -87,17 +87,18 @@ export const INSTALLERS: ReadonlyArray<{ readonly label: string; readonly comman
 
 export const BENCHMARK = {
   host: "8-vCPU AMD EPYC Linux VM, 16 GB RAM, median of 3 runs, 8 workers (CPU)",
-  geomeanVsTlc: "24.3×",
-  quickSuite: "70.3 ms (17.1 MB peak RAM) for the 5-model quick suite (#1 overall), vs Java TLC 10,206 ms (1.17 GB)",
-  suite2: "4.23 s (227 MB peak RAM) for the 12-model tlaplus/Examples suite (#1 instant-start)",
+  geomeanVsTlc: "27.5×",
+  quickSuite: "51.2 ms (17.2 MB peak RAM) for the 5-model quick suite + 3 bug gates (#1 overall), vs Java TLC 8,461.8 ms (1.26 GB)",
+  suite2: "3.46 s (227 MB peak RAM) for the 12-model tlaplus/Examples suite (#1 instant-start)",
   suite2Rows: [
-    { tool: "tiger-tla v0.10.0", time: "4.23 s", ram: "227 MB" },
-    { tool: "tlx", time: "7.36 s", ram: "671 MB" },
-    { tool: "tla-next v0.5.0", time: "19.74 s", ram: "988 MB" },
-    { tool: "manyan v0.22.0", time: "30.09 s", ram: "632 MB" },
-    { tool: "everystate", time: "30.88 s", ram: "1,350 MB" },
-    { tool: "fasttlc v0.6.1", time: "35.35 s", ram: "1,881 MB" },
-    { tool: "Java TLC v1.8.0", time: "77.8 s (11/12, 1 timeout)", ram: "1.86 GB" },
+    { tool: "tiger-tla v0.10.0", time: "3.46 s", ram: "227 MB" },
+    { tool: "tlx", time: "6.00 s", ram: "650 MB" },
+    { tool: "manyan v0.22.0", time: "20.66 s", ram: "636 MB" },
+    { tool: "everystate", time: "23.61 s", ram: "1,345 MB" },
+    { tool: "fasttlc v0.6.1", time: "26.99 s", ram: "1,882 MB" },
+    { tool: "taehoon-tlc-rs", time: "32.88 s", ram: "1,283 MB" },
+    { tool: "warpspec (cold)", time: "57.94 s", ram: "1,379 MB" },
+    { tool: "Java TLC v1.8.0", time: "72.3 s (11/12, 1 timeout)", ram: "2.47 GB" },
   ],
 } as const;
 

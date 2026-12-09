@@ -2,8 +2,8 @@
  * Benchmark band data. The `tiger-tla` row is read live from `/stats.json`
  * (DS §1.6, ticket review item 5); a failed fetch shows an error, never stale
  * numbers. Rival rows are the verified Suite 2 medians from
- * `bench/PROGRESSION.md` (run 16, `waves25-28`, `tlaplus/Examples`, 12 models,
- * 8 workers, same 8-vCPU AMD EPYC VM, all 12/12 exact). CPU-only benchmark.
+ * `bench/PROGRESSION.md` (run 17, `w29-full-gates-aot`, `tlaplus/Examples`, 12 models,
+ * 8 workers, same 8-vCPU AMD EPYC VM, all 12/12 exact + 3/3 bug gates). CPU-only benchmark.
  *
  * Ranks are computed from the numbers, never hardcoded: a badge only says
  * "#1" when the row actually is first.
@@ -30,15 +30,15 @@ export interface BenchRow {
 }
 
 export const RIVAL_ROWS: ReadonlyArray<BenchRow> = [
-  { name: "tlx-head", seconds: 7.3635, megabytes: 670.5, warmCache: false, isTiger: false },
-  { name: "tla-next", seconds: 19.7384, megabytes: 988.1, warmCache: false, isTiger: false },
-  { name: "manyan", seconds: 30.0881, megabytes: 632.0, warmCache: false, isTiger: false },
-  { name: "everystate", seconds: 30.8838, megabytes: 1350.4, warmCache: false, isTiger: false },
-  { name: "fasttlc", seconds: 35.3455, megabytes: 1881.4, warmCache: false, isTiger: false },
+  { name: "tlx-head", seconds: 5.9953, megabytes: 650.3, warmCache: false, isTiger: false },
+  { name: "manyan", seconds: 20.6618, megabytes: 635.8, warmCache: false, isTiger: false },
+  { name: "everystate", seconds: 23.6149, megabytes: 1345.2, warmCache: false, isTiger: false },
+  { name: "fasttlc", seconds: 26.9921, megabytes: 1881.8, warmCache: false, isTiger: false },
+  { name: "taehoon-tlc-rs", seconds: 32.875, megabytes: 1282.9, warmCache: false, isTiger: false },
 ];
 
 export const BENCH_SOURCE =
-  "Bucket 1B (Immediate CPU) · tlaplus/Examples · 12 models · 8 workers · median of 3 · 8-vCPU AMD EPYC VM · 12/12 Java TLC parity required (AOT-cached, GPU, and disqualified checkers tracked separately)";
+  "Bucket 1B (Immediate CPU) · tlaplus/Examples · 12 models · 8 workers · median of 3 · 8-vCPU AMD EPYC VM · 12/12 Java TLC parity + 3/3 bug gates required (AOT-cached, GPU, and disqualified checkers tracked separately)";
 
 const SECONDS = /^([\d.,]+)\s*(ms|s)$/;
 const MEGABYTES = /^([\d.,]+)\s*(MB|GB)$/;

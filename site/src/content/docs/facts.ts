@@ -22,21 +22,21 @@ export const FACTS = {
     action: `voiys/tiger-tla@v${SITE_VERSION}`,
   },
   /**
-   * bench/PROGRESSION.md, run 16 `waves25-28` (2026-12-09T11:30:46Z), raw
-   * artifact bench/runs/2026-12-09_113046_waves25-28.json. CPU-only numbers,
+   * bench/PROGRESSION.md, run 17 `w29-full-gates-aot` (2026-12-09T20:20:04Z), raw
+   * artifact bench/runs/2026-12-09_202004_w29-full-gates-aot.json. CPU-only numbers,
    * same as README.md and docs/stats.json.
    */
   bench: {
     host: "8-vCPU AMD EPYC Linux VM, 16 GB RAM",
     method: "median of 3 runs, 8 workers, identical configs",
-    quickSuite: "70.3 ms",
-    quickSuiteRam: "17.1 MB",
-    suite2: "4.23 s",
-    suite2Ms: "4,231.6 ms",
+    quickSuite: "51.2 ms",
+    quickSuiteRam: "17.2 MB",
+    suite2: "3.46 s",
+    suite2Ms: "3,463.7 ms",
     suite2Ram: "227 MB",
-    geomeanVsTlc: "24.3×",
-    warpspecWarm: "4.12 s",
-    warpspecWarmRam: "374 MB",
-    warpspecCold: "35.9 s",
+    geomeanVsTlc: "27.5×",
+    warpspecWarm: "2.83 s",
+    warpspecWarmRam: "328 MB",
+    warpspecCold: "57.9 s",
   },
 } as const;

@@ -7,6 +7,7 @@ GPU benchmarks are tracked separately in [`bench/GPU_PROGRESSION.md`](GPU_PROGRE
 - Every entry records median-of-3 interleaved wall-clock timings and peak RSS (`/usr/bin/time -f %M`).
 - **Buckets are strictly separated:** Immediate CPU (Bucket 1A/1B), Warm / AOT-Compiled CPU (Bucket 2A), GPU (Bucket 3, separate log), Symbolic/Reductions (Bucket 4), and Non-TLA+ Frontends (Bucket 5).
 - **Qualification Gate:** Non-oracle checkers must achieve 100% distinct-state/verdict parity with `Java TLC v1.8.0` on every model in the suite (and pass the `Store` bug gate in Bucket 1A) to enter the ranked leaderboard. Checkers that fail any model or bug gate are excluded from rankings and denoted in the **Did Not Qualify** table. `Java TLC v1.8.0` is pinned separately as the **Reference Oracle**.
+- **Expanded Bug Gates (all buckets):** runs that record them also require `DeadlockGate` (`rc=11`, catches a silent `-deadlock` default) and `LivenessGate` (`rc=13`, catches silently skipped `PROPERTIES`) alongside `Store` (`rc=12`), in Buckets 1A, 1B and 2A. Runs 1–16 predate these gates and keep their original Store-only Bucket 1A gate.
 
 ## Progression History (Bucket 1: Immediate CPU)
 
@@ -28,83 +29,88 @@ GPU benchmarks are tracked separately in [`bench/GPU_PROGRESSION.md`](GPU_PROGRE
 | 14 (2026-12-08) | `024e2fd` | `wave22-jit-parallel-record` | 71.7 ms | 104.9 ms | **6308.9 ms** (12/12) | 5.69× | #1/7 | 393.3 MB | 19067.7 ms | Wave 22: packed ENABLED JIT, multi-word & rec-bitset fusion, depth-3 EXCEPT, scratch-arena JIT & pair_in_set, parallel packed record commit, +6 panic fixes |
 | 15 (2026-12-08) | `ff318bb` | `v0.9.0-wave23` | 85.7 ms | 68.2 ms | **4485.2 ms** (12/12) | 8.01× | #1/8 | 227.0 MB | 17347.8 ms | Wave 23: W23-4B initial-state tableau pruning & P=>[]Q decomposition, promote/LeafPred/seen_fp_cache/inv_memo/bsearch optimizations, ARM64 native JIT |
 | 16 (2026-12-09) | `0b93ae9` | `waves25-28` | 70.3 ms | 99.4 ms | **4231.6 ms** (12/12) | 8.49× | #1/7 | 227.1 MB | 19738.4 ms | Waves 25-28 synthesis: FuzzTLA/TLC1.8, agent MCP/skill/fix, mutate/vacuity/suite, BTOR2/portfolio, GPU/Metal, Apalache/ITF/Quint, DAP/viz |
+| 17 (2026-12-09) | `1b071db`* | `w29-full-gates-aot` | 51.2 ms | 73.8 ms | **3463.7 ms** (12/12) | 10.37× | #1/8 | 227.1 MB | 14742.5 ms | Wave 29: 3-gate qualification (Store/DeadlockGate/LivenessGate), Bucket 2A --aot (Cold/Warm), FuzzTLA F1-F6 fixes, Astra soundness fixes, --auto-symmetry ColumnSym & --cache Stage 2 parallel re-eval |
 
 ## Per-Model `tiger-tla` Suite 2 Progression (8w, ms)
 
-| Model | `v0.4.0-baseline` | `wave12-imm-exec` | `wave13-crush-tlanext` | `wave14-imm-ram-disk` | `wave14-final` | `wave15-packed-live-u32-bitset` | `wave16-general-engine` | `wave17-sym-hoist-live-packed` | `wave18-packed-sym-flat-typeok-liveness` | `wave19-threaded-vm-simd-sym-domain-prefetch` | `wave20-superstack-jit-zeromat-bfs` | `wave21-lazy-jit-liveness-tos-cache` | `v0.8.0-rivals-2026-12-08` | `wave22-jit-parallel-record` | `v0.9.0-wave23` | `waves25-28` | Baseline → Latest |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `MCLamportMutex` | 435.1 | 326.2 | 245.5 | 238.4 | 255.0 | 313.0 | 402.4 | 281.6 | 408.6 | 600.9 | 400.4 | 196.2 | 229.0 | 357.0 | 295.6 | 318.8 | **1.37×** |
-| `Barriers` | 189.4 | 121.5 | 93.9 | 87.0 | 92.5 | 89.5 | 139.4 | 87.5 | 107.5 | 135.2 | 102.6 | 52.0 | 54.9 | 85.5 | 64.8 | 102.8 | **1.84×** |
-| `MCVoting` | 156.3 | 102.6 | 85.0 | 167.1 | 77.6 | 70.0 | 84.9 | 60.0 | 68.1 | 103.9 | 88.5 | 43.4 | 48.5 | 73.6 | 63.2 | 67.4 | **2.32×** |
-| `MCBinarySearch` | 121.5 | 87.6 | 57.0 | 68.9 | 70.1 | 61.5 | 74.5 | 54.3 | 80.1 | 128.4 | 124.2 | 49.2 | 56.5 | 92.4 | 55.3 | 95.6 | **1.27×** |
-| `MCDisruptor_MPMC` | 209.5 | 139.1 | 103.6 | 72.9 | 94.7 | 90.6 | 115.8 | 66.0 | 134.6 | 196.7 | 177.1 | 54.0 | 65.0 | 108.4 | 134.2 | 171.3 | **1.22×** |
-| `PaxosCommit` | 2995.5 | 2390.6 | 1820.0 | 1849.5 | 1920.4 | 1648.5 | 2358.8 | 1514.7 | 2355.6 | 2676.7 | 2115.6 | 1052.5 | 1115.7 | 913.1 | 720.6 | 738.7 | **4.05×** |
-| `EWD998Small` | 1697.3 | 1414.2 | 1071.7 | 989.9 | 996.6 | 1005.1 | 1059.4 | 720.8 | 1180.8 | 1493.0 | 1024.2 | 489.0 | 712.8 | 1044.3 | 809.4 | 628.8 | **2.70×** |
-| `MCbtree` | 2965.0 | 917.4 | 404.6 | 507.4 | 542.1 | 523.0 | 362.3 | 284.3 | 344.2 | 429.7 | 334.0 | 162.7 | 180.5 | 272.0 | 245.9 | 256.5 | **11.56×** |
-| `FastPaxos` | 4899.5 | 460.9 | 492.0 | 417.0 | 425.8 | 398.7 | 548.5 | 228.3 | 314.0 | 386.7 | 356.7 | 175.3 | 201.8 | 257.6 | 222.1 | 289.3 | **16.94×** |
-| `SpanTree` | 75.5 | 45.8 | 39.2 | 47.3 | 48.9 | 44.3 | 29.8 | 20.8 | 32.9 | 34.9 | 32.6 | 17.1 | 19.5 | 29.1 | 33.5 | 17.6 | **4.29×** |
-| `cf1s_folklore` | 8316.4 | 4087.2 | 3219.3 | 3165.7 | 3329.4 | 2074.2 | 3016.9 | 1998.9 | 2760.0 | 3824.0 | 3471.7 | 1466.0 | 1952.4 | 2220.6 | 1036.0 | 807.1 | **10.30×** |
-| `TLCSailfish1` | 13848.6 | 5708.1 | 1821.6 | 1202.7 | 1505.1 | 969.7 | 1000.7 | 767.4 | 1108.7 | 1372.7 | 1308.9 | 662.8 | 715.7 | 855.5 | 804.5 | 737.7 | **18.77×** |
+| Model | `v0.4.0-baseline` | `wave12-imm-exec` | `wave13-crush-tlanext` | `wave14-imm-ram-disk` | `wave14-final` | `wave15-packed-live-u32-bitset` | `wave16-general-engine` | `wave17-sym-hoist-live-packed` | `wave18-packed-sym-flat-typeok-liveness` | `wave19-threaded-vm-simd-sym-domain-prefetch` | `wave20-superstack-jit-zeromat-bfs` | `wave21-lazy-jit-liveness-tos-cache` | `v0.8.0-rivals-2026-12-08` | `wave22-jit-parallel-record` | `v0.9.0-wave23` | `waves25-28` | `w29-full-gates-aot` | Baseline → Latest |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MCLamportMutex` | 435.1 | 326.2 | 245.5 | 238.4 | 255.0 | 313.0 | 402.4 | 281.6 | 408.6 | 600.9 | 400.4 | 196.2 | 229.0 | 357.0 | 295.6 | 318.8 | 268.6 | **1.62×** |
+| `Barriers` | 189.4 | 121.5 | 93.9 | 87.0 | 92.5 | 89.5 | 139.4 | 87.5 | 107.5 | 135.2 | 102.6 | 52.0 | 54.9 | 85.5 | 64.8 | 102.8 | 71.8 | **2.64×** |
+| `MCVoting` | 156.3 | 102.6 | 85.0 | 167.1 | 77.6 | 70.0 | 84.9 | 60.0 | 68.1 | 103.9 | 88.5 | 43.4 | 48.5 | 73.6 | 63.2 | 67.4 | 78.8 | **1.98×** |
+| `MCBinarySearch` | 121.5 | 87.6 | 57.0 | 68.9 | 70.1 | 61.5 | 74.5 | 54.3 | 80.1 | 128.4 | 124.2 | 49.2 | 56.5 | 92.4 | 55.3 | 95.6 | 94.0 | **1.29×** |
+| `MCDisruptor_MPMC` | 209.5 | 139.1 | 103.6 | 72.9 | 94.7 | 90.6 | 115.8 | 66.0 | 134.6 | 196.7 | 177.1 | 54.0 | 65.0 | 108.4 | 134.2 | 171.3 | 100.6 | **2.08×** |
+| `PaxosCommit` | 2995.5 | 2390.6 | 1820.0 | 1849.5 | 1920.4 | 1648.5 | 2358.8 | 1514.7 | 2355.6 | 2676.7 | 2115.6 | 1052.5 | 1115.7 | 913.1 | 720.6 | 738.7 | 671.6 | **4.46×** |
+| `EWD998Small` | 1697.3 | 1414.2 | 1071.7 | 989.9 | 996.6 | 1005.1 | 1059.4 | 720.8 | 1180.8 | 1493.0 | 1024.2 | 489.0 | 712.8 | 1044.3 | 809.4 | 628.8 | 567.4 | **2.99×** |
+| `MCbtree` | 2965.0 | 917.4 | 404.6 | 507.4 | 542.1 | 523.0 | 362.3 | 284.3 | 344.2 | 429.7 | 334.0 | 162.7 | 180.5 | 272.0 | 245.9 | 256.5 | 206.1 | **14.39×** |
+| `FastPaxos` | 4899.5 | 460.9 | 492.0 | 417.0 | 425.8 | 398.7 | 548.5 | 228.3 | 314.0 | 386.7 | 356.7 | 175.3 | 201.8 | 257.6 | 222.1 | 289.3 | 181.4 | **27.01×** |
+| `SpanTree` | 75.5 | 45.8 | 39.2 | 47.3 | 48.9 | 44.3 | 29.8 | 20.8 | 32.9 | 34.9 | 32.6 | 17.1 | 19.5 | 29.1 | 33.5 | 17.6 | 10.7 | **7.03×** |
+| `cf1s_folklore` | 8316.4 | 4087.2 | 3219.3 | 3165.7 | 3329.4 | 2074.2 | 3016.9 | 1998.9 | 2760.0 | 3824.0 | 3471.7 | 1466.0 | 1952.4 | 2220.6 | 1036.0 | 807.1 | 576.6 | **14.42×** |
+| `TLCSailfish1` | 13848.6 | 5708.1 | 1821.6 | 1202.7 | 1505.1 | 969.7 | 1000.7 | 767.4 | 1108.7 | 1372.7 | 1308.9 | 662.8 | 715.7 | 855.5 | 804.5 | 737.7 | 636.0 | **21.77×** |
 
-## Latest Same-Machine CPU Leaderboards (`waves25-28` · 2026-12-09T11:30:46Z)
+## Latest Same-Machine CPU Leaderboards (`w29-full-gates-aot` · 2026-12-09T20:20:04Z)
 
-- **Host:** `AMD EPYC` · `8 vCPU` · `15990 MiB RAM` · `Linux 6.8.0-117-generic x86_64`
-- **Raw artifact:** `bench/runs/2026-12-09_113046_waves25-28.json`
+- **Host:** `AMD EPYC` · `8 vCPU` · `15991 MiB RAM` · `Linux 6.8.0-117-generic x86_64`
+- **Raw artifact:** `bench/runs/2026-12-09_202004_w29-full-gates-aot.json`
 
 ### Bucket 1B · Immediate CPU — Real-World Throughput (`tlaplus/Examples`, 12 Models, 8 Workers)
 
-Cold-start, zero-cache runs on unmodified `.tla` + `.cfg`. Only checkers passing **12/12** exact Java TLC parity are ranked.
+Cold-start, zero-cache runs on unmodified `.tla` + `.cfg`. Only checkers passing **12/12** exact Java TLC parity are ranked. This run also enforces all 3 bug gates (`Store`, `DeadlockGate`, `LivenessGate`, from Bucket 1A).
 
 | Rank | Checker | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |
 |---:|---|---:|---:|---:|---:|---|
-| 1 | **`tiger-tla`** | 12/12 | **4231.6** | 24.27× | 227.1 | all exact |
-| 2 | `tlx-head` | 12/12 | 7363.5 | 13.70× | 670.5 | all exact |
-| 3 | `tla-next` | 12/12 | 19738.4 | 10.16× | 988.1 | all exact |
-| 4 | `manyan` | 12/12 | 30088.1 | 6.64× | 632.0 | all exact |
-| 5 | `everystate` | 12/12 | 30883.8 | 4.55× | 1350.4 | all exact |
-| 6 | `fasttlc` | 12/12 | 35345.5 | 4.24× | 1881.4 | all exact |
-| 7 | `taehoon-tlc-rs` | 12/12 | 42036.4 | 5.01× | 1283.0 | all exact |
-| oracle | `java-tlc` | 11/12 | 77810.2* | 1.00× | 1856.9 | reference oracle (cf1s_folklore:timeout) |
+| 1 | **`tiger-tla`** | 12/12 | **3463.7** | 27.46× | 227.1 | all exact + 3/3 bug gates |
+| 2 | `tlx-head` | 12/12 | 5995.3 | 14.30× | 650.3 | all exact + 3/3 bug gates |
+| 3 | `manyan` | 12/12 | 20661.8 | 8.37× | 635.8 | all exact + 3/3 bug gates |
+| 4 | `everystate` | 12/12 | 23614.9 | 5.55× | 1345.2 | all exact + 3/3 bug gates |
+| 5 | `fasttlc` | 12/12 | 26992.1 | 5.08× | 1881.8 | all exact + 3/3 bug gates |
+| 6 | `taehoon-tlc-rs` | 12/12 | 32875.0 | 5.42× | 1282.9 | all exact + 3/3 bug gates |
+| 7 | `warpspec-cold` | 12/12 | 57941.4 | 4.00× | 1379.2 | all exact + 3/3 bug gates |
+| oracle | `java-tlc` | 11/12 | 72284.0* | 1.00× | 2472.8 | reference oracle (cf1s_folklore:timeout) |
 
 **Did Not Qualify — Bucket 1B (Failed Correctness / Completeness Gate):**
 
 | Checker | Passed | Failure Reason |
 |---|---:|---|
-| `warpspec-cold` | 11/12 | MCBinarySearch:timeout |
-| `tla-mc` | 10/12 | cf1s_folklore:error, TLCSailfish1:error |
-| `diodor` | 7/12 | Barriers:error, MCVoting:error, MCBinarySearch:error, EWD998Small:error (+1 more) |
+| `tla-next` | 12/12 | Store:error (rc=1, expected 12) |
+| `tla-mc` | 10/12 | cf1s_folklore:error, TLCSailfish1:error, DeadlockGate:verdict_mismatch (rc=12, expected 11), LivenessGate:verdict_mismatch (rc=12, expected 13) |
+| `diodor` | 7/12 | Barriers:error, MCVoting:error, MCBinarySearch:error, EWD998Small:error, cf1s_folklore:timeout |
 
-### Bucket 1A · Immediate CPU — Quick / Startup (5 Models + `Store` Bug Gate, 8 Workers)
+### Bucket 1A · Immediate CPU — Quick / Startup (5 Models + 3 Bug Gates, 8 Workers)
 
-Cold-start latency on small exhaustive specs. Must pass **5/5** exact parity **and** catch the `Store` safety bug (`rc=12`) to qualify.
+Cold-start latency on small exhaustive specs. Must pass **5/5** exact parity **and** every bug gate to qualify: `Store` (safety invariant, `rc=12`), `DeadlockGate` (deadlock (no silent `-deadlock`), `rc=11`), `LivenessGate` (temporal PROPERTIES (no silent skip), `rc=13`).
 
-| Rank | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |
-|---:|---|---:|---:|---:|---|
-| 1 | **`tiger-tla`** | 5/5 | **70.3** | 17.1 | rc=12 (3.95 ms) |
-| 2 | `fasttlc` | 5/5 | 93.6 | 35.4 | rc=12 (9.01 ms) |
-| 3 | `diodor` | 5/5 | 1047.2 | 49.9 | rc=12 (5.95 ms) |
-| 4 | `everystate` | 5/5 | 1324.6 | 201.1 | rc=12 (5.97 ms) |
-| 5 | `manyan` | 5/5 | 1431.5 | 40.4 | rc=12 (3.19 ms) |
-| 6 | `warpspec-cold` | 5/5 | 3042.0 | 199.1 | rc=12 (7.44 ms) |
-| 7 | `taehoon-tlc-rs` | 5/5 | 8643.2 | 53.4 | rc=12 (3.45 ms) |
-| oracle | `java-tlc` | 5/5 | 10206.4 | 1173.2 | rc=12 (597.51 ms) |
+| Rank | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` | `DeadlockGate` | `LivenessGate` |
+|---:|---|---:|---:|---:|---|---|---|
+| 1 | **`tiger-tla`** | 5/5 | **51.2** | 17.2 | rc=12 (3.45 ms) | rc=11 (2.46 ms) | rc=13 (2.79 ms) |
+| 2 | `fasttlc` | 5/5 | 63.4 | 35.6 | rc=12 (11.84 ms) | rc=11 (13.9 ms) | rc=13 (3.51 ms) |
+| 3 | `diodor` | 5/5 | 800.7 | 49.6 | rc=12 (4.69 ms) | rc=11 (4.23 ms) | rc=13 (2.79 ms) |
+| 4 | `everystate` | 5/5 | 931.7 | 216.3 | rc=12 (12.08 ms) | rc=11 (6.79 ms) | rc=13 (12.64 ms) |
+| 5 | `manyan` | 5/5 | 1039.8 | 40.4 | rc=12 (3.42 ms) | rc=11 (2.92 ms) | rc=13 (2.59 ms) |
+| 6 | `warpspec-cold` | 5/5 | 2600.4 | 180.2 | rc=12 (6.15 ms) | rc=11 (6.08 ms) | rc=13 (6.44 ms) |
+| 7 | `taehoon-tlc-rs` | 5/5 | 6135.5 | 53.4 | rc=12 (2.76 ms) | rc=11 (3.29 ms) | rc=13 (2.63 ms) |
+| oracle | `java-tlc` | 5/5 | 8461.8 | 1264.9 | rc=12 (514.92 ms) | rc=11 (519.27 ms) | rc=13 (553.25 ms) |
 
 **Did Not Qualify — Bucket 1A (Failed Correctness / Bug Gate):**
 
-| Checker | Passed | `Store` Bug Gate | Failure Reason |
-|---|---:|---|---|
-| `tla-next` | 5/5 | FAIL(error) | Store:error |
-| `tlx-head` | 4/5 | rc=12 (54.4 ms) | Philosophers:count_mismatch |
-| `tla-mc` | 4/5 | rc=12 (7.91 ms) | Pipeline36:error |
+| Checker | Passed | `Store` | `DeadlockGate` | `LivenessGate` | Failure Reason |
+|---|---:|---|---|---|---|
+| `tla-next` | 5/5 | FAIL(error, rc=1) | rc=11 (11.9 ms) | rc=13 (15.67 ms) | Store:error (rc=1, expected 12) |
+| `tlx-head` | 4/5 | rc=12 (47.08 ms) | rc=11 (34.56 ms) | rc=13 (38.88 ms) | Philosophers:count_mismatch |
+| `tla-mc` | 4/5 | rc=12 (13.28 ms) | FAIL(verdict_mismatch, rc=12) | FAIL(verdict_mismatch, rc=12) | Pipeline36:error, DeadlockGate:verdict_mismatch (rc=12, expected 11), LivenessGate:verdict_mismatch (rc=12, expected 13) |
 
 ### Bucket 2A · Warm / AOT-Compiled CPU (Pre-Compiled Spec Cache, 8 Workers)
 
 Execution time **after** an ahead-of-time compile/cache warmup step (excluded from Bucket 1 immediate rankings). Cold compile cost is shown beside warm run time.
+`tiger-tla-aot`: Cold = `ttla --aot --no-aot-cache`; Warm = `ttla --aot` against a fresh per-model cache primed by one populate pass. Every run is a new process with an empty visited set.
+Strict run: a warm checker that misses any of the 3 bug gates is marked **DNQ**.
 
 | Checker | Suite | Passed | Warm Run (ms) | Cold Compile + Run (ms) | Peak RAM (MB) | Notes |
 |---|---|---:|---:|---:|---:|---|
-| `warpspec-warm` | Examples (12) | 12/12 | 4117.3 | 35949.7* (11/12: MCBinarySearch:timeout) | 374.1 | all exact (warm cache) |
-| `warpspec-warm` | Quick (5) | 5/5 | 216.0 | 3042.0 | 29.4 | Store: rc=12 (9.06 ms) |
+| `warpspec-warm` | Examples (12) | 12/12 | 2825.1 | 57941.4 | 327.7 | all exact (warm cache) |
+| `tiger-tla-aot` | Examples (12) | 12/12 | 7501.1 | 14139.0 | 228.9 | all exact (warm cache) |
+| `warpspec-warm` | Quick (5) | 5/5 | 149.6 | 2600.4 | 29.7 | Gates: Store rc=12 (7.96 ms), DeadlockGate rc=11 (7.06 ms), LivenessGate rc=13 (6.83 ms) |
+| `tiger-tla-aot` | Quick (5) | 5/5 | 1061.9 | 2225.2 | 19.4 | Gates: Store rc=12 (6.08 ms), DeadlockGate rc=11 (23.2 ms), LivenessGate rc=13 (4.4 ms) |
 
 ### Bucket 5 · Non-TLA+ / Alternative Frontends (Paired vs `spock`, `.spock` vs `.tla`, 8 Workers)
 
@@ -112,19 +118,39 @@ Non-drop-in syntax paired against `tiger-tla` (`--no-cache`). `spock` passed **4
 
 | Model | `tiger-tla` (.tla) | `spock` (.spock) | Ratio (`spock/tiger`) |
 |---|---:|---:|---:|
-| `MCLamportMutex` | 318.8 ms | 571.4 ms | 1.79× |
-| `Barriers` | 102.8 ms | error | — |
-| `MCVoting` | 67.4 ms | error | — |
-| `MCBinarySearch` | 95.6 ms | error | — |
-| `GameOfLife` | 4.3 ms | 308.0 ms | 71.96× |
-| `MCDisruptor_MPMC` | 171.3 ms | error | — |
-| `PaxosCommit` | 738.7 ms | error | — |
-| `EWD998Small` | 628.8 ms | error | — |
-| `MCbtree` | 256.5 ms | error | — |
-| `FastPaxos` | 289.3 ms | error | — |
-| `SpanTree` | 17.6 ms | 66.6 ms | 3.78× |
-| `cf1s_folklore` | 807.1 ms | 5033.2 ms | 6.24× |
-| `TLCSailfish1` | 737.7 ms | error | — |
+| `MCLamportMutex` | 268.6 ms | 896.8 ms | 3.34× |
+| `Barriers` | 71.8 ms | error | — |
+| `MCVoting` | 78.8 ms | error | — |
+| `MCBinarySearch` | 94.0 ms | error | — |
+| `GameOfLife` | 4.8 ms | 1597.8 ms | 332.87× |
+| `MCDisruptor_MPMC` | 100.6 ms | error | — |
+| `PaxosCommit` | 671.6 ms | error | — |
+| `EWD998Small` | 567.4 ms | error | — |
+| `MCbtree` | 206.1 ms | error | — |
+| `FastPaxos` | 181.4 ms | error | — |
+| `SpanTree` | 10.7 ms | 238.9 ms | 22.24× |
+| `cf1s_folklore` | 576.6 ms | 6148.9 ms | 10.66× |
+| `TLCSailfish1` | 636.0 ms | error | — |
+
+### FuzzTLA Differential Conformance (Informational)
+
+Known differential-testing results per checker in this run, from `tlaplus/model-checker-hardening` (FuzzTLA) campaigns and Konnov, *Who Checks the Model Checkers: Hardened Testing of TLA+ Tools*, [arXiv:2612.06013](https://arxiv.org/abs/2612.06013). Verified facts only; `—` means no published result was verified. Does not affect qualification.
+
+| Checker | FuzzTLA Conformance |
+|---|---|
+| `tiger-tla` | 0 wrong verdicts (5 campaigns, 2,650+ specs) + 0 on 725 official conformance cases ([`tools/fuzztla/REPORT.md`](../tools/fuzztla/REPORT.md)) |
+| `java-tlc` | FuzzTLA found 4 defects causing incorrect verdicts in TLC, Aug–Dec 2026 ([arXiv:2612.06013](https://arxiv.org/abs/2612.06013)) |
+| `diodor` | — |
+| `everystate` | — |
+| `fasttlc` | — |
+| `manyan` | FuzzTLA found 21 issues in Manyan, 1 causing incorrect verdicts ([arXiv:2612.06013](https://arxiv.org/abs/2612.06013)) |
+| `taehoon-tlc-rs` | — |
+| `tiger-tla-aot` | — |
+| `tla-mc` | — |
+| `tla-next` | — |
+| `tlx-head` | — |
+| `warpspec-cold` | — |
+| `warpspec-warm` | — |
 
 ## Separate GPU Benchmarks
 
@@ -139,3 +165,5 @@ python3 bench/boat_autoresearch.py --tag "<exp-name>" --profile core --notes "<w
 # Fast inner loop (tiger-tla + tla-next live anchor on a fresh Boat VM):
 python3 bench/boat_autoresearch.py --tag "<exp-name>" --profile anchor --notes "<what changed>"
 ```
+
+Symbolic / IC3 (Bucket 4A), certified reductions (Bucket 4B) and incremental `--cache` (Bucket 2B) are tracked separately in [`bench/SYMBOLIC_PROGRESSION.md`](SYMBOLIC_PROGRESSION.md) via `python3 bench/symbolic_bench.py`.

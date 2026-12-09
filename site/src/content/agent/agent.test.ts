@@ -223,7 +223,7 @@ describe("Edge meta", () => {
     expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/" />`);
     expect(html).toContain(`<link rel="alternate" type="text/markdown" href="${ORIGIN}/index.md" />`);
     expect(meta.jsonLd["@type"]).toBe("SoftwareApplication");
-    expect(meta.semanticFallbackHtml).toContain("24.3×");
+    expect(meta.semanticFallbackHtml).toContain("27.5×");
   });
 
   test("chapter meta uses chapter data when present, 200 for every closed slug", async () => {
@@ -514,6 +514,7 @@ describe("OG text hygiene", () => {
       "v0.10.0",
       "MIT",
       "27.3",
+      "27.5",
       "24.3",
       "MINUTES",
       "CONCEPTS",

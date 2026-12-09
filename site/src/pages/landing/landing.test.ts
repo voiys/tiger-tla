@@ -297,19 +297,19 @@ describe("bench", () => {
   const tiger = (seconds: number, megabytes: number): BenchRow => ({ name: "tiger-tla", seconds, megabytes, warmCache: false, isTiger: true });
 
   test("ranks are computed from the numbers", () => {
-    const current = rankBench(tiger(4.23, 227));
+    const current = rankBench(tiger(3.46, 227));
     expect(current.rows).toHaveLength(RIVAL_ROWS.length + 1);
     expect(current.rows.map((row) => row.seconds)).toEqual([...current.rows.map((row) => row.seconds)].sort((a, b) => a - b));
     expect(current.speedRank).toBe(1);
     expect(current.instantSpeedRank).toBe(1);
     expect(current.ramRank).toBe(1);
-    expect(current.maxSeconds).toBe(35.3455);
-    expect(current.maxMegabytes).toBe(1881.4);
+    expect(current.maxSeconds).toBe(32.875);
+    expect(current.maxMegabytes).toBe(1881.8);
 
     const fastest = rankBench(tiger(1, 100));
     expect([fastest.speedRank, fastest.instantSpeedRank, fastest.ramRank]).toEqual([1, 1, 1]);
 
-    const slow = rankBench(tiger(20, 1000));
-    expect([slow.speedRank, slow.instantSpeedRank, slow.ramRank]).toEqual([3, 3, 4]);
+    const slow = rankBench(tiger(25, 1000));
+    expect([slow.speedRank, slow.instantSpeedRank, slow.ramRank]).toEqual([4, 4, 3]);
   });
 });
