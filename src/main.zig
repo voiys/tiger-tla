@@ -33,6 +33,7 @@ pub const ParseError = error{
     ZeroWorkers,
     BadTier,
     BadTraceFormat,
+    BadGpuTarget,
     BadNumber,
     MultipleSpecs,
     MissingSpec,
@@ -114,6 +115,10 @@ pub const CliOptions = struct {
     symbolic_ic3: bool = false,
     portfolio: bool = false,
     hunters: u32 = 0,
+    gpu: bool = false,
+    gpu_sim: bool = false,
+    dump_gpu_target: ?tiger_tla.gpu_msl.Target = null,
+    dump_gpu_path: ?[]const u8 = null,
 
     pub fn observations(self: *const CliOptions) []const []const u8 {
         assert(self.observation_count <= observation_cap);
@@ -268,6 +273,10 @@ const usage =
     \\  -fp N, -fpbits N, -coverage N, -lncheck S
     \\                        accepted for TLC compatibility (no effect on the result)
     \\  --tier auto|general|bitpack|compare   state-storage tier (default: auto)
+    \\  --gpu                 opt-in Apple Silicon Metal GPU BFS (falls back to CPU JIT)
+    \\  --gpu-sim             run the bit-exact pure-Zig GPU BFS kernel simulator on CPU
+    \\  --dump-gpu-kernel msl|cuda [FILE]
+    \\                        emit MSL 3.1 or CUDA C++ GPU BFS kernel (to FILE or stdout)
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
     \\  --symbolic            opt-in symbolic BMC + k-induction backend (QF_LIA + Booleans)
     \\  --symbolic=ic3        BTOR2 -> external IC3/PDR checker (rIC3/pono/bitwuzla/avr/btormc)
@@ -447,6 +456,10 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.require_all_fields = true;
     } else if (std.mem.eql(u8, arg, "--cache") or std.mem.eql(u8, arg, "-cache")) {
         opts.use_cache = true;
+    } else if (std.mem.eql(u8, arg, "--gpu") or std.mem.eql(u8, arg, "-gpu")) {
+        opts.gpu = true;
+    } else if (std.mem.eql(u8, arg, "--gpu-sim") or std.mem.eql(u8, arg, "-gpu-sim")) {
+        opts.gpu_sim = true;
     } else if (std.mem.eql(u8, arg, "--auto-symmetry") or
         std.mem.eql(u8, arg, "-auto-symmetry"))
     {
@@ -610,6 +623,8 @@ pub fn parse_args(
                 try parse_dump_trace_arg(argv, &i, diag, &opts);
             } else if (std.ascii.eqlIgnoreCase(arg, "-loadTrace")) {
                 try parse_load_trace_arg(argv, &i, diag, &opts);
+            } else if (std.mem.eql(u8, arg, "--dump-gpu-kernel")) {
+                try parse_dump_gpu_arg(argv, &i, diag, &opts);
             } else if (takes_value(arg)) {
                 i += 1;
                 if (i == argv.len) return error.MissingValue;
@@ -716,6 +731,57 @@ fn parse_load_trace_arg(
     idx.* += 2;
 }
 
+fn has_another_positional(rest: []const []const u8) bool {
+    assert(rest.len < std.math.maxInt(u32));
+    var j: usize = 0;
+    while (j < rest.len) : (j += 1) {
+        const tok = rest[j];
+        if (tok.len > 1 and tok[0] == '-') {
+            if (std.mem.eql(u8, tok, "-dump")) {
+                j += 1;
+                if (j < rest.len and std.mem.eql(u8, rest[j], "dot")) j += 1;
+            } else if (std.ascii.eqlIgnoreCase(tok, "-dumpTrace") or
+                std.ascii.eqlIgnoreCase(tok, "-loadTrace"))
+            {
+                j += 2;
+            } else if (takes_value(tok)) {
+                j += 1;
+            }
+        } else if (tok.len > 0) {
+            assert(tok[0] != '-' or tok.len == 1);
+            return true;
+        }
+    }
+    assert(j >= rest.len);
+    return false;
+}
+
+fn parse_dump_gpu_arg(
+    argv: []const []const u8,
+    idx: *usize,
+    diag: *Diagnostic,
+    opts: *CliOptions,
+) ParseError!void {
+    assert(idx.* < argv.len);
+    assert(std.mem.eql(u8, argv[idx.*], "--dump-gpu-kernel"));
+    idx.* += 1;
+    if (idx.* == argv.len) return error.MissingValue;
+    diag.other = argv[idx.*];
+    opts.dump_gpu_target = tiger_tla.gpu_msl.Target.parse(argv[idx.*]) orelse
+        return error.BadGpuTarget;
+    if (idx.* + 1 < argv.len) {
+        const cand = argv[idx.* + 1];
+        const is_flag = cand.len > 1 and cand[0] == '-';
+        if (!is_flag and (std.mem.eql(u8, cand, "-") or opts.spec != null or
+            has_another_positional(argv[idx.* + 2 ..])))
+        {
+            if (cand.len == 0) return error.MissingValue;
+            idx.* += 1;
+            opts.dump_gpu_path = cand;
+        }
+    }
+}
+
 /// Strips a `java [jvm options] tlc2.TLC` prefix; returns the TLC arguments that follow.
 pub fn strip_java_shim(argv: []const []const u8, diag: *Diagnostic) ParseError![]const []const u8 {
     assert(argv.len < std.math.maxInt(u32));
@@ -808,6 +874,10 @@ pub fn write_parse_error(
         error.BadTraceFormat => try w.print(
             "Error: unsupported trace format for {s}: {s}\n",
             .{ diag.arg, diag.other },
+        ),
+        error.BadGpuTarget => try w.print(
+            "Error: --dump-gpu-kernel expects msl or cuda. But encountered {s}\n",
+            .{diag.other},
         ),
         error.BadNumber => try w.print(
             "Error: numeric value required for {s}. But encountered {s}\n",
@@ -1471,6 +1541,12 @@ pub fn run_cli(
     defer if (!env.skip_teardown) paths.deinit(gpa);
     const merged_libs = try merge_library_dirs(gpa, opts.library_dirs(), env.env_library_dirs);
     defer if (!env.skip_teardown) gpa.free(merged_libs);
+    if (opts.dump_gpu_target != null) {
+        return run_dump_gpu_cli(gpa, env, &opts, &paths, merged_libs, w);
+    }
+    if (opts.gpu_sim or opts.gpu) {
+        return run_gpu_cli(gpa, env, &opts, &paths, merged_libs, runner, w);
+    }
     if (opts.prove) return run_prove_cli(gpa, env, &opts, &paths, merged_libs, w);
     if (opts.trace_path != null) return run_trace_cli(gpa, env, &opts, &paths, merged_libs, w);
     if (opts.vacuity or opts.observation_count > 0) {
@@ -1531,6 +1607,145 @@ fn dispatch_quality_subcommand(
         );
     }
     return null;
+}
+
+fn run_dump_gpu_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    const target = opts.dump_gpu_target.?;
+    assert(paths.spec_path.len > 0);
+    assert(@intFromEnum(target) <= 1);
+    var loaded: tiger_tla.gpu_ir.LoadedEnv = undefined;
+    loaded.load_file(gpa, env.io, paths.spec_path, paths.config_path, library_dirs) catch |err| {
+        try w.print("Error: failed to load {s}: {s}\n", .{ paths.spec_path, @errorName(err) });
+        return 150;
+    };
+    defer if (!env.skip_teardown) loaded.deinit(gpa);
+    var diag: tiger_tla.gpu_ir.LowerDiag = .{};
+    var prog = tiger_tla.gpu_ir.lower_env(
+        gpa,
+        &loaded.env,
+        opts.check_options(),
+        &diag,
+    ) catch |err| switch (err) {
+        error.GpuUnsupported => {
+            try w.print("Error: GPU kernel lowering declined: {s}\n", .{diag.reason});
+            return types.CheckStatus.runtime_error.exit_code();
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer if (!env.skip_teardown) prog.deinit(gpa);
+    const src = try tiger_tla.gpu_msl.emit_kernel(gpa, &prog, target);
+    defer if (!env.skip_teardown) gpa.free(src);
+    if (opts.dump_gpu_path) |out_path| {
+        if (!std.mem.eql(u8, out_path, "-")) {
+            try write_file_path(env.io, out_path, src);
+            return 0;
+        }
+    }
+    try w.writeAll(src);
+    return 0;
+}
+
+fn run_gpu_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    runner: EngineRunner,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.gpu or opts.gpu_sim);
+    assert(paths.spec_path.len > 0);
+    if (!opts.gpu_sim and !tiger_tla.gpu_metal.is_available()) {
+        if (!opts.json and !opts.terse) {
+            try w.writeAll("GPU (--gpu): Metal unavailable on this host; falling back to CPU.\n");
+        }
+        return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+    }
+    var loaded: tiger_tla.gpu_ir.LoadedEnv = undefined;
+    loaded.load_file(gpa, env.io, paths.spec_path, paths.config_path, library_dirs) catch {
+        return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+    };
+    defer if (!env.skip_teardown) loaded.deinit(gpa);
+    var diag: tiger_tla.gpu_ir.LowerDiag = .{};
+    var prog = tiger_tla.gpu_ir.lower_env(
+        gpa,
+        &loaded.env,
+        opts.check_options(),
+        &diag,
+    ) catch |err| switch (err) {
+        error.GpuUnsupported => {
+            if (!opts.gpu_sim) {
+                if (!opts.json and !opts.terse) {
+                    try w.print(
+                        "GPU (--gpu): falling back to CPU ({s}).\n",
+                        .{diag.reason},
+                    );
+                }
+                return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+            }
+            try w.print("Error: --gpu-sim lowering declined: {s}\n", .{diag.reason});
+            return types.CheckStatus.runtime_error.exit_code();
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer if (!env.skip_teardown) prog.deinit(gpa);
+    return execute_gpu_prog(gpa, env, opts, paths, library_dirs, &prog, runner, w);
+}
+
+fn execute_gpu_prog(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    prog: *const tiger_tla.gpu_ir.GpuProgram,
+    runner: EngineRunner,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(prog.vars.len > 0);
+    assert(opts.gpu or opts.gpu_sim);
+    const start = std.Io.Timestamp.now(env.io, .awake);
+    const gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig = .{ .check_deadlock = opts.check_deadlock };
+    const gpu_res = if (opts.gpu_sim)
+        try tiger_tla.gpu_sim.run_sim(gpa, prog, gpu_cfg)
+    else
+        tiger_tla.gpu_metal.run_metal(gpa, prog, gpu_cfg, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                if (!opts.json and !opts.terse) {
+                    try w.print(
+                        "GPU (--gpu): Metal fallback ({s}); using CPU.\n",
+                        .{@errorName(err)},
+                    );
+                }
+                return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+            },
+        };
+    var result = try gpu_res.to_check_result(gpa);
+    defer if (!env.skip_teardown) result.deinit(gpa);
+    if (opts.json) {
+        try write_json(w, &result);
+        return result.exit_code();
+    }
+    const rep: Reporter = .{ .w = w, .tool = opts.tool };
+    var ts_buf: [19]u8 = undefined;
+    try write_header(rep, opts.workers, env.cpu_count);
+    const ts = now_timestamp(env, &ts_buf);
+    try write_report(rep, &result, ts);
+    try rep.begin(2186, Reporter.cls_none);
+    try rep.w.writeAll("Finished in ");
+    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
+    try rep.w.print(" at ({s})", .{ts});
+    try rep.end(2186);
+    return result.exit_code();
 }
 
 fn merge_library_dirs(
@@ -3343,4 +3558,103 @@ test "CLI parses --export-btor2, --symbolic=ic3, --ic3-solver, --portfolio, and 
         error.BadNumber,
         parse_args(&.{ "--portfolio", "--hunters", "0", "Spec" }, 4, &diag),
     );
+}
+
+test "CLI GPU flags: --gpu, --gpu-sim, --dump-gpu-kernel parsing and execution" {
+    const gpa = testing.allocator;
+    var diag: Diagnostic = .{};
+    const g_opts = try parse_ok(&.{ "--gpu", "S.tla" });
+    try testing.expect(g_opts.gpu);
+    const gs_opts = try parse_ok(&.{ "--gpu-sim", "S.tla" });
+    try testing.expect(gs_opts.gpu_sim);
+    const dm_stdout = try parse_ok(&.{ "--dump-gpu-kernel", "msl", "S.tla" });
+    try testing.expectEqual(tiger_tla.gpu_msl.Target.msl, dm_stdout.dump_gpu_target.?);
+    try testing.expect(dm_stdout.dump_gpu_path == null);
+    try testing.expectEqualStrings("S.tla", dm_stdout.spec.?);
+    const dc_file = try parse_ok(&.{ "--dump-gpu-kernel", "cuda", "out.cu", "S.tla" });
+    try testing.expectEqual(tiger_tla.gpu_msl.Target.cuda, dc_file.dump_gpu_target.?);
+    try testing.expectEqualStrings("out.cu", dc_file.dump_gpu_path.?);
+    try testing.expectEqualStrings("S.tla", dc_file.spec.?);
+    const dm_after = try parse_ok(&.{ "S.tla", "--dump-gpu-kernel", "msl", "k.metal" });
+    try testing.expectEqualStrings("k.metal", dm_after.dump_gpu_path.?);
+    try testing.expectError(
+        error.BadGpuTarget,
+        parse_args(&.{ "--dump-gpu-kernel", "vulkan", "S.tla" }, 4, &diag),
+    );
+    try testing.expectError(
+        error.MissingValue,
+        parse_args(&.{ "S.tla", "--dump-gpu-kernel" }, 4, &diag),
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "G.tla", .data =
+        \\---- MODULE G ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\TypeOK == x \in 0..3
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 4
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "G.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    });
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_p = try std.fs.path.join(gpa, &.{ base, "G.tla" });
+    defer gpa.free(spec_p);
+    const out_p = try std.fs.path.join(gpa, &.{ base, "g.metal" });
+    defer gpa.free(out_p);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const env = test_env(io);
+
+    const dump_rc = try run_cli(
+        gpa,
+        env,
+        &.{ "--dump-gpu-kernel", "msl", spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), dump_rc);
+    try testing.expect(has(aw.written(), "kernel void bfs_step("));
+
+    aw.clearRetainingCapacity();
+    const file_rc = try run_cli(
+        gpa,
+        env,
+        &.{ "--dump-gpu-kernel", "cuda", out_p, spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), file_rc);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, out_p, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(saved);
+    try testing.expect(has(saved, "extern \"C\" __global__ void bfs_step("));
+
+    aw.clearRetainingCapacity();
+    const sim_rc = try run_cli(
+        gpa,
+        env,
+        &.{ "--gpu-sim", "-json", spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), sim_rc);
+    try testing.expect(has(aw.written(), "\"distinct\":4"));
+
+    aw.clearRetainingCapacity();
+    const gpu_rc = try run_cli(
+        gpa,
+        env,
+        &.{ "--gpu", "-json", spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), gpu_rc);
+    try testing.expect(has(aw.written(), "\"distinct\":4"));
 }

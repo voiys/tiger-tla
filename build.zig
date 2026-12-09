@@ -12,12 +12,20 @@ pub fn build(b: *std.Build) void {
         "strip",
         "Strip debug info from the CLI binary (keeps ReleaseSafe checks; default: non-Debug)",
     ) orelse (optimize != .Debug);
+    const enable_metal = b.option(
+        bool,
+        "metal",
+        "Link Apple Silicon Metal.framework runtime bridge on macOS",
+    ) orelse (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos);
 
     const lib_mod = b.addModule("tiger_tla", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+    if (enable_metal and target.result.os.tag == .macos) {
+        attach_metal_bridge(b, lib_mod);
+    }
 
     const exe = b.addExecutable(.{
         .name = "ttla",
@@ -154,4 +162,17 @@ pub fn build(b: *std.Build) void {
     const style_step = b.step("style-check", "Enforce TigerStyle formatting, line, fn, and assert rules");
     style_step.dependOn(&fmt_check.step);
     style_step.dependOn(&run_style.step);
+}
+
+fn attach_metal_bridge(b: *std.Build, mod: *std.Build.Module) void {
+    std.debug.assert(mod.resolved_target == null or mod.resolved_target.?.result.os.tag == .macos);
+    std.debug.assert(b.install_prefix.len > 0);
+    mod.link_libc = true;
+    mod.addIncludePath(b.path("include"));
+    mod.addCSourceFile(.{
+        .file = b.path("src/metal_host.m"),
+        .flags = &.{ "-fobjc-arc", "-Wall", "-Wextra" },
+    });
+    mod.linkFramework("Metal", .{});
+    mod.linkFramework("Foundation", .{});
 }

@@ -1331,6 +1331,8 @@ noinline fn Compiler(comptime Word: type) type {
         grid_blocks: std.ArrayList(ir.PopGridBlock(Word)) = .empty,
         state_sequences: std.ArrayList(u32) = .empty,
         inv_reads: std.ArrayList(u64) = .empty,
+        inv_names: std.ArrayList(ast.StrId) = .empty,
+        cur_inv_name: ast.StrId = none,
         inv_read_bits: std.ArrayList(Word) = .empty,
         inv_fast: std.ArrayList(?ir.FastPred(Word)) = .empty,
         except_invs: std.ArrayList(ir.ExceptInv) = .empty,
@@ -5241,6 +5243,7 @@ noinline fn Compiler(comptime Word: type) type {
             const ctx = self.ctx;
             assert(!self.initial);
             for (preds) |p| {
+                self.cur_inv_name = p.name;
                 var terms: std.ArrayList(Term) = .empty;
                 defer terms.deinit(ctx.gpa);
                 try ctx.flatten(.{ .node = p.node, .env = p.env }, &terms);
@@ -5279,6 +5282,7 @@ noinline fn Compiler(comptime Word: type) type {
             try out.append(self.ctx.gpa, rg);
             if (inv) {
                 try self.inv_reads.append(self.ctx.gpa, self.reads);
+                try self.inv_names.append(self.ctx.gpa, self.cur_inv_name);
                 try self.inv_read_bits.append(
                     self.ctx.gpa,
                     self.tape_read_bits(self.ops.items[rg.start..][0..rg.len]),
@@ -7438,6 +7442,124 @@ pub fn infer_state_layout(gpa: Allocator, original: *eval.ModelEnv) Error!Retain
     strings.freeze();
     assert(retained.variables.len == original.var_count());
     return .{ .layout = retained, .decode_pool = pool, .arena = arena };
+}
+
+pub const VarInfo = struct {
+    name: []const u8,
+    offset: u16,
+    width: u16,
+};
+
+pub const CompiledModelUnion = union(ir.WordKind) {
+    w32: ir.CompiledModel(u32),
+    w64: ir.CompiledModel(u64),
+    w128: ir.CompiledModel(u128),
+    w256: ir.CompiledModel([4]u64),
+    w512: ir.CompiledModel([8]u64),
+};
+
+pub const CompiledBitpack = struct {
+    model: CompiledModelUnion,
+    vars: []const VarInfo,
+    inv_names: []const []const u8,
+    check_deadlock: bool,
+    arena: *std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *CompiledBitpack, gpa: Allocator) void {
+        assert(self.vars.len > 0);
+        assert(self.vars.len <= 64);
+        self.arena.deinit();
+        gpa.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+fn compile_model_only(
+    comptime kind: ir.WordKind,
+    ctx: Context,
+    layout: StateLayout,
+    out_inv_ids: *[]const ast.StrId,
+) Error!CompiledModelUnion {
+    const Word = kind.word();
+    assert(layout.total_bits < @bitSizeOf(Word));
+    assert(layout.variables.len == ctx.env.var_count());
+    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout };
+    const model = try compiler.compile();
+    out_inv_ids.* = compiler.inv_names.items;
+    return @unionInit(CompiledModelUnion, @tagName(kind), model);
+}
+
+fn copy_compiled_meta(
+    scratch: Allocator,
+    env: *const eval.ModelEnv,
+    layout: StateLayout,
+    inv_ids: []const ast.StrId,
+    out_vars: *[]const VarInfo,
+    out_invs: *[]const []const u8,
+) Allocator.Error!void {
+    assert(layout.variables.len == env.var_count());
+    assert(layout.variables.len > 0);
+    const vars = try scratch.alloc(VarInfo, layout.variables.len);
+    for (layout.variables, vars, 0..) |v, *out, idx| {
+        out.* = .{
+            .name = try scratch.dupe(u8, env.strings.get(env.vars.items[idx])),
+            .offset = v.offset,
+            .width = v.width,
+        };
+    }
+    const inv_names = try scratch.alloc([]const u8, inv_ids.len);
+    for (inv_ids, inv_names) |sid, *out| {
+        const text = if (sid == none) "Invariant" else env.strings.get(sid);
+        out.* = try scratch.dupe(u8, text);
+    }
+    out_vars.* = vars;
+    out_invs.* = inv_names;
+}
+
+/// Compiles `env` into a self-contained arena-owned `CompiledBitpack` for read-only
+/// consumers (such as GPU IR lowering). Declines transactionally with `null`.
+pub fn try_compile_bitpack(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+) !?CompiledBitpack {
+    if (!eligible(env, opts)) return null;
+    assert(env.frozen and env.var_count() > 0);
+    const arena = try gpa.create(std.heap.ArenaAllocator);
+    arena.* = std.heap.ArenaAllocator.init(gpa);
+    var keep = false;
+    defer if (!keep) {
+        arena.deinit();
+        gpa.destroy(arena);
+    };
+    const scratch = arena.allocator();
+    const scope = try CompileScope.begin(scratch, env);
+    defer scope.restore(env);
+    const ctx = compile_context(scratch, env);
+    const layout = infer_layout(ctx) catch |err| switch (err) {
+        error.Bail => return null,
+        else => |e| return e,
+    };
+    const word_bits = if (env.view != null) @max(layout.total_bits, 63) else layout.total_bits;
+    const kind = ir.WordKind.from_bits(word_bits) catch return null;
+    var inv_ids: []const ast.StrId = &.{};
+    const model = switch (kind) {
+        inline else => |k| compile_model_only(k, ctx, layout, &inv_ids) catch |err| switch (err) {
+            error.Bail => return null,
+            else => |e| return e,
+        },
+    };
+    var vars: []const VarInfo = &.{};
+    var inv_names: []const []const u8 = &.{};
+    try copy_compiled_meta(scratch, env, layout, inv_ids, &vars, &inv_names);
+    keep = true;
+    return .{
+        .model = model,
+        .vars = vars,
+        .inv_names = inv_names,
+        .check_deadlock = opts.check_deadlock and env.check_deadlock,
+        .arena = arena,
+    };
 }
 
 const testing = std.testing;
