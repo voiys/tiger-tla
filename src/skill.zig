@@ -6,7 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const error_codes = @import("error_codes.zig");
 
-pub const skill_version = "0.9.0";
+pub const skill_version = "0.10.0";
 pub const resource_uri = "ttla://skill";
 
 pub const mcp_tool_names = [_][]const u8{
@@ -25,7 +25,7 @@ pub const skill_markdown =
     \\description: Use when writing, repairing, model checking, debugging or proving TLA+ or
     \\  PlusCal specs (.tla, .cfg), validating execution traces against a spec, or running
     \\  headless TLC/MCP checks locally or in CI without Java.
-    \\version: 0.9.0
+    \\version: 0.10.0
     \\---
     \\
     \\# tiger-tla (`ttla`)
@@ -49,7 +49,7 @@ pub const skill_markdown =
     \\  `irm https://raw.githubusercontent.com/voiys/tiger-tla/main/install.ps1 | iex`
     \\- Nix: `nix run github:voiys/tiger-tla -- -workers auto Spec.tla`
     \\- mise: `mise use github:voiys/tiger-tla`
-    \\- GitHub Actions: `uses: voiys/tiger-tla@v0.9.0`
+    \\- GitHub Actions: `uses: voiys/tiger-tla@v0.10.0`
     \\
     \\## 2. Commands
     \\

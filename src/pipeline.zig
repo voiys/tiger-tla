@@ -37,7 +37,7 @@ const symbolic = @import("symbolic.zig");
 const cache = @import("cache.zig");
 const trace_mod = @import("trace.zig");
 
-const cache_build_version = "0.9.0";
+const cache_build_version = "0.10.0";
 const cache_stage2_state_cap: u64 = 100_000;
 const cache_max_entries: u32 = 4096;
 const cache_max_bytes: u64 = 512 * 1024 * 1024;
