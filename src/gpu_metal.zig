@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const assert = std.debug.assert;
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_msl = @import("gpu_msl.zig");
@@ -21,7 +22,7 @@ const GpuRunConfig = gpu_sim.GpuRunConfig;
 const GpuRunResult = gpu_sim.GpuRunResult;
 
 pub const is_supported_platform: bool =
-    builtin.os.tag == .macos and builtin.cpu.arch != .wasm32;
+    build_options.enable_metal and builtin.os.tag == .macos and builtin.cpu.arch != .wasm32;
 
 pub const MetalError = error{
     MetalUnavailable,
@@ -104,12 +105,12 @@ const MetalBridge = if (is_supported_platform) struct {
 } else struct {
     fn ttla_metal_is_available() c_int {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
         return 0;
     }
     fn ttla_metal_device_name(_: [*]u8, _: usize) c_int {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
         return 1;
     }
     fn ttla_metal_create(
@@ -121,41 +122,42 @@ const MetalBridge = if (is_supported_platform) struct {
         _: *?*MetalCtx,
     ) c_int {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
         return 1;
     }
     fn ttla_metal_destroy(_: *MetalCtx) void {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
     }
     fn ttla_metal_alloc_shared(_: *MetalCtx, _: usize, _: *?*MetalBuf) c_int {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
         return 1;
     }
     fn ttla_metal_buf_contents(_: *MetalBuf) ?*anyopaque {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
         return null;
     }
     fn ttla_metal_buf_free(_: *MetalBuf) void {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
     }
     fn ttla_metal_dispatch_wave(_: *MetalCtx, _: *const WaveArgsC) c_int {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
         return 1;
     }
     fn ttla_metal_commit_round(_: *MetalCtx, _: *const CommitArgsC) c_int {
         assert(!is_supported_platform);
-        assert(builtin.os.tag != .macos or builtin.cpu.arch == .wasm32);
+        assert(!build_options.enable_metal or builtin.os.tag != .macos);
         return 1;
     }
 };
 
 pub fn is_available() bool {
-    assert(is_supported_platform == (builtin.os.tag == .macos and builtin.cpu.arch != .wasm32));
+    assert(is_supported_platform ==
+        (build_options.enable_metal and builtin.os.tag == .macos and builtin.cpu.arch != .wasm32));
     if (comptime !is_supported_platform) {
         assert(!is_supported_platform);
         return false;

@@ -18,12 +18,17 @@ pub fn build(b: *std.Build) void {
         "Link Apple Silicon Metal.framework runtime bridge on macOS",
     ) orelse (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos);
 
+    const link_metal = enable_metal and target.result.os.tag == .macos;
+    const build_opts = b.addOptions();
+    build_opts.addOption(bool, "enable_metal", link_metal);
+
     const lib_mod = b.addModule("tiger_tla", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    if (enable_metal and target.result.os.tag == .macos) {
+    lib_mod.addOptions("build_options", build_opts);
+    if (link_metal) {
         attach_metal_bridge(b, lib_mod);
     }
 
