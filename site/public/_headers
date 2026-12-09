@@ -1,0 +1,12 @@
+/tiger-tla.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=86400
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/editor.bundle.js
+  Cache-Control: public, max-age=86400
+
+/graph/*
+  Cache-Control: public, max-age=86400

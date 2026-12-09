@@ -1,0 +1,832 @@
+/*
+ * Playground (P-05). Everything is scoped to .playground-root and reads the
+ * frozen tokens in src/tokens.css only; /visualizer.css (linked by index.html)
+ * styles the graph / timeline / trace internals through the bridge vars, so
+ * both themes follow [data-theme] with no JS.
+ */
+
+/*
+ * The shell header / footer containers read --container-max. Widen it for this
+ * page only, so the brand and footer columns share the playground's left edge.
+ */
+.site-shell:has(.playground-root) {
+  --container-max: 1600px;
+}
+
+.playground-root {
+  --pg-gutter: var(--space-5);
+  --pg-pane-height: max(560px, calc(100dvh - var(--nav-height) - 148px));
+  position: relative;
+  display: grid;
+  gap: var(--space-4);
+  width: 100%;
+  max-width: var(--container-max);
+  min-width: 0;
+  margin: 0 auto;
+  padding: var(--space-5) var(--pg-gutter) var(--space-7);
+  box-sizing: border-box;
+}
+
+.playground-root *,
+.playground-root *::before,
+.playground-root *::after {
+  box-sizing: border-box;
+}
+
+.playground-root [hidden] {
+  display: none !important;
+}
+
+/* --- Toolbar ------------------------------------------------------------- */
+
+.playground-root .pg-bar {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-bottom: var(--space-4);
+  border-bottom: 1px solid var(--rule);
+  min-width: 0;
+}
+
+.playground-root .pg-title {
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.playground-root .pg-heading {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  line-height: var(--leading-tight);
+  overflow-wrap: anywhere;
+}
+
+.playground-root .pg-note {
+  margin: var(--space-1) 0 0;
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  max-width: var(--prose-max);
+}
+
+.playground-root .pg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.playground-root .pg-actions .btn,
+.playground-root .pg-popover .btn {
+  min-height: var(--touch-min);
+}
+
+.playground-root .pg-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.playground-root .pg-icon-btn {
+  min-width: var(--touch-min);
+  padding-inline: 0;
+  font-size: var(--text-lg);
+  line-height: 1;
+}
+
+.playground-root .pg-count {
+  margin-left: var(--space-2);
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+}
+
+/* --- Load / error panel -------------------------------------------------- */
+
+.playground-root .pg-load {
+  display: grid;
+  gap: var(--space-3);
+  justify-items: start;
+  padding: var(--space-5);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-cards);
+  background: var(--bg-elevated);
+}
+
+.playground-root .pg-load h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+}
+
+.playground-root .pg-load p {
+  margin: 0;
+  max-width: var(--prose-max);
+}
+
+/* --- Spec / Result toggle (under 1024px only) ------------------------------ */
+
+.playground-root .pg-view {
+  display: none;
+}
+
+.playground-root .pg-view-btn {
+  position: relative;
+  min-width: 0;
+  min-height: var(--touch-min);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-buttons);
+  background: transparent;
+  color: var(--ink-muted);
+  font: 500 var(--text-sm) / 1 var(--font-sans);
+  cursor: pointer;
+}
+
+.playground-root .pg-view-btn[aria-pressed="true"] {
+  border-color: var(--ink-strong);
+  background: var(--ink-strong);
+  color: var(--on-ink);
+}
+
+.playground-root .pg-view-btn:focus-visible {
+  z-index: 1;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .playground-root .pg-view-btn[aria-pressed="false"]:hover {
+    border-color: var(--ink-muted);
+    color: var(--ink);
+  }
+}
+
+/* --- Two-pane grid -------------------------------------------------------- */
+
+.playground-root .pg-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.playground-root .pg-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-cards);
+  overflow: hidden;
+  background: var(--bg-elevated);
+}
+
+/* --- Editor pane ---------------------------------------------------------- */
+
+.playground-root .pg-tabs-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: var(--space-2);
+  border-bottom: 1px solid var(--rule);
+  min-width: 0;
+}
+
+.playground-root .pg-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.playground-root .pg-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--touch-min);
+  padding: 0 var(--space-4);
+  border: 0;
+  border-right: 1px solid var(--rule-subtle);
+  background: transparent;
+  color: var(--ink-muted);
+  font: 500 var(--text-sm) / 1 var(--font-mono);
+  cursor: pointer;
+}
+
+/* Same weight as the idle tab (no sibling shift); the underline is ink, never red. */
+.playground-root .pg-tab[aria-selected="true"] {
+  color: var(--ink);
+  background: var(--bg);
+  box-shadow: inset 0 -2px 0 var(--ink-strong);
+}
+
+.playground-root .pg-tab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.playground-root .pg-diag {
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.playground-root .pg-diag.has-error { color: var(--vermilion-text); }
+.playground-root .pg-diag.has-warning { color: var(--warn-amber); }
+
+.playground-root .pg-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-3);
+  padding: 0 var(--space-3);
+}
+
+.playground-root .pg-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--touch-min);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.playground-root .pg-opt input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--ink-strong);
+}
+
+.playground-root .pg-editors {
+  position: relative;
+  flex: 1 1 auto;
+  height: clamp(320px, 58dvh, 720px);
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.playground-root .pg-editors > .pg-cm {
+  position: absolute;
+  inset: 0;
+}
+
+.playground-root .pg-editors[data-tab="tla"] > .pg-cm-cfg,
+.playground-root .pg-editors[data-tab="cfg"] > .pg-cm-tla {
+  visibility: hidden;
+}
+
+.playground-root .pg-widget-error {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--rule-subtle);
+  color: var(--ink);
+  background: var(--warn-amber-tint);
+  font-size: var(--text-sm);
+}
+
+/* --- Result pane ---------------------------------------------------------- */
+
+/* One header band, then the visualizer takes every remaining pixel. */
+.playground-root .pg-result-pane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+/* Verdict left, metrics right, on one line when they fit; details wrap below. */
+.playground-root .pg-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--rule);
+  min-width: 0;
+}
+
+.playground-root .pg-verdict-line {
+  display: flex;
+  flex: 1 1 16rem;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+}
+
+.playground-root .pg-verdict-title {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-base);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: var(--leading-snug);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.playground-root .pg-verdict[data-tone="violation"] .pg-verdict-title { color: var(--vermilion-text); }
+.playground-root .pg-verdict[data-tone="pass"] .pg-verdict-title { color: var(--proof-green); }
+
+.playground-root .pg-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-4);
+  margin: 0;
+  min-width: 0;
+}
+
+.playground-root .pg-metric {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.playground-root .pg-metric dt {
+  font-size: var(--text-xs);
+  line-height: 1.2;
+  color: var(--ink-muted);
+}
+
+.playground-root .pg-metric dd {
+  margin: 0;
+  font: 500 var(--text-sm) / 1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.playground-root .pg-details {
+  display: grid;
+  flex: 1 0 100%;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.playground-root .pg-details:empty {
+  display: none;
+}
+
+.playground-root .pg-message {
+  margin: 0;
+  max-height: 12rem;
+  overflow: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--rule-subtle);
+  border-radius: var(--radius-buttons);
+  background: var(--bg);
+  font: var(--text-sm) / var(--leading-code) var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.playground-root .pg-fact {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+.playground-root .pg-note-line {
+  color: var(--warn-amber);
+}
+
+.playground-root .pg-goto {
+  justify-self: start;
+  min-height: var(--touch-min);
+}
+
+.playground-root .pg-viz {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.playground-root .pg-slot {
+  min-width: 0;
+}
+
+.playground-root .pg-slot-graph {
+  position: relative;
+  height: clamp(20rem, 52dvh, 38rem);
+  overflow: hidden;
+}
+
+/* Pinned to the slot, so the canvas follows it when the slot flexes on desktop. */
+.playground-root .pg-slot-graph > .viz-graphpane {
+  position: absolute;
+  inset: 0;
+  height: auto;
+}
+
+.playground-root .pg-slot-timeline:not(:empty),
+.playground-root .pg-slot-trace:not(:empty) {
+  border-top: 1px solid var(--rule-subtle);
+}
+
+.playground-root .pg-slot-trace {
+  max-height: 60dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.playground-root .pg-slot-trace:empty,
+.playground-root .pg-slot-timeline:empty {
+  display: none;
+}
+
+/* --- Popovers (examples picker, share dialog) ------------------------------ */
+
+/* Anchored to .pg-bar (position: relative), so a wrapped toolbar pushes it down instead of being covered. */
+.playground-root .pg-popover {
+  position: absolute;
+  z-index: 30;
+  top: calc(100% + var(--space-2));
+  right: 0;
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  width: min(560px, 100%);
+  max-height: min(78dvh, 760px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-4);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-cards);
+  background: var(--bg-elevated);
+  box-shadow: none;
+}
+
+.playground-root .pg-popover-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.playground-root .pg-popover-title {
+  flex: 1 1 auto;
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.playground-root .pg-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  width: 100%;
+  min-height: var(--touch-min);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-buttons);
+  background: var(--bg);
+  color: var(--ink);
+  font: var(--text-base) var(--font-sans);
+}
+
+.playground-root .pg-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.playground-root .pg-picker-groups,
+.playground-root .pg-picker-list {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.playground-root .pg-picker-groups {
+  gap: var(--space-4);
+}
+
+.playground-root .pg-group-label {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-1);
+  padding: 0 var(--space-3);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.playground-root .pg-group-count {
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.playground-root .pg-picker-item {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: var(--touch-min);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-buttons);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.playground-root .pg-picker-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .playground-root .pg-picker-item:hover {
+    border-color: var(--rule-subtle);
+    background: var(--bg);
+  }
+}
+
+.playground-root .pg-picker-item[aria-current="true"] {
+  border-color: var(--ink-strong);
+  background: var(--bg);
+}
+
+.playground-root .pg-picker-name {
+  font-weight: 500;
+  font-size: var(--text-sm);
+}
+
+.playground-root .pg-picker-desc {
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.playground-root .pg-empty {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+  color: var(--ink-muted);
+}
+
+.playground-root .pg-empty p {
+  margin: 0;
+}
+
+.playground-root .pg-field {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.playground-root .pg-field-label {
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.playground-root .pg-meter {
+  display: grid;
+  grid-template-columns: 4.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.playground-root .pg-meter-label {
+  font-size: var(--text-sm);
+  line-height: 1;
+  color: var(--ink-muted);
+}
+
+.playground-root .pg-meter-track {
+  position: relative;
+  height: 6px;
+  background: var(--bg-recessed);
+  overflow: hidden;
+}
+
+.playground-root .pg-meter-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--ink-muted);
+}
+
+/* Red only once a share cap is actually exceeded. */
+.playground-root .pg-meter.is-over .pg-meter-fill { background: var(--vermilion); }
+.playground-root .pg-meter.is-over .pg-meter-value { color: var(--vermilion-text); }
+
+.playground-root .pg-meter-value {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.playground-root .pg-share-error {
+  margin: 0;
+  color: var(--vermilion-text);
+  font-size: var(--text-sm);
+}
+
+.playground-root .pg-share-status {
+  margin: 0;
+  font-weight: 600;
+}
+
+.playground-root .pg-share-actions,
+.playground-root .pg-share-url {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.playground-root .pg-share-url .pg-input {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+/* iOS zooms into any focused input under 16px. */
+@media (max-width: 639.98px) {
+  .playground-root .pg-share-url .pg-input {
+    font-size: var(--text-base);
+  }
+}
+
+.playground-root .pg-og {
+  display: grid;
+  gap: var(--space-2);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.playground-root .pg-og img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1200 / 630;
+  border: 1px solid var(--rule);
+  background: var(--bg-recessed);
+}
+
+.playground-root .pg-og-caption {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  text-decoration: underline;
+}
+
+/* --- Breakpoints (DESIGN_SPEC §2.3) --------------------------------------- */
+
+/* Visualizer controls (/visualizer.css) are compact for mouse; give touch layouts real targets. */
+@media (max-width: 1023.98px) {
+  .playground-root .pg-view {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  /*
+   * One pane at a time. The idle pane keeps a real box (stacked under the
+   * visible one, not display: none) so CodeMirror and the graph never measure 0.
+   */
+  .playground-root .pg-grid {
+    position: relative;
+  }
+
+  .playground-root[data-pane="spec"] .pg-result-pane,
+  .playground-root[data-pane="result"] .pg-editor-pane {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .playground-root .pg-editors {
+    height: clamp(360px, 68dvh, 760px);
+  }
+
+  .playground-root .viz-btn,
+  .playground-root .viz-insp-btn {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+
+  .playground-root .viz-scrub {
+    height: var(--touch-min);
+    min-height: var(--touch-min);
+  }
+
+  .playground-root .viz-tl-corner,
+  .playground-root .viz-tl-head {
+    height: var(--touch-min);
+    min-height: var(--touch-min);
+  }
+
+  .playground-root .viz-tl-corner {
+    line-height: calc(var(--touch-min) - 1px);
+  }
+
+  .playground-root .viz-toggle,
+  .playground-root .viz-trace-row,
+  .playground-root .viz-trace-back {
+    min-height: var(--touch-min);
+  }
+
+  .playground-root .viz-node .viz-hit {
+    r: calc(24px * var(--num-s, 1));
+  }
+}
+
+@media (min-width: 1024px) {
+  .playground-root .pg-grid {
+    grid-template-columns: minmax(0, 46fr) minmax(0, 54fr);
+    height: var(--pg-pane-height);
+  }
+
+  .playground-root .pg-editors {
+    height: auto;
+  }
+
+  .playground-root .pg-viz {
+    overflow: auto;
+  }
+
+  /* The graph takes whatever the timeline and trace leave, never less than before. */
+  .playground-root .pg-slot-graph {
+    flex: 1 0 clamp(18rem, 46dvh, 34rem);
+    height: auto;
+  }
+
+  .playground-root .pg-slot-timeline,
+  .playground-root .pg-slot-trace {
+    flex: none;
+  }
+}
+
+@media (max-width: 639.98px) {
+  .playground-root {
+    --pg-gutter: var(--space-4);
+    padding-top: var(--space-4);
+  }
+
+  .playground-root .pg-actions {
+    width: 100%;
+  }
+
+  .playground-root .pg-actions > .btn {
+    flex: 1 1 auto;
+  }
+
+  .playground-root .pg-stepper {
+    width: 100%;
+  }
+
+  .playground-root .pg-examples-btn {
+    flex: 1 1 auto;
+  }
+
+  .playground-root .pg-tab {
+    padding: 0 var(--space-3);
+  }
+
+  .playground-root .pg-popover {
+    position: fixed;
+    inset: auto 0 0 0;
+    top: auto;
+    right: 0;
+    width: 100%;
+    max-height: 82dvh;
+    padding-bottom: calc(var(--space-4) + env(safe-area-inset-bottom));
+    border-width: 1px 0 0;
+  }
+
+  .playground-root .pg-meter {
+    grid-template-columns: 4rem minmax(0, 1fr);
+  }
+
+  .playground-root .pg-meter-value {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Narrow graph panes: the visualizer's step pill (bottom-left) collides with
+   its zoom controls (bottom-right). Dock the pill top-left instead. */
+@container (max-width: 479.98px) {
+  .playground-root .viz-inspector[data-state="pill"] { top: 12px; bottom: auto; width: auto; max-width: calc(100% - 24px); }
+}

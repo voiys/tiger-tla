@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("tiger-tla-theme");
+          const theme = saved === "dark" || saved === "light" ? saved : "dark";
+          document.documentElement.dataset.theme = theme;
+        } catch {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
+    </script>
+    <!--tiger:head:start-->
+    <title>tiger-tla — a TLA+ model checker, no JVM</title>
+    <meta name="description" content="tiger-tla is a zero-JVM TLA+ model checker with a native JIT, PlusCal, LSP 3.17 and a WebAssembly playground. Learn TLA+ interactively and check specs in your browser." />
+    <!--tiger:head:end-->
+    <meta name="theme-color" content="#121211" />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;700&family=Geist+Mono:wght@400;500;600&display=swap" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/src/tokens.css" />
+    <link rel="stylesheet" href="/visualizer.css" />
+  </head>
+  <body>
+    <div id="root"><!--tiger:root--></div>
+    <script type="module" src="/src/entry.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,41 @@
+{
+  "name": "tiger-tla-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-assets": "bun run scripts/sync-assets.ts",
+    "dev": "bun run sync-assets && alchemy dev",
+    "build": "bun run sync-assets && vite build",
+    "typecheck": "tsc --noEmit",
+    "plan": "alchemy plan",
+    "deploy": "bun run sync-assets && alchemy deploy",
+    "destroy": "alchemy destroy",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@cf-wasm/og": "0.5.0",
+    "@effect/platform-browser": "4.2.1",
+    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-node": "4.2.1",
+    "@foldkit/ui": "0.171.1",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1",
+    "foldkit": "0.171.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261117.1",
+    "@foldkit/vite-plugin": "0.29.1",
+    "@types/bun": "^1.4.3",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.5"
+  },
+  "overrides": {
+    "@cloudflare/workers-types": "5.20261117.1",
+    "@effect/platform-browser": "4.2.1",
+    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-node": "4.2.1",
+    "@effect/platform-node-shared": "4.2.1",
+    "effect": "4.2.1"
+  }
+}
