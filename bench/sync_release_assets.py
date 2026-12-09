@@ -40,32 +40,55 @@ def parse_ram_mb(cell: str) -> float:
 def parse_readme_benchmarks(readme_path: Path) -> dict:
     text = readme_path.read_text(encoding="utf-8")
     rows = []
-    in_table = False
+    table_mode = None  # "ranked" (| Rank | Checker | ...) or "legacy" (| Checker | ...)
     for line in text.splitlines():
-        if line.startswith("| Checker |"):
-            in_table = True
+        if line.startswith("| Rank | Checker |"):
+            table_mode = "ranked"
             continue
-        if in_table:
+        if line.startswith("| Checker |"):
+            table_mode = "legacy"
+            continue
+        if table_mode is not None:
             if not line.startswith("|"):
                 if rows:
                     break
                 continue
-            if re.match(r"^\|\s*---", line):
+            if re.match(r"^\|\s*:?---", line):
                 continue
             cols = [c.strip() for c in line.strip().strip("|").split("|")]
-            if len(cols) < 5:
-                continue
-            raw_name = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cols[0])
-            name = re.sub(r"[*`]", "", raw_name).strip()
-            quick_str = re.sub(r"[*`]", "", cols[1]).strip()
-            suite2_raw = re.sub(r"[*`]", "", cols[2]).strip()
-            speedup_str = re.sub(r"[*`]", "", cols[3]).strip()
-            ram_parts = [re.sub(r"[*`]", "", p).strip() for p in cols[4].split("/")]
-            quick_ram = ram_parts[0]
-            suite2_ram = ram_parts[-1]
+            if table_mode == "ranked":
+                if len(cols) < 6:
+                    continue
+                raw_name = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cols[1])
+                name = re.sub(r"[*`]", "", raw_name).strip()
+                suite2_raw = re.sub(r"[*`]", "", cols[2]).strip()
+                speedup_str = re.sub(r"[*`]", "", cols[3]).strip()
+                suite2_ram = re.sub(r"[*`]", "", cols[4]).strip()
+                quick_cell = re.sub(r"[*`]", "", cols[5]).strip()
+                if "disqualified" in quick_cell.lower():
+                    quick_str = "Disqualified"
+                    quick_s = 0.0
+                    quick_ram = suite2_ram
+                else:
+                    ram_m = re.search(r"\(([^)]+)\)", quick_cell)
+                    quick_ram = ram_m.group(1).strip() if ram_m else suite2_ram
+                    quick_str = re.sub(r"\s*\([^)]*\)", "", quick_cell).strip()
+                    quick_s = parse_time_s(quick_str)
+            else:
+                if len(cols) < 5:
+                    continue
+                raw_name = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cols[0])
+                name = re.sub(r"[*`]", "", raw_name).strip()
+                quick_str = re.sub(r"[*`]", "", cols[1]).strip()
+                quick_s = parse_time_s(quick_str)
+                suite2_raw = re.sub(r"[*`]", "", cols[2]).strip()
+                speedup_str = re.sub(r"[*`]", "", cols[3]).strip()
+                ram_parts = [re.sub(r"[*`]", "", p).strip() for p in cols[4].split("/")]
+                quick_ram = ram_parts[0]
+                suite2_ram = ram_parts[-1]
 
             is_tlc = "TLC" in name
-            is_tiger = name.lower() == "tiger-tla"
+            is_tiger = name.lower().startswith("tiger-tla")
             has_timeout = "timeout" in suite2_raw.lower()
             suite2_s = parse_time_s(suite2_raw)
             ram_mb = parse_ram_mb(suite2_ram)
@@ -81,7 +104,7 @@ def parse_readme_benchmarks(readme_path: Path) -> dict:
                 "is_tlc": is_tlc,
                 "has_timeout": has_timeout,
                 "quick_str": quick_str,
-                "quick_s": parse_time_s(quick_str),
+                "quick_s": quick_s,
                 "suite2_s": suite2_s,
                 "suite2_str": display_time,
                 "speedup_str": speedup_str,
