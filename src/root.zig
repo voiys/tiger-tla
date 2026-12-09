@@ -41,6 +41,10 @@ pub const lsp_analyze_ast = @import("lsp_analyze_ast.zig");
 pub const lsp_analyze = @import("lsp_analyze.zig");
 pub const lsp_features = @import("lsp_features.zig");
 pub const lsp = @import("lsp.zig");
+pub const error_codes = @import("error_codes.zig");
+pub const unicode_norm = @import("unicode_norm.zig");
+pub const skill = @import("skill.zig");
+pub const mcp = @import("mcp.zig");
 
 test {
     _ = intern;
@@ -86,4 +90,8 @@ test {
     _ = lsp_analyze;
     _ = lsp_features;
     _ = lsp;
+    _ = error_codes;
+    _ = unicode_norm;
+    _ = skill;
+    _ = mcp;
 }

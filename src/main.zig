@@ -103,6 +103,8 @@ pub const CliOptions = struct {
     max_stutters: ?u32 = null,
     use_cache: bool = false,
     cache_dir: []const u8 = ".tgr_cache",
+    unicode: bool = false,
+    auto_cfg: bool = false,
 
     pub fn library_dirs(self: *const CliOptions) []const []const u8 {
         assert(self.library_count <= library_dirs_cap);
@@ -214,6 +216,10 @@ const usage =
     \\ttla (tiger-tla) - a TLA+ model checker (TLC-compatible command line)
     \\
     \\Usage: ttla [options] SPEC[.tla]
+    \\       ttla mcp
+    \\       ttla skill [--json]
+    \\       ttla explain <CODE|EXIT|--list> [-json]
+    \\       ttla fix [--write] [--auto-cfg] [-json] SPEC[.tla]
     \\       ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
     \\       ttla conform [options] SPEC[.tla] TRACE
     \\       ttla lsp
@@ -260,6 +266,8 @@ const usage =
     \\  --auto-symmetry       opt-in certified automatic symmetry reduction (safety mode)
     \\  --exact-keys          verify full state equality on fingerprint hits
     \\  --diff-trace          show only changed variables on counterexample steps 2+
+    \\  --unicode             normalize RFC-5 Unicode TLA+ operators in memory before checking
+    \\  --auto-cfg            infer a .cfg automatically when SPEC.cfg is missing
     \\  --help, -help, -h     show this help
     \\  -version              show the version
     \\
@@ -413,6 +421,10 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.auto_symmetry = true;
     } else if (std.mem.eql(u8, arg, "--diff-trace") or std.mem.eql(u8, arg, "-difftrace")) {
         opts.diff_trace = true;
+    } else if (std.mem.eql(u8, arg, "--unicode") or std.mem.eql(u8, arg, "-unicode")) {
+        opts.unicode = true;
+    } else if (std.mem.eql(u8, arg, "--auto-cfg") or std.mem.eql(u8, arg, "-auto-cfg")) {
+        opts.auto_cfg = true;
     } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
         opts.help = true;
     } else if (is_one_of(arg, &.{ "-version", "--version" })) {
@@ -1327,6 +1339,7 @@ pub fn write_json(w: *std.Io.Writer, res: *const types.CheckResult) std.Io.Write
         try w.writeAll(",\"auto_sym_active\":false,\"auto_sym_fallback\":");
         try write_json_string(w, why);
     }
+    try tiger_tla.error_codes.write_check_json_fields(w, res);
     try w.writeAll("}\n");
 }
 
@@ -1376,6 +1389,18 @@ pub fn run_cli(
     }
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "lsp")) {
         return run_lsp_cli(gpa, env.io, argv[1..], w);
+    }
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "mcp")) {
+        return tiger_tla.mcp.run_mcp_cli(gpa, env.io, argv[1..], w);
+    }
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "skill")) {
+        return tiger_tla.skill.run_skill_cli(argv[1..], w);
+    }
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "explain")) {
+        return tiger_tla.error_codes.run_explain_cli(argv[1..], w);
+    }
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "fix")) {
+        return run_fix_cli(gpa, env.io, argv[1..], w);
     }
     var diag: Diagnostic = .{};
     const opts = parse_command_line(env.prog_name, argv, env.cpu_count, &diag) catch |err| {
@@ -1633,6 +1658,119 @@ fn run_lsp_cli(
     return tiger_tla.lsp.run_stdio(gpa, io);
 }
 
+fn read_file_path(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    assert(path.len > 0);
+    assert(path.len <= std.fs.max_path_bytes);
+    const limit: std.Io.Limit = .limited(tiger_tla.lexer.source_size_max);
+    if (std.fs.path.isAbsolute(path)) {
+        const dir_path = std.fs.path.dirname(path) orelse "/";
+        const base = std.fs.path.basename(path);
+        var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+        defer dir.close(io);
+        return dir.readFileAlloc(io, base, gpa, limit);
+    }
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, limit);
+}
+
+const fix_usage =
+    \\Usage: ttla fix [--write] [--unicode-only] [--auto-cfg] [-json] SPEC[.tla]
+    \\
+    \\Normalize RFC-5 Unicode TLA+ operators and detect/repair common LLM syntax issues.
+    \\
+;
+
+fn run_fix_cli(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(argv.len < std.math.maxInt(u32));
+    assert(exit_usage == 1);
+    var write_back = false;
+    var unicode_only = false;
+    var auto_cfg = false;
+    var json_out = false;
+    var spec_arg: ?[]const u8 = null;
+    for (argv) |arg| {
+        if (std.mem.eql(u8, arg, "--write") or std.mem.eql(u8, arg, "-write")) {
+            write_back = true;
+        } else if (std.mem.eql(u8, arg, "--unicode-only")) {
+            unicode_only = true;
+        } else if (std.mem.eql(u8, arg, "--auto-cfg") or std.mem.eql(u8, arg, "-auto-cfg")) {
+            auto_cfg = true;
+        } else if (std.mem.eql(u8, arg, "-json") or std.mem.eql(u8, arg, "--json")) {
+            json_out = true;
+        } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
+            try w.writeAll(fix_usage);
+            return 0;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try w.print("Error: unsupported fix option {s}\n{s}", .{ arg, fix_usage });
+            return exit_usage;
+        } else if (spec_arg == null and arg.len > 0) {
+            spec_arg = arg;
+        } else {
+            try w.print("Error: unexpected argument for fix: {s}\n", .{arg});
+            return exit_usage;
+        }
+    }
+    const raw = spec_arg orelse {
+        try w.writeAll("Error: missing input SPEC file for fix.\n" ++ fix_usage);
+        return exit_usage;
+    };
+    var paths = try resolve_paths(gpa, raw, null);
+    defer paths.deinit(gpa);
+    return execute_fix(gpa, io, &paths, write_back, unicode_only, auto_cfg, json_out, w);
+}
+
+fn execute_fix(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    paths: *const SpecPaths,
+    write_back: bool,
+    unicode_only: bool,
+    auto_cfg: bool,
+    json_out: bool,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(paths.spec_path.len > 0);
+    assert(paths.module_name.len > 0);
+    const src = read_file_path(gpa, io, paths.spec_path) catch |err| {
+        try w.print("Error: cannot read {s}: {s}\n", .{ paths.spec_path, @errorName(err) });
+        return 150;
+    };
+    defer gpa.free(src);
+    var res = try tiger_tla.unicode_norm.analyze_and_fix(gpa, src, .{
+        .module_name_hint = paths.module_name,
+        .unicode_only = unicode_only,
+        .auto_fix = true,
+    });
+    defer res.deinit(gpa);
+    var cfg_opt: ?tiger_tla.unicode_norm.InferredCfg = null;
+    defer if (cfg_opt) |*c| c.deinit(gpa);
+    if (auto_cfg) cfg_opt = try tiger_tla.unicode_norm.infer_cfg(gpa, res.output);
+    var wrote = false;
+    if (write_back and res.changed) {
+        try write_file_path(io, paths.spec_path, res.output);
+        wrote = true;
+    }
+    if (write_back and cfg_opt != null) {
+        if (read_file_path(gpa, io, paths.config_path)) |existing| {
+            gpa.free(existing);
+        } else |_| {
+            try write_file_path(io, paths.config_path, cfg_opt.?.cfg_text);
+            wrote = true;
+        }
+    }
+    const cfg_ptr: ?*const tiger_tla.unicode_norm.InferredCfg = if (cfg_opt) |*c| c else null;
+    if (json_out) {
+        try tiger_tla.unicode_norm.write_fix_json(w, paths.spec_path, &res, wrote, cfg_ptr);
+    } else {
+        try tiger_tla.unicode_norm.write_fix_text(w, paths.spec_path, &res, wrote, cfg_ptr);
+    }
+    return 0;
+}
+
 fn run_conform_cli(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1790,10 +1928,7 @@ fn run_check(
     };
     var result: types.CheckResult = .{};
     defer if (!env.skip_teardown) result.deinit(gpa);
-    runner.run(gpa, &request, &result) catch |err| {
-        result.deinit(gpa);
-        result = .{ .status = .runtime_error, .message = try gpa.dupe(u8, @errorName(err)) };
-    };
+    try execute_check_request(gpa, env, opts, &request, runner, &result);
     if (opts.json) {
         try write_json(w, &result);
         return result.exit_code();
@@ -1809,6 +1944,65 @@ fn run_check(
     try rep.w.print(" at ({s})", .{ts});
     try rep.end(2186);
     return result.exit_code();
+}
+
+fn execute_check_request(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    request: *const EngineRequest,
+    runner: EngineRunner,
+    result: *types.CheckResult,
+) !void {
+    assert(request.spec_path.len > 0);
+    assert(request.config_path.len > 0);
+    if (!opts.unicode and !opts.auto_cfg) {
+        runner.run(gpa, request, result) catch |err| {
+            result.deinit(gpa);
+            result.* = .{ .status = .runtime_error, .message = try gpa.dupe(u8, @errorName(err)) };
+        };
+        return;
+    }
+    const raw_tla = read_file_path(gpa, env.io, request.spec_path) catch |err| {
+        result.* = .{
+            .status = .parse_error,
+            .message = try std.fmt.allocPrint(
+                gpa,
+                "Cannot read {s}: {s}",
+                .{ request.spec_path, @errorName(err) },
+            ),
+        };
+        return;
+    };
+    defer if (!env.skip_teardown) gpa.free(raw_tla);
+    var norm_res: ?tiger_tla.unicode_norm.FixResult = null;
+    defer if (!env.skip_teardown) if (norm_res) |*nr| nr.deinit(gpa);
+    if (opts.unicode) {
+        norm_res = try tiger_tla.unicode_norm.normalize_unicode(gpa, raw_tla);
+    }
+    const tla_src = if (norm_res) |*nr| nr.output else raw_tla;
+    const tla_changed = if (norm_res) |*nr| nr.changed else false;
+    const cfg_disk = read_file_path(gpa, env.io, request.config_path) catch null;
+    defer if (!env.skip_teardown) if (cfg_disk) |c| gpa.free(c);
+    var inferred: ?tiger_tla.unicode_norm.InferredCfg = null;
+    defer if (!env.skip_teardown) if (inferred) |*ic| ic.deinit(gpa);
+    if (cfg_disk == null and opts.auto_cfg and opts.config == null) {
+        inferred = try tiger_tla.unicode_norm.infer_cfg(gpa, tla_src);
+    }
+    if (!tla_changed and inferred == null) {
+        runner.run(gpa, request, result) catch |err| {
+            result.deinit(gpa);
+            result.* = .{ .status = .runtime_error, .message = try gpa.dupe(u8, @errorName(err)) };
+        };
+        return;
+    }
+    const cfg_src: ?[]const u8 = if (cfg_disk) |c|
+        c
+    else if (inferred) |*ic|
+        ic.cfg_text
+    else
+        null;
+    result.* = tiger_tla.pipeline.check_buffers(gpa, env.io, tla_src, cfg_src, request.options);
 }
 
 const stack_argv_cap: usize = 256;
@@ -2180,16 +2374,18 @@ test "json: keys, escaping and loop_to" {
         .outdegree = .{ .min = 1, .avg = 1, .p95 = 2, .max = 2 },
     };
     try write_json(&aw.writer, &res);
-    try testing.expectEqualStrings(
-        "{\"status\":\"property\",\"name\":\"Live\",\"message\":\"a \\\"b\\\"\\n\"," ++
-            "\"generated\":10,\"distinct\":9,\"queue\":0,\"depth\":3," ++
-            "\"init_generated\":2,\"init_distinct\":1," ++
-            "\"outdegree\":{\"min\":1,\"avg\":1,\"p95\":2,\"max\":2},\"loop_to\":1,\"loopTo\":1}\n",
-        aw.written(),
-    );
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
     defer parsed.deinit();
-    try testing.expectEqual(@as(i64, 9), parsed.value.object.get("distinct").?.integer);
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("property", obj.get("status").?.string);
+    try testing.expectEqualStrings("Live", obj.get("name").?.string);
+    try testing.expectEqualStrings("a \"b\"\n", obj.get("message").?.string);
+    try testing.expectEqual(@as(i64, 10), obj.get("generated").?.integer);
+    try testing.expectEqual(@as(i64, 9), obj.get("distinct").?.integer);
+    try testing.expectEqual(@as(i64, 1), obj.get("loop_to").?.integer);
+    try testing.expectEqual(@as(i64, 1), obj.get("loopTo").?.integer);
+    try testing.expectEqualStrings("E5004", obj.get("error_code").?.string);
+    try testing.expect(obj.get("hints").?.array.items.len >= 1);
 }
 
 test {
@@ -2712,4 +2908,64 @@ test "wave25: -difftrace, -dumpTrace formats, and -loadTrace CLI round-trip" {
     const load_argv = &.{ "-loadTrace", "json", json_p, spec_p };
     const c2 = try run_cli(gpa, env, load_argv, pipeline_runner, &aw.writer);
     try testing.expectEqual(@as(u8, 12), c2);
+}
+
+test "cli: Wave 26A agent shell (skill, explain, fix, mcp --help, --unicode, --auto-cfg)" {
+    const gpa = testing.allocator;
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const io = io_threaded.io();
+    const env = test_env(io);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+
+    const sk_rc = try run_cli(gpa, env, &.{"skill"}, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 0), sk_rc);
+    try testing.expect(has(aw.written(), "ttla mcp"));
+
+    aw.clearRetainingCapacity();
+    const ex_args = &.{ "explain", "E4200", "-json" };
+    const ex_rc = try run_cli(gpa, env, ex_args, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 0), ex_rc);
+    try testing.expect(has(aw.written(), "\"undefined-symbol\""));
+
+    aw.clearRetainingCapacity();
+    const mcp_rc = try run_cli(gpa, env, &.{ "mcp", "--help" }, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 0), mcp_rc);
+    try testing.expect(has(aw.written(), "Usage: ttla mcp"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Uni.tla",
+        .data = "---- MODULE Uni ----\nEXTENDS Naturals\nVARIABLE x\n" ++
+            "Init ≜ x = 0\nNext ≜ x < 2 ∧ x′ = x + 1\nTypeOK ≜ x ∈ 0..2\n====\n",
+    });
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const uni_p = try std.fs.path.join(gpa, &.{ base, "Uni.tla" });
+    defer gpa.free(uni_p);
+
+    aw.clearRetainingCapacity();
+    const u_rc = try run_cli(
+        gpa,
+        env,
+        &.{ "--unicode", "--auto-cfg", "-deadlock", "-json", uni_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), u_rc);
+    try testing.expect(has(aw.written(), "\"status\":\"ok\""));
+    try testing.expect(has(aw.written(), "\"distinct\":3"));
+
+    aw.clearRetainingCapacity();
+    const f_rc = try run_cli(
+        gpa,
+        env,
+        &.{ "fix", "--auto-cfg", "-json", uni_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), f_rc);
+    try testing.expect(has(aw.written(), "\"changed\":true"));
+    try testing.expect(has(aw.written(), "\"inferred_cfg_ready\":true"));
 }
