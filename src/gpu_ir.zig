@@ -591,6 +591,50 @@ pub const GpuProgram = struct {
 };
 
 // =========================================================================
+// Visited-Set Representation Selection (dense bitmap vs. open-addressing hash)
+// =========================================================================
+
+/// Largest `total_bits` served by the dense 1-bit-per-state bitmap (2^28 bits = 32 MiB).
+pub const dense_visited_max_bits: u32 = 28;
+
+pub const VisitedMode = enum(u8) {
+    /// Lock-free open-addressing hash table (`HashLayout.strategy`).
+    hash,
+    /// Exact `atomic_fetch_or` bitmap indexed directly by the canonical key.
+    dense_bitmap,
+};
+
+/// True iff every canonical visited key of `prog` is an exact u32 in `0 .. 2^total_bits`.
+/// View `parts` re-pack keys into a different layout, so only identity/mask views qualify.
+pub fn dense_visited_eligible(prog: *const GpuProgram) bool {
+    assert(prog.total_bits < kind_bits(prog.word_kind));
+    assert(prog.hash_layout.word_kind == prog.word_kind);
+    if (prog.hash_layout.strategy != .exact_u32) return false;
+    if (prog.total_bits == 0 or prog.total_bits > dense_visited_max_bits) return false;
+    if (prog.view) |v| {
+        if (std.meta.activeTag(v) != .mask) return false;
+    }
+    return true;
+}
+
+/// Picks the dense bitmap whenever eligible unless `force_hash` (testing / A-B override).
+pub fn select_visited_mode(prog: *const GpuProgram, force_hash: bool) VisitedMode {
+    assert(prog.total_bits < kind_bits(prog.word_kind));
+    assert(prog.vars.len > 0);
+    if (force_hash or !dense_visited_eligible(prog)) return .hash;
+    return .dense_bitmap;
+}
+
+/// Number of u32 words backing a dense bitmap over `2^total_bits` keys (min 1 word).
+pub fn dense_visited_words(total_bits: u32) usize {
+    assert(total_bits >= 1 and total_bits <= dense_visited_max_bits);
+    const keys: usize = @as(usize, 1) << @intCast(total_bits);
+    const words = @max(@as(usize, 1), keys / 32);
+    assert(words * 32 >= keys);
+    return words;
+}
+
+// =========================================================================
 // Path 1: Lossless Lowering from `bitpack_infer.CompiledBitpack`
 // =========================================================================
 
@@ -1369,6 +1413,13 @@ test "lower_env lowers DieHard and bitpack example specs cleanly" {
     try testing.expect(prog.action_count() > 0);
     try testing.expectEqual(@as(usize, 1), prog.invariants.len);
     try testing.expectEqualStrings("NotSolved", prog.invariants[0].name);
+    try testing.expect(dense_visited_eligible(&prog));
+    try testing.expectEqual(VisitedMode.dense_bitmap, select_visited_mode(&prog, false));
+    try testing.expectEqual(VisitedMode.hash, select_visited_mode(&prog, true));
+    try testing.expectEqual(@as(usize, 1), dense_visited_words(1));
+    try testing.expectEqual(@as(usize, 1), dense_visited_words(5));
+    try testing.expectEqual(@as(usize, 2), dense_visited_words(6));
+    try testing.expectEqual(@as(usize, 1) << 23, dense_visited_words(dense_visited_max_bits));
 
     const specs = [_][]const u8{
         "examples/tlaplus-examples/transaction_commit/TCommit.tla",
@@ -1392,6 +1443,12 @@ test "lower_env lowers DieHard and bitpack example specs cleanly" {
         defer fprog.deinit(gpa);
         try testing.expect(fprog.init_states.len > 0);
         try testing.expect(fprog.action_count() > 0);
+        const dense_ok = fprog.hash_layout.strategy == .exact_u32 and
+            fprog.total_bits <= dense_visited_max_bits;
+        if (!dense_ok) try testing.expect(!dense_visited_eligible(&fprog));
+        if (!dense_visited_eligible(&fprog)) {
+            try testing.expectEqual(VisitedMode.hash, select_visited_mode(&fprog, false));
+        }
     }
 
     // Store.tla lacks TypeOK bounds -> must decline cleanly with explicit diagnostic reason.

@@ -1233,6 +1233,91 @@ const k_msl_wide_commit =
     \\
 ;
 
+/// Parallel visited-table growth: one thread per old slot re-inserts its exact key into the
+/// zero-filled (blit) new table. Keys are unique, so claiming an empty slot is sufficient;
+/// `counters[0]` counts moved keys and `counters[1]` probe exhaustion (host verifies both).
+const k_msl_rehash_params =
+    \\struct RehashParams {
+    \\    u32 old_cap;
+    \\    u32 new_mask;
+    \\    u32 max_probe;
+    \\    u32 _pad0;
+    \\};
+    \\
+    \\
+;
+
+const k_msl_rehash_exact =
+    \\kernel void rehash_table(
+    \\    constant RehashParams& params [[buffer(0)]],
+    \\    const device u32* old_primary [[buffer(1)]],
+    \\    const device u32* old_slots [[buffer(2)]],
+    \\    device atomic_uint* new_primary [[buffer(3)]],
+    \\    device atomic_uint* new_slots [[buffer(4)]],
+    \\    device atomic_uint* counters [[buffer(5)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    (void)old_slots; (void)new_slots;
+    \\    if (gid >= params.old_cap) return;
+    \\    u32 k = old_primary[gid];
+    \\    if (k == 0xFFFFFFFFu) return;
+    \\    u32 slot = hash_word((StateWord)k) & params.new_mask;
+    \\    for (u32 p = 0u; p < params.max_probe; ++p) {
+    \\        u32 exp = 0xFFFFFFFFu;
+    \\        while (exp == 0xFFFFFFFFu) {
+    \\            if (atomic_compare_exchange_weak_explicit(&new_primary[slot], &exp, k,
+    \\                    memory_order_relaxed, memory_order_relaxed)) {
+    \\                atomic_fetch_add_explicit(&counters[0], 1u, memory_order_relaxed);
+    \\                return;
+    \\            }
+    \\        }
+    \\        slot = (slot + 1u) & params.new_mask;
+    \\    }
+    \\    atomic_fetch_add_explicit(&counters[1], 1u, memory_order_relaxed);
+    \\}
+    \\
+    \\
+;
+
+const k_msl_rehash_wide =
+    \\kernel void rehash_table(
+    \\    constant RehashParams& params [[buffer(0)]],
+    \\    const device u32* old_primary [[buffer(1)]],
+    \\    device atomic_uint* old_slots [[buffer(2)]],
+    \\    device atomic_uint* new_primary [[buffer(3)]],
+    \\    device atomic_uint* new_slots [[buffer(4)]],
+    \\    device atomic_uint* counters [[buffer(5)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= params.old_cap) return;
+    \\    u32 tag = old_primary[gid];
+    \\    if (tag == 0u) return;
+    \\    StateWord key = load_slot_msl(old_slots, gid);
+    \\    u64 mix = mix_word(key);
+    \\    u32 ready = fp30_tag(mix) | 2u;
+    \\    if (tag != ready) {
+    \\        atomic_fetch_add_explicit(&counters[1], 1u, memory_order_relaxed);
+    \\        return;
+    \\    }
+    \\    u32 slot = (u32)(mix ^ (mix >> 32)) & params.new_mask;
+    \\    for (u32 p = 0u; p < params.max_probe; ++p) {
+    \\        u32 exp = 0u;
+    \\        while (exp == 0u) {
+    \\            if (atomic_compare_exchange_weak_explicit(&new_primary[slot], &exp, ready,
+    \\                    memory_order_relaxed, memory_order_relaxed)) {
+    \\                store_slot_msl(new_slots, slot, key);
+    \\                atomic_fetch_add_explicit(&counters[0], 1u, memory_order_relaxed);
+    \\                return;
+    \\            }
+    \\        }
+    \\        slot = (slot + 1u) & params.new_mask;
+    \\    }
+    \\    atomic_fetch_add_explicit(&counters[1], 1u, memory_order_relaxed);
+    \\}
+    \\
+    \\
+;
+
 // =========================================================================
 // Emitter Implementation
 // =========================================================================
@@ -1242,6 +1327,7 @@ const Emitter = struct {
     buf: std.ArrayList(u8) = .empty,
     prog: *const GpuProgram,
     target: Target,
+    visited_mode: gpu_ir.VisitedMode = .hash,
 
     fn deinit(self: *Emitter) void {
         assert(self.buf.items.len <= self.buf.capacity);
@@ -1327,7 +1413,7 @@ const Emitter = struct {
                 "// tiger-tla (ttla) Generated GPU Bit-Packed BFS Compute Kernel\n" ++
                 "// Target:   {s}\n" ++
                 "// Module:   {s}\n" ++
-                "// WordKind: {s} ({d} active bits / {d}-bit word, hash={s})\n" ++
+                "// WordKind: {s} ({d} active bits / {d}-bit word, hash={s}, visited={s})\n" ++
                 "// Rules:    bit={d}, delta={d}, actions={d}, invariants={d}, init={d}\n" ++
                 "// State Layout:\n",
             .{
@@ -1337,6 +1423,7 @@ const Emitter = struct {
                 p.total_bits,
                 gpu_ir.kind_bits(p.word_kind),
                 @tagName(p.hash_layout.strategy),
+                @tagName(self.visited_mode),
                 p.bit_rules.len,
                 p.delta_rules.len,
                 p.actions.len,
@@ -1531,6 +1618,10 @@ const Emitter = struct {
         assert(self.buf.items.len > 0);
         try self.str(k_structs_common);
         try self.emit_violation_recorder();
+        if (self.visited_mode == .dense_bitmap) {
+            try self.emit_hash_dense();
+            return;
+        }
         if (self.target == .msl) {
             if (strat == .exact_u32) {
                 try self.emit_hash_exact(true);
@@ -1641,6 +1732,50 @@ const Emitter = struct {
         }
     }
 
+    /// Dense 1-bit-per-state visited bitmap: `bitmap[key >> 5] |= 1 << (key & 31)`.
+    /// Out-of-range keys (impossible for eligible programs) report table-full, never alias.
+    fn emit_hash_dense(self: *Emitter) Allocator.Error!void {
+        const fq = self.fn_qual();
+        const bits = self.prog.total_bits;
+        assert(gpu_ir.dense_visited_eligible(self.prog));
+        assert(bits >= 1 and bits <= gpu_ir.dense_visited_max_bits);
+        if (self.target == .msl) {
+            try self.fmt(
+                "{s} int visited_insert(\n" ++
+                    "    device atomic_uint* vis, device atomic_uint* slots,\n" ++
+                    "    StateWord key, u32 table_mask, u32 max_probe\n" ++
+                    ") {{\n" ++
+                    "    (void)slots; (void)table_mask; (void)max_probe;\n" ++
+                    "    u32 k = (u32)key;\n" ++
+                    "    if ((k >> {d}u) != 0u) return -1;\n" ++
+                    "    u32 bit = 1u << (k & 31u);\n" ++
+                    "    device atomic_uint* word = &vis[k >> 5u];\n" ++
+                    "    if ((atomic_load_explicit(word, memory_order_relaxed) & bit) != 0u)\n" ++
+                    "        return 0;\n" ++
+                    "    u32 old = atomic_fetch_or_explicit(word, bit, memory_order_relaxed);\n" ++
+                    "    return ((old & bit) == 0u) ? 1 : 0;\n" ++
+                    "}}\n\n",
+                .{ fq, bits },
+            );
+            return;
+        }
+        try self.fmt(
+            "{s} int visited_insert(\n" ++
+                "    u32* vis, StateWord* slots,\n" ++
+                "    StateWord key, u32 table_mask, u32 max_probe\n" ++
+                ") {{\n" ++
+                "    (void)slots; (void)table_mask; (void)max_probe;\n" ++
+                "    u32 k = (u32)key;\n" ++
+                "    if ((k >> {d}u) != 0u) return -1;\n" ++
+                "    u32 bit = 1u << (k & 31u);\n" ++
+                "    if ((((volatile u32*)vis)[k >> 5u] & bit) != 0u) return 0;\n" ++
+                "    u32 old = atomicOr(&vis[k >> 5u], bit);\n" ++
+                "    return ((old & bit) == 0u) ? 1 : 0;\n" ++
+                "}}\n\n",
+            .{ fq, bits },
+        );
+    }
+
     fn emit_hash_wide(self: *Emitter) Allocator.Error!void {
         const fq = self.fn_qual();
         assert(fq.len > 0);
@@ -1677,9 +1812,10 @@ const Emitter = struct {
                     "    u32 hi = atomic_load_explicit(&slots[base + 1u],\n" ++
                     "        memory_order_relaxed);\n" ++
                     "    return (((u64)hi << 32u) | (u64)lo) == k;\n" ++
-                    "}}\n\n",
+                    "}}\n",
                 .{ fq, fq },
             );
+            try self.emit_msl_load_slot();
             return;
         }
         const lanes = gpu_ir.kind_lanes(kind);
@@ -1705,8 +1841,45 @@ const Emitter = struct {
                 "        if ((((u64)hi << 32u) | (u64)lo) != k.w[i]) return false;\n" ++
                 "    }}\n" ++
                 "    return true;\n" ++
-                "}}\n\n",
+                "}}\n",
             .{ fq, lanes * 2, lanes, fq, lanes * 2, lanes },
+        );
+        try self.emit_msl_load_slot();
+    }
+
+    /// `load_slot_msl`: reads an exact multi-word key back out of a wide slot (GPU rehash).
+    fn emit_msl_load_slot(self: *Emitter) Allocator.Error!void {
+        const fq = self.fn_qual();
+        const kind = self.prog.word_kind;
+        assert(self.target == .msl and kind != .w32);
+        if (kind == .w64) {
+            try self.fmt(
+                "{s} StateWord load_slot_msl(device atomic_uint* slots, u32 slot) {{\n" ++
+                    "    u32 base = slot * 2u;\n" ++
+                    "    u32 lo = atomic_load_explicit(&slots[base], memory_order_relaxed);\n" ++
+                    "    u32 hi = atomic_load_explicit(&slots[base + 1u],\n" ++
+                    "        memory_order_relaxed);\n" ++
+                    "    return ((u64)hi << 32u) | (u64)lo;\n" ++
+                    "}}\n\n",
+                .{fq},
+            );
+            return;
+        }
+        const lanes = gpu_ir.kind_lanes(kind);
+        assert(lanes == 2 or lanes == 4 or lanes == 8);
+        try self.fmt(
+            "{s} StateWord load_slot_msl(device atomic_uint* slots, u32 slot) {{\n" ++
+                "    StateWord r; u32 base = slot * {d}u;\n" ++
+                "    for (u32 i = 0u; i < {d}u; ++i) {{\n" ++
+                "        u32 lo = atomic_load_explicit(&slots[base + i * 2u],\n" ++
+                "            memory_order_relaxed);\n" ++
+                "        u32 hi = atomic_load_explicit(&slots[base + i * 2u + 1u],\n" ++
+                "            memory_order_relaxed);\n" ++
+                "        r.w[i] = ((u64)hi << 32u) | (u64)lo;\n" ++
+                "    }}\n" ++
+                "    return r;\n" ++
+                "}}\n\n",
+            .{ fq, lanes * 2, lanes },
         );
     }
 
@@ -2458,8 +2631,21 @@ const Emitter = struct {
         try self.str(k_vm_eval_loops_tail);
     }
 
+    /// `vm_exec_action` is the general bytecode interpreter invoked once per VM action; forcing
+    /// it out of line keeps one copy instead of one inlined copy per action call site, which
+    /// otherwise exhausts the Metal backend compiler's memory on specs with many VM actions.
+    fn noinline_qual(self: *const Emitter) []const u8 {
+        assert(@intFromEnum(self.target) <= 1);
+        const q = if (self.target == .msl)
+            "__attribute__((noinline)) static"
+        else
+            "__device__ __noinline__";
+        assert(q.len > 0);
+        return q;
+    }
+
     fn emit_vm_action_sig(self: *Emitter, has_loops: bool) Allocator.Error!void {
-        const fq = self.fn_qual();
+        const fq = self.noinline_qual();
         const tr = self.thr_ref();
         const vp = self.vis_param_type();
         assert(fq.len > 0);
@@ -2993,8 +3179,19 @@ const Emitter = struct {
         }
         try self.emit_kernel_expand_body();
         try self.str(if (self.target == .msl) k_flush_msl else k_flush_cuda);
-        if (self.target == .msl and self.prog.hash_layout.strategy != .exact_u32) {
-            try self.str(k_msl_wide_commit);
+        try self.emit_msl_aux_kernels();
+    }
+
+    /// MSL-only auxiliary kernels: wide two-phase commit and parallel visited-table rehash.
+    fn emit_msl_aux_kernels(self: *Emitter) Allocator.Error!void {
+        assert(@intFromEnum(self.target) <= 1);
+        assert(self.buf.items.len > 0);
+        if (self.target != .msl) return;
+        const exact = self.prog.hash_layout.strategy == .exact_u32;
+        if (!exact) try self.str(k_msl_wide_commit);
+        if (self.visited_mode == .hash) {
+            try self.str(k_msl_rehash_params);
+            try self.str(if (exact) k_msl_rehash_exact else k_msl_rehash_wide);
         }
     }
 
@@ -3125,11 +3322,25 @@ fn prog_has_action_loops(prog: *const GpuProgram) bool {
     return false;
 }
 
-/// Emits a complete, self-contained MSL 3.1 or CUDA C++ compute kernel for `prog`.
+/// Emits a complete, self-contained MSL 3.1 or CUDA C++ compute kernel for `prog`, using the
+/// dense visited bitmap whenever `gpu_ir.dense_visited_eligible(prog)`.
 pub fn emit_kernel(gpa: Allocator, prog: *const GpuProgram, target: Target) Allocator.Error![]u8 {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     assert(prog.vars.len > 0);
-    var em: Emitter = .{ .gpa = gpa, .prog = prog, .target = target };
+    return emit_kernel_mode(gpa, prog, target, gpu_ir.select_visited_mode(prog, false));
+}
+
+/// Emits the kernel with an explicit visited-set representation (`.dense_bitmap` requires
+/// `gpu_ir.dense_visited_eligible(prog)`).
+pub fn emit_kernel_mode(
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    target: Target,
+    mode: gpu_ir.VisitedMode,
+) Allocator.Error![]u8 {
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    assert(mode == .hash or gpu_ir.dense_visited_eligible(prog));
+    var em: Emitter = .{ .gpa = gpa, .prog = prog, .target = target, .visited_mode = mode };
     errdefer em.deinit();
     try em.emit_banner();
     try em.emit_preamble();
@@ -3195,5 +3406,46 @@ test "gpu_msl: emits complete MSL 3.1 and CUDA C++ kernels for example specs" {
         ) != null);
         try testing.expect(std.mem.indexOf(u8, cuda_src, "__shared__ StateWord tg_stage") != null);
         try testing.expect(std.mem.indexOf(u8, cuda_src, "atomicCAS") != null);
+    }
+}
+
+test "gpu_msl: dense bitmap, hash rehash kernels, and noinline VM emitted per visited mode" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const specs = [_][]const u8{
+        "examples/tlaplus-examples/transaction_commit/TCommit.tla",
+        "examples/fast-suite/Commit/Commit.tla",
+        "examples/tlaplus-examples/lamport_mutex/MCLamportMutex.tla",
+    };
+    for (specs) |spec_path| {
+        std.Io.Dir.cwd().access(io, spec_path, .{}) catch continue;
+        var loaded: gpu_ir.LoadedEnv = undefined;
+        try loaded.load_file(gpa, io, spec_path, null, &.{});
+        defer loaded.deinit(gpa);
+        var diag: gpu_ir.LowerDiag = .{};
+        var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+        defer prog.deinit(gpa);
+        const hash_src = try emit_kernel_mode(gpa, &prog, .msl, .hash);
+        defer gpa.free(hash_src);
+        try testing.expect(std.mem.indexOf(u8, hash_src, "visited=hash") != null);
+        try testing.expect(std.mem.indexOf(u8, hash_src, "kernel void rehash_table(") != null);
+        if (prog.hash_layout.strategy != .exact_u32) {
+            try testing.expect(std.mem.indexOf(u8, hash_src, "load_slot_msl(old_slots") != null);
+        }
+        if (prog.actions.len > 0) {
+            const ni = "__attribute__((noinline)) static void vm_exec_action(";
+            try testing.expect(std.mem.indexOf(u8, hash_src, ni) != null);
+        }
+        if (!gpu_ir.dense_visited_eligible(&prog)) continue;
+        const auto_src = try emit_kernel(gpa, &prog, .msl);
+        defer gpa.free(auto_src);
+        try testing.expect(std.mem.indexOf(u8, auto_src, "visited=dense_bitmap") != null);
+        const fetch_or = "atomic_fetch_or_explicit(word, bit";
+        try testing.expect(std.mem.indexOf(u8, auto_src, fetch_or) != null);
+        try testing.expect(std.mem.indexOf(u8, auto_src, "kernel void rehash_table(") == null);
+        const cuda_src = try emit_kernel(gpa, &prog, .cuda);
+        defer gpa.free(cuda_src);
+        try testing.expect(std.mem.indexOf(u8, cuda_src, "atomicOr(&vis[k >> 5u], bit)") != null);
     }
 }

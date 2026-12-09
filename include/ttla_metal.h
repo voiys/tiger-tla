@@ -43,6 +43,7 @@ typedef struct ttla_metal_wave_args {
     ttla_metal_buf_t *visited_primary; /* buffer(7) */
     ttla_metal_buf_t *visited_slots;   /* buffer(8) */
     uint32_t threadgroup_size;         /* 0 => auto (min(maxTotalThreads, 256)) */
+    uint64_t frontier_in_offset;       /* byte offset into frontier_in (frontier chunking) */
 } ttla_metal_wave_args_t;
 
 /* Returns 1 if a default Apple Metal GPU device is available, else 0. */
@@ -51,15 +52,33 @@ int ttla_metal_is_available(void);
 /* Copies the default Metal device name into `buf` (NUL-terminated). Returns 0 on success. */
 int ttla_metal_device_name(char *buf, size_t cap);
 
-/* Compiles MSL 3.1 source at runtime and creates a compute pipeline for `kernel_name`. */
+/* Outcome of the optional MTLBinaryArchive pipeline cache (`ttla_metal_cache_status`). */
+typedef enum ttla_metal_cache_status {
+    TTLA_METAL_CACHE_DISABLED = 0,     /* archive_path == NULL (e.g. TTLA_NO_GPU_CACHE=1) */
+    TTLA_METAL_CACHE_HIT = 1,          /* every pipeline loaded from the archive */
+    TTLA_METAL_CACHE_WRITTEN = 2,      /* miss: compiled fresh, archive serialized atomically */
+    TTLA_METAL_CACHE_REBUILT = 3,      /* corrupt/incompatible archive replaced by a fresh one */
+    TTLA_METAL_CACHE_WRITE_FAILED = 4  /* compiled fresh, but archive could not be written */
+} ttla_metal_cache_status_t;
+
+/*
+ * Compiles MSL 3.1 source at runtime and creates a compute pipeline for `kernel_name`
+ * (plus the optional `commit_claim`/`commit_finalize`/`rehash_table` kernels when present).
+ * `archive_path` (nullable) names an MTLBinaryArchive file used to skip GPU backend
+ * compilation on a hit; on a miss it is serialized via temp file + rename(2).
+ */
 int ttla_metal_create(
     const char *msl_source,
     size_t msl_len,
     const char *kernel_name,
+    const char *archive_path,
     char *err_buf,
     size_t err_cap,
     ttla_metal_ctx_t **out_ctx
 );
+
+/* Returns the `ttla_metal_cache_status_t` recorded by `ttla_metal_create`. */
+int ttla_metal_cache_status(const ttla_metal_ctx_t *ctx);
 
 /* Releases the Metal pipeline, command queue, and device context. */
 void ttla_metal_destroy(ttla_metal_ctx_t *ctx);
@@ -111,6 +130,34 @@ typedef struct ttla_metal_commit_args {
 int ttla_metal_dispatch_wave(
     ttla_metal_ctx_t *ctx,
     const ttla_metal_wave_args_t *args
+);
+
+/* Matches `struct RehashParams` emitted by `src/gpu_msl.zig` (16 bytes). */
+typedef struct ttla_metal_rehash_params {
+    uint32_t old_cap;
+    uint32_t new_mask;
+    uint32_t max_probe;
+    uint32_t _pad0;
+} ttla_metal_rehash_params_t;
+
+/* Bindings `[[buffer(0)]]..[[buffer(5)]]` of the `rehash_table` kernel. */
+typedef struct ttla_metal_rehash_args {
+    ttla_metal_rehash_params_t params;
+    ttla_metal_buf_t *old_primary;     /* buffer(1) */
+    ttla_metal_buf_t *old_slots;       /* buffer(2) */
+    ttla_metal_buf_t *new_primary;     /* buffer(3): blit-filled with `empty_byte` first */
+    ttla_metal_buf_t *new_slots;       /* buffer(4) */
+    ttla_metal_buf_t *counters;        /* buffer(5): u32[2] {moved, failed}, zeroed first */
+    uint32_t empty_byte;               /* 0xFF (exact_u32 sentinel) or 0x00 (wide tags) */
+} ttla_metal_rehash_args_t;
+
+/* Fills the whole buffer with `byte` on the GPU (blit encoder) and waits for completion. */
+int ttla_metal_fill(ttla_metal_ctx_t *ctx, ttla_metal_buf_t *buf, uint32_t byte);
+
+/* Blit-clears the new table + counters, then re-inserts every old key in parallel. */
+int ttla_metal_rehash(
+    ttla_metal_ctx_t *ctx,
+    const ttla_metal_rehash_args_t *args
 );
 
 /* Encodes commit_claim + encoder memory barrier + commit_finalize in one command buffer. */

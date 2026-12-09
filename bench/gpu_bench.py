@@ -6,9 +6,22 @@ Partitions runs by GPU vendor/architecture (Apple Silicon Metal now; extensible
 to NVIDIA CUDA and AMD ROCm/HIP) and enforces a mandatory CPU-oracle exact
 distinct-state + verdict Qualification Gate on every model.
 
+Every model is timed twice:
+  - Cold: `TTLA_NO_GPU_CACHE=1` (no MTLBinaryArchive read or write; full pipeline build).
+  - Warm: cached MTLBinaryArchive in an isolated, per-invocation `XDG_CACHE_HOME`
+    (primed by one untimed run). Only compiled shader binaries are cached, never
+    visited sets, counts, or verdicts.
+Caveat: Apple's own per-application Metal shader cache cannot be disabled from user
+space, so "Cold" means "no ttla archive", not "first compile ever on this machine".
+
+Qualification Gate (EVERY timed run): distinct + verdict must equal the CPU oracle AND
+the run must have stayed on the GPU (`TTLA_METAL_VERBOSE=1` reports the Metal context;
+any `ttla-metal:` runtime-error / compile-failure line means a silent CPU fallback).
+
 Outputs:
   - bench/gpu_history.jsonl   (append-only machine-readable log)
   - bench/GPU_PROGRESSION.md  (human-readable Bucket 3 progression & latest table)
+  (`--dry-run` prints results without touching either file.)
 """
 
 from __future__ import annotations
@@ -66,14 +79,65 @@ def detect_gpu_hardware() -> dict:
     }
 
 
-def run_ttla(bin_path: Path, args: list[str], timeout: int = 180) -> tuple[float, dict]:
+FALLBACK_MARKERS = ("ttla-metal: GPU run ended in runtime error", "ttla-metal: MSL compile failed")
+
+
+def run_ttla(bin_path: Path, args: list[str], timeout: int = 180, env: dict | None = None) -> tuple[float, dict]:
     t0 = time.perf_counter()
-    p = subprocess.run([str(bin_path)] + args, cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout)
+    try:
+        p = subprocess.run(
+            [str(bin_path)] + args, cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout, env=env
+        )
+    except subprocess.TimeoutExpired:
+        return (time.perf_counter() - t0) * 1000.0, {"status": "timeout", "distinct": -1, "stderr": ""}
     ms = (time.perf_counter() - t0) * 1000.0
     out = p.stdout.strip()
     if out.startswith("{"):
-        return ms, json.loads(out)
+        j = json.loads(out)
+        j["stderr"] = p.stderr
+        return ms, j
     return ms, {"status": f"rc={p.returncode}", "distinct": -1, "stderr": p.stderr[:300]}
+
+
+def gpu_engine_info(j: dict) -> tuple[bool, str]:
+    """Returns (stayed_on_gpu, cache_status) from `TTLA_METAL_VERBOSE=1` stderr."""
+    err = j.get("stderr", "")
+    cache = "none"
+    completed = False
+    for line in err.splitlines():
+        if line.startswith("ttla-metal: cache="):
+            cache = line.split("=", 1)[1].strip()
+        elif line.strip() == "ttla-metal: completed":
+            completed = True
+    on_gpu = completed and cache != "none" and not any(m in err for m in FALLBACK_MARKERS)
+    return on_gpu, cache
+
+
+def time_gpu_rounds(bin_path: Path, gpu_args: list[str], env: dict, rounds: int, oracle: tuple) -> dict:
+    """Runs `rounds` timed GPU runs; every run must pass the exact-parity + on-GPU gate."""
+    oracle_d, oracle_st = oracle
+    times: list[float] = []
+    caches: list[str] = []
+    exact = oracle_d > 0
+    on_gpu_all = True
+    last: dict = {}
+    for _ in range(rounds):
+        ms, j = run_ttla(bin_path, gpu_args, env=env)
+        on_gpu, cache = gpu_engine_info(j)
+        times.append(ms)
+        caches.append(cache)
+        on_gpu_all = on_gpu_all and on_gpu
+        if j.get("distinct") != oracle_d or j.get("status") != oracle_st:
+            exact = False
+        last = j
+    return {
+        "median_ms": statistics.median(times),
+        "samples_ms": [round(x, 2) for x in times],
+        "caches": caches,
+        "exact": exact,
+        "on_gpu": on_gpu_all,
+        "last": last,
+    }
 
 
 def build_gpu_suite(td: Path) -> list[tuple[str, str, str]]:
@@ -150,16 +214,18 @@ def render_gpu_md(entries: list[dict]) -> None:
         f"## Latest Bucket 3A Run (`{latest['tag']}` · {latest['timestamp_utc']})",
         "",
         f"- **Hardware:** `{hw.get('gpu', '?')}` · `{hw.get('backend', '?')}` · `{hw.get('os', '?')}` (`{hw.get('arch', '?')}`)",
-        f"- **Rounds:** median of `{latest.get('rounds', 1)}` (cold MSL shader compile included in wall time)",
+        f"- **Rounds:** median of `{latest.get('rounds', 1)}` per column. **Cold** = `TTLA_NO_GPU_CACHE=1` (no MTLBinaryArchive; Apple's per-app OS shader cache may still be warm). **Warm** = cached MTLBinaryArchive (compiled shader binaries only; never states or verdicts).",
         "",
-        "| Model | Distinct States | GPU Wall (ms) | GPU Throughput | Gate Parity |",
-        "|---|---:|---:|---:|---|",
+        "| Model | Distinct States | Cold Wall (ms) | Warm Wall (ms) | Cold Throughput | Gate Parity |",
+        "|---|---:|---:|---:|---:|---|",
     ])
     disq = []
     for m in latest.get("models", []):
         if m.get("qualified"):
+            warm = m.get("gpu_warm_ms")
+            warm_s = f"**{warm:.1f}**" if warm is not None else "—"
             lines.append(
-                f"| `{m['name']}` | {m['distinct']:,} | **{m['gpu_ms']:.1f}** | {m['gpu_mps']:.2f}M states/s | EXACT |"
+                f"| `{m['name']}` | {m['distinct']:,} | **{m['gpu_ms']:.1f}** | {warm_s} | {m['gpu_mps']:.2f}M states/s | EXACT |"
             )
         else:
             disq.append(m)
@@ -168,11 +234,13 @@ def render_gpu_md(entries: list[dict]) -> None:
             "",
             "**Did Not Qualify (Failed CPU-Oracle Parity Gate):**",
             "",
-            "| Model | Expected Distinct | GPU Distinct | Status |",
-            "|---|---:|---:|---|",
+            "| Model | Expected Distinct | GPU Distinct | Status | Reason |",
+            "|---|---:|---:|---|---|",
         ])
         for m in disq:
-            lines.append(f"| `{m['name']}` | {m.get('oracle_distinct', -1):,} | {m.get('distinct', -1):,} | {m.get('status', 'fail')} |")
+            lines.append(
+                f"| `{m['name']}` | {m.get('oracle_distinct', -1):,} | {m.get('distinct', -1):,} | {m.get('status', 'fail')} | {m.get('disq_reason', 'parity')} |"
+            )
 
     lines.extend([
         "",
@@ -193,6 +261,7 @@ def main() -> None:
     ap.add_argument("--notes", default="")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--rebuild-views", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="print results; do not write history/progression")
     args = ap.parse_args()
 
     entries: list[dict] = []
@@ -209,36 +278,48 @@ def main() -> None:
     results = []
     with tempfile.TemporaryDirectory(prefix="ttla_gpu_bench_") as td:
         suite = build_gpu_suite(Path(td))
+        base_env = dict(os.environ)
+        base_env["TTLA_METAL_VERBOSE"] = "1"
+        base_env.pop("TTLA_GPU_VISITED", None)
+        cold_env = dict(base_env, TTLA_NO_GPU_CACHE="1")
+        warm_env = dict(base_env, XDG_CACHE_HOME=str(Path(td) / "xdg-cache"))
+        warm_env.pop("TTLA_NO_GPU_CACHE", None)
         print(f"Bucket 3 GPU Benchmark ({hw['backend']} · {hw['gpu']}, rounds={args.rounds})")
-        print(f"{'Model':<18} {'GPU med(ms)':>12} {'Distinct':>14} {'GPU M/s':>10} {'Gate':>8}")
-        print("-" * 68)
+        print(f"{'Model':<18} {'Cold(ms)':>10} {'Warm(ms)':>10} {'Distinct':>14} {'Cold M/s':>9} {'Gate':>12}")
+        print("-" * 80)
         for name, tla, cfg in suite:
             _, oracle_j = run_ttla(bin_path, ["-workers", "auto", "-config", cfg, "-json", tla])
-            oracle_d = oracle_j.get("distinct", -1)
-            oracle_st = oracle_j.get("status")
-            gpu_times = []
-            last_j: dict = {}
-            all_exact = True
-            for _ in range(args.rounds):
-                ms, jg = run_ttla(bin_path, ["--gpu", "-workers", "auto", "-config", cfg, "-json", tla])
-                gpu_times.append(ms)
-                last_j = jg
-                if jg.get("distinct") != oracle_d or jg.get("status") != oracle_st or oracle_d <= 0:
-                    all_exact = False
-            med_ms = statistics.median(gpu_times)
-            d = last_j.get("distinct", -1)
-            mps = (d / (med_ms / 1000.0)) / 1e6 if (d > 0 and med_ms > 0) else 0.0
-            gate = "EXACT" if all_exact else f"DISQ({d}/{oracle_d})"
-            print(f"{name:<18} {med_ms:12.1f} {d:14,} {mps:9.2f}M {gate:>8}")
+            oracle = (oracle_j.get("distinct", -1), oracle_j.get("status"))
+            gpu_args = ["--gpu", "-workers", "auto", "-config", cfg, "-json", tla]
+            cold = time_gpu_rounds(bin_path, gpu_args, cold_env, args.rounds, oracle)
+            _, prime_j = run_ttla(bin_path, gpu_args, env=warm_env)  # untimed: writes the archive
+            warm = time_gpu_rounds(bin_path, gpu_args, warm_env, args.rounds, oracle)
+            prime_cache = gpu_engine_info(prime_j)[1]
+            warm_hits = all(c == "hit" for c in warm["caches"])
+            qualified = cold["exact"] and warm["exact"] and cold["on_gpu"] and warm["on_gpu"]
+            reason = "" if qualified else (
+                "CPU fallback (not on GPU)" if not (cold["on_gpu"] and warm["on_gpu"]) else "parity mismatch"
+            )
+            d = cold["last"].get("distinct", -1)
+            cold_ms = cold["median_ms"]
+            mps = (d / (cold_ms / 1000.0)) / 1e6 if (d > 0 and cold_ms > 0) else 0.0
+            gate = "EXACT" if qualified else ("CPU-FALLBACK" if reason.startswith("CPU") else f"DISQ({d}/{oracle[0]})")
+            print(f"{name:<18} {cold_ms:10.1f} {warm['median_ms']:10.1f} {d:14,} {mps:8.2f}M {gate:>12}"
+                  f"  [prime={prime_cache} warm={'hit' if warm_hits else ','.join(warm['caches'])}]")
             results.append({
                 "name": name,
                 "distinct": d,
-                "oracle_distinct": oracle_d,
-                "status": last_j.get("status"),
-                "gpu_ms": round(med_ms, 2),
-                "gpu_samples_ms": [round(x, 2) for x in gpu_times],
+                "oracle_distinct": oracle[0],
+                "status": cold["last"].get("status"),
+                "gpu_ms": round(cold_ms, 2),
+                "gpu_samples_ms": cold["samples_ms"],
+                "gpu_warm_ms": round(warm["median_ms"], 2),
+                "gpu_warm_samples_ms": warm["samples_ms"],
+                "warm_cache": warm["caches"],
+                "prime_cache": prime_cache,
                 "gpu_mps": round(mps, 2),
-                "qualified": all_exact,
+                "qualified": qualified,
+                "disq_reason": reason,
             })
 
     entry = {
@@ -250,6 +331,10 @@ def main() -> None:
         "hardware": hw,
         "models": results,
     }
+    if args.dry_run:
+        print("--dry-run: not writing gpu_history.jsonl / GPU_PROGRESSION.md")
+        print(json.dumps(entry, indent=2))
+        return
     entries.append(entry)
     GPU_HISTORY.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
     render_gpu_md(entries)

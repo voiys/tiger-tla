@@ -34,12 +34,17 @@ pub const GpuViolationKind = enum(u8) {
     implied_action = 6,
 };
 
+/// Visited-set preference: `.auto` uses the dense bitmap whenever
+/// `gpu_ir.dense_visited_eligible`, `.hash` forces the open-addressing table (A/B testing).
+pub const VisitedPref = enum(u8) { auto, hash };
+
 pub const GpuRunConfig = struct {
     initial_table_pow2: u6 = 12,
     max_table_pow2: u6 = 25,
     max_probe: u32 = 4096,
     check_deadlock: bool = true,
     max_states: u64 = 0,
+    visited_mode: VisitedPref = .auto,
 };
 
 pub const GpuRunResult = struct {
@@ -112,6 +117,47 @@ pub const GpuVisitedTable = struct {
     slots_u64: []u64 = &.{},
     tags_u64: []u64 = &.{},
     slots_wide: []WordVal = &.{},
+    /// Dense 1-bit-per-state bitmap (`gpu_ir.VisitedMode.dense_bitmap`); empty in hash mode.
+    dense_words: []u32 = &.{},
+    dense_total_bits: u32 = 0,
+
+    /// Dense bitmap over `2^total_bits` exact keys: never grows, never probes, never aliases.
+    pub fn init_dense(
+        gpa: Allocator,
+        layout: gpu_ir.HashLayout,
+        total_bits: u32,
+    ) Allocator.Error!GpuVisitedTable {
+        assert(total_bits >= 1 and total_bits <= gpu_ir.dense_visited_max_bits);
+        assert(layout.strategy == .exact_u32);
+        const pow: u6 = @intCast(@max(total_bits, 4));
+        const words = try gpa.alloc(u32, gpu_ir.dense_visited_words(total_bits));
+        @memset(words, 0);
+        return .{
+            .kind = layout.word_kind,
+            .strategy = layout.strategy,
+            .pow2 = pow,
+            .max_pow2 = pow,
+            .max_probe = 1,
+            .dense_words = words,
+            .dense_total_bits = total_bits,
+        };
+    }
+
+    /// Mirrors the emitted `atomic_fetch_or_explicit(&bitmap[key >> 5], 1 << (key & 31))`.
+    fn insert_dense(self: *GpuVisitedTable, key: WordVal) InsertResult {
+        assert(self.dense_words.len == gpu_ir.dense_visited_words(self.dense_total_bits));
+        assert(self.strategy == .exact_u32);
+        const k: u32 = @truncate(key[0]);
+        if ((key[0] >> @intCast(self.dense_total_bits)) != 0) return .table_full;
+        const idx: usize = k >> 5;
+        assert(idx < self.dense_words.len);
+        const bit: u32 = @as(u32, 1) << @intCast(k & 31);
+        if ((self.dense_words[idx] & bit) != 0) return .duplicate;
+        self.dense_words[idx] |= bit;
+        self.count += 1;
+        self.max_probe_seen = 1;
+        return .fresh;
+    }
 
     pub fn init(
         gpa: Allocator,
@@ -140,6 +186,7 @@ pub const GpuVisitedTable = struct {
         if (self.slots_u64.len > 0) gpa.free(self.slots_u64);
         if (self.tags_u64.len > 0) gpa.free(self.tags_u64);
         if (self.slots_wide.len > 0) gpa.free(self.slots_wide);
+        if (self.dense_words.len > 0) gpa.free(self.dense_words);
         self.* = undefined;
     }
 
@@ -169,6 +216,7 @@ pub const GpuVisitedTable = struct {
         const cap: u64 = @as(u64, 1) << self.pow2;
         assert(cap >= 16);
         assert(self.count <= cap);
+        if (self.dense_words.len > 0) return false;
         return self.pow2 < self.max_pow2 and self.count * 10 >= cap * 6;
     }
 
@@ -216,6 +264,7 @@ pub const GpuVisitedTable = struct {
     }
 
     pub fn insert(self: *GpuVisitedTable, key: WordVal) InsertResult {
+        if (self.dense_words.len > 0) return self.insert_dense(key);
         const mask: usize = (@as(usize, 1) << self.pow2) - 1;
         const mix = gpu_ir.word_mix64(self.kind, key);
         const h32: u32 = @truncate(mix ^ (mix >> 32));
@@ -1206,8 +1255,8 @@ fn eval_expr_value(prog: *const GpuProgram, state: WordVal, range: ir.Range) Eva
 
 fn eval_predicate(prog: *const GpuProgram, state: WordVal, range: ir.Range) EvalErr!bool {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    assert(range.len > 0);
     const raw = try eval_expr_value(prog, state, range);
-    assert(raw <= 1 or true);
     return as_bool(raw);
 }
 
@@ -1281,16 +1330,20 @@ fn eval_invariant(prog: *const GpuProgram, state: WordVal, idx: u32) EvalErr!boo
     return eval_predicate(prog, state, inv.ops);
 }
 
+pub fn check_init_invariants(prog: *const GpuProgram, state: WordVal) EvalErr!?u32 {
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    assert(!gpu_ir.word_eql(prog.word_kind, state, gpu_ir.word_empty(prog.word_kind)));
+    for (0..prog.invariants.len) |i| {
+        if (!try eval_invariant(prog, state, @intCast(i))) return @intCast(i);
+    }
+    return null;
+}
+
 fn check_invariants(prog: *const GpuProgram, t: Transition, is_init: bool) EvalErr!?u32 {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     assert(!gpu_ir.word_eql(prog.word_kind, t.state, gpu_ir.word_empty(prog.word_kind)));
     if (t.except_viol_inv) |idx| return idx;
-    if (is_init) {
-        for (0..prog.invariants.len) |i| {
-            if (!try eval_invariant(prog, t.state, @intCast(i))) return @intCast(i);
-        }
-        return null;
-    }
+    if (is_init) return check_init_invariants(prog, t.state);
     if (t.inv_mask == 0) return null;
     if (prog.trusted_domains and t.inv_mask != gpu_ir.all_invariants) {
         var m = t.inv_mask;
@@ -1298,6 +1351,11 @@ fn check_invariants(prog: *const GpuProgram, t: Transition, is_init: bool) EvalE
             const idx: u32 = @ctz(m);
             if (idx >= prog.invariants.len) return error.Bail;
             if (!try eval_invariant(prog, t.state, idx)) return idx;
+        }
+        if (prog.invariants.len > 64) {
+            for (64..prog.invariants.len) |i| {
+                if (!try eval_invariant(prog, t.state, @intCast(i))) return @intCast(i);
+            }
         }
         return null;
     }
@@ -1317,7 +1375,7 @@ fn check_invariants(prog: *const GpuProgram, t: Transition, is_init: bool) EvalE
     return null;
 }
 
-fn check_constraints(prog: *const GpuProgram, state: WordVal) EvalErr!bool {
+pub fn check_constraints(prog: *const GpuProgram, state: WordVal) EvalErr!bool {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     if (prog.constraints_fast) |cf| return eval_fast_pred(prog, cf, state);
     if (prog.constraints) |cr| return eval_predicate(prog, state, cr);
@@ -1377,7 +1435,7 @@ fn remap_sym_val(
     };
 }
 
-fn canonicalize_key(prog: *const GpuProgram, state: WordVal) EvalErr!WordVal {
+pub fn canonicalize_key(prog: *const GpuProgram, state: WordVal) EvalErr!WordVal {
     const kind = prog.word_kind;
     const viewed = try eval_view(prog, state);
     const sym = prog.symmetry orelse return viewed;
@@ -1805,13 +1863,17 @@ pub fn run_sim(
     assert(cfg.initial_table_pow2 >= 4 and cfg.initial_table_pow2 <= cfg.max_table_pow2);
 
     var result: GpuRunResult = .{};
-    var visited = try GpuVisitedTable.init(
-        gpa,
-        prog.hash_layout,
-        cfg.initial_table_pow2,
-        cfg.max_table_pow2,
-        cfg.max_probe,
-    );
+    const mode = gpu_ir.select_visited_mode(prog, cfg.visited_mode == .hash);
+    var visited = if (mode == .dense_bitmap)
+        try GpuVisitedTable.init_dense(gpa, prog.hash_layout, prog.total_bits)
+    else
+        try GpuVisitedTable.init(
+            gpa,
+            prog.hash_layout,
+            cfg.initial_table_pow2,
+            cfg.max_table_pow2,
+            cfg.max_probe,
+        );
     defer visited.deinit(gpa);
 
     var frontier_a: std.ArrayList(WordVal) = .empty;
@@ -1917,17 +1979,20 @@ fn expect_file_parity(spec_path: []const u8, exact_generated: bool) !void {
     var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
     defer prog.deinit(gpa);
 
-    const sim = try run_sim(gpa, &prog, .{});
-    try testing.expectEqual(ref.status, sim.status);
-    try testing.expectEqual(ref.distinct, sim.distinct);
-    if (exact_generated) {
-        try testing.expectEqual(ref.generated, sim.generated);
-    } else {
-        try testing.expect(sim.generated >= sim.distinct and sim.generated <= ref.generated);
+    // Dense bitmap (when eligible) and forced hash table must both match the CPU oracle.
+    for ([_]VisitedPref{ .auto, .hash }) |pref| {
+        const sim = try run_sim(gpa, &prog, .{ .visited_mode = pref });
+        try testing.expectEqual(ref.status, sim.status);
+        try testing.expectEqual(ref.distinct, sim.distinct);
+        if (exact_generated) {
+            try testing.expectEqual(ref.generated, sim.generated);
+        } else {
+            try testing.expect(sim.generated >= sim.distinct and sim.generated <= ref.generated);
+        }
+        try testing.expectEqual(ref.depth, sim.depth);
+        try testing.expectEqual(ref.init_distinct, sim.init_distinct);
+        try testing.expectEqual(ref.init_generated, sim.init_generated);
     }
-    try testing.expectEqual(ref.depth, sim.depth);
-    try testing.expectEqual(ref.init_distinct, sim.init_distinct);
-    try testing.expectEqual(ref.init_generated, sim.init_generated);
 }
 
 test "gpu_sim: 100% parity with pipeline on TCommit, TwoPhase, Pipeline36, Queue, GameOfLife" {
@@ -2024,13 +2089,26 @@ test "gpu_sim: DieHard invariant violation and deadlock parity with pipeline" {
     var diag: gpu_ir.LowerDiag = .{};
     var prog_dh = try gpu_ir.lower_env(gpa, &loaded_dh.env, .{}, &diag);
     defer prog_dh.deinit(gpa);
-    const sim_dh = try run_sim(gpa, &prog_dh, .{});
-    try testing.expectEqual(types.CheckStatus.invariant, ref_dh.status);
-    try testing.expectEqual(ref_dh.status, sim_dh.status);
-    try testing.expectEqual(GpuViolationKind.invariant, sim_dh.violation);
-    try testing.expect(sim_dh.violation_state != null);
-    try testing.expect(sim_dh.violation_parent != null);
-    try testing.expectEqualStrings("NotSolved", sim_dh.violated_name.?);
+    const dh_mode = gpu_ir.select_visited_mode(&prog_dh, false);
+    try testing.expectEqual(gpu_ir.VisitedMode.dense_bitmap, dh_mode);
+    const kind_dh = prog_dh.word_kind;
+    const sim_dense = try run_sim(gpa, &prog_dh, .{});
+    for ([_]VisitedPref{ .auto, .hash }) |pref| {
+        const sim_dh = try run_sim(gpa, &prog_dh, .{ .visited_mode = pref });
+        try testing.expectEqual(types.CheckStatus.invariant, ref_dh.status);
+        try testing.expectEqual(ref_dh.status, sim_dh.status);
+        try testing.expectEqual(GpuViolationKind.invariant, sim_dh.violation);
+        try testing.expect(sim_dh.violation_state != null);
+        try testing.expect(sim_dh.violation_parent != null);
+        try testing.expectEqualStrings("NotSolved", sim_dh.violated_name.?);
+        // Same deterministic BFS order => bit-identical counterexample in both modes.
+        const st_a = sim_dense.violation_state.?;
+        const par_a = sim_dense.violation_parent.?;
+        try testing.expect(gpu_ir.word_eql(kind_dh, st_a, sim_dh.violation_state.?));
+        try testing.expect(gpu_ir.word_eql(kind_dh, par_a, sim_dh.violation_parent.?));
+        try testing.expectEqual(sim_dense.distinct, sim_dh.distinct);
+        try testing.expectEqual(sim_dense.depth, sim_dh.depth);
+    }
 
     const dl_tla =
         \\---- MODULE DeadlockSpec ----
@@ -2049,11 +2127,43 @@ test "gpu_sim: DieHard invariant violation and deadlock parity with pipeline" {
     defer loaded_dl.deinit(gpa);
     var prog_dl = try gpu_ir.lower_env(gpa, &loaded_dl.env, .{}, &diag);
     defer prog_dl.deinit(gpa);
-    const sim_dl = try run_sim(gpa, &prog_dl, .{});
-    try testing.expectEqual(types.CheckStatus.deadlock, ref_dl.status);
-    try testing.expectEqual(ref_dl.status, sim_dl.status);
-    try testing.expectEqual(GpuViolationKind.deadlock, sim_dl.violation);
-    try testing.expectEqual(@as(u64, 4), sim_dl.distinct);
+    for ([_]VisitedPref{ .auto, .hash }) |pref| {
+        const sim_dl = try run_sim(gpa, &prog_dl, .{ .visited_mode = pref });
+        try testing.expectEqual(types.CheckStatus.deadlock, ref_dl.status);
+        try testing.expectEqual(ref_dl.status, sim_dl.status);
+        try testing.expectEqual(GpuViolationKind.deadlock, sim_dl.violation);
+        try testing.expectEqual(@as(u64, 4), sim_dl.distinct);
+    }
+}
+
+test "gpu_sim: dense bitmap visited table is exact, never grows, rejects out-of-range keys" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const layout = gpu_ir.HashLayout.for_word_kind(.w32);
+    var tbl = try GpuVisitedTable.init_dense(gpa, layout, 12);
+    defer tbl.deinit(gpa);
+    try testing.expectEqual(@as(usize, 128), tbl.dense_words.len);
+    for (0..4096) |k| {
+        var w = gpu_ir.word_zero;
+        w[0] = (k * 2654435761) & 4095;
+        const first = tbl.insert(w);
+        try testing.expect(first == .fresh or first == .duplicate);
+        try testing.expectEqual(InsertResult.duplicate, tbl.insert(w));
+        try testing.expect(!tbl.needs_grow());
+    }
+    // 2654435761 is odd, so k -> k * c mod 4096 is a bijection: every key exactly once.
+    try testing.expectEqual(@as(u64, 4096), tbl.count);
+    for (tbl.dense_words) |word| try testing.expectEqual(std.math.maxInt(u32), word);
+    var oob = gpu_ir.word_zero;
+    oob[0] = 4096;
+    try testing.expectEqual(InsertResult.table_full, tbl.insert(oob));
+    try testing.expectEqual(@as(u32, 0), tbl.resizes);
+    var tiny = try GpuVisitedTable.init_dense(gpa, layout, 1);
+    defer tiny.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), tiny.dense_words.len);
+    try testing.expectEqual(InsertResult.fresh, tiny.insert(gpu_ir.word_zero));
+    oob[0] = 2;
+    try testing.expectEqual(InsertResult.table_full, tiny.insert(oob));
 }
 
 test "gpu_sim: visited table strategies across w32, w64, w128, w256 with dynamic grow" {
