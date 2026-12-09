@@ -5,11 +5,11 @@
 [![CI](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml/badge.svg)](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/voiys/tiger-tla)](https://github.com/voiys/tiger-tla/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-black.svg)](LICENSE)
-[![WASM Playground](https://img.shields.io/badge/try%20live-WASM%20playground-e8320a.svg)](https://voiys.github.io/tiger-tla/)
+[![WASM Playground](https://img.shields.io/badge/try%20live-WASM%20playground-e8320a.svg)](https://tiger-tla.dev/playground)
 
 `tiger-tla` is a [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and PlusCal model checker that runs your existing `.tla` and `.cfg` files without Java. It accepts TLC's command-line flags and exit codes, so it can replace `tla2tools.jar` in scripts, CI and editors.
 
-[Try it in the browser](https://voiys.github.io/tiger-tla/)
+[Website & interactive course](https://tiger-tla.dev/) · [Try it in the browser](https://tiger-tla.dev/playground) · [Docs](https://tiger-tla.dev/docs)
 
 - Checks the 12 `tlaplus/Examples` models in our benchmark in 4.49 s (227 MB peak RAM). The next-fastest instant-start checker (`tlx`) takes 7.39 s (669 MB), `tla-next` takes 17.35 s, and Java TLC needs 83 s for 11 of them and times out on the 12th. It also has the lowest peak memory of the group.
 - Supports PlusCal, the standard and community modules, liveness and other temporal properties, and symmetry.
@@ -19,7 +19,7 @@
 
 ![Java TLC and tiger-tla checking the same spec in a terminal](assets/java-vs-tiger-tla.gif)
 
-Java TLC (nightly 2026.11.28) and tiger-tla 0.7.0 checking `MCLamportMutex` from `tlaplus/Examples` on an Apple M4 Max. Both find 724,274 distinct states. In this run TLC takes 3.1 s and tiger-tla 0.17 s. The benchmark table below has the controlled numbers. The recording script is [`assets/java-vs-tiger-tla.tape`](assets/java-vs-tiger-tla.tape).
+Java TLC (nightly 2026.11.28) and tiger-tla 0.9.0 (`ttla`) checking `MCLamportMutex` from `tlaplus/Examples` on an Apple M4 Max. Both find 724,274 distinct states. In this run TLC takes 3.2 s and `ttla` 0.11 s. The benchmark table below has the controlled numbers. The recording script is [`assets/java-vs-tiger-tla.tape`](assets/java-vs-tiger-tla.tape).
 
 ## Quickstart
 
@@ -42,40 +42,42 @@ irm https://raw.githubusercontent.com/voiys/tiger-tla/main/install.ps1 | iex
 nix run github:voiys/tiger-tla -- -workers auto Spec.tla
 
 # mise
-mise use ubi:voiys/tiger-tla
+mise use github:voiys/tiger-tla
 ```
+
+The CLI binary is `ttla` (installers also link `tiger-tla` as a compatibility alias).
 
 ### Run
 
 ```sh
 # Check a spec on all cores (reads Spec.cfg if present)
-tiger-tla -workers auto Spec.tla
+ttla -workers auto Spec.tla
 
 # Print only what changed at each step of a counterexample
-tiger-tla --diff-trace Spec.tla
+ttla --diff-trace Spec.tla
 
 # JSON output
-tiger-tla -json Spec.tla
+ttla -json Spec.tla
 
 # Reuse earlier results when only invariants changed
-tiger-tla --cache Spec.tla
+ttla --cache Spec.tla
 
 # Keep the state space on disk under a memory cap, checkpoint every 15 minutes, resume later
-tiger-tla -workers auto -store /tmp/tla-state -fpmem 64 -checkpoint 15 Spec.tla
-tiger-tla -workers auto -recover /tmp/tla-state Spec.tla
+ttla -workers auto -store /tmp/tla-state -fpmem 64 -checkpoint 15 Spec.tla
+ttla -workers auto -recover /tmp/tla-state Spec.tla
 
 # Validate an execution trace against a spec
-tiger-tla --trace trace.ndjson Spec.tla
+ttla --trace trace.ndjson Spec.tla
 
 # Symbolic checking and inductive invariant proofs
-tiger-tla --symbolic Spec.tla
-tiger-tla --prove Spec.tla
+ttla --symbolic Spec.tla
+ttla --prove Spec.tla
 
 # Start the built-in LSP 3.17 server over stdio (see docs/LSP.md for VS Code, Neovim, Helix, Zed)
-tiger-tla lsp
+ttla lsp
 
 # Accepts the Java TLC invocation unchanged
-tiger-tla java -cp tla2tools.jar tlc2.TLC -workers auto Spec.tla
+ttla java -cp tla2tools.jar tlc2.TLC -workers auto Spec.tla
 ```
 
 ### Counterexamples with `--diff-trace`
@@ -140,7 +142,7 @@ Needs Zig 0.16.0 and nothing else:
 git clone https://github.com/voiys/tiger-tla.git
 cd tiger-tla
 zig build -Doptimize=ReleaseSafe
-./zig-out/bin/tiger-tla -workers auto Spec.tla
+./zig-out/bin/ttla -workers auto Spec.tla
 ```
 
 ## License

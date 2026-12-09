@@ -197,13 +197,13 @@ const ignored_with_value = [_][]const u8{
 const ignored_flags = [_][]const u8{"-gzip"};
 
 const usage =
-    \\tiger-tla - a TLA+ model checker (TLC-compatible command line)
+    \\ttla (tiger-tla) - a TLA+ model checker (TLC-compatible command line)
     \\
-    \\Usage: tiger-tla [options] SPEC[.tla]
-    \\       tiger-tla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
-    \\       tiger-tla conform [options] SPEC[.tla] TRACE
-    \\       tiger-tla lsp
-    \\       tiger-tla java [jvm options] tlc2.TLC [options] SPEC[.tla]
+    \\Usage: ttla [options] SPEC[.tla]
+    \\       ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
+    \\       ttla conform [options] SPEC[.tla] TRACE
+    \\       ttla lsp
+    \\       ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]
     \\
     \\  -config FILE          configuration file (default: SPEC.cfg)
     \\  -workers N|auto       number of worker threads (auto: one per core)
@@ -600,8 +600,15 @@ pub fn strip_java_shim(argv: []const []const u8, diag: *Diagnostic) ParseError![
     return argv[i + 1 ..];
 }
 
-/// Parses a full command line: `prog_name` decides the java shim (`java`, `tiger-tla-java`),
-/// as does a leading `java` argument.
+fn is_java_shim_name(base: []const u8) bool {
+    assert(base.len < std.math.maxInt(u32));
+    return std.mem.eql(u8, base, "java") or
+        std.mem.startsWith(u8, base, "ttla-java") or
+        std.mem.startsWith(u8, base, "tiger-tla-java");
+}
+
+/// Parses a full command line: `prog_name` decides the java shim
+/// (`java`, `ttla-java`, `tiger-tla-java`), as does a leading `java` argument.
 pub fn parse_command_line(
     prog_name: []const u8,
     argv: []const []const u8,
@@ -612,7 +619,7 @@ pub fn parse_command_line(
     assert(argv.len < std.math.maxInt(u32));
     const base = std.fs.path.basename(prog_name);
     var rest = argv;
-    var java = std.mem.eql(u8, base, "java") or std.mem.startsWith(u8, base, "tiger-tla-java");
+    var java = is_java_shim_name(base);
     if (!java and rest.len > 0 and std.mem.eql(u8, rest[0], "java")) {
         java = true;
         rest = rest[1..];
@@ -622,8 +629,7 @@ pub fn parse_command_line(
         const before = rest.len;
         rest = try strip_java_shim(rest, diag);
         const consumed = before - rest.len - 1;
-        java_prefix = (if (std.mem.eql(u8, base, "java") or
-            std.mem.startsWith(u8, base, "tiger-tla-java")) argv else argv[1..])[0..consumed];
+        java_prefix = (if (is_java_shim_name(base)) argv else argv[1..])[0..consumed];
     }
     var opts = try parse_args(rest, cpu_count, diag);
     collect_shim_libraries(java_prefix, &opts);
@@ -673,7 +679,7 @@ pub fn write_parse_error(
             .{ diag.arg, usage },
         ),
         error.UnsupportedMainClass => try w.print(
-            "tiger-tla java shim: unsupported main class {s}\n",
+            "ttla java shim: unsupported main class {s}\n",
             .{diag.arg},
         ),
     }
@@ -1295,7 +1301,7 @@ pub fn run_cli(
         return 0;
     }
     if (opts.show_version) {
-        try w.print("tiger-tla {s}\n", .{version});
+        try w.print("ttla {s} (tiger-tla)\n", .{version});
         return 0;
     }
     var paths = try resolve_paths(gpa, opts.spec.?, opts.config);
@@ -1448,7 +1454,7 @@ fn run_pcal_cli(
         } else if (std.mem.eql(u8, arg, "-stdout")) {
             to_stdout = true;
         } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
-            try w.writeAll("Usage: tiger-tla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE\n");
+            try w.writeAll("Usage: ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE\n");
             return 0;
         } else if (arg.len > 0 and arg[0] == '-') {
             try w.print("Error: unsupported pcal option {s}\n", .{arg});
@@ -1531,7 +1537,7 @@ fn run_lsp_cli(
     for (argv) |arg| {
         if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
             try w.writeAll(
-                "Usage: tiger-tla lsp\n  Start the TLA+/PlusCal LSP 3.17 server on stdio.\n",
+                "Usage: ttla lsp\n  Start the TLA+/PlusCal LSP 3.17 server on stdio.\n",
             );
             return 0;
         }
@@ -1585,7 +1591,7 @@ fn run_conform_cli(
             json_out = true;
         } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
             try w.writeAll(
-                "Usage: tiger-tla conform [-config FILE] [-strict] [-stutter] [-json] SPEC TRACE\n",
+                "Usage: ttla conform [-config FILE] [-strict] [-stutter] [-json] SPEC TRACE\n",
             );
             return 0;
         } else if (arg.len > 0 and arg[0] == '-') {
@@ -1726,7 +1732,7 @@ fn fast_info_text(argv: []const []const u8) ?[]const u8 {
     if (argv.len != 1) return null;
     assert(argv[0].len < std.math.maxInt(u32));
     if (is_one_of(argv[0], &.{ "-version", "--version" })) {
-        return "tiger-tla " ++ version ++ "\n";
+        return "ttla " ++ version ++ " (tiger-tla)\n";
     }
     if (is_one_of(argv[0], &.{ "--help", "-help", "-h" })) {
         return usage;
@@ -1742,7 +1748,7 @@ fn collect_argv(
     assert(stack_buf.len == stack_argv_cap);
     if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
         var it = args.iterate();
-        const prog_name: []const u8 = it.next() orelse "tiger-tla";
+        const prog_name: []const u8 = it.next() orelse "ttla";
         var count: usize = 0;
         var overflow = false;
         while (it.next()) |arg| {
@@ -1859,7 +1865,7 @@ fn has(haystack: []const u8, needle: []const u8) bool {
 
 fn parse_ok(argv: []const []const u8) !CliOptions {
     var diag: Diagnostic = .{};
-    const opts = try parse_command_line("tiger-tla", argv, 8, &diag);
+    const opts = try parse_command_line("ttla", argv, 8, &diag);
     assert(opts.workers >= 1);
     assert(diag.arg.len == 0);
     return opts;
@@ -1867,7 +1873,7 @@ fn parse_ok(argv: []const []const u8) !CliOptions {
 
 fn parse_fails(argv: []const []const u8, expected: ParseError) !Diagnostic {
     var diag: Diagnostic = .{};
-    try testing.expectError(expected, parse_command_line("tiger-tla", argv, 8, &diag));
+    try testing.expectError(expected, parse_command_line("ttla", argv, 8, &diag));
     assert(argv.len < 64);
     return diag;
 }
@@ -2129,7 +2135,7 @@ test "format helpers: commas, probability, timestamp, duration" {
 }
 
 fn test_env(io: std.Io) RunEnv {
-    const env: RunEnv = .{ .io = io, .cpu_count = 4, .prog_name = "tiger-tla" };
+    const env: RunEnv = .{ .io = io, .cpu_count = 4, .prog_name = "ttla" };
     assert(env.cpu_count >= 1);
     assert(env.prog_name.len > 0);
     return env;
@@ -2418,13 +2424,30 @@ test "CLI parses --auto-symmetry and formats notice and JSON" {
 
 test "fast_info_text matches run_cli for version and help and RunEnv defaults skip_teardown false" {
     try testing.expectEqualStrings(
-        "tiger-tla " ++ version ++ "\n",
+        "ttla " ++ version ++ " (tiger-tla)\n",
         fast_info_text(&.{"--version"}).?,
     );
     try testing.expectEqualStrings(
-        "tiger-tla " ++ version ++ "\n",
+        "ttla " ++ version ++ " (tiger-tla)\n",
         fast_info_text(&.{"-version"}).?,
     );
+    var diag: Diagnostic = .{};
+    const ttla_java = try parse_command_line(
+        "ttla-java",
+        &.{ "-cp", "tla2tools.jar", "tlc2.TLC", "S.tla" },
+        4,
+        &diag,
+    );
+    try testing.expect(ttla_java.java_shim);
+    try testing.expectEqualStrings("S.tla", ttla_java.spec.?);
+    const legacy_java = try parse_command_line(
+        "tiger-tla-java",
+        &.{ "-cp", "tla2tools.jar", "tlc2.TLC", "S.tla" },
+        4,
+        &diag,
+    );
+    try testing.expect(legacy_java.java_shim);
+    try testing.expectEqualStrings("S.tla", legacy_java.spec.?);
     try testing.expectEqualStrings(usage, fast_info_text(&.{"--help"}).?);
     try testing.expectEqualStrings(usage, fast_info_text(&.{"-help"}).?);
     try testing.expectEqualStrings(usage, fast_info_text(&.{"-h"}).?);

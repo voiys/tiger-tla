@@ -66,17 +66,26 @@ fi
 echo "SHA-256 verified."
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+if [ -f "${TMP_DIR}/${ASSET}/ttla" ]; then
+  SRC_BIN="${TMP_DIR}/${ASSET}/ttla"
+elif [ -f "${TMP_DIR}/${ASSET}/tiger-tla" ]; then
+  SRC_BIN="${TMP_DIR}/${ASSET}/tiger-tla"
+else
+  echo "error: ttla binary not found in ${ARCHIVE}" >&2
+  exit 1
+fi
 mkdir -p "${INSTALL_DIR}"
-install -m 755 "${TMP_DIR}/${ASSET}/tiger-tla" "${INSTALL_DIR}/tiger-tla"
+install -m 755 "${SRC_BIN}" "${INSTALL_DIR}/ttla"
+ln -sf ttla "${INSTALL_DIR}/tiger-tla"
 
-echo "Installed: ${INSTALL_DIR}/tiger-tla"
-"${INSTALL_DIR}/tiger-tla" --version
+echo "Installed: ${INSTALL_DIR}/ttla (alias: ${INSTALL_DIR}/tiger-tla)"
+"${INSTALL_DIR}/ttla" --version
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
     echo ""
-    echo "Add ${INSTALL_DIR} to your PATH to run 'tiger-tla' from anywhere:"
+    echo "Add ${INSTALL_DIR} to your PATH to run 'ttla' from anywhere:"
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac

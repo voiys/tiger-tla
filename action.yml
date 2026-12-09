@@ -20,13 +20,13 @@ inputs:
     required: false
     default: ''
   args:
-    description: 'Extra CLI arguments passed to tiger-tla when spec is provided.'
+    description: 'Extra CLI arguments passed to ttla when spec is provided.'
     required: false
     default: '-workers auto'
 
 outputs:
   bin:
-    description: 'Path to the installed tiger-tla executable.'
+    description: 'Path to the installed ttla executable.'
     value: ${{ steps.install.outputs.bin }}
 
 runs:
@@ -44,7 +44,7 @@ runs:
         mkdir -p "$TIGER_TLA_INSTALL_DIR"
         "${{ github.action_path }}/install.sh"
         echo "$TIGER_TLA_INSTALL_DIR" >> "$GITHUB_PATH"
-        echo "bin=$TIGER_TLA_INSTALL_DIR/tiger-tla" >> "$GITHUB_OUTPUT"
+        echo "bin=$TIGER_TLA_INSTALL_DIR/ttla" >> "$GITHUB_OUTPUT"
 
     - name: Install tiger-tla (Windows)
       id: install-win
@@ -57,7 +57,7 @@ runs:
         New-Item -ItemType Directory -Force -Path $env:TIGER_TLA_INSTALL_DIR | Out-Null
         & "${{ github.action_path }}\install.ps1"
         $env:TIGER_TLA_INSTALL_DIR | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-        "bin=$env:TIGER_TLA_INSTALL_DIR\tiger-tla.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "bin=$env:TIGER_TLA_INSTALL_DIR\ttla.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
     - name: Expose output path
       id: install
@@ -83,4 +83,4 @@ runs:
           CFG_FLAGS=(-config "$INPUT_CONFIG")
         fi
         # shellcheck disable=SC2086
-        tiger-tla $INPUT_ARGS "${CFG_FLAGS[@]}" "$INPUT_SPEC"
+        ttla $INPUT_ARGS "${CFG_FLAGS[@]}" "$INPUT_SPEC"

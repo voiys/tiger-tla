@@ -985,7 +985,7 @@ rm -rf /home/user/bench_work/examples
 cp -a /home/user/zig-tla/examples /home/user/bench_work/examples
 cd /home/user/zig-tla
 zig build
-cp zig-out/bin/tiger-tla /home/user/bench_work/bin/tiger-tla
+cp zig-out/bin/ttla /home/user/bench_work/bin/tiger-tla
 chmod +x /home/user/bench_work/bin/tiger-tla
 ls -lh /home/user/bench_work/bin/tiger-tla
 """

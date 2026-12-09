@@ -1,6 +1,6 @@
-# Editor Setup (`tiger-tla lsp`)
+# Editor Setup (`ttla lsp`)
 
-`tiger-tla lsp` starts a built-in Language Server Protocol 3.17 server over stdio for `.tla` (TLA+ and PlusCal) and `.cfg` (TLC configuration) files.
+`ttla lsp` starts a built-in Language Server Protocol 3.17 server over stdio for `.tla` (TLA+ and PlusCal) and `.cfg` (TLC configuration) files.
 
 ## Features
 
@@ -24,7 +24,7 @@ vim.filetype.add({
 })
 
 vim.lsp.config("tiger_tla", {
-  cmd = { "tiger-tla", "lsp" },
+  cmd = { "ttla", "lsp" },
   filetypes = { "tlaplus", "tlaplus-cfg" },
   root_markers = { ".git" },
 })
@@ -41,7 +41,7 @@ local configs = require("lspconfig.configs")
 if not configs.tiger_tla then
   configs.tiger_tla = {
     default_config = {
-      cmd = { "tiger-tla", "lsp" },
+      cmd = { "ttla", "lsp" },
       filetypes = { "tlaplus", "tlaplus-cfg" },
       root_dir = lspconfig.util.find_git_ancestor,
       single_file_support = true,
@@ -60,7 +60,7 @@ Add to `~/.config/helix/languages.toml`:
 
 ```toml
 [language-server.tiger-tla]
-command = "tiger-tla"
+command = "ttla"
 args = ["lsp"]
 
 [[language]]
@@ -82,7 +82,7 @@ Add a custom language server in `~/.config/zed/settings.json` (or via a local Ze
   "lsp": {
     "tiger-tla": {
       "binary": {
-        "path": "tiger-tla",
+        "path": "ttla",
         "arguments": ["lsp"]
       }
     }
@@ -103,7 +103,7 @@ Configure a generic stdio LSP client extension (such as `vscode-languageclient` 
 
 ```json
 {
-  "command": "tiger-tla",
+  "command": "ttla",
   "args": ["lsp"],
   "documentSelector": [
     { "scheme": "file", "language": "tlaplus" },
@@ -125,7 +125,7 @@ export function activate() {
   client = new LanguageClient(
     "tiger-tla",
     "tiger-tla Language Server",
-    { command: "tiger-tla", args: ["lsp"] },
+    { command: "ttla", args: ["lsp"] },
     {
       documentSelector: [
         { scheme: "file", pattern: "**/*.tla" },

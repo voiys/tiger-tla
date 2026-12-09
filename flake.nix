@@ -50,7 +50,12 @@
 
             installPhase = ''
               runHook preInstall
-              install -Dm755 tiger-tla "$out/bin/tiger-tla"
+              if [ -f ttla ]; then
+                install -Dm755 ttla "$out/bin/ttla"
+              else
+                install -Dm755 tiger-tla "$out/bin/ttla"
+              fi
+              ln -s ttla "$out/bin/tiger-tla"
               if [ -f lib/libtiger_tla.a ]; then
                 install -Dm644 lib/libtiger_tla.a "$out/lib/libtiger_tla.a"
               fi
@@ -64,7 +69,7 @@
               description = "TLA+ and PlusCal model checker, compatible with TLC";
               homepage = "https://github.com/voiys/tiger-tla";
               license = licenses.mit;
-              mainProgram = "tiger-tla";
+              mainProgram = "ttla";
               platforms = builtins.attrNames sources;
             };
           };
@@ -74,7 +79,7 @@
       apps = forAllSystems (system: {
         default = {
           type = "app";
-          program = "${self.packages.${system}.tiger-tla}/bin/tiger-tla";
+          program = "${self.packages.${system}.tiger-tla}/bin/ttla";
         };
       });
     };

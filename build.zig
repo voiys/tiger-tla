@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const exe = b.addExecutable(.{
-        .name = "tiger-tla",
+        .name = "ttla",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -55,7 +55,7 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| {
         run_cmd.addArgs(args);
     }
-    const run_step = b.step("run", "Run tiger-tla");
+    const run_step = b.step("run", "Run ttla (tiger-tla)");
     run_step.dependOn(&run_cmd.step);
 
     const lib_tests = b.addTest(.{

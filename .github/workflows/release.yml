@@ -69,7 +69,7 @@ jobs:
         if: matrix.smoke == 'unix'
         shell: bash
         run: |
-          ./stage/bin/tiger-tla --version
+          ./stage/bin/ttla --version
           TMPDIR_SMOKE="$(mktemp -d)"
           cat > "$TMPDIR_SMOKE/Smoke.tla" <<'EOF'
           ---- MODULE Smoke ----
@@ -86,14 +86,14 @@ jobs:
           INVARIANT Inv
           CHECK_DEADLOCK FALSE
           EOF
-          ./stage/bin/tiger-tla -workers auto -config "$TMPDIR_SMOKE/Smoke.cfg" "$TMPDIR_SMOKE/Smoke.tla"
+          ./stage/bin/ttla -workers auto -config "$TMPDIR_SMOKE/Smoke.cfg" "$TMPDIR_SMOKE/Smoke.tla"
           rm -rf "$TMPDIR_SMOKE"
 
       - name: Smoke test (Windows native)
         if: matrix.smoke == 'windows'
         shell: pwsh
         run: |
-          .\stage\bin\tiger-tla.exe --version
+          .\stage\bin\ttla.exe --version
           $tmp = Join-Path $env:TEMP "tiger_tla_smoke"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           @"
@@ -111,7 +111,7 @@ jobs:
           INVARIANT Inv
           CHECK_DEADLOCK FALSE
           "@ | Set-Content -Path (Join-Path $tmp "Smoke.cfg") -Encoding ascii
-          .\stage\bin\tiger-tla.exe -workers auto -config (Join-Path $tmp "Smoke.cfg") (Join-Path $tmp "Smoke.tla")
+          .\stage\bin\ttla.exe -workers auto -config (Join-Path $tmp "Smoke.cfg") (Join-Path $tmp "Smoke.tla")
           Remove-Item -Recurse -Force $tmp
 
       - name: Smoke test (WASM 0 host imports)
@@ -135,7 +135,7 @@ jobs:
           if [ "${{ matrix.archive }}" = "wasm" ]; then
             cp stage/bin/tiger-tla.wasm "pkg/${{ matrix.asset }}/"
           else
-            cp stage/bin/tiger-tla "pkg/${{ matrix.asset }}/"
+            cp stage/bin/ttla "pkg/${{ matrix.asset }}/"
             mkdir -p "pkg/${{ matrix.asset }}/lib" "pkg/${{ matrix.asset }}/include"
             cp stage/lib/libtiger_tla.a "pkg/${{ matrix.asset }}/lib/"
             cp stage/include/tiger_tla.h "pkg/${{ matrix.asset }}/include/"
@@ -148,7 +148,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "out", "pkg\${{ matrix.asset }}\lib", "pkg\${{ matrix.asset }}\include" | Out-Null
-          Copy-Item "stage\bin\tiger-tla.exe" "pkg\${{ matrix.asset }}\"
+          Copy-Item "stage\bin\ttla.exe" "pkg\${{ matrix.asset }}\"
           Copy-Item "stage\lib\*" "pkg\${{ matrix.asset }}\lib\"
           Copy-Item "stage\include\tiger_tla.h" "pkg\${{ matrix.asset }}\include\"
           Copy-Item "LICENSE", "README.md" "pkg\${{ matrix.asset }}\"
@@ -233,7 +233,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add flake.nix packaging/homebrew/tiger-tla.rb docs/stats.json docs/index.html
+          git add flake.nix packaging/homebrew/tiger-tla.rb docs/stats.json
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): sync packaging & playground metadata for ${TAG_NAME}"
             git fetch origin main

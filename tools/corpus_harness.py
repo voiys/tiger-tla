@@ -1031,13 +1031,15 @@ def discover_tla_cfg_dir(base_dir: str, suite_name: str) -> list[TestCase]:
 
 def auto_detect_tiger() -> str:
     candidates = [
+        os.path.abspath("./zig-out/bin/ttla"),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "ttla")),
         os.path.abspath("./zig-out/bin/tiger-tla"),
         os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "tiger-tla")),
     ]
     for c in candidates:
         if os.path.isfile(c) and os.access(c, os.X_OK):
             return c
-    found = shutil.which("tiger-tla")
+    found = shutil.which("ttla") or shutil.which("tiger-tla")
     if found:
         return found
     return candidates[0]

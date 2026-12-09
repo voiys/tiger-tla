@@ -25,12 +25,18 @@ class TigerTla < Formula
   end
 
   def install
-    bin.install "tiger-tla"
+    if File.exist?("ttla")
+      bin.install "ttla"
+    else
+      bin.install "tiger-tla" => "ttla"
+    end
+    bin.install_symlink "ttla" => "tiger-tla"
     lib.install "lib/libtiger_tla.a" if File.exist?("lib/libtiger_tla.a")
     include.install "include/tiger_tla.h" if File.exist?("include/tiger_tla.h")
   end
 
   test do
+    assert_match "tiger-tla", shell_output("#{bin}/ttla --version")
     assert_match "tiger-tla", shell_output("#{bin}/tiger-tla --version")
     (testpath/"Smoke.tla").write <<~TLA
       ---- MODULE Smoke ----
@@ -47,6 +53,6 @@ class TigerTla < Formula
       INVARIANT Inv
       CHECK_DEADLOCK FALSE
     CFG
-    assert_match "4 distinct states", shell_output("#{bin}/tiger-tla -workers 1 #{testpath}/Smoke.tla")
+    assert_match "4 distinct states", shell_output("#{bin}/ttla -workers 1 #{testpath}/Smoke.tla")
   end
 end
