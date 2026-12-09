@@ -548,7 +548,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default=None, help="Optional release tag (e.g. v0.6.0)")
     parser.add_argument("--docs-dir", default="docs", help="Docs directory to update")
-    parser.add_argument("--social", action="store_true", help="Also regenerate assets/social-preview.png & docs/og-image.png")
+    parser.add_argument("--social", action="store_true", help="Also regenerate assets/social-preview.png")
     parser.add_argument("--no-png", action="store_true", help="Only sync docs/stats.json")
     args = parser.parse_args()
 
@@ -576,8 +576,7 @@ def main() -> int:
         social_html = render_social_preview_html(mark_uri)
         social_png = root / "assets" / "social-preview.png"
         render_png(chrome, social_html, social_png, 1280, 640)
-        shutil.copy2(social_png, docs_dir / "og-image.png")
-        print(f"Rendered {social_png} and copied to {docs_dir / 'og-image.png'}")
+        print(f"Rendered {social_png}")
 
     return 0
 
