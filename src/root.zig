@@ -58,6 +58,8 @@ pub const mcp = @import("mcp.zig");
 pub const mutate = @import("mutate.zig");
 pub const vacuity = @import("vacuity.zig");
 pub const suite = @import("suite.zig");
+pub const trace_viz = @import("trace_viz.zig");
+pub const dap = @import("dap.zig");
 
 test {
     _ = intern;
@@ -120,4 +122,6 @@ test {
     _ = mutate;
     _ = vacuity;
     _ = suite;
+    _ = trace_viz;
+    _ = dap;
 }

@@ -79,6 +79,10 @@ pub const CliOptions = struct {
     load_trace_format: ?types.LoadTraceFormat = null,
     load_trace_path: ?[]const u8 = null,
     dump_itf: ?[]const u8 = null,
+    dump_mermaid: ?[]const u8 = null,
+    mermaid_style: tiger_tla.trace_viz.MermaidStyle = .state,
+    dump_svg: ?[]const u8 = null,
+    svg_theme: tiger_tla.trace_viz.SvgTheme = .dark,
     continue_on_error: bool = false,
     max_set_size: u64 = 0,
     apply_view: bool = false,
@@ -249,6 +253,7 @@ const usage =
     \\       ttla suite [options] SUITE.(json|toml|cfg)
     \\       ttla typecheck [-json] [-DTLA-Library=DIRS] SPEC[.tla]
     \\       ttla lsp
+    \\       ttla debug [--stdio | --port 4712] [-config FILE] [--explore] [SPEC[.tla]]
     \\       ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]
     \\
     \\  -config FILE          configuration file (default: SPEC.cfg)
@@ -262,6 +267,10 @@ const usage =
     \\  -dumpTrace FMT FILE   dump counterexample trace (json, tla, cbor, dot, tlcaction, tlc)
     \\  -loadTrace FMT FILE   constrain BFS to a loaded trace (json, tlc)
     \\  --dump-itf FILE       write counterexample trace in ADR-015 ITF JSON format
+    \\  --dump-mermaid FILE   export counterexample trace as Mermaid diagram
+    \\  --mermaid-style S     Mermaid diagram style: state|sequence (default: state)
+    \\  --dump-svg FILE       export counterexample trace (or AnimView) as standalone SVG
+    \\  --svg-theme T         SVG diagram theme: dark|light (default: dark)
     \\  -json                 print a single JSON result object instead of TLC output
     \\  -tool                 machine-readable output (TLC's -tool message framing)
     \\  -terse                quieter output
@@ -531,12 +540,38 @@ fn apply_ext_valued(arg: []const u8, value: []const u8, opts: *CliOptions) Parse
         if (n == 0 or n > tiger_tla.portfolio.max_hunters) return error.BadNumber;
         opts.hunters = n;
         opts.portfolio = true;
+    } else if (std.mem.eql(u8, arg, "--dump-mermaid") or std.mem.eql(u8, arg, "-dump-mermaid")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.dump_mermaid = value;
+    } else if (std.mem.eql(u8, arg, "--mermaid-style")) {
+        opts.mermaid_style = try parse_mermaid_style(value);
+    } else if (std.mem.eql(u8, arg, "--dump-svg") or std.mem.eql(u8, arg, "-dump-svg")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.dump_svg = value;
+    } else if (std.mem.eql(u8, arg, "--svg-theme")) {
+        opts.svg_theme = try parse_svg_theme(value);
     } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
         opts.add_library_list(value);
     } else {
         return is_one_of(arg, &ignored_with_value);
     }
     return true;
+}
+
+fn parse_mermaid_style(value: []const u8) ParseError!tiger_tla.trace_viz.MermaidStyle {
+    assert(value.len < std.math.maxInt(u32));
+    if (std.mem.eql(u8, value, "state")) return .state;
+    if (std.mem.eql(u8, value, "sequence")) return .sequence;
+    assert(!std.mem.eql(u8, value, "state"));
+    return error.UnknownOption;
+}
+
+fn parse_svg_theme(value: []const u8) ParseError!tiger_tla.trace_viz.SvgTheme {
+    assert(value.len < std.math.maxInt(u32));
+    if (std.mem.eql(u8, value, "dark")) return .dark;
+    if (std.mem.eql(u8, value, "light")) return .light;
+    assert(!std.mem.eql(u8, value, "dark"));
+    return error.UnknownOption;
 }
 
 /// Applies an option that takes a value; returns false when `arg` is not one.
@@ -602,14 +637,20 @@ fn takes_value(arg: []const u8) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
     if (is_one_of(arg, &.{
-        "-config",        "-workers",         "-metadir",            "--tier",         "-depth",
-        "-seed",          "-aril",            "-maxSetSize",         "-dfid",          "-store",
-        "-recover",       "-checkpoint",      "--checkpoint-levels", "-fp",            "-fpmem",
-        "--fp-mem",       "--symbolic-depth", "-symbolic-depth",     "--triage-depth", "-triage-depth",
-        "--trace",        "-trace",           "--max-hidden-steps",  "--max-stutters", "--cache-dir",
-        "-cache-dir",     "--observation",    "-observation",        "-DTLA-Library",  "--export-btor2",
-        "-export-btor2",  "--ic3-solver",     "-ic3-solver",         "--hunters",      "-hunters",
-        "--dump-itf",     "-dump-itf",        "--trace-format",      "-trace-format",
+        "-config",             "-workers",        "-metadir",           "--tier",
+        "-depth",              "-seed",           "-aril",              "-maxSetSize",
+        "-dfid",               "-store",          "-recover",           "-checkpoint",
+        "--checkpoint-levels", "-fp",             "-fpmem",             "--fp-mem",
+        "--symbolic-depth",    "-symbolic-depth", "--triage-depth",     "-triage-depth",
+        "--trace",             "-trace",          "--max-hidden-steps", "--max-stutters",
+        "--cache-dir",         "-cache-dir",      "--observation",      "-observation",
+        "-DTLA-Library",       "--export-btor2",  "-export-btor2",      "--ic3-solver",
+        "-ic3-solver",         "--hunters",       "-hunters",           "--dump-itf",
+        "-dump-itf",           "--trace-format",  "-trace-format",
+    })) return true;
+    if (is_one_of(arg, &.{
+        "--dump-mermaid", "-dump-mermaid", "--mermaid-style",
+        "--dump-svg",     "-dump-svg",     "--svg-theme",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -1503,6 +1544,32 @@ fn elapsed_since(io: std.Io, start: std.Io.Timestamp) u64 {
     return @intCast(@max(ms, 0));
 }
 
+fn dispatch_subcommand(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !?u8 {
+    assert(env.cpu_count >= 1);
+    assert(argv.len < std.math.maxInt(u32));
+    if (argv.len == 0) return null;
+    const cmd = argv[0];
+    if (std.mem.eql(u8, cmd, "pcal")) return try run_pcal_cli(gpa, env.io, argv[1..], w);
+    if (std.mem.eql(u8, cmd, "conform")) return try run_conform_cli(gpa, env.io, argv[1..], w);
+    if (std.mem.eql(u8, cmd, "typecheck")) return try run_typecheck_cli(gpa, env, argv[1..], w);
+    if (std.mem.eql(u8, cmd, "lsp")) return try run_lsp_cli(gpa, env.io, argv[1..], w);
+    if (std.mem.eql(u8, cmd, "mcp")) {
+        return try tiger_tla.mcp.run_mcp_cli(gpa, env.io, argv[1..], w);
+    }
+    if (std.mem.eql(u8, cmd, "skill")) return try tiger_tla.skill.run_skill_cli(argv[1..], w);
+    if (std.mem.eql(u8, cmd, "explain")) {
+        return try tiger_tla.error_codes.run_explain_cli(argv[1..], w);
+    }
+    if (std.mem.eql(u8, cmd, "fix")) return try run_fix_cli(gpa, env.io, argv[1..], w);
+    if (std.mem.eql(u8, cmd, "debug")) return try run_debug_cli(gpa, env, argv[1..], w);
+    return dispatch_quality_subcommand(gpa, env, argv, w);
+}
+
 /// Runs the CLI with `argv` (without the program name); returns the process exit code.
 pub fn run_cli(
     gpa: std.mem.Allocator,
@@ -1513,31 +1580,7 @@ pub fn run_cli(
 ) !u8 {
     assert(env.cpu_count >= 1);
     assert(argv.len < std.math.maxInt(u32));
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "pcal")) {
-        return run_pcal_cli(gpa, env.io, argv[1..], w);
-    }
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "conform")) {
-        return run_conform_cli(gpa, env.io, argv[1..], w);
-    }
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "typecheck")) {
-        return run_typecheck_cli(gpa, env, argv[1..], w);
-    }
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "lsp")) {
-        return run_lsp_cli(gpa, env.io, argv[1..], w);
-    }
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "mcp")) {
-        return tiger_tla.mcp.run_mcp_cli(gpa, env.io, argv[1..], w);
-    }
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "skill")) {
-        return tiger_tla.skill.run_skill_cli(argv[1..], w);
-    }
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "explain")) {
-        return tiger_tla.error_codes.run_explain_cli(argv[1..], w);
-    }
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "fix")) {
-        return run_fix_cli(gpa, env.io, argv[1..], w);
-    }
-    if (try dispatch_quality_subcommand(gpa, env, argv, w)) |code| return code;
+    if (try dispatch_subcommand(gpa, env, argv, w)) |code| return code;
     var diag: Diagnostic = .{};
     const opts = parse_command_line(env.prog_name, argv, env.cpu_count, &diag) catch |err| {
         try write_parse_error(w, err, diag);
@@ -2445,6 +2488,84 @@ fn parse_conform_opt(
     return null;
 }
 
+fn run_debug_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(argv.len < std.math.maxInt(u32));
+    assert(exit_usage == 1);
+    var opts: tiger_tla.dap.LaunchOptions = .{};
+    var spec_arg: ?[]const u8 = null;
+    var cfg_arg: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
+            try w.writeAll(
+                "Usage: ttla debug [--stdio | --port 4712] [-config FILE] [--explore] " ++
+                    "[SPEC[.tla]]\n" ++
+                    "  Start the Time-Travel TLA+ DAP debugger (VS Code / vscode-tlaplus).\n",
+            );
+            return 0;
+        } else if (std.mem.eql(u8, arg, "--stdio") or std.mem.eql(u8, arg, "-stdio")) {
+            opts.use_stdio = true;
+        } else if (std.mem.eql(u8, arg, "--explore") or std.mem.eql(u8, arg, "-explore")) {
+            opts.explore = true;
+        } else if (std.mem.eql(u8, arg, "--port") or std.mem.eql(u8, arg, "-port")) {
+            i += 1;
+            if (i >= argv.len) {
+                try w.writeAll("Error: missing value for --port\n");
+                return exit_usage;
+            }
+            const p = std.fmt.parseUnsigned(u16, argv[i], 10) catch 0;
+            if (p == 0) {
+                try w.print("Error: invalid port {s}\n", .{argv[i]});
+                return exit_usage;
+            }
+            opts.port = p;
+        } else if (std.mem.eql(u8, arg, "-config") or std.mem.eql(u8, arg, "--config")) {
+            i += 1;
+            if (i >= argv.len or argv[i].len == 0) {
+                try w.writeAll("Error: missing value for -config\n");
+                return exit_usage;
+            }
+            cfg_arg = argv[i];
+        } else if (arg.len > 0 and arg[0] != '-' and spec_arg == null) {
+            spec_arg = arg;
+        } else {
+            try w.print("Error: unsupported debug option {s}\n", .{arg});
+            return exit_usage;
+        }
+    }
+    return launch_debug_transport(gpa, env, &opts, spec_arg, cfg_arg, w);
+}
+
+fn launch_debug_transport(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *tiger_tla.dap.LaunchOptions,
+    spec_arg: ?[]const u8,
+    cfg_arg: ?[]const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.port > 0 or opts.use_stdio);
+    assert(env.cpu_count >= 1);
+    opts.library_dirs = env.env_library_dirs;
+    var paths: ?SpecPaths = null;
+    defer if (paths) |*p| p.deinit(gpa);
+    if (spec_arg) |sa| {
+        paths = try resolve_paths(gpa, sa, cfg_arg);
+        opts.spec_path = paths.?.spec_path;
+        opts.cfg_path = paths.?.config_path;
+    } else if (cfg_arg) |ca| {
+        opts.cfg_path = ca;
+    }
+    if (opts.use_stdio) return tiger_tla.dap.run_stdio(gpa, env.io, opts.*);
+    return tiger_tla.dap.run_tcp(gpa, env.io, opts.*, w);
+}
+
 fn run_conform_cli(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -2575,6 +2696,7 @@ fn run_check(
     if (opts.dump_itf) |itf_path| {
         try write_dump_itf(gpa, env.io, itf_path, paths.spec_path, &result);
     }
+    try export_trace_viz(gpa, env.io, opts, paths, library_dirs, &result);
     if (opts.json) {
         try write_json(w, &result);
         return result.exit_code();
@@ -2649,6 +2771,54 @@ fn execute_check_request(
     else
         null;
     result.* = tiger_tla.pipeline.check_buffers(gpa, env.io, tla_src, cfg_src, request.options);
+}
+
+fn export_trace_viz(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    res: *const types.CheckResult,
+) !void {
+    assert(paths.spec_path.len > 0);
+    assert(opts.workers >= 1);
+    if (opts.dump_mermaid == null and opts.dump_svg == null) return;
+    const meta: tiger_tla.trace_viz.TraceMeta = .{
+        .status = res.status,
+        .violated_name = res.violated_name,
+        .loop_to = res.loop_to,
+        .title = std.fs.path.basename(paths.spec_path),
+    };
+    const trace_src = res.trace_text orelse "";
+    if (opts.dump_mermaid) |mpath| {
+        const mmd = try tiger_tla.trace_viz.format_mermaid_from_text(gpa, trace_src, meta, .{
+            .style = opts.mermaid_style,
+        });
+        defer gpa.free(mmd);
+        try write_file_path(io, mpath, mmd);
+    }
+    if (opts.dump_svg) |spath| {
+        const anim_svg = try tiger_tla.trace_viz.try_render_spec_anim_svg(
+            gpa,
+            io,
+            paths.spec_path,
+            paths.config_path,
+            library_dirs,
+            res.trace_text,
+            meta,
+        );
+        if (anim_svg) |svg| {
+            defer gpa.free(svg);
+            try write_file_path(io, spath, svg);
+        } else {
+            const svg = try tiger_tla.trace_viz.format_svg_from_text(gpa, trace_src, meta, .{
+                .theme = opts.svg_theme,
+            });
+            defer gpa.free(svg);
+            try write_file_path(io, spath, svg);
+        }
+    }
 }
 
 const stack_argv_cap: usize = 256;
@@ -2729,7 +2899,8 @@ fn needs_cpu_count(argv: []const []const u8) bool {
     return !std.mem.eql(u8, argv[0], "pcal") and
         !std.mem.eql(u8, argv[0], "conform") and
         !std.mem.eql(u8, argv[0], "typecheck") and
-        !std.mem.eql(u8, argv[0], "lsp");
+        !std.mem.eql(u8, argv[0], "lsp") and
+        !std.mem.eql(u8, argv[0], "debug");
 }
 
 fn collect_env_libraries(
@@ -3927,4 +4098,40 @@ test "CLI Wave 28A: typecheck, --dump-itf, --trace-format itf, and Apalache/Opti
     );
     try testing.expectEqual(@as(u8, 0), cf_code);
     try testing.expect(has(aw.written(), "\"kind\":\"ok\""));
+}
+
+test "cli: parses --dump-mermaid, --mermaid-style, --dump-svg, --svg-theme, and debug --help" {
+    const gpa = testing.allocator;
+    var diag: Diagnostic = .{};
+    const opts = try parse_args(&.{
+        "--dump-mermaid",  "trace.mmd",
+        "--mermaid-style", "sequence",
+        "--dump-svg",      "trace.svg",
+        "--svg-theme",     "light",
+        "Spec.tla",
+    }, 1, &diag);
+    try testing.expectEqualStrings("trace.mmd", opts.dump_mermaid.?);
+    try testing.expectEqual(tiger_tla.trace_viz.MermaidStyle.sequence, opts.mermaid_style);
+    try testing.expectEqualStrings("trace.svg", opts.dump_svg.?);
+    try testing.expectEqual(tiger_tla.trace_viz.SvgTheme.light, opts.svg_theme);
+    try testing.expectError(
+        error.UnknownOption,
+        parse_args(&.{ "--mermaid-style", "invalid", "Spec.tla" }, 1, &diag),
+    );
+    try testing.expectError(
+        error.UnknownOption,
+        parse_args(&.{ "--svg-theme", "neon", "Spec.tla" }, 1, &diag),
+    );
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const code = try run_cli(
+        gpa,
+        test_env(testing.io),
+        &.{ "debug", "--help" },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expect(has(aw.written(), "Usage: ttla debug"));
 }
