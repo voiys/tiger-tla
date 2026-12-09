@@ -18,6 +18,7 @@ pub const version = "0.9.0";
 pub const exit_usage: u8 = 1;
 
 pub const library_dirs_cap: usize = 16;
+pub const observation_cap: usize = tiger_tla.vacuity.observations_cap;
 
 const workers_max: u32 = 1024;
 
@@ -105,6 +106,15 @@ pub const CliOptions = struct {
     cache_dir: []const u8 = ".tgr_cache",
     unicode: bool = false,
     auto_cfg: bool = false,
+    vacuity: bool = false,
+    observation_entries: [observation_cap][]const u8 = undefined,
+    observation_count: u8 = 0,
+
+    pub fn observations(self: *const CliOptions) []const []const u8 {
+        assert(self.observation_count <= observation_cap);
+        assert(self.workers >= 1);
+        return self.observation_entries[0..self.observation_count];
+    }
 
     pub fn library_dirs(self: *const CliOptions) []const []const u8 {
         assert(self.library_count <= library_dirs_cap);
@@ -222,6 +232,9 @@ const usage =
     \\       ttla fix [--write] [--auto-cfg] [-json] SPEC[.tla]
     \\       ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
     \\       ttla conform [options] SPEC[.tla] TRACE
+    \\       ttla mutate [options] SPEC[.tla]
+    \\       ttla quality [options] SPEC[.tla]
+    \\       ttla suite [options] SUITE.(json|toml|cfg)
     \\       ttla lsp
     \\       ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]
     \\
@@ -255,6 +268,8 @@ const usage =
     \\  --symbolic-depth N    max BMC / k-induction unrolling depth (default: 32)
     \\  --prove               explicit inductive invariant prover (Init => Inv, Inv /\ Next => Inv')
     \\  --triage-depth N      bounded CTI reachability triage depth for --prove (default: 8)
+    \\  --vacuity             detect dead Init, vacuous invariants, and dead Next actions
+    \\  --observation OP      verify state predicate OP is reachable (repeatable witness check)
     \\  --trace FILE|-        validate an NDJSON execution trace against SPEC (or stdin with -)
     \\  --max-hidden-steps N  allow up to N hidden BFS steps between trace observations
     \\  --require-all-actions fail trace coverage if any spec Next disjunct is uncovered
@@ -273,7 +288,8 @@ const usage =
     \\
     \\Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness,
     \\20 conform/trace divergence, 21 trace error, 22 conform limit, 23 coverage failed,
-    \\150 parse error, 151 config error, 255 runtime error, 1 usage error.
+    \\24 quality/mutation/suite gate failed, 150 parse error, 151 config error, 255 runtime error,
+    \\1 usage error.
     \\
 ;
 
@@ -409,6 +425,8 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.symbolic = true;
     } else if (std.mem.eql(u8, arg, "--prove") or std.mem.eql(u8, arg, "-prove")) {
         opts.prove = true;
+    } else if (std.mem.eql(u8, arg, "--vacuity") or std.mem.eql(u8, arg, "-vacuity")) {
+        opts.vacuity = true;
     } else if (std.mem.eql(u8, arg, "--require-all-actions")) {
         opts.require_all_actions = true;
     } else if (std.mem.eql(u8, arg, "--require-all-fields")) {
@@ -459,6 +477,11 @@ fn apply_ext_valued(arg: []const u8, value: []const u8, opts: *CliOptions) Parse
         if (value.len == 0) return error.MissingValue;
         opts.cache_dir = value;
         opts.use_cache = true;
+    } else if (std.mem.eql(u8, arg, "--observation") or std.mem.eql(u8, arg, "-observation")) {
+        if (value.len == 0) return error.MissingValue;
+        if (opts.observation_count >= observation_cap) return error.BadNumber;
+        opts.observation_entries[opts.observation_count] = value;
+        opts.observation_count += 1;
     } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
         opts.add_library_list(value);
     } else {
@@ -535,7 +558,7 @@ fn takes_value(arg: []const u8) bool {
         "-recover",   "-checkpoint",      "--checkpoint-levels", "-fp",            "-fpmem",
         "--fp-mem",   "--symbolic-depth", "-symbolic-depth",     "--triage-depth", "-triage-depth",
         "--trace",    "-trace",           "--max-hidden-steps",  "--max-stutters", "--cache-dir",
-        "-cache-dir", "-DTLA-Library",
+        "-cache-dir", "--observation",    "-observation",        "-DTLA-Library",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -1402,6 +1425,7 @@ pub fn run_cli(
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "fix")) {
         return run_fix_cli(gpa, env.io, argv[1..], w);
     }
+    if (try dispatch_quality_subcommand(gpa, env, argv, w)) |code| return code;
     var diag: Diagnostic = .{};
     const opts = parse_command_line(env.prog_name, argv, env.cpu_count, &diag) catch |err| {
         try write_parse_error(w, err, diag);
@@ -1421,7 +1445,59 @@ pub fn run_cli(
     defer if (!env.skip_teardown) gpa.free(merged_libs);
     if (opts.prove) return run_prove_cli(gpa, env, &opts, &paths, merged_libs, w);
     if (opts.trace_path != null) return run_trace_cli(gpa, env, &opts, &paths, merged_libs, w);
+    if (opts.vacuity or opts.observation_count > 0) {
+        return tiger_tla.vacuity.run_flag_cli(gpa, env.io, paths.spec_path, paths.config_path, .{
+            .check_vacuity = opts.vacuity,
+            .observations = opts.observations(),
+            .workers = opts.workers,
+            .check_deadlock = opts.check_deadlock,
+            .json_output = opts.json,
+            .library_dirs = merged_libs,
+        }, w);
+    }
     return run_check(gpa, env, &opts, &paths, merged_libs, runner, w);
+}
+
+fn dispatch_quality_subcommand(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !?u8 {
+    assert(env.cpu_count >= 1);
+    assert(argv.len < std.math.maxInt(u32));
+    if (argv.len == 0) return null;
+    if (std.mem.eql(u8, argv[0], "mutate")) {
+        return try tiger_tla.mutate.run_cli(
+            gpa,
+            env.io,
+            env.cpu_count,
+            env.env_library_dirs,
+            argv[1..],
+            w,
+        );
+    }
+    if (std.mem.eql(u8, argv[0], "quality")) {
+        return try tiger_tla.vacuity.run_quality_cli(
+            gpa,
+            env.io,
+            env.cpu_count,
+            env.env_library_dirs,
+            argv[1..],
+            w,
+        );
+    }
+    if (std.mem.eql(u8, argv[0], "suite")) {
+        return try tiger_tla.suite.run_cli(
+            gpa,
+            env.io,
+            env.cpu_count,
+            env.env_library_dirs,
+            argv[1..],
+            w,
+        );
+    }
+    return null;
 }
 
 fn merge_library_dirs(
@@ -2968,4 +3044,81 @@ test "cli: Wave 26A agent shell (skill, explain, fix, mcp --help, --unicode, --a
     try testing.expectEqual(@as(u8, 0), f_rc);
     try testing.expect(has(aw.written(), "\"changed\":true"));
     try testing.expect(has(aw.written(), "\"inferred_cfg_ready\":true"));
+}
+
+test "CLI Wave 26B: mutate, quality, suite, --vacuity, and repeatable --observation" {
+    const gpa = testing.allocator;
+    const obs_opts = try parse_ok(&.{
+        "--vacuity", "--observation", "A", "--observation", "B", "S.tla",
+    });
+    try testing.expect(obs_opts.vacuity);
+    try testing.expectEqual(@as(usize, 2), obs_opts.observations().len);
+    try testing.expectEqualStrings("A", obs_opts.observations()[0]);
+    try testing.expectEqualStrings("B", obs_opts.observations()[1]);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "Q.tla", .data =
+        \\---- MODULE Q ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Inc == x < 2 /\ x' = x + 1
+        \\Reset == x = 2 /\ x' = 0
+        \\Next == Inc \/ Reset
+        \\Safe == x \in 0..2
+        \\AtTwo == x = 2
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Q.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "q_suite.json", .data =
+        \\{"name":"QSuite","cases":[{"name":"q","spec":"Q.tla","expect":"ok","vacuity":true}]}
+    });
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_p = try std.fs.path.join(gpa, &.{ base, "Q.tla" });
+    defer gpa.free(spec_p);
+    const suite_p = try std.fs.path.join(gpa, &.{ base, "q_suite.json" });
+    defer gpa.free(suite_p);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const env = test_env(io);
+
+    const v_code = try run_cli(
+        gpa,
+        env,
+        &.{ "--vacuity", "--observation", "AtTwo", "-json", spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), v_code);
+    try testing.expect(has(aw.written(), "\"status\":\"ok\""));
+    try testing.expect(has(aw.written(), "\"reached\""));
+
+    aw.clearRetainingCapacity();
+    const m_code = try run_cli(
+        gpa,
+        env,
+        &.{ "mutate", "--max-mutants", "12", "-json", spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), m_code);
+    try testing.expect(has(aw.written(), "\"score_pct\":"));
+
+    aw.clearRetainingCapacity();
+    const s_code = try run_cli(
+        gpa,
+        env,
+        &.{ "suite", "-json", suite_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), s_code);
+    try testing.expect(has(aw.written(), "\"passed\":1"));
 }
