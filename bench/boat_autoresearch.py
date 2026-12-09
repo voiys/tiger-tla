@@ -723,12 +723,17 @@ def write_progression_md(entries: list[dict]) -> None:
     latest = entries[-1]
     hw = latest.get("hardware", {})
     lines = [
-        "# tiger-tla Boat Autoresearch Benchmark Log",
+        "# tiger-tla CPU Benchmark Progression Log",
         "",
-        "Same-machine Linux `AMD EPYC` (8 vCPU, 16 GB RAM) progression log on fresh Boat `large` sandboxes (`boat new --type large`).",
-        "Every entry records median-of-3 interleaved timings, peak RSS (`/usr/bin/time -f %M`), and exact `Java TLC v1.8.0` state-count/verdict parity.",
+        "Same-machine Linux `AMD EPYC` (8 vCPU, 16 GB RAM) **CPU-only** progression log on fresh Boat `large` sandboxes (`boat new --type large`).",
+        "GPU benchmarks are tracked separately in [`bench/GPU_PROGRESSION.md`](GPU_PROGRESSION.md) (`bench/gpu_bench.py`) and are never mixed with CPU tables.",
         "",
-        "## Progression History",
+        "**Methodology & Correctness Qualification Gate:**",
+        "- Every entry records median-of-3 interleaved wall-clock timings and peak RSS (`/usr/bin/time -f %M`).",
+        "- **Buckets are strictly separated:** Immediate CPU (Bucket 1A/1B), Warm / AOT-Compiled CPU (Bucket 2A), GPU (Bucket 3, separate log), Symbolic/Reductions (Bucket 4), and Non-TLA+ Frontends (Bucket 5).",
+        "- **Qualification Gate:** Non-oracle checkers must achieve 100% distinct-state/verdict parity with `Java TLC v1.8.0` on every model in the suite (and pass the `Store` bug gate in Bucket 1A) to enter the ranked leaderboard. Checkers that fail any model or bug gate are excluded from rankings and denoted in the **Did Not Qualify** table. `Java TLC v1.8.0` is pinned separately as the **Reference Oracle**.",
+        "",
+        "## Progression History (Bucket 1: Immediate CPU)",
         "",
         "| Run | Commit | Tag | Suite 1 (8w) | Suite 1 (1w) | Suite 2 (8w) | vs Baseline | Imm. Rank | Peak RSS | `tla-next` (same VM) | Notes |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
@@ -775,18 +780,17 @@ def write_progression_md(entries: list[dict]) -> None:
 
         lines.extend([
             "",
-            f"## Latest Same-Machine Boat Leaderboard (`{latest['tag']}` · {latest['timestamp_utc']})",
+            f"## Latest Same-Machine CPU Leaderboards (`{latest['tag']}` · {latest['timestamp_utc']})",
             "",
             f"- **Host:** `{hw.get('cpu_model', '?')}` · `{hw.get('vcpus', '?')} vCPU` · `{hw.get('ram_mb', '?')} MiB RAM` · `{hw.get('uname', '?')}`",
             f"- **Raw artifact:** `{latest['raw_file']}`",
-            "",
-            "### Suite 2: Real-World `tlaplus/Examples` (12 Models, 8 Workers)",
-            "",
-            "| Checker | Mode | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |",
-            "|---|---|---:|---:|---:|---:|---|",
         ])
-        rows = []
+
         vers = raw.get("versions", {})
+        s2_imm_qual = []
+        s2_warm_rows = []
+        s2_disq = []
+        s2_oracle = None
         for chk, cells in s2.items():
             passed = [m for m in SUITE2_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
             tot = sum(cells[m]["ms"] for m in passed) if passed else None
@@ -799,34 +803,150 @@ def write_progression_md(entries: list[dict]) -> None:
             rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
             fails = [f"{m}:{cells[m]['status']}" for m in SUITE2_MODELS if cells.get(m, {}).get("status") != "pass"]
             mode = vers.get(chk, {}).get("mode", "immediate" if chk in IMMEDIATE_CHECKERS else "other")
-            rows.append((len(passed), tot if len(passed) == 12 else float("inf"), tot or float("inf"), chk, mode, gm, rss, fails))
-        rows.sort(key=lambda x: (-x[0], x[1], x[2]))
-        for cnt, _, tot, chk, mode, gm, rss, fails in rows:
-            tot_s = f"{tot:.1f}" if cnt == 12 else (f"{tot:.1f}*" if cnt > 0 else "—")
+            rec = (len(passed), tot or float("inf"), chk, mode, gm, rss, fails)
+            if chk == "java-tlc" or mode == "oracle":
+                s2_oracle = rec
+            elif mode == "jit_cached" or chk.endswith("-warm"):
+                s2_warm_rows.append(rec)
+            elif len(passed) == len(SUITE2_MODELS):
+                s2_imm_qual.append(rec)
+            else:
+                s2_disq.append(rec)
+
+        s2_imm_qual.sort(key=lambda x: x[1])
+        s2_warm_rows.sort(key=lambda x: (-x[0], x[1]))
+        s2_disq.sort(key=lambda x: (-x[0], x[1]))
+
+        lines.extend([
+            "",
+            "### Bucket 1B · Immediate CPU — Real-World Throughput (`tlaplus/Examples`, 12 Models, 8 Workers)",
+            "",
+            "Cold-start, zero-cache runs on unmodified `.tla` + `.cfg`. Only checkers passing **12/12** exact Java TLC parity are ranked.",
+            "",
+            "| Rank | Checker | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |",
+            "|---:|---|---:|---:|---:|---:|---|",
+        ])
+        for rank_i, (cnt, tot, chk, _mode, gm, rss, _fails) in enumerate(s2_imm_qual, 1):
             gm_s = f"{gm:.2f}×" if gm else "—"
             rss_s = f"{rss:.1f}" if rss is not None else "—"
-            note_s = "all exact" if not fails else ", ".join(fails[:3]) + (f" (+{len(fails)-3})" if len(fails) > 3 else "")
             bold = "**" if chk == "tiger-tla" else ""
-            lines.append(f"| {bold}`{chk}`{bold} | {mode} | {cnt}/12 | {bold}{tot_s}{bold} | {gm_s} | {rss_s} | {note_s} |")
+            lines.append(f"| {rank_i} | {bold}`{chk}`{bold} | {cnt}/12 | {bold}{tot:.1f}{bold} | {gm_s} | {rss_s} | all exact |")
+        if s2_oracle is not None:
+            cnt, tot, chk, _mode, gm, rss, fails = s2_oracle
+            tot_s = f"{tot:.1f}" if cnt == 12 else f"{tot:.1f}*"
+            rss_s = f"{rss:.1f}" if rss is not None else "—"
+            note_s = "reference oracle" if not fails else "reference oracle (" + ", ".join(fails[:3]) + ")"
+            lines.append(f"| oracle | `{chk}` | {cnt}/12 | {tot_s} | 1.00× | {rss_s} | {note_s} |")
 
-        lines.extend(["", "### Suite 1: Fast Suite (5 Exhaustive Models, 8 Workers)", "", "| Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |", "|---|---:|---:|---:|---|"])
-        s1_rows = []
+        if s2_disq:
+            lines.extend([
+                "",
+                "**Did Not Qualify — Bucket 1B (Failed Correctness / Completeness Gate):**",
+                "",
+                "| Checker | Passed | Failure Reason |",
+                "|---|---:|---|",
+            ])
+            for cnt, _tot, chk, _mode, _gm, _rss, fails in s2_disq:
+                reason = ", ".join(fails[:4]) + (f" (+{len(fails)-4} more)" if len(fails) > 4 else "")
+                lines.append(f"| `{chk}` | {cnt}/12 | {reason} |")
+
+        lines.extend([
+            "",
+            "### Bucket 1A · Immediate CPU — Quick / Startup (5 Models + `Store` Bug Gate, 8 Workers)",
+            "",
+            "Cold-start latency on small exhaustive specs. Must pass **5/5** exact parity **and** catch the `Store` safety bug (`rc=12`) to qualify.",
+            "",
+            "| Rank | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |",
+            "|---:|---|---:|---:|---:|---|",
+        ])
+        s1_imm_qual = []
+        s1_warm_rows = []
+        s1_disq = []
+        s1_oracle = None
         for chk, cells in s1_8.items():
             passed = [m for m in EXHAUSTIVE_FAST_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
             tot = sum(cells[m]["ms"] for m in passed) if passed else None
             rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
             sc = cells.get("Store", {})
-            store_s = f"rc={sc.get('rc')} ({sc.get('ms')} ms)" if sc.get("rc") == 12 else f"FAIL({sc.get('status')})"
-            s1_rows.append((len(passed), tot if len(passed) == 5 else float("inf"), chk, tot, rss, store_s))
-        s1_rows.sort(key=lambda x: (-x[0], x[1]))
-        for cnt, _, chk, tot, rss, store_s in s1_rows:
-            tot_s = f"{tot:.1f}" if tot is not None else "—"
+            store_ok = sc.get("rc") == 12
+            store_s = f"rc={sc.get('rc')} ({sc.get('ms')} ms)" if store_ok else f"FAIL({sc.get('status')})"
+            fails = [f"{m}:{cells[m]['status']}" for m in EXHAUSTIVE_FAST_MODELS if cells.get(m, {}).get("status") != "pass"]
+            if not store_ok:
+                fails.append(f"Store:{sc.get('status', 'fail')}")
+            mode = vers.get(chk, {}).get("mode", "immediate" if chk in IMMEDIATE_CHECKERS else "other")
+            rec = (len(passed), tot if tot is not None else float("inf"), chk, mode, rss, store_s, store_ok, fails)
+            if chk == "java-tlc" or mode == "oracle":
+                s1_oracle = rec
+            elif mode == "jit_cached" or chk.endswith("-warm"):
+                s1_warm_rows.append(rec)
+            elif len(passed) == len(EXHAUSTIVE_FAST_MODELS) and store_ok:
+                s1_imm_qual.append(rec)
+            else:
+                s1_disq.append(rec)
+
+        s1_imm_qual.sort(key=lambda x: x[1])
+        s1_disq.sort(key=lambda x: (-x[0], x[1]))
+        for rank_i, (cnt, tot, chk, _mode, rss, store_s, _ok, _fails) in enumerate(s1_imm_qual, 1):
             rss_s = f"{rss:.1f}" if rss is not None else "—"
             bold = "**" if chk == "tiger-tla" else ""
-            lines.append(f"| {bold}`{chk}`{bold} | {cnt}/5 | {bold}{tot_s}{bold} | {rss_s} | {store_s} |")
+            lines.append(f"| {rank_i} | {bold}`{chk}`{bold} | {cnt}/5 | {bold}{tot:.1f}{bold} | {rss_s} | {store_s} |")
+        if s1_oracle is not None:
+            cnt, tot, chk, _mode, rss, store_s, _ok, _fails = s1_oracle
+            rss_s = f"{rss:.1f}" if rss is not None else "—"
+            lines.append(f"| oracle | `{chk}` | {cnt}/5 | {tot:.1f} | {rss_s} | {store_s} |")
+
+        if s1_disq:
+            lines.extend([
+                "",
+                "**Did Not Qualify — Bucket 1A (Failed Correctness / Bug Gate):**",
+                "",
+                "| Checker | Passed | `Store` Bug Gate | Failure Reason |",
+                "|---|---:|---|---|",
+            ])
+            for cnt, _tot, chk, _mode, _rss, store_s, _ok, fails in s1_disq:
+                lines.append(f"| `{chk}` | {cnt}/5 | {store_s} | {', '.join(fails)} |")
+
+        if s2_warm_rows or s1_warm_rows:
+            lines.extend([
+                "",
+                "### Bucket 2A · Warm / AOT-Compiled CPU (Pre-Compiled Spec Cache, 8 Workers)",
+                "",
+                "Execution time **after** an ahead-of-time compile/cache warmup step (excluded from Bucket 1 immediate rankings). Cold compile cost is shown beside warm run time.",
+                "",
+                "| Checker | Suite | Passed | Warm Run (ms) | Cold Compile + Run (ms) | Peak RAM (MB) | Notes |",
+                "|---|---|---:|---:|---:|---:|---|",
+            ])
+            cold_s2_map = {chk: (cnt, tot, fails) for cnt, tot, chk, _m, _g, _r, fails in s2_disq + s2_imm_qual}
+            for cnt, tot, chk, _mode, _gm, rss, fails in s2_warm_rows:
+                cold_key = chk.replace("-warm", "-cold")
+                c_info = cold_s2_map.get(cold_key)
+                cold_s = "—"
+                if c_info is not None:
+                    c_cnt, c_tot, c_fails = c_info
+                    cold_s = f"{c_tot:.1f}" if c_cnt == 12 else f"{c_tot:.1f}* ({c_cnt}/12: {', '.join(c_fails[:2])})"
+                rss_s = f"{rss:.1f}" if rss is not None else "—"
+                note_s = "all exact (warm cache)" if not fails else ", ".join(fails[:3])
+                lines.append(f"| `{chk}` | Examples (12) | {cnt}/12 | {tot:.1f} | {cold_s} | {rss_s} | {note_s} |")
+            cold_s1_map = {chk: (cnt, tot, fails) for cnt, tot, chk, _m, _r, _s, _ok, fails in s1_disq + s1_imm_qual}
+            for cnt, tot, chk, _mode, rss, store_s, _ok, fails in s1_warm_rows:
+                cold_key = chk.replace("-warm", "-cold")
+                c_info = cold_s1_map.get(cold_key)
+                cold_s = f"{c_info[1]:.1f}" if (c_info and c_info[0] == 5) else "—"
+                rss_s = f"{rss:.1f}" if rss is not None else "—"
+                lines.append(f"| `{chk}` | Quick (5) | {cnt}/5 | {tot:.1f} | {cold_s} | {rss_s} | Store: {store_s} |")
 
         if raw.get("suite3_spock"):
-            lines.extend(["", "### Suite 3: Paired vs `spock` (`.spock` vs `.tla`, 8 Workers, `--no-cache`)", "", "| Model | `tiger-tla` (.tla) | `spock` (.spock) | Ratio (`spock/tiger`) |", "|---|---:|---:|---:|"])
+            spock_pass = sum(1 for sc in raw["suite3_spock"].values() if sc.get("status") == "pass")
+            spock_tot = len(raw["suite3_spock"])
+            lines.extend([
+                "",
+                "### Bucket 5 · Non-TLA+ / Alternative Frontends (Paired vs `spock`, `.spock` vs `.tla`, 8 Workers)",
+                "",
+                f"Non-drop-in syntax paired against `tiger-tla` (`--no-cache`). `spock` passed **{spock_pass}/{spock_tot}** models (did not qualify for drop-in TLA+ buckets).",
+                "",
+                "| Model | `tiger-tla` (.tla) | `spock` (.spock) | Ratio (`spock/tiger`) |",
+                "|---|---:|---:|---:|",
+            ])
             for m, sc in raw["suite3_spock"].items():
                 tc = s1_8.get("tiger-tla", {}).get("GameOfLife", {}) if m == "GameOfLife" else s2.get("tiger-tla", {}).get(m, {})
                 tms = f"{tc['ms']:.1f} ms" if tc.get("status") == "pass" else "FAIL"
@@ -835,6 +955,10 @@ def write_progression_md(entries: list[dict]) -> None:
                 lines.append(f"| `{m}` | {tms} | {sms} | {ratio} |")
 
     lines.extend([
+        "",
+        "## Separate GPU Benchmarks",
+        "",
+        "GPU explicit-state BFS benchmarks (Bucket 3: Apple Silicon Metal / future CUDA & ROCm) are tracked separately in [`bench/GPU_PROGRESSION.md`](GPU_PROGRESSION.md) via `python3 bench/gpu_bench.py`.",
         "",
         "## Running the Next Autoresearch Measurement",
         "",

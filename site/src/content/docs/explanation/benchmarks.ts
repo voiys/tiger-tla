@@ -26,21 +26,22 @@ export const benchmarks = defineDoc({
       body: md`
 A benchmark number for a model checker answers a narrow question: how long does this binary take, start to finish, to exhaustively check this model with this configuration on this machine? Everything outside that sentence is not in the number.
 
-CPU benchmarks and GPU benchmarks are reported in separate sections and never mixed in the same leaderboard.
-
-Two CPU suites are used, because one would mislead in either direction.
+To keep comparisons strictly apples-to-apples, benchmarks are split into **five separate buckets** that are never mixed in the same ranked table:
 
 ${table(
-  ["Suite", "Models", "What it stresses"],
+  ["Bucket", "Execution class", "What it stresses"],
   [
-    ["Quick suite", "5 small exhaustive models", "Start-up, parsing and the cost of a tiny run. Dominated by fixed overhead."],
-    ["`tlaplus/Examples` suite", "12 models from the public TLA+ examples repository", "The inner loop: successor generation, the visited set, liveness. Dominated by throughput."],
+    ["**1A · Immediate CPU (Quick)**", "Cold start, zero cache, 5 small models + `Store` bug gate", "Startup, parsing and fixed overhead in a developer test loop."],
+    ["**1B · Immediate CPU (Examples)**", "Cold start, zero cache, 12 `tlaplus/Examples` models", "Steady-state CPU throughput, visited-set RAM and liveness."],
+    ["**2 · Warm / AOT-Compiled CPU**", "Pre-compiled spec cache or `--cache` incremental runs", "Inner-loop speed after paying an ahead-of-time compile step (always paired with cold compile time)."],
+    ["**3 · GPU Explicit-State BFS**", "Hardware-partitioned (Apple Silicon Metal; future CUDA / ROCm)", "Wide, multi-million-state bit-packed safety spaces."],
+    ["**4 & 5 · Symbolic / Non-TLA+**", "SMT/IC3/POR/auto-symmetry (4) and non-`.tla` DSLs like `spock` (5)", "Unbounded proofs, certified reductions and non-drop-in frontends."],
   ],
 )}
 
-The quick suite is what a developer feels when running a small spec in a test loop. The examples suite is what a CI job feels on a real protocol. A checker can lead one and trail the other: \`fasttlc\` runs the quick suite in 93.6 ms and takes 35.35 s on the examples.
+**Mandatory Correctness Qualification Gate:** Except for \`Java TLC v1.8.0\` (pinned separately as the **Reference Oracle**), a checker must achieve 100% distinct-state and verdict parity on every model in a bucket (plus the \`Store\` safety bug gate in Bucket 1A) to enter the ranked table. Checkers that fail any model or bug gate are excluded from rankings and listed in a **Did Not Qualify** table with the exact failure reason.
 
-The twelve examples are \`MCLamportMutex\`, \`Barriers\`, \`MCVoting\`, \`MCBinarySearch\`, \`MCDisruptor_MPMC\`, \`PaxosCommit\`, \`EWD998Small\`, \`MCbtree\`, \`FastPaxos\`, \`SpanTree\`, \`cf1s_folklore\` and \`TLCSailfish1\`. They come from the public repository maintained by the TLA+ community, not from this project.
+The twelve examples in Bucket 1B are \`MCLamportMutex\`, \`Barriers\`, \`MCVoting\`, \`MCBinarySearch\`, \`MCDisruptor_MPMC\`, \`PaxosCommit\`, \`EWD998Small\`, \`MCbtree\`, \`FastPaxos\`, \`SpanTree\`, \`cf1s_folklore\` and \`TLCSailfish1\`. They come from the public repository maintained by the TLA+ community, not from this project.
 `,
     },
     {
@@ -68,58 +69,76 @@ Three of these choices carry most of the weight.
 `,
     },
     {
-      heading: "CPU leaderboard",
+      heading: "CPU leaderboards (Buckets 1 and 2)",
       body: md`
-Run 16 (\`waves25-28\`, v${FACTS.version}), recorded 2026-12-09 on an 8-vCPU AMD EPYC Linux VM. Examples suite, 12 models, 8 workers:
+Run 16 (\`waves25-28\`, v${FACTS.version}), recorded 2026-12-09 on an 8-vCPU AMD EPYC Linux VM, 8 workers.
+
+### Bucket 1B · Immediate CPU (\`tlaplus/Examples\`, 12 models, cold start)
+
+Only checkers passing **12/12** exact Java TLC parity qualify for ranking:
 
 ${table(
-  ["Checker", "Mode", "Passed", "Total", "Geomean vs Java TLC", "Peak memory"],
+  ["Rank", "Checker", "Passed", "Total", "Geomean vs Java TLC", "Peak memory"],
   [
-    ["warpspec (warm)", "ahead-of-time cache", "12/12", "4,117.3 ms", "45.1×", "374.1 MB"],
-    ["**tiger-tla**", "immediate", "12/12", `**${B.suite2Ms}**`, `${B.geomeanVsTlc}`, "227.1 MB"],
-    ["tlx", "immediate", "12/12", "7,363.5 ms", "13.7×", "670.5 MB"],
-    ["tla-next v0.5.0", "immediate", "12/12", "19,738.4 ms", "10.2×", "988.1 MB"],
-    ["manyan v0.22.0", "immediate", "12/12", "30,088.1 ms", "6.6×", "632.0 MB"],
-    ["everystate", "immediate", "12/12", "30,883.8 ms", "4.6×", "1,350.4 MB"],
-    ["fasttlc v0.6.1", "immediate", "12/12", "35,345.5 ms", "4.2×", "1,881.4 MB"],
-    ["warpspec (cold)", "immediate", "11/12", "35,949.7 ms*", "5.5×", "437.9 MB"],
-    ["Java TLC v1.8.0", "oracle", "11/12", "77,810.2 ms*", "1.0×", "1,856.9 MB"],
+    ["1", "**tiger-tla**", "12/12", `**${B.suite2Ms}**`, `${B.geomeanVsTlc}`, "227.1 MB"],
+    ["2", "tlx", "12/12", "7,363.5 ms", "13.7×", "670.5 MB"],
+    ["3", "tla-next v0.5.0", "12/12", "19,738.4 ms", "10.2×", "988.1 MB"],
+    ["4", "manyan v0.22.0", "12/12", "30,088.1 ms", "6.6×", "632.0 MB"],
+    ["5", "everystate", "12/12", "30,883.8 ms", "4.6×", "1,350.4 MB"],
+    ["6", "fasttlc v0.6.1", "12/12", "35,345.5 ms", "4.2×", "1,881.4 MB"],
+    ["7", "taehoon-tlc-rs", "12/12", "42,036.4 ms", "5.0×", "1,283.0 MB"],
+    ["oracle", "Java TLC v1.8.0", "11/12", "77,810.2 ms*", "1.0×", "1,856.9 MB"],
+  ],
+  ["right", "left", "right", "right", "right", "right"],
+)}
+
+**Did Not Qualify — Bucket 1B (Failed Correctness / Completeness Gate):** \`warpspec-cold\` (11/12: \`MCBinarySearch\` timeout), \`tla-mc\` (10/12: \`cf1s_folklore\`, \`TLCSailfish1\` errors), \`diodor\` (7/12: 5 errors).
+
+### Bucket 1A · Immediate CPU (Quick suite, 5 models + \`Store\` bug gate)
+
+Qualified (**5/5** exact parity and \`Store\` violation exit 12): **#1 tiger-tla ${B.quickSuite}** (${B.quickSuiteRam}), #2 fasttlc 93.6 ms (35.4 MB), #3 diodor 1,047.2 ms, #4 everystate 1,324.6 ms, #5 manyan 1,431.5 ms, #6 warpspec-cold 3,042.0 ms, #7 taehoon-tlc-rs 8,643.2 ms. Reference oracle: Java TLC v1.8.0 10,206.4 ms (1,173.2 MB).
+
+**Did Not Qualify — Bucket 1A:** \`tla-next\` (failed \`Store\` bug gate: error), \`tlx\` (4/5: \`Philosophers\` distinct-state count mismatch), \`tla-mc\` (4/5: \`Pipeline36\` error).
+
+### Bucket 2A · Warm / AOT-Compiled CPU (Pre-compiled spec cache)
+
+Tracked separately from immediate execution because a separate ahead-of-time compilation step precedes the timed run:
+
+${table(
+  ["Checker", "Suite", "Passed", "Warm run", "Cold compile + run", "Peak memory"],
+  [
+    ["warpspec (warm)", "Examples (12)", "12/12", "4,117.3 ms", "35,949.7 ms* (11/12)", "374.1 MB"],
+    ["warpspec (warm)", "Quick (5)", "5/5", "216.0 ms", "3,042.0 ms", "29.4 MB"],
   ],
   ["left", "left", "right", "right", "right", "right"],
 )}
 
-Quick suite, 5 models, 8 workers: **tiger-tla ${B.quickSuite}** (#1 overall, ${B.quickSuiteRam} peak memory); fasttlc 93.6 ms (35.4 MB); warm warpspec 216.0 ms (29.4 MB); tla-next 687.2 ms; Java TLC 10,206.4 ms (1,173.2 MB).
-
-Two columns need reading with care.
-
-"Mode" separates two different products. \`warpspec\` compiles each spec ahead of time and caches the result; its warm row measures a run that reuses that cache, and its cold row includes the compile (and timed out on \`MCBinarySearch\` in this run). tiger-tla has no ahead-of-time step, so its one row is both its first run and its hundredth. On this suite warm cached \`warpspec\` is within 2.8% of tiger-tla, while cold \`warpspec\` is 8.5 times slower.
-
-"Geomean vs Java TLC" is the geometric mean of per-model speedups, so every model counts equally. "Total" is a sum, so the slowest models dominate it. The two can rank checkers differently, which is why both are shown.
+"Geomean vs Java TLC" is the geometric mean of per-model speedups, so every model counts equally. "Total" is a sum, so the slowest models dominate it. Non-TLA+ frontends such as \`spock\` (Bucket 5, 4/13 passing on paired \`.spock\` translations) are logged separately in \`bench/PROGRESSION.md\`.
 `,
     },
     {
-      heading: "GPU benchmarks (Apple Silicon Metal)",
+      heading: "Bucket 3 · GPU benchmarks (Apple Silicon Metal)",
       body: md`
 GPU runs are tracked separately from CPU benchmarks because they target different hardware (unified-memory Apple Silicon Metal 3.1 via \`--gpu\`) and scale on wide, multi-million-state bit-packed safety models rather than tiny or liveness-bound models.
 
-Measured on an Apple M4 Max (macOS ARM64, Metal 3.1, zero-copy unified memory, 2-pass lock-free wide commit, every distinct-state count verified exact against CPU BFS):
+Measured on an Apple M4 Max (40 GPU cores, macOS ARM64, Metal 3.1, median of 3 runs via \`bench/gpu_bench.py\`, zero-copy unified memory, 2-pass lock-free wide commit, 10/10 exact parity against CPU BFS):
 
 ${table(
   ["Model", "Distinct states", "Metal wall time", "Throughput", "Parity"],
   [
-    ["`Commit (8P)`", "1,686,433", "53.5 ms", "31.5M states/s", "exact"],
-    ["`Commit (9P)`", "10,097,891", "275.4 ms", "36.7M states/s", "exact"],
-    ["`Commit (10P)`", "60,526,249", "4,762.0 ms", "12.7M states/s", "exact"],
-    ["`Philosophers N=6`", "1,356,113", "80.5 ms", "16.9M states/s", "exact"],
-    ["`Philosophers N=7`", "14,267,241", "482.1 ms", "29.6M states/s", "exact"],
-    ["`PaxosCommit (2RM)`", "1,321,761", "177.0 ms", "7.5M states/s", "exact"],
-    ["`MCLamportMutex`", "724,274", "334.2 ms", "2.2M states/s", "exact"],
-    ["`Grid4D (64^4)`", "16,777,216", "524.0 ms", "32.0M states/s", "exact"],
+    ["`Commit (8P)`", "1,686,433", "50.5 ms", "33.4M states/s", "exact"],
+    ["`Commit (9P)`", "10,097,891", "238.3 ms", "42.4M states/s", "exact"],
+    ["`Commit (10P)`", "60,526,249", "3,917.7 ms", "15.5M states/s", "exact"],
+    ["`Philosophers N=6`", "1,356,113", "77.5 ms", "17.5M states/s", "exact"],
+    ["`Philosophers N=7`", "14,267,241", "335.6 ms", "42.5M states/s", "exact"],
+    ["`PaxosCommit (2RM)`", "1,321,761", "202.0 ms", "6.5M states/s", "exact"],
+    ["`MCLamportMutex`", "724,274", "358.5 ms", "2.0M states/s", "exact"],
+    ["`Grid4D (64^4)`", "16,777,216", "360.3 ms", "46.6M states/s", "exact"],
   ],
   ["left", "right", "right", "right", "left"],
 )}
 
-Each Metal run currently includes a ~25-45 ms cold MSL shader compile, so tiny models stay faster on CPU while wide multi-million-state models pull ahead on GPU (\`Commit 9P\` and \`Philosophers N=7\` run 1.8× faster than 16-core M4 Max CPU). Specs with temporal liveness \`PROPERTIES\` or unsupported constructs fall back automatically to the CPU engine. CUDA C++ kernels can be inspected with \`--dump-gpu-kernel cuda\`.
+Each Metal run currently includes a ~25-45 ms cold MSL shader compile, so tiny models stay faster on CPU while wide multi-million-state models pull ahead on GPU (reaching 46.6M states/s on \`Grid4D\` and 42.5M states/s on \`Philosophers N=7\`). Specs with temporal liveness \`PROPERTIES\` or unsupported constructs fall back automatically to the CPU engine. CUDA C++ kernels can be inspected with \`--dump-gpu-kernel cuda\`.
 `,
     },
     {

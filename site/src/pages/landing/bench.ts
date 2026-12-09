@@ -30,21 +30,15 @@ export interface BenchRow {
 }
 
 export const RIVAL_ROWS: ReadonlyArray<BenchRow> = [
-  {
-    name: "warpspec-warm",
-    seconds: 4.1173,
-    megabytes: 374.1,
-    warmCache: true,
-    note: "AOT-cached; 35.9 s (11/12) / 438 MB cold",
-    isTiger: false,
-  },
   { name: "tlx-head", seconds: 7.3635, megabytes: 670.5, warmCache: false, isTiger: false },
   { name: "tla-next", seconds: 19.7384, megabytes: 988.1, warmCache: false, isTiger: false },
+  { name: "manyan", seconds: 30.0881, megabytes: 632.0, warmCache: false, isTiger: false },
+  { name: "everystate", seconds: 30.8838, megabytes: 1350.4, warmCache: false, isTiger: false },
   { name: "fasttlc", seconds: 35.3455, megabytes: 1881.4, warmCache: false, isTiger: false },
 ];
 
 export const BENCH_SOURCE =
-  "CPU benchmark · tlaplus/Examples · 12 models · 8 workers · median of 3 · 8-vCPU AMD EPYC VM · every checker 12/12 exact";
+  "Bucket 1B (Immediate CPU) · tlaplus/Examples · 12 models · 8 workers · median of 3 · 8-vCPU AMD EPYC VM · 12/12 Java TLC parity required (AOT-cached, GPU, and disqualified checkers tracked separately)";
 
 const SECONDS = /^([\d.,]+)\s*(ms|s)$/;
 const MEGABYTES = /^([\d.,]+)\s*(MB|GB)$/;

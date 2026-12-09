@@ -300,7 +300,7 @@ describe("bench", () => {
     const current = rankBench(tiger(4.23, 227));
     expect(current.rows).toHaveLength(RIVAL_ROWS.length + 1);
     expect(current.rows.map((row) => row.seconds)).toEqual([...current.rows.map((row) => row.seconds)].sort((a, b) => a - b));
-    expect(current.speedRank).toBe(2); // warpspec-warm (AOT cache) is faster
+    expect(current.speedRank).toBe(1);
     expect(current.instantSpeedRank).toBe(1);
     expect(current.ramRank).toBe(1);
     expect(current.maxSeconds).toBe(35.3455);
@@ -310,6 +310,6 @@ describe("bench", () => {
     expect([fastest.speedRank, fastest.instantSpeedRank, fastest.ramRank]).toEqual([1, 1, 1]);
 
     const slow = rankBench(tiger(20, 1000));
-    expect([slow.speedRank, slow.instantSpeedRank, slow.ramRank]).toEqual([4, 3, 4]);
+    expect([slow.speedRank, slow.instantSpeedRank, slow.ramRank]).toEqual([3, 3, 4]);
   });
 });

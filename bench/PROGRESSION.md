@@ -1,9 +1,14 @@
-# tiger-tla Boat Autoresearch Benchmark Log
+# tiger-tla CPU Benchmark Progression Log
 
-Same-machine Linux `AMD EPYC` (8 vCPU, 16 GB RAM) progression log on fresh Boat `large` sandboxes (`boat new --type large`).
-Every entry records median-of-3 interleaved timings, peak RSS (`/usr/bin/time -f %M`), and exact `Java TLC v1.8.0` state-count/verdict parity.
+Same-machine Linux `AMD EPYC` (8 vCPU, 16 GB RAM) **CPU-only** progression log on fresh Boat `large` sandboxes (`boat new --type large`).
+GPU benchmarks are tracked separately in [`bench/GPU_PROGRESSION.md`](GPU_PROGRESSION.md) (`bench/gpu_bench.py`) and are never mixed with CPU tables.
 
-## Progression History
+**Methodology & Correctness Qualification Gate:**
+- Every entry records median-of-3 interleaved wall-clock timings and peak RSS (`/usr/bin/time -f %M`).
+- **Buckets are strictly separated:** Immediate CPU (Bucket 1A/1B), Warm / AOT-Compiled CPU (Bucket 2A), GPU (Bucket 3, separate log), Symbolic/Reductions (Bucket 4), and Non-TLA+ Frontends (Bucket 5).
+- **Qualification Gate:** Non-oracle checkers must achieve 100% distinct-state/verdict parity with `Java TLC v1.8.0` on every model in the suite (and pass the `Store` bug gate in Bucket 1A) to enter the ranked leaderboard. Checkers that fail any model or bug gate are excluded from rankings and denoted in the **Did Not Qualify** table. `Java TLC v1.8.0` is pinned separately as the **Reference Oracle**.
+
+## Progression History (Bucket 1: Immediate CPU)
 
 | Run | Commit | Tag | Suite 1 (8w) | Suite 1 (1w) | Suite 2 (8w) | vs Baseline | Imm. Rank | Peak RSS | `tla-next` (same VM) | Notes |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -41,46 +46,69 @@ Every entry records median-of-3 interleaved timings, peak RSS (`/usr/bin/time -f
 | `cf1s_folklore` | 8316.4 | 4087.2 | 3219.3 | 3165.7 | 3329.4 | 2074.2 | 3016.9 | 1998.9 | 2760.0 | 3824.0 | 3471.7 | 1466.0 | 1952.4 | 2220.6 | 1036.0 | 807.1 | **10.30×** |
 | `TLCSailfish1` | 13848.6 | 5708.1 | 1821.6 | 1202.7 | 1505.1 | 969.7 | 1000.7 | 767.4 | 1108.7 | 1372.7 | 1308.9 | 662.8 | 715.7 | 855.5 | 804.5 | 737.7 | **18.77×** |
 
-## Latest Same-Machine Boat Leaderboard (`waves25-28` · 2026-12-09T11:30:46Z)
+## Latest Same-Machine CPU Leaderboards (`waves25-28` · 2026-12-09T11:30:46Z)
 
 - **Host:** `AMD EPYC` · `8 vCPU` · `15990 MiB RAM` · `Linux 6.8.0-117-generic x86_64`
 - **Raw artifact:** `bench/runs/2026-12-09_113046_waves25-28.json`
 
-### Suite 2: Real-World `tlaplus/Examples` (12 Models, 8 Workers)
+### Bucket 1B · Immediate CPU — Real-World Throughput (`tlaplus/Examples`, 12 Models, 8 Workers)
 
-| Checker | Mode | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |
+Cold-start, zero-cache runs on unmodified `.tla` + `.cfg`. Only checkers passing **12/12** exact Java TLC parity are ranked.
+
+| Rank | Checker | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |
+|---:|---|---:|---:|---:|---:|---|
+| 1 | **`tiger-tla`** | 12/12 | **4231.6** | 24.27× | 227.1 | all exact |
+| 2 | `tlx-head` | 12/12 | 7363.5 | 13.70× | 670.5 | all exact |
+| 3 | `tla-next` | 12/12 | 19738.4 | 10.16× | 988.1 | all exact |
+| 4 | `manyan` | 12/12 | 30088.1 | 6.64× | 632.0 | all exact |
+| 5 | `everystate` | 12/12 | 30883.8 | 4.55× | 1350.4 | all exact |
+| 6 | `fasttlc` | 12/12 | 35345.5 | 4.24× | 1881.4 | all exact |
+| 7 | `taehoon-tlc-rs` | 12/12 | 42036.4 | 5.01× | 1283.0 | all exact |
+| oracle | `java-tlc` | 11/12 | 77810.2* | 1.00× | 1856.9 | reference oracle (cf1s_folklore:timeout) |
+
+**Did Not Qualify — Bucket 1B (Failed Correctness / Completeness Gate):**
+
+| Checker | Passed | Failure Reason |
+|---|---:|---|
+| `warpspec-cold` | 11/12 | MCBinarySearch:timeout |
+| `tla-mc` | 10/12 | cf1s_folklore:error, TLCSailfish1:error |
+| `diodor` | 7/12 | Barriers:error, MCVoting:error, MCBinarySearch:error, EWD998Small:error (+1 more) |
+
+### Bucket 1A · Immediate CPU — Quick / Startup (5 Models + `Store` Bug Gate, 8 Workers)
+
+Cold-start latency on small exhaustive specs. Must pass **5/5** exact parity **and** catch the `Store` safety bug (`rc=12`) to qualify.
+
+| Rank | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |
+|---:|---|---:|---:|---:|---|
+| 1 | **`tiger-tla`** | 5/5 | **70.3** | 17.1 | rc=12 (3.95 ms) |
+| 2 | `fasttlc` | 5/5 | 93.6 | 35.4 | rc=12 (9.01 ms) |
+| 3 | `diodor` | 5/5 | 1047.2 | 49.9 | rc=12 (5.95 ms) |
+| 4 | `everystate` | 5/5 | 1324.6 | 201.1 | rc=12 (5.97 ms) |
+| 5 | `manyan` | 5/5 | 1431.5 | 40.4 | rc=12 (3.19 ms) |
+| 6 | `warpspec-cold` | 5/5 | 3042.0 | 199.1 | rc=12 (7.44 ms) |
+| 7 | `taehoon-tlc-rs` | 5/5 | 8643.2 | 53.4 | rc=12 (3.45 ms) |
+| oracle | `java-tlc` | 5/5 | 10206.4 | 1173.2 | rc=12 (597.51 ms) |
+
+**Did Not Qualify — Bucket 1A (Failed Correctness / Bug Gate):**
+
+| Checker | Passed | `Store` Bug Gate | Failure Reason |
+|---|---:|---|---|
+| `tla-next` | 5/5 | FAIL(error) | Store:error |
+| `tlx-head` | 4/5 | rc=12 (54.4 ms) | Philosophers:count_mismatch |
+| `tla-mc` | 4/5 | rc=12 (7.91 ms) | Pipeline36:error |
+
+### Bucket 2A · Warm / AOT-Compiled CPU (Pre-Compiled Spec Cache, 8 Workers)
+
+Execution time **after** an ahead-of-time compile/cache warmup step (excluded from Bucket 1 immediate rankings). Cold compile cost is shown beside warm run time.
+
+| Checker | Suite | Passed | Warm Run (ms) | Cold Compile + Run (ms) | Peak RAM (MB) | Notes |
 |---|---|---:|---:|---:|---:|---|
-| `warpspec-warm` | jit_cached | 12/12 | 4117.3 | 45.10× | 374.1 | all exact |
-| **`tiger-tla`** | immediate | 12/12 | **4231.6** | 24.27× | 227.1 | all exact |
-| `tlx-head` | immediate | 12/12 | 7363.5 | 13.70× | 670.5 | all exact |
-| `tla-next` | immediate | 12/12 | 19738.4 | 10.16× | 988.1 | all exact |
-| `manyan` | immediate | 12/12 | 30088.1 | 6.64× | 632.0 | all exact |
-| `everystate` | immediate | 12/12 | 30883.8 | 4.55× | 1350.4 | all exact |
-| `fasttlc` | immediate | 12/12 | 35345.5 | 4.24× | 1881.4 | all exact |
-| `taehoon-tlc-rs` | immediate | 12/12 | 42036.4 | 5.01× | 1283.0 | all exact |
-| `warpspec-cold` | immediate | 11/12 | 35949.7* | 5.54× | 437.9 | MCBinarySearch:timeout |
-| `java-tlc` | oracle | 11/12 | 77810.2* | 1.00× | 1856.9 | cf1s_folklore:timeout |
-| `tla-mc` | immediate | 10/12 | 35163.9* | 4.23× | 452.8 | cf1s_folklore:error, TLCSailfish1:error |
-| `diodor` | immediate | 7/12 | 12404.2* | 9.22× | 454.7 | Barriers:error, MCVoting:error, MCBinarySearch:error (+2) |
+| `warpspec-warm` | Examples (12) | 12/12 | 4117.3 | 35949.7* (11/12: MCBinarySearch:timeout) | 374.1 | all exact (warm cache) |
+| `warpspec-warm` | Quick (5) | 5/5 | 216.0 | 3042.0 | 29.4 | Store: rc=12 (9.06 ms) |
 
-### Suite 1: Fast Suite (5 Exhaustive Models, 8 Workers)
+### Bucket 5 · Non-TLA+ / Alternative Frontends (Paired vs `spock`, `.spock` vs `.tla`, 8 Workers)
 
-| Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |
-|---|---:|---:|---:|---|
-| **`tiger-tla`** | 5/5 | **70.3** | 17.1 | rc=12 (3.95 ms) |
-| `fasttlc` | 5/5 | 93.6 | 35.4 | rc=12 (9.01 ms) |
-| `warpspec-warm` | 5/5 | 216.0 | 29.4 | rc=12 (9.06 ms) |
-| `tla-next` | 5/5 | 687.2 | 149.1 | FAIL(error) |
-| `diodor` | 5/5 | 1047.2 | 49.9 | rc=12 (5.95 ms) |
-| `everystate` | 5/5 | 1324.6 | 201.1 | rc=12 (5.97 ms) |
-| `manyan` | 5/5 | 1431.5 | 40.4 | rc=12 (3.19 ms) |
-| `warpspec-cold` | 5/5 | 3042.0 | 199.1 | rc=12 (7.44 ms) |
-| `taehoon-tlc-rs` | 5/5 | 8643.2 | 53.4 | rc=12 (3.45 ms) |
-| `java-tlc` | 5/5 | 10206.4 | 1173.2 | rc=12 (597.51 ms) |
-| `tlx-head` | 4/5 | 593.1 | 117.2 | rc=12 (54.4 ms) |
-| `tla-mc` | 4/5 | 6600.8 | 136.0 | rc=12 (7.91 ms) |
-
-### Suite 3: Paired vs `spock` (`.spock` vs `.tla`, 8 Workers, `--no-cache`)
+Non-drop-in syntax paired against `tiger-tla` (`--no-cache`). `spock` passed **4/13** models (did not qualify for drop-in TLA+ buckets).
 
 | Model | `tiger-tla` (.tla) | `spock` (.spock) | Ratio (`spock/tiger`) |
 |---|---:|---:|---:|
@@ -97,6 +125,10 @@ Every entry records median-of-3 interleaved timings, peak RSS (`/usr/bin/time -f
 | `SpanTree` | 17.6 ms | 66.6 ms | 3.78× |
 | `cf1s_folklore` | 807.1 ms | 5033.2 ms | 6.24× |
 | `TLCSailfish1` | 737.7 ms | error | — |
+
+## Separate GPU Benchmarks
+
+GPU explicit-state BFS benchmarks (Bucket 3: Apple Silicon Metal / future CUDA & ROCm) are tracked separately in [`bench/GPU_PROGRESSION.md`](GPU_PROGRESSION.md) via `python3 bench/gpu_bench.py`.
 
 ## Running the Next Autoresearch Measurement
 

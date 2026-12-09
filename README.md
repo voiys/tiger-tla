@@ -127,36 +127,41 @@ pc = [w1 |-> "done", w2 |-> "done"]
 
 ## Benchmarks
 
-CPU and GPU benchmarks are measured and reported separately.
+Benchmarks are strictly partitioned into **separate buckets** (Immediate CPU, Warm/AOT-Compiled CPU, GPU by hardware, Symbolic/Reductions, and Non-TLA+ Frontends) so apples are only compared against apples.
 
-### CPU Leaderboard (8-vCPU AMD EPYC Linux VM, 8 Workers)
+**Correctness Qualification Gate:** Except for Java TLC v1.8.0 (the reference oracle), checkers must pass 100% distinct-state & verdict parity on every model in a bucket (plus the `Store` safety bug gate in Bucket 1A) to enter the ranked table. Checkers that fail are excluded from rankings and denoted below.
 
-All checkers ran on the same 8-vCPU AMD EPYC Linux VM (16 GB RAM) with identical configs, median of 3 interleaved runs, 8 workers. Every passing result matched Java TLC's distinct-state count and verdict.
+### Bucket 1 · Immediate CPU (8-vCPU AMD EPYC Linux VM, 8 Workers, Cold Start)
 
-| Checker | Quick Suite *(5 models)* | `tlaplus/Examples` *(12 models)* | Geomean vs Java TLC | Peak Memory *(Quick / Examples)* |
-|---|---:|---:|---:|---:|
-| **`tiger-tla v0.10.0`** | **70.3 ms** | **4.23 s** | **24.3×** | **17.1 MB / 227 MB** |
-| [`tlx`](https://github.com/tlaplus-x/tlx) | 593.1 ms *(4/5)* | 7.36 s | 13.7× | 117 MB / 671 MB |
-| [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 687.2 ms | 19.74 s | 10.2× | 149 MB / 988 MB |
-| [`manyan v0.22.0`](https://github.com/soasme/manyan) | 1,431.5 ms | 30.09 s | 6.6× | 40.4 MB / 632 MB |
-| [`everystate`](https://github.com/mattzcarey/everystate) | 1,324.6 ms | 30.88 s | 4.6× | 201 MB / 1,350 MB |
-| [`fasttlc v0.6.1`](https://github.com/danialhasan/fasttlc) | 93.6 ms | 35.35 s | 4.2× | 35.4 MB / 1,881 MB |
-| [Java `TLC v1.8.0`](https://github.com/tlaplus/tlaplus) | 10,206 ms | 77.8 s *(11/12, 1 timeout)* | 1.0× | 1.17 GB / 1.86 GB |
+Same-machine median of 3 interleaved runs on unmodified `.tla` + `.cfg` with zero prior cache.
 
-AOT-cached `warpspec` (`4.12 s` warm / `35.9 s` cold compile with 11/12, `374 MB` / `438 MB` RAM) and all 12 tested checkers are in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and [`bench/runs/`](bench/runs/).
+| Rank | Checker | Bucket 1B: `tlaplus/Examples` *(12/12 exact)* | Geomean vs TLC | Peak RAM | Bucket 1A: Quick *(5/5 + `Store` gate)* |
+|---:|---|---:|---:|---:|---:|
+| **1** | **`tiger-tla v0.10.0`** | **4.23 s** | **24.3×** | **227 MB** | **70.3 ms** *(17.1 MB)* |
+| 2 | [`tlx`](https://github.com/tlaplus-x/tlx) | 7.36 s | 13.7× | 671 MB | *Disqualified (`Philosophers` count mismatch)* |
+| 3 | [`tla-next v0.5.0`](https://github.com/erdos-ai/tla-next) | 19.74 s | 10.2× | 988 MB | *Disqualified (failed `Store` bug gate)* |
+| 4 | [`manyan v0.22.0`](https://github.com/soasme/manyan) | 30.09 s | 6.6× | 632 MB | 1,431.5 ms *(40.4 MB)* |
+| 5 | [`everystate`](https://github.com/mattzcarey/everystate) | 30.88 s | 4.6× | 1,350 MB | 1,324.6 ms *(201 MB)* |
+| 6 | [`fasttlc v0.6.1`](https://github.com/danialhasan/fasttlc) | 35.35 s | 4.2× | 1,881 MB | 93.6 ms *(35.4 MB)* |
+| 7 | `taehoon-tlc-rs` | 42.04 s | 5.0× | 1,283 MB | 8,643.2 ms *(53.4 MB)* |
+| *oracle* | [Java `TLC v1.8.0`](https://github.com/tlaplus/tlaplus) | 77.8 s *(11/12, 1 timeout)* | 1.0× | 1.86 GB | 10,206 ms *(1.17 GB)* |
 
-### GPU Scaling (Apple M4 Max · Native Metal 3.1, Separate from CPU)
+- **Did Not Qualify — Bucket 1B:** `warpspec-cold` (11/12: `MCBinarySearch` timeout), `tla-mc` (10/12: 2 errors), `diodor` (7/12: 5 errors).
+- **Bucket 2A (Warm / AOT-Compiled CPU, separate):** `warpspec-warm` runs Examples in `4.12 s` warm (`374 MB`, after `35.9 s*` / 11/12 cold compile) and Quick in `216.0 ms` warm (`3.04 s` cold).
+- **Bucket 5 (Non-TLA+ Frontends, separate):** `spock` passed `4/13` paired `.spock` translations. Full logs in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and [`bench/runs/`](bench/runs/).
 
-Opt-in `--gpu` runs bit-packed safety BFS directly on Apple Silicon unified memory (automatic fallback to CPU for liveness or unsupported specs), verified 100% exact against CPU BFS:
+### Bucket 3A · GPU Explicit-State BFS (Apple M4 Max · Metal 3.1, Separate from CPU)
+
+Opt-in `--gpu` runs bit-packed safety BFS directly on Apple Silicon unified memory (automatic fallback to CPU for liveness or unsupported specs), verified 100% exact against CPU BFS (tracked in [`bench/GPU_PROGRESSION.md`](bench/GPU_PROGRESSION.md)):
 
 | Model | Distinct States | Metal Wall Time | Throughput | Parity |
 |---|---:|---:|---:|---|
-| `Commit (8P)` | 1,686,433 | 53.5 ms | 31.5M states/s | exact |
-| `Commit (9P)` | 10,097,891 | 275.4 ms | 36.7M states/s | exact |
-| `Commit (10P)` | 60,526,249 | 4,762.0 ms | 12.7M states/s | exact |
-| `Philosophers N=7` | 14,267,241 | 482.1 ms | 29.6M states/s | exact |
-| `PaxosCommit (2RM)` | 1,321,761 | 177.0 ms | 7.5M states/s | exact |
-| `Grid4D (64^4)` | 16,777,216 | 524.0 ms | 32.0M states/s | exact |
+| `Commit (8P)` | 1,686,433 | 50.5 ms | 33.4M states/s | exact |
+| `Commit (9P)` | 10,097,891 | 238.3 ms | 42.4M states/s | exact |
+| `Commit (10P)` | 60,526,249 | 3,917.7 ms | 15.5M states/s | exact |
+| `Philosophers N=7` | 14,267,241 | 335.6 ms | 42.5M states/s | exact |
+| `PaxosCommit (2RM)` | 1,321,761 | 202.0 ms | 6.5M states/s | exact |
+| `Grid4D (64^4)` | 16,777,216 | 360.3 ms | 46.6M states/s | exact |
 
 ## Correctness
 
