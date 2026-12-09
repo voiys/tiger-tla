@@ -1005,6 +1005,7 @@ pub const ModelEnv = struct {
         try self.setup_inst_scopes();
         try self.setup_levels();
         try self.validate_static_semantics();
+        try self.check_int_literals();
         try self.setup_vars();
         try self.state_mem.resize(self.gpa, 2 * @as(usize, self.var_count()));
         @memset(self.state_mem.items, none);
@@ -1016,6 +1017,29 @@ pub const ModelEnv = struct {
         try self.setup_properties();
         try self.freeze();
         assert(self.frozen);
+    }
+
+    /// TLC's SpecProcessor turns every numeral of every module into a value before checking and
+    /// fails on one it cannot represent (EC.TLC_INTEGER_TOO_BIG): magnitudes of 2^31 or more as
+    /// written, so also `-2147483648` and literals in branches that are never evaluated.
+    fn check_int_literals(self: *ModelEnv) SetupError!void {
+        assert(self.store.nodes.items.len == self.store.locs.items.len);
+        assert(self.store.nodes.items.len < invalid);
+        for (self.store.nodes.items, 0..) |e, k| {
+            if (e != .int_lit or @abs(e.int_lit) <= value.tlc_int_max) continue;
+            const loc = self.store.locs.items[k];
+            if (loc.line_start == 0 or loc.module_name == invalid) {
+                return self.fail("TLC can't handle a number this big.", .{});
+            }
+            return self.fail(
+                "TLC can't handle a number this big.\nline {d}, col {d} to line {d}, col {d} " ++
+                    "of module {s}",
+                .{
+                    loc.line_start,                    loc.col_start, loc.line_end, loc.col_end,
+                    self.strings.get(loc.module_name),
+                },
+            );
+        }
     }
 
     fn setup_modules(self: *ModelEnv) SetupError!void {
@@ -1903,13 +1927,16 @@ pub const ModelEnv = struct {
         return self.eval_level_opts(root, env0, mod0, init_params, false);
     }
 
+    /// `tlc_bound`: TLC's conservative `Tool.getLevelBound` (SpecProcessor's constant-definition
+    /// check) instead of SANY's level: LET definitions and every operator argument count, also
+    /// arguments whose parameter the operator's body ignores.
     fn eval_level_opts(
         self: *ModelEnv,
         root: NodeId,
         env0: u32,
         mod0: ModuleId,
         init_params: []const ast.Param,
-        check_lets: bool,
+        tlc_bound: bool,
     ) Error!LevelInfo {
         assert(root != invalid);
         assert(mod0 < self.mod_syms.items.len);
@@ -1938,7 +1965,7 @@ pub const ModelEnv = struct {
         var visits: u64 = 0;
         while (work.pop()) |it| : (visits += 1) {
             if (visits > 1 << 20) break;
-            try self.eval_level_step(it, &binds, &work, &seen, &info, check_lets);
+            try self.eval_level_step(it, &binds, &work, &seen, &info, tlc_bound);
         }
         assert(info.level <= 3);
         return info;
@@ -1951,7 +1978,7 @@ pub const ModelEnv = struct {
         work: *std.ArrayList(LevelItem),
         seen: *std.AutoHashMapUnmanaged(u64, void),
         info: *LevelInfo,
-        check_lets: bool,
+        tlc_bound: bool,
     ) Error!void {
         assert(it.node != invalid);
         assert(it.mod < self.mod_syms.items.len);
@@ -1971,6 +1998,8 @@ pub const ModelEnv = struct {
             },
             .apply => |a| {
                 const args = self.node_ids(a.args);
+                // TLC's `getLevelBound` counts every argument, used by the body or not.
+                if (tlc_bound) try self.lvl_push_args(it, args, work);
                 const l = try self.lvl_name(
                     it,
                     a.op_name,
@@ -1983,7 +2012,7 @@ pub const ModelEnv = struct {
                 );
                 info.level = @max(info.level, if (it.under and l == 2) 1 else l);
             },
-            .let_in => |l| try self.lvl_let(it, l.defs, l.insts, l.body, binds, work, check_lets),
+            .let_in => |l| try self.lvl_let(it, l.defs, l.insts, l.body, binds, work, tlc_bound),
             .quant => |q| try self.lvl_bounds(it, q.bounds, q.body, invalid, binds, work),
             .set_map => |sm| try self.lvl_bounds(it, sm.bounds, sm.elem, invalid, binds, work),
             .fcn_def => |fd| try self.lvl_bounds(it, fd.bounds, fd.body, fd.rec_name, binds, work),
@@ -2112,7 +2141,7 @@ pub const ModelEnv = struct {
         body: NodeId,
         binds: *std.ArrayList(LvlBind),
         work: *std.ArrayList(LevelItem),
-        check_lets: bool,
+        tlc_bound: bool,
     ) Error!void {
         assert(body != invalid);
         var lb = it.lbind;
@@ -2152,7 +2181,7 @@ pub const ModelEnv = struct {
         }
         for (binds.items[first..]) |*b| b.lbind = lb;
         assert(binds.items.len >= first);
-        if (check_lets) try self.lvl_push_let_defs(it, defs, lb, binds, work);
+        if (tlc_bound) try self.lvl_push_let_defs(it, defs, lb, binds, work);
         try work.append(self.gpa, .{
             .node = body,
             .env = it.env,

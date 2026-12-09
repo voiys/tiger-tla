@@ -670,7 +670,7 @@ const Parser = struct {
         assert(self.pos == start + 1);
         assert(self.tokens[start].kind == token.kind);
         const value: ast.Expr = switch (token.kind) {
-            .integer => .{ .int_lit = try lexer.signed_integer(token, false) },
+            .integer => .{ .int_lit = lexer.literal_integer(token, false) },
             .string => .{ .str_lit = none },
             else => if (token.is("TRUE") or token.is("FALSE"))
                 .{ .bool_lit = token.is("TRUE") }
@@ -757,7 +757,7 @@ const Parser = struct {
         {
             const token = self.next();
             self.result = .{ .node = try self.node(start, .{
-                .int_lit = try lexer.signed_integer(token, true),
+                .int_lit = lexer.literal_integer(token, true),
             }) };
             return;
         }
@@ -1375,6 +1375,9 @@ const Parser = struct {
         assert(close > open);
         var index = open + 1;
         var bound_headers: u32 = 0;
+        // `->` tokens still owed to CASE arms (`CASE p -> e [] q -> f`), not to the bracket.
+        var case_arrows: u32 = 0;
+        var in_case = false;
         while (index < close) {
             const token = self.tokens[index];
             if (want[0] == ':') {
@@ -1384,6 +1387,14 @@ const Parser = struct {
                     index += 1;
                     continue;
                 }
+            }
+            if (token.is("CASE") or (in_case and token.is("[]"))) {
+                in_case = true;
+                case_arrows += 1;
+            } else if (case_arrows > 0 and token.is("->")) {
+                case_arrows -= 1;
+                index += 1;
+                continue;
             }
             if (bound_headers == 0) {
                 if (token.is(want)) return true;
@@ -2412,6 +2423,34 @@ test "bullet alignment separates nested lists and parenthesized infix expression
     try std.testing.expectEqual(@as(u32, 2), (try args_for(&store, outer[2], .and_op)).len);
     try std.testing.expectEqual(@as(u32, 3), store.loc_of(def.body).col_start);
     try std.testing.expectEqual(@as(u32, 6), store.loc_of(outer[1]).col_start);
+}
+
+test "w29 F2: CASE as an unparenthesized function-constructor domain" {
+    const gpa = std.testing.allocator;
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const module_id = try parse_module(gpa, &pool, &store,
+        \\---- MODULE CaseDomain ----
+        \\F == [a \in CASE TRUE -> {1, 2} |-> a]
+        \\G == [a \in CASE FALSE -> {1} [] OTHER -> {1, 2} |-> a]
+        \\H == [CASE TRUE -> {1} -> {2}]
+        \\====
+    );
+    const f = try definition_named(&store, &pool, module_id, "F");
+    const f_fcn = store.node(f.body).fcn_def;
+    const f_bound = store.bounds.items[f_fcn.bounds.start];
+    try std.testing.expectEqual(@as(u32, 1), store.node(f_bound.set_node).case_expr.arms.len);
+    const g = try definition_named(&store, &pool, module_id, "G");
+    const g_bound = store.bounds.items[store.node(g.body).fcn_def.bounds.start];
+    const g_case = store.node(g_bound.set_node).case_expr;
+    try std.testing.expectEqual(@as(u32, 1), g_case.arms.len);
+    try std.testing.expect(g_case.other != none);
+    const h = try definition_named(&store, &pool, module_id, "H");
+    try std.testing.expectEqual(ast.OpKind.fcn_set, store.node(h.body).op.kind);
 }
 
 test "definitions wire recursive bounds, CASE and assumptions into the store" {

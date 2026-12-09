@@ -1360,6 +1360,9 @@ noinline fn Compiler(comptime Word: type) type {
         at_type: ?Scalar = null,
         sym_ops: std.ArrayList(ir.SymOp) = .empty,
         sym_maps: std.ArrayList(u16) = .empty,
+        /// CPU BFS only: try the sort-based `ir.ColumnSym` canonicalizer before enumerating the
+        /// group. Other consumers (GPU lowering) need the enumerated `perm_count > 0` form.
+        column_symmetry: bool = false,
         work: std.ArrayList(ExprTask) = .empty,
         expr_steps: u32 = 0,
         goals: std.ArrayList(Goal) = .empty,
@@ -4370,7 +4373,7 @@ noinline fn Compiler(comptime Word: type) type {
         fn attach_det_except(self: *const Self, action: *ir.DetAction, ops: []const Op) void {
             assert(ops.len == action.ops.len);
             assert(self.except_invs.items.len == self.except_other_reads.items.len);
-            if (self.except_invs.items.len == 0) return;
+            if (self.except_invs.items.len == 0 or self.inv_read_bits.items.len > 64) return;
             var target: ?u32 = null;
             for (ops) |op| {
                 if (op == .except_update) {
@@ -5871,12 +5874,497 @@ noinline fn Compiler(comptime Word: type) type {
             } });
         }
 
+        // ------------------------------------------------ column-decomposable symmetry
+
+        const SymNode = struct { node: ast.NodeId, env: u32 };
+
+        /// Symmetric blocks of model values from `Permutations(S1) \cup ...`. `gens[e]` is the
+        /// star transposition swapping element `e` with its block's first element.
+        const ColBlocks = struct {
+            elems: [ir.max_col_elems]Id = undefined,
+            elem_block: [ir.max_col_elems]u8 = undefined,
+            count: u8 = 0,
+            block_count: u8 = 0,
+            block_start: [ir.max_col_blocks]u8 = .{0} ** ir.max_col_blocks,
+            block_len: [ir.max_col_blocks]u8 = .{0} ** ir.max_col_blocks,
+            gens: [ir.max_col_elems]SymPerm = undefined,
+            group_order: u64 = 1,
+
+            fn start_of(self: *const ColBlocks, e: u16) u16 {
+                assert(e < self.count);
+                assert(self.elem_block[e] < self.block_count);
+                return self.block_start[self.elem_block[e]];
+            }
+
+            fn is_start(self: *const ColBlocks, e: u16) bool {
+                assert(e < self.count);
+                assert(self.block_count > 0);
+                return self.start_of(e) == e;
+            }
+
+            /// Image of element `o` under the star transposition of non-start element `e`.
+            fn swap(self: *const ColBlocks, e: u16, o: u16) u16 {
+                assert(e < self.count and o < self.count);
+                assert(!self.is_start(e));
+                const s = self.start_of(e);
+                return if (o == e) s else if (o == s) e else o;
+            }
+        };
+
+        const ColBuild = struct {
+            blocks: ColBlocks,
+            ops: std.ArrayList(ir.ColOp) = .empty,
+            doms: std.ArrayList(ir.ColDomain) = .empty,
+            owner: std.ArrayList(u16) = .empty,
+            class: std.ArrayList(u16) = .empty,
+            inv: std.ArrayList(u16) = .empty,
+        };
+
+        const ColAttempt = struct {
+            no_ops: bool = false,
+            group_order: u64 = 0,
+        };
+
+        fn col_push(
+            stack: *[32]SymNode,
+            sp: *usize,
+            nodes: []const ast.NodeId,
+            e: u32,
+        ) Error!void {
+            assert(sp.* <= stack.len);
+            assert(nodes.len <= std.math.maxInt(u32));
+            if (sp.* + nodes.len > stack.len) return error.Bail;
+            var idx = nodes.len;
+            while (idx > 0) {
+                idx -= 1;
+                stack[sp.*] = .{ .node = nodes[idx], .env = e };
+                sp.* += 1;
+            }
+        }
+
+        fn col_permutations_arg(ctx: Context, cur: SymNode) Error!?ast.NodeId {
+            assert(cur.env < ctx.env.cells.items.len);
+            const e = ctx.env.node(cur.node);
+            if (e != .apply) return null;
+            const args = ctx.env.node_ids(e.apply.args);
+            assert(args.len <= std.math.maxInt(u32));
+            const ap = e.apply;
+            const res = ctx.env.resolve_ref(ap.op_name, ap.module_alias, cur.env, args) catch |err|
+                return eval_error(err);
+            if (res.kind != .builtin) return null;
+            if (stdlib.table[res.builtin].info.id != .permutations) return null;
+            if (args.len != 1) return error.Bail;
+            return args[0];
+        }
+
+        /// Walks `SYMMETRY` without evaluating it: only `Permutations(S)`, `\cup`, labels, and
+        /// definitions expanding to them are accepted.
+        fn col_perm_sets(
+            ctx: Context,
+            root: eval.Pred,
+            out: *[ir.max_col_blocks]SymNode,
+        ) Error!usize {
+            assert(root.node != none);
+            assert(root.env < ctx.env.cells.items.len);
+            var stack: [32]SymNode = undefined;
+            stack[0] = .{ .node = root.node, .env = root.env };
+            var sp: usize = 1;
+            var count: usize = 0;
+            var hops: u32 = 0;
+            while (sp > 0) : (hops += 1) {
+                if (hops >= 64) return error.Bail;
+                sp -= 1;
+                const cur = stack[sp];
+                switch (ctx.env.node(cur.node)) {
+                    .label => |l| try col_push(&stack, &sp, &.{l.body}, cur.env),
+                    .op => |o| {
+                        if (o.kind != .cup) return error.Bail;
+                        try col_push(&stack, &sp, ctx.env.node_ids(o.args), cur.env);
+                    },
+                    .ident, .apply => {
+                        if (try col_permutations_arg(ctx, cur)) |arg| {
+                            if (count >= out.len) return error.Bail;
+                            out[count] = .{ .node = arg, .env = cur.env };
+                            count += 1;
+                            continue;
+                        }
+                        const exp = (ctx.env.expand_goal(cur.node, cur.env) catch |err|
+                            return eval_error(err)) orelse return error.Bail;
+                        try col_push(&stack, &sp, &.{exp.node}, exp.env);
+                    },
+                    else => return error.Bail,
+                }
+            }
+            if (count == 0) return error.Bail;
+            return count;
+        }
+
+        fn col_load_blocks(ctx: Context, sp: eval.Pred) Error!ColBlocks {
+            assert(sp.node != none);
+            var sets: [ir.max_col_blocks]SymNode = undefined;
+            const n_sets = try col_perm_sets(ctx, sp, &sets);
+            assert(n_sets >= 1 and n_sets <= ir.max_col_blocks);
+            var out: ColBlocks = .{};
+            for (sets[0..n_sets]) |sn| {
+                const pred: eval.Pred = .{ .name = sp.name, .node = sn.node, .env = sn.env };
+                const sv = ctx.env.eval_value(pred, null, null) catch |err| return eval_error(err);
+                const items = try ctx.elements(sv, ir.max_col_elems);
+                if (items.len <= 1) continue;
+                if (out.count + items.len > ir.max_col_elems) return error.Bail;
+                const b = out.block_count;
+                out.block_start[b] = out.count;
+                out.block_len[b] = @intCast(items.len);
+                for (items, 1..) |id, k| {
+                    if (ctx.env.pool.tag(id) != .model_v) return error.Bail;
+                    if (try ctx.find(out.elems[0..out.count], id) != null) return error.Bail;
+                    out.elems[out.count] = id;
+                    out.elem_block[out.count] = b;
+                    out.count += 1;
+                    out.group_order = out.group_order *| k;
+                }
+                out.block_count += 1;
+            }
+            if (out.block_count == 0) return error.Bail;
+            try col_star_gens(ctx, &out);
+            return out;
+        }
+
+        fn col_star_gens(ctx: Context, blocks: *ColBlocks) Error!void {
+            assert(blocks.block_count >= 1);
+            assert(blocks.count <= ir.max_col_elems);
+            for (0..blocks.count) |e| {
+                if (blocks.is_start(@intCast(e))) continue;
+                const s = blocks.start_of(@intCast(e));
+                const pairs = try ctx.gpa.alloc(SymPair, 2);
+                pairs[0] = .{ .src = blocks.elems[s], .dst = blocks.elems[e] };
+                pairs[1] = .{ .src = blocks.elems[e], .dst = blocks.elems[s] };
+                blocks.gens[e] = pairs;
+            }
+        }
+
+        /// `img[e * n + i]` = index of the image of `items[i]` under generator `e`.
+        fn col_images(self: *Self, blocks: *const ColBlocks, items: []const Id) Error![]u16 {
+            assert(items.len > 0 and items.len <= max_items);
+            assert(blocks.count >= 2);
+            const n = items.len;
+            const img = try self.ctx.gpa.alloc(u16, @as(usize, blocks.count) * n);
+            for (0..blocks.count) |e| {
+                for (0..n) |i| {
+                    if (blocks.is_start(@intCast(e))) {
+                        img[e * n + i] = @intCast(i);
+                        continue;
+                    }
+                    const v = try permute_value(self.ctx, blocks.gens[e], items[i]);
+                    const dst = (try self.ctx.find(items, v)) orelse return error.Bail;
+                    img[e * n + i] = @intCast(dst);
+                }
+            }
+            return img;
+        }
+
+        /// Assigns each item the unique element it moves with (or `col_none` when fixed).
+        fn col_owners(blocks: *const ColBlocks, img: []const u16, owner: []u16) Error!void {
+            const n = owner.len;
+            assert(img.len == @as(usize, blocks.count) * n);
+            for (0..n) |i| {
+                var moved: u16 = 0;
+                var moved_block: ?u8 = null;
+                var last: u16 = 0;
+                for (0..blocks.count) |e| {
+                    if (img[e * n + i] == i) continue;
+                    const b = blocks.elem_block[e];
+                    if (moved_block != null and moved_block.? != b) return error.Bail;
+                    moved_block = b;
+                    moved += 1;
+                    last = @intCast(e);
+                }
+                const b = moved_block orelse {
+                    owner[i] = ir.col_none;
+                    continue;
+                };
+                const start = blocks.block_start[b];
+                const len = blocks.block_len[b];
+                assert(moved >= 1 and moved < len);
+                if (len == 2) {
+                    owner[i] = if (i < img[@as(usize, start + 1) * n + i]) start else start + 1;
+                } else if (moved == len - 1) {
+                    owner[i] = start;
+                } else if (moved == 1) {
+                    owner[i] = last;
+                } else return error.Bail;
+            }
+        }
+
+        fn col_classes(
+            blocks: *const ColBlocks,
+            img: []const u16,
+            owner: []const u16,
+            class: []u16,
+        ) Error!u16 {
+            const n = owner.len;
+            assert(class.len == n);
+            assert(img.len == @as(usize, blocks.count) * n);
+            var classes: u16 = 0;
+            for (owner, class) |o, *c| {
+                if (o == ir.col_none or !blocks.is_start(o)) continue;
+                c.* = classes;
+                classes += 1;
+            }
+            for (owner, class, 0..) |o, *c, i| {
+                if (o == ir.col_none or blocks.is_start(o)) continue;
+                const partner = img[@as(usize, o) * n + i];
+                if (owner[partner] != blocks.start_of(o)) return error.Bail;
+                c.* = class[partner];
+            }
+            return classes;
+        }
+
+        /// Builds the (element, class) -> item table and checks it is total and injective.
+        fn col_inverse(
+            self: *Self,
+            blocks: *const ColBlocks,
+            owner: []const u16,
+            class: []const u16,
+            classes: u16,
+        ) Error![]u16 {
+            assert(owner.len == class.len);
+            assert(classes >= 1);
+            const inv = try self.ctx.gpa.alloc(u16, @as(usize, blocks.count) * classes);
+            @memset(inv, ir.col_none);
+            for (owner, class, 0..) |o, c, i| {
+                if (o == ir.col_none) continue;
+                const slot = @as(usize, o) * classes + c;
+                if (inv[slot] != ir.col_none) return error.Bail;
+                inv[slot] = @intCast(i);
+            }
+            for (owner, class) |o, c| {
+                if (o == ir.col_none or !blocks.is_start(o)) continue;
+                const b = blocks.elem_block[o];
+                const s = blocks.block_start[b];
+                for (s..s + blocks.block_len[b]) |e| {
+                    if (inv[e * classes + c] == ir.col_none) return error.Bail;
+                }
+            }
+            return inv;
+        }
+
+        /// The relabeling action agrees with the true action on every generator, so (both being
+        /// group actions) it agrees on the whole generated group.
+        fn col_verify(
+            blocks: *const ColBlocks,
+            img: []const u16,
+            owner: []const u16,
+            class: []const u16,
+            inv: []const u16,
+            classes: u16,
+        ) Error!void {
+            const n = owner.len;
+            assert(img.len == @as(usize, blocks.count) * n);
+            assert(classes == 0 or inv.len == @as(usize, blocks.count) * classes);
+            for (0..blocks.count) |e| {
+                if (blocks.is_start(@intCast(e))) continue;
+                for (0..n) |i| {
+                    const want: u16 = if (owner[i] == ir.col_none) @intCast(i) else want: {
+                        const o = blocks.swap(@intCast(e), owner[i]);
+                        break :want inv[@as(usize, o) * classes + class[i]];
+                    };
+                    if (want != img[e * n + i]) return error.Bail;
+                }
+            }
+        }
+
+        /// Registers `items` as a column domain, `null` when the group fixes every item, or
+        /// `error.Bail` when some item relates two symmetric elements.
+        fn col_domain(self: *Self, cb: *ColBuild, items: []const Id) Error!?u16 {
+            assert(items.len <= max_items);
+            assert(cb.blocks.count >= 2);
+            if (items.len == 0) return null;
+            const n = items.len;
+            const img = try self.col_images(&cb.blocks, items);
+            const owner = try self.ctx.gpa.alloc(u16, n);
+            const class = try self.ctx.gpa.alloc(u16, n);
+            @memset(class, 0);
+            try col_owners(&cb.blocks, img, owner);
+            const classes = try col_classes(&cb.blocks, img, owner, class);
+            if (classes == 0) {
+                for (owner) |o| assert(o == ir.col_none);
+                return null;
+            }
+            const inv = try self.col_inverse(&cb.blocks, owner, class, classes);
+            try col_verify(&cb.blocks, img, owner, class, inv, classes);
+            if (cb.doms.items.len >= std.math.maxInt(u16)) return error.Bail;
+            const gpa = self.ctx.gpa;
+            try cb.doms.append(gpa, .{
+                .start = @intCast(cb.owner.items.len),
+                .len = @intCast(n),
+                .classes = classes,
+                .inv_start = @intCast(cb.inv.items.len),
+            });
+            try cb.owner.appendSlice(gpa, owner);
+            try cb.class.appendSlice(gpa, class);
+            try cb.inv.appendSlice(gpa, inv);
+            return @intCast(cb.doms.items.len - 1);
+        }
+
+        fn col_add_scalar(
+            self: *Self,
+            cb: *ColBuild,
+            scalar: Scalar,
+            field: ir.Field,
+            invariant: *Word,
+        ) Error!void {
+            assert(cb.blocks.count >= 2);
+            assert(field.width <= 64);
+            const items: []const Id = switch (scalar) {
+                .boolean, .integer => return,
+                .enumeration => |xs| xs,
+                .subset => |xs| xs,
+            };
+            const dom = (try self.col_domain(cb, items)) orelse return;
+            const fbits = ir.mask64(field.width);
+            const fmask = Ops.set_field(Ops.zero, field.offset, field.width, fbits);
+            invariant.* = Ops.bit_and(invariant.*, Ops.bit_not(fmask));
+            try cb.ops.append(self.ctx.gpa, if (scalar == .enumeration)
+                .{ .scalar_enum = .{ .field = field, .dom = dom } }
+            else
+                .{ .scalar_subset = .{ .field = field, .dom = dom } });
+        }
+
+        fn col_add_fcn(
+            self: *Self,
+            cb: *ColBuild,
+            v: Variable,
+            keys: []const Id,
+            elem: Scalar,
+            invariant: *Word,
+        ) Error!void {
+            assert(v.domain == .function);
+            assert(cb.blocks.count >= 2);
+            const kdom = try self.col_domain(cb, keys);
+            const elem_items: []const Id = switch (elem) {
+                .boolean, .integer => &.{},
+                .enumeration => |xs| xs,
+                .subset => |xs| xs,
+            };
+            const edom = try self.col_domain(cb, elem_items);
+            if (kdom == null and edom == null) return;
+            // A function between two symmetric sets relates two elements: not a column.
+            if (kdom != null and edom != null) return error.Bail;
+            const fl = self.functions.items[v.layout];
+            if (fl.stride != 0 and fl.stride != fl.first.width) return error.Bail;
+            if (fl.count != keys.len or keys.len > std.math.maxInt(u16)) return error.Bail;
+            invariant.* = Ops.bit_and(invariant.*, Ops.bit_not(self.var_mask(v)));
+            const count: u16 = @intCast(keys.len);
+            try cb.ops.append(self.ctx.gpa, if (kdom) |d|
+                .{ .fcn_keys = .{ .first = fl.first, .count = count, .dom = d } }
+            else if (elem == .enumeration)
+                .{ .fcn_enum = .{ .first = fl.first, .count = count, .dom = edom.? } }
+            else
+                .{ .fcn_subset = .{ .first = fl.first, .count = count, .dom = edom.? } });
+        }
+
+        fn col_add_var(
+            self: *Self,
+            cb: *ColBuild,
+            v: Variable,
+            slot: u6,
+            invariant: *Word,
+        ) Error!void {
+            assert(cb.blocks.count >= 2);
+            assert(v.offset < 512);
+            switch (v.domain) {
+                .boolean, .integer => {},
+                .enumeration, .subset => {
+                    const s = try Scalar.from(v.domain);
+                    try self.col_add_scalar(cb, s, s.field(v.offset, slot), invariant);
+                },
+                .record => |fields| for (fields) |rf| {
+                    const fld = rf.scalar.field(rf.offset, slot);
+                    try self.col_add_scalar(cb, rf.scalar, fld, invariant);
+                },
+                .function => |f| try self.col_add_fcn(cb, v, f.keys, f.elem, invariant),
+                .sequence => |s| {
+                    const elem_items: []const Id = switch (s.elem) {
+                        .boolean, .integer => return,
+                        .enumeration => |xs| xs,
+                        .subset => |xs| xs,
+                    };
+                    // Sequence slots are ordered positions: leave them to the enumerated path.
+                    if (try self.col_domain(cb, elem_items) != null) return error.Bail;
+                },
+            }
+        }
+
+        /// `null` (with `col` filled in) when the model is not column-decomposable or has no
+        /// symmetric data; `error.OutOfMemory` only on allocation failure.
+        fn compile_column_symmetry(
+            self: *Self,
+            sp: eval.Pred,
+            view: ?ir.ViewSpec(Word),
+            col: *ColAttempt,
+        ) error{OutOfMemory}!?ir.SymmetrySpec(Word) {
+            assert(self.column_symmetry);
+            assert(!self.initial and !self.action_pred);
+            return self.compile_column_symmetry_inner(sp, view, col) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+        }
+
+        fn compile_column_symmetry_inner(
+            self: *Self,
+            sp: eval.Pred,
+            view: ?ir.ViewSpec(Word),
+            col: *ColAttempt,
+        ) Error!?ir.SymmetrySpec(Word) {
+            assert(col.group_order == 0);
+            assert(self.layout.total_bits < Ops.bits);
+            var cb: ColBuild = .{ .blocks = try col_load_blocks(self.ctx, sp) };
+            col.group_order = cb.blocks.group_order;
+            if (cb.blocks.count < 2) return error.Bail;
+            var invariant = Ops.low_mask(self.layout.total_bits);
+            for (self.layout.variables, 0..) |v, i| {
+                try self.col_add_var(&cb, v, @intCast(i), &invariant);
+            }
+            if (cb.ops.items.len == 0) {
+                col.no_ops = true;
+                return null;
+            }
+            if (view) |vw| switch (vw) {
+                .mask => |m| if (!Ops.eql(Ops.bit_and(m, invariant), m)) return error.Bail,
+                .parts => return error.Bail,
+            };
+            return .{
+                .invariant_mask = invariant,
+                .perm_count = 0,
+                .columns = .{
+                    .elem_count = cb.blocks.count,
+                    .block_count = cb.blocks.block_count,
+                    .block_start = cb.blocks.block_start,
+                    .block_len = cb.blocks.block_len,
+                    .ops = cb.ops.items,
+                    .doms = cb.doms.items,
+                    .owner = cb.owner.items,
+                    .class = cb.class.items,
+                    .inv = cb.inv.items,
+                },
+            };
+        }
+
         fn compile_symmetry(
             self: *Self,
             view: ?ir.ViewSpec(Word),
         ) Error!?ir.SymmetrySpec(Word) {
             const sp = self.ctx.env.symmetry orelse return null;
             assert(!self.initial and !self.action_pred);
+            if (self.column_symmetry) {
+                var col: ColAttempt = .{};
+                if (try self.compile_column_symmetry(sp, view, &col)) |spec| return spec;
+                if (col.no_ops) return null;
+                // Enumerating a group this large cannot fit `max_sym_perms`; decline before
+                // materializing it (the general tier's canonicalizer takes over).
+                if (col.group_order > max_sym_perms) return error.Bail;
+            }
             const perms = try load_sym_perms(self.ctx, sp);
             if (perms.len == 0) return null;
             var invariant = Ops.low_mask(self.layout.total_bits);
@@ -7136,17 +7624,32 @@ fn compile_run(
     ctx: Context,
     layout: StateLayout,
     opts: types.CheckOptions,
+    states_out: ?*?PackedStates,
 ) !PackedRunOutcome {
     const Word = kind.word();
     assert(layout.total_bits < @bitSizeOf(Word));
     assert(layout.variables.len == ctx.env.var_count());
-    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout };
+    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout, .column_symmetry = true };
     const model = try compiler.compile();
-    var result = try bfs.run(Word, gpa, &model, .{ .check = opts });
+    const keep = states_out != null and !opts.record_graph;
+    var result = try bfs.run(Word, gpa, &model, .{ .check = opts, .keep_states = keep });
     errdefer result.deinit(gpa);
     if (result.stats.status != .ok) return error.Bail;
     const graph = result.graph orelse {
-        gpa.free(result.all_states);
+        defer gpa.free(result.all_states);
+        if (keep and result.all_states.len == result.stats.distinct) {
+            // No snapshot (rather than a declined run) when the layout cannot be digested.
+            const digest = layout_digest(ctx.env, layout) catch |err| switch (err) {
+                error.Bail => return .{ .result = result.stats, .graph = null },
+                else => |e| return e,
+            };
+            states_out.?.* = .{
+                .kind = kind,
+                .bytes = try gpa.dupe(u8, std.mem.sliceAsBytes(result.all_states)),
+                .count = @intCast(result.all_states.len),
+                .digest = digest,
+            };
+        }
         return .{ .result = result.stats, .graph = null };
     };
     assert(opts.record_graph);
@@ -7358,6 +7861,7 @@ fn attempt(
     gpa: Allocator,
     original: *eval.ModelEnv,
     opts: types.CheckOptions,
+    states_out: ?*?PackedStates,
 ) !PackedRunOutcome {
     assert(original.frozen and original.var_count() > 0);
     assert(opts.tier_mode != .force_general);
@@ -7372,7 +7876,7 @@ fn attempt(
     const kind = try ir.WordKind.from_bits(word_bits);
     assert(layout.total_bits < 512);
     return switch (kind) {
-        inline else => |k| try compile_run(k, gpa, ctx, layout, opts),
+        inline else => |k| try compile_run(k, gpa, ctx, layout, opts, states_out),
     };
 }
 
@@ -7389,7 +7893,7 @@ pub fn try_run_bitpack(
     var check = opts;
     check.record_graph = opts.record_graph and out_graph != null;
     check.check_deadlock = opts.check_deadlock and env.check_deadlock;
-    const result = attempt(gpa, env, check) catch |err| switch (err) {
+    const result = attempt(gpa, env, check, null) catch |err| switch (err) {
         error.Bail => return false,
         else => |e| return e,
     };
@@ -7398,6 +7902,387 @@ pub fn try_run_bitpack(
     out_result.* = result.result;
     if (result.graph) |graph| out_graph.?.* = graph;
     return true;
+}
+
+/// Reachable packed states of a passing bitpack run, plus a digest of the layout encoding them
+/// (the `--cache` Stage 2 snapshot). `bytes` holds `count` native-endian words of `kind`.
+pub const PackedStates = struct {
+    kind: ir.WordKind,
+    bytes: []u8,
+    count: u32,
+    digest: [32]u8,
+
+    pub fn deinit(self: *PackedStates, gpa: Allocator) void {
+        assert(self.bytes.len == @as(usize, self.count) * word_size(self.kind));
+        assert(self.count > 0 or self.bytes.len == 0);
+        gpa.free(self.bytes);
+        self.* = undefined;
+    }
+};
+
+/// Nonzero on-disk tag of `kind` (zero marks a non-packed cache entry).
+pub fn packed_tag(kind: ir.WordKind) u8 {
+    const tag: u8 = @as(u8, @intFromEnum(kind)) + 1;
+    assert(tag >= 1);
+    assert(tag - 1 <= @intFromEnum(ir.WordKind.w512));
+    return tag;
+}
+
+/// Borrowed view of cached packed states, or null when `tag`/sizes are inconsistent.
+pub fn packed_view(tag: u8, bytes: []u8, count: u32, digest: [32]u8) ?PackedStates {
+    assert(bytes.len <= std.math.maxInt(u32) * @as(usize, 64));
+    assert(digest.len == 32);
+    if (tag == 0) return null;
+    if (tag - 1 > @intFromEnum(ir.WordKind.w512)) return null;
+    const kind: ir.WordKind = @enumFromInt(tag - 1);
+    if (bytes.len != @as(usize, count) * word_size(kind)) return null;
+    return .{ .kind = kind, .bytes = bytes, .count = count, .digest = digest };
+}
+
+pub fn word_size(kind: ir.WordKind) usize {
+    const size: usize = switch (kind) {
+        inline else => |k| @sizeOf(k.word()),
+    };
+    assert(size >= 4 and size <= 64);
+    assert(std.math.isPowerOfTwo(size));
+    return size;
+}
+
+/// Like `try_run_bitpack`, but also returns every reachable packed state (no graph).
+/// `out_states` stays null when the run declines.
+pub fn try_run_bitpack_states(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+    out_result: *types.CheckResult,
+    out_states: *?PackedStates,
+) !bool {
+    assert(out_states.* == null);
+    if (!eligible(env, opts)) return false;
+    assert(env.var_count() > 0);
+    var check = opts;
+    check.record_graph = false;
+    check.check_deadlock = opts.check_deadlock and env.check_deadlock;
+    const result = attempt(gpa, env, check, out_states) catch |err| switch (err) {
+        error.Bail => {
+            if (out_states.*) |*st| st.deinit(gpa);
+            out_states.* = null;
+            return false;
+        },
+        else => |e| return e,
+    };
+    assert(result.result.used_bitpack and result.graph == null);
+    out_result.* = result.result;
+    return true;
+}
+
+fn digest_int(h: *std.crypto.hash.Blake3, v: i64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(i64, &buf, v, .little);
+    h.update(&buf);
+}
+
+fn digest_items(h: *std.crypto.hash.Blake3, pool: *value.ValuePool, ids: []const Id) Error!void {
+    assert(ids.len <= max_items);
+    assert(pool.consistent());
+    digest_int(h, @intCast(ids.len));
+    for (ids) |id| {
+        const fp = pool.value_fp(id) catch |err| return eval_error(err);
+        digest_int(h, @bitCast(fp.lo));
+        digest_int(h, @bitCast(fp.hi));
+    }
+}
+
+fn digest_scalar(h: *std.crypto.hash.Blake3, pool: *value.ValuePool, sc: Scalar) Error!void {
+    assert(pool.consistent());
+    digest_int(h, @intFromEnum(std.meta.activeTag(sc)));
+    switch (sc) {
+        .boolean => {},
+        .integer => |r| {
+            assert(r.lo <= r.hi);
+            digest_int(h, r.lo);
+            digest_int(h, r.hi);
+        },
+        .enumeration, .subset => |ids| try digest_items(h, pool, ids),
+    }
+}
+
+/// Identifies the packed encoding: equal digests mean equal words decode to equal states.
+fn layout_digest(env: *eval.ModelEnv, layout: StateLayout) Error![32]u8 {
+    assert(layout.variables.len == env.var_count());
+    assert(layout.total_bits < 512);
+    const pool = &env.pool;
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("tiger-tla:bitpack-layout:v1");
+    digest_int(&h, layout.total_bits);
+    for (layout.variables, 0..) |v, idx| {
+        h.update(env.name_text(env.vars.items[idx]));
+        digest_int(&h, v.offset);
+        digest_int(&h, v.width);
+        digest_int(&h, @intFromEnum(std.meta.activeTag(v.domain)));
+        switch (v.domain) {
+            .boolean => {},
+            .integer => |r| {
+                digest_int(&h, r.lo);
+                digest_int(&h, r.hi);
+            },
+            .enumeration, .subset => |ids| try digest_items(&h, pool, ids),
+            .function => |f| {
+                try digest_items(&h, pool, f.keys);
+                try digest_scalar(&h, pool, f.elem);
+            },
+            .sequence => |sq| {
+                digest_int(&h, sq.capacity);
+                try digest_scalar(&h, pool, sq.elem);
+            },
+            .record => |fields| for (fields) |rf| {
+                h.update(env.name_text(rf.name));
+                digest_int(&h, rf.offset);
+                digest_int(&h, rf.width);
+                try digest_scalar(&h, pool, rf.scalar);
+            },
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub const PackedRecheck = enum { miss, ok, violated };
+
+/// Re-evaluates `env`'s invariants over cached packed states without re-running BFS. `.miss`
+/// when the layout (and so the encoding) differs, a predicate does not compile, or evaluation
+/// fails; `.violated` when some cached state breaks an invariant.
+pub fn recheck_packed_invariants(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+    cached: *const PackedStates,
+    skip: []const []const u8,
+) !PackedRecheck {
+    assert(env.frozen);
+    assert(cached.bytes.len == @as(usize, cached.count) * word_size(cached.kind));
+    if (!eligible(env, opts) or env.view != null or env.symmetry != null) return .miss;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const scope = try CompileScope.begin(scratch, env);
+    defer scope.restore(env);
+    const ctx = compile_context(scratch, env);
+    const layout = infer_layout(ctx) catch |err| switch (err) {
+        error.Bail => return .miss,
+        else => |e| return e,
+    };
+    const kind = ir.WordKind.from_bits(layout.total_bits) catch return .miss;
+    if (kind != cached.kind) return .miss;
+    const digest = layout_digest(env, layout) catch |err| switch (err) {
+        error.Bail => return .miss,
+        else => |e| return e,
+    };
+    if (!std.mem.eql(u8, &digest, &cached.digest)) return .miss;
+    return switch (kind) {
+        inline else => |k| {
+            return recheck_kind(k, ctx, layout, opts, cached, skip) catch |err| switch (err) {
+                error.Bail => return .miss,
+                else => |e| return e,
+            };
+        },
+    };
+}
+
+fn recheck_kind(
+    comptime kind: ir.WordKind,
+    ctx: Context,
+    layout: StateLayout,
+    opts: types.CheckOptions,
+    cached: *const PackedStates,
+    skip: []const []const u8,
+) Error!PackedRecheck {
+    const Word = kind.word();
+    assert(layout.total_bits < @bitSizeOf(Word));
+    assert(cached.kind == kind);
+    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout };
+    // `model.invariants` holds every non-trivial conjunct of every invariant (conjuncts that
+    // compile to TRUE are dropped), so checking them all is the full invariant check.
+    const model = try compiler.compile();
+    if (model.invariants.len == 0) return .ok;
+    assert(compiler.inv_reads.items.len == model.invariants.len);
+    assert(compiler.inv_names.items.len == model.invariants.len);
+    // Conjuncts of invariants already verified on this state space (and unchanged) are skipped.
+    const active = try ctx.gpa.alloc(u32, model.invariants.len);
+    var active_len: usize = 0;
+    for (compiler.inv_names.items, 0..) |sid, j| {
+        const name = if (sid == none) "" else ctx.env.name_text(sid);
+        var verified = false;
+        for (skip) |sk| verified = verified or std.mem.eql(u8, sk, name);
+        if (verified) continue;
+        active[active_len] = @intCast(j);
+        active_len += 1;
+    }
+    if (active_len == 0) return .ok;
+    const masks = try recheck_masks(Word, &compiler, model.invariants.len);
+    const want = bfs.worker_count(opts) catch 1;
+    const by_size: u32 = @intCast(@min(cached.count / recheck_chunk_min + 1, bfs.workers_max));
+    const workers: u32 = @max(1, @min(want, by_size));
+    return run_recheck_tasks(Word, ctx.gpa, &model, cached, active[0..active_len], masks, workers);
+}
+
+fn run_recheck_tasks(
+    comptime Word: type,
+    gpa: Allocator,
+    model: *const ir.CompiledModel(Word),
+    cached: *const PackedStates,
+    active: []const u32,
+    masks: []const Word,
+    workers: u32,
+) Error!PackedRecheck {
+    const Task = RecheckTask(Word);
+    assert(workers >= 1 and workers <= bfs.workers_max);
+    assert(active.len > 0 and active.len <= model.invariants.len);
+    var verdict: std.atomic.Value(u8) = .init(Task.verdict_ok);
+    var tasks: [bfs.workers_max]Task = undefined;
+    var threads: [bfs.workers_max]?std.Thread = .{null} ** bfs.workers_max;
+    const per = (cached.count + workers - 1) / workers;
+    const memo_len = masks.len * recheck_memo_slots;
+    // Allocate every worker's memo table before spawning any thread so an OOM can never
+    // unwind the stack while sibling worker threads still hold pointers to `tasks`/`model`.
+    for (0..workers) |w| {
+        const lo = @min(cached.count, w * per);
+        const hi = @min(cached.count, lo + per);
+        tasks[w] = .{
+            .model = model,
+            .bytes = cached.bytes,
+            .lo = lo,
+            .hi = hi,
+            .verdict = &verdict,
+            .active = active,
+            .masks = masks,
+            .memo_keys = try gpa.alloc(Word, memo_len),
+            .memo_used = try gpa.alloc(bool, memo_len),
+        };
+        @memset(tasks[w].memo_used, false);
+    }
+    defer {
+        verdict.store(Task.verdict_bail, .release);
+        for (threads[0..workers]) |t| if (t) |thread| thread.join();
+    }
+    for (1..workers) |w| {
+        threads[w] = std.Thread.spawn(.{}, Task.run, .{&tasks[w]}) catch null;
+        if (threads[w] == null) tasks[w].run();
+    }
+    tasks[0].run();
+    for (threads[0..workers]) |*slot| {
+        if (slot.*) |thread| {
+            thread.join();
+            slot.* = null;
+        }
+    }
+    return switch (verdict.load(.acquire)) {
+        Task.verdict_ok => .ok,
+        Task.verdict_violated => .violated,
+        else => error.Bail,
+    };
+}
+
+const recheck_chunk_min: u32 = 1 << 16;
+const recheck_memo_slots: usize = 1024;
+const recheck_memo_max: usize = 16;
+
+/// Variable bits each compiled invariant conjunct reads (its `inv_reads`, which the engine
+/// already trusts to skip re-checking conjuncts an action cannot affect). Only conjuncts that
+/// read part of the state get a memo; `masks.len` is the number of leading memoized conjuncts.
+fn recheck_masks(comptime Word: type, compiler: anytype, conjuncts: usize) Error![]Word {
+    const Ops = ir.PackedOps(Word);
+    assert(compiler.inv_reads.items.len == conjuncts);
+    assert(compiler.layout.variables.len <= 64);
+    const full = Ops.low_mask(compiler.layout.total_bits);
+    const n = @min(conjuncts, recheck_memo_max);
+    const masks = try compiler.ctx.gpa.alloc(Word, n);
+    for (masks, compiler.inv_reads.items[0..n]) |*m, reads| {
+        m.* = Ops.zero;
+        for (compiler.layout.variables, 0..) |v, vi| {
+            if (reads & var_bit(@intCast(vi)) != 0) m.* = Ops.bit_or(m.*, compiler.var_mask(v));
+        }
+        // A conjunct reading the whole state never repeats a projection: skip its memo.
+        if (Ops.eql(m.*, full)) m.* = Ops.zero;
+    }
+    return masks;
+}
+
+fn memo_slot(comptime Word: type, key: Word) usize {
+    const bytes = std.mem.asBytes(&key);
+    assert(bytes.len >= 4);
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 4) {
+        const lane: u64 = std.mem.readInt(u32, bytes[i..][0..4], .little);
+        acc = (acc ^ lane) *% 0x9E37_79B9_7F4A_7C15;
+    }
+    const slot: usize = @intCast(acc >> (64 - 10));
+    assert(slot < recheck_memo_slots);
+    return slot;
+}
+
+/// Evaluates every compiled invariant conjunct over cached states `[lo, hi)`; any worker that
+/// sees a violation or an evaluation bail publishes it and the others stop early.
+fn RecheckTask(comptime Word: type) type {
+    return struct {
+        const verdict_ok: u8 = 0;
+        const verdict_violated: u8 = 1;
+        const verdict_bail: u8 = 2;
+
+        model: *const ir.CompiledModel(Word),
+        bytes: []const u8,
+        lo: usize,
+        hi: usize,
+        verdict: *std.atomic.Value(u8),
+        /// Indices of the compiled conjuncts to evaluate.
+        active: []const u32,
+        masks: []const Word,
+        /// Per memoized conjunct, a direct-mapped set of read-projections already proven TRUE.
+        memo_keys: []Word,
+        memo_used: []bool,
+
+        fn run(task: *const @This()) void {
+            const size = @sizeOf(Word);
+            assert(task.lo <= task.hi);
+            assert(task.hi * size <= task.bytes.len);
+            var i = task.lo;
+            while (i < task.hi) : (i += 1) {
+                if (i % 4096 == 0 and task.verdict.load(.monotonic) != verdict_ok) return;
+                var state: Word = undefined;
+                @memcpy(std.mem.asBytes(&state), task.bytes[i * size ..][0..size]);
+                for (task.active) |index| {
+                    const verdict = task.check(state, index);
+                    if (verdict == verdict_ok) continue;
+                    task.verdict.store(verdict, .release);
+                    return;
+                }
+            }
+        }
+
+        fn check(task: *const @This(), state: Word, index: usize) u8 {
+            const Ops = ir.PackedOps(Word);
+            assert(index < task.model.invariants.len);
+            assert(task.memo_keys.len == task.masks.len * recheck_memo_slots);
+            const memo = index < task.masks.len and !Ops.eql(task.masks[index], Ops.zero);
+            var at: usize = 0;
+            var key: Word = Ops.zero;
+            if (memo) {
+                key = Ops.bit_and(state, task.masks[index]);
+                at = index * recheck_memo_slots + memo_slot(Word, key);
+                if (task.memo_used[at] and Ops.eql(task.memo_keys[at], key)) return verdict_ok;
+            }
+            const holds = ir.eval_invariant(Word, task.model, state, @intCast(index)) catch
+                return verdict_bail;
+            if (!holds) return verdict_violated;
+            if (memo) {
+                task.memo_keys[at] = key;
+                task.memo_used[at] = true;
+            }
+            return verdict_ok;
+        }
+    };
 }
 
 /// Read-only inferred finite-domain layout and its self-contained decoding value pool.
@@ -8298,6 +9183,164 @@ test "bitpack inference bails fast on huge filtered powerset in unused TypeOK" {
         \\====
     ;
     try run_compare_cfg(src, "INIT Init\nNEXT Next\n", false);
+}
+
+test "column symmetry: large groups canonicalize exactly by sorting, relations fall back" {
+    // |P| = 6 has 720 permutations, above the enumerated path's `max_sym_perms = 256`: an accepted
+    // run with counts equal to the general tier can only come from the column canonicalizer.
+    const commit_src =
+        \\---- MODULE ColCommit ----
+        \\EXTENDS TLC
+        \\CONSTANT P
+        \\VARIABLES st, prepared, msgs
+        \\Sym == Permutations(P)
+        \\Init == st = [p \in P |-> "w"] /\ prepared = {} /\ msgs = {}
+        \\Prepare(p) == /\ st[p] = "w"
+        \\               /\ st' = [st EXCEPT ![p] = "p"]
+        \\               /\ msgs' = msgs \cup {[kind |-> "prep", from |-> p]}
+        \\               /\ UNCHANGED prepared
+        \\Recv(p) == /\ [kind |-> "prep", from |-> p] \in msgs
+        \\           /\ prepared' = prepared \cup {p}
+        \\           /\ UNCHANGED <<st, msgs>>
+        \\Next == \E p \in P : Prepare(p) \/ Recv(p)
+        \\====
+    ;
+    try run_compare_cfg(
+        commit_src,
+        "CONSTANT P = {p1, p2, p3, p4, p5, p6}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
+        true,
+    );
+    const two_blocks_src =
+        \\---- MODULE ColTwo ----
+        \\EXTENDS Naturals, TLC
+        \\CONSTANTS P, Q
+        \\VARIABLES a, b
+        \\Sym == Permutations(P) \cup Permutations(Q)
+        \\Init == a = {} /\ b = [q \in Q |-> 0]
+        \\Next == \/ \E p \in P : a' = a \cup {p} /\ UNCHANGED b
+        \\        \/ \E q \in Q : b[q] < 2 /\ b' = [b EXCEPT ![q] = @ + 1] /\ UNCHANGED a
+        \\        \/ UNCHANGED <<a, b>>
+        \\====
+    ;
+    try run_compare_cfg(
+        two_blocks_src,
+        "CONSTANTS P = {p1, p2, p3, p4}\nQ = {q1, q2, q3, q4}\nINIT Init\nNEXT Next\n" ++
+            "SYMMETRY Sym\n",
+        true,
+    );
+    // A function P -> P relates two elements: no column form. Six elements exceed the enumerated
+    // cap so the tier declines; three elements still use the enumerated canonicalizer.
+    const rel_src =
+        \\---- MODULE ColRel ----
+        \\EXTENDS TLC
+        \\CONSTANT P
+        \\VARIABLE f
+        \\Sym == Permutations(P)
+        \\Init == f = [p \in P |-> p]
+        \\Step == \E p, q \in P : p # q /\ f[p] = p /\ f[q] = q /\ f' = [f EXCEPT ![p] = q]
+        \\Next == Step \/ UNCHANGED f
+        \\====
+    ;
+    try run_compare_cfg(
+        rel_src,
+        "CONSTANT P = {p1, p2, p3, p4, p5, p6}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
+        false,
+    );
+    try run_compare_cfg(
+        rel_src,
+        "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
+        true,
+    );
+}
+
+const RecheckEnv = struct {
+    strings: intern.StringPool,
+    store: ast.AstStore,
+    cfg: ast.CfgSpec,
+    env: eval.ModelEnv,
+
+    fn init(self: *RecheckEnv, source: []const u8, cfg_src: []const u8) !void {
+        const gpa = testing.allocator;
+        assert(source.len > 0);
+        assert(cfg_src.len > 0);
+        try intern.StringPool.init_in_place(&self.strings, gpa);
+        ast.AstStore.init_in_place(&self.store);
+        const parser = @import("parser.zig");
+        const module = try parser.parse_module(gpa, &self.strings, &self.store, source);
+        try @import("cfg_parser.zig").parse(gpa, &self.strings, cfg_src, &self.cfg);
+        try eval.ModelEnv.init_in_place(
+            &self.env,
+            gpa,
+            &self.strings,
+            &self.store,
+            module,
+            &self.cfg,
+        );
+    }
+
+    fn deinit(self: *RecheckEnv) void {
+        const gpa = testing.allocator;
+        assert(self.env.frozen);
+        self.env.deinit();
+        self.cfg.deinit(gpa);
+        self.store.deinit(gpa);
+        self.strings.deinit(gpa);
+        assert(gpa.ptr == testing.allocator.ptr);
+    }
+};
+
+test "packed Stage 2 recheck: edited invariants pass or violate, layout changes miss" {
+    const gpa = testing.allocator;
+    const src =
+        \\---- MODULE TwoCounters ----
+        \\EXTENDS Naturals
+        \\CONSTANT N
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\Next == \/ x < N /\ x' = x + 1 /\ UNCHANGED y
+        \\        \/ y < N /\ y' = y + 1 /\ UNCHANGED x
+        \\InvA == x + y <= 2 * N
+        \\InvB == x <= N /\ y <= N
+        \\InvBad == x + y < 2 * N
+        \\====
+    ;
+    const head = "CONSTANT N = 20\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var base: RecheckEnv = undefined;
+    try base.init(src, head ++ "INVARIANT InvA\n");
+    defer base.deinit();
+    var res: types.CheckResult = .{};
+    defer res.deinit(gpa);
+    var states: ?PackedStates = null;
+    defer if (states) |*st| st.deinit(gpa);
+    try testing.expect(try try_run_bitpack_states(gpa, &base.env, .{}, &res, &states));
+    try testing.expectEqual(@as(u64, 441), res.distinct);
+    try testing.expectEqual(@as(u32, 441), states.?.count);
+
+    const cases = [_]struct { cfg: []const u8, want: PackedRecheck }{
+        .{ .cfg = head ++ "INVARIANT InvB\n", .want = .ok },
+        .{ .cfg = head ++ "INVARIANT InvA InvBad\n", .want = .violated },
+        // N = 21 widens the inferred x/y domains: a different encoding is a clean miss.
+        .{ .cfg = "CONSTANT N = 21\nINIT Init\nNEXT Next\nINVARIANT InvB\n", .want = .miss },
+    };
+    for (cases) |c| {
+        var edited: RecheckEnv = undefined;
+        try edited.init(src, c.cfg);
+        defer edited.deinit();
+        const got = try recheck_packed_invariants(gpa, &edited.env, .{}, &states.?, &.{});
+        try testing.expectEqual(c.want, got);
+    }
+    // An invariant already verified on this state space is skipped: only edited ones run.
+    var bad: RecheckEnv = undefined;
+    try bad.init(src, head ++ "INVARIANT InvA InvBad\n");
+    defer bad.deinit();
+    const skip_bad: []const []const u8 = &.{"InvBad"};
+    const skipped = try recheck_packed_invariants(gpa, &bad.env, .{}, &states.?, skip_bad);
+    try testing.expectEqual(PackedRecheck.ok, skipped);
+    // The snapshot round-trips through its on-disk tag.
+    const tag = packed_tag(states.?.kind);
+    const view = packed_view(tag, states.?.bytes, states.?.count, states.?.digest).?;
+    try testing.expectEqual(states.?.kind, view.kind);
+    try testing.expect(packed_view(tag, states.?.bytes, states.?.count + 1, view.digest) == null);
 }
 
 test "bitpack symmetry bails cleanly on integer, string, and non-bijective symmetries" {

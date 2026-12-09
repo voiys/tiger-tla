@@ -210,9 +210,8 @@ pub const Fn = enum(u16) {
     // Combinatorics and _Possible
     choose_binom,
     possible_counts,
-    // Apalache, Variants, Option
-    apa_fold_set,
-    apa_fold_seq_left,
+    // Apalache, Variants, Option. ApaFoldSet and ApaFoldSeqLeft are not builtins: TLC evaluates
+    // their recursive definitions in Apalache.tla, which never force an ignored accumulator.
     apa_mk_seq,
     apa_set_as_fun,
     apa_fun_as_seq,
@@ -436,8 +435,6 @@ pub const table = [_]Entry{
     e("choose", .choose_binom, 2, 0, .pure),
     e("_Counts", .possible_counts, 0, 0, .impure),
     // Apalache, Variants, Option
-    e("ApaFoldSet", .apa_fold_set, 3, 0b001, .higher_order),
-    e("ApaFoldSeqLeft", .apa_fold_seq_left, 3, 0b001, .higher_order),
     e("MkSeq", .apa_mk_seq, 2, 0b10, .higher_order),
     e("SetAsFun", .apa_set_as_fun, 1, 0, .pure),
     e("FunAsSeq", .apa_fun_as_seq, 3, 0, .pure),

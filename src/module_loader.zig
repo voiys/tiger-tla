@@ -136,8 +136,9 @@ pub fn load_diag_opts(
     errdefer {
         diag.line = loader.diagnostic.line;
         diag.column = loader.diagnostic.column;
-        if (loader.failed_name.len > 0) {
-            diag.module_name = gpa.dupe(u8, loader.failed_name) catch null;
+        // Resolve the name only now: the pool's bytes move as parsing interns more strings.
+        if (loader.failed_name != none) {
+            diag.module_name = gpa.dupe(u8, pool.get(loader.failed_name)) catch null;
         }
     }
     const root_name = try pool.intern(gpa, name);
@@ -281,7 +282,9 @@ const Loader = struct {
     stack: std.ArrayList(Work) = .empty,
     /// where the last module failed to parse
     diagnostic: parser.Diagnostic = .{},
-    failed_name: []const u8 = "",
+    /// the module being read when loading failed: an id, since a slice into the pool would
+    /// dangle once interning grows the pool's bytes
+    failed_name: ast.StrId = none,
 
     fn init(
         gpa: std.mem.Allocator,
@@ -317,7 +320,7 @@ const Loader = struct {
     ) !ast.ModuleId {
         assert(file.len > 0);
         assert(name < self.pool.count());
-        self.failed_name = self.pool.get(name);
+        self.failed_name = name;
         const source = try dir.readFileAlloc(
             self.io,
             file,
@@ -545,7 +548,7 @@ const Loader = struct {
     fn resolve_missing(self: *Loader, name: ast.StrId) !ast.ModuleId {
         assert(name < self.pool.count());
         assert(self.scopes.get(.{ .scope = none, .name = name }) == null);
-        self.failed_name = self.pool.get(name);
+        self.failed_name = name;
         if (self.siblings.get(name)) |sibling| {
             try self.register_name(none, name, sibling);
             return sibling;
@@ -671,6 +674,41 @@ test "failed graphs roll back the AST" {
     defer loaded.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 0), store.modules.items.len);
     try std.testing.expectEqual(@as(u32, 0), store.nodes.items.len);
+}
+
+test "w29 F3: a parse error names its module after the pool grows (>= 45 definitions)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "---- MODULE BigDefs ----\nEXTENDS Integers\nVARIABLE x\n");
+    var k: u32 = 1;
+    while (k <= 60) : (k += 1) try text.print(gpa, "Definition{d} == {d}\n", .{ k, k });
+    try text.appendSlice(gpa, "Inv == [a \\in {1} |-> ]\n====\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "BigDefs.tla", .data = text.items });
+    const path = try tmp_path(gpa, &tmp, "BigDefs.tla");
+    defer gpa.free(path);
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var loaded: Loaded = undefined;
+    var diag: LoadDiagnostic = .{};
+    defer diag.deinit(gpa);
+    try std.testing.expectError(
+        error.ExpectedExpression,
+        load_diag(gpa, io, &pool, &store, path, &loaded, &diag),
+    );
+    defer loaded.deinit(gpa);
+    try std.testing.expect(pool.count() > 64);
+    try std.testing.expectEqualStrings("BigDefs", diag.module_name.?);
+    // The error is at the token after `|->`, `====` on line 65.
+    try std.testing.expectEqual(@as(u32, 65), diag.line);
+    try std.testing.expectEqual(@as(u32, 0), store.modules.items.len);
 }
 
 test {

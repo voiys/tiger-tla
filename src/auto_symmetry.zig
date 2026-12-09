@@ -32,8 +32,6 @@ pub const OomError = error{OutOfMemory};
 
 pub const max_blocks: usize = 8;
 pub const max_elems: usize = 64;
-/// Bitpack tier bails above `max_sym_perms = 256`; skip bitpack above this so DirectSym runs.
-pub const bitpack_group_max: u64 = 256;
 
 const max_val_work: usize = 4096;
 const max_ast_steps: u32 = 65536;
@@ -63,12 +61,6 @@ pub const SymmetrySetup = struct {
     active: bool = false,
     fallback_reason: ?[]const u8 = null,
     pred: ?eval.Pred = null,
-
-    pub fn skip_bitpack(self: *const SymmetrySetup) bool {
-        assert(self.block_count <= max_blocks);
-        assert(!self.active or self.block_count > 0);
-        return self.active and self.group_order > bitpack_group_max;
-    }
 };
 
 /// Analyzes `env` for provably symmetric `MODEL VALUE` constant sets and, when sound, installs

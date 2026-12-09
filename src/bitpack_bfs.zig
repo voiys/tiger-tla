@@ -35,6 +35,9 @@ pub const Options = struct {
     scatter_capacity: u32 = 8192,
     /// Optional explicit frontier threshold override (0 uses adaptive work-aware defaults).
     parallel_frontier_min: u32 = 0,
+    /// Return every reachable packed state in `Result.all_states` even without a graph
+    /// (the `--cache` Stage 2 state-space snapshot).
+    keep_states: bool = false,
 };
 
 pub const DirectBitSet = struct {
@@ -810,7 +813,8 @@ pub fn Result(comptime Word: type) type {
 
         pub fn deinit(self: *@This(), gpa: Allocator) void {
             assert(self.stats.used_bitpack);
-            assert(self.all_states.len == if (self.graph != null) self.stats.distinct else 0);
+            assert(self.all_states.len == 0 or self.all_states.len == self.stats.distinct);
+            assert(self.graph == null or self.all_states.len == self.stats.distinct);
             if (self.graph) |*graph| graph.deinit(gpa);
             gpa.free(self.all_states);
             self.stats.deinit(gpa);
@@ -1432,7 +1436,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 assert(engine.outdegree_acc.count == engine.state_count);
                 break :blk engine.outdegree_acc.finish();
             } else outdegree_stats(engine.outdegree[0..engine.state_count]);
-            const states: []Word = if (engine.graph != null) states: {
+            const states: []Word = if (engine.graph != null or options.keep_states) states: {
                 const taken = try gpa.realloc(engine.states, engine.state_count);
                 engine.states = &.{};
                 break :states taken;

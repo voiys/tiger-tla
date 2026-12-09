@@ -1,9 +1,11 @@
 //! Pure-Zig implementations of Apalache, Variants, and Option module operators.
 //!
-//! Covers `Apalache` (`ApaFoldSet`, `ApaFoldSeqLeft`, `MkSeq`, `SetAsFun`, `FunAsSeq`, `Repeat`,
-//! `Skolem`, `Expand`, `ConstCardinality`, `Guess`, `Gen`), `Variants` (`Variant`, `VariantTag`,
-//! `VariantGetUnsafe`, `VariantGetOrElse`, `VariantFilter`), and `Option` (`Some`, `None`,
-//! `IsSome`, `IsNone`, `OptionGetOrElse`, `OptionMap`).
+//! Covers `Apalache` (`MkSeq`, `SetAsFun`, `FunAsSeq`, `Repeat`, `Skolem`, `Expand`,
+//! `ConstCardinality`, `Guess`, `Gen`), `Variants` (`Variant`, `VariantTag`, `VariantGetUnsafe`,
+//! `VariantGetOrElse`, `VariantFilter`), and `Option` (`Some`, `None`, `IsSome`, `IsNone`,
+//! `OptionGetOrElse`, `OptionMap`). `ApaFoldSet` and `ApaFoldSeqLeft` keep their recursive
+//! definitions in `Apalache.tla`, as in TLC: their arguments are lazy, so an operator that ignores
+//! the accumulator never evaluates the initial value.
 //!
 //! Higher-order operators execute as zero-recursion coroutines (`ho_step`) driven by the
 //! evaluator's explicit stack, matching `stdlib.zig`.
@@ -58,7 +60,7 @@ pub fn is_pure(id: Fn) bool {
         => true,
         else => false,
     };
-    assert(!ok or raw >= @intFromEnum(Fn.apa_fold_set));
+    assert(!ok or raw >= @intFromEnum(Fn.apa_mk_seq));
     return ok;
 }
 
@@ -67,15 +69,13 @@ pub fn is_ho(id: Fn) bool {
     const raw = @intFromEnum(id);
     assert(raw <= @intFromEnum(Fn.option_map));
     const ok = switch (id) {
-        .apa_fold_set,
-        .apa_fold_seq_left,
         .apa_mk_seq,
         .apa_repeat,
         .option_map,
         => true,
         else => false,
     };
-    assert(!ok or raw >= @intFromEnum(Fn.apa_fold_set));
+    assert(!ok or raw >= @intFromEnum(Fn.apa_mk_seq));
     return ok;
 }
 
@@ -365,62 +365,11 @@ pub fn ho_step(ctx: *Ctx, st: *HoState, args: []const ValueId, last_v: ValueId) 
     assert(args.len >= 2);
     const p = ctx.pool;
     return switch (st.id) {
-        .apa_fold_set => ho_fold_set(p, st, args, last_v),
-        .apa_fold_seq_left => ho_fold_seq_left(p, st, args, last_v),
         .apa_mk_seq => ho_mk_seq(p, st, args, last_v),
         .apa_repeat => ho_repeat(p, st, args, last_v),
         .option_map => ho_option_map(p, st, args, last_v),
         else => unreachable,
     };
-}
-
-fn ho_fold_set(p: *ValuePool, st: *HoState, args: []const ValueId, last_v: ValueId) Error!HoStep {
-    assert(args.len == 3);
-    assert(p.consistent());
-    if (st.phase == 0) {
-        if (!p.is_set(args[2]) or !p.enumerable(args[2])) {
-            return p.fail("Apalache!ApaFoldSet expects a finite set.", .{});
-        }
-        st.items = try p.elems(args[2]);
-        st.n = p.elem_count(st.items);
-        st.acc = args[1];
-        st.k = 0;
-        st.phase = 1;
-    } else {
-        assert(last_v != none);
-        st.acc = last_v;
-    }
-    if (st.k >= st.n) return .{ .done = st.acc };
-    const elem = p.elem_at(st.items, st.k);
-    st.k += 1;
-    return .{ .call = .{ .op = 0, .argc = 2, .argv = .{ st.acc, elem } } };
-}
-
-fn ho_fold_seq_left(
-    p: *ValuePool,
-    st: *HoState,
-    args: []const ValueId,
-    last_v: ValueId,
-) Error!HoStep {
-    assert(args.len == 3);
-    assert(p.consistent());
-    if (st.phase == 0) {
-        if (p.tag(args[2]) != .tuple) {
-            return p.fail("Apalache!ApaFoldSeqLeft expects a sequence.", .{});
-        }
-        st.items = args[2];
-        st.n = p.fcn_len(st.items);
-        st.acc = args[1];
-        st.k = 0;
-        st.phase = 1;
-    } else {
-        assert(last_v != none);
-        st.acc = last_v;
-    }
-    if (st.k >= st.n) return .{ .done = st.acc };
-    const elem = p.fcn_val_at(st.items, st.k);
-    st.k += 1;
-    return .{ .call = .{ .op = 0, .argc = 2, .argv = .{ st.acc, elem } } };
 }
 
 fn ho_mk_seq(p: *ValuePool, st: *HoState, args: []const ValueId, last_v: ValueId) Error!HoStep {
@@ -590,7 +539,7 @@ test "apalache_ops: Variants and Option pure operators" {
     );
 }
 
-test "apalache_ops: higher-order ApaFoldSet, ApaFoldSeqLeft, MkSeq, Repeat, OptionMap" {
+test "apalache_ops: higher-order MkSeq, Repeat, OptionMap" {
     const gpa = testing.allocator;
     var strings: intern.StringPool = undefined;
     var pool: ValuePool = undefined;
@@ -599,45 +548,6 @@ test "apalache_ops: higher-order ApaFoldSet, ApaFoldSeqLeft, MkSeq, Repeat, Opti
     defer strings.deinit(gpa);
     var ctx = Ctx.init(gpa, &pool);
     defer ctx.deinit();
-
-    // ApaFoldSet: sum {1, 2, 3} with base 10 -> 16 (acc first, elem second)
-    {
-        const s = try pool.mk_set(&.{ try pool.mk_int(1), try pool.mk_int(2), try pool.mk_int(3) });
-        const args = [_]ValueId{ none, try pool.mk_int(10), s };
-        var st: HoState = .{ .id = .apa_fold_set };
-        defer st.deinit(gpa);
-        var last: ValueId = none;
-        const done = while (true) {
-            switch (try ho_step(&ctx, &st, &args, last)) {
-                .done => |v| break v,
-                .call => |c| {
-                    try testing.expectEqual(@as(u8, 2), c.argc);
-                    last = try pool.mk_int(pool.int_of(c.argv[0]) * 10 + pool.int_of(c.argv[1]));
-                },
-            }
-        };
-        try testing.expectEqual(@as(i64, 10123), pool.int_of(done));
-    }
-
-    // ApaFoldSeqLeft: fold <<2, 3, 4>> starting at 1 with (acc, x) => acc * 10 + x -> 1234
-    {
-        const seq = try pool.mk_tuple(&.{
-            try pool.mk_int(2), try pool.mk_int(3), try pool.mk_int(4),
-        });
-        const args = [_]ValueId{ none, try pool.mk_int(1), seq };
-        var st: HoState = .{ .id = .apa_fold_seq_left };
-        defer st.deinit(gpa);
-        var last: ValueId = none;
-        const done = while (true) {
-            switch (try ho_step(&ctx, &st, &args, last)) {
-                .done => |v| break v,
-                .call => |c| {
-                    last = try pool.mk_int(pool.int_of(c.argv[0]) * 10 + pool.int_of(c.argv[1]));
-                },
-            }
-        };
-        try testing.expectEqual(@as(i64, 1234), pool.int_of(done));
-    }
 
     // MkSeq(4, i => i * i) -> <<1, 4, 9, 16>>
     {

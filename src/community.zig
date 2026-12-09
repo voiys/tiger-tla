@@ -141,8 +141,6 @@ pub const overrides = [_]Override{
     ov("CBOR", "FromCBOR", .from_cbor),
     ov("CBOR", "CBORSerialize", .cbor_serialize),
     ov("CBOR", "CBORDeserialize", .cbor_deserialize),
-    ov("Apalache", "ApaFoldSet", .apa_fold_set),
-    ov("Apalache", "ApaFoldSeqLeft", .apa_fold_seq_left),
     ov("Apalache", "MkSeq", .apa_mk_seq),
     ov("Apalache", "SetAsFun", .apa_set_as_fun),
     ov("Apalache", "FunAsSeq", .apa_fun_as_seq),

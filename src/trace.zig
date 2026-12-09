@@ -2018,7 +2018,11 @@ const Engine = struct {
         } else {
             if (try self.match_direct_step(oi)) |err_res| return err_res;
         }
-        if (self.next.items.len == 0 and self.opts.max_hidden_steps > 0) {
+        // Union of matching endpoints over hidden depths 0..max_hidden_steps (not just the
+        // first depth that matches): a direct match must never hide a deeper endpoint that a
+        // later observation needs, or deleting an observed field could reject a valid trace.
+        // `record_matched_successor` keeps the fewest hidden steps per endpoint.
+        if (self.opts.max_hidden_steps > 0) {
             if (try self.bridge_hidden_steps(oi)) |err_res| return err_res;
         }
         self.env.reset_scratch();
@@ -2040,9 +2044,46 @@ const Engine = struct {
                 return try self.eval_error(err, line, "Value matching error: ");
             };
             if (!ok) continue;
-            self.nodes.items[fid].obs_idx = oi;
-            try self.next.append(self.gpa, fid);
+            if (try self.record_direct_initial_match(fid, oi)) |err_res| return err_res;
         }
+        return null;
+    }
+
+    fn record_direct_initial_match(self: *Engine, nid: u32, oi: u32) Error!?TraceResult {
+        assert(oi == 0);
+        assert(nid < self.nodes.items.len);
+        const line = self.obs.items[oi].line;
+        const key = self.find_matched_key(self.row(nid)) catch |err| {
+            return try self.eval_error(err, line, "Fingerprint error: ");
+        };
+        const nd = &self.nodes.items[nid];
+        const clean = nd.violated_inv == none_u32;
+        const slot_opt = self.matched.get(key);
+        if (slot_opt) |existing| {
+            if (!is_better_slot(existing, clean, nd.hidden_total, nd.stutter_total)) return null;
+        } else if (self.next.items.len >= self.opts.state_limit) {
+            return try make_error(
+                self.gpa,
+                .runtime_error,
+                exit_runtime_error,
+                line,
+                "Consistent frontier exceeds state_limit ({d}) at line {d}.",
+                .{ self.opts.state_limit, line },
+            );
+        }
+        nd.obs_idx = oi;
+        const new_slot: Slot = .{
+            .pos = if (slot_opt) |ex| ex.pos else @intCast(self.next.items.len),
+            .clean = clean,
+            .hidden = nd.hidden_total,
+            .stutters = nd.stutter_total,
+        };
+        if (slot_opt) |ex| {
+            self.next.items[ex.pos] = nid;
+        } else {
+            try self.next.append(self.gpa, nid);
+        }
+        try self.matched.put(self.gpa, key, new_slot);
         return null;
     }
 
@@ -2190,9 +2231,12 @@ const Engine = struct {
         return null;
     }
 
+    /// Bounded BFS over hidden steps from the frontier. Every depth up to `max_hidden_steps`
+    /// is matched against observation `oi`, adding endpoints to the direct matches already in
+    /// `next`; the search stays bounded by `hidden_state_limit` and `state_limit`.
     fn bridge_hidden_steps(self: *Engine, oi: u32) Error!?TraceResult {
         assert(self.opts.max_hidden_steps > 0);
-        assert(self.next.items.len == 0);
+        assert(oi < self.obs.items.len);
         const o = self.obs.items[oi];
         self.layer_a.clearRetainingCapacity();
         self.layer_b.clearRetainingCapacity();
@@ -2222,7 +2266,6 @@ const Engine = struct {
                     self.env.reset_scratch();
                 }
             }
-            if (self.next.items.len > 0) return null;
             std.mem.swap(std.ArrayList(u32), &self.layer_a, &self.layer_b);
         }
         return null;
@@ -2237,8 +2280,7 @@ const Engine = struct {
                 return try self.eval_error(err, line, "Hidden initial match error: ");
             };
             if (!ok) continue;
-            self.nodes.items[hid].obs_idx = oi;
-            try self.next.append(self.gpa, hid);
+            if (try self.record_direct_initial_match(hid, oi)) |err_res| return err_res;
         }
         return null;
     }
@@ -3255,4 +3297,90 @@ test "trace: $fcn encoding, JSON escapes, unknown variable, and empty trace" {
     defer empty.deinit(gpa);
     try testing.expectEqual(TraceStatus.parse_error, empty.status);
     try testing.expectEqual(exit_parse_error, empty.exit_code);
+}
+
+/// `examples/competitors/tla-next/tests/fixtures/tlc-continue/Continue.tla` and `Continue.cfg`.
+const continue_tla =
+    \\---- MODULE Continue ----
+    \\EXTENDS Naturals
+    \\VARIABLES x,y
+    \\Init == x = 1 /\ y = 1
+    \\Next == /\ x' = x + 1
+    \\        /\ \/ /\ x = 1
+    \\              /\ y' \in {1,2}
+    \\           \/ /\ UNCHANGED y
+    \\Inv1 == y < 2
+    \\Inv2 == x < 30
+    \\Constraint == Inv1 /\ Inv2
+    \\====
+;
+
+const continue_cfg =
+    \\INIT Init
+    \\NEXT Next
+    \\CONSTRAINT Constraint
+    \\INVARIANT Inv1
+    \\INVARIANT Inv2
+;
+
+/// Renders three observations of `Continue` (`y = 1`, `x` = 1, 3, 5); bit `2*i` of `drop`
+/// deletes `x` from observation `i` and bit `2*i + 1` deletes `y`.
+fn continue_obs_trace(buf: []u8, drop: u32) []const u8 {
+    assert(drop < 64);
+    assert(buf.len >= 128);
+    const xs = [3]u8{ '1', '3', '5' };
+    var w: std.Io.Writer = .fixed(buf);
+    for (xs, 0..) |xv, i| {
+        const sh: u5 = @intCast(2 * i);
+        const keep_x = (drop >> sh) & 1 == 0;
+        const keep_y = (drop >> (sh + 1)) & 1 == 0;
+        w.writeAll("{") catch unreachable;
+        if (keep_x) w.print("\"x\": {c}", .{xv}) catch unreachable;
+        if (keep_x and keep_y) w.writeAll(", ") catch unreachable;
+        if (keep_y) w.writeAll("\"y\": 1") catch unreachable;
+        w.writeAll("}\n") catch unreachable;
+    }
+    return w.buffered();
+}
+
+test "trace: hidden-step matching is monotone under observation field deletion (Continue)" {
+    const gpa = testing.allocator;
+    var buf: [256]u8 = undefined;
+    // Accepted base trace: 1 -> 2 -> 3 -> 4 -> 5 with one hidden step between observations.
+    var base = validate_ndjson(gpa, .failing, continue_tla, continue_cfg, continue_obs_trace(
+        &buf,
+        0,
+    ), .{ .max_hidden_steps = 1 });
+    defer base.deinit(gpa);
+    try testing.expectEqual(TraceStatus.ok, base.status);
+    try testing.expectEqual(@as(u32, 2), base.hidden_steps_used);
+    // Astra's repro: deleting only `x` from observation 2 used to diverge at line 3, because
+    // the direct match x = 2 hid the one-hidden-step endpoint x = 3.
+    var no_x2 = validate_ndjson(gpa, .failing, continue_tla, continue_cfg, continue_obs_trace(
+        &buf,
+        1 << 2,
+    ), .{ .max_hidden_steps = 1 });
+    defer no_x2.deinit(gpa);
+    try testing.expectEqual(TraceStatus.ok, no_x2.status);
+    try testing.expectEqual(@as(u8, 0), no_x2.exit_code);
+    try testing.expectEqual(@as(u32, 2), no_x2.hidden_steps_used);
+    // Every field-deletion pattern (coverage gates off) must keep the trace accepted.
+    var drop: u32 = 0;
+    while (drop < 64) : (drop += 1) {
+        var res = validate_ndjson(gpa, .failing, continue_tla, continue_cfg, continue_obs_trace(
+            &buf,
+            drop,
+        ), .{ .max_hidden_steps = 1 });
+        defer res.deinit(gpa);
+        if (res.status != .ok) std.debug.print("field-deletion pattern {d} rejected\n", .{drop});
+        try testing.expectEqual(TraceStatus.ok, res.status);
+        try testing.expect(res.hidden_steps_used <= 2);
+    }
+    // The budget still binds: x = 1 -> 5 needs three hidden steps, not one.
+    var gap = validate_ndjson(gpa, .failing, continue_tla, continue_cfg,
+        \\{"x": 1, "y": 1}
+        \\{"x": 5}
+    , .{ .max_hidden_steps = 1 });
+    defer gap.deinit(gpa);
+    try testing.expectEqual(TraceStatus.diverged, gap.status);
 }

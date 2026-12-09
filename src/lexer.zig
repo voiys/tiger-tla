@@ -404,16 +404,15 @@ const Scanner = struct {
         assert(image.len > 0);
         assert(base >= 2);
         var value = self.token(.integer, image, col);
-        // Accumulate digits explicitly so Zig-specific integer syntax is never accepted.
+        // Accumulate digits explicitly so Zig-specific integer syntax is never accepted. A
+        // literal past u64 saturates: it is still a literal (TLC rejects it as "a number this
+        // big" when it processes the spec, not as a syntax error), and every consumer bounds it.
         for (image) |byte| {
             const digit = std.fmt.charToDigit(byte, base) catch return error.InvalidInteger;
-            value.magnitude = std.math.mul(u64, value.magnitude, base) catch {
-                return error.IntegerOverflow;
-            };
-            value.magnitude = std.math.add(u64, value.magnitude, digit) catch {
-                return error.IntegerOverflow;
-            };
+            const shifted = std.math.mul(u64, value.magnitude, base) catch magnitude_max;
+            value.magnitude = std.math.add(u64, shifted, digit) catch magnitude_max;
         }
+        assert(value.magnitude > 0 or std.mem.allEqual(u8, image, '0'));
         return value;
     }
 
@@ -510,6 +509,22 @@ pub fn decode_string(
     return pool.intern(gpa, buffer[0..dst]);
 }
 
+/// The value a saturated integer token keeps (see `Scanner.number`).
+pub const magnitude_max: u64 = std.math.maxInt(u64);
+
+/// A TLA+ integer literal as written (unary minus is an operator, except for `-2^63`), saturated
+/// to i64. Literals outside TLC's `-2147483648..2147483647` are kept so that `ModelEnv` rejects
+/// them, wherever they occur, with TLC's "TLC can't handle a number this big." (exit 255).
+pub fn literal_integer(token: Token, negative: bool) i64 {
+    assert(token.kind == .integer);
+    assert(token.text.len > 0);
+    const limit: u64 = @as(u64, std.math.maxInt(i64)) + 1;
+    if (negative and token.magnitude == limit) return std.math.minInt(i64);
+    if (token.magnitude >= limit) return std.math.maxInt(i64);
+    const value: i64 = @intCast(token.magnitude);
+    return if (negative) -value else value;
+}
+
 pub fn signed_integer(token: Token, negative: bool) !i64 {
     assert(token.kind == .integer);
     assert(token.text.len > 0);
@@ -578,6 +593,13 @@ test "tab columns, nested comments, aliases, and integer bases" {
     try std.testing.expectEqual(@as(u64, 9), tokens[4].magnitude);
     try std.testing.expectEqual(@as(u64, 15), tokens[5].magnitude);
     try std.testing.expectError(error.UnterminatedString, lex(gpa, "\"one", .tokens));
+    const big = try lex(gpa, "9223372036854775808 850884247036052841491", .tokens);
+    defer gpa.free(big);
+    try std.testing.expectEqual(@as(u64, 1) << 63, big[0].magnitude);
+    try std.testing.expectEqual(magnitude_max, big[1].magnitude);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), literal_integer(big[1], false));
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), literal_integer(big[0], true));
+    try std.testing.expectError(error.IntegerOverflow, signed_integer(big[1], false));
     try std.testing.expectError(error.UnterminatedComment, lex(gpa, "(* (* *)", .tokens));
 }
 

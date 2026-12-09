@@ -3978,9 +3978,12 @@ fn find_rec_field(fields: []const RecFieldVal, name: StrId) ?SymVal {
 // ==================================================================== Model compiler (Init/Next)
 
 const ActionBranch = struct {
+    /// Enabledness of the branch itself (CONSTRAINT never folds in here; see `expand_nid`).
     guard: u32,
     assigned: u64,
     next_vals: []SymVal,
+    /// Conjunction of the ACTION_CONSTRAINTs over (current, this branch's successor).
+    ac_ok: u32 = 0,
 };
 
 const BranchWork = struct {
@@ -4013,6 +4016,12 @@ const ModelCompiler = struct {
     branches: std.ArrayList(ActionBranch) = .empty,
     has_nondet_input: bool = false,
     nondet_counter: u32 = 0,
+    /// TLC semantics: a state is expanded only when it is "in the model", i.e. it satisfies
+    /// every CONSTRAINT and was reached by a step satisfying every ACTION_CONSTRAINT. States
+    /// outside the model are still reachable (generated) and checked against invariants.
+    expand_nid: u32 = 0,
+    ac_ok_idx: u32 = invalid,
+    ac_ok_nid: u32 = 0,
 
     fn compile(self: *ModelCompiler) BtorError!void {
         assert(self.schema.vars.len == self.env.var_count());
@@ -4029,8 +4038,38 @@ const ModelCompiler = struct {
         if (self.use_init_done) try self.emit_symbolic_init();
         try self.emit_domain_constraints();
         try self.compile_actions();
+        try self.emit_expand_gate();
         try self.emit_transitions();
         try self.emit_bad_properties();
+    }
+
+    /// Builds `expand_nid` = CONSTRAINT(current) /\ `__ac_ok`. TLC checks invariants on every
+    /// generated successor and only refuses to *explore* states outside CONSTRAINT or reached
+    /// through a step violating ACTION_CONSTRAINT, so constraints gate the source of a step,
+    /// never the successor itself (folding them into the successor guard hid violations).
+    fn emit_expand_gate(self: *ModelCompiler) BtorError!void {
+        assert(self.cur_vars.len == self.schema.vars.len);
+        assert(self.branches.items.len > 0);
+        var lowerer: ExprLowerer = .{
+            .arena = self.arena,
+            .env = self.env,
+            .b = &self.b,
+            .int_width = self.schema.int_width,
+            .max_quant = self.opts.max_quant_expand,
+            .cur_vars = self.cur_vars,
+        };
+        var gate = self.b.one1;
+        for (self.env.constraints.items) |c| {
+            const ok = try lowerer.lower_bool(c.node, c.env);
+            gate = try self.b.bin_same(.and_op, gate, ok);
+        }
+        if (self.env.action_constraints.items.len > 0) {
+            self.ac_ok_idx = try self.b.add_state(1, 1, "__ac_ok");
+            self.ac_ok_nid = self.b.states.items[self.ac_ok_idx].nid;
+            try self.b.add_init(self.ac_ok_nid, self.b.one1);
+            gate = try self.b.bin_same(.and_op, gate, self.ac_ok_nid);
+        }
+        self.expand_nid = gate;
     }
 
     fn probe_singleton_init(self: *ModelCompiler) BtorError!?[]ValueId {
@@ -4047,9 +4086,9 @@ const ModelCompiler = struct {
         const total = rows.items.len / n;
         var valid_idx: ?usize = null;
         var valid_count: usize = 0;
+        // Every initial state counts, in or out of CONSTRAINT: TLC checks invariants on all of
+        // them (only exploration is gated, by `expand_nid`).
         for (0..total) |k| {
-            const row = rows.items[k * n .. (k + 1) * n];
-            if (!self.row_passes_constraints(row)) continue;
             valid_count += 1;
             valid_idx = k;
             if (valid_count > 1) break;
@@ -4068,16 +4107,6 @@ const ModelCompiler = struct {
         }
         self.env.reset_scratch();
         return out;
-    }
-
-    fn row_passes_constraints(self: *ModelCompiler, row: []const ValueId) bool {
-        assert(row.len == self.env.var_count());
-        assert(self.env.frozen);
-        for (self.env.constraints.items) |c| {
-            const ok = self.env.eval_pred(c, row, null) catch return false;
-            if (!ok) return false;
-        }
-        return true;
     }
 
     fn allocate_states(self: *ModelCompiler, init_row: ?[]const ValueId) BtorError!void {
@@ -4344,10 +4373,6 @@ const ModelCompiler = struct {
             const c = try lowerer.lower_bool(p.node, p.env);
             init_cond = try self.b.bin_same(.and_op, init_cond, c);
         }
-        for (self.env.constraints.items) |p| {
-            const c = try lowerer.lower_bool(p.node, p.env);
-            init_cond = try self.b.bin_same(.and_op, init_cond, c);
-        }
         for (self.b.states.items) |st| {
             if (st.init_input_nid == 0) continue;
             if (st.width <= 64 and st.max_code < mask_bits64(st.width)) {
@@ -4407,6 +4432,7 @@ const ModelCompiler = struct {
                 .guard = self.b.zero1,
                 .assigned = 0,
                 .next_vals = nxt,
+                .ac_ok = self.b.one1,
             });
         }
     }
@@ -4429,27 +4455,17 @@ const ModelCompiler = struct {
             const c = try lowerer.lower_bool(g.node, g.env);
             guard = try self.b.bin_same(.and_op, guard, c);
         }
-        for (self.env.constraints.items) |c| {
-            var c_low: ExprLowerer = .{
-                .arena = self.arena,
-                .env = self.env,
-                .b = &self.b,
-                .int_width = self.schema.int_width,
-                .max_quant = self.opts.max_quant_expand,
-                .cur_vars = bw.next_vals,
-            };
-            const ok = try c_low.lower_bool(c.node, c.env);
-            guard = try self.b.bin_same(.and_op, guard, ok);
-        }
+        var ac_ok = self.b.one1;
         for (self.env.action_constraints.items) |ac| {
             const ok = try lowerer.lower_bool(ac.node, ac.env);
-            guard = try self.b.bin_same(.and_op, guard, ok);
+            ac_ok = try self.b.bin_same(.and_op, ac_ok, ok);
         }
         if (guard == self.b.zero1) return;
         try self.branches.append(self.arena, .{
             .guard = guard,
             .assigned = bw.assigned,
             .next_vals = bw.next_vals,
+            .ac_ok = ac_ok,
         });
     }
 
@@ -4967,6 +4983,8 @@ const ModelCompiler = struct {
             const fire = try self.b.bin_same(.and_op, sel_nids[i], br.guard);
             chosen_enabled = try self.b.bin_same(.or_op, chosen_enabled, fire);
         }
+        chosen_enabled = try self.b.bin_same(.and_op, chosen_enabled, self.expand_nid);
+        try self.emit_ac_ok_next(sel_nids, chosen_enabled);
         const total_states = self.b.states.items.len;
         const branch_raw = try self.arena.alloc([]u32, m);
         for (self.branches.items, 0..) |br, bi| {
@@ -4974,6 +4992,7 @@ const ModelCompiler = struct {
         }
         for (self.b.states.items, 0..) |st, sidx| {
             if (self.use_init_done and sidx == self.init_done_idx) continue;
+            if (sidx == self.ac_ok_idx) continue;
             var mux = st.nid;
             var bi = m;
             while (bi > 0) {
@@ -4988,6 +5007,22 @@ const ModelCompiler = struct {
             }
             try self.b.add_next(st.nid, step_next);
         }
+    }
+
+    /// `__ac_ok` remembers whether the step into the current state satisfied every
+    /// ACTION_CONSTRAINT; a stutter (no enabled step) keeps it, initial states start at 1.
+    fn emit_ac_ok_next(self: *ModelCompiler, sel_nids: []const u32, fired: u32) BtorError!void {
+        assert(sel_nids.len == self.branches.items.len);
+        assert(self.b.width_of(fired) == 1);
+        if (self.ac_ok_idx == invalid) return;
+        var ac_sel = self.b.zero1;
+        for (self.branches.items, 0..) |br, i| {
+            const pick = try self.b.bin_same(.and_op, sel_nids[i], br.ac_ok);
+            ac_sel = try self.b.bin_same(.or_op, ac_sel, pick);
+        }
+        var nxt = try self.b.ite(fired, ac_sel, self.ac_ok_nid);
+        if (self.use_init_done) nxt = try self.b.ite(self.init_done_nid, nxt, self.b.one1);
+        try self.b.add_next(self.ac_ok_nid, nxt);
     }
 
     fn flatten_state_nids(
@@ -5074,7 +5109,10 @@ const ModelCompiler = struct {
             for (self.branches.items) |br| {
                 any_en = try self.b.bin_same(.or_op, any_en, br.guard);
             }
-            var dl = try self.b.un_op(.not_op, any_en);
+            // TLC: only in-model states are expanded, so only they can deadlock; successors
+            // outside CONSTRAINT still count as successors.
+            const no_succ = try self.b.un_op(.not_op, any_en);
+            var dl = try self.b.bin_same(.and_op, self.expand_nid, no_succ);
             if (self.use_init_done) {
                 dl = try self.b.bin_same(.and_op, self.init_done_nid, dl);
             }
@@ -6016,6 +6054,7 @@ pub fn run_ic3(
             .message = try gpa.dupe(u8, "External IC3/BTOR2 solvers are unavailable on wasm32."),
         };
     }
+    if (try ic3_assumption_failure(gpa, env)) |res| return res;
     const solver_opt = try detect_solver(gpa, io, opts.solver_path, opts.path_env);
     var solver = solver_opt orelse return .{
         .status = .runtime_error,
@@ -6026,7 +6065,19 @@ pub fn run_ic3(
         ),
     };
     defer solver.deinit(gpa);
+    const res = try run_ic3_with_solver(gpa, io, env, &solver, opts);
+    return guard_ic3_proof(gpa, env, res);
+}
 
+fn run_ic3_with_solver(
+    gpa: Allocator,
+    io: std.Io,
+    env: *ModelEnv,
+    solver: *const DetectedSolver,
+    opts: Ic3Options,
+) BtorError!types.CheckResult {
+    assert(env.frozen);
+    assert(solver.path.len > 0);
     var exp_opts = opts.export_opts;
     exp_opts.check_deadlock = opts.check_deadlock and env.check_deadlock;
     var exported = export_model(gpa, env, exp_opts) catch |err| {
@@ -6038,9 +6089,133 @@ pub fn run_ic3(
     defer exported.deinit(gpa);
 
     if (exported.bads.len == 0) {
+        if (exp_opts.check_deadlock and !exported.deadlock_encoded) {
+            return ic3_incomplete(gpa, deadlock_unencoded_reason);
+        }
         return .{ .status = .ok, .symbolic_active = true, .symbolic_proved = true };
     }
-    return invoke_ic3_solver(gpa, io, env, &exported, &solver, opts);
+    return invoke_ic3_solver(gpa, io, env, &exported, solver, opts);
+}
+
+const deadlock_unencoded_reason =
+    "deadlock checking is not encodable in BTOR2 (actions use nondeterministic inputs)";
+
+/// The first configured obligation the BTOR2 encoding never checks, or null. BTOR2 bads cover
+/// INVARIANTs and (when encodable) deadlock only; CONSTRAINT/ACTION_CONSTRAINT are encoded
+/// as exploration gates and ASSUMEs are evaluated up front by `run_ic3`.
+pub fn unencoded_obligation(env: *const ModelEnv) ?[]const u8 {
+    assert(env.frozen);
+    assert(env.possible.items.len == env.possible_is_action.items.len);
+    if (env.live_props.items.len > 0) {
+        return "temporal PROPERTY obligations are not encoded in BTOR2";
+    }
+    if (env.implied_actions.items.len > 0) {
+        return "action PROPERTY obligations ([][A]_v) are not encoded in BTOR2";
+    }
+    if (env.implied_inits.items.len > 0) {
+        return "initial-state PROPERTY obligations are not encoded in BTOR2";
+    }
+    if (env.postconditions.items.len > 0) return "POSTCONDITIONs are not encoded in BTOR2";
+    if (env.possible.items.len > 0) return "POSSIBLE obligations are not encoded in BTOR2";
+    return null;
+}
+
+/// Why `--symbolic=ic3` cannot discharge every configured obligation of `env`, or null. The
+/// CLI then hands the spec to the explicit engine instead of claiming a proof it cannot back.
+pub fn ic3_fallback_reason(
+    gpa: Allocator,
+    env: *ModelEnv,
+    check_deadlock: bool,
+) BtorError!?[]const u8 {
+    assert(env.frozen);
+    assert(env.var_count() < invalid);
+    if (unencoded_obligation(env)) |why| return why;
+    if (!check_deadlock or !env.check_deadlock) return null;
+    var exported = export_model(gpa, env, .{ .check_deadlock = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // `run_ic3` reports the export failure itself.
+        else => return null,
+    };
+    defer exported.deinit(gpa);
+    if (!exported.deadlock_encoded) return deadlock_unencoded_reason;
+    return null;
+}
+
+/// File-based `ic3_fallback_reason` for the CLI. A spec that fails to load yields null so that
+/// `run_ic3_file` reports the load error itself.
+pub fn ic3_fallback_reason_file(
+    gpa: Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    cfg_path: ?[]const u8,
+    library_dirs: []const []const u8,
+    check_deadlock: bool,
+) !?[]const u8 {
+    assert(spec_path.len > 0);
+    assert(library_dirs.len < invalid);
+    if (comptime builtin.os.tag == .freestanding) return null;
+    const spec = try LoadedSpec.create(gpa);
+    defer spec.destroy(gpa);
+    if (try spec.load_file(gpa, io, spec_path, cfg_path, library_dirs)) |err_msg| {
+        gpa.free(err_msg);
+        return null;
+    }
+    return ic3_fallback_reason(gpa, &spec.env, check_deadlock);
+}
+
+/// Never report `symbolic_proved` (exit 0) while an obligation went unchecked: a passing
+/// verdict is demoted to an explicit incomplete result. Real violations pass through.
+fn guard_ic3_proof(
+    gpa: Allocator,
+    env: *const ModelEnv,
+    res: types.CheckResult,
+) BtorError!types.CheckResult {
+    assert(env.frozen);
+    assert(!res.symbolic_proved or res.status == .ok);
+    if (res.status != .ok) return res;
+    const why = unencoded_obligation(env) orelse return res;
+    var dropped = res;
+    dropped.deinit(gpa);
+    return ic3_incomplete(gpa, why);
+}
+
+fn ic3_incomplete(gpa: Allocator, why: []const u8) BtorError!types.CheckResult {
+    assert(why.len > 0);
+    const msg = try std.fmt.allocPrint(
+        gpa,
+        "IC3 (--symbolic=ic3) is incomplete for this spec: {s}. No proof is claimed; " ++
+            "run without --symbolic=ic3 to check every obligation.",
+        .{why},
+    );
+    assert(msg.len > why.len);
+    return .{ .status = .runtime_error, .message = msg, .symbolic_active = true };
+}
+
+/// TLC evaluates every ASSUME before exploring; a false one exits 10 (assumption).
+fn ic3_assumption_failure(gpa: Allocator, env: *ModelEnv) BtorError!?types.CheckResult {
+    assert(env.frozen);
+    assert(env.frames.items.len == 0);
+    const got = env.check_assumptions() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(gpa, "Evaluating the assumptions failed.\n{s}", .{
+            env.error_text(),
+        });
+        return .{ .status = .assumption, .message = msg };
+    };
+    const fa = got orelse return null;
+    var at: std.ArrayList(u8) = .empty;
+    defer at.deinit(gpa);
+    env.loc_text(fa.node, &at) catch return error.OutOfMemory;
+    if (!fa.errored) {
+        const msg = try std.fmt.allocPrint(gpa, "Assumption {s} is false.", .{at.items});
+        return .{ .status = .assumption, .message = msg };
+    }
+    const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .assumption;
+    const msg = try std.fmt.allocPrint(gpa, "Evaluating assumption {s} failed.\n{s}", .{
+        at.items,
+        env.error_text(),
+    });
+    return .{ .status = status, .message = msg };
 }
 
 fn invoke_ic3_solver(
@@ -6594,4 +6769,185 @@ test "BTOR2 witness simulator reconstructs intermediate states from input-only t
     defer res.deinit(gpa);
     try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
     try std.testing.expectEqual(@as(u32, 3), res.depth);
+}
+
+fn constraint_witness(gpa: Allocator, steps: u32) BtorError!ParsedWitness {
+    assert(steps >= 1);
+    assert(steps <= 8);
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.writeAll("sat\nb0\n#0\n0 000 x#0\n") catch unreachable;
+    var f: u32 = 0;
+    while (f <= steps) : (f += 1) w.print("@{d}\n", .{f}) catch unreachable;
+    w.writeAll(".\n") catch unreachable;
+    return parse_witness(gpa, w.buffered(), 1);
+}
+
+test "BTOR2 CONSTRAINT: invariants are checked on generated successors outside CONSTRAINT" {
+    const gpa = std.testing.allocator;
+    // pipeline.zig's ConstraintTrap: TLC generates x = 3 (outside C), checks Inv on it, and
+    // reports the violation; only exploration *from* x = 3 is cut off.
+    const tla =
+        \\---- MODULE ConstraintTrap ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\TypeOK == x \in 0..7
+        \\Init == x = 0
+        \\Next == x' = x + 1
+        \\C == x < 3
+        \\Inv == x < 3
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var tm = try simulate.TestModel.create(gpa, tla, cfg);
+    defer tm.destroy(gpa);
+    var exp = try export_model(gpa, &tm.env, .{});
+    defer exp.deinit(gpa);
+    try std.testing.expect(exp.exact_domains);
+    try std.testing.expectEqual(@as(usize, 1), exp.states.len);
+    try std.testing.expectEqual(@as(usize, 1), exp.bads.len);
+    // Three steps from x = 0 must reach x = 3 (the old encoding folded C over the successor
+    // into the guard, so x stuttered at 2 and the violation was unreachable for IC3).
+    var parsed = try constraint_witness(gpa, 3);
+    defer parsed.deinit(gpa);
+    var res = try decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
+    try std.testing.expectEqual(@as(u32, 4), res.depth);
+    // A fourth step must not happen: x = 3 is outside C, so it is never expanded.
+    var parsed4 = try constraint_witness(gpa, 4);
+    defer parsed4.deinit(gpa);
+    const frames = try simulate_witness(gpa, &exp, &parsed4);
+    defer free_frame_states(gpa, frames);
+    try std.testing.expectEqual(@as(usize, 5), frames.len);
+    try std.testing.expectEqual(frames[3].values[0], frames[4].values[0]);
+}
+
+test "BTOR2 CONSTRAINT: deadlock is only reported on states inside the model" {
+    const gpa = std.testing.allocator;
+    const tla =
+        \\---- MODULE ConstraintNoDeadlock ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\TypeOK == x \in 0..7
+        \\Init == x = 0
+        \\Next == x' = x + 1
+        \\C == x < 3
+        \\====
+    ;
+    var tm = try simulate.TestModel.create(gpa, tla, "INIT Init\nNEXT Next\nCONSTRAINT C\n");
+    defer tm.destroy(gpa);
+    var exp = try export_model(gpa, &tm.env, .{ .check_deadlock = true });
+    defer exp.deinit(gpa);
+    try std.testing.expect(exp.deadlock_encoded);
+    try std.testing.expectEqual(@as(usize, 1), exp.bads.len);
+    try std.testing.expectEqual(BadKind.deadlock, exp.bads[0].kind);
+    // x = 3 is reachable but outside C: TLC never expands it, so it is no deadlock. A witness
+    // ending there must not replay as one (Next is always enabled, so no state deadlocks).
+    var parsed = try constraint_witness(gpa, 3);
+    defer parsed.deinit(gpa);
+    try std.testing.expectError(
+        error.TraceReplayFailed,
+        decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false),
+    );
+}
+
+test "BTOR2 ACTION_CONSTRAINT: violating step is generated and checked, then not expanded" {
+    const gpa = std.testing.allocator;
+    const tla =
+        \\---- MODULE ActionTrap ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\TypeOK == x \in 0..7
+        \\Init == x = 0
+        \\Next == x' = x + 1
+        \\AC == x' < 2
+        \\Inv == x < 2
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var tm = try simulate.TestModel.create(gpa, tla, cfg);
+    defer tm.destroy(gpa);
+    var exp = try export_model(gpa, &tm.env, .{});
+    defer exp.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), exp.states.len);
+    try std.testing.expect(std.mem.indexOf(u8, exp.btor2_text, "__ac_ok") != null);
+    // x = 2 comes from a step violating AC: TLC still checks Inv on it (violated, depth 3).
+    var parsed = try constraint_witness(gpa, 2);
+    defer parsed.deinit(gpa);
+    var res = try decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
+    try std.testing.expectEqual(@as(u32, 3), res.depth);
+    // ...but x = 2 is never expanded: the next step stutters.
+    var parsed3 = try constraint_witness(gpa, 3);
+    defer parsed3.deinit(gpa);
+    const frames = try simulate_witness(gpa, &exp, &parsed3);
+    defer free_frame_states(gpa, frames);
+    try std.testing.expectEqual(frames[2].values[0], frames[3].values[0]);
+}
+
+test "IC3 never claims a proof while temporal or action PROPERTYs are unchecked" {
+    if (comptime builtin.os.tag == .freestanding) return;
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const lasso =
+        \\---- MODULE Lasso ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = 1 - x
+        \\Spec == Init /\ [][Next]_x /\ WF_x(Next)
+        \\Prop == <>(x = 5)
+        \\Inv == x \in 0..1
+        \\Steps == [][x' # x]_x
+        \\====
+    ;
+    const cfgs = [_][]const u8{
+        // Astra's repro: no invariant at all, so BTOR2 has zero bads.
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        // Passing invariant + failing liveness.
+        "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        // Action property only.
+        "SPECIFICATION Spec\nPROPERTY Steps\nCHECK_DEADLOCK FALSE\n",
+    };
+    for (cfgs) |cfg| {
+        var tm = try simulate.TestModel.create(gpa, lasso, cfg);
+        defer tm.destroy(gpa);
+        try std.testing.expect(unencoded_obligation(&tm.env) != null);
+        try std.testing.expect((try ic3_fallback_reason(gpa, &tm.env, true)) != null);
+        var res = try run_ic3(gpa, io, &tm.env, .{ .solver_path = "/usr/bin/false" });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.status != .ok);
+        try std.testing.expect(!res.symbolic_proved);
+    }
+    // A pure-safety spec keeps the IC3 route (no fallback reason).
+    var safe = try simulate.TestModel.create(gpa, lasso, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer safe.destroy(gpa);
+    try std.testing.expect(unencoded_obligation(&safe.env) == null);
+    try std.testing.expect((try ic3_fallback_reason(gpa, &safe.env, true)) == null);
+}
+
+test "IC3 evaluates ASSUME before claiming anything" {
+    if (comptime builtin.os.tag == .freestanding) return;
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const tla =
+        \\---- MODULE AssumeBad ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\ASSUME 1 = 2
+        \\Init == x = 0
+        \\Next == x' = x
+        \\====
+    ;
+    var tm = try simulate.TestModel.create(gpa, tla, "INIT Init\nNEXT Next\n");
+    defer tm.destroy(gpa);
+    var res = try run_ic3(gpa, threaded.io(), &tm.env, .{ .solver_path = "/usr/bin/false" });
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(types.CheckStatus.assumption, res.status);
+    try std.testing.expect(!res.symbolic_proved);
 }

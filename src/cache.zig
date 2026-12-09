@@ -71,6 +71,8 @@ comptime {
 pub const EntryKind = enum(u32) {
     stage1 = 1,
     stage2 = 2,
+    /// Marker: one invariant (by closure digest) holds on one Stage 2 state space.
+    verified = 3,
 };
 
 pub const MissReason = enum(u8) {
@@ -234,8 +236,28 @@ pub const Stage2Meta = struct {
     depth: u32 = 0,
     init_generated: u64 = 0,
     init_distinct: u64 = 0,
+    outdegree: types.OutdegreeStats = .{},
+
+    /// The passing verdict of the run that produced the cached state space.
+    pub fn ok_result(self: Stage2Meta) types.CheckResult {
+        assert(self.distinct >= self.init_distinct);
+        assert(self.generated >= self.init_generated);
+        return .{
+            .status = .ok,
+            .generated = self.generated,
+            .distinct = self.distinct,
+            .depth = self.depth,
+            .init_generated = self.init_generated,
+            .init_distinct = self.init_distinct,
+            .outdegree = self.outdegree,
+            .used_bitpack = true,
+        };
+    }
 };
 
+/// `packed_kind == 0`: `encoded_rows` holds `disk_store` value rows (interpreted re-check).
+/// Otherwise `encoded_rows` holds `state_count` raw bitpack words of word kind
+/// `packed_kind - 1`, encoded by the layout whose digest is `layout_digest`.
 pub const Stage2Entry = struct {
     meta: Stage2Meta = .{},
     var_count: u32 = 0,
@@ -243,6 +265,42 @@ pub const Stage2Entry = struct {
     var_names: [][]const u8 = &.{},
     state_depths: []u32 = &.{},
     encoded_rows: []u8 = &.{},
+    packed_kind: u8 = 0,
+    layout_digest: Digest = [_]u8{0} ** 32,
+
+    /// Takes ownership of `words` (raw packed state bytes).
+    pub fn from_packed(
+        gpa: Allocator,
+        env: *const ModelEnv,
+        meta: Stage2Meta,
+        packed_kind: u8,
+        layout_digest: Digest,
+        words: []u8,
+        count: u32,
+    ) Error!Stage2Entry {
+        assert(packed_kind >= 1);
+        assert(count == 0 or words.len % count == 0);
+        const n = env.var_count();
+        var names = try gpa.alloc([]const u8, n);
+        var filled: usize = 0;
+        errdefer {
+            for (names[0..filled]) |nm| gpa.free(nm);
+            gpa.free(names);
+        }
+        for (env.vars.items, 0..) |sid, idx| {
+            names[idx] = try gpa.dupe(u8, env.name_text(sid));
+            filled = idx + 1;
+        }
+        return .{
+            .meta = meta,
+            .var_count = n,
+            .state_count = count,
+            .var_names = names,
+            .encoded_rows = words,
+            .packed_kind = packed_kind,
+            .layout_digest = layout_digest,
+        };
+    }
 
     pub fn from_rows(
         gpa: Allocator,
@@ -353,6 +411,7 @@ pub fn entry_filename(buf: *[80]u8, kind: EntryKind, key: Digest) []const u8 {
     const prefix: []const u8 = switch (kind) {
         .stage1 => "s1_",
         .stage2 => "s2_",
+        .verified => "vf_",
     };
     const name = std.fmt.bufPrint(buf, "{s}{s}.tgrc", .{ prefix, hex }) catch unreachable;
     assert(name.len == 72);
@@ -484,6 +543,7 @@ fn hash_stage1_options(h: *Blake3, o: SemanticsOptions) void {
 fn hash_stage2_options(h: *Blake3, o: SemanticsOptions) void {
     assert(o.workers >= 1);
     assert(o.dfid_depth <= std.math.maxInt(u32));
+    hash_u8(h, @intFromBool(o.check_deadlock));
     hash_u8(h, @intFromBool(o.symmetry));
     hash_u8(h, @intFromBool(o.auto_symmetry));
     hash_u8(h, @intFromBool(o.por));
@@ -515,7 +575,7 @@ pub fn compute_stage2_key(gpa: Allocator, input: *const KeyInput) Error!Digest {
     defer gpa.free(mods);
 
     var h = Blake3.init(.{});
-    hash_bytes(&h, "tiger-tla:cache:stage2:v1");
+    hash_bytes(&h, "tiger-tla:cache:stage2:v3");
     hash_u32(&h, cache_format_version);
     hash_bytes(&h, input.build_version);
     hash_stage2_options(&h, input.options);
@@ -561,6 +621,102 @@ pub fn compute_invariants_hash(gpa: Allocator, input: *const KeyInput) Error!Dig
     var out: Digest = undefined;
     h.final(&out);
     return out;
+}
+
+/// Closure digest of one `INVARIANT` (its name and every definition reachable from it by name,
+/// plus module headers). Paired with a Stage 2 key it identifies an already-verified check.
+pub const InvariantDigest = struct {
+    name: []const u8,
+    digest: Digest,
+};
+
+pub fn free_invariant_digests(gpa: Allocator, ds: []InvariantDigest) void {
+    assert(ds.len <= std.math.maxInt(u32));
+    for (ds) |d| {
+        assert(d.name.len > 0);
+        gpa.free(d.name);
+    }
+    gpa.free(ds);
+}
+
+/// One digest per distinct cfg `INVARIANT` name; empty when the bundle does not parse.
+pub fn compute_invariant_digests(gpa: Allocator, input: *const KeyInput) Error![]InvariantDigest {
+    assert(input.build_version.len > 0);
+    assert(input.modules.len <= std.math.maxInt(u32));
+    const mods = try sorted_modules(gpa, input.modules);
+    defer gpa.free(mods);
+    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
+    defer parsed.deinit(gpa);
+    var out: std.ArrayList(InvariantDigest) = .empty;
+    errdefer {
+        for (out.items) |d| gpa.free(d.name);
+        out.deinit(gpa);
+    }
+    if (!parsed.usable) return out.toOwnedSlice(gpa);
+    for (parsed.cfg.invariants.items) |sid| {
+        const name = parsed.text_of(sid);
+        if (name.len == 0) continue;
+        var dup = false;
+        for (out.items) |d| dup = dup or std.mem.eql(u8, d.name, name);
+        if (dup) continue;
+        var h = Blake3.init(.{});
+        hash_bytes(&h, "tiger-tla:cache:invariant:v2");
+        hash_bytes(&h, input.build_version);
+        try parsed.hash_invariant_closure(gpa, &h, sid);
+        var digest: Digest = undefined;
+        h.final(&digest);
+        const owned = try gpa.dupe(u8, name);
+        errdefer gpa.free(owned);
+        try out.append(gpa, .{ .name = owned, .digest = digest });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn verified_key(stage2_key: Digest, inv: Digest) Digest {
+    var h = Blake3.init(.{});
+    hash_bytes(&h, "tiger-tla:cache:verified:v1");
+    h.update(&stage2_key);
+    h.update(&inv);
+    var out: Digest = undefined;
+    h.final(&out);
+    assert(!std.mem.eql(u8, &out, &stage2_key));
+    assert(!std.mem.eql(u8, &out, &inv));
+    return out;
+}
+
+pub fn put_verified(
+    gpa: Allocator,
+    io_opt: ?std.Io,
+    dir_path: []const u8,
+    stage2_key: Digest,
+    inv: Digest,
+) Error!WriteStatus {
+    assert(dir_path.len > 0);
+    assert(dir_path.len <= std.fs.max_path_bytes);
+    if (comptime is_wasm) return .disabled_wasm;
+    const key = verified_key(stage2_key, inv);
+    return write_atomic_framed(gpa, io_opt, dir_path, .verified, key, "ok");
+}
+
+pub fn has_verified(
+    gpa: Allocator,
+    io_opt: ?std.Io,
+    dir_path: []const u8,
+    stage2_key: Digest,
+    inv: Digest,
+) Error!bool {
+    assert(dir_path.len > 0);
+    assert(dir_path.len <= std.fs.max_path_bytes);
+    if (comptime is_wasm) return false;
+    const key = verified_key(stage2_key, inv);
+    var reason: MissReason = .not_found;
+    const raw = (try read_raw_entry(gpa, io_opt, dir_path, .verified, key, &reason)) orelse
+        return false;
+    defer gpa.free(raw);
+    return switch (decode_envelope(raw, .verified, key)) {
+        .ok => |ok| std.mem.eql(u8, ok.payload, "ok"),
+        .miss => false,
+    };
 }
 
 // ==================================================================== State-Space AST Closure
@@ -920,6 +1076,31 @@ const ParsedBundle = struct {
         assert(expr_stack.items.len == 0);
     }
 
+    /// Hashes the invariant's name and every module's header and by-name definition closure
+    /// reachable from it (name-based reachability over-approximates, so edits never hide).
+    fn hash_invariant_closure(
+        self: *const ParsedBundle,
+        gpa: Allocator,
+        h: *Blake3,
+        name: StrId,
+    ) Error!void {
+        assert(self.usable);
+        assert(name != invalid);
+        var reachable: std.AutoHashMapUnmanaged(StrId, void) = .empty;
+        defer reachable.deinit(gpa);
+        var queue: std.ArrayList(StrId) = .empty;
+        defer queue.deinit(gpa);
+        try mark_name(gpa, &reachable, &queue, name);
+        try self.close_reachable_defs(gpa, &reachable, &queue);
+        hash_bytes(h, self.text_of(name));
+        hash_u32(h, @intCast(self.mod_ids.items.len));
+        var expr_stack: std.ArrayList(NodeId) = .empty;
+        defer expr_stack.deinit(gpa);
+        for (self.mod_ids.items) |mid| {
+            try self.hash_module_closure(gpa, h, mid, &reachable, &expr_stack);
+        }
+    }
+
     fn hash_invariant_clauses(self: *const ParsedBundle, gpa: Allocator, h: *Blake3) Error!void {
         assert(self.usable);
         var expr_stack: std.ArrayList(NodeId) = .empty;
@@ -1017,6 +1198,103 @@ const ParsedBundle = struct {
         assert(stack.items.len == 0);
     }
 
+    fn hash_str_ids(self: *const ParsedBundle, h: *Blake3, r: ast.RangeSlice) void {
+        assert(self.usable);
+        assert(@as(u64, r.start) + r.len <= self.store.str_ids.items.len);
+        hash_u32(h, r.len);
+        for (ast.AstStore.get_slice(StrId, &self.store.str_ids, r)) |sid| {
+            hash_bytes(h, self.text_of(sid));
+        }
+    }
+
+    fn hash_params(self: *const ParsedBundle, h: *Blake3, r: ast.RangeSlice) void {
+        assert(self.usable);
+        assert(@as(u64, r.start) + r.len <= self.store.params.items.len);
+        hash_u32(h, r.len);
+        for (ast.AstStore.get_slice(ast.Param, &self.store.params, r)) |p| {
+            hash_bytes(h, self.text_of(p.name));
+            hash_u8(h, p.arity);
+        }
+    }
+
+    fn hash_bound(self: *const ParsedBundle, h: *Blake3, b: ast.Bound) void {
+        assert(self.usable);
+        assert(@as(u64, b.names.start) + b.names.len <= self.store.str_ids.items.len);
+        hash_u8(h, @intFromBool(b.is_tuple));
+        self.hash_str_ids(h, b.names);
+    }
+
+    fn hash_bounds(self: *const ParsedBundle, h: *Blake3, r: ast.RangeSlice) void {
+        assert(self.usable);
+        assert(@as(u64, r.start) + r.len <= self.store.bounds.items.len);
+        hash_u32(h, r.len);
+        for (ast.AstStore.get_slice(ast.Bound, &self.store.bounds, r)) |b| {
+            self.hash_bound(h, b);
+        }
+    }
+
+    fn hash_except_meta(self: *const ParsedBundle, h: *Blake3, updates_r: ast.RangeSlice) void {
+        assert(self.usable);
+        assert(@as(u64, updates_r.start) + updates_r.len <= self.store.except_updates.items.len);
+        const ups = ast.AstStore.get_slice(ast.ExceptUpdate, &self.store.except_updates, updates_r);
+        hash_u32(h, @intCast(ups.len));
+        for (ups) |up| {
+            const ps = ast.AstStore.get_slice(
+                ast.ExceptPathElem,
+                &self.store.except_paths,
+                up.path,
+            );
+            hash_u32(h, @intCast(ps.len));
+            for (ps) |pe| {
+                hash_u8(h, @intFromBool(pe.is_field));
+                if (pe.is_field) hash_bytes(h, self.text_of(pe.field_name));
+            }
+        }
+    }
+
+    fn hash_let_meta(
+        self: *const ParsedBundle,
+        h: *Blake3,
+        defs_r: ast.RangeSlice,
+        insts_r: ast.RangeSlice,
+    ) void {
+        assert(self.usable);
+        assert(@as(u64, defs_r.start) + defs_r.len <= self.store.def_ids.items.len);
+        const ds = ast.AstStore.get_slice(ast.DefId, &self.store.def_ids, defs_r);
+        hash_u32(h, @intCast(ds.len));
+        for (ds) |did| {
+            const d = self.store.defs.items[did];
+            hash_bytes(h, self.text_of(d.name));
+            self.hash_params(h, d.params);
+            hash_u8(h, @intFromBool(d.is_local));
+            hash_u8(h, @intFromBool(d.is_recursive));
+        }
+        const is = ast.AstStore.get_slice(ast.InstId, &self.store.inst_ids, insts_r);
+        hash_u32(h, @intCast(is.len));
+        for (is) |iid| {
+            const inst = self.store.insts.items[iid];
+            self.hash_opt_sid(h, inst.alias);
+            hash_bytes(h, self.text_of(inst.module_name));
+            self.hash_params(h, inst.params);
+            hash_u8(h, @intFromBool(inst.is_local));
+            const subs = ast.AstStore.get_slice(ast.Subst, &self.store.substs, inst.substs);
+            hash_u32(h, @intCast(subs.len));
+            for (subs) |sub| hash_bytes(h, self.text_of(sub.target));
+        }
+    }
+
+    fn hash_subexpr_part(self: *const ParsedBundle, h: *Blake3, part: ast.SubexprPart) void {
+        assert(self.usable);
+        assert(self.has_cfg);
+        hash_u8(h, @intFromEnum(part));
+        switch (part) {
+            .index => |idx| hash_u32(h, idx),
+            .name => |sid| hash_bytes(h, self.text_of(sid)),
+            .bind_args => |args| hash_u32(h, args.len),
+            .left, .right, .body, .at => {},
+        }
+    }
+
     fn hash_expr_meta(self: *const ParsedBundle, h: *Blake3, e: ast.Expr) void {
         assert(self.usable);
         switch (e) {
@@ -1036,32 +1314,42 @@ const ParsedBundle = struct {
                 self.hash_opt_sid(h, ap.module_alias);
                 hash_u32(h, ap.args.len);
             },
+            .apply_expr => |ae| hash_u32(h, ae.args.len),
+            .fcn_apply => |fa| hash_u32(h, fa.args.len),
             .field_access => |fa| hash_bytes(h, self.text_of(fa.field)),
-            .quant => |q| hash_u8(h, @intFromBool(q.is_forall)),
-            .fcn_def => |fd| self.hash_opt_sid(h, fd.rec_name),
-            .record, .record_set => |r| {
-                for (ast.AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, r)) |f| {
-                    hash_bytes(h, self.text_of(f.name));
-                }
+            .case_expr => |ce| {
+                hash_u32(h, ce.arms.len);
+                hash_u8(h, @intFromBool(ce.other != ast.invalid_id));
             },
+            .let_in => |li| self.hash_let_meta(h, li.defs, li.insts),
+            .quant => |q| {
+                hash_u8(h, @intFromBool(q.is_forall));
+                self.hash_bounds(h, q.bounds);
+            },
+            .choose => |ch| self.hash_bound(h, ch.bound),
+            .set_filter => |sf| self.hash_bound(h, sf.bound),
+            .set_map => |sm| self.hash_bounds(h, sm.bounds),
+            .fcn_def => |fd| {
+                self.hash_opt_sid(h, fd.rec_name);
+                self.hash_bounds(h, fd.bounds);
+            },
+            .record, .record_set => |r| {
+                const fs = ast.AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, r);
+                hash_u32(h, @intCast(fs.len));
+                for (fs) |f| hash_bytes(h, self.text_of(f.name));
+            },
+            .except => |ex| self.hash_except_meta(h, ex.updates),
+            .lambda => |lm| self.hash_params(h, lm.params),
             .temporal_quant => |tq| {
                 hash_u8(h, @intFromBool(tq.is_forall));
-                hash_u32(h, tq.names.len);
+                self.hash_str_ids(h, tq.names);
             },
-            .label => |lb| hash_bytes(h, self.text_of(lb.name)),
-            .subexpr => |se| hash_u8(h, @intFromEnum(se.part)),
-            .at_val,
-            .apply_expr,
-            .fcn_apply,
-            .if_expr,
-            .case_expr,
-            .let_in,
-            .choose,
-            .set_filter,
-            .set_map,
-            .except,
-            .lambda,
-            => {},
+            .label => |lb| {
+                hash_bytes(h, self.text_of(lb.name));
+                self.hash_str_ids(h, lb.params);
+            },
+            .subexpr => |se| self.hash_subexpr_part(h, se.part),
+            .at_val, .if_expr => {},
         }
         assert(self.has_cfg);
     }
@@ -1118,7 +1406,10 @@ const ParsedBundle = struct {
             .lambda => |lm| try stack.append(gpa, lm.body),
             .temporal_quant => |tq| try stack.append(gpa, tq.body),
             .label => |lb| try stack.append(gpa, lb.body),
-            .subexpr => |se| try stack.append(gpa, se.base),
+            .subexpr => |se| {
+                if (se.part == .bind_args) try self.push_node_range(gpa, se.part.bind_args, stack);
+                try stack.append(gpa, se.base);
+            },
         }
         assert(stack.items.len <= ast_walk_cap);
     }
@@ -1424,6 +1715,10 @@ pub fn encode_stage2_payload(gpa: Allocator, e: *const Stage2Entry) Error![]u8 {
     try disk_store.put_u32(gpa, &out, e.meta.depth);
     try disk_store.put_u64(gpa, &out, e.meta.init_generated);
     try disk_store.put_u64(gpa, &out, e.meta.init_distinct);
+    const od = e.meta.outdegree;
+    for ([_]u32{ od.min, od.avg, od.p95, od.max }) |x| try disk_store.put_u32(gpa, &out, x);
+    try disk_store.put_u8(gpa, &out, e.packed_kind);
+    try out.appendSlice(gpa, &e.layout_digest);
     try disk_store.put_u32(gpa, &out, e.var_count);
     try disk_store.put_u32(gpa, &out, e.state_count);
     for (e.var_names) |vn| try disk_store.put_bytes(gpa, &out, vn);
@@ -1443,7 +1738,18 @@ pub fn decode_stage2_payload(gpa: Allocator, payload: []const u8) Error!?Stage2E
         .depth = cur.read_u32() catch return null,
         .init_generated = cur.read_u64() catch return null,
         .init_distinct = cur.read_u64() catch return null,
+        .outdegree = .{
+            .min = cur.read_u32() catch return null,
+            .avg = cur.read_u32() catch return null,
+            .p95 = cur.read_u32() catch return null,
+            .max = cur.read_u32() catch return null,
+        },
     };
+    const packed_kind = cur.read_u8() catch return null;
+    if (cur.data.len - cur.pos < 32) return null;
+    var layout_digest: Digest = undefined;
+    @memcpy(&layout_digest, cur.data[cur.pos..][0..32]);
+    cur.pos += 32;
     const var_count = cur.read_u32() catch return null;
     const state_count = cur.read_u32() catch return null;
     if (var_count > max_var_count or state_count > max_state_count) return null;
@@ -1468,7 +1774,11 @@ pub fn decode_stage2_payload(gpa: Allocator, payload: []const u8) Error!?Stage2E
         names[i] = try gpa.dupe(u8, sl);
         filled = i + 1;
     }
-    return decode_stage2_tail(gpa, &cur, meta, var_count, state_count, names);
+    var entry = (try decode_stage2_tail(gpa, &cur, meta, var_count, state_count, names)) orelse
+        return null;
+    entry.packed_kind = packed_kind;
+    entry.layout_digest = layout_digest;
+    return entry;
 }
 
 fn decode_stage2_tail(
@@ -1541,6 +1851,7 @@ pub fn decode_stage2_rows(
 ) Error!bool {
     assert(pool.consistent());
     assert(entry.var_names.len == entry.var_count);
+    if (entry.packed_kind != 0) return false;
     const start_len = out_rows.items.len;
     var cur: disk_store.Cursor = .{ .data = entry.encoded_rows };
     const row_buf = try gpa.alloc(ValueId, entry.var_count);
@@ -1579,7 +1890,7 @@ pub fn recheck_invariants_from_stage2(
 ) Error!?types.CheckResult {
     assert(env.frozen);
     assert(entry.var_names.len == entry.var_count);
-    if (!vars_match(env, entry)) return null;
+    if (entry.packed_kind != 0 or !vars_match(env, entry)) return null;
     const row_buf = try gpa.alloc(ValueId, entry.var_count);
     defer gpa.free(row_buf);
     var cur: disk_store.Cursor = .{ .data = entry.encoded_rows };
@@ -1605,7 +1916,7 @@ pub fn recheck_invariants_from_stage2(
     };
 }
 
-fn vars_match(env: *const ModelEnv, entry: *const Stage2Entry) bool {
+pub fn vars_match(env: *const ModelEnv, entry: *const Stage2Entry) bool {
     assert(env.frozen);
     assert(entry.var_names.len == entry.var_count);
     if (env.var_count() != entry.var_count) return false;
@@ -2099,6 +2410,43 @@ test "cache: BLAKE3 key canonicalization, Stage 1 invalidation, and Stage 2 inva
     try testing.expect(digest_eql(k_safe.stage2, k_w4.stage2));
 }
 
+test "cache: per-invariant closure digests and Stage 2 deadlock keying" {
+    const gpa = testing.allocator;
+    const src_a =
+        \\---- MODULE D ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\Lim == 2
+        \\A == x <= Lim
+        \\B == x >= 0
+        \\====
+    ;
+    const src_b = "---- MODULE D ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n" ++
+        "Next == x' = (x + 1) % 3\nLim == 3\nA == x <= Lim\nB == x >= 0\n====";
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT A\nINVARIANT B\n";
+    const ma = [_]ModuleSlice{.{ .name = "D", .bytes = src_a }};
+    const mb = [_]ModuleSlice{.{ .name = "D", .bytes = src_b }};
+    const da = try compute_invariant_digests(gpa, &.{ .modules = &ma, .cfg_bytes = cfg });
+    defer free_invariant_digests(gpa, da);
+    const db = try compute_invariant_digests(gpa, &.{ .modules = &mb, .cfg_bytes = cfg });
+    defer free_invariant_digests(gpa, db);
+    try testing.expectEqual(@as(usize, 2), da.len);
+    try testing.expectEqualStrings("A", da[0].name);
+    // Editing Lim (reachable from A only) changes A's digest and leaves B's alone.
+    try testing.expect(!digest_eql(da[0].digest, db[0].digest));
+    try testing.expect(digest_eql(da[1].digest, db[1].digest));
+    // Effective deadlock checking is part of the Stage 2 (state space) key.
+    const k_dl = try compute_keys(gpa, &.{ .modules = &ma, .cfg_bytes = cfg });
+    const k_nodl = try compute_keys(gpa, &.{
+        .modules = &ma,
+        .cfg_bytes = cfg,
+        .options = .{ .check_deadlock = false },
+    });
+    try testing.expect(!digest_eql(k_dl.stage2, k_nodl.stage2));
+}
+
 test "cache: Stage 1 put/get hit/miss and .tla/.cfg invalidation" {
     if (comptime is_wasm) return;
     const gpa = testing.allocator;
@@ -2472,4 +2820,61 @@ test "cache: Stage1 CheckResult conversion, Stage2 row decode, and corrupt paylo
     // Corrupt stage1/stage2 payloads return null cleanly without leaks.
     try testing.expect((try decode_stage1_payload(gpa, enc[0..5])) == null);
     try testing.expect((try decode_stage2_payload(gpa, "bad")) == null);
+}
+
+test "cache: AST hash distinguishes EXCEPT record field edits and quantifier bound variable swaps" {
+    const gpa = testing.allocator;
+    const cfg_rec = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    const rec_b =
+        \\---- MODULE RecEdit ----
+        \\EXTENDS Naturals
+        \\VARIABLE r
+        \\Init == r = [a |-> 0, b |-> 0]
+        \\Next == r' = [r EXCEPT !.b = 1]
+        \\Inv == r.a = 0
+        \\====
+    ;
+    const rec_a =
+        \\---- MODULE RecEdit ----
+        \\EXTENDS Naturals
+        \\VARIABLE r
+        \\Init == r = [a |-> 0, b |-> 0]
+        \\Next == r' = [r EXCEPT !.a = 1]
+        \\Inv == r.a = 0
+        \\====
+    ;
+    const mb = [_]ModuleSlice{.{ .name = "RecEdit", .bytes = rec_b }};
+    const ma = [_]ModuleSlice{.{ .name = "RecEdit", .bytes = rec_a }};
+    const kb = try compute_keys(gpa, &.{ .modules = &mb, .cfg_bytes = cfg_rec });
+    const ka = try compute_keys(gpa, &.{ .modules = &ma, .cfg_bytes = cfg_rec });
+    try testing.expect(!digest_eql(kb.stage2, ka.stage2));
+
+    const cfg_q = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    const q1 =
+        \\---- MODULE QuantSwap ----
+        \\EXTENDS Naturals
+        \\VARIABLE y
+        \\Init == y = 0
+        \\Next == y' = 1
+        \\Inv == \A a \in {1, 2} : \A b \in {0, 1} : a > y - 1 \/ a > 0
+        \\====
+    ;
+    const q2 =
+        \\---- MODULE QuantSwap ----
+        \\EXTENDS Naturals
+        \\VARIABLE y
+        \\Init == y = 0
+        \\Next == y' = 1
+        \\Inv == \A b \in {1, 2} : \A a \in {0, 1} : a > y - 1 \/ a > 0
+        \\====
+    ;
+    const mq1 = [_]ModuleSlice{.{ .name = "QuantSwap", .bytes = q1 }};
+    const mq2 = [_]ModuleSlice{.{ .name = "QuantSwap", .bytes = q2 }};
+    const d1 = try compute_invariant_digests(gpa, &.{ .modules = &mq1, .cfg_bytes = cfg_q });
+    defer free_invariant_digests(gpa, d1);
+    const d2 = try compute_invariant_digests(gpa, &.{ .modules = &mq2, .cfg_bytes = cfg_q });
+    defer free_invariant_digests(gpa, d2);
+    try testing.expectEqual(@as(usize, 1), d1.len);
+    try testing.expectEqual(@as(usize, 1), d2.len);
+    try testing.expect(!digest_eql(d1[0].digest, d2[0].digest));
 }

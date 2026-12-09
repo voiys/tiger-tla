@@ -814,8 +814,56 @@ pub fn SymmetrySpec(comptime Word: type) type {
         perm_count: u32,
         ops: []const SymOp = &.{},
         maps: []const u16 = &.{},
+        /// Set when the group is a product of full symmetric groups and every packed item is
+        /// fixed or owned by exactly one symmetric element: canonicalization then sorts element
+        /// columns in O(n^2) instead of enumerating all `perm_count` permutations.
+        columns: ?ColumnSym = null,
     };
 }
+
+/// Marks a fixed item (`owner`) or an absent (element, class) item (`inv`).
+pub const col_none: u16 = std.math.maxInt(u16);
+pub const max_col_elems: usize = 64;
+pub const max_col_blocks: usize = 8;
+
+/// Items `[start, start + len)` of `ColumnSym.owner/class`; `inv[inv_start + e * classes + c]`
+/// is the item owned by element `e` with class `c` (`col_none` when `e` has no such item).
+pub const ColDomain = struct {
+    start: u32,
+    len: u16,
+    classes: u16,
+    inv_start: u32,
+};
+
+pub const ColScalar = struct { field: Field, dom: u16 };
+pub const ColFcn = struct { first: Field, count: u16, dom: u16 };
+
+pub const ColOp = union(enum) {
+    /// Enumeration scalar whose code indexes domain items.
+    scalar_enum: ColScalar,
+    /// Subset scalar whose bit `i` is domain item `i`.
+    scalar_subset: ColScalar,
+    /// Function whose keys are domain items: values move with their key's owner.
+    fcn_keys: ColFcn,
+    /// Function with fixed keys whose values are enumeration codes of domain items.
+    fcn_enum: ColFcn,
+    /// Function with fixed keys whose values are subsets of domain items.
+    fcn_subset: ColFcn,
+};
+
+/// Column-decomposable symmetry over a product of full symmetric groups (one per block of
+/// global elements `[block_start[b], block_start[b] + block_len[b])`).
+pub const ColumnSym = struct {
+    elem_count: u8,
+    block_count: u8,
+    block_start: [max_col_blocks]u8 = .{0} ** max_col_blocks,
+    block_len: [max_col_blocks]u8 = .{0} ** max_col_blocks,
+    ops: []const ColOp,
+    doms: []const ColDomain,
+    owner: []const u16,
+    class: []const u16,
+    inv: []const u16,
+};
 
 pub fn CompiledModel(comptime Word: type) type {
     return struct {
@@ -1594,7 +1642,8 @@ noinline fn Vm(comptime Word: type) type {
             assert(!Ops.eql(self.output.state, Ops.empty));
             var inv_mask = self.inv_mask;
             if (self.model.trusted_domains and self.track_except_layout != null and
-                self.except_inv_mask != 0 and self.output.except_writes <= 1)
+                self.except_inv_mask != 0 and self.output.except_writes <= 1 and
+                self.model.invariants.len <= 64)
             {
                 if (self.output.except_writes == 1) {
                     try check_except_invs(
@@ -2035,12 +2084,264 @@ pub fn canonicalize_word(
     assert(model.total_bits < Ops.bits);
     assert(!Ops.eql(state, Ops.empty));
     const sym = if (model.symmetry) |*s| s else return state;
+    if (sym.columns) |*cs| return canonicalize_columns(Word, cs, sym.invariant_mask, state);
     var best = state;
     for (0..sym.perm_count) |p| {
         const cand = try apply_sym_perm(Word, sym, @intCast(p), state);
         if (Ops.less_than(cand, best)) best = cand;
     }
     return best;
+}
+
+/// Exact orbit representative of a column-decomposable state: sorts each block's elements by
+/// their columns, then relabels every owned item. Elements with equal columns are swapped by an
+/// automorphism of `state`, so tie order cannot change the result.
+fn canonicalize_columns(
+    comptime Word: type,
+    cs: *const ColumnSym,
+    invariant_mask: Word,
+    state: Word,
+) Bail!Word {
+    assert(cs.elem_count <= max_col_elems);
+    assert(cs.block_count >= 1 and cs.block_count <= max_col_blocks);
+    var order: [max_col_elems]u8 = undefined;
+    for (0..cs.elem_count) |e| order[e] = @intCast(e);
+    for (0..cs.block_count) |b| {
+        const start: usize = cs.block_start[b];
+        const len: usize = cs.block_len[b];
+        var i: usize = start + 1;
+        while (i < start + len) : (i += 1) {
+            const key = order[i];
+            var j = i;
+            while (j > start and try col_elem_less(Word, cs, state, key, order[j - 1])) {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = key;
+        }
+    }
+    var pi: [max_col_elems]u8 = undefined;
+    for (0..cs.elem_count) |rank| pi[order[rank]] = @intCast(rank);
+    var out = PackedOps(Word).bit_and(state, invariant_mask);
+    for (cs.ops) |op| out = try col_apply_op(Word, cs, op, state, out, &pi);
+    return out;
+}
+
+inline fn col_inv(cs: *const ColumnSym, d: ColDomain, e: u8, c: u16) u16 {
+    assert(e < cs.elem_count and c < d.classes);
+    assert(d.inv_start + @as(u32, cs.elem_count) * d.classes <= cs.inv.len);
+    return cs.inv[d.inv_start + @as(u32, e) * d.classes + c];
+}
+
+inline fn col_stride(first: Field) u32 {
+    assert(first.width > 0);
+    assert(first.width <= 64);
+    return first.width;
+}
+
+fn col_enum_tag(cs: *const ColumnSym, d: ColDomain, raw: u64, e: u8) Bail!u32 {
+    assert(e < cs.elem_count);
+    assert(d.start + d.len <= cs.owner.len);
+    if (raw >= d.len) return error.Bail;
+    const item = d.start + @as(u32, @intCast(raw));
+    if (cs.owner[item] != e) return 0;
+    return @as(u32, cs.class[item]) + 1;
+}
+
+fn col_subset_order(cs: *const ColumnSym, d: ColDomain, raw: u64, a: u8, b: u8) std.math.Order {
+    assert(a < cs.elem_count and b < cs.elem_count);
+    assert(d.len <= 64);
+    for (0..d.classes) |c| {
+        const ia = col_inv(cs, d, a, @intCast(c));
+        const ib = col_inv(cs, d, b, @intCast(c));
+        if (ia == col_none or ib == col_none) continue;
+        const ba = (raw >> @intCast(ia)) & 1;
+        const bb = (raw >> @intCast(ib)) & 1;
+        if (ba != bb) return std.math.order(ba, bb);
+    }
+    return .eq;
+}
+
+fn col_elem_less(comptime Word: type, cs: *const ColumnSym, state: Word, a: u8, b: u8) Bail!bool {
+    assert(a < cs.elem_count and b < cs.elem_count);
+    assert(a != b);
+    for (cs.ops) |op| {
+        const ord = try col_op_order(Word, cs, op, state, a, b);
+        if (ord != .eq) return ord == .lt;
+    }
+    return false;
+}
+
+fn col_op_order(
+    comptime Word: type,
+    cs: *const ColumnSym,
+    op: ColOp,
+    state: Word,
+    a: u8,
+    b: u8,
+) Bail!std.math.Order {
+    const Ops = PackedOps(Word);
+    assert(a < cs.elem_count and b < cs.elem_count);
+    assert(cs.doms.len > 0);
+    switch (op) {
+        .scalar_enum => |x| {
+            const raw = Ops.get_field(state, x.field.offset, x.field.width);
+            const d = cs.doms[x.dom];
+            return std.math.order(
+                try col_enum_tag(cs, d, raw, a),
+                try col_enum_tag(cs, d, raw, b),
+            );
+        },
+        .scalar_subset => |x| {
+            const raw = Ops.get_field(state, x.field.offset, x.field.width);
+            return col_subset_order(cs, cs.doms[x.dom], raw, a, b);
+        },
+        .fcn_keys => |x| return col_keys_order(Word, cs, x.first, x.dom, state, a, b),
+        .fcn_enum, .fcn_subset => |x| {
+            const d = cs.doms[x.dom];
+            const stride = col_stride(x.first);
+            for (0..x.count) |k| {
+                const off = @as(u32, x.first.offset) + @as(u32, @intCast(k)) * stride;
+                const raw = Ops.get_field(state, off, x.first.width);
+                const ord = if (op == .fcn_enum) std.math.order(
+                    try col_enum_tag(cs, d, raw, a),
+                    try col_enum_tag(cs, d, raw, b),
+                ) else col_subset_order(cs, d, raw, a, b);
+                if (ord != .eq) return ord;
+            }
+            return .eq;
+        },
+    }
+}
+
+fn col_keys_order(
+    comptime Word: type,
+    cs: *const ColumnSym,
+    first: Field,
+    dom: u16,
+    state: Word,
+    a: u8,
+    b: u8,
+) std.math.Order {
+    const Ops = PackedOps(Word);
+    assert(a < cs.elem_count and b < cs.elem_count);
+    assert(dom < cs.doms.len);
+    const d = cs.doms[dom];
+    const stride = col_stride(first);
+    for (0..d.classes) |c| {
+        const ka = col_inv(cs, d, a, @intCast(c));
+        const kb = col_inv(cs, d, b, @intCast(c));
+        if (ka == col_none or kb == col_none) continue;
+        const va = Ops.get_field(state, @as(u32, first.offset) + ka * stride, first.width);
+        const vb = Ops.get_field(state, @as(u32, first.offset) + kb * stride, first.width);
+        if (va != vb) return std.math.order(va, vb);
+    }
+    return .eq;
+}
+
+fn col_map_enum(
+    cs: *const ColumnSym,
+    d: ColDomain,
+    raw: u64,
+    pi: *const [max_col_elems]u8,
+) Bail!u64 {
+    assert(d.start + d.len <= cs.owner.len);
+    assert(cs.elem_count <= max_col_elems);
+    if (raw >= d.len) return error.Bail;
+    const item = d.start + @as(u32, @intCast(raw));
+    const o = cs.owner[item];
+    if (o == col_none) return raw;
+    const dst = col_inv(cs, d, pi[o], cs.class[item]);
+    if (dst == col_none) return error.Bail;
+    return dst;
+}
+
+fn col_map_subset(
+    cs: *const ColumnSym,
+    d: ColDomain,
+    raw: u64,
+    pi: *const [max_col_elems]u8,
+) Bail!u64 {
+    assert(d.len <= 64);
+    assert(cs.elem_count <= max_col_elems);
+    var out: u64 = 0;
+    var bits = raw;
+    while (bits != 0) {
+        const bit: u6 = @intCast(@ctz(bits));
+        bits &= bits - 1;
+        const mapped = try col_map_enum(cs, d, bit, pi);
+        out |= @as(u64, 1) << @intCast(mapped);
+    }
+    return out;
+}
+
+fn col_apply_op(
+    comptime Word: type,
+    cs: *const ColumnSym,
+    op: ColOp,
+    state: Word,
+    out_in: Word,
+    pi: *const [max_col_elems]u8,
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    assert(cs.doms.len > 0);
+    assert(cs.elem_count <= max_col_elems);
+    var out = out_in;
+    switch (op) {
+        .scalar_enum, .scalar_subset => |x| {
+            const raw = Ops.get_field(state, x.field.offset, x.field.width);
+            const d = cs.doms[x.dom];
+            const mapped = if (op == .scalar_enum)
+                try col_map_enum(cs, d, raw, pi)
+            else
+                try col_map_subset(cs, d, raw, pi);
+            if (mapped > mask64(x.field.width)) return error.Bail;
+            out = Ops.set_field(out, x.field.offset, x.field.width, mapped);
+        },
+        .fcn_keys => |x| {
+            out = try col_apply_keys(Word, cs, x.first, x.count, x.dom, state, out, pi);
+        },
+        .fcn_enum, .fcn_subset => |x| {
+            const d = cs.doms[x.dom];
+            const stride = col_stride(x.first);
+            for (0..x.count) |k| {
+                const off = @as(u32, x.first.offset) + @as(u32, @intCast(k)) * stride;
+                const raw = Ops.get_field(state, off, x.first.width);
+                const mapped = if (op == .fcn_enum)
+                    try col_map_enum(cs, d, raw, pi)
+                else
+                    try col_map_subset(cs, d, raw, pi);
+                if (mapped > mask64(x.first.width)) return error.Bail;
+                out = Ops.set_field(out, off, x.first.width, mapped);
+            }
+        },
+    }
+    return out;
+}
+
+fn col_apply_keys(
+    comptime Word: type,
+    cs: *const ColumnSym,
+    first: Field,
+    count: u16,
+    dom: u16,
+    state: Word,
+    out_in: Word,
+    pi: *const [max_col_elems]u8,
+) Bail!Word {
+    const Ops = PackedOps(Word);
+    assert(dom < cs.doms.len);
+    assert(cs.doms[dom].len == count);
+    const d = cs.doms[dom];
+    const stride = col_stride(first);
+    var out = out_in;
+    for (0..count) |k| {
+        const src_off = @as(u32, first.offset) + @as(u32, @intCast(k)) * stride;
+        const raw = Ops.get_field(state, src_off, first.width);
+        const dst: u32 = @intCast(try col_map_enum(cs, d, k, pi));
+        out = Ops.set_field(out, @as(u32, first.offset) + dst * stride, first.width, raw);
+    }
+    return out;
 }
 
 fn reject_emit(_: void, _: anytype) Bail!void {
@@ -2105,6 +2406,13 @@ fn check_successor_slow(
             if (index >= model.invariants.len) return error.Bail;
             if (!try eval_invariant(Word, model, transition.state, index)) return error.Bail;
             mask &= mask - 1;
+        }
+        if (model.invariants.len > 64) {
+            for (64..model.invariants.len) |index| {
+                if (!try eval_invariant(Word, model, transition.state, @intCast(index))) {
+                    return error.Bail;
+                }
+            }
         }
         return;
     }
@@ -2200,7 +2508,7 @@ fn check_conjunct(
     }
 }
 
-fn eval_invariant(
+pub fn eval_invariant(
     comptime Word: type,
     model: *const CompiledModel(Word),
     state: Word,

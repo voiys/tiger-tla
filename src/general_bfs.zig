@@ -5567,6 +5567,62 @@ const Frontier = struct {
     }
 };
 
+/// Content identity of a loaded model for checkpoint recovery, mirroring the result cache's
+/// Stage 1 key (`cache.zig`): every interned string (so each `StrId` stands for its text),
+/// the full AST of every loaded module (root, EXTENDS, INSTANCE and library modules, with
+/// every definition body and ASSUME), and the parsed configuration (constant values and
+/// overrides, INIT/NEXT/INVARIANT/PROPERTY/CONSTRAINT names). Editing an invariant body, a
+/// constant value, or an imported operator changes it. The worker count and on-disk options
+/// (`-workers`, `-store`, `-dfid`) never enter it, so a resume may use a different worker count.
+fn content_signature(env: *const ModelEnv) u64 {
+    assert(env.frozen);
+    assert(env.store.modules.items.len > 0);
+    var h = std.hash.Wyhash.init(0x636b_7074_636f_6e74);
+    const pool = env.strings;
+    const n_str = pool.count();
+    h.update(std.mem.asBytes(&n_str));
+    var sid: u32 = 0;
+    while (sid < n_str) : (sid += 1) {
+        const text = pool.get(sid);
+        const len: u32 = @intCast(text.len);
+        h.update(std.mem.asBytes(&len));
+        h.update(text);
+    }
+    hash_struct_lists(&h, ast.AstStore, env.store);
+    hash_struct_lists(&h, ast.CfgSpec, env.cfg);
+    return h.final();
+}
+
+/// Hashes every field of `obj` field-by-field (never raw struct bytes, so padding is ignored):
+/// list fields element-wise with their length, scalar fields with `std.hash.autoHash`.
+fn hash_struct_lists(h: *std.hash.Wyhash, comptime T: type, obj: *const T) void {
+    comptime assert(@typeInfo(T) == .@"struct");
+    comptime assert(std.meta.fields(T).len > 0);
+    inline for (std.meta.fields(T)) |f| {
+        const fv = @field(obj, f.name);
+        if (comptime @typeInfo(f.type) == .@"struct" and @hasField(f.type, "items")) {
+            hash_list_items(h, fv.items);
+        } else {
+            // Pointers would hash addresses, which differ between the saving and resuming run.
+            comptime assert(@typeInfo(f.type) != .pointer);
+            std.hash.autoHash(h, fv);
+        }
+    }
+}
+
+fn hash_list_items(h: *std.hash.Wyhash, items: anytype) void {
+    const E = @typeInfo(@TypeOf(items)).pointer.child;
+    comptime assert(@typeInfo(@TypeOf(items)).pointer.size == .slice);
+    const len: u64 = items.len;
+    assert(len <= std.math.maxInt(u32));
+    h.update(std.mem.asBytes(&len));
+    if (comptime E == u32) {
+        h.update(std.mem.sliceAsBytes(items));
+        return;
+    }
+    for (items) |it| std.hash.autoHash(h, it);
+}
+
 /// Re-executing an effectful transition may change its successors or repeat a side effect.
 fn needs_retained_trace(env: *const ModelEnv) bool {
     assert(env.frozen);
@@ -10981,6 +11037,9 @@ const Checker = struct {
     disk_written_lvl: u32 = 0,
     disk_reading_lvl: u32 = 0,
     last_ckpt_ms: i64 = 0,
+    /// Full model content identity (`content_signature`), set only when checkpointing or
+    /// recovering. Part of `model_signature`; never depends on the worker count.
+    content_sig: u64 = 0,
     total_distinct: u32 = 0,
     disk_fp: ?disk_store.DiskFpStore = null,
     fp_budget: ?disk_store.FpBudget = null,
@@ -11101,6 +11160,10 @@ const Checker = struct {
             .fp_spill_limit = fp_cfg.spill_limit,
             .disk_fp_dir = fp_cfg.fp_dir,
             .trace_log = fp_cfg.trace_log,
+            .content_sig = if (opts.checkpoint_dir != null or opts.recover_dir != null)
+                content_signature(env)
+            else
+                0,
         };
     }
 
@@ -12443,6 +12506,7 @@ const Checker = struct {
         fresh.max_distinct_cap = self.max_distinct_cap;
         fresh.parallel_min_frontier = self.parallel_min_frontier;
         fresh.parallel_disabled = self.parallel_disabled;
+        fresh.content_sig = self.content_sig;
         if (can_demote) {
             fresh.packed_var_max_depth = next_depths;
             fresh.packed_restarts = self.packed_restarts + 1;
@@ -12849,8 +12913,11 @@ const Checker = struct {
         const flags: u8 = (@as(u8, @intFromBool(self.has_symmetry())) << 0) |
             (@as(u8, @intFromBool(self.env.view != null)) << 1) |
             (@as(u8, @intFromBool(self.por_plan.active())) << 2) |
-            (@as(u8, @intFromBool(self.frontier != null)) << 3);
+            (@as(u8, @intFromBool(self.frontier != null)) << 3) |
+            (@as(u8, @intFromBool(self.opts.check_deadlock)) << 4) |
+            (@as(u8, @intFromBool(self.env.check_deadlock)) << 5);
         h.update(&.{flags});
+        h.update(std.mem.asBytes(&self.content_sig));
         return h.final();
     }
 
@@ -19443,6 +19510,161 @@ test "issue #3/#4: forced fp=0 spill and parallel checkpoint/recover with spille
             try expect_results_exact(&ref, &res);
         }
     }
+}
+
+const ckpt_id_lib = "---- MODULE CkptLib ----\nEXTENDS Naturals\nBound == 4\n====\n";
+const ckpt_id_main =
+    \\---- MODULE CkptMain ----
+    \\EXTENDS Naturals, CkptLib
+    \\CONSTANT K
+    \\VARIABLE x
+    \\Init == x = 0
+    \\Next == x < Bound + K /\ x' = x + 1
+    \\Inv == x >= 0
+    \\====
+    \\
+;
+const ckpt_id_cfg = "CONSTANT K = 1\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+/// Writes `CkptMain.tla`, `CkptLib.tla` and `CkptMain.cfg` into `dir` and loads them from disk
+/// exactly like the CLI (module loader + config parser), so EXTENDS resolution is real.
+fn load_ckpt_id_model(
+    m: *Model,
+    io: std.Io,
+    dir: []const u8,
+    files: [3][]const u8,
+) !void {
+    assert(!m.started);
+    assert(dir.len > 0);
+    const gpa = testing.allocator;
+    var cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const names = [3][]const u8{ "CkptMain.tla", "CkptLib.tla", "CkptMain.cfg" };
+    for (names, files) |name, text| {
+        const path = try std.fs.path.join(gpa, &.{ dir, name });
+        defer gpa.free(path);
+        try cwd.writeFile(io, .{ .sub_path = path, .data = text });
+    }
+    const main_path = try std.fs.path.join(gpa, &.{ dir, names[0] });
+    defer gpa.free(main_path);
+    var loaded: @import("module_loader.zig").Loaded = .{};
+    defer loaded.deinit(gpa);
+    var diag: @import("module_loader.zig").LoadDiagnostic = .{};
+    defer diag.deinit(gpa);
+    try @import("module_loader.zig").load_diag_opts(
+        gpa,
+        io,
+        &m.strings,
+        &m.store,
+        main_path,
+        &loaded,
+        &diag,
+        .{},
+    );
+    try @import("cfg_parser.zig").parse(gpa, &m.strings, files[2], &m.cfg);
+    try m.start(loaded.root);
+    m.env.ctx.io = io;
+}
+
+fn run_ckpt_id_checker(m: *Model, opts: types.CheckOptions) !types.CheckResult {
+    assert(m.started);
+    assert(opts.workers >= 1);
+    var ck = try Checker.init(testing.allocator, &m.env, opts, false, false, null);
+    defer ck.deinit();
+    return ck.result(try ck.run());
+}
+
+test "checkpoint identity: edited invariant, constant, or imported operator rejects recovery" {
+    if (comptime disk_store.is_wasm) return;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    const root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(root);
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const base_files = [3][]const u8{ ckpt_id_main, ckpt_id_lib, ckpt_id_cfg };
+    const ckpt_dir = try std.fs.path.join(gpa, &.{ root, "ckpt" });
+    defer gpa.free(ckpt_dir);
+    var full_distinct: u64 = 0;
+    {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        const dir = try std.fs.path.join(gpa, &.{ root, "base" });
+        defer gpa.free(dir);
+        try load_ckpt_id_model(&m, io, dir, base_files);
+        var full = try m.check(.{});
+        defer full.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, full.status);
+        full_distinct = full.distinct;
+        var part = try run_ckpt_id_checker(&m, .{
+            .workers = 1,
+            .checkpoint_dir = ckpt_dir,
+            .checkpoint_levels = 1,
+            .dfid_depth = 3,
+        });
+        defer part.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, part.status);
+        try testing.expect(part.distinct < full.distinct);
+    }
+    // (b) The identical model (freshly loaded) resumes with a different worker count.
+    for ([_]u32{ 1, 4 }) |w| {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        const dir = try std.fmt.allocPrint(gpa, "{s}/same_w{d}", .{ root, w });
+        defer gpa.free(dir);
+        try load_ckpt_id_model(&m, io, dir, base_files);
+        var res = try run_ckpt_id_checker(&m, .{ .workers = w, .recover_dir = ckpt_dir });
+        defer res.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, res.status);
+        try testing.expectEqual(full_distinct, res.distinct);
+    }
+    try expect_ckpt_id_variants_rejected(io, root, ckpt_dir);
+}
+
+/// (a) Each edit changes only text the old 4-field signature ignored (same variables and
+/// predicate counts), so a stale checkpoint used to be accepted.
+fn expect_ckpt_id_variants_rejected(io: std.Io, root: []const u8, ckpt_dir: []const u8) !void {
+    assert(root.len > 0);
+    assert(ckpt_dir.len > 0);
+    const gpa = testing.allocator;
+    const inv_main = try std.mem.replaceOwned(u8, gpa, ckpt_id_main, "x >= 0", "x > 0");
+    defer gpa.free(inv_main);
+    const lib_edit = try std.mem.replaceOwned(u8, gpa, ckpt_id_lib, "Bound == 4", "Bound == 9");
+    defer gpa.free(lib_edit);
+    const cfg_edit = try std.mem.replaceOwned(u8, gpa, ckpt_id_cfg, "K = 1", "K = 2");
+    defer gpa.free(cfg_edit);
+    const variants = [_][3][]const u8{
+        .{ inv_main, ckpt_id_lib, ckpt_id_cfg },
+        .{ ckpt_id_main, lib_edit, ckpt_id_cfg },
+        .{ ckpt_id_main, ckpt_id_lib, cfg_edit },
+    };
+    for (variants, 0..) |files, vi| {
+        var m: Model = undefined;
+        _ = try m.init();
+        defer m.deinit();
+        const dir = try std.fmt.allocPrint(gpa, "{s}/variant{d}", .{ root, vi });
+        defer gpa.free(dir);
+        try load_ckpt_id_model(&m, io, dir, files);
+        var res = try run_ckpt_id_checker(&m, .{ .workers = 2, .recover_dir = ckpt_dir });
+        defer res.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.runtime_error, res.status);
+        try testing.expect(std.mem.indexOf(u8, res.message.?, "SignatureMismatch") != null);
+    }
+    // Sanity: the edited invariant really is violated in state 1 on a fresh run.
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    const dir = try std.fmt.allocPrint(gpa, "{s}/variant_fresh", .{root});
+    defer gpa.free(dir);
+    try load_ckpt_id_model(&m, io, dir, .{ inv_main, ckpt_id_lib, ckpt_id_cfg });
+    var fresh = try m.check(.{});
+    defer fresh.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, fresh.status);
+    try testing.expectEqual(@as(u32, 1), fresh.depth);
 }
 
 const wave_e_packed_spec =
