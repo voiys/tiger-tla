@@ -67,6 +67,10 @@ const k_preamble_common =
     \\#define TTLA_VIOL_FRONT_OVF 4u
     \\#define TTLA_VIOL_BAIL      5u
     \\#define TTLA_VIOL_IMP_ACT   6u
+    \\#define TTLA_VM_BAIL() do { \
+    \\    record_violation(violation_flag, violation_out, TTLA_VIOL_BAIL, cur, cur, 0xFFFFFFFFu); \
+    \\    return; \
+    \\} while (0)
     \\
     \\
 ;
@@ -472,102 +476,102 @@ const k_vm_act_body_a =
     \\    while (pc < op_len && steps < 65536u) {
     \\        steps += 1u; GpuOpRec op = K_OPS[op_start + pc]; pc += 1u;
     \\        switch (op.tag) {
-    \\            case OP_PUSH: if (sp >= 64u) return; stk[sp++] = op.imm0; break;
-    \\            case OP_DROP: if (sp <= floor) return; sp--; break;
+    \\            case OP_PUSH: if (sp >= 64u) TTLA_VM_BAIL(); stk[sp++] = op.imm0; break;
+    \\            case OP_DROP: if (sp <= floor) TTLA_VM_BAIL(); sp--; break;
     \\            case OP_DUP:
-    \\                if (sp <= floor || sp >= 64u) return;
+    \\                if (sp <= floor || sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp] = stk[sp - 1u]; sp++; break;
     \\            case OP_LOAD_LOC:
-    \\                if (!(loc_mask & (1u << op.flags)) || sp >= 64u) return;
+    \\                if (!(loc_mask & (1u << op.flags)) || sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = locs[op.flags]; break;
     \\            case OP_STORE_LOC:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                locs[op.flags] = stk[--sp]; loc_mask |= (1u << op.flags); break;
     \\            case OP_READ_BIT:
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = test_bit(cur, op.u16_a) ? 1ULL : 0ULL; break;
     \\            case OP_RNEXT_BIT:
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = test_bit(st, op.u16_a) ? 1ULL : 0ULL; break;
     \\            case OP_READ_FIELD: {
     \\                StateWord sw = (op.flags & 1u) ? st : cur; u64 dec = 0ULL;
     \\                u64 raw = get_field(sw, op.u16_a, op.u32_a);
     \\                if (!vm_decode_field(raw, op.imm0, (op.flags & 2u) != 0u, op.i32_a, dec))
-    \\                    return;
-    \\                if (sp >= 64u) return;
+    \\                    TTLA_VM_BAIL();
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = dec;
     \\            } break;
     \\            case OP_EQ:
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                stk[sp - 2u] = (stk[sp - 2u] == stk[sp - 1u]) ? 1ULL : 0ULL; sp--; break;
     \\            case OP_NOT:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                stk[sp - 1u] = (stk[sp - 1u] == 0ULL) ? 1ULL : 0ULL; break;
     \\            case OP_INT_CMP: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i32 r = (i32)(i64)stk[--sp]; i32 l = (i32)(i64)stk[--sp];
     \\                stk[sp++] = vm_int_cmp(op.flags, l, r) ? 1ULL : 0ULL;
     \\            } break;
     \\            case OP_INT_ADD: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i64 r = (i64)stk[--sp]; i64 l = (i64)stk[--sp];
     \\                stk[sp++] = (u64)(i64)(i32)(l + r);
     \\            } break;
     \\            case OP_INT_SUB: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i64 r = (i64)stk[--sp]; i64 l = (i64)stk[--sp];
     \\                stk[sp++] = (u64)(i64)(i32)(l - r);
     \\            } break;
     \\            case OP_INT_MUL: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i64 r = (i64)stk[--sp]; i64 l = (i64)stk[--sp];
     \\                stk[sp++] = (u64)(i64)(i32)(l * r);
     \\            } break;
     \\            case OP_INT_DIV: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i64 r = (i64)stk[--sp]; i64 l = (i64)stk[--sp];
-    \\                if (r == 0LL) return;
+    \\                if (r == 0LL) TTLA_VM_BAIL();
     \\                stk[sp++] = (u64)(i64)(i32)vm_div_floor(l, r);
     \\            } break;
     \\            case OP_INT_MOD: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i64 r = (i64)stk[--sp]; i64 l = (i64)stk[--sp];
-    \\                if (r <= 0LL) return;
+    \\                if (r <= 0LL) TTLA_VM_BAIL();
     \\                stk[sp++] = (u64)(i64)(i32)vm_mod_euclid(l, r);
     \\            } break;
     \\            case OP_INT_NEG:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                stk[sp - 1u] = (u64)(i64)(i32)(-(i64)stk[sp - 1u]); break;
     \\            case OP_INT_RANGE: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                i32 v = (i32)(i64)stk[sp - 1u];
     \\                stk[sp - 1u] = (v >= op.i32_a && v <= (i32)(i64)op.imm0) ? 1ULL : 0ULL;
     \\            } break;
     \\            case OP_INT_MASK: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                i64 d = (i64)(i32)(i64)stk[sp - 1u] - (i64)op.i32_a;
     \\                bool hit = d >= 0LL && d < 64LL && ((op.imm0 >> (u32)d) & 1ULL) != 0ULL;
     \\                stk[sp - 1u] = hit ? 1ULL : 0ULL;
     \\            } break;
     \\            case OP_SET_UNION:
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                stk[sp - 2u] |= stk[sp - 1u]; sp--; break;
     \\            case OP_SET_INTER:
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                stk[sp - 2u] &= stk[sp - 1u]; sp--; break;
     \\            case OP_SET_DIFF:
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                stk[sp - 2u] &= ~stk[sp - 1u]; sp--; break;
     \\            case OP_SET_SUBEQ: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                u64 r = stk[--sp]; u64 l = stk[--sp];
     \\                stk[sp++] = ((l & ~r) == 0ULL) ? 1ULL : 0ULL;
     \\            } break;
     \\            case OP_SET_CARD:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                stk[sp - 1u] = (u64)popcnt64(stk[sp - 1u]); break;
     \\            case OP_SET_TEST: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i32 v = (i32)(i64)stk[--sp]; u64 s = stk[--sp];
     \\                i64 d = (i64)v - (i64)op.i32_a;
     \\                bool hit = v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL &&
@@ -575,14 +579,14 @@ const k_vm_act_body_a =
     \\                stk[sp++] = hit ? 1ULL : 0ULL;
     \\            } break;
     \\            case OP_SET_ADD: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i32 v = (i32)(i64)stk[--sp]; u64 s = stk[--sp];
     \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                if (v > (i32)(i64)op.imm0 || d < 0LL || d >= 64LL) return;
+    \\                if (v > (i32)(i64)op.imm0 || d < 0LL || d >= 64LL) TTLA_VM_BAIL();
     \\                stk[sp++] = s | (1ULL << (u32)d);
     \\            } break;
     \\            case OP_SET_REM: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                i32 v = (i32)(i64)stk[--sp]; u64 s = stk[--sp];
     \\                i64 d = (i64)v - (i64)op.i32_a;
     \\                u64 b = (v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL)
@@ -590,44 +594,44 @@ const k_vm_act_body_a =
     \\                stk[sp++] = s & ~b;
     \\            } break;
     \\            case OP_POP_COUNT:
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = (u64)word_popcount(cur, op.mask); break;
     \\            case OP_POP_RULE: {
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                u32 n = word_popcount(cur, op.mask);
-    \\                if (n >= 64u) return;
+    \\                if (n >= 64u) TTLA_VM_BAIL();
     \\                u64 lut = test_bit(cur, op.u16_a) ? op.imm0 : op.imm1;
     \\                stk[sp++] = (lut >> n) & 1ULL;
     \\            } break;
     \\            case OP_MASK_ANY:
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = !word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
     \\                break;
     \\            case OP_MASK_ALL:
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = word_eql(word_and(cur, op.mask), op.mask) ? 1ULL : 0ULL; break;
     \\            case OP_MASK_NONE:
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
     \\                break;
     \\            case OP_AT:
-    \\                if (!has_at || sp >= 64u) return;
+    \\                if (!has_at || sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = at_val; break;
     \\            case OP_SAVE_AT:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                at_val = stk[--sp]; has_at = true; break;
     \\            case OP_JUMP: pc = op.u32_a; break;
     \\            case OP_JFALSE:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                if (stk[--sp] == 0ULL) pc = op.u32_a; break;
     \\            case OP_JTRUE:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                if (stk[--sp] != 0ULL) pc = op.u32_a; break;
     \\            case OP_ASSIGN_F: case OP_PATCH_F: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                u64 enc = 0ULL;
     \\                if (!vm_encode_field(stk[--sp], op.u32_a, op.imm0,
-    \\                        (op.flags & 2u) != 0u, op.i32_a, enc)) return;
+    \\                        (op.flags & 2u) != 0u, op.i32_a, enc)) TTLA_VM_BAIL();
     \\                st = set_field(st, op.u16_a, op.u32_a, enc);
     \\                asgn = set_field(asgn, op.u16_a, op.u32_a, mask64(op.u32_a));
     \\                if ((op.flags & 4u) != 0u) logical |= (1ULL << op.u32_b);
@@ -637,9 +641,9 @@ const k_vm_act_body_a =
     \\            case OP_CLR_BIT: case OP_PBIT_CLR:
     \\                st = clear_bit(st, op.u16_a); asgn = set_bit(asgn, op.u16_a); break;
     \\            case OP_PBIT_DYN: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                u64 b = stk[--sp];
-    \\                if (b >= K_TOTAL_BITS) return;
+    \\                if (b >= K_TOTAL_BITS) TTLA_VM_BAIL();
     \\                st = set_bit(st, (u32)b); asgn = set_bit(asgn, (u32)b);
     \\            } break;
     \\            case OP_UNCHANGED:
@@ -651,19 +655,19 @@ const k_vm_act_body_a =
     \\            case OP_MARK_ASN: logical |= (1ULL << op.flags); break;
     \\            case OP_WZERO:
     \\                st = word_and(st, word_not(op.mask)); asgn = word_or(asgn, op.mask); break;
-    \\            case OP_BAIL: return;
+    \\            case OP_BAIL: TTLA_VM_BAIL();
     \\
 ;
 
 const k_vm_act_vals =
     \\            case OP_LUT: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                u64 idx = stk[--sp];
-    \\                if (idx >= op.u32_b) return;
+    \\                if (idx >= op.u32_b) TTLA_VM_BAIL();
     \\                stk[sp++] = K_VALUES[op.u32_a + (u32)idx];
     \\            } break;
     \\            case OP_INT_SLICE: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                i32 v = (i32)(i64)stk[--sp]; u64 hit = 0ULL;
     \\                for (u32 i = 0u; i < op.u32_b; ++i) {
     \\                    if (v == (i32)(i64)K_VALUES[op.u32_a + i]) { hit = 1ULL; break; }
@@ -675,40 +679,40 @@ const k_vm_act_vals =
 
 const k_vm_act_seqs =
     \\            case OP_SEQ_LEN: {
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                SeqSpec sq = K_SEQUENCES[op.u32_a];
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
     \\                stk[sp++] = get_field(sw, sq.len_off, sq.len_w);
     \\            } break;
     \\            case OP_SEQ_HEAD: {
-    \\                if (sp >= 64u) return;
+    \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                SeqSpec sq = K_SEQUENCES[op.u32_a];
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
-    \\                if (get_field(sw, sq.len_off, sq.len_w) == 0ULL) return;
+    \\                if (get_field(sw, sq.len_off, sq.len_w) == 0ULL) TTLA_VM_BAIL();
     \\                u64 dec = 0ULL;
     \\                u64 raw = get_field(sw, sq.first_off, sq.elem_w);
     \\                if (!vm_decode_field(raw, sq.max_code, sq.has_base != 0u, sq.int_base, dec))
-    \\                    return;
+    \\                    TTLA_VM_BAIL();
     \\                stk[sp++] = dec;
     \\            } break;
     \\            case OP_SEQ_INDEX: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                i32 idx = (i32)(i64)stk[--sp];
     \\                SeqSpec sq = K_SEQUENCES[op.u32_a];
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
     \\                u32 l = (u32)get_field(sw, sq.len_off, sq.len_w);
-    \\                if (idx < 1 || (u32)idx > l) return;
+    \\                if (idx < 1 || (u32)idx > l) TTLA_VM_BAIL();
     \\                u32 off = (u32)sq.first_off + (u32)(idx - 1) * (u32)sq.stride;
     \\                u64 raw = get_field(sw, off, sq.elem_w); u64 dec = 0ULL;
     \\                if (!vm_decode_field(raw, sq.max_code, sq.has_base != 0u, sq.int_base, dec))
-    \\                    return;
+    \\                    TTLA_VM_BAIL();
     \\                stk[sp++] = dec;
     \\            } break;
     \\            case OP_SEQ_TAIL: {
     \\                SeqSpec src = K_SEQUENCES[op.u32_a]; SeqSpec dst = K_SEQUENCES[op.u32_b];
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
     \\                u32 l = (u32)get_field(sw, src.len_off, src.len_w);
-    \\                if (l == 0u) return;
+    \\                if (l == 0u) TTLA_VM_BAIL();
     \\                u32 nl = l - 1u;
     \\                st = set_field(st, dst.len_off, dst.len_w, nl);
     \\                asgn = set_field(asgn, dst.len_off, dst.len_w, mask64(dst.len_w));
@@ -722,14 +726,14 @@ const k_vm_act_seqs =
     \\                }
     \\            } break;
     \\            case OP_SEQ_APPEND: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                u64 app_enc = 0ULL;
     \\                SeqSpec src = K_SEQUENCES[op.u32_a]; SeqSpec dst = K_SEQUENCES[op.u32_b];
     \\                if (!vm_encode_field(stk[--sp], dst.elem_w, dst.max_code,
-    \\                        dst.has_base != 0u, dst.int_base, app_enc)) return;
+    \\                        dst.has_base != 0u, dst.int_base, app_enc)) TTLA_VM_BAIL();
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
     \\                u32 l = (u32)get_field(sw, src.len_off, src.len_w);
-    \\                if (l + 1u > dst.cap) return;
+    \\                if (l + 1u > dst.cap) TTLA_VM_BAIL();
     \\                st = set_field(st, dst.len_off, dst.len_w, l + 1u);
     \\                asgn = set_field(asgn, dst.len_off, dst.len_w, mask64(dst.len_w));
     \\                if (dst.has_assign != 0u) logical |= (1ULL << dst.assign_slot);
@@ -746,7 +750,7 @@ const k_vm_act_seqs =
     \\                SeqSpec src = K_SEQUENCES[op.u32_a]; SeqSpec dst = K_SEQUENCES[op.u32_b];
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
     \\                u32 l = (u32)get_field(sw, src.len_off, src.len_w);
-    \\                if (l > dst.cap) return;
+    \\                if (l > dst.cap) TTLA_VM_BAIL();
     \\                st = set_field(st, dst.len_off, dst.len_w, l);
     \\                asgn = set_field(asgn, dst.len_off, dst.len_w, mask64(dst.len_w));
     \\                if (dst.has_assign != 0u) logical |= (1ULL << dst.assign_slot);
@@ -763,25 +767,25 @@ const k_vm_act_seqs =
 
 const k_vm_act_fcns_nokeys =
     \\            case OP_FCN_INDEX: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
     \\                i64 d = (i64)(i32)(i64)k - (i64)fc.key_base;
-    \\                if (d < 0LL || (u32)d >= fc.count) return;
+    \\                if (d < 0LL || (u32)d >= fc.count) TTLA_VM_BAIL();
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
     \\                u32 off = (u32)fc.first_off + (u32)d * (u32)fc.stride;
     \\                u64 raw = get_field(sw, off, fc.elem_w); u64 dec = 0ULL;
     \\                if (!vm_decode_field(raw, fc.max_code, fc.has_base != 0u, fc.elem_base, dec))
-    \\                    return;
+    \\                    TTLA_VM_BAIL();
     \\                stk[sp++] = dec;
     \\            } break;
     \\            case OP_EXCEPT_UPD: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                u64 val = stk[--sp]; u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
     \\                i64 d = (i64)(i32)(i64)k - (i64)fc.key_base;
-    \\                if (d < 0LL || (u32)d >= fc.count) return;
+    \\                if (d < 0LL || (u32)d >= fc.count) TTLA_VM_BAIL();
     \\                u64 enc = 0ULL;
     \\                if (!vm_encode_field(val, fc.elem_w, fc.max_code,
-    \\                        fc.has_base != 0u, fc.elem_base, enc)) return;
+    \\                        fc.has_base != 0u, fc.elem_base, enc)) TTLA_VM_BAIL();
     \\                u32 off = (u32)fc.first_off + (u32)d * (u32)fc.stride;
     \\                st = set_field(st, off, fc.elem_w, enc);
     \\                asgn = set_field(asgn, off, fc.elem_w, mask64(fc.elem_w));
@@ -792,7 +796,7 @@ const k_vm_act_fcns_nokeys =
 
 const k_vm_act_fcns_keys =
     \\            case OP_FCN_INDEX: {
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
     \\                u32 idx = fc.count;
     \\                if (fc.has_keys != 0u) {
@@ -803,16 +807,16 @@ const k_vm_act_fcns_keys =
     \\                    i64 d = (i64)(i32)(i64)k - (i64)fc.key_base;
     \\                    if (d >= 0LL && (u32)d < fc.count) idx = (u32)d;
     \\                }
-    \\                if (idx >= fc.count) return;
+    \\                if (idx >= fc.count) TTLA_VM_BAIL();
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
     \\                u32 off = (u32)fc.first_off + idx * (u32)fc.stride;
     \\                u64 raw = get_field(sw, off, fc.elem_w); u64 dec = 0ULL;
     \\                if (!vm_decode_field(raw, fc.max_code, fc.has_base != 0u, fc.elem_base, dec))
-    \\                    return;
+    \\                    TTLA_VM_BAIL();
     \\                stk[sp++] = dec;
     \\            } break;
     \\            case OP_EXCEPT_UPD: {
-    \\                if (sp < floor + 2u) return;
+    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
     \\                u64 val = stk[--sp]; u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
     \\                u32 idx = fc.count;
     \\                if (fc.has_keys != 0u) {
@@ -823,10 +827,10 @@ const k_vm_act_fcns_keys =
     \\                    i64 d = (i64)(i32)(i64)k - (i64)fc.key_base;
     \\                    if (d >= 0LL && (u32)d < fc.count) idx = (u32)d;
     \\                }
-    \\                if (idx >= fc.count) return;
+    \\                if (idx >= fc.count) TTLA_VM_BAIL();
     \\                u64 enc = 0ULL;
     \\                if (!vm_encode_field(val, fc.elem_w, fc.max_code,
-    \\                        fc.has_base != 0u, fc.elem_base, enc)) return;
+    \\                        fc.has_base != 0u, fc.elem_base, enc)) TTLA_VM_BAIL();
     \\                u32 off = (u32)fc.first_off + idx * (u32)fc.stride;
     \\                st = set_field(st, off, fc.elem_w, enc);
     \\                asgn = set_field(asgn, off, fc.elem_w, mask64(fc.elem_w));
@@ -851,7 +855,8 @@ const k_vm_act_popgrid =
 
 const k_vm_act_end_noloop =
     \\            case OP_GUARD_BAIL:
-    \\                if (sp <= floor || stk[--sp] == 0ULL) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
+    \\                if (stk[--sp] == 0ULL) return;
     \\                break;
     \\            case OP_EMIT:
     \\                if (word_eql(asgn, K_STATE_MASK) &&
@@ -861,9 +866,10 @@ const k_vm_act_end_noloop =
     \\                        tg_stage, tg_count, local_gen, local_emitted);
     \\                }
     \\                return;
-    \\            default: return;
+    \\            default: TTLA_VM_BAIL();
     \\        }
     \\    }
+    \\    if (steps >= 65536u) TTLA_VM_BAIL();
     \\}
     \\
     \\
@@ -876,7 +882,7 @@ const k_vm_act_loops_decl =
 
 const k_vm_act_loops_idx =
     \\            case OP_LOOP_IDX: {
-    \\                if (lc >= 8u) return;
+    \\                if (lc >= 8u) TTLA_VM_BAIL();
     \\                if (op.imm0 == 0ULL) {
     \\                    pc = op.u32_a;
     \\                    if (op.flags != 2u) stk[sp++] = (op.flags == 0u) ? 1ULL : 0ULL;
@@ -900,14 +906,14 @@ const k_vm_act_loops_idx =
 
 const k_vm_act_loops_core =
     \\            case OP_GUARD_BAIL:
-    \\                if (sp <= floor) return;
+    \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                if (stk[--sp] == 0ULL) {
     \\                    if (lc == 0u) return;
     \\                    pc = loops[lc - 1u].end_pc - 1u;
     \\                }
     \\                break;
     \\            case OP_LOOP_INT: {
-    \\                if (sp < floor + 2u || lc >= 8u) return;
+    \\                if (sp < floor + 2u || lc >= 8u) TTLA_VM_BAIL();
     \\                i32 hi = (i32)(i64)stk[--sp]; i32 lo = (i32)(i64)stk[--sp];
     \\                if (lo > hi) {
     \\                    pc = op.u32_a;
@@ -927,7 +933,7 @@ const k_vm_act_loops_core =
     \\                floor = sp; lc++;
     \\            } break;
     \\            case OP_LOOP_SET: {
-    \\                if (sp <= floor || lc >= 8u) return;
+    \\                if (sp <= floor || lc >= 8u) TTLA_VM_BAIL();
     \\                u64 bits = stk[--sp];
     \\                if (bits == 0ULL) {
     \\                    pc = op.u32_a;
@@ -948,11 +954,11 @@ const k_vm_act_loops_core =
     \\                loc_mask |= (1u << op.u16_a); floor = sp; lc++;
     \\            } break;
     \\            case OP_LOOP_END: {
-    \\                if (lc == 0u) return;
+    \\                if (lc == 0u) TTLA_VM_BAIL();
     \\                VmActLoopFrame f = loops[lc - 1u];
     \\                bool is_emit = (f.mode == 2u);
     \\                u64 pred = 0ULL;
-    \\                if (!is_emit) { if (sp <= floor) return; pred = stk[--sp]; }
+    \\                if (!is_emit) { if (sp <= floor) TTLA_VM_BAIL(); pred = stk[--sp]; }
     \\                sp = f.stack_len;
     \\                at_val = f.saved_at; has_at = (f.saved_has_at != 0u);
     \\                if (is_emit) {
@@ -988,9 +994,10 @@ const k_vm_act_loops_end =
     \\                }
     \\                if (lc == 0u) return;
     \\                break;
-    \\            default: return;
+    \\            default: TTLA_VM_BAIL();
     \\        }
     \\    }
+    \\    if (steps >= 65536u) TTLA_VM_BAIL();
     \\}
     \\
     \\
@@ -1114,6 +1121,113 @@ const k_cand_stage_cuda =
     \\        else record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
     \\            nxt, cur, 0xFFFFFFFFu);
     \\    }
+    \\}
+    \\
+    \\
+;
+
+const k_msl_wide_commit =
+    \\struct CommitParams {
+    \\    u32 active_len;
+    \\    u32 frontier_out_cap;
+    \\    u32 table_mask;
+    \\    u32 max_probe;
+    \\    u32 use_active;
+    \\    u32 _pad0;
+    \\};
+    \\
+    \\kernel void commit_claim(
+    \\    constant CommitParams& params [[buffer(0)]],
+    \\    const device StateWord* cand [[buffer(1)]],
+    \\    device u32* cand_slot [[buffer(2)]],
+    \\    const device u32* active_in [[buffer(3)]],
+    \\    device u32* active_out [[buffer(4)]],
+    \\    device atomic_uint* residual_count [[buffer(5)]],
+    \\    device StateWord* frontier_out [[buffer(6)]],
+    \\    device atomic_uint* out_count [[buffer(7)]],
+    \\    device atomic_uint* violation_flag [[buffer(8)]],
+    \\    device ViolationRecord* violation_out [[buffer(9)]],
+    \\    device atomic_uint* tags [[buffer(10)]],
+    \\    device atomic_uint* slots [[buffer(11)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    (void)active_out; (void)residual_count; (void)frontier_out; (void)out_count;
+    \\    if (gid >= params.active_len) return;
+    \\    u32 idx = (params.use_active != 0u) ? active_in[gid] : gid;
+    \\    StateWord st = cand[idx];
+    \\    StateWord key = canonicalize_key(st);
+    \\    u64 mix = mix_word(key);
+    \\    u32 ready = fp30_tag(mix) | 2u;
+    \\    u32 claim = (idx << 1u) | 1u;
+    \\    u32 slot = (params.use_active != 0u)
+    \\        ? cand_slot[idx]
+    \\        : ((u32)(mix ^ (mix >> 32)) & params.table_mask);
+    \\    for (u32 p = 0u; p < params.max_probe; ++p) {
+    \\        u32 cur = atomic_load_explicit(&tags[slot], memory_order_relaxed);
+    \\        if (cur == 0u) {
+    \\            u32 exp = 0u;
+    \\            while (exp == 0u) {
+    \\                if (atomic_compare_exchange_weak_explicit(&tags[slot], &exp,
+    \\                        claim, memory_order_relaxed, memory_order_relaxed)) {
+    \\                    store_slot_msl(slots, slot, key);
+    \\                    cand_slot[idx] = slot;
+    \\                    return;
+    \\                }
+    \\            }
+    \\            cur = exp;
+    \\        }
+    \\        if ((cur & 1u) != 0u) { cand_slot[idx] = slot; return; }
+    \\        if (cur == ready && eql_slot_msl(slots, slot, key)) {
+    \\            cand_slot[idx] = 0xFFFFFFFFu;
+    \\            return;
+    \\        }
+    \\        slot = (slot + 1u) & params.table_mask;
+    \\    }
+    \\    cand_slot[idx] = 0xFFFFFFFFu;
+    \\    record_violation(violation_flag, violation_out, TTLA_VIOL_TAB_FULL,
+    \\        st, word_zero(), 0xFFFFFFFFu);
+    \\}
+    \\
+    \\kernel void commit_finalize(
+    \\    constant CommitParams& params [[buffer(0)]],
+    \\    const device StateWord* cand [[buffer(1)]],
+    \\    device u32* cand_slot [[buffer(2)]],
+    \\    const device u32* active_in [[buffer(3)]],
+    \\    device u32* active_out [[buffer(4)]],
+    \\    device atomic_uint* residual_count [[buffer(5)]],
+    \\    device StateWord* frontier_out [[buffer(6)]],
+    \\    device atomic_uint* out_count [[buffer(7)]],
+    \\    device atomic_uint* violation_flag [[buffer(8)]],
+    \\    device ViolationRecord* violation_out [[buffer(9)]],
+    \\    device atomic_uint* tags [[buffer(10)]],
+    \\    device atomic_uint* slots [[buffer(11)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= params.active_len) return;
+    \\    u32 idx = (params.use_active != 0u) ? active_in[gid] : gid;
+    \\    u32 slot = cand_slot[idx];
+    \\    if (slot == 0xFFFFFFFFu) return;
+    \\    StateWord st = cand[idx];
+    \\    StateWord key = canonicalize_key(st);
+    \\    u32 claim = (idx << 1u) | 1u;
+    \\    u32 cur = atomic_load_explicit(&tags[slot], memory_order_relaxed);
+    \\    if (cur == claim) {
+    \\        u64 mix = mix_word(key);
+    \\        u32 ready = fp30_tag(mix) | 2u;
+    \\        atomic_store_explicit(&tags[slot], ready, memory_order_relaxed);
+    \\        u32 dst = atomic_fetch_add_explicit(out_count, 1u, memory_order_relaxed);
+    \\        if (dst < params.frontier_out_cap) {
+    \\            frontier_out[dst] = st;
+    \\        } else {
+    \\            record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
+    \\                st, word_zero(), 0xFFFFFFFFu);
+    \\        }
+    \\        return;
+    \\    }
+    \\    if (eql_slot_msl(slots, slot, key)) return;
+    \\    cand_slot[idx] = (slot + 1u) & params.table_mask;
+    \\    u32 rpos = atomic_fetch_add_explicit(residual_count, 1u, memory_order_relaxed);
+    \\    active_out[rpos] = idx;
     \\}
     \\
     \\
@@ -1610,29 +1724,12 @@ const Emitter = struct {
                 "    device atomic_uint* tags, device atomic_uint* slots,\n" ++
                 "    StateWord key, u32 table_mask, u32 max_probe\n" ++
                 ") {{\n" ++
-                "    u64 mix = mix_word(key); u32 fp = fp30_tag(mix);\n" ++
-                "    u32 writing = fp | 1u; u32 ready = fp | 2u;\n" ++
+                "    u64 mix = mix_word(key); u32 ready = fp30_tag(mix) | 2u;\n" ++
                 "    u32 slot = (u32)(mix ^ (mix >> 32)) & table_mask;\n" ++
                 "    for (u32 p = 0u; p < max_probe; ++p) {{\n" ++
                 "        u32 cur = atomic_load_explicit(&tags[slot], memory_order_relaxed);\n" ++
-                "        if (cur == 0u) {{\n" ++
-                "            u32 exp = 0u;\n" ++
-                "            if (atomic_compare_exchange_weak_explicit(&tags[slot], &exp,\n" ++
-                "                    writing, memory_order_relaxed, memory_order_relaxed)) {{\n" ++
-                "                store_slot_msl(slots, slot, key);\n" ++
-                "                atomic_store_explicit(&tags[slot], ready,\n" ++
-                "                    memory_order_relaxed);\n" ++
-                "                return 1;\n" ++
-                "            }}\n" ++
-                "            cur = exp; if (cur == 0u) continue;\n" ++
-                "        }}\n" ++
-                "        if ((cur & ~3u) == fp) {{\n" ++
-                "            for (u32 sp = 0u; sp < 4096u && (cur & 3u) == 1u; ++sp) {{\n" ++
-                "                cur = atomic_load_explicit(\n" ++
-                "                    &tags[slot], memory_order_relaxed);\n" ++
-                "            }}\n" ++
-                "            if (cur == ready && eql_slot_msl(slots, slot, key)) return 0;\n" ++
-                "        }}\n" ++
+                "        if (cur == 0u) return 1;\n" ++
+                "        if (cur == ready && eql_slot_msl(slots, slot, key)) return 0;\n" ++
                 "        slot = (slot + 1u) & table_mask;\n" ++
                 "    }}\n" ++
                 "    return -1;\n" ++
@@ -2896,6 +2993,9 @@ const Emitter = struct {
         }
         try self.emit_kernel_expand_body();
         try self.str(if (self.target == .msl) k_flush_msl else k_flush_cuda);
+        if (self.target == .msl and self.prog.hash_layout.strategy != .exact_u32) {
+            try self.str(k_msl_wide_commit);
+        }
     }
 
     fn emit_kernel_expand_body(self: *Emitter) Allocator.Error!void {

@@ -80,10 +80,43 @@ size_t ttla_metal_buf_length(const ttla_metal_buf_t *buf);
 /* Frees a Metal buffer wrapper and releases its underlying MTLBuffer. */
 void ttla_metal_buf_free(ttla_metal_buf_t *buf);
 
+/* Matches `struct CommitParams` emitted by `src/gpu_msl.zig` for wide MSL tables (24 bytes). */
+typedef struct ttla_metal_commit_params {
+    uint32_t active_len;
+    uint32_t frontier_out_cap;
+    uint32_t table_mask;
+    uint32_t max_probe;
+    uint32_t use_active;
+    uint32_t _pad0;
+} ttla_metal_commit_params_t;
+
+/* Matches the 12 Metal bindings `[[buffer(0)]]..[[buffer(11)]]` of commit_claim/commit_finalize. */
+typedef struct ttla_metal_commit_args {
+    ttla_metal_commit_params_t params;
+    ttla_metal_buf_t *cand;            /* buffer(1) */
+    ttla_metal_buf_t *cand_slot;       /* buffer(2) */
+    ttla_metal_buf_t *active_in;       /* buffer(3) */
+    ttla_metal_buf_t *active_out;      /* buffer(4) */
+    ttla_metal_buf_t *residual_count;  /* buffer(5) */
+    ttla_metal_buf_t *frontier_out;    /* buffer(6) */
+    ttla_metal_buf_t *out_count;       /* buffer(7) */
+    ttla_metal_buf_t *violation_flag;  /* buffer(8) */
+    ttla_metal_buf_t *violation_out;   /* buffer(9) */
+    ttla_metal_buf_t *visited_primary; /* buffer(10) */
+    ttla_metal_buf_t *visited_slots;   /* buffer(11) */
+    uint32_t threadgroup_size;         /* 0 => auto */
+} ttla_metal_commit_args_t;
+
 /* Encodes and executes one synchronous BFS frontier expansion wave on the Metal GPU. */
 int ttla_metal_dispatch_wave(
     ttla_metal_ctx_t *ctx,
     const ttla_metal_wave_args_t *args
+);
+
+/* Encodes commit_claim + encoder memory barrier + commit_finalize in one command buffer. */
+int ttla_metal_commit_round(
+    ttla_metal_ctx_t *ctx,
+    const ttla_metal_commit_args_t *args
 );
 
 #ifdef __cplusplus

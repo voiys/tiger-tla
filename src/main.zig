@@ -1769,8 +1769,21 @@ fn execute_gpu_prog(
 ) !u8 {
     assert(prog.vars.len > 0);
     assert(opts.gpu or opts.gpu_sim);
+    if (!opts.gpu_sim and prog.has_liveness) {
+        if (!opts.json and !opts.terse) {
+            try w.writeAll("GPU (--gpu): spec has liveness properties; using CPU.\n");
+        }
+        return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+    }
     const start = std.Io.Timestamp.now(env.io, .awake);
-    const gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig = .{ .check_deadlock = opts.check_deadlock };
+    const gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig = if (opts.gpu_sim)
+        .{ .check_deadlock = opts.check_deadlock }
+    else
+        .{
+            .initial_table_pow2 = 22,
+            .max_table_pow2 = tiger_tla.gpu_metal.max_metal_table_pow2,
+            .check_deadlock = opts.check_deadlock,
+        };
     const gpu_res = if (opts.gpu_sim)
         try tiger_tla.gpu_sim.run_sim(gpa, prog, gpu_cfg)
     else
@@ -1786,6 +1799,15 @@ fn execute_gpu_prog(
                 return run_check(gpa, env, opts, paths, library_dirs, runner, w);
             },
         };
+    if (!opts.gpu_sim and gpu_res.status == .runtime_error) {
+        if (!opts.json and !opts.terse) {
+            try w.print(
+                "GPU (--gpu): Metal fallback ({s}); using CPU.\n",
+                .{@tagName(gpu_res.violation)},
+            );
+        }
+        return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+    }
     var result = try gpu_res.to_check_result(gpa);
     defer if (!env.skip_teardown) result.deinit(gpa);
     if (opts.json) {
