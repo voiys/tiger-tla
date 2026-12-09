@@ -22,26 +22,21 @@ export const FACTS = {
     action: `voiys/tiger-tla@v${SITE_VERSION}`,
   },
   /**
-   * bench/PROGRESSION.md, run `v0.9.0-wave23` (2026-12-08T10:54:56Z), raw
-   * artifact bench/runs/2026-12-08_105456_v0.9.0-wave23.json. Same numbers as
-   * README.md and docs/stats.json.
+   * bench/PROGRESSION.md, run 16 `waves25-28` (2026-12-09T11:30:46Z), raw
+   * artifact bench/runs/2026-12-09_113046_waves25-28.json. CPU-only numbers,
+   * same as README.md and docs/stats.json.
    */
   bench: {
     host: "8-vCPU AMD EPYC Linux VM, 16 GB RAM",
     method: "median of 3 runs, 8 workers, identical configs",
-    quickSuite: "85.7 ms",
-    quickSuiteRam: "16.1 MB",
-    suite2: "4.49 s",
-    suite2Ms: "4,485.2 ms",
+    quickSuite: "70.3 ms",
+    quickSuiteRam: "17.1 MB",
+    suite2: "4.23 s",
+    suite2Ms: "4,231.6 ms",
     suite2Ram: "227 MB",
-    geomeanVsTlc: "27.3×",
-    warpspecWarm: "4.15 s",
-    warpspecWarmRam: "349 MB",
-    warpspecCold: "61.9 s",
-    /** Commit c26b466 subject: "Wave 24 x86_64 perf (-18.3% Suite 2) and ARM64 Native JIT Round 2 (2.01x M4 Max)". */
-    wave24Suite2Delta: "-18.3%",
-    /** 4,485.2 ms x (1 - 0.183) = 3,664 ms. Derived, not a recorded run. */
-    wave24Suite2: "3.66 s",
-    wave24M4Max: "2.01×",
+    geomeanVsTlc: "24.3×",
+    warpspecWarm: "4.12 s",
+    warpspecWarmRam: "374 MB",
+    warpspecCold: "35.9 s",
   },
 } as const;

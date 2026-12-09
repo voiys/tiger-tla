@@ -26,7 +26,7 @@ import { docMarkdown, markdownUrlFor } from "./pages.ts";
 import { loadPresetCatalog, parsePresetCatalog } from "./presets.ts";
 
 /** Every exit status the CLI can return (src/types.zig, src/conform.zig, src/trace.zig, src/main.zig). */
-const ALL_EXIT_CODES = [0, 1, 10, 11, 12, 13, 14, 20, 21, 22, 23, 75, 76, 77, 150, 151, 255] as const;
+const ALL_EXIT_CODES = [0, 1, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 75, 76, 77, 150, 151, 255] as const;
 
 const ORIGIN = "https://tiger-tla.test";
 
@@ -39,13 +39,16 @@ describe("SKILL_MD", () => {
     expect(tokenEstimate(SKILL_MD)).toBeLessThanOrEqual(3500);
   });
 
-  test("has frontmatter, all 5 subcommands and all 17 exit codes", () => {
+  test("has frontmatter, core + Wave 25-28 subcommands and all 18 exit codes", () => {
     expect(SKILL_MD.startsWith("---\nname: tiger-tla\ndescription: ")).toBe(true);
     for (const usage of [
       "ttla [options] SPEC[.tla]",
+      "ttla mcp",
       "ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]",
       "ttla conform [options] SPEC[.tla] TRACE",
+      "ttla typecheck [-json] SPEC[.tla]",
       "ttla lsp",
+      "ttla debug [--stdio | --port 4712] [SPEC[.tla]]",
       "ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]",
     ]) {
       expect(SKILL_MD).toContain(usage);
@@ -76,7 +79,7 @@ describe("SKILL_MD", () => {
 });
 
 describe("facts", () => {
-  test("EXIT_STATUS lists exactly the 17 exit codes with their -json statuses", () => {
+  test("EXIT_STATUS lists exactly the 18 exit codes with their -json statuses", () => {
     expect(EXIT_STATUS.map((entry) => entry.code)).toEqual([...ALL_EXIT_CODES]);
     const status = (code: number): string | undefined => EXIT_STATUS.find((entry) => entry.code === code)?.status;
     expect(status(12)).toBe("invariant");
@@ -215,7 +218,7 @@ describe("Edge meta", () => {
     expect(html).toContain(`<link rel="canonical" href="${ORIGIN}/" />`);
     expect(html).toContain(`<link rel="alternate" type="text/markdown" href="${ORIGIN}/index.md" />`);
     expect(meta.jsonLd["@type"]).toBe("SoftwareApplication");
-    expect(meta.semanticFallbackHtml).toContain("27.3×");
+    expect(meta.semanticFallbackHtml).toContain("24.3×");
   });
 
   test("chapter meta uses chapter data when present, 200 for every closed slug", async () => {
@@ -503,8 +506,10 @@ describe("OG text hygiene", () => {
       "Docs ·",
       "Learn TLA+ ·",
       "v0.9.0",
+      "v0.10.0",
       "MIT",
       "27.3",
+      "24.3",
       "MINUTES",
       "CONCEPTS",
       "DEADLOCK",

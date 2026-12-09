@@ -1,9 +1,9 @@
 /**
- * The CLI dataset: every flag in the usage text of `src/main.zig:199-254` and
- * the 13 exit codes it lists. The interactive command builder (P-04b), the
+ * The CLI dataset: every flag in the usage text of `src/main.zig` and
+ * the 14 exit codes it lists. The interactive command builder (P-04b), the
  * `/docs/reference/cli` article and the agent skill all read from here.
  *
- * Checked against `ttla 0.9.0 (tiger-tla)`: each `example` parses, and every exit
+ * Checked against `ttla 0.10.0 (tiger-tla)`: each `example` parses, and every exit
  * code below was produced by a real run.
  */
 import type { CliFlagDef, ExitCodeEntry } from "../../contracts.ts";
@@ -114,6 +114,37 @@ export const CLI_FLAGS: ReadonlyArray<CliFlagDef> = [
     example: "ttla --exact-keys Spec.tla",
   },
   {
+    flag: "--gpu",
+    category: "core",
+    summary: "Opt-in Apple Silicon Metal 3.1 GPU BFS for bit-packed safety models. Falls back automatically to CPU JIT.",
+    example: "ttla --gpu Spec.tla",
+  },
+  {
+    flag: "--gpu-sim",
+    category: "core",
+    summary: "Run the bit-exact pure-Zig GPU BFS kernel simulator on CPU.",
+    example: "ttla --gpu-sim Spec.tla",
+  },
+  {
+    flag: "--dump-gpu-kernel",
+    arg: "msl|cuda [FILE]",
+    category: "core",
+    summary: "Emit the generated MSL 3.1 or CUDA C++ GPU BFS compute kernel to FILE or stdout.",
+    example: "ttla --dump-gpu-kernel msl Spec.tla",
+  },
+  {
+    flag: "--unicode",
+    category: "core",
+    summary: "Normalize RFC-5 Unicode TLA+ operators (such as `∧`, `∨`, `∈`, `∀`, `∃`) in memory before checking.",
+    example: "ttla --unicode Spec.tla",
+  },
+  {
+    flag: "--auto-cfg",
+    category: "core",
+    summary: "Infer a configuration automatically when `SPEC.cfg` is missing.",
+    example: "ttla --auto-cfg Spec.tla",
+  },
+  {
     flag: "--help",
     category: "core",
     summary: "Print the usage text and exit 0. Aliases: `-help`, `-h`.",
@@ -122,7 +153,7 @@ export const CLI_FLAGS: ReadonlyArray<CliFlagDef> = [
   {
     flag: "-version",
     category: "core",
-    summary: "Print `ttla 0.9.0 (tiger-tla)` and exit 0. Alias: `--version`.",
+    summary: "Print `ttla 0.10.0 (tiger-tla)` and exit 0. Alias: `--version`.",
     example: "ttla -version",
   },
 
@@ -145,6 +176,55 @@ export const CLI_FLAGS: ReadonlyArray<CliFlagDef> = [
     category: "output",
     summary: "Write every distinct reachable state as text, or with `dot` the state graph as Graphviz DOT.",
     example: "ttla -dump dot graph.dot Spec.tla",
+  },
+  {
+    flag: "-dumpTrace",
+    arg: "FMT FILE",
+    category: "output",
+    summary: "Write a counterexample trace in `json`, `tla`, `cbor`, `dot`, `tlcaction`, or `tlc` format.",
+    example: "ttla -dumpTrace cbor trace.cbor Spec.tla",
+  },
+  {
+    flag: "-loadTrace",
+    arg: "FMT FILE",
+    category: "output",
+    summary: "Constrain BFS to follow a loaded `json` or `tlc` trace file.",
+    example: "ttla -loadTrace json trace.json Spec.tla",
+  },
+  {
+    flag: "--dump-itf",
+    arg: "FILE",
+    category: "output",
+    summary: "Write a counterexample trace in Apalache/Quint ADR-015 ITF JSON format.",
+    example: "ttla --dump-itf trace.itf.json Spec.tla",
+  },
+  {
+    flag: "--dump-mermaid",
+    arg: "FILE",
+    category: "output",
+    summary: "Export a counterexample trace as a Mermaid `stateDiagram-v2` or `sequenceDiagram`.",
+    example: "ttla --dump-mermaid trace.mmd Spec.tla",
+  },
+  {
+    flag: "--mermaid-style",
+    arg: "state|sequence",
+    category: "output",
+    summary: "Mermaid diagram style for `--dump-mermaid`: `state` (default) or `sequence`.",
+    example: "ttla --dump-mermaid trace.mmd --mermaid-style sequence Spec.tla",
+  },
+  {
+    flag: "--dump-svg",
+    arg: "FILE",
+    category: "output",
+    summary: "Export a counterexample trace (or `AnimView` / `SVG.tla` frames) as standalone SVG.",
+    example: "ttla --dump-svg trace.svg Spec.tla",
+  },
+  {
+    flag: "--svg-theme",
+    arg: "dark|light",
+    category: "output",
+    summary: "Color theme for `--dump-svg`: `dark` (default) or `light`.",
+    example: "ttla --dump-svg trace.svg --svg-theme light Spec.tla",
   },
   {
     flag: "-tool",
@@ -225,11 +305,44 @@ export const CLI_FLAGS: ReadonlyArray<CliFlagDef> = [
     example: "ttla --symbolic Spec.tla",
   },
   {
+    flag: "--symbolic=ic3",
+    category: "proof",
+    summary: "Export finite-domain spec to BTOR2 and verify with an external IC3/PDR solver (`rIC3`, `pono`, `bitwuzla`, `avr`, `btormc`).",
+    example: "ttla --symbolic=ic3 Spec.tla",
+  },
+  {
     flag: "--symbolic-depth",
     arg: "N",
     category: "proof",
     summary: "Maximum BMC / k-induction unrolling depth for `--symbolic`. Default: 32.",
     example: "ttla --symbolic --symbolic-depth 64 Spec.tla",
+  },
+  {
+    flag: "--export-btor2",
+    arg: "FILE",
+    category: "proof",
+    summary: "Export a finite-domain specification to hardware model-checking BTOR2 format.",
+    example: "ttla --export-btor2 model.btor2 Spec.tla",
+  },
+  {
+    flag: "--ic3-solver",
+    arg: "PATH",
+    category: "proof",
+    summary: "Path to an external BTOR2/IC3 solver binary. Implies `--symbolic=ic3`.",
+    example: "ttla --ic3-solver rIC3 Spec.tla",
+  },
+  {
+    flag: "--portfolio",
+    category: "proof",
+    summary: "Race guided bug-hunters against exhaustive BFS (and optional IC3) in parallel.",
+    example: "ttla --portfolio -workers auto Spec.tla",
+  },
+  {
+    flag: "--hunters",
+    arg: "N",
+    category: "proof",
+    summary: "Number of guided bug-hunter threads for `--portfolio` (default: 2 when `-workers >= 2`).",
+    example: "ttla --portfolio --hunters 4 -workers 8 Spec.tla",
   },
   {
     flag: "--prove",
@@ -245,14 +358,34 @@ export const CLI_FLAGS: ReadonlyArray<CliFlagDef> = [
     summary: "Steps from `Init` searched when `--prove` decides whether a counterexample is reachable. Default: 8, maximum 1024.",
     example: "ttla --prove --triage-depth 16 Spec.tla",
   },
+  {
+    flag: "--vacuity",
+    category: "proof",
+    summary: "Detect dead `Init`, vacuous invariants, and dead `Next` actions (exits 24 if any check fails).",
+    example: "ttla --vacuity Spec.tla",
+  },
+  {
+    flag: "--observation",
+    arg: "OP",
+    category: "proof",
+    summary: "Verify that state predicate `OP` is reachable at least once (repeatable; exits 24 if unreachable).",
+    example: "ttla --observation ReachedCommit Spec.tla",
+  },
 
   // --- trace --------------------------------------------------------------
   {
     flag: "--trace",
     arg: "FILE|-",
     category: "trace",
-    summary: "Validate an NDJSON execution trace against the spec. `-` reads the trace from stdin.",
+    summary: "Validate an NDJSON or ITF execution trace against the spec. `-` reads the trace from stdin.",
     example: "ttla --trace trace.ndjson Spec.tla",
+  },
+  {
+    flag: "--trace-format",
+    arg: "auto|ndjson|itf",
+    category: "trace",
+    summary: "Input trace format for `--trace`: `auto` (default), `ndjson`, or ADR-015 `itf`.",
+    example: "ttla --trace trace.itf.json --trace-format itf Spec.tla",
   },
   {
     flag: "--max-hidden-steps",
@@ -389,6 +522,11 @@ export const EXIT_CODES: ReadonlyArray<ExitCodeEntry> = [
     name: "coverage failed",
     meaning:
       "`--trace`: the trace matched, but a coverage gate failed (`--require-all-actions`, `--require-all-fields` or `--max-stutters`).",
+  },
+  {
+    code: 24,
+    name: "quality/mutation/suite gate failed",
+    meaning: "`mutate`, `quality`, `suite`, `--vacuity`, or `--observation`: a spec quality or manifest gate failed.",
   },
   {
     code: 150,

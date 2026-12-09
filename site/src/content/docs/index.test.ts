@@ -24,17 +24,19 @@ const EXPECTED_SLUGS: Record<DocQuadrant, ReadonlyArray<string>> = {
 };
 
 const EXPECTED_FLAGS = [
-  "-config", "-workers", "-deadlock", "-simulate", "-depth", "-seed", "-aril", "-dump", "-json", "-tool", "-terse",
+  "-config", "-workers", "-deadlock", "-simulate", "-depth", "-seed", "-aril", "-dump", "-dumpTrace", "-loadTrace",
+  "--dump-itf", "--dump-mermaid", "--mermaid-style", "--dump-svg", "--svg-theme", "-json", "-tool", "-terse",
   "-nowarning", "-cleanup", "-noGenerateSpecTE", "-metadir", "-store", "-fpmem", "-checkpoint", "--checkpoint-levels",
-  "-recover", "-dfid", "-fp", "-fpbits", "-coverage", "-lncheck", "--tier", "--por", "--symbolic", "--symbolic-depth",
-  "--prove", "--triage-depth", "--trace", "--max-hidden-steps", "--require-all-actions", "--require-all-fields",
-  "--max-stutters", "--cache", "--cache-dir", "-DTLA-Library=", "--auto-symmetry", "--exact-keys", "--diff-trace",
-  "--help", "-version",
+  "-recover", "-dfid", "-fp", "-fpbits", "-coverage", "-lncheck", "--tier", "--gpu", "--gpu-sim", "--dump-gpu-kernel",
+  "--por", "--symbolic", "--symbolic=ic3", "--symbolic-depth", "--export-btor2", "--ic3-solver", "--portfolio",
+  "--hunters", "--prove", "--triage-depth", "--vacuity", "--observation", "--trace", "--trace-format",
+  "--max-hidden-steps", "--require-all-actions", "--require-all-fields", "--max-stutters", "--cache", "--cache-dir",
+  "-DTLA-Library=", "--auto-symmetry", "--exact-keys", "--diff-trace", "--unicode", "--auto-cfg", "--help", "-version",
 ];
 
 describe("EXIT_CODES", () => {
-  test("is exactly the 13 codes of the usage text, ascending", () => {
-    expect(EXIT_CODES.map((entry) => entry.code)).toEqual([0, 1, 10, 11, 12, 13, 20, 21, 22, 23, 150, 151, 255]);
+  test("is exactly the 14 codes of the usage text, ascending", () => {
+    expect(EXIT_CODES.map((entry) => entry.code)).toEqual([0, 1, 10, 11, 12, 13, 20, 21, 22, 23, 24, 150, 151, 255]);
   });
 
   test("every code and its name appear in the usage text of src/main.zig", () => {
@@ -47,10 +49,10 @@ describe("EXIT_CODES", () => {
 });
 
 describe("CLI_FLAGS", () => {
-  test("covers the 44 flags of the usage text, once each", () => {
+  test("covers the 64 flags of the usage text, once each", () => {
     const flags = CLI_FLAGS.map((entry) => entry.flag);
-    expect(flags.length).toBe(44);
-    expect(new Set(flags).size).toBe(44);
+    expect(flags.length).toBe(64);
+    expect(new Set(flags).size).toBe(64);
     expect([...flags].sort()).toEqual([...EXPECTED_FLAGS].sort());
   });
 

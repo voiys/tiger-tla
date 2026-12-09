@@ -22,10 +22,10 @@ export const cliReference = defineDoc({
   slug: "cli",
   title: "CLI reference",
   description:
-    "Every tiger-tla subcommand and option, the 13 exit codes, the environment variables, and the JSON printed by -json for checks, --prove, --trace and conform.",
+    "Every tiger-tla subcommand and option, the 14 exit codes, environment variables, and the JSON printed by -json for checks, --prove, --trace and conform.",
   directAnswer:
-    `tiger-tla ${FACTS.version} has five command forms: the default check, \`pcal\`, \`conform\`, \`lsp\` and the \`java\` shim. It takes ${CLI_FLAGS.length} documented options and reports the verdict through ${EXIT_CODES.length} exit codes, where 0 is success and 12 is a violated invariant. \`-json\` replaces the text output with one JSON object.`,
-  keywords: ["cli", "flags", "options", "exit codes", "json", "subcommands", "pcal", "conform", "lsp", "usage", "environment variables"],
+    `tiger-tla ${FACTS.version} has fourteen command forms: check, \`mcp\`, \`skill\`, \`explain\`, \`fix\`, \`pcal\`, \`conform\`, \`mutate\`, \`quality\`, \`suite\`, \`typecheck\`, \`lsp\`, \`debug\` and the \`java\` shim. It takes ${CLI_FLAGS.length} documented options and reports the verdict through ${EXIT_CODES.length} exit codes, where 0 is success and 12 is a violated invariant. \`-json\` prints one JSON object.`,
+  keywords: ["cli", "flags", "options", "exit codes", "json", "subcommands", "mcp", "debug", "mutate", "typecheck", "pcal", "conform", "lsp", "usage", "environment variables"],
   order: 1,
   relatedPaths: ["/docs/reference/tla-syntax", "/docs/reference/wasm-api", "/docs/reference/lsp", "/docs/guides/migrate-from-tlc"],
   sections: [
@@ -34,9 +34,18 @@ export const cliReference = defineDoc({
       body: md`
 \`\`\`text
 ttla [options] SPEC[.tla]
+ttla mcp
+ttla skill [--json]
+ttla explain <CODE|EXIT|--list> [-json]
+ttla fix [--write] [--auto-cfg] [-json] SPEC[.tla]
 ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
 ttla conform [options] SPEC[.tla] TRACE
+ttla mutate [options] SPEC[.tla]
+ttla quality [options] SPEC[.tla]
+ttla suite [options] SUITE.(json|toml|cfg)
+ttla typecheck [-json] [-DTLA-Library=DIRS] SPEC[.tla]
 ttla lsp
+ttla debug [--stdio | --port 4712] [-config FILE] [--explore] [SPEC[.tla]]
 ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]
 \`\`\`
 
@@ -44,9 +53,18 @@ ${table(
   ["Form", "Purpose"],
   [
     ["`ttla SPEC`", "Model-check a TLA+ module against its configuration file."],
+    ["`ttla mcp`", "Run the built-in MCP server (JSON-RPC 2.0 on stdio, 7 tools + `ttla://skill`)."],
+    ["`ttla skill`", "Emit the built-in agent skill prompt in Markdown or JSON (`--json`)."],
+    ["`ttla explain CODE`", "Explain any RFC #15 error code (`E1001`–`E5005`) or exit code."],
+    ["`ttla fix SPEC`", "Preview or apply (`--write`) safe mechanical fixes and optional `--auto-cfg`."],
     ["`ttla pcal FILE`", "Translate the PlusCal algorithm in a module to TLA+."],
     ["`ttla conform SPEC TRACE`", "Decide whether a recorded execution is a behaviour of the spec."],
+    ["`ttla mutate SPEC`", "Run spec mutation testing to verify invariants catch injected faults."],
+    ["`ttla quality SPEC`", "Run combined vacuity, observation reachability and mutation quality gates."],
+    ["`ttla suite FILE`", "Execute a multi-spec verification manifest (`.json`, `.toml`, `.cfg`)."],
+    ["`ttla typecheck SPEC`", "Run the Snowcat Type System 1.2 static typechecker for `@type:` annotations."],
     ["`ttla lsp`", "Run the Language Server Protocol 3.17 server on stdio."],
+    ["`ttla debug [SPEC]`", "Start the time-travel DAP debugger (`stepBack`, conditional breakpoints, live `evaluate`)."],
     ["`ttla java ... tlc2.TLC ...`", "Accept a Java TLC command line and run it as a check."],
   ],
 )}
@@ -68,7 +86,7 @@ ${table(
   ],
 )}
 
-Built-in modules: \`Naturals\`, \`Integers\`, \`Reals\`, \`Sequences\`, \`FiniteSets\`, \`TLC\`, \`Bags\`, the CommunityModules (\`FiniteSetsExt\`, \`SequencesExt\`, \`Functions\`, \`Folds\`, \`Bitwise\` and others) and \`TLAPS\`.
+Built-in modules (52 total): \`Naturals\`, \`Integers\`, \`Reals\`, \`Sequences\`, \`FiniteSets\`, \`TLC\`, \`Bags\`, CommunityModules (\`FiniteSetsExt\`, \`SequencesExt\`, \`Functions\`, \`Folds\`, \`Bitwise\`, \`SVG\`, \`CSV\`, \`Json\` and others), Apalache modules (\`Apalache\`, \`Option\`, \`Variants\`) and \`TLAPS\`.
 `,
     },
     {

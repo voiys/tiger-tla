@@ -2,8 +2,8 @@
  * Benchmark band data. The `tiger-tla` row is read live from `/stats.json`
  * (DS §1.6, ticket review item 5); a failed fetch shows an error, never stale
  * numbers. Rival rows are the verified Suite 2 medians from
- * `bench/PROGRESSION.md` (run 15, `tlaplus/Examples`, 12 models, 8 workers,
- * same 8-vCPU AMD EPYC VM, all 12/12 exact).
+ * `bench/PROGRESSION.md` (run 16, `waves25-28`, `tlaplus/Examples`, 12 models,
+ * 8 workers, same 8-vCPU AMD EPYC VM, all 12/12 exact). CPU-only benchmark.
  *
  * Ranks are computed from the numbers, never hardcoded: a badge only says
  * "#1" when the row actually is first.
@@ -32,19 +32,19 @@ export interface BenchRow {
 export const RIVAL_ROWS: ReadonlyArray<BenchRow> = [
   {
     name: "warpspec-warm",
-    seconds: 4.1472,
-    megabytes: 349.1,
+    seconds: 4.1173,
+    megabytes: 374.1,
     warmCache: true,
-    note: "AOT-cached; 61.9 s / 1,379 MB cold",
+    note: "AOT-cached; 35.9 s (11/12) / 438 MB cold",
     isTiger: false,
   },
-  { name: "tlx-head", seconds: 7.3935, megabytes: 669.0, warmCache: false, isTiger: false },
-  { name: "tla-next", seconds: 17.3478, megabytes: 982.2, warmCache: false, isTiger: false },
-  { name: "fasttlc", seconds: 29.3476, megabytes: 1893.2, warmCache: false, isTiger: false },
+  { name: "tlx-head", seconds: 7.3635, megabytes: 670.5, warmCache: false, isTiger: false },
+  { name: "tla-next", seconds: 19.7384, megabytes: 988.1, warmCache: false, isTiger: false },
+  { name: "fasttlc", seconds: 35.3455, megabytes: 1881.4, warmCache: false, isTiger: false },
 ];
 
 export const BENCH_SOURCE =
-  "tlaplus/Examples · 12 models · 8 workers · median of 3 · 8-vCPU AMD EPYC VM · every checker 12/12 exact";
+  "CPU benchmark · tlaplus/Examples · 12 models · 8 workers · median of 3 · 8-vCPU AMD EPYC VM · every checker 12/12 exact";
 
 const SECONDS = /^([\d.,]+)\s*(ms|s)$/;
 const MEGABYTES = /^([\d.,]+)\s*(MB|GB)$/;

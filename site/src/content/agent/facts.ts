@@ -17,9 +17,18 @@ export const SITE_DESCRIPTION =
 /** `ttla --help` usage lines, verbatim. */
 export const CLI_SUBCOMMANDS: ReadonlyArray<{ readonly usage: string; readonly summary: string }> = [
   { usage: "ttla [options] SPEC[.tla]", summary: "Model-check a spec (reads SPEC.cfg unless -config is given)." },
+  { usage: "ttla mcp", summary: "MCP server (JSON-RPC 2.0 on stdio) exposing 7 tools and ttla://skill." },
+  { usage: "ttla skill [--json]", summary: "Print the built-in LLM skill document (Markdown or JSON)." },
+  { usage: "ttla explain <CODE|EXIT|--list> [-json]", summary: "Explain any RFC #15 error code or process exit code." },
+  { usage: "ttla fix [--write] [--auto-cfg] [-json] SPEC[.tla]", summary: "Apply safe mechanical fixes and optional auto-cfg." },
   { usage: "ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]", summary: "Translate a PlusCal algorithm to TLA+." },
   { usage: "ttla conform [options] SPEC[.tla] TRACE", summary: "Check a recorded trace conforms to the spec." },
+  { usage: "ttla mutate [options] SPEC[.tla]", summary: "Spec mutation testing: check whether invariants catch injected bugs." },
+  { usage: "ttla quality [options] SPEC[.tla]", summary: "Run vacuity, observation, and mutation quality gates." },
+  { usage: "ttla suite [options] SUITE.(json|toml|cfg)", summary: "Run a multi-spec verification manifest." },
+  { usage: "ttla typecheck [-json] [-DTLA-Library=DIRS] SPEC[.tla]", summary: "Snowcat TS 1.2 static typechecker for @type: annotations." },
   { usage: "ttla lsp", summary: "Language server (LSP 3.17) over stdio for .tla and .cfg." },
+  { usage: "ttla debug [--stdio | --port 4712] [-config FILE] [--explore] [SPEC[.tla]]", summary: "Time-travel DAP debugger with stepBack and live evaluate." },
   { usage: "ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]", summary: "Accepts a Java TLC command line unchanged." },
 ];
 
@@ -40,6 +49,7 @@ export const EXIT_STATUS: ReadonlyArray<{ readonly code: number; readonly status
   { code: 21, status: "-", meaning: "conform / --trace: NDJSON trace parse or input error" },
   { code: 22, status: "-", meaning: "conform: state or depth limit exceeded" },
   { code: 23, status: "-", meaning: "--trace coverage gate failed (--require-all-actions, --require-all-fields, --max-stutters)" },
+  { code: 24, status: "-", meaning: "quality, mutation, vacuity, observation, or suite gate failed" },
   { code: 75, status: "runtime_error", meaning: "Evaluation error in the spec, Init, Next, a property or constraint, or a nested expression (TLC EC 2100)" },
   { code: 76, status: "runtime_error", meaning: "Evaluation error while checking an invariant directly (TLC EC 2111)" },
   { code: 77, status: "tautology", meaning: "A temporal PROPERTY is a tautology (it can never fail)" },
@@ -76,18 +86,18 @@ export const INSTALLERS: ReadonlyArray<{ readonly label: string; readonly comman
 ];
 
 export const BENCHMARK = {
-  host: "8-vCPU AMD EPYC Linux VM, 16 GB RAM, median of 3 runs, 8 workers",
-  geomeanVsTlc: "27.3×",
-  quickSuite: "85.7 ms (16.1 MB peak RAM) for the 5-model quick suite, vs Java TLC 10,642 ms (1.16 GB)",
-  suite2: "4.49 s (227 MB peak RAM) for the 12-model tlaplus/Examples suite",
+  host: "8-vCPU AMD EPYC Linux VM, 16 GB RAM, median of 3 runs, 8 workers (CPU)",
+  geomeanVsTlc: "24.3×",
+  quickSuite: "70.3 ms (17.1 MB peak RAM) for the 5-model quick suite (#1 overall), vs Java TLC 10,206 ms (1.17 GB)",
+  suite2: "4.23 s (227 MB peak RAM) for the 12-model tlaplus/Examples suite (#1 instant-start)",
   suite2Rows: [
-    { tool: "tiger-tla v0.9.0", time: "4.49 s", ram: "227 MB" },
-    { tool: "tlx", time: "7.39 s", ram: "669 MB" },
-    { tool: "tla-next v0.5.0", time: "17.35 s", ram: "982 MB" },
-    { tool: "manyan v0.22.0", time: "24.23 s", ram: "636 MB" },
-    { tool: "everystate", time: "26.52 s", ram: "1,364 MB" },
-    { tool: "fasttlc v0.6.1", time: "29.35 s", ram: "1,893 MB" },
-    { tool: "Java TLC v1.8.0", time: "82.7 s (11/12, 1 timeout)", ram: "2.00 GB" },
+    { tool: "tiger-tla v0.10.0", time: "4.23 s", ram: "227 MB" },
+    { tool: "tlx", time: "7.36 s", ram: "671 MB" },
+    { tool: "tla-next v0.5.0", time: "19.74 s", ram: "988 MB" },
+    { tool: "manyan v0.22.0", time: "30.09 s", ram: "632 MB" },
+    { tool: "everystate", time: "30.88 s", ram: "1,350 MB" },
+    { tool: "fasttlc v0.6.1", time: "35.35 s", ram: "1,881 MB" },
+    { tool: "Java TLC v1.8.0", time: "77.8 s (11/12, 1 timeout)", ram: "1.86 GB" },
   ],
 } as const;
 

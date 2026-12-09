@@ -22,7 +22,7 @@ version: ${SITE_VERSION}
 
 # tiger-tla
 
-Single-binary TLA+ model checker. Reads the same \`.tla\` + \`.cfg\` files as Java TLC and accepts TLC's command line, with no JVM. Also ships a PlusCal translator, trace validation, symbolic k-induction and an LSP 3.17 server.
+Single-binary TLA+ model checker. Reads the same \`.tla\` + \`.cfg\` files as Java TLC and accepts TLC's command line, with no JVM. Also ships a PlusCal translator, MCP server, DAP time-travel debugger, Snowcat typechecker, mutation/vacuity checks, trace validation (NDJSON + ITF), symbolic k-induction / BTOR2 IC3 bridge, Apple Silicon Metal GPU BFS, and an LSP 3.17 server.
 
 ## 1. Install (cold start)
 
@@ -40,9 +40,17 @@ ttla -version
 
 \`\`\`text
 ttla [options] SPEC[.tla]                                  check (reads SPEC.cfg)
+ttla mcp                                                   MCP server on stdio (7 tools)
+ttla skill [--json]                                        emit built-in agent skill
+ttla explain <CODE|EXIT|--list> [-json]                    explain RFC #15 / exit code
+ttla fix [--write] [--auto-cfg] [-json] SPEC[.tla]         mechanical fixes + auto-cfg
 ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]  translate PlusCal
 ttla conform [options] SPEC[.tla] TRACE                    trace conformance
+ttla mutate|quality [options] SPEC[.tla]                   spec mutation & quality gates
+ttla suite [options] SUITE.(json|toml|cfg)                 multi-spec test manifest
+ttla typecheck [-json] SPEC[.tla]                          Snowcat TS 1.2 typechecker
 ttla lsp                                                   LSP 3.17 on stdio
+ttla debug [--stdio | --port 4712] [SPEC[.tla]]            time-travel DAP debugger
 ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]      Java TLC command line, unchanged
 \`\`\`
 
@@ -59,8 +67,11 @@ ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]      Java TLC command line
 | Interchangeable processes | \`--auto-symmetry\` |
 | State space larger than RAM | \`-store /tmp/st -fpmem 64 -checkpoint 15\`, resume with \`-recover /tmp/st\` |
 | Random walks of a huge space | \`-simulate num=1000 -depth 100\` |
-| Check a real NDJSON log | \`--trace trace.ndjson Spec.tla\` (gates: \`--require-all-actions\`, \`--require-all-fields\`, \`--max-stutters N\`) |
-| Modules in other folders | \`-DTLA-Library=dirA:dirB\` (\`;\` on Windows) |
+| Check a real NDJSON or ITF log | \`--trace trace.ndjson Spec.tla\` (\`--trace-format auto|ndjson|itf\`, \`--require-all-actions\`, \`--require-all-fields\`, \`--max-stutters N\`) |
+| Catch vacuous specs / check witnesses | \`--vacuity\`, \`--observation Op\`, or \`ttla mutate Spec.tla\` |
+| Export counterexample diagrams / traces | \`--dump-itf\`, \`--dump-mermaid\`, \`--dump-svg\`, \`-dumpTrace cbor\` |
+| Export BTOR2 / race bug-hunters / Metal GPU | \`--export-btor2\`, \`--symbolic=ic3\`, \`--portfolio\`, \`--gpu\` (Apple Silicon) |
+| Modules in other folders / Unicode TLA+ | \`-DTLA-Library=dirA:dirB\` (\`;\` on Windows), \`--unicode\`, \`--auto-cfg\` |
 
 ## 4. Output contract
 
@@ -87,6 +98,7 @@ The JSON carries no trace. To read the counterexample, re-run without \`-json\`,
 | 21 | trace file parse or input error |
 | 22 | \`conform\` state or depth limit exceeded |
 | 23 | trace coverage gate failed |
+| 24 | quality, mutation, vacuity, observation or suite gate failed |
 | 75 | \`runtime_error\` evaluating the spec or a nested expression |
 | 76 | \`runtime_error\` evaluating an invariant directly |
 | 77 | \`tautology\`: a temporal property can never fail |

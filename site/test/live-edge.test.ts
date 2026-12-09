@@ -30,8 +30,8 @@ const NOT_FOUND = [
 const NOT_FOUND_NON_HTML = ["/api/share/nonexistent1", "/og/p/nonexistent1.png"] as const;
 const BROWSER_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 const TWITTERBOT = "Twitterbot/1.0";
-const SUBCOMMANDS = ["ttla", "pcal", "conform", "lsp", "java"] as const;
-const EXIT_CODES = ["0", "1", "10", "11", "12", "13", "20", "21", "22", "23", "150", "151", "255"] as const;
+const SUBCOMMANDS = ["ttla", "mcp", "skill", "explain", "fix", "pcal", "conform", "mutate", "suite", "typecheck", "lsp", "debug", "java"] as const;
+const EXIT_CODES = ["0", "1", "10", "11", "12", "13", "20", "21", "22", "23", "24", "150", "151", "255"] as const;
 
 const url = (path: string): string => new URL(path, BASE).href;
 /** Same path on the live server, whatever origin the page printed. */
@@ -264,7 +264,7 @@ describe.skipIf(!live)("live edge (alchemy dev)", () => {
       });
     }
 
-    test("/skill.md <= 3500 tokens (3 estimators), 5 subcommands, 13 exit codes", async () => {
+    test("/skill.md <= 3500 tokens (3 estimators), all subcommands and 14 exit codes", async () => {
       const text = await (await get("/skill.md")).text();
       const byChars = Math.ceil(text.length / 4);
       const words = text.split(/\s+/).filter(Boolean).length;
