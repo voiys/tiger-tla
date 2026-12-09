@@ -1,4 +1,4 @@
-//! Standard module, CommunityModules (49 bundled), keyword, and operator catalog for LSP
+//! Standard module, CommunityModules & Apalache (52 bundled), keyword, and operator catalog for LSP
 //! hover, completion, signatureHelp, and arity diagnostics.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -192,7 +192,7 @@ pub fn find_std_op_doc(name: []const u8) ?StaticOp {
 
 pub fn module_exists(name: []const u8) bool {
     assert(name.len <= std.math.maxInt(u32));
-    assert(bundled.names.len == 49);
+    assert(bundled.names.len == 52);
     if (name.len == 0) return false;
     return stdlib.is_std_module(name) or bundled.get(name) != null;
 }
@@ -204,14 +204,14 @@ pub const ModuleCatalog = struct {
     bundled_cache: std.StringHashMapUnmanaged([]const ExportedOp) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) ModuleCatalog {
-        assert(bundled.names.len == 49);
+        assert(bundled.names.len == 52);
         assert(stdlib.std_modules.len == 10);
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     }
 
     pub fn deinit(self: *ModuleCatalog) void {
         assert(self.bundled_cache.count() <= bundled.names.len);
-        assert(bundled.names.len == 49);
+        assert(bundled.names.len == 52);
         self.arena.deinit();
         self.bundled_cache = .empty;
     }

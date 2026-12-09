@@ -775,7 +775,7 @@ fn extract_pcal_generated_names(
 
 fn check_extends_modules(a: std.mem.Allocator, out: *DocAnalysis) !void {
     assert(out.extends.items.len <= out.tokens.items.len);
-    assert(bundled.names.len == 49);
+    assert(bundled.names.len == 52);
     for (out.extends.items) |ext| {
         if (lsp_catalog.module_exists(ext.name)) continue;
         var is_sibling = false;

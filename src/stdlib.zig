@@ -13,6 +13,7 @@ const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 const community = @import("community.zig");
+const apalache_ops = @import("apalache_ops.zig");
 
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
@@ -209,6 +210,29 @@ pub const Fn = enum(u16) {
     // Combinatorics and _Possible
     choose_binom,
     possible_counts,
+    // Apalache, Variants, Option
+    apa_fold_set,
+    apa_fold_seq_left,
+    apa_mk_seq,
+    apa_set_as_fun,
+    apa_fun_as_seq,
+    apa_repeat,
+    apa_skolem,
+    apa_expand,
+    apa_const_cardinality,
+    apa_guess,
+    apa_gen,
+    variant_mk,
+    variant_tag,
+    variant_get_unsafe,
+    variant_get_or_else,
+    variant_filter,
+    option_some,
+    option_none,
+    option_is_some,
+    option_is_none,
+    option_get_or_else,
+    option_map,
 };
 
 pub const Kind = enum(u8) {
@@ -411,6 +435,29 @@ pub const table = [_]Entry{
     e("Reduce", .dyadic_reduce, 1, 0, .pure),
     e("choose", .choose_binom, 2, 0, .pure),
     e("_Counts", .possible_counts, 0, 0, .impure),
+    // Apalache, Variants, Option
+    e("ApaFoldSet", .apa_fold_set, 3, 0b001, .higher_order),
+    e("ApaFoldSeqLeft", .apa_fold_seq_left, 3, 0b001, .higher_order),
+    e("MkSeq", .apa_mk_seq, 2, 0b10, .higher_order),
+    e("SetAsFun", .apa_set_as_fun, 1, 0, .pure),
+    e("FunAsSeq", .apa_fun_as_seq, 3, 0, .pure),
+    e("Repeat", .apa_repeat, 3, 0b001, .higher_order),
+    e("Skolem", .apa_skolem, 1, 0, .pure),
+    e("Expand", .apa_expand, 1, 0, .pure),
+    e("ConstCardinality", .apa_const_cardinality, 1, 0, .pure),
+    e("Guess", .apa_guess, 1, 0, .pure),
+    e("Gen", .apa_gen, 1, 0, .pure),
+    e("Variant", .variant_mk, 2, 0, .pure),
+    e("VariantTag", .variant_tag, 1, 0, .pure),
+    e("VariantGetUnsafe", .variant_get_unsafe, 2, 0, .pure),
+    e("VariantGetOrElse", .variant_get_or_else, 3, 0, .pure),
+    e("VariantFilter", .variant_filter, 2, 0, .pure),
+    e("Some", .option_some, 1, 0, .pure),
+    e("None", .option_none, 0, 0, .pure),
+    e("IsSome", .option_is_some, 1, 0, .pure),
+    e("IsNone", .option_is_none, 1, 0, .pure),
+    e("OptionGetOrElse", .option_get_or_else, 2, 0, .pure),
+    e("OptionMap", .option_map, 2, 0b01, .higher_order),
 };
 
 comptime {
@@ -3139,6 +3186,7 @@ pub fn ho_step(ctx: *Ctx, st: *HoState, args: []const ValueId, last_v: ValueId) 
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
     const p = ctx.pool;
     assert(args.len >= 2);
+    if (apalache_ops.is_ho(st.id)) return apalache_ops.ho_step(ctx, st, args, last_v);
     if (st.phase == 0) {
         try ho_begin(p, st, args);
         st.phase = 1;

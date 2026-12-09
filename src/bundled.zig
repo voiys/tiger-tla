@@ -10,22 +10,23 @@ const assert = std.debug.assert;
 
 /// Every embedded module, by name (the file is `bundled/<name>.tla`).
 pub const names = [_][]const u8{
-    "BagsExt",                     "BagsTheorems",             "BagsTheorems_proofs",
-    "Bitwise",                     "CBOR",                     "Combinatorics",
-    "CSV",                         "DifferentialEquations",    "DyadicRationals",
-    "FiniteSetsExt",               "FiniteSetsExtTheorems",    "FiniteSetsExtTheorems_proofs",
-    "FiniteSetTheorems",           "FiniteSetTheorems_proofs", "Folds",
-    "FoldsTheorems",               "FoldsTheorems_proofs",     "Functions",
-    "FunctionTheorems",            "FunctionTheorems_proofs",  "Graphs",
-    "GraphTheorems",               "GraphTheorems_proofs",     "GraphViz",
-    "HTML",                        "IOUtils",                  "Json",
-    "NaturalsInduction",           "NaturalsInduction_proofs", "Quorum",
-    "QuorumTheorems",              "QuorumTheorems_proofs",    "RealTime",
-    "Relation",                    "SequencesExt",             "SequencesExtTheorems",
-    "SequencesExtTheorems_proofs", "SequenceTheorems",         "SequenceTheorems_proofs",
-    "ShiViz",                      "Statistics",               "SVG",
-    "TLAPS",                       "Toolbox",                  "UndirectedGraphs",
-    "VectorClocks",                "WellFoundedInduction",     "WellFoundedInduction_proofs",
+    "Apalache",                     "BagsExt",                 "BagsTheorems",
+    "BagsTheorems_proofs",          "Bitwise",                 "CBOR",
+    "Combinatorics",                "CSV",                     "DifferentialEquations",
+    "DyadicRationals",              "FiniteSetsExt",           "FiniteSetsExtTheorems",
+    "FiniteSetsExtTheorems_proofs", "FiniteSetTheorems",       "FiniteSetTheorems_proofs",
+    "Folds",                        "FoldsTheorems",           "FoldsTheorems_proofs",
+    "Functions",                    "FunctionTheorems",        "FunctionTheorems_proofs",
+    "Graphs",                       "GraphTheorems",           "GraphTheorems_proofs",
+    "GraphViz",                     "HTML",                    "IOUtils",
+    "Json",                         "NaturalsInduction",       "NaturalsInduction_proofs",
+    "Option",                       "Quorum",                  "QuorumTheorems",
+    "QuorumTheorems_proofs",        "RealTime",                "Relation",
+    "SequencesExt",                 "SequencesExtTheorems",    "SequencesExtTheorems_proofs",
+    "SequenceTheorems",             "SequenceTheorems_proofs", "ShiViz",
+    "Statistics",                   "SVG",                     "TLAPS",
+    "Toolbox",                      "UndirectedGraphs",        "Variants",
+    "VectorClocks",                 "WellFoundedInduction",    "WellFoundedInduction_proofs",
     "_Possible",
 };
 
@@ -37,7 +38,7 @@ const sources = blk: {
 
 comptime {
     @setEvalBranchQuota(names.len * names.len * 64);
-    assert(names.len == 49);
+    assert(names.len == 52);
     assert(sources.len == names.len);
     for (names, 0..) |a, i| {
         for (names[i + 1 ..]) |b| assert(!std.mem.eql(u8, a, b));

@@ -834,7 +834,7 @@ fn emit_module_completions(
     out: *std.ArrayList(u8),
 ) !void {
     assert(stdlib.std_modules.len == 10);
-    assert(bundled.names.len == 49);
+    assert(bundled.names.len == 52);
     for (stdlib.std_modules) |m| {
         try append_comp_item(gpa, m, 9, "Standard TLA+ module", "", first, out);
     }

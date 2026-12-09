@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdlib = @import("stdlib.zig");
+const apalache_ops = @import("apalache_ops.zig");
 const value = @import("value.zig");
 const cbor = @import("cbor.zig");
 const intern = @import("intern.zig");
@@ -140,6 +141,28 @@ pub const overrides = [_]Override{
     ov("CBOR", "FromCBOR", .from_cbor),
     ov("CBOR", "CBORSerialize", .cbor_serialize),
     ov("CBOR", "CBORDeserialize", .cbor_deserialize),
+    ov("Apalache", "ApaFoldSet", .apa_fold_set),
+    ov("Apalache", "ApaFoldSeqLeft", .apa_fold_seq_left),
+    ov("Apalache", "MkSeq", .apa_mk_seq),
+    ov("Apalache", "SetAsFun", .apa_set_as_fun),
+    ov("Apalache", "FunAsSeq", .apa_fun_as_seq),
+    ov("Apalache", "Repeat", .apa_repeat),
+    ov("Apalache", "Skolem", .apa_skolem),
+    ov("Apalache", "Expand", .apa_expand),
+    ov("Apalache", "ConstCardinality", .apa_const_cardinality),
+    ov("Apalache", "Guess", .apa_guess),
+    ov("Apalache", "Gen", .apa_gen),
+    ov("Variants", "Variant", .variant_mk),
+    ov("Variants", "VariantTag", .variant_tag),
+    ov("Variants", "VariantGetUnsafe", .variant_get_unsafe),
+    ov("Variants", "VariantGetOrElse", .variant_get_or_else),
+    ov("Variants", "VariantFilter", .variant_filter),
+    ov("Option", "Some", .option_some),
+    ov("Option", "None", .option_none),
+    ov("Option", "IsSome", .option_is_some),
+    ov("Option", "IsNone", .option_is_none),
+    ov("Option", "OptionGetOrElse", .option_get_or_else),
+    ov("Option", "OptionMap", .option_map),
 };
 
 comptime {
@@ -196,6 +219,7 @@ pub fn is_impure(id: Fn) bool {
 pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
     assert(args.len <= 5);
     for (args) |a| assert(a != none);
+    if (apalache_ops.is_pure(id)) return apalache_ops.call(ctx, id, args);
     const p = ctx.pool;
     return switch (id) {
         .tlc_get_or_default => tlc_get_or_default(ctx, args[0], args[1]),

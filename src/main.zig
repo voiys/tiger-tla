@@ -78,6 +78,7 @@ pub const CliOptions = struct {
     dump_trace_count: u8 = 0,
     load_trace_format: ?types.LoadTraceFormat = null,
     load_trace_path: ?[]const u8 = null,
+    dump_itf: ?[]const u8 = null,
     continue_on_error: bool = false,
     max_set_size: u64 = 0,
     apply_view: bool = false,
@@ -99,6 +100,7 @@ pub const CliOptions = struct {
     prove: bool = false,
     triage_depth: u32 = 8,
     trace_path: ?[]const u8 = null,
+    trace_format: tiger_tla.itf.TraceFormat = .auto,
     max_hidden_steps: u32 = 0,
     require_all_actions: bool = false,
     require_all_fields: bool = false,
@@ -245,6 +247,7 @@ const usage =
     \\       ttla mutate [options] SPEC[.tla]
     \\       ttla quality [options] SPEC[.tla]
     \\       ttla suite [options] SUITE.(json|toml|cfg)
+    \\       ttla typecheck [-json] [-DTLA-Library=DIRS] SPEC[.tla]
     \\       ttla lsp
     \\       ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]
     \\
@@ -258,6 +261,7 @@ const usage =
     \\  -dump [dot] FILE      write reachable state graph (TLC text or Graphviz DOT)
     \\  -dumpTrace FMT FILE   dump counterexample trace (json, tla, cbor, dot, tlcaction, tlc)
     \\  -loadTrace FMT FILE   constrain BFS to a loaded trace (json, tlc)
+    \\  --dump-itf FILE       write counterexample trace in ADR-015 ITF JSON format
     \\  -json                 print a single JSON result object instead of TLC output
     \\  -tool                 machine-readable output (TLC's -tool message framing)
     \\  -terse                quieter output
@@ -289,7 +293,8 @@ const usage =
     \\  --triage-depth N      bounded CTI reachability triage depth for --prove (default: 8)
     \\  --vacuity             detect dead Init, vacuous invariants, and dead Next actions
     \\  --observation OP      verify state predicate OP is reachable (repeatable witness check)
-    \\  --trace FILE|-        validate an NDJSON execution trace against SPEC (or stdin with -)
+    \\  --trace FILE|-        validate an execution trace (NDJSON or ITF) against SPEC
+    \\  --trace-format FMT    trace input format: auto (default), ndjson, or itf
     \\  --max-hidden-steps N  allow up to N hidden BFS steps between trace observations
     \\  --require-all-actions fail trace coverage if any spec Next disjunct is uncovered
     \\  --require-all-fields  fail trace if any observed state misses a spec variable
@@ -494,6 +499,11 @@ fn apply_ext_valued(arg: []const u8, value: []const u8, opts: *CliOptions) Parse
     } else if (std.mem.eql(u8, arg, "--trace") or std.mem.eql(u8, arg, "-trace")) {
         if (value.len == 0) return error.MissingValue;
         opts.trace_path = value;
+    } else if (std.mem.eql(u8, arg, "--trace-format") or std.mem.eql(u8, arg, "-trace-format")) {
+        opts.trace_format = try parse_trace_format(value);
+    } else if (std.mem.eql(u8, arg, "--dump-itf") or std.mem.eql(u8, arg, "-dump-itf")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.dump_itf = value;
     } else if (std.mem.eql(u8, arg, "--max-hidden-steps")) {
         const d = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
         if (d > 1024) return error.BadNumber;
@@ -599,6 +609,7 @@ fn takes_value(arg: []const u8) bool {
         "--trace",        "-trace",           "--max-hidden-steps",  "--max-stutters", "--cache-dir",
         "-cache-dir",     "--observation",    "-observation",        "-DTLA-Library",  "--export-btor2",
         "-export-btor2",  "--ic3-solver",     "-ic3-solver",         "--hunters",      "-hunters",
+        "--dump-itf",     "-dump-itf",        "--trace-format",      "-trace-format",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -1508,6 +1519,9 @@ pub fn run_cli(
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "conform")) {
         return run_conform_cli(gpa, env.io, argv[1..], w);
     }
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "typecheck")) {
+        return run_typecheck_cli(gpa, env, argv[1..], w);
+    }
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "lsp")) {
         return run_lsp_cli(gpa, env.io, argv[1..], w);
     }
@@ -2013,11 +2027,16 @@ fn run_trace_cli(
     const trace_path = opts.trace_path.?;
     assert(trace_path.len > 0);
     assert(paths.spec_path.len > 0);
-    const ndjson = read_trace_input(gpa, env.io, trace_path) catch |err| {
+    const raw_trace = read_trace_input(gpa, env.io, trace_path) catch |err| {
         try w.print("Error: cannot read trace {s}: {s}\n", .{ trace_path, @errorName(err) });
         return tiger_tla.trace.exit_parse_error;
     };
-    defer if (!env.skip_teardown) gpa.free(ndjson);
+    defer if (!env.skip_teardown) gpa.free(raw_trace);
+    const prepared = prepare_trace_input(gpa, raw_trace, opts.trace_format, .trace) catch |err| {
+        try w.print("Error: invalid ITF trace {s}: {s}\n", .{ trace_path, @errorName(err) });
+        return tiger_tla.trace.exit_parse_error;
+    };
+    defer if (!env.skip_teardown and prepared.owned) gpa.free(prepared.data);
     const t_opts = opts.trace_options();
     var res = try tiger_tla.pipeline.validate_trace_file(
         gpa,
@@ -2025,7 +2044,7 @@ fn run_trace_cli(
         paths.spec_path,
         paths.config_path,
         library_dirs,
-        ndjson,
+        prepared.data,
         t_opts,
     );
     defer if (!env.skip_teardown) res.deinit(gpa);
@@ -2262,6 +2281,170 @@ fn execute_fix(
     return 0;
 }
 
+fn parse_trace_format(raw: []const u8) ParseError!tiger_tla.itf.TraceFormat {
+    assert(raw.len < std.math.maxInt(u32));
+    if (std.mem.eql(u8, raw, "auto")) return .auto;
+    if (std.mem.eql(u8, raw, "ndjson")) return .ndjson;
+    if (std.mem.eql(u8, raw, "itf")) return .itf;
+    assert(!std.mem.eql(u8, raw, "itf"));
+    return error.BadTraceFormat;
+}
+
+const PreparedTrace = struct { data: []const u8, owned: bool };
+
+fn prepare_trace_input(
+    gpa: std.mem.Allocator,
+    raw: []const u8,
+    fmt: tiger_tla.itf.TraceFormat,
+    style: tiger_tla.itf.NdjsonStyle,
+) tiger_tla.itf.DecodeError!PreparedTrace {
+    assert(raw.len <= 1 << 28);
+    const use_itf = switch (fmt) {
+        .ndjson => false,
+        .itf => true,
+        .auto => tiger_tla.itf.is_itf_json(raw),
+    };
+    if (!use_itf) return .{ .data = raw, .owned = false };
+    const converted = try tiger_tla.itf.decode_to_ndjson(gpa, raw, style);
+    assert(converted.len <= 1 << 28);
+    return .{ .data = converted, .owned = true };
+}
+
+fn run_typecheck_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    argv: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(argv.len < std.math.maxInt(u32));
+    var json_out = false;
+    var spec_arg: ?[]const u8 = null;
+    var cli_libs: CliOptions = .{};
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "-json") or std.mem.eql(u8, arg, "--json")) {
+            json_out = true;
+        } else if (std.mem.startsWith(u8, arg, "-DTLA-Library=")) {
+            cli_libs.add_library_list(arg["-DTLA-Library=".len..]);
+        } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
+            i += 1;
+            if (i == argv.len) {
+                try w.writeAll("Error: -DTLA-Library requires a directory list.\n");
+                return exit_usage;
+            }
+            cli_libs.add_library_list(argv[i]);
+        } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
+            try w.writeAll("Usage: ttla typecheck [-json] [-DTLA-Library=DIRS] SPEC[.tla]\n");
+            return 0;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try w.print("Error: unsupported typecheck option {s}\n", .{arg});
+            return exit_usage;
+        } else if (spec_arg == null and arg.len > 0) {
+            spec_arg = arg;
+        } else {
+            try w.print("Error: unexpected argument for typecheck: {s}\n", .{arg});
+            return exit_usage;
+        }
+    }
+    const raw = spec_arg orelse {
+        try w.writeAll("Error: typecheck requires a SPEC[.tla] argument.\n");
+        return exit_usage;
+    };
+    return execute_typecheck(gpa, env, raw, cli_libs.library_dirs(), json_out, w);
+}
+
+fn execute_typecheck(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    spec_arg: []const u8,
+    cli_dirs: []const []const u8,
+    json_out: bool,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(spec_arg.len > 0);
+    assert(cli_dirs.len <= library_dirs_cap);
+    var paths = try resolve_paths(gpa, spec_arg, null);
+    defer paths.deinit(gpa);
+    const merged = try merge_library_dirs(gpa, cli_dirs, env.env_library_dirs);
+    defer gpa.free(merged);
+    var res = try tiger_tla.typecheck.check_file(gpa, env.io, paths.spec_path, merged);
+    defer res.deinit(gpa);
+    const out = if (json_out)
+        try tiger_tla.typecheck.format_json(gpa, paths.spec_path, &res)
+    else
+        try tiger_tla.typecheck.format_text(gpa, paths.spec_path, &res);
+    defer gpa.free(out);
+    try w.writeAll(out);
+    if (!res.has_errors()) return 0;
+    if (res.diagnostics.items.len > 0 and res.diagnostics.items[0].code == .parse_error) {
+        return types.CheckStatus.parse_error.exit_code();
+    }
+    return 1;
+}
+
+const ConformCliState = struct {
+    opts: tiger_tla.conform.ConformOptions = .{},
+    cfg_arg: ?[]const u8 = null,
+    trace_fmt: tiger_tla.itf.TraceFormat = .auto,
+    json_out: bool = false,
+};
+
+fn parse_conform_opt(
+    argv: []const []const u8,
+    i: *usize,
+    st: *ConformCliState,
+    w: *std.Io.Writer,
+) !?u8 {
+    assert(i.* < argv.len);
+    const arg = argv[i.*];
+    assert(arg.len > 0 and arg[0] == '-');
+    if (std.mem.eql(u8, arg, "-config")) {
+        i.* += 1;
+        if (i.* == argv.len or argv[i.*].len == 0) {
+            try w.writeAll("Error: -config requires a file argument.\n");
+            return exit_usage;
+        }
+        st.cfg_arg = argv[i.*];
+    } else if (std.mem.eql(u8, arg, "-limit")) {
+        i.* += 1;
+        const lim = if (i.* < argv.len) std.fmt.parseUnsigned(u32, argv[i.*], 10) catch 0 else 0;
+        if (lim == 0) {
+            try w.writeAll("Error: -limit requires a positive integer.\n");
+            return exit_usage;
+        }
+        st.opts.limit = lim;
+    } else if (std.mem.eql(u8, arg, "--trace-format") or std.mem.eql(u8, arg, "-trace-format")) {
+        i.* += 1;
+        if (i.* == argv.len) {
+            try w.writeAll("Error: --trace-format requires auto, ndjson, or itf.\n");
+            return exit_usage;
+        }
+        st.trace_fmt = parse_trace_format(argv[i.*]) catch {
+            try w.print("Error: unsupported --trace-format {s}\n", .{argv[i.*]});
+            return exit_usage;
+        };
+    } else if (std.mem.eql(u8, arg, "-strict")) {
+        st.opts.strict = true;
+    } else if (std.mem.eql(u8, arg, "-stutter")) {
+        st.opts.stutter = true;
+    } else if (std.mem.eql(u8, arg, "-noconstraints")) {
+        st.opts.constraints = false;
+    } else if (std.mem.eql(u8, arg, "-json")) {
+        st.json_out = true;
+    } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
+        try w.writeAll(
+            "Usage: ttla conform [-config FILE] [--trace-format FMT] " ++
+                "[-strict] [-stutter] [-json] SPEC TRACE\n",
+        );
+        return 0;
+    } else {
+        try w.print("Error: unsupported conform option {s}\n", .{arg});
+        return exit_usage;
+    }
+    return null;
+}
+
 fn run_conform_cli(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -2269,49 +2452,14 @@ fn run_conform_cli(
     w: *std.Io.Writer,
 ) !u8 {
     assert(argv.len < std.math.maxInt(u32));
-    var opts: tiger_tla.conform.ConformOptions = .{};
-    var cfg_arg: ?[]const u8 = null;
+    var st: ConformCliState = .{};
     var spec_arg: ?[]const u8 = null;
     var trace_arg: ?[]const u8 = null;
-    var json_out = false;
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
-        if (std.mem.eql(u8, arg, "-config")) {
-            i += 1;
-            if (i == argv.len or argv[i].len == 0) {
-                try w.writeAll("Error: -config requires a file argument.\n");
-                return exit_usage;
-            }
-            cfg_arg = argv[i];
-        } else if (std.mem.eql(u8, arg, "-limit")) {
-            i += 1;
-            if (i == argv.len) {
-                try w.writeAll("Error: -limit requires a positive integer.\n");
-                return exit_usage;
-            }
-            const lim = std.fmt.parseUnsigned(u32, argv[i], 10) catch 0;
-            if (lim == 0) {
-                try w.print("Error: -limit expects a positive integer, got {s}\n", .{argv[i]});
-                return exit_usage;
-            }
-            opts.limit = lim;
-        } else if (std.mem.eql(u8, arg, "-strict")) {
-            opts.strict = true;
-        } else if (std.mem.eql(u8, arg, "-stutter")) {
-            opts.stutter = true;
-        } else if (std.mem.eql(u8, arg, "-noconstraints")) {
-            opts.constraints = false;
-        } else if (std.mem.eql(u8, arg, "-json")) {
-            json_out = true;
-        } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
-            try w.writeAll(
-                "Usage: ttla conform [-config FILE] [-strict] [-stutter] [-json] SPEC TRACE\n",
-            );
-            return 0;
-        } else if (arg.len > 0 and arg[0] == '-') {
-            try w.print("Error: unsupported conform option {s}\n", .{arg});
-            return exit_usage;
+        if (arg.len > 0 and arg[0] == '-') {
+            if (try parse_conform_opt(argv, &i, &st, w)) |rc| return rc;
         } else if (arg.len == 0) {
             try w.writeAll("Error: empty path argument for conform.\n");
             return exit_usage;
@@ -2328,39 +2476,43 @@ fn run_conform_cli(
         try w.writeAll("Error: conform requires SPEC and TRACE arguments.\n");
         return exit_usage;
     }
-    return execute_conform(gpa, io, spec_arg.?, cfg_arg, trace_arg.?, opts, json_out, w);
+    assert(spec_arg != null and trace_arg != null);
+    return execute_conform(gpa, io, spec_arg.?, trace_arg.?, st, w);
 }
 
 fn execute_conform(
     gpa: std.mem.Allocator,
     io: std.Io,
     spec_arg: []const u8,
-    cfg_arg: ?[]const u8,
     trace_path: []const u8,
-    opts: tiger_tla.conform.ConformOptions,
-    json_out: bool,
+    st: ConformCliState,
     w: *std.Io.Writer,
 ) !u8 {
     assert(spec_arg.len > 0);
     assert(trace_path.len > 0);
-    var paths = try resolve_paths(gpa, spec_arg, cfg_arg);
+    var paths = try resolve_paths(gpa, spec_arg, st.cfg_arg);
     defer paths.deinit(gpa);
     const limit: std.Io.Limit = .limited(64 * 1024 * 1024);
-    const trace = std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, limit) catch |err| {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, limit) catch |err| {
         try w.print("Error: cannot read trace {s}: {s}\n", .{ trace_path, @errorName(err) });
         return tiger_tla.conform.exit_trace_error;
     };
-    defer gpa.free(trace);
+    defer gpa.free(raw);
+    const prepared = prepare_trace_input(gpa, raw, st.trace_fmt, .conform) catch |err| {
+        try w.print("Error: invalid ITF trace {s}: {s}\n", .{ trace_path, @errorName(err) });
+        return tiger_tla.conform.exit_trace_error;
+    };
+    defer if (prepared.owned) gpa.free(prepared.data);
     var res = try tiger_tla.pipeline.check_conform_file(
         gpa,
         io,
         paths.spec_path,
         paths.config_path,
-        trace,
-        opts,
+        prepared.data,
+        st.opts,
     );
     defer res.deinit(gpa);
-    try write_conform_output(w, &res, json_out);
+    try write_conform_output(w, &res, st.json_out);
     return res.exit_code();
 }
 
@@ -2420,6 +2572,9 @@ fn run_check(
     var result: types.CheckResult = .{};
     defer if (!env.skip_teardown) result.deinit(gpa);
     try execute_check_request(gpa, env, opts, &request, runner, &result);
+    if (opts.dump_itf) |itf_path| {
+        try write_dump_itf(gpa, env.io, itf_path, paths.spec_path, &result);
+    }
     if (opts.json) {
         try write_json(w, &result);
         return result.exit_code();
@@ -2543,12 +2698,37 @@ fn collect_argv(
     return .{ .prog_name = all[0], .argv = argv };
 }
 
+fn write_dump_itf(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out_path: []const u8,
+    spec_path: []const u8,
+    res: *const types.CheckResult,
+) !void {
+    assert(out_path.len > 0);
+    assert(spec_path.len > 0);
+    const trace_text = res.trace_text orelse return;
+    const loop_idx: ?u32 = if (res.loop_to) |lt|
+        (if (lt >= 0) @intCast(lt) else null)
+    else
+        null;
+    const itf_json = try tiger_tla.itf.encode_from_trace_text(gpa, trace_text, .{
+        .source = spec_path,
+        .status = res.status.label(),
+        .violated = res.violated_name,
+        .loop_to = loop_idx,
+    }, .{ .pretty = true });
+    defer gpa.free(itf_json);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = itf_json });
+}
+
 fn needs_cpu_count(argv: []const []const u8) bool {
     assert(argv.len < std.math.maxInt(u32));
     if (argv.len == 0) return false;
     assert(argv[0].len < std.math.maxInt(u32));
     return !std.mem.eql(u8, argv[0], "pcal") and
         !std.mem.eql(u8, argv[0], "conform") and
+        !std.mem.eql(u8, argv[0], "typecheck") and
         !std.mem.eql(u8, argv[0], "lsp");
 }
 
@@ -3657,4 +3837,94 @@ test "CLI GPU flags: --gpu, --gpu-sim, --dump-gpu-kernel parsing and execution" 
     );
     try testing.expectEqual(@as(u8, 0), gpu_rc);
     try testing.expect(has(aw.written(), "\"distinct\":4"));
+}
+
+test "CLI Wave 28A: typecheck, --dump-itf, --trace-format itf, and Apalache/Option specs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ApaCounter.tla",
+        .data =
+        \\---- MODULE ApaCounter ----
+        \\EXTENDS Integers, Apalache, Option
+        \\VARIABLES
+        \\  \* @type: Int;
+        \\  x,
+        \\  \* @type: Some(Int) | None(UNIT);
+        \\  opt
+        \\Init == x := 0 /\ opt := None
+        \\Next == x < 3 /\ x' := x + 1 /\ opt' := Some(x + 1)
+        \\Inv == x < 2
+        \\====
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ApaCounter.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    });
+
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_p = try std.fs.path.join(gpa, &.{ base, "ApaCounter.tla" });
+    defer gpa.free(spec_p);
+    const itf_p = try std.fs.path.join(gpa, &.{ base, "cex.itf.json" });
+    defer gpa.free(itf_p);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const env = test_env(io);
+
+    // 1. ttla typecheck -json
+    const tc_argv = &.{ "typecheck", "-json", spec_p };
+    const tc_code = try run_cli(gpa, env, tc_argv, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 0), tc_code);
+    try testing.expect(has(aw.written(), "\"ok\":true"));
+
+    // 2. ttla --dump-itf on invariant violation (with := and Option!)
+    aw.clearRetainingCapacity();
+    const ck_code = try run_cli(
+        gpa,
+        env,
+        &.{ "--dump-itf", itf_p, "-json", spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 12), ck_code);
+    const itf_data = try std.Io.Dir.cwd().readFileAlloc(io, itf_p, gpa, .limited(1 << 20));
+    defer gpa.free(itf_data);
+    try testing.expect(tiger_tla.itf.is_itf_json(itf_data));
+    try testing.expect(has(itf_data, "\"#bigint\": \"2\"") or has(itf_data, "\"#bigint\":\"2\""));
+
+    // 3. ttla --trace --trace-format itf validates dumped ITF trace (no invariant failure check)
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ApaOk.cfg",
+        .data = "INIT Init\nNEXT Next\n",
+    });
+    const ok_cfg = try std.fs.path.join(gpa, &.{ base, "ApaOk.cfg" });
+    defer gpa.free(ok_cfg);
+    aw.clearRetainingCapacity();
+    const tr_code = try run_cli(
+        gpa,
+        env,
+        &.{ "-config", ok_cfg, "--trace", itf_p, "--trace-format", "itf", "-json", spec_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), tr_code);
+    try testing.expect(has(aw.written(), "\"status\":\"ok\""));
+
+    // 4. ttla conform --trace-format itf validates the same ITF trace
+    aw.clearRetainingCapacity();
+    const cf_code = try run_cli(
+        gpa,
+        env,
+        &.{ "conform", "-config", ok_cfg, "--trace-format", "itf", "-json", spec_p, itf_p },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), cf_code);
+    try testing.expect(has(aw.written(), "\"kind\":\"ok\""));
 }
