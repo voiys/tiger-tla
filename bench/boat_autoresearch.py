@@ -14,6 +14,24 @@ Usage examples:
 
   # Regenerate bench/history.tsv and bench/PROGRESSION.md offline from bench/history.jsonl
   python3 bench/boat_autoresearch.py --rebuild-views
+
+Correctness qualification gate (all buckets):
+  * Distinct-state + verdict parity with Java TLC v1.8.0 on every model of a suite.
+  * Bug gates in examples/: `Store` (safety, rc=12), `DeadlockGate` (deadlock, rc=11) and
+    `LivenessGate` (temporal property, rc=13). A non-oracle checker that misses ANY gate is
+    moved to "Did Not Qualify" with the exact failure reason.
+  * Runs recorded before DeadlockGate/LivenessGate existed (Runs 1-16 in bench/history.jsonl)
+    carry no keys for them and are rendered under the legacy Store-only Bucket 1A gate, so
+    `--rebuild-views` never retroactively rewrites their leaderboards.
+
+Bucket 2A tiger-tla-aot hook:
+  When the built `ttla` advertises `--aot` in `--help`, the remote runner also benchmarks
+  `tiger-tla-aot`: Cold (`--aot --no-aot-cache`) and Warm (`--aot` against a fresh per-model
+  cache primed by one populate pass) on Suite 1 + bug gates and Suite 2, 8 workers. Every run
+  is a fresh process (empty visited set). It renders next to `warpspec-warm` in Bucket 2A.
+
+Buckets 4A/4B (symbolic / certified reductions) and 2B (`--cache`) live in
+bench/symbolic_bench.py and bench/SYMBOLIC_PROGRESSION.md, never in this file's tables.
 """
 
 from __future__ import annotations
@@ -75,6 +93,45 @@ IMMEDIATE_CHECKERS = {
     "tla-go",
 }
 
+# Bug gates: (model, expected exit code, expected `ttla -json` status, what it guards).
+# Java TLC v1.8.0 and ttla v0.10.0 both exit 11 on DeadlockGate (4 distinct states) and 13 on
+# LivenessGate (2 distinct states); verified live on 2026-12-09.
+BUG_GATES = (
+    ("Store", 12, "invariant", "safety invariant"),
+    ("DeadlockGate", 11, "deadlock", "deadlock (no silent `-deadlock`)"),
+    ("LivenessGate", 13, "property", "temporal PROPERTIES (no silent skip)"),
+)
+GATE_EXPECTED_RC = {name: rc for name, rc, _st, _what in BUG_GATES}
+ALL_GATE_MODELS = [name for name, _rc, _st, _what in BUG_GATES]
+LEGACY_GATE_MODELS = ["Store"]
+EXPANDED_GATE_MODELS = ("DeadlockGate", "LivenessGate")
+
+# Informational FuzzTLA differential-conformance annotations. Only verified facts go here:
+# tiger-tla from tools/fuzztla/REPORT.md (Wave 25), others from the abstract of Konnov,
+# "Who Checks the Model Checkers: Hardened Testing of TLA+ Tools", arXiv:2612.06013
+# (2026-12-03). Any checker not listed renders as "—". Never add a number you did not verify.
+FUZZTLA_PAPER = "[arXiv:2612.06013](https://arxiv.org/abs/2612.06013)"
+FUZZTLA_CONFORMANCE = {
+    "tiger-tla": (
+        "0 wrong verdicts (5 campaigns, 2,650+ specs) + 0 on 725 official conformance cases "
+        "([`tools/fuzztla/REPORT.md`](../tools/fuzztla/REPORT.md))"
+    ),
+    "java-tlc": f"FuzzTLA found 4 defects causing incorrect verdicts in TLC, Aug–Dec 2026 ({FUZZTLA_PAPER})",
+    "manyan": f"FuzzTLA found 21 issues in Manyan, 1 causing incorrect verdicts ({FUZZTLA_PAPER})",
+}
+
+PACK_INCLUDE_PATHS = [
+    "build.zig",
+    "build.zig.zon",
+    "include",
+    "src",
+    "tools",
+    "examples/fast-suite",
+    "examples/bench-gates",
+    "examples/tlaplus-examples",
+    "examples/community-modules",
+]
+
 REMOTE_RUNNER_PY = r'''#!/usr/bin/env python3
 """Remote Boat VM benchmark runner for tiger-tla + same-machine rivals."""
 import argparse
@@ -122,7 +179,12 @@ FAST_SUITE = [
     ("Philosophers", "fast-suite/Philosophers/Philosophers.tla", "fast-suite/Philosophers/Philosophers.cfg", 20, 0, 128889),
     ("Queue", "fast-suite/Queue/Queue.tla", "fast-suite/Queue/Queue.cfg", 20, 0, 44044),
     ("Store", "fast-suite/Store/Store.tla", "fast-suite/Store/Store.cfg", 20, 12, None),
+    # Expanded bug gates: a checker that silently disables deadlock checking or skips
+    # temporal PROPERTIES reports rc=0 here and is disqualified.
+    ("DeadlockGate", "bench-gates/DeadlockGate.tla", "bench-gates/DeadlockGate.cfg", 20, 11, None),
+    ("LivenessGate", "bench-gates/LivenessGate.tla", "bench-gates/LivenessGate.cfg", 20, 13, None),
 ]
+GATE_STATUS = {"Store": "invariant", "DeadlockGate": "deadlock", "LivenessGate": "property"}
 
 EXAMPLES_SUITE = [
     ("MCLamportMutex", "tlaplus-examples/lamport_mutex/MCLamportMutex.tla", "tlaplus-examples/lamport_mutex/MCLamportMutex.cfg", 30, 0, 724274),
@@ -229,7 +291,35 @@ def hw_metadata() -> dict:
     return {"uname": uname, "cpu_model": cpu_model, "vcpus": int(nproc), "ram_mb": ram_mb}
 
 
+_TIGER_HELP: str | None = None
+
+
+def tiger_help() -> str:
+    global _TIGER_HELP
+    if _TIGER_HELP is None:
+        exe = B / "tiger-tla"
+        if not exe.exists():
+            _TIGER_HELP = ""
+        else:
+            p = subprocess.run([str(exe), "--help"], capture_output=True, text=True, timeout=30)
+            _TIGER_HELP = (p.stdout or "") + "\n" + (p.stderr or "")
+    return _TIGER_HELP
+
+
+def aot_supported() -> bool:
+    return re.search(r"(^|\s)--aot(\s|$|=|,)", tiger_help(), re.M) is not None
+
+
+def aot_cache_flag():
+    for flag in ("--aot-cache-dir", "--aot-cache"):
+        if re.search(rf"(^|\s){re.escape(flag)}(\s|=)", tiger_help(), re.M):
+            return flag
+    return None
+
+
 def checker_available(checker: str) -> bool:
+    if checker == "tiger-tla-aot":
+        return (B / "tiger-tla").exists() and aot_supported()
     if checker == "java-tlc":
         return (B / "tla2tools.jar").exists() and shutil.which("java") is not None
     if checker in ("warpspec-cpu", "warpspec-cold", "warpspec-warm"):
@@ -244,6 +334,18 @@ def build_cmd(checker: str, tla: Path, cfg: Path, workers: int, workdir: Path, c
     tla_s, cfg_s = str(tla), str(cfg)
     if checker == "tiger-tla":
         return [str(B / "tiger-tla"), "-workers", str(workers), f"-DTLA-Library={cm}", "-config", cfg_s, tla_s], env
+    if checker in ("tiger-tla-aot", "tiger-tla-aot-cold"):
+        cmd = [str(B / "tiger-tla"), "--aot"]
+        if checker == "tiger-tla-aot-cold":
+            cmd.append("--no-aot-cache")
+        if cache_dir is not None:
+            flag = aot_cache_flag()
+            if flag:
+                cmd += [flag, str(cache_dir)]
+            # Keep any default (XDG / cwd-relative) AOT cache inside the fresh per-model dir.
+            env["XDG_CACHE_HOME"] = str(cache_dir)
+        cmd += ["-workers", str(workers), f"-DTLA-Library={cm}", "-config", cfg_s, tla_s]
+        return cmd, env
     if checker == "fasttlc":
         return [str(B / "fasttlc"), "-workers", str(workers), f"-DTLA-Library={cm}", "-config", cfg_s, tla_s], env
     if checker == "everystate":
@@ -323,6 +425,10 @@ def run_once(cmd: list[str], env: dict, cwd: Path, timeout_s: int, measure_rss: 
                 "rss_mb": rss_mb,
                 "distinct": distinct,
                 "generated": generated,
+                "aot_declined": any(
+                    "ttla --aot:" in ln and "using the default engine" in ln
+                    for ln in (p.stderr or "").splitlines()
+                ),
                 "tail": "\n".join([ln.strip() for ln in out.splitlines() if ln.strip()][-3:])[:220],
             }
         except subprocess.TimeoutExpired:
@@ -341,14 +447,101 @@ def run_once(cmd: list[str], env: dict, cwd: Path, timeout_s: int, measure_rss: 
 
 
 def run_checker_once(checker: str, tla: Path, cfg: Path, workers: int, timeout_s: int,
-                     cache_dir: Path | None = None, measure_rss: bool = False) -> dict:
+                     cache_dir: Path | None = None, measure_rss: bool = False,
+                     cwd: Path | None = None) -> dict:
     with tempfile.TemporaryDirectory(prefix="bench_wd_") as wd:
         cmd, env = build_cmd(checker, tla, cfg, workers, Path(wd), cache_dir=cache_dir)
-        return run_once(cmd, env, tla.parent, timeout_s, measure_rss=measure_rss)
+        return run_once(cmd, env, cwd or tla.parent, timeout_s, measure_rss=measure_rss)
+
+
+def judge(r: dict, exp_rc, exp_distinct):
+    if not r["ok"]:
+        return ("timeout" if r["timed_out"] else ("panic" if r["panicked"] else "error")), r["tail"]
+    if r["rc"] != exp_rc:
+        return "verdict_mismatch", f"rc={r['rc']} != expected {exp_rc}"
+    if exp_distinct is not None and r["distinct"] != exp_distinct:
+        return "count_mismatch", f"distinct={r['distinct']} != expected {exp_distinct}"
+    return "pass", ""
+
+
+def run_aot_suite(models, workers: int, rounds: int, cache_root: Path, tag: str) -> dict:
+    """Bucket 2A tiger-tla-aot: Cold (--aot --no-aot-cache) vs Warm (--aot, primed cache).
+
+    Per model: a fresh cache dir, one populate pass (`prime_ms`), then `rounds` interleaved
+    cold/warm runs. Every run is a new process, so the visited set always starts empty; only
+    the compiled-spec cache survives between warm runs. A model passes only if BOTH the cold
+    and the warm run match the oracle verdict and distinct-state count.
+    """
+    out = {}
+    if not checker_available("tiger-tla-aot"):
+        return out
+    for name, tla_rel, cfg_rel, to, exp_rc, exp_distinct in models:
+        tla, cfg = EX / tla_rel, EX / cfg_rel
+        cdir = cache_root / "tiger-tla-aot" / f"{tag}-{workers}w" / name
+        cold_dir = cache_root / "tiger-tla-aot" / f"{tag}-{workers}w" / f"{name}-cold"
+        for d in (cdir, cold_dir):
+            if d.exists():
+                shutil.rmtree(d)
+            d.mkdir(parents=True)
+        prime = run_checker_once("tiger-tla-aot", tla, cfg, workers, max(to, 90), cache_dir=cdir, cwd=cdir)
+        st, note = judge(prime, exp_rc, exp_distinct)
+        if st != "pass":
+            out[name] = {"status": st, "ms": None, "cold_ms": None, "prime_ms": prime["ms"], "rss_mb": None,
+                         "distinct": prime["distinct"], "generated": prime["generated"], "rc": prime["rc"],
+                         "aot_declined": bool(prime.get("aot_declined")),
+                         "note": f"populate: {note}"}
+            print(f"  AOT  {name:18} populate {st}", flush=True)
+            continue
+        warm_ms, cold_ms, last_warm, failure = [], [], prime, None
+        declined = bool(prime.get("aot_declined"))
+        for rnd in range(rounds):
+            cold = run_checker_once(
+                "tiger-tla-aot-cold", tla, cfg, workers, max(to, 90), cache_dir=cold_dir, cwd=cold_dir
+            )
+            declined = declined or bool(cold.get("aot_declined"))
+            c_st, c_note = judge(cold, exp_rc, exp_distinct)
+            if c_st != "pass":
+                failure = (c_st, f"cold: {c_note}", cold)
+                break
+            cold_ms.append(cold["ms"])
+            warm = run_checker_once("tiger-tla-aot", tla, cfg, workers, to, cache_dir=cdir, cwd=cdir)
+            declined = declined or bool(warm.get("aot_declined"))
+            w_st, w_note = judge(warm, exp_rc, exp_distinct)
+            if w_st != "pass":
+                failure = (w_st, f"warm: {w_note}", warm)
+                break
+            warm_ms.append(warm["ms"])
+            last_warm = warm
+        if failure is not None:
+            st, note, r = failure
+            out[name] = {"status": st, "ms": None, "cold_ms": None, "prime_ms": prime["ms"], "rss_mb": None,
+                         "distinct": r["distinct"], "generated": r["generated"], "rc": r["rc"],
+                         "aot_declined": declined, "note": note}
+            print(f"  AOT  {name:18} {st} {note[:70]}", flush=True)
+            continue
+        rss = run_checker_once("tiger-tla-aot", tla, cfg, workers, to, cache_dir=cdir, measure_rss=True, cwd=cdir)
+        out[name] = {
+            "status": "pass",
+            "ms": round(statistics.median(warm_ms), 2),
+            "runs_ms": warm_ms,
+            "cold_ms": round(statistics.median(cold_ms), 2),
+            "cold_runs_ms": cold_ms,
+            "prime_ms": prime["ms"],
+            "rss_mb": rss["rss_mb"],
+            "distinct": last_warm["distinct"],
+            "generated": last_warm["generated"],
+            "rc": last_warm["rc"],
+            "aot_declined": declined,
+            "note": "declined->default" if declined else "",
+        }
+        tag_dec = " (declined->default)" if declined else ""
+        print(f"  AOT  {name:18} pass warm={out[name]['ms']}ms cold={out[name]['cold_ms']}ms{tag_dec}", flush=True)
+    return out
 
 
 def run_suite(checkers: list[str], models, workers: int, rounds: int, cache_root: Path, tag: str) -> dict:
-    active = [c for c in checkers if checker_available(c)]
+    # tiger-tla-aot has its own cold/warm protocol (run_aot_suite).
+    active = [c for c in checkers if c != "tiger-tla-aot" and checker_available(c)]
     res = {chk: {} for chk in active}
     cold_map: dict[tuple[str, str], float | None] = {}
     failed_early: dict[tuple[str, str], dict] = {}
@@ -506,6 +699,19 @@ def main():
     suite1_8w = run_suite(prof["suite1_8w"], FAST_SUITE, 8, args.rounds, cache_root, "suite1")
     suite1_1w = run_suite(prof["suite1_1w"], FAST_SUITE, 1, args.rounds, cache_root, "suite1")
     suite2_8w = run_suite(prof["suite2_8w"], EXAMPLES_SUITE, 8, args.rounds, cache_root, "suite2")
+
+    # Bucket 2A hook: only when the built ttla advertises --aot.
+    if aot_supported():
+        print("\n=== tiger-tla-aot (Bucket 2A: cold --aot --no-aot-cache vs warm --aot) ===", flush=True)
+        vers["tiger-tla-aot"] = {
+            "version": "working-tree", "lang": "Zig (AOT)", "mode": "aot_cached", "zig": zig_ver,
+            "cold": "--aot --no-aot-cache", "warm": "--aot (fresh per-model cache, primed once)",
+            "aot_cache_flag": aot_cache_flag(),
+        }
+        suite1_8w["tiger-tla-aot"] = run_aot_suite(FAST_SUITE, 8, args.rounds, cache_root, "suite1")
+        suite2_8w["tiger-tla-aot"] = run_aot_suite(EXAMPLES_SUITE, 8, args.rounds, cache_root, "suite2")
+    else:
+        print("\nNote: ttla --help does not advertise --aot; skipping tiger-tla-aot (Bucket 2A).", flush=True)
     suite2_1w_focus = (
         run_suite(["tiger-tla"], FOCUS_1W_MODELS, 1, 2, cache_root, "suite2-focus")
         if args.focus_1w
@@ -516,6 +722,7 @@ def main():
     oracles = {
         "fast": {m[0]: {"rc": m[4], "distinct": m[5]} for m in FAST_SUITE},
         "examples": {m[0]: {"rc": m[4], "distinct": m[5]} for m in EXAMPLES_SUITE},
+        "gates": {m[0]: {"rc": m[4], "status": GATE_STATUS[m[0]]} for m in FAST_SUITE if m[0] in GATE_STATUS},
     }
     data = {
         "profile": args.profile,
@@ -576,6 +783,7 @@ def summarize_raw(raw: dict, tlc_fallback: dict | None = None) -> dict:
     store_cell = t1_8.get("Store", {})
     store_rc = store_cell.get("rc")
     store_ms = store_cell.get("ms")
+    gates_enforced, gates_strict = run_gate_models(raw)
 
     tlc_cells = s2_8.get("java-tlc") or (tlc_fallback or {})
     ratios = []
@@ -602,7 +810,7 @@ def summarize_raw(raw: dict, tlc_fallback: dict | None = None) -> dict:
     focus_raw = raw.get("suite2_1w_focus", {}).get("tiger-tla", {})
     focus_ms = {m: cell.get("ms") for m, cell in focus_raw.items() if cell.get("status") == "pass"}
 
-    return {
+    summary = {
         "suite1_8w_pass": s1_8_pass,
         "suite1_8w_total_ms": s1_8_ms,
         "suite1_8w_peak_rss_mb": s1_8_rss,
@@ -621,6 +829,159 @@ def summarize_raw(raw: dict, tlc_fallback: dict | None = None) -> dict:
         "tiger_suite2_models_ms": tiger_models,
         "tiger_suite2_1w_focus_ms": focus_ms,
     }
+    if gates_strict:
+        # Only runs that actually recorded the expanded gates get these keys (Runs 1-16 don't).
+        summary["gates_enforced"] = gates_enforced
+        summary["deadlock_gate_rc"] = t1_8.get("DeadlockGate", {}).get("rc")
+        summary["deadlock_gate_ms"] = t1_8.get("DeadlockGate", {}).get("ms")
+        summary["liveness_gate_rc"] = t1_8.get("LivenessGate", {}).get("rc")
+        summary["liveness_gate_ms"] = t1_8.get("LivenessGate", {}).get("ms")
+        summary["tiger_gates_ok"] = gates_for(t1_8, gates_enforced, True)[0]
+    aot = s2_8.get("tiger-tla-aot")
+    if aot:
+        aot_pass, aot_ms, _ = suite_stats(aot, SUITE2_MODELS)
+        cold = [aot[m].get("cold_ms") for m in SUITE2_MODELS if aot.get(m, {}).get("status") == "pass"]
+        summary["aot_suite2_8w_pass"] = aot_pass
+        summary["aot_suite2_8w_warm_ms"] = aot_ms
+        summary["aot_suite2_8w_cold_ms"] = (
+            round(sum(cold), 2) if cold and all(c is not None for c in cold) else None
+        )
+    return summary
+
+
+def run_gate_models(raw: dict) -> tuple[list[str], bool]:
+    """Return (bug gates enforced for this run, strict?).
+
+    A run is *strict* iff it recorded DeadlockGate/LivenessGate (in the oracle table or in any
+    Suite 1 cell). Strict runs enforce Store + DeadlockGate + LivenessGate in every bucket.
+    Legacy runs (Runs 1-16) only ever had Store, enforced in Bucket 1A alone, and keep
+    rendering exactly as they did when they were recorded.
+    """
+    oracles = raw.get("oracles", {})
+    recorded = any(g in oracles.get("gates", {}) or g in oracles.get("fast", {}) for g in EXPANDED_GATE_MODELS)
+    if not recorded:
+        for suite in ("suite1_8w", "suite1_1w"):
+            for cells in raw.get(suite, {}).values():
+                if any(g in cells for g in EXPANDED_GATE_MODELS):
+                    recorded = True
+    if recorded:
+        return list(ALL_GATE_MODELS), True
+    return list(LEGACY_GATE_MODELS), False
+
+
+def gate_cell_result(cells: dict, gate: str, strict: bool) -> tuple[bool, str, str | None]:
+    """Return (ok, table text, failure reason or None) for one checker on one bug gate."""
+    exp = GATE_EXPECTED_RC[gate]
+    cell = cells.get(gate)
+    if not strict:
+        # Legacy (pre-expansion) formatting, byte-identical to Runs 1-16 output.
+        sc = cell or {}
+        if sc.get("rc") == exp:
+            return True, f"rc={sc.get('rc')} ({sc.get('ms')} ms)", None
+        return False, f"FAIL({sc.get('status')})", f"{gate}:{sc.get('status', 'fail')}"
+    if cell is None:
+        return False, "not run", f"{gate}:not run (expected rc={exp})"
+    if cell.get("rc") == exp and cell.get("status") in (None, "pass"):
+        return True, f"rc={cell.get('rc')} ({cell.get('ms')} ms)", None
+    status = cell.get("status") or "fail"
+    return False, f"FAIL({status}, rc={cell.get('rc')})", f"{gate}:{status} (rc={cell.get('rc')}, expected {exp})"
+
+
+def gates_for(cells: dict, gates: list[str], strict: bool) -> tuple[bool, dict, list[str]]:
+    texts, fails = {}, []
+    for g in gates:
+        ok, text, reason = gate_cell_result(cells, g, strict)
+        texts[g] = text
+        if not ok:
+            fails.append(reason)
+    return not fails, texts, fails
+
+
+def checker_mode(chk: str, vers: dict) -> str:
+    return vers.get(chk, {}).get("mode", "immediate" if chk in IMMEDIATE_CHECKERS else "other")
+
+
+def is_oracle(chk: str, mode: str) -> bool:
+    return chk == "java-tlc" or mode == "oracle"
+
+
+def is_warm(chk: str, mode: str) -> bool:
+    return mode in ("jit_cached", "aot_cached") or chk.endswith("-warm") or chk == "tiger-tla-aot"
+
+
+def classify_suite1(s1_8: dict, vers: dict, gates: list[str], strict: bool) -> dict:
+    """Bucket 1A classification: ranked / warm (2A) / did-not-qualify / pinned oracle."""
+    out = {"qual": [], "warm": [], "disq": [], "oracle": None}
+    for chk, cells in s1_8.items():
+        passed = [m for m in EXHAUSTIVE_FAST_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
+        tot = sum(cells[m]["ms"] for m in passed) if passed else None
+        rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
+        fails = [f"{m}:{cells[m]['status']}" for m in EXHAUSTIVE_FAST_MODELS if cells.get(m, {}).get("status") != "pass"]
+        gates_ok, gate_texts, gate_fails = gates_for(cells, gates, strict)
+        fails.extend(gate_fails)
+        mode = checker_mode(chk, vers)
+        cold = [cells[m].get("cold_ms") for m in passed]
+        rec = {
+            "cnt": len(passed), "tot": tot if tot is not None else float("inf"), "chk": chk, "mode": mode,
+            "rss": rss, "gates_ok": gates_ok, "gate_texts": gate_texts, "fails": fails,
+            "store_s": gate_texts.get("Store", "—"),
+            "cold_sum": round(sum(cold), 2) if cold and all(c is not None for c in cold) else None,
+        }
+        if is_oracle(chk, mode):
+            out["oracle"] = rec
+        elif is_warm(chk, mode):
+            out["warm"].append(rec)
+        elif len(passed) == len(EXHAUSTIVE_FAST_MODELS) and gates_ok:
+            out["qual"].append(rec)
+        else:
+            out["disq"].append(rec)
+    out["qual"].sort(key=lambda r: r["tot"])
+    out["warm"].sort(key=lambda r: (-r["cnt"], r["tot"]))
+    out["disq"].sort(key=lambda r: (-r["cnt"], r["tot"]))
+    return out
+
+
+def classify_suite2(s2: dict, s1_8: dict, vers: dict, tlc_cells: dict, gates: list[str], strict: bool) -> dict:
+    """Bucket 1B classification. Strict runs also require every bug gate (from Suite 1 cells)."""
+    out = {"qual": [], "warm": [], "disq": [], "oracle": None}
+    for chk, cells in s2.items():
+        passed = [m for m in SUITE2_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
+        tot = sum(cells[m]["ms"] for m in passed) if passed else None
+        ratios = [
+            tlc_cells[m]["ms"] / cells[m]["ms"]
+            for m in passed
+            if tlc_cells.get(m, {}).get("status") == "pass" and tlc_cells[m].get("ms") and cells[m]["ms"] > 0
+        ]
+        gm = geomean(ratios)
+        rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
+        fails = [f"{m}:{cells[m]['status']}" for m in SUITE2_MODELS if cells.get(m, {}).get("status") != "pass"]
+        gates_ok, gate_texts, gate_fails = True, {}, []
+        if strict:
+            gates_ok, gate_texts, gate_fails = gates_for(s1_8.get(chk, {}), gates, True)
+            fails.extend(gate_fails)
+        mode = checker_mode(chk, vers)
+        cold = [cells[m].get("cold_ms") for m in passed]
+        rec = {
+            "cnt": len(passed), "tot": tot or float("inf"), "chk": chk, "mode": mode, "gm": gm, "rss": rss,
+            "gates_ok": gates_ok, "gate_texts": gate_texts, "fails": fails,
+            "cold_sum": round(sum(cold), 2) if cold and all(c is not None for c in cold) else None,
+        }
+        if is_oracle(chk, mode):
+            out["oracle"] = rec
+        elif is_warm(chk, mode):
+            out["warm"].append(rec)
+        elif len(passed) == len(SUITE2_MODELS) and gates_ok:
+            out["qual"].append(rec)
+        else:
+            out["disq"].append(rec)
+    out["qual"].sort(key=lambda r: r["tot"])
+    out["warm"].sort(key=lambda r: (-r["cnt"], r["tot"]))
+    out["disq"].sort(key=lambda r: (-r["cnt"], r["tot"]))
+    return out
+
+
+def fuzztla_annotation(chk: str) -> str:
+    return FUZZTLA_CONFORMANCE.get(chk, "—")
 
 
 def load_history() -> list[dict]:
@@ -732,6 +1093,7 @@ def write_progression_md(entries: list[dict]) -> None:
         "- Every entry records median-of-3 interleaved wall-clock timings and peak RSS (`/usr/bin/time -f %M`).",
         "- **Buckets are strictly separated:** Immediate CPU (Bucket 1A/1B), Warm / AOT-Compiled CPU (Bucket 2A), GPU (Bucket 3, separate log), Symbolic/Reductions (Bucket 4), and Non-TLA+ Frontends (Bucket 5).",
         "- **Qualification Gate:** Non-oracle checkers must achieve 100% distinct-state/verdict parity with `Java TLC v1.8.0` on every model in the suite (and pass the `Store` bug gate in Bucket 1A) to enter the ranked leaderboard. Checkers that fail any model or bug gate are excluded from rankings and denoted in the **Did Not Qualify** table. `Java TLC v1.8.0` is pinned separately as the **Reference Oracle**.",
+        "- **Expanded Bug Gates (all buckets):** runs that record them also require `DeadlockGate` (`rc=11`, catches a silent `-deadlock` default) and `LivenessGate` (`rc=13`, catches silently skipped `PROPERTIES`) alongside `Store` (`rc=12`), in Buckets 1A, 1B and 2A. Runs 1–16 predate these gates and keep their original Store-only Bucket 1A gate.",
         "",
         "## Progression History (Bucket 1: Immediate CPU)",
         "",
@@ -787,58 +1149,36 @@ def write_progression_md(entries: list[dict]) -> None:
         ])
 
         vers = raw.get("versions", {})
-        s2_imm_qual = []
-        s2_warm_rows = []
-        s2_disq = []
-        s2_oracle = None
-        for chk, cells in s2.items():
-            passed = [m for m in SUITE2_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
-            tot = sum(cells[m]["ms"] for m in passed) if passed else None
-            ratios = [
-                tlc_cells[m]["ms"] / cells[m]["ms"]
-                for m in passed
-                if tlc_cells.get(m, {}).get("status") == "pass" and tlc_cells[m].get("ms") and cells[m]["ms"] > 0
-            ]
-            gm = geomean(ratios)
-            rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
-            fails = [f"{m}:{cells[m]['status']}" for m in SUITE2_MODELS if cells.get(m, {}).get("status") != "pass"]
-            mode = vers.get(chk, {}).get("mode", "immediate" if chk in IMMEDIATE_CHECKERS else "other")
-            rec = (len(passed), tot or float("inf"), chk, mode, gm, rss, fails)
-            if chk == "java-tlc" or mode == "oracle":
-                s2_oracle = rec
-            elif mode == "jit_cached" or chk.endswith("-warm"):
-                s2_warm_rows.append(rec)
-            elif len(passed) == len(SUITE2_MODELS):
-                s2_imm_qual.append(rec)
-            else:
-                s2_disq.append(rec)
-
-        s2_imm_qual.sort(key=lambda x: x[1])
-        s2_warm_rows.sort(key=lambda x: (-x[0], x[1]))
-        s2_disq.sort(key=lambda x: (-x[0], x[1]))
+        gates, strict = run_gate_models(raw)
+        c2 = classify_suite2(s2, s1_8, vers, tlc_cells, gates, strict)
+        c1 = classify_suite1(s1_8, vers, gates, strict)
+        gate_hdr = " | ".join(f"`{g}`" for g in gates)
+        gate_sep = "|".join("---" for _ in gates)
 
         lines.extend([
             "",
             "### Bucket 1B · Immediate CPU — Real-World Throughput (`tlaplus/Examples`, 12 Models, 8 Workers)",
             "",
-            "Cold-start, zero-cache runs on unmodified `.tla` + `.cfg`. Only checkers passing **12/12** exact Java TLC parity are ranked.",
+            "Cold-start, zero-cache runs on unmodified `.tla` + `.cfg`. Only checkers passing **12/12** exact Java TLC parity are ranked."
+            + (f" This run also enforces all {len(gates)} bug gates ({', '.join(f'`{g}`' for g in gates)}, from Bucket 1A)." if strict else ""),
             "",
             "| Rank | Checker | Passed | Total (ms) | Geomean vs TLC | Peak RAM (MB) | Notes |",
             "|---:|---|---:|---:|---:|---:|---|",
         ])
-        for rank_i, (cnt, tot, chk, _mode, gm, rss, _fails) in enumerate(s2_imm_qual, 1):
-            gm_s = f"{gm:.2f}×" if gm else "—"
-            rss_s = f"{rss:.1f}" if rss is not None else "—"
-            bold = "**" if chk == "tiger-tla" else ""
-            lines.append(f"| {rank_i} | {bold}`{chk}`{bold} | {cnt}/12 | {bold}{tot:.1f}{bold} | {gm_s} | {rss_s} | all exact |")
-        if s2_oracle is not None:
-            cnt, tot, chk, _mode, gm, rss, fails = s2_oracle
-            tot_s = f"{tot:.1f}" if cnt == 12 else f"{tot:.1f}*"
-            rss_s = f"{rss:.1f}" if rss is not None else "—"
-            note_s = "reference oracle" if not fails else "reference oracle (" + ", ".join(fails[:3]) + ")"
-            lines.append(f"| oracle | `{chk}` | {cnt}/12 | {tot_s} | 1.00× | {rss_s} | {note_s} |")
+        exact_note = f"all exact + {len(gates)}/{len(gates)} bug gates" if strict else "all exact"
+        for rank_i, r in enumerate(c2["qual"], 1):
+            gm_s = f"{r['gm']:.2f}×" if r["gm"] else "—"
+            rss_s = f"{r['rss']:.1f}" if r["rss"] is not None else "—"
+            bold = "**" if r["chk"] == "tiger-tla" else ""
+            lines.append(f"| {rank_i} | {bold}`{r['chk']}`{bold} | {r['cnt']}/12 | {bold}{r['tot']:.1f}{bold} | {gm_s} | {rss_s} | {exact_note} |")
+        if c2["oracle"] is not None:
+            r = c2["oracle"]
+            tot_s = f"{r['tot']:.1f}" if r["cnt"] == 12 else f"{r['tot']:.1f}*"
+            rss_s = f"{r['rss']:.1f}" if r["rss"] is not None else "—"
+            note_s = "reference oracle" if not r["fails"] else "reference oracle (" + ", ".join(r["fails"][:3]) + ")"
+            lines.append(f"| oracle | `{r['chk']}` | {r['cnt']}/12 | {tot_s} | 1.00× | {rss_s} | {note_s} |")
 
-        if s2_disq:
+        if c2["disq"]:
             lines.extend([
                 "",
                 "**Did Not Qualify — Bucket 1B (Failed Correctness / Completeness Gate):**",
@@ -846,94 +1186,122 @@ def write_progression_md(entries: list[dict]) -> None:
                 "| Checker | Passed | Failure Reason |",
                 "|---|---:|---|",
             ])
-            for cnt, _tot, chk, _mode, _gm, _rss, fails in s2_disq:
-                reason = ", ".join(fails[:4]) + (f" (+{len(fails)-4} more)" if len(fails) > 4 else "")
-                lines.append(f"| `{chk}` | {cnt}/12 | {reason} |")
+            for r in c2["disq"]:
+                fails = r["fails"]
+                if strict:
+                    reason = ", ".join(fails)
+                else:
+                    reason = ", ".join(fails[:4]) + (f" (+{len(fails)-4} more)" if len(fails) > 4 else "")
+                lines.append(f"| `{r['chk']}` | {r['cnt']}/12 | {reason} |")
 
-        lines.extend([
-            "",
-            "### Bucket 1A · Immediate CPU — Quick / Startup (5 Models + `Store` Bug Gate, 8 Workers)",
-            "",
-            "Cold-start latency on small exhaustive specs. Must pass **5/5** exact parity **and** catch the `Store` safety bug (`rc=12`) to qualify.",
-            "",
-            "| Rank | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |",
-            "|---:|---|---:|---:|---:|---|",
-        ])
-        s1_imm_qual = []
-        s1_warm_rows = []
-        s1_disq = []
-        s1_oracle = None
-        for chk, cells in s1_8.items():
-            passed = [m for m in EXHAUSTIVE_FAST_MODELS if cells.get(m, {}).get("status") == "pass" and cells[m].get("ms") is not None]
-            tot = sum(cells[m]["ms"] for m in passed) if passed else None
-            rss = max((cells[m]["rss_mb"] for m in passed if cells[m].get("rss_mb") is not None), default=None)
-            sc = cells.get("Store", {})
-            store_ok = sc.get("rc") == 12
-            store_s = f"rc={sc.get('rc')} ({sc.get('ms')} ms)" if store_ok else f"FAIL({sc.get('status')})"
-            fails = [f"{m}:{cells[m]['status']}" for m in EXHAUSTIVE_FAST_MODELS if cells.get(m, {}).get("status") != "pass"]
-            if not store_ok:
-                fails.append(f"Store:{sc.get('status', 'fail')}")
-            mode = vers.get(chk, {}).get("mode", "immediate" if chk in IMMEDIATE_CHECKERS else "other")
-            rec = (len(passed), tot if tot is not None else float("inf"), chk, mode, rss, store_s, store_ok, fails)
-            if chk == "java-tlc" or mode == "oracle":
-                s1_oracle = rec
-            elif mode == "jit_cached" or chk.endswith("-warm"):
-                s1_warm_rows.append(rec)
-            elif len(passed) == len(EXHAUSTIVE_FAST_MODELS) and store_ok:
-                s1_imm_qual.append(rec)
-            else:
-                s1_disq.append(rec)
-
-        s1_imm_qual.sort(key=lambda x: x[1])
-        s1_disq.sort(key=lambda x: (-x[0], x[1]))
-        for rank_i, (cnt, tot, chk, _mode, rss, store_s, _ok, _fails) in enumerate(s1_imm_qual, 1):
-            rss_s = f"{rss:.1f}" if rss is not None else "—"
-            bold = "**" if chk == "tiger-tla" else ""
-            lines.append(f"| {rank_i} | {bold}`{chk}`{bold} | {cnt}/5 | {bold}{tot:.1f}{bold} | {rss_s} | {store_s} |")
-        if s1_oracle is not None:
-            cnt, tot, chk, _mode, rss, store_s, _ok, _fails = s1_oracle
-            rss_s = f"{rss:.1f}" if rss is not None else "—"
-            lines.append(f"| oracle | `{chk}` | {cnt}/5 | {tot:.1f} | {rss_s} | {store_s} |")
-
-        if s1_disq:
+        if strict:
             lines.extend([
                 "",
-                "**Did Not Qualify — Bucket 1A (Failed Correctness / Bug Gate):**",
+                f"### Bucket 1A · Immediate CPU — Quick / Startup (5 Models + {len(gates)} Bug Gates, 8 Workers)",
                 "",
-                "| Checker | Passed | `Store` Bug Gate | Failure Reason |",
-                "|---|---:|---|---|",
+                "Cold-start latency on small exhaustive specs. Must pass **5/5** exact parity **and** every bug gate to qualify: "
+                + ", ".join(f"`{n}` ({what}, `rc={rc}`)" for n, rc, _st, what in BUG_GATES if n in gates) + ".",
+                "",
+                f"| Rank | Checker | Passed | Total (ms) | Peak RAM (MB) | {gate_hdr} |",
+                f"|---:|---|---:|---:|---:|{gate_sep}|",
             ])
-            for cnt, _tot, chk, _mode, _rss, store_s, _ok, fails in s1_disq:
-                lines.append(f"| `{chk}` | {cnt}/5 | {store_s} | {', '.join(fails)} |")
+        else:
+            lines.extend([
+                "",
+                "### Bucket 1A · Immediate CPU — Quick / Startup (5 Models + `Store` Bug Gate, 8 Workers)",
+                "",
+                "Cold-start latency on small exhaustive specs. Must pass **5/5** exact parity **and** catch the `Store` safety bug (`rc=12`) to qualify.",
+                "",
+                "| Rank | Checker | Passed | Total (ms) | Peak RAM (MB) | `Store` Bug Gate |",
+                "|---:|---|---:|---:|---:|---|",
+            ])
 
-        if s2_warm_rows or s1_warm_rows:
+        def gate_cols(r: dict) -> str:
+            return " | ".join(r["gate_texts"].get(g, "—") for g in gates)
+
+        for rank_i, r in enumerate(c1["qual"], 1):
+            rss_s = f"{r['rss']:.1f}" if r["rss"] is not None else "—"
+            bold = "**" if r["chk"] == "tiger-tla" else ""
+            lines.append(f"| {rank_i} | {bold}`{r['chk']}`{bold} | {r['cnt']}/5 | {bold}{r['tot']:.1f}{bold} | {rss_s} | {gate_cols(r)} |")
+        if c1["oracle"] is not None:
+            r = c1["oracle"]
+            rss_s = f"{r['rss']:.1f}" if r["rss"] is not None else "—"
+            lines.append(f"| oracle | `{r['chk']}` | {r['cnt']}/5 | {r['tot']:.1f} | {rss_s} | {gate_cols(r)} |")
+
+        if c1["disq"]:
+            if strict:
+                lines.extend([
+                    "",
+                    "**Did Not Qualify — Bucket 1A (Failed Correctness / Bug Gate):**",
+                    "",
+                    f"| Checker | Passed | {gate_hdr} | Failure Reason |",
+                    f"|---|---:|{gate_sep}|---|",
+                ])
+            else:
+                lines.extend([
+                    "",
+                    "**Did Not Qualify — Bucket 1A (Failed Correctness / Bug Gate):**",
+                    "",
+                    "| Checker | Passed | `Store` Bug Gate | Failure Reason |",
+                    "|---|---:|---|---|",
+                ])
+            for r in c1["disq"]:
+                lines.append(f"| `{r['chk']}` | {r['cnt']}/5 | {gate_cols(r)} | {', '.join(r['fails'])} |")
+
+        if c2["warm"] or c1["warm"]:
             lines.extend([
                 "",
                 "### Bucket 2A · Warm / AOT-Compiled CPU (Pre-Compiled Spec Cache, 8 Workers)",
                 "",
                 "Execution time **after** an ahead-of-time compile/cache warmup step (excluded from Bucket 1 immediate rankings). Cold compile cost is shown beside warm run time.",
+            ])
+            if any(r["chk"] == "tiger-tla-aot" for r in c1["warm"] + c2["warm"]):
+                lines.append(
+                    "`tiger-tla-aot`: Cold = `ttla --aot --no-aot-cache`; Warm = `ttla --aot` against a fresh per-model cache primed by one populate pass. Every run is a new process with an empty visited set."
+                )
+            if strict:
+                lines.append(f"Strict run: a warm checker that misses any of the {len(gates)} bug gates is marked **DNQ**.")
+            lines.extend([
                 "",
                 "| Checker | Suite | Passed | Warm Run (ms) | Cold Compile + Run (ms) | Peak RAM (MB) | Notes |",
                 "|---|---|---:|---:|---:|---:|---|",
             ])
-            cold_s2_map = {chk: (cnt, tot, fails) for cnt, tot, chk, _m, _g, _r, fails in s2_disq + s2_imm_qual}
-            for cnt, tot, chk, _mode, _gm, rss, fails in s2_warm_rows:
-                cold_key = chk.replace("-warm", "-cold")
-                c_info = cold_s2_map.get(cold_key)
+
+            def dnq_prefix(r: dict) -> str:
+                return "" if r["gates_ok"] else "**DNQ** — " + ", ".join(f for f in r["fails"] if f.split(":")[0] in gates) + "; "
+
+            # Bucket 2A also needs each warm checker's gate verdicts in strict runs.
+            c1_by_chk = {r["chk"]: r for r in c1["warm"]}
+            cold_s2_map = {r["chk"]: (r["cnt"], r["tot"], r["fails"]) for r in c2["disq"] + c2["qual"]}
+            for r in c2["warm"]:
+                c_info = cold_s2_map.get(r["chk"].replace("-warm", "-cold"))
                 cold_s = "—"
                 if c_info is not None:
                     c_cnt, c_tot, c_fails = c_info
                     cold_s = f"{c_tot:.1f}" if c_cnt == 12 else f"{c_tot:.1f}* ({c_cnt}/12: {', '.join(c_fails[:2])})"
-                rss_s = f"{rss:.1f}" if rss is not None else "—"
-                note_s = "all exact (warm cache)" if not fails else ", ".join(fails[:3])
-                lines.append(f"| `{chk}` | Examples (12) | {cnt}/12 | {tot:.1f} | {cold_s} | {rss_s} | {note_s} |")
-            cold_s1_map = {chk: (cnt, tot, fails) for cnt, tot, chk, _m, _r, _s, _ok, fails in s1_disq + s1_imm_qual}
-            for cnt, tot, chk, _mode, rss, store_s, _ok, fails in s1_warm_rows:
-                cold_key = chk.replace("-warm", "-cold")
-                c_info = cold_s1_map.get(cold_key)
-                cold_s = f"{c_info[1]:.1f}" if (c_info and c_info[0] == 5) else "—"
-                rss_s = f"{rss:.1f}" if rss is not None else "—"
-                lines.append(f"| `{chk}` | Quick (5) | {cnt}/5 | {tot:.1f} | {cold_s} | {rss_s} | Store: {store_s} |")
+                elif r["cold_sum"] is not None and r["cnt"] == 12:
+                    cold_s = f"{r['cold_sum']:.1f}"
+                rss_s = f"{r['rss']:.1f}" if r["rss"] is not None else "—"
+                s2_fails = [f for f in r["fails"] if f.split(":")[0] in SUITE2_MODELS]
+                note_s = "all exact (warm cache)" if not s2_fails else ", ".join(s2_fails[:3])
+                if strict:
+                    gr = c1_by_chk.get(r["chk"])
+                    note_s = (dnq_prefix(gr) if gr is not None else "**DNQ** — bug gates not run; ") + note_s
+                lines.append(f"| `{r['chk']}` | Examples (12) | {r['cnt']}/12 | {r['tot']:.1f} | {cold_s} | {rss_s} | {note_s} |")
+            cold_s1_map = {r["chk"]: (r["cnt"], r["tot"], r["fails"]) for r in c1["disq"] + c1["qual"]}
+            for r in c1["warm"]:
+                c_info = cold_s1_map.get(r["chk"].replace("-warm", "-cold"))
+                if c_info is not None:
+                    cold_s = f"{c_info[1]:.1f}" if c_info[0] == 5 else "—"
+                else:
+                    cold_s = f"{r['cold_sum']:.1f}" if (r["cold_sum"] is not None and r["cnt"] == 5) else "—"
+                rss_s = f"{r['rss']:.1f}" if r["rss"] is not None else "—"
+                if strict:
+                    gates_s = ", ".join(f"{g} {r['gate_texts'].get(g, '—')}" for g in gates)
+                    note_s = f"{dnq_prefix(r)}Gates: {gates_s}"
+                else:
+                    note_s = f"Store: {r['store_s']}"
+                lines.append(f"| `{r['chk']}` | Quick (5) | {r['cnt']}/5 | {r['tot']:.1f} | {cold_s} | {rss_s} | {note_s} |")
 
         if raw.get("suite3_spock"):
             spock_pass = sum(1 for sc in raw["suite3_spock"].values() if sc.get("status") == "pass")
@@ -954,6 +1322,26 @@ def write_progression_md(entries: list[dict]) -> None:
                 ratio = f"{sc['ms']/tc['ms']:.2f}×" if (tc.get("status") == "pass" and sc.get("status") == "pass" and tc.get("ms")) else "—"
                 lines.append(f"| `{m}` | {tms} | {sms} | {ratio} |")
 
+        # Informational only: never affects ranking or qualification.
+        seen = []
+        for suite in (s2, s1_8):
+            for chk in suite:
+                if chk not in seen:
+                    seen.append(chk)
+        seen.sort(key=lambda c: (c != "tiger-tla", c != "java-tlc", c))
+        lines.extend([
+            "",
+            "### FuzzTLA Differential Conformance (Informational)",
+            "",
+            "Known differential-testing results per checker in this run, from `tlaplus/model-checker-hardening` (FuzzTLA) campaigns and Konnov, "
+            f"*Who Checks the Model Checkers: Hardened Testing of TLA+ Tools*, {FUZZTLA_PAPER}. Verified facts only; `—` means no published result was verified. Does not affect qualification.",
+            "",
+            "| Checker | FuzzTLA Conformance |",
+            "|---|---|",
+        ])
+        for chk in seen:
+            lines.append(f"| `{chk}` | {fuzztla_annotation(chk)} |")
+
     lines.extend([
         "",
         "## Separate GPU Benchmarks",
@@ -969,6 +1357,8 @@ def write_progression_md(entries: list[dict]) -> None:
         "# Fast inner loop (tiger-tla + tla-next live anchor on a fresh Boat VM):",
         'python3 bench/boat_autoresearch.py --tag "<exp-name>" --profile anchor --notes "<what changed>"',
         "```",
+        "",
+        "Symbolic / IC3 (Bucket 4A), certified reductions (Bucket 4B) and incremental `--cache` (Bucket 2B) are tracked separately in [`bench/SYMBOLIC_PROGRESSION.md`](SYMBOLIC_PROGRESSION.md) via `python3 bench/symbolic_bench.py`.",
         "",
     ])
     PROGRESSION_MD.write_text("\n".join(lines))
@@ -1005,18 +1395,8 @@ def seed_baseline() -> None:
 
 
 def pack_source_tarball(out_tar: Path) -> None:
-    include_paths = [
-        "build.zig",
-        "build.zig.zon",
-        "include",
-        "src",
-        "tools",
-        "examples/fast-suite",
-        "examples/tlaplus-examples",
-        "examples/community-modules",
-    ]
     with tarfile.open(out_tar, "w:gz") as tf:
-        for rel in include_paths:
+        for rel in PACK_INCLUDE_PATHS:
             p = REPO_ROOT / rel
             if not p.exists():
                 continue
@@ -1049,7 +1429,7 @@ def bootstrap_fresh_sandbox(sandbox_id: str, rivals_cache: Path, need_java: bool
 set -euo pipefail
 mkdir -p /home/user/bench_work/bin /home/user/.local/bin
 sudo apt-get update -qq
-sudo apt-get install -y -qq time lld xz-utils curl {extra_pkg} >/dev/null
+sudo apt-get install -y -qq time lld xz-utils curl gcc {extra_pkg} >/dev/null
 if [ ! -x /home/user/.local/zig-x86_64-linux-0.16.0/zig ]; then
   curl -fsSL {ZIG_LINUX_URL} | tar -xJ -C /home/user/.local
 fi
