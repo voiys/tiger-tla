@@ -12,6 +12,9 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
+const stdlib = @import("stdlib.zig");
+const community = @import("community.zig");
+const cbor = @import("cbor.zig");
 
 const Writer = std.Io.Writer;
 const ValueId = value.ValueId;
@@ -244,6 +247,341 @@ pub fn free_texts(gpa: std.mem.Allocator, texts: [][]u8) void {
 }
 
 // ==================================================================== tests
+
+// ==================================================================== -dumpTrace / -loadTrace
+
+pub const TraceIoError = error{
+    OutOfMemory,
+    InvalidTrace,
+    IoFailed,
+};
+
+fn build_ce_value(env: *eval.ModelEnv, loop_to: ?i64, include_vars: bool) value.Error!ValueId {
+    assert(env.frozen);
+    const p = &env.pool;
+    const n = env.var_count();
+    const steps = env.ce_acts.items.len;
+    assert(env.ce_rows.items.len == steps * n);
+    var state_pairs: std.ArrayList(ValueId) = .empty;
+    defer state_pairs.deinit(p.gpa);
+    try state_pairs.ensureTotalCapacity(p.gpa, steps);
+    var var_ids: std.ArrayList(u32) = .empty;
+    defer var_ids.deinit(p.gpa);
+    for (env.vars.items) |v| try var_ids.append(p.gpa, v);
+    for (0..steps) |k| {
+        const row = env.ce_rows.items[k * n ..][0..n];
+        const srec = if (n > 0) try p.mk_record(var_ids.items, row) else p.empty_tuple;
+        const pair = try p.mk_tuple(&.{ try p.mk_int(@intCast(k + 1)), srec });
+        state_pairs.appendAssumeCapacity(pair);
+    }
+    var action_triples: std.ArrayList(ValueId) = .empty;
+    defer action_triples.deinit(p.gpa);
+    for (1..steps) |k| {
+        const aname = action_label(env, env.ce_acts.items[k]);
+        const arec = try mk_action_rec(p, aname);
+        const triple = try p.mk_tuple(&.{ state_pairs.items[k - 1], arec, state_pairs.items[k] });
+        try action_triples.append(p.gpa, triple);
+    }
+    if (loop_to) |lt| {
+        if (steps > 0 and lt >= 1 and lt <= @as(i64, @intCast(steps))) {
+            const target: usize = @intCast(lt - 1);
+            const arec = try mk_action_rec(p, "BackToState");
+            const triple = try p.mk_tuple(&.{
+                state_pairs.items[steps - 1],
+                arec,
+                state_pairs.items[target],
+            });
+            try action_triples.append(p.gpa, triple);
+        }
+    }
+    const ce_keys = [_]u32{
+        p.str_of(try p.mk_str_text("action")),
+        p.str_of(try p.mk_str_text("state")),
+    };
+    const ce_vals = [_]ValueId{
+        try p.mk_tuple(action_triples.items),
+        try p.mk_tuple(state_pairs.items),
+    };
+    const ce = try p.mk_record(&ce_keys, &ce_vals);
+    if (!include_vars) return ce;
+    var vnames: std.ArrayList(ValueId) = .empty;
+    defer vnames.deinit(p.gpa);
+    for (env.vars.items) |v| try vnames.append(p.gpa, try p.mk_str_text(env.name_text(v)));
+    const top_keys = [_]u32{
+        p.str_of(try p.mk_str_text("counterexample")),
+        p.str_of(try p.mk_str_text("vars")),
+    };
+    const top_vals = [_]ValueId{ ce, try p.mk_tuple(vnames.items) };
+    return p.mk_record(&top_keys, &top_vals);
+}
+
+fn mk_action_rec(p: *value.ValuePool, name: []const u8) value.Error!ValueId {
+    assert(p.consistent());
+    assert(name.len > 0);
+    const k = [_]u32{p.str_of(try p.mk_str_text("name"))};
+    const v = [_]ValueId{try p.mk_str_text(name)};
+    return p.mk_record(&k, &v);
+}
+
+fn action_label(env: *const eval.ModelEnv, act: i32) []const u8 {
+    assert(env.frozen);
+    assert(act >= -1);
+    if (act < 0 or @as(usize, @intCast(act)) >= env.actions.items.len) return "Next";
+    return env.name_text(env.actions.items[@intCast(act)].name);
+}
+
+fn format_trace_dot(
+    gpa: std.mem.Allocator,
+    env: *eval.ModelEnv,
+    loop_to: ?i64,
+    out: *std.ArrayList(u8),
+) value.Error!void {
+    assert(env.frozen);
+    const n = env.var_count();
+    const steps = env.ce_acts.items.len;
+    assert(env.ce_rows.items.len == steps * n);
+    try out.appendSlice(gpa, "digraph CounterExample {\nnode [shape=box];\n");
+    var vbuf: std.ArrayList(u8) = .empty;
+    defer vbuf.deinit(gpa);
+    for (0..steps) |k| {
+        try out.print(gpa, "s{d} [label=\"", .{k + 1});
+        const row = env.ce_rows.items[k * n ..][0..n];
+        for (env.vars.items, 0..) |v, vi| {
+            if (vi > 0) try out.appendSlice(gpa, "\\n");
+            vbuf.clearRetainingCapacity();
+            try env.pool.format_value(row[vi], &vbuf);
+            try out.print(gpa, "{s} = ", .{env.name_text(v)});
+            try append_dot_escaped(gpa, out, vbuf.items);
+        }
+        try out.appendSlice(gpa, "\"];\n");
+    }
+    for (1..steps) |k| {
+        const aname = action_label(env, env.ce_acts.items[k]);
+        try out.print(gpa, "s{d} -> s{d} [label=\"", .{ k, k + 1 });
+        try append_dot_escaped(gpa, out, aname);
+        try out.appendSlice(gpa, "\"];\n");
+    }
+    if (loop_to) |lt| {
+        if (steps > 0 and lt >= 1 and lt <= @as(i64, @intCast(steps))) {
+            try out.print(gpa, "s{d} -> s{d} [label=\"BackToState\"];\n", .{ steps, lt });
+        }
+    }
+    try out.appendSlice(gpa, "}\n");
+}
+
+fn append_dot_escaped(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+) error{OutOfMemory}!void {
+    assert(text.len <= std.math.maxInt(u32));
+    assert(out.items.len <= std.math.maxInt(u32));
+    for (text) |c| switch (c) {
+        '"', '\\' => {
+            try out.append(gpa, '\\');
+            try out.append(gpa, c);
+        },
+        '\n' => try out.appendSlice(gpa, "\\n"),
+        '\r' => {},
+        else => try out.append(gpa, c),
+    };
+}
+
+fn module_stem(path: []const u8) []const u8 {
+    assert(path.len > 0);
+    const base = std.fs.path.basename(path);
+    const stem = if (std.mem.endsWith(u8, base, ".tla")) base[0 .. base.len - 4] else base;
+    assert(stem.len <= base.len);
+    return if (stem.len > 0) stem else "CounterExample";
+}
+
+fn format_trace_tla(
+    gpa: std.mem.Allocator,
+    env: *eval.ModelEnv,
+    loop_to: ?i64,
+    path: []const u8,
+    out: *std.ArrayList(u8),
+) value.Error!void {
+    assert(env.frozen);
+    assert(path.len > 0);
+    const ce = try build_ce_value(env, loop_to, false);
+    const stem = module_stem(path);
+    try out.print(
+        gpa,
+        "---- MODULE {s} ----\nLOCAL INSTANCE TLC\n\nCounterExample ==\n\t",
+        .{stem},
+    );
+    try env.pool.format_value(ce, out);
+    try out.appendSlice(gpa, "\n\n====\n");
+}
+
+fn format_trace_tlcaction(
+    gpa: std.mem.Allocator,
+    env: *eval.ModelEnv,
+    path: []const u8,
+    out: *std.ArrayList(u8),
+) error{OutOfMemory}!void {
+    assert(env.frozen);
+    assert(path.len > 0);
+    const steps = env.ce_acts.items.len;
+    const stem = module_stem(path);
+    const root_name = env.mod_name(env.root_module);
+    const act_count = if (steps > 0) steps - 1 else 0;
+    try out.print(
+        gpa,
+        "---- MODULE {s} ----\nEXTENDS {s}\n\n_length == {d}\n\n_next(_idx) ==\n",
+        .{ stem, root_name, act_count },
+    );
+    if (act_count == 0) {
+        try out.appendSlice(gpa, "    FALSE\n");
+    } else {
+        for (1..steps) |k| {
+            const act = env.ce_acts.items[k];
+            const aname = action_label(env, act);
+            try out.print(gpa, "    \\/ {d} = _idx /\\ {s}\n", .{ k, aname });
+        }
+    }
+    try out.appendSlice(
+        gpa,
+        "\n_actionConstraint ==\n    _next(LET T == INSTANCE TLC IN T!TLCGet(\"level\"))\n\n====\n",
+    );
+}
+
+fn write_bytes_path(io: std.Io, path: []const u8, bytes: []const u8) TraceIoError!void {
+    assert(path.len > 0);
+    assert(bytes.len <= std.math.maxInt(u32));
+    if (comptime @import("builtin").os.tag == .freestanding) return error.IoFailed;
+    const base = std.fs.path.basename(path);
+    if (base.len == 0) return error.IoFailed;
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    var dir = (if (std.fs.path.isAbsolute(dir_path))
+        std.Io.Dir.openDirAbsolute(io, dir_path, .{})
+    else
+        std.Io.Dir.cwd().openDir(io, dir_path, .{})) catch return error.IoFailed;
+    defer dir.close(io);
+    var file = dir.createFile(io, base, .{ .truncate = true }) catch return error.IoFailed;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var w = file.writer(io, &buf);
+    w.interface.writeAll(bytes) catch return error.IoFailed;
+    w.interface.flush() catch return error.IoFailed;
+}
+
+/// Writes the captured counterexample trace in `spec.format` to `spec.path`.
+pub fn write_trace_dump(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *eval.ModelEnv,
+    loop_to: ?i64,
+    spec: types.DumpTraceSpec,
+) TraceIoError!void {
+    assert(env.frozen);
+    assert(spec.path.len > 0);
+    if (env.ce_acts.items.len == 0) return;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    switch (spec.format) {
+        .json, .tlc => {
+            const top = build_ce_value(env, loop_to, true) catch |e| {
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+            };
+            const jv = stdlib.to_json(&env.pool, top, .to_json) catch |e| {
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+            };
+            try bytes.appendSlice(gpa, env.pool.text_of(jv));
+            try bytes.append(gpa, '\n');
+        },
+        .cbor => {
+            const top = build_ce_value(env, loop_to, true) catch |e| {
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+            };
+            cbor.encode_bytes(&env.pool, top, "CBORSerialize", &bytes) catch |e| {
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+            };
+        },
+        .tla => format_trace_tla(gpa, env, loop_to, spec.path, &bytes) catch |e| {
+            return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+        },
+        .dot => format_trace_dot(gpa, env, loop_to, &bytes) catch |e| {
+            return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+        },
+        .tlcaction => try format_trace_tlcaction(gpa, env, spec.path, &bytes),
+    }
+    try write_bytes_path(io, spec.path, bytes.items);
+}
+
+fn read_bytes_path(io: std.Io, gpa: std.mem.Allocator, path: []const u8) TraceIoError![]u8 {
+    assert(path.len > 0);
+    assert(path.len <= std.math.maxInt(u32));
+    if (comptime @import("builtin").os.tag == .freestanding) return error.IoFailed;
+    const base = std.fs.path.basename(path);
+    if (base.len == 0) return error.IoFailed;
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    var dir = (if (std.fs.path.isAbsolute(dir_path))
+        std.Io.Dir.openDirAbsolute(io, dir_path, .{})
+    else
+        std.Io.Dir.cwd().openDir(io, dir_path, .{})) catch return error.IoFailed;
+    defer dir.close(io);
+    return dir.readFileAlloc(io, base, gpa, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.IoFailed,
+    };
+}
+
+fn record_field(p: *value.ValuePool, rec: ValueId, name: []const u8) ?ValueId {
+    assert(p.consistent());
+    assert(name.len > 0);
+    const e = p.get(rec);
+    if (e.tag != .record) return null;
+    const sid = p.strings.lookup(name) orelse return null;
+    for (0..e.n) |k| {
+        if (p.kid(rec, @intCast(k)) == sid) return p.kid(rec, e.n + @as(u32, @intCast(k)));
+    }
+    return null;
+}
+
+/// Loads a JSON/TLC trace file into `env.loaded_trace_rows` / `env.loaded_trace_len`.
+pub fn load_trace_file(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *eval.ModelEnv,
+    format: types.LoadTraceFormat,
+    path: []const u8,
+) TraceIoError!void {
+    _ = format;
+    assert(env.frozen);
+    assert(path.len > 0);
+    const bytes = try read_bytes_path(io, gpa, path);
+    defer gpa.free(bytes);
+    const root = community.json_parse(&env.pool, bytes) catch |e| {
+        return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+    };
+    const ce = record_field(&env.pool, root, "counterexample") orelse root;
+    const states_v = record_field(&env.pool, ce, "state") orelse return error.InvalidTrace;
+    if (env.pool.tag(states_v) != .tuple) return error.InvalidTrace;
+    const count = env.pool.fcn_len(states_v);
+    if (count == 0) return error.InvalidTrace;
+    const n = env.var_count();
+    env.loaded_trace_rows.clearRetainingCapacity();
+    try env.loaded_trace_rows.ensureTotalCapacity(gpa, @as(usize, count) * n);
+    for (0..count) |k| {
+        const entry = env.pool.kid(states_v, @intCast(k));
+        const srec = if (env.pool.tag(entry) == .tuple and env.pool.fcn_len(entry) >= 2)
+            env.pool.kid(entry, 1)
+        else
+            entry;
+        for (env.vars.items) |vid| {
+            const vname = env.name_text(vid);
+            const val = record_field(&env.pool, srec, vname) orelse return error.InvalidTrace;
+            const pv = env.pool.promote(val) catch |e| {
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTrace;
+            };
+            env.loaded_trace_rows.appendAssumeCapacity(pv);
+        }
+    }
+    env.loaded_trace_len = count;
+    assert(env.loaded_trace_rows.items.len == @as(usize, count) * n);
+}
 
 const testing = std.testing;
 

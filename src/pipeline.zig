@@ -640,7 +640,16 @@ fn setup_failure(
         error.EvalFailed => .{ .runtime_error, "Evaluating the constants or definitions " ++
             "of the model failed during setup." },
     };
-    return failure(gpa, status, "{s}", .{if (text.len > 0) text else fallback});
+    var r = try failure(gpa, status, "{s}", .{if (text.len > 0) text else fallback});
+    if (err == error.EvalFailed and !keep_eval_255(text)) r.eval_code = types.eval_code_spec;
+    return r;
+}
+
+fn keep_eval_255(text: []const u8) bool {
+    assert(text.len < std.math.maxInt(u32));
+    const overflow = std.mem.startsWith(u8, text, "Stack overflow");
+    return overflow or
+        std.mem.startsWith(u8, text, "current state is not a legal state");
 }
 
 fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) OomError!Outcome {
@@ -691,8 +700,37 @@ fn run_uncached_model(
     if (opts.symbolic) {
         return .{ .result = try symbolic.run_symbolic(gpa, &m.env, opts) };
     }
-    if (opts.simulate) return run_simulate(gpa, io, m, opts);
+    if (opts.load_trace_path != null and opts.simulate) {
+        return .{ .result = try failure(
+            gpa,
+            .config_error,
+            "-loadTrace is not supported in simulation mode.",
+            .{},
+        ) };
+    }
+    m.env.ce_capture = opts.dump_traces.len > 0;
+    defer {
+        m.env.ce_capture = false;
+        m.env.ce_clear();
+    }
+    if (opts.load_trace_path) |lt_path| {
+        dump.load_trace_file(gpa, io, &m.env, opts.load_trace_format.?, lt_path) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .result = try failure(
+                gpa,
+                .config_error,
+                "Failed to load trace from {s}: {s}.",
+                .{ lt_path, @errorName(err) },
+            ) };
+        };
+    }
+    if (opts.simulate) {
+        var sim_out = try run_simulate(gpa, io, m, opts);
+        try flush_trace_dumps(gpa, io, &m.env, &sim_out.result, opts.dump_traces);
+        return sim_out;
+    }
     var check = opts;
+    if (opts.load_trace_path != null and check.tier_mode == .auto) check.tier_mode = .force_general;
     const want_exact = opts.wants_exact_graph();
     check.record_graph = m.env.live_props.items.len > 0 or want_exact or stage2_out != null;
     if (want_exact and check.tier_mode == .auto) check.tier_mode = .force_general;
@@ -713,7 +751,29 @@ fn run_uncached_model(
         .opts = check,
         .stage2_out = stage2_out,
     };
-    return run.search();
+    var out = try run.search();
+    try flush_trace_dumps(gpa, io, &m.env, &out.result, opts.dump_traces);
+    return out;
+}
+
+fn flush_trace_dumps(
+    gpa: Allocator,
+    io: std.Io,
+    env: *eval.ModelEnv,
+    r: *types.CheckResult,
+    specs: []const types.DumpTraceSpec,
+) OomError!void {
+    assert(env.frozen);
+    assert(specs.len <= 16);
+    if (specs.len == 0 or env.ce_acts.items.len == 0) return;
+    for (specs) |spec| {
+        dump.write_trace_dump(gpa, io, env, r.loop_to, spec) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return set_failure(gpa, r, .runtime_error, "Failed to dump trace to {s}: {s}.", .{
+                spec.path, @errorName(err),
+            });
+        };
+    }
 }
 
 fn is_stage2_eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool {
@@ -724,6 +784,7 @@ fn is_stage2_eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool 
         env.symmetry == null and env.view == null and
         opts.tier_mode != .compare_tiers and opts.check_deadlock and
         env.check_deadlock and opts.dump_path == null and
+        opts.dump_traces.len == 0 and opts.load_trace_path == null and
         env.action_constraints.items.len == 0 and env.constraints.items.len == 0;
 }
 
@@ -3664,17 +3725,41 @@ const LiveHooksCtx = struct {
             }
         }
         if (self.low.norm.branch_count() > 0) {
-            for (self.low.lw.atoms.items, 0..) |a, ai| {
-                if (a.kind == .action_pred) continue;
-                _ = SafetyAtomCtx.eval_atom(&actx, state_id, @intCast(ai)) catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    return .{
-                        .eval_error = try format_live_init_err(self.run.gpa, err_text.items),
-                    };
-                };
+            for (self.low.norm.groups.items) |*grp| {
+                for (grp.tableau.init.items) |pi| {
+                    for (grp.tableau.preds_of(pi)) |pred| {
+                        const ok = eval_init_pred(&self.low.pool, pred, &actx, state_id) catch |e| {
+                            if (e == error.OutOfMemory) return error.OutOfMemory;
+                            return .{
+                                .eval_error = try format_live_init_err(
+                                    self.run.gpa,
+                                    err_text.items,
+                                ),
+                            };
+                        };
+                        if (!ok) break;
+                    }
+                }
             }
         }
         return null;
+    }
+
+    fn eval_init_pred(
+        pool: *const liveness.TempExprPool,
+        root: liveness.TempId,
+        actx: *const SafetyAtomCtx,
+        state_id: u32,
+    ) liveness.EvalError!bool {
+        assert(root < pool.count());
+        assert(pool.level(root) <= liveness.level_state);
+        const rn = pool.node(root);
+        if (rn.kind == .bool_const) return rn.a == 1;
+        if (rn.kind == .atom) return SafetyAtomCtx.eval_atom(actx, state_id, rn.a);
+        if (rn.kind == .not_op and pool.node(rn.a).kind == .atom) {
+            return !(try SafetyAtomCtx.eval_atom(actx, state_id, pool.node(rn.a).a));
+        }
+        return true;
     }
 
     fn format_live_init_err(gpa: Allocator, text: []const u8) OomError![]u8 {
@@ -3815,6 +3900,7 @@ fn check_temporal_graph(
 ) OomError!void {
     assert(r.status == .ok);
     assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
+    if (graph.state_count == 0) return;
     if (graph.state_count >= 512) {
         try low.live_ir.ensure_jit(
             run.gpa,
@@ -4584,10 +4670,18 @@ fn live_failure(
     assert(eval_text.len < std.math.maxInt(u32));
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.EvalFailed => set_failure(gpa, r, .runtime_error, "Evaluating a temporal property " ++
-            "failed while checking liveness:\n{s}", .{eval_text}),
-        error.ActionOutsideFairness => set_failure(gpa, r, .runtime_error, "TLC cannot handle " ++
-            "the temporal formula: an action appears outside []<> or <>[].", .{}),
+        error.EvalFailed => {
+            try set_failure(gpa, r, .runtime_error, "Evaluating a temporal property " ++
+                "failed while checking liveness:\n{s}", .{eval_text});
+            if (!keep_eval_255(eval_text)) r.eval_code = types.eval_code_spec;
+        },
+        error.ActionOutsideFairness => set_failure(
+            gpa,
+            r,
+            .runtime_error,
+            "Temporal formulas containing actions must be of forms <>[]A or []<>A.",
+            .{},
+        ),
         else => set_failure(gpa, r, .runtime_error, "Checking temporal properties failed: {s}.", .{
             @errorName(err),
         }),
@@ -4710,6 +4804,8 @@ fn write_state(
 ) eval.Error!void {
     assert(num >= 1);
     assert(r.len == env.var_count());
+    if (num == 1) env.ce_clear();
+    try env.ce_push(act, r);
     if (num > 1) try out.append(gpa, '\n');
     try out.print(gpa, "State {d}: ", .{num});
     try write_label(gpa, env, out, act);
@@ -7232,4 +7328,293 @@ test "wave23: initial-state tableau pruning and P => []Q decomposition parity" {
         try testing.expectEqual(types.CheckStatus.property, bad_live.status);
         try testing.expect(bad_live.loop_to != null);
     }
+}
+
+test "wave25: FuzzTLA action subscripts, ENABLED in Init/UNCHANGED, temporal" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave25FuzzTemporal ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0 /\ ENABLED (x' = 1) /\ ENABLED (UNCHANGED x)
+        \\Step == x < 2 /\ x' = x + 1
+        \\Next == Step \/ UNCHANGED x
+        \\SpecConst == Init /\ [][Next]_TRUE /\ WF_FALSE(Step) /\ SF_TRUE(Step)
+        \\SpecFair == Init /\ [][Next]_x /\ WF_x(Step)
+        \\DoubleNeg == ~~<>(x = 2)
+        \\AngleSC == [][~<<FALSE /\ (1 \div 0 = 0)>>_x]_x
+        \\BoxConj == <>([] (x >= 0) /\ [] (x <= 2))
+        \\====
+    ;
+    // Constant action subscripts TRUE/FALSE make WF/SF vacuous (tlx-001 parity).
+    var bad = check_text(
+        spec,
+        "SPECIFICATION SpecConst\nPROPERTIES DoubleNeg AngleSC BoxConj\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer bad.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.property, bad.status);
+
+    var ok = check_text(
+        spec,
+        "SPECIFICATION SpecFair\nPROPERTIES DoubleNeg AngleSC BoxConj\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try testing.expectEqual(@as(u64, 3), ok.distinct);
+}
+
+test "wave25: FuzzTLA lazy EXCEPT, DOMAIN, empty fcn-set, CASE, AntiFunction" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave25FuzzValues ----
+        \\EXTENDS Integers, Sequences, Functions
+        \\VARIABLE x
+        \\LazyDom == DOMAIN [[i \in Nat |-> i] EXCEPT ![0] = 1] = Nat
+        \\TupleDom == DOMAIN (<<[i \in Nat |-> i]>>[1]) = Nat
+        \\EmptyFcn == ([{} -> {}] = {[i \in {} |-> i]}) /\ ([{1} -> {}] = {})
+        \\CaseMulti == (CASE TRUE -> 1 [] TRUE -> 2) \in {1, 2}
+        \\RecInj == IsInjective([a |-> 1, b |-> 2]) /\ ~IsInjective([a |-> 1, b |-> 1])
+        \\RecAnti == AntiFunction([a |-> 1, b |-> 2])[2] = "b"
+        \\UserEq == ({} = Seq({}) \cap {1}) /\ (0 \in Nat) /\ (Nat = Nat)
+        \\Init == x = 0 /\ LazyDom /\ TupleDom /\ EmptyFcn /\ CaseMulti /\
+        \\        RecInj /\ RecAnti /\ UserEq
+        \\Next == x' = x
+        \\====
+    ;
+    var ok = check_text(spec, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general });
+    defer ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+
+    var zero_pow = check_text(
+        "---- MODULE ZP ----\nEXTENDS Naturals\nVARIABLE x\n" ++
+            "Init == x = 0 ^ 0\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer zero_pow.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, zero_pow.status);
+
+    var no_arm = check_text(
+        "---- MODULE NoArm ----\nVARIABLE x\nInit == x = (CASE FALSE -> 1)\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer no_arm.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, no_arm.status);
+
+    var big_int = check_text(
+        "---- MODULE BigInt ----\nVARIABLE x\nInit == x = 2147483648\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer big_int.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, big_int.status);
+
+    var lbl_exc = check_text(
+        "---- MODULE LblExc ----\nVARIABLE x\n" ++
+            "Init == x = [[i \\in {1} |-> 0] EXCEPT ![1] = L:: 1]\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer lbl_exc.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.parse_error, lbl_exc.status);
+}
+
+test "wave25: E4200-E4203 duplicate, shadowing, and unknown operator errors" {
+    const gpa = testing.allocator;
+    const cases = [_][]const u8{
+        "---- MODULE DupDef ----\nVARIABLE x\nA == 1\nA == 2\n" ++
+            "Init == x = A\nNext == x' = x\n====\n",
+        "---- MODULE ShadowP ----\nVARIABLE x\nA(x) == x = 1\n" ++
+            "Init == x = 0\nNext == x' = x\n====\n",
+        "---- MODULE ShadowQ ----\nVARIABLE y\nA(x) == \\E x \\in {1} : x = 1\n" ++
+            "Init == y = 0 /\\ A(1)\nNext == y' = y\n====\n",
+        "---- MODULE UnkId ----\nVARIABLE x\nInit == x = MissingOp\nNext == x' = x\n====\n",
+        "---- MODULE UnkAlias ----\nVARIABLE x\n---- MODULE Sub ----\nOk == 1\n====\n" ++
+            "S == INSTANCE Sub\nInit == x = S!NoSuchOp\nNext == x' = x\n====\n",
+    };
+    for (cases) |src| {
+        var r = check_text(src, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general });
+        defer r.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.parse_error, r.status);
+    }
+}
+
+test "wave25: TLC 1.8 named THEOREM/LEMMA/PROPOSITION/COROLLARY in cfg" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave25Theorems ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\Spec == Init /\ [][Next]_x /\ WF_x(Next)
+        \\LEMMA SafeInv == x < 3
+        \\PROPOSITION BadInv == x < 2
+        \\THEOREM SafeProp == Spec => [](x < 3)
+        \\COROLLARY LiveProp == Spec => <>(x = 2)
+        \\THEOREM PlainProp == [](x >= 0)
+        \\THEOREM SeqThm == ASSUME TRUE PROVE x >= 0
+        \\====
+    ;
+    var ok = check_text(
+        spec,
+        "SPECIFICATION Spec\nINVARIANT SafeInv\nPROPERTIES SafeProp LiveProp PlainProp\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+
+    var bad_inv = check_text(
+        spec,
+        "SPECIFICATION Spec\nINVARIANT BadInv\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer bad_inv.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, bad_inv.status);
+
+    var bad_seq = check_text(
+        spec,
+        "SPECIFICATION Spec\nPROPERTY SeqThm\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer bad_seq.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.config_error, bad_seq.status);
+}
+
+test "wave25: TLC 1.8 primed subseteq in Init, Next, and ENABLED" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave25PrimedSub ----
+        \\EXTENDS FiniteSets
+        \\VARIABLES s, empty_ok
+        \\Init == s \subseteq {1, 2} /\ empty_ok = ENABLED (s' \subseteq {})
+        \\Next == /\ s' \subseteq {1, 2}
+        \\        /\ empty_ok' = (s' \subseteq {1, 2} /\ ENABLED (s' \subseteq {1}))
+        \\Inv == s \subseteq {1, 2} /\ empty_ok
+        \\====
+    ;
+    var ok = check_text(spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
+    defer ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try testing.expectEqual(@as(u64, 4), ok.distinct);
+}
+
+test "wave25: TLC 1.8 RECURSIVE operators in liveness properties" {
+    const gpa = testing.allocator;
+    const spec =
+        \\---- MODULE Wave25RecLive ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\Spec == Init /\ [][Next]_x /\ WF_x(Next)
+        \\RECURSIVE Sum(_)
+        \\Sum(n) == IF n = 0 THEN 0 ELSE n + Sum(n - 1)
+        \\RECURSIVE AllHit(_)
+        \\AllHit(n) == IF n = 0 THEN <>(x = 0) ELSE <>(x = n) /\ AllHit(n - 1)
+        \\OkProp == AllHit(2) /\ [](Sum(x) <= 3)
+        \\BadProp == AllHit(3)
+        \\====
+    ;
+    var ok = check_text(
+        spec,
+        "SPECIFICATION Spec\nPROPERTY OkProp\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+
+    var bad = check_text(
+        spec,
+        "SPECIFICATION Spec\nPROPERTY BadProp\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer bad.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.property, bad.status);
+}
+
+test "wave25: TLC 1.8 TLCSet exit, TLCGet generated, and BFS/simulate stats" {
+    const gpa = testing.allocator;
+    const bfs_spec =
+        \\---- MODULE Wave25BfsStats ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = x + 1 /\ (x < 4 \/ TLCSet("exit", TRUE))
+        \\Inv == LET st == TLCGet("stats") IN
+        \\       /\ TLCGet("generated") = st.generated
+        \\       /\ TLCGet("config").mode = "bfs"
+        \\       /\ {"queue", "distinct", "initial", "generated", "diameter",
+        \\           "duration", "worker", "traces"} \subseteq DOMAIN st
+        \\====
+    ;
+    var bfs = check_text(bfs_spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
+    defer bfs.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, bfs.status);
+    try testing.expect(bfs.distinct <= 8);
+
+    const sim_spec =
+        \\---- MODULE Wave25SimStats ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\Inv == LET st == TLCGet("stats") IN
+        \\       /\ TLCGet("generated") = st.generated
+        \\       /\ TLCGet("config").mode = "simulate"
+        \\       /\ {"traces", "duration", "generated", "behavior", "worker",
+        \\           "distinct", "distinctvalues", "retries", "actions",
+        \\           "levelmean", "levelvariance"} \subseteq DOMAIN st
+        \\       /\ {"id", "actions"} \subseteq DOMAIN st.behavior
+        \\       /\ IF st.traces >= 2 THEN TLCSet("exit", TRUE) ELSE TRUE
+        \\====
+    ;
+    var sim = check_text(
+        sim_spec,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{ .simulate = true, .sim_num = 50, .sim_depth = 5, .sim_seed = 7 },
+    );
+    defer sim.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, sim.status);
+}
+
+test "wave25: empty-graph temporal safety and nested raw singleton set membership" {
+    const gpa = testing.allocator;
+    const empty_spec =
+        \\---- MODULE Wave25EmptyLive ----
+        \\VARIABLE x
+        \\Init == x \in {}
+        \\Next == x' = x
+        \\Spec == Init /\ [][Next]_x
+        \\Prop == [](x = 0)
+        \\====
+    ;
+    var ok1 = check_text(
+        empty_spec,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer ok1.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok1.status);
+    try testing.expectEqual(@as(u64, 0), ok1.distinct);
+
+    const raw_spec =
+        \\---- MODULE Wave25RawSingleton ----
+        \\VARIABLE s
+        \\Init == s \in {{<<TRUE>>, <<FALSE>>}}
+        \\Next == s' = s
+        \\Inv == s \in {{<<TRUE>>, <<FALSE>>}}
+        \\====
+    ;
+    var ok2 = check_text(
+        raw_spec,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{ .tier_mode = .force_general },
+    );
+    defer ok2.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok2.status);
+    try testing.expectEqual(@as(u64, 1), ok2.distinct);
 }

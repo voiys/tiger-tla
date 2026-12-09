@@ -11311,9 +11311,12 @@ const Checker = struct {
         const st = &self.env.ctx.stats;
         st.level = lvl;
         st.distinct = total;
+        st.initial = @intCast(self.init_distinct);
         st.generated = @intCast(self.generated);
         st.queue = total - self.head;
         st.diameter = self.depth;
+        st.worker = 0;
+        st.sim_mode = false;
     }
 
     // ---------------------------------------------------------------- symmetry
@@ -13332,7 +13335,7 @@ const Checker = struct {
 
     fn can_parallel_level(self: *const Checker, frontier_len: u32) bool {
         assert(self.metadata_valid());
-        if (!self.can_parallel_base()) return false;
+        if (!self.can_parallel_base() or self.env.loaded_trace_len > 0) return false;
         const spilled_disk = self.disk_frontier_active() and self.has_spilled_fps();
         if (self.opts.workers <= 1 and !spilled_disk) return false;
         return frontier_len >= self.parallel_min_frontier;
@@ -13363,7 +13366,7 @@ const Checker = struct {
     fn can_init_packed(self: *const Checker) bool {
         assert(self.metadata_valid());
         assert(!self.packed_active);
-        if (self.packed_disabled) return false;
+        if (self.packed_disabled or self.env.loaded_trace_len > 0) return false;
         if (self.frontier == null and (!self.record or !self.allow_packed_record)) return false;
         if (self.hooks) |h| {
             if (h.on_step_fn != null) return false;
@@ -14046,7 +14049,7 @@ const Checker = struct {
         value.truncate_list(&self.rows, 0);
         const acts_before = self.acts.items.len;
         self.env.eval_next_one(ai, cur_row, &self.rows, &self.acts) catch |err| {
-            return .{ .eval_err = try self.eval_failure(err, "", self.head - 1, null, -1) };
+            return .{ .eval_err = try self.spec_eval_failure(err, "", self.head - 1, null, -1) };
         };
         const added = self.acts.items.len - acts_before;
         const stride: usize = self.packed_schema.total_slots;
@@ -14077,7 +14080,7 @@ const Checker = struct {
                     error.LeafTableFull => return .shape_mismatch,
                     error.EvalFailed => {
                         return .{
-                            .eval_err = try self.eval_failure(
+                            .eval_err = try self.spec_eval_failure(
                                 error.EvalFailed,
                                 "",
                                 self.head - 1,
@@ -14581,7 +14584,7 @@ const Checker = struct {
         assert(self.packed_active);
         assert(t_slots.len == self.packed_schema.total_slots);
         const t_row = try self.materialize_extra_row(t_slots);
-        return self.eval_failure(err, prefix, sid, t_row, ai);
+        return self.spec_eval_failure(err, prefix, sid, t_row, ai);
     }
 
     noinline fn packed_inv_err(
@@ -16278,6 +16281,7 @@ const Checker = struct {
         const total = if (n == 0) 0 else self.rows.items.len / n;
         var k: usize = 0;
         while (k < total) : (k += 1) {
+            if (self.env.ctx.stop_requested) break;
             const r = self.rows.items[k * n .. (k + 1) * n];
             self.generated += 1;
             self.init_generated += 1;
@@ -16296,13 +16300,18 @@ const Checker = struct {
         const env = self.env;
         var unseen = true;
         var id: u32 = no_parent;
-        const in_model = self.all_hold_compiled(
+        var in_model = self.all_hold_compiled(
             env.constraints.items,
             env.compiled.constraints,
             r,
             null,
             null,
         ) catch |err| return try self.spec_eval_failure(err, "", no_parent, r, -1);
+        if (in_model and env.loaded_trace_len > 0) {
+            in_model = env.loaded_trace_matches(1, r) catch |err| {
+                return try self.spec_eval_failure(err, "", no_parent, r, -1);
+            };
+        }
         if (in_model) {
             const key = self.fingerprint_full(r, 0) catch |err| {
                 return try self.spec_eval_failure(err, "", no_parent, r, -1);
@@ -16710,6 +16719,33 @@ const Checker = struct {
         ai: i32,
     };
 
+    fn successor_constraints(self: *Checker, x: Succ) value.Error!bool {
+        assert(x.sid < self.count());
+        assert(x.lvl >= 1);
+        const env = self.env;
+        self.sync_stats(x.lvl + 1);
+        var ok = try self.all_hold_compiled(
+            env.constraints.items,
+            env.compiled.constraints,
+            x.t,
+            null,
+            x.s,
+        );
+        if (ok and env.loaded_trace_len > 0) {
+            ok = try env.loaded_trace_matches(x.lvl + 1, x.t);
+        }
+        self.sync_stats(x.lvl);
+        if (ok) ok = try self.all_hold_compiled(
+            env.action_constraints.items,
+            env.compiled.action_constraints,
+            x.s,
+            x.t,
+            null,
+        );
+        self.sync_stats(x.lvl + 1);
+        return ok;
+    }
+
     fn successor(
         self: *Checker,
         x: Succ,
@@ -16718,28 +16754,9 @@ const Checker = struct {
     ) BfsError!?Failure {
         assert(x.sid < self.count());
         assert(x.lvl >= 1);
-        const env = self.env;
-        self.sync_stats(x.lvl + 1);
-        var in_model = self.all_hold_compiled(
-            env.constraints.items,
-            env.compiled.constraints,
-            x.t,
-            null,
-            x.s,
-        ) catch |err| {
+        const in_model = self.successor_constraints(x) catch |err| {
             return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
         };
-        self.sync_stats(x.lvl);
-        if (in_model) in_model = self.all_hold_compiled(
-            env.action_constraints.items,
-            env.compiled.action_constraints,
-            x.s,
-            x.t,
-            null,
-        ) catch |err| {
-            return try self.spec_eval_failure(err, "", x.sid, x.t, x.ai);
-        };
-        self.sync_stats(x.lvl + 1);
         var unseen = true;
         var id: u32 = no_parent;
         if (in_model) {
@@ -17301,6 +17318,8 @@ const Checker = struct {
         assert(num >= 1);
         assert(r.len == self.n);
         const env = self.env;
+        if (num == 1) env.ce_clear();
+        try env.ce_push(act, r);
         if (num > 1) try out.append(self.gpa, '\n');
         try out.print(self.gpa, "State {d}: ", .{num});
         if (act < 0) {

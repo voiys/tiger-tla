@@ -31,6 +31,7 @@ pub const ParseError = error{
     BadWorkers,
     ZeroWorkers,
     BadTier,
+    BadTraceFormat,
     BadNumber,
     MultipleSpecs,
     MissingSpec,
@@ -71,6 +72,10 @@ pub const CliOptions = struct {
     sim_file: ?[]const u8 = null,
     dump_path: ?[]const u8 = null,
     dump_dot: bool = false,
+    dump_trace_entries: [16]types.DumpTraceSpec = undefined,
+    dump_trace_count: u8 = 0,
+    load_trace_format: ?types.LoadTraceFormat = null,
+    load_trace_path: ?[]const u8 = null,
     continue_on_error: bool = false,
     max_set_size: u64 = 0,
     apply_view: bool = false,
@@ -103,6 +108,12 @@ pub const CliOptions = struct {
         assert(self.library_count <= library_dirs_cap);
         assert(self.triage_depth <= 1024);
         return self.library_entries[0..self.library_count];
+    }
+
+    pub fn dump_traces(self: *const CliOptions) []const types.DumpTraceSpec {
+        assert(self.dump_trace_count <= self.dump_trace_entries.len);
+        assert(self.workers >= 1);
+        return self.dump_trace_entries[0..self.dump_trace_count];
     }
 
     pub fn add_library_list(self: *CliOptions, raw: []const u8) void {
@@ -159,6 +170,9 @@ pub const CliOptions = struct {
             .sim_file = self.sim_file,
             .dump_path = self.dump_path,
             .dump_dot = self.dump_dot,
+            .dump_traces = self.dump_traces(),
+            .load_trace_format = self.load_trace_format,
+            .load_trace_path = self.load_trace_path,
             .continue_on_error = self.continue_on_error,
             .max_set_size = self.max_set_size,
             .apply_view = self.apply_view,
@@ -213,6 +227,8 @@ const usage =
     \\  -seed N               PRNG seed for -simulate
     \\  -aril N               PRNG aril for -simulate
     \\  -dump [dot] FILE      write reachable state graph (TLC text or Graphviz DOT)
+    \\  -dumpTrace FMT FILE   dump counterexample trace (json, tla, cbor, dot, tlcaction, tlc)
+    \\  -loadTrace FMT FILE   constrain BFS to a loaded trace (json, tlc)
     \\  -json                 print a single JSON result object instead of TLC output
     \\  -tool                 machine-readable output (TLC's -tool message framing)
     \\  -terse                quieter output
@@ -395,7 +411,7 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         std.mem.eql(u8, arg, "-auto-symmetry"))
     {
         opts.auto_symmetry = true;
-    } else if (std.mem.eql(u8, arg, "--diff-trace")) {
+    } else if (std.mem.eql(u8, arg, "--diff-trace") or std.mem.eql(u8, arg, "-difftrace")) {
         opts.diff_trace = true;
     } else if (is_one_of(arg, &.{ "--help", "-help", "-h" })) {
         opts.help = true;
@@ -528,6 +544,10 @@ pub fn parse_args(
         if (arg.len > 1 and arg[0] == '-') {
             if (std.mem.eql(u8, arg, "-dump")) {
                 try parse_dump_arg(argv, &i, diag, &opts);
+            } else if (std.ascii.eqlIgnoreCase(arg, "-dumpTrace")) {
+                try parse_dump_trace_arg(argv, &i, diag, &opts);
+            } else if (std.ascii.eqlIgnoreCase(arg, "-loadTrace")) {
+                try parse_load_trace_arg(argv, &i, diag, &opts);
             } else if (takes_value(arg)) {
                 i += 1;
                 if (i == argv.len) return error.MissingValue;
@@ -574,6 +594,64 @@ fn parse_dump_arg(
     diag.other = argv[idx.*];
     if (argv[idx.*].len == 0) return error.MissingValue;
     opts.dump_path = argv[idx.*];
+}
+
+fn parse_dump_trace_arg(
+    argv: []const []const u8,
+    idx: *usize,
+    diag: *Diagnostic,
+    opts: *CliOptions,
+) ParseError!void {
+    assert(idx.* < argv.len);
+    assert(std.ascii.eqlIgnoreCase(argv[idx.*], "-dumpTrace"));
+    if (idx.* + 2 >= argv.len) return error.MissingValue;
+    const fmt_str = argv[idx.* + 1];
+    const path = argv[idx.* + 2];
+    diag.other = fmt_str;
+    if (fmt_str.len == 0 or path.len == 0) return error.MissingValue;
+    const fmt: types.DumpTraceFormat = if (std.ascii.eqlIgnoreCase(fmt_str, "json"))
+        .json
+    else if (std.ascii.eqlIgnoreCase(fmt_str, "tla"))
+        .tla
+    else if (std.ascii.eqlIgnoreCase(fmt_str, "cbor"))
+        .cbor
+    else if (std.ascii.eqlIgnoreCase(fmt_str, "dot"))
+        .dot
+    else if (std.ascii.eqlIgnoreCase(fmt_str, "tlcaction"))
+        .tlcaction
+    else if (std.ascii.eqlIgnoreCase(fmt_str, "tlc"))
+        .tlc
+    else
+        return error.BadTraceFormat;
+    if (opts.dump_trace_count < opts.dump_trace_entries.len) {
+        opts.dump_trace_entries[opts.dump_trace_count] = .{ .format = fmt, .path = path };
+        opts.dump_trace_count += 1;
+    }
+    idx.* += 2;
+}
+
+fn parse_load_trace_arg(
+    argv: []const []const u8,
+    idx: *usize,
+    diag: *Diagnostic,
+    opts: *CliOptions,
+) ParseError!void {
+    assert(idx.* < argv.len);
+    assert(std.ascii.eqlIgnoreCase(argv[idx.*], "-loadTrace"));
+    if (idx.* + 2 >= argv.len) return error.MissingValue;
+    const fmt_str = argv[idx.* + 1];
+    const path = argv[idx.* + 2];
+    diag.other = fmt_str;
+    if (fmt_str.len == 0 or path.len == 0) return error.MissingValue;
+    const fmt: types.LoadTraceFormat = if (std.ascii.eqlIgnoreCase(fmt_str, "json"))
+        .json
+    else if (std.ascii.eqlIgnoreCase(fmt_str, "tlc"))
+        .tlc
+    else
+        return error.BadTraceFormat;
+    opts.load_trace_format = fmt;
+    opts.load_trace_path = path;
+    idx.* += 2;
 }
 
 /// Strips a `java [jvm options] tlc2.TLC` prefix; returns the TLC arguments that follow.
@@ -664,6 +742,10 @@ pub fn write_parse_error(
         error.BadTier => try w.print(
             "Error: --tier expects auto, general, bitpack or compare. But encountered {s}\n",
             .{diag.other},
+        ),
+        error.BadTraceFormat => try w.print(
+            "Error: unsupported trace format for {s}: {s}\n",
+            .{ diag.arg, diag.other },
         ),
         error.BadNumber => try w.print(
             "Error: numeric value required for {s}. But encountered {s}\n",
@@ -1096,6 +1178,10 @@ fn write_runtime_error(rep: Reporter, res: *const types.CheckResult) std.Io.Writ
         try rep.msg(res.eval_code, Reporter.cls_error, "{s}", .{m});
         try write_trace(rep, res);
         try write_summary(rep, res);
+        return;
+    }
+    if (std.mem.startsWith(u8, m, "Temporal formulas containing actions")) {
+        try rep.msg(2100, Reporter.cls_error, "{s}", .{m});
         return;
     }
     try rep.msg(
@@ -2553,4 +2639,77 @@ test "CLI v0.4.0 flags: -DTLA-Library, --prove, --trace, and --cache" {
     const t_code = try run_cli(gpa, env, t_argv, pipeline_runner, &aw.writer);
     try testing.expectEqual(@as(u8, 0), t_code);
     try testing.expect(has(aw.written(), "\"status\":\"ok\""));
+}
+
+test "wave25: -difftrace, -dumpTrace formats, and -loadTrace CLI round-trip" {
+    const gpa = testing.allocator;
+    const opts = try parse_ok(&.{
+        "-difftrace",
+        "-dumpTrace",
+        "json",
+        "a.json",
+        "-dumpTrace",
+        "tla",
+        "a.tla",
+        "-dumpTrace",
+        "cbor",
+        "a.cbor",
+        "-dumpTrace",
+        "dot",
+        "a.dot",
+        "-dumpTrace",
+        "tlcaction",
+        "a_act.tla",
+        "-loadTrace",
+        "json",
+        "a.json",
+        "S.tla",
+    });
+    try testing.expect(opts.diff_trace);
+    try testing.expectEqual(@as(u8, 5), opts.dump_trace_count);
+    try testing.expectEqual(types.LoadTraceFormat.json, opts.load_trace_format.?);
+    _ = try parse_fails(&.{ "-dumpTrace", "xml", "x.xml", "S" }, error.BadTraceFormat);
+    _ = try parse_fails(&.{ "-loadTrace", "dot", "x.dot", "S" }, error.BadTraceFormat);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "C.tla", .data =
+        \\---- MODULE C ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 1
+        \\Next == (x' = x + 1 /\ y' = y) \/ (x' = x + 2 /\ y' = y + 1)
+        \\Inv == x < 3
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "C.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    });
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_p = try std.fs.path.join(gpa, &.{ base, "C.tla" });
+    defer gpa.free(spec_p);
+    const json_p = try std.fs.path.join(gpa, &.{ base, "tr.json" });
+    defer gpa.free(json_p);
+    const dot_p = try std.fs.path.join(gpa, &.{ base, "tr.dot" });
+    defer gpa.free(dot_p);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const env = test_env(io);
+    const dump_argv = &.{
+        "-difftrace", "-dumpTrace", "json", json_p, "-dumpTrace", "dot", dot_p, spec_p,
+    };
+    const c1 = try run_cli(gpa, env, dump_argv, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 12), c1);
+    const json_txt = try tmp.dir.readFileAlloc(io, "tr.json", gpa, .limited(1 << 16));
+    defer gpa.free(json_txt);
+    try testing.expect(has(json_txt, "\"counterexample\""));
+
+    aw.clearRetainingCapacity();
+    const load_argv = &.{ "-loadTrace", "json", json_p, spec_p };
+    const c2 = try run_cli(gpa, env, load_argv, pipeline_runner, &aw.writer);
+    try testing.expectEqual(@as(u8, 12), c2);
 }

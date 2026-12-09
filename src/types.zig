@@ -69,6 +69,25 @@ pub const TierMode = enum(u8) {
     compare_tiers,
 };
 
+pub const DumpTraceFormat = enum(u8) {
+    json,
+    tla,
+    cbor,
+    dot,
+    tlcaction,
+    tlc,
+};
+
+pub const DumpTraceSpec = struct {
+    format: DumpTraceFormat,
+    path: []const u8,
+};
+
+pub const LoadTraceFormat = enum(u8) {
+    json,
+    tlc,
+};
+
 pub const CheckOptions = struct {
     workers: u32 = 1,
     auto_workers: bool = false,
@@ -87,6 +106,9 @@ pub const CheckOptions = struct {
     sim_file: ?[]const u8 = null,
     dump_path: ?[]const u8 = null,
     dump_dot: bool = false,
+    dump_traces: []const DumpTraceSpec = &.{},
+    load_trace_format: ?LoadTraceFormat = null,
+    load_trace_path: ?[]const u8 = null,
     continue_on_error: bool = false,
     max_set_size: u64 = 0,
     apply_view: bool = false,

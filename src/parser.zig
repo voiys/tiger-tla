@@ -393,6 +393,7 @@ const Module = struct {
     insts: std.ArrayList(ast.InstId) = .empty,
     assumes: std.ArrayList(ast.AssumeDecl) = .empty,
     submodules: std.ArrayList(ast.ModuleId) = .empty,
+    use_defs: std.ArrayList(ast.StrId) = .empty,
     recursive: std.ArrayList(ast.StrId) = .empty,
 };
 
@@ -2004,7 +2005,11 @@ const Parser = struct {
         } else if (token.is("USE") or token.is("HIDE")) {
             const is_hide = token.is("HIDE");
             _ = self.next();
-            if (is_hide) try self.validate_hide_facts();
+            if (is_hide) {
+                try self.validate_hide_facts();
+            } else {
+                try self.collect_use_defs(active);
+            }
             self.skip_proof();
         } else {
             const result = try self.run(.{ .definition_start = {} });
@@ -2024,6 +2029,21 @@ const Parser = struct {
         } else none;
         if (theorem and self.peek(0).is("ASSUME")) {
             self.skip_sequent_theorem();
+            if (name_id != none) {
+                const id = try self.store.add_def(self.gpa, .{
+                    .name = name_id,
+                    .params = .{},
+                    .body = none,
+                    .is_local = false,
+                    .is_recursive = false,
+                    .is_statement = true,
+                    .is_theorem = true,
+                    .is_sequent = true,
+                    .inst_id = none,
+                    .loc = self.loc(start),
+                });
+                try active.defs.append(self.scratch, id);
+            }
             return;
         }
         const body = (try self.run(.{ .expr = .{} })).node;
@@ -2037,6 +2057,7 @@ const Parser = struct {
                 .is_local = false,
                 .is_recursive = false,
                 .is_statement = true,
+                .is_theorem = theorem,
                 .inst_id = none,
                 .loc = self.loc(start),
             });
@@ -2116,6 +2137,26 @@ const Parser = struct {
     }
 
     /// SANY allows only theorem, assumption, step, or MODULE names as facts in HIDE.
+    fn collect_use_defs(self: *Parser, active: *Module) !void {
+        assert(self.frames.items.len == 0);
+        assert(self.module_name == active.name);
+        if (!self.eat("DEF") and !self.eat("DEFS")) return;
+        while (self.pos < self.tokens.len) {
+            const tok = self.peek(0);
+            if (tok.kind != .ident) return;
+            _ = self.next();
+            if (self.peek(0).is("!")) {
+                while (self.eat("!")) {
+                    if (self.pos < self.tokens.len) _ = self.next();
+                }
+            } else {
+                const sid = try self.pool.intern(self.gpa, tok.text);
+                try active.use_defs.append(self.scratch, sid);
+            }
+            if (!self.eat(",")) return;
+        }
+    }
+
     fn validate_hide_facts(self: *Parser) !void {
         assert(self.frames.items.len == 0);
         assert(self.module_name != none);
@@ -2152,6 +2193,7 @@ const Parser = struct {
         defer active.insts.deinit(self.scratch);
         defer active.assumes.deinit(self.scratch);
         defer active.submodules.deinit(self.scratch);
+        defer active.use_defs.deinit(self.scratch);
         defer active.recursive.deinit(self.scratch);
         self.mark_recursive(active.defs.items, active.recursive.items);
         if (self.imports) |imports| {
@@ -2175,6 +2217,7 @@ const Parser = struct {
                 &self.store.module_ids,
                 active.submodules.items,
             ),
+            .use_defs = try self.slice(ast.StrId, &self.store.str_ids, active.use_defs.items),
         });
         for (active.submodules.items) |child| {
             assert(child < id);

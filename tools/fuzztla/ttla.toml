@@ -1,0 +1,16 @@
+# ttla (tiger-tla), compared with TLC as the generic checker (ADR 0033).
+# Build ttla (`zig build`), then pass this file to FuzzTLA:
+#
+#   ./bin/fuzztla init --how=pbt --corpus corpus-ttla --generic /path/to/tools/fuzztla/ttla.toml
+#   ./bin/fuzztla run --corpus corpus-ttla
+#
+# ttla follows TLC's command line, configuration file, exit statuses, and statistics line,
+# supports temporal properties and fairness, and parses the bundled Apalache.tla and
+# Variants.tla modules, so this template keeps the full capability defaults
+# (errors = "exact", fairness = true, apalache = true, properties = true).
+
+[generic]
+name = "ttla"
+compatibility = "tlc"
+executable = "../../zig-out/bin/ttla"
+arguments = ["-workers", "1", "-deadlock", "-config", "{config}", "{module}"]

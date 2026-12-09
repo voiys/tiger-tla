@@ -27,7 +27,14 @@ pub const TranslateResult = struct {
     }
 };
 
-const Markers = struct { replace_from: usize, replace_to: usize, insert: bool };
+const Markers = struct {
+    replace_from: usize,
+    replace_to: usize,
+    begin_line_start: usize = 0,
+    begin_line_end: usize = 0,
+    update_chksum: bool = false,
+    insert: bool,
+};
 const begin = "\\* BEGIN TRANSLATION";
 const end = "\\* END TRANSLATION";
 
@@ -48,7 +55,9 @@ pub fn translate(gpa: Allocator, source: []const u8, opts: TranslateOptions) !Tr
     try expand.expand(&algorithm);
     const graph = try trans.lower(&algorithm);
     const generated = try gen.generate(&graph, prefix, opts);
-    const output = try rewrite(gpa, source, span, generated.tla);
+    const pcal_crc = line_crc32(comment.content);
+    const tla_crc = line_crc32(generated.tla);
+    const output = try rewrite(gpa, source, span, generated.tla, pcal_crc, tla_crc);
     errdefer gpa.free(output);
     const cfg = if (generated.cfg) |c| try gpa.dupe(u8, c) else null;
     return .{ .output = output, .changed = !std.mem.eql(u8, source, output), .cfg = cfg };
@@ -79,6 +88,9 @@ fn markers(src: []const u8, comment_end: usize) TranslateError!Markers {
     assert(comment_end <= src.len);
     assert(comment_end >= 4);
     var first: ?usize = null;
+    var b_start: usize = 0;
+    var b_end: usize = 0;
+    var has_chk = false;
     var start = comment_end;
     var depth: usize = 0;
     while (start < src.len) {
@@ -87,9 +99,19 @@ fn markers(src: []const u8, comment_end: usize) TranslateError!Markers {
         if (depth == 0 and marker(line, "BEGIN TRANSLATION")) {
             if (first != null or stop == src.len) return error.InvalidTranslationMarkers;
             first = stop + 1;
+            b_start = start;
+            b_end = if (stop > start and src[stop - 1] == '\r') stop - 1 else stop;
+            has_chk = std.mem.indexOf(u8, line, "chksum(") != null;
         } else if (depth == 0 and marker(line, "END TRANSLATION")) {
             const from = first orelse return error.InvalidTranslationMarkers;
-            return .{ .replace_from = from, .replace_to = start, .insert = false };
+            return .{
+                .replace_from = from,
+                .replace_to = start,
+                .begin_line_start = b_start,
+                .begin_line_end = b_end,
+                .update_chksum = has_chk,
+                .insert = false,
+            };
         }
         depth = try lx.line_depth(line, depth);
         start = stop + 1;
@@ -98,24 +120,68 @@ fn markers(src: []const u8, comment_end: usize) TranslateError!Markers {
     return .{ .replace_from = comment_end, .replace_to = comment_end, .insert = true };
 }
 
-fn rewrite(gpa: Allocator, src: []const u8, span: Markers, tla: []const u8) TranslateError![]u8 {
+fn line_crc32(text: []const u8) u32 {
+    assert(text.len <= lx.source_max);
+    var h = std.hash.Crc32.init();
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+        h.update(line);
+    }
+    const out = h.final();
+    assert(out <= std.math.maxInt(u32));
+    return out;
+}
+
+fn format_begin_line(buf: *[96]u8, pcal_crc: u32, tla_crc: u32) []const u8 {
+    assert(buf.len >= 96);
+    const s = std.fmt.bufPrint(
+        buf,
+        "{s} (chksum(pcal) = \"{x}\" /\\ chksum(tla) = \"{x}\")",
+        .{ begin, pcal_crc, tla_crc },
+    ) catch unreachable;
+    assert(s.len > begin.len);
+    return s;
+}
+
+fn rewrite(
+    gpa: Allocator,
+    src: []const u8,
+    span: Markers,
+    tla: []const u8,
+    pcal_crc: u32,
+    tla_crc: u32,
+) TranslateError![]u8 {
     assert(span.replace_from <= span.replace_to and span.replace_to <= src.len);
     assert(tla.len != 0 and tla[tla.len - 1] == '\n');
     const crlf = if (std.mem.indexOfScalar(u8, src, '\n')) |first| first > 0 and
         src[first - 1] == '\r' else false;
     const line_end = if (crlf) "\r\n" else "\n";
+    var chk_buf: [96]u8 = undefined;
+    const begin_line = format_begin_line(&chk_buf, pcal_crc, tla_crc);
     const added_cr = if (crlf) std.mem.count(u8, tla, "\n") else 0;
-    const tags_len = if (span.insert) begin.len + end.len + line_end.len * 3 else 0;
+    const tags_len = if (span.insert)
+        begin_line.len + end.len + line_end.len * 3
+    else if (span.update_chksum)
+        begin_line.len
+    else
+        0;
     const outside_len = src.len - (span.replace_to - span.replace_from);
     if (outside_len + tla.len + added_cr + tags_len > lx.source_max) {
         return error.TranslationLimit;
     }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    try out.appendSlice(gpa, src[0..span.replace_from]);
+    if (span.update_chksum) {
+        try out.appendSlice(gpa, src[0..span.begin_line_start]);
+        try out.appendSlice(gpa, begin_line);
+        try out.appendSlice(gpa, src[span.begin_line_end..span.replace_from]);
+    } else {
+        try out.appendSlice(gpa, src[0..span.replace_from]);
+    }
     if (span.insert) {
         try out.appendSlice(gpa, line_end);
-        try out.appendSlice(gpa, begin);
+        try out.appendSlice(gpa, begin_line);
         try out.appendSlice(gpa, line_end);
     }
     if (crlf) {
@@ -249,4 +315,32 @@ test "unfair process with strong label emits SF without spurious WF" {
     defer result.deinit(testing.allocator);
     try contains(result.output, "SF_vars(A)");
     try testing.expect(std.mem.indexOf(u8, result.output, "WF_vars") == null);
+}
+
+test "wave25: define INSTANCE multiple substitutions and CRC32 chksum markers" {
+    const c_src =
+        "---- MODULE PcalInstC ----\n" ++
+        "(* --algorithm M {\n" ++
+        "    define { I == INSTANCE Foo WITH A <- {}, B <- {} }\n" ++
+        "    { L: skip; }\n" ++
+        "} *)\n====\n";
+    var r1 = try translate(testing.allocator, c_src, .{});
+    defer r1.deinit(testing.allocator);
+    try contains(r1.output, "I == INSTANCE Foo WITH A <- {}, B <- {}");
+    try contains(r1.output, "\\* BEGIN TRANSLATION (chksum(pcal) = \"");
+    try contains(r1.output, "/\\ chksum(tla) = \"");
+
+    // Re-translating an already translated file updates chksum idempotently.
+    var r2 = try translate(testing.allocator, r1.output, .{});
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqualStrings(r1.output, r2.output);
+
+    const p_src =
+        "---- MODULE PcalInstP ----\n" ++
+        "(* --algorithm M\n" ++
+        "define\n    I == INSTANCE Foo WITH A <- {}, B <- {}\nend define;\n" ++
+        "begin\n    L: skip;\nend algorithm; *)\n====\n";
+    var r3 = try translate(testing.allocator, p_src, .{});
+    defer r3.deinit(testing.allocator);
+    try contains(r3.output, "I == INSTANCE Foo WITH A <- {}, B <- {}");
 }

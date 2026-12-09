@@ -186,6 +186,14 @@ const Sim = struct {
     acts: std.ArrayList(u32) = .empty,
     /// indices into `acts` of the admissible successors of the action tried
     keep: std.ArrayList(u32) = .empty,
+    distinct_fps: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    distinct_vals: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    retries: u64 = 0,
+    welford_mean: f64 = 0.0,
+    welford_m2: f64 = 0.0,
+    action_names: std.ArrayList([]const u8) = .empty,
+    behavior_actions: std.ArrayList(i64) = .empty,
+    total_actions: std.ArrayList(i64) = .empty,
 
     fn init(gpa: std.mem.Allocator, io: std.Io, env: *ModelEnv, opts: SimOptions) Sim {
         assert(env.frozen);
@@ -193,8 +201,11 @@ const Sim = struct {
         var rng = Rng.init(opts.seed, opts.aril);
         // RandomElement and friends follow the seed too (everystate seeds them the same way).
         env.ctx.rng = rng.next() | 1;
+        env.ctx.config.mode = "simulate";
         env.ctx.config.seed = @bitCast(opts.seed);
         env.ctx.config.deadlock = opts.check_deadlock and env.check_deadlock;
+        env.ctx.stats.sim_mode = true;
+        env.ctx.stats.worker = 0;
         const n = env.var_count();
         return .{ .gpa = gpa, .io = io, .env = env, .opts = opts, .rng = rng, .n = n };
     }
@@ -206,6 +217,16 @@ const Sim = struct {
         self.trace_act.deinit(self.gpa);
         self.acts.deinit(self.gpa);
         self.keep.deinit(self.gpa);
+        self.distinct_fps.deinit(self.gpa);
+        self.distinct_vals.deinit(self.gpa);
+        self.action_names.deinit(self.gpa);
+        self.behavior_actions.deinit(self.gpa);
+        self.total_actions.deinit(self.gpa);
+        self.env.ctx.stats.sim_mode = false;
+        self.env.ctx.stats.action_names = &.{};
+        self.env.ctx.stats.behavior_actions = &.{};
+        self.env.ctx.stats.total_actions = &.{};
+        self.env.ctx.config.mode = "bfs";
     }
 
     fn final_stats(self: *const Sim) SimStats {
@@ -249,12 +270,13 @@ const Sim = struct {
             .runtime_error,
             "Simulation needs a specification with at least one variable.",
         );
+        try self.init_action_stats();
         if (try self.initial()) |r| return r;
         if (self.env.actions.items.len == 0) return self.plain_failure(
             .runtime_error,
             "No next state actions defined to generate successor states from.",
         );
-        const limit = if (self.opts.num_traces == 0) default_traces else self.opts.num_traces;
+        const limit = if (self.opts.num_traces == 0) std.math.maxInt(u64) else self.opts.num_traces;
         var traces: u64 = 0;
         while (traces < limit and self.budget_left()) : (traces += 1) {
             if (try self.behaviour(traces)) |r| return r;
@@ -264,12 +286,54 @@ const Sim = struct {
         return .{ .status = .ok };
     }
 
+    fn init_action_stats(self: *Sim) Error!void {
+        assert(self.env.frozen);
+        assert(self.action_names.items.len == 0);
+        const nact = self.env.actions.items.len;
+        try self.action_names.ensureTotalCapacity(self.gpa, nact);
+        try self.behavior_actions.appendNTimes(self.gpa, 0, nact);
+        try self.total_actions.appendNTimes(self.gpa, 0, nact);
+        for (self.env.actions.items) |a| {
+            self.action_names.appendAssumeCapacity(self.env.name_text(a.name));
+        }
+        self.sync_sim_stats();
+    }
+
+    fn record_distinct_state(self: *Sim, row: []const ValueId) Error!void {
+        assert(row.len == self.n);
+        assert(self.env.frozen);
+        var state_h: u64 = 0x9E37_79B9_7F4A_7C15;
+        for (row) |v| {
+            const fp = (self.env.pool.value_fp(v) catch return).fold64();
+            state_h = std.hash.Wyhash.hash(state_h, std.mem.asBytes(&fp));
+            _ = try self.distinct_vals.getOrPut(self.gpa, fp);
+        }
+        _ = try self.distinct_fps.getOrPut(self.gpa, state_h);
+    }
+
+    fn sync_sim_stats(self: *Sim) void {
+        assert(self.behavior_actions.items.len == self.action_names.items.len);
+        assert(self.total_actions.items.len == self.action_names.items.len);
+        const st = &self.env.ctx.stats;
+        st.sim_mode = true;
+        st.traces = @intCast(@min(self.completed, std.math.maxInt(i64)));
+        st.generated = @intCast(@min(self.generated, std.math.maxInt(i64)));
+        st.diameter = self.longest;
+        st.distinct = @intCast(self.distinct_fps.count());
+        st.distinct_values = @intCast(self.distinct_vals.count());
+        st.retries = @intCast(@min(self.retries, std.math.maxInt(i64)));
+        st.level_mean = @intFromFloat(@round(self.welford_mean));
+        const denom: f64 = @floatFromInt(self.completed + 1);
+        st.level_variance = @intFromFloat(@round(self.welford_m2 / denom));
+        st.action_names = self.action_names.items;
+        st.behavior_actions = self.behavior_actions.items;
+        st.total_actions = self.total_actions.items;
+    }
+
     fn check_postconditions(self: *Sim) Error!?types.CheckResult {
         assert(self.env.frozen);
         const env = self.env;
-        env.ctx.stats.traces = @intCast(@min(self.completed, std.math.maxInt(i64)));
-        env.ctx.stats.generated = @intCast(@min(self.generated, std.math.maxInt(i64)));
-        env.ctx.stats.diameter = self.longest;
+        self.sync_sim_stats();
         for (env.postconditions.items) |p| {
             const ok = env.eval_pred(p, null, null) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -309,6 +373,10 @@ const Sim = struct {
         try self.trace_act.ensureUnusedCapacity(self.gpa, 1);
         self.trace.appendSliceAssumeCapacity(start);
         self.trace_act.appendAssumeCapacity(-1);
+        @memset(self.behavior_actions.items, 0);
+        self.env.ctx.stats.behavior_id = @intCast(@min(number + 1, std.math.maxInt(i64)));
+        try self.record_distinct_state(start);
+        self.sync_sim_stats();
         self.longest = @max(self.longest, 1);
         var steps: u32 = 0;
         while (steps < self.opts.max_depth and self.budget_left()) : (steps += 1) {
@@ -328,8 +396,12 @@ const Sim = struct {
             if (try self.write_trace(prefix, number)) |r| return r;
         }
         self.completed += 1;
-        self.env.ctx.stats.traces = @intCast(@min(self.completed, std.math.maxInt(i64)));
+        const tl: f64 = @floatFromInt(@min(self.trace_len(), self.opts.max_depth));
+        const delta = tl - self.welford_mean;
+        self.welford_mean += delta / @as(f64, @floatFromInt(self.completed));
+        self.welford_m2 += delta * (tl - self.welford_mean);
         self.depth_sum += @min(self.trace_len(), @as(u64, self.opts.max_depth) + 1);
+        self.sync_sim_stats();
         return null;
     }
 
@@ -476,8 +548,10 @@ const Sim = struct {
         const total = self.rows.items.len / n;
         var k: usize = 0;
         while (k < total) : (k += 1) {
+            if (self.env.ctx.stop_requested) break;
             const r = self.rows.items[k * n .. (k + 1) * n];
             self.generated += 1;
+            self.sync_sim_stats();
             if (try self.initial_one(r)) |f| return f;
         }
         self.env.reset_scratch();
@@ -550,8 +624,15 @@ const Sim = struct {
             if (self.keep.items.len > 0) {
                 const k = self.keep.items[self.rng.below(self.keep.items.len)];
                 const t = self.rows.items[k * self.n .. (k + 1) * self.n];
+                if (index < self.behavior_actions.items.len) {
+                    self.behavior_actions.items[index] += 1;
+                    self.total_actions.items[index] += 1;
+                }
+                try self.record_distinct_state(t);
+                self.sync_sim_stats();
                 return try self.advance(t, @intCast(index));
             }
+            self.retries += 1;
             index = (index + stride) % nact;
         }
         const deadlock = self.opts.check_deadlock and self.env.check_deadlock;
@@ -786,6 +867,8 @@ const Sim = struct {
                 self.trace_row(k + 1)
             else if (k + 1 == self.trace_len() and extra != null) extra.?.row else null;
             num += 1;
+            if (num == 1) self.env.ce_clear();
+            try self.env.ce_push(act, r);
             const diff_prev: ?[]const ValueId = if (self.opts.diff_trace) prev else null;
             try write_state_diff(self.gpa, self.env, &out, num, act, r, nxt, diff_prev);
             prev = r;

@@ -533,12 +533,19 @@ pub const ProductCursor = struct {
         return c;
     }
 
-    fn init_interval(self: *ProductCursor, p: *const ValuePool, s: ValueId) Error!void {
+    fn init_interval(self: *ProductCursor, p: *ValuePool, s: ValueId) Error!void {
         assert(p.get(s).tag == .interval);
         assert(self.done);
         const lo = p.get(s).i;
         const hi = p.interval_hi(s);
         if (hi < lo) return;
+        if (hi - lo >= tlc_int_max) {
+            return p.fail(
+                "Size of interval value exceeds the maximum representable " ++
+                    "size (32bits): {d}..{d}.",
+                .{ lo, hi },
+            );
+        }
         self.kind = .interval;
         self.lo = lo;
         self.hi = hi;
@@ -2325,7 +2332,12 @@ pub const ValuePool = struct {
                 const c = self.enum_slot(s);
                 break :blk if (c == none) -1 else self.get(c).n;
             },
-            .interval => @max(0, self.interval_hi(s) - e.i + 1),
+            .interval => blk: {
+                const hi = self.interval_hi(s);
+                if (hi < e.i) break :blk 0;
+                const sz = hi - e.i + 1;
+                break :blk if (sz > tlc_int_max) -1 else sz;
+            },
             .subset, .fcn_set, .rec_set, .cross, .k_subset, .seq_set => e.i,
             else => blk: {
                 const c = self.enum_slot(s);
@@ -2483,7 +2495,7 @@ pub const ValuePool = struct {
             .tag = .seq_set,
             .a = base,
             .fin = empty,
-            .i = if (empty) 1 else -1,
+            .i = -1,
         };
         const id = try self.alloc(.scratch, e, &.{});
         assert(self.get(id).fin == empty);
@@ -2605,7 +2617,95 @@ pub const ValuePool = struct {
         assert(id != none);
         const e = self.get(id);
         assert(is_set_tag(e.tag));
-        return e.fin;
+        if (e.tag == .set_enum or e.tag == .interval) return true;
+        if (!e.fin or e.tag == .seq_set) return false;
+        return self.enumerable_compound(id);
+    }
+
+    fn enumerable_compound(self: *const ValuePool, root: ValueId) bool {
+        assert(root != none);
+        assert(self.consistent());
+        var stack: [64]ValueId = undefined;
+        var sp: usize = 0;
+        stack[sp] = root;
+        sp += 1;
+        while (sp > 0) {
+            sp -= 1;
+            const s = stack[sp];
+            const e = self.get(s);
+            if (!is_set_tag(e.tag) or !e.fin) return false;
+            switch (e.tag) {
+                .set_enum, .interval => {},
+                .seq_set, .inf_nat, .inf_int, .inf_real, .inf_string, .any_set, .filter_set => {
+                    return false;
+                },
+                .subset, .diff => if (sp < stack.len) {
+                    stack[sp] = e.a;
+                    sp += 1;
+                },
+                .k_subset => if (e.b > 0 and sp < stack.len) {
+                    stack[sp] = e.a;
+                    sp += 1;
+                },
+                .fcn_set => {
+                    if (self.known_size(e.a) == 0) continue;
+                    if (self.known_size(e.b) == 0 and self.is_definitely_nonempty(e.a)) continue;
+                    if (sp + 1 < stack.len) {
+                        stack[sp] = e.a;
+                        stack[sp + 1] = e.b;
+                        sp += 2;
+                    }
+                },
+                .cup => if (sp + 1 < stack.len) {
+                    stack[sp] = e.a;
+                    stack[sp + 1] = e.b;
+                    sp += 2;
+                },
+                .cap => if (!self.enumerable_leaf(e.a) and !self.enumerable_leaf(e.b)) return false,
+                .cross, .rec_set => if (!self.push_prod_enum(&stack, &sp, s, e)) continue,
+                .union_set => for (0..e.n) |k| {
+                    if (sp < stack.len) {
+                        stack[sp] = self.kid(s, @intCast(k));
+                        sp += 1;
+                    }
+                },
+                else => return false,
+            }
+        }
+        return true;
+    }
+
+    fn push_prod_enum(
+        self: *const ValuePool,
+        stack: *[64]ValueId,
+        sp: *usize,
+        s: ValueId,
+        e: Entry,
+    ) bool {
+        assert(e.tag == .cross or e.tag == .rec_set);
+        assert(sp.* <= stack.len);
+        const base: u32 = if (e.tag == .rec_set) e.n else 0;
+        for (0..e.n) |k| {
+            if (self.known_size(self.kid(s, base + @as(u32, @intCast(k)))) == 0) return false;
+        }
+        for (0..e.n) |k| {
+            if (sp.* < stack.len) {
+                stack[sp.*] = self.kid(s, base + @as(u32, @intCast(k)));
+                sp.* += 1;
+            }
+        }
+        return true;
+    }
+
+    fn enumerable_leaf(self: *const ValuePool, s: ValueId) bool {
+        assert(s != none);
+        const e = self.get(s);
+        if (!is_set_tag(e.tag) or !e.fin) return false;
+        return switch (e.tag) {
+            .set_enum, .interval => true,
+            .seq_set, .inf_nat, .inf_int, .inf_real, .inf_string, .any_set, .filter_set => false,
+            else => true,
+        };
     }
 
     inline fn is_derived(t: Tag) bool {
@@ -3262,8 +3362,12 @@ pub const ValuePool = struct {
         const n: u32 = @intCast(kids.len);
         while (idx + 4 <= n) : (idx += 4) {
             const chunk: @Vector(4, u32) = kids[idx..][0..4].*;
-            const mask: u4 = @bitCast(chunk == needle);
-            if (mask != 0) return idx + @ctz(mask);
+            const eq = chunk == needle;
+            if (@reduce(.Or, eq)) {
+                inline for (0..4) |lane| {
+                    if (eq[lane]) return idx + @as(u32, lane);
+                }
+            }
         }
         while (idx < n) : (idx += 1) {
             if (kids[idx] == v) return idx;
@@ -3830,9 +3934,12 @@ pub const ValuePool = struct {
                 try self.worker_flags.put(self.gpa, x, cur | 2);
                 return;
             }
-            const skip_mat = (e.tag == .subset and self.known_size(e.a) > subset_enum_max) or
+            const skip_mat = e.tag == .seq_set or
+                (e.tag == .subset and self.known_size(e.a) > subset_enum_max) or
                 (e.tag == .k_subset and e.b > 0 and e.i > 50);
-            if (is_set_tag(e.tag) and e.fin and !skip_mat and (e.tag != .set_enum or e.b != 0)) {
+            if (is_set_tag(e.tag) and self.enumerable(x) and
+                !skip_mat and (e.tag != .set_enum or e.b != 0))
+            {
                 const c = try self.materialize(x);
                 assert(self.get(c).tag == .set_enum);
                 try self.worker_enums.put(self.gpa, x, c);
@@ -3845,9 +3952,12 @@ pub const ValuePool = struct {
             self.entry_ptr(x).prep = true;
             return;
         }
-        const skip_mat = (e.tag == .subset and self.known_size(e.a) > subset_enum_max) or
+        const skip_mat = e.tag == .seq_set or
+            (e.tag == .subset and self.known_size(e.a) > subset_enum_max) or
             (e.tag == .k_subset and e.b > 0 and e.i > 50);
-        if (is_set_tag(e.tag) and e.fin and !skip_mat and (e.tag != .set_enum or e.b != 0)) {
+        if (is_set_tag(e.tag) and self.enumerable(x) and
+            !skip_mat and (e.tag != .set_enum or e.b != 0))
+        {
             const c = try self.materialize(x);
             assert(self.get(c).tag == .set_enum);
             self.arena_of(x).enums.items[self.local_slot(x)] = c;
@@ -3866,7 +3976,7 @@ pub const ValuePool = struct {
             "",
         );
         if (e.tag == .set_enum and e.b == 0) return s;
-        if (!e.fin) return self.not_enumerable(s);
+        if (!self.enumerable(s)) return self.not_enumerable(s);
         try self.ensure(.deep, s);
         const c = self.enum_slot(s);
         if (c == none) return self.materialize(s);
@@ -3874,14 +3984,35 @@ pub const ValuePool = struct {
         return c;
     }
 
-    fn not_enumerable(self: *ValuePool, s: ValueId) Error {
+    pub fn not_enumerable(self: *ValuePool, s: ValueId) Error {
         assert(s != none);
         const e = self.get(s);
         assert(is_set_tag(e.tag));
-        if (e.tag == .seq_set) {
-            return self.fail_value("Attempted to enumerate the non-enumerable set Seq(", e.a, ").");
-        }
-        return self.fail_value("Attempted to enumerate a non-enumerable set (", s, ").");
+        return switch (e.tag) {
+            .seq_set => self.fail_value(
+                "TLC encountered the non-enumerable quantifier bound\n",
+                s,
+                "",
+            ),
+            .cup => self.fail_enum_cup(e.a, e.b),
+            .cap => self.fail_enum_cap(e.a, e.b),
+            .diff => self.fail_value(
+                "Attempted to enumerate S \\ T when S:\n",
+                e.a,
+                "\nis not enumerable.",
+            ),
+            .filter_set => self.fail_enum_filter(e.a),
+            .union_set => self.fail(
+                "Attempted to enumerate UNION(s), but some element of s is nonenumerable.",
+                .{},
+            ),
+            .fcn_set => self.fail_value(
+                "Attempted to enumerate a set of the form [D -> R],but the domain D:\n",
+                e.a,
+                "\ncannot be enumerated.",
+            ),
+            else => self.fail_value("Attempted to enumerate a non-enumerable set (", s, ")."),
+        };
     }
 
     /// The enumeration if one is cached (or the set is enumerated already), else `none`.
@@ -3927,7 +4058,13 @@ pub const ValuePool = struct {
         assert(s != none);
         const e = self.get(s);
         assert(is_set_tag(e.tag));
-        if (!e.fin) return self.not_enumerable(s);
+        if (is_user_set(e.tag)) {
+            return self.fail_value(
+                "Attempted to compute the number of elements in the overridden value ",
+                s,
+                ".",
+            );
+        }
         return (try self.set_size_work(s)) orelse self.not_enumerable(s);
     }
 
@@ -3971,12 +4108,23 @@ pub const ValuePool = struct {
                 return vals.append(self.gpa, self.get(c).n);
             },
             .interval => {
+                const hi = self.interval_hi(f.s);
+                if (hi >= e.i and hi - e.i >= tlc_int_max) {
+                    return self.fail(
+                        "Size of interval value exceeds the maximum representable " ++
+                            "size (32bits): {d}..{d}.",
+                        .{ e.i, hi },
+                    );
+                }
                 _ = frames.pop();
-                return vals.append(self.gpa, @max(0, self.interval_hi(f.s) - e.i + 1));
+                return vals.append(self.gpa, @max(0, hi - e.i + 1));
             },
-            .seq_set => {
-                _ = frames.pop();
-                return vals.append(self.gpa, if (e.fin) 1 else null);
+            .seq_set, .inf_nat, .inf_int, .inf_real, .inf_string => {
+                return self.fail_value(
+                    "Attempted to compute the number of elements in the overridden value ",
+                    f.s,
+                    ".",
+                );
             },
             .subset, .k_subset => return self.set_size_unary(frames, vals, e),
             .fcn_set => return self.set_size_fcn(frames, vals, e),
@@ -4389,7 +4537,7 @@ pub const ValuePool = struct {
             .subset => self.mat_subset(x),
             .fcn_set => self.mat_fcn_set(x),
             .rec_set, .cross => self.mat_product(x),
-            .seq_set => self.mk_set_sorted(self.where_of(x), &.{self.empty_tuple}),
+            .seq_set => self.not_enumerable(x),
             .k_subset => self.mat_k_subset(x),
             .cup, .union_set => self.mat_union(x),
             .cap, .diff => self.mat_filter_binary(x),
@@ -4708,7 +4856,7 @@ pub const ValuePool = struct {
         const e = self.get(x);
         var src = e.a;
         var other = e.b;
-        if (e.tag == .cap and !self.get(e.a).fin) {
+        if (e.tag == .cap and !self.enumerable(e.a)) {
             src = e.b;
             other = e.a;
         }
@@ -5197,6 +5345,45 @@ pub const ValuePool = struct {
         return t == .inf_nat or t == .inf_int or t == .inf_real or t == .inf_string;
     }
 
+    inline fn is_user_set(t: Tag) bool {
+        return is_inf(t) or t == .seq_set;
+    }
+
+    pub fn has_lazy(self: *const ValuePool, root: ValueId) bool {
+        assert(root != none);
+        assert(self.consistent());
+        if (self.perm_lazy_end == 0 and self.scratch_lazy_end == 0) return false;
+        const e0 = self.get(root);
+        if (e0.tag == .lazy_fcn) return true;
+        if (e0.tag != .tuple and e0.tag != .record) return false;
+        var stack: [64]ValueId = undefined;
+        var sp: usize = 0;
+        stack[sp] = root;
+        sp += 1;
+        while (sp > 0) {
+            sp -= 1;
+            const cur_id = stack[sp];
+            const cur = self.get(cur_id);
+            if (cur.tag == .lazy_fcn) return true;
+            const base: u32 = switch (cur.tag) {
+                .tuple => 0,
+                .record => cur.n,
+                else => continue,
+            };
+            var k: u32 = 0;
+            while (k < cur.n) : (k += 1) {
+                const child = self.kid(cur_id, base + k);
+                const ce = self.get(child);
+                if (ce.tag == .lazy_fcn) return true;
+                if ((ce.tag == .tuple or ce.tag == .record) and sp < stack.len) {
+                    stack[sp] = child;
+                    sp += 1;
+                }
+            }
+        }
+        return false;
+    }
+
     fn cmp_sets(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
         assert(a != none);
         assert(b != none);
@@ -5206,15 +5393,21 @@ pub const ValuePool = struct {
             @intFromEnum(ea.tag),
             @intFromEnum(eb.tag),
         );
-        if (is_inf(ea.tag) or is_inf(eb.tag)) {
-            const u = if (is_inf(ea.tag)) a else b;
-            const o = if (is_inf(ea.tag)) b else a;
-            self.msg_reset();
-            try self.msg_text("Attempted to compare overridden value ");
-            try self.msg_val(u);
-            try self.msg_text(" with non-overridden value:\n");
-            try self.msg_val(o);
-            return error.EvalFailed;
+        if (ea.tag == .seq_set and eb.tag == .seq_set) {
+            try self.cmp_stack.append(self.gpa, ea.a);
+            try self.cmp_stack.append(self.gpa, eb.a);
+            return .eq;
+        }
+        if (!self.enumerable(a) and !is_user_set(ea.tag)) return self.not_enumerable(a);
+        if (!self.enumerable(b) and !is_user_set(eb.tag)) return self.not_enumerable(b);
+        if (is_user_set(ea.tag) or is_user_set(eb.tag)) {
+            if (is_user_set(ea.tag) and is_user_set(eb.tag)) return std.math.order(
+                @intFromEnum(ea.tag),
+                @intFromEnum(eb.tag),
+            );
+            const u = if (is_user_set(ea.tag)) a else b;
+            const o = if (is_user_set(ea.tag)) b else a;
+            return self.fail_overridden_cmp(u, o);
         }
         if (ea.tag == .k_subset and eb.tag == .k_subset) {
             if (!ea.fin and !eb.fin) {
@@ -5257,7 +5450,7 @@ pub const ValuePool = struct {
         assert(s != none);
         const e = self.get(s);
         assert(is_set_tag(e.tag));
-        if (!e.fin) return self.not_enumerable(s);
+        if (!e.fin or e.tag == .seq_set) return self.not_enumerable(s);
         const c = self.cached_enum(s);
         if (c != none) return c;
         if (e.tag == .k_subset) {
@@ -5435,7 +5628,25 @@ pub const ValuePool = struct {
     fn eq_fail(self: *ValuePool, a: ValueId, b: ValueId) Error {
         assert(a != none);
         assert(b != none);
-        const ta = self.get(a).tag;
+        const ea = self.get(a);
+        const eb = self.get(b);
+        if (ea.tag == .lazy_fcn and ea.i > 0 and ea.i != none) {
+            const dom: ValueId = @intCast(ea.i);
+            if (is_user_set(self.get(dom).tag)) return self.fail_value(
+                "Attempted to compute the number of elements in the overridden value ",
+                dom,
+                ".",
+            );
+        }
+        if (eb.tag == .lazy_fcn and eb.i > 0 and eb.i != none) {
+            const dom: ValueId = @intCast(eb.i);
+            if (is_user_set(self.get(dom).tag)) return self.fail_value(
+                "Attempted to compute the number of elements in the overridden value ",
+                dom,
+                ".",
+            );
+        }
+        const ta = ea.tag;
         self.msg_reset();
         try self.msg_print("Attempted to check equality of {s} ", .{kind_name(ta)});
         try self.msg_val(a);
@@ -5606,7 +5817,9 @@ pub const ValuePool = struct {
             try self.eq_stack.append(self.gpa, eb.a);
             return true;
         }
-        if (!ea.fin or !eb.fin) return self.eq_lazy_sets(a, b);
+        if (!self.enumerable(a) or !self.enumerable(b)) {
+            return self.eq_lazy_sets(a, b);
+        }
         const ca = try self.enum_for_core(a);
         const cb = try self.enum_for_core(b);
         if (self.get(ca).n != self.get(cb).n) return false;
@@ -5618,7 +5831,7 @@ pub const ValuePool = struct {
         assert(a != none);
         const ea = self.get(a);
         const eb = self.get(b);
-        assert(!ea.fin or !eb.fin);
+        assert(!self.enumerable(a) or !self.enumerable(b));
         if (is_inf(ea.tag) and is_inf(eb.tag)) return ea.tag == eb.tag;
         if (ea.tag == .any_set and eb.tag == .any_set) return true;
         if (ea.tag == .k_subset and eb.tag == .k_subset and ea.b > 0 and eb.b > 0) {
@@ -5657,8 +5870,105 @@ pub const ValuePool = struct {
             try self.push_pairs_rev(&self.eq_stack, a, 0, b, 0, ea.n);
             return true;
         }
+        return self.eq_lazy_mismatch(a, b, ea, eb);
+    }
+
+    fn eq_lazy_mismatch(self: *ValuePool, a: ValueId, b: ValueId, ea: Entry, eb: Entry) Error!bool {
+        assert(a != none);
+        assert(b != none);
+        if (ea.tag == .cup or eb.tag == .cup) {
+            const c = if (ea.tag == .cup) ea else eb;
+            return self.fail_enum_cup(c.a, c.b);
+        }
+        if (ea.tag == .cap or eb.tag == .cap) {
+            const c = if (ea.tag == .cap) ea else eb;
+            return self.fail_enum_cap(c.a, c.b);
+        }
+        if (ea.tag == .diff or eb.tag == .diff) {
+            const d = if (ea.tag == .diff) ea else eb;
+            return self.fail_value(
+                "Attempted to enumerate S \\ T when S:\n",
+                d.a,
+                "\nis not enumerable.",
+            );
+        }
+        if (ea.tag == .filter_set or eb.tag == .filter_set) {
+            const fl = if (ea.tag == .filter_set) ea else eb;
+            return self.fail_enum_filter(fl.a);
+        }
+        if (ea.tag == .union_set or eb.tag == .union_set) {
+            return self.fail(
+                "Attempted to enumerate UNION(s), but some element of s is nonenumerable.",
+                .{},
+            );
+        }
+        if (is_user_set(ea.tag) and !is_user_set(eb.tag)) {
+            return self.fail_overridden_cmp(a, b);
+        }
+        if (is_user_set(eb.tag) and !is_user_set(ea.tag)) {
+            if (ea.tag == .set_enum) return self.fail_set_eq_val(a, b);
+            return self.fail_overridden_cmp(b, a);
+        }
         if (ea.fin != eb.fin) return false;
         return self.fail("Attempted to check equality of two non-enumerable sets.", .{});
+    }
+
+    fn fail_overridden_cmp(self: *ValuePool, u: ValueId, o: ValueId) Error {
+        assert(u != none);
+        assert(o != none);
+        self.msg_reset();
+        try self.msg_text("Attempted to compare overridden value ");
+        try self.msg_val(u);
+        try self.msg_text(" with non-overridden value:\n");
+        try self.msg_val(o);
+        return error.EvalFailed;
+    }
+
+    fn fail_set_eq_val(self: *ValuePool, s: ValueId, v: ValueId) Error {
+        assert(s != none);
+        assert(v != none);
+        self.msg_reset();
+        try self.msg_text("Attempted to check equality of the set ");
+        try self.msg_val(s);
+        try self.msg_text(" with the value:\n");
+        try self.msg_val(v);
+        return error.EvalFailed;
+    }
+
+    fn fail_enum_cup(self: *ValuePool, a: ValueId, b: ValueId) Error {
+        assert(a != none);
+        assert(b != none);
+        const s1 = if (!self.enumerable(a) and self.enumerable(b)) b else a;
+        const s2 = if (!self.enumerable(a) and self.enumerable(b)) a else b;
+        self.msg_reset();
+        try self.msg_text("Attempted to enumerate S \\cup T when S:\n");
+        try self.msg_val(s1);
+        try self.msg_text("\nand T:\n");
+        try self.msg_val(s2);
+        try self.msg_text("\nare not both enumerable");
+        return error.EvalFailed;
+    }
+
+    fn fail_enum_cap(self: *ValuePool, a: ValueId, b: ValueId) Error {
+        assert(a != none);
+        assert(b != none);
+        self.msg_reset();
+        try self.msg_text("Attempted to enumerate S \\cap T when neither S:\n");
+        try self.msg_val(a);
+        try self.msg_text("\nnor T:\n");
+        try self.msg_val(b);
+        try self.msg_text("\nis enumerable");
+        return error.EvalFailed;
+    }
+
+    fn fail_enum_filter(self: *ValuePool, base: ValueId) Error {
+        assert(base != none);
+        assert(self.consistent());
+        return self.fail_value(
+            "Attempted to enumerate { x \\in S : p(x) } when S:\n",
+            base,
+            "\nis not enumerable",
+        );
     }
 
     // ---------------------------------------------------------------- membership
@@ -5981,9 +6291,12 @@ pub const ValuePool = struct {
     fn mem_set_enum(self: *ValuePool, s: ValueId, e: Entry, v: ValueId) Error!bool {
         assert(e.tag == .set_enum);
         assert(v != none);
-        if (e.b == 0) return (try self.bsearch_kids(s, 0, e.n, v)) != null;
-        if (self.cached_enum(s) != none) {
-            const c = self.cached_enum(s);
+        if (e.b == 0) {
+            if (e.deep or self.task_done(.deep, s)) {
+                return (try self.bsearch_kids(s, 0, e.n, v)) != null;
+            }
+        } else if (self.enum_slot(s) != none) {
+            const c = self.enum_slot(s);
             return (try self.bsearch_kids(c, 0, self.get(c).n, v)) != null;
         }
         var k: u32 = 0;

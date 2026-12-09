@@ -2013,7 +2013,7 @@ const JsonReader = struct {
     }
 };
 
-fn json_parse(p: *ValuePool, text: []const u8) Error!ValueId {
+pub fn json_parse(p: *ValuePool, text: []const u8) Error!ValueId {
     assert(text.len <= io_bytes_max);
     var r: JsonReader = .{ .p = p, .text = text };
     defer r.deinit();

@@ -221,6 +221,8 @@ pub const DefNode = struct {
     is_local: bool,
     is_recursive: bool,
     is_statement: bool = false,
+    is_theorem: bool = false,
+    is_sequent: bool = false,
     inst_id: InstId,
     loc: SrcLoc,
 };
@@ -251,6 +253,7 @@ pub const ModuleAst = struct {
     insts: RangeSlice,
     assumes: RangeSlice,
     submodules: RangeSlice,
+    use_defs: RangeSlice = .{},
 };
 
 /// Flat Structure-of-Arrays AST store indexed by 32-bit IDs.

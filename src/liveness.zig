@@ -359,7 +359,7 @@ pub const TempExprPool = struct {
     ) Error!TempId {
         assert(self.level(act) <= level_action);
         assert(self.level(unchanged) <= level_action);
-        return self.conj2(gpa, act, try self.negate(gpa, unchanged));
+        return self.conj2(gpa, try self.negate(gpa, unchanged), act);
     }
 
     fn leaf(
@@ -682,7 +682,7 @@ const Rewriter = struct {
         return .{ .done = try pool.always(self.gpa, a) };
     }
 
-    /// `simp(<>a)`: the dual of `step_always`.
+    /// `simp(<>a)`: the dual of `step_always`, plus `<>([]p /\ []q) = <>[]p /\ <>[]q`.
     fn step_eventually(self: *Rewriter, a: TempId) Error!Step {
         const pool = self.pool;
         const n = pool.node(a);
@@ -691,6 +691,10 @@ const Rewriter = struct {
         if (n.kind == .or_op and n.level == level_temporal) {
             if (try self.map_kids(a, .evt, null)) |sub| return .{ .need = sub };
             return .{ .done = try pool.junction(self.gpa, false, self.items.items) };
+        }
+        if (n.kind == .and_op and n.level == level_temporal and all_always(pool, a)) {
+            if (try self.map_kids(a, .evt, null)) |sub| return .{ .need = sub };
+            return .{ .done = try pool.junction(self.gpa, true, self.items.items) };
         }
         if (n.kind == .always) {
             const b = pool.node(n.a);
@@ -701,6 +705,16 @@ const Rewriter = struct {
             }
         }
         return .{ .done = try pool.eventually(self.gpa, a) };
+    }
+
+    fn all_always(pool: *const TempExprPool, id: TempId) bool {
+        const ks = pool.kids_of(id);
+        assert(ks.len > 0);
+        for (ks) |k| {
+            if (pool.node(k).kind != .always) return false;
+        }
+        assert(pool.node(ks[0]).kind == .always);
+        return true;
     }
 };
 
@@ -3260,6 +3274,7 @@ pub const SafetyMonitor = struct {
     ) Error!?SafetyHit {
         assert(self.trackers.items.len > 0);
         assert(self.eval_stack.items.len == 0);
+        if (graph.state_count == 0) return null;
         self.reset();
         const prev_skip = self.skip_atom_cache;
         self.skip_atom_cache = skip_atom_cache;

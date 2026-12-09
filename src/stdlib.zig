@@ -613,16 +613,28 @@ pub fn is_community_module(name: []const u8) bool {
 pub const Stats = struct {
     level: i64 = 0,
     distinct: i64 = 0,
+    initial: i64 = 0,
     generated: i64 = 0,
     queue: i64 = 0,
     diameter: i64 = 0,
+    duration: i64 = 0,
+    worker: i64 = 0,
     traces: i64 = 0,
+    sim_mode: bool = false,
+    behavior_id: i64 = 0,
+    distinct_values: i64 = 0,
+    retries: i64 = 0,
+    level_mean: i64 = 0,
+    level_variance: i64 = 0,
+    action_names: []const []const u8 = &.{},
+    behavior_actions: []const i64 = &.{},
+    total_actions: []const i64 = &.{},
 };
 
 /// What `TLCGet("config")` reports, as TLC v1.8.0's `ModelChecker.createConfig` builds it in
-/// breadth-first mode. The host sets the fields it knows; `seed` and `fingerprint` vary per TLC
-/// run, and `install` names TLC's jar, so no fixed value can match TLC byte for byte.
+/// breadth-first or simulation mode.
 pub const Config = struct {
+    mode: []const u8 = "bfs",
     deadlock: bool = true,
     workers: i64 = 1,
     seed: i64 = 0,
@@ -860,6 +872,12 @@ fn power(p: *ValuePool, b: i64, x: i64) Error!ValueId {
         return p.fail(
             "The second argument of ^ should be a natural number, but instead it is:\n{d}",
             .{x},
+        );
+    }
+    if (b == 0 and x == 0) {
+        return p.fail(
+            "The second argument of ^ must be positive when the first argument is 0.",
+            .{},
         );
     }
     assert(x >= 0);
@@ -1194,12 +1212,10 @@ pub fn subseteq(p: *ValuePool, a0: ValueId, b0: ValueId) Error!ValueId {
         b = p.get(b).a;
     }
     if (!p.enumerable(a)) {
-        p.msg_reset();
-        try p.msg_text("Attempted to check if the non-enumerable set ");
-        try p.msg_val(a);
-        try p.msg_text(" is a subset of ");
-        try p.msg_val(b);
-        return error.EvalFailed;
+        return p.fail(
+            "Attempted to evaluate an expression of form S \\subseteq T, but S was not enumerable.",
+            .{},
+        );
     }
     if (p.tag(a) == .interval and p.tag(b) == .interval) {
         const l1 = p.get(a).i;
@@ -1233,7 +1249,7 @@ pub fn big_union_parts(p: *ValuePool, parts: []const ValueId) Error!ValueId {
             total += p.get(x).n;
         }
     }
-    if (parts.len == 1) return parts[0];
+    if (parts.len == 1 and all_enum) return parts[0];
     if (!all_enum) return p.mk_union_set(parts);
     if (total <= 64) {
         var all: [64]ValueId = undefined;
@@ -1706,7 +1722,14 @@ fn is_finite_set(p: *ValuePool, s: ValueId) Error!ValueId {
             "\nis finite.",
         );
     }
-    const fin = p.enumerable(v) or empty_product(p, v) or (try p.finite_size(v)) != null;
+    if (p.tag(v) == .cap and !p.get(p.get(v).a).fin and !p.get(p.get(v).b).fin) {
+        return p.fail_value("Attempted to check if the set ", v, "is finite.");
+    }
+    if (p.tag(v) == .diff and !p.get(p.get(v).a).fin) {
+        return p.fail_value("Attempted to check if the set ", v, "is finite.");
+    }
+    const fin = p.get(v).fin or p.enumerable(v) or empty_product(p, v) or
+        (try p.finite_size(v)) != null;
     assert(v != none);
     return p.mk_bool(fin);
 }
@@ -1724,9 +1747,21 @@ fn cardinality(p: *ValuePool, s: ValueId) Error!ValueId {
     _ = try set_arg(p, s, "Cardinality", 0);
     if (!p.enumerable(s)) {
         if (empty_product(p, s)) return p.mk_int(0);
+        const tag = p.tag(s);
+        if (tag == .seq_set) {
+            return p.fail_value("Attempted to compute cardinality of the value\n", s, "");
+        }
+        if (tag == .filter_set or tag == .cup or tag == .cap or tag == .diff or tag == .union_set) {
+            return p.not_enumerable(s);
+        }
+        if (tag == .cross or tag == .rec_set or tag == .fcn_set or tag == .subset) {
+            const sz = try p.set_size(s);
+            if (sz <= value.tlc_int_max) return p.mk_int(sz);
+            return p.fail_value("Overflow when computing the number of elements in:\n", s, "");
+        }
         if (try p.finite_size(s)) |ks| {
             if (ks <= value.tlc_int_max) return p.mk_int(ks);
-            if (p.tag(s) == .k_subset) return k_subset_card_overflow(p, s);
+            if (tag == .k_subset) return k_subset_card_overflow(p, s);
             return p.fail_value("Overflow when computing the number of elements in:\n", s, "");
         }
         return p.fail_value("Attempted to compute the cardinality of the infinite set ", s, "");
@@ -1934,18 +1969,89 @@ fn tlc_get_stat(ctx: *Ctx, k: []const u8) Error!ValueId {
     if (std.mem.eql(u8, k, "generated")) return p.mk_int(st.generated);
     if (std.mem.eql(u8, k, "queue")) return p.mk_int(st.queue);
     if (std.mem.eql(u8, k, "diameter")) return p.mk_int(st.diameter);
-    if (std.mem.eql(u8, k, "duration")) return p.mk_int(0);
+    if (std.mem.eql(u8, k, "duration")) return p.mk_int(st.duration);
     return tlc_stats_record(p, st);
+}
+
+fn tlc_action_counts_rec(
+    p: *ValuePool,
+    names: []const []const u8,
+    counts: []const i64,
+) Error!ValueId {
+    assert(p.consistent());
+    assert(names.len == counts.len);
+    if (names.len == 0) return p.empty_tuple;
+    var keys: std.ArrayList(ValueId) = .empty;
+    defer keys.deinit(p.gpa);
+    var vals: std.ArrayList(ValueId) = .empty;
+    defer vals.deinit(p.gpa);
+    for (names, counts) |nm, cnt| {
+        const kv = try p.mk_str_text(nm);
+        var found = false;
+        for (keys.items, 0..) |prev, i| {
+            if (prev == kv) {
+                vals.items[i] = try p.mk_int(p.int_of(vals.items[i]) + cnt);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try keys.append(p.gpa, kv);
+            try vals.append(p.gpa, try p.mk_int(cnt));
+        }
+    }
+    return p.mk_fcn_pairs(keys.items, vals.items);
+}
+
+fn tlc_sim_stats_record(p: *ValuePool, st: Stats) Error!ValueId {
+    assert(p.consistent());
+    assert(st.sim_mode);
+    const beh_acts = try tlc_action_counts_rec(p, st.action_names, st.behavior_actions);
+    const bnames = [_][]const u8{ "actions", "id" };
+    const bvals = [2]ValueId{ beh_acts, try p.mk_int(st.behavior_id) };
+    var bids: [2]StrId = undefined;
+    for (bnames, &bids) |nm, *id| id.* = p.str_of(try p.mk_str_text(nm));
+    const beh_rec = try p.mk_record(&bids, &bvals);
+    const all_acts = try tlc_action_counts_rec(p, st.action_names, st.total_actions);
+    const names = [_][]const u8{
+        "traces",        "duration",       "generated", "behavior", "worker",
+        "distinct",      "distinctvalues", "retries",   "actions",  "levelmean",
+        "levelvariance",
+    };
+    const vals = [names.len]ValueId{
+        try p.mk_int(st.traces),
+        try p.mk_int(st.duration),
+        try p.mk_int(st.generated),
+        beh_rec,
+        try p.mk_int(st.worker),
+        try p.mk_int(st.distinct),
+        try p.mk_int(st.distinct_values),
+        try p.mk_int(st.retries),
+        all_acts,
+        try p.mk_int(st.level_mean),
+        try p.mk_int(st.level_variance),
+    };
+    var ids: [names.len]StrId = undefined;
+    for (names, &ids) |name, *id| id.* = p.str_of(try p.mk_str_text(name));
+    const rec = try p.mk_record(&ids, &vals);
+    assert(p.fcn_len(rec) == names.len);
+    return rec;
 }
 
 fn tlc_stats_record(p: *ValuePool, st: Stats) Error!ValueId {
     assert(p.consistent());
-    const names = [_][]const u8{ "generated", "distinct", "queue", "diameter", "traces" };
+    if (st.sim_mode) return tlc_sim_stats_record(p, st);
+    const names = [_][]const u8{
+        "queue", "distinct", "initial", "generated", "diameter", "duration", "worker", "traces",
+    };
     const vals = [names.len]ValueId{
-        try p.mk_int(st.generated),
-        try p.mk_int(st.distinct),
         try p.mk_int(st.queue),
+        try p.mk_int(st.distinct),
+        try p.mk_int(st.initial),
+        try p.mk_int(st.generated),
         try p.mk_int(st.diameter),
+        try p.mk_int(st.duration),
+        try p.mk_int(st.worker),
         try p.mk_int(st.traces),
     };
     var ids: [names.len]StrId = undefined;
@@ -1984,7 +2090,7 @@ fn tlc_config(ctx: *Ctx) Error!ValueId {
     const fingerprint = std.fmt.bufPrint(&digits[1], "{d}", .{c.fingerprint}) catch unreachable;
     const names = [_][]const u8{ "mode", "deadlock", "worker", "seed", "fingerprint", "install" };
     const vals = [names.len]ValueId{
-        try p.mk_str_text("bfs"),
+        try p.mk_str_text(c.mode),
         p.mk_bool(c.deadlock),
         try p.mk_int(c.workers),
         try p.mk_str_text(seed),

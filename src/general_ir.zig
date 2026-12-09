@@ -3189,12 +3189,17 @@ pub fn eval_const_node(
     c.allow_const_fold = false;
     const entry = try c.compile_unit_expr(node, env_id, false, false);
     if (entry == invalid_pc) return null;
+    try c.compile_pending_rec_defs();
+    for (c.rec_defs.items) |rd| {
+        if (rd.entry == invalid_pc) return null;
+    }
     const cm: CompiledModel = .{
         .code = c.code.items,
         .spans = c.spans.items,
         .consts = c.consts.items,
         .def_keys = c.def_keys.items,
         .field_names = c.field_names.items,
+        .rec_defs = c.rec_defs.items,
     };
     var vm: VmExec = .{};
     defer vm.deinit(env.gpa);
@@ -10857,6 +10862,10 @@ const Compiler = struct {
         switch (self.env.node(t.node)) {
             .bool_lit => |b| try self.emit_const_and_pop(self.env.pool.mk_bool(b), t.node),
             .int_lit => |x| {
+                if (x < value.tlc_int_min or x > value.tlc_int_max) {
+                    self.aborted = true;
+                    return;
+                }
                 const v = self.env.pool.mk_int(x) catch {
                     self.aborted = true;
                     return;

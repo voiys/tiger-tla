@@ -335,7 +335,7 @@ const Loader = struct {
         assert(name == none or name < self.pool.count());
         const first: ast.ModuleId = @intCast(self.store.modules.items.len);
         self.diagnostic = .{};
-        const module = try parser.parse_module_imports(
+        const first_top = try parser.parse_module_imports(
             self.gpa,
             self.pool,
             self.store,
@@ -343,10 +343,7 @@ const Loader = struct {
             &self.diagnostic,
             &self.imports,
         );
-        if (name != none and name != self.store.modules.items[module].name) {
-            return error.ModuleNameMismatch;
-        }
-        try self.register_modules(first, module);
+        const module = try self.register_modules(first, first_top, name);
         if (self.record_sources) |rs| {
             const mod_name = self.pool.get(self.store.modules.items[module].name);
             const name_copy = try self.gpa.dupe(u8, mod_name);
@@ -358,9 +355,14 @@ const Loader = struct {
         return module;
     }
 
-    fn register_modules(self: *Loader, first: ast.ModuleId, root: ast.ModuleId) !void {
+    fn register_modules(
+        self: *Loader,
+        first: ast.ModuleId,
+        first_top: ast.ModuleId,
+        expected_name: ast.StrId,
+    ) !ast.ModuleId {
         assert(first - self.first_module == self.states.items.len);
-        assert(root < self.store.modules.items.len);
+        assert(first_top < self.store.modules.items.len);
         const count = self.store.modules.items.len - first;
         try self.states.appendNTimes(self.scratch, .{}, count);
         for (self.store.modules.items[first..], first..) |module, index| {
@@ -378,14 +380,28 @@ const Loader = struct {
                 try self.register_name(id, self.store.modules.items[child].name, child);
             }
         }
+        var root: ast.ModuleId = first_top;
+        if (expected_name != none) {
+            var found: ?ast.ModuleId = null;
+            for (self.store.modules.items[first..], first..) |module, index| {
+                const id: ast.ModuleId = @intCast(index);
+                if (self.state(id).parent != none) continue;
+                if (module.name == expected_name) {
+                    found = id;
+                    break;
+                }
+            }
+            root = found orelse return error.ModuleNameMismatch;
+        }
         try self.register_name(none, self.store.modules.items[root].name, root);
-        for (self.store.modules.items[root + 1 ..], root + 1..) |module, index| {
+        for (self.store.modules.items[first..], first..) |module, index| {
             const id: ast.ModuleId = @intCast(index);
-            if (self.state(id).parent != none) continue;
+            if (id == root or self.state(id).parent != none) continue;
             const entry = try self.siblings.getOrPut(self.scratch, module.name);
             if (!entry.found_existing) entry.value_ptr.* = id;
         }
         assert(self.states.items.len == self.imports.modules.items.len);
+        return root;
     }
 
     fn register_name(self: *Loader, scope: ast.ModuleId, name: ast.StrId, id: ast.ModuleId) !void {
@@ -462,6 +478,10 @@ const Loader = struct {
             scope = parent;
         }
         if (self.scopes.get(.{ .scope = none, .name = name })) |id| return id;
+        if (self.siblings.get(name)) |sibling| {
+            try self.register_name(none, name, sibling);
+            return sibling;
+        }
         const name_text = self.pool.get(name);
         for (self.search_dirs) |*sd| {
             if (!try self.may_exist_in_dir(sd, name_text)) continue;
@@ -788,4 +808,38 @@ test "load_diag_opts resolves library_dirs subfolders and records raw sources" {
     const mod0_name = pool.get(store.modules.items[loaded.modules.items[0]].name);
     try std.testing.expectEqualStrings("Helper", mod0_name);
     try std.testing.expectEqual(@as(usize, 2), sources.items.len);
+}
+
+test "wave25: multi-module file resolves root anywhere with sibling modules" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Root.tla", .data =
+        \\---- MODULE Before ----
+        \\BVal == 1
+        \\====
+        \\---- MODULE Root ----
+        \\EXTENDS Before
+        \\A == INSTANCE After
+        \\Op == BVal + A!AVal
+        \\====
+        \\---- MODULE After ----
+        \\AVal == 2
+        \\====
+    });
+    const path = try tmp_path(gpa, &tmp, "Root.tla");
+    defer gpa.free(path);
+    var pool: intern.StringPool = undefined;
+    try pool.init_in_place(gpa);
+    defer pool.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var loaded: Loaded = undefined;
+    try load(gpa, io, &pool, &store, path, &loaded);
+    defer loaded.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), loaded.modules.items.len);
+    const root_name = pool.get(store.modules.items[loaded.root].name);
+    try std.testing.expectEqualStrings("Root", root_name);
 }
