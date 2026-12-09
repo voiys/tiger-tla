@@ -125,6 +125,9 @@ pub const CliOptions = struct {
     gpu_sim: bool = false,
     dump_gpu_target: ?tiger_tla.gpu_msl.Target = null,
     dump_gpu_path: ?[]const u8 = null,
+    aot: bool = false,
+    aot_cache_dir: ?[]const u8 = null,
+    no_aot_cache: bool = false,
 
     pub fn observations(self: *const CliOptions) []const []const u8 {
         assert(self.observation_count <= observation_cap);
@@ -290,6 +293,10 @@ const usage =
     \\  --gpu-sim             run the bit-exact pure-Zig GPU BFS kernel simulator on CPU
     \\  --dump-gpu-kernel msl|cuda [FILE]
     \\                        emit MSL 3.1 or CUDA C++ GPU BFS kernel (to FILE or stdout)
+    \\  --aot                 opt-in AOT-compiled CPU mode: native module per spec (cc -O3),
+    \\                        cached by BLAKE3; falls back to the default engine when declined
+    \\  --aot-cache-dir DIR   AOT module cache (default: $XDG_CACHE_HOME/ttla/aot; implies --aot)
+    \\  --no-aot-cache        recompile the AOT module instead of reading the cache (implies --aot)
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
     \\  --symbolic            opt-in symbolic BMC + k-induction backend (QF_LIA + Booleans)
     \\  --symbolic=ic3        BTOR2 -> external IC3/PDR checker (rIC3/pono/bitwuzla/avr/btormc)
@@ -427,9 +434,26 @@ fn is_sim_param_token(tok: []const u8) bool {
 }
 
 /// Applies a flag without a value; returns false when `arg` is not one.
+/// `--aot` and `--no-aot-cache` (the latter implies the former).
+fn apply_aot_flag(arg: []const u8, opts: *CliOptions) bool {
+    assert(arg.len > 0);
+    assert(arg[0] == '-');
+    if (std.mem.eql(u8, arg, "--aot") or std.mem.eql(u8, arg, "-aot")) {
+        opts.aot = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-aot-cache") or std.mem.eql(u8, arg, "-no-aot-cache")) {
+        opts.aot = true;
+        opts.no_aot_cache = true;
+        return true;
+    }
+    return false;
+}
+
 fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
+    if (apply_aot_flag(arg, opts)) return true;
     if (std.mem.eql(u8, arg, "-deadlock")) {
         opts.check_deadlock = false;
     } else if (std.mem.eql(u8, arg, "-simulate")) {
@@ -550,6 +574,10 @@ fn apply_ext_valued(arg: []const u8, value: []const u8, opts: *CliOptions) Parse
         opts.dump_svg = value;
     } else if (std.mem.eql(u8, arg, "--svg-theme")) {
         opts.svg_theme = try parse_svg_theme(value);
+    } else if (std.mem.eql(u8, arg, "--aot-cache-dir") or std.mem.eql(u8, arg, "-aot-cache-dir")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.aot_cache_dir = value;
+        opts.aot = true;
     } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
         opts.add_library_list(value);
     } else {
@@ -649,8 +677,9 @@ fn takes_value(arg: []const u8) bool {
         "-dump-itf",           "--trace-format",  "-trace-format",
     })) return true;
     if (is_one_of(arg, &.{
-        "--dump-mermaid", "-dump-mermaid", "--mermaid-style",
-        "--dump-svg",     "-dump-svg",     "--svg-theme",
+        "--dump-mermaid",  "-dump-mermaid",  "--mermaid-style",
+        "--dump-svg",      "-dump-svg",      "--svg-theme",
+        "--aot-cache-dir", "-aot-cache-dir",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -1368,6 +1397,10 @@ fn write_runtime_error(rep: Reporter, res: *const types.CheckResult) std.Io.Writ
         try rep.msg(2100, Reporter.cls_error, "{s}", .{m});
         return;
     }
+    if (std.mem.startsWith(u8, m, "TLC can't handle a number this big.")) {
+        try rep.msg(2265, Reporter.cls_error, "{s}", .{m}); // EC.TLC_INTEGER_TOO_BIG
+        return;
+    }
     try rep.msg(
         1000,
         Reporter.cls_error,
@@ -1524,6 +1557,11 @@ pub const RunEnv = struct {
     skip_teardown: bool = false,
     env_library_dirs: []const []const u8 = &.{},
     env_path: ?[]const u8 = null,
+    /// `HOME`, `XDG_CACHE_HOME`, `CC`, and `TMPDIR` for `--aot` (cache directory and C compiler).
+    env_home: ?[]const u8 = null,
+    env_xdg_cache: ?[]const u8 = null,
+    env_cc: ?[]const u8 = null,
+    env_tmpdir: ?[]const u8 = null,
     /// Time zone for printed timestamps. TLC prints local time; tests keep UTC.
     zone: *const localtime.Zone = &localtime.Zone.utc,
 };
@@ -1620,7 +1658,16 @@ pub fn run_cli(
         return run_export_btor2_cli(gpa, env, &opts, &paths, merged_libs, w);
     }
     if (opts.portfolio) return run_portfolio_cli(gpa, env, &opts, &paths, merged_libs, w);
-    if (opts.symbolic_ic3) return run_ic3_cli(gpa, env, &opts, &paths, merged_libs, w);
+    if (opts.symbolic_ic3) {
+        const p = &paths;
+        const dl = opts.check_deadlock;
+        const fb = tiger_tla.btor2.ic3_fallback_reason_file;
+        if (try fb(gpa, env.io, p.spec_path, p.config_path, merged_libs, dl)) |why| {
+            if (!opts.json and !opts.terse) try w.print(ic3_fallback_fmt, .{why});
+            return run_check(gpa, env, &opts, &paths, merged_libs, runner, w);
+        }
+        return run_ic3_cli(gpa, env, &opts, &paths, merged_libs, w);
+    }
     return run_check(gpa, env, &opts, &paths, merged_libs, runner, w);
 }
 
@@ -1956,6 +2003,8 @@ fn run_export_btor2_cli(
     );
     return 0;
 }
+
+const ic3_fallback_fmt = "IC3 (--symbolic=ic3): {s}; using the explicit engine.\n";
 
 fn run_ic3_cli(
     gpa: std.mem.Allocator,
@@ -2714,7 +2763,10 @@ fn run_check(
     };
     var result: types.CheckResult = .{};
     defer if (!env.skip_teardown) result.deinit(gpa);
-    try execute_check_request(gpa, env, opts, &request, runner, &result);
+    var aot: AotRunner = undefined;
+    const engine = try aot_wrap(gpa, env, opts, runner, &aot);
+    defer if (!env.skip_teardown) aot.deinit(gpa);
+    try execute_check_request(gpa, env, opts, &request, engine, &result);
     if (opts.dump_itf) |itf_path| {
         try write_dump_itf(gpa, env.io, itf_path, paths.spec_path, &result);
     }
@@ -2734,6 +2786,95 @@ fn run_check(
     try rep.w.print(" at ({s})", .{ts});
     try rep.end(2186);
     return result.exit_code();
+}
+
+/// `--aot`: tries the AOT-compiled tier first and falls back to `inner` (the default engine)
+/// with a one-line stderr note whenever the AOT tier declines.
+const AotRunner = struct {
+    inner: EngineRunner,
+    cfg: tiger_tla.aot.Config,
+    owned_dir: ?[]u8 = null,
+
+    fn deinit(self: *AotRunner, gpa: std.mem.Allocator) void {
+        assert(@intFromPtr(self.inner.run_fn) != 0);
+        assert(self.owned_dir == null or self.owned_dir.?.len > 0);
+        if (self.owned_dir) |d| gpa.free(d);
+        self.owned_dir = null;
+    }
+
+    fn runner(self: *AotRunner) EngineRunner {
+        assert(self.cfg.cache_dir.len > 0);
+        assert(self.cfg.ttla_version.len > 0);
+        return .{ .ctx = self, .run_fn = run };
+    }
+
+    fn run(
+        ctx: ?*anyopaque,
+        gpa: std.mem.Allocator,
+        request: *const EngineRequest,
+        out: *types.CheckResult,
+    ) EngineError!void {
+        const self: *AotRunner = @ptrCast(@alignCast(ctx.?));
+        assert(request.spec_path.len > 0);
+        assert(self.cfg.cache_dir.len > 0);
+        const outcome = try tiger_tla.aot.check_file(
+            gpa,
+            request.io,
+            request.spec_path,
+            request.config_path,
+            request.options,
+            self.cfg,
+        );
+        switch (outcome) {
+            .checked => |r| {
+                out.* = r;
+                return;
+            },
+            .declined => |why| aot_note(why),
+        }
+        return self.inner.run(gpa, request, out);
+    }
+};
+
+fn aot_note(why: []const u8) void {
+    assert(why.len > 0);
+    assert(why.len < 4096);
+    if (builtin.is_test) return;
+    std.debug.print("ttla --aot: {s}; using the default engine.\n", .{why});
+}
+
+/// The engine for a check: `runner` itself, or the AOT runner wrapped around it (`--aot`).
+fn aot_wrap(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    runner: EngineRunner,
+    aot: *AotRunner,
+) !EngineRunner {
+    assert(opts.workers >= 1);
+    assert(env.cpu_count >= 1);
+    aot.* = .{ .inner = runner, .cfg = .{ .cache_dir = "" } };
+    if (!opts.aot) return runner;
+    if (opts.unicode or opts.auto_cfg) {
+        aot_note("--unicode/--auto-cfg check in-memory buffers");
+        return runner;
+    }
+    const dir: []const u8 = opts.aot_cache_dir orelse blk: {
+        aot.owned_dir = try tiger_tla.aot.default_cache_dir(gpa, env.env_xdg_cache, env.env_home);
+        break :blk aot.owned_dir orelse {
+            aot_note("no cache directory (set HOME, XDG_CACHE_HOME, or --aot-cache-dir)");
+            return runner;
+        };
+    };
+    aot.cfg = .{
+        .cache_dir = dir,
+        .read_cache = !opts.no_aot_cache,
+        .path_env = env.env_path,
+        .cc_env = env.env_cc,
+        .tmpdir_env = env.env_tmpdir,
+        .ttla_version = version,
+    };
+    return aot.runner();
 }
 
 fn execute_check_request(
@@ -2978,6 +3119,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     const env_libs = try collect_env_libraries(arena_state.allocator(), init.environ);
     const env_path = init.environ.getAlloc(arena_state.allocator(), "PATH") catch null;
+    const env_home = init.environ.getAlloc(arena_state.allocator(), "HOME") catch null;
+    const env_xdg = init.environ.getAlloc(arena_state.allocator(), "XDG_CACHE_HOME") catch null;
+    const env_cc = init.environ.getAlloc(arena_state.allocator(), "CC") catch null;
+    const env_tmpdir = init.environ.getAlloc(arena_state.allocator(), "TMPDIR") catch null;
     const zone = try load_zone(io, arena_state.allocator(), init.environ);
     const cpu_count: u32 = if (needs_cpu_count(collected.argv))
         @intCast(@max(try std.Thread.getCpuCount(), 1))
@@ -2991,6 +3136,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .skip_teardown = true,
         .env_library_dirs = env_libs,
         .env_path = env_path,
+        .env_home = env_home,
+        .env_xdg_cache = env_xdg,
+        .env_cc = env_cc,
+        .env_tmpdir = env_tmpdir,
         .zone = &zone,
     };
     const gpa = std.heap.smp_allocator;
@@ -4156,4 +4305,122 @@ test "cli: parses --dump-mermaid, --mermaid-style, --dump-svg, --svg-theme, and 
     );
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expect(has(aw.written(), "Usage: ttla debug"));
+}
+
+fn aot_test_env(io: std.Io) RunEnv {
+    var env = test_env(io);
+    env.env_path = "/usr/local/bin:/usr/bin:/bin";
+    assert(env.env_path != null);
+    assert(env.cpu_count >= 1);
+    return env;
+}
+
+const CliRun = struct {
+    code: u8,
+    text: []u8,
+};
+
+fn run_cli_capture(gpa: std.mem.Allocator, env: RunEnv, argv: []const []const u8) !CliRun {
+    assert(argv.len > 0);
+    assert(env.cpu_count >= 1);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const code = try run_cli(gpa, env, argv, pipeline_runner, &aw.writer);
+    return .{ .code = code, .text = try aw.toOwnedSlice() };
+}
+
+/// The report without the run-dependent `Starting...` / `Finished in` timestamp lines.
+fn stable_lines(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    assert(text.len < std.math.maxInt(u32));
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Starting...")) continue;
+        if (std.mem.startsWith(u8, line, "Finished in")) continue;
+        if (std.mem.indexOf(u8, line, "outdegree") != null) continue;
+        try out.appendSlice(gpa, line);
+        try out.append(gpa, '\n');
+    }
+    assert(out.items.len <= text.len + 1);
+    return out.toOwnedSlice(gpa);
+}
+
+/// `--aot` and the default engine agree on exit code and report (traces included).
+fn expect_aot_cli_parity(env: RunEnv, spec: []const u8, cache: []const u8, code: u8) !void {
+    const gpa = testing.allocator;
+    assert(spec.len > 0);
+    const plain = try run_cli_capture(gpa, env, &.{ "-workers", "2", spec });
+    defer gpa.free(plain.text);
+    const aot = try run_cli_capture(gpa, env, &.{
+        "--aot", "--aot-cache-dir", cache, "-workers", "2", spec,
+    });
+    defer gpa.free(aot.text);
+    try testing.expectEqual(code, plain.code);
+    try testing.expectEqual(plain.code, aot.code);
+    const a = try stable_lines(gpa, plain.text);
+    defer gpa.free(a);
+    const b = try stable_lines(gpa, aot.text);
+    defer gpa.free(b);
+    try testing.expectEqualStrings(a, b);
+}
+
+fn write_tmp_spec(io: std.Io, tmp: *testing.TmpDir, tla: []const u8, cfg: []const u8) ![]u8 {
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "S.tla", .data = tla });
+    try tmp.dir.writeFile(io, .{ .sub_path = "S.cfg", .data = cfg });
+    return std.fs.path.join(testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "S.tla" });
+}
+
+test "run_cli --aot: deadlock (11), invariant (12), liveness (13) match the default engine" {
+    const gpa = testing.allocator;
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const io = io_threaded.io();
+    const env = aot_test_env(io);
+    const aot_mod = tiger_tla.aot;
+    const cases = [_]struct { tla: []const u8, cfg: []const u8, code: u8 }{
+        .{ .tla = aot_mod.test_deadlock_tla, .cfg = aot_mod.test_deadlock_cfg, .code = 11 },
+        .{ .tla = aot_mod.test_diehard_tla, .cfg = aot_mod.test_diehard_cfg, .code = 12 },
+        .{ .tla = aot_mod.test_live_tla, .cfg = aot_mod.test_live_cfg, .code = 13 },
+    };
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const spec = try write_tmp_spec(io, &tmp, c.tla, c.cfg);
+        defer gpa.free(spec);
+        const cache = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "aot" });
+        defer gpa.free(cache);
+        try expect_aot_cli_parity(env, spec, cache, c.code);
+    }
+}
+
+test "run_cli --aot: Store (12) and a Tier 1 spec (Commit) match the default engine" {
+    const gpa = testing.allocator;
+    var io_threaded: std.Io.Threaded = .init_single_threaded;
+    const io = io_threaded.io();
+    const env = aot_test_env(io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "aot" });
+    defer gpa.free(cache);
+    const store = "examples/fast-suite/Store/Store.tla";
+    const commit = "examples/fast-suite/Commit/Commit.tla";
+    std.Io.Dir.cwd().access(io, store, .{}) catch return error.SkipZigTest;
+    try expect_aot_cli_parity(env, store, cache, 12);
+    std.Io.Dir.cwd().access(io, commit, .{}) catch return error.SkipZigTest;
+    try expect_aot_cli_parity(env, commit, cache, 0);
+}
+
+test "parse_args: --aot, --aot-cache-dir, and --no-aot-cache" {
+    var diag: Diagnostic = .{};
+    const a = try parse_args(&.{ "--aot", "Spec" }, 4, &diag);
+    try testing.expect(a.aot and !a.no_aot_cache and a.aot_cache_dir == null);
+    const b = try parse_args(&.{ "--aot-cache-dir", "/c", "Spec" }, 4, &diag);
+    try testing.expect(b.aot);
+    try testing.expectEqualStrings("/c", b.aot_cache_dir.?);
+    const c = try parse_args(&.{ "--no-aot-cache", "Spec" }, 4, &diag);
+    try testing.expect(c.aot and c.no_aot_cache);
+    const d = try parse_args(&.{"Spec"}, 4, &diag);
+    try testing.expect(!d.aot);
 }

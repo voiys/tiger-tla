@@ -30,6 +30,8 @@ pub const gpu_lower = @import("gpu_lower.zig");
 pub const gpu_msl = @import("gpu_msl.zig");
 pub const gpu_sim = @import("gpu_sim.zig");
 pub const gpu_metal = @import("gpu_metal.zig");
+pub const aot_c_emit = @import("aot_c_emit.zig");
+pub const aot = @import("aot.zig");
 pub const liveness = @import("liveness.zig");
 pub const simulate = @import("simulate.zig");
 pub const conform = @import("conform.zig");
@@ -78,6 +80,8 @@ test {
     _ = stdlib;
     _ = eval;
     _ = x64_asm;
+    _ = aot_c_emit;
+    _ = aot;
     _ = a64_asm;
     _ = jit_rt;
     _ = jit_x64;
