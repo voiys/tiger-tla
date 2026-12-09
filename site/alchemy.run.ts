@@ -59,6 +59,7 @@ export default Alchemy.Stack(
           "/llms.txt",
           "/llms-full.txt",
           "/skill.md",
+          "/.well-known/*",
           "/robots.txt",
           "/sitemap.xml",
         ],

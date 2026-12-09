@@ -20,6 +20,45 @@ import { SKILL_MD } from "./skill.ts";
 
 export { SKILL_MD } from "./skill.ts";
 
+export const AGENT_SKILLS_SCHEMA = "https://schemas.agentskills.io/discovery/0.2.0/schema.json";
+
+const SKILL_DESCRIPTION =
+  "Use when writing, model checking, debugging or proving TLA+ or PlusCal specs (.tla, .cfg), validating execution traces against a spec, or running TLC-style checks locally or in CI without Java.";
+
+let skillDigestPromise: Promise<string> | undefined;
+
+const computeSkillDigest = (): Promise<string> => {
+  if (skillDigestPromise === undefined) {
+    const bytes = new TextEncoder().encode(SKILL_MD);
+    skillDigestPromise = crypto.subtle.digest("SHA-256", bytes).then((buf) => {
+      const hex = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      return `sha256:${hex}`;
+    });
+  }
+  return skillDigestPromise;
+};
+
+/** RFC 8615 Agent Skills Discovery catalog (/.well-known/agent-skills/index.json). */
+export const buildAgentSkillsIndex = async (origin: string): Promise<string> => {
+  const digest = await computeSkillDigest();
+  return `${JSON.stringify(
+    {
+      $schema: AGENT_SKILLS_SCHEMA,
+      skills: [
+        {
+          name: "tiger-tla",
+          type: "skill-md",
+          description: SKILL_DESCRIPTION,
+          url: `${origin}/skill.md`,
+          digest,
+        },
+      ],
+    },
+    null,
+    2,
+  )}\n`;
+};
+
 const DOC_ORDER = ["tutorials", "guides", "reference", "explanation"] as const;
 
 /** Svelte-style curated index: one line per page, Markdown links only. */
@@ -32,6 +71,7 @@ export const buildLlmsTxt: BuildAgentText = (origin) =>
     "## Start here",
     "",
     `- [skill.md](${origin}/skill.md): cold-start skill for coding agents (install, commands, flags, -json contract, exit codes, check loop, pitfalls)`,
+    `- [Agent Skills index](${origin}/.well-known/agent-skills/index.json): RFC 8615 discovery catalog with SHA-256 digest`,
     `- [llms-full.txt](${origin}/llms-full.txt): this whole site in one file`,
     `- [Home](${origin}/index.md): what tiger-tla is, install, commands, exit codes, benchmarks`,
     "",

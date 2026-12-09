@@ -533,8 +533,19 @@ const notFoundMeta = (origin: string, path: string): RouteMeta => ({
   semanticFallbackHtml: notFoundHtml(path),
 });
 
+const breadcrumbList = (origin: string, items: ReadonlyArray<readonly [name: string, path: string]>) => ({
+  "@context": SCHEMA,
+  "@type": "BreadcrumbList",
+  itemListElement: items.map(([name, path], index) => ({
+    "@type": "ListItem",
+    position: index + 1,
+    name,
+    item: `${origin}${path}`,
+  })),
+});
+
 type PageFields = Pick<RouteMeta, "title" | "description" | "ogImagePath" | "jsonLd" | "semanticFallbackHtml"> &
-  Partial<Pick<RouteMeta, "ogType" | "initialShare" | "canonicalPath">>;
+  Partial<Pick<RouteMeta, "ogType" | "initialShare" | "canonicalPath" | "breadcrumbJsonLd">>;
 
 const pageMeta = (route: SiteRoute, fields: PageFields): RouteMeta => {
   const markdownPath = markdownPathFor(route);
@@ -565,6 +576,10 @@ export const resolveRouteMeta: ResolveRouteMeta = async (edge, route) => {
         description: "Learn TLA+ in eight interactive chapters, from states and invariants to deadlock, liveness and real protocols, each checked live in your browser by the tiger-tla model checker.",
         ogImagePath: "/og/page/learn.png",
         jsonLd: course(origin),
+        breadcrumbJsonLd: breadcrumbList(origin, [
+          ["tiger-tla", "/"],
+          ["Learn TLA+", "/learn"],
+        ]),
         semanticFallbackHtml: learnIndexHtml(),
       });
     case "LearnChapter": {
@@ -596,6 +611,11 @@ export const resolveRouteMeta: ResolveRouteMeta = async (edge, route) => {
               }),
           isPartOf: { "@type": "Course", name: "Learn TLA+ interactively", url: `${origin}/learn`, provider: publisher(origin) },
         },
+        breadcrumbJsonLd: breadcrumbList(origin, [
+          ["tiger-tla", "/"],
+          ["Learn TLA+", "/learn"],
+          [chapterLabel(route.slug), path],
+        ]),
         semanticFallbackHtml: chapterHtml(route.slug),
       });
     }
@@ -612,6 +632,10 @@ export const resolveRouteMeta: ResolveRouteMeta = async (edge, route) => {
           publisher: publisher(origin),
           hasPart: DOCS_CATALOG.map((doc) => ({ "@type": "TechArticle", headline: doc.title, url: `${origin}${doc.path}` })),
         },
+        breadcrumbJsonLd: breadcrumbList(origin, [
+          ["tiger-tla", "/"],
+          ["Docs", "/docs"],
+        ]),
         semanticFallbackHtml: docsIndexHtml(),
       });
     case "DocsArticle": {
@@ -637,6 +661,11 @@ export const resolveRouteMeta: ResolveRouteMeta = async (edge, route) => {
           publisher: publisher(origin),
           isPartOf: { "@type": "CollectionPage", name: "tiger-tla documentation", url: `${origin}/docs` },
         },
+        breadcrumbJsonLd: breadcrumbList(origin, [
+          ["tiger-tla", "/"],
+          ["Docs", "/docs"],
+          [doc.title, doc.path],
+        ]),
         semanticFallbackHtml: docHtml(doc),
       });
     }
@@ -656,6 +685,10 @@ export const resolveRouteMeta: ResolveRouteMeta = async (edge, route) => {
         jsonLd: webApplication(origin, "tiger-tla playground", canonicalPath, {
           description: `Model-check TLA+ specs in the browser with ${catalog.presets.length} presets.`,
         }),
+        breadcrumbJsonLd: breadcrumbList(origin, [
+          ["tiger-tla", "/"],
+          ["Playground", "/playground"],
+        ]),
         semanticFallbackHtml: playgroundHtml(catalog, preset?.id),
       });
     }
@@ -710,6 +743,7 @@ export const injectEdgeMeta: InjectEdgeMeta = (shellHtml, meta, origin) => {
       ? []
       : [`<link rel="alternate" type="text/markdown" href="${url(meta.markdownAlternatePath)}" />`]),
     `<link rel="alternate" type="text/plain" title="llms.txt" href="${url("/llms.txt")}" />`,
+    `<link rel="alternate" type="application/json" title="Agent Skills" href="${url("/.well-known/agent-skills/index.json")}" />`,
     `<meta property="og:type" content="${meta.ogType}" />`,
     `<meta property="og:site_name" content="tiger-tla" />`,
     `<meta property="og:locale" content="en_US" />`,
@@ -726,6 +760,9 @@ export const injectEdgeMeta: InjectEdgeMeta = (shellHtml, meta, origin) => {
     `<meta name="twitter:image" content="${url(meta.ogImagePath)}" />`,
     `<meta name="twitter:image:alt" content="${imageAlt}" />`,
     `<script type="application/ld+json">${safeJsonForScript(meta.jsonLd)}</script>`,
+    ...(meta.breadcrumbJsonLd === undefined
+      ? []
+      : [`<script type="application/ld+json">${safeJsonForScript(meta.breadcrumbJsonLd)}</script>`]),
     ...(meta.initialShare === undefined
       ? []
       : [`<script type="application/json" id="tiger-initial-share">${safeJsonForScript(meta.initialShare)}</script>`]),
@@ -747,9 +784,10 @@ export const injectEdgeMeta: InjectEdgeMeta = (shellHtml, meta, origin) => {
 export const renderRobotsTxt: RenderRobotsTxt = (origin) =>
   [
     "# tiger-tla: crawlers and AI agents welcome.",
-    "# Agent entry points: /skill.md, /llms.txt, /llms-full.txt (every page also has a .md mirror).",
+    "# Agent entry points: /skill.md, /.well-known/agent-skills/index.json, /llms.txt, /llms-full.txt (every page also has a .md mirror).",
     "User-agent: *",
     "Allow: /",
+    "Content-Signal: ai-train=yes, search=yes, ai-input=yes",
     "",
     `Sitemap: ${origin}/sitemap.xml`,
     "",

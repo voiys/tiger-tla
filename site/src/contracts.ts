@@ -267,6 +267,8 @@ export interface RouteMeta {
   readonly ogImagePath: string;
   readonly markdownAlternatePath?: string;
   readonly jsonLd: Readonly<Record<string, unknown>>;
+  /** Optional BreadcrumbList JSON-LD emitted alongside the primary entity */
+  readonly breadcrumbJsonLd?: Readonly<Record<string, unknown>>;
   /** Clean semantic HTML rendered inside <div id="root"> before JS boots (AR-READ-01) */
   readonly semanticFallbackHtml: string;
   /** Optional embedded initial ShareRecord for /p/:id */

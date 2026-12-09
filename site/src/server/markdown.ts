@@ -145,7 +145,21 @@ export const wantsMarkdown: WantsMarkdown = (request) => prefersMarkdown(request
 // Responses
 // ----------------------------------------------------------------------------
 
-const markdownResponse = (status: 200 | 404, body: string): Response =>
+export const CONTENT_SIGNAL = "ai-train=yes, search=yes, ai-input=yes";
+
+export const estimateMarkdownTokens = (body: string): string => String(Math.max(1, Math.ceil(body.length / 4)));
+
+/** RFC 8288 Link header advertising agent discovery endpoints (+ optional Markdown mirror). */
+export const buildAgentLinkHeader = (origin: string, markdownAlternatePath?: string): string =>
+  [
+    ...(markdownAlternatePath === undefined
+      ? []
+      : [`<${origin}${markdownAlternatePath}>; rel="alternate"; type="text/markdown"`]),
+    `<${origin}/llms.txt>; rel="describedby"; type="text/plain"`,
+    `<${origin}/.well-known/agent-skills/index.json>; rel="describedby"; type="application/json"`,
+  ].join(", ");
+
+const markdownResponse = (status: 200 | 404, body: string, origin: string): Response =>
   new Response(body, {
     status,
     headers: {
@@ -153,6 +167,9 @@ const markdownResponse = (status: 200 | 404, body: string): Response =>
       "cache-control": status === 200 ? "public, max-age=300" : "no-store",
       vary: "Accept",
       "x-content-type-options": "nosniff",
+      "x-markdown-tokens": estimateMarkdownTokens(body),
+      "content-signal": CONTENT_SIGNAL,
+      link: buildAgentLinkHeader(origin),
     },
   });
 
@@ -198,6 +215,7 @@ const notFound = (origin: string, path: string): Response =>
       `Nothing lives at \`${path.replace(/`/g, "")}\`. Every page is listed in ${origin}/llms.txt.`,
       "",
     ].join("\n"),
+    origin,
   );
 
 const findDoc = (quadrant: DocQuadrant, slug: string) => DOCS_CATALOG.find((doc) => doc.quadrant === quadrant && doc.slug === slug);
@@ -209,6 +227,7 @@ export const handleMarkdownRoute: HandleMarkdownRoute = async (edge, route) => {
       return markdownResponse(
         200,
         markdownDocument(origin, route, { title: SITE_TITLES.home, heading: "tiger-tla", description: SITE_DESCRIPTION, body: homeMarkdown(origin) }),
+        origin,
       );
     case "LearnIndex":
       return markdownResponse(
@@ -219,6 +238,7 @@ export const handleMarkdownRoute: HandleMarkdownRoute = async (edge, route) => {
           description: `Learn TLA+ in ${LEARN_CHAPTER_SLUGS.length} interactive chapters, checked live in your browser by the tiger-tla model checker.`,
           body: learnIndexMarkdown(origin),
         }),
+        origin,
       );
     case "LearnChapter": {
       const chapter = findChapter(route.slug);
@@ -230,6 +250,7 @@ export const handleMarkdownRoute: HandleMarkdownRoute = async (edge, route) => {
           description: chapter === undefined ? `${chapterTitle(route.slug)} of the Learn TLA+ course.` : `${chapter.subtitle} ${chapter.directAnswerLead}`,
           body: chapterMarkdown(origin, route.slug),
         }),
+        origin,
       );
     }
     case "DocsIndex":
@@ -241,6 +262,7 @@ export const handleMarkdownRoute: HandleMarkdownRoute = async (edge, route) => {
           description: "Tutorials, how-to guides, reference and explanation for tiger-tla.",
           body: docsIndexMarkdown(origin),
         }),
+        origin,
       );
     case "DocsArticle": {
       const doc = findDoc(route.quadrant, route.slug);
@@ -253,6 +275,7 @@ export const handleMarkdownRoute: HandleMarkdownRoute = async (edge, route) => {
           description: `${QUADRANT_TITLES[doc.quadrant]}: ${doc.description}`,
           body: docMarkdown(origin, doc),
         }),
+        origin,
       );
     }
     case "Playground": {
@@ -267,6 +290,7 @@ export const handleMarkdownRoute: HandleMarkdownRoute = async (edge, route) => {
           description: `Model-check TLA+ in your browser with the real tiger-tla checker as WebAssembly. ${catalog.presets.length} presets.`,
           body: playgroundMarkdown(origin, catalog),
         }),
+        origin,
       );
     }
     case "SharedPlayground":

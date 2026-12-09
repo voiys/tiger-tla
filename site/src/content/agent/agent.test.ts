@@ -8,7 +8,12 @@ import { describe, expect, mock, test } from "bun:test";
 
 import { DOCS_CATALOG } from "../docs/index.ts";
 import { LEARN_CHAPTER_SLUGS, SHELL_MARKERS, type EdgeContext, type RouteMeta, type ShareRecord, type WorkerEnv } from "../../contracts.ts";
-import { prefersMarkdown } from "../../server/markdown.ts";
+import {
+  CONTENT_SIGNAL,
+  buildAgentLinkHeader,
+  handleMarkdownRoute,
+  prefersMarkdown,
+} from "../../server/markdown.ts";
 import {
   injectEdgeMeta,
   renderInline,
@@ -20,7 +25,7 @@ import {
   safeJsonForScript,
   tableCells,
 } from "../../server/seo.ts";
-import { SKILL_MD, buildLlmsFullTxt, buildLlmsTxt } from "./index.ts";
+import { AGENT_SKILLS_SCHEMA, SKILL_MD, buildAgentSkillsIndex, buildLlmsFullTxt, buildLlmsTxt } from "./index.ts";
 import { CLI_JSON_FIELDS, EXIT_STATUS } from "./facts.ts";
 import { docMarkdown, markdownUrlFor } from "./pages.ts";
 import { loadPresetCatalog, parsePresetCatalog } from "./presets.ts";
@@ -517,5 +522,66 @@ describe("OG text hygiene", () => {
       expect(rendered).not.toContain(forbidden);
       expect(shareJson).not.toContain(forbidden);
     }
+  });
+});
+
+describe("AEO & Agent Skills Discovery (#19)", () => {
+  test("buildAgentSkillsIndex follows v0.2.0 schema with exact SHA-256 digest of SKILL_MD", async () => {
+    const raw = await buildAgentSkillsIndex(ORIGIN);
+    const parsed = JSON.parse(raw) as {
+      $schema: string;
+      skills: Array<{ name: string; type: string; description: string; url: string; digest: string }>;
+    };
+    expect(parsed.$schema).toBe(AGENT_SKILLS_SCHEMA);
+    expect(parsed.skills).toHaveLength(1);
+    const skill = parsed.skills[0]!;
+    expect(skill.name).toBe("tiger-tla");
+    expect(skill.type).toBe("skill-md");
+    expect(skill.url).toBe(`${ORIGIN}/skill.md`);
+    expect(skill.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  test("robots.txt emits Content-Signal governance directive", () => {
+    const robots = renderRobotsTxt(ORIGIN);
+    expect(robots).toContain(`Content-Signal: ${CONTENT_SIGNAL}`);
+    expect(robots).toContain("/.well-known/agent-skills/index.json");
+  });
+
+  test("markdown route responses emit x-markdown-tokens, content-signal, and RFC 8288 Link headers", async () => {
+    const edge: EdgeContext = {
+      request: new Request(`${ORIGIN}/docs/reference/cli.md`),
+      url: new URL(`${ORIGIN}/docs/reference/cli.md`),
+      env: {} as WorkerEnv,
+      ctx: { waitUntil() {}, passThroughOnException() {} } as unknown as EdgeContext["ctx"],
+      origin: ORIGIN,
+    };
+    const res = await handleMarkdownRoute(edge, { _tag: "DocsArticle", quadrant: "reference", slug: "cli" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-signal")).toBe(CONTENT_SIGNAL);
+    expect(Number(res.headers.get("x-markdown-tokens"))).toBeGreaterThan(100);
+    expect(res.headers.get("link")).toBe(buildAgentLinkHeader(ORIGIN));
+    expect(buildAgentLinkHeader(ORIGIN, "/docs/reference/cli.md")).toContain(
+      `<${ORIGIN}/docs/reference/cli.md>; rel="alternate"; type="text/markdown"`,
+    );
+  });
+
+  test("docs and learn routes emit BreadcrumbList JSON-LD alongside primary schema", async () => {
+    const edge: EdgeContext = {
+      request: new Request(`${ORIGIN}/docs/reference/cli`),
+      url: new URL(`${ORIGIN}/docs/reference/cli`),
+      env: {} as WorkerEnv,
+      ctx: { waitUntil() {}, passThroughOnException() {} } as unknown as EdgeContext["ctx"],
+      origin: ORIGIN,
+    };
+    const meta = await resolveRouteMeta(edge, { _tag: "DocsArticle", quadrant: "reference", slug: "cli" });
+    expect(meta.breadcrumbJsonLd).toBeDefined();
+    expect(meta.breadcrumbJsonLd?.["@type"]).toBe("BreadcrumbList");
+    const shell = `<html><head>${SHELL_MARKERS.HEAD_START}${SHELL_MARKERS.HEAD_END}</head><body><div id="root">${SHELL_MARKERS.ROOT_FALLBACK}</div></body></html>`;
+    const html = injectEdgeMeta(shell, meta, ORIGIN);
+    const ldBlocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map(
+      (m) => JSON.parse(m[1] ?? "") as Record<string, unknown>,
+    );
+    expect(ldBlocks.map((b) => b["@type"])).toEqual(["TechArticle", "BreadcrumbList"]);
+    expect(html).toContain(`href="${ORIGIN}/.well-known/agent-skills/index.json"`);
   });
 });

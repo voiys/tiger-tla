@@ -32,8 +32,8 @@ import {
   type SiteRoute,
   type WorkerEnv,
 } from "./contracts.ts";
-import { SKILL_MD, buildLlmsFullTxt, buildLlmsTxt } from "./content/agent/index.ts";
-import { handleMarkdownRoute, wantsMarkdown } from "./server/markdown.ts";
+import { SKILL_MD, buildAgentSkillsIndex, buildLlmsFullTxt, buildLlmsTxt } from "./content/agent/index.ts";
+import { CONTENT_SIGNAL, buildAgentLinkHeader, estimateMarkdownTokens, handleMarkdownRoute, wantsMarkdown } from "./server/markdown.ts";
 import { handleOgRequest } from "./server/og.ts";
 import { injectEdgeMeta, renderRobotsTxt, renderSitemapXml, resolveRouteMeta } from "./server/seo.ts";
 import { handleShareGet, handleSharePost } from "./server/share.ts";
@@ -151,6 +151,8 @@ const renderHtmlRoute = async (edge: EdgeContext, route: SiteRoute): Promise<Res
     headers: {
       "cache-control": meta.status === 404 ? "no-store" : "public, max-age=0, must-revalidate",
       "referrer-policy": "strict-origin-when-cross-origin",
+      "content-signal": CONTENT_SIGNAL,
+      link: buildAgentLinkHeader(edge.origin, meta.markdownAlternatePath),
       vary: "Accept",
     },
   });
@@ -178,11 +180,39 @@ const dispatch = async (edge: EdgeContext): Promise<Response> => {
 
   switch (path) {
     case "/skill.md":
-      return textResponse(SKILL_MD, "text/markdown; charset=utf-8", { headers: AGENT_CACHE });
+    case "/.well-known/agent-skills/tiger-tla/SKILL.md":
+      return textResponse(SKILL_MD, "text/markdown; charset=utf-8", {
+        headers: {
+          ...AGENT_CACHE,
+          "content-signal": CONTENT_SIGNAL,
+          "x-markdown-tokens": estimateMarkdownTokens(SKILL_MD),
+          link: buildAgentLinkHeader(edge.origin),
+        },
+      });
+    case "/.well-known/agent-skills/index.json":
+      return textResponse(await buildAgentSkillsIndex(edge.origin), "application/json; charset=utf-8", {
+        headers: {
+          ...AGENT_CACHE,
+          "content-signal": CONTENT_SIGNAL,
+          link: buildAgentLinkHeader(edge.origin),
+        },
+      });
     case "/llms.txt":
-      return textResponse(buildLlmsTxt(edge.origin), "text/plain; charset=utf-8", { headers: AGENT_CACHE });
+      return textResponse(buildLlmsTxt(edge.origin), "text/plain; charset=utf-8", {
+        headers: {
+          ...AGENT_CACHE,
+          "content-signal": CONTENT_SIGNAL,
+          link: buildAgentLinkHeader(edge.origin),
+        },
+      });
     case "/llms-full.txt":
-      return textResponse(buildLlmsFullTxt(edge.origin), "text/plain; charset=utf-8", { headers: AGENT_CACHE });
+      return textResponse(buildLlmsFullTxt(edge.origin), "text/plain; charset=utf-8", {
+        headers: {
+          ...AGENT_CACHE,
+          "content-signal": CONTENT_SIGNAL,
+          link: buildAgentLinkHeader(edge.origin),
+        },
+      });
     case "/robots.txt":
       return textResponse(renderRobotsTxt(edge.origin), "text/plain; charset=utf-8", { headers: SEO_CACHE });
     case "/sitemap.xml":
