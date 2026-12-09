@@ -109,6 +109,11 @@ pub const CliOptions = struct {
     vacuity: bool = false,
     observation_entries: [observation_cap][]const u8 = undefined,
     observation_count: u8 = 0,
+    export_btor2_path: ?[]const u8 = null,
+    ic3_solver: ?[]const u8 = null,
+    symbolic_ic3: bool = false,
+    portfolio: bool = false,
+    hunters: u32 = 0,
 
     pub fn observations(self: *const CliOptions) []const []const u8 {
         assert(self.observation_count <= observation_cap);
@@ -265,7 +270,12 @@ const usage =
     \\  --tier auto|general|bitpack|compare   state-storage tier (default: auto)
     \\  --por                 opt-in Mode B certified safety+deadlock partial-order reduction
     \\  --symbolic            opt-in symbolic BMC + k-induction backend (QF_LIA + Booleans)
+    \\  --symbolic=ic3        BTOR2 -> external IC3/PDR checker (rIC3/pono/bitwuzla/avr/btormc)
     \\  --symbolic-depth N    max BMC / k-induction unrolling depth (default: 32)
+    \\  --export-btor2 FILE   export finite-domain spec to BTOR2 hardware model-checking format
+    \\  --ic3-solver PATH     external BTOR2/IC3 solver binary (implies --symbolic=ic3)
+    \\  --portfolio           race guided bug-hunters against exhaustive BFS (+ optional IC3)
+    \\  --hunters N           guided bug-hunter threads for --portfolio (default 2 if workers>=2)
     \\  --prove               explicit inductive invariant prover (Init => Inv, Inv /\ Next => Inv')
     \\  --triage-depth N      bounded CTI reachability triage depth for --prove (default: 8)
     \\  --vacuity             detect dead Init, vacuous invariants, and dead Next actions
@@ -423,6 +433,10 @@ fn apply_flag(arg: []const u8, opts: *CliOptions) bool {
         opts.por = true;
     } else if (std.mem.eql(u8, arg, "--symbolic") or std.mem.eql(u8, arg, "-symbolic")) {
         opts.symbolic = true;
+    } else if (std.mem.eql(u8, arg, "--symbolic=ic3") or std.mem.eql(u8, arg, "-symbolic=ic3")) {
+        opts.symbolic_ic3 = true;
+    } else if (std.mem.eql(u8, arg, "--portfolio") or std.mem.eql(u8, arg, "-portfolio")) {
+        opts.portfolio = true;
     } else if (std.mem.eql(u8, arg, "--prove") or std.mem.eql(u8, arg, "-prove")) {
         opts.prove = true;
     } else if (std.mem.eql(u8, arg, "--vacuity") or std.mem.eql(u8, arg, "-vacuity")) {
@@ -482,6 +496,18 @@ fn apply_ext_valued(arg: []const u8, value: []const u8, opts: *CliOptions) Parse
         if (opts.observation_count >= observation_cap) return error.BadNumber;
         opts.observation_entries[opts.observation_count] = value;
         opts.observation_count += 1;
+    } else if (std.mem.eql(u8, arg, "--export-btor2") or std.mem.eql(u8, arg, "-export-btor2")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.export_btor2_path = value;
+    } else if (std.mem.eql(u8, arg, "--ic3-solver") or std.mem.eql(u8, arg, "-ic3-solver")) {
+        if (value.len == 0) return error.MissingValue;
+        opts.ic3_solver = value;
+        opts.symbolic_ic3 = true;
+    } else if (std.mem.eql(u8, arg, "--hunters") or std.mem.eql(u8, arg, "-hunters")) {
+        const n = std.fmt.parseUnsigned(u32, value, 10) catch return error.BadNumber;
+        if (n == 0 or n > tiger_tla.portfolio.max_hunters) return error.BadNumber;
+        opts.hunters = n;
+        opts.portfolio = true;
     } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
         opts.add_library_list(value);
     } else {
@@ -553,12 +579,13 @@ fn takes_value(arg: []const u8) bool {
     assert(arg.len > 0);
     assert(arg[0] == '-');
     if (is_one_of(arg, &.{
-        "-config",    "-workers",         "-metadir",            "--tier",         "-depth",
-        "-seed",      "-aril",            "-maxSetSize",         "-dfid",          "-store",
-        "-recover",   "-checkpoint",      "--checkpoint-levels", "-fp",            "-fpmem",
-        "--fp-mem",   "--symbolic-depth", "-symbolic-depth",     "--triage-depth", "-triage-depth",
-        "--trace",    "-trace",           "--max-hidden-steps",  "--max-stutters", "--cache-dir",
-        "-cache-dir", "--observation",    "-observation",        "-DTLA-Library",
+        "-config",        "-workers",         "-metadir",            "--tier",         "-depth",
+        "-seed",          "-aril",            "-maxSetSize",         "-dfid",          "-store",
+        "-recover",       "-checkpoint",      "--checkpoint-levels", "-fp",            "-fpmem",
+        "--fp-mem",       "--symbolic-depth", "-symbolic-depth",     "--triage-depth", "-triage-depth",
+        "--trace",        "-trace",           "--max-hidden-steps",  "--max-stutters", "--cache-dir",
+        "-cache-dir",     "--observation",    "-observation",        "-DTLA-Library",  "--export-btor2",
+        "-export-btor2",  "--ic3-solver",     "-ic3-solver",         "--hunters",      "-hunters",
     })) return true;
     return is_one_of(arg, &ignored_with_value);
 }
@@ -1374,6 +1401,7 @@ pub const RunEnv = struct {
     prog_name: []const u8,
     skip_teardown: bool = false,
     env_library_dirs: []const []const u8 = &.{},
+    env_path: ?[]const u8 = null,
     /// Time zone for printed timestamps. TLC prints local time; tests keep UTC.
     zone: *const localtime.Zone = &localtime.Zone.utc,
 };
@@ -1455,6 +1483,11 @@ pub fn run_cli(
             .library_dirs = merged_libs,
         }, w);
     }
+    if (opts.export_btor2_path != null) {
+        return run_export_btor2_cli(gpa, env, &opts, &paths, merged_libs, w);
+    }
+    if (opts.portfolio) return run_portfolio_cli(gpa, env, &opts, &paths, merged_libs, w);
+    if (opts.symbolic_ic3) return run_ic3_cli(gpa, env, &opts, &paths, merged_libs, w);
     return run_check(gpa, env, &opts, &paths, merged_libs, runner, w);
 }
 
@@ -1573,6 +1606,173 @@ fn run_prove_cli(
     try rep.w.print(" at ({s})", .{ts});
     try rep.end(2186);
     return prove_exit_code(res.triage);
+}
+
+fn run_export_btor2_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    const out_path = opts.export_btor2_path.?;
+    assert(out_path.len > 0);
+    assert(paths.spec_path.len > 0);
+    var sum = try tiger_tla.btor2.export_file(
+        gpa,
+        env.io,
+        paths.spec_path,
+        paths.config_path,
+        library_dirs,
+        out_path,
+        .{ .check_deadlock = opts.check_deadlock },
+    );
+    defer if (!env.skip_teardown) sum.deinit(gpa);
+    if (opts.json) {
+        try w.print(
+            "{{\"status\":\"{s}\",\"states\":{d},\"inputs\":{d},\"actions\":{d}," ++
+                "\"bad\":{d},\"constraints\":{d},\"nodes\":{d}}}\n",
+            .{
+                if (sum.ok) "ok" else "runtime_error",
+                sum.state_count,
+                sum.input_count,
+                sum.action_count,
+                sum.bad_count,
+                sum.constraint_count,
+                sum.node_count,
+            },
+        );
+        return if (sum.ok) 0 else types.CheckStatus.runtime_error.exit_code();
+    }
+    if (!sum.ok) {
+        try w.print("Error: {s}\n", .{sum.message orelse "BTOR2 export failed."});
+        return types.CheckStatus.runtime_error.exit_code();
+    }
+    try w.print(
+        "Exported BTOR2 to {s} (states={d}, inputs={d}, actions={d}, bad={d}, nodes={d}).\n",
+        .{
+            out_path,
+            sum.state_count,
+            sum.input_count,
+            sum.action_count,
+            sum.bad_count,
+            sum.node_count,
+        },
+    );
+    return 0;
+}
+
+fn run_ic3_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.symbolic_ic3);
+    assert(paths.spec_path.len > 0);
+    const start = std.Io.Timestamp.now(env.io, .awake);
+    const rep: Reporter = .{ .w = w, .tool = opts.tool };
+    var ts_buf: [19]u8 = undefined;
+    if (!opts.json) {
+        try write_header(rep, opts.workers, env.cpu_count);
+        const started = now_timestamp(env, &ts_buf);
+        try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
+        try w.flush();
+    }
+    var res = try tiger_tla.btor2.run_ic3_file(
+        gpa,
+        env.io,
+        paths.spec_path,
+        paths.config_path,
+        library_dirs,
+        .{
+            .solver_path = opts.ic3_solver,
+            .path_env = env.env_path,
+            .check_deadlock = opts.check_deadlock,
+            .max_depth = opts.symbolic_depth,
+            .diff_trace = opts.diff_trace,
+        },
+    );
+    defer if (!env.skip_teardown) res.deinit(gpa);
+    return emit_check_result(env, opts, rep, start, &ts_buf, &res, w);
+}
+
+fn run_portfolio_cli(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.portfolio);
+    assert(paths.spec_path.len > 0);
+    const start = std.Io.Timestamp.now(env.io, .awake);
+    const rep: Reporter = .{ .w = w, .tool = opts.tool };
+    var ts_buf: [19]u8 = undefined;
+    if (!opts.json) {
+        try write_header(rep, opts.workers, env.cpu_count);
+        const started = now_timestamp(env, &ts_buf);
+        try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
+        try w.flush();
+    }
+    var check_opts = opts.check_options();
+    check_opts.skip_teardown = env.skip_teardown;
+    check_opts.library_dirs = library_dirs;
+    const p_opts: tiger_tla.portfolio.PortfolioOptions = .{
+        .hunters = opts.hunters,
+        .check_opts = check_opts,
+        .enable_ic3 = opts.symbolic_ic3,
+        .ic3_solver = opts.ic3_solver,
+        .ic3_path_env = env.env_path,
+    };
+    var out = try tiger_tla.portfolio.run_file(
+        gpa,
+        env.io,
+        paths.spec_path,
+        paths.config_path,
+        library_dirs,
+        p_opts,
+    );
+    defer if (!env.skip_teardown) out.deinit(gpa);
+    if (!opts.json and !opts.terse) {
+        try rep.msg(
+            2185,
+            Reporter.cls_none,
+            "Portfolio: winner={s}, hunters={d}, hunter_states={d}, hunter_traces={d}",
+            .{ out.winner.label(), out.hunters_launched, out.hunter_states, out.hunter_traces },
+        );
+    }
+    return emit_check_result(env, opts, rep, start, &ts_buf, &out.result, w);
+}
+
+fn emit_check_result(
+    env: RunEnv,
+    opts: *const CliOptions,
+    rep: Reporter,
+    start: std.Io.Timestamp,
+    ts_buf: *[19]u8,
+    result: *const types.CheckResult,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.workers >= 1);
+    assert(result.distinct <= result.generated or result.generated == 0);
+    if (opts.json) {
+        try write_json(w, result);
+        return result.exit_code();
+    }
+    const ts = now_timestamp(env, ts_buf);
+    if (result.symbolic_active and !opts.terse) try write_symbolic_notice(rep, result);
+    try write_report(rep, result, ts);
+    try rep.begin(2186, Reporter.cls_none);
+    try rep.w.writeAll("Finished in ");
+    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
+    try rep.w.print(" at ({s})", .{ts});
+    try rep.end(2186);
+    return result.exit_code();
 }
 
 fn read_trace_input(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -2189,6 +2389,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.process.exit(0);
     }
     const env_libs = try collect_env_libraries(arena_state.allocator(), init.environ);
+    const env_path = init.environ.getAlloc(arena_state.allocator(), "PATH") catch null;
     const zone = try load_zone(io, arena_state.allocator(), init.environ);
     const cpu_count: u32 = if (needs_cpu_count(collected.argv))
         @intCast(@max(try std.Thread.getCpuCount(), 1))
@@ -2201,6 +2402,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .prog_name = collected.prog_name,
         .skip_teardown = true,
         .env_library_dirs = env_libs,
+        .env_path = env_path,
         .zone = &zone,
     };
     const gpa = std.heap.smp_allocator;
@@ -3121,4 +3323,24 @@ test "CLI Wave 26B: mutate, quality, suite, --vacuity, and repeatable --observat
     );
     try testing.expectEqual(@as(u8, 0), s_code);
     try testing.expect(has(aw.written(), "\"passed\":1"));
+}
+
+test "CLI parses --export-btor2, --symbolic=ic3, --ic3-solver, --portfolio, and --hunters" {
+    var diag: Diagnostic = .{};
+    const a = try parse_args(&.{ "--export-btor2", "out.btor2", "Spec" }, 4, &diag);
+    try testing.expectEqualStrings("out.btor2", a.export_btor2_path.?);
+    const b = try parse_args(&.{ "--symbolic=ic3", "--ic3-solver", "/bin/ric3", "Spec" }, 4, &diag);
+    try testing.expect(b.symbolic_ic3);
+    try testing.expectEqualStrings("/bin/ric3", b.ic3_solver.?);
+    const c = try parse_args(
+        &.{ "--portfolio", "--hunters", "3", "-workers", "4", "Spec" },
+        4,
+        &diag,
+    );
+    try testing.expect(c.portfolio);
+    try testing.expectEqual(@as(u32, 3), c.hunters);
+    try testing.expectError(
+        error.BadNumber,
+        parse_args(&.{ "--portfolio", "--hunters", "0", "Spec" }, 4, &diag),
+    );
 }

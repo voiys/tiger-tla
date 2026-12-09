@@ -29,14 +29,14 @@ const Term = struct {
     }
 };
 
-const RecordField = struct {
+pub const RecordField = struct {
     name: ast.StrId,
     scalar: Scalar,
     offset: u16 = 0,
     width: u8 = 0,
 };
 
-const Domain = union(enum) {
+pub const Domain = union(enum) {
     boolean,
     integer: ir.IntRange,
     enumeration: []const Id,
@@ -46,7 +46,7 @@ const Domain = union(enum) {
     record: []const RecordField,
 };
 
-const Scalar = union(enum) {
+pub const Scalar = union(enum) {
     boolean,
     integer: ir.IntRange,
     enumeration: []const Id,
@@ -64,7 +64,7 @@ const Scalar = union(enum) {
         };
     }
 
-    fn max_code(self: Scalar) u64 {
+    pub fn max_code(self: Scalar) u64 {
         if (self == .subset) assert(self.subset.len <= 64);
         return switch (self) {
             .boolean => 1,
@@ -80,7 +80,7 @@ const Scalar = union(enum) {
         };
     }
 
-    fn field(self: Scalar, offset: u16, slot: u6) ir.Field {
+    pub fn field(self: Scalar, offset: u16, slot: u6) ir.Field {
         const max = self.max_code();
         const width: u8 = @intCast(64 - @clz(max));
         assert((width == 0) == (max == 0));
@@ -95,7 +95,7 @@ const Scalar = union(enum) {
     }
 };
 
-const Variable = struct {
+pub const Variable = struct {
     domain: Domain,
     offset: u16,
     width: u16,
@@ -7394,6 +7394,50 @@ pub fn try_run_bitpack(
     out_result.* = result.result;
     if (result.graph) |graph| out_graph.?.* = graph;
     return true;
+}
+
+/// Read-only inferred finite-domain layout and its self-contained decoding value pool.
+pub const RetainedLayout = struct {
+    layout: StateLayout,
+    decode_pool: *const value.ValuePool,
+    arena: *std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *RetainedLayout, gpa: Allocator) void {
+        assert(self.layout.variables.len <= 64);
+        assert(self.arena.child_allocator.vtable == gpa.vtable);
+        self.arena.deinit();
+        gpa.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+/// Transactionally infers the bitpack `StateLayout` without mutating `original`.
+pub fn infer_state_layout(gpa: Allocator, original: *eval.ModelEnv) Error!RetainedLayout {
+    assert(original.frozen);
+    if (original.var_count() == 0 or original.var_count() > 64) return error.Bail;
+    var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+    const scope = try CompileScope.begin(scratch, original);
+    defer scope.restore(original);
+    const ctx = compile_context(scratch, original);
+    const layout = try infer_layout(ctx);
+    const arena = try gpa.create(std.heap.ArenaAllocator);
+    errdefer gpa.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const dst = arena.allocator();
+    const strings = try dst.create(intern.StringPool);
+    try intern.StringPool.init_in_place(strings, dst);
+    const pool = try dst.create(value.ValuePool);
+    value.ValuePool.init_in_place(pool, dst, strings) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return error.Bail,
+    };
+    const retained = try copy_layout(dst, layout, &original.pool, pool);
+    strings.freeze();
+    assert(retained.variables.len == original.var_count());
+    return .{ .layout = retained, .decode_pool = pool, .arena = arena };
 }
 
 const testing = std.testing;

@@ -30,6 +30,8 @@ pub const conform = @import("conform.zig");
 pub const dump = @import("dump.zig");
 pub const smt = @import("smt.zig");
 pub const symbolic = @import("symbolic.zig");
+pub const btor2 = @import("btor2.zig");
+pub const portfolio = @import("portfolio.zig");
 pub const trace = @import("trace.zig");
 pub const cache = @import("cache.zig");
 pub const pcal = @import("pcal/mod.zig");
@@ -82,6 +84,8 @@ test {
     _ = dump;
     _ = smt;
     _ = symbolic;
+    _ = btor2;
+    _ = portfolio;
     _ = trace;
     _ = cache;
     _ = pcal;
