@@ -51,6 +51,8 @@ describe("SKILL_MD", () => {
       "ttla mcp",
       "ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]",
       "ttla conform [options] SPEC[.tla] TRACE",
+      "ttla quality [options] SPEC[.tla]",
+      "ttla mutate [options] SPEC[.tla]",
       "ttla typecheck [-json] SPEC[.tla]",
       "ttla lsp",
       "ttla debug [--stdio | --port 4712] [SPEC[.tla]]",
@@ -62,9 +64,10 @@ describe("SKILL_MD", () => {
       expect(SKILL_MD).toMatch(new RegExp(`\\n\\| ${code} \\|`));
     }
     expect(SKILL_MD.match(/\n\| \d+ \|/g)?.length).toBe(ALL_EXIT_CODES.length);
-    for (const flag of ["-json", "--diff-trace", "-deadlock", "CHECK_DEADLOCK FALSE", "--trace", "--symbolic", "--prove"]) {
+    for (const flag of ["-json", "--diff-trace", "-deadlock", "CHECK_DEADLOCK FALSE", "--trace", "--symbolic", "--prove", "--portfolio", "--hunters", "--vacuity", "--observation"]) {
       expect(SKILL_MD).toContain(flag);
     }
+    expect(SKILL_MD).not.toContain("—");
     expect(SKILL_MD).toContain("/llms.txt");
     expect(SKILL_MD).toContain("/docs/reference/cli.md");
   });
@@ -120,9 +123,9 @@ describe("llms.txt / llms-full.txt", () => {
 
   test("full corpus contains the skill, every chapter and every doc", () => {
     const text = buildLlmsFullTxt(ORIGIN);
-    expect(text).toContain("## 5. The loop");
+    expect(text).toContain("## 1. Fast edge-case workflow");
     // No back-to-back H1s: the skill's own `# tiger-tla` is dropped under the part heading.
-    expect(text).toContain("# Agent skill (skill.md)\n\nSingle-binary TLA+ model checker.");
+    expect(text).toContain("# Agent skill (skill.md)\n\nFast single-binary TLA+ model checker");
     expect(text).not.toMatch(/^# [^\n]*\n+# /m);
     for (const slug of LEARN_CHAPTER_SLUGS) expect(text).toContain(`<!-- source: ${ORIGIN}/learn/${slug} -->`);
     for (const doc of DOCS_CATALOG) expect(text).toContain(`<!-- source: ${ORIGIN}${doc.path} -->`);
