@@ -321,11 +321,14 @@ class RenderTests(unittest.TestCase):
     def test_fuzztla_annotations_only_verified_facts(self):
         with RenderSandbox(self.strict_raw()) as sb_:
             fz = sb_.section("### FuzzTLA Differential Conformance")
-            self.assertIn("| `tiger-tla` | 0 wrong verdicts (5 campaigns, 2,650+ specs)", fz)
+            self.assertIn("| `tiger-tla` | 0 wrong verdicts across 5 local campaigns (2,650+ specs)", fz)
             self.assertIn("arXiv:2612.06013", fz)
-            self.assertIn("| `warpspec-warm` | — |", fz)
+            self.assertIn("PR #475", fz)
             self.assertIn("| `silent-deadlock` | — |", fz)
-        self.assertEqual(set(bar.FUZZTLA_CONFORMANCE), {"tiger-tla", "java-tlc", "manyan"})
+        self.assertEqual(
+            set(bar.FUZZTLA_CONFORMANCE),
+            {"tiger-tla", "java-tlc", "manyan", "everystate", "warpspec-cold", "warpspec-warm", "tlx-head"},
+        )
 
     def test_summary_records_gate_codes_only_for_strict_runs(self):
         strict = bar.summarize_raw(self.strict_raw())
@@ -345,11 +348,16 @@ class BackwardCompatibilityTests(unittest.TestCase):
             self.skipTest("bench/history.jsonl not present")
 
     def test_historical_runs_have_no_expanded_gate_keys(self):
-        for e in self.entries:
+        for e in self.entries[:16]:
             raw_path = REPO / e["raw_file"]
             if raw_path.exists():
                 raw = json.loads(raw_path.read_text())
                 self.assertFalse(bar.run_gate_models(raw)[1], e["tag"])
+        for e in self.entries[16:]:
+            raw_path = REPO / e["raw_file"]
+            if raw_path.exists():
+                raw = json.loads(raw_path.read_text())
+                self.assertTrue(bar.run_gate_models(raw)[1], e["tag"])
 
     def test_rebuild_views_preserves_every_committed_line(self):
         committed = (BENCH / "PROGRESSION.md").read_text().splitlines()

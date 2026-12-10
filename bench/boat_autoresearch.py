@@ -113,11 +113,17 @@ EXPANDED_GATE_MODELS = ("DeadlockGate", "LivenessGate")
 FUZZTLA_PAPER = "[arXiv:2612.06013](https://arxiv.org/abs/2612.06013)"
 FUZZTLA_CONFORMANCE = {
     "tiger-tla": (
-        "0 wrong verdicts (5 campaigns, 2,650+ specs) + 0 on 725 official conformance cases "
-        "([`tools/fuzztla/REPORT.md`](../tools/fuzztla/REPORT.md))"
+        "0 wrong verdicts across 5 local campaigns (2,650+ specs), 725 official conformance cases "
+        "([`tools/fuzztla/REPORT.md`](../tools/fuzztla/REPORT.md)), and 974/975 agree / 0 wrong verdicts / "
+        "0 crashes on 1,000 upstream FuzzTLA v0.10.1 samples "
+        "([PR #479](https://github.com/tlaplus/model-checker-hardening/pull/479))"
     ),
     "java-tlc": f"FuzzTLA found 4 defects causing incorrect verdicts in TLC, Aug–Dec 2026 ({FUZZTLA_PAPER})",
     "manyan": f"FuzzTLA found 21 issues in Manyan, 1 causing incorrect verdicts ({FUZZTLA_PAPER})",
+    "everystate": "4 FuzzTLA findings filed in `tlaplus/model-checker-hardening` (closed in v0.4.7, PR #478)",
+    "warpspec-cold": "8 FuzzTLA findings filed in `tlaplus/model-checker-hardening` (5 closed, 3 open at `e9becb8b`, PR #475)",
+    "warpspec-warm": "8 FuzzTLA findings filed in `tlaplus/model-checker-hardening` (5 closed, 3 open at `e9becb8b`, PR #475)",
+    "tlx-head": "10 FuzzTLA findings filed in `tlaplus/model-checker-hardening` (6 closed, 4 open at `ca9b3ae`, PR #470)",
 }
 
 PACK_INCLUDE_PATHS = [
@@ -244,15 +250,15 @@ PROFILES = {
         "spock": False,
     },
     "rivals": {
-        "suite1_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor", "taehoon-tlc-rs"],
-        "suite1_1w": ["tiger-tla", "tlx-head", "warpspec-cold", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor"],
-        "suite2_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "tla-next", "manyan", "everystate", "fasttlc", "tla-mc", "taehoon-tlc-rs", "diodor"],
+        "suite1_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "irontla", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor", "taehoon-tlc-rs"],
+        "suite1_1w": ["tiger-tla", "tlx-head", "warpspec-cold", "irontla", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor"],
+        "suite2_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "irontla", "tla-next", "manyan", "everystate", "fasttlc", "tla-mc", "taehoon-tlc-rs", "diodor"],
         "spock": True,
     },
     "full": {
-        "suite1_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor", "taehoon-tlc-rs", "java-tlc"],
-        "suite1_1w": ["tiger-tla", "tlx-head", "warpspec-cold", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor"],
-        "suite2_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "tla-next", "manyan", "everystate", "fasttlc", "tla-mc", "taehoon-tlc-rs", "diodor", "java-tlc"],
+        "suite1_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "irontla", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor", "taehoon-tlc-rs", "java-tlc"],
+        "suite1_1w": ["tiger-tla", "tlx-head", "warpspec-cold", "irontla", "fasttlc", "tla-next", "everystate", "manyan", "tla-mc", "diodor"],
+        "suite2_8w": ["tiger-tla", "tlx-head", "warpspec-cold", "warpspec-warm", "irontla", "tla-next", "manyan", "everystate", "fasttlc", "tla-mc", "taehoon-tlc-rs", "diodor", "java-tlc"],
         "spock": True,
     },
 }
@@ -358,8 +364,11 @@ def build_cmd(checker: str, tla: Path, cfg: Path, workers: int, workdir: Path, c
         return [str(B / "taehoon-tlc-rs"), "--lib", cm, "tlc", "-workers", str(workers), "-config", cfg_s, tla_s], env
     if checker == "diodor":
         return [str(B / "diodor"), "check", "--fingerprint", "-w", str(workers), "-I", cm, "-c", cfg_s, tla_s], env
+    if checker == "irontla":
+        env["TLA_LIBRARY"] = cm
+        return [str(B / "irontla"), "-workers", str(workers), "-config", cfg_s, tla_s], env
     if checker == "tlx-head":
-        return [str(B / "tlx-head"), "check", tla_s, "-config", cfg_s, "-workers", str(workers), "-noautosymmetry", "-I", cm], env
+        return [str(B / "tlx-head"), "check", "-tlc", tla_s, "-config", cfg_s, "-workers", str(workers), "-I", cm], env
     if checker == "tla-mc":
         return [str(B / "tla-mc"), "-workers", str(workers), "-lib", cm, "-config", cfg_s, tla_s], env
     if checker == "warpspec-cold":
