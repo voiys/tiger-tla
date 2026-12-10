@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Sync moving-target release assets (benchmark card & WASM playground stats) from README.md.
+"""Sync moving-target release assets (benchmark card & WASM playground stats) from BENCHMARKS.md.
 
-Single source of truth: the benchmark table in README.md.
+Single source of truth: the primary benchmark table in BENCHMARKS.md.
 Run automatically by .github/workflows/release.yml and .github/workflows/pages.yml.
 """
 
@@ -65,7 +65,7 @@ def parse_readme_benchmarks(readme_path: Path) -> dict:
                 speedup_str = re.sub(r"[*`]", "", cols[3]).strip()
                 suite2_ram = re.sub(r"[*`]", "", cols[4]).strip()
                 quick_cell = re.sub(r"[*`]", "", cols[5]).strip()
-                if "disqualified" in quick_cell.lower():
+                if any(tok in quick_cell.lower() for tok in ("disqualified", "did not qualify", "dnq")):
                     quick_str = "Disqualified"
                     quick_s = 0.0
                     quick_ram = suite2_ram
@@ -576,7 +576,10 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
-    data = parse_readme_benchmarks(root / "README.md")
+    bench_doc = root / "BENCHMARKS.md"
+    if not bench_doc.exists():
+        bench_doc = root / "README.md"
+    data = parse_readme_benchmarks(bench_doc)
     docs_dir = (root / args.docs_dir).resolve()
     sync_docs_html(docs_dir, data, args.tag)
     print(f"Synced {docs_dir / 'stats.json'} ({data['tiger']['speedup_str']}, {data['tiger']['suite2_ram_str']})")
