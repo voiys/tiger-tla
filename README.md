@@ -119,7 +119,7 @@ pc = [w1 |-> "done", w2 |-> "done"]
 ### GitHub Actions
 
 ```yaml
-- uses: voiys/tiger-tla@v0.10.0
+- uses: voiys/tiger-tla@v0.10.1
   with:
     spec: specs/MyProtocol.tla
     args: -workers auto --diff-trace
@@ -137,7 +137,7 @@ Same-machine median of 3 interleaved runs on unmodified `.tla` + `.cfg` with zer
 
 | Rank | Checker | Bucket 1B: `tlaplus/Examples` *(12/12 exact)* | Geomean vs TLC | Peak RAM | Bucket 1A: Quick *(5/5 + 3 bug gates)* |
 |---:|---|---:|---:|---:|---:|
-| **1** | **`tiger-tla v0.10.0`** | **3.46 s** | **27.5×** | **227 MB** | **51.2 ms** *(17.2 MB)* |
+| **1** | **`tiger-tla v0.10.1`** | **3.46 s** | **27.5×** | **227 MB** | **51.2 ms** *(17.2 MB)* |
 | 2 | [`tlx`](https://github.com/tlaplus-x/tlx) | 6.00 s | 14.3× | 650 MB | *Disqualified (`Philosophers` count mismatch)* |
 | 3 | [`manyan v0.22.0`](https://github.com/soasme/manyan) | 20.66 s | 8.4× | 636 MB | 1,039.8 ms *(40.4 MB)* |
 | 4 | [`everystate`](https://github.com/mattzcarey/everystate) | 23.61 s | 5.6× | 1,345 MB | 931.7 ms *(216 MB)* |
@@ -147,7 +147,7 @@ Same-machine median of 3 interleaved runs on unmodified `.tla` + `.cfg` with zer
 | *oracle* | [Java `TLC v1.8.0`](https://github.com/tlaplus/tlaplus) | 72.3 s *(11/12, 1 timeout)* | 1.0× | 2.47 GB | 8,461.8 ms *(1.26 GB)* |
 
 - **Did Not Qualify — Bucket 1B:** `tla-next` (12/12 Examples, but failed `Store` bug gate: `rc=1`, expected `12`), `tla-mc` (10/12 + failed `DeadlockGate` and `LivenessGate`), `diodor` (7/12: 5 errors).
-- **Bucket 2A (Warm / AOT-Compiled CPU, separate):** `warpspec-warm` runs Examples in `2.83 s` warm (`328 MB`, after `57.94 s` cold) and Quick in `149.6 ms` warm (`2.60 s` cold). `tiger-tla --aot` passes 12/12 + 3/3 gates (`7.50 s` warm / `14.14 s` cold, `229 MB`).
+- **Bucket 2A (Warm / AOT-Compiled CPU, separate):** `warpspec-warm` runs Examples in `2.83 s` warm (`328 MB`, after `57.94 s` cold) and Quick in `149.6 ms` warm (`2.60 s` cold). `tiger-tla --aot` passes 12/12 + 3/3 gates (after cache-line padding & barrier tuning on 8 vCPU: `PaxosCommit` **`297.3 ms`** vs `789.7 ms` default = **2.7× faster**, `MCLamportMutex` **`229.4 ms`** vs `329.0 ms` = **1.4× faster**, `Commit` **`33.5 ms`**).
 - **Bucket 4 & 2B (Symbolic, Reductions & `--cache`, separate):** 36/36 parity on 8-vCPU Boat ([`bench/SYMBOLIC_PROGRESSION.md`](bench/SYMBOLIC_PROGRESSION.md)) — `SymSafe` `566.9 ms` → **`4.2 ms`** (`--prove`), `PorDeadlock` `577.8 ms` → **`5.7 ms`** (`--por`, 4,027× state reduction), `Commit (7P)` `80.1 ms` → **`9.3 ms`** (`--auto-symmetry`, 338× state reduction), `CacheEdit` `130.7 ms` → **`5.3 ms`** warm / **`30.5 ms`** Stage 2 invariant-only edit.
 - **Bucket 5 (Non-TLA+ Frontends, separate):** `spock` passed `4/13` paired `.spock` translations. Full logs in [`bench/PROGRESSION.md`](bench/PROGRESSION.md) and [`bench/runs/`](bench/runs/).
 

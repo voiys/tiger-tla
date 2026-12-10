@@ -16,7 +16,7 @@ export const benchmarks = defineDoc({
   slug: "benchmarks",
   title: "Benchmarks and methodology",
   description:
-    "What tiger-tla CPU and GPU benchmarks measure, how same-machine runs are set up, the recorded v0.10.0 CPU leaderboard, separate Metal GPU scaling, and limits.",
+    "What tiger-tla CPU and GPU benchmarks measure, how same-machine runs are set up, the recorded v0.10.1 CPU leaderboard, separate Metal GPU scaling, and limits.",
   directAnswer:
     `On an ${B.host}, tiger-tla ${FACTS.version} checks 12 models from tlaplus/Examples on CPU in ${B.suite2} using ${B.suite2Ram} of peak memory, the fastest instant-start time and lowest RAM in the suite. On Apple Silicon, opt-in Metal GPU BFS is benchmarked separately up to 60.5 million states.`,
   keywords: ["benchmarks", "performance", "methodology", "amd epyc", "m4 max", "metal", "gpu", "warpspec", "java tlc", "peak memory", "speedup", "tlaplus/Examples"],

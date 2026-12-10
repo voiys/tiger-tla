@@ -91,7 +91,7 @@ export const BENCHMARK = {
   quickSuite: "51.2 ms (17.2 MB peak RAM) for the 5-model quick suite + 3 bug gates (#1 overall), vs Java TLC 8,461.8 ms (1.26 GB)",
   suite2: "3.46 s (227 MB peak RAM) for the 12-model tlaplus/Examples suite (#1 instant-start)",
   suite2Rows: [
-    { tool: "tiger-tla v0.10.0", time: "3.46 s", ram: "227 MB" },
+    { tool: "tiger-tla v0.10.1", time: "3.46 s", ram: "227 MB" },
     { tool: "tlx", time: "6.00 s", ram: "650 MB" },
     { tool: "manyan v0.22.0", time: "20.66 s", ram: "636 MB" },
     { tool: "everystate", time: "23.61 s", ram: "1,345 MB" },

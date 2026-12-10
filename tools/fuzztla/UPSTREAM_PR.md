@@ -395,14 +395,11 @@ It probes the contract first and stops if any probe fails; it exits 1 on any wro
 aggregator failure or ttla crash, and lists the entry hashes. `--no-memory-limit` is for hosts
 without a systemd user manager (containers, CI, macOS).
 
-## 8. Post-Wave-29 rerun (F1–F6 fixed, 500 samples on upstream `68911d65`)
+## 8. Post-Wave-29 rerun (F1–F6 + lazy `Variants`/`Option`/`Apalache` fixed, 500 samples on upstream `68911d65`)
 
-After fixing F1–F6 locally in Wave 29 (verified on all 23 probe modules), `run_upstream_check.sh --samples 500 --max-cpus 8` was run against upstream FuzzTLA `68911d6554b475ea71cc2794d585d4d644588e7c` (2026-12-09) on an 8-vCPU Ubuntu 24.04 Boat VM (OpenJDK 25.0.5.1, systemd memory limit 1024 MB):
+After fixing F1–F6 and unhooking the eager overrides for lazy `Variants`/`Option`/`Apalache` operators (`VariantGetOrElse`, `OptionGetOrElse`, `VariantFilter`, `FunAsSeq`, `Repeat`, `Gen`), `run_upstream_check.sh --samples 500 --seed 5619922342830102352 --max-cpus 8` was run against upstream FuzzTLA `68911d6554b475ea71cc2794d585d4d644588e7c` (2026-12-09) on an 8-vCPU Ubuntu 24.04 Boat VM (OpenJDK 25.0.5.1, systemd memory limit 1024 MB):
 
-- **Result:** 485 entries with an aggregator verdict (**483 agree**, 2 differ; **0 wrong verdicts** pass-vs-counterexample; 76 quarantined by `known-defects.toml`; 15 TLC crashes vs 1 shared crash `400235cb` on both TLC and ttla).
-- **Speed:** `ttla` summed worker time **1m 38s** vs Java TLC **16m 37s** (**10.2× faster**).
-- **F1–F6 status:** 0 recurrences across 500 fresh generated specs (seed `5619922342830102352`).
-- **Remaining 2 micro-disagreements before upstream PR:**
-  - `1f66f018` (`tlc=fail/150`, `ttla=counterexample/12`): `Inv == ENABLED FALSE` (action-level operator `ENABLED` inside state-level `INVARIANT`).
-  - `a679c13b` (`tlc=counterexample`, `ttla=fail/75`): `VariantGetOrElse` evaluating the unused default branch eagerly.
-  - `0d8e7db3` (informational, aggregator agrees): `tlc=fail/75`, `ttla=fail/150`.
+- **Result:** 485 entries with an aggregator verdict (**485 agree**, **0 differ**, **0 wrong verdicts** pass-vs-counterexample; 76 quarantined by `known-defects.toml`; 15 TLC crashes vs 1 shared memory-cap crash `400235cb` on both TLC and ttla).
+- **Verdict pairs:** `('pass', 'fail', 'fail'): 374`, `('pass', 'counterexample', 'counterexample'): 80`, `('pass', 'pass', 'pass'): 31`.
+- **Speed:** `ttla` summed worker time **50 s** vs Java TLC **8m 46s** (**10.5× faster**).
+- **Status:** Ready to verify against the published `v0.10.1` release tarball (`--release v0.10.1 --samples 1000`) and open the upstream PR.

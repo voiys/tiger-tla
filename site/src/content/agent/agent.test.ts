@@ -512,6 +512,7 @@ describe("OG text hygiene", () => {
       "Learn TLA+ ·",
       "v0.9.0",
       "v0.10.0",
+      "v0.10.1",
       "MIT",
       "27.3",
       "27.5",

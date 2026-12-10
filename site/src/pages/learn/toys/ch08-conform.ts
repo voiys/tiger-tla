@@ -254,7 +254,7 @@ export const TRACE_PRESETS: ReadonlyArray<TracePreset> = [
 ];
 
 const CI_SNIPPET = [
-  "- uses: voiys/tiger-tla@v0.10.0",
+  "- uses: voiys/tiger-tla@v0.10.1",
   "- run: ttla pcal BankATM.tla",
   "- run: ttla BankATM.tla",
   "- run: ttla conform BankATM.tla trace.ndjson",

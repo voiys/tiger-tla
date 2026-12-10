@@ -14,5 +14,5 @@
 [generic]
 name = "ttla"
 compatibility = "tlc"
-executable = "../target/checkers/ttla-0.10.0"
+executable = "../target/checkers/ttla-0.10.1"
 arguments = ["-workers", "1", "-deadlock", "-config", "{config}", "{module}"]

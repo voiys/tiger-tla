@@ -116,7 +116,7 @@ export const CHAPTER_08: LearnChapterDef = {
     "Exit codes 20 / 21 / 22 / 23",
     "--prove",
     "--por",
-    "CI (voiys/tiger-tla@v0.10.0)",
+    "CI (voiys/tiger-tla@v0.10.1)",
   ],
   directAnswerLead:
     "PlusCal lets you write a concurrent algorithm as imperative code inside a TLA+ comment; ttla pcal translates it to TLA+, where every label becomes one atomic step. ttla conform (or --trace) then checks that NDJSON logs from the real system are behaviours of that model, exiting 20 on divergence. Run both in CI so the model and the code stay in step.",
@@ -154,7 +154,7 @@ export const CHAPTER_08: LearnChapterDef = {
       heading: "Proofs, reductions, and CI",
       paragraphs: [
         "Two more flags finish the loop. --prove checks that an invariant is inductive: Init implies it, and any Next step from a state satisfying it keeps it true. When that holds, it holds for every reachable state without enumerating them. --por turns on certified partial-order reduction, which skips equivalent interleavings of independent steps during the search.",
-        "Put it all in CI with the voiys/tiger-tla@v0.10.0 GitHub Action: translate PlusCal, model check, and replay a recorded trace on every pull request. A change that breaks the algorithm fails with 12, 11 or 13; a change that makes the code drift from the model fails conform with 20.",
+        "Put it all in CI with the voiys/tiger-tla@v0.10.1 GitHub Action: translate PlusCal, model check, and replay a recorded trace on every pull request. A change that breaks the algorithm fails with 12, 11 or 13; a change that makes the code drift from the model fails conform with 20.",
       ],
       callout: {
         kind: "tip",

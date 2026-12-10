@@ -405,7 +405,7 @@ export interface WorkerEnv {
 // 9. Shared Route Grammar (Edge Worker + Foldkit client router)
 // ============================================================================
 
-export const SITE_VERSION = "0.10.0" as const;
+export const SITE_VERSION = "0.10.1" as const;
 export const GITHUB_REPO_URL = "https://github.com/voiys/tiger-tla" as const;
 export const THEME_STORAGE_KEY = "tiger-tla-theme" as const;
 

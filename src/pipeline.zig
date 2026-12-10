@@ -37,7 +37,7 @@ const symbolic = @import("symbolic.zig");
 const cache = @import("cache.zig");
 const trace_mod = @import("trace.zig");
 
-const cache_build_version = "0.10.0";
+const cache_build_version = "0.10.1";
 /// Stage 2 caches the full reachable state set; above this many states the encoded rows stop
 /// paying for themselves (the 256 MiB row budget in `run_cached_model` still applies).
 const cache_stage2_state_cap: u64 = 4_000_000;
@@ -7992,4 +7992,52 @@ test "w29 F3: the parse error of a module with 45+ definitions names the module"
     try testing.expectEqual(@as(u8, 150), r.exit_code());
     const want = "Could not load module FuzzInput at line 52, column 1: ExpectedExpression.";
     try testing.expectEqualStrings(want, r.message.?);
+}
+
+test "w29 lazy Apalache/Variants/Option defs never force unused defaults" {
+    const gpa = testing.allocator;
+    const lazy_ok =
+        \\---- MODULE LazyVar ----
+        \\EXTENDS Integers, FiniteSets, Apalache, Variants, Option
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = x
+        \\Spec == Init /\ [][Next]_x
+        \\L(a, b) == TRUE
+        \\Inv ==
+        \\  /\ VariantGetOrElse("TagA", Variant("TagA", TRUE), 1 \div 0)
+        \\  /\ VariantGetOrElse("TagB", Variant("TagB", 7),
+        \\       VariantGetUnsafe("Nope", Variant("Other", 1))) = 7
+        \\  /\ OptionGetOrElse(Some(5), 1 \div 0) = 5
+        \\  /\ Gen(1 \div 0) = {}
+        \\  /\ Repeat(L, 2, 1 \div 0)
+        \\====
+    ;
+    var ok = check_text(lazy_ok, "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", .{});
+    defer ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+
+    // Regression for FuzzTLA 1f66f018: constant-FALSE PROPERTY under VariantGetOrElse must
+    // reject at setup (151) instead of swallowing an eager default error and hitting Inv (12).
+    const lazy_prop =
+        \\---- MODULE LazyProp ----
+        \\EXTENDS Integers, FiniteSets, Variants
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = x
+        \\Spec == Init /\ [][Next]_x
+        \\Inv == ENABLED FALSE
+        \\Fairness == TRUE
+        \\Prop == VariantGetOrElse("Tag7", Variant("Tag7", FALSE), ~IsFiniteSet(Int))
+        \\Liveness == Fairness => Prop
+        \\====
+    ;
+    var prop_fail = check_text(
+        lazy_prop,
+        "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Liveness\nCHECK_DEADLOCK FALSE\n",
+        .{},
+    );
+    defer prop_fail.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.config_error, prop_fail.status);
+    try testing.expectEqual(@as(u8, 151), prop_fail.exit_code());
 }
