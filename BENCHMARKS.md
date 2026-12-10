@@ -102,7 +102,7 @@ Paired against unmodified `.tla` on the same 2026-12-10 VM (`8w`): `spock v0.15.
 
 ## Differential Conformance (FuzzTLA)
 
-- Official `v0.10.1` Linux x86_64 release tested with upstream `tlaplus/model-checker-hardening` (`68911d65` / Java TLC `ee917f6`, 1,000 samples, seed `4790568816555859293`, systemd 1024 MB cap): **974 / 975 agree**, **0 wrong verdicts**, **0 `ttla` crashes** (vs 25 TLC crashes), 1 parse-error differ (`35ba675b`), 10× faster summed worker time (`1m 8s` vs `11m 20s`). Upstream PR: [tlaplus/model-checker-hardening#479](https://github.com/tlaplus/model-checker-hardening/pull/479).
+- Official `v0.10.1` Linux x86_64 release tested with upstream `tlaplus/model-checker-hardening` (`68911d65` / Java TLC `ee917f6`, 1,000 samples, seed `4790568816555859293`, systemd 1024 MB cap): **974 / 975 agree**, **0 wrong verdicts**, **0 `ttla` crashes** (vs 25 TLC crashes), 1 parse-error differ (`35ba675b`), 10× faster summed worker time (`1m 8s` vs `11m 20s`). Included in the TLA+ Foundation's [FuzzTLA](https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml) harness (merged in [tlaplus/model-checker-hardening#479](https://github.com/tlaplus/model-checker-hardening/pull/479)).
 - Earlier local campaigns and TLA+ Foundation validation suites: [`tools/fuzztla/REPORT.md`](tools/fuzztla/REPORT.md) and [`tools/fuzztla/UPSTREAM_PR.md`](tools/fuzztla/UPSTREAM_PR.md).
 
 ## Full Progression Logs & Raw Data

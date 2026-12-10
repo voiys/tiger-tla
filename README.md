@@ -9,7 +9,7 @@
 
 Run your existing [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and PlusCal specs without Java. `ttla` is a fast, single-binary drop-in for `tla2tools.jar` that keeps TLC's flags, exit codes, and state counts, so it fits directly into your scripts, CI, and editor.
 
-[Website & interactive course](https://tiger-tla.dev/) · [Try in the browser](https://tiger-tla.dev/playground) · [Docs](https://tiger-tla.dev/docs) · [Benchmarks](BENCHMARKS.md)
+[Website & interactive course](https://tiger-tla.dev/) · [Try in the browser](https://tiger-tla.dev/playground) · [Docs](https://tiger-tla.dev/docs) · [Benchmarks](BENCHMARKS.md) · [TLA+ Foundation FuzzTLA](https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml)
 
 ![Java TLC and tiger-tla checking the same spec in a terminal](assets/java-vs-tiger-tla.gif)
 
@@ -106,7 +106,7 @@ pc = [w1 |-> "done", w2 |-> "done"]
 
 ## Correctness and benchmarks
 
-`ttla` is tested against the TLA+ Foundation validation suites, Java TLC's regression suite, and randomized differential fuzzing against Java TLC with [FuzzTLA](https://github.com/tlaplus/model-checker-hardening). Release builds keep runtime safety assertions enabled.
+`ttla` is included in the TLA+ Foundation's [FuzzTLA](https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml) differential fuzzer against Java TLC, and tested against the TLA+ Foundation validation suites and Java TLC's regression suite. Release builds keep runtime safety assertions enabled.
 
 Full same-machine CPU, AOT, GPU, and symbolic comparisons live in [BENCHMARKS.md](BENCHMARKS.md).
 

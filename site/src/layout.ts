@@ -70,7 +70,12 @@ export const FOOTER_COLUMNS: ReadonlyArray<FooterColumn> = [
     links: [
       { href: GITHUB_REPO_URL, label: "GitHub", external: true },
       { href: `${GITHUB_REPO_URL}/releases`, label: "Releases", external: true },
-      { href: `${GITHUB_REPO_URL}/blob/main/bench/PROGRESSION.md`, label: "Benchmarks", external: true },
+      { href: `${GITHUB_REPO_URL}/blob/main/BENCHMARKS.md`, label: "Benchmarks", external: true },
+      {
+        href: "https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml",
+        label: "FuzzTLA (TLA+ Foundation)",
+        external: true,
+      },
     ],
   },
 ];

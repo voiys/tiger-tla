@@ -1347,7 +1347,21 @@ const viewBenchTable = (h: H, stats: Stats): Html => {
           ),
         ],
       ),
-      h.p([h.Class("lb-source")], [`${BENCH_SOURCE}.`]),
+      h.p(
+        [h.Class("lb-source")],
+        [
+          `${BENCH_SOURCE}. Included in the TLA+ Foundation's `,
+          h.a(
+            [
+              h.Href("https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml"),
+              h.Target("_blank"),
+              h.Rel("noopener noreferrer"),
+            ],
+            ["FuzzTLA"],
+          ),
+          " differential fuzzer.",
+        ],
+      ),
     ],
   );
 };
