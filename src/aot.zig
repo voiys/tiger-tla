@@ -251,7 +251,12 @@ const Worker = extern struct {
     pad0: u32,
     viol_state: [8]u64,
     deg_hist: [emit.deg_cap]u64,
+    pad_end: u64,
 };
+
+comptime {
+    assert(@sizeOf(Worker) % 64 == 0);
+}
 
 const Library = struct {
     dl: std.DynLib,
@@ -641,10 +646,10 @@ const Engine = struct {
     lanes: usize,
     shared: Shared,
     tab: []u64,
-    reserved: u64 = 0,
-    stop: u32 = 0,
-    cursor: u64 = 0,
-    ws: []Worker,
+    reserved: u64 align(64) = 0,
+    stop: u32 align(64) = 0,
+    cursor: u64 align(64) = 0,
+    ws: []align(64) Worker,
     outs: [][]u64,
     /// Ping-pong frontier storage reused across levels.
     bufs: [2][]u64 = .{ &.{}, &.{} },
@@ -687,7 +692,7 @@ const Engine = struct {
             .cursor = &self.cursor,
             .chunk = 1,
         };
-        self.ws = try gpa.alloc(Worker, workers);
+        self.ws = try gpa.alignedAlloc(Worker, .@"64", workers);
         errdefer gpa.free(self.ws);
         self.outs = try gpa.alloc([]u64, workers);
         errdefer gpa.free(self.outs);
@@ -820,7 +825,13 @@ const Engine = struct {
         while (rest.len > 0) : (rounds += 1) {
             assert(rounds < 1 << 20);
             try self.prepare_round(rest);
-            self.pool.run(.work);
+            const n_rest = rest.len / self.lanes;
+            if (self.ws.len == 1 or n_rest < @max(@as(u64, 128), self.ws.len * 32)) {
+                self.job = .work;
+                self.run_job(0);
+            } else {
+                self.pool.run(.work);
+            }
             if (self.round_failure()) |why| return .{ .declined = why };
             const left = try self.leftovers(rest);
             if (owned) |o| self.gpa.free(o);
@@ -848,7 +859,7 @@ const Engine = struct {
         self.cursor = 0;
         self.shared.front = rest.ptr;
         self.shared.front_len = n;
-        self.shared.chunk = std.math.clamp(n / (workers * 8), 1, 256);
+        self.shared.chunk = std.math.clamp(n / (workers * 8), 16, 512);
         assert(self.shared.grow_at == self.slots() / 2);
     }
 
@@ -1026,7 +1037,7 @@ fn table_slots(workers: u32, n_init: usize) u64 {
 
 // ====================================================================== worker pool
 
-const barrier_spin_limit: u32 = 1 << 14;
+const barrier_spin_limit: u32 = 256;
 const worker_stack_size: usize = 8 * 1024 * 1024;
 
 const SpinBarrier = struct {

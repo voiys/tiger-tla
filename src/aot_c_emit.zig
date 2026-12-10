@@ -18,7 +18,7 @@ const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
 
 /// Bumped whenever the C ABI (structs, entry points, status codes) changes.
-pub const abi_version: u32 = 2;
+pub const abi_version: u32 = 3;
 /// Upper bound of fresh successors per expanded state (a larger fan-out bails to the default).
 pub const max_fresh: u32 = 4096;
 /// Outdegree histogram length (degrees `0..max_fresh`).
@@ -2320,6 +2320,7 @@ const c_prelude =
     \\  u32 status; u32 viol_kind; i32 viol_inv; u32 check_deadlock; u32 deg_max; u32 pad0;
     \\  u64 viol_state[8];
     \\  u64 deg_hist[AOT_DEG_CAP];
+    \\  u64 pad_end;
     \\} AotWorker;
     \\#define AOT_BATCH 32u
     \\typedef struct Pend { u64 st[L]; u64 h; u64 im; u32 aid; i32 ev; } Pend;

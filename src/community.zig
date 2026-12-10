@@ -143,23 +143,20 @@ pub const overrides = [_]Override{
     ov("CBOR", "CBORDeserialize", .cbor_deserialize),
     ov("Apalache", "MkSeq", .apa_mk_seq),
     ov("Apalache", "SetAsFun", .apa_set_as_fun),
-    ov("Apalache", "FunAsSeq", .apa_fun_as_seq),
-    ov("Apalache", "Repeat", .apa_repeat),
+    // Apalache!FunAsSeq, Repeat, Gen, Variants!VariantGetOrElse, VariantFilter, and
+    // Option!OptionGetOrElse keep their TLA+ definitions: TLC passes arguments lazily by name,
+    // so unused default/ignored expressions (e.g. VariantGetOrElse default on match) never run.
     ov("Apalache", "Skolem", .apa_skolem),
     ov("Apalache", "Expand", .apa_expand),
     ov("Apalache", "ConstCardinality", .apa_const_cardinality),
     ov("Apalache", "Guess", .apa_guess),
-    ov("Apalache", "Gen", .apa_gen),
     ov("Variants", "Variant", .variant_mk),
     ov("Variants", "VariantTag", .variant_tag),
     ov("Variants", "VariantGetUnsafe", .variant_get_unsafe),
-    ov("Variants", "VariantGetOrElse", .variant_get_or_else),
-    ov("Variants", "VariantFilter", .variant_filter),
     ov("Option", "Some", .option_some),
     ov("Option", "None", .option_none),
     ov("Option", "IsSome", .option_is_some),
     ov("Option", "IsNone", .option_is_none),
-    ov("Option", "OptionGetOrElse", .option_get_or_else),
     ov("Option", "OptionMap", .option_map),
 };
 
