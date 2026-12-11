@@ -130,6 +130,9 @@ pub const overrides = [_]Override{
     ov("UndirectedGraphs", "ConnectedComponents", .ugraph_connected_components),
     ov("Statistics", "ChiSquare", .chi_square),
     ov("DyadicRationals", "Reduce", .dyadic_reduce),
+    ov("DyadicRationals", "Add", .dyadic_add),
+    ov("DyadicRationals", "Half", .dyadic_half),
+    ov("DyadicRationals", "IsDyadicRational", .dyadic_is_dyadic),
     ov("Json", "ToJson", .to_json),
     ov("Json", "ToJsonArray", .to_json_array),
     ov("Json", "ToJsonObject", .to_json_object),
@@ -240,6 +243,9 @@ pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .ugraph_connected_components => connected_components(p, args[0]),
         .chi_square => chi_square(p, args[0], args[1], args[2]),
         .dyadic_reduce => dyadic_reduce(p, args[0]),
+        .dyadic_add => dyadic_add(p, args[0], args[1]),
+        .dyadic_half => dyadic_half(p, args[0]),
+        .dyadic_is_dyadic => dyadic_is_dyadic(p, args[0]),
         .choose_binom => choose_binom(p, args[0], args[1]),
         .to_cbor => to_cbor(p, args[0]),
         .from_cbor => from_cbor(p, args[0]),
@@ -2560,19 +2566,151 @@ fn gamma_p(a: f64, x: f64) f64 {
 
 // ==================================================================== DyadicRationals
 
+const DyadicParts = struct {
+    num: i64,
+    den: i64,
+    fnames: [2]StrId = .{ intern.invalid_id, intern.invalid_id },
+    den_first: bool = true,
+};
+
+fn dyadic_read_fast(p: *const ValuePool, r: ValueId) ?DyadicParts {
+    assert(r != none and p.consistent());
+    const e = p.get(r);
+    if (e.tag != .record or e.n != 2) return null;
+    const kids = p.kids_slice(r)[0..4];
+    const k0 = kids[0];
+    const k1 = kids[1];
+    const v0 = kids[2];
+    const v1 = kids[3];
+    if (p.tag(v0) != .int_v or p.tag(v1) != .int_v) return null;
+    const t0 = p.strings.get(k0);
+    const t1 = p.strings.get(k1);
+    if (std.mem.eql(u8, t0, "den") and std.mem.eql(u8, t1, "num")) {
+        return .{
+            .num = p.int_of(v1),
+            .den = p.int_of(v0),
+            .fnames = .{ k0, k1 },
+            .den_first = true,
+        };
+    }
+    if (std.mem.eql(u8, t0, "num") and std.mem.eql(u8, t1, "den")) {
+        return .{
+            .num = p.int_of(v0),
+            .den = p.int_of(v1),
+            .fnames = .{ k0, k1 },
+            .den_first = false,
+        };
+    }
+    return null;
+}
+
+fn dyadic_read(p: *ValuePool, r: ValueId, op: []const u8) Error!DyadicParts {
+    assert(r != none and op.len > 0);
+    if (dyadic_read_fast(p, r)) |dp| return dp;
+    const num = try int_field(p, r, "num", op);
+    const den = try int_field(p, r, "den", op);
+    return .{ .num = num, .den = den };
+}
+
+fn mk_dyadic(p: *ValuePool, num: i64, den: i64, hint: DyadicParts) Error!ValueId {
+    assert(p.consistent());
+    const v_den = try p.mk_int(den);
+    const v_num = try p.mk_int(num);
+    if (hint.fnames[0] != intern.invalid_id) {
+        const vals = if (hint.den_first)
+            [_]ValueId{ v_den, v_num }
+        else
+            [_]ValueId{ v_num, v_den };
+        return p.mk_record_sorted(.scratch, &hint.fnames, &vals);
+    }
+    const vals = [_]ValueId{ v_den, v_num };
+    return record(p, &.{ "den", "num" }, &vals);
+}
+
+fn dyadic_reduce_parts(p: *ValuePool, num: i64, den: i64, hint: DyadicParts) Error!ValueId {
+    assert(p.consistent());
+    if (num == 0 and den == 0) return p.fail("Reduce: division by zero (the gcd of 0 and 0).", .{});
+    const g = std.math.gcd(@abs(num), @abs(den));
+    const gi: i64 = @intCast(g);
+    assert(gi >= 1);
+    return mk_dyadic(p, @divTrunc(num, gi), @divTrunc(den, gi), hint);
+}
+
 /// `Reduce(p)`: the fraction `[num, den]` divided by the gcd of its parts.
 fn dyadic_reduce(p: *ValuePool, r: ValueId) Error!ValueId {
     assert(r != none);
     if (p.tag(r) != .record) return stdlib.one_arg_err(p, "Reduce", "record", r);
-    const num = try int_field(p, r, "num", "Reduce");
-    const den = try int_field(p, r, "den", "Reduce");
-    if (num == 0 and den == 0) return p.fail("Reduce: division by zero (the gcd of 0 and 0).", .{});
-    const g = std.math.gcd(@abs(num), @abs(den));
+    const dp = try dyadic_read(p, r, "Reduce");
+    if (dp.num == 0 and dp.den == 0) {
+        return p.fail("Reduce: division by zero (the gcd of 0 and 0).", .{});
+    }
+    const g = std.math.gcd(@abs(dp.num), @abs(dp.den));
     if (g == 1) return r;
     const gi: i64 = @intCast(g);
-    const vals = [_]ValueId{ try p.mk_int(@divTrunc(den, gi)), try p.mk_int(@divTrunc(num, gi)) };
     assert(gi > 1);
-    return record(p, &.{ "den", "num" }, &vals);
+    return mk_dyadic(p, @divTrunc(dp.num, gi), @divTrunc(dp.den, gi), dp);
+}
+
+fn dyadic_check_mul(p: *ValuePool, a: i64, b: i64) Error!i64 {
+    assert(p.consistent());
+    const prod = std.math.mul(i64, a, b) catch std.math.maxInt(i64);
+    if (prod < value.tlc_int_min or prod > value.tlc_int_max) {
+        return p.fail("Overflow when computing {d}*{d}", .{ a, b });
+    }
+    return prod;
+}
+
+/// `Add(p, q)`: exact match for `DyadicRationals!Add`.
+fn dyadic_add(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
+    assert(a != none and b != none);
+    if (dyadic_read_fast(p, a)) |pa| {
+        if (pa.num == 0 and pa.den == 1) return b;
+        const pb = try dyadic_read(p, b, "Add");
+        return dyadic_add_parts(p, pa, pb);
+    }
+    const pa = try dyadic_read(p, a, "Add");
+    if (p.tag(a) == .record and p.get(a).n == 2 and pa.num == 0 and pa.den == 1) return b;
+    const pb = try dyadic_read(p, b, "Add");
+    return dyadic_add_parts(p, pa, pb);
+}
+
+fn dyadic_add_parts(p: *ValuePool, pa: DyadicParts, pb: DyadicParts) Error!ValueId {
+    assert(p.consistent());
+    const lcn = @max(pa.den, pb.den);
+    if (pa.den == 0 or pb.den == 0) return p.fail("Division by zero.", .{});
+    const qd = @divFloor(lcn, pb.den);
+    const pd = @divFloor(lcn, pa.den);
+    const qn = try dyadic_check_mul(p, pb.num, qd);
+    _ = try dyadic_check_mul(p, pb.den, qd);
+    const pn = try dyadic_check_mul(p, pa.num, pd);
+    _ = try dyadic_check_mul(p, pa.den, pd);
+    const sum = qn + pn;
+    if (sum < value.tlc_int_min or sum > value.tlc_int_max) {
+        return p.fail("Overflow when computing {d}+{d}", .{ qn, pn });
+    }
+    const hint = if (pa.fnames[0] != intern.invalid_id) pa else pb;
+    return dyadic_reduce_parts(p, sum, lcn, hint);
+}
+
+/// `Half(p)`: exact match for `DyadicRationals!Half`.
+fn dyadic_half(p: *ValuePool, r: ValueId) Error!ValueId {
+    assert(r != none);
+    const dp = try dyadic_read(p, r, "Half");
+    const den2 = try dyadic_check_mul(p, dp.den, 2);
+    return dyadic_reduce_parts(p, dp.num, den2, dp);
+}
+
+/// `IsDyadicRational(r)`: exact match for `\E i \in 0..r.den : 2^i = r.den`.
+fn dyadic_is_dyadic(p: *ValuePool, r: ValueId) Error!ValueId {
+    assert(r != none);
+    const den = if (dyadic_read_fast(p, r)) |dp|
+        dp.den
+    else
+        try int_field(p, r, "den", "IsDyadicRational");
+    if (den <= 0) return p.mk_bool(false);
+    if ((den & (den - 1)) == 0 and den <= (@as(i64, 1) << 30)) return p.mk_bool(true);
+    if (den <= 30) return p.mk_bool(false);
+    return p.fail("Overflow when computing 2^31", .{});
 }
 
 // ==================================================================== GraphViz & TLC FP64
@@ -3035,4 +3173,27 @@ test "community: VOS binary and gzip round-trip for IOSerialize and IODeserializ
     try testing.expectEqualSlices(u8, raw.items, ungz);
     const decoded_gz = try vos_decode(p, ungz);
     try testing.expect(try p.value_eq(tup, decoded_gz));
+}
+
+test "wave30: DyadicRationals Add, Half, IsDyadicRational match TLA+ definition and errors" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const z = try record(p, &.{ "den", "num" }, &.{ try p.mk_int(1), try p.mk_int(0) });
+    const half = try record(p, &.{ "den", "num" }, &.{ try p.mk_int(2), try p.mk_int(1) });
+    const qtr = try record(p, &.{ "den", "num" }, &.{ try p.mk_int(4), try p.mk_int(1) });
+    const bad = try record(p, &.{ "den", "num" }, &.{ try p.mk_int(3), try p.mk_int(1) });
+    const zero_den = try record(p, &.{ "den", "num" }, &.{ try p.mk_int(0), try p.mk_int(1) });
+    try t.expect(try dyadic_add(p, z, qtr), "[den |-> 4, num |-> 1]");
+    try t.expect(try dyadic_add(p, half, half), "[den |-> 1, num |-> 1]");
+    try t.expect(try dyadic_add(p, half, qtr), "[den |-> 4, num |-> 3]");
+    try t.expect(try dyadic_half(p, half), "[den |-> 4, num |-> 1]");
+    try t.expect(try dyadic_half(p, z), "[den |-> 1, num |-> 0]");
+    try t.expect(try dyadic_is_dyadic(p, z), "TRUE");
+    try t.expect(try dyadic_is_dyadic(p, half), "TRUE");
+    try t.expect(try dyadic_is_dyadic(p, qtr), "TRUE");
+    try t.expect(try dyadic_is_dyadic(p, bad), "FALSE");
+    try t.expect(try dyadic_is_dyadic(p, zero_den), "FALSE");
+    try testing.expectError(error.EvalFailed, dyadic_add(p, half, zero_den));
 }

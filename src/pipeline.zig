@@ -2893,6 +2893,44 @@ const Lowerer = struct {
 
 // ==================================================================== atom evaluation
 
+const UnchFpEntry = struct {
+    /// 0 = empty, 1 = cached finite fingerprint, 2 = non-hashable (fallback to exact eval)
+    tag: u8 = 0,
+    fp: value.Fp128 = value.Fp128.zero,
+};
+
+/// Lazy per-state 128-bit fingerprint cache for non-variable `UNCHANGED` expressions.
+const UnchFpCache = struct {
+    slots: [][]UnchFpEntry = &.{},
+
+    fn deinit(self: *UnchFpCache, gpa: Allocator) void {
+        assert(self.slots.len < std.math.maxInt(u32));
+        for (self.slots) |sl| if (sl.len > 0) gpa.free(sl);
+        if (self.slots.len > 0) gpa.free(self.slots);
+        self.* = .{};
+    }
+
+    fn ensure_atom(
+        self: *UnchFpCache,
+        gpa: Allocator,
+        n_atoms: usize,
+        atom_id: u32,
+        n_states: u32,
+    ) OomError![]UnchFpEntry {
+        assert(atom_id < n_atoms and n_states > 0);
+        if (self.slots.len == 0) {
+            self.slots = try gpa.alloc([]UnchFpEntry, n_atoms);
+            @memset(self.slots, &.{});
+        }
+        if (self.slots[atom_id].len == 0) {
+            const arr = try gpa.alloc(UnchFpEntry, n_states);
+            @memset(arr, .{});
+            self.slots[atom_id] = arr;
+        }
+        return self.slots[atom_id];
+    }
+};
+
 /// `liveness.GraphEvaluator` over permanent state rows and the model's evaluator.
 const LiveCtx = struct {
     gpa: Allocator,
@@ -2910,6 +2948,7 @@ const LiveCtx = struct {
     vm: ?*general_ir.VmExec = null,
     atom_bits: []const []const u64 = &.{},
     packed_graph: ?*const general_bfs.PackedGraph = null,
+    unch_cache: ?*UnchFpCache = null,
 
     fn evaluator(self: *const LiveCtx) liveness.GraphEvaluator {
         assert(self.packed_graph != null or self.rows.len % @max(self.n, 1) == 0);
@@ -2919,6 +2958,7 @@ const LiveCtx = struct {
             .state_atom_fn = state_atom,
             .action_atom_fn = action_atom,
             .enabled_angle_fn = state_atom,
+            .state_bits = self.atom_bits,
         };
     }
 
@@ -2941,7 +2981,7 @@ const LiveCtx = struct {
         const vm = self.vm orelse return null;
         if (atom_id >= lc.atoms.len) return null;
         const plan = lc.atoms[atom_id];
-        if (plan.entry == general_ir.invalid_pc or plan.is_enabled) return null;
+        if (plan.entry == general_ir.invalid_pc or plan.is_enabled or plan.is_value) return null;
         var s_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
         var t_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
         var pctx: general_ir.PackedExecCtx = .{
@@ -3020,6 +3060,9 @@ const LiveCtx = struct {
             self.env.ctx.stats.diameter = self.diameter;
         }
         const a = self.atoms[atom_id];
+        if (a.what == .unchanged and !a.has_unchanged_vars) {
+            if (try self.unchanged_cached_fp(atom_id, src, dst, act_id)) |same| return same;
+        }
         if (self.packed_graph) |pg| {
             if (a.what == .unchanged and a.has_unchanged_vars) {
                 return packed_unchanged(pg, a, src, dst);
@@ -3046,6 +3089,114 @@ const LiveCtx = struct {
         const nxt = try self.next_row(src, dst, act_id, edge_csr);
         if (a.what == .unchanged) return self.unchanged(a, self.row(src), nxt);
         return self.holds(atom_id, self.row(src), nxt);
+    }
+
+    fn eval_unch_state_fp(
+        self: *const LiveCtx,
+        atom_id: u32,
+        s: u32,
+    ) liveness.EvalError!?value.Fp128 {
+        assert(atom_id < self.atoms.len and self.atoms[atom_id].what == .unchanged);
+        assert(self.n == self.env.var_count());
+        var v: ValueId = value.none;
+        if (self.live_ir) |lc| {
+            if (self.vm) |vm| {
+                if (atom_id < lc.atoms.len) {
+                    const plan = lc.atoms[atom_id];
+                    if (plan.entry != general_ir.invalid_pc and plan.is_value) {
+                        v = try self.eval_unch_compiled(lc, vm, plan.entry, s);
+                    }
+                }
+            }
+        }
+        if (v == value.none) {
+            const a = self.atoms[atom_id];
+            const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
+            if (self.packed_graph) |pg| {
+                var s_buf: [packed_row.max_vars]ValueId = undefined;
+                const sr = pg.materialize_state(&self.env.pool, s, &s_buf) catch |err|
+                    return self.failed(err);
+                v = self.env.eval_value(p, sr, null) catch |err| return self.failed(err);
+            } else {
+                v = self.env.eval_value(p, self.row(s), null) catch |err| return self.failed(err);
+            }
+        }
+        if (!self.env.pool.get(v).fin or self.env.pool.has_lazy_above(v, 0)) {
+            self.env.reset_scratch();
+            return null;
+        }
+        const fp = self.env.pool.value_fp(v) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.env.pool.err_msg.clearRetainingCapacity();
+            self.env.reset_scratch();
+            return null;
+        };
+        self.env.reset_scratch();
+        return fp;
+    }
+
+    fn eval_unch_compiled(
+        self: *const LiveCtx,
+        lc: *const general_ir.LiveCompiled,
+        vm: *general_ir.VmExec,
+        entry: u32,
+        s: u32,
+    ) liveness.EvalError!ValueId {
+        assert(entry < lc.model.code.len);
+        assert(self.n == self.env.var_count());
+        if (self.packed_graph) |pg| {
+            var s_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+            var pctx: general_ir.PackedExecCtx = .{
+                .schema = &pg.schema,
+                .leaves = &pg.leaves,
+                .cur_slots = pg.read_row(s, &s_slots_buf),
+                .live_jit = if (lc.packed_jit.buf.code_ptr != null) &lc.packed_jit else null,
+            };
+            const res = vm.eval_val_packed(&lc.model, entry, self.env, &pctx) catch
+                return error.OutOfMemory;
+            if (res == .ok) return res.ok;
+            self.env.pool.err_msg.clearRetainingCapacity();
+            self.env.reset_scratch();
+            return value.none;
+        }
+        const res = vm.eval_val(&lc.model, entry, self.env, self.row(s), null) catch
+            return error.OutOfMemory;
+        if (res == .ok) return res.ok;
+        self.env.pool.err_msg.clearRetainingCapacity();
+        self.env.reset_scratch();
+        return value.none;
+    }
+
+    fn unchanged_cached_fp(
+        self: *const LiveCtx,
+        atom_id: u32,
+        src: u32,
+        dst: u32,
+        act_id: i32,
+    ) liveness.EvalError!?bool {
+        assert(atom_id < self.atoms.len and self.atoms[atom_id].what == .unchanged);
+        if (self.steps != null) return null;
+        const g = self.graph orelse return null;
+        if (g.sym_succ_rows.len > 0 and act_id >= 0) return null;
+        const uc = self.unch_cache orelse return null;
+        const arr = try uc.ensure_atom(self.gpa, self.atoms.len, atom_id, g.state_count);
+        if (arr[src].tag == 0) {
+            if (try self.eval_unch_state_fp(atom_id, src)) |fp| {
+                arr[src] = .{ .tag = 1, .fp = fp };
+            } else {
+                arr[src].tag = 2;
+            }
+        }
+        if (arr[src].tag != 1) return null;
+        if (arr[dst].tag == 0) {
+            if (try self.eval_unch_state_fp(atom_id, dst)) |fp| {
+                arr[dst] = .{ .tag = 1, .fp = fp };
+            } else {
+                arr[dst].tag = 2;
+            }
+        }
+        if (arr[dst].tag != 1) return null;
+        return arr[src].fp.eql(arr[dst].fp);
     }
 
     /// The state a step from `src` to `dst` goes to: under SYMMETRY the pre-canonicalized raw
@@ -3083,7 +3234,7 @@ const LiveCtx = struct {
         const vm = self.vm orelse return null;
         if (atom_id >= lc.atoms.len) return null;
         const plan = lc.atoms[atom_id];
-        if (plan.entry == general_ir.invalid_pc) return null;
+        if (plan.entry == general_ir.invalid_pc or plan.is_value) return null;
         const vr = if (plan.is_enabled)
             vm.exec_enabled(
                 &lc.model,
@@ -3448,7 +3599,7 @@ const Lowered = struct {
         defer gpa.free(specs);
         for (atoms, 0..) |a, k| {
             const kind: general_ir.LiveAtomKind = switch (a.what) {
-                .unchanged => .skip,
+                .unchanged => if (a.has_unchanged_vars) .skip else .value_expr,
                 .enabled => .enabled,
                 .pred => if (a.kind == .action_pred) .action_pred else .state_pred,
             };
@@ -4559,6 +4710,8 @@ fn live_group_worker(job: *LiveGroupJob) void {
     defer vm.deinit(job.gpa);
     var err_text: std.ArrayList(u8) = .empty;
     defer err_text.deinit(job.gpa);
+    var unch_cache: UnchFpCache = .{};
+    defer unch_cache.deinit(job.gpa);
     const ctx: LiveCtx = .{
         .gpa = job.gpa,
         .env = &w_env,
@@ -4573,6 +4726,7 @@ fn live_group_worker(job: *LiveGroupJob) void {
         .vm = &vm,
         .atom_bits = job.atom_bits,
         .packed_graph = job.packed_graph,
+        .unch_cache = &unch_cache,
     };
     var runner = liveness.GroupRunner.init(
         job.gpa,
@@ -4695,6 +4849,8 @@ fn check_rows_with_bits(
     for (graph.level) |lv| max_lvl = @max(max_lvl, lv);
     var vm: general_ir.VmExec = .{};
     defer if (!run.opts.skip_teardown) vm.deinit(gpa);
+    var unch_cache: UnchFpCache = .{};
+    defer if (!run.opts.skip_teardown) unch_cache.deinit(gpa);
     const ctx: LiveCtx = .{
         .gpa = gpa,
         .env = run.env,
@@ -4709,6 +4865,7 @@ fn check_rows_with_bits(
         .vm = &vm,
         .atom_bits = atom_bits,
         .packed_graph = packed_graph,
+        .unch_cache = &unch_cache,
     };
     if (comptime !(builtin.cpu.arch == .wasm32 or builtin.os.tag == .freestanding)) {
         if (run.opts.workers > 1 and low.norm.groups.items.len > 1 and !run.env.is_worker and

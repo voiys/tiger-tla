@@ -207,6 +207,9 @@ pub const Fn = enum(u16) {
     // Statistics and DyadicRationals
     chi_square,
     dyadic_reduce,
+    dyadic_add,
+    dyadic_half,
+    dyadic_is_dyadic,
     // Combinatorics and _Possible
     choose_binom,
     possible_counts,
@@ -432,6 +435,9 @@ pub const table = [_]Entry{
     e("ConnectedComponents", .ugraph_connected_components, 1, 0, .pure),
     e("ChiSquare", .chi_square, 3, 0, .pure),
     e("Reduce", .dyadic_reduce, 1, 0, .pure),
+    e("Add", .dyadic_add, 2, 0, .pure),
+    e("Half", .dyadic_half, 1, 0, .pure),
+    e("IsDyadicRational", .dyadic_is_dyadic, 1, 0, .pure),
     e("choose", .choose_binom, 2, 0, .pure),
     e("_Counts", .possible_counts, 0, 0, .impure),
     // Apalache, Variants, Option
@@ -2725,19 +2731,35 @@ const no_choice = "Attempted to compute the value of an expression of form\n" ++
     "CHOOSE x \\in S: P, but no " ++
     "element of S satisfied P.";
 
-fn max_min(p: *ValuePool, s: ValueId, is_max: bool) Error!ValueId {
+fn max_min_slice(p: *ValuePool, items: []const ValueId, is_max: bool) Error!ValueId {
     assert(p.consistent());
-    var xs: std.ArrayList(ValueId) = .empty;
-    defer xs.deinit(p.gpa);
-    try set_elems(p, try set_arg(p, s, if (is_max) "Max" else "Min", 0), &xs);
-    if (xs.items.len == 0) return p.fail(no_choice, .{});
-    var best = try int_arg(p, xs.items[0], if (is_max) ">=" else "=<", 0);
-    for (xs.items) |x| {
-        const y = try int_arg(p, x, if (is_max) ">=" else "=<", 0);
+    if (items.len == 0) return p.fail(no_choice, .{});
+    const op = if (is_max) ">=" else "=<";
+    var best = try int_arg(p, items[0], op, 0);
+    for (items[1..]) |x| {
+        const y = try int_arg(p, x, op, 0);
         best = if (is_max) @max(best, y) else @min(best, y);
     }
-    assert(xs.items.len > 0);
+    assert(items.len > 0);
     return p.mk_int(best);
+}
+
+fn max_min(p: *ValuePool, s: ValueId, is_max: bool) Error!ValueId {
+    assert(p.consistent());
+    const sv = try set_arg(p, s, if (is_max) "Max" else "Min", 0);
+    const ent = p.get(sv);
+    if (ent.tag == .interval) {
+        const hi = p.interval_hi(sv);
+        if (hi < ent.i) return p.fail(no_choice, .{});
+        return p.mk_int(if (is_max) hi else ent.i);
+    }
+    if (ent.tag == .set_enum) {
+        return max_min_slice(p, p.set_kids_slice(sv), is_max);
+    }
+    var xs: std.ArrayList(ValueId) = .empty;
+    defer xs.deinit(p.gpa);
+    try set_elems(p, sv, &xs);
+    return max_min_slice(p, xs.items, is_max);
 }
 
 fn k_subset(p: *ValuePool, kv: ValueId, s: ValueId) Error!ValueId {

@@ -127,6 +127,8 @@ const ev_rel_packed: i32 = @intCast(vm_off_ev_packed - vm_ev_meta_base);
 const ev_rel_direct: i32 = @intCast(vm_off_ev_direct - vm_ev_meta_base);
 const ev_rel_ldepth: i32 = @intCast(vm_off_ev_ldepth - vm_ev_meta_base);
 const vm_off_call0: u32 = @intCast(@offsetOf(VmExec, "call0_vals"));
+const vm_off_call0_primed: u32 = @intCast(@offsetOf(VmExec, "call0_primed_vals"));
+const vm_off_call0_pmask: u32 = @intCast(@offsetOf(VmExec, "jit_call0_primed_mask"));
 const vm_off_thunk_ret: u32 = @intCast(@offsetOf(VmExec, "thunk_ret"));
 const bs_off_elems: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "elems_ptr"));
 const bs_off_mask: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "mask_ptr"));
@@ -1411,6 +1413,7 @@ const JitCompiler = struct {
             .load_cur_slot,
             .load_cur_var,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .load_cur_var_field,
             .load_def_cache,
             .except_var_begin,
@@ -1455,10 +1458,12 @@ const JitCompiler = struct {
             .fcn_set,
             .load_cur_var_idx2,
             .load_cur_var_idx2_field,
+            .eq_nxt_var_except1,
             .build_push_filter,
             .build_push_val,
             => -1,
             .build_push_kv, .check_in_set => -2,
+            .eq_fcn_except1 => -3,
             else => 0,
         };
     }
@@ -2715,6 +2720,9 @@ const JitCompiler = struct {
     ) error{OutOfMemory}!void {
         assert(abs_pc < self.code.len and rel < self.unit_len);
         switch (inst.op) {
+            .eq_cur_nxt_var, .eq_nxt_var_except1, .eq_fcn_except1 => {
+                return self.emit_tier_a_load_var_inline(inst, abs_pc);
+            },
             .field_access => return self.emit_field_access(inst, abs_pc, rel),
             .fcn_apply => return self.emit_fcn_apply(inst, abs_pc, rel),
             .in_set, .not_in_set => return self.emit_membership(inst, abs_pc, rel),
@@ -5972,6 +5980,43 @@ const JitCompiler = struct {
 
     // ---------------------------------------------------------------- loops, calls & thunks
 
+    fn emit_call_def_primed(
+        self: *JitCompiler,
+        def: general_ir.CompiledDef,
+        def_id: u16,
+        abs_pc: u32,
+        rel: u32,
+    ) error{OutOfMemory}!void {
+        assert(abs_pc < self.code.len and rel < self.unit_len);
+        assert(def_id < self.model.rec_defs.len);
+        if (def.arity == 0 and def_id < 64) {
+            try self.a.ldr_u32(.x0, r_ctx, off_pdepth);
+            const j1 = try self.a.cbnz_placeholder(false, .x0);
+            try self.a.ldr_u64(.x8, r_ctx, off_vm);
+            try self.a.mov_ri32(.x9, vm_off_call0_pmask);
+            try self.a.add_rr64(.x10, .x8, .x9);
+            try self.a.ldr_u64(.x0, .x10, 0);
+            try self.a.mov_ri64(.x1, @as(u64, 1) << @intCast(def_id));
+            try self.a.tst_rr64(.x0, .x1);
+            const j2 = try self.a.b_cond_placeholder(.eq);
+            try self.a.mov_ri32(.x9, vm_off_call0_primed + @as(u32, def_id) * 4);
+            try self.a.add_rr64(.x8, .x8, .x9);
+            try self.a.ldr_u32(.x0, .x8, 0);
+            try self.emit_stack_push_w0();
+            try self.push_cold_at(.tier_b_call_ret, j1, true, abs_pc, rel);
+            if (!def.is_pure) {
+                try self.push_cold_at(.tier_b_call_ret, j2, true, abs_pc, rel);
+                return;
+            }
+            const j_done = try self.a.b_placeholder();
+            self.a.patch_cond(j2);
+            try self.emit_call_def_memo_probe(def_id, true, abs_pc, rel);
+            self.a.patch_b(j_done);
+            return;
+        }
+        return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
+    }
+
     fn emit_call_def(
         self: *JitCompiler,
         inst: Inst,
@@ -5981,10 +6026,13 @@ const JitCompiler = struct {
         assert(abs_pc < self.code.len and rel < self.unit_len);
         assert(self.unit_base + rel == abs_pc);
         try self.flush_tos();
-        if (inst.flags != 0 or inst.a >= self.model.rec_defs.len) {
+        if (inst.a >= self.model.rec_defs.len) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
         }
         const def = self.model.rec_defs[inst.a];
+        if (inst.flags != 0) {
+            return self.emit_call_def_primed(def, inst.a, abs_pc, rel);
+        }
         if (def.arity == 0 and inst.a < 64) {
             try self.a.ldr_u32(.x0, r_ctx, off_pdepth);
             const j1 = try self.a.cbnz_placeholder(false, .x0);
@@ -6004,17 +6052,18 @@ const JitCompiler = struct {
             }
             const j_done = try self.a.b_placeholder();
             self.a.patch_cond(j2);
-            try self.emit_call_def_memo_probe(inst.a, abs_pc, rel);
+            try self.emit_call_def_memo_probe(inst.a, false, abs_pc, rel);
             self.a.patch_b(j_done);
             return;
         }
-        if (def.is_pure) return self.emit_call_def_memo_probe(inst.a, abs_pc, rel);
+        if (def.is_pure) return self.emit_call_def_memo_probe(inst.a, false, abs_pc, rel);
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
     }
 
     fn emit_call_def_memo_probe(
         self: *JitCompiler,
         def_id: u16,
+        primed: bool,
         abs_pc: u32,
         rel: u32,
     ) error{OutOfMemory}!void {
@@ -6023,7 +6072,11 @@ const JitCompiler = struct {
         try self.a.str_u64(r_sp, r_ctx, off_sp);
         try self.a.mov_rr64(.x0, r_ctx);
         try self.a.mov_ri32(.x1, def_id);
-        try self.a.call_abs(@intFromPtr(&rt.jit_try_call_memo));
+        const helper = if (primed)
+            @intFromPtr(&rt.jit_try_call_memo_primed)
+        else
+            @intFromPtr(&rt.jit_try_call_memo);
+        try self.a.call_abs(helper);
         try self.a.ldr_u64(r_sp, r_ctx, off_sp);
         try self.a.ldp_off(r_pent, r_pids, r_ctx, off_pent);
         try self.a.cmp_ri32(.x0, 1);

@@ -243,6 +243,7 @@ pub inline fn exec_run(
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
     @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    vm.jit_call0_primed_mask = 0;
     ctx.nxt_dirty = 0;
     ctx.ev_dirty = 0;
     ctx.stutter_ok = 0;
@@ -317,6 +318,7 @@ pub inline fn exec_bool_packed(
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
     @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    vm.jit_call0_primed_mask = 0;
     ctx.nxt_copied = 1;
     ctx.stride = 0;
     ctx.out_rows_ptr = 0;
@@ -442,6 +444,7 @@ pub inline fn exec_prepared_action(
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
     @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    vm.jit_call0_primed_mask = 0;
     ctx.nxt_copied = 0;
     ctx.nxt_dirty = 0;
     ctx.ev_dirty = 0;
@@ -485,6 +488,7 @@ inline fn reset_batch_action_ctx(batch: *PackedActionBatch, ctx: *JitCtx) void {
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
     @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    batch.vm.jit_call0_primed_mask = 0;
     ctx.nxt_copied = 0;
     ctx.nxt_dirty = 0;
     ctx.ev_dirty = 0;
@@ -1046,6 +1050,27 @@ pub fn jit_try_call_memo(ctx: *JitCtx, def_id: u32) callconv(.c) u32 {
     return 0;
 }
 
+pub fn jit_try_call_memo_primed(ctx: *JitCtx, def_id: u32) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    assert(sp <= general_ir.max_vm_stack and def_id < rc.model.rec_defs.len);
+    if (ctx.primed_depth != 0) return 1;
+    const hit = (vm.try_rec_memo_hit_jit_primed(rc, @intCast(def_id), &sp) catch {
+        ctx.outcome_tag = out_oom;
+        return 2;
+    }) orelse return 1;
+    ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+    if (rc.model.rec_defs[def_id].arity == 0 and def_id < 64 and
+        rc.acts == null and !rc.enabled_plain and rc.enabled_vars == null)
+    {
+        vm.call0_primed_vals[def_id] = hit;
+        vm.jit_call0_primed_mask |= (@as(u64, 1) << @intCast(def_id));
+    }
+    refresh_perm(ctx, rc.pool);
+    return 0;
+}
+
 pub fn jit_op_eval_enabled(ctx: *JitCtx, inst_bits: u64, abs_pc: u32) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
@@ -1072,7 +1097,10 @@ pub fn jit_op_load_var(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     const inst: Inst = @bitCast(inst_bits);
-    if (ctx.nxt_copied == 0 and (inst.op == .load_nxt_var or inst.flags != 0)) {
+    if (ctx.nxt_copied == 0 and
+        (inst.op == .load_nxt_var or inst.op == .eq_cur_nxt_var or
+            inst.op == .eq_nxt_var_except1 or inst.flags != 0))
+    {
         ensure_nxt_copied(ctx);
     }
     const st = ensure_st(ctx);
@@ -1111,6 +1139,9 @@ fn sync_to_vm(ctx: *JitCtx, st: *VmState) void {
     st.bp = ctx.bp;
     st.ep = ctx.ep;
     st.tp = ctx.tp;
+    st.call0_mask |= ctx.call0_mask;
+    const vm_s: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    st.call0_primed_mask |= vm_s.jit_call0_primed_mask;
 }
 
 fn sync_from_vm(ctx: *JitCtx, vm: *VmExec, rc: *const RunCtx, st: *const VmState) void {
@@ -1126,6 +1157,7 @@ fn sync_from_vm(ctx: *JitCtx, vm: *VmExec, rc: *const RunCtx, st: *const VmState
     ctx.ep = @intCast(st.ep);
     ctx.tp = @intCast(st.tp);
     ctx.call0_mask = st.call0_mask;
+    vm.jit_call0_primed_mask = st.call0_primed_mask;
     ctx.primed_depth = st.primed_swap_depth;
     refresh_perm(ctx, rc.pool);
     if (rc.packed_ctx) |pctx| {
