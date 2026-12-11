@@ -796,6 +796,7 @@ const FastFpSet128 = struct {
     buckets: []align(64) FastFpBucket = &.{},
     mask: usize = 0,
     size: u32 = 0,
+    mmap_len: usize = 0,
 
     inline fn norm(fp: value.Fp128) value.Fp128 {
         return if (fp.lo == 0 and fp.hi == 0) .{ .lo = 1, .hi = 0 } else fp;
@@ -806,15 +807,41 @@ const FastFpSet128 = struct {
         const nb_u64 = cap / 4;
         if (nb_u64 > std.math.maxInt(usize) / @sizeOf(FastFpBucket)) return error.OutOfMemory;
         const nb: usize = @intCast(nb_u64);
+        const bytes = nb * @sizeOf(FastFpBucket);
+        if (builtin.os.tag != .windows and bytes >= 65536) {
+            const mem = std.posix.mmap(
+                null,
+                bytes,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                -1,
+                0,
+            ) catch return error.OutOfMemory;
+            const ptr: [*]align(64) FastFpBucket = @ptrCast(@alignCast(mem.ptr));
+            return .{ .buckets = ptr[0..nb], .mask = nb - 1, .size = 0, .mmap_len = mem.len };
+        }
         const buckets = try gpa.alignedAlloc(FastFpBucket, .@"64", nb);
         @memset(buckets, .{});
-        return .{ .buckets = buckets, .mask = nb - 1, .size = 0 };
+        return .{ .buckets = buckets, .mask = nb - 1, .size = 0, .mmap_len = 0 };
+    }
+
+    fn free_buckets(self: *FastFpSet128, gpa: std.mem.Allocator) void {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        if (self.buckets.len == 0) return;
+        if (self.mmap_len > 0) {
+            const raw: []align(std.heap.page_size_min) u8 =
+                @alignCast(std.mem.sliceAsBytes(self.buckets)[0..self.mmap_len]);
+            std.posix.munmap(raw);
+        } else {
+            gpa.free(self.buckets);
+        }
     }
 
     fn deinit(self: *FastFpSet128, gpa: std.mem.Allocator) void {
         assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
         assert(self.size <= self.buckets.len * 4);
-        if (self.buckets.len > 0) gpa.free(self.buckets);
+        self.free_buckets(gpa);
         self.* = .{};
     }
 
@@ -888,7 +915,7 @@ const FastFpSet128 = struct {
             }
         }
         assert(next.size == self.size);
-        gpa.free(self.buckets);
+        self.free_buckets(gpa);
         self.* = next;
     }
 };
@@ -11190,7 +11217,7 @@ const Checker = struct {
         .{std.ArrayList(u16).empty} ** packed_row.max_range_caches,
 
     const DedupRef = struct { worker_id: u16, succ_idx: u32 };
-    const recent_fp_len: usize = 8192;
+    const recent_fp_len: usize = 2048;
     const recent_fp_mask: usize = recent_fp_len - 1;
     const recent_fp_min_states: u32 = 2048;
     const fast_fp_min_states: u32 = 4096;

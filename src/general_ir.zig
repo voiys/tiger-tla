@@ -1658,7 +1658,7 @@ pub const PackedCode = struct {
         assert(is_target.len == body.len + 1);
         if (try_fold_bitset_const(model, schema, pool, body, is_target, i)) |m| return m;
         const cur = body[i];
-        const is_nxt = allow_nxt and cur.op == .load_nxt_var;
+        const is_nxt = cur.op == .load_nxt_var;
         if ((cur.op != .load_cur_var and !is_nxt) or cur.a >= schema.n_vars or
             i + 1 >= body.len or is_target[i + 1]) return null;
         const vi = cur.a;
@@ -1670,7 +1670,7 @@ pub const PackedCode = struct {
         const nx = body[nx_idx];
         const enc_vi: u16 = if (is_nxt) (vi | 0x8000) else vi;
         return switch (nx.op) {
-            .in_set, .not_in_set => if (skip_chk) null else .{
+            .in_set, .not_in_set => if (skip_chk or (is_nxt and vi >= 64)) null else .{
                 .inst = .{
                     .op = .in_cur_bitset,
                     .flags = @as(u8, @intFromBool(nx.op == .not_in_set)) |
@@ -1683,7 +1683,8 @@ pub const PackedCode = struct {
                 .inst = .{ .op = .choice_iter_bitset, .flags = nx.flags, .a = nx.a, .b = vi },
                 .consumed = cons,
             },
-            .quant_init => if ((nx.flags & domain_loop_flag) != 0) null else .{
+            .quant_init => if ((is_nxt and !allow_nxt) or
+                (nx.flags & domain_loop_flag) != 0) null else .{
                 .inst = .{
                     .op = .quant_init_bitset,
                     .flags = nx.flags,
@@ -8987,15 +8988,34 @@ const Compiler = struct {
         return has_noop and sp == 0;
     }
 
+    fn fcn_body_small_for_ev(self: *const Compiler, root: NodeId) bool {
+        assert(root != invalid);
+        assert(self.env.frozen);
+        var stk: [128]NodeId = undefined;
+        var sp: usize = 1;
+        stk[0] = root;
+        var count: u32 = 0;
+        while (sp > 0) {
+            sp -= 1;
+            count += 1;
+            if (count > 32) return false;
+            const cur = stk[sp];
+            if (!push_expr_children_cap(self.env, &stk, &sp, cur)) return false;
+        }
+        return true;
+    }
+
     fn try_start_fcn_self_update(self: *Compiler, ti: usize, t: Task, vi: u32) bool {
         assert(ti < self.tasks.items.len);
         assert(vi < max_mask_vars);
         const fd = self.env.node(t.node).fcn_def;
+        if (fd.rec_name != invalid) return false;
         const bounds = AstStore.get_slice(ast.Bound, &self.env.store.bounds, fd.bounds);
         if (bounds.len != 1 or bounds[0].is_tuple or bounds[0].set_node == invalid) return false;
         const names = self.env.str_ids(bounds[0].names);
         if (names.len != 1) return false;
-        if (!self.is_fcn_self_update_body(fd.body, vi, names[0], t.env, t.bind_limit)) return false;
+        if (!self.is_fcn_self_update_body(fd.body, vi, names[0], t.env, t.bind_limit) and
+            !self.fcn_body_small_for_ev(fd.body)) return false;
         self.tasks.items[ti] = .{
             .kind = .fcn_self_update,
             .node = t.node,
