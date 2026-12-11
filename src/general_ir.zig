@@ -295,6 +295,7 @@ pub const CompiledDef = struct {
     read_cur_mask: u64 = 0,
     is_pure: bool = false,
     is_recursive: bool = false,
+    primed: bool = false,
     rec_fcn_name: StrId = invalid,
     param_names: [4]StrId = .{invalid} ** 4,
 };
@@ -3085,7 +3086,7 @@ pub const PackedCode = struct {
     }
 };
 
-pub const LiveAtomKind = enum(u8) { state_pred, action_pred, enabled, skip };
+pub const LiveAtomKind = enum(u8) { state_pred, action_pred, enabled, value_expr, skip };
 
 pub const LiveAtomSpec = struct {
     kind: LiveAtomKind,
@@ -3097,6 +3098,7 @@ pub const LiveAtomPlan = struct {
     entry: u32 = invalid_pc,
     code_len: u32 = 0,
     is_enabled: bool = false,
+    is_value: bool = false,
     enabled_plain: bool = false,
     changed_vars: [max_mask_vars]u8 = undefined,
     changed_len: u8 = 0,
@@ -5176,12 +5178,14 @@ const Compiler = struct {
             self.env.reset_scratch();
             return plan;
         }
+        const is_val = sp.kind == .value_expr;
         const allow_nxt = sp.kind == .action_pred;
         const mi = MaskAnalyzer.analyze(self.env, sp.node, sp.env, allow_nxt);
         if (!mi.parallel_safe) return plan;
-        plan.entry = try self.compile_unit_expr(sp.node, sp.env, allow_nxt, true);
+        plan.entry = try self.compile_unit_expr(sp.node, sp.env, allow_nxt, !is_val);
         if (plan.entry != invalid_pc) {
             plan.code_len = @as(u32, @intCast(self.code.items.len)) - plan.entry;
+            plan.is_value = is_val;
         }
         self.env.reset_scratch();
         return plan;
@@ -10739,17 +10743,28 @@ const Compiler = struct {
         if (sp > 0) self.aborted = true;
     }
 
-    fn as_primed_var_id(self: *Compiler, n: NodeId, env: u32, bind_limit: u16) ?u32 {
-        assert(n != invalid);
-        assert(env < self.env.cells.items.len);
+    fn as_primed_var_id(self: *Compiler, n0: NodeId, env0: u32, bl0: u16) ?u32 {
+        assert(n0 != invalid);
+        assert(env0 < self.env.cells.items.len);
+        var n = n0;
+        var env = env0;
+        var bl = bl0;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            const e = self.env.node(n);
+            if (e != .ident or e.ident.module_alias != invalid) break;
+            const lb = self.lookup_bind(e.ident.name, bl) orelse break;
+            if (lb.kind != .thunk) return null;
+            n = lb.node;
+            env = lb.env;
+            bl = lb.bind_base;
+        }
         const e = self.env.node(n);
         if (e != .op or e.op.kind != .prime) return null;
         const inner = self.env.node_ids(e.op.args)[0];
         const ie = self.env.node(inner);
         if (ie != .ident) return null;
-        if (ie.ident.module_alias == invalid and
-            self.lookup_bind(ie.ident.name, bind_limit) != null)
-        {
+        if (ie.ident.module_alias == invalid and self.lookup_bind(ie.ident.name, bl) != null) {
             return null;
         }
         return self.resolve_var_id(ie.ident.name, ie.ident.module_alias, env);
@@ -11745,6 +11760,47 @@ const Compiler = struct {
         return true;
     }
 
+    const InlineSymRes = struct {
+        def_id: DefId = invalid,
+        scope: u32 = 0,
+        const_val: ValueId = none,
+    };
+
+    fn resolve_inline_sym_def(
+        self: *const Compiler,
+        res: ModelEnv.Res,
+        is_action: bool,
+        arity: usize,
+    ) ?InlineSymRes {
+        assert(self.env.frozen);
+        assert(arity <= std.math.maxInt(u32));
+        if (res.kind != .sym) return null;
+        var d: DefId = undefined;
+        var scope: u32 = undefined;
+        if (res.sym.kind == .def) {
+            d = res.sym.id;
+            scope = res.scope;
+        } else if (res.sym.kind == .constant) {
+            const ov = self.env.const_vals.get(res.name) orelse return null;
+            if (ov.val != none or ov.table_len > 0 or ov.builtin != invalid or
+                ov.def == invalid) return null;
+            d = ov.def;
+            scope = self.env.over_scope(ov);
+        } else return null;
+        var hops: u8 = 0;
+        while (hops < 16) : (hops += 1) {
+            if (self.env.def_impure.items[d]) return null;
+            const ov = self.env.def_over.get(d) orelse break;
+            if (ov.val != none) {
+                return if (!is_action and arity == 0) .{ .const_val = ov.val } else null;
+            }
+            if (ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) return null;
+            d = ov.def;
+            scope = self.env.over_scope(ov);
+        } else return null;
+        return .{ .def_id = d, .scope = scope };
+    }
+
     fn try_inline_call(self: *Compiler, ti: usize, is_action: bool) error{OutOfMemory}!bool {
         assert(ti < self.tasks.items.len);
         const t = self.tasks.items[ti];
@@ -11774,24 +11830,13 @@ const Compiler = struct {
             }
             return false;
         }
-        if (res.kind != .sym or res.sym.kind != .def) return false;
-        var d = res.sym.id;
-        var scope = res.scope;
-        var hops: u8 = 0;
-        while (hops < 16) : (hops += 1) {
-            if (self.env.def_impure.items[d]) return false;
-            const ov = self.env.def_over.get(d) orelse break;
-            if (ov.val != none) {
-                if (!is_action and args.len == 0) {
-                    try self.emit_const_and_pop(ov.val, t.node);
-                    return true;
-                }
-                return false;
-            }
-            if (ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) return false;
-            d = ov.def;
-            scope = self.env.over_scope(ov);
-        } else return false;
+        const resolved = self.resolve_inline_sym_def(res, is_action, args.len) orelse return false;
+        if (resolved.const_val != none) {
+            try self.emit_const_and_pop(resolved.const_val, t.node);
+            return true;
+        }
+        const d = resolved.def_id;
+        const scope = resolved.scope;
         if (!is_action and args.len == 0 and self.env.def_params(d).len == 0) {
             const key = (@as(u64, d) << 32) | scope;
             if (self.env.def_cache.get(key)) |cv| {
@@ -12171,7 +12216,7 @@ const Compiler = struct {
         assert(rd.kind == .rec_fcn and rd.arity >= 1 and rd.arity <= 4);
         const fd = self.env.node(rd.node).fcn_def;
         const b = AstStore.get_slice(ast.Bound, &self.env.store.bounds, fd.bounds)[0];
-        self.reset_unit(false, false);
+        self.reset_unit(rd.primed, false);
         const entry: u32 = @intCast(self.code.items.len);
         _ = self.alloc_locals(rd.arity) orelse {
             self.aborted = true;
@@ -12207,6 +12252,7 @@ const Compiler = struct {
             .kind = .expr,
             .node = b.set_node,
             .env = rd.env,
+            .primed = rd.primed,
             .bind_limit = cap_head,
         });
         try self.run_tasks();
@@ -12216,6 +12262,7 @@ const Compiler = struct {
                 .kind = .expr,
                 .node = fd.body,
                 .env = rd.env,
+                .primed = rd.primed,
                 .bind_limit = head,
             });
             try self.run_tasks();
@@ -12314,7 +12361,7 @@ const Compiler = struct {
         var impure: [max_rec_defs]bool = .{false} ** max_rec_defs;
         var rmask: [max_rec_defs]u64 = .{0} ** max_rec_defs;
         for (self.rec_defs.items, 0..) |rd, i| {
-            if (rd.entry == invalid_pc or rd.arity > 4 or rd.kind == .enabled_act) {
+            if (rd.entry == invalid_pc or rd.arity > 4 or rd.kind == .enabled_act or rd.primed) {
                 impure[i] = true;
                 continue;
             }
@@ -15553,7 +15600,7 @@ const Compiler = struct {
     ) error{OutOfMemory}!bool {
         assert(ti < self.tasks.items.len);
         const t = self.tasks.items[ti];
-        if (t.primed or args.len != 1) return false;
+        if (args.len != 1) return false;
         const id = switch (self.env.node(fcn)) {
             .ident => |i| i,
             else => return false,
@@ -15561,6 +15608,7 @@ const Compiler = struct {
         if (id.module_alias != invalid) return false;
         const lb = self.lookup_bind(id.name, t.bind_limit) orelse return false;
         if (lb.kind != .rec_fcn) return false;
+        if (self.rec_defs.items[lb.def_id].primed != t.primed) return false;
         _ = self.tasks.pop();
         try self.push_task(.{
             .kind = .emit_call_def,
@@ -15571,6 +15619,7 @@ const Compiler = struct {
             .kind = .expr,
             .node = args[0],
             .env = t.env,
+            .primed = t.primed,
             .bind_limit = t.bind_limit,
         });
         var k: u8 = lb.aux;
@@ -18793,8 +18842,9 @@ const Compiler = struct {
     ) error{OutOfMemory}!bool {
         assert(ti < self.tasks.items.len and body != invalid);
         const t = self.tasks.items[ti];
-        if (t.primed or defs_r.len != 1 or t.env >= self.env.cells_frozen or
+        if (defs_r.len != 1 or t.env >= self.env.cells_frozen or
             self.rec_defs.items.len >= max_rec_defs) return false;
+        if (t.primed and (is_action or !self.allow_nxt_reads)) return false;
         const did = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r)[0];
         const d = self.env.def_of(did);
         if (self.env.def_params(did).len != 0 or d.body == invalid) return false;
@@ -18808,6 +18858,7 @@ const Compiler = struct {
         const caps = self.collect_captured_binds(d.body, t.bind_limit, 3, d.name) orelse {
             return false;
         };
+        if (t.primed and caps.count > 0) return false;
         var pnames: [4]StrId = .{invalid} ** 4;
         for (0..caps.count) |k| pnames[k] = caps.names[k];
         pnames[caps.count] = self.env.str_ids(b.names)[0];
@@ -18818,6 +18869,7 @@ const Compiler = struct {
             .env = t.env,
             .arity = caps.count + 1,
             .is_recursive = true,
+            .primed = t.primed,
             .rec_fcn_name = d.name,
             .param_names = pnames,
         });
@@ -18858,6 +18910,7 @@ const Compiler = struct {
             .kind = if (is_action) .action else .expr,
             .node = body,
             .env = t.env,
+            .primed = t.primed,
             .bind_limit = head,
         });
         var k: usize = caps.count;
@@ -19509,6 +19562,35 @@ pub const VmExec = struct {
         }
         return switch (try self.run(&rc, entry)) {
             .bool_v => |b| .{ .ok = b },
+            .fallback => .fallback,
+            .eval_failed => .eval_failed,
+            else => unreachable,
+        };
+    }
+
+    pub fn eval_val_packed(
+        self: *VmExec,
+        model: *const CompiledModel,
+        entry: u32,
+        env: *ModelEnv,
+        pctx: *PackedExecCtx,
+    ) error{OutOfMemory}!EvalValResult {
+        const code = pctx.code orelse model.code;
+        const spans = pctx.spans orelse model.spans;
+        assert(entry < code.len);
+        assert(pctx.schema.active);
+        const rc: RunCtx = .{
+            .model = model,
+            .code = code,
+            .spans = spans,
+            .pool = &env.pool,
+            .ctx = &env.ctx,
+            .def_cache = &env.def_cache,
+            .cur = &.{},
+            .packed_ctx = pctx,
+        };
+        return switch (try self.run(&rc, entry)) {
+            .val => |v| .{ .ok = v },
             .fallback => .fallback,
             .eval_failed => .eval_failed,
             else => unreachable,
@@ -27944,6 +28026,69 @@ test "wave30: user-op and lambda FoldFunction/FoldFunctionOnSet/FoldSet match AS
     defer vm.deinit(gpa);
     const vr = try vm.eval_bool(&env.compiled, env.compiled.invariants[0].entry, &env, row0, null);
     const ar = try env.eval_pred(env.invariants.items[0], row0, null);
+    try testing.expectEqual(EvalBoolResult{ .ok = ar }, vr);
+    try testing.expect(ar);
+}
+
+test "wave30: primed rec_fcn and CONSTANT operator override match AST oracle" {
+    const tla =
+        \\---- MODULE PrimedRecConst ----
+        \\EXTENDS Naturals
+        \\CONSTANT Send(_, _)
+        \\VARIABLE x
+        \\MCSend(d, newX) == newX = d
+        \\RecVal == LET f[i \in 0..x] == IF i = 0 THEN 0 ELSE f[i - 1] + i IN f[x]
+        \\Init == x = 1
+        \\Next == Send((x % 3) + 1, x')
+        \\Imp == RecVal' >= 1
+        \\Prop == [][Imp]_x
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try strings.init_in_place(gpa);
+    defer strings.deinit(gpa);
+    var store: AstStore = undefined;
+    AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var diag: parser.Diagnostic = .{};
+    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
+    var cfg: ast.CfgSpec = undefined;
+    ast.CfgSpec.init_in_place(&cfg);
+    defer cfg.deinit(gpa);
+    try cfg_parser.parse(
+        gpa,
+        &strings,
+        "CONSTANT Send <- MCSend\nINIT Init\nNEXT Next\nPROPERTY Prop\n",
+        &cfg,
+    );
+    var env: ModelEnv = undefined;
+    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
+    defer env.deinit();
+    try testing.expect(env.compiled.actions[0].fast_body_entry != invalid_pc);
+    try testing.expect(env.compiled.implied_actions[0].entry != invalid_pc);
+    var inits: std.ArrayList(ValueId) = .empty;
+    defer inits.deinit(gpa);
+    try env.eval_init(&inits);
+    const n = env.var_count();
+    const row0 = inits.items[0..n];
+    var vm: VmExec = .{};
+    defer vm.deinit(gpa);
+    var succs: std.ArrayList(ValueId) = .empty;
+    defer succs.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+    const a_ent = env.compiled.actions[0].fast_body_entry;
+    _ = try vm.exec_action(&env.compiled, a_ent, &env, row0, n, &succs, &acts, 0);
+    try testing.expectEqual(@as(usize, n), succs.items.len);
+    const vr = try vm.eval_bool(
+        &env.compiled,
+        env.compiled.implied_actions[0].entry,
+        &env,
+        row0,
+        succs.items[0..n],
+    );
+    const ar = try env.eval_pred(env.implied_actions.items[0], row0, succs.items[0..n]);
     try testing.expectEqual(EvalBoolResult{ .ok = ar }, vr);
     try testing.expect(ar);
 }

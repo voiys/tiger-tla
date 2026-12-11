@@ -1471,6 +1471,8 @@ pub const GraphEvaluator = struct {
         state_idx: u32,
         atom_id: u32,
     ) EvalError!bool,
+    /// Optional precomputed 1-bit-per-state bitsets indexed by `ext_id` (skips duplicate cache).
+    state_bits: []const []const u64 = &.{},
 
     pub fn state_atom(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
         assert(state_idx < invalid_id);
@@ -1720,12 +1722,20 @@ const Checker = struct {
         self.eval_stack.deinit(self.gpa);
     }
 
+    fn has_precomputed_bits(self: *const Checker, ext_id: u32) bool {
+        assert(self.live.state_count == self.csr.state_count);
+        assert(ext_id < invalid_id);
+        return ext_id < self.evaluator.state_bits.len and
+            self.evaluator.state_bits[ext_id].len > 0;
+    }
+
     /// Evaluates every fairness `ENABLED <<A>>_v` atom on every state up front (TLC's order).
     fn precheck_enabled(self: *Checker) Error!void {
         assert(self.state_cache.len == self.pool.atoms.items.len);
         assert(self.live.state_count == self.csr.state_count);
         for (self.pool.atoms.items, 0..) |info, index| {
             if (info.kind != .enabled_angle) continue;
+            if (self.has_precomputed_bits(info.ext_id)) continue;
             var s: u32 = 0;
             while (s < self.live.state_count) : (s += 1) {
                 _ = try self.eval_state_atom(@intCast(index), info, s);
@@ -1772,6 +1782,12 @@ const Checker = struct {
     fn eval_state_atom(self: *Checker, atom_index: u32, info: AtomInfo, state: u32) Error!bool {
         assert(info.kind != .action_pred);
         assert(state < self.live.state_count);
+        if (self.has_precomputed_bits(info.ext_id)) {
+            const bits = self.evaluator.state_bits[info.ext_id];
+            const w: usize = @intCast(state >> 6);
+            assert(w < bits.len);
+            return (bits[w] & (@as(u64, 1) << @intCast(state & 63))) != 0;
+        }
         const cache = &self.state_cache[atom_index];
         if (cache.items.len == 0) {
             try cache.resize(self.gpa, packed_bytes(self.live.state_count));
@@ -1931,8 +1947,6 @@ const Checker = struct {
 /// Reachable (state, particle) pairs, with CSR adjacency built in BFS order.
 const Product = struct {
     p_count: u32,
-    node_of: []u32,
-    cons: []u8,
     n_state: std.ArrayList(u32) = .empty,
     n_part: std.ArrayList(u32) = .empty,
     adj_start: std.ArrayList(u32) = .empty,
@@ -1941,10 +1955,8 @@ const Product = struct {
     init_nodes: std.ArrayList(u32) = .empty,
 
     fn deinit(self: *Product, gpa: std.mem.Allocator) void {
-        assert(self.node_of.len == self.cons.len);
+        assert(self.n_state.items.len == self.n_part.items.len);
         assert(self.adj_to.items.len == self.adj_edge.items.len);
-        gpa.free(self.node_of);
-        gpa.free(self.cons);
         self.n_state.deinit(gpa);
         self.n_part.deinit(gpa);
         self.adj_start.deinit(gpa);
@@ -1960,22 +1972,142 @@ const Product = struct {
     }
 };
 
+const dense_particles_max: u32 = 8;
+
+/// Temporary lookup tables used while building `Product`; freed immediately once built.
+const ProductIndex = struct {
+    p_count: u32,
+    dense: bool,
+    trivial: bool,
+    node_of: []u32 = &.{},
+    cons_bits: []u8 = &.{},
+    node_map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    cons_map: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+
+    fn init(
+        gpa: std.mem.Allocator,
+        state_count: u32,
+        tab: *const Tableau,
+    ) Error!ProductIndex {
+        const p_count = tab.particle_count();
+        assert(p_count > 0);
+        assert(state_count < invalid_id);
+        const trivial = p_count == 1 and tab.preds_of(0).len == 0;
+        const cells: u64 = @as(u64, state_count) * p_count;
+        const dense = p_count <= dense_particles_max and cells < product_max;
+        if (!dense) return .{ .p_count = p_count, .dense = false, .trivial = false };
+        const node_of = try gpa.alloc(u32, @intCast(cells));
+        errdefer gpa.free(node_of);
+        @memset(node_of, invalid_id);
+        const cons_bits: []u8 = if (trivial) &.{} else blk: {
+            const cb = try gpa.alloc(u8, Checker.packed_bytes(@intCast(cells)));
+            @memset(cb, 0);
+            break :blk cb;
+        };
+        return .{
+            .p_count = p_count,
+            .dense = true,
+            .trivial = trivial,
+            .node_of = node_of,
+            .cons_bits = cons_bits,
+        };
+    }
+
+    fn deinit(self: *ProductIndex, gpa: std.mem.Allocator) void {
+        assert(self.p_count > 0);
+        assert(!self.trivial or self.cons_bits.len == 0);
+        if (self.node_of.len > 0) gpa.free(self.node_of);
+        if (self.cons_bits.len > 0) gpa.free(self.cons_bits);
+        self.node_map.deinit(gpa);
+        self.cons_map.deinit(gpa);
+    }
+
+    fn key(s: u32, p: u32) u64 {
+        assert(s < invalid_id and p < invalid_id);
+        return (@as(u64, s) << 32) | p;
+    }
+
+    fn node(self: *ProductIndex, gpa: std.mem.Allocator, prod: *Product, s: u32, p: u32) Error!u32 {
+        assert(p < self.p_count);
+        if (self.dense) {
+            const cell = @as(usize, s) * self.p_count + p;
+            assert(cell < self.node_of.len);
+            if (self.node_of[cell] != invalid_id) return self.node_of[cell];
+            if (prod.n_state.items.len >= product_max) return error.ProductTooLarge;
+            const id: u32 = @intCast(prod.n_state.items.len);
+            self.node_of[cell] = id;
+            try prod.n_state.append(gpa, s);
+            try prod.n_part.append(gpa, p);
+            return id;
+        }
+        const k = key(s, p);
+        if (self.node_map.get(k)) |existing| return existing;
+        if (prod.n_state.items.len >= product_max) return error.ProductTooLarge;
+        const id: u32 = @intCast(prod.n_state.items.len);
+        try self.node_map.put(gpa, k, id);
+        try prod.n_state.append(gpa, s);
+        try prod.n_part.append(gpa, p);
+        return id;
+    }
+
+    fn cons(
+        self: *ProductIndex,
+        chk: *Checker,
+        tab: *const Tableau,
+        s: u32,
+        p: u32,
+    ) Error!bool {
+        assert(p < self.p_count);
+        if (self.trivial) return true;
+        const preds = tab.preds_of(p);
+        if (preds.len == 0) return true;
+        if (self.dense) {
+            const cell: u32 = @intCast(@as(usize, s) * self.p_count + p);
+            const hit = Checker.get_2bit(self.cons_bits, cell);
+            if (hit != 0) return hit == 2;
+            var ok = true;
+            for (preds) |pred| {
+                if (!try chk.eval_pred(pred, s, null)) {
+                    ok = false;
+                    break;
+                }
+            }
+            Checker.set_2bit(self.cons_bits, cell, if (ok) 2 else 1);
+            return ok;
+        }
+        const k = key(s, p);
+        if (self.cons_map.get(k)) |ok| return ok;
+        var ok = true;
+        for (preds) |pred| {
+            if (!try chk.eval_pred(pred, s, null)) {
+                ok = false;
+                break;
+            }
+        }
+        try self.cons_map.put(chk.gpa, k, ok);
+        return ok;
+    }
+};
+
 fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
     const p_count = tab.particle_count();
-    const cells: u64 = @as(u64, chk.live.state_count) * p_count;
     assert(p_count > 0);
-    if (cells >= product_max) return error.ProductTooLarge;
-    const node_of = try chk.gpa.alloc(u32, @intCast(cells));
-    errdefer chk.gpa.free(node_of);
-    const cons = try chk.gpa.alloc(u8, @intCast(cells));
-    @memset(node_of, invalid_id);
-    @memset(cons, 0);
-    var prod: Product = .{ .p_count = p_count, .node_of = node_of, .cons = cons };
+    assert(chk.live.state_count == chk.csr.state_count);
+    var pidx = try ProductIndex.init(chk.gpa, chk.live.state_count, tab);
+    defer pidx.deinit(chk.gpa);
+    var prod: Product = .{ .p_count = p_count };
     errdefer prod.deinit(chk.gpa);
+    if (pidx.trivial) {
+        try prod.n_state.ensureTotalCapacity(chk.gpa, chk.live.state_count);
+        try prod.n_part.ensureTotalCapacity(chk.gpa, chk.live.state_count);
+        try prod.adj_start.ensureTotalCapacity(chk.gpa, @as(usize, chk.live.state_count) + 1);
+        try prod.adj_to.ensureTotalCapacity(chk.gpa, chk.live.edge_count());
+        try prod.adj_edge.ensureTotalCapacity(chk.gpa, chk.live.edge_count());
+    }
     for (chk.csr.init_indices) |s| {
         for (tab.init.items) |p| {
-            if (!try product_cons(chk, &prod, tab, s, p)) continue;
-            try prod.init_nodes.append(chk.gpa, try product_node(chk.gpa, &prod, s, p));
+            if (!try pidx.cons(chk, tab, s, p)) continue;
+            try prod.init_nodes.append(chk.gpa, try pidx.node(chk.gpa, &prod, s, p));
         }
     }
     var n: u32 = 0;
@@ -1983,12 +2115,13 @@ fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
         try prod.adj_start.append(chk.gpa, @intCast(prod.adj_to.items.len));
         const s = prod.n_state.items[n];
         const p = prod.n_part.items[n];
+        const succs = tab.succ_of(p);
         var e: u32 = chk.live.edge_start[s];
         while (e < chk.live.edge_start[s + 1]) : (e += 1) {
             const t = chk.live.edge_to[e];
-            for (tab.succ_of(p)) |q| {
-                if (!try product_cons(chk, &prod, tab, t, q)) continue;
-                const id = try product_node(chk.gpa, &prod, t, q);
+            for (succs) |q| {
+                if (!try pidx.cons(chk, tab, t, q)) continue;
+                const id = try pidx.node(chk.gpa, &prod, t, q);
                 try prod.adj_to.append(chk.gpa, id);
                 try prod.adj_edge.append(chk.gpa, e);
             }
@@ -1997,36 +2130,6 @@ fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
     try prod.adj_start.append(chk.gpa, @intCast(prod.adj_to.items.len));
     assert(prod.adj_start.items.len == prod.n_state.items.len + 1);
     return prod;
-}
-
-fn product_node(gpa: std.mem.Allocator, prod: *Product, s: u32, p: u32) Error!u32 {
-    const cell = @as(usize, s) * prod.p_count + p;
-    assert(p < prod.p_count);
-    assert(cell < prod.node_of.len);
-    if (prod.node_of[cell] != invalid_id) return prod.node_of[cell];
-    const id: u32 = @intCast(prod.n_state.items.len);
-    prod.node_of[cell] = id;
-    try prod.n_state.append(gpa, s);
-    try prod.n_part.append(gpa, p);
-    return id;
-}
-
-/// Whether state `s` satisfies every predicate of particle `p` (cached).
-fn product_cons(chk: *Checker, prod: *Product, tab: *const Tableau, s: u32, p: u32) Error!bool {
-    const cell = @as(usize, s) * prod.p_count + p;
-    assert(p < prod.p_count);
-    assert(cell < prod.cons.len);
-    if (prod.cons[cell] == 0) {
-        var ok = true;
-        for (tab.preds_of(p)) |pred| {
-            if (!try chk.eval_pred(pred, s, null)) {
-                ok = false;
-                break;
-            }
-        }
-        prod.cons[cell] = if (ok) 2 else 1;
-    }
-    return prod.cons[cell] == 2;
 }
 
 fn check_group_inner(chk: *Checker, norm: *const Normalized, group: u32) Error!?Counterexample {
@@ -2167,8 +2270,8 @@ const Search = struct {
     class: []const u32 = &.{},
     ea_state: std.ArrayList(TempId) = .empty,
     ea_action: std.ArrayList(TempId) = .empty,
-    node_ok_cache: []u8,
-    ok_cache: []u8,
+    node_ok_cache: []u8 = &.{},
+    ok_cache: []u8 = &.{},
     index: []u32,
     low: []u32,
     comp: []u32,
@@ -2176,8 +2279,8 @@ const Search = struct {
     active_ea_a: []const TempId = &.{},
     sub: SubTarjan = .{},
     on_stack: []bool,
-    prev: []i64,
-    prev_e: []u32,
+    prev: []i64 = &.{},
+    prev_e: []u32 = &.{},
     next_index: u32 = 0,
     comp_count: u32 = 0,
     stack: std.ArrayList(u32) = .empty,
@@ -2202,10 +2305,6 @@ const Search = struct {
         assert(tab.form_ids.items.len > 0);
         const gpa = chk.gpa;
         const n = prod.node_count();
-        const node_ok_cache = try gpa.alloc(u8, n);
-        errdefer gpa.free(node_ok_cache);
-        const ok_cache = try gpa.alloc(u8, prod.adj_to.items.len);
-        errdefer gpa.free(ok_cache);
         const index = try gpa.alloc(u32, n);
         errdefer gpa.free(index);
         const low = try gpa.alloc(u32, n);
@@ -2213,25 +2312,30 @@ const Search = struct {
         const comp = try gpa.alloc(u32, n);
         errdefer gpa.free(comp);
         const on_stack = try gpa.alloc(bool, n);
-        errdefer gpa.free(on_stack);
-        const prev = try gpa.alloc(i64, n);
-        errdefer gpa.free(prev);
-        const prev_e = try gpa.alloc(u32, n);
         return .{
             .chk = chk,
             .norm = norm,
             .tab = tab,
             .prod = prod,
-            .node_ok_cache = node_ok_cache,
-            .ok_cache = ok_cache,
             .index = index,
             .low = low,
             .comp = comp,
             .active_comp = comp,
             .on_stack = on_stack,
-            .prev = prev,
-            .prev_e = prev_e,
         };
+    }
+
+    fn ensure_bfs_prev(self: *Search) Error!void {
+        const n = self.prod.node_count();
+        assert(n == self.index.len);
+        assert(self.prev.len == self.prev_e.len);
+        if (self.prev.len == n) return;
+        const gpa = self.chk.gpa;
+        const prev = try gpa.alloc(i64, n);
+        errdefer gpa.free(prev);
+        const prev_e = try gpa.alloc(u32, n);
+        self.prev = prev;
+        self.prev_e = prev_e;
     }
 
     fn reset(self: *Search, ea: []const TempId, class: []const u32) Error!void {
@@ -2251,8 +2355,20 @@ const Search = struct {
                 try self.ea_action.append(gpa, x);
             }
         }
-        if (self.ea_state.items.len > 0) @memset(self.node_ok_cache, 0);
-        if (self.ea_action.items.len > 0) @memset(self.ok_cache, 0);
+        if (self.ea_state.items.len > 0) {
+            if (self.node_ok_cache.len == 0) {
+                const nc = self.prod.node_count();
+                self.node_ok_cache = try gpa.alloc(u8, Checker.packed_bytes(nc));
+            }
+            @memset(self.node_ok_cache, 0);
+        }
+        if (self.ea_action.items.len > 0) {
+            if (self.ok_cache.len == 0) {
+                const ec: u32 = @intCast(self.prod.adj_to.items.len);
+                self.ok_cache = try gpa.alloc(u8, Checker.packed_bytes(ec));
+            }
+            @memset(self.ok_cache, 0);
+        }
         @memset(self.index, invalid_id);
         @memset(self.comp, invalid_id);
         @memset(self.on_stack, false);
@@ -2267,15 +2383,15 @@ const Search = struct {
     fn deinit(self: *Search) void {
         const gpa = self.chk.gpa;
         assert(self.index.len == self.low.len);
-        assert(self.ok_cache.len == self.prod.adj_to.items.len);
-        gpa.free(self.node_ok_cache);
-        gpa.free(self.ok_cache);
+        assert(self.prev.len == self.prev_e.len);
+        if (self.node_ok_cache.len > 0) gpa.free(self.node_ok_cache);
+        if (self.ok_cache.len > 0) gpa.free(self.ok_cache);
         gpa.free(self.index);
         gpa.free(self.low);
         gpa.free(self.comp);
         gpa.free(self.on_stack);
-        gpa.free(self.prev);
-        gpa.free(self.prev_e);
+        if (self.prev.len > 0) gpa.free(self.prev);
+        if (self.prev_e.len > 0) gpa.free(self.prev_e);
         self.ea_state.deinit(gpa);
         self.ea_action.deinit(gpa);
         self.sub.deinit(gpa);
@@ -2294,10 +2410,10 @@ const Search = struct {
 
     /// Whether product node `n` satisfies every state-level `<>[]` constraint (cached).
     fn node_ea_ok(self: *Search, n: u32) Error!bool {
-        assert(n < self.node_ok_cache.len);
-        assert(self.node_ok_cache.len == self.prod.node_count());
+        assert(n < self.prod.node_count());
+        assert(self.index.len == self.prod.node_count());
         if (self.ea_state.items.len == 0) return true;
-        const cached = self.node_ok_cache[n];
+        const cached = Checker.get_2bit(self.node_ok_cache, n);
         if (cached != 0) return cached == 2;
         var ok = true;
         const s = self.prod.n_state.items[n];
@@ -2307,7 +2423,7 @@ const Search = struct {
                 break;
             }
         }
-        self.node_ok_cache[n] = if (ok) 2 else 1;
+        Checker.set_2bit(self.node_ok_cache, n, if (ok) 2 else 1);
         return ok;
     }
 
@@ -2317,19 +2433,19 @@ const Search = struct {
         assert(j < self.prod.adj_start.items[n + 1]);
         if (!try self.node_ea_ok(n)) return false;
         if (self.ea_action.items.len == 0) return true;
-        if (self.ok_cache[j] == 0) {
-            var ok = true;
-            const s = self.prod.n_state.items[n];
-            const e = self.prod.adj_edge.items[j];
-            for (self.ea_action.items) |x| {
-                if (!try self.chk.eval_pred(x, s, e)) {
-                    ok = false;
-                    break;
-                }
+        const cached = Checker.get_2bit(self.ok_cache, j);
+        if (cached != 0) return cached == 2;
+        var ok = true;
+        const s = self.prod.n_state.items[n];
+        const e = self.prod.adj_edge.items[j];
+        for (self.ea_action.items) |x| {
+            if (!try self.chk.eval_pred(x, s, e)) {
+                ok = false;
+                break;
             }
-            self.ok_cache[j] = if (ok) 2 else 1;
         }
-        return self.ok_cache[j] == 2;
+        Checker.set_2bit(self.ok_cache, j, if (ok) 2 else 1);
+        return ok;
     }
 
     fn internal(self: *Search, n: u32, j: u32, cid: u32) Error!bool {
@@ -2408,6 +2524,20 @@ const Search = struct {
         const end = self.prod.adj_start.items[n + 1];
         var j = self.call_j.items[frame];
         assert(j <= end);
+        const has_ea = self.ea_state.items.len > 0 or self.ea_action.items.len > 0;
+        if (!has_ea) {
+            const adj_to = self.prod.adj_to.items;
+            while (j < end) : (j += 1) {
+                const w = adj_to[j];
+                if (self.index[w] == invalid_id) {
+                    self.call_j.items[frame] = j + 1;
+                    return w;
+                }
+                if (self.on_stack[w]) self.low[n] = @min(self.low[n], self.index[w]);
+            }
+            self.call_j.items[frame] = end;
+            return null;
+        }
         while (j < end) : (j += 1) {
             if (!try self.edge_ok(n, j)) continue;
             const w = self.prod.adj_to.items[j];
@@ -2795,6 +2925,7 @@ const Search = struct {
     /// requires a path of at least one edge.
     fn bfs(self: *Search, from: []const u32, goal: Goal, cid: ?u32, min_one: bool) Error!bool {
         assert(from.len > 0);
+        try self.ensure_bfs_prev();
         assert(self.prev.len == self.prod.node_count());
         @memset(self.prev, unvisited);
         self.queue.clearRetainingCapacity();
@@ -3961,4 +4092,50 @@ test "wave18: Streett SCC pruning finds fair sub-SCC lasso across multi-SF pairs
     try testing.expectEqual(@as(u32, 0), cx.states[0]);
     try testing.expect(cx.loop_to >= 0);
     try testing.expectEqual(@as(i32, 2), cx.loop_action);
+}
+
+test "wave30: sparse tableau product (>8 particles) and precomputed state_bits" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    // 2 states: 0 -> 1, 1 -> 1. Disjunction of 4 leads-to negates to 4 promises -> > 8 particles.
+    var graph = try test_graph(gpa, 2, &.{0}, &.{
+        .{ .src = 0, .dst = 1, .act = 0 },
+        .{ .src = 1, .dst = 1, .act = 0 },
+    });
+    defer graph.deinit(gpa);
+    var props: [4]TempId = undefined;
+    for (0..4) |i| {
+        const p = try pool.add_atom(gpa, .state_pred, @intCast(i * 2));
+        const q = try pool.add_atom(gpa, .state_pred, @intCast(i * 2 + 1));
+        props[i] = try pool.leads_to(gpa, p, q);
+    }
+    const disj = try pool.junction(gpa, false, &props);
+    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{disj});
+    defer norm.deinit(gpa);
+    try testing.expect(norm.groups.items[0].tableau.particle_count() > 8);
+    // Case A: P0..P3 and Q3 hold at state 1 -> satisfied via precomputed state_bits (even with
+    // state_truth all-zero, proving the bitset fast path is actually used).
+    var bits: [8][1]u64 = undefined;
+    var slices: [8][]const u64 = undefined;
+    for (0..4) |i| {
+        bits[i * 2] = .{0b10};
+        bits[i * 2 + 1] = .{0b00};
+        slices[i * 2] = &bits[i * 2];
+        slices[i * 2 + 1] = &bits[i * 2 + 1];
+    }
+    bits[7] = .{0b10};
+    const truth = [_]u32{0} ** 8;
+    const model: TestModel = .{ .state_truth = &truth, .enabled_truth = &.{}, .angle_act = &.{} };
+    var ev = model.evaluator();
+    ev.state_bits = &slices;
+    const res_ok = try check_liveness(gpa, &pool, &norm, &graph, ev);
+    try testing.expect(res_ok == .satisfied);
+    // Case B: Q3 cleared -> 0 -> 1 -> 1... violates all 4 leads-to; tests lazy BFS prev path.
+    bits[7] = .{0b00};
+    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, ev));
+    defer cx.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), cx.states[0]);
+    try testing.expectEqual(@as(usize, 2), cx.states.len);
+    try testing.expectEqual(@as(u32, 1), cx.states[1]);
 }
