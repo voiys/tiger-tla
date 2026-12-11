@@ -2705,9 +2705,13 @@ const Search = struct {
         assert(j <= end);
         const has_ea = self.ea_state.items.len > 0 or self.ea_action.items.len > 0;
         if (!has_ea) {
-            const adj_to = self.prod.adj_to.items;
+            const adj_to = if (self.prod.live_view)
+                self.prod.live.?.edge_to
+            else
+                self.prod.adj_to.items;
             while (j < end) : (j += 1) {
                 const w = adj_to[j];
+                if (!self.prod.is_active(w)) continue;
                 if (self.index[w] == invalid_id) {
                     self.call_j.items[frame] = j + 1;
                     return w;
