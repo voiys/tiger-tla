@@ -4339,11 +4339,34 @@ const MaskAnalyzer = struct {
                 if (id.module_alias == invalid and self.bound_thunk(id.name) != null) return false;
                 const op_res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch
                     return false;
+                if (op_res.kind == .builtin) {
+                    const bi = stdlib.table[op_res.builtin].info;
+                    if (bi.arity == 2 and is_vm_pure_builtin(bi) and
+                        !is_parallel_unsafe_builtin(bi))
+                    {
+                        self.push_args(args[1..], env, primed);
+                        return true;
+                    }
+                    return false;
+                }
                 if (op_res.kind != .sym or op_res.sym.kind != .def) return false;
                 const d = op_res.sym.id;
+                if (self.env.def_over.get(d)) |ov| {
+                    if (ov.builtin != invalid) {
+                        const bi = stdlib.table[ov.builtin].info;
+                        if (bi.arity == 2 and is_vm_pure_builtin(bi) and
+                            !is_parallel_unsafe_builtin(bi))
+                        {
+                            self.push_args(args[1..], env, primed);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 const def = self.env.def_of(d);
-                if (def.body == invalid or def.is_recursive or self.env.def_impure.items[d] or
-                    self.env.def_over.contains(d)) return false;
+                if (def.body == invalid or def.is_recursive or self.env.def_impure.items[d]) {
+                    return false;
+                }
                 const ps = self.env.def_params(d);
                 if (ps.len != 2 or ps[0].arity != 0 or ps[1].arity != 0) return false;
                 self.push_args(args[1..], env, primed);
@@ -4795,7 +4818,8 @@ const HoFoldCtx = struct {
     base_node: NodeId,
     col_node: NodeId,
     set_node: NodeId = invalid,
-    op_kind: enum(u8) { lambda, def_ref },
+    op_kind: enum(u8) { lambda, def_ref, builtin },
+    op_builtin: stdlib.Fn = .plus,
     op_node: NodeId = invalid,
     op_def: DefId = invalid,
     op_env: u32 = invalid,
@@ -12779,6 +12803,33 @@ const Compiler = struct {
         });
     }
 
+    fn resolve_pure_bin_builtin(
+        self: *const Compiler,
+        arg: NodeId,
+        env: u32,
+        bl: u16,
+    ) ?stdlib.Fn {
+        assert(arg != invalid and env < self.env.cells.items.len);
+        const id = switch (self.env.node(arg)) {
+            .ident => |i| i,
+            else => return null,
+        };
+        if (id.module_alias == invalid and self.lookup_bind(id.name, bl) != null) return null;
+        const res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch return null;
+        if (res.kind == .builtin) {
+            const info = stdlib.table[res.builtin].info;
+            return if (info.arity == 2 and is_vm_pure_builtin(info)) info.id else null;
+        }
+        if (res.kind != .sym or res.sym.kind != .def) return null;
+        const ov = self.env.def_over.get(res.sym.id) orelse return null;
+        if (!self.env.override_applies(ov, self.env.scope_of(env), id.module_alias != invalid)) {
+            return null;
+        }
+        if (ov.builtin == invalid) return null;
+        const info = stdlib.table[ov.builtin].info;
+        return if (info.arity == 2 and is_vm_pure_builtin(info)) info.id else null;
+    }
+
     fn try_compile_ho_fold(
         self: *Compiler,
         ti: usize,
@@ -12790,26 +12841,35 @@ const Compiler = struct {
         if (!is_fold or args.len < 3) return false;
         const t = self.tasks.items[ti];
         if (self.inline_depth >= max_inline_depth) return false;
-        const ro = self.resolve_op_arg(args[0], t.env, t.bind_limit, 2) orelse return false;
+        const b_op = self.resolve_pure_bin_builtin(args[0], t.env, t.bind_limit);
+        const ro_opt = if (b_op == null)
+            self.resolve_op_arg(args[0], t.env, t.bind_limit, 2)
+        else
+            null;
+        if (b_op == null and ro_opt == null) return false;
         assert(id != .fold_function_on_set or args.len == 4);
         const ci: u32 = @intCast(self.hf_ctxs.items.len);
-        try self.hf_ctxs.append(self.gpa, .{
+        var ctx: HoFoldCtx = .{
             .id = id,
             .base_node = args[1],
             .col_node = args[2],
             .set_node = if (id == .fold_function_on_set) args[3] else invalid,
-            .op_kind = switch (ro.kind) {
+            .op_kind = if (b_op != null) .builtin else switch (ro_opt.?.kind) {
                 .lambda => .lambda,
                 .def_ref => .def_ref,
             },
-            .op_node = ro.node,
-            .op_def = ro.def_id,
-            .op_env = ro.env,
-            .op_bl = ro.bl,
+            .op_builtin = b_op orelse .plus,
             .call_env = t.env,
             .call_bl = t.bind_limit,
             .primed = t.primed,
-        });
+        };
+        if (ro_opt) |ro| {
+            ctx.op_node = ro.node;
+            ctx.op_def = ro.def_id;
+            ctx.op_env = ro.env;
+            ctx.op_bl = ro.bl;
+        }
+        try self.hf_ctxs.append(self.gpa, ctx);
         self.tasks.items[ti] = .{
             .kind = .ho_fold,
             .node = t.node,
@@ -12914,6 +12974,24 @@ const Compiler = struct {
             _ = try self.emit(.{ .op = .fcn_apply, .a = 1 }, t.node);
             _ = try self.emit(.{ .op = .store_local, .a = ctx.elem_slot }, t.node);
         }
+        if (ctx.op_kind == .builtin) {
+            _ = try self.emit(.{ .op = .load_local, .a = ctx.elem_slot }, t.node);
+            _ = try self.emit(.{ .op = .load_local, .a = ctx.acc_slot }, t.node);
+            _ = try self.emit(.{
+                .op = .call_builtin,
+                .a = @intFromEnum(ctx.op_builtin),
+                .b = 2,
+            }, t.node);
+            _ = try self.emit(.{ .op = .store_local, .a = ctx.acc_slot }, t.node);
+            _ = try self.emit(.{ .op = .iter_next, .a = loop_pc }, t.node);
+            self.code.items[ipc].b = self.rel_pc();
+            _ = try self.emit(.{ .op = .load_local, .a = ctx.acc_slot }, t.node);
+            self.release_locals(ctx.saved_local);
+            assert(ci + 1 == self.hf_ctxs.items.len);
+            _ = self.hf_ctxs.pop();
+            _ = self.tasks.pop();
+            return;
+        }
         const bbase: u32 = @intCast(self.binds.items.len);
         self.hf_ctxs.items[ci].ipc = ipc;
         self.hf_ctxs.items[ci].loop_pc = loop_pc;
@@ -12927,6 +13005,7 @@ const Compiler = struct {
                 };
             },
             .def_ref => .{ self.env.def_params(ctx.op_def), self.env.def_of(ctx.op_def).body },
+            .builtin => unreachable,
         };
         assert(prms.len == 2);
         var head = ctx.op_bl;
