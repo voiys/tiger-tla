@@ -11057,13 +11057,35 @@ const Checker = struct {
     spill_buf: std.ArrayList(value.Fp128) = .empty,
     recent_fps: []RecentFpSet = &.{},
     recent_rr: u32 = 0,
+    fast_cands: [32]FastPackedCand = undefined,
+    dense_cands: [32]DenseCand = undefined,
+    packed_inv_read_mask: u64 = std.math.maxInt(u64),
+    dense_active: bool = false,
+    dense_bits: []u64 = &.{},
+    dense_slot_radix: [64]u16 = .{0} ** 64,
+    dense_slot_rc: [64]u16 = .{general_ir.invalid_u16} ** 64,
+    dense_rc_elems: [packed_row.max_range_caches][]ValueId = .{&.{}} ** packed_row.max_range_caches,
+    dense_ord_rows: [packed_row.max_range_caches]std.ArrayList(u16) =
+        .{std.ArrayList(u16).empty} ** packed_row.max_range_caches,
 
     const DedupRef = struct { worker_id: u16, succ_idx: u32 };
     const recent_fp_sets: usize = 4096;
     const recent_fp_mask: usize = recent_fp_sets - 1;
     const recent_fp_min_states: u32 = 2048;
+    const dense_max_states: u64 = @as(u64, 1) << 28;
+    const dense_min_states: u64 = 4096;
     const RecentFpSet = struct {
         fps: [4]value.Fp128 align(64) = .{value.Fp128.zero} ** 4,
+    };
+    const FastPackedCand = struct {
+        k: usize,
+        fp: value.Fp128,
+        acc: value.Fp128,
+        changed_mask: u64,
+    };
+    const DenseCand = struct {
+        k: usize,
+        idx: u32,
     };
     const ckpt_flag_frontier: u8 = 0x01;
     const ckpt_flag_disk_fp: u8 = 0x02;
@@ -11239,11 +11261,14 @@ const Checker = struct {
         self.record_curr_accs.deinit(gpa);
         self.record_next_accs.deinit(gpa);
         if (self.recent_fps.len > 0) gpa.free(self.recent_fps);
+        if (self.dense_bits.len > 0) gpa.free(self.dense_bits);
+        for (&self.dense_rc_elems) |*sl| if (sl.len > 0) gpa.free(sl.*);
+        for (&self.dense_ord_rows) |*r| r.deinit(gpa);
         self.packed_rows.deinit(gpa);
         self.fps.deinit(gpa);
     }
 
-    fn metadata_valid(self: *const Checker) bool {
+    inline fn metadata_valid(self: *const Checker) bool {
         assert(self.total_distinct <= disk_seen_id);
         assert(self.level.items.len == self.act.items.len);
         if (self.trace_log) |*tl| {
@@ -13542,6 +13567,242 @@ const Checker = struct {
         self.packed_active = true;
         self.pure_state_constraints_only = self.compute_pure_state_constraints_only();
         try self.init_packed_tables();
+        self.packed_inv_read_mask = self.compute_packed_inv_read_mask();
+        try self.try_init_dense_bitmap(n_inits);
+    }
+
+    fn compute_packed_inv_read_mask(self: *const Checker) u64 {
+        assert(self.packed_active);
+        assert(self.env.frozen);
+        if (self.env.invariants.items.len == 0) return 0;
+        const compiled = self.env.compiled.invariants;
+        if (compiled.len < self.env.invariants.items.len) return std.math.maxInt(u64);
+        var mask: u64 = 0;
+        for (self.env.invariants.items, 0..) |inv, i| {
+            const ci = compiled[i];
+            if (ci.source_node != inv.node or !ci.masks_closed or !ci.is_pure_total) {
+                return std.math.maxInt(u64);
+            }
+            if (ci.all_covered) continue;
+            if (ci.clause_len == 0) {
+                mask |= ci.read_cur_mask;
+                continue;
+            }
+            const clauses = self.env.compiled.inv_clauses[ci.clause_start..][0..ci.clause_len];
+            for (clauses) |cl| {
+                if (cl.kind == .subset_univ) {
+                    if (self.packed_schema.bitset_univ_of_var(cl.target_var)) |univ| {
+                        if (univ.univ_set == cl.range_set) continue;
+                    }
+                }
+                mask |= cl.read_cur_mask;
+            }
+        }
+        return mask;
+    }
+
+    fn find_var_dense_rc(self: *const Checker, vi: usize) ?u16 {
+        assert(self.packed_active and vi < self.packed_schema.n_vars);
+        assert(self.env.frozen);
+        const compiled = self.env.compiled.invariants;
+        const root_idx = self.packed_schema.var_roots[vi];
+        const nd = self.packed_schema.nodes[root_idx];
+        for (self.env.invariants.items, 0..) |inv, i| {
+            if (i >= compiled.len) break;
+            const ci = compiled[i];
+            if (ci.source_node != inv.node or !ci.masks_closed or !ci.is_pure_total) continue;
+            if (ci.clause_len == 0) continue;
+            const clauses = self.env.compiled.inv_clauses[ci.clause_start..][0..ci.clause_len];
+            for (clauses) |cl| {
+                if (cl.target_var != vi or cl.range_cache_idx >= self.env.compiled.range_sets.len) {
+                    continue;
+                }
+                if (cl.kind == .fcn_set1 and nd.kind != .leaf and nd.kind != .bitset_set and
+                    node_all_direct_leaves(&self.packed_schema, root_idx))
+                {
+                    return cl.range_cache_idx;
+                }
+                if (cl.kind == .fcn_set2 and nd.kind != .leaf and nd.kind != .bitset_set and
+                    nd.uniform and nd.child_node < self.packed_schema.nodes.len and
+                    node_all_direct_leaves(&self.packed_schema, nd.child_node))
+                {
+                    return cl.range_cache_idx;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn sync_dense_ords(self: *Checker) BfsError!void {
+        assert(self.packed_active and self.dense_active);
+        const n_leaves: usize = self.packed_leaves.count();
+        assert(n_leaves <= std.math.maxInt(u32));
+        const pool = &self.env.pool;
+        for (0..self.dense_rc_elems.len) |ri| {
+            const elems = self.dense_rc_elems[ri];
+            if (elems.len == 0) continue;
+            const ord_row = &self.dense_ord_rows[ri];
+            if (ord_row.items.len >= n_leaves) continue;
+            const start = ord_row.items.len;
+            try ord_row.ensureTotalCapacity(self.gpa, n_leaves);
+            for (start..n_leaves) |lid| {
+                const lvid = self.packed_leaves.val_of(@intCast(lid));
+                var found: u16 = general_ir.invalid_u16;
+                for (elems, 0..) |ev, j| {
+                    if (lvid == ev or (pool.value_eq(lvid, ev) catch false)) {
+                        found = @intCast(j);
+                        break;
+                    }
+                }
+                ord_row.appendAssumeCapacity(found);
+            }
+        }
+    }
+
+    inline fn encode_dense_state(
+        self: *const Checker,
+        t_slots: []const packed_row.LeafId,
+    ) ?u32 {
+        assert(self.dense_active);
+        assert(t_slots.len == self.packed_schema.total_slots and t_slots.len <= 64);
+        var idx: u64 = 0;
+        for (t_slots, 0..) |lid, si| {
+            const rad = self.dense_slot_radix[si];
+            const rc = self.dense_slot_rc[si];
+            const ord: u32 = if (rc == general_ir.invalid_u16) blk: {
+                if (lid >= rad) return null;
+                break :blk lid;
+            } else blk: {
+                const ord_row = self.dense_ord_rows[rc].items;
+                if (lid >= ord_row.len) return null;
+                const o = ord_row[lid];
+                if (o == general_ir.invalid_u16) return null;
+                break :blk o;
+            };
+            idx = idx * rad + ord;
+        }
+        return @intCast(idx);
+    }
+
+    fn init_dense_rc_elems(self: *Checker, rc: u16) BfsError!?u16 {
+        assert(rc < self.env.compiled.range_sets.len);
+        assert(rc < packed_row.max_range_caches);
+        if (self.dense_rc_elems[rc].len > 0) return @intCast(self.dense_rc_elems[rc].len);
+        const rset = self.env.compiled.range_sets[rc];
+        const pool = &self.env.pool;
+        if (!pool.is_set(rset)) return null;
+        const saved_err = pool.err_msg.items.len;
+        defer pool.restore_err_len(saved_err);
+        const sz = pool.known_size(rset);
+        if (sz == 0 or sz > 256) return null;
+        if (sz < 0) {
+            const en_chk = pool.elems(rset) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+            if (pool.elem_count(en_chk) == 0 or pool.elem_count(en_chk) > 256) return null;
+        }
+        const en = pool.elems(rset) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+        const kids = pool.kids_slice(en);
+        if (kids.len == 0 or kids.len > 256) return null;
+        const copy = try self.gpa.alloc(ValueId, kids.len);
+        errdefer self.gpa.free(copy);
+        for (kids, 0..) |k, j| {
+            copy[j] = pool.promote(k) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => {
+                    self.gpa.free(copy);
+                    return null;
+                },
+            };
+        }
+        self.dense_rc_elems[rc] = copy;
+        return @intCast(copy.len);
+    }
+
+    fn clear_dense_plan(self: *Checker) void {
+        assert(!self.dense_active);
+        assert(self.dense_bits.len == 0);
+        for (&self.dense_rc_elems) |*sl| {
+            if (sl.len > 0) {
+                self.gpa.free(sl.*);
+                sl.* = &.{};
+            }
+        }
+        for (&self.dense_ord_rows) |*r| r.clearRetainingCapacity();
+    }
+
+    fn try_init_dense_bitmap(self: *Checker, n_inits: u32) BfsError!void {
+        assert(self.packed_active and !self.dense_active);
+        assert(self.env.frozen);
+        if (self.opts.workers > 1 or self.record or self.packed_sym.active or
+            self.env.view != null or self.fp_spill_limit > 0 or self.frontier == null or
+            self.env.constraints.items.len > 0 or self.env.action_constraints.items.len > 0 or
+            self.env.implied_actions.items.len > 0 or self.packed_schema.total_slots > 64)
+        {
+            return;
+        }
+        var total: u64 = 1;
+        for (0..self.packed_schema.n_vars) |vi| {
+            const st = self.packed_schema.var_slot_start[vi];
+            const cnt = self.packed_schema.var_slot_count[vi];
+            var rad: u16 = 0;
+            var rc: u16 = general_ir.invalid_u16;
+            if (self.packed_schema.bitset_univ_of_var(@intCast(vi))) |univ| {
+                if (cnt != 1 or univ.elems.len > 15) {
+                    self.clear_dense_plan();
+                    return;
+                }
+                rad = @as(u16, 1) << @intCast(univ.elems.len);
+            } else {
+                const found_rc = self.find_var_dense_rc(vi) orelse {
+                    self.clear_dense_plan();
+                    return;
+                };
+                const r_opt = try self.init_dense_rc_elems(found_rc);
+                rad = r_opt orelse {
+                    self.clear_dense_plan();
+                    return;
+                };
+                rc = found_rc;
+            }
+            for (st..st + cnt) |si| {
+                self.dense_slot_radix[si] = rad;
+                self.dense_slot_rc[si] = rc;
+                const mul = @mulWithOverflow(total, @as(u64, rad));
+                if (mul[1] != 0 or mul[0] > dense_max_states) {
+                    self.clear_dense_plan();
+                    return;
+                }
+                total = mul[0];
+            }
+        }
+        if (total < dense_min_states) {
+            self.clear_dense_plan();
+            return;
+        }
+        const n_words: usize = @intCast((total + 63) / 64);
+        const bits = try self.gpa.alloc(u64, n_words);
+        @memset(bits, 0);
+        self.dense_bits = bits;
+        self.dense_active = true;
+        try self.sync_dense_ords();
+        const front = &self.frontier.?;
+        const stride: usize = self.packed_schema.total_slots;
+        for (0..n_inits) |i| {
+            const init_row = front.curr_packed.items[i * stride ..][0..stride];
+            const idx = self.encode_dense_state(init_row) orelse {
+                self.dense_active = false;
+                self.gpa.free(self.dense_bits);
+                self.dense_bits = &.{};
+                self.clear_dense_plan();
+                return;
+            };
+            self.dense_bits[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+        }
     }
 
     fn compute_pure_state_constraints_only(self: *const Checker) bool {
@@ -13837,6 +14098,7 @@ const Checker = struct {
             &self.packed_code,
             &self.packed_type_cache,
         );
+        if (self.dense_active) try self.sync_dense_ords();
         self.leaf_range_synced = cur;
         return true;
     }
@@ -13869,7 +14131,7 @@ const Checker = struct {
         deadlock: bool,
     ) BfsError!PackedExpandResult {
         assert(self.packed_active);
-        assert(sid < self.count());
+        assert(sid < self.total_distinct);
         defer self.env.reset_scratch();
         var cur_copy: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
         const raw_cur = self.read_packed_row(sid, &cur_copy);
@@ -14238,23 +14500,15 @@ const Checker = struct {
         return self.sync_leaf_range_cache();
     }
 
-    const FastPackedCand = struct {
-        k: usize,
-        fp: value.Fp128,
-        acc: value.Fp128,
-        changed_mask: u64,
-    };
-
     fn collect_fast_packed_cands(
-        self: *const Checker,
+        self: *Checker,
         cur_slots: []const packed_row.LeafId,
         cur_acc: value.Fp128,
         base: usize,
         end: usize,
-        cands: *[32]FastPackedCand,
     ) usize {
         assert(self.packed_active and !self.record);
-        assert(base <= end and end - base <= cands.len);
+        assert(base <= end and end - base <= self.fast_cands.len);
         const stride: usize = self.packed_schema.total_slots;
         var n_cands: usize = 0;
         for (base..end) |k| {
@@ -14271,10 +14525,29 @@ const Checker = struct {
             if (self.recent_fp_hit(fp)) continue;
             const g: usize = @intCast(fp.lo & self.fps.group_mask);
             @prefetch(&self.fps.groups[g], .{ .rw = .write, .locality = 1 });
-            cands[n_cands] = .{ .k = k, .fp = fp, .acc = sf.acc, .changed_mask = sf.changed_mask };
+            self.fast_cands[n_cands] = .{
+                .k = k,
+                .fp = fp,
+                .acc = sf.acc,
+                .changed_mask = sf.changed_mask,
+            };
             n_cands += 1;
         }
         return n_cands;
+    }
+
+    fn prefetch_fp_lanes(self: *const Checker, n_cands: usize) void {
+        assert(n_cands <= self.fast_cands.len);
+        assert(self.fps.groups.len == self.fps.group_mask + 1);
+        for (self.fast_cands[0..n_cands]) |c| {
+            const g: usize = @intCast(c.fp.lo & self.fps.group_mask);
+            const grp = &self.fps.groups[g];
+            const hits = match_byte(&grp.ctrl, tag_byte(c.fp));
+            if (hits != 0) {
+                const lane: usize = @intCast(@ctz(hits));
+                @prefetch(&grp.fps[lane], .{ .rw = .read, .locality = 1 });
+            }
+        }
     }
 
     fn commit_serial_packed_fast(
@@ -14294,12 +14567,13 @@ const Checker = struct {
         }
         try self.ensure_recent_fps();
         const stride: usize = self.packed_schema.total_slots;
+        const inv_mask = self.packed_inv_read_mask;
         var base: usize = 0;
-        var cands: [32]FastPackedCand = undefined;
         while (base < n_succ) {
-            const end = @min(n_succ, base + cands.len);
-            const n_cands = self.collect_fast_packed_cands(cur_slots, cur_acc, base, end, &cands);
-            for (cands[0..n_cands]) |c| {
+            const end = @min(n_succ, base + self.fast_cands.len);
+            const n_cands = self.collect_fast_packed_cands(cur_slots, cur_acc, base, end);
+            if (n_cands >= 2) self.prefetch_fp_lanes(n_cands);
+            for (self.fast_cands[0..n_cands]) |c| {
                 const hit = try self.fps.put(self.gpa, c.fp, self.total_distinct);
                 self.recent_fp_insert(c.fp);
                 if (hit != null) continue;
@@ -14314,16 +14588,120 @@ const Checker = struct {
                     ai,
                     @intCast(c.k),
                 );
-                if (try self.check_serial_packed_preds(
+                if ((c.changed_mask & inv_mask) != 0) {
+                    if (try self.check_serial_packed_preds(
+                        sid,
+                        lvl,
+                        cur_slots,
+                        t_slots,
+                        c.changed_mask,
+                        ai,
+                        true,
+                        true,
+                    )) |f| return f;
+                }
+            }
+            base = end;
+        }
+        return null;
+    }
+
+    inline fn changed_var_mask_fast(
+        self: *const Checker,
+        s_slots: []const packed_row.LeafId,
+        t_slots: []const packed_row.LeafId,
+    ) u64 {
+        assert(s_slots.len == t_slots.len and s_slots.len == self.packed_schema.total_slots);
+        assert(self.packed_active);
+        const sv = &self.packed_schema.slot_var_idx;
+        var m: u64 = 0;
+        for (s_slots, t_slots, 0..) |a, b, si| {
+            if (a != b) m |= @as(u64, 1) << @intCast(sv[si]);
+        }
+        return m;
+    }
+
+    fn collect_dense_cands(self: *Checker, base: usize, end: usize) usize {
+        assert(self.packed_active and self.dense_active);
+        assert(base <= end and end - base <= self.dense_cands.len);
+        const stride: usize = self.packed_schema.total_slots;
+        var n_cands: usize = 0;
+        for (base..end) |k| {
+            const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+            const idx = self.encode_dense_state(t_slots) orelse std.math.maxInt(u32);
+            if (idx != std.math.maxInt(u32)) {
+                @prefetch(&self.dense_bits[idx >> 6], .{ .rw = .write, .locality = 1 });
+            }
+            self.dense_cands[n_cands] = .{ .k = k, .idx = idx };
+            n_cands += 1;
+        }
+        return n_cands;
+    }
+
+    fn commit_serial_packed_dense(
+        self: *Checker,
+        sid: u32,
+        lvl: u32,
+        cur_slots: []const packed_row.LeafId,
+        fresh: *u32,
+    ) BfsError!?Failure {
+        assert(self.packed_active and self.dense_active);
+        assert(self.env.implied_actions.items.len == 0);
+        const n_succ = self.acts.items.len;
+        if (!try self.sync_packed_batch_leaves(n_succ)) {
+            self.need_restart_unpacked = true;
+            return null;
+        }
+        const stride: usize = self.packed_schema.total_slots;
+        const inv_mask = self.packed_inv_read_mask;
+        var base: usize = 0;
+        while (base < n_succ) {
+            const end = @min(n_succ, base + self.dense_cands.len);
+            const n_cands = self.collect_dense_cands(base, end);
+            for (self.dense_cands[0..n_cands]) |c| {
+                const t_slots = self.packed_rows.items[c.k * stride ..][0..stride];
+                const ai: i32 = @intCast(self.acts.items[c.k]);
+                if (c.idx == std.math.maxInt(u32)) {
+                    const cm = self.changed_var_mask_fast(cur_slots, t_slots);
+                    if (try self.check_serial_packed_preds(
+                        sid,
+                        lvl,
+                        cur_slots,
+                        t_slots,
+                        cm,
+                        ai,
+                        true,
+                        true,
+                    )) |f| return f;
+                    self.need_restart_unpacked = true;
+                    return null;
+                }
+                const w = &self.dense_bits[c.idx >> 6];
+                const bit = @as(u64, 1) << @intCast(c.idx & 63);
+                if ((w.* & bit) != 0) continue;
+                w.* |= bit;
+                fresh.* += 1;
+                _ = try self.store_serial_packed_state(
                     sid,
                     lvl,
-                    cur_slots,
                     t_slots,
-                    c.changed_mask,
+                    .zero,
                     ai,
-                    true,
-                    true,
-                )) |f| return f;
+                    @intCast(c.k),
+                );
+                const cm = self.changed_var_mask_fast(cur_slots, t_slots);
+                if ((cm & inv_mask) != 0) {
+                    if (try self.check_serial_packed_preds(
+                        sid,
+                        lvl,
+                        cur_slots,
+                        t_slots,
+                        cm,
+                        ai,
+                        true,
+                        true,
+                    )) |f| return f;
+                }
             }
             base = end;
         }
@@ -14337,12 +14715,24 @@ const Checker = struct {
         cur_slots: []const packed_row.LeafId,
     ) BfsError!PackedExpandResult {
         assert(self.packed_active);
-        assert(sid < self.count());
+        assert(sid < self.total_distinct);
         const stride: usize = self.packed_schema.total_slots;
-        const cur_acc: value.Fp128 = if (self.packed_sym.active) .zero else self.state_acc(sid);
+        const cur_acc: value.Fp128 = if (self.packed_sym.active or self.dense_active)
+            .zero
+        else
+            self.state_acc(sid);
         self.generated += self.env.cdot_extra_generated;
         var fresh: u32 = 0;
         const env = self.env;
+        if (self.dense_active) {
+            self.generated += self.acts.items.len;
+            if (try self.commit_serial_packed_dense(sid, lvl, cur_slots, &fresh)) |f| {
+                return .{ .failure = f };
+            }
+            if (self.need_restart_unpacked) return .fallback_unpacked;
+            try self.record_outdegree(fresh);
+            return .ok;
+        }
         if (!self.record and !self.packed_sym.active and
             env.constraints.items.len == 0 and env.action_constraints.items.len == 0 and
             env.implied_actions.items.len == 0)
@@ -14438,12 +14828,13 @@ const Checker = struct {
         assert(t_slots.len == self.packed_schema.total_slots);
         const id = self.total_distinct;
         if (self.frontier) |*front| {
+            const need_acc = !self.packed_sym.active and !self.dense_active;
             try front.next_packed.ensureUnusedCapacity(self.gpa, t_slots.len);
-            if (!self.packed_sym.active) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
+            if (need_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
             try self.parent.ensureUnusedCapacity(self.gpa, 1);
             try self.step.ensureUnusedCapacity(self.gpa, 1);
             front.next_packed.appendSliceAssumeCapacity(t_slots);
-            if (!self.packed_sym.active) front.next_accs.appendAssumeCapacity(acc);
+            if (need_acc) front.next_accs.appendAssumeCapacity(acc);
             self.parent.appendAssumeCapacity(sid);
             self.step.appendAssumeCapacity(ordinal);
         } else {
