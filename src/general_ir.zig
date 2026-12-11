@@ -4229,6 +4229,11 @@ const MaskAnalyzer = struct {
             self.mark_opaque();
             return;
         };
+        if (res.kind == .builtin and
+            self.try_step_ho_fold(stdlib.table[res.builtin].info, args, env, primed))
+        {
+            return;
+        }
         const is_fold = res.kind == .builtin and
             is_vm_fold_builtin(self.env, stdlib.table[res.builtin].info, args);
         self.push_args(if (is_fold) args[1..] else args, env, primed);
@@ -4257,6 +4262,52 @@ const MaskAnalyzer = struct {
             },
             .sym => self.step_sym(res, env, primed),
             else => self.mark_opaque(),
+        }
+    }
+
+    fn try_step_ho_fold(
+        self: *MaskAnalyzer,
+        info: stdlib.Info,
+        args: []const NodeId,
+        env: u32,
+        primed: bool,
+    ) bool {
+        assert(env < self.env.cells.items.len);
+        assert(info.arity <= 5);
+        const is_fold = info.id == .fold_function or
+            info.id == .fold_function_on_set or info.id == .fold_set;
+        if (!is_fold or args.len != info.arity or args.len < 3) return false;
+        if (fold_bin_op(self.env, args[0]) != null) return false;
+        if (self.depth >= max_inline_depth) return false;
+        switch (self.env.node(args[0])) {
+            .lambda => |lb| {
+                const prms = AstStore.get_slice(ast.Param, &self.env.store.params, lb.params);
+                if (prms.len != 2 or prms[0].arity != 0 or prms[1].arity != 0) return false;
+                self.push_args(args[1..], env, primed);
+                self.depth += 1;
+                self.push(.{ .kind = .pop_depth });
+                const nms = [_]StrId{ prms[0].name, prms[1].name };
+                if (self.push_bound_names(&nms, false)) {
+                    self.push(.{ .kind = .expr, .node = lb.body, .env = env, .primed = primed });
+                }
+                return true;
+            },
+            .ident => |id| {
+                if (id.module_alias == invalid and self.bound_thunk(id.name) != null) return false;
+                const op_res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch
+                    return false;
+                if (op_res.kind != .sym or op_res.sym.kind != .def) return false;
+                const d = op_res.sym.id;
+                const def = self.env.def_of(d);
+                if (def.body == invalid or def.is_recursive or self.env.def_impure.items[d] or
+                    self.env.def_over.contains(d)) return false;
+                const ps = self.env.def_params(d);
+                if (ps.len != 2 or ps[0].arity != 0 or ps[1].arity != 0) return false;
+                self.push_args(args[1..], env, primed);
+                self.push_def_body(d, op_res.scope, primed);
+                return true;
+            },
+            else => return false,
         }
     }
 
@@ -4580,6 +4631,7 @@ const TaskKind = enum(u8) {
     emit_eval_enabled,
     beta_fcn,
     ho_seq,
+    ho_fold,
     in_filter,
     quant_filter,
     fold_filter,
@@ -4667,6 +4719,29 @@ const HoSeqCtx = struct {
     slot1: u16 = 0,
     patch_pc: u32 = 0,
     body_rel: u16 = 0,
+    bind_base: u32 = 0,
+};
+
+const HoFoldCtx = struct {
+    id: stdlib.Fn,
+    base_node: NodeId,
+    col_node: NodeId,
+    set_node: NodeId = invalid,
+    op_kind: enum(u8) { lambda, def_ref },
+    op_node: NodeId = invalid,
+    op_def: DefId = invalid,
+    op_env: u32 = invalid,
+    op_bl: u16 = 0,
+    call_env: u32 = invalid,
+    call_bl: u16 = 0,
+    primed: bool = false,
+    saved_local: u16 = 0,
+    acc_slot: u16 = 0,
+    key_slot: u16 = 0,
+    elem_slot: u16 = 0,
+    fun_slot: u16 = 0,
+    ipc: u32 = 0,
+    loop_pc: u16 = 0,
     bind_base: u32 = 0,
 };
 
@@ -4812,6 +4887,7 @@ const Compiler = struct {
     unroll_ctxs: std.ArrayList(UnrollQuantCtx) = .empty,
     beta_ctxs: std.ArrayList(BetaFcnCtx) = .empty,
     ho_ctxs: std.ArrayList(HoSeqCtx) = .empty,
+    hf_ctxs: std.ArrayList(HoFoldCtx) = .empty,
     qh_ctxs: std.ArrayList(QuantHoistCtx) = .empty,
     op_ctxs: std.ArrayList(OnePointCtx) = .empty,
     flat_except_ups: std.ArrayList(FlatExceptUpdate) = .empty,
@@ -4871,13 +4947,13 @@ const Compiler = struct {
         assert(self.code.items.len == self.spans.items.len);
         assert(self.next_local <= max_unit_locals);
         inline for (.{
-            &self.code,          &self.spans,       &self.consts,          &self.def_keys,
-            &self.field_names,   &self.tasks,       &self.binds,           &self.patches,
-            &self.thunk_patches, &self.flat_bounds, &self.qf_ctxs,         &self.ff_ctxs,
-            &self.sfp_ctxs,      &self.unroll_ctxs, &self.beta_ctxs,       &self.ho_ctxs,
-            &self.qh_ctxs,       &self.op_ctxs,     &self.flat_except_ups, &self.flat_except_paths,
-            &self.ev_ctxs,       &self.inv_clauses, &self.range_sets,      &self.rec_defs,
-            &self.ps_filters,    &self.dead_ranges,
+            &self.code,              &self.spans,       &self.consts,      &self.def_keys,
+            &self.field_names,       &self.tasks,       &self.binds,       &self.patches,
+            &self.thunk_patches,     &self.flat_bounds, &self.qf_ctxs,     &self.ff_ctxs,
+            &self.sfp_ctxs,          &self.unroll_ctxs, &self.beta_ctxs,   &self.ho_ctxs,
+            &self.hf_ctxs,           &self.qh_ctxs,     &self.op_ctxs,     &self.flat_except_ups,
+            &self.flat_except_paths, &self.ev_ctxs,     &self.inv_clauses, &self.range_sets,
+            &self.rec_defs,          &self.ps_filters,  &self.dead_ranges,
         }) |list| list.deinit(self.gpa);
     }
 
@@ -6781,6 +6857,7 @@ const Compiler = struct {
         self.unroll_ctxs.clearRetainingCapacity();
         self.beta_ctxs.clearRetainingCapacity();
         self.ho_ctxs.clearRetainingCapacity();
+        self.hf_ctxs.clearRetainingCapacity();
         self.qh_ctxs.clearRetainingCapacity();
         self.op_ctxs.clearRetainingCapacity();
         self.flat_except_ups.clearRetainingCapacity();
@@ -6819,6 +6896,7 @@ const Compiler = struct {
         self.unroll_ctxs.clearRetainingCapacity();
         self.beta_ctxs.clearRetainingCapacity();
         self.ho_ctxs.clearRetainingCapacity();
+        self.hf_ctxs.clearRetainingCapacity();
         self.qh_ctxs.clearRetainingCapacity();
         self.op_ctxs.clearRetainingCapacity();
         self.flat_except_ups.clearRetainingCapacity();
@@ -7163,6 +7241,7 @@ const Compiler = struct {
                 => try self.step_emit_simple(t),
                 .beta_fcn => try self.step_beta_fcn(ti),
                 .ho_seq => try self.step_ho_seq(ti),
+                .ho_fold => try self.step_ho_fold(ti),
                 .in_filter => try self.step_compile_in_filter(ti),
                 .quant_filter => try self.step_quant_filter(ti),
                 .fold_filter => try self.step_fold_filter(ti),
@@ -10254,7 +10333,10 @@ const Compiler = struct {
         while (hops < 16) : (hops += 1) {
             const ov = self.env.def_over.get(d) orelse break;
             if (ov.val != none) return true;
-            if (ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) return false;
+            if (ov.builtin != invalid) {
+                return !is_parallel_unsafe_builtin(stdlib.table[ov.builtin].info);
+            }
+            if (ov.def == invalid or ov.table_len > 0) return false;
             d = ov.def;
             scope = self.env.over_scope(ov);
         } else return false;
@@ -12342,6 +12424,7 @@ const Compiler = struct {
             }
         }
         if (try self.try_compile_ho_seq(ti, info.id, args)) return;
+        if (try self.try_compile_ho_fold(ti, info.id, args)) return;
         const is_assert = info.id == .assert_op;
         if (!is_assert and !is_vm_pure_builtin(info)) {
             self.aborted = true;
@@ -12537,6 +12620,177 @@ const Compiler = struct {
         }
         self.inline_depth += 1;
         self.tasks.items[ti].step = 2;
+        try self.push_task(.{
+            .kind = .expr,
+            .node = body_node,
+            .env = ctx.op_env,
+            .primed = ctx.primed,
+            .bind_limit = head,
+        });
+    }
+
+    fn try_compile_ho_fold(
+        self: *Compiler,
+        ti: usize,
+        id: stdlib.Fn,
+        args: []const NodeId,
+    ) error{OutOfMemory}!bool {
+        assert(ti < self.tasks.items.len);
+        const is_fold = id == .fold_function or id == .fold_function_on_set or id == .fold_set;
+        if (!is_fold or args.len < 3) return false;
+        const t = self.tasks.items[ti];
+        if (self.inline_depth >= max_inline_depth) return false;
+        const ro = self.resolve_op_arg(args[0], t.env, t.bind_limit, 2) orelse return false;
+        assert(id != .fold_function_on_set or args.len == 4);
+        const ci: u32 = @intCast(self.hf_ctxs.items.len);
+        try self.hf_ctxs.append(self.gpa, .{
+            .id = id,
+            .base_node = args[1],
+            .col_node = args[2],
+            .set_node = if (id == .fold_function_on_set) args[3] else invalid,
+            .op_kind = switch (ro.kind) {
+                .lambda => .lambda,
+                .def_ref => .def_ref,
+            },
+            .op_node = ro.node,
+            .op_def = ro.def_id,
+            .op_env = ro.env,
+            .op_bl = ro.bl,
+            .call_env = t.env,
+            .call_bl = t.bind_limit,
+            .primed = t.primed,
+        });
+        self.tasks.items[ti] = .{
+            .kind = .ho_fold,
+            .node = t.node,
+            .env = t.env,
+            .primed = t.primed,
+            .aux1 = ci,
+            .bind_limit = t.bind_limit,
+        };
+        return true;
+    }
+
+    fn step_ho_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        const t = self.tasks.items[ti];
+        const ci: usize = t.aux1;
+        assert(ci < self.hf_ctxs.items.len);
+        const ctx = self.hf_ctxs.items[ci];
+        if (t.step == 0) {
+            const is_set = ctx.id == .fold_set;
+            const saved = self.next_local;
+            const s0 = self.alloc_locals(if (is_set) 2 else 4) orelse return;
+            self.hf_ctxs.items[ci].saved_local = saved;
+            self.hf_ctxs.items[ci].acc_slot = s0;
+            self.hf_ctxs.items[ci].key_slot = s0 + 1;
+            self.hf_ctxs.items[ci].elem_slot = if (is_set) s0 + 1 else s0 + 2;
+            self.hf_ctxs.items[ci].fun_slot = if (is_set) s0 else s0 + 3;
+            self.tasks.items[ti].step = 1;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = ctx.base_node,
+                .env = ctx.call_env,
+                .primed = ctx.primed,
+                .bind_limit = ctx.call_bl,
+            });
+            return;
+        }
+        if (t.step == 1) {
+            _ = try self.emit(.{ .op = .store_local, .a = ctx.acc_slot }, t.node);
+            self.tasks.items[ti].step = 2;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = ctx.col_node,
+                .env = ctx.call_env,
+                .primed = ctx.primed,
+                .bind_limit = ctx.call_bl,
+            });
+            return;
+        }
+        if (t.step == 2) return self.step_ho_fold_col(ti, ci);
+        if (t.step == 3) return self.step_ho_fold_body(ti, ci);
+        self.binds.shrinkRetainingCapacity(ctx.bind_base);
+        self.inline_depth -= 1;
+        _ = try self.emit(.{ .op = .store_local, .a = ctx.acc_slot }, t.node);
+        _ = try self.emit(.{ .op = .iter_next, .a = ctx.loop_pc }, t.node);
+        self.code.items[ctx.ipc].b = self.rel_pc();
+        _ = try self.emit(.{ .op = .load_local, .a = ctx.acc_slot }, t.node);
+        self.release_locals(ctx.saved_local);
+        assert(ci + 1 == self.hf_ctxs.items.len);
+        _ = self.hf_ctxs.pop();
+        _ = self.tasks.pop();
+    }
+
+    fn step_ho_fold_col(self: *Compiler, ti: usize, ci: usize) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len and ci < self.hf_ctxs.items.len);
+        const t = self.tasks.items[ti];
+        const ctx = self.hf_ctxs.items[ci];
+        if (ctx.id == .fold_function) {
+            _ = try self.emit(.{ .op = .dup }, t.node);
+            _ = try self.emit(.{ .op = .store_local, .a = ctx.fun_slot }, t.node);
+            _ = try self.emit(.{ .op = .domain, .a = 1 }, t.node);
+            return self.step_ho_fold_body(ti, ci);
+        }
+        if (ctx.id == .fold_function_on_set) {
+            _ = try self.emit(.{ .op = .dup }, t.node);
+            _ = try self.emit(.{ .op = .domain, .a = 1 }, t.node);
+            _ = try self.emit(.{ .op = .pop }, t.node);
+            _ = try self.emit(.{ .op = .store_local, .a = ctx.fun_slot }, t.node);
+            self.tasks.items[ti].step = 3;
+            try self.push_task(.{
+                .kind = .expr,
+                .node = ctx.set_node,
+                .env = ctx.call_env,
+                .primed = ctx.primed,
+                .bind_limit = ctx.call_bl,
+            });
+            return;
+        }
+        assert(ctx.id == .fold_set);
+        return self.step_ho_fold_body(ti, ci);
+    }
+
+    fn step_ho_fold_body(self: *Compiler, ti: usize, ci: usize) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len and ci < self.hf_ctxs.items.len);
+        const t = self.tasks.items[ti];
+        const ctx = self.hf_ctxs.items[ci];
+        _ = try self.emit(.{ .op = .check_set }, t.node);
+        const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = ctx.key_slot }, t.node);
+        const loop_pc = self.rel_pc();
+        if (ctx.id != .fold_set) {
+            _ = try self.emit(.{ .op = .load_local, .a = ctx.fun_slot }, t.node);
+            _ = try self.emit(.{ .op = .load_local, .a = ctx.key_slot }, t.node);
+            _ = try self.emit(.{ .op = .fcn_apply, .a = 1 }, t.node);
+            _ = try self.emit(.{ .op = .store_local, .a = ctx.elem_slot }, t.node);
+        }
+        const bbase: u32 = @intCast(self.binds.items.len);
+        self.hf_ctxs.items[ci].ipc = ipc;
+        self.hf_ctxs.items[ci].loop_pc = loop_pc;
+        self.hf_ctxs.items[ci].bind_base = bbase;
+        const prms, const body_node = switch (ctx.op_kind) {
+            .lambda => blk: {
+                const lm = self.env.node(ctx.op_node).lambda;
+                break :blk .{
+                    AstStore.get_slice(ast.Param, &self.env.store.params, lm.params),
+                    lm.body,
+                };
+            },
+            .def_ref => .{ self.env.def_params(ctx.op_def), self.env.def_of(ctx.op_def).body },
+        };
+        assert(prms.len == 2);
+        var head = ctx.op_bl;
+        const slots = [_]u16{ ctx.elem_slot, ctx.acc_slot };
+        for (prms, 0..) |p, k| {
+            head = (try self.push_bind(.{
+                .name = p.name,
+                .kind = .slot,
+                .prev = head,
+                .slot = slots[k],
+            })) orelse return;
+        }
+        self.inline_depth += 1;
+        self.tasks.items[ti].step = 4;
         try self.push_task(.{
             .kind = .expr,
             .node = body_node,
@@ -18449,7 +18703,14 @@ const Compiler = struct {
         assert(node != invalid);
         assert(self.env.store.nodes.items.len > 0);
         return switch (self.env.node(node)) {
-            .set_filter, .set_map, .choose, .quant => true,
+            .set_filter, .set_map, .choose, .quant, .let_in, .if_expr, .case_expr => true,
+            .apply => |a| blk: {
+                const info = stdlib.find(self.env.strings.get(a.op_name)) orelse break :blk true;
+                break :blk switch (info.id) {
+                    .fold_set, .fold_function, .fold_function_on_set, .sort_seq => true,
+                    else => false,
+                };
+            },
             .op => |o| switch (o.kind) {
                 .cup, .cap, .set_diff, .big_union, .seq_cat, .fcn_combine => true,
                 else => false,
@@ -27620,4 +27881,69 @@ test "wave22 differential: jit_x64 packed ENABLED matches interp" {
             try testing.expectEqual(EvalBoolResult{ .ok = expected[si][ai] }, rj);
         }
     }
+}
+
+test "wave30: user-op and lambda FoldFunction/FoldFunctionOnSet/FoldSet match AST oracle" {
+    const stub_fse =
+        \\---- MODULE FiniteSetsExt ----
+        \\FoldSet(op(_, _), base, S) == base
+        \\====
+    ;
+    const stub_fn =
+        \\---- MODULE Functions ----
+        \\FoldFunction(op(_, _), base, f) == base
+        \\FoldFunctionOnSet(op(_, _), base, f, S) == base
+        \\====
+    ;
+    const tla =
+        \\---- MODULE Wave30HoFold ----
+        \\EXTENDS Integers, Sequences, Functions, FiniteSetsExt
+        \\VARIABLES f, s
+        \\Combine(x, acc) == [sum |-> acc.sum + x.v, cnt |-> acc.cnt + 1]
+        \\NonComm(x, acc) == acc * 10 + x
+        \\Zero == [sum |-> 0, cnt |-> 0]
+        \\Init ==
+        \\  /\ f = [k \in {1, 2} |-> [v |-> k]]
+        \\  /\ s = {1, 2}
+        \\Next ==
+        \\  /\ f' = [f EXCEPT ![1] = [v |-> (@.v % 3) + 1]]
+        \\  /\ s' = s
+        \\Inv ==
+        \\  /\ LET r == FoldFunction(Combine, Zero, f)
+        \\     IN r.sum >= 3 /\ r.cnt = 2
+        \\  /\ FoldFunctionOnSet(NonComm, 0, [k \in {1, 2, 3} |-> k], s) = 12
+        \\  /\ FoldSet(LAMBDA x, acc : acc + x * x, 0, s) = 5
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try strings.init_in_place(gpa);
+    defer strings.deinit(gpa);
+    var store: AstStore = undefined;
+    AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var diag: parser.Diagnostic = .{};
+    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, stub_fse, &diag);
+    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, stub_fn, &diag);
+    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
+    var cfg: ast.CfgSpec = undefined;
+    ast.CfgSpec.init_in_place(&cfg);
+    defer cfg.deinit(gpa);
+    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
+    var env: ModelEnv = undefined;
+    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
+    defer env.deinit();
+    try testing.expect(env.compiled.invariants[0].entry != invalid_pc);
+    try testing.expect(env.compiled.invariants[0].masks_closed);
+    var inits: std.ArrayList(ValueId) = .empty;
+    defer inits.deinit(gpa);
+    try env.eval_init(&inits);
+    const n = env.var_count();
+    const row0 = inits.items[0..n];
+    var vm: VmExec = .{};
+    defer vm.deinit(gpa);
+    const vr = try vm.eval_bool(&env.compiled, env.compiled.invariants[0].entry, &env, row0, null);
+    const ar = try env.eval_pred(env.invariants.items[0], row0, null);
+    try testing.expectEqual(EvalBoolResult{ .ok = ar }, vr);
+    try testing.expect(ar);
 }
