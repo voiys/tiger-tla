@@ -468,6 +468,7 @@ const Transition = struct {
     action_id: u32,
     inv_mask: u64 = gpu_ir.all_invariants,
     except_viol_inv: ?u32 = null,
+    mult: u64 = 1,
 };
 
 const Stack = struct {
@@ -604,7 +605,12 @@ const GpuVm = struct {
                 .guard_bail_if_false => {
                     if (!try as_bool(try self.stack.pop())) try self.disable_branch();
                 },
-                .emit_state => try self.emit_state(ctx, emit),
+                .emit_state => try self.emit_state(ctx, emit, 1),
+                .emit_state_mult => {
+                    const mult = try self.stack.pop();
+                    if (mult > 0) try self.emit_state(ctx, emit, mult);
+                },
+                .host_eval_scalar, .host_write_place => return error.Bail,
                 .bail => return error.Bail,
                 else => try self.eval_op(op),
             }
@@ -1109,7 +1115,7 @@ const GpuVm = struct {
             (self.loop_count == 0 or self.loops[self.loop_count - 1].loop.mode == .emit);
     }
 
-    fn emit_state(self: *GpuVm, ctx: anytype, comptime emit: anytype) EvalErr!void {
+    fn emit_state(self: *GpuVm, ctx: anytype, comptime emit: anytype, mult: u64) EvalErr!void {
         const kind = self.prog.word_kind;
         assert(self.prog.total_bits < gpu_ir.kind_bits(kind));
         if (!self.can_emit()) return error.Bail;
@@ -1142,6 +1148,7 @@ const GpuVm = struct {
             .action_id = self.action_id.?,
             .inv_mask = inv_mask,
             .except_viol_inv = except_viol,
+            .mult = mult,
         });
         assert(self.emitted < instruction_limit);
         self.emitted += 1;
@@ -1786,8 +1793,9 @@ const SimContext = struct {
         if (self.stop) return;
         assert(self.prog.total_bits < gpu_ir.kind_bits(self.prog.word_kind));
         assert(is_init or self.parent != null);
-        self.result.generated += 1;
-        if (!is_init) self.emitted_for_cur += 1;
+        assert(t.mult >= 1);
+        self.result.generated += t.mult;
+        if (!is_init) self.emitted_for_cur += @intCast(@min(t.mult, instruction_limit));
 
         if (self.prog.state_domain) |dom| {
             if (!try eval_predicate(self.prog, t.state, dom)) return error.Bail;

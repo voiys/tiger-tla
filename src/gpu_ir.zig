@@ -511,7 +511,62 @@ pub const GpuOp = union(enum) {
     test_mask_none: WordVal,
     write_zero_mask: WordVal,
     emit_state,
+    emit_state_mult,
+    host_eval_scalar: u16,
+    host_write_place: u16,
     bail,
+};
+
+pub const HostBinding = struct {
+    name: ast.StrId,
+    val: Id,
+};
+
+pub const HostRecField = struct {
+    name: ast.StrId,
+    dom: u32,
+    rel_off: u16,
+};
+
+pub const HostDomKind = union(enum) {
+    boolean,
+    integer: ir.IntRange,
+    enumeration: []const Id,
+    subset: []const Id,
+    record: []const HostRecField,
+    function: struct { keys: []const Id, elem: u32, elem_bits: u16 },
+    sequence: struct { elem: u32, elem_bits: u16, len_bits: u8, capacity: u16 },
+};
+
+pub const HostDom = struct {
+    kind: HostDomKind,
+    bits: u16,
+};
+
+pub const HostVarDom = struct {
+    dom: u32,
+    offset: u16,
+    width: u16,
+};
+
+pub const HostRegionKind = enum(u8) {
+    eval_scalar,
+    write_place,
+};
+
+pub const HostRegion = struct {
+    node: ast.NodeId,
+    base_env: u32,
+    bindings: []const HostBinding,
+    kind: HostRegionKind,
+    read_vars_mask: u64,
+    read_word_mask: WordVal,
+    memo_group: u16,
+    reads_primed: bool = false,
+    target_dom: u32 = none,
+    target_off: u16 = 0,
+    target_bits: u16 = 0,
+    target_patch: bool = false,
 };
 
 pub const GpuInvariant = struct {
@@ -572,7 +627,11 @@ pub const GpuProgram = struct {
     view: ?GpuViewSpec,
     symmetry: ?GpuSymmetrySpec,
     has_liveness: bool = false,
+    exact_generated: bool = true,
     lowered_from_bitpack: bool,
+    host_doms: []const HostDom = &.{},
+    host_var_doms: []const HostVarDom = &.{},
+    host_regions: []const HostRegion = &.{},
     arena: *std.heap.ArenaAllocator,
 
     pub fn deinit(self: *GpuProgram, gpa: Allocator) void {
@@ -1186,7 +1245,7 @@ pub fn lower_env(
         diag.reason = "specification declares zero state variables";
         return error.GpuUnsupported;
     }
-    const has_live = env.live_props.items.len != 0 or env.fairness.items.len != 0;
+    const has_live = env.live_props.items.len != 0;
     const spec_name = env.strings.get(env.store.modules.items[env.root_module].name);
     if (try infer.try_compile_bitpack(gpa, env, opts)) |compiled_val| {
         var compiled = compiled_val;

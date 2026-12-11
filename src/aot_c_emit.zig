@@ -18,7 +18,7 @@ const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
 
 /// Bumped whenever the C ABI (structs, entry points, status codes) changes.
-pub const abi_version: u32 = 3;
+pub const abi_version: u32 = 5;
 /// Upper bound of fresh successors per expanded state (a larger fan-out bails to the default).
 pub const max_fresh: u32 = 4096;
 /// Outdegree histogram length (degrees `0..max_fresh`).
@@ -426,8 +426,9 @@ const Emitter = struct {
         const name = std.fmt.bufPrint(&name_buf, "{s}{d}", .{ prefix, id }) catch unreachable;
         const tape = self.slice_of(GpuOp, self.prog.ops, range) orelse {
             try self.w.print(
-                "static int {s}(const u64 *cur, const u64 *nx, u64 k0, u64 *res) " ++
-                    "{{ (void)cur; (void)nx; (void)k0; (void)res; return 1; }}\n",
+                "static int {s}(AotShared *sh, u32 wid, const u64 *cur, const u64 *nx, " ++
+                    "u64 k0, u64 *res) {{ (void)sh; (void)wid; (void)cur; (void)nx; " ++
+                    "(void)k0; (void)res; return 1; }}\n",
                 .{name},
             );
             return;
@@ -451,23 +452,30 @@ const Emitter = struct {
         const prog = self.prog;
         assert(prog.invariants.len <= std.math.maxInt(u32));
         for (prog.invariants, 0..) |inv, i| {
-            try self.w.print("static int inv{d}(const u64 *s, u32 *ok) {{\n", .{i});
+            try self.w.print(
+                "static int inv{d}(AotShared *sh, u32 wid, const u64 *s, u32 *ok) {{\n",
+                .{i},
+            );
             if (inv.fast != null) {
-                try self.w.print("  return fpi{d}(s, ok);\n}}\n", .{i});
+                try self.w.print("  (void)sh; (void)wid; return fpi{d}(s, ok);\n}}\n", .{i});
             } else {
                 try self.w.print(
-                    "  u64 v_; if (pinv{d}(s, 0, 0, &v_)) return 1; if (v_ > 1u) return 1;\n" ++
-                        "  *ok = (u32)v_; return 0;\n}}\n",
+                    "  u64 v_; if (pinv{d}(sh, wid, s, 0, 0, &v_)) return 1;\n" ++
+                        "  if (v_ > 1u) return 1; *ok = (u32)v_; return 0;\n}}\n",
                     .{i},
                 );
             }
         }
-        try self.w.writeAll("static int inv_at(u32 ix, const u64 *s, u32 *ok) {\n" ++
-            "  switch (ix) {\n");
+        try self.w.writeAll(
+            "static int inv_at(AotShared *sh, u32 wid, u32 ix, const u64 *s, u32 *ok) {\n" ++
+                "  switch (ix) {\n",
+        );
         for (0..prog.invariants.len) |i| {
-            try self.w.print("  case {d}u: return inv{d}(s, ok);\n", .{ i, i });
+            try self.w.print("  case {d}u: return inv{d}(sh, wid, s, ok);\n", .{ i, i });
         }
-        try self.w.writeAll("  default: (void)s; (void)ok; return 1;\n  }\n}\n");
+        try self.w.writeAll(
+            "  default: (void)sh; (void)wid; (void)s; (void)ok; return 1;\n  }\n}\n",
+        );
         assert(self.lanes >= 1);
     }
 
@@ -478,21 +486,24 @@ const Emitter = struct {
         const prog = self.prog;
         const n = prog.invariants.len;
         assert(n <= std.math.maxInt(u32));
-        try self.w.writeAll("static int inv_scan(const u64 *s, i32 *vi) {\n" ++
-            "  u32 ok = 1; (void)ok; (void)s;\n");
+        try self.w.writeAll(
+            "static int inv_scan(AotShared *sh, u32 wid, const u64 *s, i32 *vi) {\n" ++
+                "  u32 ok = 1; (void)ok; (void)sh; (void)wid; (void)s;\n",
+        );
         for (0..n) |i| {
             try self.w.print(
-                "  if (inv{d}(s, &ok)) return 1; if (!ok) {{ *vi = {d}; return 0; }}\n",
+                "  if (inv{d}(sh, wid, s, &ok)) return 1; if (!ok) {{ *vi = {d}; return 0; }}\n",
                 .{ i, i },
             );
         }
         try self.w.writeAll("  return 0;\n}\n");
         try self.w.writeAll(
-            \\static int chk_invs(const u64 *s, u32 aid, u64 im, i32 ev, int is_init, i32 *vi) {
-            \\  u32 ok = 1; (void)aid; (void)ok;
+            \\static int chk_invs(AotShared *sh, u32 wid, const u64 *s, u32 aid, u64 im,
+            \\    i32 ev, int is_init, i32 *vi) {
+            \\  u32 ok = 1; (void)aid; (void)ok; (void)sh; (void)wid;
             \\  *vi = -1;
             \\  if (ev >= 0) { *vi = ev; return 0; }
-            \\  if (is_init) return inv_scan(s, vi);
+            \\  if (is_init) return inv_scan(sh, wid, s, vi);
             \\  if (im == 0) return 0;
             \\
         );
@@ -500,14 +511,14 @@ const Emitter = struct {
             try self.w.print(
                 "  if (im != ALL_INV) {{ u64 m_ = im;\n" ++
                     "    while (m_) {{ u32 ix = (u32)__builtin_ctzll(m_);\n" ++
-                    "    if (ix >= {d}u) return 1; if (inv_at(ix, s, &ok)) return 1;\n" ++
+                    "    if (ix >= {d}u) return 1; if (inv_at(sh, wid, ix, s, &ok)) return 1;\n" ++
                     "    if (!ok) {{ *vi = (i32)ix; return 0; }} m_ &= m_ - 1u; }}\n",
                 .{n},
             );
             if (n > 64) {
                 try self.w.print(
                     "    for (u32 ix = 64u; ix < {d}u; ix++) {{\n" ++
-                        "      if (inv_at(ix, s, &ok)) return 1;\n" ++
+                        "      if (inv_at(sh, wid, ix, s, &ok)) return 1;\n" ++
                         "      if (!ok) {{ *vi = (i32)ix; return 0; }} }}\n",
                     .{n},
                 );
@@ -515,7 +526,7 @@ const Emitter = struct {
             try self.w.writeAll("    return 0; }\n");
         }
         try self.emit_action_inv_indices();
-        try self.w.writeAll("  return inv_scan(s, vi);\n}\n");
+        try self.w.writeAll("  return inv_scan(sh, wid, s, vi);\n}\n");
     }
 
     fn emit_action_inv_indices(self: *Emitter) Error!void {
@@ -540,7 +551,7 @@ const Emitter = struct {
                 "    u32 n_ = (u32)se_;\n" ++
                 "    for (u32 j_ = 0; j_ < n_; j_++) {{ u32 ix = (u32)LUT{d}[b_ + j_];\n" ++
                 "      if (im != ALL_INV && ix < 64u && !((im >> ix) & 1ull)) continue;\n" ++
-                "      if (inv_at(ix, s, &ok)) return 1;\n" ++
+                "      if (inv_at(sh, wid, ix, s, &ok)) return 1;\n" ++
                 "      if (!ok) {{ *vi = (i32)ix; return 0; }} }}\n" ++
                 "    return 0; }}\n",
             .{ prog.action_inv_indices.len, sl, il },
@@ -550,23 +561,27 @@ const Emitter = struct {
     fn emit_chk_simple(self: *Emitter) Error!void {
         const prog = self.prog;
         assert(self.lanes >= 1);
-        try self.w.writeAll("static int chk_domain(const u64 *s, u32 *ok) {\n");
+        try self.w.writeAll(
+            "static int chk_domain(AotShared *sh, u32 wid, const u64 *s, u32 *ok) {\n",
+        );
         if (prog.state_domain != null) {
-            try self.w.writeAll("  u64 v_; if (pdom0(s, 0, 0, &v_)) return 1;\n" ++
+            try self.w.writeAll("  u64 v_; if (pdom0(sh, wid, s, 0, 0, &v_)) return 1;\n" ++
                 "  if (v_ > 1u) return 1;\n" ++
                 "  *ok = (u32)v_; return 0;\n}\n");
         } else {
-            try self.w.writeAll("  (void)s; *ok = 1; return 0;\n}\n");
+            try self.w.writeAll("  (void)sh; (void)wid; (void)s; *ok = 1; return 0;\n}\n");
         }
-        try self.w.writeAll("static int chk_cons(const u64 *s, u32 *ok) {\n");
+        try self.w.writeAll(
+            "static int chk_cons(AotShared *sh, u32 wid, const u64 *s, u32 *ok) {\n",
+        );
         if (prog.constraints_fast != null) {
-            try self.w.writeAll("  return fpc0(s, ok);\n}\n");
+            try self.w.writeAll("  (void)sh; (void)wid; return fpc0(s, ok);\n}\n");
         } else if (prog.constraints != null) {
-            try self.w.writeAll("  u64 v_; if (pcons0(s, 0, 0, &v_)) return 1;\n" ++
+            try self.w.writeAll("  u64 v_; if (pcons0(sh, wid, s, 0, 0, &v_)) return 1;\n" ++
                 "  if (v_ > 1u) return 1;\n" ++
                 "  *ok = (u32)v_; return 0;\n}\n");
         } else {
-            try self.w.writeAll("  (void)s; *ok = 1; return 0;\n}\n");
+            try self.w.writeAll("  (void)sh; (void)wid; (void)s; *ok = 1; return 0;\n}\n");
         }
         assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     }
@@ -574,21 +589,26 @@ const Emitter = struct {
     fn emit_chk_implied(self: *Emitter) Error!void {
         const prog = self.prog;
         assert(prog.implied_actions.len <= std.math.maxInt(u32));
-        try self.w.writeAll("static int chk_impl(const u64 *cur, const u64 *nx, u32 *ok) {\n" ++
-            "  u64 v_; (void)v_; (void)cur; (void)nx;\n");
+        try self.w.writeAll(
+            "static int chk_impl(AotShared *sh, u32 wid, const u64 *cur, const u64 *nx, " ++
+                "u32 *ok) {\n" ++
+                "  u64 v_; (void)v_; (void)sh; (void)wid; (void)cur; (void)nx;\n",
+        );
         for (0..prog.implied_actions.len) |i| {
             try self.w.print(
-                "  if (pia{d}(cur, nx, 0, &v_)) return 1; if (v_ > 1u) return 1;\n" ++
+                "  if (pia{d}(sh, wid, cur, nx, 0, &v_)) return 1; if (v_ > 1u) return 1;\n" ++
                     "  if (!v_) {{ *ok = 0; return 0; }}\n",
                 .{i},
             );
         }
         try self.w.writeAll("  *ok = 1; return 0;\n}\n");
-        try self.w.writeAll("static int chk_impl_init(const u64 *s, u32 *ok) {\n" ++
-            "  u64 v_; (void)v_; (void)s;\n");
+        try self.w.writeAll(
+            "static int chk_impl_init(AotShared *sh, u32 wid, const u64 *s, u32 *ok) {\n" ++
+                "  u64 v_; (void)v_; (void)sh; (void)wid; (void)s;\n",
+        );
         for (0..prog.implied_inits.len) |i| {
             try self.w.print(
-                "  if (pii{d}(s, 0, 0, &v_)) return 1; if (v_ > 1u) return 1;\n" ++
+                "  if (pii{d}(sh, wid, s, 0, 0, &v_)) return 1; if (v_ > 1u) return 1;\n" ++
                     "  if (!v_) {{ *ok = 0; return 0; }}\n",
                 .{i},
             );
@@ -601,9 +621,11 @@ const Emitter = struct {
         assert(self.lanes >= 1);
         const prog = self.prog;
         assert(prog.except_invs.len <= std.math.maxInt(u32));
-        try self.w.writeAll("HID int exc_chk(const u64 *st, u32 layout, u64 key, u64 mask, " ++
-            "i32 *vi) {\n  u64 v_; u32 in_; (void)v_; (void)in_; (void)st; (void)layout;\n" ++
-            "  (void)key; (void)mask;\n  *vi = -1;\n");
+        try self.w.writeAll(
+            "HID int exc_chk(AotShared *sh, u32 wid, const u64 *st, u32 layout, u64 key, " ++
+                "u64 mask, i32 *vi) {\n  u64 v_; u32 in_; (void)v_; (void)in_; (void)sh; " ++
+                "(void)wid; (void)st; (void)layout;\n  (void)key; (void)mask;\n  *vi = -1;\n",
+        );
         for (prog.except_invs, 0..) |ei, j| {
             try self.w.print("  if (layout == {d}u && (0x{x}ull & mask)) {{\n    in_ = 0;\n", .{
                 ei.fcn_layout, ei.inv_mask,
@@ -619,7 +641,8 @@ const Emitter = struct {
                 try self.emit_key_membership(ei.domain_keys);
             }
             try self.w.print(
-                "    if (in_) {{ if (pex{d}(st, 0, key, &v_)) return 1; if (v_ > 1u) return 1;\n" ++
+                "    if (in_) {{ if (pex{d}(sh, wid, st, 0, key, &v_)) return 1;\n" ++
+                    "      if (v_ > 1u) return 1;\n" ++
                     "      if (!v_) {{ *vi = (i32)__builtin_ctzll(0x{x}ull & mask);\n" ++
                     "        return 0; }} }}\n" ++
                     "  }}\n",
@@ -664,7 +687,7 @@ const Emitter = struct {
             try self.w.writeAll("[i]) | ");
             try self.word_lit(br.write_set);
             try self.w.print("[i];\n" ++
-                "    r_ = cand(c, nx, {d}u, 0x{x}ull, -1); if (r_) return r_; }}\n", .{
+                "    r_ = cand(c, nx, {d}u, 0x{x}ull, -1, 1ull); if (r_) return r_; }}\n", .{
                 br.action_id, br.check_inv_mask,
             });
         }
@@ -704,7 +727,7 @@ const Emitter = struct {
             .len = dr.update_len,
         }) orelse return self.unsupported("delta rule update range out of bounds");
         for (ups, 0..) |u, k| try self.emit_rule_update(dr.update_start + @as(u32, @intCast(k)), u);
-        try self.w.print("  return cand(c, nx, {d}u, 0x{x}ull, -1);\n}}\n", .{
+        try self.w.print("  return cand(c, nx, {d}u, 0x{x}ull, -1, 1ull);\n}}\n", .{
             dr.rule.action_id, dr.rule.check_inv_mask,
         });
     }
@@ -949,7 +972,7 @@ const Emitter = struct {
                 cell.output_bit / 64, cell.output_bit % 64,
             });
         }
-        try self.w.print("  return cand(c, nx, {d}u, ALL_INV, -1);\n", .{action_id});
+        try self.w.print("  return cand(c, nx, {d}u, ALL_INV, -1, 1ull);\n", .{action_id});
     }
 
     /// `eval_pop_rule` on `cur` into C local `dst` (`fail` aborts on a bail).
@@ -1203,9 +1226,10 @@ fn stack_effect(op: GpuOp) Effect {
         .push, .load_local, .read_bit, .read_next_bit, .read_field => .{ .pop = 0, .push = 1 },
         .pop_count, .pop_rule, .test_mask_any, .test_mask_all => .{ .pop = 0, .push = 1 },
         .test_mask_none => .{ .pop = 0, .push = 1 },
-        .at, .seq_len, .seq_head => .{ .pop = 0, .push = 1 },
+        .at, .seq_len, .seq_head, .host_eval_scalar => .{ .pop = 0, .push = 1 },
         .drop, .store_local, .save_at, .assign_field, .patch_field => .{ .pop = 1, .push = 0 },
         .patch_bit_set_dyn, .seq_append, .guard_bail_if_false => .{ .pop = 1, .push = 0 },
+        .emit_state_mult => .{ .pop = 1, .push = 0 },
         .jump_if_false, .jump_if_true, .loop_set_bit => .{ .pop = 1, .push = 0 },
         .dup => .{ .pop = 1, .push = 2 },
         .eq, .int_cmp, .int_add, .int_sub, .int_mul => .{ .pop = 2, .push = 1 },
@@ -1244,7 +1268,7 @@ fn op_reachable_ok(t: *Tape, pc: u32, op: GpuOp, h: i32) bool {
     if (op == .bail) return false;
     if (op_writes(op) and !t.can_emit(pc)) return false;
     if (op_reads_current(op) and !t.current_ok()) return false;
-    if (op == .emit_state and !t.can_emit(pc)) return false;
+    if ((op == .emit_state or op == .emit_state_mult) and !t.can_emit(pc)) return false;
     return true;
 }
 
@@ -1253,6 +1277,7 @@ fn op_writes(op: GpuOp) bool {
         .assign_field, .patch_field, .or_bit, .clear_bit, .patch_bit_set, .patch_bit_clear => true,
         .patch_bit_set_dyn, .unchanged, .copy_unchanged, .mark_assigned, .except_update => true,
         .seq_tail, .seq_append, .seq_copy, .bool_pop_grid, .write_zero_mask => true,
+        .host_write_place => true,
         else => false,
     };
 }
@@ -1261,7 +1286,7 @@ fn op_reads_current(op: GpuOp) bool {
     return switch (op) {
         .pop_count, .pop_rule, .bool_pop_grid, .unchanged, .copy_unchanged => true,
         .test_mask_any, .test_mask_all, .test_mask_none => true,
-        .read_bit => true,
+        .read_bit, .host_eval_scalar, .host_write_place => true,
         .read_field => |rf| rf.source == .current,
         .seq_len, .seq_head, .seq_index => |sr| sr.source == .current,
         .fcn_index => |fr| fr.source == .current,
@@ -1356,16 +1381,23 @@ fn emit_tape_fn(t: *Tape, name: []const u8, entry: u32) Error!void {
     assert(entry <= t.ops.len);
     try emit_tape_luts(t);
     if (t.is_action()) {
-        try w.print("static int {s}(Ctx *c) {{\n  const u64 *cur = c->cur;\n", .{name});
+        try w.print(
+            "static int {s}(Ctx *c) {{\n  AotShared *sh = c->sh; u32 wid = c->w->worker_id;\n" ++
+                "  const u64 *cur = c->cur; (void)sh; (void)wid;\n",
+            .{name},
+        );
         try t.em.emit_action_guards(t.spec.action.?);
         try w.writeAll("  u64 os[L] = {0}, oa[L] = {0}; u64 lg = 0, ek = 0x");
         try w.print("{x}ull;\n  u32 ew = 0, em_ = 0; int r_ = 0; (void)r_; (void)em_;\n", .{
             gpu_ir.no_except_key,
         });
     } else {
-        try w.print("static int {s}(const u64 *cur, const u64 *nx, u64 k0, u64 *res) {{\n", .{
-            name,
-        });
+        try w.print(
+            "static int {s}(AotShared *sh, u32 wid, const u64 *cur, const u64 *nx, " ++
+                "u64 k0, u64 *res) {{\n" ++
+                "  (void)sh; (void)wid;\n",
+            .{name},
+        );
         try emit_pred_state(t);
     }
     try emit_tape_locals(t);
@@ -1504,7 +1536,18 @@ fn emit_op(t: *Tape, pc: u32) Error!void {
         .loop_int, .loop_idx, .loop_set_bit => try emit_loop_begin(t, pc, h),
         .loop_end => try emit_loop_end(t, pc),
         .jump, .jump_if_false, .jump_if_true, .guard_bail_if_false => try emit_control(t, pc, h),
-        .emit_state => try emit_emit_state(t),
+        .emit_state => try emit_emit_state(t, null),
+        .emit_state_mult => try emit_emit_state(t, h - 1),
+        .host_eval_scalar => |rid| try t.em.w.print(
+            "  if (!sh->host_eval || sh->host_eval(sh->host_ctx, wid, {d}u, cur, 0, 0, &s{d}))" ++
+                " BAIL;\n",
+            .{ rid, h },
+        ),
+        .host_write_place => |rid| try t.em.w.print(
+            "  if (!sh->host_eval || sh->host_eval(sh->host_ctx, wid, {d}u, cur, os, oa, 0))" ++
+                " BAIL;\n",
+            .{rid},
+        ),
         .bail => try t.em.w.writeAll("  BAIL;\n"),
         else => try emit_value_op(t, pc, h),
     }
@@ -1563,7 +1606,7 @@ fn emit_disable(t: *Tape, pc: u32) Error!void {
     try w.print("goto L{d};", .{loop.end - 1});
 }
 
-fn emit_emit_state(t: *Tape) Error!void {
+fn emit_emit_state(t: *Tape, mult_slot: ?u32) Error!void {
     const w = t.em.w;
     const act = t.spec.action.?;
     const prog = t.em.prog;
@@ -1574,7 +1617,7 @@ fn emit_emit_state(t: *Tape) Error!void {
         act.except_layout != null and act.except_inv_mask != 0)
     {
         try w.print("    if (ew <= 1u) {{\n" ++
-            "      if (ew == 1u && exc_chk(os, {d}u, ek, 0x{x}ull, &ev_)) BAIL;\n", .{
+            "      if (ew == 1u && exc_chk(sh, wid, os, {d}u, ek, 0x{x}ull, &ev_)) BAIL;\n", .{
             act.except_layout.?, act.except_inv_mask,
         });
         if (act.inv_mask == gpu_ir.all_invariants) {
@@ -1584,9 +1627,18 @@ fn emit_emit_state(t: *Tape) Error!void {
         }
         try w.print("      im_ &= ~0x{x}ull;\n    }}\n", .{act.except_inv_mask});
     }
-    try w.print("    r_ = cand(c, os, {d}u, im_, ev_); if (r_) return r_; em_++; }}\n", .{
-        act.action_id,
-    });
+    if (mult_slot) |ms| {
+        try w.print(
+            "    if (s{d} > 0u) {{ r_ = cand(c, os, {d}u, im_, ev_, s{d});\n" ++
+                "      if (r_) return r_; em_++; }} }}\n",
+            .{ ms, act.action_id, ms },
+        );
+    } else {
+        try w.print(
+            "    r_ = cand(c, os, {d}u, im_, ev_, 1ull); if (r_) return r_; em_++; }}\n",
+            .{act.action_id},
+        );
+    }
     assert(t.em.lanes >= 1);
 }
 
@@ -2309,15 +2361,19 @@ const c_prelude =
     \\  return 0;
     \\}
     \\
+    \\typedef int (*AotHostEvalFn)(void *host_ctx, u32 wid, u32 rid,
+    \\  const u64 *cur, u64 *os, u64 *oa, u64 *out_val);
     \\typedef struct AotShared {
     \\  u64 *tab; u64 tab_mask; u64 grow_at; u64 *reserved; u32 *stop;
     \\  const u64 *front; u64 front_len; u64 *cursor; u64 chunk;
+    \\  void *host_ctx; AotHostEvalFn host_eval;
+    \\  void *jit_ctx; u64 single_worker;
     \\} AotShared;
     \\typedef struct AotWorker {
     \\  AotShared *sh; u64 *out; u64 out_len; u64 out_cap;
     \\  u64 generated; u64 distinct; u64 expanded; u64 deg_sum; u64 budget;
     \\  u64 left_lo; u64 left_hi;
-    \\  u32 status; u32 viol_kind; i32 viol_inv; u32 check_deadlock; u32 deg_max; u32 pad0;
+    \\  u32 status; u32 viol_kind; i32 viol_inv; u32 check_deadlock; u32 deg_max; u32 worker_id;
     \\  u64 viol_state[8];
     \\  u64 deg_hist[AOT_DEG_CAP];
     \\  u64 pad_end;
@@ -2551,24 +2607,25 @@ const c_prelude =
 ;
 
 const c_candidates =
-    \\static int chk_domain(const u64 *s, u32 *ok);
-    \\static int chk_cons(const u64 *s, u32 *ok);
-    \\static int chk_impl(const u64 *cur, const u64 *nx, u32 *ok);
-    \\static int chk_impl_init(const u64 *s, u32 *ok);
-    \\static int chk_invs(const u64 *s, u32 aid, u64 im, i32 ev, int is_init, i32 *vi);
+    \\static int chk_domain(AotShared *sh, u32 wid, const u64 *s, u32 *ok);
+    \\static int chk_cons(AotShared *sh, u32 wid, const u64 *s, u32 *ok);
+    \\static int chk_impl(AotShared *sh, u32 wid, const u64 *cur, const u64 *nx, u32 *ok);
+    \\static int chk_impl_init(AotShared *sh, u32 wid, const u64 *s, u32 *ok);
+    \\static int chk_invs(AotShared *sh, u32 wid, const u64 *s, u32 aid, u64 im,
+    \\    i32 ev, int is_init, i32 *vi);
     \\/* Second half of `handle_candidate`: visited-set insert (slot prefetched at emit time),
     \\ * fresh count, invariants, frontier append. */
     \\static int flush(Ctx *c) {
-    \\  AotWorker *w = c->w; i32 vi = -1;
+    \\  AotWorker *w = c->w; AotShared *sh = c->sh; u32 wid = w->worker_id; i32 vi = -1;
     \\  for (u32 i = 0; i < c->np; i++) {
     \\    Pend *p = &c->pend[i];
-    \\    int r = tab_insert_h(c->sh, p->st, p->h);
+    \\    int r = tab_insert_h(sh, p->st, p->h);
     \\    if (r < 0) return ST_BAIL;
     \\    if (r == 0) continue;
     \\    w->distinct++; c->fresh++;
     \\    if (c->fresh > AOT_MAX_FRESH || w->budget == 0u) return ST_BAIL;
     \\    w->budget--;
-    \\    if (chk_invs(p->st, p->aid, p->im, p->ev, 0, &vi)) return ST_BAIL;
+    \\    if (chk_invs(sh, wid, p->st, p->aid, p->im, p->ev, 0, &vi)) return ST_BAIL;
     \\    if (vi >= 0) return viol(c, VK_INV, vi, p->st);
     \\    push_out(w, p->st);
     \\  }
@@ -2577,46 +2634,49 @@ const c_candidates =
     \\}
     \\/* `handle_candidate` for a successor of `c->cur` (gpu_sim order of checks); the insert
     \\ * is batched so the table probes of one expansion overlap in memory. */
-    \\static int cand(Ctx *c, const u64 *nx, u32 aid, u64 im, i32 ev) {
-    \\  AotWorker *w = c->w; u32 ok = 0, allowed = 0; i32 vi = -1;
-    \\  w->generated++; c->emitted++;
+    \\static int cand(Ctx *c, const u64 *nx, u32 aid, u64 im, i32 ev, u64 mult) {
+    \\  AotWorker *w = c->w; AotShared *sh = c->sh; u32 wid = w->worker_id;
+    \\  u32 ok = 0, allowed = 0; i32 vi = -1;
+    \\  if (mult == 0u) return 0;
+    \\  w->generated += mult; c->emitted += (u32)(mult > 0xffffffffu ? 0xffffffffu : mult);
     \\  if (nx[L - 1u] & TOPK) return ST_BAIL;
-    \\  if (chk_domain(nx, &ok) || !ok) return ST_BAIL;
-    \\  if (chk_cons(nx, &allowed)) return ST_BAIL;
-    \\  if (chk_impl(c->cur, nx, &ok)) return ST_BAIL;
+    \\  if (chk_domain(sh, wid, nx, &ok) || !ok) return ST_BAIL;
+    \\  if (chk_cons(sh, wid, nx, &allowed)) return ST_BAIL;
+    \\  if (chk_impl(sh, wid, c->cur, nx, &ok)) return ST_BAIL;
     \\  if (!ok) return viol(c, VK_IMPLIED, -1, nx);
     \\  if (!allowed) {
-    \\    if (chk_invs(nx, aid, im, ev, 0, &vi)) return ST_BAIL;
+    \\    if (chk_invs(sh, wid, nx, aid, im, ev, 0, &vi)) return ST_BAIL;
     \\    if (vi >= 0) return viol(c, VK_INV, vi, nx);
     \\    return 0;
     \\  }
     \\  Pend *p = &c->pend[c->np++];
     \\  for (u32 i = 0; i < L; i++) p->st[i] = nx[i];
     \\  p->h = hashk(nx); p->im = im; p->aid = aid; p->ev = ev;
-    \\  __builtin_prefetch(c->sh->tab + (p->h & c->sh->tab_mask) * L, 1, 1);
+    \\  __builtin_prefetch(sh->tab + (p->h & sh->tab_mask) * L, 1, 1);
     \\  if (c->np == AOT_BATCH) return flush(c);
     \\  return 0;
     \\}
     \\/* `handle_candidate(is_init = true)`. */
     \\static int cand_init(Ctx *c, const u64 *st) {
-    \\  AotWorker *w = c->w; u32 ok = 0, allowed = 0; i32 vi = -1;
+    \\  AotWorker *w = c->w; AotShared *sh = c->sh; u32 wid = w->worker_id;
+    \\  u32 ok = 0, allowed = 0; i32 vi = -1;
     \\  w->generated++;
     \\  if (st[L - 1u] & TOPK) return ST_BAIL;
-    \\  if (chk_domain(st, &ok) || !ok) return ST_BAIL;
-    \\  if (chk_cons(st, &allowed)) return ST_BAIL;
+    \\  if (chk_domain(sh, wid, st, &ok) || !ok) return ST_BAIL;
+    \\  if (chk_cons(sh, wid, st, &allowed)) return ST_BAIL;
     \\  if (!allowed) {
-    \\    if (chk_invs(st, 0xffffffffu, ALL_INV, -1, 1, &vi)) return ST_BAIL;
+    \\    if (chk_invs(sh, wid, st, 0xffffffffu, ALL_INV, -1, 1, &vi)) return ST_BAIL;
     \\    if (vi >= 0) return viol(c, VK_INV, vi, st);
     \\    return 0;
     \\  }
-    \\  if (chk_impl_init(st, &ok)) return ST_BAIL;
+    \\  if (chk_impl_init(sh, wid, st, &ok)) return ST_BAIL;
     \\  if (!ok) return viol(c, VK_IMPLIED, -1, st);
-    \\  int r = tab_insert(c->sh, st);
+    \\  int r = tab_insert(sh, st);
     \\  if (r < 0) return ST_BAIL;
     \\  if (r == 0) return 0;
     \\  w->distinct++;
     \\  if (w->out_len >= w->out_cap) return ST_BAIL;
-    \\  if (chk_invs(st, 0xffffffffu, ALL_INV, -1, 1, &vi)) return ST_BAIL;
+    \\  if (chk_invs(sh, wid, st, 0xffffffffu, ALL_INV, -1, 1, &vi)) return ST_BAIL;
     \\  if (vi >= 0) return viol(c, VK_INV, vi, st);
     \\  push_out(w, st);
     \\  return 0;

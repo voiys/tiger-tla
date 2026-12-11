@@ -29,6 +29,7 @@ const auto_symmetry = @import("auto_symmetry.zig");
 const general_bfs = @import("general_bfs.zig");
 const packed_row = @import("packed_row.zig");
 const bitpack_infer = @import("bitpack_infer.zig");
+const aot = @import("aot.zig");
 const liveness = @import("liveness.zig");
 const simulate = @import("simulate.zig");
 const conform = @import("conform.zig");
@@ -1183,6 +1184,14 @@ const Run = struct {
             .auto => {
                 if (run.opts.por) return .{ .result = try run.search_auto_por() };
                 if (try BitpackTier.run(run)) |r| return .{ .result = r };
+                if (run.stage2_out == null and !run.opts.record_graph and
+                    run.env.live_props.items.len == 0)
+                {
+                    if (try assumption_failure(run.gpa, run.env)) |af| return .{ .result = af };
+                    if (try aot.try_run_jit(run.gpa, run.env, run.opts)) |r| {
+                        return .{ .result = r };
+                    }
+                }
                 return .{ .result = try run.general() };
             },
             .force_bitpack => {
