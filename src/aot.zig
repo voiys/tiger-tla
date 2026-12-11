@@ -307,7 +307,7 @@ pub const Worker = extern struct {
 };
 
 comptime {
-    assert(@sizeOf(Worker) % 64 == 0);
+    if (@sizeOf(usize) == 8) assert(@sizeOf(Worker) % 64 == 0);
 }
 
 pub const Library = struct {

@@ -802,23 +802,27 @@ const FastFpSet128 = struct {
         return if (fp.lo == 0 and fp.hi == 0) .{ .lo = 1, .hi = 0 } else fp;
     }
 
+    const can_mmap = builtin.os.tag == .linux or builtin.os.tag == .macos;
+
     fn init(gpa: std.mem.Allocator, cap: u64) BfsError!FastFpSet128 {
         assert(std.math.isPowerOfTwo(cap) and cap >= 16);
         const nb_u64 = cap / 4;
         if (nb_u64 > std.math.maxInt(usize) / @sizeOf(FastFpBucket)) return error.OutOfMemory;
         const nb: usize = @intCast(nb_u64);
         const bytes = nb * @sizeOf(FastFpBucket);
-        if (builtin.os.tag != .windows and bytes >= 65536) {
-            const mem = std.posix.mmap(
-                null,
-                bytes,
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-                -1,
-                0,
-            ) catch return error.OutOfMemory;
-            const ptr: [*]align(64) FastFpBucket = @ptrCast(@alignCast(mem.ptr));
-            return .{ .buckets = ptr[0..nb], .mask = nb - 1, .size = 0, .mmap_len = mem.len };
+        if (comptime can_mmap) {
+            if (bytes >= 65536) {
+                const mem = std.posix.mmap(
+                    null,
+                    bytes,
+                    .{ .READ = true, .WRITE = true },
+                    .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                    -1,
+                    0,
+                ) catch return error.OutOfMemory;
+                const ptr: [*]align(64) FastFpBucket = @ptrCast(@alignCast(mem.ptr));
+                return .{ .buckets = ptr[0..nb], .mask = nb - 1, .size = 0, .mmap_len = mem.len };
+            }
         }
         const buckets = try gpa.alignedAlloc(FastFpBucket, .@"64", nb);
         @memset(buckets, .{});
@@ -829,13 +833,15 @@ const FastFpSet128 = struct {
         assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
         assert(self.size <= self.buckets.len * 4);
         if (self.buckets.len == 0) return;
-        if (self.mmap_len > 0) {
-            const raw: []align(std.heap.page_size_min) u8 =
-                @alignCast(std.mem.sliceAsBytes(self.buckets)[0..self.mmap_len]);
-            std.posix.munmap(raw);
-        } else {
-            gpa.free(self.buckets);
+        if (comptime can_mmap) {
+            if (self.mmap_len > 0) {
+                const raw: []align(std.heap.page_size_min) u8 =
+                    @alignCast(std.mem.sliceAsBytes(self.buckets)[0..self.mmap_len]);
+                std.posix.munmap(raw);
+                return;
+            }
         }
+        gpa.free(self.buckets);
     }
 
     fn deinit(self: *FastFpSet128, gpa: std.mem.Allocator) void {
