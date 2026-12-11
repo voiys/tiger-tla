@@ -98,7 +98,7 @@ pc = [w1 |-> "done", w2 |-> "done"]
 ### GitHub Actions
 
 ```yaml
-- uses: voiys/tiger-tla@v0.10.1
+- uses: voiys/tiger-tla@v0.11.0
   with:
     spec: specs/MyProtocol.tla
     args: -workers auto --diff-trace
@@ -106,7 +106,7 @@ pc = [w1 |-> "done", w2 |-> "done"]
 
 ## Correctness and benchmarks
 
-`ttla` is included in the TLA+ Foundation's [FuzzTLA](https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml) differential fuzzer against Java TLC, and tested against the TLA+ Foundation validation suites and Java TLC's regression suite. Release builds keep runtime safety assertions enabled.
+`ttla` is included in the TLA+ Foundation's [FuzzTLA](https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml) differential fuzzer against Java TLC and the independent [TLA+ Leaderboard](https://tlaplus-leaderboard.julin.ai/checkers/ttla/index.html), and is tested against the TLA+ Foundation validation suites and Java TLC's regression suite. Release builds keep runtime safety assertions enabled.
 
 Full same-machine CPU, AOT, GPU, and symbolic comparisons live in [BENCHMARKS.md](BENCHMARKS.md).
 
