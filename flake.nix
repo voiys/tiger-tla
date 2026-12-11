@@ -7,7 +7,7 @@
 
   outputs = { self, nixpkgs }:
     let
-      version = "0.10.1";
+      version = "0.11.0";
       sources = {
         aarch64-darwin = {
           asset = "tiger-tla-aarch64-macos";

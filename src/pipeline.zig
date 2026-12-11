@@ -38,7 +38,7 @@ const symbolic = @import("symbolic.zig");
 const cache = @import("cache.zig");
 const trace_mod = @import("trace.zig");
 
-const cache_build_version = "0.10.1";
+const cache_build_version = "0.11.0";
 /// Stage 2 caches the full reachable state set; above this many states the encoded rows stop
 /// paying for themselves (the 256 MiB row budget in `run_cached_model` still applies).
 const cache_stage2_state_cap: u64 = 4_000_000;

@@ -24,7 +24,7 @@ const trace_mod = @import("trace.zig");
 const types = @import("types.zig");
 const unicode_norm = @import("unicode_norm.zig");
 
-pub const server_version = "0.10.1";
+pub const server_version = "0.11.0";
 const default_protocol_version = "2025-03-26";
 const allow_os_io = builtin.cpu.arch != .wasm32 and builtin.os.tag != .freestanding;
 const max_rpc_bytes: usize = 16 * 1024 * 1024;
