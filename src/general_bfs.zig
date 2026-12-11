@@ -7625,22 +7625,13 @@ const GeneralWorker = struct {
                     pctx.code = saved_code;
                     pctx.spans = saved_spans;
                 };
-                const res = if (pctx.nxt_slots == null and ci.masks_closed and ci.is_pure_total and
-                    ci.read_cur_mask != 0)
-                    try self.vm.eval_bool_packed_memo(
-                        &self.env.compiled,
-                        entry,
-                        self.env,
-                        pctx,
-                        ci.read_cur_mask,
-                    )
-                else
-                    try self.vm.eval_bool_packed(
-                        &self.env.compiled,
-                        entry,
-                        self.env,
-                        pctx,
-                    );
+                const res = try self.vm.eval_pred_packed_auto(
+                    &self.env.compiled,
+                    ci,
+                    entry,
+                    self.env,
+                    pctx,
+                );
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
@@ -14523,22 +14514,13 @@ const Checker = struct {
                     pctx.code = saved_code;
                     pctx.spans = saved_spans;
                 };
-                const res = if (pctx.nxt_slots == null and ci.masks_closed and ci.is_pure_total and
-                    ci.read_cur_mask != 0)
-                    try self.vm.eval_bool_packed_memo(
-                        &self.env.compiled,
-                        entry,
-                        self.env,
-                        pctx,
-                        ci.read_cur_mask,
-                    )
-                else
-                    try self.vm.eval_bool_packed(
-                        &self.env.compiled,
-                        entry,
-                        self.env,
-                        pctx,
-                    );
+                const res = try self.vm.eval_pred_packed_auto(
+                    &self.env.compiled,
+                    ci,
+                    entry,
+                    self.env,
+                    pctx,
+                );
                 switch (res) {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},

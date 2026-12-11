@@ -44,7 +44,8 @@ pub const JitBitsetDesc = extern struct {
     mask_ptr: usize = 0,
     slot_start: u32 = 0,
     slot_count: u32 = 0,
-    pad: u64 = 0,
+    is_nxt: u32 = 0,
+    pad: u32 = 0,
 };
 
 comptime {
@@ -977,8 +978,8 @@ fn jit_op_build_end(ctx: *JitCtx, vm: *VmExec, pool: *ValuePool, sp: usize) u32 
     const vals = vm.build_buf.items[bf.buf_base..];
     const keys = vm.build_keys.items[bf.keys_base..];
     const res = switch (bf.kind) {
-        0 => pool.mk_set_sorted(.scratch, vals),
-        1 => pool.mk_set(vals),
+        0 => if (vals.len == 0) pool.empty_set else pool.mk_set_sorted(.scratch, vals),
+        1 => if (vals.len == 0) pool.empty_set else pool.mk_set(vals),
         2 => pool.mk_fcn_sorted(.scratch, keys, vals),
         3 => pool.mk_tuple(vals),
         else => unreachable,

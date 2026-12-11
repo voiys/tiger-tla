@@ -132,6 +132,7 @@ const bs_off_elems: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "elems_ptr"));
 const bs_off_mask: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "mask_ptr"));
 const bs_off_start: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "slot_start"));
 const bs_off_cnt: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "slot_count"));
+const bs_off_is_nxt: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "is_nxt"));
 const rbs_off_hash: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "hash"));
 const rbs_off_voff: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "vals_off"));
 const rbs_off_bit: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "bit_idx"));
@@ -879,14 +880,19 @@ const JitCompiler = struct {
         try self.a.add_rr64_sh(.x8, .x8, .x0, .lsl, 5);
         try self.a.ldr_u32(.x3, .x8, bs_off_cnt);
         try self.a.ldr_u32(.x10, .x8, bs_off_start);
+        try self.a.ldr_u32(.x2, .x8, bs_off_is_nxt);
+        try self.a.mov_rr64(.x0, r_cur);
+        const j_cur = try self.a.cbz_placeholder(false, .x2);
+        try self.a.ldr_u64(.x0, r_ctx, off_nxts);
+        self.a.patch_cond(j_cur);
+        try self.a.add_rr64_sh(.x10, .x0, .x10, .lsl, 2);
         try self.a.ldr_u64(.x9, .x8, bs_off_mask);
 
         try self.a.lsr_ri32(.x11, .x1, 5);
         try self.a.cmp_rr32(.x11, .x3);
         const j_none1 = try self.a.b_cond_placeholder(.cs);
 
-        try self.a.add_rr32(.x2, .x10, .x11);
-        try self.a.ldr_reg32_lsl2(.x0, r_cur, .x2);
+        try self.a.ldr_reg32_lsl2(.x0, .x10, .x11);
         const j_nm1 = try self.a.cbz_placeholder(true, .x9);
         try self.a.ldr_reg32_lsl2(.x2, .x9, .x11);
         try self.a.and_rr32(.x0, .x0, .x2);
@@ -905,8 +911,7 @@ const JitCompiler = struct {
         try self.a.add_ri32(.x11, .x11, 1);
         try self.a.cmp_rr32(.x11, .x3);
         const j_none2 = try self.a.b_cond_placeholder(.cs);
-        try self.a.add_rr32(.x2, .x10, .x11);
-        try self.a.ldr_reg32_lsl2(.x0, r_cur, .x2);
+        try self.a.ldr_reg32_lsl2(.x0, .x10, .x11);
         const j_nm2 = try self.a.cbz_placeholder(true, .x9);
         try self.a.ldr_reg32_lsl2(.x2, .x9, .x11);
         try self.a.and_rr32(.x0, .x0, .x2);
@@ -6901,6 +6906,7 @@ fn build_jit_bitset_descs(
                 0,
             .slot_start = sc.var_slot_start[d.vi],
             .slot_count = cnt,
+            .is_nxt = @intFromBool(d.is_nxt),
         };
     }
     return out;

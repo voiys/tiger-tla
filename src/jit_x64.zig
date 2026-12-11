@@ -109,6 +109,7 @@ const bs_off_elems: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "elems_ptr"));
 const bs_off_mask: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "mask_ptr"));
 const bs_off_start: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "slot_start"));
 const bs_off_cnt: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "slot_count"));
+const bs_off_is_nxt: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "is_nxt"));
 const rbs_off_hash: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "hash"));
 const rbs_off_voff: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "vals_off"));
 const rbs_off_bit: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "bit_idx"));
@@ -755,6 +756,12 @@ const JitCompiler = struct {
         try self.a.mov_rr64(.r8, .rax);
         try self.a.mov_rm32(.rdi, .r8, bs_off_cnt);
         try self.a.mov_rm32(.r10, .r8, bs_off_start);
+        try self.a.mov_rr64(.rax, .r12);
+        try self.a.cmp_mi8(.r8, bs_off_is_nxt, 0);
+        const j_cur = try self.a.jcc_rel32(.e);
+        try self.a.mov_rm64(.rax, .rbx, off_nxts);
+        self.a.patch_rel32(j_cur, self.a.pos());
+        try self.a.lea64_sib(.r10, .rax, .r10, 2, 0);
         try self.a.mov_rm64(.rsi, .r8, bs_off_mask);
 
         try self.a.mov_rr32(.r11, .rcx);
@@ -762,8 +769,7 @@ const JitCompiler = struct {
         try self.a.alu_rr32(.cmp, .r11, .rdi);
         const j_none1 = try self.a.jcc_rel32(.ae);
 
-        try self.a.lea32_sib(.rdx, .r10, .r11, 0, 0);
-        try self.a.mov_rm32_sib(.rax, .r12, .rdx, 2, 0);
+        try self.a.mov_rm32_sib(.rax, .r10, .r11, 2, 0);
         try self.a.test_rr64(.rsi, .rsi);
         const j_nm1 = try self.a.jcc_rel32(.e);
         try self.a.mov_rm32_sib(.rdx, .rsi, .r11, 2, 0);
@@ -783,8 +789,7 @@ const JitCompiler = struct {
         try self.a.alu_ri32(.add, .r11, 1);
         try self.a.alu_rr32(.cmp, .r11, .rdi);
         const j_none2 = try self.a.jcc_rel32(.ae);
-        try self.a.lea32_sib(.rdx, .r10, .r11, 0, 0);
-        try self.a.mov_rm32_sib(.rax, .r12, .rdx, 2, 0);
+        try self.a.mov_rm32_sib(.rax, .r10, .r11, 2, 0);
         try self.a.test_rr64(.rsi, .rsi);
         const j_nm2 = try self.a.jcc_rel32(.e);
         try self.a.mov_rm32_sib(.rdx, .rsi, .r11, 2, 0);
@@ -6889,6 +6894,7 @@ fn build_jit_bitset_descs(
                 0,
             .slot_start = sc.var_slot_start[d.vi],
             .slot_count = cnt,
+            .is_nxt = @intFromBool(d.is_nxt),
         };
     }
     return out;
