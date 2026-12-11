@@ -2129,6 +2129,33 @@ const BitpackTier = if (has_bitpack) struct {
                     break :blk if (c) |x| .{ .enabled = x } else null;
                 },
                 .pred => if (a.kind == .state_pred) blk: {
+                    const n_expr = env.store.node(a.node);
+                    if (n_expr == .op and n_expr.op.kind == .enabled and n_expr.op.args.len == 1) {
+                        const inner = ast.AstStore.get_slice(
+                            NodeId,
+                            &env.store.node_ids,
+                            n_expr.op.args,
+                        )[0];
+                        const in_e = env.store.node(inner);
+                        const act_n, const var_n = if (in_e == .op and
+                            in_e.op.kind == .angle_act and in_e.op.args.len == 2)
+                        av_blk: {
+                            const av = ast.AstStore.get_slice(
+                                NodeId,
+                                &env.store.node_ids,
+                                in_e.op.args,
+                            );
+                            break :av_blk .{ av[0], av[1] };
+                        } else .{ inner, invalid };
+                        const c = pg.try_compile_action_atom(
+                            gpa,
+                            env,
+                            act_n,
+                            var_n,
+                            a.env,
+                        ) catch |e| return no_packed(e);
+                        break :blk if (c) |x| .{ .enabled = x } else null;
+                    }
                     const c = pg.try_compile_state_atom(gpa, env, a.node, a.env) catch |e|
                         return no_packed(e);
                     break :blk if (c) |x| .{ .state = x } else null;
@@ -8304,4 +8331,33 @@ test "wave30: miss_6 IsFiniteSet(Nat) returns FALSE and Cardinality(Nat) preserv
         card_nat.message.?,
         "Attempted to compute the number of elements in the overridden value Nat.",
     ) != null);
+}
+
+test "wave30: PackedLive ENABLED action, compound primed action prop, and 2-particle live_view" {
+    const gpa = testing.allocator;
+    const src =
+        \\---- MODULE W30Live ----
+        \\EXTENDS Naturals
+        \\VARIABLE c
+        \\Can == [a : 0..10, b : 0..10]
+        \\Sum == c.a + c.b
+        \\Init == c \in {x \in Can : x.a + x.b \in 1..10}
+        \\DecA == Sum > 1 /\ c.a >= 1 /\ c' = [c EXCEPT !.a = @ - 1]
+        \\DecB == Sum > 1 /\ c.b >= 1 /\ c' = [c EXCEPT !.b = @ - 1]
+        \\Done == Sum = 1 /\ UNCHANGED c
+        \\Next == DecA \/ DecB \/ Done
+        \\Spec == Init /\ [][Next]_c /\ WF_c(Next)
+        \\TypeOK == c \in Can
+        \\Mono == [][Sum' < Sum]_c
+        \\EvDone == <>(ENABLED Done)
+        \\Hyp == IF c.a = 0 THEN <>(c.a = 0 /\ c.b = 1) ELSE <>(Sum = 1)
+        \\====
+    ;
+    const cfg =
+        "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY Mono\nPROPERTY EvDone\nPROPERTY Hyp\n";
+    var ok = check_text(src, cfg, .{});
+    defer ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try testing.expect(ok.used_bitpack);
+    try testing.expectEqual(@as(u64, 65), ok.distinct);
 }

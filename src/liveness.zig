@@ -1756,14 +1756,14 @@ const Checker = struct {
         assert(byte_idx < buf.len);
         const shift: u3 = @intCast((idx & 3) * 2);
         const val: u2 = @truncate(buf[byte_idx] >> shift);
-        assert(val <= 2);
+        assert(shift <= 6);
         return val;
     }
 
     fn set_2bit(buf: []u8, idx: u32, val: u2) void {
         const byte_idx: usize = @intCast(idx >> 2);
         assert(byte_idx < buf.len);
-        assert(val <= 2);
+        assert(idx < invalid_id);
         const shift: u3 = @intCast((idx & 3) * 2);
         const mask: u8 = @as(u8, 0b11) << shift;
         buf[byte_idx] = (buf[byte_idx] & ~mask) | (@as(u8, val) << shift);
@@ -1929,10 +1929,18 @@ const Checker = struct {
 };
 
 /// Reachable (state, particle) pairs, with CSR adjacency built in BFS order.
+/// For 1-particle self-looping tableaux (`p0 -> p0`) and 2-particle transient-init tableaux
+/// (`p_init -> p_loop -> p_loop`), aliases `live` directly via a 2-bit state mask (`live_view`)
+/// instead of duplicating CSR adjacency.
 const Product = struct {
     p_count: u32,
-    node_of: []u32,
-    cons: []u8,
+    live_view: bool = false,
+    has_inits: bool = false,
+    init_part: u32 = 0,
+    loop_part: u32 = 0,
+    live: ?*const LiveGraph = null,
+    init_ref: []const u32 = &.{},
+    active_2bit: []u8 = &.{},
     n_state: std.ArrayList(u32) = .empty,
     n_part: std.ArrayList(u32) = .empty,
     adj_start: std.ArrayList(u32) = .empty,
@@ -1941,10 +1949,9 @@ const Product = struct {
     init_nodes: std.ArrayList(u32) = .empty,
 
     fn deinit(self: *Product, gpa: std.mem.Allocator) void {
-        assert(self.node_of.len == self.cons.len);
         assert(self.adj_to.items.len == self.adj_edge.items.len);
-        gpa.free(self.node_of);
-        gpa.free(self.cons);
+        assert(!self.live_view or self.live != null);
+        if (self.active_2bit.len > 0) gpa.free(self.active_2bit);
         self.n_state.deinit(gpa);
         self.n_part.deinit(gpa);
         self.adj_start.deinit(gpa);
@@ -1953,29 +1960,202 @@ const Product = struct {
         self.init_nodes.deinit(gpa);
     }
 
-    fn node_count(self: *const Product) u32 {
+    inline fn node_count(self: *const Product) u32 {
+        if (self.live_view) {
+            const lv = self.live.?;
+            assert(lv.state_count < invalid_id);
+            return lv.state_count;
+        }
         assert(self.n_state.items.len == self.n_part.items.len);
         assert(self.n_state.items.len < invalid_id);
         return @intCast(self.n_state.items.len);
     }
+
+    inline fn edge_count(self: *const Product) usize {
+        if (self.live_view) {
+            const lv = self.live.?;
+            assert(lv.edge_to.len == lv.edge_act.len);
+            return lv.edge_to.len;
+        }
+        assert(self.adj_to.items.len == self.adj_edge.items.len);
+        return self.adj_to.items.len;
+    }
+
+    inline fn is_active(self: *const Product, n: u32) bool {
+        assert(n < self.node_count());
+        if (!self.live_view) return true;
+        assert(self.active_2bit.len > 0);
+        return Checker.get_2bit(self.active_2bit, n) >= 2;
+    }
+
+    inline fn is_loop_init(self: *const Product, n: u32) bool {
+        assert(self.live_view and n < self.node_count());
+        assert(self.active_2bit.len > 0);
+        return Checker.get_2bit(self.active_2bit, n) == 3;
+    }
+
+    inline fn state_of(self: *const Product, n: u32) u32 {
+        assert(n < self.node_count());
+        if (self.live_view) return n;
+        assert(n < self.n_state.items.len);
+        return self.n_state.items[n];
+    }
+
+    inline fn part_of(self: *const Product, n: u32) u32 {
+        assert(n < self.node_count());
+        if (self.live_view) return self.loop_part;
+        assert(n < self.n_part.items.len);
+        return self.n_part.items[n];
+    }
+
+    inline fn adj_begin(self: *const Product, n: u32) u32 {
+        assert(n <= self.node_count());
+        if (self.live_view) return self.live.?.edge_start[n];
+        assert(n < self.adj_start.items.len);
+        return self.adj_start.items[n];
+    }
+
+    inline fn adj_to_of(self: *const Product, j: u32) u32 {
+        assert(j < self.edge_count());
+        if (self.live_view) return self.live.?.edge_to[j];
+        return self.adj_to.items[j];
+    }
+
+    inline fn adj_edge_of(self: *const Product, j: u32) u32 {
+        assert(j < self.edge_count());
+        if (self.live_view) return j;
+        return self.adj_edge.items[j];
+    }
+
+    inline fn inits(self: *const Product) []const u32 {
+        assert(self.has_inits);
+        if (self.live_view) return self.init_ref;
+        assert(self.init_nodes.items.len > 0);
+        return self.init_nodes.items;
+    }
 };
+
+const LiveViewParts = struct {
+    init_part: u32,
+    loop_part: u32,
+};
+
+fn live_view_parts(tab: *const Tableau) ?LiveViewParts {
+    assert(tab.form_ids.items.len > 0);
+    assert(tab.particles.items.len <= particles_max + 1);
+    if (tab.init.items.len != 1) return null;
+    const p0 = tab.init.items[0];
+    const pc = tab.particle_count();
+    if (pc == 1) {
+        const succ = tab.succ_of(p0);
+        if (succ.len == 1 and succ[0] == p0) return .{ .init_part = p0, .loop_part = p0 };
+        return null;
+    }
+    if (pc == 2) {
+        const p1: u32 = 1 - p0;
+        const s0 = tab.succ_of(p0);
+        const s1 = tab.succ_of(p1);
+        if (s0.len == 1 and s0[0] == p1 and s1.len == 1 and s1[0] == p1) {
+            return .{ .init_part = p0, .loop_part = p1 };
+        }
+    }
+    return null;
+}
+
+fn state_sat_particle(chk: *Checker, tab: *const Tableau, s: u32, p: u32) Error!bool {
+    assert(s < chk.live.state_count);
+    assert(p < tab.particle_count());
+    for (tab.preds_of(p)) |pred| {
+        if (!try chk.eval_pred(pred, s, null)) return false;
+    }
+    return true;
+}
+
+fn seed_live_view(
+    chk: *Checker,
+    tab: *const Tableau,
+    parts: LiveViewParts,
+    mark: []u8,
+    queue: *std.ArrayList(u32),
+) Error!void {
+    assert(mark.len == Checker.packed_bytes(chk.live.state_count));
+    assert(queue.items.len == 0);
+    if (parts.init_part == parts.loop_part) {
+        for (chk.csr.init_indices) |s| {
+            if (Checker.get_2bit(mark, s) != 0) continue;
+            const ok = try state_sat_particle(chk, tab, s, parts.loop_part);
+            Checker.set_2bit(mark, s, if (ok) 2 else 1);
+            if (ok) try queue.append(chk.gpa, s);
+        }
+        return;
+    }
+    for (chk.csr.init_indices) |s0| {
+        if (!try state_sat_particle(chk, tab, s0, parts.init_part)) continue;
+        var e: u32 = chk.live.edge_start[s0];
+        while (e < chk.live.edge_start[s0 + 1]) : (e += 1) {
+            const t = chk.live.edge_to[e];
+            if (Checker.get_2bit(mark, t) != 0) continue;
+            const ok = try state_sat_particle(chk, tab, t, parts.loop_part);
+            Checker.set_2bit(mark, t, if (ok) 3 else 1);
+            if (ok) try queue.append(chk.gpa, t);
+        }
+    }
+}
+
+fn build_live_view_product(chk: *Checker, tab: *const Tableau, parts: LiveViewParts) Error!Product {
+    const n = chk.live.state_count;
+    assert(n < invalid_id);
+    assert(parts.init_part < tab.particle_count() and parts.loop_part < tab.particle_count());
+    const mark = try chk.gpa.alloc(u8, Checker.packed_bytes(n));
+    errdefer chk.gpa.free(mark);
+    @memset(mark, 0);
+    var queue: std.ArrayList(u32) = .empty;
+    defer queue.deinit(chk.gpa);
+    try seed_live_view(chk, tab, parts, mark, &queue);
+    const has_inits = queue.items.len > 0;
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const s = queue.items[head];
+        var e: u32 = chk.live.edge_start[s];
+        while (e < chk.live.edge_start[s + 1]) : (e += 1) {
+            const t = chk.live.edge_to[e];
+            if (Checker.get_2bit(mark, t) != 0) continue;
+            const ok = try state_sat_particle(chk, tab, t, parts.loop_part);
+            Checker.set_2bit(mark, t, if (ok) 2 else 1);
+            if (ok) try queue.append(chk.gpa, t);
+        }
+    }
+    return .{
+        .p_count = tab.particle_count(),
+        .live_view = true,
+        .has_inits = has_inits,
+        .init_part = parts.init_part,
+        .loop_part = parts.loop_part,
+        .live = chk.live,
+        .init_ref = chk.csr.init_indices,
+        .active_2bit = mark,
+    };
+}
 
 fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
     const p_count = tab.particle_count();
-    const cells: u64 = @as(u64, chk.live.state_count) * p_count;
     assert(p_count > 0);
+    if (live_view_parts(tab)) |parts| return build_live_view_product(chk, tab, parts);
+    const cells: u64 = @as(u64, chk.live.state_count) * p_count;
     if (cells >= product_max) return error.ProductTooLarge;
     const node_of = try chk.gpa.alloc(u32, @intCast(cells));
-    errdefer chk.gpa.free(node_of);
+    defer chk.gpa.free(node_of);
     const cons = try chk.gpa.alloc(u8, @intCast(cells));
+    defer chk.gpa.free(cons);
     @memset(node_of, invalid_id);
     @memset(cons, 0);
-    var prod: Product = .{ .p_count = p_count, .node_of = node_of, .cons = cons };
+    var prod: Product = .{ .p_count = p_count };
     errdefer prod.deinit(chk.gpa);
     for (chk.csr.init_indices) |s| {
         for (tab.init.items) |p| {
-            if (!try product_cons(chk, &prod, tab, s, p)) continue;
-            try prod.init_nodes.append(chk.gpa, try product_node(chk.gpa, &prod, s, p));
+            if (!try product_cons(chk, cons, p_count, tab, s, p)) continue;
+            const id = try product_node(chk.gpa, &prod, node_of, s, p);
+            try prod.init_nodes.append(chk.gpa, id);
         }
     }
     var n: u32 = 0;
@@ -1987,46 +2167,66 @@ fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
         while (e < chk.live.edge_start[s + 1]) : (e += 1) {
             const t = chk.live.edge_to[e];
             for (tab.succ_of(p)) |q| {
-                if (!try product_cons(chk, &prod, tab, t, q)) continue;
-                const id = try product_node(chk.gpa, &prod, t, q);
+                if (!try product_cons(chk, cons, p_count, tab, t, q)) continue;
+                const id = try product_node(chk.gpa, &prod, node_of, t, q);
                 try prod.adj_to.append(chk.gpa, id);
                 try prod.adj_edge.append(chk.gpa, e);
             }
         }
     }
     try prod.adj_start.append(chk.gpa, @intCast(prod.adj_to.items.len));
+    prod.has_inits = prod.init_nodes.items.len > 0;
+    shrink_product(chk.gpa, &prod);
     assert(prod.adj_start.items.len == prod.n_state.items.len + 1);
     return prod;
 }
 
-fn product_node(gpa: std.mem.Allocator, prod: *Product, s: u32, p: u32) Error!u32 {
+fn shrink_product(gpa: std.mem.Allocator, prod: *Product) void {
+    assert(!prod.live_view);
+    assert(prod.adj_to.items.len == prod.adj_edge.items.len);
+    prod.n_state.shrinkAndFree(gpa, prod.n_state.items.len);
+    prod.n_part.shrinkAndFree(gpa, prod.n_part.items.len);
+    prod.adj_start.shrinkAndFree(gpa, prod.adj_start.items.len);
+    prod.adj_to.shrinkAndFree(gpa, prod.adj_to.items.len);
+    prod.adj_edge.shrinkAndFree(gpa, prod.adj_edge.items.len);
+    prod.init_nodes.shrinkAndFree(gpa, prod.init_nodes.items.len);
+}
+
+fn product_node(
+    gpa: std.mem.Allocator,
+    prod: *Product,
+    node_of: []u32,
+    s: u32,
+    p: u32,
+) Error!u32 {
     const cell = @as(usize, s) * prod.p_count + p;
     assert(p < prod.p_count);
-    assert(cell < prod.node_of.len);
-    if (prod.node_of[cell] != invalid_id) return prod.node_of[cell];
+    assert(cell < node_of.len);
+    if (node_of[cell] != invalid_id) return node_of[cell];
     const id: u32 = @intCast(prod.n_state.items.len);
-    prod.node_of[cell] = id;
+    node_of[cell] = id;
     try prod.n_state.append(gpa, s);
     try prod.n_part.append(gpa, p);
     return id;
 }
 
 /// Whether state `s` satisfies every predicate of particle `p` (cached).
-fn product_cons(chk: *Checker, prod: *Product, tab: *const Tableau, s: u32, p: u32) Error!bool {
-    const cell = @as(usize, s) * prod.p_count + p;
-    assert(p < prod.p_count);
-    assert(cell < prod.cons.len);
-    if (prod.cons[cell] == 0) {
-        var ok = true;
-        for (tab.preds_of(p)) |pred| {
-            if (!try chk.eval_pred(pred, s, null)) {
-                ok = false;
-                break;
-            }
-        }
-        prod.cons[cell] = if (ok) 2 else 1;
+fn product_cons(
+    chk: *Checker,
+    cons: []u8,
+    p_count: u32,
+    tab: *const Tableau,
+    s: u32,
+    p: u32,
+) Error!bool {
+    const cell = @as(usize, s) * p_count + p;
+    assert(p < p_count);
+    assert(cell < cons.len);
+    if (cons[cell] == 0) {
+        const ok = try state_sat_particle(chk, tab, s, p);
+        cons[cell] = if (ok) 2 else 1;
     }
-    return prod.cons[cell] == 2;
+    return cons[cell] == 2;
 }
 
 fn check_group_inner(chk: *Checker, norm: *const Normalized, group: u32) Error!?Counterexample {
@@ -2035,7 +2235,7 @@ fn check_group_inner(chk: *Checker, norm: *const Normalized, group: u32) Error!?
     assert(tab.form_ids.items.len > 0);
     var prod = try build_product(chk, tab);
     defer prod.deinit(chk.gpa);
-    if (prod.init_nodes.items.len == 0) return null;
+    if (!prod.has_inits) return null;
     var class: std.ArrayList(u32) = .empty;
     defer class.deinit(chk.gpa);
     var search = try Search.init(chk, norm, tab, &prod);
@@ -2167,8 +2367,8 @@ const Search = struct {
     class: []const u32 = &.{},
     ea_state: std.ArrayList(TempId) = .empty,
     ea_action: std.ArrayList(TempId) = .empty,
-    node_ok_cache: []u8,
-    ok_cache: []u8,
+    node_ok_cache: []u8 = &.{},
+    ok_cache: []u8 = &.{},
     index: []u32,
     low: []u32,
     comp: []u32,
@@ -2176,8 +2376,8 @@ const Search = struct {
     active_ea_a: []const TempId = &.{},
     sub: SubTarjan = .{},
     on_stack: []bool,
-    prev: []i64,
-    prev_e: []u32,
+    prev: []i64 = &.{},
+    prev_e: []u32 = &.{},
     next_index: u32 = 0,
     comp_count: u32 = 0,
     stack: std.ArrayList(u32) = .empty,
@@ -2198,14 +2398,10 @@ const Search = struct {
         tab: *const Tableau,
         prod: *const Product,
     ) Error!Search {
-        assert(prod.adj_start.items.len == prod.n_state.items.len + 1);
+        assert(prod.has_inits);
         assert(tab.form_ids.items.len > 0);
         const gpa = chk.gpa;
         const n = prod.node_count();
-        const node_ok_cache = try gpa.alloc(u8, n);
-        errdefer gpa.free(node_ok_cache);
-        const ok_cache = try gpa.alloc(u8, prod.adj_to.items.len);
-        errdefer gpa.free(ok_cache);
         const index = try gpa.alloc(u32, n);
         errdefer gpa.free(index);
         const low = try gpa.alloc(u32, n);
@@ -2213,24 +2409,16 @@ const Search = struct {
         const comp = try gpa.alloc(u32, n);
         errdefer gpa.free(comp);
         const on_stack = try gpa.alloc(bool, n);
-        errdefer gpa.free(on_stack);
-        const prev = try gpa.alloc(i64, n);
-        errdefer gpa.free(prev);
-        const prev_e = try gpa.alloc(u32, n);
         return .{
             .chk = chk,
             .norm = norm,
             .tab = tab,
             .prod = prod,
-            .node_ok_cache = node_ok_cache,
-            .ok_cache = ok_cache,
             .index = index,
             .low = low,
             .comp = comp,
             .active_comp = comp,
             .on_stack = on_stack,
-            .prev = prev,
-            .prev_e = prev_e,
         };
     }
 
@@ -2251,8 +2439,18 @@ const Search = struct {
                 try self.ea_action.append(gpa, x);
             }
         }
-        if (self.ea_state.items.len > 0) @memset(self.node_ok_cache, 0);
-        if (self.ea_action.items.len > 0) @memset(self.ok_cache, 0);
+        if (self.ea_state.items.len > 0) {
+            if (self.node_ok_cache.len == 0) {
+                self.node_ok_cache = try gpa.alloc(u8, self.prod.node_count());
+            }
+            @memset(self.node_ok_cache, 0);
+        }
+        if (self.ea_action.items.len > 0) {
+            if (self.ok_cache.len == 0) {
+                self.ok_cache = try gpa.alloc(u8, self.prod.edge_count());
+            }
+            @memset(self.ok_cache, 0);
+        }
         @memset(self.index, invalid_id);
         @memset(self.comp, invalid_id);
         @memset(self.on_stack, false);
@@ -2267,15 +2465,17 @@ const Search = struct {
     fn deinit(self: *Search) void {
         const gpa = self.chk.gpa;
         assert(self.index.len == self.low.len);
-        assert(self.ok_cache.len == self.prod.adj_to.items.len);
-        gpa.free(self.node_ok_cache);
-        gpa.free(self.ok_cache);
+        assert(self.prev.len == self.prev_e.len);
+        if (self.node_ok_cache.len > 0) gpa.free(self.node_ok_cache);
+        if (self.ok_cache.len > 0) gpa.free(self.ok_cache);
         gpa.free(self.index);
         gpa.free(self.low);
         gpa.free(self.comp);
         gpa.free(self.on_stack);
-        gpa.free(self.prev);
-        gpa.free(self.prev_e);
+        if (self.prev.len > 0) {
+            gpa.free(self.prev);
+            gpa.free(self.prev_e);
+        }
         self.ea_state.deinit(gpa);
         self.ea_action.deinit(gpa);
         self.sub.deinit(gpa);
@@ -2294,13 +2494,13 @@ const Search = struct {
 
     /// Whether product node `n` satisfies every state-level `<>[]` constraint (cached).
     fn node_ea_ok(self: *Search, n: u32) Error!bool {
-        assert(n < self.node_ok_cache.len);
-        assert(self.node_ok_cache.len == self.prod.node_count());
+        assert(n < self.prod.node_count());
+        assert(self.ea_state.items.len == 0 or self.node_ok_cache.len == self.prod.node_count());
         if (self.ea_state.items.len == 0) return true;
         const cached = self.node_ok_cache[n];
         if (cached != 0) return cached == 2;
         var ok = true;
-        const s = self.prod.n_state.items[n];
+        const s = self.prod.state_of(n);
         for (self.ea_state.items) |x| {
             if (!try self.chk.eval_pred(x, s, null)) {
                 ok = false;
@@ -2313,14 +2513,14 @@ const Search = struct {
 
     /// Whether product edge `j` (leaving node `n`) satisfies every `<>[]` constraint (cached).
     fn edge_ok(self: *Search, n: u32, j: u32) Error!bool {
-        assert(j >= self.prod.adj_start.items[n]);
-        assert(j < self.prod.adj_start.items[n + 1]);
+        assert(j >= self.prod.adj_begin(n));
+        assert(j < self.prod.adj_begin(n + 1));
         if (!try self.node_ea_ok(n)) return false;
         if (self.ea_action.items.len == 0) return true;
         if (self.ok_cache[j] == 0) {
             var ok = true;
-            const s = self.prod.n_state.items[n];
-            const e = self.prod.adj_edge.items[j];
+            const s = self.prod.state_of(n);
+            const e = self.prod.adj_edge_of(j);
             for (self.ea_action.items) |x| {
                 if (!try self.chk.eval_pred(x, s, e)) {
                     ok = false;
@@ -2334,12 +2534,12 @@ const Search = struct {
 
     fn internal(self: *Search, n: u32, j: u32, cid: u32) Error!bool {
         assert(self.active_comp.len == self.index.len);
-        assert(j < self.prod.adj_to.items.len);
-        if (self.active_comp[self.prod.adj_to.items[j]] != cid) return false;
+        assert(j < self.prod.edge_count());
+        if (self.active_comp[self.prod.adj_to_of(j)] != cid) return false;
         if (!try self.edge_ok(n, j)) return false;
         if (self.active_ea_a.len > 0) {
-            const s = self.prod.n_state.items[n];
-            const e = self.prod.adj_edge.items[j];
+            const s = self.prod.state_of(n);
+            const e = self.prod.adj_edge_of(j);
             for (self.active_ea_a) |x| {
                 if (!try self.chk.eval_pred(x, s, e)) return false;
             }
@@ -2353,6 +2553,7 @@ const Search = struct {
         assert(self.stack.items.len == 0);
         var root: u32 = 0;
         while (root < n) : (root += 1) {
+            if (!self.prod.is_active(root)) continue;
             if (self.index[root] != invalid_id) continue;
             if (!try self.node_ea_ok(root)) {
                 self.index[root] = self.next_index;
@@ -2366,14 +2567,14 @@ const Search = struct {
 
     fn open(self: *Search, n: u32) Error!void {
         assert(self.index[n] == invalid_id);
-        assert(!self.on_stack[n]);
+        assert(!self.on_stack[n] and self.prod.is_active(n));
         self.index[n] = self.next_index;
         self.low[n] = self.next_index;
         self.next_index += 1;
         try self.stack.append(self.chk.gpa, n);
         self.on_stack[n] = true;
         try self.call_n.append(self.chk.gpa, n);
-        try self.call_j.append(self.chk.gpa, self.prod.adj_start.items[n]);
+        try self.call_j.append(self.chk.gpa, self.prod.adj_begin(n));
     }
 
     fn visit(self: *Search, root: u32) Error!?Counterexample {
@@ -2405,12 +2606,13 @@ const Search = struct {
     fn advance(self: *Search, n: u32) Error!?u32 {
         const frame = self.call_j.items.len - 1;
         assert(self.call_n.items[frame] == n);
-        const end = self.prod.adj_start.items[n + 1];
+        const end = self.prod.adj_begin(n + 1);
         var j = self.call_j.items[frame];
         assert(j <= end);
         while (j < end) : (j += 1) {
+            const w = self.prod.adj_to_of(j);
+            if (!self.prod.is_active(w)) continue;
             if (!try self.edge_ok(n, j)) continue;
-            const w = self.prod.adj_to.items[j];
             if (!try self.node_ea_ok(w)) continue;
             if (self.index[w] == invalid_id) {
                 self.call_j.items[frame] = j + 1;
@@ -2476,7 +2678,7 @@ const Search = struct {
         assert(members.len > 0);
         assert(self.chk.pool.level(pred) <= level_state);
         for (members) |m| {
-            if (!try self.chk.eval_pred(pred, self.prod.n_state.items[m], null)) return false;
+            if (!try self.chk.eval_pred(pred, self.prod.state_of(m), null)) return false;
         }
         return true;
     }
@@ -2485,11 +2687,11 @@ const Search = struct {
         assert(members.len > 0);
         assert(self.chk.pool.level(pred) <= level_action);
         for (members) |m| {
-            var j = self.prod.adj_start.items[m];
-            while (j < self.prod.adj_start.items[m + 1]) : (j += 1) {
+            var j = self.prod.adj_begin(m);
+            while (j < self.prod.adj_begin(m + 1)) : (j += 1) {
                 if (!try self.internal(m, j, cid)) continue;
-                const s = self.prod.n_state.items[m];
-                if (!try self.chk.eval_pred(pred, s, self.prod.adj_edge.items[j])) return false;
+                const s = self.prod.state_of(m);
+                if (!try self.chk.eval_pred(pred, s, self.prod.adj_edge_of(j))) return false;
             }
         }
         return true;
@@ -2500,7 +2702,7 @@ const Search = struct {
         assert(self.chk.pool.level(pred) <= level_action);
         if (self.chk.pool.level(pred) <= level_state) {
             for (members) |m| {
-                if (try self.chk.eval_pred(pred, self.prod.n_state.items[m], null)) {
+                if (try self.chk.eval_pred(pred, self.prod.state_of(m), null)) {
                     return .{ .node = m, .adj = invalid_id };
                 }
             }
@@ -2544,7 +2746,7 @@ const Search = struct {
         for (members) |m| {
             var keep = true;
             for (self.sub.viol_s.items) |x| {
-                if (!try self.chk.eval_pred(x, self.prod.n_state.items[m], null)) {
+                if (!try self.chk.eval_pred(x, self.prod.state_of(m), null)) {
                     keep = false;
                     break;
                 }
@@ -2642,7 +2844,7 @@ const Search = struct {
         try sub.stack.append(self.chk.gpa, n);
         sub.on_stack[n] = true;
         try sub.call_n.append(self.chk.gpa, n);
-        try sub.call_j.append(self.chk.gpa, self.prod.adj_start.items[n]);
+        try sub.call_j.append(self.chk.gpa, self.prod.adj_begin(n));
     }
 
     fn sub_visit(self: *Search, root: u32, gen: u32) Error!void {
@@ -2672,16 +2874,16 @@ const Search = struct {
         const sub = &self.sub;
         const frame = sub.call_j.items.len - 1;
         assert(sub.call_n.items[frame] == n);
-        const end = self.prod.adj_start.items[n + 1];
+        const end = self.prod.adj_begin(n + 1);
         var j = sub.call_j.items[frame];
         assert(j <= end);
         while (j < end) : (j += 1) {
-            const w = self.prod.adj_to.items[j];
+            const w = self.prod.adj_to_of(j);
             if (sub.member_gen[w] != gen) continue;
             if (!try self.edge_ok(n, j)) continue;
             if (self.active_ea_a.len > 0) {
-                const s = self.prod.n_state.items[n];
-                const e = self.prod.adj_edge.items[j];
+                const s = self.prod.state_of(n);
+                const e = self.prod.adj_edge_of(j);
                 var ok = true;
                 for (self.active_ea_a) |x| {
                     if (!try self.chk.eval_pred(x, s, e)) {
@@ -2735,7 +2937,7 @@ const Search = struct {
         assert(promise[0] < self.tab.form_ids.items.len);
         assert(self.tab.form_kinds.items[promise[0]] == .eventually);
         for (members) |m| {
-            const p = self.prod.n_part.items[m];
+            const p = self.prod.part_of(m);
             if (!self.tab.has_form(p, promise[0])) return m;
             if (self.tab.has_form(p, promise[1])) return m;
         }
@@ -2747,12 +2949,12 @@ const Search = struct {
         assert(members.len > 0);
         if (action) |x| assert(self.chk.pool.level(x) <= level_action);
         for (members) |m| {
-            var j = self.prod.adj_start.items[m];
-            while (j < self.prod.adj_start.items[m + 1]) : (j += 1) {
+            var j = self.prod.adj_begin(m);
+            while (j < self.prod.adj_begin(m + 1)) : (j += 1) {
                 if (!try self.internal(m, j, cid)) continue;
                 if (action) |x| {
-                    const s = self.prod.n_state.items[m];
-                    if (!try self.chk.eval_pred(x, s, self.prod.adj_edge.items[j])) continue;
+                    const s = self.prod.state_of(m);
+                    if (!try self.chk.eval_pred(x, s, self.prod.adj_edge_of(j))) continue;
                 }
                 return .{ .node = m, .adj = j };
             }
@@ -2766,7 +2968,7 @@ const Search = struct {
         for (self.norm.range_lits(pem.ae_state)) |x| {
             var found: ?u32 = null;
             for (members) |m| {
-                if (try self.chk.eval_pred(x, self.prod.n_state.items[m], null)) {
+                if (try self.chk.eval_pred(x, self.prod.state_of(m), null)) {
                     found = m;
                     break;
                 }
@@ -2793,12 +2995,51 @@ const Search = struct {
     /// Breadth-first shortest path into `path_nodes`/`path_edges` (live-graph edge indices).
     /// `inside` restricts the walk to `ea`-respecting edges of component `cid`; `min_one`
     /// requires a path of at least one edge.
+    fn ensure_bfs_bufs(self: *Search) Error!void {
+        const n = self.prod.node_count();
+        assert(n > 0);
+        assert(self.prev.len == self.prev_e.len);
+        if (self.prev.len > 0) return;
+        const gpa = self.chk.gpa;
+        const prev = try gpa.alloc(i64, n);
+        errdefer gpa.free(prev);
+        const prev_e = try gpa.alloc(u32, n);
+        self.prev = prev;
+        self.prev_e = prev_e;
+    }
+
+    fn bfs_from_inits(self: *Search, cid: u32) Error!bool {
+        assert(self.prod.has_inits);
+        assert(cid < self.comp_count or self.active_comp.ptr != self.comp.ptr);
+        if (!self.prod.live_view or self.prod.init_part == self.prod.loop_part) {
+            return self.bfs(self.prod.inits(), .{ .component = cid }, null, false);
+        }
+        try self.ensure_bfs_bufs();
+        @memset(self.prev, unvisited);
+        self.queue.clearRetainingCapacity();
+        const live = self.chk.live;
+        for (self.chk.csr.init_indices) |s0| {
+            if (!try state_sat_particle(self.chk, self.tab, s0, self.prod.init_part)) continue;
+            var e: u32 = live.edge_start[s0];
+            while (e < live.edge_start[s0 + 1]) : (e += 1) {
+                const t = live.edge_to[e];
+                if (!self.prod.is_loop_init(t) or self.prev[t] != unvisited) continue;
+                self.prev[t] = -3 - @as(i64, s0);
+                self.prev_e[t] = e;
+                try self.queue.append(self.chk.gpa, t);
+            }
+        }
+        return self.bfs_drain(.{ .component = cid }, null);
+    }
+
     fn bfs(self: *Search, from: []const u32, goal: Goal, cid: ?u32, min_one: bool) Error!bool {
         assert(from.len > 0);
+        try self.ensure_bfs_bufs();
         assert(self.prev.len == self.prod.node_count());
         @memset(self.prev, unvisited);
         self.queue.clearRetainingCapacity();
         for (from) |f| {
+            if (!self.prod.is_active(f)) continue;
             if (!min_one) {
                 if (self.prev[f] == unvisited) {
                     self.prev[f] = path_root;
@@ -2808,6 +3049,12 @@ const Search = struct {
                 try self.bfs_expand(f, -3 - @as(i64, f), cid);
             }
         }
+        return self.bfs_drain(goal, cid);
+    }
+
+    fn bfs_drain(self: *Search, goal: Goal, cid: ?u32) Error!bool {
+        assert(self.prev.len == self.prod.node_count());
+        assert(self.queue.items.len <= self.prev.len);
         var head: usize = 0;
         while (head < self.queue.items.len) : (head += 1) {
             const n = self.queue.items[head];
@@ -2823,15 +3070,16 @@ const Search = struct {
     fn bfs_expand(self: *Search, n: u32, link: i64, cid: ?u32) Error!void {
         assert(n < self.prev.len);
         assert(link != unvisited);
-        var j = self.prod.adj_start.items[n];
-        while (j < self.prod.adj_start.items[n + 1]) : (j += 1) {
+        var j = self.prod.adj_begin(n);
+        while (j < self.prod.adj_begin(n + 1)) : (j += 1) {
+            const w = self.prod.adj_to_of(j);
+            if (!self.prod.is_active(w)) continue;
             if (cid) |c| {
                 if (!try self.internal(n, j, c)) continue;
             }
-            const w = self.prod.adj_to.items[j];
             if (self.prev[w] != unvisited) continue;
             self.prev[w] = link;
-            self.prev_e[w] = self.prod.adj_edge.items[j];
+            self.prev_e[w] = self.prod.adj_edge_of(j);
             try self.queue.append(self.chk.gpa, w);
         }
     }
@@ -2868,10 +3116,8 @@ const Search = struct {
 
     fn counterexample(self: *Search, cid: u32) Error!Counterexample {
         const gpa = self.chk.gpa;
-        assert(self.prod.init_nodes.items.len > 0);
-        if (!try self.bfs(self.prod.init_nodes.items, .{ .component = cid }, null, false)) {
-            return error.InternalNoPath;
-        }
+        assert(self.prod.has_inits);
+        if (!try self.bfs_from_inits(cid)) return error.InternalNoPath;
         self.pre_nodes.clearRetainingCapacity();
         self.pre_edges.clearRetainingCapacity();
         try self.pre_nodes.appendSlice(gpa, self.path_nodes.items);
@@ -2890,9 +3136,9 @@ const Search = struct {
                 cur = t.node;
             }
             if (t.adj != invalid_id) {
-                cur = self.prod.adj_to.items[t.adj];
+                cur = self.prod.adj_to_of(t.adj);
                 try self.cyc_nodes.append(gpa, cur);
-                try self.cyc_edges.append(gpa, self.prod.adj_edge.items[t.adj]);
+                try self.cyc_edges.append(gpa, self.prod.adj_edge_of(t.adj));
             }
         }
         if (cur != entry or self.cyc_edges.items.len == 0) {
@@ -2909,15 +3155,15 @@ const Search = struct {
     fn project(self: *Search) Error!Counterexample {
         const gpa = self.chk.gpa;
         const live = self.chk.live;
-        const n_state = self.prod.n_state.items;
         var states: std.ArrayList(u32) = .empty;
         errdefer states.deinit(gpa);
         var actions: std.ArrayList(i32) = .empty;
         errdefer actions.deinit(gpa);
         var last: u32 = invalid_id;
         for (self.pre_nodes.items, 0..) |n, i| {
-            if (n_state[n] == last) continue;
-            last = n_state[n];
+            const st = self.prod.state_of(n);
+            if (st == last) continue;
+            last = st;
             try states.append(gpa, last);
             try actions.append(gpa, if (i == 0) -1 else live.edge_act[self.pre_edges.items[i - 1]]);
         }
@@ -2925,13 +3171,14 @@ const Search = struct {
         var loop_action: i32 = -1;
         const cyc = self.cyc_nodes.items;
         for (cyc[1..], 1..) |n, i| {
-            if (n_state[n] == last) continue;
+            const st = self.prod.state_of(n);
+            if (st == last) continue;
             const act = live.edge_act[self.cyc_edges.items[i - 1]];
             if (i == cyc.len - 1) {
                 loop_action = act;
                 break;
             }
-            last = n_state[n];
+            last = st;
             try states.append(gpa, last);
             try actions.append(gpa, act);
         }
@@ -3961,4 +4208,29 @@ test "wave18: Streett SCC pruning finds fair sub-SCC lasso across multi-SF pairs
     try testing.expectEqual(@as(u32, 0), cx.states[0]);
     try testing.expect(cx.loop_to >= 0);
     try testing.expectEqual(@as(i32, 2), cx.loop_action);
+}
+
+test "wave30: 2-particle transient-init live_view matches full lasso prefix when s0 != t0" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    // Negated `a0 => <>a1` is `a0 /\ []~a1`: 2-particle transient-init tableau `p0 -> p1 -> p1`.
+    const a0 = try pool.add_atom(gpa, .state_pred, 0);
+    const a1 = try pool.add_atom(gpa, .state_pred, 1);
+    const prop = try pool.implies(gpa, a0, try pool.eventually(gpa, a1));
+    var graph = try test_graph(gpa, 2, &.{0}, &.{
+        .{ .src = 0, .dst = 1, .act = 0 },
+        .{ .src = 1, .dst = 1, .act = 1 },
+    });
+    defer graph.deinit(gpa);
+    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{prop});
+    defer norm.deinit(gpa);
+    const model: TestModel = .{
+        .state_truth = &.{ 0b01, 0b00 },
+        .enabled_truth = &.{},
+        .angle_act = &.{},
+    };
+    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()));
+    defer cx.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), cx.states[0]);
 }
