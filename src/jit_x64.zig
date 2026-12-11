@@ -4779,23 +4779,27 @@ const JitCompiler = struct {
 
     fn emit_membership_def_miss(self: *JitCompiler) error{OutOfMemory}!MemDefMiss {
         assert(self.code.len > 0 and self.a.pos() > 0);
-        try self.a.mov_rm8_zx(.rdx, .r8, entry_off_deep);
-        try self.a.test_rr32(.rdx, .rdx);
+        try self.a.mov_rm8_zx(.rsi, .r8, entry_off_deep);
+        try self.a.test_rr32(.rsi, .rsi);
         const j_nd = try self.a.jcc_rel32(.e);
         try self.a.alu_ri32(.cmp, .rcx, 1);
         const j_bool = try self.a.jcc_rel32(.be);
-        try self.a.lea32(.rdx, .rcx, -@as(i32, small_int_base));
-        try self.a.alu_ri32(.cmp, .rdx, @intCast(small_int_count));
+        try self.a.lea32(.rsi, .rcx, -@as(i32, small_int_base));
+        try self.a.alu_ri32(.cmp, .rsi, @intCast(small_int_count));
         const j_int = try self.a.jcc_rel32(.b);
-        try self.a.alu_rr32(.or_op, .r11, .rcx);
-        try self.a.test_rr32(.r11, .r11);
+        try self.a.alu_rr32(.or_op, .rdx, .rcx);
+        try self.a.test_rr32(.rdx, .rdx);
         const j_scr = try self.a.jcc_rel32(.s);
-        try self.a.lea64_sib(.r11, .rcx, .rcx, 1, 0);
-        try self.a.mov_rm8_zx_sib(.rdx, .rbp, .r11, 3, entry_off_tag);
+        try self.a.lea64_sib(.rsi, .rcx, .rcx, 1, 0);
+        try self.a.mov_rm8_zx_sib(.rdx, .rbp, .rsi, 3, entry_off_tag);
         try self.a.alu_ri32(.cmp, .rdx, tag_str_v);
         const j_str = try self.a.jcc_rel32(.e);
         try self.a.alu_ri32(.cmp, .rdx, tag_model_v);
+        const j_not_m = try self.a.jcc_rel32(.ne);
+        try self.a.mov_rm32_sib(.rdx, .rbp, .rsi, 3, entry_off_b);
+        try self.a.test_rr32(.rdx, .rdx);
         const j_mod = try self.a.jcc_rel32(.e);
+        self.a.patch_rel32(j_not_m, self.a.pos());
         const j_other = try self.a.jmp_rel32();
         return .{
             .j_nd = j_nd,
@@ -4873,12 +4877,12 @@ const JitCompiler = struct {
         try self.a.mov_rm32(.rdx, .r8, entry_off_a);
         try self.a.lea64_sib(.r9, .r9, .rdx, 2, 0);
         try self.a.alu_rr32(.xor_op, .rsi, .rsi);
-        try self.a.alu_rr32(.xor_op, .r11, .r11);
+        try self.a.alu_rr32(.xor_op, .rdx, .rdx);
         const lp = self.a.pos();
         try self.a.mov_rm32_sib(.rax, .r9, .rsi, 2, 0);
         try self.a.alu_rr32(.cmp, .rcx, .rax);
         const j_hit = try self.a.jcc_rel32(.e);
-        try self.a.alu_rr32(.or_op, .r11, .rax);
+        try self.a.alu_rr32(.or_op, .rdx, .rax);
         try self.a.alu_ri32(.add, .rsi, 1);
         try self.a.alu_rr32(.cmp, .rsi, .rdi);
         self.a.patch_rel32(try self.a.jcc_rel32(.b), lp);
