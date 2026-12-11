@@ -693,6 +693,7 @@ const LowerBuilder = struct {
                     .rejects = .{ .start = start, .len = @intCast(tbl.rejects.len) },
                 } };
             },
+            .guarded_inv => unreachable,
         };
     }
 };
@@ -1083,7 +1084,10 @@ fn lower_invariants(
     const out = try b.gpa.alloc(GpuInvariant, model.invariants.len);
     for (model.invariants, out, 0..) |range, *dst, idx| {
         const fast = if (model.invariants_fast.len != 0)
-            if (model.invariants_fast[idx]) |fp| try b.lower_fast_pred(Word, fp) else null
+            if (model.invariants_fast[idx]) |fp|
+                if (fp == .guarded_inv) null else try b.lower_fast_pred(Word, fp)
+            else
+                null
         else
             null;
         const name = if (idx < names.len) names[idx] else "Invariant";

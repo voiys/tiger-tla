@@ -730,7 +730,16 @@ fn collect_hint(
         .eq, .in_set, .subseteq => {
             const index = (try ctx.target(lhs, !is_action)) orelse return;
             if (kind == .eq) return assignment_hint(ctx, &hints[index], rhs, binds);
-            const id = (try ctx.constant(rhs)) orelse return;
+            var rhs_base = rhs;
+            if (kind == .in_set) {
+                for (0..8) |_| {
+                    const exp = try ctx.expand(rhs_base);
+                    const en = ctx.expr(exp);
+                    if (en != .set_filter or en.set_filter.bound.set_node == none) break;
+                    rhs_base = exp.with(en.set_filter.bound.set_node);
+                }
+            }
+            const id = (try ctx.constant(rhs_base)) orelse return;
             membership_hint(ctx, &hints[index], kind, id) catch |err| switch (err) {
                 error.Bail => {},
                 error.OutOfMemory => return err,
@@ -1297,6 +1306,7 @@ noinline fn Compiler(comptime Word: type) type {
             dyn_quant_test: DynQuant,
             dyn_quant_after: struct { next: DynQuant, skip: u32 },
             box_after_a: Term,
+            leave_prime,
             patch: u32,
             after_if: struct { yes: Term, no: Term, want: Scalar },
             after_yes: struct { no: Term, want: Scalar, guard: u32 },
@@ -1357,6 +1367,7 @@ noinline fn Compiler(comptime Word: type) type {
         writes: u64 = 0,
         initial: bool = false,
         action_pred: bool = false,
+        prime_depth: u32 = 0,
         at_type: ?Scalar = null,
         sym_ops: std.ArrayList(ir.SymOp) = .empty,
         sym_maps: std.ArrayList(u16) = .empty,
@@ -1457,6 +1468,7 @@ noinline fn Compiler(comptime Word: type) type {
                 .jump_if_true => op.jump_if_true = self.pc(),
                 .jump_if_false => op.jump_if_false = self.pc(),
                 .loop_idx => op.loop_idx.loop.end = self.pc(),
+                .loop_int => op.loop_int.end = self.pc(),
                 else => unreachable,
             }
             assert(self.tape + at < self.ops.items.len);
@@ -1485,6 +1497,8 @@ noinline fn Compiler(comptime Word: type) type {
 
         fn compile_expr(self: *Self, t: Term, want: Scalar) Error!void {
             assert(self.work.items.len == 0);
+            assert(self.prime_depth == 0);
+            errdefer self.prime_depth = 0;
             assert(self.tape <= self.ops.items.len);
             self.expr_steps = 0;
             try self.push_expr(t, want);
@@ -1528,6 +1542,10 @@ noinline fn Compiler(comptime Word: type) type {
                     self.patch(b.guard);
                     try self.push_task(.{ .patch = end });
                     try self.push_expr(b.no, b.want);
+                },
+                .leave_prime => {
+                    assert(self.prime_depth > 0);
+                    self.prime_depth -= 1;
                 },
                 .box_after_a => |v_term| {
                     const hit = try self.jump(.{ .jump_if_true = 0 });
@@ -1618,7 +1636,10 @@ noinline fn Compiler(comptime Word: type) type {
             const ctx = self.ctx;
             var t = try ctx.expand(term);
             const n = ctx.expr(t);
-            var source: ir.StateSource = if (self.initial) .next else .current;
+            var source: ir.StateSource = if (self.initial or self.prime_depth > 0)
+                .next
+            else
+                .current;
             if (n == .op and n.op.kind == .prime) {
                 if (self.initial or n.op.args.len != 1) return error.Bail;
                 t = try ctx.expand(t.with(ctx.args(n.op.args)[0]));
@@ -1898,6 +1919,12 @@ noinline fn Compiler(comptime Word: type) type {
                 },
                 .cup, .cap, .set_diff, .set_enum => return self.set_expr(t, kind, args, want),
                 .unchanged, .box_act => return self.expr_action_op(t, kind, args, want),
+                .prime => {
+                    if (self.initial or args.len != 1) return error.Bail;
+                    self.prime_depth += 1;
+                    try self.push_task(.leave_prime);
+                    return self.push_expr(t.with(args[0]), want);
+                },
                 else => {},
             }
             const op: Op, const have: Scalar, const input: Scalar = switch (kind) {
@@ -1941,67 +1968,106 @@ noinline fn Compiler(comptime Word: type) type {
             return self.push_expr(t.with(args[0]), .boolean);
         }
 
+        fn tuple_index_elem(
+            self: *const Self,
+            t: Term,
+            a: @FieldType(ast.Expr, "fcn_apply"),
+        ) Error!?Term {
+            assert(t.env < self.ctx.env.cells.items.len);
+            if (a.args.len != 1) return null;
+            const ft = try self.ctx.expand(t.with(a.fcn));
+            const fn_expr = self.ctx.expr(ft);
+            if (fn_expr != .op or fn_expr.op.kind != .tuple) return null;
+            const idx_id = (try self.ctx.constant(t.with(self.ctx.args(a.args)[0]))) orelse
+                return null;
+            if (self.ctx.env.pool.tag(idx_id) != .int_v) return null;
+            const k = self.ctx.env.pool.int_of(idx_id);
+            const elems = self.ctx.args(fn_expr.op.args);
+            if (k < 1 or k > @as(i64, @intCast(elems.len))) return null;
+            return ft.with(elems[@intCast(k - 1)]);
+        }
+
+        fn op_shape(self: *Self, t: Term, kind: ast.OpKind) Error!?Scalar {
+            assert(t.node < self.ctx.store.nodes.items.len);
+            assert(t.env < self.ctx.env.cells.items.len);
+            return switch (kind) {
+                .neg, .add, .sub, .mul, .mod_op, .div_floor => int_type,
+                .not_op,
+                .eq,
+                .ne,
+                .eqv,
+                .lt,
+                .le,
+                .gt,
+                .ge,
+                .in_set,
+                .not_in_set,
+                .subseteq,
+                .and_op,
+                .conj_list,
+                .or_op,
+                .disj_list,
+                .imp,
+                => .boolean,
+                .cup, .cap, .set_diff => try self.set_shape(t),
+                else => null,
+            };
+        }
+
         fn shape(self: *Self, term: Term) Error!?Scalar {
-            const t = try self.ctx.expand(term);
-            if (try self.read_ref(t)) |read| {
-                return Scalar.from(self.layout.variables[read.index].domain) catch null;
-            }
-            const n = self.ctx.expr(t);
-            switch (n) {
-                .op => |o| return switch (o.kind) {
-                    .neg, .add, .sub, .mul, .mod_op, .div_floor => int_type,
-                    .not_op,
-                    .eq,
-                    .ne,
-                    .eqv,
-                    .lt,
-                    .le,
-                    .gt,
-                    .ge,
-                    .in_set,
-                    .not_in_set,
-                    .subseteq,
-                    .and_op,
-                    .conj_list,
-                    .or_op,
-                    .disj_list,
-                    .imp,
-                    => .boolean,
-                    .cup, .cap, .set_diff => try self.set_shape(t),
-                    else => null,
-                },
-                .quant, .bool_lit => return .boolean,
-                .int_lit => return int_type,
-                .at_val => return self.at_type,
-                .fcn_apply => |a| {
-                    const read = (try self.read_ref(t.with(a.fcn))) orelse return null;
-                    assert(read.index < self.layout.variables.len);
-                    return switch (self.layout.variables[read.index].domain) {
-                        .function => |f| f.elem,
-                        .sequence => |s| s.elem,
-                        else => null,
-                    };
-                },
-                .field_access => |fa| {
-                    const read = (try self.read_ref(t.with(fa.rec))) orelse return null;
-                    const v = self.layout.variables[read.index];
-                    if (v.domain != .record) return null;
-                    for (v.domain.record) |f| if (f.name == fa.field) return f.scalar;
-                    return null;
-                },
-                .apply => switch (builtin_call(self.ctx, t) orelse {
-                    return if (self.sum_definition(t)) int_type else null;
-                }) {
-                    .len, .cardinality => return int_type,
-                    .head => {
-                        const r = (try self.seq_ref(t.with(self.ctx.args(n.apply.args)[0]))) orelse
-                            return null;
-                        return self.layout.variables[r.index].domain.sequence.elem;
+            var cur = term;
+            for (0..32) |_| {
+                const t = try self.ctx.expand(cur);
+                if (try self.read_ref(t)) |read| {
+                    return Scalar.from(self.layout.variables[read.index].domain) catch null;
+                }
+                const n = self.ctx.expr(t);
+                switch (n) {
+                    .op => |o| {
+                        if (o.kind == .prime and o.args.len == 1) {
+                            cur = t.with(self.ctx.args(o.args)[0]);
+                            continue;
+                        }
+                        return self.op_shape(t, o.kind);
+                    },
+                    .quant, .bool_lit => return .boolean,
+                    .int_lit => return int_type,
+                    .at_val => return self.at_type,
+                    .fcn_apply => |a| {
+                        if (try self.tuple_index_elem(t, a)) |elem| {
+                            cur = elem;
+                            continue;
+                        }
+                        const read = (try self.read_ref(t.with(a.fcn))) orelse return null;
+                        assert(read.index < self.layout.variables.len);
+                        return switch (self.layout.variables[read.index].domain) {
+                            .function => |f| f.elem,
+                            .sequence => |seq| seq.elem,
+                            else => null,
+                        };
+                    },
+                    .field_access => |fa| {
+                        const read = (try self.read_ref(t.with(fa.rec))) orelse return null;
+                        const v = self.layout.variables[read.index];
+                        if (v.domain != .record) return null;
+                        for (v.domain.record) |f| if (f.name == fa.field) return f.scalar;
+                        return null;
+                    },
+                    .apply => switch (builtin_call(self.ctx, t) orelse {
+                        return if (self.sum_definition(t)) int_type else null;
+                    }) {
+                        .len, .cardinality => return int_type,
+                        .head => {
+                            const arg0 = t.with(self.ctx.args(n.apply.args)[0]);
+                            const r = (try self.seq_ref(arg0)) orelse return null;
+                            return self.layout.variables[r.index].domain.sequence.elem;
+                        },
+                        else => return null,
                     },
                     else => return null,
-                },
-                else => return null,
+                }
             }
+            return null;
         }
 
         fn set_shape(self: *Self, root: Term) Error!?Scalar {
@@ -2137,6 +2203,9 @@ noinline fn Compiler(comptime Word: type) type {
             want: Scalar,
         ) Error!void {
             if (a.args.len != 1) return error.Bail;
+            if (try self.tuple_index_elem(t, a)) |elem| {
+                return self.push_expr(elem, want);
+            }
             const read = (try self.read_ref(t.with(a.fcn))) orelse return error.Bail;
             try self.note_read(read);
             const idx = t.with(self.ctx.args(a.args)[0]);
@@ -2469,6 +2538,38 @@ noinline fn Compiler(comptime Word: type) type {
             return inv_mask;
         }
 
+        fn test_disproven_by_post(
+            t: ir.PredicateTest(Word),
+            post_mask: Word,
+            post_val: Word,
+        ) bool {
+            assert(Ops.eql(Ops.bit_and(post_mask, post_val), post_val));
+            return switch (t) {
+                .mask => |m| blk: {
+                    assert(Ops.eql(Ops.bit_and(m.mask, m.value), m.value));
+                    const common = Ops.bit_and(post_mask, m.mask);
+                    if (!m.negate) {
+                        break :blk !Ops.eql(
+                            Ops.bit_and(post_val, common),
+                            Ops.bit_and(m.value, common),
+                        );
+                    }
+                    break :blk Ops.eql(common, m.mask) and
+                        Ops.eql(Ops.bit_and(post_val, m.mask), m.value);
+                },
+                .membership => |m| blk: {
+                    assert(m.field.max_code < 64);
+                    const f = m.field;
+                    const fmask = Ops.set_field(Ops.zero, f.offset, f.width, ir.mask64(f.width));
+                    if (!Ops.eql(Ops.bit_and(post_mask, fmask), fmask)) break :blk false;
+                    const raw = Ops.get_field(post_val, f.offset, f.width);
+                    const contains = m.codes & (@as(u64, 1) << @as(u6, @intCast(raw))) != 0;
+                    break :blk (contains != m.negate) == false;
+                },
+                else => false,
+            };
+        }
+
         fn inv_proven_by_post(
             self: *const Self,
             inv_idx: usize,
@@ -2506,6 +2607,11 @@ noinline fn Compiler(comptime Word: type) type {
                     }
                     break :blk true;
                 },
+                .guarded_inv => |gi| test_disproven_by_post(gi.guard, post_mask, post_val) or
+                    (if (gi.guard2) |g2|
+                        test_disproven_by_post(g2, post_mask, post_val)
+                    else
+                        false),
                 else => false,
             };
         }
@@ -3617,7 +3723,12 @@ noinline fn Compiler(comptime Word: type) type {
                                         .rhs = t.with(args[1]),
                                     } });
                                 }
-                                return self.choose_assignment(i, t.with(args[1]), n.op.kind);
+                                return self.choose_assignment(
+                                    i,
+                                    t.with(args[0]),
+                                    t.with(args[1]),
+                                    n.op.kind,
+                                );
                             }
                         }
                     },
@@ -4109,6 +4220,41 @@ noinline fn Compiler(comptime Word: type) type {
             return slot;
         }
 
+        fn open_int_loop(self: *Self, lo: i32, hi: i32) Error!u4 {
+            if (self.loops >= 16) return error.Bail;
+            for (self.goals.items) |goal| {
+                if (goal == .after_then or goal == .after_else or goal == .after_arm) {
+                    return error.Bail;
+                }
+            }
+            const slot: u4 = @intCast(self.loops);
+            try self.emit(.{ .push = ir.int_value(lo) });
+            try self.emit(.{ .push = ir.int_value(hi) });
+            const pc_ = self.pc();
+            try self.emit(.{ .loop_int = .{ .mode = .emit, .slot = slot, .end = 0 } });
+            try self.goals.insert(self.ctx.gpa, self.choices, .{ .end_loop = pc_ });
+            self.loops += 1;
+            self.choices += 1;
+            assert(self.loops <= 16);
+            assert(self.loops == self.choices);
+            return slot;
+        }
+
+        fn open_choice_set(self: *Self, s: Scalar, set_id: Id, field: ir.Field) Error!void {
+            assert(set_id != none);
+            assert(@as(u32, field.offset) + field.width <= self.layout.total_bits);
+            const p = &self.ctx.env.pool;
+            const e = p.get(set_id);
+            if (s == .integer and e.tag == .interval) {
+                const lo = std.math.cast(i32, e.i) orelse return error.Bail;
+                const hi = std.math.cast(i32, p.interval_hi(set_id)) orelse return error.Bail;
+                const slot = try self.open_int_loop(lo, hi);
+                try self.emit(.{ .load_local = slot });
+                return self.emit(.{ .assign_field = field });
+            }
+            try self.open_choice(try self.choice_codes(s, set_id), field);
+        }
+
         fn open_choice(self: *Self, values_: []const u64, field: ir.Field) Error!void {
             assert(values_.len <= max_items);
             assert(@as(u32, field.offset) + field.width <= self.layout.total_bits);
@@ -4128,6 +4274,7 @@ noinline fn Compiler(comptime Word: type) type {
         fn choose_assignment(
             self: *Self,
             index: u6,
+            lhs: Term,
             rhs: Term,
             kind: ast.OpKind,
         ) Error!void {
@@ -4136,35 +4283,68 @@ noinline fn Compiler(comptime Word: type) type {
             const ctx = self.ctx;
             const v = self.layout.variables[index];
             assert(kind == .in_set or kind == .subseteq);
-            const bound = (try ctx.constant(rhs)) orelse return error.Bail;
+            var filters: [8]Term = undefined;
+            var n_filters: usize = 0;
+            var cur_rhs = rhs;
+            if (kind == .in_set) {
+                while (n_filters < filters.len) {
+                    const exp = try ctx.expand(cur_rhs);
+                    const en = ctx.expr(exp);
+                    if (en != .set_filter) break;
+                    const sf = en.set_filter;
+                    const names = ast.AstStore.get_slice(
+                        ast.StrId,
+                        &ctx.store.str_ids,
+                        sf.bound.names,
+                    );
+                    if (sf.bound.is_tuple or names.len != 1 or sf.bound.set_node == none) {
+                        return error.Bail;
+                    }
+                    const penv = try ctx.emit_cell(exp.env, names[0], .thunk, lhs.node, lhs.env);
+                    filters[n_filters] = .{ .node = sf.pred, .env = penv };
+                    n_filters += 1;
+                    cur_rhs = exp.with(sf.bound.set_node);
+                }
+            }
+            const bound = (try ctx.constant(cur_rhs)) orelse return error.Bail;
             const set = if (kind == .subseteq) set: {
                 if (v.domain != .subset) return error.Bail;
                 break :set ctx.env.pool.mk_subset(bound) catch |err| return eval_error(err);
             } else bound;
+            try self.choose_open_domain(index, v, set);
+            try self.mark_write(index);
+            var fi = n_filters;
+            while (fi > 0) {
+                fi -= 1;
+                try self.goal_push(.{ .term = filters[fi] });
+            }
+        }
+
+        fn choose_open_domain(self: *Self, index: u6, v: Variable, set: Id) Error!void {
+            assert(index < self.layout.variables.len);
+            assert(set != none);
+            const ctx = self.ctx;
             const e = ctx.env.pool.get(set);
             if (v.domain == .function) {
                 if (e.tag != .fcn_set) return error.Bail;
                 const f = v.domain.function;
                 const keys = try ctx.elements(e.a, max_items);
                 if (!try ctx.equal_items(f.keys, keys)) return error.Bail;
-                const codes = try self.choice_codes(f.elem, e.b);
                 const spec = self.functions.items[v.layout];
                 for (0..spec.count) |i| {
-                    try self.open_choice(codes, entry_field(spec.first, @intCast(i)));
+                    try self.open_choice_set(f.elem, e.b, entry_field(spec.first, @intCast(i)));
                 }
             } else if (v.domain == .record) {
                 if (e.tag != .rec_set or e.n != v.domain.record.len) return error.Bail;
                 for (v.domain.record, 0..) |rf, i| {
                     if (ctx.env.pool.kid(set, @intCast(i)) != rf.name) return error.Bail;
                     const dom_id = ctx.env.pool.kid(set, @intCast(e.n + i));
-                    const codes = try self.choice_codes(rf.scalar, dom_id);
-                    try self.open_choice(codes, rf.scalar.field(rf.offset, index));
+                    try self.open_choice_set(rf.scalar, dom_id, rf.scalar.field(rf.offset, index));
                 }
             } else {
                 const s = try Scalar.from(v.domain);
-                try self.open_choice(try self.choice_codes(s, set), s.field(v.offset, index));
+                try self.open_choice_set(s, set, s.field(v.offset, index));
             }
-            try self.mark_write(index);
         }
 
         fn choice_codes(self: *Self, s: Scalar, set: Id) Error![]const u64 {
@@ -4743,7 +4923,44 @@ noinline fn Compiler(comptime Word: type) type {
                 }
                 return;
             }
+            if (try self.action_exists_filter(branch, idx, t, q, work)) return;
             try self.action_exists_subset(branch, idx, t, q, work);
+        }
+
+        fn action_exists_filter(
+            self: *Self,
+            branch: Branch,
+            idx: usize,
+            t: Term,
+            q: @FieldType(ast.Expr, "quant"),
+            work: *std.ArrayList(Branch),
+        ) Error!bool {
+            const ctx = self.ctx;
+            assert(!q.is_forall);
+            assert(idx < branch.terms.len);
+            if (q.bounds.len != 1) return false;
+            const b = ctx.store.bounds.items[q.bounds.start];
+            if (b.is_tuple or b.set_node == none) return false;
+            const exp_set = try ctx.expand(t.with(b.set_node));
+            const en = ctx.expr(exp_set);
+            if (en != .set_filter) return false;
+            const sf = en.set_filter;
+            if (sf.bound.is_tuple or sf.bound.set_node == none) return false;
+            const base_id = (try ctx.constant(exp_set.with(sf.bound.set_node))) orelse return false;
+            const elems = ctx.elements(base_id, max_items) catch |err| switch (err) {
+                error.Bail => return false,
+                error.OutOfMemory => return err,
+            };
+            var i = elems.len;
+            while (i > 0) {
+                i -= 1;
+                const pred_t = try ctx.bind_element(exp_set.with(sf.pred), sf.bound, elems[i]);
+                const body_t = try ctx.bind_element(t.with(q.body), b, elems[i]);
+                const rep = [_]BranchTerm{ .{ .term = pred_t }, .{ .term = body_t } };
+                const next = try replace_branch_terms(ctx.gpa, branch.terms, idx, &rep);
+                try work.append(ctx.gpa, .{ .terms = next, .selections = branch.selections });
+            }
+            return true;
         }
 
         fn filter_contains(ctx: Context, filter_set: ?Id, elem: Id) Error!bool {
@@ -5290,9 +5507,50 @@ noinline fn Compiler(comptime Word: type) type {
                     self.ctx.gpa,
                     self.tape_read_bits(self.ops.items[rg.start..][0..rg.len]),
                 );
-                try self.inv_fast.append(self.ctx.gpa, try self.optimize_predicate(&.{term}));
+                const fast = (try self.optimize_predicate(&.{term})) orelse
+                    try self.optimize_guarded_inv(term, rg);
+                try self.inv_fast.append(self.ctx.gpa, fast);
             }
             return true;
+        }
+
+        fn optimize_guarded_inv(
+            self: *Self,
+            term: Term,
+            tape_rg: ir.Range,
+        ) Error!?ir.FastPred(Word) {
+            assert(!self.initial and tape_rg.len > 0);
+            const ctx = self.ctx;
+            const t = try ctx.expand(term);
+            const n = ctx.expr(t);
+            if (n != .op or n.op.kind != .imp or n.op.args.len != 2) return null;
+            const args = ctx.args(n.op.args);
+            var ante_terms: std.ArrayList(Term) = .empty;
+            defer ante_terms.deinit(ctx.gpa);
+            try ctx.flatten(t.with(args[0]), &ante_terms);
+            const old_reads = self.reads;
+            const old_tape = self.tape;
+            defer {
+                self.reads = old_reads;
+                self.tape = old_tape;
+            }
+            var g1: ?ir.PredicateTest(Word) = null;
+            var g2: ?ir.PredicateTest(Word) = null;
+            for (ante_terms.items) |at| {
+                const leaf = self.pattern_leaf(at) catch |err| switch (err) {
+                    error.Bail => continue,
+                    error.OutOfMemory => return err,
+                };
+                const tst = fold_test(leaf) orelse continue;
+                if (g1 == null) {
+                    g1 = tst;
+                } else {
+                    g2 = tst;
+                    break;
+                }
+            }
+            const first = g1 orelse return null;
+            return .{ .guarded_inv = .{ .guard = first, .guard2 = g2, .tape = tape_rg } };
         }
 
         fn try_decompose_forall(
@@ -5315,8 +5573,14 @@ noinline fn Compiler(comptime Word: type) type {
             if (elems.len < 2 or elems.len > 16 or out.items.len + elems.len + remaining > 64) {
                 return false;
             }
+            var flat: std.ArrayList(Term) = .empty;
+            defer flat.deinit(ctx.gpa);
+            for (elems) |elem| try ctx.flatten(elem, &flat);
+            const use_flat = flat.items.len > elems.len and
+                out.items.len + flat.items.len + remaining <= 64;
+            const items = if (use_flat) flat.items else elems;
             const start = out.items.len;
-            for (elems) |elem| _ = try self.compile_one_pred(out, elem, true);
+            for (items) |elem| _ = try self.compile_one_pred(out, elem, true);
             const added = out.items.len - start;
             assert(start + added <= 64);
             if (added != 0) {
@@ -7812,6 +8076,7 @@ const CompileScope = struct {
         env.scopes_frozen = self.scopes_frozen;
         env.step_budget = self.step_budget;
         env.pool.enum_cap = self.enum_cap;
+        env.scratch_op_memo.clear();
         if (self.cell_count == env.cells_frozen and self.scope_count == env.scopes_frozen and
             self.lazy_count == env.lazy_frozen and self.scratch_entries.len == 0)
         {
@@ -9588,5 +9853,36 @@ test "FastGuards compiles inline delta and det scalar preconditions without slow
     try testing.expect(plan.delta_guards.len == plan.delta_rules.len);
     try testing.expect(plan.delta_guards.compact.len > 0);
     for (plan.delta_guards.ranges) |r| try testing.expect(!r.has_slow);
+    try run_compare_cfg(src, cfg_src, true);
+}
+
+test "wave30: tuple indexing, set_filter init, compound prime, and guarded_inv flatten" {
+    const src =
+        \\---- MODULE W30Bitpack ----
+        \\EXTENDS Naturals
+        \\VARIABLES c, pc
+        \\Can == [a : 0..20, b : 0..20]
+        \\Sum == c.a + c.b
+        \\PairLt(p, q) == p[1] < q[1] \/ (p[1] = q[1] /\ p[2] < q[2])
+        \\Init == c \in {x \in Can : x.a + x.b \in 1..20} /\ pc \in [1..2 -> {"go", "done"}]
+        \\Step ==
+        \\    /\ Sum > 1
+        \\    /\ c.a >= 1
+        \\    /\ c' = [c EXCEPT !.a = @ - 1]
+        \\    /\ pc' = [pc EXCEPT ![1] = IF PairLt(<<c.a, 1>>, <<c.b, 2>>) THEN "go" ELSE "done"]
+        \\Done == Sum = 1 /\ UNCHANGED <<c, pc>>
+        \\StepB ==
+        \\    /\ Sum > 1
+        \\    /\ c.b >= 1
+        \\    /\ c' = [c EXCEPT !.b = @ - 1]
+        \\    /\ UNCHANGED pc
+        \\Next == Step \/ StepB \/ Done
+        \\TypeOK == c \in Can /\ pc \in [1..2 -> {"go", "done"}]
+        \\Inv == \A i \in 1..2 :
+        \\    /\ (pc[i] = "done") => Sum >= 1
+        \\    /\ (pc[i] = "go") => PairLt(<<0, 0>>, <<c.a + 1, i>>)
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
     try run_compare_cfg(src, cfg_src, true);
 }

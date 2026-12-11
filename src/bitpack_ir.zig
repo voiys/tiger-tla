@@ -727,6 +727,11 @@ pub fn FastPred(comptime Word: type) type {
         program: []const PredOp(Word),
         reject_patterns: Range,
         reject_table: TruthTable,
+        guarded_inv: struct {
+            guard: PredicateTest(Word),
+            guard2: ?PredicateTest(Word) = null,
+            tape: Range,
+        },
 
         pub inline fn eval(
             self: *const @This(),
@@ -750,6 +755,11 @@ pub fn FastPred(comptime Word: type) type {
                     const raw = Ops.get_field(state, table.offset, table.width);
                     const bit = @as(u64, 1) << @as(u6, @truncate(raw));
                     break :result table.rejects[raw / 64] & bit == 0;
+                },
+                .guarded_inv => |gi| result: {
+                    if (!gi.guard.matches(state)) break :result true;
+                    if (gi.guard2) |g2| if (!g2.matches(state)) break :result true;
+                    break :result try eval_predicate(Word, model, state, gi.tape);
                 },
             };
         }
@@ -1047,6 +1057,7 @@ fn set_element(stack: *Stack, op: SetElementOp, domain: IntRange) Bail!void {
 
 const no_action: u32 = std.math.maxInt(u32);
 const instruction_limit: u32 = 1 << 20;
+const init_instruction_limit: u64 = 1 << 32;
 
 noinline fn Vm(comptime Word: type) type {
     return struct {
@@ -1077,6 +1088,7 @@ noinline fn Vm(comptime Word: type) type {
             at_value: ?u64,
             output: Output,
             emitted_before: u32,
+            saw_child_emit: bool = false,
         };
 
         model: *const Model,
@@ -1102,7 +1114,10 @@ noinline fn Vm(comptime Word: type) type {
         fn run(self: *Self, context: anytype, comptime emit: anytype) Bail!void {
             assert(self.tape.len <= std.math.maxInt(u32));
             assert(self.pc <= self.tape.len);
-            var remaining: u32 = instruction_limit;
+            var remaining: u64 = if (self.action_id == no_action)
+                init_instruction_limit
+            else
+                instruction_limit;
             while (self.pc < self.tape.len and !self.disabled) {
                 if (remaining == 0) return error.Bail;
                 remaining -= 1;
@@ -1537,6 +1552,9 @@ noinline fn Vm(comptime Word: type) type {
             assert(self.stack.floor <= self.stack.len);
             var pending = values;
             const first = (try pending.next_value()) orelse {
+                if (loop.mode == .emit and self.loop_count > 0) {
+                    self.loops[self.loop_count - 1].saw_child_emit = true;
+                }
                 self.pc = loop.end;
                 if (loop.mode != .emit) try self.stack.push(@intFromBool(loop.mode == .all));
                 return;
@@ -1555,7 +1573,10 @@ noinline fn Vm(comptime Word: type) type {
                 .output = undefined,
                 .emitted_before = self.emitted,
             };
-            if (loop.mode == .emit) frame.output = self.output;
+            if (loop.mode == .emit) {
+                frame.output = self.output;
+                if (self.loop_count > 0) self.loops[self.loop_count - 1].saw_child_emit = true;
+            }
             self.loop_count += 1;
             assert(self.loop_count <= self.loops.len);
             self.stack.floor = self.stack.len;
@@ -1577,7 +1598,9 @@ noinline fn Vm(comptime Word: type) type {
             };
             if (!disabled and self.stack.len != frame.stack_len) return error.Bail;
             assert(self.stack.floor == frame.stack_len);
-            if (!disabled and frame.loop.mode == .emit and self.emitted == frame.emitted_before) {
+            if (!disabled and !frame.saw_child_emit and
+                frame.loop.mode == .emit and self.emitted == frame.emitted_before)
+            {
                 if (!Ops.eql(self.output.assigned, frame.output.assigned) or
                     !Ops.eql(self.output.state, frame.output.state) or
                     self.output.logical != frame.output.logical) return error.Bail;
@@ -1595,6 +1618,7 @@ noinline fn Vm(comptime Word: type) type {
                     self.locals[frame.loop.slot] = value;
                     self.pc = frame.body;
                     frame.emitted_before = self.emitted;
+                    frame.saw_child_emit = false;
                     return;
                 }
             }
@@ -2695,10 +2719,8 @@ inline fn fast_guard_mask_block(
     const vals: Vec = guards.guard_vals[base..][0..lanes].*;
     const enabled = (current & masks) == vals;
     var active: Mask = 0;
-    if (comptime builtin.cpu.arch.endian() == .little) {
-        active = @bitCast(enabled);
-    } else {
-        inline for (0..lanes) |lane| active |= @as(Mask, @intFromBool(enabled[lane])) << lane;
+    inline for (0..lanes) |lane| {
+        if (enabled[lane]) active |= @as(Mask, 1) << lane;
     }
     const count = guards.len - base;
     if (count < lanes) active &= @intCast(mask64(count));
@@ -2955,19 +2977,29 @@ inline fn rule_block(
     context: anytype,
     comptime emit: anytype,
 ) Bail!void {
-    const Vec = @Vector(lanes, Word);
     const Mask = std.meta.Int(.unsigned, lanes);
     assert(base < rules.len);
     assert(base + lanes <= rules.guard_masks.len);
-    const current: Vec = @splat(state);
-    const masks: Vec = rules.guard_masks[base..][0..lanes].*;
-    const vals: Vec = rules.guard_vals[base..][0..lanes].*;
-    const enabled = (current & masks) == vals;
     var active: Mask = 0;
-    if (comptime builtin.cpu.arch.endian() == .little) {
-        active = @bitCast(enabled);
+    if (comptime builtin.mode == .Debug) {
+        inline for (0..lanes) |lane| {
+            if ((state & rules.guard_masks[base + lane]) == rules.guard_vals[base + lane]) {
+                active |= @as(Mask, 1) << lane;
+            }
+        }
     } else {
-        inline for (0..lanes) |lane| active |= @as(Mask, @intFromBool(enabled[lane])) << lane;
+        const Vec = @Vector(lanes, Word);
+        const current: Vec = @splat(state);
+        const masks: Vec = rules.guard_masks[base..][0..lanes].*;
+        const vals: Vec = rules.guard_vals[base..][0..lanes].*;
+        const enabled = (current & masks) == vals;
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            active = @bitCast(enabled);
+        } else {
+            inline for (0..lanes) |lane| {
+                active |= @as(Mask, @intFromBool(enabled[lane])) << lane;
+            }
+        }
     }
     const count = rules.len - base;
     if (count < lanes) active &= @intCast(mask64(count));
