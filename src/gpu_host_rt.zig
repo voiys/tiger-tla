@@ -23,10 +23,9 @@ const WordVal = gpu_ir.WordVal;
 const HostDom = gpu_ir.HostDom;
 const HostRegion = gpu_ir.HostRegion;
 
-const memo_slots: usize = 1 << 17;
-const memo_mask: usize = memo_slots - 1;
+const memo_init_slots: usize = 256;
+const memo_max_slots: usize = 1 << 17;
 const memo_probe: usize = 16;
-const memo_busy: u64 = 1;
 const scratch_reset_cap: u32 = 65536;
 const var_cache_slots: usize = 64;
 const var_cache_mask: usize = var_cache_slots - 1;
@@ -63,6 +62,8 @@ const HostWorker = struct {
     vm: general_ir.VmExec = .{},
     var_cache: [var_cache_slots]VarCacheEntry = [_]VarCacheEntry{.{}} ** var_cache_slots,
     var_cache_epoch: u64 = 1,
+    memo: []MemoEntry = &.{},
+    memo_used: usize = 0,
     hits: u64 = 0,
     misses: u64 = 0,
     inited: bool = false,
@@ -74,9 +75,7 @@ pub const HostRuntime = struct {
     vm_model: general_ir.CompiledModel = .empty,
     group_entries: []u32 = &.{},
     subset_meta: []SubsetMeta = &.{},
-    memo: []MemoEntry = &.{},
     lanes: u8,
-    shared_memo: bool,
     workers: []align(64) HostWorker,
 
     pub fn init(
@@ -95,14 +94,12 @@ pub const HostRuntime = struct {
         }
         const smeta = try build_subset_meta(gpa, &master.pool, prog.host_doms);
         errdefer free_subset_meta(gpa, smeta);
-        const memo = try gpa.alloc(MemoEntry, memo_slots);
-        errdefer gpa.free(memo);
-        @memset(memo, .{});
         const ws = try gpa.alignedAlloc(HostWorker, .@"64", n_workers);
         errdefer gpa.free(ws);
         for (ws) |*w| w.* = .{};
         errdefer {
             for (ws) |*w| {
+                if (w.memo.len > 0) gpa.free(w.memo);
                 w.vm.deinit(gpa);
                 if (w.inited) w.env.deinit_worker();
             }
@@ -117,9 +114,7 @@ pub const HostRuntime = struct {
             .vm_model = built.model,
             .group_entries = built.group_entries,
             .subset_meta = smeta,
-            .memo = memo,
             .lanes = gpu_ir.kind_lanes(prog.word_kind),
-            .shared_memo = n_workers > 1,
             .workers = ws,
         };
     }
@@ -128,11 +123,11 @@ pub const HostRuntime = struct {
         assert(self.workers.len >= 1);
         assert(self.lanes >= 1 and self.lanes <= 8);
         for (self.workers) |*w| {
+            if (w.memo.len > 0) self.gpa.free(w.memo);
             w.vm.deinit(self.gpa);
             if (w.inited) w.env.deinit_worker();
         }
         self.gpa.free(self.workers);
-        if (self.memo.len > 0) self.gpa.free(self.memo);
         free_subset_meta(self.gpa, self.subset_meta);
         if (self.group_entries.len > 0) self.gpa.free(self.group_entries);
         self.vm_model.deinit(self.gpa);
@@ -220,6 +215,40 @@ pub const HostRuntime = struct {
         return if (ok) 0 else 1;
     }
 
+    fn worker_memo_cap(self: *const HostRuntime) usize {
+        assert(self.workers.len >= 1 and self.workers.len <= 256);
+        const per = @max(memo_init_slots, memo_max_slots / self.workers.len);
+        const cap = @as(usize, 1) << std.math.log2_int(usize, per);
+        assert(cap >= memo_init_slots and std.math.isPowerOfTwo(cap));
+        return cap;
+    }
+
+    fn ensure_worker_memo(self: *const HostRuntime, hw: *HostWorker) Allocator.Error!void {
+        assert(self.lanes >= 1 and self.lanes <= 8);
+        const cap = self.worker_memo_cap();
+        if (hw.memo.len == 0) {
+            const mem = try self.gpa.alloc(MemoEntry, memo_init_slots);
+            @memset(mem, .{});
+            hw.memo = mem;
+            hw.memo_used = 0;
+            return;
+        }
+        assert(std.math.isPowerOfTwo(hw.memo.len));
+        if ((hw.memo_used + 1) * 2 <= hw.memo.len or hw.memo.len >= cap) return;
+        const new_len = @min(hw.memo.len * 4, cap);
+        const next = try self.gpa.alloc(MemoEntry, new_len);
+        @memset(next, .{});
+        var new_used: usize = 0;
+        for (hw.memo) |e| {
+            if (e.tag < 2) continue;
+            const eh = hash_key(e.group, &e.key, self.lanes);
+            memo_store(next, &new_used, e.group, &e.key, &e.val, self.lanes, eh, e.tag);
+        }
+        self.gpa.free(hw.memo);
+        hw.memo = next;
+        hw.memo_used = new_used;
+    }
+
     fn eval_region(
         self: *HostRuntime,
         wid: u32,
@@ -243,18 +272,9 @@ pub const HostRuntime = struct {
 
         const h = hash_key(reg.memo_group, &key_w, lanes);
         const tag = (h | 2) & ~@as(u64, 1);
-        if (!reg.reads_primed) {
+        if (!reg.reads_primed and hw.memo.len > 0) {
             var hit_w: WordVal = gpu_ir.word_zero;
-            if (memo_lookup(
-                self.memo,
-                reg.memo_group,
-                &key_w,
-                lanes,
-                h,
-                tag,
-                self.shared_memo,
-                &hit_w,
-            )) {
+            if (memo_lookup(hw.memo, reg.memo_group, &key_w, lanes, h, tag, &hit_w)) {
                 hw.hits += 1;
                 return self.apply_result(reg, &hit_w, os_ptr, oa_ptr, out_val);
             }
@@ -264,16 +284,8 @@ pub const HostRuntime = struct {
         const ok = try self.compute_miss(hw, rid, reg, cur_w, os_ptr, &res_w);
         if (!ok) return false;
         if (!reg.reads_primed) {
-            memo_store(
-                self.memo,
-                reg.memo_group,
-                &key_w,
-                &res_w,
-                lanes,
-                h,
-                tag,
-                self.shared_memo,
-            );
+            try self.ensure_worker_memo(hw);
+            memo_store(hw.memo, &hw.memo_used, reg.memo_group, &key_w, &res_w, lanes, h, tag);
         }
         return self.apply_result(reg, &res_w, os_ptr, oa_ptr, out_val);
     }
@@ -468,17 +480,16 @@ fn memo_lookup(
     lanes: usize,
     h: u64,
     tag: u64,
-    shared: bool,
     out_val: *WordVal,
 ) bool {
-    assert(memo.len == memo_slots);
+    assert(memo.len > 0 and std.math.isPowerOfTwo(memo.len));
     assert(tag >= 2);
-    const base: usize = @intCast(h & memo_mask);
+    const mask = memo.len - 1;
+    const base: usize = @intCast(h & mask);
     for (0..memo_probe) |p| {
-        const e = &memo[(base + p) & memo_mask];
-        const etag = if (shared) @atomicLoad(u64, &e.tag, .acquire) else e.tag;
-        if (etag == 0) return false;
-        if (etag == tag and e.group == group and
+        const e = &memo[(base + p) & mask];
+        if (e.tag == 0) return false;
+        if (e.tag == tag and e.group == group and
             std.mem.eql(u64, e.key[0..lanes], key[0..lanes]))
         {
             @memcpy(out_val[0..lanes], e.val[0..lanes]);
@@ -490,53 +501,38 @@ fn memo_lookup(
 
 fn memo_store(
     memo: []MemoEntry,
+    used: *usize,
     group: u16,
     key: *const WordVal,
     val: *const WordVal,
     lanes: usize,
     h: u64,
     tag: u64,
-    shared: bool,
 ) void {
-    assert(memo.len == memo_slots);
+    assert(memo.len > 0 and std.math.isPowerOfTwo(memo.len));
     assert(tag >= 2);
-    const base: usize = @intCast(h & memo_mask);
-    if (!shared) {
-        var target: usize = base;
-        for (0..memo_probe) |p| {
-            const idx = (base + p) & memo_mask;
-            const e = &memo[idx];
-            if (e.tag == 0 or (e.tag == tag and e.group == group and
-                std.mem.eql(u64, e.key[0..lanes], key[0..lanes])))
-            {
-                target = idx;
-                break;
-            }
-        }
-        memo[target].tag = tag;
-        memo[target].group = group;
-        @memcpy(memo[target].key[0..lanes], key[0..lanes]);
-        @memcpy(memo[target].val[0..lanes], val[0..lanes]);
-        return;
-    }
+    const mask = memo.len - 1;
+    const base: usize = @intCast(h & mask);
+    var target: usize = base;
     for (0..memo_probe) |p| {
-        const idx = (base + p) & memo_mask;
+        const idx = (base + p) & mask;
         const e = &memo[idx];
-        const etag = @atomicLoad(u64, &e.tag, .acquire);
-        if (etag == tag and e.group == group and
+        if (e.tag == 0) {
+            target = idx;
+            used.* += 1;
+            break;
+        }
+        if (e.tag == tag and e.group == group and
             std.mem.eql(u64, e.key[0..lanes], key[0..lanes]))
         {
-            return;
-        }
-        if (etag != 0) continue;
-        if (@cmpxchgStrong(u64, &e.tag, 0, memo_busy, .acq_rel, .acquire) == null) {
-            e.group = group;
-            @memcpy(e.key[0..lanes], key[0..lanes]);
-            @memcpy(e.val[0..lanes], val[0..lanes]);
-            @atomicStore(u64, &e.tag, tag, .release);
-            return;
+            target = idx;
+            break;
         }
     }
+    memo[target].tag = tag;
+    memo[target].group = group;
+    @memcpy(memo[target].key[0..lanes], key[0..lanes]);
+    @memcpy(memo[target].val[0..lanes], val[0..lanes]);
 }
 
 fn build_subset_meta(
@@ -1027,4 +1023,68 @@ fn encode_dom(
             .function => |fd| try push_encode_fcn(p, &stk, &sp, fd, t.off, t.val),
         }
     }
+}
+
+test "gpu_host_rt: lazy small memo starts at 0 bytes and grows cleanly without leaks" {
+    const gpu_lower = @import("gpu_lower.zig");
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const tla_src =
+        \\---- MODULE HostMemoLazy ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\RECURSIVE SumTo(_)
+        \\SumTo(n) == IF n = 0 THEN 0 ELSE n + SumTo(n - 1)
+        \\TypeOK == x \in 0..6
+        \\Init == x = 0
+        \\Next == x' = SumTo(x)
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try gpu_lower.try_lower_extended(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    try testing.expect(prog.host_regions.len > 0);
+
+    var rt = try HostRuntime.init(gpa, &loaded.env, &prog, 1);
+    defer rt.deinit();
+    try testing.expectEqual(@as(usize, 0), rt.workers[0].memo.len);
+
+    var cur: [8]u64 = .{ 2, 0, 0, 0, 0, 0, 0, 0 };
+    var out_v: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), HostRuntime.eval_c(&rt, 0, 0, &cur, null, null, &out_v));
+    try testing.expectEqual(@as(u64, 3), out_v);
+    try testing.expectEqual(memo_init_slots, rt.workers[0].memo.len);
+    try testing.expectEqual(@as(c_int, 0), HostRuntime.eval_c(&rt, 0, 0, &cur, null, null, &out_v));
+    try testing.expectEqual(@as(u64, 1), rt.workers[0].hits);
+
+    for (0..600) |i| {
+        try rt.ensure_worker_memo(&rt.workers[0]);
+        var k: WordVal = gpu_ir.word_zero;
+        k[0] = @intCast(i + 100);
+        var v: WordVal = gpu_ir.word_zero;
+        v[0] = @intCast(i * 3 + 7);
+        const h = hash_key(1, &k, rt.lanes);
+        const tag = (h | 2) & ~@as(u64, 1);
+        memo_store(rt.workers[0].memo, &rt.workers[0].memo_used, 1, &k, &v, rt.lanes, h, tag);
+    }
+    try testing.expectEqual(@as(usize, 4096), rt.workers[0].memo.len);
+    var hits: usize = 0;
+    for (0..600) |i| {
+        var k: WordVal = gpu_ir.word_zero;
+        k[0] = @intCast(i + 100);
+        var out_hit: WordVal = gpu_ir.word_zero;
+        const h = hash_key(1, &k, rt.lanes);
+        const tag = (h | 2) & ~@as(u64, 1);
+        if (memo_lookup(rt.workers[0].memo, 1, &k, rt.lanes, h, tag, &out_hit)) {
+            try testing.expectEqual(@as(u64, i * 3 + 7), out_hit[0]);
+            hits += 1;
+        }
+    }
+    try testing.expect(hits >= 550);
 }

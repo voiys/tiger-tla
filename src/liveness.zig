@@ -1471,8 +1471,10 @@ pub const GraphEvaluator = struct {
         state_idx: u32,
         atom_id: u32,
     ) EvalError!bool,
-    /// Optional precomputed 1-bit-per-state bitsets indexed by `ext_id` (skips duplicate cache).
+    /// Optional precomputed 1-bit-per-state bitsets for `.state_pred` indexed by `ext_id`.
     state_bits: []const []const u64 = &.{},
+    /// Optional precomputed 1-bit-per-state bitsets for `.enabled_angle` indexed by `ext_id`.
+    enabled_bits: []const []const u64 = &.{},
 
     pub fn state_atom(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
         assert(state_idx < invalid_id);
@@ -1510,6 +1512,20 @@ pub const LiveGraph = struct {
     edge_act: []i32,
     edge_csr: []u32,
 
+    fn has_parallel_edge(
+        tos: []const u32,
+        acts: []const i32,
+        dst: u32,
+        act: i32,
+    ) bool {
+        assert(tos.len == acts.len);
+        assert(dst < invalid_id);
+        for (tos, acts) |t, a| {
+            if (t == dst and a == act) return true;
+        }
+        return false;
+    }
+
     pub fn build(gpa: std.mem.Allocator, csr: *const types.CsrGraph) Error!LiveGraph {
         csr.validate();
         const n = csr.state_count;
@@ -1535,20 +1551,29 @@ pub const LiveGraph = struct {
             var e: u32 = csr.offsets[s];
             while (e < csr.offsets[s + 1]) : (e += 1) {
                 const t = csr.edges[e];
+                const edge_act = csr.edge_acts[e];
                 assert(t < n);
-                if (!keep_parallel and mark[t] == s) continue;
+                if (!keep_parallel and mark[t] == s and
+                    has_parallel_edge(
+                        to.items[edge_start[s]..],
+                        act.items[edge_start[s]..],
+                        t,
+                        edge_act,
+                    ))
+                {
+                    continue;
+                }
                 mark[t] = s;
                 to.appendAssumeCapacity(t);
-                act.appendAssumeCapacity(csr.edge_acts[e]);
+                act.appendAssumeCapacity(edge_act);
                 if (keep_parallel) csr_ids.appendAssumeCapacity(e);
             }
-            if (keep_parallel or mark[s] != s) {
-                to.appendAssumeCapacity(s);
-                act.appendAssumeCapacity(-1);
-                if (keep_parallel) csr_ids.appendAssumeCapacity(invalid_id);
-            }
+            to.appendAssumeCapacity(s);
+            act.appendAssumeCapacity(-1);
+            if (keep_parallel) csr_ids.appendAssumeCapacity(invalid_id);
         }
         edge_start[n] = @intCast(to.items.len);
+        assert(edge_start[n] == act.items.len);
         const edge_to = try to.toOwnedSlice(gpa);
         errdefer gpa.free(edge_to);
         const edge_act = try act.toOwnedSlice(gpa);
@@ -1722,11 +1747,19 @@ const Checker = struct {
         self.eval_stack.deinit(self.gpa);
     }
 
-    fn has_precomputed_bits(self: *const Checker, ext_id: u32) bool {
+    fn precomputed_bits(self: *const Checker, info: AtomInfo) ?[]const u64 {
         assert(self.live.state_count == self.csr.state_count);
-        assert(ext_id < invalid_id);
-        return ext_id < self.evaluator.state_bits.len and
-            self.evaluator.state_bits[ext_id].len > 0;
+        assert(info.kind != .action_pred);
+        assert(info.ext_id < invalid_id);
+        const table = switch (info.kind) {
+            .state_pred => self.evaluator.state_bits,
+            .enabled_angle => self.evaluator.enabled_bits,
+            .action_pred => unreachable,
+        };
+        if (info.ext_id < table.len and table[info.ext_id].len > 0) {
+            return table[info.ext_id];
+        }
+        return null;
     }
 
     /// Evaluates every fairness `ENABLED <<A>>_v` atom on every state up front (TLC's order).
@@ -1735,7 +1768,7 @@ const Checker = struct {
         assert(self.live.state_count == self.csr.state_count);
         for (self.pool.atoms.items, 0..) |info, index| {
             if (info.kind != .enabled_angle) continue;
-            if (self.has_precomputed_bits(info.ext_id)) continue;
+            if (self.precomputed_bits(info) != null) continue;
             var s: u32 = 0;
             while (s < self.live.state_count) : (s += 1) {
                 _ = try self.eval_state_atom(@intCast(index), info, s);
@@ -1782,8 +1815,7 @@ const Checker = struct {
     fn eval_state_atom(self: *Checker, atom_index: u32, info: AtomInfo, state: u32) Error!bool {
         assert(info.kind != .action_pred);
         assert(state < self.live.state_count);
-        if (self.has_precomputed_bits(info.ext_id)) {
-            const bits = self.evaluator.state_bits[info.ext_id];
+        if (self.precomputed_bits(info)) |bits| {
             const w: usize = @intCast(state >> 6);
             assert(w < bits.len);
             return (bits[w] & (@as(u64, 1) << @intCast(state & 63))) != 0;
@@ -3263,8 +3295,36 @@ const Search = struct {
         return self.project();
     }
 
-    /// Projects the product lasso onto graph states, collapsing repeated (stuttering) states.
+    fn is_nonstutter_self_loop(self: *Search, state: u32, edge: u32) Error!bool {
+        const live = self.chk.live;
+        assert(state < live.state_count);
+        assert(edge >= live.edge_start[state] and edge < live.edge_start[state + 1]);
+        assert(live.edge_to[edge] == state);
+        if (live.edge_act[edge] < 0) return false;
+        if (live.edge_csr.len > 0) return live.edge_csr[edge] != invalid_id;
+        var stutter_e: u32 = invalid_id;
+        var e: u32 = live.edge_start[state];
+        while (e < live.edge_start[state + 1]) : (e += 1) {
+            if (live.edge_act[e] < 0) {
+                stutter_e = e;
+                break;
+            }
+        }
+        if (stutter_e == invalid_id) return true;
+        for (self.chk.pool.atoms.items, 0..) |info, idx| {
+            if (info.kind != .action_pred) continue;
+            const act_edge_ok = try self.chk.eval_edge_atom(@intCast(idx), info, state, edge);
+            const act_st_ok = try self.chk.eval_edge_atom(@intCast(idx), info, state, stutter_e);
+            if (act_edge_ok != act_st_ok) return true;
+        }
+        return false;
+    }
+
+    /// Projects the product lasso onto graph states, collapsing stuttering steps while
+    /// preserving non-stuttering self-loops (such as symmetry quotient edges).
     fn project(self: *Search) Error!Counterexample {
+        assert(self.pre_nodes.items.len >= 1);
+        assert(self.cyc_nodes.items.len >= 2);
         const gpa = self.chk.gpa;
         const live = self.chk.live;
         var states: std.ArrayList(u32) = .empty;
@@ -3274,18 +3334,23 @@ const Search = struct {
         var last: u32 = invalid_id;
         for (self.pre_nodes.items, 0..) |n, i| {
             const st = self.prod.state_of(n);
-            if (st == last) continue;
+            const is_loop = i > 0 and st == last and
+                try self.is_nonstutter_self_loop(st, self.pre_edges.items[i - 1]);
+            if (st == last and !is_loop) continue;
             last = st;
             try states.append(gpa, last);
-            try actions.append(gpa, if (i == 0) -1 else live.edge_act[self.pre_edges.items[i - 1]]);
+            const act = if (i == 0) -1 else live.edge_act[self.pre_edges.items[i - 1]];
+            try actions.append(gpa, act);
         }
         const loop_start = states.items.len - 1;
         var loop_action: i32 = -1;
         const cyc = self.cyc_nodes.items;
         for (cyc[1..], 1..) |n, i| {
             const st = self.prod.state_of(n);
-            if (st == last) continue;
-            const act = live.edge_act[self.cyc_edges.items[i - 1]];
+            const edge = self.cyc_edges.items[i - 1];
+            const is_loop = st == last and try self.is_nonstutter_self_loop(st, edge);
+            if (st == last and !is_loop) continue;
+            const act = live.edge_act[edge];
             if (i == cyc.len - 1) {
                 loop_action = act;
                 break;
@@ -4391,4 +4456,166 @@ test "wave30: sparse tableau product (>8 particles) and precomputed state_bits" 
     try testing.expectEqual(@as(u32, 0), cx.states[0]);
     try testing.expectEqual(@as(usize, 2), cx.states.len);
     try testing.expectEqual(@as(u32, 1), cx.states[1]);
+}
+
+const QuotientSelfLoopModel = struct {
+    state_truth: []const u32,
+    enabled_truth: []const u32,
+    angle_act: []const i32,
+
+    fn evaluator(self: *const QuotientSelfLoopModel) GraphEvaluator {
+        assert(self.enabled_truth.len <= 16);
+        assert(self.angle_act.len <= 16);
+        return .{
+            .ctx = self,
+            .state_atom_fn = state_atom,
+            .action_atom_fn = action_atom,
+            .enabled_angle_fn = enabled_angle,
+        };
+    }
+
+    fn state_atom(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
+        const self: *const QuotientSelfLoopModel = @ptrCast(@alignCast(ctx));
+        assert(atom_id < self.state_truth.len);
+        assert(state_idx < 32);
+        return (self.state_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
+    }
+
+    fn enabled_angle(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
+        const self: *const QuotientSelfLoopModel = @ptrCast(@alignCast(ctx));
+        assert(atom_id < self.enabled_truth.len);
+        assert(state_idx < 32);
+        return (self.enabled_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
+    }
+
+    fn action_atom(
+        ctx: *const anyopaque,
+        src: u32,
+        _: u32,
+        act_id: i32,
+        _: u32,
+        atom_id: u32,
+    ) EvalError!bool {
+        const self: *const QuotientSelfLoopModel = @ptrCast(@alignCast(ctx));
+        assert(atom_id < self.angle_act.len);
+        assert(src < 32);
+        return act_id == self.angle_act[atom_id];
+    }
+};
+
+test "fairness cache and precomputed bits do not alias state_pred with enabled_angle on ext_id" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+
+    // State atom P and ENABLED atom both share ext_id == 0!
+    // P is TRUE only at state 1; ENABLED(A) is TRUE at state 0; A transitions 0 -> 1.
+    // Property `<>P` holds iff ENABLED(A) is recognized as TRUE (not aliased onto P=FALSE).
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const en_a = try pool.add_atom(gpa, .enabled_angle, 0);
+    const act_a = try pool.add_atom(gpa, .action_pred, 0);
+    const wf_a = try pool.weak_fair(gpa, en_a, act_a);
+    const prop = try pool.eventually(gpa, p);
+
+    var graph = try test_graph(gpa, 2, &.{0}, &.{.{ .src = 0, .dst = 1, .act = 0 }});
+    defer graph.deinit(gpa);
+
+    const state_bit0 = [_]u64{0b10};
+    const state_slices = [_][]const u64{&state_bit0};
+    const model: TestModel = .{
+        .state_truth = &.{0b00},
+        .enabled_truth = &.{0b01},
+        .angle_act = &.{0},
+    };
+    var ev = model.evaluator();
+    ev.state_bits = &state_slices;
+
+    var norm = try normalize_temporal(gpa, &pool, &.{wf_a}, &.{prop});
+    defer norm.deinit(gpa);
+    try testing.expect(try check_liveness(gpa, &pool, &norm, &graph, ev) == .satisfied);
+
+    // Now test explicit enabled_bits overriding enabled_truth independently of state_bits[0].
+    const en_bit0 = [_]u64{0b01};
+    const en_slices = [_][]const u64{&en_bit0};
+    const model_en_bits: TestModel = .{
+        .state_truth = &.{0b00},
+        .enabled_truth = &.{0b00},
+        .angle_act = &.{0},
+    };
+    var ev2 = model_en_bits.evaluator();
+    ev2.state_bits = &state_slices;
+    ev2.enabled_bits = &en_slices;
+    try testing.expect(try check_liveness(gpa, &pool, &norm, &graph, ev2) == .satisfied);
+}
+
+test "symmetry quotient self-loops under WF preserve alternating steps without stuttering" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |with_sym_rows| {
+        var pool = try TempExprPool.init(gpa);
+        defer pool.deinit(gpa);
+
+        // Two interchangeable processes step on the single quotient representative state 0:
+        // act 0 (P1) and act 1 (P2), both self-loops 0 -> 0. Both have WF(<Pi>_v).
+        // Under []<>goal with goal FALSE at 0, the fair alternating lasso 0 -> 0 -> 0
+        // violates []<>goal and must project as a real cycle (loop_to >= 0), not stuttering.
+        const goal = try pool.add_atom(gpa, .state_pred, 0);
+        const en1 = try pool.add_atom(gpa, .enabled_angle, 0);
+        const en2 = try pool.add_atom(gpa, .enabled_angle, 1);
+        const a1 = try pool.add_atom(gpa, .action_pred, 0);
+        const a2 = try pool.add_atom(gpa, .action_pred, 1);
+        const wf1 = try pool.weak_fair(gpa, en1, a1);
+        const wf2 = try pool.weak_fair(gpa, en2, a2);
+        const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
+
+        var graph = try test_graph(gpa, 1, &.{0}, &.{
+            .{ .src = 0, .dst = 0, .act = 0 },
+            .{ .src = 0, .dst = 0, .act = 1 },
+        });
+        defer graph.deinit(gpa);
+        if (with_sym_rows) {
+            const sym = try gpa.alloc(u32, 2);
+            sym[0] = 0;
+            sym[1] = 1;
+            graph.sym_succ_rows = sym;
+        }
+
+        const qm: QuotientSelfLoopModel = .{
+            .state_truth = &.{0b0},
+            .enabled_truth = &.{ 0b1, 0b1 },
+            .angle_act = &.{ 0, 1 },
+        };
+        var norm = try normalize_temporal(gpa, &pool, &.{ wf1, wf2 }, &.{prop});
+        defer norm.deinit(gpa);
+
+        var cx = try expect_violation(
+            try check_liveness(gpa, &pool, &norm, &graph, qm.evaluator()),
+        );
+        defer cx.deinit(gpa);
+        try testing.expect(cx.loop_to >= 0);
+        const ls: usize = @intCast(cx.loop_to);
+        try testing.expect(ls < cx.states.len);
+        var saw_a0 = cx.loop_action == 0;
+        var saw_a1 = cx.loop_action == 1;
+        for (cx.actions[ls + 1 ..]) |a| {
+            if (a == 0) saw_a0 = true;
+            if (a == 1) saw_a1 = true;
+        }
+        try testing.expect(saw_a0 and saw_a1);
+    }
+
+    // Explicit same-state non-distinguishable self-loop without sym_succ_rows still stutters.
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const goal = try pool.add_atom(gpa, .state_pred, 0);
+    const prop = try pool.eventually(gpa, goal);
+    var graph = try test_graph(gpa, 1, &.{0}, &.{.{ .src = 0, .dst = 0, .act = 2 }});
+    defer graph.deinit(gpa);
+    const model: TestModel = .{ .state_truth = &.{0b0}, .enabled_truth = &.{}, .angle_act = &.{} };
+    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{prop});
+    defer norm.deinit(gpa);
+    var cx = try expect_violation(
+        try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()),
+    );
+    defer cx.deinit(gpa);
+    try testing.expectEqual(@as(i64, -1), cx.loop_to);
 }

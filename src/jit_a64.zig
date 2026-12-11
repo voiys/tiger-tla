@@ -1487,7 +1487,13 @@ const JitCompiler = struct {
             while (rel < self.unit_len) : (rel += 1) {
                 if (rel > bstart and self.is_target.items[rel] != 0) break;
                 const inst = self.code[self.unit_base + rel];
-                cur += if (inst.op == .call_def) 1 else op_push_delta(inst.op);
+                if (inst.op == .call_def or inst.op == .load_or_call_thunk) {
+                    cur += 1;
+                } else if (inst.op == .eval_enabled) {
+                    cur += 1 - @as(i32, inst.b);
+                } else {
+                    cur += op_push_delta(inst.op);
+                }
                 if (cur > hw) hw = cur;
                 if (cur < 0) cur = 0;
                 if (inst.op == .jmp or inst.op == .ret_val or inst.op == .ret_bool or
@@ -4458,6 +4464,46 @@ const JitCompiler = struct {
         return .{ m5, j_miss3, j_miss4 };
     }
 
+    const MemDefMiss = struct {
+        m3: u32,
+        j_bool: u32,
+        j_int: u32,
+        m4: u32,
+    };
+
+    fn emit_membership_def_miss(self: *JitCompiler) error{OutOfMemory}!MemDefMiss {
+        assert(self.code.len > 0 and self.a.pos() > 0);
+        assert(small_int_base > 1 and small_int_count > 0);
+        try self.a.ldrb_u(.x2, .x8, entry_off_deep);
+        const m3 = try self.a.cbz_placeholder(false, .x2);
+        // Bool fast-miss: sound iff x <= 1 and every set element <= 1 (or_all in x6 <= 1).
+        try self.a.cmp_ri32(.x1, 1);
+        const j_not_bool = try self.a.b_cond_placeholder(.hi);
+        try self.a.cmp_ri32(.x6, 1);
+        const j_bool = try self.a.b_cond_placeholder(.ls);
+        const j_bool_bad = try self.a.b_placeholder();
+        self.a.patch_cond(j_not_bool);
+        // Small-int fast-miss: sound iff x and every set element are small ints.
+        try self.a.sub_ri32(.x2, .x1, small_int_base);
+        try self.a.cmp_ri32(.x2, small_int_count);
+        const j_not_int = try self.a.b_cond_placeholder(.cs);
+        try self.a.mov_ri32(.x4, 0);
+        const chk_lp = self.a.pos();
+        try self.a.ldr_reg32_lsl2(.x5, .x9, .x4);
+        try self.a.sub_ri32(.x2, .x5, small_int_base);
+        try self.a.cmp_ri32(.x2, small_int_count);
+        const j_elem_bad = try self.a.b_cond_placeholder(.cs);
+        try self.a.add_ri32(.x4, .x4, 1);
+        try self.a.cmp_rr32(.x4, .x3);
+        try self.a.b_cond_to(.cc, chk_lp);
+        const j_int = try self.a.b_placeholder();
+        self.a.patch_b(j_bool_bad);
+        self.a.patch_cond(j_not_int);
+        self.a.patch_cond(j_elem_bad);
+        const m4 = try self.a.b_placeholder();
+        return .{ .m3 = m3, .j_bool = j_bool, .j_int = j_int, .m4 = m4 };
+    }
+
     fn emit_membership(
         self: *JitCompiler,
         inst: Inst,
@@ -4484,33 +4530,28 @@ const JitCompiler = struct {
         try self.a.ldr_u32(.x2, .x8, entry_off_a);
         try self.a.add_rr64_sh(.x9, .x9, .x2, .lsl, 2);
         try self.a.mov_ri32(.x4, 0);
+        try self.a.mov_ri32(.x6, 0);
         const lp = self.a.pos();
         try self.a.ldr_reg32_lsl2(.x5, .x9, .x4);
         try self.a.cmp_rr32(.x5, .x1);
         const j_hit = try self.a.b_cond_placeholder(.eq);
+        try self.a.orr_rr32(.x6, .x6, .x5);
         try self.a.add_ri32(.x4, .x4, 1);
         try self.a.cmp_rr32(.x4, .x3);
         try self.a.b_cond_to(.cc, lp);
-        self.a.patch_cond(j_empty);
-        try self.a.ldrb_u(.x2, .x8, entry_off_deep);
-        const m3 = try self.a.cbz_placeholder(false, .x2);
-        try self.a.cmp_ri32(.x1, 1);
-        const j_miss1 = try self.a.b_cond_placeholder(.ls);
-        try self.a.sub_ri32(.x2, .x1, small_int_base);
-        try self.a.cmp_ri32(.x2, small_int_count);
-        const j_miss2 = try self.a.b_cond_placeholder(.cc);
-        const m4 = try self.a.b_placeholder();
+        const dm = try self.emit_membership_def_miss();
 
         const iv = try self.emit_membership_intv(j_intv);
         self.a.patch_cond(j_hit);
         try self.a.mov_ri32(.x0, want_in);
         const j_done = try self.a.b_placeholder();
-        for ([_]u32{ j_miss1, j_miss2, iv[1], iv[2] }) |jm| self.a.patch_cond(jm);
+        for ([_]u32{ j_empty, dm.j_bool, iv[1], iv[2] }) |jm| self.a.patch_cond(jm);
+        self.a.patch_b(dm.j_int);
         try self.a.mov_ri32(.x0, 1 - want_in);
         self.a.patch_b(j_done);
         try self.tos_replace_2_with_1(.x0);
         const res_pos = self.a.pos();
-        const patches = [_]u32{ m0, m1, m2, m3, m4, iv[0] };
+        const patches = [_]u32{ m0, m1, m2, dm.m3, dm.m4, iv[0] };
         for (patches, 0..) |jp, idx| {
             try self.push_cold(.{
                 .kind = .tier_a_mem,

@@ -1649,10 +1649,16 @@ const Emitter = struct {
                     "    u32 kind, StateWord st, StateWord par, u32 inv_idx\n" ++
                     ") {{\n" ++
                     "    u32 exp = 0u;\n" ++
-                    "    if (atomic_compare_exchange_weak_explicit(violation_flag, &exp, kind,\n" ++
-                    "            memory_order_relaxed, memory_order_relaxed)) {{\n" ++
-                    "        violation_out->state = st; violation_out->parent = par;\n" ++
-                    "        violation_out->inv_idx = inv_idx;\n" ++
+                    "    u32 tries = 0u;\n" ++
+                    "    while (exp == 0u && tries < 65536u) {{\n" ++
+                    "        if (atomic_compare_exchange_weak_explicit(\n" ++
+                    "                violation_flag, &exp, kind,\n" ++
+                    "                memory_order_relaxed, memory_order_relaxed)) {{\n" ++
+                    "            violation_out->state = st; violation_out->parent = par;\n" ++
+                    "            violation_out->inv_idx = inv_idx;\n" ++
+                    "            return;\n" ++
+                    "        }}\n" ++
+                    "        ++tries;\n" ++
                     "    }}\n" ++
                     "}}\n\n",
                 .{fq},
@@ -1692,13 +1698,16 @@ const Emitter = struct {
                     "        if (cur == (u32)key) return 0;\n" ++
                     "        if (cur == 0xFFFFFFFFu) {{\n" ++
                     "            u32 exp = 0xFFFFFFFFu;\n" ++
-                    "            if (atomic_compare_exchange_weak_explicit(&vis[slot], &exp,\n" ++
-                    "                    (u32)key, memory_order_relaxed,\n" ++
-                    "                    memory_order_relaxed)) {{\n" ++
-                    "                return 1;\n" ++
+                    "            u32 tries = 0u;\n" ++
+                    "            while (exp == 0xFFFFFFFFu && tries < 65536u) {{\n" ++
+                    "                if (atomic_compare_exchange_weak_explicit(\n" ++
+                    "                        &vis[slot], &exp, (u32)key,\n" ++
+                    "                        memory_order_relaxed, memory_order_relaxed)) {{\n" ++
+                    "                    return 1;\n" ++
+                    "                }}\n" ++
+                    "                ++tries;\n" ++
                     "            }}\n" ++
                     "            if (exp == (u32)key) return 0;\n" ++
-                    "            if (exp == 0xFFFFFFFFu) continue;\n" ++
                     "        }}\n" ++
                     "        slot = (slot + 1u) & table_mask;\n" ++
                     "    }}\n" ++
@@ -3449,4 +3458,54 @@ test "gpu_msl: dense bitmap, hash rehash kernels, and noinline VM emitted per vi
         defer gpa.free(cuda_src);
         try testing.expect(std.mem.indexOf(u8, cuda_src, "atomicOr(&vis[k >> 5u], bit)") != null);
     }
+}
+
+test "gpu_msl: record_violation and exact visited_insert retry weak CAS on expected value" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tla_src =
+        \\---- MODULE MslRetrySpec ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\TypeOK == x \in 0..3
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 4
+        \\Inv == x < 3
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+
+    const msl_src = try emit_kernel_mode(gpa, &prog, .msl, .hash);
+    defer gpa.free(msl_src);
+
+    const rv_hdr = "void record_violation(";
+    const rv_start = std.mem.indexOf(u8, msl_src, rv_hdr) orelse return error.TestUnexpectedResult;
+    const rv_end_rel = std.mem.indexOf(u8, msl_src[rv_start..], "\n}\n") orelse
+        return error.TestUnexpectedResult;
+    const rv_fn = msl_src[rv_start .. rv_start + rv_end_rel];
+    const retry_pos = std.mem.indexOf(u8, rv_fn, "while (exp == 0u") orelse
+        return error.TestUnexpectedResult;
+    const cas_pos = std.mem.indexOf(
+        u8,
+        rv_fn,
+        "atomic_compare_exchange_weak_explicit(",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(retry_pos < cas_pos);
+    try testing.expect(std.mem.indexOf(u8, rv_fn, "violation_flag, &exp, kind") != null);
+    try testing.expect(std.mem.indexOf(u8, rv_fn, "tries <") != null);
+
+    const vi_hdr = "int visited_insert(";
+    const vi_start = std.mem.indexOf(u8, msl_src, vi_hdr) orelse return error.TestUnexpectedResult;
+    const vi_end_rel = std.mem.indexOf(u8, msl_src[vi_start..], "\n}\n") orelse
+        return error.TestUnexpectedResult;
+    const vi_fn = msl_src[vi_start .. vi_start + vi_end_rel];
+    try testing.expect(std.mem.indexOf(u8, vi_fn, "while (exp == 0xFFFFFFFFu") != null);
+    try testing.expect(std.mem.indexOf(u8, vi_fn, "if (exp == 0xFFFFFFFFu) continue;") == null);
 }

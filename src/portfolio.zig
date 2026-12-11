@@ -120,6 +120,103 @@ pub const PortfolioOutcome = struct {
 
 // ==================================================================== Shared race coordinator
 
+const WorkerCoverage = struct {
+    invariants: bool = false,
+    assumes: bool = false,
+    deadlock: bool = false,
+    action_props: bool = false,
+    init_props: bool = false,
+    temporal_props: bool = false,
+    postconditions: bool = false,
+    possible: bool = false,
+};
+
+const ObligationManifest = struct {
+    invariants: bool = false,
+    assumes: bool = false,
+    deadlock: bool = false,
+    action_props: bool = false,
+    init_props: bool = false,
+    temporal_props: bool = false,
+    postconditions: bool = false,
+    possible: bool = false,
+
+    fn from_env(env: *const ModelEnv, opts: types.CheckOptions) ObligationManifest {
+        assert(env.frozen);
+        assert(opts.workers >= 1);
+        assert(env.possible.items.len == env.possible_is_action.items.len);
+        return .{
+            .invariants = env.invariants.items.len > 0,
+            .assumes = env_has_assumes(env),
+            .deadlock = opts.check_deadlock and env.check_deadlock,
+            .action_props = env.implied_actions.items.len > 0,
+            .init_props = env.implied_inits.items.len > 0,
+            .temporal_props = env.live_props.items.len > 0,
+            .postconditions = env.postconditions.items.len > 0,
+            .possible = env.possible.items.len > 0,
+        };
+    }
+
+    fn satisfies(
+        self: ObligationManifest,
+        res: *const types.CheckResult,
+        cov: WorkerCoverage,
+    ) bool {
+        assert(res.status == .ok);
+        assert(res.symbolic_proved);
+        if (self.invariants and !cov.invariants) return false;
+        if (self.assumes and !cov.assumes) return false;
+        if (self.deadlock and !cov.deadlock) return false;
+        if (self.action_props and !cov.action_props) return false;
+        if (self.init_props and !cov.init_props) return false;
+        if (self.temporal_props and !cov.temporal_props) return false;
+        if (self.postconditions and !cov.postconditions) return false;
+        if (self.possible and !cov.possible) return false;
+        return true;
+    }
+};
+
+fn env_has_assumes(env: *const ModelEnv) bool {
+    assert(env.frozen);
+    assert(env.mod_reachable.items.len == env.store.modules.items.len);
+    for (env.store.modules.items, 0..) |mod, m| {
+        if (!env.mod_reachable.items[m]) continue;
+        const assumes = ast.AstStore.get_slice(ast.AssumeDecl, &env.store.assumes, mod.assumes);
+        for (assumes) |a| {
+            if (!a.is_axiom) return true;
+        }
+    }
+    return false;
+}
+
+fn ic3_can_cover(env: *const ModelEnv, m: ObligationManifest) bool {
+    assert(env.frozen);
+    assert(m.action_props == (env.implied_actions.items.len > 0));
+    assert(m.temporal_props == (env.live_props.items.len > 0));
+    const unsupported = m.action_props or
+        m.init_props or
+        m.temporal_props or
+        m.postconditions or
+        m.possible;
+    return !unsupported and btor2.unencoded_obligation(env) == null;
+}
+
+fn ic3_worker_coverage(
+    env: *const ModelEnv,
+    manifest: ObligationManifest,
+    res: *const types.CheckResult,
+    deadlock_encoded: bool,
+) WorkerCoverage {
+    assert(env.frozen);
+    assert(!res.symbolic_proved or res.status == .ok);
+    const proved = res.status == .ok and res.symbolic_proved;
+    return .{
+        .invariants = proved and manifest.invariants and env.invariants.items.len > 0,
+        .assumes = env.assumptions_checked,
+        .deadlock = proved and manifest.deadlock and deadlock_encoded,
+    };
+}
+
 const RaceState = enum(u8) {
     running = 0,
     hunter_bug = 1,
@@ -130,6 +227,7 @@ const RaceState = enum(u8) {
 const RaceCoord = struct {
     done: std.atomic.Value(u8) = .init(@intFromEnum(RaceState.running)),
     stop_bfs: ?*bool = null,
+    manifest: ObligationManifest = .{},
     lock: std.atomic.Mutex = .unlocked,
     winner: WinnerKind = .none,
     winner_hunter_id: u32 = 0,
@@ -208,11 +306,23 @@ const RaceCoord = struct {
         return true;
     }
 
-    /// Soundness: IC3 may claim `.ok` ONLY when `symbolic_proved == true`, or a verified bug.
-    fn try_claim_ic3(self: *RaceCoord, gpa: Allocator, res: *types.CheckResult) bool {
+    /// Soundness: IC3 may claim `.ok` ONLY when `symbolic_proved` and `manifest.satisfies(cov)`,
+    /// or a verified bug status. Uncovered obligations never stop sibling BFS workers.
+    fn try_claim_ic3(
+        self: *RaceCoord,
+        gpa: Allocator,
+        res: *types.CheckResult,
+        cov: WorkerCoverage,
+    ) bool {
         assert(res.distinct <= res.generated or res.generated == 0);
-        const valid_pass = res.status == .ok and res.symbolic_proved;
-        const valid_bug = res.status == .invariant or res.status == .deadlock;
+        assert(!res.symbolic_proved or res.status == .ok);
+        const valid_pass = res.status == .ok and
+            res.symbolic_proved and
+            self.manifest.satisfies(res, cov);
+        const valid_bug = switch (res.status) {
+            .invariant, .deadlock, .property, .action_property, .assumption, .assertion => true,
+            .ok, .parse_error, .config_error, .runtime_error, .tautology => false,
+        };
         if (!valid_pass and !valid_bug) {
             res.deinit(gpa);
             return false;
@@ -1504,7 +1614,11 @@ fn ic3_thread_main(ctx: *WorkerCtx) void {
         r.deinit(ctx.gpa);
         return;
     }
-    if (model.env.live_props.items.len > 0 or ctx.coord.is_done()) return;
+    const manifest = ObligationManifest.from_env(&model.env, ctx.opts.check_opts);
+    if (ctx.coord.is_done() or !ic3_can_cover(&model.env, manifest)) return;
+    const fallback = btor2.ic3_fallback_reason(ctx.gpa, &model.env, manifest.deadlock) catch
+        return;
+    if (fallback != null) return;
     var res = btor2.run_ic3(ctx.gpa, ctx.io, &model.env, .{
         .solver_path = ctx.opts.ic3_solver,
         .path_env = ctx.opts.ic3_path_env,
@@ -1512,7 +1626,8 @@ fn ic3_thread_main(ctx: *WorkerCtx) void {
         .max_depth = ctx.opts.check_opts.symbolic_depth,
         .diff_trace = ctx.opts.check_opts.diff_trace,
     }) catch return;
-    _ = ctx.coord.try_claim_ic3(ctx.gpa, &res);
+    const cov = ic3_worker_coverage(&model.env, manifest, &res, manifest.deadlock);
+    _ = ctx.coord.try_claim_ic3(ctx.gpa, &res, cov);
 }
 
 fn run_exhaustive_bfs(
@@ -1583,7 +1698,10 @@ fn run_portfolio_single_threaded(
 ) error{OutOfMemory}!PortfolioOutcome {
     assert(bfs_model.env_ready);
     assert(opts.hunter_max_depth >= 1);
-    var coord: RaceCoord = .{ .stop_bfs = &bfs_model.env.ctx.stop_requested };
+    var coord: RaceCoord = .{
+        .stop_bfs = &bfs_model.env.ctx.stop_requested,
+        .manifest = ObligationManifest.from_env(&bfs_model.env, opts.check_opts),
+    };
     var probe_opts = opts;
     probe_opts.hunter_max_traces = @min(opts.hunter_max_traces, wasm_hunter_traces);
     probe_opts.hunter_max_states = @min(opts.hunter_max_states, wasm_hunter_states);
@@ -1613,7 +1731,10 @@ fn run_portfolio_threaded(
     const n_hunters = opts.resolved_hunters();
     assert(n_hunters >= 1 and n_hunters <= max_hunters);
 
-    var coord: RaceCoord = .{ .stop_bfs = &bfs_model.env.ctx.stop_requested };
+    var coord: RaceCoord = .{
+        .stop_bfs = &bfs_model.env.ctx.stop_requested,
+        .manifest = ObligationManifest.from_env(&bfs_model.env, opts.check_opts),
+    };
     var ctxs: [max_hunters]WorkerCtx = undefined;
     var threads: [max_hunters]?std.Thread = @splat(null);
     var spawned: u32 = 0;
@@ -1829,4 +1950,121 @@ test "Portfolio RaceCoord soundness: cancelled BFS cannot claim ok" {
     defer out.deinit(gpa);
     try std.testing.expectEqual(types.CheckStatus.invariant, out.result.status);
     try std.testing.expectEqual(WinnerKind.hunter_walk, out.winner);
+}
+
+test "Portfolio obligation coverage: IC3 cannot short-circuit uncovered obligations" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct {
+        manifest: ObligationManifest,
+        cov: WorkerCoverage,
+        expect_ok: bool,
+    }{
+        .{
+            .manifest = .{ .invariants = true, .action_props = true },
+            .cov = .{ .invariants = true },
+            .expect_ok = false,
+        },
+        .{
+            .manifest = .{ .invariants = true, .assumes = true },
+            .cov = .{ .invariants = true, .assumes = false },
+            .expect_ok = false,
+        },
+        .{
+            .manifest = .{ .invariants = true, .deadlock = true },
+            .cov = .{ .invariants = true, .deadlock = false },
+            .expect_ok = false,
+        },
+        .{
+            .manifest = .{ .invariants = true, .assumes = true, .deadlock = true },
+            .cov = .{ .invariants = true, .assumes = true, .deadlock = true },
+            .expect_ok = true,
+        },
+    };
+    for (cases) |tc| {
+        var stop_flag = false;
+        var coord: RaceCoord = .{ .stop_bfs = &stop_flag, .manifest = tc.manifest };
+        var pass: types.CheckResult = .{
+            .status = .ok,
+            .symbolic_active = true,
+            .symbolic_proved = true,
+        };
+        const claimed = coord.try_claim_ic3(gpa, &pass, tc.cov);
+        try std.testing.expectEqual(tc.expect_ok, claimed);
+        try std.testing.expectEqual(tc.expect_ok, stop_flag);
+        if (claimed) {
+            var out = finish_outcome(&coord, 1);
+            defer out.deinit(gpa);
+            try std.testing.expectEqual(types.CheckStatus.ok, out.result.status);
+            try std.testing.expectEqual(WinnerKind.ic3, out.winner);
+        } else {
+            var bfs_bug: types.CheckResult = .{ .status = .action_property };
+            try std.testing.expect(coord.try_claim_bfs(gpa, &bfs_bug));
+            var out = finish_outcome(&coord, 1);
+            defer out.deinit(gpa);
+            try std.testing.expectEqual(WinnerKind.bfs, out.winner);
+        }
+    }
+}
+
+test "Portfolio obligation coverage: passing invariant + failing action property/ASSUME/deadlock" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // 1) Passing invariant + failing action property
+    const act_tla =
+        \\---- MODULE ActionPropFail ----
+        \\EXTENDS Integers
+        \\VARIABLES x
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\Inv == x >= 0
+        \\NoStep == [][x' = x]_x
+        \\====
+    ;
+    const act_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY NoStep\nCHECK_DEADLOCK FALSE\n";
+    var act_out = try run_buffers(gpa, io, act_tla, act_cfg, .{
+        .hunters = 1,
+        .enable_ic3 = true,
+        .check_opts = .{ .workers = 2, .check_deadlock = false },
+    });
+    defer act_out.deinit(gpa);
+    try std.testing.expectEqual(types.CheckStatus.action_property, act_out.result.status);
+    try std.testing.expect(act_out.winner != .ic3);
+
+    // 2) Passing invariant + false ASSUME
+    const assume_tla =
+        \\---- MODULE FalseAssume ----
+        \\VARIABLES x
+        \\ASSUME 1 = 2
+        \\Init == x = 0
+        \\Next == UNCHANGED x
+        \\Inv == x = 0
+        \\====
+    ;
+    const assume_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var assume_out = try run_buffers(gpa, io, assume_tla, assume_cfg, .{
+        .hunters = 1,
+        .enable_ic3 = true,
+        .check_opts = .{ .workers = 2, .check_deadlock = false },
+    });
+    defer assume_out.deinit(gpa);
+    try std.testing.expectEqual(types.CheckStatus.assumption, assume_out.result.status);
+
+    // 3) Passing invariant + reachable deadlock
+    const dl_tla =
+        \\---- MODULE ReachDeadlock ----
+        \\EXTENDS Integers
+        \\VARIABLES x
+        \\Init == x = 0
+        \\Next == x < 1 /\ x' = x + 1
+        \\Inv == x >= 0
+        \\====
+    ;
+    const dl_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var dl_out = try run_buffers(gpa, io, dl_tla, dl_cfg, .{
+        .hunters = 1,
+        .enable_ic3 = true,
+        .check_opts = .{ .workers = 2, .check_deadlock = true },
+    });
+    defer dl_out.deinit(gpa);
+    try std.testing.expectEqual(types.CheckStatus.deadlock, dl_out.result.status);
 }

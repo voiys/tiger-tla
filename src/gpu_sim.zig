@@ -32,6 +32,7 @@ pub const GpuViolationKind = enum(u8) {
     frontier_overflow = 4,
     runtime_bail = 5,
     implied_action = 6,
+    state_limit = 7,
 };
 
 /// Visited-set preference: `.auto` uses the dense bitmap whenever
@@ -78,7 +79,13 @@ pub const GpuRunResult = struct {
             ),
             .deadlock => try gpa.dupe(u8, "Deadlock reached."),
             .action_property => try gpa.dupe(u8, "Action property is violated."),
-            else => try gpa.dupe(u8, "GPU model checking encountered a runtime error."),
+            else => try gpa.dupe(
+                u8,
+                if (self.violation == .state_limit)
+                    "GPU model checking stopped after reaching max_states limit."
+                else
+                    "GPU model checking encountered a runtime error.",
+            ),
         };
         return .{
             .status = self.status,
@@ -1861,6 +1868,38 @@ const SimContext = struct {
     }
 };
 
+fn mark_state_limit(ctx: *SimContext, result: *GpuRunResult) void {
+    assert(result.distinct > 0);
+    assert(!ctx.stop or result.status != .ok);
+    if (result.status == .ok) {
+        result.violation = .state_limit;
+        result.status = .runtime_error;
+    }
+    ctx.stop = true;
+}
+
+fn run_sim_init(
+    prog: *const GpuProgram,
+    ctx: *SimContext,
+    result: *GpuRunResult,
+    max_states: u64,
+) Allocator.Error!void {
+    assert(prog.init_states.len <= gpu_ir.max_init_states);
+    assert(!ctx.stop);
+    for (prog.init_states) |s| {
+        ctx.handle_candidate(.{ .state = s, .action_id = gpu_ir.no_action }, true) catch {
+            if (ctx.oom) return error.OutOfMemory;
+            ctx.record_violation(.runtime_bail, .runtime_error, s, null);
+            break;
+        };
+        if (ctx.stop) break;
+        if (max_states > 0 and result.distinct >= max_states) {
+            mark_state_limit(ctx, result);
+            break;
+        }
+    }
+}
+
 /// Executes `prog` through the deterministic GPU wave-by-wave BFS simulator.
 pub fn run_sim(
     gpa: Allocator,
@@ -1900,14 +1939,7 @@ pub fn run_sim(
         .frontier_out = cur_in,
         .result = &result,
     };
-    for (prog.init_states) |s| {
-        ctx.handle_candidate(.{ .state = s, .action_id = gpu_ir.no_action }, true) catch {
-            if (ctx.oom) return error.OutOfMemory;
-            ctx.record_violation(.runtime_bail, .runtime_error, s, null);
-            break;
-        };
-        if (ctx.stop) break;
-    }
+    try run_sim_init(prog, &ctx, &result, cfg.max_states);
     result.init_generated = result.generated;
     result.init_distinct = result.distinct;
     if (ctx.stop) {
@@ -1921,7 +1953,10 @@ pub fn run_sim(
         const tmp = cur_in;
         cur_in = cur_out;
         cur_out = tmp;
-        if (cfg.max_states > 0 and result.distinct >= cfg.max_states) break;
+        if (!ctx.stop and cfg.max_states > 0 and result.distinct >= cfg.max_states) {
+            mark_state_limit(&ctx, &result);
+            break;
+        }
     }
     return finish_result(&result, &visited);
 }
@@ -1955,7 +1990,10 @@ fn run_sim_wave(
             ctx.record_violation(.deadlock, .deadlock, cur_state, null);
             break;
         }
-        if (max_states > 0 and result.distinct >= max_states) break;
+        if (max_states > 0 and result.distinct >= max_states) {
+            mark_state_limit(ctx, result);
+            break;
+        }
     }
 }
 
@@ -2052,10 +2090,12 @@ test "gpu_sim: PaxosCommit and MCLamportMutex full state-space parity" {
             .initial_table_pow2 = if (is_debug) 12 else 21,
             .max_states = if (is_debug) 4096 else 0,
         });
-        try testing.expectEqual(types.CheckStatus.ok, sim.status);
         if (!is_debug) {
+            try testing.expectEqual(types.CheckStatus.ok, sim.status);
             try testing.expectEqual(tgt.expected_distinct, sim.distinct);
         } else {
+            try testing.expectEqual(types.CheckStatus.runtime_error, sim.status);
+            try testing.expectEqual(GpuViolationKind.state_limit, sim.violation);
             try testing.expect(sim.distinct >= 4096);
         }
     }
@@ -2192,4 +2232,111 @@ test "gpu_sim: visited table strategies across w32, w64, w128, w256 with dynamic
         try testing.expectEqual(@as(u64, 64), tbl.count);
         try testing.expect(tbl.resizes > 0);
     }
+}
+
+test "gpu_sim: max_states truncation returns runtime_error with state_limit never ok" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const tla_src =
+        \\---- MODULE BoundedViolation ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\TypeOK == x \in 0..5
+        \\Init == x = 0
+        \\Next == x < 5 /\ x' = x + 1
+        \\Inv == x < 4
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+
+    const res = try run_sim(gpa, &prog, .{ .max_states = 2 });
+    try testing.expectEqual(types.CheckStatus.runtime_error, res.status);
+    try testing.expectEqual(GpuViolationKind.state_limit, res.violation);
+    try testing.expect(res.status != .ok);
+    var chk = try res.to_check_result(gpa);
+    defer chk.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, chk.status);
+
+    const init_tla =
+        \\---- MODULE BoundedInit ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\TypeOK == x \in 0..5
+        \\Init == x \in 0..5
+        \\Next == x' = x
+        \\Inv == x < 4
+        \\====
+    ;
+    var loaded_init: gpu_ir.LoadedEnv = undefined;
+    try loaded_init.load_buffers(gpa, io, init_tla, cfg_src);
+    defer loaded_init.deinit(gpa);
+    var prog_init = try gpu_ir.lower_env(gpa, &loaded_init.env, .{}, &diag);
+    defer prog_init.deinit(gpa);
+    const init_res = try run_sim(gpa, &prog_init, .{ .max_states = 2 });
+    try testing.expectEqual(types.CheckStatus.runtime_error, init_res.status);
+    try testing.expectEqual(GpuViolationKind.state_limit, init_res.violation);
+    try testing.expect(init_res.status != .ok);
+}
+
+test "gpu_sim: catches stricter range and subset invariants after wider type invariants" {
+    const gpu_lower = @import("gpu_lower.zig");
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const int_tla =
+        \\---- MODULE WideBeforeTightIntSim ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = 1 - x
+        \\Wide == x \in 0..2
+        \\Tight == x \in 0..0
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT Wide\nINVARIANT Tight\n";
+    var loaded_int: gpu_ir.LoadedEnv = undefined;
+    try loaded_int.load_buffers(gpa, io, int_tla, cfg_src);
+    defer loaded_int.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog_int = try gpu_lower.try_lower_extended(gpa, &loaded_int.env, .{}, &diag);
+    defer prog_int.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), prog_int.invariants.len);
+    try testing.expectEqualStrings("Tight", prog_int.invariants[0].name);
+    const res_int = try run_sim(gpa, &prog_int, .{});
+    try testing.expectEqual(types.CheckStatus.invariant, res_int.status);
+    try testing.expectEqual(GpuViolationKind.invariant, res_int.violation);
+    try testing.expectEqualStrings("Tight", res_int.violated_name.?);
+    try testing.expectEqual(@as(u64, 1), res_int.violation_state.?[0]);
+
+    const sub_tla =
+        \\---- MODULE WideBeforeTightSubsetSim ----
+        \\EXTENDS Naturals
+        \\VARIABLE s
+        \\Init == s = {1}
+        \\Next == s' = {1, 2}
+        \\Wide == s \subseteq {1, 2}
+        \\Tight == s \subseteq {1}
+        \\====
+    ;
+    var loaded_sub: gpu_ir.LoadedEnv = undefined;
+    try loaded_sub.load_buffers(gpa, io, sub_tla, cfg_src);
+    defer loaded_sub.deinit(gpa);
+    var prog_sub = try gpu_lower.try_lower_extended(gpa, &loaded_sub.env, .{}, &diag);
+    defer prog_sub.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), prog_sub.invariants.len);
+    try testing.expectEqualStrings("Tight", prog_sub.invariants[0].name);
+    const res_sub = try run_sim(gpa, &prog_sub, .{});
+    try testing.expectEqual(types.CheckStatus.invariant, res_sub.status);
+    try testing.expectEqual(GpuViolationKind.invariant, res_sub.violation);
+    try testing.expectEqualStrings("Tight", res_sub.violated_name.?);
+    try testing.expectEqual(@as(u64, 0b11), res_sub.violation_state.?[0]);
 }

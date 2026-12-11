@@ -264,14 +264,25 @@ const BranchFrame = struct {
     unch_first: bool,
 };
 
+const DomainKind = enum(u8) { none, fcn_set, rec_fields };
+
+const VarDomain = struct {
+    kind: DomainKind = .none,
+    keys: ValueId = none,
+};
+
+const empty_var_domains: [max_por_vars]VarDomain = .{VarDomain{}} ** max_por_vars;
+
 const Analyzer = struct {
     env: *ModelEnv,
     slots: *SlotTable,
     discover_only: bool,
+    var_domains: *const [max_por_vars]VarDomain = &empty_var_domains,
     work: [max_work_items]WorkItem = undefined,
     wsp: usize = 0,
     bound: [max_bound_names]StrId = undefined,
     bound_is_thunk: [max_bound_names]bool = undefined,
+    bound_dom: [max_bound_names]ValueId = undefined,
     bsp: usize = 0,
     branches: [max_branch_depth]BranchFrame = undefined,
     brsp: usize = 0,
@@ -292,6 +303,7 @@ const Analyzer = struct {
         root_env: u32,
         is_action: bool,
         discover_only: bool,
+        var_domains: *const [max_por_vars]VarDomain,
     ) ActionMask {
         assert(root != invalid);
         assert(root_env < env.cells.items.len);
@@ -299,6 +311,7 @@ const Analyzer = struct {
             .env = env,
             .slots = slots,
             .discover_only = discover_only,
+            .var_domains = var_domains,
         };
         const err_len = env.pool.err_msg.items.len;
         defer env.pool.restore_err_len(err_len);
@@ -412,6 +425,27 @@ const Analyzer = struct {
         return self.bound_thunk(name) != null;
     }
 
+    fn bound_dom_of(self: *const Analyzer, name: StrId) ValueId {
+        assert(name != invalid);
+        assert(self.bsp <= self.bound.len);
+        var k = self.bsp;
+        while (k > 0) {
+            k -= 1;
+            if (self.bound[k] == name) return self.bound_dom[k];
+        }
+        return none;
+    }
+
+    fn bound_arg_domain(self: *const Analyzer, node: NodeId, env_id: u32) ValueId {
+        assert(node != invalid);
+        assert(env_id < self.env.cells.items.len);
+        const e = self.env.node(node);
+        if (e == .ident and e.ident.module_alias == invalid) {
+            return self.bound_dom_of(e.ident.name);
+        }
+        return none;
+    }
+
     fn push_bound_names(self: *Analyzer, names: []const StrId, is_thunk: bool) bool {
         assert(self.bsp <= self.bound.len);
         assert(names.len <= std.math.maxInt(u16));
@@ -422,6 +456,28 @@ const Analyzer = struct {
         for (names) |nm| {
             self.bound[self.bsp] = nm;
             self.bound_is_thunk[self.bsp] = is_thunk;
+            self.bound_dom[self.bsp] = none;
+            self.bsp += 1;
+        }
+        self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
+        return true;
+    }
+
+    fn push_bound_names_doms(
+        self: *Analyzer,
+        names: []const StrId,
+        doms: []const ValueId,
+    ) bool {
+        assert(names.len == doms.len);
+        assert(self.bsp <= self.bound.len);
+        if (self.bsp + names.len > self.bound.len or self.wsp + 1 >= self.work.len) {
+            self.closed = false;
+            return false;
+        }
+        for (names, doms) |nm, d| {
+            self.bound[self.bsp] = nm;
+            self.bound_is_thunk[self.bsp] = false;
+            self.bound_dom[self.bsp] = d;
             self.bsp += 1;
         }
         self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
@@ -816,6 +872,71 @@ const Analyzer = struct {
         }
     }
 
+    fn is_key_in_var_domain(self: *Analyzer, arg: NodeId, env: u32, key_set: ValueId) bool {
+        assert(arg != invalid);
+        assert(key_set != none);
+        if (self.eval_const_key(arg, env)) |kv| {
+            return set_contains_val(&self.env.pool, key_set, kv);
+        }
+        const bdom = self.bound_arg_domain(arg, env);
+        if (bdom != none) return is_set_subset(&self.env.pool, bdom, key_set);
+        return false;
+    }
+
+    fn is_fcn_apply_total(
+        self: *Analyzer,
+        fcn: NodeId,
+        args: []const NodeId,
+        env: u32,
+    ) bool {
+        assert(fcn != invalid);
+        assert(env < self.env.cells.items.len);
+        if (args.len != 1) return false;
+        const fn_expr = self.env.node(fcn);
+        if (fn_expr == .ident) {
+            if (self.resolve_var(fn_expr.ident.name, fn_expr.ident.module_alias, env)) |vi| {
+                const vd = self.var_domains[vi];
+                if (vd.kind != .fcn_set or vd.keys == none) return false;
+                return self.is_key_in_var_domain(args[0], env, vd.keys);
+            }
+            if (fn_expr.ident.module_alias == invalid and self.is_bound(fn_expr.ident.name)) {
+                return false;
+            }
+        } else if (self.expr_uses_bound(fcn)) {
+            return false;
+        }
+        const cdom = eval_fcn_const_domain(self.env, fcn, env) orelse return false;
+        if (cdom.kind != .fcn_set or cdom.keys == none) return false;
+        return self.is_key_in_var_domain(args[0], env, cdom.keys);
+    }
+
+    fn is_field_access_total(
+        self: *Analyzer,
+        rec: NodeId,
+        field: StrId,
+        env: u32,
+    ) bool {
+        assert(rec != invalid);
+        assert(field != invalid);
+        const kv = self.env.pool.mk_str(field) catch return false;
+        const rec_expr = self.env.node(rec);
+        if (rec_expr == .ident) {
+            if (self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
+                const vd = self.var_domains[vi];
+                if (vd.kind != .rec_fields or vd.keys == none) return false;
+                return set_contains_val(&self.env.pool, vd.keys, kv);
+            }
+            if (rec_expr.ident.module_alias == invalid and self.is_bound(rec_expr.ident.name)) {
+                return false;
+            }
+        } else if (self.expr_uses_bound(rec)) {
+            return false;
+        }
+        const cdom = eval_fcn_const_domain(self.env, rec, env) orelse return false;
+        if (cdom.kind != .rec_fields or cdom.keys == none) return false;
+        return set_contains_val(&self.env.pool, cdom.keys, kv);
+    }
+
     fn step_fcn_apply(
         self: *Analyzer,
         fcn: NodeId,
@@ -825,6 +946,9 @@ const Analyzer = struct {
     ) void {
         assert(fcn != invalid);
         assert(env < self.env.cells.items.len);
+        if (!self.is_fcn_apply_total(fcn, args, env)) {
+            self.has_fallible_op = true;
+        }
         if (args.len == 1) {
             const fn_expr = self.env.node(fcn);
             if (fn_expr == .ident) {
@@ -857,6 +981,9 @@ const Analyzer = struct {
     ) void {
         assert(rec != invalid);
         assert(field != invalid);
+        if (!self.is_field_access_total(rec, field, env)) {
+            self.has_fallible_op = true;
+        }
         const rec_expr = self.env.node(rec);
         if (rec_expr == .ident) {
             if (self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
@@ -976,6 +1103,19 @@ const Analyzer = struct {
         }
     }
 
+    fn bound_dom_for_node(
+        self: *Analyzer,
+        b: ast.Bound,
+        env: u32,
+        prior_names: []const StrId,
+    ) ValueId {
+        assert(env < self.env.cells.items.len);
+        assert(self.bsp <= self.bound.len);
+        if (b.is_tuple or b.set_node == invalid or self.expr_uses_bound(b.set_node)) return none;
+        if (node_mentions_any_name(self.env, b.set_node, prior_names)) return none;
+        return eval_const_set(self.env, b.set_node, env) orelse none;
+    }
+
     fn step_quant(
         self: *Analyzer,
         bounds_r: ast.RangeSlice,
@@ -988,6 +1128,7 @@ const Analyzer = struct {
         assert(env < self.env.cells.items.len);
         const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
         var names_buf: [32]StrId = undefined;
+        var doms_buf: [32]ValueId = undefined;
         var nc: usize = 0;
         for (bs) |b| {
             const nms = self.env.str_ids(b.names);
@@ -995,10 +1136,12 @@ const Analyzer = struct {
                 self.closed = false;
                 return;
             }
+            const bdom = self.bound_dom_for_node(b, env, names_buf[0..nc]);
             @memcpy(names_buf[nc .. nc + nms.len], nms);
+            @memset(doms_buf[nc .. nc + nms.len], bdom);
             nc += nms.len;
         }
-        if (self.push_bound_names(names_buf[0..nc], false)) {
+        if (self.push_bound_names_doms(names_buf[0..nc], doms_buf[0..nc])) {
             self.push(.{
                 .kind = if (is_action) .action else .expr,
                 .node = body,
@@ -1023,7 +1166,14 @@ const Analyzer = struct {
         assert(body != invalid);
         assert(env < self.env.cells.items.len);
         const nms = self.env.str_ids(b.names);
-        if (self.push_bound_names(nms, false)) {
+        var doms_buf: [32]ValueId = .{none} ** 32;
+        if (nms.len <= doms_buf.len) {
+            const bdom = self.bound_dom_for_node(b, env, &.{});
+            @memset(doms_buf[0..nms.len], bdom);
+            if (self.push_bound_names_doms(nms, doms_buf[0..nms.len])) {
+                self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
+            }
+        } else if (self.push_bound_names(nms, false)) {
             self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
         }
         if (b.set_node != invalid) {
@@ -1278,16 +1428,672 @@ const Analyzer = struct {
     }
 };
 
+fn node_mentions_any_name(env: *const ModelEnv, root: NodeId, names: []const StrId) bool {
+    assert(root != invalid);
+    assert(names.len <= 32);
+    if (names.len == 0) return false;
+    var stack: [32]NodeId = undefined;
+    var sp: usize = 1;
+    stack[0] = root;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 64) : (steps += 1) {
+        sp -= 1;
+        switch (env.node(stack[sp])) {
+            .bool_lit, .int_lit, .str_lit => {},
+            .ident => |id| {
+                if (id.module_alias == invalid) {
+                    for (names) |nm| if (id.name == nm) return true;
+                }
+            },
+            .op => |o| {
+                const args = env.node_ids(o.args);
+                if (sp + args.len > stack.len) return true;
+                for (args) |arg| {
+                    stack[sp] = arg;
+                    sp += 1;
+                }
+            },
+            else => return true,
+        }
+    }
+    return sp > 0;
+}
+
+fn interval_bounds(e: value.Entry) struct { lo: i64, hi: i64 } {
+    assert(e.tag == .interval);
+    assert(e.i <= std.math.maxInt(i64));
+    const hb: u64 = @as(u64, e.a) | (@as(u64, e.b) << 32);
+    return .{ .lo = e.i, .hi = @bitCast(hb) };
+}
+
+fn eval_const_set(env: *ModelEnv, root: NodeId, root_env: u32) ?ValueId {
+    assert(root != invalid);
+    assert(root_env < env.cells.items.len);
+    const err_len = env.pool.err_msg.items.len;
+    defer env.pool.restore_err_len(err_len);
+    var cur = root;
+    var ce = root_env;
+    var hop: u8 = 0;
+    while (hop < max_inline_depth) : (hop += 1) {
+        if (env.eval_const_simple(cur, ce)) |v| {
+            return if (env.pool.is_set(v) and env.pool.get(v).fin) v else null;
+        }
+        const e = env.node(cur);
+        if (e == .op and e.op.kind == .set_enum) {
+            const args = env.node_ids(e.op.args);
+            if (args.len > 64) return null;
+            var vals: [64]ValueId = undefined;
+            for (args, 0..) |arg, idx| {
+                vals[idx] = env.eval_const_simple(arg, ce) orelse return null;
+            }
+            return env.pool.mk_set(vals[0..args.len]) catch null;
+        }
+        const ex = (env.expand_goal(cur, ce) catch return null) orelse return null;
+        cur = ex.node;
+        ce = ex.env;
+    }
+    return null;
+}
+
+fn record_fields_domain(env: *ModelEnv, fields_r: ast.RangeSlice) ?VarDomain {
+    assert(env.frozen);
+    assert(env.pool.consistent());
+    const fds = AstStore.get_slice(ast.FieldNode, &env.store.field_nodes, fields_r);
+    if (fds.len == 0 or fds.len > 64) return null;
+    var strs: [64]ValueId = undefined;
+    for (fds, 0..) |fd, i| {
+        strs[i] = env.pool.mk_str(fd.name) catch return null;
+    }
+    const set_v = env.pool.mk_set(strs[0..fds.len]) catch return null;
+    return .{ .kind = .rec_fields, .keys = set_v };
+}
+
+fn eval_fcn_const_domain(env: *ModelEnv, root: NodeId, root_env: u32) ?VarDomain {
+    assert(root != invalid);
+    assert(root_env < env.cells.items.len);
+    const err_len = env.pool.err_msg.items.len;
+    defer env.pool.restore_err_len(err_len);
+    var cur = root;
+    var ce = root_env;
+    var hop: u8 = 0;
+    while (hop < max_inline_depth) : (hop += 1) {
+        switch (env.node(cur)) {
+            .op => |o| if (o.kind == .tuple) {
+                const args = env.node_ids(o.args);
+                if (args.len == 0) return .{ .kind = .fcn_set, .keys = env.pool.empty_set };
+                const iv = env.pool.mk_interval(1, @intCast(args.len)) catch return null;
+                return .{ .kind = .fcn_set, .keys = iv };
+            },
+            .fcn_def => |fd| {
+                const bs = AstStore.get_slice(ast.Bound, &env.store.bounds, fd.bounds);
+                if (bs.len != 1 or bs[0].is_tuple or bs[0].set_node == invalid) return null;
+                const d = eval_const_set(env, bs[0].set_node, ce) orelse return null;
+                return .{ .kind = .fcn_set, .keys = d };
+            },
+            .record => |r| return record_fields_domain(env, r),
+            .ident, .apply => {
+                if (env.eval_const_simple(cur, ce)) |v| {
+                    const tag = env.pool.tag(v);
+                    if (tag == .tuple or tag == .fcn or tag == .record) {
+                        const dv = env.pool.domain(v) catch return null;
+                        return .{
+                            .kind = if (tag == .record) .rec_fields else .fcn_set,
+                            .keys = dv,
+                        };
+                    }
+                    return null;
+                }
+                const ex = (env.expand_goal(cur, ce) catch return null) orelse return null;
+                cur = ex.node;
+                ce = ex.env;
+                continue;
+            },
+            else => return null,
+        }
+        return null;
+    }
+    return null;
+}
+
+fn set_contains_val(pool: *value.ValuePool, set_v: ValueId, val: ValueId) bool {
+    assert(set_v != none);
+    assert(val != none);
+    const err_len = pool.err_msg.items.len;
+    defer pool.restore_err_len(err_len);
+    return pool.contains(set_v, val) catch false;
+}
+
+fn is_set_subset(pool: *value.ValuePool, sub_v: ValueId, sup_v: ValueId) bool {
+    assert(sub_v != none);
+    assert(sup_v != none);
+    if (sub_v == sup_v) return true;
+    const err_len = pool.err_msg.items.len;
+    defer pool.restore_err_len(err_len);
+    const sub_e = pool.get(sub_v);
+    const sup_e = pool.get(sup_v);
+    if (sub_e.tag == .interval) {
+        const sb = interval_bounds(sub_e);
+        if (sb.hi < sb.lo) return true;
+        if (sup_e.tag == .interval) {
+            const pb = interval_bounds(sup_e);
+            return sb.lo >= pb.lo and sb.hi <= pb.hi;
+        }
+    }
+    if (!pool.is_set(sub_v) or !sub_e.fin or !pool.is_set(sup_v)) return false;
+    const es = pool.elems(sub_v) catch return false;
+    const cnt = pool.elem_count(es);
+    if (cnt > 256) return false;
+    var i: u32 = 0;
+    while (i < cnt) : (i += 1) {
+        const el = pool.elem_at(es, i);
+        if (!(pool.contains(sup_v, el) catch return false)) return false;
+    }
+    return true;
+}
+
+fn domains_equal(pool: *value.ValuePool, a: VarDomain, b: VarDomain) bool {
+    assert(a.kind != .none and a.keys != none);
+    assert(b.kind != .none and b.keys != none);
+    if (a.kind != b.kind) return false;
+    const err_len = pool.err_msg.items.len;
+    defer pool.restore_err_len(err_len);
+    return pool.value_eq(a.keys, b.keys) catch false;
+}
+
+fn resolve_var_no_bound(env: *ModelEnv, node: NodeId, cur_env: u32) ?u32 {
+    assert(node != invalid);
+    assert(cur_env < env.cells.items.len);
+    var cur_node = node;
+    var ce = cur_env;
+    var hop: u8 = 0;
+    while (hop < max_inline_depth) : (hop += 1) {
+        const e = env.node(cur_node);
+        if (e != .ident) return null;
+        const res = env.resolve_ref(e.ident.name, e.ident.module_alias, ce, &.{}) catch
+            return null;
+        if (res.kind == .sym and res.sym.kind == .variable) {
+            return env.var_index.get(res.name);
+        }
+        if (res.kind == .expr) {
+            cur_node = res.node;
+            ce = res.env;
+            continue;
+        }
+        return null;
+    }
+    return null;
+}
+
+fn as_primed_var_no_bound(env: *ModelEnv, node: NodeId, cur_env: u32) ?u32 {
+    assert(node != invalid);
+    assert(cur_env < env.cells.items.len);
+    const e = env.node(node);
+    if (e != .op or e.op.kind != .prime) return null;
+    return resolve_var_no_bound(env, env.node_ids(e.op.args)[0], cur_env);
+}
+
+fn set_expr_member_domain(env: *ModelEnv, node: NodeId, cur_env: u32) ?VarDomain {
+    assert(node != invalid);
+    assert(cur_env < env.cells.items.len);
+    var cur = node;
+    var ce = cur_env;
+    var hop: u8 = 0;
+    while (hop < max_inline_depth) : (hop += 1) {
+        switch (env.node(cur)) {
+            .op => |o| if (o.kind == .fcn_set) {
+                const args = env.node_ids(o.args);
+                const d = eval_const_set(env, args[0], ce) orelse return null;
+                return .{ .kind = .fcn_set, .keys = d };
+            },
+            .record_set => |r| return record_fields_domain(env, r),
+            .ident, .apply => {
+                const ex = (env.expand_goal(cur, ce) catch return null) orelse return null;
+                cur = ex.node;
+                ce = ex.env;
+                continue;
+            },
+            else => return null,
+        }
+        return null;
+    }
+    return null;
+}
+
+fn merge_init_domain(
+    doms: *[max_por_vars]VarDomain,
+    conflicted: *[max_por_vars]bool,
+    pool: *value.ValuePool,
+    vi: u32,
+    dom: VarDomain,
+) void {
+    assert(vi < max_por_vars);
+    assert(dom.kind != .none and dom.keys != none);
+    if (conflicted[vi]) return;
+    if (doms[vi].kind == .none) {
+        doms[vi] = dom;
+    } else if (!domains_equal(pool, doms[vi], dom)) {
+        conflicted[vi] = true;
+        doms[vi] = .{};
+    }
+}
+
+fn infer_init_constraint(
+    env: *ModelEnv,
+    kind: ast.OpKind,
+    args: []const NodeId,
+    cur_env: u32,
+    doms: *[max_por_vars]VarDomain,
+    conflicted: *[max_por_vars]bool,
+) void {
+    assert(cur_env < env.cells.items.len);
+    assert(args.len == 2);
+    if (kind == .eq) {
+        if (resolve_var_no_bound(env, args[0], cur_env)) |vi| {
+            if (eval_fcn_const_domain(env, args[1], cur_env)) |d| {
+                merge_init_domain(doms, conflicted, &env.pool, vi, d);
+            }
+        } else if (resolve_var_no_bound(env, args[1], cur_env)) |vi| {
+            if (eval_fcn_const_domain(env, args[0], cur_env)) |d| {
+                merge_init_domain(doms, conflicted, &env.pool, vi, d);
+            }
+        }
+    } else if (kind == .in_set) {
+        if (resolve_var_no_bound(env, args[0], cur_env)) |vi| {
+            if (set_expr_member_domain(env, args[1], cur_env)) |d| {
+                merge_init_domain(doms, conflicted, &env.pool, vi, d);
+            }
+        }
+    }
+}
+
+fn infer_init_domains(env: *ModelEnv) [max_por_vars]VarDomain {
+    assert(env.frozen);
+    assert(env.var_count() <= max_por_vars);
+    var doms = empty_var_domains;
+    var conflicted: [max_por_vars]bool = .{false} ** max_por_vars;
+    var work: [128]struct { node: NodeId, env: u32, depth: u8 } = undefined;
+    var wsp: usize = 0;
+    for (env.init_preds.items) |ip| {
+        if (wsp >= work.len) return empty_var_domains;
+        work[wsp] = .{ .node = ip.node, .env = ip.env, .depth = 0 };
+        wsp += 1;
+    }
+    var steps: u32 = 0;
+    while (wsp > 0 and steps < 512) : (steps += 1) {
+        wsp -= 1;
+        const item = work[wsp];
+        switch (env.node(item.node)) {
+            .label => |lb| if (wsp < work.len) {
+                work[wsp] = .{ .node = lb.body, .env = item.env, .depth = item.depth };
+                wsp += 1;
+            },
+            .ident, .apply => if (item.depth < max_inline_depth and wsp < work.len) {
+                if (env.expand_goal(item.node, item.env) catch null) |ex| {
+                    work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = item.depth + 1 };
+                    wsp += 1;
+                }
+            },
+            .op => |o| switch (o.kind) {
+                .and_op, .conj_list => {
+                    for (env.node_ids(o.args)) |arg| {
+                        if (wsp >= work.len) return empty_var_domains;
+                        work[wsp] = .{ .node = arg, .env = item.env, .depth = item.depth };
+                        wsp += 1;
+                    }
+                },
+                .eq, .in_set => infer_init_constraint(
+                    env,
+                    o.kind,
+                    env.node_ids(o.args),
+                    item.env,
+                    &doms,
+                    &conflicted,
+                ),
+                else => {},
+            },
+            else => {},
+        }
+    }
+    return doms;
+}
+
+fn unchanged_mentions_var(env: *ModelEnv, root: NodeId, cur_env: u32, vi: u32) bool {
+    assert(root != invalid);
+    assert(vi < env.var_count());
+    var work: [64]struct { node: NodeId, env: u32, depth: u8 } = undefined;
+    var wsp: usize = 1;
+    work[0] = .{ .node = root, .env = cur_env, .depth = 0 };
+    var steps: u32 = 0;
+    while (wsp > 0 and steps < 128) : (steps += 1) {
+        wsp -= 1;
+        const it = work[wsp];
+        switch (env.node(it.node)) {
+            .op => |o| if (o.kind == .tuple) {
+                for (env.node_ids(o.args)) |arg| {
+                    if (wsp >= work.len) return false;
+                    work[wsp] = .{ .node = arg, .env = it.env, .depth = it.depth };
+                    wsp += 1;
+                }
+            },
+            .ident => {
+                if (resolve_var_no_bound(env, it.node, it.env)) |v| {
+                    if (v == vi) return true;
+                } else if (it.depth < max_inline_depth and wsp < work.len) {
+                    if (env.expand_goal(it.node, it.env) catch null) |ex| {
+                        work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = it.depth + 1 };
+                        wsp += 1;
+                    }
+                }
+            },
+            .apply => if (it.depth < max_inline_depth and wsp < work.len) {
+                if (env.expand_goal(it.node, it.env) catch null) |ex| {
+                    work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = it.depth + 1 };
+                    wsp += 1;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn rhs_preserves_domain(
+    env: *ModelEnv,
+    vi: u32,
+    dom: VarDomain,
+    root: NodeId,
+    cur_env: u32,
+) bool {
+    assert(vi < env.var_count());
+    assert(dom.kind != .none and dom.keys != none);
+    var cur = root;
+    const ce = cur_env;
+    var hop: u8 = 0;
+    while (hop < max_inline_depth) : (hop += 1) {
+        if (resolve_var_no_bound(env, cur, ce)) |v| return v == vi;
+        switch (env.node(cur)) {
+            .label => |lb| {
+                cur = lb.body;
+                continue;
+            },
+            .except => |ex| {
+                cur = ex.base;
+                continue;
+            },
+            .ident, .apply => {
+                if (eval_fcn_const_domain(env, cur, ce)) |d| {
+                    return domains_equal(&env.pool, dom, d);
+                }
+                return false;
+            },
+            else => {
+                if (eval_fcn_const_domain(env, cur, ce)) |d| {
+                    return domains_equal(&env.pool, dom, d);
+                }
+                return false;
+            },
+        }
+    }
+    return false;
+}
+
+fn leaf_preserves_domain(
+    env: *ModelEnv,
+    kind: ast.OpKind,
+    args: []const NodeId,
+    cur_env: u32,
+    vi: u32,
+    dom: VarDomain,
+) bool {
+    assert(vi < env.var_count());
+    assert(dom.kind != .none and dom.keys != none);
+    switch (kind) {
+        .unchanged => return unchanged_mentions_var(env, args[0], cur_env, vi),
+        .eq => {
+            if (as_primed_var_no_bound(env, args[0], cur_env)) |v| {
+                return v == vi and rhs_preserves_domain(env, vi, dom, args[1], cur_env);
+            }
+            if (as_primed_var_no_bound(env, args[1], cur_env)) |v| {
+                return v == vi and rhs_preserves_domain(env, vi, dom, args[0], cur_env);
+            }
+            return false;
+        },
+        .in_set => {
+            if (as_primed_var_no_bound(env, args[0], cur_env)) |v| {
+                if (v != vi) return false;
+                const d = set_expr_member_domain(env, args[1], cur_env) orelse return false;
+                return domains_equal(&env.pool, dom, d);
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn bound_shadows_var(env: *const ModelEnv, bounds_r: ast.RangeSlice, var_name: StrId) bool {
+    assert(var_name != invalid);
+    assert(env.frozen);
+    const bs = AstStore.get_slice(ast.Bound, &env.store.bounds, bounds_r);
+    for (bs) |b| {
+        for (env.str_ids(b.names)) |nm| if (nm == var_name) return true;
+    }
+    return false;
+}
+
+const DomCheckFrame = struct {
+    node: NodeId,
+    env: u32,
+    depth: u8,
+    step: u8 = 0,
+    is_and: bool = false,
+    n_kids: u8 = 0,
+};
+
+fn push_dom_children(
+    work: *[64]DomCheckFrame,
+    wsp: *usize,
+    parent: *DomCheckFrame,
+    kids: []const NodeId,
+    env_id: u32,
+    depth: u8,
+    is_and: bool,
+) bool {
+    assert(wsp.* > 0 and wsp.* <= work.len);
+    assert(kids.len > 0);
+    if (kids.len > std.math.maxInt(u8) or wsp.* + kids.len > work.len) return false;
+    parent.step = 1;
+    parent.is_and = is_and;
+    parent.n_kids = @intCast(kids.len);
+    var k = kids.len;
+    while (k > 0) {
+        k -= 1;
+        work[wsp.*] = .{ .node = kids[k], .env = env_id, .depth = depth };
+        wsp.* += 1;
+    }
+    return true;
+}
+
+fn step_dom_case(
+    env: *ModelEnv,
+    c: anytype,
+    work: *[64]DomCheckFrame,
+    wsp: *usize,
+    f: *DomCheckFrame,
+    res: *[64]bool,
+    rsp: *usize,
+) bool {
+    assert(wsp.* > 0 and rsp.* < res.len);
+    assert(f.env < env.cells.items.len);
+    const arms = AstStore.get_slice(ast.CaseArm, &env.store.case_arms, c.arms);
+    const total = arms.len + @intFromBool(c.other != invalid);
+    if (total == 0) {
+        wsp.* -= 1;
+        res[rsp.*] = false;
+        rsp.* += 1;
+        return true;
+    }
+    if (total > std.math.maxInt(u8) or wsp.* + total > work.len) return false;
+    f.step = 1;
+    f.is_and = false;
+    f.n_kids = @intCast(total);
+    if (c.other != invalid) {
+        work[wsp.*] = .{ .node = c.other, .env = f.env, .depth = f.depth };
+        wsp.* += 1;
+    }
+    var k = arms.len;
+    while (k > 0) {
+        k -= 1;
+        work[wsp.*] = .{ .node = arms[k].body, .env = f.env, .depth = f.depth };
+        wsp.* += 1;
+    }
+    return true;
+}
+
+fn reduce_dom_frame(
+    f: DomCheckFrame,
+    res: *[64]bool,
+    rsp: *usize,
+) void {
+    assert(f.n_kids > 0);
+    assert(rsp.* >= f.n_kids and rsp.* <= res.len);
+    var acc = !f.is_and;
+    var i: u8 = 0;
+    while (i < f.n_kids) : (i += 1) {
+        rsp.* -= 1;
+        const v = res[rsp.*];
+        acc = if (f.is_and) (acc or v) else (acc and v);
+    }
+    res[rsp.*] = acc;
+    rsp.* += 1;
+}
+
+fn step_dom_open(
+    env: *ModelEnv,
+    vi: u32,
+    dom: VarDomain,
+    work: *[64]DomCheckFrame,
+    wsp: *usize,
+    res: *[64]bool,
+    rsp: *usize,
+) bool {
+    assert(wsp.* > 0 and rsp.* < res.len);
+    assert(vi < env.var_count());
+    const f = &work[wsp.* - 1];
+    switch (env.node(f.node)) {
+        .label => |lb| f.node = lb.body,
+        .quant => |q| if (!q.is_forall and
+            !bound_shadows_var(env, q.bounds, env.vars.items[vi]))
+        {
+            f.node = q.body;
+        } else {
+            wsp.* -= 1;
+            res[rsp.*] = false;
+            rsp.* += 1;
+        },
+        .ident, .apply => {
+            const ex = if (f.depth < max_inline_depth)
+                (env.expand_goal(f.node, f.env) catch null)
+            else
+                null;
+            if (ex) |e| {
+                f.node = e.node;
+                f.env = e.env;
+                f.depth += 1;
+            } else {
+                wsp.* -= 1;
+                res[rsp.*] = false;
+                rsp.* += 1;
+            }
+        },
+        .if_expr => |i| {
+            const br = [_]NodeId{ i.then_br, i.else_br };
+            if (!push_dom_children(work, wsp, f, &br, f.env, f.depth, false)) return false;
+        },
+        .case_expr => |c| return step_dom_case(env, c, work, wsp, f, res, rsp),
+        .op => |o| {
+            const args = env.node_ids(o.args);
+            const is_and = o.kind == .and_op or o.kind == .conj_list;
+            const is_or = o.kind == .or_op or o.kind == .disj_list;
+            if (is_and or is_or) {
+                if (args.len == 0) {
+                    wsp.* -= 1;
+                    res[rsp.*] = false;
+                    rsp.* += 1;
+                } else if (!push_dom_children(work, wsp, f, args, f.env, f.depth, is_and)) {
+                    return false;
+                }
+            } else {
+                wsp.* -= 1;
+                res[rsp.*] = leaf_preserves_domain(env, o.kind, args, f.env, vi, dom);
+                rsp.* += 1;
+            }
+        },
+        else => {
+            wsp.* -= 1;
+            res[rsp.*] = false;
+            rsp.* += 1;
+        },
+    }
+    return true;
+}
+
+fn action_preserves_domain(
+    env: *ModelEnv,
+    root: NodeId,
+    root_env: u32,
+    vi: u32,
+    dom: VarDomain,
+) bool {
+    assert(vi < env.var_count());
+    assert(dom.kind != .none and dom.keys != none);
+    var work: [64]DomCheckFrame = undefined;
+    var res: [64]bool = undefined;
+    var wsp: usize = 1;
+    var rsp: usize = 0;
+    work[0] = .{ .node = root, .env = root_env, .depth = 0 };
+    var steps: u32 = 0;
+    while (wsp > 0 and steps < 512) : (steps += 1) {
+        const f = work[wsp - 1];
+        if (f.step == 1) {
+            wsp -= 1;
+            reduce_dom_frame(f, &res, &rsp);
+            continue;
+        }
+        if (rsp >= res.len) return false;
+        if (!step_dom_open(env, vi, dom, &work, &wsp, &res, &rsp)) return false;
+    }
+    return wsp == 0 and rsp == 1 and res[0];
+}
+
+fn infer_var_domains(env: *ModelEnv) [max_por_vars]VarDomain {
+    assert(env.frozen);
+    assert(env.var_count() <= max_por_vars);
+    const err_len = env.pool.err_msg.items.len;
+    defer env.pool.restore_err_len(err_len);
+    var doms = infer_init_domains(env);
+    var vi: u32 = 0;
+    while (vi < env.var_count()) : (vi += 1) {
+        if (doms[vi].kind == .none) continue;
+        for (env.actions.items) |act| {
+            if (!action_preserves_domain(env, act.node, act.env, vi, doms[vi])) {
+                doms[vi] = .{};
+                break;
+            }
+        }
+    }
+    return doms;
+}
+
 fn discover_slots(env: *ModelEnv, slots: *SlotTable) error{OutOfMemory}!?[]const u8 {
     assert(env.frozen);
     assert(slots.n_vars == env.var_count());
     for (env.invariants.items) |inv| {
-        const res = Analyzer.run(env, slots, inv.node, inv.env, false, true);
+        const res = Analyzer.run(env, slots, inv.node, inv.env, false, true, &empty_var_domains);
         if (res.has_enabled) return "ENABLED operator present in invariant";
         if (!res.closed) return "invariant masks not statically closed";
     }
     for (env.actions.items) |act| {
-        const res = Analyzer.run(env, slots, act.node, act.env, true, true);
+        const res = Analyzer.run(env, slots, act.node, act.env, true, true, &empty_var_domains);
         if (res.has_enabled) return "ENABLED operator present in action";
     }
     return null;
@@ -1301,7 +2107,7 @@ fn analyze_invariants(
     assert(env.frozen);
     assert(inv_read_mask.* == 0);
     for (env.invariants.items) |inv| {
-        const res = Analyzer.run(env, slots, inv.node, inv.env, false, false);
+        const res = Analyzer.run(env, slots, inv.node, inv.env, false, false, &empty_var_domains);
         if (res.has_enabled) return "ENABLED operator present in invariant";
         if (!res.closed) return "invariant masks not statically closed";
         inv_read_mask.* |= res.read;
@@ -1316,9 +2122,10 @@ fn analyze_actions(
 ) error{OutOfMemory}!?[]const u8 {
     assert(out.len == env.actions.items.len);
     assert(out.len >= 2 and out.len <= max_por_actions);
+    const var_domains = infer_var_domains(env);
     var closed_count: usize = 0;
     for (env.actions.items, 0..) |act, i| {
-        var m = Analyzer.run(env, slots, act.node, act.env, true, false);
+        var m = Analyzer.run(env, slots, act.node, act.env, true, false, &var_domains);
         if (m.has_enabled) return "ENABLED operator present in action";
         if (!env.compiled.actions[i].masks_closed) m.closed = false;
         if (m.closed) closed_count += 1;
@@ -1940,6 +2747,25 @@ test "por: primed LET, primed op param, CONSTANT op override, and fallible stutt
     defer re_b.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.runtime_error, re_a.status);
     try testing.expectEqual(types.CheckStatus.runtime_error, re_b.status);
+
+    const tla_app_stutter =
+        \\---- MODULE FallibleApplyStutterPor ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\A == x = 0 /\ x' = 1 /\ UNCHANGED y
+        \\B == y = 0 /\ y' = 1 /\ UNCHANGED x
+        \\Bad == x = 0 /\ <<1>>[x] = 1 /\ UNCHANGED <<x, y>>
+        \\Next == A \/ B \/ Bad
+        \\Inv == y <= 1
+        \\====
+    ;
+    var ra_a = check_por_spec(tla_app_stutter, cfg_inv, .{ .tier_mode = .force_general });
+    defer ra_a.deinit(gpa);
+    var ra_b = check_por_spec(tla_app_stutter, cfg_inv, .{ .por = true });
+    defer ra_b.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, ra_a.status);
+    try testing.expectEqual(types.CheckStatus.runtime_error, ra_b.status);
 
     const tla_missing =
         \\---- MODULE MissingAssignPor ----

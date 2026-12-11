@@ -38,7 +38,7 @@ const symbolic = @import("symbolic.zig");
 const cache = @import("cache.zig");
 const trace_mod = @import("trace.zig");
 
-const cache_build_version = "0.11.0";
+const cache_build_version = "0.11.1";
 /// Stage 2 caches the full reachable state set; above this many states the encoded rows stop
 /// paying for themselves (the 256 MiB row budget in `run_cached_model` still applies).
 const cache_stage2_state_cap: u64 = 4_000_000;
@@ -392,7 +392,7 @@ fn file_outcome(
     assert(opts.workers >= 1);
     const m = try Model.create(gpa);
     defer if (!opts.skip_teardown) m.destroy(gpa);
-    const want_cache = opts.use_cache and !cache.is_wasm and !opts.simulate;
+    const want_cache = can_use_cache(opts);
     var sources: std.ArrayList(module_loader.SourceSlice) = .empty;
     defer if (!opts.skip_teardown) module_loader.free_sources(gpa, &sources);
     var cfg_owned: ?[]u8 = null;
@@ -409,7 +409,13 @@ fn file_outcome(
         src_ptr,
         cfg_ptr,
     )) |r| return .{ .result = r };
-    return run_model_ext(gpa, io, m, opts, sources.items, cfg_owned);
+    const mod_slices: []cache.ModuleSlice = if (want_cache) blk: {
+        const out = try gpa.alloc(cache.ModuleSlice, sources.items.len);
+        for (sources.items, out) |s, *dst| dst.* = .{ .name = s.name, .bytes = s.bytes };
+        break :blk out;
+    } else &.{};
+    defer if (want_cache and !opts.skip_teardown) gpa.free(mod_slices);
+    return run_model_ext(gpa, io, m, opts, mod_slices, cfg_owned);
 }
 
 /// A spec given as text: modules it uses come from later modules of the same text and from the
@@ -452,7 +458,11 @@ fn buffers_outcome(
         .{},
     ) };
     if (try parse_cfg(gpa, m, cfg_src)) |r| return .{ .result = r };
-    return run_model(gpa, io, m, opts);
+    assert(m.root < m.store.modules.items.len);
+    const root_name = m.strings.get(m.store.modules.items[m.root].name);
+    assert(root_name.len > 0);
+    const mod_slices = [_]cache.ModuleSlice{.{ .name = root_name, .bytes = tla_src }};
+    return run_model_ext(gpa, io, m, opts, &mod_slices, cfg_src);
 }
 
 /// `dir/Spec.tla` -> `dir/Spec.cfg` (TLC's default configuration file).
@@ -656,10 +666,17 @@ fn keep_eval_255(text: []const u8) bool {
         std.mem.startsWith(u8, text, "TLC can't handle a number this big.");
 }
 
-fn run_model(gpa: Allocator, io: std.Io, m: *Model, opts: types.CheckOptions) OomError!Outcome {
-    assert(m.root != invalid);
+fn can_use_cache(opts: types.CheckOptions) bool {
     assert(opts.workers >= 1);
-    return run_model_ext(gpa, io, m, opts, &.{}, null);
+    assert(opts.capture_graph_max < std.math.maxInt(u32));
+    if (!opts.use_cache or opts.cache_dir.len == 0) return false;
+    if (cache.is_wasm or opts.simulate) return false;
+    if (opts.load_trace_path != null) return false;
+    if (opts.recover_dir != null or opts.checkpoint_dir != null) return false;
+    if (opts.checkpoint_mins > 0 or opts.checkpoint_levels > 0) return false;
+    if (opts.dump_path != null or opts.dump_traces.len > 0) return false;
+    if (opts.capture_graph_max > 0) return false;
+    return true;
 }
 
 fn run_model_ext(
@@ -667,7 +684,7 @@ fn run_model_ext(
     io: std.Io,
     m: *Model,
     opts: types.CheckOptions,
-    sources: []const module_loader.SourceSlice,
+    sources: []const cache.ModuleSlice,
     cfg_bytes: ?[]const u8,
 ) OomError!Outcome {
     assert(m.root != invalid);
@@ -686,7 +703,9 @@ fn run_model_ext(
     if (m.cfg.spec_name == invalid and m.cfg.init_name == invalid) {
         return .{ .result = try constant_only(gpa, m) };
     }
-    if (opts.use_cache and !cache.is_wasm and !opts.simulate) {
+    if (can_use_cache(opts)) {
+        assert(sources.len > 0);
+        assert(cfg_bytes != null);
         return run_cached_model(gpa, io, m, opts, sources, cfg_bytes);
     }
     return run_uncached_model(gpa, io, m, opts, null);
@@ -784,14 +803,18 @@ fn is_stage2_eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool 
     assert(env.frozen);
     assert(opts.workers >= 1);
     // Stage 2 re-checks only state invariants: every other per-state, per-transition, or
-    // end-of-run check (implied PROPERTY, POSTCONDITION, _POSSIBLE) forces a fresh search.
+    // end-of-run check (implied PROPERTY, POSTCONDITION, _POSSIBLE, -continue, recovery,
+    // checkpointing, or dumps) forces a fresh search.
     return env.live_props.items.len == 0 and !opts.symbolic and !opts.simulate and
-        opts.dfid_depth == 0 and !opts.por and !opts.auto_symmetry and
-        env.symmetry == null and env.view == null and
+        !opts.continue_on_error and opts.dfid_depth == 0 and !opts.por and
+        !opts.auto_symmetry and env.symmetry == null and env.view == null and
         env.implied_actions.items.len == 0 and env.implied_inits.items.len == 0 and
         env.postconditions.items.len == 0 and env.possible.items.len == 0 and
         opts.tier_mode == .auto and opts.dump_path == null and
         opts.dump_traces.len == 0 and opts.load_trace_path == null and
+        opts.recover_dir == null and opts.checkpoint_dir == null and
+        opts.checkpoint_mins == 0 and opts.checkpoint_levels == 0 and
+        opts.capture_graph_max == 0 and
         env.action_constraints.items.len == 0 and env.constraints.items.len == 0;
 }
 
@@ -800,14 +823,13 @@ fn run_cached_model(
     io: std.Io,
     m: *Model,
     opts: types.CheckOptions,
-    sources: []const module_loader.SourceSlice,
+    sources: []const cache.ModuleSlice,
     cfg_bytes: ?[]const u8,
 ) OomError!Outcome {
     assert(m.env_ready and m.env.frozen);
     assert(opts.cache_dir.len > 0);
-    const mod_slices = try gpa.alloc(cache.ModuleSlice, sources.len);
-    defer if (!opts.skip_teardown) gpa.free(mod_slices);
-    for (sources, mod_slices) |s, *dst| dst.* = .{ .name = s.name, .bytes = s.bytes };
+    assert(sources.len > 0);
+    assert(cfg_bytes != null);
     const has_live = m.env.live_props.items.len > 0;
     var sem = cache.SemanticsOptions.from_check_options(opts, m.env.symmetry != null, has_live);
     // Stage 2 is keyed by the effective deadlock flag (CLI `-deadlock` AND cfg `CHECK_DEADLOCK`):
@@ -815,12 +837,12 @@ fn run_cached_model(
     sem.check_deadlock = opts.check_deadlock and m.env.check_deadlock;
     const key_in: cache.KeyInput = .{
         .build_version = cache_build_version,
-        .modules = mod_slices,
+        .modules = sources,
         .cfg_bytes = cfg_bytes,
         .options = sem,
     };
-    const keys = try cache.compute_keys(gpa, &key_in);
-    switch (try cache.get_stage1(gpa, io, opts.cache_dir, keys.stage1)) {
+    const stage1_key = try cache.compute_stage1_key(gpa, &key_in);
+    switch (try cache.get_stage1(gpa, io, opts.cache_dir, stage1_key)) {
         .hit => |entry_in| {
             var entry = entry_in;
             defer if (!opts.skip_teardown) entry.deinit(gpa);
@@ -828,14 +850,35 @@ fn run_cached_model(
         },
         .miss => {},
     }
+    return run_cached_miss(gpa, io, m, opts, &key_in, stage1_key);
+}
+
+fn run_cached_miss(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    opts: types.CheckOptions,
+    key_in: *const cache.KeyInput,
+    stage1_key: cache.Digest,
+) OomError!Outcome {
+    assert(m.env_ready and m.env.frozen);
+    assert(opts.cache_dir.len > 0);
     var capture = is_stage2_eligible(&m.env, opts);
+    assert(!opts.continue_on_error or !capture);
+    var miss = try cache.compute_miss_keys(gpa, key_in, capture);
+    defer if (!opts.skip_teardown) miss.deinit(gpa);
+
     var run_opts = opts;
-    const inv_digests = if (capture)
-        try cache.compute_invariant_digests(gpa, &key_in)
-    else
-        try gpa.alloc(cache.InvariantDigest, 0);
-    defer if (!opts.skip_teardown) cache.free_invariant_digests(gpa, inv_digests);
-    if (capture) switch (try try_stage2_cache(gpa, io, m, opts, keys, inv_digests)) {
+    var existing_s2_distinct: ?u64 = null;
+    if (capture) switch (try try_stage2_cache(
+        gpa,
+        io,
+        m,
+        opts,
+        stage1_key,
+        &miss,
+        &existing_s2_distinct,
+    )) {
         .hit => |res| return .{ .result = res },
         .miss => {},
         .violated => {
@@ -847,23 +890,61 @@ fn run_cached_model(
     };
     var stage2_capture: ?cache.Stage2Entry = null;
     defer if (!opts.skip_teardown) if (stage2_capture) |*s2| s2.deinit(gpa);
-    var out = try run_uncached_model(gpa, io, m, run_opts, if (capture) &stage2_capture else null);
+    const s2_ptr: ?*?cache.Stage2Entry =
+        if (capture and !opts.continue_on_error) &stage2_capture else null;
+    var out = try run_uncached_model(gpa, io, m, run_opts, s2_ptr);
     errdefer out.result.deinit(gpa);
     if (out.result.status != .runtime_error and !out.tier_mismatch) {
-        var s1 = try cache.Stage1Entry.from_check_result(gpa, &out.result, keys.invariants);
-        defer if (!opts.skip_teardown) s1.deinit(gpa);
-        _ = try cache.put_stage1(gpa, io, opts.cache_dir, keys.stage1, &s1);
-        if (stage2_capture) |*s2| {
-            if (s2.encoded_rows.len <= 256 * 1024 * 1024) {
-                _ = try cache.put_stage2(gpa, io, opts.cache_dir, keys.stage2, s2);
-            }
-        }
-        if (capture and out.result.status == .ok) {
-            try put_verified_all(gpa, io, opts.cache_dir, keys.stage2, inv_digests);
-        }
-        _ = try cache.prune_cache(gpa, io, opts.cache_dir, cache_max_entries, cache_max_bytes);
+        try store_cache_after_search(
+            gpa,
+            io,
+            opts,
+            stage1_key,
+            &miss,
+            capture,
+            existing_s2_distinct,
+            &stage2_capture,
+            &out.result,
+        );
     }
     return out;
+}
+
+fn store_cache_after_search(
+    gpa: Allocator,
+    io: std.Io,
+    opts: types.CheckOptions,
+    stage1_key: cache.Digest,
+    miss: *const cache.MissKeys,
+    capture: bool,
+    existing_s2_distinct: ?u64,
+    stage2_capture: *?cache.Stage2Entry,
+    res: *const types.CheckResult,
+) OomError!void {
+    assert(opts.cache_dir.len > 0);
+    assert(res.status != .runtime_error);
+    assert(!opts.continue_on_error or !capture);
+    var s1 = try cache.Stage1Entry.from_check_result(gpa, res, miss.invariants);
+    defer if (!opts.skip_teardown) s1.deinit(gpa);
+    _ = try cache.put_stage1(gpa, io, opts.cache_dir, stage1_key, &s1);
+
+    var snapshot_ready = false;
+    if (capture and !opts.continue_on_error and res.status == .ok) {
+        if (stage2_capture.*) |*s2| {
+            if (s2.state_count == res.distinct and s2.meta.distinct == res.distinct and
+                s2.encoded_rows.len <= 256 * 1024 * 1024)
+            {
+                const ws = try cache.put_stage2(gpa, io, opts.cache_dir, miss.stage2, s2);
+                snapshot_ready = (ws == .written);
+            }
+        } else if (existing_s2_distinct) |d| {
+            snapshot_ready = (d == res.distinct);
+        }
+        if (snapshot_ready) {
+            try put_verified_all(gpa, io, opts.cache_dir, miss.stage2, miss.inv_digests);
+        }
+    }
+    _ = try cache.prune_cache(gpa, io, opts.cache_dir, cache_max_entries, cache_max_bytes);
 }
 
 const Stage2Probe = union(enum) {
@@ -885,21 +966,46 @@ fn put_verified_all(
     for (digests) |d| _ = try cache.put_verified(gpa, io, dir, stage2_key, d.digest);
 }
 
+fn is_stage2_entry_complete(var_count: u32, entry: *const cache.Stage2Entry) bool {
+    assert(entry.var_names.len == entry.var_count);
+    assert(var_count <= std.math.maxInt(u16));
+    if (entry.var_count != var_count) return false;
+    if (entry.state_count != entry.meta.distinct) return false;
+    if (entry.meta.distinct < entry.meta.init_distinct) return false;
+    if (entry.meta.generated < entry.meta.distinct) return false;
+    if (entry.meta.generated < entry.meta.init_generated) return false;
+    if (entry.packed_kind == 0) return true;
+    if (comptime has_bitpack) {
+        return bitpack_infer.packed_view(
+            entry.packed_kind,
+            entry.encoded_rows,
+            entry.state_count,
+            entry.layout_digest,
+        ) != null;
+    }
+    return false;
+}
+
 fn try_stage2_cache(
     gpa: Allocator,
     io: std.Io,
     m: *Model,
     opts: types.CheckOptions,
-    keys: cache.CacheKeys,
-    inv_digests: []const cache.InvariantDigest,
+    stage1_key: cache.Digest,
+    miss: *const cache.MissKeys,
+    existing_s2_distinct: *?u64,
 ) OomError!Stage2Probe {
     assert(m.env.frozen);
     assert(opts.cache_dir.len > 0);
-    var entry = switch (try cache.get_stage2(gpa, io, opts.cache_dir, keys.stage2)) {
+    assert(!opts.continue_on_error);
+    existing_s2_distinct.* = null;
+    var entry = switch (try cache.get_stage2(gpa, io, opts.cache_dir, miss.stage2)) {
         .hit => |entry_in| entry_in,
         .miss => return .miss,
     };
     defer if (!opts.skip_teardown) entry.deinit(gpa);
+    if (!is_stage2_entry_complete(m.env.var_count(), &entry)) return .miss;
+    existing_s2_distinct.* = entry.meta.distinct;
     // ASSUME is outside the Stage 2 key: let the search report a failing one.
     if (try assumption_failure(gpa, &m.env)) |af_in| {
         var af = af_in;
@@ -909,8 +1015,8 @@ fn try_stage2_cache(
     // Only invariants not yet verified on this state space (new or edited ones) are evaluated.
     var skip: std.ArrayList([]const u8) = .empty;
     defer skip.deinit(gpa);
-    for (inv_digests) |d| {
-        if (try cache.has_verified(gpa, io, opts.cache_dir, keys.stage2, d.digest)) {
+    for (miss.inv_digests) |d| {
+        if (try cache.has_verified(gpa, io, opts.cache_dir, miss.stage2, d.digest)) {
             try skip.append(gpa, d.name);
         }
     }
@@ -919,12 +1025,12 @@ fn try_stage2_cache(
         .violated => return .violated,
         .ok => {},
     }
-    try put_verified_all(gpa, io, opts.cache_dir, keys.stage2, inv_digests);
+    try put_verified_all(gpa, io, opts.cache_dir, miss.stage2, miss.inv_digests);
     var res = entry.meta.ok_result();
     errdefer res.deinit(gpa);
-    var s1 = try cache.Stage1Entry.from_check_result(gpa, &res, keys.invariants);
+    var s1 = try cache.Stage1Entry.from_check_result(gpa, &res, miss.invariants);
     defer if (!opts.skip_teardown) s1.deinit(gpa);
-    _ = try cache.put_stage1(gpa, io, opts.cache_dir, keys.stage1, &s1);
+    _ = try cache.put_stage1(gpa, io, opts.cache_dir, stage1_key, &s1);
     _ = try cache.prune_cache(gpa, io, opts.cache_dir, cache_max_entries, cache_max_bytes);
     return .{ .hit = res };
 }
@@ -8526,4 +8632,457 @@ test "wave30: PackedLive ENABLED action, compound primed action prop, and 2-part
     try testing.expectEqual(types.CheckStatus.ok, ok.status);
     try testing.expect(ok.used_bitpack);
     try testing.expectEqual(@as(u64, 65), ok.distinct);
+}
+
+fn count_cache_entries_with_prefix(
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub: []const u8,
+    prefix: []const u8,
+) !u32 {
+    assert(sub.len > 0);
+    assert(prefix.len > 0);
+    var cdir = try dir.openDir(io, sub, .{ .iterate = true });
+    defer cdir.close(io);
+    var it = cdir.iterate();
+    var count: u32 = 0;
+    while (try it.next(io)) |e| {
+        if (std.mem.startsWith(u8, e.name, prefix)) count += 1;
+    }
+    return count;
+}
+
+test "pipeline: -continue does not contaminate Stage 2 verified markers" {
+    if (comptime cache.is_wasm) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "cache_dir");
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const cache_path = try std.fs.path.join(gpa, &.{ base, "cache_dir" });
+    defer gpa.free(cache_path);
+
+    const tla =
+        \\---- MODULE ToggleContinue ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = 1 - x
+        \\Wide == x \in 0..2
+        \\Tight == x \in 0..0
+        \\====
+    ;
+    const cfg_tight = "INIT Init\nNEXT Next\nINVARIANT Tight\n";
+    const cfg_wide = "INIT Init\nNEXT Next\nINVARIANT Wide\n";
+    const cfg_both = "INIT Init\nNEXT Next\nINVARIANT Wide\nINVARIANT Tight\n";
+
+    // 1. Cold -continue run with violated Tight must NOT write Stage 2 or vf_ marker for Tight.
+    var r1 = check_buffers(gpa, io, tla, cfg_tight, .{
+        .use_cache = true,
+        .cache_dir = cache_path,
+        .continue_on_error = true,
+    });
+    defer r1.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r1.status);
+    try testing.expectEqual(
+        @as(u32, 0),
+        try count_cache_entries_with_prefix(io, tmp.dir, "cache_dir", "s2_"),
+    );
+    try testing.expectEqual(
+        @as(u32, 0),
+        try count_cache_entries_with_prefix(io, tmp.dir, "cache_dir", "vf_"),
+    );
+    const mods = [_]cache.ModuleSlice{.{ .name = "ToggleContinue", .bytes = tla }};
+    const keys_tight = try cache.compute_keys(gpa, &.{
+        .build_version = cache_build_version,
+        .modules = &mods,
+        .cfg_bytes = cfg_tight,
+    });
+    const digs_tight = try cache.compute_invariant_digests(gpa, &.{
+        .build_version = cache_build_version,
+        .modules = &mods,
+        .cfg_bytes = cfg_tight,
+    });
+    defer cache.free_invariant_digests(gpa, digs_tight);
+    try testing.expectEqual(@as(usize, 1), digs_tight.len);
+    try testing.expect(
+        !(try cache.has_verified(gpa, io, cache_path, keys_tight.stage2, digs_tight[0].digest)),
+    );
+
+    // 2. Normal run with Wide populates Stage 2.
+    var r2 = check_buffers(gpa, io, tla, cfg_wide, .{
+        .use_cache = true,
+        .cache_dir = cache_path,
+    });
+    defer r2.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r2.status);
+    try testing.expectEqual(@as(u64, 2), r2.distinct);
+    try testing.expect(try cache_dir_has_stage2(io, tmp.dir));
+
+    // 3. Normal run with Wide + Tight must detect Tight violation (not skip via Run 1).
+    var r3 = check_buffers(gpa, io, tla, cfg_both, .{
+        .use_cache = true,
+        .cache_dir = cache_path,
+    });
+    defer r3.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, r3.status);
+    try testing.expectEqualStrings("Tight", r3.violated_name.?);
+}
+
+test "pipeline: --cache bypasses loadTrace, recover, checkpoint, and dumps" {
+    if (comptime cache.is_wasm) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "c_main");
+    try tmp.dir.createDirPath(io, "c_tf");
+    try tmp.dir.createDirPath(io, "c_ft");
+    try tmp.dir.createDirPath(io, "c_inv");
+    try tmp.dir.createDirPath(io, "ckpt");
+    try tmp.dir.writeFile(io, .{ .sub_path = "trace.json", .data = "{\"state\":[{\"x\":0}]}" });
+
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const c_main = try std.fs.path.join(gpa, &.{ base, "c_main" });
+    defer gpa.free(c_main);
+    const c_tf = try std.fs.path.join(gpa, &.{ base, "c_tf" });
+    defer gpa.free(c_tf);
+    const c_ft = try std.fs.path.join(gpa, &.{ base, "c_ft" });
+    defer gpa.free(c_ft);
+    const c_inv = try std.fs.path.join(gpa, &.{ base, "c_inv" });
+    defer gpa.free(c_inv);
+    const ckpt_dir = try std.fs.path.join(gpa, &.{ base, "ckpt" });
+    defer gpa.free(ckpt_dir);
+    const trace_path = try std.fs.path.join(gpa, &.{ base, "trace.json" });
+    defer gpa.free(trace_path);
+    const missing_trace = try std.fs.path.join(gpa, &.{ base, "nope.json" });
+    defer gpa.free(missing_trace);
+    const missing_rec = try std.fs.path.join(gpa, &.{ base, "nope_ckpt" });
+    defer gpa.free(missing_rec);
+    const dump_txt = try std.fs.path.join(gpa, &.{ base, "states.dump" });
+    defer gpa.free(dump_txt);
+    const dump_dot = try std.fs.path.join(gpa, &.{ base, "states.dot" });
+    defer gpa.free(dump_dot);
+    const trace_out = try std.fs.path.join(gpa, &.{ base, "ce.json" });
+    defer gpa.free(trace_out);
+
+    const tla =
+        \\---- MODULE CacheBypass ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 2)
+        \\Wide == x \in 0..2
+        \\SafeOnPrefix == x <= 1
+        \\====
+    ;
+    const cfg_wide = "INIT Init\nNEXT Next\nINVARIANT Wide\nCHECK_DEADLOCK FALSE\n";
+    const cfg_one = "INIT Init\nNEXT Next\nINVARIANT SafeOnPrefix\nCHECK_DEADLOCK FALSE\n";
+
+    // Warm normal pass, then nonexistent -loadTrace must still return .config_error.
+    var warm = check_buffers(gpa, io, tla, cfg_wide, .{ .use_cache = true, .cache_dir = c_main });
+    defer warm.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, warm.status);
+    try testing.expectEqual(@as(u64, 3), warm.distinct);
+
+    var bad_lt = check_buffers(gpa, io, tla, cfg_wide, .{
+        .use_cache = true,
+        .cache_dir = c_main,
+        .load_trace_format = .json,
+        .load_trace_path = missing_trace,
+    });
+    defer bad_lt.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.config_error, bad_lt.status);
+
+    // Trace-constrained vs full search in both orders (never collide via Stage 1 or Stage 2).
+    var tf_trace = check_buffers(gpa, io, tla, cfg_one, .{
+        .use_cache = true,
+        .cache_dir = c_tf,
+        .load_trace_format = .json,
+        .load_trace_path = trace_path,
+    });
+    defer tf_trace.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, tf_trace.status);
+    try testing.expectEqual(@as(u64, 1), tf_trace.distinct);
+
+    var tf_full = check_buffers(gpa, io, tla, cfg_one, .{ .use_cache = true, .cache_dir = c_tf });
+    defer tf_full.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, tf_full.status);
+
+    var ft_full = check_buffers(gpa, io, tla, cfg_one, .{ .use_cache = true, .cache_dir = c_ft });
+    defer ft_full.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, ft_full.status);
+
+    var ft_trace = check_buffers(gpa, io, tla, cfg_one, .{
+        .use_cache = true,
+        .cache_dir = c_ft,
+        .load_trace_format = .json,
+        .load_trace_path = trace_path,
+    });
+    defer ft_trace.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ft_trace.status);
+    try testing.expectEqual(@as(u64, 1), ft_trace.distinct);
+
+    // Warm cache must NOT bypass recovery, checkpointing, or state/dot/trace dumps.
+    var rec_fail = check_buffers(gpa, io, tla, cfg_wide, .{
+        .use_cache = true,
+        .cache_dir = c_main,
+        .recover_dir = missing_rec,
+    });
+    defer rec_fail.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, rec_fail.status);
+
+    var ckpt_ok = check_buffers(gpa, io, tla, cfg_wide, .{
+        .use_cache = true,
+        .cache_dir = c_main,
+        .checkpoint_dir = ckpt_dir,
+        .checkpoint_levels = 1,
+    });
+    defer ckpt_ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ckpt_ok.status);
+    const ckpt_bytes = try tmp.dir.readFileAlloc(
+        io,
+        "ckpt/checkpoint.tgrd",
+        gpa,
+        .limited(1024 * 1024),
+    );
+    defer gpa.free(ckpt_bytes);
+    try testing.expect(ckpt_bytes.len > 0);
+
+    var dtxt_ok = check_buffers(gpa, io, tla, cfg_wide, .{
+        .use_cache = true,
+        .cache_dir = c_main,
+        .dump_path = dump_txt,
+    });
+    defer dtxt_ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, dtxt_ok.status);
+    const dtxt = try tmp.dir.readFileAlloc(io, "states.dump", gpa, .limited(65536));
+    defer gpa.free(dtxt);
+    try testing.expect(std.mem.indexOf(u8, dtxt, "State 1:") != null);
+
+    var ddot_ok = check_buffers(gpa, io, tla, cfg_wide, .{
+        .use_cache = true,
+        .cache_dir = c_main,
+        .dump_path = dump_dot,
+        .dump_dot = true,
+    });
+    defer ddot_ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ddot_ok.status);
+    const ddot = try tmp.dir.readFileAlloc(io, "states.dot", gpa, .limited(65536));
+    defer gpa.free(ddot);
+    try testing.expect(std.mem.indexOf(u8, ddot, "digraph StateGraph") != null);
+
+    var inv_warm = check_buffers(gpa, io, tla, cfg_one, .{
+        .use_cache = true,
+        .cache_dir = c_inv,
+    });
+    defer inv_warm.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, inv_warm.status);
+
+    const dump_specs = [_]types.DumpTraceSpec{.{ .format = .json, .path = trace_out }};
+    var inv_dump = check_buffers(gpa, io, tla, cfg_one, .{
+        .use_cache = true,
+        .cache_dir = c_inv,
+        .dump_traces = &dump_specs,
+    });
+    defer inv_dump.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, inv_dump.status);
+    const ce_bytes = try tmp.dir.readFileAlloc(io, "ce.json", gpa, .limited(65536));
+    defer gpa.free(ce_bytes);
+    try testing.expect(std.mem.indexOf(u8, ce_bytes, "counterexample") != null);
+}
+
+test "pipeline: check_buffers hashes actual source and cfg bytes across cache runs" {
+    if (comptime cache.is_wasm) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "cache_dir");
+    const cache_path = try std.fs.path.join(
+        gpa,
+        &.{ ".zig-cache", "tmp", &tmp.sub_path, "cache_dir" },
+    );
+    defer gpa.free(cache_path);
+    const opts: types.CheckOptions = .{ .use_cache = true, .cache_dir = cache_path };
+
+    const tla_a =
+        \\---- MODULE BufCache ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 1 /\ x' = x + 1
+        \\Wide == x \in 0..1
+        \\Tight == x = 0
+        \\====
+    ;
+    const tla_b =
+        \\---- MODULE BufCache ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\Wide == x \in 0..1
+        \\Tight == x = 0
+        \\====
+    ;
+    const cfg_wide = "INIT Init\nNEXT Next\nINVARIANT Wide\nCHECK_DEADLOCK FALSE\n";
+    const cfg_tight = "INIT Init\nNEXT Next\nINVARIANT Tight\nCHECK_DEADLOCK FALSE\n";
+
+    var r_wide = check_buffers(gpa, io, tla_a, cfg_wide, opts);
+    defer r_wide.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r_wide.status);
+
+    var r_tight = check_buffers(gpa, io, tla_a, cfg_tight, opts);
+    defer r_tight.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, r_tight.status);
+
+    var r_next = check_buffers(gpa, io, tla_b, cfg_wide, opts);
+    defer r_next.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, r_next.status);
+}
+
+test "pipeline: cache distinguishes workers, seed, fp_index, aril, and preserves liveness" {
+    if (comptime cache.is_wasm) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "cw", "cs", "ca", "cl" }) |sub| try tmp.dir.createDirPath(io, sub);
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const cw = try std.fs.path.join(gpa, &.{ base, "cw" });
+    defer gpa.free(cw);
+    const cs = try std.fs.path.join(gpa, &.{ base, "cs" });
+    defer gpa.free(cs);
+    const ca = try std.fs.path.join(gpa, &.{ base, "ca" });
+    defer gpa.free(ca);
+    const cl = try std.fs.path.join(gpa, &.{ base, "cl" });
+    defer gpa.free(cl);
+
+    // 1. workers = 1 vs 2 observable via TLCGet("config").worker.
+    const w_tla =
+        \\---- MODULE CfgWorkers ----
+        \\EXTENDS TLC
+        \\VARIABLE x
+        \\Init == x = TLCGet("config").worker
+        \\Next == UNCHANGED x
+        \\Inv == x = 1
+        \\====
+    ;
+    const w_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var w1 = check_buffers(gpa, io, w_tla, w_cfg, .{
+        .use_cache = true,
+        .cache_dir = cw,
+        .workers = 1,
+    });
+    defer w1.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, w1.status);
+    var w2 = check_buffers(gpa, io, w_tla, w_cfg, .{
+        .use_cache = true,
+        .cache_dir = cw,
+        .workers = 2,
+    });
+    defer w2.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, w2.status);
+
+    // 2. seed and fp_index observable via TLCGet("config").seed / fingerprint.
+    const sf_tla =
+        \\---- MODULE CfgSeedFp ----
+        \\EXTENDS TLC
+        \\VARIABLES x, y
+        \\Init == x = TLCGet("config").seed /\ y = TLCGet("config").fingerprint
+        \\Next == UNCHANGED <<x, y>>
+        \\Inv == x = "11" /\ y = "0"
+        \\====
+    ;
+    const sf_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var sf1 = check_buffers(gpa, io, sf_tla, sf_cfg, .{
+        .use_cache = true,
+        .cache_dir = cs,
+        .sim_seed_set = true,
+        .sim_seed = 11,
+        .fp_index = 0,
+    });
+    defer sf1.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, sf1.status);
+
+    var sf_seed = check_buffers(gpa, io, sf_tla, sf_cfg, .{
+        .use_cache = true,
+        .cache_dir = cs,
+        .sim_seed_set = true,
+        .sim_seed = 22,
+        .fp_index = 0,
+    });
+    defer sf_seed.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, sf_seed.status);
+
+    var sf_fp = check_buffers(gpa, io, sf_tla, sf_cfg, .{
+        .use_cache = true,
+        .cache_dir = cs,
+        .sim_seed_set = true,
+        .sim_seed = 11,
+        .fp_index = 1,
+    });
+    defer sf_fp.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, sf_fp.status);
+
+    // 3. sim_aril produces distinct Stage 1 cache entries (no collision).
+    const aril_tla =
+        \\---- MODULE CfgAril ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\Init == x = RandomElement(1..1000)
+        \\Next == UNCHANGED x
+        \\Inv == x >= 1
+        \\====
+    ;
+    const aril_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var ar1 = check_buffers(gpa, io, aril_tla, aril_cfg, .{
+        .use_cache = true,
+        .cache_dir = ca,
+        .sim_seed_set = true,
+        .sim_seed = 7,
+        .sim_aril = 1,
+    });
+    defer ar1.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ar1.status);
+    try testing.expectEqual(
+        @as(u32, 1),
+        try count_cache_entries_with_prefix(io, tmp.dir, "ca", "s1_"),
+    );
+    var ar2 = check_buffers(gpa, io, aril_tla, aril_cfg, .{
+        .use_cache = true,
+        .cache_dir = ca,
+        .sim_seed_set = true,
+        .sim_seed = 7,
+        .sim_aril = 2,
+    });
+    defer ar2.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ar2.status);
+    try testing.expectEqual(
+        @as(u32, 2),
+        try count_cache_entries_with_prefix(io, tmp.dir, "ca", "s1_"),
+    );
+
+    // 4. Cached liveness counterexample preserves loop_to and structured metadata.
+    const live_tla = fairness_spec_head ++
+        "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Toggle) /\\ WF_vars(Win)\n====\n";
+    const live_opts: types.CheckOptions = .{ .use_cache = true, .cache_dir = cl };
+    var lc1 = check_buffers(gpa, io, live_tla, fairness_cfg, live_opts);
+    defer lc1.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.property, lc1.status);
+    try testing.expect(lc1.loop_to != null and lc1.loop_to.? >= 0);
+
+    var lc2 = check_buffers(gpa, io, live_tla, fairness_cfg, live_opts);
+    defer lc2.deinit(gpa);
+    try testing.expectEqual(lc1.status, lc2.status);
+    try testing.expectEqual(lc1.loop_to, lc2.loop_to);
+    try testing.expectEqual(lc1.outdegree, lc2.outdegree);
+    try testing.expectEqual(lc1.used_bitpack, lc2.used_bitpack);
+    try testing.expectEqualStrings(lc1.violated_name.?, lc2.violated_name.?);
+    try testing.expectEqualStrings(lc1.trace_text.?, lc2.trace_text.?);
 }

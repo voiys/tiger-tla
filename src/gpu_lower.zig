@@ -5388,8 +5388,76 @@ const ExtCompiler = struct {
         assert(self.ops.items.len < max_work);
     }
 
-    /// Skips top-level `v \in D` / `v \subseteq D` conjuncts that exactly match `v`'s bit layout
-    /// (since `field_encode` / bit layout already enforces them identically to `bitpack_infer`).
+    fn enumerate_or_bail(self: *const ExtCompiler, set_v: Id, limit: u32) Err!?[]const Id {
+        assert(set_v != none);
+        assert(limit > 0 and limit <= max_items);
+        return self.ctx.enumerate_set(set_v, limit) catch |err| switch (err) {
+            error.Bail => null,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    fn all_vals_in_set(
+        self: *const ExtCompiler,
+        items: []const Id,
+        set_v: Id,
+        limit: u32,
+    ) Err!bool {
+        assert(set_v != none);
+        assert(limit > 0 and limit <= max_items);
+        assert(items.len <= max_items);
+        const es = (try self.enumerate_or_bail(set_v, limit)) orelse return false;
+        for (items) |x| {
+            const found = self.ctx.find_val(es, x) catch |err| switch (err) {
+                error.Bail => return false,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (found == null) return false;
+        }
+        return true;
+    }
+
+    fn int_range_in_set(self: *const ExtCompiler, lo: i64, hi: i64, set_v: Id) Err!bool {
+        assert(lo <= hi);
+        assert(set_v != none);
+        const span: i128 = @as(i128, hi) - @as(i128, lo) + 1;
+        if (span > max_items) return false;
+        const es = (try self.enumerate_or_bail(set_v, max_items)) orelse return false;
+        const p = &self.ctx.env.pool;
+        var v: i64 = lo;
+        while (true) {
+            var found = false;
+            for (es) |x| {
+                if (p.tag(x) == .int_v and p.get(x).i == v) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+            if (v == hi) break;
+            v += 1;
+        }
+        return true;
+    }
+
+    fn fcn_keys_match(self: *const ExtCompiler, expected: []const Id, dom_set: Id) Err!bool {
+        assert(expected.len > 0);
+        assert(dom_set != none);
+        const keys = (try self.enumerate_or_bail(dom_set, max_items)) orelse return false;
+        if (keys.len != expected.len) return false;
+        const p = &self.ctx.env.pool;
+        for (keys, expected) |ka, kb| {
+            const eq = p.value_eq(ka, kb) catch |err| switch (map_eval_err(err)) {
+                error.Bail => return false,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (!eq) return false;
+        }
+        return true;
+    }
+
+    /// Proves every value representable in `root_dom` is a member of `root_set`.
+    /// Returns `false` whenever inclusion cannot be proved (or on any non-exact domain).
     fn dom_included_in_set(self: *const ExtCompiler, root_dom: DomId, root_set: Id) Err!bool {
         assert(root_dom < self.pool.nodes.items.len);
         assert(root_set != none);
@@ -5405,24 +5473,29 @@ const ExtCompiler = struct {
             const se = p.get(cur.set_v);
             switch (node.kind) {
                 .boolean => {
-                    if (se.tag != .set_enum or se.n != 2) return false;
-                    if (p.tag(p.kid(cur.set_v, 0)) != .bool_v or
-                        p.tag(p.kid(cur.set_v, 1)) != .bool_v) return false;
+                    const es = (try self.enumerate_or_bail(cur.set_v, max_items)) orelse
+                        return false;
+                    var has_f = false;
+                    var has_t = false;
+                    for (es) |x| if (p.tag(x) == .bool_v) {
+                        if (p.get(x).i == 0) has_f = true else has_t = true;
+                    };
+                    if (!has_f or !has_t) return false;
                 },
-                .integer => |r| switch (se.tag) {
-                    .inf_int => {},
-                    .inf_nat => if (r.lo < 0) return false,
-                    .interval => if (r.lo < se.i or r.hi > p.interval_hi(cur.set_v)) return false,
-                    else => return false,
+                .integer => |r| {
+                    assert(r.lo <= r.hi);
+                    switch (se.tag) {
+                        .inf_int => {},
+                        .inf_nat => if (r.lo < 0) return false,
+                        .interval => if (r.lo < se.i or r.hi > p.interval_hi(cur.set_v))
+                            return false,
+                        else => if (!try self.int_range_in_set(r.lo, r.hi, cur.set_v))
+                            return false,
+                    }
                 },
                 .function => |f| {
                     if (se.tag != .fcn_set or sp >= stack.len) return false;
-                    const keys = self.ctx.enumerate_set(se.a, max_items) catch return false;
-                    if (keys.len != f.keys.len) return false;
-                    for (keys, f.keys) |ka, kb| {
-                        const eq = p.value_eq(ka, kb) catch |err| return map_eval_err(err);
-                        if (!eq) return false;
-                    }
+                    if (!try self.fcn_keys_match(f.keys, se.a)) return false;
                     stack[sp] = .{ .dom = f.elem, .set_v = se.b };
                     sp += 1;
                 },
@@ -5437,15 +5510,17 @@ const ExtCompiler = struct {
                     }
                 },
                 .enumeration => |xs| {
-                    const es = self.ctx.enumerate_set(cur.set_v, max_items) catch return false;
-                    for (xs) |x| if ((try self.ctx.find_val(es, x)) == null) return false;
+                    if (!try self.all_vals_in_set(xs, cur.set_v, max_items)) return false;
                 },
                 .subset => |xs| {
                     if (se.tag != .subset) return false;
-                    const es = self.ctx.enumerate_set(se.a, max_subset_elems) catch return false;
-                    for (xs) |x| if ((try self.ctx.find_val(es, x)) == null) return false;
+                    if (!try self.all_vals_in_set(xs, se.a, max_subset_elems)) return false;
                 },
-                .sequence => return false,
+                .sequence => |sq| {
+                    if (se.tag != .seq_set or sp >= stack.len) return false;
+                    stack[sp] = .{ .dom = sq.elem, .set_v = se.a };
+                    sp += 1;
+                },
             }
         }
         return true;
@@ -5454,6 +5529,7 @@ const ExtCompiler = struct {
     fn is_tautology_type_conj(self: *ExtCompiler, tm: Term) Err!bool {
         const n = self.ctx.expr(tm);
         assert(tm.node < self.ctx.store.nodes.items.len);
+        assert(self.vars.len <= 64);
         if (n != .op or (n.op.kind != .in_set and n.op.kind != .subseteq)) return false;
         const xs = self.ctx.args(n.op.args);
         if (xs.len != 2) return false;
@@ -5461,16 +5537,11 @@ const ExtCompiler = struct {
         const vi = self.ctx.variable_of(lhs) orelse return false;
         const rhs_v = (try self.ctx.eval_const(tm.with(xs[1]))) orelse return false;
         assert(vi < self.vars.len);
-        if (self.vars[vi].dom == none) return false;
-        if (!self.vars[vi].speculative) return true;
+        if (self.vars[vi].dom == none or self.vars[vi].speculative) return false;
         if (n.op.kind == .subseteq) {
             const node = self.pool.nodes.items[self.vars[vi].dom];
             if (node.kind != .subset) return false;
-            const es = self.ctx.enumerate_set(rhs_v, max_subset_elems) catch return false;
-            for (node.kind.subset) |x| {
-                if ((try self.ctx.find_val(es, x)) == null) return false;
-            }
-            return true;
+            return self.all_vals_in_set(node.kind.subset, rhs_v, max_subset_elems);
         }
         return self.dom_included_in_set(self.vars[vi].dom, rhs_v);
     }
@@ -5913,4 +5984,48 @@ fn build_var_infos(
         };
     }
     return var_infos;
+}
+
+test "gpu_lower: retains stricter range and subset invariants after wider type invariants" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const int_tla =
+        \\---- MODULE WideBeforeTightInt ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = 1 - x
+        \\Wide == x \in 0..2
+        \\Tight == x \in 0..0
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT Wide\nINVARIANT Tight\n";
+    var loaded_int: gpu_ir.LoadedEnv = undefined;
+    try loaded_int.load_buffers(gpa, io, int_tla, cfg_src);
+    defer loaded_int.deinit(gpa);
+    var diag: LowerDiag = .{};
+    var prog_int = try try_lower_extended(gpa, &loaded_int.env, .{}, &diag);
+    defer prog_int.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), prog_int.invariants.len);
+    try testing.expectEqualStrings("Tight", prog_int.invariants[0].name);
+
+    const sub_tla =
+        \\---- MODULE WideBeforeTightSubset ----
+        \\EXTENDS Naturals
+        \\VARIABLE s
+        \\Init == s = {1}
+        \\Next == s' = {1, 2}
+        \\Wide == s \subseteq {1, 2}
+        \\Tight == s \subseteq {1}
+        \\====
+    ;
+    var loaded_sub: gpu_ir.LoadedEnv = undefined;
+    try loaded_sub.load_buffers(gpa, io, sub_tla, cfg_src);
+    defer loaded_sub.deinit(gpa);
+    var prog_sub = try try_lower_extended(gpa, &loaded_sub.env, .{}, &diag);
+    defer prog_sub.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), prog_sub.invariants.len);
+    try testing.expectEqualStrings("Tight", prog_sub.invariants[0].name);
 }

@@ -28480,6 +28480,7 @@ pub const VmExec = struct {
         if (def.entry == invalid_pc or def.kind != .enabled_act) return .fallback;
         const arity: usize = inst.b;
         assert(arity == def.arity and st.sp >= arity);
+        if (st.sp - arity >= max_vm_stack) return .fallback;
         const nvm = self.nested_vm orelse blk: {
             const ptr = try rc.pool.gpa.create(VmExec);
             ptr.* = .{};
@@ -30945,9 +30946,17 @@ test "jit_x64 differential: type-mismatch EvalFailed parity and err_node" {
         \\BadEq == x = "oops"
         \\BadLt == "oops" < x
         \\BadBool == x /\ TRUE
+        \\BadInStr == x \in {"a"}
+        \\BadNotInStr == x \notin {"a"}
+        \\BadBoolInInt == TRUE \in {1, 2}
+        \\BadIntInTuple == x \in {<<1, 2>>}
+        \\OkEmpty == x \notin {}
         \\====
     ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANT BadEq\nINVARIANT BadLt\nINVARIANT BadBool\n";
+    const cfg =
+        "INIT Init\nNEXT Next\nINVARIANT BadEq\nINVARIANT BadLt\nINVARIANT BadBool\n" ++
+        "INVARIANT BadInStr\nINVARIANT BadNotInStr\nINVARIANT BadBoolInInt\n" ++
+        "INVARIANT BadIntInTuple\nINVARIANT OkEmpty\n";
     try check_jit_vs_interp_model(testing.allocator, tla, cfg);
 }
 

@@ -1508,8 +1508,10 @@ const JitCompiler = struct {
             while (rel < self.unit_len) : (rel += 1) {
                 if (rel > bstart and self.is_target.items[rel]) break;
                 const inst = self.code[self.unit_base + rel];
-                if (inst.op == .call_def) {
+                if (inst.op == .call_def or inst.op == .load_or_call_thunk) {
                     cur += 1;
+                } else if (inst.op == .eval_enabled) {
+                    cur += 1 - @as(i32, inst.b);
                 } else {
                     cur += op_push_delta(inst.op);
                 }
@@ -4803,45 +4805,42 @@ const JitCompiler = struct {
         j_nd: u32,
         j_bool: u32,
         j_int: u32,
-        j_scr: u32,
-        j_str: u32,
-        j_mod: u32,
         j_other: u32,
     };
 
     fn emit_membership_def_miss(self: *JitCompiler) error{OutOfMemory}!MemDefMiss {
         assert(self.code.len > 0 and self.a.pos() > 0);
+        assert(small_int_base > 1 and small_int_count > 0);
         try self.a.mov_rm8_zx(.rsi, .r8, entry_off_deep);
         try self.a.test_rr32(.rsi, .rsi);
         const j_nd = try self.a.jcc_rel32(.e);
+        // Bool fast-miss: sound iff x <= 1 and every set element <= 1 (or_all in rdx <= 1).
         try self.a.alu_ri32(.cmp, .rcx, 1);
+        const j_not_bool = try self.a.jcc_rel32(.a);
+        try self.a.alu_ri32(.cmp, .rdx, 1);
         const j_bool = try self.a.jcc_rel32(.be);
+        const j_bool_bad = try self.a.jmp_rel32();
+        self.a.patch_rel32(j_not_bool, self.a.pos());
+        // Small-int fast-miss: sound iff x and every set element are small ints.
         try self.a.lea32(.rsi, .rcx, -@as(i32, small_int_base));
         try self.a.alu_ri32(.cmp, .rsi, @intCast(small_int_count));
-        const j_int = try self.a.jcc_rel32(.b);
-        try self.a.alu_rr32(.or_op, .rdx, .rcx);
-        try self.a.test_rr32(.rdx, .rdx);
-        const j_scr = try self.a.jcc_rel32(.s);
-        try self.a.lea64_sib(.rsi, .rcx, .rcx, 1, 0);
-        try self.a.mov_rm8_zx_sib(.rdx, .rbp, .rsi, 3, entry_off_tag);
-        try self.a.alu_ri32(.cmp, .rdx, tag_str_v);
-        const j_str = try self.a.jcc_rel32(.e);
-        try self.a.alu_ri32(.cmp, .rdx, tag_model_v);
-        const j_not_m = try self.a.jcc_rel32(.ne);
-        try self.a.mov_rm32_sib(.rdx, .rbp, .rsi, 3, entry_off_b);
-        try self.a.test_rr32(.rdx, .rdx);
-        const j_mod = try self.a.jcc_rel32(.e);
-        self.a.patch_rel32(j_not_m, self.a.pos());
+        const j_not_int = try self.a.jcc_rel32(.ae);
+        try self.a.alu_rr32(.xor_op, .rsi, .rsi);
+        const chk_lp = self.a.pos();
+        try self.a.mov_rm32_sib(.rax, .r9, .rsi, 2, 0);
+        try self.a.lea32(.rax, .rax, -@as(i32, small_int_base));
+        try self.a.alu_ri32(.cmp, .rax, @intCast(small_int_count));
+        const j_elem_bad = try self.a.jcc_rel32(.ae);
+        try self.a.alu_ri32(.add, .rsi, 1);
+        try self.a.alu_rr32(.cmp, .rsi, .rdi);
+        self.a.patch_rel32(try self.a.jcc_rel32(.b), chk_lp);
+        const j_int = try self.a.jmp_rel32();
+        const other_pos = self.a.pos();
+        self.a.patch_rel32(j_bool_bad, other_pos);
+        self.a.patch_rel32(j_not_int, other_pos);
+        self.a.patch_rel32(j_elem_bad, other_pos);
         const j_other = try self.a.jmp_rel32();
-        return .{
-            .j_nd = j_nd,
-            .j_bool = j_bool,
-            .j_int = j_int,
-            .j_scr = j_scr,
-            .j_str = j_str,
-            .j_mod = j_mod,
-            .j_other = j_other,
-        };
+        return .{ .j_nd = j_nd, .j_bool = j_bool, .j_int = j_int, .j_other = j_other };
     }
 
     fn emit_membership_intv(
@@ -4923,10 +4922,10 @@ const JitCompiler = struct {
             want_in,
             j_intv,
             j_hit,
-            &.{ j_empty, dm.j_bool, dm.j_int, dm.j_str, dm.j_mod },
+            &.{ j_empty, dm.j_bool, dm.j_int },
         );
         const res_pos = self.a.pos();
-        for ([_]u32{ j2, j3, j4, dm.j_nd, dm.j_scr, dm.j_other, j7 }) |jp| {
+        for ([_]u32{ j2, j3, j4, dm.j_nd, dm.j_other, j7 }) |jp| {
             try self.push_cold(.{
                 .kind = .tier_a_mem,
                 .patch_pos = jp,

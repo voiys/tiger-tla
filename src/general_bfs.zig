@@ -797,10 +797,7 @@ const FastFpSet128 = struct {
     mask: usize = 0,
     size: u32 = 0,
     mmap_len: usize = 0,
-
-    inline fn norm(fp: value.Fp128) value.Fp128 {
-        return if (fp.lo == 0 and fp.hi == 0) .{ .lo = 1, .hi = 0 } else fp;
-    }
+    has_zero: bool = false,
 
     const can_mmap = builtin.os.tag == .linux or builtin.os.tag == .macos;
 
@@ -809,6 +806,7 @@ const FastFpSet128 = struct {
         const nb_u64 = cap / 4;
         if (nb_u64 > std.math.maxInt(usize) / @sizeOf(FastFpBucket)) return error.OutOfMemory;
         const nb: usize = @intCast(nb_u64);
+        assert(nb >= 4 and @as(u64, nb) * 4 == cap);
         const bytes = nb * @sizeOf(FastFpBucket);
         if (comptime can_mmap) {
             if (bytes >= 65536) {
@@ -821,12 +819,24 @@ const FastFpSet128 = struct {
                     0,
                 ) catch return error.OutOfMemory;
                 const ptr: [*]align(64) FastFpBucket = @ptrCast(@alignCast(mem.ptr));
-                return .{ .buckets = ptr[0..nb], .mask = nb - 1, .size = 0, .mmap_len = mem.len };
+                return .{
+                    .buckets = ptr[0..nb],
+                    .mask = nb - 1,
+                    .size = 0,
+                    .mmap_len = mem.len,
+                    .has_zero = false,
+                };
             }
         }
         const buckets = try gpa.alignedAlloc(FastFpBucket, .@"64", nb);
         @memset(buckets, .{});
-        return .{ .buckets = buckets, .mask = nb - 1, .size = 0, .mmap_len = 0 };
+        return .{
+            .buckets = buckets,
+            .mask = nb - 1,
+            .size = 0,
+            .mmap_len = 0,
+            .has_zero = false,
+        };
     }
 
     fn free_buckets(self: *FastFpSet128, gpa: std.mem.Allocator) void {
@@ -853,33 +863,77 @@ const FastFpSet128 = struct {
 
     inline fn max_load(self: *const FastFpSet128) u32 {
         assert(self.buckets.len > 0 and self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
         return @intCast(self.buckets.len * 3);
     }
 
-    inline fn prefetch(self: *const FastFpSet128, fp: value.Fp128) void {
-        assert(self.buckets.len == self.mask + 1);
-        const k = norm(fp);
-        const b: usize = @intCast(k.lo & self.mask);
-        @prefetch(&self.buckets[b], .{ .rw = .write, .locality = 1 });
+    inline fn count(self: *const FastFpSet128) u32 {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        return self.size + @intFromBool(self.has_zero);
     }
 
-    inline fn put(self: *FastFpSet128, gpa: std.mem.Allocator, fp: value.Fp128) BfsError!bool {
-        assert(self.buckets.len == self.mask + 1);
-        assert(self.size < self.buckets.len * 4);
-        const k = norm(fp);
-        var b: usize = @intCast(k.lo & self.mask);
+    fn clear(self: *FastFpSet128) void {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        if (self.buckets.len > 0) @memset(self.buckets, .{});
+        self.size = 0;
+        self.has_zero = false;
+        assert(self.count() == 0);
+    }
+
+    inline fn contains(self: *const FastFpSet128, fp: value.Fp128) bool {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        if (fp.lo == 0 and fp.hi == 0) return self.has_zero;
+        if (self.buckets.len == 0) return false;
+        var b: usize = @intCast(fp.lo & self.mask);
         var step: usize = 0;
         while (true) {
             const bkt = &self.buckets[b];
             inline for (0..4) |lane| {
                 const e = bkt.fps[lane];
-                if (e.lo == k.lo and e.hi == k.hi) return true;
+                if (e.lo == fp.lo and e.hi == fp.hi) return true;
+                if (e.lo == 0 and e.hi == 0) return false;
+            }
+            step += 1;
+            assert(step <= self.mask);
+            b = (b + step) & self.mask;
+        }
+    }
+
+    inline fn prefetch(self: *const FastFpSet128, fp: value.Fp128) void {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        if ((fp.lo == 0 and fp.hi == 0) or self.buckets.len == 0) return;
+        const b: usize = @intCast(fp.lo & self.mask);
+        @prefetch(&self.buckets[b], .{ .rw = .write, .locality = 1 });
+    }
+
+    /// Inserts `fp`. Returns `true` if already present, `false` if newly inserted.
+    inline fn put(self: *FastFpSet128, gpa: std.mem.Allocator, fp: value.Fp128) BfsError!bool {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        if (fp.lo == 0 and fp.hi == 0) {
+            const hit = self.has_zero;
+            self.has_zero = true;
+            return hit;
+        }
+        if (self.buckets.len == 0) try self.ensureTotalCapacity(gpa, 16);
+        assert(self.buckets.len > 0 and self.size < self.buckets.len * 4);
+        var b: usize = @intCast(fp.lo & self.mask);
+        var step: usize = 0;
+        while (true) {
+            const bkt = &self.buckets[b];
+            inline for (0..4) |lane| {
+                const e = bkt.fps[lane];
+                if (e.lo == fp.lo and e.hi == fp.hi) return true;
                 if (e.lo == 0 and e.hi == 0) {
                     if (self.size >= self.max_load()) {
                         try self.grow(gpa);
-                        self.place_empty(k);
+                        self.place_empty(fp);
                     } else {
-                        bkt.fps[lane] = k;
+                        bkt.fps[lane] = fp;
                         self.size += 1;
                     }
                     return false;
@@ -891,16 +945,28 @@ const FastFpSet128 = struct {
         }
     }
 
-    fn place_empty(self: *FastFpSet128, k: value.Fp128) void {
-        assert(k.lo != 0 or k.hi != 0);
-        assert(self.size < self.buckets.len * 4);
-        var b: usize = @intCast(k.lo & self.mask);
+    /// Inserts `fp`. Returns `true` if newly inserted, `false` if already present.
+    inline fn insert(self: *FastFpSet128, gpa: std.mem.Allocator, fp: value.Fp128) BfsError!bool {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        return !(try self.put(gpa, fp));
+    }
+
+    fn place_empty(self: *FastFpSet128, fp: value.Fp128) void {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        if (fp.lo == 0 and fp.hi == 0) {
+            self.has_zero = true;
+            return;
+        }
+        assert(self.buckets.len > 0 and self.size < self.buckets.len * 4);
+        var b: usize = @intCast(fp.lo & self.mask);
         var step: usize = 0;
         while (true) {
             const bkt = &self.buckets[b];
             inline for (0..4) |lane| {
                 if (bkt.fps[lane].lo == 0 and bkt.fps[lane].hi == 0) {
-                    bkt.fps[lane] = k;
+                    bkt.fps[lane] = fp;
                     self.size += 1;
                     return;
                 }
@@ -911,18 +977,51 @@ const FastFpSet128 = struct {
         }
     }
 
-    noinline fn grow(self: *FastFpSet128, gpa: std.mem.Allocator) BfsError!void {
-        assert(self.buckets.len == self.mask + 1 and self.buckets.len >= 4);
-        const new_cap: u64 = @as(u64, self.buckets.len) * 8;
+    fn rehash_to(self: *FastFpSet128, gpa: std.mem.Allocator, new_cap: u64) BfsError!void {
+        assert(std.math.isPowerOfTwo(new_cap) and new_cap >= 16);
+        assert(self.size < new_cap);
         var next = try FastFpSet128.init(gpa, new_cap);
+        errdefer next.deinit(gpa);
+        next.has_zero = self.has_zero;
         for (self.buckets) |*bkt| {
             for (bkt.fps) |e| {
                 if (e.lo != 0 or e.hi != 0) next.place_empty(e);
             }
         }
-        assert(next.size == self.size);
+        assert(next.size == self.size and next.has_zero == self.has_zero);
         self.free_buckets(gpa);
         self.* = next;
+    }
+
+    fn ensureTotalCapacity(
+        self: *FastFpSet128,
+        gpa: std.mem.Allocator,
+        min_keys: u64,
+    ) BfsError!void {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        const target_entries = @max(min_keys, @as(u64, self.size) + 1);
+        var cap: u64 = 16;
+        while ((cap / 4) * 3 < target_entries) {
+            if (cap > std.math.maxInt(u64) / 2) return error.OutOfMemory;
+            cap *= 2;
+        }
+        if (self.buckets.len > 0 and self.max_load() >= target_entries) return;
+        if (self.buckets.len == 0) {
+            var next = try FastFpSet128.init(gpa, cap);
+            next.has_zero = self.has_zero;
+            self.* = next;
+            return;
+        }
+        try self.rehash_to(gpa, cap);
+    }
+
+    noinline fn grow(self: *FastFpSet128, gpa: std.mem.Allocator) BfsError!void {
+        assert(self.buckets.len == self.mask + 1 and self.buckets.len >= 4);
+        assert(self.size <= self.buckets.len * 4);
+        const cur_cap: u64 = @as(u64, self.buckets.len) * 4;
+        if (cur_cap > std.math.maxInt(u64) / 2) return error.OutOfMemory;
+        try self.rehash_to(gpa, cur_cap * 2);
     }
 };
 
@@ -11241,9 +11340,28 @@ const Checker = struct {
         k: usize,
         idx: u32,
     };
+    const ckpt_format_version: u32 = 2;
     const ckpt_flag_frontier: u8 = 0x01;
     const ckpt_flag_disk_fp: u8 = 0x02;
     const ckpt_flag_trace_log: u8 = 0x04;
+
+    const CkptHeader = struct {
+        version: u32,
+        sig: u64,
+        n_vars: u32,
+        flags: u8,
+        generated: u64,
+        init_generated: u64,
+        init_distinct: u64,
+        depth: u32,
+        head: u32,
+        total: u32,
+        outdeg_count: u32,
+        outdeg_sum: u64,
+        fl: u32,
+        ff: u32,
+        fe: u32,
+    };
 
     const disk_batch_max: u32 = 512;
     const disk_parallel_batch_max: u32 = 4096;
@@ -12728,9 +12846,42 @@ const Checker = struct {
         if (self.env.drivers.items.len == 0) self.env.reset_scratch();
     }
 
+    inline fn effective_deadlock_check(self: *const Checker) bool {
+        assert(self.env.frozen);
+        assert(self.n == self.env.var_count());
+        return self.opts.check_deadlock and self.env.check_deadlock and
+            !self.opts.continue_on_error;
+    }
+
+    inline fn checkpoint_blocked_for_graph(self: *const Checker) bool {
+        assert(self.env.frozen);
+        assert(self.n == self.env.var_count());
+        return self.record or self.opts.record_graph or self.opts.wants_exact_graph() or
+            self.env.live_props.items.len > 0 or self.hooks != null;
+    }
+
+    fn validate_checkpoint_config(self: *Checker) error{OutOfMemory}!?Failure {
+        assert(self.metadata_valid());
+        assert(self.n == self.env.var_count());
+        const want_save = self.opts.checkpoint_dir != null and
+            (self.opts.checkpoint_mins > 0 or self.opts.checkpoint_levels > 0);
+        const want_recover = self.opts.recover_dir != null;
+        if ((want_save or want_recover) and self.checkpoint_blocked_for_graph()) {
+            const msg = if (want_recover)
+                "Checkpoint recovery is not supported with temporal/liveness " ++
+                    "checking or graph recording."
+            else
+                "Checkpointing is not supported with temporal/liveness " ++
+                    "checking or graph recording.";
+            return .{ .status = .config_error, .message = try self.gpa.dupe(u8, msg) };
+        }
+        return null;
+    }
+
     fn run_once(self: *Checker) BfsError!Failure {
         assert(self.metadata_valid());
         assert(self.head == 0);
+        if (try self.validate_checkpoint_config()) |f| return f;
         if (try self.assumptions()) |f| return f;
         if (self.env.possible.items.len > 0) try self.publish_possible();
         self.load_symmetry() catch |err| return self.spec_eval_failure(
@@ -12760,8 +12911,7 @@ const Checker = struct {
         }
         self.last_ckpt_ms = self.now_ms();
         self.last_live_ms = self.last_ckpt_ms;
-        const deadlock = self.opts.check_deadlock and self.env.check_deadlock and
-            !self.opts.continue_on_error;
+        const deadlock = self.effective_deadlock_check();
         while (self.head < self.count()) {
             if (self.need_restart_unpacked) return self.finish_ok();
             if (self.max_distinct_cap > 0 and self.count() > self.max_distinct_cap) {
@@ -13112,16 +13262,19 @@ const Checker = struct {
         assert(self.env.frozen);
         assert(self.n == self.env.var_count());
         var h = std.hash.Wyhash.init(0x7469_6765_725f_636b);
-        var hdr: [4]u32 = .{
+        const hdr_vals: [4]u32 = .{
             self.n,
             @intCast(self.env.init_preds.items.len),
             @intCast(self.env.actions.items.len),
             @intCast(self.env.invariants.items.len),
         };
-        h.update(std.mem.asBytes(&hdr));
+        var u32_buf: [4]u8 = undefined;
+        for (hdr_vals) |v| {
+            std.mem.writeInt(u32, &u32_buf, v, .little);
+            h.update(&u32_buf);
+        }
         for (self.env.vars.items) |v| {
-            const name = self.env.name_text(v);
-            h.update(name);
+            h.update(self.env.name_text(v));
             h.update(&.{0});
         }
         const flags: u8 = (@as(u8, @intFromBool(self.has_symmetry())) << 0) |
@@ -13129,9 +13282,18 @@ const Checker = struct {
             (@as(u8, @intFromBool(self.por_plan.active())) << 2) |
             (@as(u8, @intFromBool(self.frontier != null)) << 3) |
             (@as(u8, @intFromBool(self.opts.check_deadlock)) << 4) |
-            (@as(u8, @intFromBool(self.env.check_deadlock)) << 5);
-        h.update(&.{flags});
-        h.update(std.mem.asBytes(&self.content_sig));
+            (@as(u8, @intFromBool(self.env.check_deadlock)) << 5) |
+            (@as(u8, @intFromBool(self.effective_deadlock_check())) << 6) |
+            (@as(u8, @intFromBool(self.opts.continue_on_error)) << 7);
+        const extra: u8 = (@as(u8, @intFromBool(self.exact_keys_active())) << 0) |
+            (@as(u8, @intFromBool(self.opts.force_zero_fp)) << 1) |
+            (@as(u8, @intFromBool(self.opts.sim_seed_set)) << 2);
+        h.update(&.{ flags, extra, self.opts.fp_index });
+        var u64_buf: [8]u8 = undefined;
+        for ([3]u64{ self.opts.sim_seed, self.opts.sim_aril, self.content_sig }) |v| {
+            std.mem.writeInt(u64, &u64_buf, v, .little);
+            h.update(&u64_buf);
+        }
         return h.final();
     }
 
@@ -13161,6 +13323,7 @@ const Checker = struct {
     fn save_checkpoint(self: *Checker, dir: []const u8) disk_store.StoreError!void {
         assert(dir.len > 0);
         assert(self.metadata_valid());
+        if (self.checkpoint_blocked_for_graph()) return error.Unsupported;
         if (self.disk_fp) |*dfp| {
             if (dfp.on_disk_count > 0) try dfp.save_checkpoint(self.gpa, dir);
         }
@@ -13190,6 +13353,7 @@ const Checker = struct {
         if (self.frontier != null) flags |= ckpt_flag_frontier;
         if (self.has_spilled_fps()) flags |= ckpt_flag_disk_fp;
         if (self.trace_log != null) flags |= ckpt_flag_trace_log;
+        try disk_store.put_u32(gpa, out, ckpt_format_version);
         try disk_store.put_u64(gpa, out, self.model_signature());
         try disk_store.put_u32(gpa, out, self.n);
         try disk_store.put_u8(gpa, out, flags);
@@ -13312,6 +13476,9 @@ const Checker = struct {
 
     fn reset_partial_ckpt(self: *Checker) void {
         assert(self.n == self.env.var_count());
+        self.generated = 0;
+        self.init_generated = 0;
+        self.depth = 0;
         self.head = 0;
         self.cached_level = 0;
         self.cached_level_end = 0;
@@ -13327,6 +13494,29 @@ const Checker = struct {
         self.states.clearRetainingCapacity();
         self.state_perm.clearRetainingCapacity();
         self.outdeg.clearRetainingCapacity();
+        self.fps.clear();
+        if (self.frontier) |*front| {
+            if (front.curr_entries != 0) {
+                Frontier.release_arena(&self.env.pool.arenas[1], self.env.gpa);
+            }
+            front.first = 0;
+            front.end = 0;
+            front.level = 1;
+            front.curr_rows.clearRetainingCapacity();
+            front.curr_entries = 0;
+            front.curr_ids = 0;
+            front.shallow.clearRetainingCapacity();
+            front.curr_remap.clear();
+            front.temp_remap.clear();
+            front.index.clearRetainingCapacity();
+        }
+        if (self.disk_reader) |*dr| {
+            dr.deinit(self.gpa);
+            self.disk_reader = null;
+        }
+        self.disk_batch_first = 0;
+        self.disk_batch_end = 0;
+        self.disk_reading_lvl = 0;
         if (self.trace_log) |*tl| {
             tl.deinit(self.gpa);
             self.trace_log = null;
@@ -13364,41 +13554,88 @@ const Checker = struct {
         return null;
     }
 
+    fn read_ckpt_header(cur: *disk_store.Cursor) disk_store.StoreError!CkptHeader {
+        assert(cur.data.len > 0);
+        assert(cur.pos <= cur.data.len);
+        return .{
+            .version = try cur.read_u32(),
+            .sig = try cur.read_u64(),
+            .n_vars = try cur.read_u32(),
+            .flags = try cur.read_u8(),
+            .generated = try cur.read_u64(),
+            .init_generated = try cur.read_u64(),
+            .init_distinct = try cur.read_u64(),
+            .depth = try cur.read_u32(),
+            .head = try cur.read_u32(),
+            .total = try cur.read_u32(),
+            .outdeg_count = try cur.read_u32(),
+            .outdeg_sum = try cur.read_u64(),
+            .fl = try cur.read_u32(),
+            .ff = try cur.read_u32(),
+            .fe = try cur.read_u32(),
+        };
+    }
+
+    fn validate_ckpt_header(self: *const Checker, hdr: CkptHeader) disk_store.StoreError!void {
+        assert(self.count() == 0);
+        assert(self.n == self.env.var_count());
+        if (hdr.version != ckpt_format_version) return error.SignatureMismatch;
+        const valid_mask = ckpt_flag_frontier | ckpt_flag_disk_fp | ckpt_flag_trace_log;
+        if ((hdr.flags & ~valid_mask) != 0) return error.CorruptData;
+        const is_front = (hdr.flags & ckpt_flag_frontier) != 0;
+        const has_disk_fp = (hdr.flags & ckpt_flag_disk_fp) != 0;
+        const has_trace_log = (hdr.flags & ckpt_flag_trace_log) != 0;
+        if (hdr.sig != self.model_signature() or hdr.n_vars != self.n or
+            is_front != (self.frontier != null)) return error.SignatureMismatch;
+        if ((has_disk_fp or has_trace_log) and !is_front) return error.CorruptData;
+        if (hdr.total > disk_seen_id or hdr.head > hdr.total or
+            hdr.init_distinct > hdr.total) return error.CorruptData;
+        if (hdr.total > 0 and hdr.init_distinct == 0) return error.CorruptData;
+        if (hdr.init_generated < hdr.init_distinct or
+            hdr.generated < hdr.total) return error.CorruptData;
+        if (hdr.outdeg_count > hdr.head) return error.CorruptData;
+        if (is_front) {
+            if (hdr.fl < 1 or hdr.ff > hdr.head or hdr.head > hdr.fe or
+                hdr.fe > hdr.total) return error.CorruptData;
+            if (hdr.fl == 1 and
+                (hdr.fe != hdr.init_distinct or hdr.total != hdr.init_distinct))
+            {
+                return error.CorruptData;
+            }
+        } else if (hdr.fl != 0 or hdr.ff != 0 or hdr.fe != 0) {
+            return error.CorruptData;
+        }
+    }
+
     fn decode_ckpt_all(
         self: *Checker,
         dir: []const u8,
         cur: *disk_store.Cursor,
     ) disk_store.StoreError!void {
         assert(self.count() == 0 and dir.len > 0);
-        const sig = try cur.read_u64();
-        const n_vars = try cur.read_u32();
-        const flags = try cur.read_u8();
-        const valid_mask = ckpt_flag_frontier | ckpt_flag_disk_fp | ckpt_flag_trace_log;
-        if ((flags & ~valid_mask) != 0) return error.CorruptData;
-        const is_front = (flags & ckpt_flag_frontier) != 0;
-        const has_disk_fp = (flags & ckpt_flag_disk_fp) != 0;
-        const has_trace_log = (flags & ckpt_flag_trace_log) != 0;
-        if (sig != self.model_signature() or n_vars != self.n or
-            is_front != (self.frontier != null)) return error.SignatureMismatch;
-        if ((has_disk_fp or has_trace_log) and !is_front) return error.CorruptData;
-        self.generated = try cur.read_u64();
-        self.init_generated = try cur.read_u64();
-        self.init_distinct = try cur.read_u64();
-        self.depth = try cur.read_u32();
-        self.head = try cur.read_u32();
-        const total = try cur.read_u32();
-        self.outdeg_count = try cur.read_u32();
-        self.outdeg_sum = try cur.read_u64();
-        const fl = try cur.read_u32();
-        const ff = try cur.read_u32();
-        const fe = try cur.read_u32();
-        if (self.head > total or self.init_distinct > total) return error.CorruptData;
-        try self.decode_ckpt_meta(dir, cur, total, has_trace_log);
-        self.total_distinct = total;
-        try self.decode_ckpt_fps(cur);
-        if (has_disk_fp) try self.decode_ckpt_disk_fp(dir);
-        try self.decode_ckpt_states(cur, total, fl, ff, fe);
-        assert(self.count() == total);
+        assert(!self.checkpoint_blocked_for_graph());
+        const hdr = try read_ckpt_header(cur);
+        try self.validate_ckpt_header(hdr);
+        const has_disk_fp = (hdr.flags & ckpt_flag_disk_fp) != 0;
+        const has_trace_log = (hdr.flags & ckpt_flag_trace_log) != 0;
+        self.generated = hdr.generated;
+        self.init_generated = hdr.init_generated;
+        self.init_distinct = hdr.init_distinct;
+        self.depth = hdr.depth;
+        self.head = hdr.head;
+        self.outdeg_count = hdr.outdeg_count;
+        self.outdeg_sum = hdr.outdeg_sum;
+        try self.decode_ckpt_meta(dir, cur, hdr, has_trace_log);
+        self.total_distinct = hdr.total;
+        try self.decode_ckpt_fps(cur, hdr);
+        if (has_disk_fp) {
+            try self.decode_ckpt_disk_fp(dir);
+            const sum_fps = std.math.add(u64, self.fps.size, self.disk_fp.?.on_disk_count) catch
+                return error.CorruptData;
+            if (sum_fps != hdr.total) return error.CorruptData;
+        }
+        try self.decode_ckpt_states(cur, hdr.total, hdr.fl, hdr.ff, hdr.fe);
+        assert(self.count() == hdr.total);
     }
 
     fn decode_ckpt_disk_fp(self: *Checker, dir: []const u8) disk_store.StoreError!void {
@@ -13428,10 +13665,11 @@ const Checker = struct {
         self: *Checker,
         dir: []const u8,
         cur: *disk_store.Cursor,
-        total: u32,
+        hdr: CkptHeader,
         has_trace_log: bool,
     ) disk_store.StoreError!void {
         assert(self.parent.items.len == 0 and dir.len > 0);
+        assert(hdr.init_distinct <= hdr.total);
         const gpa = self.gpa;
         if (has_trace_log) {
             if (self.trace_log) |*old| {
@@ -13445,16 +13683,17 @@ const Checker = struct {
                     "ckpt_trace.tgrd",
                     work_dir,
                     "trace.tgrd",
-                    total,
+                    hdr.total,
                 );
+                if (self.trace_log.?.total_count != hdr.total) return error.CorruptData;
             } else {
                 try disk_store.DiskTraceLog.load_checkpoint_into_ram(
                     gpa,
                     self.env.ctx.io,
                     dir,
                     "ckpt_trace.tgrd",
-                    total,
-                    self.init_distinct,
+                    hdr.total,
+                    hdr.init_distinct,
                     self.por_plan.active(),
                     &self.parent,
                     &self.step,
@@ -13462,60 +13701,158 @@ const Checker = struct {
                 );
             }
         } else {
-            try self.decode_ckpt_ram_trace(cur, total);
+            try self.decode_ckpt_ram_trace(cur, hdr);
         }
+        try self.decode_ckpt_perm_outdeg(cur, hdr);
+    }
+
+    fn decode_ckpt_perm_outdeg(
+        self: *Checker,
+        cur: *disk_store.Cursor,
+        hdr: CkptHeader,
+    ) disk_store.StoreError!void {
+        assert(self.state_perm.items.len == 0 and self.outdeg.items.len == 0);
+        assert(cur.pos <= cur.data.len);
+        const gpa = self.gpa;
         const splen = try cur.read_u32();
+        const expect_sp: u32 = if (self.perms.items.len > 0) hdr.total else 0;
+        if (splen != expect_sp) return error.CorruptData;
+        if (cur.data.len - cur.pos < @as(u64, splen) * 4) return error.TruncatedStream;
         try self.state_perm.resize(gpa, splen);
-        for (self.state_perm.items) |*sp| sp.* = try cur.read_u32();
+        for (self.state_perm.items) |*sp| {
+            const p = try cur.read_u32();
+            if (p >= self.perms.items.len) return error.CorruptData;
+            sp.* = p;
+        }
         const odlen = try cur.read_u32();
+        if (cur.data.len - cur.pos < @as(u64, odlen) * 4) return error.TruncatedStream;
         try self.outdeg.resize(gpa, odlen);
-        for (self.outdeg.items) |*od| od.* = try cur.read_u32();
+        var sum_cnt: u64 = 0;
+        var sum_val: u64 = 0;
+        for (self.outdeg.items, 0..) |*od, deg| {
+            const c = try cur.read_u32();
+            od.* = c;
+            sum_cnt = std.math.add(u64, sum_cnt, c) catch return error.CorruptData;
+            const term = std.math.mul(u64, deg, c) catch return error.CorruptData;
+            sum_val = std.math.add(u64, sum_val, term) catch return error.CorruptData;
+        }
+        if (sum_cnt != hdr.outdeg_count or sum_val != hdr.outdeg_sum) return error.CorruptData;
     }
 
     fn decode_ckpt_ram_trace(
         self: *Checker,
         cur: *disk_store.Cursor,
-        total: u32,
+        hdr: CkptHeader,
     ) disk_store.StoreError!void {
         assert(self.parent.items.len == 0);
+        assert(hdr.init_distinct <= hdr.total);
         const gpa = self.gpa;
         if (self.trace_log) |*old| {
             old.deinit(gpa);
             self.trace_log = null;
         }
-        try self.parent.resize(gpa, total);
-        for (self.parent.items) |*p| p.* = try cur.read_u32();
-        if (self.frontier != null) {
-            const slen = try cur.read_u32();
-            if (slen + self.init_distinct != total) return error.CorruptData;
-            try self.step.resize(gpa, slen);
-            for (self.step.items) |*s| s.* = try cur.read_u32();
-            const salen = try cur.read_u32();
-            try self.step_act.resize(gpa, salen);
-            for (self.step_act.items) |*sa| {
-                const v = try cur.read_u32();
-                if (v > std.math.maxInt(u16)) return error.CorruptData;
-                sa.* = @intCast(v);
+        if (cur.data.len - cur.pos < @as(u64, hdr.total) * 4) return error.TruncatedStream;
+        try self.parent.resize(gpa, hdr.total);
+        for (self.parent.items, 0..) |*p, sid| {
+            const pv = try cur.read_u32();
+            if (sid < hdr.init_distinct) {
+                if (pv != no_parent) return error.CorruptData;
+            } else if (pv >= sid) {
+                return error.CorruptData;
             }
-        } else {
-            try self.level.resize(gpa, total);
-            for (self.level.items) |*l| l.* = try cur.read_u32();
-            try self.act.resize(gpa, total);
-            for (self.act.items) |*a| a.* = try cur.read_i32();
+            p.* = pv;
         }
-        assert(self.parent.items.len == total);
+        if (self.frontier != null) {
+            try self.decode_ckpt_frontier_trace(cur, hdr);
+        } else {
+            try self.decode_ckpt_full_trace(cur, hdr);
+        }
+        assert(self.parent.items.len == hdr.total);
     }
 
-    fn decode_ckpt_fps(self: *Checker, cur: *disk_store.Cursor) disk_store.StoreError!void {
+    fn decode_ckpt_frontier_trace(
+        self: *Checker,
+        cur: *disk_store.Cursor,
+        hdr: CkptHeader,
+    ) disk_store.StoreError!void {
+        assert(self.frontier != null);
+        assert(self.step.items.len == 0 and self.step_act.items.len == 0);
+        const gpa = self.gpa;
+        const slen = try cur.read_u32();
+        if (@as(u64, slen) + hdr.init_distinct != hdr.total) return error.CorruptData;
+        if (cur.data.len - cur.pos < @as(u64, slen) * 4) return error.TruncatedStream;
+        try self.step.resize(gpa, slen);
+        for (self.step.items) |*s| s.* = try cur.read_u32();
+        const salen = try cur.read_u32();
+        const expect_sa: u32 = if (self.por_plan.active()) slen else 0;
+        if (salen != expect_sa) return error.CorruptData;
+        if (cur.data.len - cur.pos < @as(u64, salen) * 4) return error.TruncatedStream;
+        try self.step_act.resize(gpa, salen);
+        for (self.step_act.items) |*sa| {
+            const v = try cur.read_u32();
+            if (v > std.math.maxInt(u16) or v >= self.env.actions.items.len) {
+                return error.CorruptData;
+            }
+            sa.* = @intCast(v);
+        }
+    }
+
+    fn decode_ckpt_full_trace(
+        self: *Checker,
+        cur: *disk_store.Cursor,
+        hdr: CkptHeader,
+    ) disk_store.StoreError!void {
+        assert(self.frontier == null);
+        assert(self.level.items.len == 0 and self.act.items.len == 0);
+        const gpa = self.gpa;
+        if (cur.data.len - cur.pos < @as(u64, hdr.total) * 8) return error.TruncatedStream;
+        try self.level.resize(gpa, hdr.total);
+        var prev_lvl: u32 = 1;
+        for (self.level.items, 0..) |*l, sid| {
+            const lv = try cur.read_u32();
+            if (sid < hdr.init_distinct) {
+                if (lv != 1) return error.CorruptData;
+            } else {
+                if (lv < 2 or lv < prev_lvl) return error.CorruptData;
+                prev_lvl = lv;
+            }
+            l.* = lv;
+        }
+        try self.act.resize(gpa, hdr.total);
+        for (self.act.items, 0..) |*a, sid| {
+            const av = try cur.read_i32();
+            if (sid < hdr.init_distinct) {
+                if (av != -1) return error.CorruptData;
+            } else if (av < 0 or @as(usize, @intCast(av)) >= self.env.actions.items.len) {
+                return error.CorruptData;
+            }
+            a.* = av;
+        }
+    }
+
+    fn decode_ckpt_fps(
+        self: *Checker,
+        cur: *disk_store.Cursor,
+        hdr: CkptHeader,
+    ) disk_store.StoreError!void {
         assert(self.fps.size == 0);
+        assert(cur.pos <= cur.data.len);
         const n_fps = try cur.read_u32();
         const has_ids = try cur.read_u8();
+        if (has_ids > 1 or (has_ids != 0) != (self.fps.ids.len != 0)) return error.CorruptData;
+        const has_disk_fp = (hdr.flags & ckpt_flag_disk_fp) != 0;
+        if ((!has_disk_fp and n_fps != hdr.total) or n_fps > hdr.total) return error.CorruptData;
+        const rec_bytes: u64 = if (has_ids != 0) 20 else 16;
+        if (cur.data.len - cur.pos < @as(u64, n_fps) * rec_bytes) return error.TruncatedStream;
         var i: u32 = 0;
         while (i < n_fps) : (i += 1) {
             const lo = try cur.read_u64();
             const hi = try cur.read_u64();
             const sid: u32 = if (has_ids != 0) try cur.read_u32() else 0;
-            _ = try self.fps.put(self.gpa, .{ .lo = lo, .hi = hi }, sid);
+            if (has_ids != 0 and sid >= hdr.total) return error.CorruptData;
+            if ((try self.fps.put(self.gpa, .{ .lo = lo, .hi = hi }, sid)) != null) {
+                return error.CorruptData;
+            }
         }
         assert(self.fps.size == n_fps);
     }
@@ -14832,10 +15169,10 @@ const Checker = struct {
         errdefer fset.deinit(self.gpa);
         for (self.fps.groups) |*grp| {
             for (0..group_width) |lane| {
-                if (grp.ctrl[lane] >= 0x80) fset.place_empty(FastFpSet128.norm(grp.fps[lane]));
+                if (grp.ctrl[lane] >= 0x80) fset.place_empty(grp.fps[lane]);
             }
         }
-        assert(fset.size == self.fps.size);
+        assert(fset.count() == self.fps.size);
         self.fps.deinit(self.gpa);
         self.fast_fps = fset;
         self.fast_fps_active = true;
@@ -22311,6 +22648,213 @@ test "wave30: eval_const_node with RECURSIVE op preserves active eval frames and
     try parse_test_model(&m, tla, "");
     const fail = try m.env.check_assumptions();
     try testing.expect(fail == null);
+}
+
+test "FastFpSet128 tracks (0, 0) via has_zero without aliasing (1, 0) across growth" {
+    var set = try FastFpSet128.init(testing.allocator, 16);
+    defer set.deinit(testing.allocator);
+
+    const zero = value.Fp128.zero;
+    const one: value.Fp128 = .{ .lo = 1, .hi = 0 };
+    try testing.expect(!set.contains(zero));
+    try testing.expect(!set.contains(one));
+    try testing.expectEqual(@as(u32, 0), set.count());
+
+    try testing.expect(try set.insert(testing.allocator, zero));
+    try testing.expect(set.contains(zero));
+    try testing.expect(!set.contains(one));
+    try testing.expectEqual(@as(u32, 1), set.count());
+
+    try testing.expect(try set.insert(testing.allocator, one));
+    try testing.expect(set.contains(zero));
+    try testing.expect(set.contains(one));
+    try testing.expectEqual(@as(u32, 2), set.count());
+
+    try testing.expect(!(try set.insert(testing.allocator, zero)));
+    try testing.expect(!(try set.insert(testing.allocator, one)));
+    try testing.expect(try set.put(testing.allocator, zero));
+    try testing.expect(try set.put(testing.allocator, one));
+    try testing.expectEqual(@as(u32, 2), set.count());
+
+    var i: u64 = 2;
+    while (i < 96) : (i += 1) {
+        const k: value.Fp128 = .{ .lo = i, .hi = i * 17 };
+        try testing.expect(try set.insert(testing.allocator, k));
+    }
+    try testing.expectEqual(@as(u32, 96), set.count());
+    try testing.expect(set.contains(zero));
+    try testing.expect(set.contains(one));
+    try testing.expect(!(try set.insert(testing.allocator, zero)));
+    try testing.expect(!(try set.insert(testing.allocator, one)));
+
+    try set.ensureTotalCapacity(testing.allocator, 256);
+    try testing.expect(set.contains(zero));
+    try testing.expect(set.contains(one));
+    try testing.expectEqual(@as(u32, 96), set.count());
+
+    set.clear();
+    try testing.expectEqual(@as(u32, 0), set.count());
+    try testing.expect(!set.contains(zero));
+    try testing.expect(!set.contains(one));
+    try testing.expect(try set.insert(testing.allocator, zero));
+    try testing.expect(try set.insert(testing.allocator, one));
+    try testing.expectEqual(@as(u32, 2), set.count());
+}
+
+test "checkpoint rejects liveness/graph runs with config_error" {
+    if (comptime disk_store.is_wasm) return;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ckpt_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ckpt" });
+    defer gpa.free(ckpt_dir);
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const live_spec =
+        \\---- MODULE LiveCkpt ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\Prop == <>(x = 2)
+        \\====
+    ;
+    var lm: Model = undefined;
+    _ = try lm.init();
+    defer lm.deinit();
+    try parse_test_model(&lm, live_spec, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+    lm.env.ctx.io = io;
+
+    var rec_res = try lm.check(.{ .recover_dir = ckpt_dir });
+    defer rec_res.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.config_error, rec_res.status);
+    try testing.expect(rec_res.message != null);
+
+    var save_res = try lm.check(.{ .checkpoint_dir = ckpt_dir, .checkpoint_levels = 1 });
+    defer save_res.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.config_error, save_res.status);
+    try testing.expect(save_res.message != null);
+
+    // Passing only checkpoint_dir (-metadir without checkpoint_mins/levels) stays allowed.
+    var metadir_res = try lm.check(.{ .checkpoint_dir = ckpt_dir, .check_deadlock = false });
+    defer metadir_res.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, metadir_res.status);
+
+    var sm: Model = undefined;
+    _ = try sm.init();
+    defer sm.deinit();
+    const safe_spec =
+        \\---- MODULE GraphCkpt ----
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = 1
+        \\====
+    ;
+    try parse_test_model(&sm, safe_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    sm.env.ctx.io = io;
+
+    var grec = try sm.check(.{ .record_graph = true, .recover_dir = ckpt_dir });
+    defer grec.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.config_error, grec.status);
+}
+
+test "checkpoint signature enforces continue_on_error, options, and valid header counts" {
+    if (comptime disk_store.is_wasm) return;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ckpt_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ckpt" });
+    defer gpa.free(ckpt_dir);
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const spec =
+        \\---- MODULE CkptContinue ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\Inv == x <= 2
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, spec, cfg);
+    m.env.ctx.io = io;
+
+    // A deadlock exists on x = 2 when not running with -continue.
+    var no_cont = try m.check(.{});
+    defer no_cont.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.deadlock, no_cont.status);
+
+    // Save completed checkpoint with -continue (which disables deadlock checking).
+    var cont_save = try run_ckpt_id_checker(&m, .{
+        .checkpoint_dir = ckpt_dir,
+        .checkpoint_levels = 1,
+        .continue_on_error = true,
+    });
+    defer cont_save.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, cont_save.status);
+
+    // Recovering that checkpoint without -continue must reject the incompatible signature.
+    var bad_cont = try run_ckpt_id_checker(&m, .{ .recover_dir = ckpt_dir });
+    defer bad_cont.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, bad_cont.status);
+    try testing.expect(std.mem.indexOf(u8, bad_cont.message.?, "SignatureMismatch") != null);
+
+    // Mismatched fp_index or simulation seed/aril must also be rejected.
+    var bad_fp = try run_ckpt_id_checker(&m, .{
+        .recover_dir = ckpt_dir,
+        .continue_on_error = true,
+        .fp_index = 1,
+    });
+    defer bad_fp.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, bad_fp.status);
+    try testing.expect(std.mem.indexOf(u8, bad_fp.message.?, "SignatureMismatch") != null);
+
+    var bad_seed = try run_ckpt_id_checker(&m, .{
+        .recover_dir = ckpt_dir,
+        .continue_on_error = true,
+        .sim_seed_set = true,
+        .sim_seed = 42,
+        .sim_aril = 7,
+    });
+    defer bad_seed.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, bad_seed.status);
+    try testing.expect(std.mem.indexOf(u8, bad_seed.message.?, "SignatureMismatch") != null);
+
+    // Matching options succeed, whereas corrupt header counts (head > total) fail cleanly.
+    var good = try run_ckpt_id_checker(&m, .{
+        .recover_dir = ckpt_dir,
+        .continue_on_error = true,
+    });
+    defer good.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, good.status);
+
+    const payload = try disk_store.read_verified_file(
+        gpa,
+        io,
+        ckpt_dir,
+        "checkpoint.tgrd",
+        .checkpoint,
+    );
+    defer gpa.free(payload);
+    const total = std.mem.readInt(u32, payload[49..53], .little);
+    std.mem.writeInt(u32, payload[45..49], total + 1, .little);
+    try disk_store.write_atomic_file(gpa, io, ckpt_dir, "checkpoint.tgrd", .checkpoint, payload);
+
+    var bad_hdr = try run_ckpt_id_checker(&m, .{
+        .recover_dir = ckpt_dir,
+        .continue_on_error = true,
+    });
+    defer bad_hdr.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, bad_hdr.status);
+    try testing.expect(std.mem.indexOf(u8, bad_hdr.message.?, "CorruptData") != null);
 }
 
 test {

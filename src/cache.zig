@@ -39,13 +39,14 @@ const NodeId = ast.NodeId;
 const invalid = intern.invalid_id;
 
 pub const is_wasm = builtin.os.tag == .freestanding;
+const max_cache_path_bytes: usize = if (is_wasm) 4096 else std.fs.max_path_bytes;
 
 pub const Error = error{OutOfMemory};
 pub const Digest = [Blake3.digest_length]u8;
 
 pub const cache_magic: [8]u8 = "TGRC0001".*;
 pub const cache_format_version: u32 = 1;
-pub const default_build_version: []const u8 = "tiger-tla-v0.3.0-cache-v1";
+pub const default_build_version: []const u8 = "tiger-tla-v0.11.1-cache-v2";
 
 const envelope_header_len: usize = 64;
 const envelope_footer_len: usize = Blake3.digest_length;
@@ -114,6 +115,10 @@ pub const SemanticsOptions = struct {
     continue_on_error: bool = false,
     max_set_size: u64 = 0,
     tier_mode: types.TierMode = .auto,
+    fp_index: u8 = 0,
+    sim_seed_set: bool = false,
+    sim_seed: u64 = 0,
+    sim_aril: u64 = 0,
 
     pub fn from_check_options(
         opts: types.CheckOptions,
@@ -137,6 +142,10 @@ pub const SemanticsOptions = struct {
             .continue_on_error = opts.continue_on_error,
             .max_set_size = opts.max_set_size,
             .tier_mode = opts.tier_mode,
+            .fp_index = opts.fp_index,
+            .sim_seed_set = opts.sim_seed_set,
+            .sim_seed = opts.sim_seed,
+            .sim_aril = opts.sim_aril,
         };
     }
 };
@@ -155,17 +164,44 @@ pub const CacheKeys = struct {
     invariants: Digest,
 };
 
+pub const MissKeys = struct {
+    stage2: Digest = [_]u8{0} ** 32,
+    invariants: Digest = [_]u8{0} ** 32,
+    inv_digests: []InvariantDigest = &.{},
+
+    pub fn deinit(self: *MissKeys, gpa: Allocator) void {
+        assert(self.inv_digests.len <= std.math.maxInt(u32));
+        assert(self.invariants.len == 32);
+        free_invariant_digests(gpa, self.inv_digests);
+        self.* = .{};
+    }
+};
+
 pub const Stage1Entry = struct {
     status: types.CheckStatus = .ok,
     generated: u64 = 0,
     distinct: u64 = 0,
+    queue: u64 = 0,
     depth: u32 = 0,
     init_generated: u64 = 0,
     init_distinct: u64 = 0,
+    loop_to: ?i64 = null,
+    outdegree: types.OutdegreeStats = .{},
+    used_bitpack: bool = false,
     eval_code: u16 = 0,
     eval_nested: bool = false,
     initial_violation: bool = false,
     safety_temporal: bool = false,
+    por_active: bool = false,
+    por_components: u16 = 0,
+    por_invisible: u16 = 0,
+    por_ample_commits: u64 = 0,
+    symbolic_active: bool = false,
+    symbolic_proved: bool = false,
+    symbolic_k: u32 = 0,
+    auto_sym_active: bool = false,
+    auto_sym_blocks: u16 = 0,
+    auto_sym_elems: u16 = 0,
     violated_name: ?[]const u8 = null,
     message: ?[]const u8 = null,
     trace_summary: ?[]const u8 = null,
@@ -178,17 +214,33 @@ pub const Stage1Entry = struct {
     ) Error!Stage1Entry {
         assert(r.distinct <= r.generated or r.generated == 0);
         assert(r.init_distinct <= r.init_generated or r.init_generated == 0);
+        assert(r.loop_to == null or r.loop_to.? >= -1);
+        assert(r.outdegree.min <= r.outdegree.max);
         var out: Stage1Entry = .{
             .status = r.status,
             .generated = r.generated,
             .distinct = r.distinct,
+            .queue = r.queue,
             .depth = r.depth,
             .init_generated = r.init_generated,
             .init_distinct = r.init_distinct,
+            .loop_to = r.loop_to,
+            .outdegree = r.outdegree,
+            .used_bitpack = r.used_bitpack,
             .eval_code = r.eval_code,
             .eval_nested = r.eval_nested,
             .initial_violation = r.initial_violation,
             .safety_temporal = r.safety_temporal,
+            .por_active = r.por_active,
+            .por_components = r.por_components,
+            .por_invisible = r.por_invisible,
+            .por_ample_commits = r.por_ample_commits,
+            .symbolic_active = r.symbolic_active,
+            .symbolic_proved = r.symbolic_proved,
+            .symbolic_k = r.symbolic_k,
+            .auto_sym_active = r.auto_sym_active,
+            .auto_sym_blocks = r.auto_sym_blocks,
+            .auto_sym_elems = r.auto_sym_elems,
             .invariants_hash = invariants_hash,
         };
         errdefer out.deinit(gpa);
@@ -201,17 +253,33 @@ pub const Stage1Entry = struct {
     pub fn to_check_result(self: *const Stage1Entry, gpa: Allocator) Error!types.CheckResult {
         assert(self.distinct <= self.generated or self.generated == 0);
         assert(self.init_distinct <= self.init_generated or self.init_generated == 0);
+        assert(self.loop_to == null or self.loop_to.? >= -1);
+        assert(self.outdegree.min <= self.outdegree.max);
         var r: types.CheckResult = .{
             .status = self.status,
             .generated = self.generated,
             .distinct = self.distinct,
+            .queue = self.queue,
             .depth = self.depth,
             .init_generated = self.init_generated,
             .init_distinct = self.init_distinct,
+            .loop_to = self.loop_to,
+            .outdegree = self.outdegree,
+            .used_bitpack = self.used_bitpack,
             .eval_code = self.eval_code,
             .eval_nested = self.eval_nested,
             .initial_violation = self.initial_violation,
             .safety_temporal = self.safety_temporal,
+            .por_active = self.por_active,
+            .por_components = self.por_components,
+            .por_invisible = self.por_invisible,
+            .por_ample_commits = self.por_ample_commits,
+            .symbolic_active = self.symbolic_active,
+            .symbolic_proved = self.symbolic_proved,
+            .symbolic_k = self.symbolic_k,
+            .auto_sym_active = self.auto_sym_active,
+            .auto_sym_blocks = self.auto_sym_blocks,
+            .auto_sym_elems = self.auto_sym_elems,
         };
         errdefer r.deinit(gpa);
         if (self.violated_name) |s| r.violated_name = try gpa.dupe(u8, s);
@@ -478,29 +546,62 @@ fn sorted_modules(gpa: Allocator, mods: []const ModuleSlice) Error![]ModuleSlice
     return copy;
 }
 
-/// Computes Stage 1, Stage 2, and normalized invariant digests in one call.
+/// Computes Stage 1, Stage 2, and normalized invariant digests in one parse.
 pub fn compute_keys(gpa: Allocator, input: *const KeyInput) Error!CacheKeys {
     assert(input.build_version.len > 0);
     assert(input.modules.len <= std.math.maxInt(u32));
+    const mods = try sorted_modules(gpa, input.modules);
+    defer gpa.free(mods);
+    const stage1 = try compute_stage1_with_mods(gpa, input, mods);
+    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
+    defer parsed.deinit(gpa);
     return .{
-        .stage1 = try compute_stage1_key(gpa, input),
-        .stage2 = try compute_stage2_key(gpa, input),
-        .invariants = try compute_invariants_hash(gpa, input),
+        .stage1 = stage1,
+        .stage2 = try compute_stage2_with_bundle(gpa, input, mods, &parsed),
+        .invariants = try compute_invariants_with_bundle(gpa, input, &parsed),
     };
+}
+
+/// Computes Stage 2 / invariant keys after a Stage 1 miss using a single bundle parse.
+pub fn compute_miss_keys(
+    gpa: Allocator,
+    input: *const KeyInput,
+    need_stage2: bool,
+) Error!MissKeys {
+    assert(input.build_version.len > 0);
+    assert(input.modules.len <= std.math.maxInt(u32));
+    const mods = try sorted_modules(gpa, input.modules);
+    defer gpa.free(mods);
+    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
+    defer parsed.deinit(gpa);
+    const invariants = try compute_invariants_with_bundle(gpa, input, &parsed);
+    if (!need_stage2) return .{ .invariants = invariants };
+    const stage2 = try compute_stage2_with_bundle(gpa, input, mods, &parsed);
+    const inv_digests = try compute_invariant_digests_with_bundle(gpa, input, &parsed);
+    return .{ .stage2 = stage2, .invariants = invariants, .inv_digests = inv_digests };
 }
 
 /// Stage 1 Result Key: hashes build identity/version, canonical sorted module
 /// bytes, raw `.cfg` bytes, extra invariant clauses, and ALL semantics-affecting
 /// checker options (`workers`, `check_deadlock`, `symmetry`, `por`, `liveness`,
-/// `symbolic`, etc.).
+/// `symbolic`, `fp_index`, `sim_seed`, `sim_aril`, etc.).
 pub fn compute_stage1_key(gpa: Allocator, input: *const KeyInput) Error!Digest {
     assert(input.build_version.len > 0);
     assert(input.options.workers >= 1);
     const mods = try sorted_modules(gpa, input.modules);
     defer gpa.free(mods);
+    return compute_stage1_with_mods(gpa, input, mods);
+}
 
+fn compute_stage1_with_mods(
+    gpa: Allocator,
+    input: *const KeyInput,
+    mods: []const ModuleSlice,
+) Error!Digest {
+    assert(input.build_version.len > 0);
+    assert(input.options.workers >= 1);
     var h = Blake3.init(.{});
-    hash_bytes(&h, "tiger-tla:cache:stage1:v1");
+    hash_bytes(&h, "tiger-tla:cache:stage1:v2");
     hash_u32(&h, cache_format_version);
     hash_bytes(&h, input.build_version);
     hash_u32(&h, @intCast(mods.len));
@@ -538,11 +639,16 @@ fn hash_stage1_options(h: *Blake3, o: SemanticsOptions) void {
     hash_u8(h, @intFromBool(o.continue_on_error));
     hash_u64(h, o.max_set_size);
     hash_u8(h, @intFromEnum(o.tier_mode));
+    hash_u8(h, o.fp_index);
+    hash_u8(h, @intFromBool(o.sim_seed_set));
+    hash_u64(h, o.sim_seed);
+    hash_u64(h, o.sim_aril);
 }
 
 fn hash_stage2_options(h: *Blake3, o: SemanticsOptions) void {
     assert(o.workers >= 1);
-    assert(o.dfid_depth <= std.math.maxInt(u32));
+    assert(@intFromEnum(o.tier_mode) <= 3);
+    hash_u32(h, o.workers);
     hash_u8(h, @intFromBool(o.check_deadlock));
     hash_u8(h, @intFromBool(o.symmetry));
     hash_u8(h, @intFromBool(o.auto_symmetry));
@@ -551,6 +657,10 @@ fn hash_stage2_options(h: *Blake3, o: SemanticsOptions) void {
     hash_u8(h, @intFromBool(o.apply_view));
     hash_u8(h, @intFromBool(o.exact_keys));
     hash_u64(h, o.max_set_size);
+    hash_u8(h, o.fp_index);
+    hash_u8(h, @intFromBool(o.sim_seed_set));
+    hash_u64(h, o.sim_seed);
+    hash_u64(h, o.sim_aril);
 }
 
 fn hash_sorted_clauses(gpa: Allocator, h: *Blake3, clauses: []const []const u8) Error!void {
@@ -573,15 +683,25 @@ pub fn compute_stage2_key(gpa: Allocator, input: *const KeyInput) Error!Digest {
     assert(input.modules.len <= std.math.maxInt(u32));
     const mods = try sorted_modules(gpa, input.modules);
     defer gpa.free(mods);
+    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
+    defer parsed.deinit(gpa);
+    return compute_stage2_with_bundle(gpa, input, mods, &parsed);
+}
 
+fn compute_stage2_with_bundle(
+    gpa: Allocator,
+    input: *const KeyInput,
+    mods: []const ModuleSlice,
+    parsed: *const ParsedBundle,
+) Error!Digest {
+    assert(input.build_version.len > 0);
+    assert(mods.len <= std.math.maxInt(u32));
     var h = Blake3.init(.{});
-    hash_bytes(&h, "tiger-tla:cache:stage2:v3");
+    hash_bytes(&h, "tiger-tla:cache:stage2:v4");
     hash_u32(&h, cache_format_version);
     hash_bytes(&h, input.build_version);
     hash_stage2_options(&h, input.options);
 
-    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
-    defer parsed.deinit(gpa);
     if (!parsed.usable) {
         hash_u8(&h, 0);
         hash_u32(&h, @intCast(mods.len));
@@ -607,12 +727,21 @@ pub fn compute_invariants_hash(gpa: Allocator, input: *const KeyInput) Error!Dig
     assert(input.modules.len <= std.math.maxInt(u32));
     const mods = try sorted_modules(gpa, input.modules);
     defer gpa.free(mods);
+    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
+    defer parsed.deinit(gpa);
+    return compute_invariants_with_bundle(gpa, input, &parsed);
+}
 
+fn compute_invariants_with_bundle(
+    gpa: Allocator,
+    input: *const KeyInput,
+    parsed: *const ParsedBundle,
+) Error!Digest {
+    assert(input.build_version.len > 0);
+    assert(input.modules.len <= std.math.maxInt(u32));
     var h = Blake3.init(.{});
     hash_bytes(&h, "tiger-tla:cache:invariants:v1");
     try hash_sorted_clauses(gpa, &h, input.extra_invariant_clauses);
-    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
-    defer parsed.deinit(gpa);
     if (parsed.usable) {
         try parsed.hash_invariant_clauses(gpa, &h);
     } else if (input.cfg_bytes) |cfg| {
@@ -647,6 +776,16 @@ pub fn compute_invariant_digests(gpa: Allocator, input: *const KeyInput) Error![
     defer gpa.free(mods);
     var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
     defer parsed.deinit(gpa);
+    return compute_invariant_digests_with_bundle(gpa, input, &parsed);
+}
+
+fn compute_invariant_digests_with_bundle(
+    gpa: Allocator,
+    input: *const KeyInput,
+    parsed: *const ParsedBundle,
+) Error![]InvariantDigest {
+    assert(input.build_version.len > 0);
+    assert(input.modules.len <= std.math.maxInt(u32));
     var out: std.ArrayList(InvariantDigest) = .empty;
     errdefer {
         for (out.items) |d| gpa.free(d.name);
@@ -692,7 +831,7 @@ pub fn put_verified(
     inv: Digest,
 ) Error!WriteStatus {
     assert(dir_path.len > 0);
-    assert(dir_path.len <= std.fs.max_path_bytes);
+    assert(dir_path.len <= max_cache_path_bytes);
     if (comptime is_wasm) return .disabled_wasm;
     const key = verified_key(stage2_key, inv);
     return write_atomic_framed(gpa, io_opt, dir_path, .verified, key, "ok");
@@ -706,7 +845,7 @@ pub fn has_verified(
     inv: Digest,
 ) Error!bool {
     assert(dir_path.len > 0);
-    assert(dir_path.len <= std.fs.max_path_bytes);
+    assert(dir_path.len <= max_cache_path_bytes);
     if (comptime is_wasm) return false;
     const key = verified_key(stage2_key, inv);
     var reason: MissReason = .not_found;
@@ -743,12 +882,26 @@ const ParsedBundle = struct {
         b.has_cfg = false;
         b.usable = false;
         if (mods.len == 0) return b;
+        var imports: parser.Imports = .{ .allocator = gpa };
+        defer imports.deinit();
         for (mods) |m| {
-            const mid = parser.parse_module(gpa, &b.strings, &b.store, m.bytes) catch |err| {
+            var diag: parser.Diagnostic = .{};
+            const first_mod: u32 = @intCast(b.store.modules.items.len);
+            _ = parser.parse_module_imports(
+                gpa,
+                &b.strings,
+                &b.store,
+                m.bytes,
+                &diag,
+                &imports,
+            ) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 return b;
             };
-            try b.mod_ids.append(gpa, mid);
+            var idx = first_mod;
+            while (idx < b.store.modules.items.len) : (idx += 1) {
+                try b.mod_ids.append(gpa, idx);
+            }
         }
         if (cfg_opt) |cfg_src| {
             cfg_parser.parse(gpa, &b.strings, cfg_src, &b.cfg) catch |err| {
@@ -761,7 +914,7 @@ const ParsedBundle = struct {
             (b.cfg.spec_name != invalid or
                 (b.cfg.init_name != invalid and b.cfg.next_name != invalid));
         b.usable = has_roots;
-        assert(b.mod_ids.items.len == mods.len);
+        assert(b.mod_ids.items.len >= mods.len);
         return b;
     }
 
@@ -988,7 +1141,7 @@ const ParsedBundle = struct {
         hash_bytes(h, self.text_of(mod.name));
         try self.hash_str_range(h, mod.extends);
         try self.hash_str_range(h, mod.variables);
-        try self.hash_str_range(h, mod.constants);
+        self.hash_params(h, mod.constants);
         const assumes = ast.AstStore.get_slice(ast.AssumeDecl, &self.store.assumes, mod.assumes);
         hash_u32(h, @intCast(assumes.len));
         for (assumes) |a| {
@@ -1634,19 +1787,11 @@ fn decode_opt_str(gpa: Allocator, cur: *disk_store.Cursor, out: *?[]const u8) Er
 pub fn encode_stage1_payload(gpa: Allocator, e: *const Stage1Entry) Error![]u8 {
     assert(e.distinct <= e.generated or e.generated == 0);
     assert(e.init_distinct <= e.init_generated or e.init_generated == 0);
+    assert(e.loop_to == null or e.loop_to.? >= -1);
+    assert(e.outdegree.min <= e.outdegree.max);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try disk_store.put_u8(gpa, &out, @intFromEnum(e.status));
-    const flags: u8 = @as(u8, @intFromBool(e.eval_nested)) |
-        (@as(u8, @intFromBool(e.initial_violation)) << 1) |
-        (@as(u8, @intFromBool(e.safety_temporal)) << 2);
-    try disk_store.put_u8(gpa, &out, flags);
-    try disk_store.put_u32(gpa, &out, e.eval_code);
-    try disk_store.put_u64(gpa, &out, e.generated);
-    try disk_store.put_u64(gpa, &out, e.distinct);
-    try disk_store.put_u32(gpa, &out, e.depth);
-    try disk_store.put_u64(gpa, &out, e.init_generated);
-    try disk_store.put_u64(gpa, &out, e.init_distinct);
+    try encode_stage1_meta(gpa, &out, e);
     try out.appendSlice(gpa, &e.invariants_hash);
     try put_opt_str(gpa, &out, e.violated_name);
     try put_opt_str(gpa, &out, e.message);
@@ -1654,50 +1799,128 @@ pub fn encode_stage1_payload(gpa: Allocator, e: *const Stage1Entry) Error![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-pub fn decode_stage1_payload(gpa: Allocator, payload: []const u8) Error!?Stage1Entry {
-    assert(payload.len <= max_cache_file_bytes);
-    var cur: disk_store.Cursor = .{ .data = payload };
+fn encode_stage1_meta(gpa: Allocator, out: *std.ArrayList(u8), e: *const Stage1Entry) Error!void {
+    assert(e.loop_to == null or e.loop_to.? >= -1);
+    assert(e.outdegree.min <= e.outdegree.max);
+    try disk_store.put_u8(gpa, out, @intFromEnum(e.status));
+    const flags: u8 = @as(u8, @intFromBool(e.eval_nested)) |
+        (@as(u8, @intFromBool(e.initial_violation)) << 1) |
+        (@as(u8, @intFromBool(e.safety_temporal)) << 2) |
+        (@as(u8, @intFromBool(e.used_bitpack)) << 3) |
+        (@as(u8, @intFromBool(e.por_active)) << 4) |
+        (@as(u8, @intFromBool(e.symbolic_active)) << 5) |
+        (@as(u8, @intFromBool(e.symbolic_proved)) << 6) |
+        (@as(u8, @intFromBool(e.auto_sym_active)) << 7);
+    try disk_store.put_u8(gpa, out, flags);
+    try disk_store.put_u32(gpa, out, e.eval_code);
+    for ([_]u64{ e.generated, e.distinct, e.queue }) |v| try disk_store.put_u64(gpa, out, v);
+    try disk_store.put_u32(gpa, out, e.depth);
+    for ([_]u64{ e.init_generated, e.init_distinct }) |v| try disk_store.put_u64(gpa, out, v);
+    if (e.loop_to) |lt| {
+        try disk_store.put_u8(gpa, out, 1);
+        try disk_store.put_i64(gpa, out, lt);
+    } else {
+        try disk_store.put_u8(gpa, out, 0);
+    }
+    const od = e.outdegree;
+    for ([_]u32{ od.min, od.avg, od.p95, od.max }) |v| try disk_store.put_u32(gpa, out, v);
+    try disk_store.put_u32(gpa, out, e.por_components);
+    try disk_store.put_u32(gpa, out, e.por_invisible);
+    try disk_store.put_u64(gpa, out, e.por_ample_commits);
+    try disk_store.put_u32(gpa, out, e.symbolic_k);
+    try disk_store.put_u32(gpa, out, e.auto_sym_blocks);
+    try disk_store.put_u32(gpa, out, e.auto_sym_elems);
+}
+
+fn decode_outdegree(cur: *disk_store.Cursor) ?types.OutdegreeStats {
+    assert(cur.pos <= cur.data.len);
+    const od: types.OutdegreeStats = .{
+        .min = cur.read_u32() catch return null,
+        .avg = cur.read_u32() catch return null,
+        .p95 = cur.read_u32() catch return null,
+        .max = cur.read_u32() catch return null,
+    };
+    if (od.min > od.max or od.avg > od.max or od.p95 > od.max) return null;
+    assert(od.min <= od.max);
+    return od;
+}
+
+fn decode_stage1_meta(cur: *disk_store.Cursor) Error!?Stage1Entry {
+    assert(cur.pos == 0);
+    assert(cur.data.len <= max_cache_file_bytes);
     const st_raw = cur.read_u8() catch return null;
     const status = std.enums.fromInt(types.CheckStatus, st_raw) orelse return null;
     const flags = cur.read_u8() catch return null;
-    if (flags & ~@as(u8, 0x07) != 0) return null;
     const eval_code_u32 = cur.read_u32() catch return null;
     if (eval_code_u32 > std.math.maxInt(u16)) return null;
+    if (eval_code_u32 != 0 and status != .runtime_error) return null;
+    const eval_nested = (flags & 1) != 0;
+    if (eval_nested and eval_code_u32 == 0) return null;
     const generated = cur.read_u64() catch return null;
     const distinct = cur.read_u64() catch return null;
+    const queue = cur.read_u64() catch return null;
     if (generated > 0 and distinct > generated) return null;
     const depth = cur.read_u32() catch return null;
     const init_generated = cur.read_u64() catch return null;
     const init_distinct = cur.read_u64() catch return null;
     if (init_generated > 0 and init_distinct > init_generated) return null;
-    const inv_slice = cur.take(32) catch return null;
-    var entry: Stage1Entry = .{
+    const has_loop = cur.read_u8() catch return null;
+    if (has_loop > 1) return null;
+    const loop_to: ?i64 = if (has_loop == 1) blk: {
+        const lt = cur.read_i64() catch return null;
+        if (lt < -1) return null;
+        break :blk lt;
+    } else null;
+    const outdegree = decode_outdegree(cur) orelse return null;
+    const por_comp = cur.read_u32() catch return null;
+    const por_inv = cur.read_u32() catch return null;
+    const por_commits = cur.read_u64() catch return null;
+    const sym_k = cur.read_u32() catch return null;
+    const sym_blocks = cur.read_u32() catch return null;
+    const sym_elems = cur.read_u32() catch return null;
+    if (@max(por_comp, por_inv) > std.math.maxInt(u16)) return null;
+    if (@max(sym_blocks, sym_elems) > std.math.maxInt(u16)) return null;
+    return .{
         .status = status,
         .generated = generated,
         .distinct = distinct,
+        .queue = queue,
         .depth = depth,
         .init_generated = init_generated,
         .init_distinct = init_distinct,
+        .loop_to = loop_to,
+        .outdegree = outdegree,
+        .used_bitpack = (flags & 8) != 0,
         .eval_code = @intCast(eval_code_u32),
-        .eval_nested = (flags & 1) != 0,
+        .eval_nested = eval_nested,
         .initial_violation = (flags & 2) != 0,
         .safety_temporal = (flags & 4) != 0,
+        .por_active = (flags & 16) != 0,
+        .por_components = @intCast(por_comp),
+        .por_invisible = @intCast(por_inv),
+        .por_ample_commits = por_commits,
+        .symbolic_active = (flags & 32) != 0,
+        .symbolic_proved = (flags & 64) != 0,
+        .symbolic_k = sym_k,
+        .auto_sym_active = (flags & 128) != 0,
+        .auto_sym_blocks = @intCast(sym_blocks),
+        .auto_sym_elems = @intCast(sym_elems),
     };
+}
+
+pub fn decode_stage1_payload(gpa: Allocator, payload: []const u8) Error!?Stage1Entry {
+    assert(payload.len <= max_cache_file_bytes);
+    var cur: disk_store.Cursor = .{ .data = payload };
+    var entry = (try decode_stage1_meta(&cur)) orelse return null;
+    assert(cur.pos <= cur.data.len);
+    const inv_slice = cur.take(32) catch return null;
     @memcpy(&entry.invariants_hash, inv_slice);
     errdefer entry.deinit(gpa);
-    if (!try decode_opt_str(gpa, &cur, &entry.violated_name)) {
-        entry.deinit(gpa);
-        return null;
-    }
-    if (!try decode_opt_str(gpa, &cur, &entry.message)) {
-        entry.deinit(gpa);
-        return null;
-    }
-    if (!try decode_opt_str(gpa, &cur, &entry.trace_summary)) {
-        entry.deinit(gpa);
-        return null;
-    }
-    if (cur.pos != cur.data.len) {
+    if (!try decode_opt_str(gpa, &cur, &entry.violated_name) or
+        !try decode_opt_str(gpa, &cur, &entry.message) or
+        !try decode_opt_str(gpa, &cur, &entry.trace_summary) or
+        cur.pos != cur.data.len)
+    {
         entry.deinit(gpa);
         return null;
     }
@@ -2407,7 +2630,7 @@ test "cache: BLAKE3 key canonicalization, Stage 1 invalidation, and Stage 2 inva
         .options = .{ .workers = 4 },
     });
     try testing.expect(!digest_eql(k_safe.stage1, k_w4.stage1));
-    try testing.expect(digest_eql(k_safe.stage2, k_w4.stage2));
+    try testing.expect(!digest_eql(k_safe.stage2, k_w4.stage2));
 }
 
 test "cache: per-invariant closure digests and Stage 2 deadlock keying" {
@@ -2877,4 +3100,203 @@ test "cache: AST hash distinguishes EXCEPT record field edits and quantifier bou
     try testing.expectEqual(@as(usize, 1), d1.len);
     try testing.expectEqual(@as(usize, 1), d2.len);
     try testing.expect(!digest_eql(d1[0].digest, d2[0].digest));
+}
+
+test "cache: fp_index, sim_seed_set, sim_seed, sim_aril, and workers change Stage 1 & Stage 2" {
+    const gpa = testing.allocator;
+    const mod = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
+    const base = try compute_keys(gpa, &.{ .modules = &mod, .cfg_bytes = cfg_safe });
+
+    const variants = [_]SemanticsOptions{
+        .{ .workers = 2 },
+        .{ .fp_index = 1 },
+        .{ .sim_seed_set = true },
+        .{ .sim_seed = 42 },
+        .{ .sim_aril = 7 },
+    };
+    for (variants) |opt| {
+        const k = try compute_keys(gpa, &.{
+            .modules = &mod,
+            .cfg_bytes = cfg_safe,
+            .options = opt,
+        });
+        try testing.expect(!digest_eql(base.stage1, k.stage1));
+        try testing.expect(!digest_eql(base.stage2, k.stage2));
+    }
+    const seed_a = try compute_keys(gpa, &.{
+        .modules = &mod,
+        .cfg_bytes = cfg_safe,
+        .options = .{ .sim_seed_set = true, .sim_seed = 11, .sim_aril = 3 },
+    });
+    const seed_b = try compute_keys(gpa, &.{
+        .modules = &mod,
+        .cfg_bytes = cfg_safe,
+        .options = .{ .sim_seed_set = true, .sim_seed = 12, .sim_aril = 3 },
+    });
+    const aril_b = try compute_keys(gpa, &.{
+        .modules = &mod,
+        .cfg_bytes = cfg_safe,
+        .options = .{ .sim_seed_set = true, .sim_seed = 11, .sim_aril = 4 },
+    });
+    try testing.expect(!digest_eql(seed_a.stage1, seed_b.stage1));
+    try testing.expect(!digest_eql(seed_a.stage2, seed_b.stage2));
+    try testing.expect(!digest_eql(seed_a.stage1, aril_b.stage1));
+    try testing.expect(!digest_eql(seed_a.stage2, aril_b.stage2));
+}
+
+test "cache: compute_miss_keys matches compute_keys and compute_invariant_digests" {
+    const gpa = testing.allocator;
+    const mod = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
+    const in: KeyInput = .{ .modules = &mod, .cfg_bytes = cfg_safe };
+    const all = try compute_keys(gpa, &in);
+    const s1 = try compute_stage1_key(gpa, &in);
+    try testing.expect(digest_eql(all.stage1, s1));
+
+    var miss_s2 = try compute_miss_keys(gpa, &in, true);
+    defer miss_s2.deinit(gpa);
+    try testing.expect(digest_eql(all.stage2, miss_s2.stage2));
+    try testing.expect(digest_eql(all.invariants, miss_s2.invariants));
+    const direct_digs = try compute_invariant_digests(gpa, &in);
+    defer free_invariant_digests(gpa, direct_digs);
+    try testing.expectEqual(direct_digs.len, miss_s2.inv_digests.len);
+    for (direct_digs, miss_s2.inv_digests) |a, b| {
+        try testing.expectEqualStrings(a.name, b.name);
+        try testing.expect(digest_eql(a.digest, b.digest));
+    }
+
+    var miss_no_s2 = try compute_miss_keys(gpa, &in, false);
+    defer miss_no_s2.deinit(gpa);
+    try testing.expect(digest_eql(all.invariants, miss_no_s2.invariants));
+    try testing.expectEqual(@as(usize, 0), miss_no_s2.inv_digests.len);
+
+    // Unparseable module still produces matching raw fallback keys without crashing.
+    const raw_mod = [_]ModuleSlice{.{ .name = "Bad", .bytes = "---- MODULE Bad ----\nInit == (" }};
+    const bad_in: KeyInput = .{ .modules = &raw_mod, .cfg_bytes = cfg_safe };
+    const bad_all = try compute_keys(gpa, &bad_in);
+    var bad_miss = try compute_miss_keys(gpa, &bad_in, true);
+    defer bad_miss.deinit(gpa);
+    try testing.expect(digest_eql(bad_all.stage2, bad_miss.stage2));
+    try testing.expect(digest_eql(bad_all.invariants, bad_miss.invariants));
+    try testing.expectEqual(@as(usize, 0), bad_miss.inv_digests.len);
+}
+
+test "cache: Stage 1 structured liveness and result metadata round-trip and validation" {
+    const gpa = testing.allocator;
+    const inv_h = [_]u8{0x7a} ** 32;
+    const loops = [_]?i64{ 1, -1, null };
+    for (loops) |lt| {
+        var orig: types.CheckResult = .{
+            .status = .property,
+            .generated = 15,
+            .distinct = 6,
+            .queue = 2,
+            .depth = 4,
+            .init_generated = 1,
+            .init_distinct = 1,
+            .loop_to = lt,
+            .outdegree = .{ .min = 1, .avg = 2, .p95 = 3, .max = 3 },
+            .used_bitpack = true,
+            .por_active = true,
+            .por_components = 2,
+            .por_invisible = 1,
+            .por_ample_commits = 9,
+            .symbolic_active = true,
+            .symbolic_proved = false,
+            .symbolic_k = 7,
+            .auto_sym_active = true,
+            .auto_sym_blocks = 1,
+            .auto_sym_elems = 4,
+            .violated_name = try gpa.dupe(u8, "EventuallyDone"),
+            .message = try gpa.dupe(u8, "Temporal property EventuallyDone was violated."),
+            .trace_text = try gpa.dupe(u8, "State 1: x = 0\nBack to state 2:"),
+        };
+        defer orig.deinit(gpa);
+        var s1 = try Stage1Entry.from_check_result(gpa, &orig, inv_h);
+        defer s1.deinit(gpa);
+        const enc = try encode_stage1_payload(gpa, &s1);
+        defer gpa.free(enc);
+        var dec = (try decode_stage1_payload(gpa, enc)) orelse return error.UnexpectedNull;
+        defer dec.deinit(gpa);
+        var round = try dec.to_check_result(gpa);
+        defer round.deinit(gpa);
+
+        try testing.expectEqual(lt, round.loop_to);
+        try testing.expectEqual(@as(u64, 2), round.queue);
+        try testing.expectEqual(orig.outdegree, round.outdegree);
+        try testing.expect(round.used_bitpack);
+        try testing.expect(round.por_active);
+        try testing.expectEqual(@as(u16, 2), round.por_components);
+        try testing.expectEqual(@as(u16, 1), round.por_invisible);
+        try testing.expectEqual(@as(u64, 9), round.por_ample_commits);
+        try testing.expect(round.symbolic_active);
+        try testing.expect(!round.symbolic_proved);
+        try testing.expectEqual(@as(u32, 7), round.symbolic_k);
+        try testing.expect(round.auto_sym_active);
+        try testing.expectEqual(@as(u16, 1), round.auto_sym_blocks);
+        try testing.expectEqual(@as(u16, 4), round.auto_sym_elems);
+        try testing.expectEqualStrings("EventuallyDone", round.violated_name.?);
+        try testing.expectEqualStrings("State 1: x = 0\nBack to state 2:", round.trace_text.?);
+    }
+
+    // Invalid loop_to tag or loop_to < -1 or outdegree.min > max rejects cleanly.
+    var sample: types.CheckResult = .{ .status = .property, .loop_to = 0 };
+    var s1_bad = try Stage1Entry.from_check_result(gpa, &sample, inv_h);
+    defer s1_bad.deinit(gpa);
+    const enc_bad = try encode_stage1_payload(gpa, &s1_bad);
+    defer gpa.free(enc_bad);
+    // has_loop_to sits right after status(1)+flags(1)+eval_code(4)+3*u64(24)+depth(4)+2*u64(16)=50.
+    enc_bad[50] = 2;
+    try testing.expect((try decode_stage1_payload(gpa, enc_bad)) == null);
+    enc_bad[50] = 1;
+    std.mem.writeInt(i64, enc_bad[51..59], -2, .little);
+    try testing.expect((try decode_stage1_payload(gpa, enc_bad)) == null);
+}
+
+test "cache: Stage 2 handles CONSTANT without EXTENDS and multi-module sibling edits" {
+    const gpa = testing.allocator;
+    const c_spec_a =
+        \\---- MODULE ConstOnly ----
+        \\CONSTANT N
+        \\VARIABLE x
+        \\Init == x = N
+        \\Next == x' = x
+        \\Inv == x = 1
+        \\====
+    ;
+    const c_cfg = "CONSTANT N = 1\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    const mc = [_]ModuleSlice{.{ .name = "ConstOnly", .bytes = c_spec_a }};
+    const kc = try compute_keys(gpa, &.{ .modules = &mc, .cfg_bytes = c_cfg });
+    try testing.expect(!digest_eql(kc.stage1, kc.stage2));
+
+    const multi_a =
+        \\---- MODULE Main ----
+        \\EXTENDS Sub
+        \\VARIABLE x
+        \\Init == x = StepVal
+        \\Next == x' = x
+        \\Inv == x >= 0
+        \\====
+        \\---- MODULE Sub ----
+        \\StepVal == 0
+        \\====
+    ;
+    const multi_b =
+        \\---- MODULE Main ----
+        \\EXTENDS Sub
+        \\VARIABLE x
+        \\Init == x = StepVal
+        \\Next == x' = x
+        \\Inv == x >= 0
+        \\====
+        \\---- MODULE Sub ----
+        \\StepVal == 1
+        \\====
+    ;
+    const cfg_m = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    const mma = [_]ModuleSlice{.{ .name = "Main", .bytes = multi_a }};
+    const mmb = [_]ModuleSlice{.{ .name = "Main", .bytes = multi_b }};
+    const kma = try compute_keys(gpa, &.{ .modules = &mma, .cfg_bytes = cfg_m });
+    const kmb = try compute_keys(gpa, &.{ .modules = &mmb, .cfg_bytes = cfg_m });
+    try testing.expect(!digest_eql(kma.stage1, kmb.stage1));
+    try testing.expect(!digest_eql(kma.stage2, kmb.stage2));
 }

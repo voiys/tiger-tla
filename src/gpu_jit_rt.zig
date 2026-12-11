@@ -213,13 +213,15 @@ fn tab_insert_atomic(
     const tag = k[L - 1] | topk;
     var slot = h & mask;
     assert(mask > 0);
+    assert(std.math.isPowerOfTwo(mask + 1));
     var p: u64 = 0;
     while (p <= mask) : (p += 1) {
         const e = sh.tab + slot * L;
         var ctl = @atomicLoad(u64, &e[L - 1], .acquire);
         if (ctl == emptyk) {
             const want = if (L == 1) tag else busyk;
-            if (@cmpxchgWeak(u64, &e[L - 1], emptyk, want, .acq_rel, .acquire)) |prev| {
+            if (@cmpxchgStrong(u64, &e[L - 1], emptyk, want, .acq_rel, .acquire)) |prev| {
+                assert(prev != emptyk);
                 ctl = prev;
             } else {
                 if (L > 1) {
@@ -1048,4 +1050,70 @@ fn fcn_field_rt(prog: *const GpuProgram, layout: u32, key_v: u64) ?ir.Field {
     f.offset = std.math.cast(u16, off) orelse return null;
     assert(idx < fcn.count);
     return f;
+}
+
+test "gpu_jit_rt: tab_insert_atomic deduplicates repeated and concurrent insertions" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const Helper = struct {
+        fn worker_l2(sh: *aot.Shared, n_keys: u64, out_fresh: *u64) void {
+            assert(n_keys > 0);
+            assert(sh.tab_mask > 0);
+            var fresh: u64 = 0;
+            for (0..n_keys) |i| {
+                const k: [2]u64 = .{ @intCast(i * 3 + 1), @intCast(i * 7 + 2) };
+                const r = tab_insert_lanes(2, sh, &k, hash_lanes(2, &k), false);
+                assert(r == 0 or r == 1);
+                if (r == 1) fresh += 1;
+            }
+            out_fresh.* = fresh;
+        }
+    };
+
+    const slots: usize = 256;
+    const tab1 = try gpa.alloc(u64, slots);
+    defer gpa.free(tab1);
+    @memset(tab1, 0);
+    var reserved: u64 = 0;
+    var stop: u32 = 0;
+    var cursor: u64 = 0;
+    var front: [1]u64 = .{0};
+    var sh1: aot.Shared = .{
+        .tab = tab1.ptr,
+        .tab_mask = slots - 1,
+        .grow_at = slots,
+        .reserved = &reserved,
+        .stop = &stop,
+        .front = &front,
+        .front_len = 0,
+        .cursor = &cursor,
+        .chunk = 1,
+    };
+    for (0..64) |i| {
+        const k: [1]u64 = .{@intCast(i + 1)};
+        try testing.expectEqual(@as(c_int, 1), tab_insert_lanes(1, &sh1, &k, 0, false));
+        try testing.expectEqual(@as(c_int, 0), tab_insert_lanes(1, &sh1, &k, 0, false));
+    }
+
+    const tab2 = try gpa.alloc(u64, slots * 2);
+    defer gpa.free(tab2);
+    @memset(tab2, 0);
+    var sh2 = sh1;
+    sh2.tab = tab2.ptr;
+    const n_threads = 4;
+    const n_keys: u64 = 96;
+    var counts: [n_threads]u64 = .{0} ** n_threads;
+    var threads: [n_threads]std.Thread = undefined;
+    for (0..n_threads) |ti| {
+        threads[ti] = try std.Thread.spawn(.{}, Helper.worker_l2, .{ &sh2, n_keys, &counts[ti] });
+    }
+    for (threads) |th| th.join();
+    var total_fresh: u64 = 0;
+    for (counts) |c| total_fresh += c;
+    try testing.expectEqual(n_keys, total_fresh);
+    for (0..n_keys) |i| {
+        const k: [2]u64 = .{ @intCast(i * 3 + 1), @intCast(i * 7 + 2) };
+        const got = tab_insert_lanes(2, &sh2, &k, hash_lanes(2, &k), false);
+        try testing.expectEqual(@as(c_int, 0), got);
+    }
 }

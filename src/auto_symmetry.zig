@@ -41,6 +41,8 @@ const max_parse_depth: usize = 64;
 const max_parse_steps: u32 = 1 << 20;
 const max_replay_states: usize = 16384;
 
+const WalkStatus = enum(u8) { complete, budget_exceeded };
+
 pub const Block = struct {
     elems: [max_elems]StrId = .{invalid} ** max_elems,
     len: u8 = 0,
@@ -94,6 +96,9 @@ pub fn analyze(
     }
     var cand = try CandidateSet.discover(gpa, env);
     defer cand.deinit(gpa);
+    if (cand.budget_exceeded) {
+        return .{ .fallback_reason = "pinned-value traversal budget exceeded" };
+    }
     if (cand.count == 0) {
         return .{ .fallback_reason = "no symmetric model-value constant set" };
     }
@@ -220,6 +225,7 @@ const CandidateSet = struct {
     blocks: [max_blocks]Block = undefined,
     ok: [max_blocks]bool = .{false} ** max_blocks,
     count: u8 = 0,
+    budget_exceeded: bool = false,
     first_reject: ?[]const u8 = null,
     elem_block: std.AutoHashMapUnmanaged(StrId, u8) = .empty,
     const_block: std.AutoHashMapUnmanaged(StrId, u8) = .empty,
@@ -257,20 +263,61 @@ const CandidateSet = struct {
         defer pinned.deinit(gpa);
         var raw: std.ArrayList(RawBlock) = .empty;
         defer raw.deinit(gpa);
-        try collect_raw_and_pinned(gpa, env, &raw, &pinned);
+        if ((try collect_raw_and_pinned(gpa, env, &raw, &pinned)) != .complete) {
+            return .{ .budget_exceeded = true };
+        }
         try pin_overlapping(gpa, raw.items, &pinned);
         return finalize_candidates(gpa, raw.items, &pinned);
     }
 };
+
+fn collect_env_override_vals(
+    gpa: Allocator,
+    env: *const ModelEnv,
+    out: *std.AutoHashMapUnmanaged(StrId, void),
+) OomError!WalkStatus {
+    assert(env.frozen);
+    assert(env.const_vals.count() < invalid);
+    for (env.const_op_vals.items) |v| {
+        if ((try collect_model_vals_in(gpa, &env.pool, v, out)) != .complete) {
+            return .budget_exceeded;
+        }
+    }
+    for (env.const_op_entries.items) |ent| {
+        if (ent.val != none) {
+            if ((try collect_model_vals_in(gpa, &env.pool, ent.val, out)) != .complete) {
+                return .budget_exceeded;
+            }
+        }
+    }
+    var dit = env.def_over.iterator();
+    while (dit.next()) |e| {
+        if (e.value_ptr.val != none) {
+            if ((try collect_model_vals_in(gpa, &env.pool, e.value_ptr.val, out)) != .complete) {
+                return .budget_exceeded;
+            }
+        }
+    }
+    var bit = env.builtin_over.iterator();
+    while (bit.next()) |e| {
+        if (e.value_ptr.val != none) {
+            if ((try collect_model_vals_in(gpa, &env.pool, e.value_ptr.val, out)) != .complete) {
+                return .budget_exceeded;
+            }
+        }
+    }
+    return .complete;
+}
 
 fn collect_raw_and_pinned(
     gpa: Allocator,
     env: *ModelEnv,
     raw: *std.ArrayList(RawBlock),
     pinned: *std.AutoHashMapUnmanaged(StrId, void),
-) OomError!void {
+) OomError!WalkStatus {
     assert(env.frozen);
     assert(raw.items.len == 0);
+    defer env.reset_scratch();
     var cit = env.const_vals.iterator();
     while (cit.next()) |entry| {
         const ov = entry.value_ptr.*;
@@ -278,21 +325,13 @@ fn collect_raw_and_pinned(
         if (extract_model_block(env, ov.val)) |blk| {
             try raw.append(gpa, .{ .const_name = entry.key_ptr.*, .block = blk });
         } else {
-            try collect_model_vals_in(gpa, &env.pool, ov.val, pinned);
+            if ((try collect_model_vals_in(gpa, &env.pool, ov.val, pinned)) != .complete) {
+                return .budget_exceeded;
+            }
         }
     }
-    for (env.const_op_vals.items) |v| try collect_model_vals_in(gpa, &env.pool, v, pinned);
-    var dit = env.def_over.iterator();
-    while (dit.next()) |e| {
-        if (e.value_ptr.val != none) {
-            try collect_model_vals_in(gpa, &env.pool, e.value_ptr.val, pinned);
-        }
-    }
-    var bit = env.builtin_over.iterator();
-    while (bit.next()) |e| {
-        if (e.value_ptr.val != none) {
-            try collect_model_vals_in(gpa, &env.pool, e.value_ptr.val, pinned);
-        }
+    if ((try collect_env_override_vals(gpa, env, pinned)) != .complete) {
+        return .budget_exceeded;
     }
     for (env.cfg.constants.items) |c| {
         if (c.kind == .model_val) {
@@ -300,7 +339,7 @@ fn collect_raw_and_pinned(
             if (c.str_val != invalid) try pinned.put(gpa, c.str_val, {});
         }
     }
-    env.reset_scratch();
+    return .complete;
 }
 
 fn extract_model_block(env: *ModelEnv, val: ValueId) ?Block {
@@ -330,22 +369,26 @@ fn collect_model_vals_in(
     pool: *const value.ValuePool,
     root: ValueId,
     out: *std.AutoHashMapUnmanaged(StrId, void),
-) OomError!void {
+) OomError!WalkStatus {
     assert(root != none);
     assert(pool.consistent());
     var stack: std.ArrayList(ValueId) = .empty;
     defer stack.deinit(gpa);
     try stack.append(gpa, root);
     var steps: usize = 0;
-    while (stack.pop()) |v| : (steps += 1) {
-        if (steps >= max_val_work) break;
+    while (stack.pop()) |v| {
+        if (steps >= max_val_work) return .budget_exceeded;
+        steps += 1;
         const e = pool.get(v);
         if (e.tag == .model_v) {
             try out.put(gpa, e.a, {});
             continue;
         }
-        try push_value_children(gpa, pool, v, e, &stack);
+        if ((try push_value_children(gpa, pool, v, e, &stack)) != .complete) {
+            return .budget_exceeded;
+        }
     }
+    return .complete;
 }
 
 fn push_value_children(
@@ -354,7 +397,7 @@ fn push_value_children(
     v: ValueId,
     e: value.Entry,
     stack: *std.ArrayList(ValueId),
-) OomError!void {
+) OomError!WalkStatus {
     assert(v != none);
     assert(pool.consistent());
     if (value.ValuePool.has_kids(e.tag)) {
@@ -366,27 +409,27 @@ fn push_value_children(
             .record, .rec_set, .fcn, .lazy_fcn => e.n * 2,
             else => e.n,
         };
+        const has_dom = e.tag == .lazy_fcn and e.i >= 0 and e.i != none;
+        const needed: usize = @as(usize, end - start) + @intFromBool(has_dom);
+        if (stack.items.len + needed > max_val_work) return .budget_exceeded;
         var k: u32 = start;
-        while (k < end) : (k += 1) {
-            if (stack.items.len < max_val_work) try stack.append(gpa, pool.kid(v, k));
-        }
-        if (e.tag == .lazy_fcn and e.i != none and stack.items.len < max_val_work) {
-            try stack.append(gpa, @intCast(e.i));
-        }
-        return;
+        while (k < end) : (k += 1) try stack.append(gpa, pool.kid(v, k));
+        if (has_dom) try stack.append(gpa, @intCast(e.i));
+        return .complete;
     }
     switch (e.tag) {
         .subset, .seq_set, .k_subset, .filter_set => {
-            if (stack.items.len < max_val_work) try stack.append(gpa, e.a);
+            if (stack.items.len + 1 > max_val_work) return .budget_exceeded;
+            try stack.append(gpa, e.a);
         },
         .fcn_set, .cup, .cap, .diff => {
-            if (stack.items.len + 2 <= max_val_work) {
-                try stack.append(gpa, e.a);
-                try stack.append(gpa, e.b);
-            }
+            if (stack.items.len + 2 > max_val_work) return .budget_exceeded;
+            try stack.append(gpa, e.a);
+            try stack.append(gpa, e.b);
         },
         else => {},
     }
+    return .complete;
 }
 
 fn blocks_equal(a: *const Block, b: *const Block) bool {
@@ -1026,7 +1069,10 @@ const AstChecker = struct {
         }
         var found: std.AutoHashMapUnmanaged(StrId, void) = .empty;
         defer found.deinit(self.gpa);
-        try collect_model_vals_in(self.gpa, &self.env.pool, val, &found);
+        if ((try collect_model_vals_in(self.gpa, &self.env.pool, val, &found)) != .complete) {
+            self.global_fail = "pinned-value traversal budget exceeded";
+            return;
+        }
         var it = found.keyIterator();
         while (it.next()) |sp| {
             if (self.cand.elem_block.get(sp.*)) |b| {
@@ -1173,25 +1219,24 @@ fn collect_all_model_names(
     gpa: Allocator,
     env: *const ModelEnv,
     out: *std.AutoHashMapUnmanaged(StrId, void),
-) OomError!void {
+) OomError!WalkStatus {
     assert(env.frozen);
     assert(out.count() == 0);
     var cit = env.const_vals.iterator();
     while (cit.next()) |e| {
         if (e.value_ptr.val != none) {
-            try collect_model_vals_in(gpa, &env.pool, e.value_ptr.val, out);
+            if ((try collect_model_vals_in(gpa, &env.pool, e.value_ptr.val, out)) != .complete) {
+                return .budget_exceeded;
+            }
         }
     }
-    for (env.const_op_vals.items) |v| try collect_model_vals_in(gpa, &env.pool, v, out);
-    var dit = env.def_over.iterator();
-    while (dit.next()) |e| {
-        if (e.value_ptr.val != none) {
-            try collect_model_vals_in(gpa, &env.pool, e.value_ptr.val, out);
-        }
+    if ((try collect_env_override_vals(gpa, env, out)) != .complete) {
+        return .budget_exceeded;
     }
     for (env.cfg.constants.items) |c| {
         if (c.kind == .model_val and c.str_val != invalid) try out.put(gpa, c.str_val, {});
     }
+    return .complete;
 }
 
 /// Parses a TLC-formatted `trace_text` (including `--diff-trace` and `(unchanged)`) into
@@ -1206,7 +1251,7 @@ pub fn parse_trace_states(
     if (n == 0 or trace_text.len == 0) return null;
     var model_names: std.AutoHashMapUnmanaged(StrId, void) = .empty;
     defer model_names.deinit(gpa);
-    try collect_all_model_names(gpa, env, &model_names);
+    if ((try collect_all_model_names(gpa, env, &model_names)) != .complete) return null;
     var out: ParsedTrace = .{ .var_count = n };
     errdefer out.deinit(gpa);
     var pos: usize = 0;
@@ -2206,4 +2251,72 @@ test "parse_trace_states roundtrips multi-var, diff-trace, functions, records, s
     const bad_txt = "State 1: <Initial predicate>\n/\\ f = <lazy function>\n";
     const bad_parsed = try parse_trace_states(testing.allocator, &h.env, bad_txt);
     try testing.expectEqual(@as(?ParsedTrace, null), bad_parsed);
+}
+
+test "auto_symmetry fails closed when pinned-value traversal exceeds budget" {
+    const tla =
+        \\---- MODULE TruncSym ----
+        \\CONSTANTS P, Big
+        \\VARIABLE x
+        \\Init == x \in P /\ Big # {}
+        \\Next == x' \in P
+        \\====
+    ;
+    const cfg = "CONSTANT P = {p1, p2}\nCONSTANT Big = 0\nINIT Init\nNEXT Next\n";
+    var h: TestHarness = undefined;
+    try h.init_in_place(tla, cfg);
+    defer h.deinit();
+
+    const zero_v = try h.env.pool.promote(try h.env.pool.mk_int(0));
+    const p1_id = h.strings.lookup("p1").?;
+    const p1_v = try h.env.pool.mk_model(p1_id);
+    const pin_set = try h.env.pool.promote(try h.env.pool.mk_set(&.{p1_v}));
+    const pin_holder = try h.env.pool.mk_tuple(&.{ zero_v, pin_set });
+
+    const fillers = try testing.allocator.alloc(ValueId, 500);
+    defer testing.allocator.free(fillers);
+    @memset(fillers, zero_v);
+    const fill_tuple = try h.env.pool.mk_tuple(fillers);
+
+    // Push pin_holder at index 0 so LIFO traversal burns > 4,096 steps on fill_tuple first.
+    const big_nested = try h.env.pool.mk_tuple(&.{
+        pin_holder, fill_tuple, fill_tuple, fill_tuple, fill_tuple,
+        fill_tuple, fill_tuple, fill_tuple, fill_tuple, fill_tuple,
+    });
+    const big_id = h.strings.lookup("Big").?;
+    h.env.const_vals.getPtr(big_id).?.val = try h.env.pool.promote(big_nested);
+
+    const s1 = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
+    try testing.expect(!s1.active);
+    try testing.expectEqualStrings("pinned-value traversal budget exceeded", s1.fallback_reason.?);
+
+    // Also verify single-node fanout > 4,096 children with {p1} at the end fails closed.
+    const wide = try testing.allocator.alloc(ValueId, max_val_work + 16);
+    defer testing.allocator.free(wide);
+    @memset(wide, zero_v);
+    wide[wide.len - 1] = pin_set;
+    const big_wide = try h.env.pool.mk_tuple(wide);
+    h.env.const_vals.getPtr(big_id).?.val = try h.env.pool.promote(big_wide);
+
+    const s2 = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
+    try testing.expect(!s2.active);
+    try testing.expectEqualStrings("pinned-value traversal budget exceeded", s2.fallback_reason.?);
+}
+
+test "auto_symmetry pins model values inside const_op_entries" {
+    const tla =
+        \\---- MODULE ConstOpPinSym ----
+        \\CONSTANTS P, F(_)
+        \\VARIABLE x
+        \\Init == x \in P
+        \\Next == x' = F(0)
+        \\====
+    ;
+    const cfg = "CONSTANT P = {p1, p2}\nCONSTANT F(0) = p1\nINIT Init\nNEXT Next\n";
+    var h: TestHarness = undefined;
+    try h.init_in_place(tla, cfg);
+    defer h.deinit();
+
+    const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
+    try testing.expect(!s.active);
 }
