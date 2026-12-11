@@ -5676,7 +5676,7 @@ pub const ModelEnv = struct {
         return self.undefined_ident(nm);
     }
 
-    fn override_applies(
+    pub fn override_applies(
         self: *const ModelEnv,
         ov: Override,
         caller_scope: u32,
@@ -6463,6 +6463,38 @@ pub const ModelEnv = struct {
             }
             const kind: CellKind = if (self.def_params(d).len == 0) .let_val else .op_let;
             head = try self.bind(head, kind, def.name, d, 0);
+        }
+        for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
+            const alias = self.store.insts.items[i].alias;
+            if (alias == invalid) {
+                head = try self.bind(head, .inst_open, open_name, i, 0);
+            } else if (!self.let_def_inst(def_list, i)) {
+                head = try self.bind(head, .inst_def, alias, i, 0);
+            }
+        }
+        var c = first;
+        while (c < self.cells.items.len) : (c += 1) self.cells.items[c].b = head;
+        assert(head >= env);
+        return head;
+    }
+
+    /// Binds only the instance cells of a LET block into scratch cells (used by general_ir).
+    pub fn bind_let_insts(
+        self: *ModelEnv,
+        defs: RangeSlice,
+        insts: RangeSlice,
+        env: u32,
+    ) Error!u32 {
+        assert(@as(u64, defs.start) + defs.len <= std.math.maxInt(u32));
+        assert(env < self.cells.items.len);
+        var head = env;
+        const first: u32 = @intCast(self.cells.items.len);
+        const def_list = AstStore.get_slice(DefId, &self.store.def_ids, defs);
+        for (def_list) |d| {
+            const def = self.def_of(d);
+            if (def.inst_id != invalid) {
+                head = try self.bind(head, .inst_def, def.name, def.inst_id, 0);
+            }
         }
         for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
             const alias = self.store.insts.items[i].alias;

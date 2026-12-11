@@ -7714,6 +7714,27 @@ pub const ValuePool = struct {
         return self.has_lazy_above_walk(first, min_handle);
     }
 
+    fn next_lazy_child(self: *const ValuePool, top: *LazyCursor) ?ValueId {
+        assert(top.id != none);
+        assert(top.next <= top.end);
+        if (top.next < top.end) {
+            const k = top.next;
+            top.next += 1;
+            return self.kid(top.id, k);
+        }
+        if (top.extra1 != none) {
+            const c = top.extra1;
+            top.extra1 = none;
+            return c;
+        }
+        if (top.extra2 != none) {
+            const c = top.extra2;
+            top.extra2 = none;
+            return c;
+        }
+        return null;
+    }
+
     noinline fn has_lazy_above_walk(
         self: *const ValuePool,
         first: LazyCursor,
@@ -7721,27 +7742,50 @@ pub const ValuePool = struct {
     ) bool {
         assert(first.id != none);
         assert(self.consistent());
-        var stk: [256]LazyCursor = undefined;
+        const skip_perm = self.perm_lazy_end <= min_handle;
+        var stk: [8]LazyCursor = undefined;
         stk[0] = first;
         var sp: usize = 1;
         while (sp > 0) {
-            const top = &stk[sp - 1];
-            const child: ValueId = if (top.next < top.end) blk: {
-                const k = top.next;
-                top.next += 1;
-                break :blk self.kid(top.id, k);
-            } else if (top.extra1 != none) blk: {
-                const c = top.extra1;
-                top.extra1 = none;
-                break :blk c;
-            } else if (top.extra2 != none) blk: {
-                const c = top.extra2;
-                top.extra2 = none;
-                break :blk c;
-            } else {
+            const child = self.next_lazy_child(&stk[sp - 1]) orelse {
                 sp -= 1;
                 continue;
             };
+            if (skip_perm and !is_scratch(child)) continue;
+            const ce = self.get(child);
+            if ((ce.tag == .filter_set or ce.tag == .lazy_fcn) and ce.b >= min_handle) {
+                return true;
+            }
+            if (self.lazy_cursor_for(child, ce)) |cur| {
+                if (sp >= stk.len) {
+                    return self.has_lazy_above_deep(stk[0..sp], cur, min_handle);
+                }
+                stk[sp] = cur;
+                sp += 1;
+            }
+        }
+        return false;
+    }
+
+    noinline fn has_lazy_above_deep(
+        self: *const ValuePool,
+        head: []const LazyCursor,
+        next_cur: LazyCursor,
+        min_handle: u32,
+    ) bool {
+        assert(head.len > 0 and head.len < 256);
+        assert(self.consistent());
+        const skip_perm = self.perm_lazy_end <= min_handle;
+        var stk: [256]LazyCursor = undefined;
+        @memcpy(stk[0..head.len], head);
+        stk[head.len] = next_cur;
+        var sp: usize = head.len + 1;
+        while (sp > 0) {
+            const child = self.next_lazy_child(&stk[sp - 1]) orelse {
+                sp -= 1;
+                continue;
+            };
+            if (skip_perm and !is_scratch(child)) continue;
             const ce = self.get(child);
             if ((ce.tag == .filter_set or ce.tag == .lazy_fcn) and ce.b >= min_handle) {
                 return true;
@@ -8778,4 +8822,23 @@ test "wave18: try_fast_contains handles cup of rec_sets, fcn_set->rec_set, and m
     // Left-to-right TLC error order preserved: "A" \in (1..3 \cup {"A"}) must still error.
     const err_cup = try p.mk_binary_set(.cup, try p.mk_interval(1, 3), try p.mk_set(&.{s_a}));
     try testing.expectError(error.EvalFailed, p.contains(err_cup, s_a));
+}
+
+test "wave30: has_lazy_above spills cleanly from small stack to deep walk (>8 nesting)" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const base = try p.mk_interval(1, 2);
+    const f_lazy = try p.mk_filter_set(base, 5);
+    // Wrap 12 layers deep in tuples so has_lazy_above_walk spills into has_lazy_above_deep.
+    var deep_lazy = f_lazy;
+    var deep_plain = try p.mk_int(7);
+    for (0..12) |_| {
+        deep_lazy = try p.mk_tuple(&.{deep_lazy});
+        deep_plain = try p.mk_tuple(&.{deep_plain});
+    }
+    try testing.expect(p.has_lazy_above(deep_lazy, 5));
+    try testing.expect(!p.has_lazy_above(deep_lazy, 6));
+    try testing.expect(!p.has_lazy_above(deep_plain, 5));
 }

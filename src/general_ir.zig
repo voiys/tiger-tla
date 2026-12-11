@@ -4106,6 +4106,35 @@ const MaskAnalyzer = struct {
         }
     }
 
+    fn bind_mask_let_insts(
+        self: *MaskAnalyzer,
+        defs_r: ast.RangeSlice,
+        insts_r: ast.RangeSlice,
+        names: []const StrId,
+        env: u32,
+    ) ?u32 {
+        assert(insts_r.len > 0 and env < self.env.cells.items.len);
+        assert(self.bsp <= self.bound.len);
+        const insts = AstStore.get_slice(ast.InstId, &self.env.store.inst_ids, insts_r);
+        for (insts) |inst_id| {
+            const in = self.env.store.insts.items[inst_id];
+            if (in.params.len > 0) return null;
+            if (in.substs.len > 0 and (self.bsp > 0 or names.len > 0)) return null;
+            const m = self.env.mod_by_name.get(in.module_name) orelse return null;
+            for (self.bound[0..self.bsp]) |nm| {
+                if (self.env.lookup_sym_with_parent(m, nm)) |sym| {
+                    if (sym.kind == .constant or sym.kind == .variable) return null;
+                }
+            }
+            for (names) |nm| {
+                if (self.env.lookup_sym_with_parent(m, nm)) |sym| {
+                    if (sym.kind == .constant or sym.kind == .variable) return null;
+                }
+            }
+        }
+        return self.env.bind_let_insts(defs_r, insts_r, env) catch null;
+    }
+
     fn step_let(
         self: *MaskAnalyzer,
         defs_r: ast.RangeSlice,
@@ -4117,12 +4146,7 @@ const MaskAnalyzer = struct {
     ) void {
         assert(body != invalid);
         assert(env < self.env.cells.items.len);
-        if (insts_r.len > 0) {
-            self.mark_opaque();
-            self.info.parallel_safe = false;
-            return;
-        }
-        if (!is_action) {
+        if (insts_r.len == 0 and !is_action) {
             if (match_rec_set_extrema(self.env, defs_r, body)) |ex| {
                 self.push(.{ .kind = .expr, .node = ex.base_node, .env = env, .primed = primed });
                 self.push(.{ .kind = .expr, .node = ex.set_node, .env = env, .primed = primed });
@@ -4131,26 +4155,42 @@ const MaskAnalyzer = struct {
         }
         const dids = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r);
         var names_buf: [32]StrId = undefined;
-        if (dids.len > names_buf.len) {
-            self.mark_opaque();
-            return;
-        }
-        for (dids, 0..) |did, k| {
+        var n_names: usize = 0;
+        for (dids) |did| {
             const d = self.env.def_of(did);
-            names_buf[k] = d.name;
+            if (d.inst_id != invalid) continue;
+            if (n_names >= names_buf.len) {
+                self.mark_opaque();
+                return;
+            }
+            names_buf[n_names] = d.name;
+            n_names += 1;
             if (d.is_recursive or d.params.len > 0) self.mark_opaque();
         }
-        if (!self.push_bound_names(names_buf[0..dids.len], true)) return;
+        var let_env = env;
+        if (insts_r.len > 0) {
+            let_env = self.bind_mask_let_insts(
+                defs_r,
+                insts_r,
+                names_buf[0..n_names],
+                env,
+            ) orelse {
+                self.mark_opaque();
+                self.info.parallel_safe = false;
+                return;
+            };
+        }
+        if (n_names > 0 and !self.push_bound_names(names_buf[0..n_names], true)) return;
         self.push(.{
             .kind = if (is_action) .action else .expr,
             .node = body,
-            .env = env,
+            .env = let_env,
             .primed = primed,
         });
         for (dids) |did| {
             const d = self.env.def_of(did);
-            if (d.body != invalid) {
-                self.push(.{ .kind = .expr, .node = d.body, .env = env, .primed = primed });
+            if (d.inst_id == invalid and d.body != invalid) {
+                self.push(.{ .kind = .expr, .node = d.body, .env = let_env, .primed = primed });
             }
         }
     }
@@ -4263,7 +4303,7 @@ const MaskAnalyzer = struct {
                 self.push(.{ .kind = .pop_depth });
                 self.push(.{ .kind = .expr, .node = res.node, .env = res.env, .primed = primed });
             },
-            .sym => self.step_sym(res, env, primed),
+            .sym => self.step_sym(res, env, primed, alias != invalid),
             else => self.mark_opaque(),
         }
     }
@@ -4391,7 +4431,13 @@ const MaskAnalyzer = struct {
         self.push(.{ .kind = .expr, .node = def.body, .env = env, .primed = primed });
     }
 
-    fn step_sym(self: *MaskAnalyzer, res: ModelEnv.Res, env: u32, primed: bool) void {
+    fn step_sym(
+        self: *MaskAnalyzer,
+        res: ModelEnv.Res,
+        env: u32,
+        primed: bool,
+        qualified: bool,
+    ) void {
         assert(res.kind == .sym);
         assert(env < self.env.cells.items.len);
         switch (res.sym.kind) {
@@ -4418,22 +4464,38 @@ const MaskAnalyzer = struct {
                         return;
                     }
                     if (ov.def != invalid) {
-                        self.step_def_sym(ov.def, self.env.over_scope(ov), primed);
+                        const os = self.env.over_scope(ov);
+                        self.step_def_sym(ov.def, os, primed, os, false);
                         return;
                     }
                     self.mark_opaque();
                 }
             },
-            .def => self.step_def_sym(res.sym.id, res.scope, primed),
+            .def => self.step_def_sym(
+                res.sym.id,
+                res.scope,
+                primed,
+                self.env.scope_of(env),
+                qualified,
+            ),
             else => self.mark_opaque(),
         }
     }
 
-    fn step_def_sym(self: *MaskAnalyzer, d: DefId, scope: u32, primed: bool) void {
+    fn step_def_sym(
+        self: *MaskAnalyzer,
+        d: DefId,
+        scope: u32,
+        primed: bool,
+        caller_scope: u32,
+        qualified: bool,
+    ) void {
         assert(d < self.env.store.defs.items.len);
         assert(scope < self.env.scopes.items.len);
         var target_d = d;
         var target_scope = scope;
+        var cur_caller = caller_scope;
+        var cur_qual = qualified;
         var hops: u8 = 0;
         while (hops < 16) : (hops += 1) {
             if (self.env.def_impure.items[target_d]) {
@@ -4442,6 +4504,7 @@ const MaskAnalyzer = struct {
                 return;
             }
             const ov = self.env.def_over.get(target_d) orelse break;
+            if (!self.env.override_applies(ov, cur_caller, cur_qual)) break;
             if (ov.val != none) return;
             if (ov.table_len > 0) {
                 self.mark_opaque();
@@ -4463,6 +4526,8 @@ const MaskAnalyzer = struct {
             }
             target_d = ov.def;
             target_scope = self.env.over_scope(ov);
+            cur_caller = target_scope;
+            cur_qual = false;
         } else {
             self.mark_opaque();
             return;
@@ -6029,6 +6094,8 @@ const Compiler = struct {
     ) error{OutOfMemory}!u32 {
         assert(root != invalid and names.len >= 1 and names.len <= 2);
         assert(root_env < self.env.cells.items.len);
+        const mark = if (self.env.frozen) self.env.mark_scratch() else null;
+        defer if (mark) |m| self.env.restore_scratch_env(m);
         self.reset_unit(false, false);
         const entry: u32 = @intCast(self.code.items.len);
         const has_hdr = try self.begin_unit_top_cache(root_env, root);
@@ -7183,6 +7250,8 @@ const Compiler = struct {
     ) error{OutOfMemory}!u32 {
         assert(root != invalid);
         assert(root_env < self.env.cells.items.len);
+        const mark = if (self.env.frozen) self.env.mark_scratch() else null;
+        defer if (mark) |m| self.env.restore_scratch_env(m);
         self.reset_unit(allow_nxt, false);
         const entry: u32 = @intCast(self.code.items.len);
         const has_hdr = try self.begin_unit_top_cache(root_env, root);
@@ -7197,6 +7266,8 @@ const Compiler = struct {
     fn compile_unit_action(self: *Compiler, root: NodeId, root_env: u32) error{OutOfMemory}!u32 {
         assert(root != invalid);
         assert(root_env < self.env.cells.items.len);
+        const mark = if (self.env.frozen) self.env.mark_scratch() else null;
+        defer if (mark) |m| self.env.restore_scratch_env(m);
         self.reset_unit(true, true);
         const entry: u32 = @intCast(self.code.items.len);
         const has_hdr = try self.begin_unit_top_cache(root_env, root);
@@ -11781,12 +11852,16 @@ const Compiler = struct {
         res: ModelEnv.Res,
         is_action: bool,
         arity: usize,
+        caller_scope: u32,
+        qualified: bool,
     ) ?InlineSymRes {
         assert(self.env.frozen);
         assert(arity <= std.math.maxInt(u32));
         if (res.kind != .sym) return null;
         var d: DefId = undefined;
         var scope: u32 = undefined;
+        var cur_caller = caller_scope;
+        var cur_qual = qualified;
         if (res.sym.kind == .def) {
             d = res.sym.id;
             scope = res.scope;
@@ -11796,17 +11871,22 @@ const Compiler = struct {
                 ov.def == invalid) return null;
             d = ov.def;
             scope = self.env.over_scope(ov);
+            cur_caller = scope;
+            cur_qual = false;
         } else return null;
         var hops: u8 = 0;
         while (hops < 16) : (hops += 1) {
             if (self.env.def_impure.items[d]) return null;
             const ov = self.env.def_over.get(d) orelse break;
+            if (!self.env.override_applies(ov, cur_caller, cur_qual)) break;
             if (ov.val != none) {
                 return if (!is_action and arity == 0) .{ .const_val = ov.val } else null;
             }
             if (ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) return null;
             d = ov.def;
             scope = self.env.over_scope(ov);
+            cur_caller = scope;
+            cur_qual = false;
         } else return null;
         return .{ .def_id = d, .scope = scope };
     }
@@ -11840,7 +11920,14 @@ const Compiler = struct {
             }
             return false;
         }
-        const resolved = self.resolve_inline_sym_def(res, is_action, args.len) orelse return false;
+        const cscope = self.env.scope_of(t.env);
+        const resolved = self.resolve_inline_sym_def(
+            res,
+            is_action,
+            args.len,
+            cscope,
+            alias != invalid,
+        ) orelse return false;
         if (resolved.const_val != none) {
             try self.emit_const_and_pop(resolved.const_val, t.node);
             return true;
@@ -18726,6 +18813,51 @@ const Compiler = struct {
         });
     }
 
+    fn bind_compile_let_insts(
+        self: *Compiler,
+        defs_r: ast.RangeSlice,
+        insts_r: ast.RangeSlice,
+        dids: []const DefId,
+        t: Task,
+    ) error{OutOfMemory}!?u32 {
+        assert(insts_r.len > 0 and t.env < self.env.cells.items.len);
+        assert(t.bind_limit <= self.binds.items.len);
+        const insts = AstStore.get_slice(ast.InstId, &self.env.store.inst_ids, insts_r);
+        var has_non_inst = false;
+        for (dids) |did| if (self.env.def_of(did).inst_id == invalid) {
+            has_non_inst = true;
+        };
+        for (insts) |inst_id| {
+            const in = self.env.store.insts.items[inst_id];
+            if (in.params.len > 0) return null;
+            if (in.substs.len > 0 and (t.bind_limit != 0 or has_non_inst)) return null;
+            const m = self.env.mod_by_name.get(in.module_name) orelse return null;
+            var cur = t.bind_limit;
+            var steps: u16 = 0;
+            while (cur != 0 and steps < 512) : (steps += 1) {
+                const b = self.binds.items[cur - 1];
+                if (self.env.lookup_sym_with_parent(m, b.name)) |sym| {
+                    if (sym.kind == .constant or sym.kind == .variable) return null;
+                }
+                cur = b.prev;
+            }
+            for (dids) |did| {
+                const d = self.env.def_of(did);
+                if (d.inst_id != invalid) continue;
+                if (self.env.lookup_sym_with_parent(m, d.name)) |sym| {
+                    if (sym.kind == .constant or sym.kind == .variable) return null;
+                }
+            }
+        }
+        return self.env.bind_let_insts(defs_r, insts_r, t.env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                self.env.pool.err_msg.clearRetainingCapacity();
+                return null;
+            },
+        };
+    }
+
     fn compile_let(
         self: *Compiler,
         ti: usize,
@@ -18736,23 +18868,33 @@ const Compiler = struct {
     ) error{OutOfMemory}!void {
         assert(ti < self.tasks.items.len);
         const t = self.tasks.items[ti];
-        if (insts_r.len > 0 or self.inline_depth >= max_inline_depth) {
+        if (self.inline_depth >= max_inline_depth) {
             self.aborted = true;
             return;
         }
-        if (!is_action and t.kind != .enabled_guard and t.kind != .field_proj) {
-            if (match_rec_set_extrema(self.env, defs_r, body)) |ex| {
-                return self.compile_rec_set_extrema(ti, ex);
+        if (insts_r.len == 0) {
+            if (!is_action and t.kind != .enabled_guard and t.kind != .field_proj) {
+                if (match_rec_set_extrema(self.env, defs_r, body)) |ex| {
+                    return self.compile_rec_set_extrema(ti, ex);
+                }
+            }
+            if (t.kind != .assign_rhs and t.kind != .enabled_guard and t.kind != .field_proj) {
+                if (try self.try_compile_rec_fcn_let(ti, defs_r, body, is_action)) return;
             }
         }
-        if (t.kind != .assign_rhs and t.kind != .enabled_guard and t.kind != .field_proj) {
-            if (try self.try_compile_rec_fcn_let(ti, defs_r, body, is_action)) return;
-        }
         const dids = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r);
+        var let_env = t.env;
+        if (insts_r.len > 0) {
+            let_env = (try self.bind_compile_let_insts(defs_r, insts_r, dids, t)) orelse {
+                self.aborted = true;
+                return;
+            };
+        }
         const bbase: u32 = @intCast(self.binds.items.len);
         var head = t.bind_limit;
         for (dids) |did| {
             const d = self.env.def_of(did);
+            if (d.inst_id != invalid) continue;
             const prms = self.env.def_params(did);
             if (d.is_recursive or d.body == invalid) {
                 self.aborted = true;
@@ -18767,17 +18909,17 @@ const Compiler = struct {
                 .kind = if (prms.len == 0) .thunk else .let_def,
                 .prev = head,
                 .node = d.body,
-                .env = t.env,
+                .env = let_env,
                 .bind_base = 0,
                 .def_id = did,
             })) orelse return;
         }
         for (self.binds.items[bbase..]) |*b| b.bind_base = head;
-        const cbase_opt: ?u16 = if (!t.primed)
+        const cbase_opt: ?u16 = if (!t.primed and self.binds.items.len > bbase)
             try self.alloc_let_caches(bbase, t.node, true)
         else
             null;
-        try self.push_scoped_body(bbase, cbase_opt, body, t.env, head, is_action, t);
+        try self.push_scoped_body(bbase, cbase_opt, body, let_env, head, is_action, t);
     }
 
     fn push_scoped_body(
@@ -28386,4 +28528,67 @@ test "wave30: UNCHANGED plain-var split, 0-arg fcn_def memo, and primed call_def
             try testing.expect(ar);
         }
     }
+}
+
+test "wave30: LET INSTANCE with cfg operator override compiles parallel_safe and matches AST" {
+    const base_mod =
+        \\---- MODULE BaseCheck ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\CanStep(v) == v < 2
+        \\Init == x = 0
+        \\Next == CanStep(x) /\ x' = x + 1
+        \\====
+    ;
+    const mc_mod =
+        \\---- MODULE MCBaseCheck ----
+        \\EXTENDS BaseCheck
+        \\OverrideCanStep(v) ==
+        \\  LET B == INSTANCE BaseCheck IN
+        \\  \/ B!CanStep(v)
+        \\  \/ v = 2
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try strings.init_in_place(gpa);
+    defer strings.deinit(gpa);
+    var store: AstStore = undefined;
+    AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var diag: parser.Diagnostic = .{};
+    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, base_mod, &diag);
+    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, mc_mod, &diag);
+    var cfg: ast.CfgSpec = undefined;
+    ast.CfgSpec.init_in_place(&cfg);
+    defer cfg.deinit(gpa);
+    try cfg_parser.parse(
+        gpa,
+        &strings,
+        "CONSTANT CanStep <- OverrideCanStep\nINIT Init\nNEXT Next\n",
+        &cfg,
+    );
+    var env: ModelEnv = undefined;
+    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
+    defer env.deinit();
+    try testing.expect(env.compiled.parallel_safe);
+    try testing.expect(env.compiled.actions[0].fast_body_entry != invalid_pc);
+    const v2 = try env.pool.promote(try env.pool.mk_int(2));
+    const cur = [_]ValueId{v2};
+    var ast_rows: std.ArrayList(ValueId) = .empty;
+    defer ast_rows.deinit(gpa);
+    var ast_acts: std.ArrayList(u32) = .empty;
+    defer ast_acts.deinit(gpa);
+    try env.eval_next(&cur, &ast_rows, &ast_acts);
+    var vm: VmExec = .{};
+    defer vm.deinit(gpa);
+    var vm_rows: std.ArrayList(ValueId) = .empty;
+    defer vm_rows.deinit(gpa);
+    var vm_acts: std.ArrayList(u32) = .empty;
+    defer vm_acts.deinit(gpa);
+    const ent = env.compiled.actions[0].fast_body_entry;
+    _ = try vm.exec_action(&env.compiled, ent, &env, &cur, 1, &vm_rows, &vm_acts, 0);
+    try testing.expectEqual(@as(usize, 1), ast_rows.items.len);
+    try testing.expectEqual(ast_rows.items.len, vm_rows.items.len);
+    try testing.expect(try env.pool.value_eq(ast_rows.items[0], vm_rows.items[0]));
 }
