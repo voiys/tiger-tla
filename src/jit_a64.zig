@@ -134,6 +134,7 @@ const bs_off_elems: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "elems_ptr"));
 const bs_off_mask: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "mask_ptr"));
 const bs_off_start: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "slot_start"));
 const bs_off_cnt: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "slot_count"));
+const bs_off_is_nxt: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "is_nxt"));
 const rbs_off_hash: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "hash"));
 const rbs_off_voff: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "vals_off"));
 const rbs_off_bit: i32 = @intCast(@offsetOf(packed_row.RecBitSlot, "bit_idx"));
@@ -881,14 +882,19 @@ const JitCompiler = struct {
         try self.a.add_rr64_sh(.x8, .x8, .x0, .lsl, 5);
         try self.a.ldr_u32(.x3, .x8, bs_off_cnt);
         try self.a.ldr_u32(.x10, .x8, bs_off_start);
+        try self.a.ldr_u32(.x2, .x8, bs_off_is_nxt);
+        try self.a.mov_rr64(.x0, r_cur);
+        const j_cur = try self.a.cbz_placeholder(false, .x2);
+        try self.a.ldr_u64(.x0, r_ctx, off_nxts);
+        self.a.patch_cond(j_cur);
+        try self.a.add_rr64_sh(.x10, .x0, .x10, .lsl, 2);
         try self.a.ldr_u64(.x9, .x8, bs_off_mask);
 
         try self.a.lsr_ri32(.x11, .x1, 5);
         try self.a.cmp_rr32(.x11, .x3);
         const j_none1 = try self.a.b_cond_placeholder(.cs);
 
-        try self.a.add_rr32(.x2, .x10, .x11);
-        try self.a.ldr_reg32_lsl2(.x0, r_cur, .x2);
+        try self.a.ldr_reg32_lsl2(.x0, .x10, .x11);
         const j_nm1 = try self.a.cbz_placeholder(true, .x9);
         try self.a.ldr_reg32_lsl2(.x2, .x9, .x11);
         try self.a.and_rr32(.x0, .x0, .x2);
@@ -907,8 +913,7 @@ const JitCompiler = struct {
         try self.a.add_ri32(.x11, .x11, 1);
         try self.a.cmp_rr32(.x11, .x3);
         const j_none2 = try self.a.b_cond_placeholder(.cs);
-        try self.a.add_rr32(.x2, .x10, .x11);
-        try self.a.ldr_reg32_lsl2(.x0, r_cur, .x2);
+        try self.a.ldr_reg32_lsl2(.x0, .x10, .x11);
         const j_nm2 = try self.a.cbz_placeholder(true, .x9);
         try self.a.ldr_reg32_lsl2(.x2, .x9, .x11);
         try self.a.and_rr32(.x0, .x0, .x2);
@@ -1418,6 +1423,7 @@ const JitCompiler = struct {
             .load_def_cache,
             .except_var_begin,
             .bit_test_slot,
+            .eq_cur_bitset_const,
             .check_packed_type,
             .dup,
             .jmp_if_cached,
@@ -2234,7 +2240,8 @@ const JitCompiler = struct {
             return false;
         }
         if (op0.op == .mk_record and
-            (op1.op == .in_cur_bitset or (op1.op == .assign_nxt_set_add and (op1.flags & 1) == 0)))
+            ((op1.op == .in_cur_bitset and (op1.flags & 2) == 0) or
+                (op1.op == .assign_nxt_set_add and (op1.flags & 1) == 0 and op1.flags < 4)))
         {
             return self.try_emit_fused_rec_bitset(op0, op1, abs_pc, rel);
         }
@@ -2664,6 +2671,7 @@ const JitCompiler = struct {
             .load_cur_var,
             .load_nxt_var,
             .bit_test_slot,
+            .eq_cur_bitset_const,
             .in_cur_bitset,
             .load_cur_var_idx1,
             .load_cur_var_idx1_field,
@@ -2734,7 +2742,7 @@ const JitCompiler = struct {
             .set_cup, .set_cap, .set_diff, .seq_cat, .fcn_single, .fcn_combine, .fcn_set => {
                 return self.emit_tier_a_u32_stack(
                     @intFromPtr(&rt.jit_op_binary_stdlib),
-                    @intFromEnum(inst.op),
+                    @as(u32, @intFromEnum(inst.op)) | (@as(u32, inst.flags) << 8),
                     abs_pc,
                 );
             },
@@ -2802,6 +2810,7 @@ const JitCompiler = struct {
             .emit_action,
             => return self.emit_action_op(inst, abs_pc, rel),
             .assign_nxt_in,
+            .bitset_nxt_upd,
             .choice_powerset_init,
             => return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc),
             .quant_init,
@@ -3207,6 +3216,7 @@ const JitCompiler = struct {
                 if (inst.flags != 0) try self.a.eor_rr32(.x0, .x0, .x9);
                 try self.tos_push_reg(.x0);
             },
+            .eq_cur_bitset_const => return self.emit_tier_a_load_var_inline(inst, abs_pc),
             .in_cur_bitset => try self.emit_in_cur_bitset(inst, abs_pc, rel),
             .load_cur_var_idx1 => try self.emit_load_idx1(inst, abs_pc, rel),
             .load_cur_var_idx1_field => try self.emit_load_idx1_field(inst, abs_pc, rel),
@@ -3263,6 +3273,7 @@ const JitCompiler = struct {
         rel: u32,
     ) error{OutOfMemory}!void {
         assert(abs_pc < self.code.len and rel < self.unit_len);
+        if ((inst.flags & 2) != 0) return self.emit_tier_a_load_var_inline(inst, abs_pc);
         const sc = self.schema orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
         if (inst.a >= sc.n_vars) return self.emit_tier_a_load_var_inline(inst, abs_pc);
         const univ = sc.bitset_univ_of_var(inst.a) orelse {
@@ -5296,11 +5307,11 @@ const JitCompiler = struct {
         const sc = self.schema orelse {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
         };
-        const is_const = (inst.flags & 1) != 0;
-        const is_del = (inst.flags & 2) != 0;
-        if (inst.a >= sc.n_vars or inst.a >= 64) {
+        if (inst.flags >= 4 or inst.a >= sc.n_vars or inst.a >= 64) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
         }
+        const is_const = (inst.flags & 1) != 0;
+        const is_del = (inst.flags & 2) != 0;
         if (!is_const) return self.emit_assign_set_add_dyn(sc, inst.a, is_del, abs_pc, rel);
         if (inst.b == packed_row.BitsetUniv.bit_none) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -6961,6 +6972,7 @@ fn build_jit_bitset_descs(
                 0,
             .slot_start = sc.var_slot_start[d.vi],
             .slot_count = cnt,
+            .is_nxt = @intFromBool(d.is_nxt),
         };
     }
     return out;

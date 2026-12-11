@@ -44,7 +44,8 @@ pub const JitBitsetDesc = extern struct {
     mask_ptr: usize = 0,
     slot_start: u32 = 0,
     slot_count: u32 = 0,
-    pad: u64 = 0,
+    is_nxt: u32 = 0,
+    pad: u32 = 0,
 };
 
 comptime {
@@ -126,6 +127,9 @@ pub const JitCtx = extern struct {
     batch_entries_ptr: usize = 0,
     batch_rows_base: usize = 0,
     batch_acts_base: usize = 0,
+    dense_bits_ptr: usize = 0,
+    dense_table_ptr: usize = 0,
+    op_cache_ptr: usize = 0,
 };
 
 pub const CodeBuf = struct {
@@ -164,8 +168,17 @@ noinline fn init_static_ctx(vm: *VmExec, ctx: *JitCtx) void {
     ctx.st_ptr = @intFromPtr(&vm.jit_st);
 }
 
+inline fn zero_ctx_run_block(ctx: *JitCtx) void {
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.stack_base != 0);
+    comptime assert(@offsetOf(JitCtx, "steps_rem") - @offsetOf(JitCtx, "nxt_packed_mask") == 72);
+    const words: *[9]u64 = @ptrCast(&ctx.nxt_packed_mask);
+    inline for (0..9) |i| words[i] = 0;
+}
+
 inline fn setup_packed_ctx(ctx: *JitCtx, rc: *const RunCtx, pctx: *general_ir.PackedExecCtx) void {
     ctx.cur_ptr = @intFromPtr(pctx.cur_slots.ptr);
+    ctx.op_cache_ptr = if (pctx.op_cache) |oc| @intFromPtr(&oc.entries[0]) else 0;
     ctx.nxt_slots_ptr = if (pctx.nxt_slots) |ns| @intFromPtr(ns.ptr) else 0;
     ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
     ctx.type_cache_ptr = if (pctx.type_cache) |tc| @intFromPtr(tc) else 0;
@@ -237,17 +250,16 @@ pub inline fn exec_run(
     } else {
         ctx.curr_len = 0;
     }
-    comptime {
-        assert(@offsetOf(JitCtx, "steps_rem") - @offsetOf(JitCtx, "nxt_packed_mask") == 72);
-    }
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
-    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    zero_ctx_run_block(ctx);
     vm.jit_call0_primed_mask = 0;
     ctx.nxt_dirty = 0;
     ctx.ev_dirty = 0;
     ctx.stutter_ok = 0;
     ctx.stutter_count = 0;
+    ctx.dense_bits_ptr = 0;
+    ctx.op_cache_ptr = 0;
     ctx.batch_active = 0;
     ctx.entry_pc = entry;
     ctx.steps_rem = @intCast(general_ir.max_vm_steps);
@@ -312,12 +324,13 @@ pub inline fn exec_bool_packed(
     }
     const pctx = rc.packed_ctx.?;
     ctx.cur_ptr = @intFromPtr(pctx.cur_slots.ptr);
+    ctx.op_cache_ptr = if (pctx.op_cache) |oc| @intFromPtr(&oc.entries[0]) else 0;
     ctx.nxt_slots_ptr = if (pctx.nxt_slots) |ns| @intFromPtr(ns.ptr) else 0;
     ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
     ctx.type_cache_ptr = if (pctx.type_cache) |tc| @intFromPtr(tc) else 0;
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
-    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    zero_ctx_run_block(ctx);
     vm.jit_call0_primed_mask = 0;
     ctx.nxt_copied = 1;
     ctx.stride = 0;
@@ -415,6 +428,8 @@ pub inline fn prepare_packed_actions(
     };
     setup_packed_ctx(ctx, &batch.rc, pctx);
     ctx.stutter_ok = batch.stutter_ok;
+    ctx.dense_bits_ptr = if (stutter_ok) pctx.dense_bits_ptr else 0;
+    ctx.dense_table_ptr = if (stutter_ok) pctx.dense_table_ptr else 0;
     return batch;
 }
 
@@ -443,7 +458,7 @@ pub inline fn exec_prepared_action(
     ctx.scratch_ids = @intFromPtr(pool.arenas[1].ids.items.ptr);
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
-    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    zero_ctx_run_block(ctx);
     vm.jit_call0_primed_mask = 0;
     ctx.nxt_copied = 0;
     ctx.nxt_dirty = 0;
@@ -487,7 +502,7 @@ inline fn reset_batch_action_ctx(batch: *PackedActionBatch, ctx: *JitCtx) void {
     ctx.scratch_ids = @intFromPtr(pool.arenas[1].ids.items.ptr);
     ctx.sp_ptr = ctx.stack_base;
     ctx.locals_ptr = ctx.all_locals_ptr;
-    @memset(@as(*[9]u64, @ptrCast(&ctx.nxt_packed_mask)), 0);
+    zero_ctx_run_block(ctx);
     batch.vm.jit_call0_primed_mask = 0;
     ctx.nxt_copied = 0;
     ctx.nxt_dirty = 0;
@@ -861,8 +876,35 @@ pub fn jit_op_binary_stdlib(ctx: *JitCtx, op_u32: u32) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
-    assert(sp >= 2);
-    const st = vm.exec_binary_stdlib_jit(@enumFromInt(op_u32), rc, rc.pool, &sp) catch {
+    assert(sp >= 2 and rc.pool.empty_set != none);
+    const op: general_ir.Op = @enumFromInt(op_u32 & 0xFF);
+    const flags: u8 = @truncate(op_u32 >> 8);
+    if ((op == .set_cup or op == .set_diff) and flags <= 1) {
+        const a = vm.stack[sp - 2];
+        const b = vm.stack[sp - 1];
+        if (!ValuePool.is_scratch(a) and !ValuePool.is_scratch(b)) {
+            if (rc.packed_ctx) |pctx| {
+                if (pctx.op_cache) |oc| {
+                    const cop: u8 = if (flags == 1)
+                        (if (op == .set_cup)
+                            packed_row.WorkerOpCache.op_cup_elem
+                        else
+                            packed_row.WorkerOpCache.op_diff_elem)
+                    else
+                        (if (op == .set_cup)
+                            packed_row.WorkerOpCache.op_cup
+                        else
+                            packed_row.WorkerOpCache.op_diff);
+                    if (oc.get(cop, a, b)) |hit| {
+                        vm.stack[sp - 2] = hit;
+                        ctx.sp_ptr = ctx.stack_base + (sp - 1) * @sizeOf(ValueId);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    const st = vm.exec_binary_stdlib_jit(op, flags, rc, rc.pool, &sp) catch {
         ctx.outcome_tag = out_oom;
         return 1;
     };
@@ -983,8 +1025,8 @@ fn jit_op_build_end(ctx: *JitCtx, vm: *VmExec, pool: *ValuePool, sp: usize) u32 
     const vals = vm.build_buf.items[bf.buf_base..];
     const keys = vm.build_keys.items[bf.keys_base..];
     const res = switch (bf.kind) {
-        0 => pool.mk_set_sorted(.scratch, vals),
-        1 => pool.mk_set(vals),
+        0 => if (vals.len == 0) pool.empty_set else pool.mk_set_sorted(.scratch, vals),
+        1 => if (vals.len == 0) pool.empty_set else pool.mk_set(vals),
         2 => pool.mk_fcn_sorted(.scratch, keys, vals),
         3 => pool.mk_tuple(vals),
         else => unreachable,

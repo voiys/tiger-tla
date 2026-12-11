@@ -1869,10 +1869,12 @@ pub const ValuePool = struct {
         ar.ids.items.len = dst_start + total;
         const deep = if (es.deep and self.get(x).deep) true else self.all_deep(dst);
         const slot_idx: u32 = @intCast(total_entries);
+        const hl: i64 = @intFromBool(es.i != 0 or self.has_lazy_one(x));
         ar.entries.appendAssumeCapacity(.{
             .tag = .tuple,
             .n = @intCast(total),
             .a = dst_start,
+            .i = hl,
             .deep = deep,
             .prep = true,
         });
@@ -1901,10 +1903,12 @@ pub const ValuePool = struct {
         ar.ids.items.len = dst_start + rem;
         const deep = if (es.deep) true else self.all_deep(dst);
         const slot_idx: u32 = @intCast(total_entries);
+        const hl: i64 = @intFromBool(es.i != 0 and self.any_has_lazy(dst));
         ar.entries.appendAssumeCapacity(.{
             .tag = .tuple,
             .n = @intCast(rem),
             .a = dst_start,
+            .i = hl,
             .deep = deep,
             .prep = true,
         });
@@ -1934,10 +1938,12 @@ pub const ValuePool = struct {
         ar.ids.appendAssumeCapacity(b);
         const deep = self.get(a).deep and self.get(b).deep;
         const s: u32 = @intCast(total);
+        const hl: i64 = @intFromBool(self.has_lazy_one(a) or self.has_lazy_one(b));
         ar.entries.appendAssumeCapacity(.{
             .tag = .tuple,
             .n = 2,
             .a = off,
+            .i = hl,
             .deep = deep,
             .prep = true,
         });
@@ -1960,6 +1966,7 @@ pub const ValuePool = struct {
             .tag = .tuple,
             .n = @intCast(items.len),
             .b = from_fcn,
+            .i = @intFromBool(self.any_has_lazy(items)),
             .deep = deep,
             .prep = true,
         };
@@ -2023,7 +2030,13 @@ pub const ValuePool = struct {
         while (k < names.len) : (k += 1) assert(names[k - 1] < names[k]);
         const n: u32 = @intCast(names.len);
         const deep = self.all_deep(vals);
-        const e: Entry = .{ .tag = .record, .n = n, .deep = deep, .prep = true };
+        const e: Entry = .{
+            .tag = .record,
+            .n = n,
+            .i = @intFromBool(self.any_has_lazy(vals)),
+            .deep = deep,
+            .prep = true,
+        };
         return self.alloc_pair(where, e, names, vals);
     }
 
@@ -5494,39 +5507,28 @@ pub const ValuePool = struct {
         return is_inf(t) or t == .seq_set;
     }
 
+    inline fn has_lazy_one(self: *const ValuePool, v: ValueId) bool {
+        assert(v != none);
+        assert(self.empty_set != none);
+        if (self.perm_lazy_end == 0 and self.scratch_lazy_end == 0) return false;
+        const e = self.get(v);
+        return e.tag == .lazy_fcn or ((e.tag == .tuple or e.tag == .record) and e.i != 0);
+    }
+
+    inline fn any_has_lazy(self: *const ValuePool, items: []const ValueId) bool {
+        assert(self.empty_set != none);
+        assert(items.len <= std.math.maxInt(u32));
+        if (self.perm_lazy_end == 0 and self.scratch_lazy_end == 0) return false;
+        for (items) |v| {
+            if (self.has_lazy_one(v)) return true;
+        }
+        return false;
+    }
+
     pub fn has_lazy(self: *const ValuePool, root: ValueId) bool {
         assert(root != none);
         assert(self.consistent());
-        if (self.perm_lazy_end == 0 and self.scratch_lazy_end == 0) return false;
-        const e0 = self.get(root);
-        if (e0.tag == .lazy_fcn) return true;
-        if (e0.tag != .tuple and e0.tag != .record) return false;
-        var stack: [64]ValueId = undefined;
-        var sp: usize = 0;
-        stack[sp] = root;
-        sp += 1;
-        while (sp > 0) {
-            sp -= 1;
-            const cur_id = stack[sp];
-            const cur = self.get(cur_id);
-            if (cur.tag == .lazy_fcn) return true;
-            const base: u32 = switch (cur.tag) {
-                .tuple => 0,
-                .record => cur.n,
-                else => continue,
-            };
-            var k: u32 = 0;
-            while (k < cur.n) : (k += 1) {
-                const child = self.kid(cur_id, base + k);
-                const ce = self.get(child);
-                if (ce.tag == .lazy_fcn) return true;
-                if ((ce.tag == .tuple or ce.tag == .record) and sp < stack.len) {
-                    stack[sp] = child;
-                    sp += 1;
-                }
-            }
-        }
-        return false;
+        return self.has_lazy_one(root);
     }
 
     fn cmp_sets(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
@@ -8071,6 +8073,10 @@ pub const ValuePool = struct {
         assert(src != none);
         if (!is_scratch(src)) return src;
         var e = self.get(src);
+        if (self.shared_perm == null) {
+            if (e.tag == .str_v) return self.mk_str(e.a);
+            if (e.tag == .model_v) return self.mk_model(e.a);
+        }
         const kbase = self.kid_buf.items.len;
         defer truncate_list(&self.kid_buf, kbase);
         if (has_kids(e.tag)) {
@@ -8091,6 +8097,10 @@ pub const ValuePool = struct {
             else => {},
         }
         const kids = self.kid_buf.items[kbase..];
+        if (e.tag == .tuple or e.tag == .record) {
+            const r = value_kid_range(e);
+            e.i = @intFromBool(self.any_has_lazy(kids[r[0]..r[1]]));
+        }
         self.promoted_flags(&e, kids);
         const h = self.struct_hash(e, kids);
         if (self.intern_find(h, e, kids)) |found| return found;

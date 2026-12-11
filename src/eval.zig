@@ -344,6 +344,22 @@ pub const RunResult = enum { done, solution };
 
 // ==================================================================== ModelEnv
 
+const op_memo_size: usize = 16384;
+const op_memo_mask: usize = op_memo_size - 1;
+const OpMemoSlot = struct {
+    key_fp: value.Fp128 = value.Fp128.zero,
+    def_id: DefId = invalid,
+    denv: u32 = invalid,
+    res: ValueId = none,
+};
+const OpMemoPending = struct {
+    key_fp: value.Fp128,
+    def_id: DefId,
+    denv: u32,
+    slot: u16,
+    scratch_before: u32,
+};
+
 pub const ModelEnv = struct {
     gpa: std.mem.Allocator,
     strings: *intern.StringPool,
@@ -365,6 +381,11 @@ pub const ModelEnv = struct {
     std_used: std.ArrayList(StrId) = .empty,
     def_level: std.ArrayList(u8) = .empty,
     def_impure: std.ArrayList(bool) = .empty,
+    def_strict_mask: std.ArrayList(u16) = .empty,
+    op_memo: []OpMemoSlot = &.{},
+    op_memo_pending: std.ArrayList(OpMemoPending) = .empty,
+    op_memo_promotes: u32 = 0,
+    op_memo_probes: u32 = 0,
     def_cache: std.AutoHashMapUnmanaged(u64, ValueId) = .empty,
     tlc_cache: std.AutoHashMapUnmanaged(u64, ValueId) = .empty,
     def_over: std.AutoHashMapUnmanaged(DefId, Override) = .empty,
@@ -651,19 +672,19 @@ pub const ModelEnv = struct {
         inline for (.{
             &self.mod_ready,          &self.mod_reachable,      &self.mod_std_mask,
             &self.mod_shadowed_ops,   &self.def_module,         &self.std_used,
-            &self.def_level,          &self.def_impure,         &self.const_op_entries,
-            &self.const_op_vals,      &self.vars,               &self.init_preds,
-            &self.actions,            &self.invariants,         &self.constraints,
-            &self.action_constraints, &self.implied_inits,      &self.implied_actions,
-            &self.live_props,         &self.fairness,           &self.postconditions,
-            &self.possible,           &self.possible_is_action, &self.texts,
-            &self.cells,              &self.scopes,             &self.lazy_fns,
-            &self.frames,             &self.vstack,             &self.aux,
-            &self.drivers,            &self.goals,              &self.cps,
-            &self.trail,              &self.state_mem,          &self.hos,
-            &self.scratch_list,       &self.inst_module,        &self.mod_local,
-            &self.enabled_binds,      &self.node_cache,         &self.eval_marks,
-            &self.op_memo_stats,
+            &self.def_level,          &self.def_impure,         &self.def_strict_mask,
+            &self.op_memo_pending,    &self.const_op_entries,   &self.const_op_vals,
+            &self.vars,               &self.init_preds,         &self.actions,
+            &self.invariants,         &self.constraints,        &self.action_constraints,
+            &self.implied_inits,      &self.implied_actions,    &self.live_props,
+            &self.fairness,           &self.postconditions,     &self.possible,
+            &self.possible_is_action, &self.texts,              &self.cells,
+            &self.scopes,             &self.lazy_fns,           &self.frames,
+            &self.vstack,             &self.aux,                &self.drivers,
+            &self.goals,              &self.cps,                &self.trail,
+            &self.state_mem,          &self.hos,                &self.scratch_list,
+            &self.inst_module,        &self.mod_local,          &self.enabled_binds,
+            &self.node_cache,         &self.eval_marks,         &self.op_memo_stats,
         }) |list| list.deinit(gpa);
         inline for (.{
             &self.mod_by_name,  &self.builtin_names,   &self.def_cache,   &self.tlc_cache,
@@ -674,6 +695,7 @@ pub const ModelEnv = struct {
         self.ce_rows.deinit(gpa);
         self.ce_acts.deinit(gpa);
         self.loaded_trace_rows.deinit(gpa);
+        if (self.op_memo.len > 0) gpa.free(self.op_memo);
         self.compiled.deinit(gpa);
         self.ctx.deinit();
         self.pool.deinit();
@@ -716,6 +738,11 @@ pub const ModelEnv = struct {
         target.cdot_extra_generated = 0;
         target.scratch_list = .empty;
         target.node_cache = .empty;
+        target.def_strict_mask = .empty;
+        target.op_memo = &.{};
+        target.op_memo_pending = .empty;
+        target.op_memo_promotes = 0;
+        target.op_memo_probes = 0;
         try target.pool.init_worker(gpa, &master.pool);
         errdefer target.pool.deinit_worker();
         target.ctx = stdlib.Ctx.init(gpa, &target.pool);
@@ -5264,6 +5291,7 @@ pub const ModelEnv = struct {
         value.truncate_list(&self.cps, 0);
         value.truncate_list(&self.trail, 0);
         value.truncate_list(&self.enabled_binds, 0);
+        value.truncate_list(&self.op_memo_pending, 0);
         value.truncate_list(&self.pool.mem_stack, 0);
         value.truncate_list(&self.state_mem, 2 * @as(usize, self.var_count()));
         self.cur = 0;
@@ -7354,6 +7382,7 @@ pub const ModelEnv = struct {
         const v = self.take();
         if (f.step == 101) try self.store_cell_cache(f, v);
         if (f.step == 102) try self.store_def_cache(f, v);
+        if (f.step == 103) try self.store_op_memo(f, v);
         try self.finish(v);
     }
 
@@ -7420,7 +7449,7 @@ pub const ModelEnv = struct {
         b: u32,
     ) Error!void {
         assert(f.vbase <= self.vstack.items.len);
-        assert(mode >= 100 and mode <= 102);
+        assert(mode >= 100 and mode <= 103);
         const t = self.top();
         t.step = mode;
         t.a = a;
@@ -7478,6 +7507,386 @@ pub const ModelEnv = struct {
         }
     }
 
+    const StrictFrame = struct {
+        node: NodeId,
+        env: u32,
+        n_params: u8,
+        pnames: [4]StrId,
+        pbits: [4]u8,
+        n_lets: u8,
+        lnames: [6]StrId,
+        lnodes: [6]NodeId,
+        depth: u8,
+    };
+
+    fn strict_push_node(stk: *[48]StrictFrame, sp: *usize, base: StrictFrame, n: NodeId) void {
+        assert(sp.* <= stk.len);
+        assert(base.depth <= 6);
+        if (n == invalid or sp.* >= stk.len) return;
+        var item = base;
+        item.node = n;
+        stk[sp.*] = item;
+        sp.* += 1;
+    }
+
+    fn strict_step_apply(
+        self: *ModelEnv,
+        stk: *[48]StrictFrame,
+        sp: *usize,
+        cur: StrictFrame,
+        op_name: StrId,
+        alias: StrId,
+        args_r: RangeSlice,
+    ) void {
+        assert(sp.* <= stk.len);
+        assert(op_name != invalid);
+        const cargs = self.node_ids(args_r);
+        if (cargs.len == 0 or cargs.len > 4 or cur.depth >= 5) return;
+        const res = self.resolve_ref_cutoff(op_name, alias, cur.env, cargs, invalid) catch return;
+        if (res.kind == .builtin) {
+            for (cargs) |a| strict_push_node(stk, sp, cur, a);
+            return;
+        }
+        if (res.kind != .sym or res.sym.kind != .def or res.skip != 0) return;
+        const cd = res.sym.id;
+        if (self.def_over.contains(cd)) return;
+        const cdef = self.def_of(cd);
+        const cprms = self.def_params(cd);
+        if (cdef.body == invalid or cprms.len != cargs.len or sp.* >= stk.len) return;
+        var nf: StrictFrame = .{
+            .node = cdef.body,
+            .env = self.scopes.items[res.scope].root,
+            .n_params = @intCast(cprms.len),
+            .pnames = .{invalid} ** 4,
+            .pbits = .{0} ** 4,
+            .n_lets = 0,
+            .lnames = .{invalid} ** 6,
+            .lnodes = .{invalid} ** 6,
+            .depth = cur.depth + 1,
+        };
+        var any: u8 = 0;
+        for (cprms, cargs, 0..) |prm, ca, j| {
+            nf.pnames[j] = prm.name;
+            if (prm.arity != 0) continue;
+            const e = self.node(ca);
+            if (e != .ident or e.ident.module_alias != invalid) continue;
+            for (0..cur.n_params) |p| {
+                if (cur.pnames[p] == e.ident.name) {
+                    nf.pbits[j] = cur.pbits[p];
+                    any |= cur.pbits[p];
+                    break;
+                }
+            }
+        }
+        if (any != 0) {
+            stk[sp.*] = nf;
+            sp.* += 1;
+        }
+    }
+
+    fn strict_step_node(
+        self: *ModelEnv,
+        stk: *[48]StrictFrame,
+        sp: *usize,
+        cur: StrictFrame,
+        mask: *u8,
+    ) void {
+        assert(sp.* <= stk.len);
+        assert(cur.node != invalid);
+        switch (self.node(cur.node)) {
+            .ident => |id| if (id.module_alias == invalid) {
+                for (0..cur.n_lets) |k| {
+                    if (cur.lnames[k] == id.name) {
+                        strict_push_node(stk, sp, cur, cur.lnodes[k]);
+                        return;
+                    }
+                }
+                for (0..cur.n_params) |p| {
+                    if (cur.pnames[p] == id.name) mask.* |= cur.pbits[p];
+                }
+            },
+            .label => |lb| strict_push_node(stk, sp, cur, lb.body),
+            .if_expr => |ie| strict_push_node(stk, sp, cur, ie.cond),
+            .field_access => |fa| strict_push_node(stk, sp, cur, fa.rec),
+            .fcn_apply => |fa| {
+                strict_push_node(stk, sp, cur, fa.fcn);
+                for (self.node_ids(fa.args)) |a| strict_push_node(stk, sp, cur, a);
+            },
+            .op => |o| {
+                const oargs = self.node_ids(o.args);
+                if (oargs.len == 0) return;
+                const sc_op = o.kind == .and_op or o.kind == .conj_list or
+                    o.kind == .or_op or o.kind == .disj_list or o.kind == .imp;
+                if (sc_op) {
+                    strict_push_node(stk, sp, cur, oargs[0]);
+                } else {
+                    for (oargs) |a| strict_push_node(stk, sp, cur, a);
+                }
+            },
+            .quant => |q| if (q.bounds.len > 0) {
+                strict_push_node(stk, sp, cur, self.bound_at(q.bounds.start).set_node);
+            },
+            .choose => |c| strict_push_node(stk, sp, cur, c.bound.set_node),
+            .set_filter => |sf| strict_push_node(stk, sp, cur, sf.bound.set_node),
+            .set_map => |sm| if (sm.bounds.len > 0) {
+                strict_push_node(stk, sp, cur, self.bound_at(sm.bounds.start).set_node);
+            },
+            .fcn_def => |fd| if (fd.bounds.len > 0) {
+                strict_push_node(stk, sp, cur, self.bound_at(fd.bounds.start).set_node);
+            },
+            .let_in => |l| {
+                var nf = cur;
+                const defs = AstStore.get_slice(ast.DefId, &self.store.def_ids, l.defs);
+                for (defs) |ld| {
+                    const dnode = self.def_of(ld);
+                    if (self.def_params(ld).len == 0 and dnode.body != invalid and nf.n_lets < 6) {
+                        nf.lnames[nf.n_lets] = dnode.name;
+                        nf.lnodes[nf.n_lets] = dnode.body;
+                        nf.n_lets += 1;
+                    }
+                }
+                strict_push_node(stk, sp, nf, l.body);
+            },
+            .apply => |a| self.strict_step_apply(stk, sp, cur, a.op_name, a.module_alias, a.args),
+            else => {},
+        }
+    }
+
+    fn get_def_strict_mask(self: *ModelEnv, d: DefId, denv: u32) Error!u16 {
+        assert(d < self.store.defs.items.len);
+        assert(denv < self.cells.items.len);
+        if (self.def_strict_mask.items.len <= d) {
+            const old_len = self.def_strict_mask.items.len;
+            try self.def_strict_mask.resize(self.gpa, self.store.defs.items.len);
+            @memset(self.def_strict_mask.items[old_len..], 0);
+        }
+        const cur_v = self.def_strict_mask.items[d];
+        if ((cur_v & 0x80) != 0) return cur_v;
+        const prms = self.def_params(d);
+        if (prms.len == 0 or prms.len > 4) {
+            self.def_strict_mask.items[d] = 0x80;
+            return 0x80;
+        }
+        var root: StrictFrame = .{
+            .node = self.def_of(d).body,
+            .env = denv,
+            .n_params = @intCast(prms.len),
+            .pnames = .{invalid} ** 4,
+            .pbits = .{ 1, 2, 4, 8 },
+            .n_lets = 0,
+            .lnames = .{invalid} ** 6,
+            .lnodes = .{invalid} ** 6,
+            .depth = 0,
+        };
+        for (prms, 0..) |prm, j| root.pnames[j] = prm.name;
+        var stk: [48]StrictFrame = undefined;
+        var sp: usize = 1;
+        stk[0] = root;
+        var mask: u8 = 0;
+        var steps: u32 = 0;
+        while (sp > 0 and steps < 48) : (steps += 1) {
+            sp -= 1;
+            self.strict_step_node(&stk, &sp, stk[sp], &mask);
+        }
+        const out: u16 = 0x80 | (mask & 0x0F);
+        self.def_strict_mask.items[d] = out;
+        return out;
+    }
+
+    fn arg_is_eager_safe(self: *const ModelEnv, arg: NodeId, caller: u32) bool {
+        assert(arg != invalid and caller < self.cells.items.len);
+        switch (self.node(arg)) {
+            .int_lit, .bool_lit, .str_lit => return true,
+            .ident => |id| {
+                if (id.module_alias == invalid) {
+                    if (self.cells.items[caller].kind != .root) {
+                        if (self.lookup_local(caller, id.name)) |c| {
+                            const cell = self.cells.items[c];
+                            if (cell.kind == .val) return true;
+                            if (cell.kind == .thunk and self.cache_valid(cell)) return true;
+                            return false;
+                        }
+                    }
+                    if (arg < self.node_cache.items.len) {
+                        const hit = self.node_cache.items[arg];
+                        const sc = self.cells.items[caller].scope;
+                        if (hit.scope == sc and hit.kind == .value) return true;
+                        if (hit.scope == sc and hit.kind == .variable and self.cur != invalid and
+                            self.state_mem.items[self.cur + hit.a] != none) return true;
+                    }
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn can_memo_def_entry(
+        self: *ModelEnv,
+        f: Frame,
+        d: DefId,
+        denv: u32,
+        args: []const NodeId,
+    ) Error!bool {
+        assert(d < self.store.defs.items.len);
+        assert(args.len == self.def_params(d).len);
+        if (!self.frozen or self.is_worker or f.lazy or self.prime_depth != 0 or
+            self.step_budget != null or is_enabled_state(self.cur) or
+            denv >= self.cells_frozen or args.len == 0 or args.len > 3) return false;
+        if (self.def_impure.items[d]) return false;
+        if (self.def_level.items[d] != 0 and !self.in_instance(self.scope_of(denv))) return false;
+        const sm = try self.get_def_strict_mask(d, denv);
+        if ((sm & 0x40) != 0) return false;
+        for (self.def_params(d)) |prm| {
+            if (prm.arity != 0) return false;
+        }
+        for (args, 0..) |a, i| {
+            if ((sm & (@as(u8, 1) << @intCast(i))) != 0) continue;
+            if (!self.arg_is_eager_safe(a, f.env)) return false;
+        }
+        return true;
+    }
+
+    const OpMemoProbe = struct {
+        active: bool = false,
+        hit: ValueId = none,
+        slot: u16 = 0,
+        key_fp: value.Fp128 = value.Fp128.zero,
+    };
+
+    fn probe_op_memo(
+        self: *ModelEnv,
+        d: DefId,
+        denv: u32,
+        av: []const ValueId,
+    ) Error!OpMemoProbe {
+        assert(av.len >= 1 and av.len <= 3);
+        assert(d < self.store.defs.items.len);
+        if (d < self.def_strict_mask.items.len and
+            (self.def_strict_mask.items[d] & 0x40) != 0) return .{};
+        for (av) |v| {
+            if (self.pool.has_lazy(v)) return .{};
+        }
+        var key_fp: value.Fp128 = .{
+            .lo = (@as(u64, d) *% 0x9E37_79B9_7F4A_7C15) ^
+                (@as(u64, denv) *% 0xBF58_476D_1CE4_E5B9),
+            .hi = 0x4F50_4D45_4D4F_0001 ^ (@as(u64, av.len) << 56),
+        };
+        for (av) |v| {
+            const vf = self.pool.value_fp(v) catch |err| switch (err) {
+                error.EvalFailed => return .{},
+                else => |e| return e,
+            };
+            key_fp.lo = (key_fp.lo ^ vf.lo) *% 0x9E37_79B9_7F4A_7C15;
+            key_fp.hi = (key_fp.hi ^ vf.hi) *% 0xBF58_476D_1CE4_E5B9;
+        }
+        if (self.op_memo.len == 0) {
+            const mem = try self.gpa.alloc(OpMemoSlot, op_memo_size);
+            @memset(mem, .{});
+            self.op_memo = mem;
+        }
+        self.op_memo_probes +%= 1;
+        const s0: usize = @intCast(key_fp.lo & op_memo_mask);
+        const s1 = s0 ^ 1;
+        for ([_]usize{ s0, s1 }) |idx| {
+            const sl = &self.op_memo[idx];
+            if (sl.def_id == d and sl.denv == denv and sl.key_fp.eql(key_fp)) {
+                return .{ .hit = sl.res };
+            }
+        }
+        const victim = if (self.op_memo[s0].def_id == invalid)
+            s0
+        else if (self.op_memo[s1].def_id == invalid)
+            s1
+        else if ((self.op_memo_probes & 1) == 0)
+            s0
+        else
+            s1;
+        return .{ .active = true, .slot = @intCast(victim), .key_fp = key_fp };
+    }
+
+    fn step_memo_user_def(
+        self: *ModelEnv,
+        f: Frame,
+        d: DefId,
+        denv: u32,
+        args: []const NodeId,
+    ) Error!void {
+        assert(args.len >= 1 and args.len <= 3);
+        assert(f.vbase <= self.vstack.items.len);
+        if (!try self.collect(f, args)) return;
+        const av = self.args_slice(f);
+        const pr = try self.probe_op_memo(d, denv, av);
+        if (pr.hit != none) return self.finish(pr.hit);
+        const prms = self.def_params(d);
+        var env = denv;
+        for (prms, av) |prm, v| env = try self.bind_val(env, prm.name, v);
+        value.truncate_list(&self.vstack, f.vbase);
+        if (pr.active) {
+            const pidx: u32 = @intCast(self.op_memo_pending.items.len);
+            try self.op_memo_pending.append(self.gpa, .{
+                .key_fp = pr.key_fp,
+                .def_id = d,
+                .denv = denv,
+                .slot = pr.slot,
+                .scratch_before = @intCast(self.pool.arenas[1].entries.items.len),
+            });
+            try self.push_body(f, self.def_of(d).body, env, 103, pidx, 0);
+            return;
+        }
+        try self.push_body(f, self.def_of(d).body, env, 100, 0, 0);
+    }
+
+    fn store_op_memo(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
+        assert(f.a < self.op_memo_pending.items.len);
+        assert(v != none);
+        const p = self.op_memo_pending.items[f.a];
+        value.truncate_list(&self.op_memo_pending, f.a);
+        const impure = self.reads_cur != f.y or self.reads_nxt != f.x or
+            @as(u32, @truncate(self.impure_calls)) != f.c;
+        if (impure) {
+            if (p.def_id < self.def_strict_mask.items.len) {
+                self.def_strict_mask.items[p.def_id] |= 0x40;
+            }
+            return;
+        }
+        const scratch_now: u32 = @intCast(self.pool.arenas[1].entries.items.len);
+        const work = scratch_now -| p.scratch_before;
+        if (work < 32) {
+            if (p.def_id < self.def_strict_mask.items.len) {
+                const m = &self.def_strict_mask.items[p.def_id];
+                if ((m.* & 0x20) == 0) {
+                    const streak = (m.* >> 8) + 1;
+                    m.* = (m.* & 0xFF) | (streak << 8);
+                    if (streak >= 16) m.* |= 0x40;
+                }
+            }
+            return;
+        }
+        if (p.def_id < self.def_strict_mask.items.len) {
+            self.def_strict_mask.items[p.def_id] |= 0x20;
+        }
+        if (self.op_memo.len == 0 or self.pool.has_lazy(v)) return;
+        const e = self.pool.get(v);
+        const is_scalar = e.tag == .bool_v or e.tag == .int_v or e.tag == .str_v or
+            e.tag == .model_v;
+        if (!is_scalar and (self.op_memo_promotes >= 4096 or e.n > 32)) return;
+        const kept = self.pool.promote_keep_lazy(v) catch |err| switch (err) {
+            error.EvalFailed => return,
+            else => |er| return er,
+        };
+        if (ValuePool.is_scratch(kept)) return;
+        if (self.lazy_fns.items.len > self.lazy_frozen and
+            self.pool.has_lazy_above(kept, self.lazy_frozen)) return;
+        if (!is_scalar) self.op_memo_promotes += 1;
+        self.op_memo[p.slot] = .{
+            .key_fp = p.key_fp,
+            .def_id = p.def_id,
+            .denv = p.denv,
+            .res = kept,
+        };
+    }
+
     fn call_user_def(
         self: *ModelEnv,
         f: Frame,
@@ -7496,8 +7905,11 @@ pub const ModelEnv = struct {
             "The operator {s} has no definition.",
             .{self.name_text(self.def_of(d).name)},
         );
-        if (!f.lazy and self.can_memo_const_call(d, denv, args)) {
+        if (f.step == 0 and !f.lazy and self.can_memo_const_call(d, denv, args)) {
             return self.start_memo_call(f, d, denv, args);
+        }
+        if (f.step > 0 or try self.can_memo_def_entry(f, d, denv, args)) {
+            return self.step_memo_user_def(f, d, denv, args);
         }
         const env = try self.bind_args(d, denv, args, f.env);
         assert(env < self.cells.items.len);
