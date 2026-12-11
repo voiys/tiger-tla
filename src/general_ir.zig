@@ -3850,6 +3850,8 @@ const MaskAnalyzer = struct {
             .case_expr => |c| {
                 if (c.other != invalid) {
                     self.push(.{ .kind = .action, .node = c.other, .env = env });
+                } else {
+                    self.info.has_partial = true;
                 }
                 const arms = AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, c.arms);
                 for (arms) |arm| {
@@ -3975,14 +3977,16 @@ const MaskAnalyzer = struct {
             ),
             .op => |o| self.step_expr_op(o.kind, self.env.node_ids(o.args), env, primed),
             .fcn_apply => |fa| {
+                self.info.has_partial = true;
                 self.push(.{ .kind = .expr, .node = fa.fcn, .env = env, .primed = primed });
                 for (self.env.node_ids(fa.args)) |a| {
                     self.push(.{ .kind = .expr, .node = a, .env = env, .primed = primed });
                 }
             },
-            .field_access => |fa| self.push(
-                .{ .kind = .expr, .node = fa.rec, .env = env, .primed = primed },
-            ),
+            .field_access => |fa| {
+                self.info.has_partial = true;
+                self.push(.{ .kind = .expr, .node = fa.rec, .env = env, .primed = primed });
+            },
             .if_expr => |i| {
                 self.push(.{ .kind = .expr, .node = i.else_br, .env = env, .primed = primed });
                 self.push(.{ .kind = .expr, .node = i.then_br, .env = env, .primed = primed });
@@ -4007,7 +4011,10 @@ const MaskAnalyzer = struct {
                     self.push(.{ .kind = .expr, .node = fd.node, .env = env, .primed = primed });
                 }
             },
-            .except => |ex| self.step_except(ex.base, ex.updates, env, primed),
+            .except => |ex| {
+                self.info.has_partial = true;
+                self.step_except(ex.base, ex.updates, env, primed);
+            },
             .label => |lb| self.push(
                 .{ .kind = .expr, .node = lb.body, .env = env, .primed = primed },
             ),
@@ -4085,8 +4092,35 @@ const MaskAnalyzer = struct {
             self.push(.{ .kind = .expr, .node = args[1], .env = env, .primed = true });
             return;
         }
-        if (kind == .div_floor or kind == .mod_op) self.info.has_partial = true;
+        if (is_partial_op(kind)) self.info.has_partial = true;
         for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
+    }
+
+    fn is_partial_op(kind: ast.OpKind) bool {
+        assert(@sizeOf(ast.OpKind) == 1);
+        assert(@intFromEnum(kind) <= 255);
+        return switch (kind) {
+            .div_floor,
+            .div_real,
+            .mod_op,
+            .pow_op,
+            .dot_dot,
+            .in_set,
+            .not_in_set,
+            .subseteq,
+            .cup,
+            .cap,
+            .set_diff,
+            .powerset,
+            .big_union,
+            .cross,
+            .domain,
+            .fcn_set,
+            .seq_cat,
+            .fcn_combine,
+            => true,
+            else => false,
+        };
     }
 
     fn step_except(
@@ -4252,7 +4286,7 @@ const MaskAnalyzer = struct {
             .builtin => {
                 const info = stdlib.table[res.builtin].info;
                 if (is_parallel_unsafe_builtin(info)) self.info.parallel_safe = false;
-                if (info.id == .head or info.id == .tail or info.id == .sub_seq) {
+                if (info.kind != .constant) {
                     self.info.has_partial = true;
                 }
                 if (!is_fold and !is_vm_pure_builtin(info) and info.kind != .constant) {
@@ -8052,7 +8086,7 @@ const Compiler = struct {
                 true,
                 bnames[0..nb],
             );
-            if (!mi.closed or !mi.pure_total) {
+            if (!mi.closed or !mi.pure_total or mi.has_partial) {
                 keys[i] = 255;
             } else if (mi.write == 0 and mi.read_nxt == 0 and
                 self.expr_is_pure_guard(a, t.env, t.bind_limit))
@@ -9496,23 +9530,11 @@ const Compiler = struct {
         assert(ti < self.tasks.items.len and body != invalid);
         const t = self.tasks.items[ti];
         if (t.lazy) return false;
-        var bnames: [16]StrId = undefined;
-        const nb = if (t.bind_limit != 0)
-            (self.collect_pure_bind_names(t.bind_limit, &bnames) orelse return false)
-        else
-            0;
         var forbid: [32]StrId = undefined;
         var nf: usize = 0;
         for (bounds) |b| {
-            if (b.set_node == invalid) return false;
-            const smi = MaskAnalyzer.analyze_with_bounds(
-                self.env,
-                b.set_node,
-                t.env,
-                false,
-                bnames[0..nb],
-            );
-            if (!smi.closed or !smi.pure_total) return false;
+            if (b.set_node == invalid or
+                !try self.is_safe_hoist_bound_set(b.set_node, t.env)) return false;
             const nms = self.env.str_ids(b.names);
             if (nf + nms.len > forbid.len) return false;
             for (nms) |nm| {
@@ -16940,39 +16962,53 @@ const Compiler = struct {
         return true;
     }
 
+    fn is_safe_hoist_bound_set(
+        self: *Compiler,
+        set_node: NodeId,
+        env_id: u32,
+    ) error{OutOfMemory}!bool {
+        assert(set_node != invalid);
+        assert(env_id < self.env.cells.items.len);
+        if (!self.allow_const_fold) return false;
+        const smi = MaskAnalyzer.analyze(self.env, set_node, env_id, false);
+        if (!smi.parallel_safe or !smi.closed or !smi.pure_total or
+            smi.read_cur != 0 or smi.read_nxt != 0) return false;
+        const raw = (try eval_const_node(self.env, set_node, env_id)) orelse return false;
+        const pool = &self.env.pool;
+        if (!pool.is_set(raw) or !pool.enumerable(raw)) return false;
+        const sz = (pool.finite_size(raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                pool.err_msg.clearRetainingCapacity();
+                return false;
+            },
+        }) orelse return false;
+        return sz > 0 and sz <= value.tlc_int_max;
+    }
+
     fn peel_quant_bounds(
-        self: *const Compiler,
+        self: *Compiler,
         is_forall: bool,
         bounds: []const ast.Bound,
         body: NodeId,
         env_id: u32,
-        bnames: *[16]StrId,
-        nb: *usize,
         forbid: *[16]StrId,
         nf: *usize,
-    ) ?NodeId {
-        assert(body != invalid and env_id < self.env.cells.items.len);
+    ) error{OutOfMemory}!?NodeId {
+        assert(body != invalid);
+        assert(env_id < self.env.cells.items.len);
         var cur_bounds = bounds;
         var cur_body = body;
         var depth: u8 = 0;
         while (depth < 3) : (depth += 1) {
             for (cur_bounds) |b| {
-                if (b.set_node == invalid) return null;
-                const smi = MaskAnalyzer.analyze_with_bounds(
-                    self.env,
-                    b.set_node,
-                    env_id,
-                    false,
-                    bnames[0..nb.*],
-                );
-                if (!smi.closed or !smi.pure_total) return null;
+                if (b.set_node == invalid or
+                    !try self.is_safe_hoist_bound_set(b.set_node, env_id)) return null;
                 const nms = self.env.str_ids(b.names);
-                if (nf.* + nms.len > forbid.len or nb.* + nms.len > bnames.len) return null;
+                if (nf.* + nms.len > forbid.len) return null;
                 for (nms) |nm| {
                     forbid[nf.*] = nm;
                     nf.* += 1;
-                    bnames[nb.*] = nm;
-                    nb.* += 1;
                 }
             }
             switch (self.env.node(cur_body)) {
@@ -16998,23 +17034,16 @@ const Compiler = struct {
         assert(ti < self.tasks.items.len and body != invalid);
         const t = self.tasks.items[ti];
         if (t.primed or t.aux4 != 0) return false;
-        var bnames: [16]StrId = undefined;
-        var nb: usize = if (t.bind_limit != 0)
-            (self.collect_pure_bind_names(t.bind_limit, &bnames) orelse return false)
-        else
-            0;
         var forbid: [16]StrId = undefined;
         var nf: usize = 0;
-        const cur_body = self.peel_quant_bounds(
+        const cur_body = (try self.peel_quant_bounds(
             is_forall,
             bounds,
             body,
             t.env,
-            &bnames,
-            &nb,
             &forbid,
             &nf,
-        ) orelse return false;
+        )) orelse return false;
         const guard_root: NodeId = if (is_forall) blk: {
             const o = switch (self.env.node(cur_body)) {
                 .op => |op| op,
@@ -17217,18 +17246,23 @@ const Compiler = struct {
         const forbid = [_]StrId{cur_name};
         for (cargs) |ca| {
             const e = self.env.node(ca);
-            if (e != .op or e.op.kind != .eq) continue;
-            const ea = self.env.node_ids(e.op.args);
-            if (ea.len != 2) continue;
-            const rhs: NodeId = if (is_plain_ident(self.env, ea[0], cur_name))
-                ea[1]
-            else if (is_plain_ident(self.env, ea[1], cur_name))
-                ea[0]
-            else
-                continue;
-            if (self.is_error_free_val_expr(rhs, cur_env, &forbid, cur_bl)) {
-                return .{ .node = rhs, .env = cur_env, .bl = cur_bl };
+            if (e == .op and e.op.kind == .eq) {
+                const ea = self.env.node_ids(e.op.args);
+                if (ea.len == 2) {
+                    const rhs: ?NodeId = if (is_plain_ident(self.env, ea[0], cur_name))
+                        ea[1]
+                    else if (is_plain_ident(self.env, ea[1], cur_name))
+                        ea[0]
+                    else
+                        null;
+                    if (rhs) |r| {
+                        if (self.is_error_free_val_expr(r, cur_env, &forbid, cur_bl)) {
+                            return .{ .node = r, .env = cur_env, .bl = cur_bl };
+                        }
+                    }
+                }
             }
+            if (!self.is_error_free_hoist_guard(ca, cur_env, &forbid, cur_bl)) break;
         }
         return null;
     }
@@ -17294,7 +17328,7 @@ const Compiler = struct {
                 });
             },
             1 => {
-                _ = try self.emit(.{ .op = .check_set, .flags = 0 }, t.node);
+                _ = try self.emit(.{ .op = .check_set, .flags = 3 }, t.node);
                 _ = try self.emit(.{ .op = .store_local, .a = ctx.set_slot }, t.node);
                 self.tasks.items[ti].step = 2;
                 try self.push_task(.{
@@ -20196,10 +20230,15 @@ pub const VmExec = struct {
         sp: *usize,
     ) error{OutOfMemory}!StepStatus {
         assert(sp.* >= 1);
-        assert(flags <= 2);
+        assert(flags <= 3);
         if (flags == 2) return self.exec_set_nonempty(pool, sp);
         const top = self.stack[sp.* - 1];
-        const ok = if (flags == 0) pool.is_set(top) else pool.is_fcn_like(top);
+        const ok = switch (flags) {
+            0 => pool.is_set(top),
+            1 => pool.is_fcn_like(top),
+            3 => pool.is_set(top) and pool.enumerable(top),
+            else => unreachable,
+        };
         return if (ok) .ok else .eval_failed;
     }
 

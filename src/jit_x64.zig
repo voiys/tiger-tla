@@ -2577,7 +2577,14 @@ const JitCompiler = struct {
             },
             .call_builtin => return self.emit_builtin_op(inst, abs_pc, rel),
             .check_in_set => return self.emit_check_in_set(inst, abs_pc, rel),
-            .check_set => return self.emit_check_set(inst, abs_pc, rel),
+            .check_set => if (inst.flags == 3)
+                return self.emit_tier_a_inst_stack(
+                    @intFromPtr(&rt.jit_op_stack_misc),
+                    inst,
+                    abs_pc,
+                )
+            else
+                return self.emit_check_set(inst, abs_pc, rel),
             .mk_tuple => if (inst.a == 2)
                 return self.emit_mk_tuple2(abs_pc)
             else

@@ -4767,26 +4767,42 @@ pub const ModelEnv = struct {
         var work: std.ArrayList(PropItem) = .empty;
         defer work.deinit(self.gpa);
         for (self.cfg.properties.items) |pname| {
-            const d = try self.root_def(pname, "property");
-            const body = try self.resolve_theorem_prop(d.def, d.env, pname);
-            try work.append(self.gpa, .{
-                .node = body,
-                .env = d.env,
-                .name = pname,
-                .depth = 0,
-            });
-            var guard: u32 = 0;
-            while (work.pop()) |item| : (guard += 1) {
-                if (item.depth >= 512) return self.fail(
-                    "Stack overflow while evaluating the specification (recursion too deep).",
-                    .{},
-                );
-                if (guard > 1 << 20) return self.config_fail(
-                    "The property {s} is too large.",
-                    .{self.name_text(pname)},
-                );
-                try self.property_part(item, &work);
-            }
+            try self.setup_property_one(pname, &work);
+        }
+        assert(work.items.len == 0);
+    }
+
+    fn setup_property_one(
+        self: *ModelEnv,
+        pname: StrId,
+        work: *std.ArrayList(PropItem),
+    ) SetupError!void {
+        assert(pname != invalid);
+        assert(work.items.len == 0);
+        const d = try self.root_def(pname, "property");
+        const is_thm = self.def_of(d.def).is_theorem;
+        const body = try self.resolve_theorem_prop(d.def, d.env, pname);
+        if (!is_thm) {
+            const prop: Pred = .{ .name = pname, .node = body, .env = d.env };
+            if (try self.check_const_pred(prop, "property")) return;
+        }
+        try work.append(self.gpa, .{
+            .node = body,
+            .env = d.env,
+            .name = pname,
+            .depth = 0,
+        });
+        var guard: u32 = 0;
+        while (work.pop()) |item| : (guard += 1) {
+            if (item.depth >= 512) return self.fail(
+                "Stack overflow while evaluating the specification (recursion too deep).",
+                .{},
+            );
+            if (guard > 1 << 20) return self.config_fail(
+                "The property {s} is too large.",
+                .{self.name_text(pname)},
+            );
+            try self.property_part(item, work);
         }
         assert(work.items.len == 0);
     }
@@ -4801,17 +4817,21 @@ pub const ModelEnv = struct {
         const name = item.name;
         const depth = item.depth;
         assert(n != invalid);
+        assert(env < self.cells.items.len);
         switch (self.node(n)) {
+            .bool_lit => |b| {
+                if (b) return;
+                return self.config_fail(
+                    "The property of {s} is equal to FALSE",
+                    .{self.name_text(name)},
+                );
+            },
             .let_in => |l| return work.append(self.gpa, .{
                 .node = l.body,
                 .env = try self.bind_let(l.defs, l.insts, env),
                 .name = name,
                 .depth = depth,
             }),
-            .label => |lb| return work.append(
-                self.gpa,
-                .{ .node = lb.body, .env = env, .name = name, .depth = depth },
-            ),
             .subexpr => {
                 const sub = try self.resolve_subexpr(n, env);
                 return work.append(
@@ -4819,27 +4839,31 @@ pub const ModelEnv = struct {
                     .{ .node = sub.node, .env = sub.env, .name = name, .depth = depth + 1 },
                 );
             },
-            .if_expr => |ie| if (try self.level_of(ie.cond, env) == 0) {
-                const cv = try self.eval(ie.cond, env);
-                const br = if (try self.want_bool(cv, "IF condition")) ie.then_br else ie.else_br;
-                return work.append(
-                    self.gpa,
-                    .{ .node = br, .env = env, .name = name, .depth = depth },
-                );
-            },
             .quant => |q| if (q.is_forall and try self.unroll_prop_forall(q, item, work)) {
                 return;
             },
-            .ident, .apply => if (try self.expand_goal(n, env)) |exp| {
-                const nm = if (exp.def != invalid) exp.name else name;
-                const pnode = if (exp.def != invalid and self.def_of(exp.def).is_theorem)
-                    try self.resolve_theorem_prop(exp.def, exp.env, nm)
-                else
-                    exp.node;
-                return work.append(
-                    self.gpa,
-                    .{ .node = pnode, .env = exp.env, .name = nm, .depth = depth + 1 },
-                );
+            .ident, .apply => {
+                if (try self.expand_goal(n, env)) |exp| {
+                    const nm = if (exp.def != invalid) exp.name else name;
+                    if (self.node(n) == .ident and exp.def != invalid and
+                        !self.def_of(exp.def).is_theorem)
+                    {
+                        const cp: Pred = .{ .name = nm, .node = exp.node, .env = exp.env };
+                        if (try self.check_const_pred(cp, "property")) return;
+                    }
+                    const pnode = if (exp.def != invalid and self.def_of(exp.def).is_theorem)
+                        try self.resolve_theorem_prop(exp.def, exp.env, nm)
+                    else
+                        exp.node;
+                    return work.append(
+                        self.gpa,
+                        .{ .node = pnode, .env = exp.env, .name = nm, .depth = depth + 1 },
+                    );
+                }
+                if (self.node(n) == .ident) {
+                    const cp: Pred = .{ .name = name, .node = n, .env = env };
+                    if (try self.check_const_pred(cp, "property")) return;
+                }
             },
             .op => |o| if (try self.property_part_op(item, o, work)) return,
             else => {},
@@ -4851,12 +4875,7 @@ pub const ModelEnv = struct {
         assert(n != invalid);
         assert(env < self.cells.items.len);
         const mod = self.scopes.items[self.scope_of(env)].module;
-        const info = try self.eval_level(n, env, mod, &.{});
-        if (info.level == 0 and !info.impure) {
-            if (try self.check_const_pred(.{ .name = name, .node = n, .env = env }, "property")) {
-                return;
-            }
-        }
+        const info = try self.eval_level_opts(n, env, mod, &.{}, true);
         if (info.level <= 1) {
             return self.implied_inits.append(self.gpa, .{ .name = name, .node = n, .env = env });
         }
@@ -4901,7 +4920,9 @@ pub const ModelEnv = struct {
             try self.implied_actions.append(self.gpa, .{ .name = name, .node = arg, .env = env });
             return true;
         }
-        if (try self.level_of(arg, env) < 2 and !try self.expr_has_enabled(arg, env)) {
+        const mod = self.scopes.items[self.scope_of(env)].module;
+        const info = try self.eval_level_opts(arg, env, mod, &.{}, true);
+        if (info.level < 2 and !try self.expr_has_enabled(arg, env)) {
             const nm = if (ae == .ident) ae.ident.name else name;
             try self.invariants.append(self.gpa, .{ .name = nm, .node = arg, .env = env });
             return true;

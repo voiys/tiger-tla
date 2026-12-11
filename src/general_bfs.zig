@@ -14448,7 +14448,15 @@ const Checker = struct {
                 s_slots,
                 changed_mask,
                 &which,
-            ) catch |err| return try self.packed_inv_err(err, sid, s_slots, t_slots, ai, in_model);
+            ) catch |err| return try self.packed_inv_err(
+                err,
+                sid,
+                lvl,
+                s_slots,
+                t_slots,
+                ai,
+                in_model,
+            );
             if (bad) |p| {
                 var f = try self.packed_violation(
                     .invariant,
@@ -14658,6 +14666,7 @@ const Checker = struct {
         self: *Checker,
         err: value.Error,
         sid: u32,
+        lvl: u32,
         s_slots: []const packed_row.LeafId,
         t_slots: []const packed_row.LeafId,
         ai: i32,
@@ -14685,7 +14694,7 @@ const Checker = struct {
         return self.invariant_failure(
             err,
             failing,
-            .{ .sid = sid, .lvl = self.frontier.?.level, .s = s_row, .t = t_row, .ai = ai },
+            .{ .sid = sid, .lvl = lvl, .s = s_row, .t = t_row, .ai = ai },
             in_model,
         );
     }

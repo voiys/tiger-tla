@@ -1755,25 +1755,83 @@ fn filter_non_finite_base(p: *const ValuePool, root: ValueId) ?ValueId {
     return null;
 }
 
+fn fail_filter_non_finite(p: *ValuePool, base: ValueId) Error {
+    assert(p.consistent());
+    assert(base != none);
+    return p.fail_value(
+        "Attempted to check if expression of form {x \\in S : p(x)} is a finite set, " ++
+            "but cannot check if S:\n",
+        base,
+        "\nis finite.",
+    );
+}
+
+fn is_set_finite_val(p: *ValuePool, root: ValueId) Error!bool {
+    assert(p.consistent());
+    assert(root != none);
+    const Frame = struct { s: ValueId, next: u8 = 0 };
+    var frames: [64]Frame = undefined;
+    var vals: [64]bool = undefined;
+    var fp: usize = 1;
+    var vp: usize = 0;
+    frames[0] = .{ .s = root };
+    var steps: u32 = 0;
+    while (fp > 0) : (steps += 1) {
+        if (steps >= 1024) {
+            return p.fail_value("Attempted to check if the set ", root, "is finite.");
+        }
+        const f = &frames[fp - 1];
+        const ent = p.get(f.s);
+        assert(ValuePool.is_set_tag(ent.tag));
+        if (ent.tag == .cap or ent.tag == .diff) {
+            if (f.next == 0) {
+                if (fp >= frames.len) {
+                    return p.fail_value("Attempted to check if the set ", f.s, "is finitent.");
+                }
+                f.next = 1;
+                frames[fp] = .{ .s = ent.a };
+                fp += 1;
+            } else if (f.next == 1) {
+                vp -= 1;
+                if (vals[vp]) {
+                    fp -= 1;
+                    vals[vp] = true;
+                    vp += 1;
+                } else {
+                    if (fp >= frames.len) {
+                        return p.fail_value("Attempted to check if the set ", f.s, "is finitent.");
+                    }
+                    f.next = 2;
+                    frames[fp] = .{ .s = ent.b };
+                    fp += 1;
+                }
+            } else {
+                vp -= 1;
+                if (!vals[vp]) {
+                    return p.fail_value("Attempted to check if the set ", f.s, "is finitent.");
+                }
+                fp -= 1;
+                vals[vp] = (ent.tag == .cap);
+                vp += 1;
+            }
+            continue;
+        }
+        if (filter_non_finite_base(p, f.s)) |base| return fail_filter_non_finite(p, base);
+        const fin = ent.fin or p.enumerable(f.s) or empty_product(p, f.s) or
+            (try p.finite_size(f.s)) != null;
+        fp -= 1;
+        vals[vp] = fin;
+        vp += 1;
+    }
+    assert(vp == 1);
+    return vals[0];
+}
+
 fn is_finite_set(p: *ValuePool, s: ValueId) Error!ValueId {
     assert(p.consistent());
     const v = try set_arg(p, s, "IsFiniteSet", 0);
-    if (filter_non_finite_base(p, v)) |base| {
-        return p.fail_value(
-            "Attempted to check if expression of form {x \\in S : p(x)} is a finite set, " ++
-                "but cannot check if S:\n",
-            base,
-            "\nis finite.",
-        );
-    }
-    if (p.tag(v) == .cap and !p.get(p.get(v).a).fin and !p.get(p.get(v).b).fin) {
-        return p.fail_value("Attempted to check if the set ", v, "is finite.");
-    }
-    if (p.tag(v) == .diff and !p.get(p.get(v).a).fin) {
-        return p.fail_value("Attempted to check if the set ", v, "is finite.");
-    }
-    const fin = p.get(v).fin or p.enumerable(v) or empty_product(p, v) or
-        (try p.finite_size(v)) != null;
+    if (filter_non_finite_base(p, v)) |base| return fail_filter_non_finite(p, base);
+    const fin = try is_set_finite_val(p, v);
     assert(v != none);
     return p.mk_bool(fin);
 }
@@ -1794,6 +1852,9 @@ fn cardinality(p: *ValuePool, s: ValueId) Error!ValueId {
         const tag = p.tag(s);
         if (tag == .seq_set) {
             return p.fail_value("Attempted to compute cardinality of the value\n", s, "");
+        }
+        if (tag == .inf_nat or tag == .inf_int or tag == .inf_real or tag == .inf_string) {
+            return p.mk_int(try p.set_size(s));
         }
         if (tag == .filter_set or tag == .cup or tag == .cap or tag == .diff or tag == .union_set) {
             return p.not_enumerable(s);
@@ -4046,4 +4107,51 @@ test "zero-alloc sorted two-pointer set union, intersect, difference, and single
     try testing.expectError(error.EvalFailed, set_union(p, s, str_set));
     try testing.expectError(error.EvalFailed, set_intersect(p, s, str_set));
     try testing.expectError(error.EvalFailed, set_difference(p, s, str_set));
+}
+
+test "wave30: IsFiniteSet and Cardinality on infinite, Seq, cap, and diff sets" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+
+    const nat = try t.callb("Nat", &.{});
+    const ints = try t.callb("Int", &.{});
+    const strs = try t.callb("STRING", &.{});
+    const s1 = try t.set(&.{1});
+    const s2 = try t.set(&.{2});
+    const empty = p.empty_set;
+
+    try testing.expect(!p.bool_of(try t.callb("IsFiniteSet", &.{nat})));
+    try testing.expect(!p.bool_of(try t.callb("IsFiniteSet", &.{ints})));
+    try testing.expect(!p.bool_of(try t.callb("IsFiniteSet", &.{strs})));
+    try testing.expect(p.bool_of(try t.callb("IsFiniteSet", &.{try p.mk_seq_set(empty)})));
+    try testing.expect(!p.bool_of(try t.callb("IsFiniteSet", &.{try p.mk_seq_set(s1)})));
+    const empty_diff = try p.mk_binary_set(.diff, s1, s1);
+    try testing.expect(p.bool_of(try t.callb("IsFiniteSet", &.{try p.mk_seq_set(empty_diff)})));
+
+    const nat_minus_1 = try p.mk_binary_set(.diff, nat, s1);
+    const nat_minus_1_2 = try p.mk_binary_set(.diff, nat_minus_1, s2);
+    const one_minus_nat = try p.mk_binary_set(.diff, s1, nat);
+    const nat_cap_1 = try p.mk_binary_set(.cap, nat, s1);
+    const nat_minus_int = try p.mk_binary_set(.diff, nat, ints);
+    const nat_cap_int = try p.mk_binary_set(.cap, nat, ints);
+
+    try testing.expect(!p.bool_of(try t.callb("IsFiniteSet", &.{nat_minus_1})));
+    try testing.expect(!p.bool_of(try t.callb("IsFiniteSet", &.{nat_minus_1_2})));
+    try testing.expect(p.bool_of(try t.callb("IsFiniteSet", &.{one_minus_nat})));
+    try testing.expect(p.bool_of(try t.callb("IsFiniteSet", &.{nat_cap_1})));
+    try testing.expectError(error.EvalFailed, t.callb("IsFiniteSet", &.{nat_minus_int}));
+    try testing.expectError(error.EvalFailed, t.callb("IsFiniteSet", &.{nat_cap_int}));
+
+    try testing.expectError(error.EvalFailed, t.callb("Cardinality", &.{nat}));
+    try testing.expectEqualStrings(
+        "Attempted to compute the number of elements in the overridden value Nat.",
+        p.error_text(),
+    );
+    try testing.expectError(error.EvalFailed, t.callb("Cardinality", &.{ints}));
+    try testing.expectEqualStrings(
+        "Attempted to compute the number of elements in the overridden value Int.",
+        p.error_text(),
+    );
 }

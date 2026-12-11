@@ -4050,7 +4050,7 @@ pub const ValuePool = struct {
     pub fn finite_size(self: *ValuePool, root: ValueId) Error!?i64 {
         assert(root != none);
         assert(self.is_set(root));
-        return self.set_size_work(root);
+        return self.set_size_work(root, false);
     }
 
     /// Number of elements of an enumerable set (saturates at maxInt(i64)).
@@ -4065,10 +4065,10 @@ pub const ValuePool = struct {
                 ".",
             );
         }
-        return (try self.set_size_work(s)) orelse self.not_enumerable(s);
+        return (try self.set_size_work(s, true)) orelse self.not_enumerable(s);
     }
 
-    fn set_size_work(self: *ValuePool, root: ValueId) Error!?i64 {
+    fn set_size_work(self: *ValuePool, root: ValueId, strict_user_set: bool) Error!?i64 {
         assert(root != none);
         assert(self.is_set(root));
         var frames: std.ArrayList(SizeFrame) = .empty;
@@ -4079,7 +4079,7 @@ pub const ValuePool = struct {
         var steps: u32 = 0;
         while (frames.items.len > 0) : (steps += 1) {
             if (steps >= 1 << 20) return null;
-            try self.set_size_step(&frames, &vals);
+            try self.set_size_step(&frames, &vals, strict_user_set);
         }
         assert(vals.items.len == 1);
         return vals.items[0];
@@ -4089,6 +4089,7 @@ pub const ValuePool = struct {
         self: *ValuePool,
         frames: *std.ArrayList(SizeFrame),
         vals: *std.ArrayList(?i64),
+        strict_user_set: bool,
     ) Error!void {
         assert(frames.items.len > 0);
         const f = &frames.items[frames.items.len - 1];
@@ -4119,12 +4120,17 @@ pub const ValuePool = struct {
                 _ = frames.pop();
                 return vals.append(self.gpa, @max(0, hi - e.i + 1));
             },
-            .seq_set, .inf_nat, .inf_int, .inf_real, .inf_string => {
-                return self.fail_value(
-                    "Attempted to compute the number of elements in the overridden value ",
-                    f.s,
-                    ".",
-                );
+            .seq_set => return self.set_size_seq(frames, vals, e, strict_user_set),
+            .inf_nat, .inf_int, .inf_real, .inf_string => {
+                if (strict_user_set) {
+                    return self.fail_value(
+                        "Attempted to compute the number of elements in the overridden value ",
+                        f.s,
+                        ".",
+                    );
+                }
+                _ = frames.pop();
+                return vals.append(self.gpa, null);
             },
             .subset, .k_subset => return self.set_size_unary(frames, vals, e),
             .fcn_set => return self.set_size_fcn(frames, vals, e),
@@ -4135,6 +4141,37 @@ pub const ValuePool = struct {
                 return vals.append(self.gpa, out);
             },
         }
+    }
+
+    fn set_size_seq(
+        self: *ValuePool,
+        frames: *std.ArrayList(SizeFrame),
+        vals: *std.ArrayList(?i64),
+        e: Entry,
+        strict_user_set: bool,
+    ) Error!void {
+        assert(e.tag == .seq_set);
+        assert(frames.items.len > 0);
+        const f = &frames.items[frames.items.len - 1];
+        if (strict_user_set) {
+            return self.fail_value(
+                "Attempted to compute the number of elements in the overridden value ",
+                f.s,
+                ".",
+            );
+        }
+        if (e.fin) {
+            _ = frames.pop();
+            return vals.append(self.gpa, 1);
+        }
+        if (f.next == 0) {
+            f.next = 1;
+            return frames.append(self.gpa, .{ .s = e.a });
+        }
+        const sub = vals.pop().?;
+        _ = frames.pop();
+        const out: ?i64 = if (sub != null and sub.? == 0) 1 else null;
+        return vals.append(self.gpa, out);
     }
 
     fn set_size_unary(
