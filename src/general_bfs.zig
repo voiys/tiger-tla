@@ -6747,10 +6747,11 @@ const GeneralWorker = struct {
         assert(p.node != invalid);
         assert(cur.len == self.n);
         if (cp) |c| {
+            const cm = &self.env.compiled;
+            const can_memo = nxt == null and c.source_node == p.node and
+                c.masks_closed and c.is_pure_total and c.read_cur_mask != 0;
             if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
-                const cm = &self.env.compiled;
-                const res = if (nxt == null and c.masks_closed and c.is_pure_total and
-                    c.read_cur_mask != 0)
+                const res = if (can_memo)
                     try self.vm.eval_bool_memo(cm, c.entry, self.env, cur, c.read_cur_mask)
                 else
                     try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
@@ -6758,6 +6759,19 @@ const GeneralWorker = struct {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
                 }
+            }
+            if (can_memo) {
+                const pr = try self.vm.probe_ast_inv_memo(
+                    cm,
+                    p.node,
+                    &self.env.pool,
+                    cur,
+                    c.read_cur_mask,
+                );
+                if (pr.hit) |b| return b;
+                const b = try self.env.eval_pred(p, cur, null);
+                if (pr.active) self.vm.store_ast_inv_memo(cm, p.node, pr, b);
+                return b;
             }
         }
         return self.env.eval_pred(p, cur, nxt);
@@ -12239,10 +12253,11 @@ const Checker = struct {
         assert(p.node != invalid);
         assert(cur.len == self.n);
         if (cp) |c| {
+            const cm = &self.env.compiled;
+            const can_memo = nxt == null and c.source_node == p.node and
+                c.masks_closed and c.is_pure_total and c.read_cur_mask != 0;
             if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
-                const cm = &self.env.compiled;
-                const res = if (nxt == null and c.masks_closed and c.is_pure_total and
-                    c.read_cur_mask != 0)
+                const res = if (can_memo)
                     try self.vm.eval_bool_memo(cm, c.entry, self.env, cur, c.read_cur_mask)
                 else
                     try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
@@ -12250,6 +12265,19 @@ const Checker = struct {
                     .ok => |b| return b,
                     .fallback, .eval_failed => {},
                 }
+            }
+            if (can_memo) {
+                const pr = try self.vm.probe_ast_inv_memo(
+                    cm,
+                    p.node,
+                    &self.env.pool,
+                    cur,
+                    c.read_cur_mask,
+                );
+                if (pr.hit) |b| return b;
+                const b = try self.env.eval_pred(p, cur, null);
+                if (pr.active) self.vm.store_ast_inv_memo(cm, p.node, pr, b);
+                return b;
             }
         }
         return self.env.eval_pred(p, cur, nxt);

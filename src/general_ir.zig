@@ -48,7 +48,7 @@ const max_rec_defs: usize = 256;
 const rec_memo_size: usize = 8192;
 const rec_memo_mask: usize = rec_memo_size - 1;
 const rec_memo_arena_cap: u32 = 16_384;
-const inv_memo_size: usize = 4096;
+const inv_memo_size: usize = 16384;
 const inv_memo_mask: usize = inv_memo_size - 1;
 const inv_memo_sites: usize = 128;
 const max_ps_filters: usize = 64;
@@ -3341,7 +3341,15 @@ const MaskInfo = struct {
     has_partial: bool = false,
 };
 
-const MaskWorkKind = enum(u8) { expr, action, unchanged, pop_bound, pop_depth, pop_enabled };
+const MaskWorkKind = enum(u8) {
+    expr,
+    action,
+    unchanged,
+    let_def,
+    pop_bound,
+    pop_depth,
+    pop_enabled,
+};
 
 const MaskWork = struct {
     kind: MaskWorkKind,
@@ -3723,6 +3731,7 @@ const MaskAnalyzer = struct {
                 .pop_depth => self.depth -= 1,
                 .pop_enabled => self.in_enabled -= 1,
                 .unchanged => self.step_unchanged(w.node, w.env),
+                .let_def => self.step_let_def(w.node, w.env, w.primed),
                 .action => self.step_action(w.node, w.env),
                 .expr => self.step_expr(w.node, w.env, w.primed),
             }
@@ -3966,9 +3975,10 @@ const MaskAnalyzer = struct {
                     self.push(.{ .kind = .expr, .node = a, .env = env, .primed = primed });
                 }
             },
-            .field_access => |fa| self.push(
-                .{ .kind = .expr, .node = fa.rec, .env = env, .primed = primed },
-            ),
+            .field_access => |fa| {
+                self.info.has_partial = true;
+                self.push(.{ .kind = .expr, .node = fa.rec, .env = env, .primed = primed });
+            },
             .if_expr => |i| {
                 self.push(.{ .kind = .expr, .node = i.else_br, .env = env, .primed = primed });
                 self.push(.{ .kind = .expr, .node = i.then_br, .env = env, .primed = primed });
@@ -3984,7 +3994,7 @@ const MaskAnalyzer = struct {
             .set_filter => |sf| self.step_single_bound(sf.bound, sf.pred, env, primed),
             .set_map => |sm| self.step_quant(sm.bounds, sm.elem, env, false, primed),
             .fcn_def => |fd| {
-                if (fcn_is_self_recursive(self.env, fd)) self.mark_opaque();
+                if (fcn_is_self_recursive(self.env, fd)) self.info.has_partial = true;
                 self.step_quant(fd.bounds, fd.body, env, false, primed);
             },
             .record, .record_set => |r| {
@@ -4135,7 +4145,7 @@ const MaskAnalyzer = struct {
         for (dids, 0..) |did, k| {
             const d = self.env.def_of(did);
             names_buf[k] = d.name;
-            if (d.is_recursive or d.params.len > 0) self.mark_opaque();
+            if (d.is_recursive) self.info.has_partial = true;
         }
         if (!self.push_bound_names(names_buf[0..dids.len], true)) return;
         self.push(.{
@@ -4147,9 +4157,27 @@ const MaskAnalyzer = struct {
         for (dids) |did| {
             const d = self.env.def_of(did);
             if (d.body != invalid) {
-                self.push(.{ .kind = .expr, .node = d.body, .env = env, .primed = primed });
+                self.push(.{ .kind = .let_def, .node = did, .env = env, .primed = primed });
             }
         }
+    }
+
+    fn step_let_def(self: *MaskAnalyzer, did: DefId, env: u32, primed: bool) void {
+        assert(did < self.env.store.defs.items.len);
+        assert(env < self.env.cells.items.len);
+        const d = self.env.def_of(did);
+        if (d.body == invalid) return;
+        const prms = self.env.def_params(did);
+        if (prms.len > 0) {
+            var pbuf: [32]StrId = undefined;
+            if (prms.len > pbuf.len) {
+                self.mark_opaque();
+                return;
+            }
+            for (prms, 0..) |p, k| pbuf[k] = p.name;
+            if (!self.push_bound_names(pbuf[0..prms.len], true)) return;
+        }
+        self.push(.{ .kind = .expr, .node = d.body, .env = env, .primed = primed });
     }
 
     fn step_quant(
@@ -4241,7 +4269,9 @@ const MaskAnalyzer = struct {
                 if (info.id == .head or info.id == .tail or info.id == .sub_seq) {
                     self.info.has_partial = true;
                 }
-                if (!is_fold and !is_vm_pure_builtin(info) and info.kind != .constant) {
+                if (info.kind == .higher_order and !is_parallel_unsafe_builtin(info)) {
+                    self.info.has_partial = true;
+                } else if (!is_fold and !is_vm_pure_builtin(info) and info.kind != .constant) {
                     self.mark_opaque();
                 }
             },
@@ -4294,7 +4324,7 @@ const MaskAnalyzer = struct {
     ) void {
         assert(body != invalid);
         assert(env < self.env.cells.items.len);
-        self.mark_opaque();
+        self.info.has_partial = true;
         const prms = AstStore.get_slice(ast.Param, &self.env.store.params, params_r);
         var names_buf: [32]StrId = undefined;
         if (prms.len > names_buf.len) {
@@ -4413,6 +4443,10 @@ const MaskAnalyzer = struct {
             self.mark_opaque();
             return;
         }
+        if (self.env.def_params(target_d).len == 0) {
+            const ckey = (@as(u64, target_d) << 32) | target_scope;
+            if (self.env.def_cache.contains(ckey)) return;
+        }
         if (self.depth >= max_inline_depth) {
             self.mark_opaque();
             return;
@@ -4448,10 +4482,7 @@ const MaskAnalyzer = struct {
             return;
         }
         for (prms, 0..) |p, k| {
-            if (p.arity != 0) {
-                self.mark_opaque();
-                return;
-            }
+            if (p.arity != 0) self.info.has_partial = true;
             pnames[k] = p.name;
         }
         self.depth += 1;
@@ -5561,6 +5592,75 @@ const Compiler = struct {
         return true;
     }
 
+    fn flat_set_upper(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
+        assert(root != none);
+        assert(cap > 0);
+        var stk: [32]ValueId = undefined;
+        var sp: usize = 1;
+        stk[0] = root;
+        var total: u64 = 0;
+        var steps: u32 = 0;
+        while (sp > 0 and steps < 128) : (steps += 1) {
+            sp -= 1;
+            const id = stk[sp];
+            const e = pool.get(id);
+            switch (e.tag) {
+                .cup => {
+                    if (sp + 2 > stk.len) return null;
+                    stk[sp] = e.a;
+                    stk[sp + 1] = e.b;
+                    sp += 2;
+                },
+                .diff, .cap => {
+                    if (sp + 1 > stk.len) return null;
+                    stk[sp] = e.a;
+                    sp += 1;
+                },
+                .union_set => {
+                    if (sp + e.n > stk.len) return null;
+                    for (0..e.n) |k| {
+                        stk[sp] = pool.kid(id, @intCast(k));
+                        sp += 1;
+                    }
+                },
+                .set_enum => {
+                    const u: u64 = e.n;
+                    if (u > cap or total + u > cap) return null;
+                    total += u;
+                },
+                else => {
+                    const sz = pool.known_size(id);
+                    if (sz < 0) return null;
+                    const u: u64 = @intCast(sz);
+                    if (u > cap or total + u > cap) return null;
+                    total += u;
+                },
+            }
+        }
+        return if (sp == 0) total else null;
+    }
+
+    fn product_set_upper(pool: *const ValuePool, id: ValueId, cap: u64) ?u64 {
+        assert(id != none);
+        assert(cap > 0);
+        const e = pool.get(id);
+        assert(e.tag == .rec_set or e.tag == .cross);
+        if (e.i >= 0) {
+            const u: u64 = @intCast(e.i);
+            return if (u <= cap) u else null;
+        }
+        const off: u32 = if (e.tag == .rec_set) e.n else 0;
+        var prod: u64 = 1;
+        for (0..e.n) |k| {
+            const comp = pool.kid(id, off + @as(u32, @intCast(k)));
+            const cu = flat_set_upper(pool, comp, cap) orelse return null;
+            if (cu == 0) return 0;
+            if (prod > cap / cu) return null;
+            prod *= cu;
+        }
+        return prod;
+    }
+
     fn bounded_set_upper(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
         assert(root != none);
         assert(cap > 0);
@@ -5591,6 +5691,16 @@ const Compiler = struct {
                         stk[sp] = pool.kid(id, @intCast(k));
                         sp += 1;
                     }
+                },
+                .rec_set, .cross => {
+                    const u = product_set_upper(pool, id, cap) orelse return null;
+                    if (u > cap or total + u > cap) return null;
+                    total += u;
+                },
+                .set_enum => {
+                    const u: u64 = e.n;
+                    if (u > cap or total + u > cap) return null;
+                    total += u;
                 },
                 else => {
                     const sz = pool.known_size(id);
@@ -8037,7 +8147,7 @@ const Compiler = struct {
                 true,
                 bnames[0..nb],
             );
-            if (!mi.closed or !mi.pure_total) {
+            if (!mi.closed or !mi.pure_total or mi.has_partial) {
                 keys[i] = 255;
             } else if (mi.write == 0 and mi.read_nxt == 0 and
                 self.expr_is_pure_guard(a, t.env, t.bind_limit))
@@ -10657,20 +10767,51 @@ const Compiler = struct {
         if (sp > 0) self.aborted = true;
     }
 
-    fn as_primed_var_id(self: *Compiler, n: NodeId, env: u32, bind_limit: u16) ?u32 {
-        assert(n != invalid);
-        assert(env < self.env.cells.items.len);
-        const e = self.env.node(n);
-        if (e != .op or e.op.kind != .prime) return null;
-        const inner = self.env.node_ids(e.op.args)[0];
-        const ie = self.env.node(inner);
-        if (ie != .ident) return null;
-        if (ie.ident.module_alias == invalid and
-            self.lookup_bind(ie.ident.name, bind_limit) != null)
-        {
-            return null;
+    fn as_primed_var_id(self: *Compiler, n0: NodeId, env0: u32, bl0: u16) ?u32 {
+        assert(n0 != invalid);
+        assert(env0 < self.env.cells.items.len);
+        var n = n0;
+        var env = env0;
+        var bl = bl0;
+        var primed = false;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            const e = self.env.node(n);
+            if (e == .op and e.op.kind == .prime) {
+                if (primed) return null;
+                const args = self.env.node_ids(e.op.args);
+                if (args.len != 1) return null;
+                primed = true;
+                n = args[0];
+                continue;
+            }
+            if (e != .ident) return null;
+            if (e.ident.module_alias == invalid) {
+                if (self.lookup_bind(e.ident.name, bl)) |lb| {
+                    if (lb.kind != .thunk) return null;
+                    n = lb.node;
+                    env = lb.env;
+                    bl = lb.bind_base;
+                    continue;
+                }
+                const res = self.env.resolve_ref(e.ident.name, invalid, env, &.{}) catch {
+                    return null;
+                };
+                if (res.kind == .local) {
+                    const cell = self.env.cells.items[res.cell];
+                    if (cell.kind == .thunk and cell.a != invalid) {
+                        n = cell.a;
+                        env = cell.b;
+                        bl = 0;
+                        continue;
+                    }
+                    return null;
+                }
+            }
+            if (!primed) return null;
+            return self.resolve_var_id(e.ident.name, e.ident.module_alias, env);
         }
-        return self.resolve_var_id(ie.ident.name, ie.ident.module_alias, env);
+        return null;
     }
 
     const VarRef = struct { vi: u32, is_nxt: bool };
@@ -11663,6 +11804,40 @@ const Compiler = struct {
         return true;
     }
 
+    const InlineTarget = union(enum) {
+        const_val: ValueId,
+        def_ref: struct { d: DefId, scope: u32 },
+    };
+
+    fn resolve_inline_target(self: *const Compiler, res: ModelEnv.Res) ?InlineTarget {
+        assert(self.env.frozen);
+        assert(res.kind == .sym);
+        var d: DefId = invalid;
+        var scope: u32 = res.scope;
+        if (res.sym.kind == .def) {
+            d = res.sym.id;
+        } else if (res.sym.kind == .constant) {
+            const ov = self.env.const_vals.get(res.name) orelse return null;
+            if (ov.val != none or ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) {
+                return null;
+            }
+            d = ov.def;
+            scope = self.env.over_scope(ov);
+        } else return null;
+        var hops: u8 = 0;
+        while (hops < 16) : (hops += 1) {
+            if (self.env.def_impure.items[d]) return null;
+            const ov = self.env.def_over.get(d) orelse return .{
+                .def_ref = .{ .d = d, .scope = scope },
+            };
+            if (ov.val != none) return .{ .const_val = ov.val };
+            if (ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) return null;
+            d = ov.def;
+            scope = self.env.over_scope(ov);
+        }
+        return null;
+    }
+
     fn try_inline_call(self: *Compiler, ti: usize, is_action: bool) error{OutOfMemory}!bool {
         assert(ti < self.tasks.items.len);
         const t = self.tasks.items[ti];
@@ -11692,24 +11867,18 @@ const Compiler = struct {
             }
             return false;
         }
-        if (res.kind != .sym or res.sym.kind != .def) return false;
-        var d = res.sym.id;
-        var scope = res.scope;
-        var hops: u8 = 0;
-        while (hops < 16) : (hops += 1) {
-            if (self.env.def_impure.items[d]) return false;
-            const ov = self.env.def_over.get(d) orelse break;
-            if (ov.val != none) {
+        if (res.kind != .sym) return false;
+        const tgt = self.resolve_inline_target(res) orelse return false;
+        const d, const scope = switch (tgt) {
+            .const_val => |cv| {
                 if (!is_action and args.len == 0) {
-                    try self.emit_const_and_pop(ov.val, t.node);
+                    try self.emit_const_and_pop(cv, t.node);
                     return true;
                 }
                 return false;
-            }
-            if (ov.def == invalid or ov.table_len > 0 or ov.builtin != invalid) return false;
-            d = ov.def;
-            scope = self.env.over_scope(ov);
-        } else return false;
+            },
+            .def_ref => |dr| .{ dr.d, dr.scope },
+        };
         if (!is_action and args.len == 0 and self.env.def_params(d).len == 0) {
             const key = (@as(u64, d) << 32) | scope;
             if (self.env.def_cache.get(key)) |cv| {
@@ -20650,6 +20819,80 @@ pub const VmExec = struct {
         else
             (@as(u64, 1) << @intCast(n_vars)) - 1;
         return (read_mask & all_mask) != all_mask;
+    }
+
+    pub const AstInvMemoProbe = struct {
+        hit: ?bool = null,
+        active: bool = false,
+        slot: u16 = 0,
+        key: value.Fp128 = value.Fp128.zero,
+    };
+
+    pub fn probe_ast_inv_memo(
+        self: *VmExec,
+        model: *const CompiledModel,
+        node_id: NodeId,
+        pool: *ValuePool,
+        cur: []const ValueId,
+        read_mask: u64,
+    ) error{OutOfMemory}!AstInvMemoProbe {
+        assert(node_id != invalid and read_mask != 0);
+        assert(cur.len <= max_mask_vars);
+        if (!inv_mask_is_strict_subset(@intCast(cur.len), read_mask)) return .{};
+        try self.ensure_inv_memo(model, null, pool);
+        const tag_entry: u32 = node_id | 0x8000_0000;
+        const site: usize = (@as(usize, node_id) ^ 0x55) & (inv_memo_sites - 1);
+        if (self.inv_memo_probes[site] >= 512) {
+            self.inv_memo_probes[site] >>= 1;
+            self.inv_memo_hits[site] >>= 1;
+        }
+        const probes = self.inv_memo_probes[site];
+        if (probes >= 256 and @as(u32, self.inv_memo_hits[site]) * 16 < probes) return .{};
+        var key: value.Fp128 = .{
+            .lo = (@as(u64, tag_entry) +% 0x9E37_79B9_7F4A_7C15) *% 0xBF58_476D_1CE4_E5B9,
+            .hi = 0x4153_544D_454D_4F01,
+        };
+        if (!try mix_state_mask_fp(pool, cur, null, read_mask, &key)) return .{};
+        self.inv_memo_probes[site] += 1;
+        const s0: usize = @intCast(key.lo & inv_memo_mask);
+        const s1 = s0 ^ 1;
+        for ([_]usize{ s0, s1 }) |idx| {
+            const sl = &self.inv_memo[idx];
+            if (sl.gen == self.inv_memo_gen and sl.entry == tag_entry and
+                !sl.is_packed and sl.key_fp.eql(key))
+            {
+                self.inv_memo_hits[site] += 1;
+                return .{ .hit = sl.result };
+            }
+        }
+        const victim = if (self.inv_memo[s0].gen != self.inv_memo_gen)
+            s0
+        else if (self.inv_memo[s1].gen != self.inv_memo_gen)
+            s1
+        else if ((self.inv_memo_probes[site] & 1) == 0)
+            s0
+        else
+            s1;
+        return .{ .active = true, .slot = @intCast(victim), .key = key };
+    }
+
+    pub fn store_ast_inv_memo(
+        self: *VmExec,
+        model: *const CompiledModel,
+        node_id: NodeId,
+        probe: AstInvMemoProbe,
+        result: bool,
+    ) void {
+        assert(node_id != invalid and probe.active);
+        assert(probe.slot < self.inv_memo.len);
+        if (self.inv_memo_model != model) return;
+        self.inv_memo[probe.slot] = .{
+            .gen = self.inv_memo_gen,
+            .key_fp = probe.key,
+            .entry = node_id | 0x8000_0000,
+            .is_packed = false,
+            .result = result,
+        };
     }
 
     pub fn eval_bool_memo(
