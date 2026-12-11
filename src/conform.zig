@@ -1150,6 +1150,7 @@ const Engine = struct {
     /// some entry is an everystate observation: every entry is read as one (the others are
     /// ignored); else every entry is a bare state
     wrapped_mode: bool = false,
+    has_violation_note: bool = false,
 
     fn init(gpa: std.mem.Allocator, env: *ModelEnv, doc: *JsonDoc, opts: ConformOptions) Engine {
         assert(env.frozen);
@@ -1210,6 +1211,20 @@ const Engine = struct {
         for (e.entries.items) |j| {
             if (try e.read_one(j)) |r| return r;
         }
+        if (e.obs.items.len == 0) {
+            return if (e.ignored > 0)
+                e.failure(
+                    .parse_error,
+                    "Trace contains no observation entries ({d} non-observation entry(ies) " ++
+                        "ignored).",
+                    .{e.ignored},
+                )
+            else
+                e.failure(.parse_error, "Trace contains no observation entries.", .{});
+        }
+        if (e.ignored > 0) {
+            try e.note("Ignored {d} non-observation entry(ies) in the trace.", .{e.ignored});
+        }
         if (try e.assumptions()) |r| return r;
         if (e.env.init_preds.items.len == 0) return e.failure(
             .runtime_error,
@@ -1227,7 +1242,14 @@ const Engine = struct {
             if (try e.observe(oi)) |r| return r;
         }
         const count: u32 = @intCast(e.obs.items.len);
-        return .{ .matched = count, .candidates = @intCast(e.frontier.items.len) };
+        const cands: u32 = @intCast(e.frontier.items.len);
+        if (cands > 1 and !e.has_violation_note) {
+            try e.note(
+                "Trace is ambiguous: {d} spec states match the final observation.",
+                .{cands},
+            );
+        }
+        return .{ .matched = count, .candidates = cands };
     }
 
     // ---------------------------------------------------------------- results
@@ -1802,6 +1824,7 @@ const Engine = struct {
         for (invs, 0..) |p, k| {
             if (e.counts.items[k] == 0 or e.noted_inv.items[k]) continue;
             e.noted_inv.items[k] = true;
+            e.has_violation_note = true;
             try e.note("Invariant {s} is violated in {d} of the {d} spec states consistent " ++
                 "with the trace at line {d}. The trace does not say which state the system " ++
                 "was in; model-check the spec.", .{
@@ -1849,6 +1872,7 @@ const Engine = struct {
             const slot = if (b.init) b.prop else e.env.implied_inits.items.len + b.prop;
             if (e.noted_prop.items[slot]) continue;
             e.noted_prop.items[slot] = true;
+            e.has_violation_note = true;
             const what = if (b.init) "Property" else "Action property";
             try e.note("{s} {s} is violated on the way to {d} of the {d} spec states consistent " ++
                 "with the trace at line {d}. The trace does not say which state the system was " ++
@@ -2387,7 +2411,9 @@ test "conform: action properties are checked on every step of the run" {
     var ok = try conform_text(queue_tla, cfg, "{\"n\": 0}\n{\"n\": 1}\n{\"n\": 2}\n", .{});
     defer ok.deinit(testing.allocator);
     try testing.expectEqual(ConformKind.ok, ok.kind);
-    try testing.expect(ok.notes == null);
+    try testing.expect(ok.notes != null);
+    try testing.expect(std.mem.indexOf(u8, ok.notes.?, "ambiguous") != null);
+    try testing.expect(std.mem.indexOf(u8, ok.notes.?, "violated") == null);
 }
 
 test "conform: nested sets, sequences, records and model values in states" {
@@ -2474,14 +2500,29 @@ test "conform: malformed traces are parse errors with their line" {
     try testing.expect(std.mem.indexOf(u8, strict.message.?, "\"pc\" is missing") != null);
 }
 
-test "conform: empty trace on multi-init spec and zero-init mismatch do not panic" {
+test "conform: empty trace on multi-init spec is rejected and zero-init mismatch works" {
     const multi_tla =
         "---- MODULE Multi ----\nVARIABLE x\nInit == x \\in {1, 2}\nNext == x' = x\n====\n";
     const multi_cfg = "INIT Init\nNEXT Next\n";
-    var empty = try conform_text(multi_tla, multi_cfg, "", .{});
-    defer empty.deinit(testing.allocator);
-    try testing.expectEqual(ConformKind.ok, empty.kind);
-    try testing.expectEqual(@as(u32, 2), empty.candidates);
+    // Empty/whitespace/ignored-only traces must fail closed (never .ok), matching --trace.
+    for ([_][]const u8{ "", "   \n\n", "[]", "{}" }) |blank| {
+        var empty = try conform_text(multi_tla, multi_cfg, blank, .{});
+        defer empty.deinit(testing.allocator);
+        try testing.expectEqual(ConformKind.parse_error, empty.kind);
+        try testing.expectEqual(exit_trace_error, empty.exit_code());
+        try testing.expectEqual(@as(u32, 0), empty.observations);
+        try testing.expectEqual(@as(u32, 0), empty.matched);
+        try testing.expect(empty.message != null);
+    }
+    var only_ign = try conform_text(
+        multi_tla,
+        multi_cfg,
+        "[{\"action\": null, \"state\": null}]\n",
+        .{},
+    );
+    defer only_ign.deinit(testing.allocator);
+    try testing.expectEqual(ConformKind.parse_error, only_ign.kind);
+    try testing.expectEqual(@as(u32, 1), only_ign.ignored);
 
     const zero_tla = "---- MODULE Zero ----\nVARIABLE x\nInit == FALSE\nNext == x' = x\n====\n";
     var z = try conform_text(zero_tla, multi_cfg, "{\"x\": 1}\n", .{});
@@ -2498,4 +2539,23 @@ test "conform: empty trace on multi-init spec and zero-init mismatch do not pani
     });
     defer lim.deinit(testing.allocator);
     try testing.expectEqual(ConformKind.limit, lim.kind);
+}
+
+test "conform: ambiguous trace and ignored records reliably populate notes and ignored" {
+    const trace =
+        \\[{"state": {"n": 0}, "ts": 1},
+        \\ {"note": "ignored-1"},
+        \\ {"action": "Send", "state": {"n": 1}},
+        \\ {"note": "ignored-2"}]
+    ;
+    var r = try conform_text(queue_tla, queue_cfg, trace, .{});
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(ConformKind.ok, r.kind);
+    try testing.expectEqual(@as(u32, 2), r.observations);
+    try testing.expectEqual(@as(u32, 2), r.matched);
+    try testing.expectEqual(@as(u32, 2), r.ignored);
+    try testing.expectEqual(@as(u32, 2), r.candidates);
+    try testing.expect(r.notes != null);
+    try testing.expect(std.mem.indexOf(u8, r.notes.?, "Ignored 2") != null);
+    try testing.expect(std.mem.indexOf(u8, r.notes.?, "ambiguous: 2 spec states") != null);
 }

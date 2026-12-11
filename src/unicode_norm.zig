@@ -50,6 +50,7 @@ pub const InferredCfg = struct {
     has_spec: bool = false,
     has_init_next: bool = false,
     ready: bool = false,
+    no_properties_inferred: bool = false,
     invariants: std.ArrayList([]u8) = .empty,
     properties: std.ArrayList([]u8) = .empty,
     unassigned_constants: std.ArrayList([]u8) = .empty,
@@ -906,7 +907,19 @@ const PassScanner = struct {
 
 // ---- Automatic .cfg inference ----
 
-const inv_names = std.StaticStringMap(void).initComptime(.{
+const excluded_inv_names = std.StaticStringMap(void).initComptime(.{
+    .{"Init"},
+    .{"Next"},
+    .{"Spec"},
+    .{"Vars"},
+    .{"vars"},
+    .{"Liveness"},
+    .{"Live"},
+    .{"Termination"},
+    .{"Fairness"},
+});
+
+const exact_inv_names = std.StaticStringMap(void).initComptime(.{
     .{"TypeOK"},
     .{"TypeInvariant"},
     .{"TypeInv"},
@@ -914,6 +927,11 @@ const inv_names = std.StaticStringMap(void).initComptime(.{
     .{"Invariant"},
     .{"Safety"},
     .{"SafetyInv"},
+    .{"Safe"},
+    .{"MutualExclusion"},
+    .{"Mutex"},
+    .{"Agreement"},
+    .{"Consistency"},
 });
 
 const prop_names = std.StaticStringMap(void).initComptime(.{
@@ -921,6 +939,42 @@ const prop_names = std.StaticStringMap(void).initComptime(.{
     .{"Live"},
     .{"Termination"},
 });
+
+const non_bool_call_names = std.StaticStringMap(void).initComptime(.{
+    .{"Append"},
+    .{"SubSeq"},
+    .{"Head"},
+    .{"Tail"},
+    .{"Len"},
+    .{"Cardinality"},
+    .{"ToString"},
+    .{"SelectSeq"},
+});
+
+fn is_candidate_inv_name(name: []const u8) bool {
+    assert(name.len > 0);
+    assert(name.len <= 256);
+    if (excluded_inv_names.has(name) or is_candidate_prop_name(name)) return false;
+    if (exact_inv_names.has(name)) return true;
+    if (std.mem.endsWith(u8, name, "Inv") or std.mem.endsWith(u8, name, "Invariant")) return true;
+    if (std.mem.startsWith(u8, name, "Invariant")) return true;
+    if (std.mem.startsWith(u8, name, "Safety")) return true;
+    if (std.mem.startsWith(u8, name, "Consistent")) return true;
+    return has_camel_prefix(name, "Inv") or
+        has_camel_prefix(name, "Safe") or
+        has_camel_prefix(name, "Never") or
+        has_camel_prefix(name, "No") or
+        has_camel_prefix(name, "Always") or
+        has_camel_prefix(name, "Valid");
+}
+
+fn has_camel_prefix(name: []const u8, prefix: []const u8) bool {
+    assert(name.len > 0);
+    assert(prefix.len > 0);
+    if (name.len <= prefix.len or !std.mem.startsWith(u8, name, prefix)) return false;
+    const ch = name[prefix.len];
+    return std.ascii.isUpper(ch) or std.ascii.isDigit(ch) or ch == '_';
+}
 
 fn is_candidate_prop_name(name: []const u8) bool {
     assert(name.len > 0);
@@ -932,17 +986,41 @@ fn is_candidate_prop_name(name: []const u8) bool {
 
 const BodyLevel = enum(u8) { state, action, temporal };
 
-fn classify_op_body(
+const TokRange = struct { start: usize = 0, end: usize = 0 };
+
+fn find_body_tok_range(
     source: []const u8,
     an: *const lsp_an.DocAnalysis,
     sym: lsp_an.Symbol,
-) BodyLevel {
+) TokRange {
     assert(sym.full_span.start <= sym.full_span.end);
     assert(sym.full_span.end <= source.len);
-    var level: BodyLevel = .state;
-    for (an.tokens.items) |tok| {
+    const toks = an.tokens.items;
+    var saw_eq = false;
+    var first: usize = toks.len;
+    var last: usize = toks.len;
+    for (toks, 0..) |tok, i| {
         if (tok.start < sym.name_span.end) continue;
         if (tok.start >= sym.full_span.end) break;
+        if (tok.kind == .comment or tok.kind == .eof) continue;
+        if (!saw_eq) {
+            if (tok.kind != .string and std.mem.eql(u8, tok.slice(source), "==")) {
+                saw_eq = true;
+            }
+            continue;
+        }
+        if (first == toks.len) first = i;
+        last = i + 1;
+    }
+    if (!saw_eq or first >= last) return .{};
+    return .{ .start = first, .end = last };
+}
+
+fn classify_direct_level(source: []const u8, toks: []const lsp_lex.Tok, r: TokRange) BodyLevel {
+    assert(r.start <= r.end);
+    assert(r.end <= toks.len);
+    var level: BodyLevel = .state;
+    for (toks[r.start..r.end]) |tok| {
         if (tok.kind == .comment or tok.kind == .string) continue;
         const txt = tok.slice(source);
         if (std.mem.eql(u8, txt, "[]") or std.mem.eql(u8, txt, "<>") or
@@ -956,6 +1034,138 @@ fn classify_op_body(
         }
     }
     return level;
+}
+
+fn compute_op_levels(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    an: *const lsp_an.DocAnalysis,
+    ranges: []TokRange,
+    levels: []BodyLevel,
+) !void {
+    assert(ranges.len == an.symbols.items.len);
+    assert(levels.len == an.symbols.items.len);
+    var name_to_idx: std.StringHashMapUnmanaged(usize) = .empty;
+    defer name_to_idx.deinit(gpa);
+    for (an.symbols.items, 0..) |sym, i| {
+        if (sym.kind != .operator) continue;
+        ranges[i] = find_body_tok_range(source, an, sym);
+        levels[i] = classify_direct_level(source, an.tokens.items, ranges[i]);
+        try name_to_idx.put(gpa, sym.name, i);
+    }
+    var pass: u32 = 0;
+    while (pass < 8) : (pass += 1) {
+        if (!propagate_op_levels(source, an, ranges, levels, &name_to_idx)) break;
+    }
+}
+
+fn propagate_op_levels(
+    source: []const u8,
+    an: *const lsp_an.DocAnalysis,
+    ranges: []const TokRange,
+    levels: []BodyLevel,
+    name_to_idx: *const std.StringHashMapUnmanaged(usize),
+) bool {
+    assert(ranges.len == levels.len);
+    assert(an.symbols.items.len == levels.len);
+    var changed = false;
+    for (an.symbols.items, 0..) |sym, i| {
+        if (sym.kind != .operator or levels[i] == .temporal) continue;
+        const r = ranges[i];
+        var prev_enabled = false;
+        for (an.tokens.items[r.start..r.end]) |tok| {
+            if (tok.kind == .comment) continue;
+            if (tok.kind == .ident) {
+                if (name_to_idx.get(tok.slice(source))) |ref_i| {
+                    const ref_lvl = levels[ref_i];
+                    if (ref_lvl == .temporal) {
+                        levels[i] = .temporal;
+                        changed = true;
+                        break;
+                    } else if (ref_lvl == .action and !prev_enabled and levels[i] == .state) {
+                        levels[i] = .action;
+                        changed = true;
+                    }
+                }
+            }
+            prev_enabled = tok.kind == .keyword and std.mem.eql(u8, tok.slice(source), "ENABLED");
+        }
+    }
+    return changed;
+}
+
+fn is_enclosed_aggregate(source: []const u8, toks: []const lsp_lex.Tok, r: TokRange) bool {
+    assert(r.start <= r.end);
+    assert(r.end <= toks.len);
+    if (r.start >= r.end) return false;
+    const first = toks[r.start];
+    if (first.kind == .comment or first.kind == .string) return false;
+    const open = first.slice(source);
+    const close: []const u8 = if (std.mem.eql(u8, open, "{"))
+        "}"
+    else if (std.mem.eql(u8, open, "<<"))
+        ">>"
+    else if (std.mem.eql(u8, open, "["))
+        "]"
+    else
+        return false;
+    var depth: u32 = 0;
+    var last_code: usize = r.start;
+    for (toks[r.start..r.end], r.start..) |t, idx| {
+        if (t.kind != .comment) last_code = idx;
+    }
+    for (toks[r.start..r.end], r.start..) |t, idx| {
+        if (t.kind == .comment or t.kind == .string) continue;
+        const txt = t.slice(source);
+        if (std.mem.eql(u8, txt, open)) {
+            depth += 1;
+        } else if (std.mem.eql(u8, txt, close) and depth > 0) {
+            depth -= 1;
+            if (depth == 0) return idx == last_code;
+        }
+    }
+    return false;
+}
+
+fn is_boolean_token(kind: lsp_lex.TokKind, txt: []const u8) bool {
+    assert(txt.len > 0);
+    assert(@intFromEnum(kind) <= @intFromEnum(lsp_lex.TokKind.eof));
+    if (kind == .comment or kind == .string) return false;
+    return std.mem.eql(u8, txt, "/\\") or std.mem.eql(u8, txt, "\\/") or
+        std.mem.eql(u8, txt, "=>") or std.mem.eql(u8, txt, "<=>") or
+        std.mem.eql(u8, txt, "~") or std.mem.eql(u8, txt, "\\A") or
+        std.mem.eql(u8, txt, "\\E") or std.mem.eql(u8, txt, "TRUE") or
+        std.mem.eql(u8, txt, "FALSE") or std.mem.eql(u8, txt, "ENABLED") or
+        std.mem.eql(u8, txt, "IF") or std.mem.eql(u8, txt, "CASE") or
+        std.mem.eql(u8, txt, "=") or std.mem.eql(u8, txt, "/=") or
+        std.mem.eql(u8, txt, "#") or std.mem.eql(u8, txt, "<") or
+        std.mem.eql(u8, txt, "<=") or std.mem.eql(u8, txt, "=<") or
+        std.mem.eql(u8, txt, ">") or std.mem.eql(u8, txt, ">=") or
+        std.mem.eql(u8, txt, "\\in") or std.mem.eql(u8, txt, "\\notin") or
+        std.mem.eql(u8, txt, "\\subseteq");
+}
+
+fn is_likely_boolean_body(source: []const u8, toks: []const lsp_lex.Tok, r: TokRange) bool {
+    assert(r.start <= r.end);
+    assert(r.end <= toks.len);
+    if (r.start >= r.end) return false;
+    if (is_enclosed_aggregate(source, toks, r)) return false;
+    var code_count: u32 = 0;
+    var first_code: ?lsp_lex.Tok = null;
+    var second_is_lparen = false;
+    for (toks[r.start..r.end]) |t| {
+        if (t.kind == .comment) continue;
+        code_count += 1;
+        if (first_code == null) {
+            first_code = t;
+        } else if (code_count == 2 and t.kind != .string) {
+            second_is_lparen = std.mem.eql(u8, t.slice(source), "(");
+        }
+        if (is_boolean_token(t.kind, t.slice(source))) return true;
+    }
+    const fc = first_code orelse return false;
+    if (code_count == 1) return fc.kind == .ident;
+    return fc.kind == .ident and second_is_lparen and !non_bool_call_names.has(fc.slice(source));
 }
 
 /// Infers a runnable TLC `.cfg` from a TLA+ module when no `.cfg` file is provided.
@@ -983,8 +1193,13 @@ pub fn infer_cfg(gpa: std.mem.Allocator, tla_source: []const u8) !InferredCfg {
     var has_next = false;
     try collect_cfg_candidates(gpa, src, &an, &res, &has_init, &has_next);
     res.has_init_next = !res.has_spec and has_init and has_next;
-    res.ready = (res.has_spec or res.has_init_next) and res.unassigned_constants.items.len == 0;
+    const active_props = if (res.has_spec) res.properties.items.len else 0;
+    res.no_properties_inferred = res.invariants.items.len == 0 and active_props == 0;
+    res.ready = (res.has_spec or res.has_init_next) and
+        res.unassigned_constants.items.len == 0 and
+        !res.no_properties_inferred;
     res.cfg_text = try render_inferred_cfg(gpa, &res);
+    assert(res.cfg_text.len > 0);
     return res;
 }
 
@@ -998,7 +1213,14 @@ fn collect_cfg_candidates(
 ) !void {
     assert(an.symbols.items.len <= 1_000_000);
     assert(src.len <= max_source_bytes + 65536);
-    for (an.symbols.items) |sym| {
+    const ranges = try gpa.alloc(TokRange, an.symbols.items.len);
+    defer gpa.free(ranges);
+    @memset(ranges, TokRange{});
+    const levels = try gpa.alloc(BodyLevel, an.symbols.items.len);
+    defer gpa.free(levels);
+    @memset(levels, .state);
+    try compute_op_levels(gpa, src, an, ranges, levels);
+    for (an.symbols.items, 0..) |sym, i| {
         if (sym.is_local) continue;
         if (sym.kind == .constant) {
             try res.unassigned_constants.append(gpa, try gpa.dupe(u8, sym.name));
@@ -1011,10 +1233,12 @@ fn collect_cfg_candidates(
             has_init.* = true;
         } else if (std.mem.eql(u8, sym.name, "Next")) {
             has_next.* = true;
-        } else if (inv_names.has(sym.name) and classify_op_body(src, an, sym) == .state) {
+        } else if (levels[i] == .state and is_candidate_inv_name(sym.name) and
+            is_likely_boolean_body(src, an.tokens.items, ranges[i]))
+        {
             try res.invariants.append(gpa, try gpa.dupe(u8, sym.name));
-        } else if (is_candidate_prop_name(sym.name) and
-            classify_op_body(src, an, sym) == .temporal)
+        } else if (levels[i] == .temporal and
+            (is_candidate_prop_name(sym.name) or std.mem.startsWith(u8, sym.name, "Always")))
         {
             try res.properties.append(gpa, try gpa.dupe(u8, sym.name));
         }
@@ -1027,6 +1251,14 @@ fn render_inferred_cfg(gpa: std.mem.Allocator, res: *const InferredCfg) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
     try buf.appendSlice(gpa, "\\* Auto-inferred by ttla --auto-cfg\n");
+    assert(!res.ready or !res.no_properties_inferred);
+    if (res.no_properties_inferred) {
+        try buf.appendSlice(
+            gpa,
+            "\\* WARNING: 0 invariants and 0 temporal properties inferred; " ++
+                "add INVARIANT or PROPERTY\n",
+        );
+    }
     for (res.unassigned_constants.items) |c| {
         try buf.print(gpa, "\\* TODO: assign CONSTANT {s} = ...\n", .{c});
     }
@@ -1078,10 +1310,17 @@ pub fn write_fix_text(
         );
     }
     if (cfg_opt) |cfg| {
-        try w.print("\nInferred .cfg (ready={s}):\n{s}", .{
+        try w.print("\nInferred .cfg (ready={s}, no_properties_inferred={s}):\n{s}", .{
             if (cfg.ready) "true" else "false",
+            if (cfg.no_properties_inferred) "true" else "false",
             cfg.cfg_text,
         });
+        if (cfg.no_properties_inferred) {
+            try w.writeAll(
+                "WARNING: 0 invariants and 0 temporal properties inferred; " ++
+                    "add INVARIANT or PROPERTY before treating check as verified.\n",
+            );
+        }
     }
 }
 
@@ -1122,9 +1361,17 @@ pub fn write_fix_json(
     try w.writeAll("],\"fixed_source\":");
     try error_codes.write_json_string(w, res.output);
     if (cfg_opt) |cfg| {
-        try w.print(",\"inferred_cfg_ready\":{s},\"inferred_cfg\":", .{
+        try w.print(",\"inferred_cfg_ready\":{s},\"no_properties_inferred\":{s}", .{
             if (cfg.ready) "true" else "false",
+            if (cfg.no_properties_inferred) "true" else "false",
         });
+        if (cfg.no_properties_inferred) {
+            try w.writeAll(
+                ",\"inferred_cfg_warning\":" ++
+                    "\"0 invariants and 0 temporal properties inferred\"",
+            );
+        }
+        try w.writeAll(",\"inferred_cfg\":");
         try error_codes.write_json_string(w, cfg.cfg_text);
     }
     try w.writeAll("}\n");
@@ -1234,7 +1481,75 @@ test "unicode_norm: infer_cfg detects Spec, properties, and unassigned constants
     try testing.expect(!cfg.ready);
     try testing.expectEqual(@as(usize, 1), cfg.unassigned_constants.items.len);
     try testing.expectEqualStrings("Max", cfg.unassigned_constants.items[0]);
+    try testing.expect(!cfg.no_properties_inferred);
     try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "SPECIFICATION Spec\n") != null);
     try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT TypeOK\n") != null);
     try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "PROPERTY EventuallyDone\n") != null);
+}
+
+test "unicode_norm: infer_cfg picks up broadened safety invariants and skips actions/non-bools" {
+    const gpa = testing.allocator;
+    const spec =
+        "---- MODULE BroadInv ----\n" ++
+        "EXTENDS Naturals, FiniteSets\n" ++
+        "VARIABLES stock, sold, writers\n" ++
+        "Vars == <<stock, sold, writers>>\n" ++
+        "Nodes == {\"n1\", \"n2\"}\n" ++
+        "NonNeg(v) == v >= 0\n" ++
+        "Init == stock = 2 /\\ sold = 0 /\\ writers = {}\n" ++
+        "NoOp == UNCHANGED Vars\n" ++
+        "NoOpAlias == NoOp\n" ++
+        "Next == NoOpAlias \\/ (stock > 0 /\\ stock' = stock - 1 /\\ sold' = sold + 1 " ++
+        "/\\ UNCHANGED writers)\n" ++
+        "NeverOversold == sold <= 2 /\\ NonNeg(stock)\n" ++
+        "NoSplitBrainWrite == Cardinality(writers) <= 1\n" ++
+        "ConsistentState == stock + sold = 2\n" ++
+        "====\n";
+
+    var cfg = try infer_cfg(gpa, spec);
+    defer cfg.deinit(gpa);
+    try testing.expect(cfg.ready);
+    try testing.expect(!cfg.no_properties_inferred);
+    try testing.expectEqual(@as(usize, 3), cfg.invariants.items.len);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT NeverOversold\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT NoSplitBrainWrite\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT ConsistentState\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT Nodes") == null);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT NoOp") == null);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT NonNeg") == null);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "INVARIANT Vars") == null);
+}
+
+test "unicode_norm: infer_cfg flags 0-property warning and never marks ready" {
+    const gpa = testing.allocator;
+    const spec =
+        "---- MODULE NoInvs ----\n" ++
+        "EXTENDS Naturals\n" ++
+        "VARIABLE x\n" ++
+        "Init == x = 0\n" ++
+        "Next == x < 2 /\\ x' = x + 1\n" ++
+        "Helper(v) == v >= 0\n" ++
+        "====\n";
+
+    var cfg = try infer_cfg(gpa, spec);
+    defer cfg.deinit(gpa);
+    try testing.expect(cfg.has_init_next);
+    try testing.expect(!cfg.ready);
+    try testing.expect(cfg.no_properties_inferred);
+    try testing.expectEqual(@as(usize, 0), cfg.invariants.items.len);
+    try testing.expect(std.mem.indexOf(u8, cfg.cfg_text, "WARNING:") != null);
+
+    var fix_res = try analyze_and_fix(gpa, spec, .{ .auto_fix = false });
+    defer fix_res.deinit(gpa);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try write_fix_json(&aw.writer, "NoInvs.tla", &fix_res, false, &cfg);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"inferred_cfg_ready\":false") != null);
+    const has_no_props = std.mem.indexOf(u8, aw.written(), "\"no_properties_inferred\":true");
+    try testing.expect(has_no_props != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"inferred_cfg_warning\":") != null);
+
+    aw.clearRetainingCapacity();
+    try write_fix_text(&aw.writer, "NoInvs.tla", &fix_res, false, &cfg);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "WARNING:") != null);
 }

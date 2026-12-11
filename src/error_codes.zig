@@ -729,6 +729,25 @@ pub const catalog = [_]ErrorInfo{
         },
     },
     .{
+        .code = "E5014",
+        .slug = "quality-gate-failed",
+        .category = .verdict,
+        .exit_code = 24,
+        .title = "Quality, vacuity, mutation, or suite gate failed",
+        .summary = "A `quality`, `mutate`, `--vacuity`, `--observation`, or `suite` " ++
+            "verification gate failed.",
+        .cause = "Vacuous invariant, dead `Init`/`Next` action, unreachable observation, " ++
+            "low mutation score, or suite case mismatch.",
+        .fix = "Inspect `-json` output to find the failed invariant, dead action, " ++
+            "surviving mutant, or mismatched suite case.",
+        .example_bad = "ttla quality Spec.tla  \\* vacuous invariant or dead action",
+        .example_good = "ttla quality --observation Done -json Spec.tla",
+        .hints = &.{
+            "Run `ttla quality -json Spec.tla` or `ttla mutate -json Spec.tla` for gate details.",
+            "Run `ttla suite -json suite.json` to inspect failing suite cases and expectations.",
+        },
+    },
+    .{
         .code = "E5020",
         .slug = "cli-usage-error",
         .category = .usage,
@@ -801,6 +820,7 @@ pub fn lookup_exit_code(exit_code: u8) ?*const ErrorInfo {
         21 => "E5011",
         22 => "E5012",
         23 => "E5013",
+        24 => "E5014",
         75 => "E3001",
         76 => "E3002",
         77 => "E5007",
@@ -1307,4 +1327,17 @@ test "error_codes: explain CLI text, JSON, list, exit 0, and unknown code" {
     aw.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 1), try run_explain_cli(&.{ "E9999", "-json" }, &aw.writer));
     try testing.expect(std.mem.indexOf(u8, aw.written(), "\"unknown_code\"") != null);
+
+    aw.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), try run_explain_cli(&.{ "-json", "24" }, &aw.writer));
+    const p24 = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer p24.deinit();
+    try testing.expectEqualStrings("E5014", p24.value.object.get("code").?.string);
+    try testing.expectEqualStrings("quality-gate-failed", p24.value.object.get("slug").?.string);
+    try testing.expectEqual(@as(i64, 24), p24.value.object.get("exit_code").?.integer);
+
+    aw.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), try run_explain_cli(&.{"24"}, &aw.writer));
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "E5014 (quality-gate-failed)") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "ttla quality -json") != null);
 }

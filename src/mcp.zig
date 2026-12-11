@@ -24,7 +24,7 @@ const trace_mod = @import("trace.zig");
 const types = @import("types.zig");
 const unicode_norm = @import("unicode_norm.zig");
 
-pub const server_version = "0.11.0";
+pub const server_version = "0.11.1";
 const default_protocol_version = "2025-03-26";
 const allow_os_io = builtin.cpu.arch != .wasm32 and builtin.os.tag != .freestanding;
 const max_rpc_bytes: usize = 16 * 1024 * 1024;
@@ -496,11 +496,37 @@ fn load_spec_inputs(
         .unicode_changed = unicode_changed,
     };
     errdefer loaded.deinit(gpa);
-    if (want_cfg) try resolve_cfg_input(gpa, io, args, &loaded);
+    if (want_cfg) {
+        if (try resolve_cfg_input(gpa, io, args, &loaded)) |err_out| {
+            loaded.deinit(gpa);
+            return .{ .err = err_out };
+        }
+    }
     loaded.use_file_pipeline = allow_os_io and loaded.spec_path != null and
         !loaded.unicode_changed and !loaded.inferred_cfg and
         (loaded.cfg_path != null or loaded.cfg_src == null);
     return .{ .ok = loaded };
+}
+
+fn read_optional_cfg_file(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) !union(enum) { found: []u8, missing, err: ToolOutcome } {
+    assert(path.len > 0);
+    assert(max_file_bytes == 16 * 1024 * 1024);
+    if (read_disk_file(gpa, io, path)) |bytes| {
+        return .{ .found = bytes };
+    } else |err| switch (err) {
+        error.FileNotFound => return .missing,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .err = try make_tool_error(
+            gpa,
+            "E2001",
+            "Cannot read configuration file `{s}`: {s}",
+            .{ path, @errorName(err) },
+        ) },
+    }
 }
 
 fn resolve_cfg_input(
@@ -508,8 +534,9 @@ fn resolve_cfg_input(
     io: std.Io,
     args: ?std.json.Value,
     loaded: *LoadedSpec,
-) !void {
+) !?ToolOutcome {
     assert(loaded.tla_src.len <= max_file_bytes + 65536);
+    assert(max_file_bytes == 16 * 1024 * 1024);
     const cfg_arg = get_str(args, "cfg") orelse
         get_str(args, "config") orelse
         get_str(args, "cfg_file");
@@ -517,24 +544,39 @@ fn resolve_cfg_input(
         if (allow_os_io and std.mem.indexOfScalar(u8, raw, '\n') == null and
             std.ascii.endsWithIgnoreCase(raw, ".cfg"))
         {
-            if (read_disk_file(gpa, io, raw)) |bytes| {
-                loaded.cfg_src = bytes;
-                loaded.cfg_path = raw;
-                return;
-            } else |_| {}
+            switch (try read_optional_cfg_file(gpa, io, raw)) {
+                .found => |bytes| {
+                    loaded.cfg_src = bytes;
+                    loaded.cfg_path = raw;
+                    return null;
+                },
+                .err => |err_out| return err_out,
+                .missing => if (get_str(args, "cfg") == null and get_str(args, "config") == null) {
+                    return try make_tool_error(
+                        gpa,
+                        "E2001",
+                        "Cannot read configuration file `{s}`: FileNotFound",
+                        .{raw},
+                    );
+                },
+            }
         }
         loaded.cfg_src = try gpa.dupe(u8, raw);
-        return;
+        return null;
     }
     if (allow_os_io) {
         if (loaded.spec_path) |sp| {
             const sib = try sibling_cfg_path(gpa, sp);
             defer gpa.free(sib);
-            if (read_disk_file(gpa, io, sib)) |bytes| {
-                loaded.cfg_src = bytes;
-                loaded.cfg_path = null;
-                return;
-            } else |_| {}
+            switch (try read_optional_cfg_file(gpa, io, sib)) {
+                .found => |bytes| {
+                    loaded.cfg_src = bytes;
+                    loaded.cfg_path = null;
+                    return null;
+                },
+                .err => |err_out| return err_out,
+                .missing => {},
+            }
         }
     }
     var inf = try unicode_norm.infer_cfg(gpa, loaded.tla_src);
@@ -542,6 +584,7 @@ fn resolve_cfg_input(
     assert(inf.cfg_text.len > 0);
     loaded.cfg_src = try gpa.dupe(u8, inf.cfg_text);
     loaded.inferred_cfg = true;
+    return null;
 }
 
 fn sibling_cfg_path(gpa: std.mem.Allocator, spec_path: []const u8) ![]u8 {
@@ -587,11 +630,17 @@ fn run_sany_parse(gpa: std.mem.Allocator, io: std.Io, args: ?std.json.Value) !To
     var cfg_buf: ?[]u8 = null;
     defer if (cfg_buf) |b| gpa.free(b);
     if (cfg_arg) |ca| {
-        cfg_buf = if (allow_os_io and std.mem.indexOfScalar(u8, ca, '\n') == null and
+        if (allow_os_io and std.mem.indexOfScalar(u8, ca, '\n') == null and
             std.ascii.endsWithIgnoreCase(ca, ".cfg"))
-            read_disk_file(gpa, io, ca) catch try gpa.dupe(u8, ca)
-        else
-            try gpa.dupe(u8, ca);
+        {
+            cfg_buf = switch (try read_optional_cfg_file(gpa, io, ca)) {
+                .found => |bytes| bytes,
+                .missing => try gpa.dupe(u8, ca),
+                .err => |err_out| return err_out,
+            };
+        } else {
+            cfg_buf = try gpa.dupe(u8, ca);
+        }
         try lsp_an.analyze_cfg(cfg_buf.?, &cfg_an);
         try lsp_an.couple_workspace(&an, &cfg_an, &cat);
     }
@@ -1446,14 +1495,25 @@ fn format_conform_json(gpa: std.mem.Allocator, res: *const conform.ConformResult
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     const w = &aw.writer;
+    const ambiguous = res.notes != null or res.candidates > 1;
     try w.print(
         "{{\"kind\":\"{s}\",\"exit_code\":{d},\"matched\":{d},\"observations\":{d}," ++
-            "\"candidates\":{d},\"line\":{d}",
+            "\"ignored\":{d},\"candidates\":{d},\"ambiguous\":{s},\"line\":{d}",
         .{
-            @tagName(res.kind), res.exit_code(), res.matched,
-            res.observations,   res.candidates,  res.line,
+            @tagName(res.kind),
+            res.exit_code(),
+            res.matched,
+            res.observations,
+            res.ignored,
+            res.candidates,
+            if (ambiguous) "true" else "false",
+            res.line,
         },
     );
+    if (res.notes) |n| {
+        try w.writeAll(",\"notes\":");
+        try error_codes.write_json_string(w, n);
+    }
     if (res.message) |m| {
         try w.writeAll(",\"message\":");
         try error_codes.write_json_string(w, m);
@@ -1979,4 +2039,71 @@ test "mcp: tlc_check (auto-cfg, violation, symbolic, prove), tlc_smoke, tlc_expl
     );
     defer gpa.free(r_prv);
     try testing.expect(std.mem.indexOf(u8, r_prv, "\"proved\":true") != null);
+}
+
+test "mcp P0: conform JSON exposes ignored, ambiguous, notes; unreadable cfg returns E2001" {
+    const gpa = testing.allocator;
+    const plain: conform.ConformResult = .{
+        .kind = .ok,
+        .matched = 2,
+        .observations = 2,
+        .ignored = 0,
+        .candidates = 1,
+    };
+    const out_plain = try format_conform_json(gpa, &plain);
+    defer gpa.free(out_plain.payload);
+    const p_plain = try std.json.parseFromSlice(std.json.Value, gpa, out_plain.payload, .{});
+    defer p_plain.deinit();
+    try testing.expectEqual(@as(i64, 0), p_plain.value.object.get("ignored").?.integer);
+    try testing.expect(!p_plain.value.object.get("ambiguous").?.bool);
+    try testing.expect(p_plain.value.object.get("notes") == null);
+
+    const amb: conform.ConformResult = .{
+        .kind = .ok,
+        .matched = 3,
+        .observations = 3,
+        .ignored = 2,
+        .candidates = 2,
+        .notes = "Invariant Inv violated in 1 of 2 states.\n",
+    };
+    const out_amb = try format_conform_json(gpa, &amb);
+    defer gpa.free(out_amb.payload);
+    const p_amb = try std.json.parseFromSlice(std.json.Value, gpa, out_amb.payload, .{});
+    defer p_amb.deinit();
+    try testing.expectEqual(@as(i64, 2), p_amb.value.object.get("ignored").?.integer);
+    try testing.expect(p_amb.value.object.get("ambiguous").?.bool);
+    try testing.expectEqualStrings(
+        "Invariant Inv violated in 1 of 2 states.\n",
+        p_amb.value.object.get("notes").?.string,
+    );
+
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "McpCfg.tla", .data =
+        \\---- MODULE McpCfg ----
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = x
+        \\====
+    });
+    try tmp.dir.createDirPath(io, "McpCfg.cfg");
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_p = try std.fs.path.join(gpa, &.{ base, "McpCfg.tla" });
+    defer gpa.free(spec_p);
+
+    var srv = Server.init(gpa, io);
+    const req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{{" ++
+            "\"name\":\"tlc_check\",\"arguments\":{{\"file\":\"{s}\"}}}}}}",
+        .{spec_p},
+    );
+    defer gpa.free(req);
+    const resp = try call_rpc(&srv, req);
+    defer gpa.free(resp);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"isError\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"E2001\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"inferred_cfg\"") == null);
 }

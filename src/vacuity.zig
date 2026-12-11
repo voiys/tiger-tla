@@ -43,6 +43,7 @@ comptime {
 pub const VacuityStatus = enum(u8) {
     ok,
     issues_found,
+    inconclusive,
     baseline_failed,
     spec_error,
 
@@ -59,12 +60,13 @@ pub const InvCheckStatus = enum(u8) {
     tautological,
     vacuous_antecedent,
     vacuous_quantifier,
+    inconclusive,
     check_error,
 
     pub fn is_issue(self: InvCheckStatus) bool {
         assert(@intFromEnum(self) <= @intFromEnum(InvCheckStatus.check_error));
         assert(@sizeOf(InvCheckStatus) == 1);
-        return self == .tautological or self == .vacuous_antecedent or self == .vacuous_quantifier;
+        return self != .non_vacuous;
     }
 
     pub fn label(self: InvCheckStatus) []const u8 {
@@ -104,7 +106,7 @@ pub const ActionCheckStatus = enum(u8) {
     pub fn is_issue(self: ActionCheckStatus) bool {
         assert(@intFromEnum(self) <= @intFromEnum(ActionCheckStatus.check_error));
         assert(@sizeOf(ActionCheckStatus) == 1);
-        return self == .dead_never_enabled or self == .dead_stutter_only;
+        return self != .exercised;
     }
 
     pub fn label(self: ActionCheckStatus) []const u8 {
@@ -219,7 +221,7 @@ pub const VacuityResult = struct {
         assert(@intFromEnum(self.status) <= @intFromEnum(VacuityStatus.spec_error));
         return switch (self.status) {
             .ok => 0,
-            .issues_found => exit_gate_failed,
+            .issues_found, .inconclusive => exit_gate_failed,
             .baseline_failed => if (self.baseline_exit_code != 0) self.baseline_exit_code else 12,
             .spec_error => types.CheckStatus.parse_error.exit_code(),
         };
@@ -350,8 +352,29 @@ fn run_loaded(
     }
     try check_observations(gpa, io, spec, opts.observations, check_opts, &res);
     res.elapsed_ms = elapsed_ms_since(io, start);
-    if (res.issue_count() > 0) res.status = .issues_found;
+    res.status = classify_vacuity_status(&res);
     return res;
+}
+
+fn classify_vacuity_status(res: *const VacuityResult) VacuityStatus {
+    assert(res.observations.items.len <= observations_cap);
+    assert(res.elapsed_ms < 1 << 50);
+    if (res.dead_init) return .issues_found;
+    var has_inconclusive = false;
+    for (res.invariants.items) |*inv| {
+        if (inv.status == .inconclusive) {
+            has_inconclusive = true;
+        } else if (inv.status.is_issue()) {
+            return .issues_found;
+        }
+    }
+    for (res.actions.items) |*act| {
+        if (act.status.is_issue()) return .issues_found;
+    }
+    for (res.observations.items) |*obs| {
+        if (obs.status.is_issue()) return .issues_found;
+    }
+    return if (has_inconclusive) .inconclusive else .ok;
 }
 
 // ==================================================================== invariant vacuity checks
@@ -397,9 +420,21 @@ fn check_invariants_vacuity(
     defer gpa.free(probe_cfg);
     for (spec.cfg.invariants.items) |inv_sid| {
         const inv_name = spec.strings.get(inv_sid);
-        const did = spec.find_def_by_name(inv_sid) orelse continue;
+        const did = spec.find_def_by_name(inv_sid) orelse {
+            try append_inv_error(
+                gpa,
+                spec,
+                res,
+                inv_name,
+                "Invariant definition could not be resolved in loaded AST.",
+            );
+            continue;
+        };
         const def = spec.store.defs.items[did];
-        if (def.body == invalid_id) continue;
+        if (def.body == invalid_id) {
+            try append_inv_error(gpa, spec, res, inv_name, "Invariant definition has no body.");
+            continue;
+        }
         var obls: std.ArrayList(InvObligation) = .empty;
         defer {
             for (obls.items) |*o| o.deinit(gpa);
@@ -409,13 +444,19 @@ fn check_invariants_vacuity(
         if (obls.items.len == 0) {
             const loc = spec.store.loc_of(def.body);
             const fname = loc_file_name(spec, loc);
+            const detail = try gpa.dupe(
+                u8,
+                "No implication or quantifier obligations found; non-vacuity is unverified.",
+            );
+            errdefer gpa.free(detail);
             try res.invariants.append(gpa, .{
                 .name = try gpa.dupe(u8, inv_name),
-                .status = .non_vacuous,
+                .status = .inconclusive,
                 .file = try gpa.dupe(u8, fname),
                 .line = loc.line_start,
                 .col = loc.col_start,
                 .clause = try gpa.dupe(u8, inv_name),
+                .detail = detail,
             });
             continue;
         }
@@ -423,6 +464,32 @@ fn check_invariants_vacuity(
             try run_inv_obligation(gpa, io, spec, inv_name, obl, probe_cfg, check_opts, res);
         }
     }
+}
+
+fn append_inv_error(
+    gpa: Allocator,
+    spec: *const mutate.LoadedSpec,
+    res: *VacuityResult,
+    inv_name: []const u8,
+    msg: []const u8,
+) !void {
+    assert(inv_name.len > 0);
+    assert(msg.len > 0);
+    const fname = try gpa.dupe(u8, spec.sources.items[0].name);
+    errdefer gpa.free(fname);
+    const name_copy = try gpa.dupe(u8, inv_name);
+    errdefer gpa.free(name_copy);
+    const clause_copy = try gpa.dupe(u8, inv_name);
+    errdefer gpa.free(clause_copy);
+    const detail = try gpa.dupe(u8, msg);
+    errdefer gpa.free(detail);
+    try res.invariants.append(gpa, .{
+        .name = name_copy,
+        .status = .check_error,
+        .file = fname,
+        .clause = clause_copy,
+        .detail = detail,
+    });
 }
 
 fn loc_file_name(spec: *const mutate.LoadedSpec, loc: ast.SrcLoc) []const u8 {
@@ -795,7 +862,7 @@ fn run_inv_obligation(
             .{probe.distinct},
         ),
         .check_error => try mutate.compact_snippet(gpa, probe.message orelse probe.status.label()),
-        .tautological => unreachable,
+        .tautological, .inconclusive => unreachable,
     };
     errdefer if (detail) |d| gpa.free(d);
     try res.invariants.append(gpa, .{
@@ -851,7 +918,18 @@ fn check_actions_coverage(
     defer gpa.free(base_buf);
     var full = pipeline.check_buffers(gpa, io, base_buf, state_cfg, check_opts);
     defer full.deinit(gpa);
-    if (full.status != .ok) return;
+    if (full.status != .ok) {
+        try append_action_error(
+            gpa,
+            spec,
+            res,
+            "Next",
+            0,
+            0,
+            full.message orelse full.status.label(),
+        );
+        return;
+    }
     for (roles.next_disjuncts.items) |nid| {
         try check_one_action(
             gpa,
@@ -866,6 +944,43 @@ fn check_actions_coverage(
             res,
         );
     }
+}
+
+const ActionSpan = struct { mod_idx: u32, span: mutate.ByteSpan };
+
+fn resolve_action_span(
+    gpa: Allocator,
+    spec: *const mutate.LoadedSpec,
+    res: *VacuityResult,
+    loc: ast.SrcLoc,
+) !?ActionSpan {
+    assert(spec.sources.items.len >= 1);
+    assert(spec.sources.items.len == spec.indices.items.len);
+    const mod_idx = spec.module_index_for_loc(loc) orelse {
+        try append_action_error(
+            gpa,
+            spec,
+            res,
+            "Next",
+            loc.line_start,
+            loc.col_start,
+            "Action source module could not be resolved.",
+        );
+        return null;
+    };
+    const span = spec.indices.items[mod_idx].span_of(loc) orelse {
+        try append_action_error(
+            gpa,
+            spec,
+            res,
+            "Next",
+            loc.line_start,
+            loc.col_start,
+            "Action source span could not be resolved.",
+        );
+        return null;
+    };
+    return .{ .mod_idx = mod_idx, .span = span };
 }
 
 fn check_one_action(
@@ -883,8 +998,9 @@ fn check_one_action(
     assert(nid < spec.store.nodes.items.len);
     assert(non_stutter.len > 0);
     const loc = spec.store.loc_of(nid);
-    const mod_idx = spec.module_index_for_loc(loc) orelse return;
-    const span = spec.indices.items[mod_idx].span_of(loc) orelse return;
+    const loc_span = (try resolve_action_span(gpa, spec, res, loc)) orelse return;
+    const mod_idx = loc_span.mod_idx;
+    const span = loc_span.span;
     const orig = spec.sources.items[mod_idx].bytes;
     const raw = orig[span.start..span.end];
     const dis_mod = try mutate.splice_source(gpa, orig, span.start, span.end, "FALSE");
@@ -905,7 +1021,7 @@ fn check_one_action(
         status = .dead_never_enabled;
         detail = try gpa.dupe(u8, "Disabling this disjunct leaves reachable states unchanged.");
     } else {
-        const ns_ok = try check_action_non_stutter(
+        const probe = try check_action_non_stutter(
             gpa,
             io,
             spec,
@@ -918,10 +1034,8 @@ fn check_one_action(
             dis.generated,
             check_opts,
         );
-        if (!ns_ok) {
-            status = .dead_stutter_only;
-            detail = try gpa.dupe(u8, "Action never produces a non-stuttering successor state.");
-        }
+        status = probe.status;
+        detail = probe.detail;
     }
     const snip = try mutate.compact_snippet(gpa, raw);
     errdefer gpa.free(snip);
@@ -939,6 +1053,38 @@ fn check_one_action(
     });
 }
 
+fn append_action_error(
+    gpa: Allocator,
+    spec: *const mutate.LoadedSpec,
+    res: *VacuityResult,
+    snippet: []const u8,
+    line: u32,
+    col: u32,
+    msg: []const u8,
+) !void {
+    assert(snippet.len > 0);
+    assert(msg.len > 0);
+    const snip = try mutate.compact_snippet(gpa, snippet);
+    errdefer gpa.free(snip);
+    const fname = try gpa.dupe(u8, spec.sources.items[0].name);
+    errdefer gpa.free(fname);
+    const detail = try mutate.compact_snippet(gpa, msg);
+    errdefer gpa.free(detail);
+    try res.actions.append(gpa, .{
+        .snippet = snip,
+        .status = .check_error,
+        .file = fname,
+        .line = line,
+        .col = col,
+        .detail = detail,
+    });
+}
+
+const NonStutterProbe = struct {
+    status: ActionCheckStatus,
+    detail: ?[]u8 = null,
+};
+
 fn check_action_non_stutter(
     gpa: Allocator,
     io: std.Io,
@@ -951,7 +1097,7 @@ fn check_action_non_stutter(
     state_cfg: []const u8,
     dis_generated: u64,
     check_opts: types.CheckOptions,
-) !bool {
+) !NonStutterProbe {
     assert(mod_idx < spec.sources.items.len);
     assert(non_stutter.len > 0);
     const suffix = try std.mem.concat(gpa, u8, &.{ ") /\\ ", non_stutter });
@@ -965,8 +1111,17 @@ fn check_action_non_stutter(
     defer gpa.free(ns_buf);
     var ns = pipeline.check_buffers(gpa, io, ns_buf, state_cfg, check_opts);
     defer ns.deinit(gpa);
-    if (ns.status != .ok) return true;
-    return ns.generated > dis_generated;
+    if (ns.status != .ok) {
+        return .{
+            .status = .check_error,
+            .detail = try mutate.compact_snippet(gpa, ns.message orelse ns.status.label()),
+        };
+    }
+    if (ns.generated > dis_generated) return .{ .status = .exercised };
+    return .{
+        .status = .dead_stutter_only,
+        .detail = try gpa.dupe(u8, "Action never produces a non-stuttering successor state."),
+    };
 }
 
 // ==================================================================== observation witness checks
@@ -1084,8 +1239,13 @@ pub fn write_text(w: *std.Io.Writer, res: *const VacuityResult) std.Io.Writer.Er
     try write_text_actions(w, res.actions.items);
     try write_text_observations(w, res.observations.items);
     const issues = res.issue_count();
-    if (issues == 0) {
+    if (res.status == .ok and issues == 0) {
         try w.writeAll("Quality summary: PASS (0 vacuity/observation issues).\n");
+    } else if (res.status == .inconclusive) {
+        try w.print(
+            "Quality summary: INCONCLUSIVE ({d} unverified/issue item(s)).\n",
+            .{issues},
+        );
     } else {
         try w.print("Quality summary: FAIL ({d} issue(s) found).\n", .{issues});
     }
@@ -1512,7 +1672,7 @@ test "observations pass on reachable predicates and fail on unreachable ones" {
         \\VARIABLE x
         \\Init == x = 0
         \\Next == (x < 3 /\ x' = x + 1) \/ (x = 3 /\ x' = 0)
-        \\Inv == x \in 0..3
+        \\Inv == x >= 0 => x \in 0..3
         \\ReachedMax == x = 3
         \\Impossible == x = 5
         \\====
@@ -1573,7 +1733,7 @@ test "vacuity flags empty universal quantifier domain and quality CLI works on f
         \\VARIABLE x
         \\Init == x = 0
         \\Next == (x < 1 /\ x' = x + 1) \/ (x = 1 /\ x' = 0)
-        \\Inv == x \in 0..1
+        \\Inv == x >= 0 => x \in 0..1
         \\HitOne == x = 1
         \\====
     });
@@ -1589,4 +1749,91 @@ test "vacuity flags empty universal quantifier domain and quality CLI works on f
     const code = try run_quality_cli(gpa, io, 2, &.{}, args, &aw.writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "\"reached\"") != null);
+}
+
+test "vacuity fails closed on 0-obligation invariants, check_error outcomes, and failed probe" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Invariant with 0 obligations must NEVER return ok or non_vacuous.
+    const zero_obl_tla =
+        \\---- MODULE ZeroOblSpec ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == (x < 1 /\ x' = x + 1) \/ (x = 1 /\ x' = 0)
+        \\PlainInv == x \in 0..1
+        \\====
+    ;
+    const zero_obl_cfg = "INIT Init\nNEXT Next\nINVARIANT PlainInv\nCHECK_DEADLOCK FALSE\n";
+    var inc_res = try run_buffers(gpa, io, zero_obl_tla, zero_obl_cfg, .{});
+    defer inc_res.deinit(gpa);
+    try testing.expectEqual(VacuityStatus.inconclusive, inc_res.status);
+    try testing.expect(inc_res.status != .ok);
+    try testing.expectEqual(exit_gate_failed, inc_res.exit_code());
+    try testing.expectEqual(@as(usize, 1), inc_res.invariants.items.len);
+    try testing.expectEqual(InvCheckStatus.inconclusive, inc_res.invariants.items[0].status);
+    try testing.expect(inc_res.invariants.items[0].status != .non_vacuous);
+    try testing.expect(inc_res.issue_count() >= 1);
+
+    // 2. check_error on invariant and action must count as issues and fail closed.
+    try testing.expect(InvCheckStatus.check_error.is_issue());
+    try testing.expect(InvCheckStatus.inconclusive.is_issue());
+    try testing.expect(ActionCheckStatus.check_error.is_issue());
+
+    const spec = try mutate.LoadedSpec.load_buffers(gpa, io, zero_obl_tla, zero_obl_cfg);
+    defer spec.destroy(gpa);
+    var err_res: VacuityResult = .{ .checked_vacuity = true };
+    defer err_res.deinit(gpa);
+    const probe_cfg = try mutate.rewrite_cfg_for_probe(gpa, spec.cfg_text, "__ttla_vac__", false);
+    defer gpa.free(probe_cfg);
+    const bad_obl: InvObligation = .{
+        .kind = .antecedent,
+        .file = try gpa.dupe(u8, "ZeroOblSpec"),
+        .line = 1,
+        .col = 1,
+        .clause = try gpa.dupe(u8, "UndefinedSym"),
+        .probe_pred = try gpa.dupe(u8, "UndefinedSym"),
+    };
+    defer @constCast(&bad_obl).deinit(gpa);
+    try run_inv_obligation(
+        gpa,
+        io,
+        spec,
+        "PlainInv",
+        &bad_obl,
+        probe_cfg,
+        .{ .quiet = true, .no_warning = true },
+        &err_res,
+    );
+    try testing.expectEqual(@as(usize, 1), err_res.invariants.items.len);
+    try testing.expectEqual(InvCheckStatus.check_error, err_res.invariants.items[0].status);
+    try testing.expectEqual(@as(u32, 1), err_res.issue_count());
+    try testing.expectEqual(VacuityStatus.issues_found, classify_vacuity_status(&err_res));
+
+    // 3. Failed non-stuttering probe must return check_error (never exercised / true).
+    const state_cfg = try mutate.rewrite_cfg_for_probe(gpa, spec.cfg_text, null, false);
+    defer gpa.free(state_cfg);
+    var roles = try mutate.SpecRoles.analyze(gpa, spec);
+    defer roles.deinit(gpa);
+    const act_nid = roles.next_disjuncts.items[0];
+    const act_loc = spec.store.loc_of(act_nid);
+    const act_span = spec.indices.items[0].span_of(act_loc).?;
+    const act_raw = spec.sources.items[0].bytes[act_span.start..act_span.end];
+    const probe = try check_action_non_stutter(
+        gpa,
+        io,
+        spec,
+        0,
+        act_span,
+        act_loc,
+        act_raw,
+        "(UndefinedVar' /= UndefinedVar)",
+        state_cfg,
+        0,
+        .{ .quiet = true, .no_warning = true },
+    );
+    defer if (probe.detail) |d| gpa.free(d);
+    try testing.expectEqual(ActionCheckStatus.check_error, probe.status);
+    try testing.expect(probe.status.is_issue());
 }

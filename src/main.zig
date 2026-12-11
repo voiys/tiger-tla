@@ -12,7 +12,7 @@ const tiger_tla = @import("tiger_tla");
 const localtime = @import("localtime.zig");
 const types = tiger_tla.types;
 
-pub const version = "0.11.0";
+pub const version = "0.11.1";
 
 /// Exit code for command-line usage errors (TLC and fasttlc use 1).
 pub const exit_usage: u8 = 1;
@@ -1632,6 +1632,7 @@ pub fn run_cli(
         try w.print("ttla {s} (tiger-tla)\n", .{version});
         return 0;
     }
+    if (try check_conflicting_modes(&opts, w)) |rc| return rc;
     var paths = try resolve_paths(gpa, opts.spec.?, opts.config);
     defer if (!env.skip_teardown) paths.deinit(gpa);
     const merged_libs = try merge_library_dirs(gpa, opts.library_dirs(), env.env_library_dirs);
@@ -1669,6 +1670,66 @@ pub fn run_cli(
         return run_ic3_cli(gpa, env, &opts, &paths, merged_libs, w);
     }
     return run_check(gpa, env, &opts, &paths, merged_libs, runner, w);
+}
+
+fn push_mode(out: *[12][]const u8, count: *usize, flag: []const u8) void {
+    assert(flag.len > 0);
+    assert(count.* < out.len);
+    out[count.*] = flag;
+    count.* += 1;
+    assert(count.* <= out.len);
+}
+
+fn collect_active_modes(opts: *const CliOptions, out: *[12][]const u8) usize {
+    assert(opts.workers >= 1);
+    assert(opts.observation_count <= observation_cap);
+    var count: usize = 0;
+    if (opts.dump_gpu_target != null) push_mode(out, &count, "--dump-gpu-kernel");
+    if (opts.gpu) push_mode(out, &count, "--gpu");
+    if (opts.gpu_sim) push_mode(out, &count, "--gpu-sim");
+    if (opts.prove) push_mode(out, &count, "--prove");
+    if (opts.trace_path != null) push_mode(out, &count, "--trace");
+    if (opts.vacuity or opts.observation_count > 0) {
+        push_mode(out, &count, if (opts.vacuity) "--vacuity" else "--observation");
+    }
+    if (opts.export_btor2_path != null) push_mode(out, &count, "--export-btor2");
+    if (opts.portfolio) {
+        push_mode(out, &count, "--portfolio");
+    } else if (opts.symbolic_ic3) {
+        push_mode(out, &count, if (opts.ic3_solver != null) "--ic3-solver" else "--symbolic=ic3");
+    }
+    if (opts.symbolic) push_mode(out, &count, "--symbolic");
+    if (opts.simulate) push_mode(out, &count, "-simulate");
+    assert(count <= out.len);
+    return count;
+}
+
+fn check_conflicting_modes(
+    opts: *const CliOptions,
+    w: *std.Io.Writer,
+) std.Io.Writer.Error!?u8 {
+    assert(opts.workers >= 1);
+    assert(types.CheckStatus.config_error.exit_code() == 151);
+    var modes: [12][]const u8 = undefined;
+    const count = collect_active_modes(opts, &modes);
+    if (count <= 1) return null;
+    var buf: [512]u8 = undefined;
+    var mw: std.Io.Writer = .fixed(&buf);
+    mw.writeAll("Conflicting mode flags: ") catch unreachable;
+    for (modes[0..count], 0..) |flag, idx| {
+        if (idx > 0) mw.writeAll(", ") catch unreachable;
+        mw.writeAll(flag) catch unreachable;
+    }
+    mw.writeAll(" cannot be combined.") catch unreachable;
+    const msg = mw.buffered();
+    assert(msg.len > "Conflicting mode flags: ".len);
+    if (opts.json) {
+        const res: types.CheckResult = .{ .status = .config_error, .message = msg };
+        try write_json(w, &res);
+    } else {
+        try w.print("Error: {s}\n", .{msg});
+    }
+    return types.CheckStatus.config_error.exit_code();
 }
 
 fn dispatch_quality_subcommand(
@@ -1756,6 +1817,92 @@ fn run_dump_gpu_cli(
     return 0;
 }
 
+fn check_gpu_assumptions(
+    gpa: std.mem.Allocator,
+    model_env: *tiger_tla.eval.ModelEnv,
+) error{OutOfMemory}!?types.CheckResult {
+    assert(model_env.frozen);
+    assert(model_env.frames.items.len == 0);
+    const got = model_env.check_assumptions() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{
+            .status = .assumption,
+            .message = try std.fmt.allocPrint(
+                gpa,
+                "Evaluating the assumptions failed.\n{s}",
+                .{model_env.error_text()},
+            ),
+        };
+    };
+    const fa = got orelse return null;
+    var at: std.ArrayList(u8) = .empty;
+    defer at.deinit(gpa);
+    model_env.loc_text(fa.node, &at) catch return error.OutOfMemory;
+    if (!fa.errored) {
+        return .{
+            .status = .assumption,
+            .message = try std.fmt.allocPrint(gpa, "Assumption {s} is false.", .{at.items}),
+        };
+    }
+    const status: types.CheckStatus = if (model_env.ctx.assert_failed)
+        .assertion
+    else
+        .assumption;
+    return .{
+        .status = status,
+        .message = try std.fmt.allocPrint(
+            gpa,
+            "Evaluating assumption {s} failed.\n{s}",
+            .{ at.items, model_env.error_text() },
+        ),
+    };
+}
+
+fn fallback_gpu_liveness(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    runner: EngineRunner,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.gpu or opts.gpu_sim);
+    assert(paths.spec_path.len > 0);
+    if (!opts.json and !opts.terse) {
+        const flag = if (opts.gpu_sim) "--gpu-sim" else "--gpu";
+        try w.print("GPU ({s}): spec has liveness properties; using CPU.\n", .{flag});
+    }
+    return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+}
+
+fn emit_gpu_check_result(
+    env: RunEnv,
+    opts: *const CliOptions,
+    start: std.Io.Timestamp,
+    result: *const types.CheckResult,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(opts.gpu or opts.gpu_sim);
+    assert(result.distinct <= result.generated or result.generated == 0);
+    assert(env.cpu_count >= 1);
+    if (opts.json) {
+        try write_json(w, result);
+        return result.exit_code();
+    }
+    const rep: Reporter = .{ .w = w, .tool = opts.tool };
+    var ts_buf: [19]u8 = undefined;
+    try write_header(rep, opts.workers, env.cpu_count);
+    const ts = now_timestamp(env, &ts_buf);
+    try write_report(rep, result, ts);
+    try rep.begin(2186, Reporter.cls_none);
+    try rep.w.writeAll("Finished in ");
+    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
+    try rep.w.print(" at ({s})", .{ts});
+    try rep.end(2186);
+    return result.exit_code();
+}
+
 fn run_gpu_cli(
     gpa: std.mem.Allocator,
     env: RunEnv,
@@ -1774,10 +1921,22 @@ fn run_gpu_cli(
         return run_check(gpa, env, opts, paths, library_dirs, runner, w);
     }
     var loaded: tiger_tla.gpu_ir.LoadedEnv = undefined;
-    loaded.load_file(gpa, env.io, paths.spec_path, paths.config_path, library_dirs) catch {
+    loaded.load_file(gpa, env.io, paths.spec_path, paths.config_path, library_dirs) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return run_check(gpa, env, opts, paths, library_dirs, runner, w);
     };
     defer if (!env.skip_teardown) loaded.deinit(gpa);
+    loaded.env.ctx.echo = !opts.json and !opts.terse;
+    loaded.env.ctx.config.deadlock = opts.check_deadlock and loaded.env.check_deadlock;
+    loaded.env.ctx.config.workers = opts.workers;
+    if (try check_gpu_assumptions(gpa, &loaded.env)) |af_in| {
+        var af = af_in;
+        defer if (!env.skip_teardown) af.deinit(gpa);
+        return emit_gpu_check_result(env, opts, std.Io.Timestamp.now(env.io, .awake), &af, w);
+    }
+    if (loaded.env.live_props.items.len > 0) {
+        return fallback_gpu_liveness(gpa, env, opts, paths, library_dirs, runner, w);
+    }
     var diag: tiger_tla.gpu_ir.LowerDiag = .{};
     var prog = tiger_tla.gpu_ir.lower_env(
         gpa,
@@ -1788,10 +1947,7 @@ fn run_gpu_cli(
         error.GpuUnsupported => {
             if (!opts.gpu_sim) {
                 if (!opts.json and !opts.terse) {
-                    try w.print(
-                        "GPU (--gpu): falling back to CPU ({s}).\n",
-                        .{diag.reason},
-                    );
+                    try w.print("GPU (--gpu): falling back to CPU ({s}).\n", .{diag.reason});
                 }
                 return run_check(gpa, env, opts, paths, library_dirs, runner, w);
             }
@@ -1816,11 +1972,8 @@ fn execute_gpu_prog(
 ) !u8 {
     assert(prog.vars.len > 0);
     assert(opts.gpu or opts.gpu_sim);
-    if (!opts.gpu_sim and prog.has_liveness) {
-        if (!opts.json and !opts.terse) {
-            try w.writeAll("GPU (--gpu): spec has liveness properties; using CPU.\n");
-        }
-        return run_check(gpa, env, opts, paths, library_dirs, runner, w);
+    if (prog.has_liveness) {
+        return fallback_gpu_liveness(gpa, env, opts, paths, library_dirs, runner, w);
     }
     const start = std.Io.Timestamp.now(env.io, .awake);
     const gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig = if (opts.gpu_sim)
@@ -1857,21 +2010,7 @@ fn execute_gpu_prog(
     }
     var result = try gpu_res.to_check_result(gpa);
     defer if (!env.skip_teardown) result.deinit(gpa);
-    if (opts.json) {
-        try write_json(w, &result);
-        return result.exit_code();
-    }
-    const rep: Reporter = .{ .w = w, .tool = opts.tool };
-    var ts_buf: [19]u8 = undefined;
-    try write_header(rep, opts.workers, env.cpu_count);
-    const ts = now_timestamp(env, &ts_buf);
-    try write_report(rep, &result, ts);
-    try rep.begin(2186, Reporter.cls_none);
-    try rep.w.writeAll("Finished in ");
-    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
-    try rep.w.print(" at ({s})", .{ts});
-    try rep.end(2186);
-    return result.exit_code();
+    return emit_gpu_check_result(env, opts, start, &result, w);
 }
 
 fn merge_library_dirs(
@@ -2240,8 +2379,9 @@ fn execute_pcal(
     }
     if (res.changed) try write_file_path(io, paths.spec_path, res.output);
     if (res.cfg) |cfg_bytes| {
-        std.Io.Dir.cwd().access(io, paths.config_path, .{}) catch {
-            try write_file_path(io, paths.config_path, cfg_bytes);
+        std.Io.Dir.cwd().access(io, paths.config_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => try write_file_path(io, paths.config_path, cfg_bytes),
+            else => return err,
         };
     }
     return 0;
@@ -2374,17 +2514,22 @@ fn execute_fix(
     defer if (cfg_opt) |*c| c.deinit(gpa);
     if (auto_cfg) cfg_opt = try tiger_tla.unicode_norm.infer_cfg(gpa, res.output);
     var wrote = false;
+    var need_write_cfg = false;
+    if (write_back and cfg_opt != null) {
+        if (read_file_path(gpa, io, paths.config_path)) |existing| {
+            gpa.free(existing);
+        } else |err| switch (err) {
+            error.FileNotFound => need_write_cfg = true,
+            else => return err,
+        }
+    }
     if (write_back and res.changed) {
         try write_file_path(io, paths.spec_path, res.output);
         wrote = true;
     }
-    if (write_back and cfg_opt != null) {
-        if (read_file_path(gpa, io, paths.config_path)) |existing| {
-            gpa.free(existing);
-        } else |_| {
-            try write_file_path(io, paths.config_path, cfg_opt.?.cfg_text);
-            wrote = true;
-        }
+    if (need_write_cfg) {
+        try write_file_path(io, paths.config_path, cfg_opt.?.cfg_text);
+        wrote = true;
     }
     const cfg_ptr: ?*const tiger_tla.unicode_norm.InferredCfg = if (cfg_opt) |*c| c else null;
     if (json_out) {
@@ -2716,10 +2861,17 @@ fn write_conform_output(
     assert(res.matched <= res.observations);
     assert(res.exit_code() == 0 or res.exit_code() >= 10);
     if (json_out) {
+        const ambiguous = res.notes != null or res.candidates > 1;
         try w.print(
-            "{{\"kind\":\"{s}\",\"matched\":{d},\"observations\":{d},\"candidates\":{d}",
-            .{ @tagName(res.kind), res.matched, res.observations, res.candidates },
+            "{{\"kind\":\"{s}\",\"matched\":{d},\"observations\":{d}," ++
+                "\"ignored\":{d},\"candidates\":{d}",
+            .{ @tagName(res.kind), res.matched, res.observations, res.ignored, res.candidates },
         );
+        if (ambiguous) try w.writeAll(",\"ambiguous\":true");
+        if (res.notes) |n| {
+            try w.writeAll(",\"notes\":");
+            try write_json_string(w, n);
+        }
         if (res.message) |m| {
             try w.writeAll(",\"message\":");
             try write_json_string(w, m);
@@ -2877,6 +3029,34 @@ fn aot_wrap(
     return aot.runner();
 }
 
+fn read_optional_config(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    config_path: []const u8,
+    result: *types.CheckResult,
+) !union(enum) { found: []u8, missing, failed } {
+    assert(config_path.len > 0);
+    assert(result.status == .ok);
+    if (read_file_path(gpa, io, config_path)) |bytes| {
+        return .{ .found = bytes };
+    } else |err| switch (err) {
+        error.FileNotFound => return .missing,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            result.* = .{
+                .status = .config_error,
+                .message = try std.fmt.allocPrint(
+                    gpa,
+                    "TLC encountered the following error reading the configuration file " ++
+                        "{s}:\n{s}",
+                    .{ config_path, @errorName(err) },
+                ),
+            };
+            return .failed;
+        },
+    }
+}
+
 fn execute_check_request(
     gpa: std.mem.Allocator,
     env: RunEnv,
@@ -2913,7 +3093,12 @@ fn execute_check_request(
     }
     const tla_src = if (norm_res) |*nr| nr.output else raw_tla;
     const tla_changed = if (norm_res) |*nr| nr.changed else false;
-    const cfg_disk = read_file_path(gpa, env.io, request.config_path) catch null;
+    const cfg_opt = try read_optional_config(gpa, env.io, request.config_path, result);
+    const cfg_disk: ?[]u8 = switch (cfg_opt) {
+        .found => |bytes| bytes,
+        .missing => null,
+        .failed => return,
+    };
     defer if (!env.skip_teardown) if (cfg_disk) |c| gpa.free(c);
     var inferred: ?tiger_tla.unicode_norm.InferredCfg = null;
     defer if (!env.skip_teardown) if (inferred) |*ic| ic.deinit(gpa);
@@ -4006,7 +4191,7 @@ test "CLI Wave 26B: mutate, quality, suite, --vacuity, and repeatable --observat
         \\Inc == x < 2 /\ x' = x + 1
         \\Reset == x = 2 /\ x' = 0
         \\Next == Inc \/ Reset
-        \\Safe == x \in 0..2
+        \\Safe == x >= 0 => x \in 0..2
         \\AtTwo == x = 2
         \\====
     });
@@ -4423,4 +4608,167 @@ test "parse_args: --aot, --aot-cache-dir, and --no-aot-cache" {
     try testing.expect(c.aot and c.no_aot_cache);
     const d = try parse_args(&.{"Spec"}, 4, &diag);
     try testing.expect(!d.aot);
+}
+
+test "cli P0: conflicting exclusive modes exit 151 while compatible modes pass" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const env = test_env(io);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+
+    const rc_text = try run_cli(
+        gpa,
+        env,
+        &.{ "--prove", "--trace", "t.ndjson", "--vacuity", "Spec.tla" },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 151), rc_text);
+    try testing.expect(has(aw.written(), "--prove"));
+    try testing.expect(has(aw.written(), "--trace"));
+    try testing.expect(has(aw.written(), "--vacuity"));
+
+    aw.clearRetainingCapacity();
+    const rc_json = try run_cli(
+        gpa,
+        env,
+        &.{ "--gpu", "--gpu-sim", "-json", "Spec.tla" },
+        pipeline_runner,
+        &aw.writer,
+    );
+    try testing.expectEqual(@as(u8, 151), rc_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("config_error", parsed.value.object.get("status").?.string);
+    try testing.expectEqualStrings("E2002", parsed.value.object.get("error_code").?.string);
+    try testing.expect(has(parsed.value.object.get("message").?.string, "--gpu-sim"));
+
+    // --portfolio + --symbolic=ic3 and --vacuity + --observation are compatible combinations
+    var modes: [12][]const u8 = undefined;
+    const p_ic3 = try parse_ok(&.{ "--portfolio", "--symbolic=ic3", "Spec.tla" });
+    try testing.expectEqual(@as(usize, 1), collect_active_modes(&p_ic3, &modes));
+    const vac_obs = try parse_ok(&.{ "--vacuity", "--observation", "Done", "Spec.tla" });
+    try testing.expectEqual(@as(usize, 1), collect_active_modes(&vac_obs, &modes));
+}
+
+test "cli P0: --gpu and --gpu-sim enforce ASSUME FALSE (exit 10) and CPU liveness (exit 13)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const env = test_env(io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "AssumeBad.tla", .data =
+        \\---- MODULE AssumeBad ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\ASSUME FALSE
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\Inv == x \in 0..2
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "AssumeBad.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "LiveBad.tla", .data =
+        \\---- MODULE LiveBad ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\TypeOK == x \in 0..2
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\Live == <>(x = 5)
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "LiveBad.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+    });
+
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const assume_p = try std.fs.path.join(gpa, &.{ base, "AssumeBad.tla" });
+    defer gpa.free(assume_p);
+    const live_p = try std.fs.path.join(gpa, &.{ base, "LiveBad.tla" });
+    defer gpa.free(live_p);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    for ([_][]const u8{ "--gpu-sim", "--gpu" }) |flag| {
+        aw.clearRetainingCapacity();
+        const a_argv: []const []const u8 = &.{ flag, "-json", assume_p };
+        const a_rc = try run_cli(gpa, env, a_argv, pipeline_runner, &aw.writer);
+        try testing.expectEqual(@as(u8, 10), a_rc);
+        try testing.expect(has(aw.written(), "\"status\":\"assumption\""));
+        try testing.expect(has(aw.written(), "\"error_code\":\"E5001\""));
+
+        aw.clearRetainingCapacity();
+        const l_argv: []const []const u8 = &.{ flag, "-json", live_p };
+        const l_rc = try run_cli(gpa, env, l_argv, pipeline_runner, &aw.writer);
+        try testing.expectEqual(@as(u8, 13), l_rc);
+        try testing.expect(has(aw.written(), "\"status\":\"property\""));
+    }
+}
+
+test "cli P0: conform JSON exposes ignored, ambiguous, and notes; fix propagates unreadable cfg" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const env = test_env(io);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+
+    const plain: tiger_tla.conform.ConformResult = .{
+        .kind = .ok,
+        .matched = 3,
+        .observations = 3,
+        .ignored = 0,
+        .candidates = 1,
+    };
+    try write_conform_output(&aw.writer, &plain, true);
+    const p_plain = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer p_plain.deinit();
+    try testing.expectEqual(@as(i64, 0), p_plain.value.object.get("ignored").?.integer);
+    try testing.expect(p_plain.value.object.get("ambiguous") == null);
+    try testing.expect(p_plain.value.object.get("notes") == null);
+
+    aw.clearRetainingCapacity();
+    const amb: tiger_tla.conform.ConformResult = .{
+        .kind = .ok,
+        .matched = 2,
+        .observations = 2,
+        .ignored = 4,
+        .candidates = 2,
+        .notes = "Invariant P violated in 1 of 2 states.\n",
+    };
+    try write_conform_output(&aw.writer, &amb, true);
+    const p_amb = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer p_amb.deinit();
+    try testing.expectEqual(@as(i64, 4), p_amb.value.object.get("ignored").?.integer);
+    try testing.expect(p_amb.value.object.get("ambiguous").?.bool);
+    try testing.expectEqualStrings(
+        "Invariant P violated in 1 of 2 states.\n",
+        p_amb.value.object.get("notes").?.string,
+    );
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "FixCfg.tla", .data =
+        \\---- MODULE FixCfg ----
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = x
+        \\====
+    });
+    // Create a directory at FixCfg.cfg so read_file_path fails with error.IsDir (not FileNotFound).
+    try tmp.dir.createDirPath(io, "FixCfg.cfg");
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const spec_p = try std.fs.path.join(gpa, &.{ base, "FixCfg.tla" });
+    defer gpa.free(spec_p);
+    aw.clearRetainingCapacity();
+    const fix_argv: []const []const u8 = &.{ "fix", "--write", "--auto-cfg", spec_p };
+    try testing.expectError(error.IsDir, run_cli(gpa, env, fix_argv, pipeline_runner, &aw.writer));
 }

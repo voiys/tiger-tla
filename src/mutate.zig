@@ -998,9 +998,29 @@ pub const MutationKind = enum(u8) {
     }
 };
 
+pub const KillKind = enum(u8) {
+    none,
+    invariant,
+    property,
+    action_property,
+    assertion,
+    deadlock,
+    assumption,
+
+    pub fn label(self: KillKind) []const u8 {
+        const s = @tagName(self);
+        assert(s.len > 0);
+        assert(@intFromEnum(self) <= @intFromEnum(KillKind.assumption));
+        return s;
+    }
+};
+
 pub const MutantOutcome = enum(u8) {
     killed,
+    killed_deadlock,
+    killed_assumption,
     survived,
+    errored,
     equivalent_or_error,
     skipped_timeout,
 
@@ -1015,6 +1035,7 @@ pub const MutantOutcome = enum(u8) {
 pub const MutateStatus = enum(u8) {
     ok,
     below_threshold,
+    inconclusive,
     baseline_failed,
     no_oracles,
     spec_error,
@@ -1057,6 +1078,7 @@ pub const MutantSite = struct {
 pub const MutantReport = struct {
     site: MutantSite,
     outcome: MutantOutcome = .skipped_timeout,
+    kill_kind: KillKind = .none,
     killed_by: ?[]u8 = null,
     detail: ?[]u8 = null,
     elapsed_ms: u64 = 0,
@@ -1093,10 +1115,16 @@ pub const MutateResult = struct {
     properties_count: u32 = 0,
     total_generated: u32 = 0,
     killed: u32 = 0,
+    killed_oracle: u32 = 0,
+    killed_deadlock: u32 = 0,
+    killed_assumption: u32 = 0,
     survived: u32 = 0,
+    errored: u32 = 0,
+    timed_out: u32 = 0,
     equivalent_or_error: u32 = 0,
     skipped_timeout: u32 = 0,
     score_pct: f64 = 0.0,
+    oracle_score_pct: f64 = 0.0,
     min_score: ?f64 = null,
     elapsed_ms: u64 = 0,
     reports: std.ArrayList(MutantReport) = .empty,
@@ -1107,12 +1135,18 @@ pub const MutateResult = struct {
         return self.killed + self.survived;
     }
 
+    pub fn total_tested(self: *const MutateResult) u32 {
+        assert(self.killed <= mutants_hard_cap);
+        assert(self.survived + self.errored + self.timed_out <= mutants_hard_cap);
+        return self.killed + self.survived + self.errored + self.timed_out;
+    }
+
     pub fn exit_code(self: *const MutateResult) u8 {
         assert(self.killed + self.survived <= self.reports.items.len);
         assert(self.score_pct >= 0.0 and self.score_pct <= 100.0001);
         return switch (self.status) {
             .ok => 0,
-            .below_threshold => exit_gate_failed,
+            .below_threshold, .inconclusive => exit_gate_failed,
             .no_oracles => types.CheckStatus.config_error.exit_code(),
             .baseline_failed => if (self.baseline_exit_code != 0) self.baseline_exit_code else 12,
             .spec_error => types.CheckStatus.parse_error.exit_code(),
@@ -1839,7 +1873,7 @@ fn run_loaded(
     var mut_opts = check_opts;
     mut_opts.dfid_depth = mutant_depth;
     try execute_mutants(gpa, io, spec, mut_opts, opts, start, &res);
-    finalize_score(&res, elapsed_ms_since(io, start));
+    try finalize_score(gpa, &res, elapsed_ms_since(io, start));
     return res;
 }
 
@@ -1875,6 +1909,7 @@ fn execute_mutants(
         if (opts.timeout_ms > 0 and elapsed_ms_since(io, start) >= opts.timeout_ms) {
             report.outcome = .skipped_timeout;
             res.skipped_timeout += 1;
+            res.timed_out += 1;
         } else {
             try evaluate_one_mutant(gpa, io, spec, check_opts, &report, res);
         }
@@ -1930,10 +1965,33 @@ fn evaluate_one_mutant(
     defer check.deinit(gpa);
     report.elapsed_ms = elapsed_ms_since(io, m_start);
     switch (check.status) {
-        .invariant, .property, .action_property, .deadlock, .assertion, .assumption => {
+        .invariant, .property, .action_property, .assertion => |st| {
             report.outcome = .killed;
+            report.kill_kind = switch (st) {
+                .invariant => .invariant,
+                .property => .property,
+                .action_property => .action_property,
+                .assertion => .assertion,
+                else => unreachable,
+            };
             res.killed += 1;
-            const by = check.violated_name orelse check.status.label();
+            res.killed_oracle += 1;
+            const by = check.violated_name orelse st.label();
+            report.killed_by = try gpa.dupe(u8, by);
+        },
+        .deadlock => {
+            report.outcome = .killed_deadlock;
+            report.kill_kind = .deadlock;
+            res.killed += 1;
+            res.killed_deadlock += 1;
+            report.killed_by = try gpa.dupe(u8, "deadlock");
+        },
+        .assumption => {
+            report.outcome = .killed_assumption;
+            report.kill_kind = .assumption;
+            res.killed += 1;
+            res.killed_assumption += 1;
+            const by = check.violated_name orelse "assumption";
             report.killed_by = try gpa.dupe(u8, by);
         },
         .ok => {
@@ -1941,26 +1999,48 @@ fn evaluate_one_mutant(
             res.survived += 1;
         },
         .parse_error, .config_error, .runtime_error, .tautology => {
-            report.outcome = .equivalent_or_error;
+            report.outcome = .errored;
+            res.errored += 1;
             res.equivalent_or_error += 1;
             const why = check.message orelse check.status.label();
             report.detail = try compact_snippet(gpa, why);
         },
     }
+    assert(res.killed == res.killed_oracle + res.killed_deadlock + res.killed_assumption);
 }
 
-fn finalize_score(res: *MutateResult, elapsed_ms: u64) void {
+fn finalize_score(gpa: Allocator, res: *MutateResult, elapsed_ms: u64) !void {
     assert(elapsed_ms < 1 << 50);
     assert(res.status == .ok);
     res.elapsed_ms = elapsed_ms;
-    const valid = res.valid_mutants();
-    res.score_pct = if (valid > 0)
-        (@as(f64, @floatFromInt(res.killed)) * 100.0) / @as(f64, @floatFromInt(valid))
+    const total = res.total_tested();
+    res.score_pct = if (total > 0)
+        (@as(f64, @floatFromInt(res.killed)) * 100.0) / @as(f64, @floatFromInt(total))
+    else
+        0.0;
+    res.oracle_score_pct = if (total > 0)
+        (@as(f64, @floatFromInt(res.killed_oracle)) * 100.0) / @as(f64, @floatFromInt(total))
     else
         0.0;
     if (res.min_score) |min_s| {
-        if (valid == 0 or res.score_pct + 1e-9 < min_s) {
+        if (total == 0 or res.valid_mutants() == 0 or res.score_pct + 1e-9 < min_s) {
             res.status = .below_threshold;
+            if (res.valid_mutants() == 0 and res.message == null) {
+                res.message = try std.fmt.allocPrint(
+                    gpa,
+                    "No valid mutants evaluated ({d} errored, {d} timed out).",
+                    .{ res.errored, res.timed_out },
+                );
+            }
+        }
+    } else if (res.valid_mutants() == 0) {
+        res.status = .inconclusive;
+        if (res.message == null) {
+            res.message = try std.fmt.allocPrint(
+                gpa,
+                "Mutation testing inconclusive: 0 valid mutants ({d} errored, {d} timed out).",
+                .{ res.errored, res.timed_out },
+            );
         }
     }
 }
@@ -1989,19 +2069,31 @@ pub fn write_text(w: *std.Io.Writer, res: *const MutateResult) std.Io.Writer.Err
         },
     );
     try w.print(
-        "Mutation score: {d:.1}% ({d}/{d} killed, {d} survived, {d} error/equiv, {d} skipped) " ++
-            "[{d} generated, {d}ms]\n",
+        "Mutation score: {d:.1}% ({d}/{d} killed [oracle={d}, deadlock={d}, assumption={d}], " ++
+            "{d} survived, {d} errored, {d} timed_out) [{d} generated, {d}ms]\n",
         .{
             res.score_pct,
             res.killed,
-            res.valid_mutants(),
+            res.total_tested(),
+            res.killed_oracle,
+            res.killed_deadlock,
+            res.killed_assumption,
             res.survived,
-            res.equivalent_or_error,
-            res.skipped_timeout,
+            res.errored,
+            res.timed_out,
             res.total_generated,
             res.elapsed_ms,
         },
     );
+    if (res.killed_deadlock > 0 or res.killed_assumption > 0) {
+        try w.print(
+            "Oracle-only score: {d:.1}% ({d}/{d} killed by invariant/property/assert)\n",
+            .{ res.oracle_score_pct, res.killed_oracle, res.total_tested() },
+        );
+    }
+    if (res.status == .inconclusive) {
+        try w.print("\nInconclusive: {s}\n", .{res.message orelse "0 valid mutants evaluated"});
+    }
     if (res.survived > 0) {
         try w.writeAll("\nSurviving mutants (weak invariants or dead actions):\n");
         for (res.reports.items) |*r| {
@@ -2045,16 +2137,26 @@ pub fn write_json(w: *std.Io.Writer, res: *const MutateResult) std.Io.Writer.Err
         },
     );
     try w.print(
-        ",\"killed\":{d},\"survived\":{d},\"equivalent_or_error\":{d},\"skipped_timeout\":{d}" ++
-            ",\"valid_mutants\":{d},\"total_generated\":{d},\"score_pct\":{d:.2}",
+        ",\"killed\":{d},\"killed_oracle\":{d},\"killed_deadlock\":{d}," ++
+            "\"killed_assumption\":{d},\"survived\":{d},\"errored\":{d},\"timed_out\":{d}," ++
+            "\"equivalent_or_error\":{d},\"skipped_timeout\":{d},\"valid_mutants\":{d}," ++
+            "\"total_tested\":{d},\"total_generated\":{d},\"score_pct\":{d:.2}," ++
+            "\"oracle_score_pct\":{d:.2}",
         .{
             res.killed,
+            res.killed_oracle,
+            res.killed_deadlock,
+            res.killed_assumption,
             res.survived,
+            res.errored,
+            res.timed_out,
             res.equivalent_or_error,
             res.skipped_timeout,
             res.valid_mutants(),
+            res.total_tested(),
             res.total_generated,
             res.score_pct,
+            res.oracle_score_pct,
         },
     );
     if (res.min_score) |ms| try w.print(",\"min_score\":{d:.2}", .{ms});
@@ -2069,9 +2171,10 @@ pub fn write_json(w: *std.Io.Writer, res: *const MutateResult) std.Io.Writer.Err
 fn write_mutant_json(w: *std.Io.Writer, r: *const MutantReport) std.Io.Writer.Error!void {
     assert(r.site.line >= 1);
     assert(r.site.col >= 1);
-    try w.print("{{\"id\":{d},\"kind\":\"{s}\",\"outcome\":\"{s}\",\"file\":", .{
-        r.site.id, r.site.kind.label(), r.outcome.label(),
-    });
+    try w.print(
+        "{{\"id\":{d},\"kind\":\"{s}\",\"outcome\":\"{s}\",\"kill_kind\":\"{s}\",\"file\":",
+        .{ r.site.id, r.site.kind.label(), r.outcome.label(), r.kill_kind.label() },
+    );
     try write_json_string(w, r.site.file_name);
     try w.writeAll(",\"def\":");
     try write_json_string(w, r.site.def_name);
@@ -2458,4 +2561,107 @@ test "mutate CLI runs end-to-end on temp files without leaks" {
     const code = try run_cli(gpa, io, 2, &.{}, args, &aw.writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "\"score_pct\":") != null);
+}
+
+test "mutate counts errored and timed_out mutants in denominator and distinguishes deadlock kills" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Errored mutants (out-of-bounds sequence index on mutation) must reduce score below 100%.
+    const err_tla =
+        \\---- MODULE MutErr ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLE idx
+        \\SeqVals == <<10, 20>>
+        \\Init == idx = 1
+        \\Next == (idx = 1 /\ idx' = idx + 1) \/ (idx = 2 /\ idx' = 1)
+        \\Inv == SeqVals[idx] > 0 /\ idx \in 1..2
+        \\====
+    ;
+    const err_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var err_res = try run_buffers(gpa, io, err_tla, err_cfg, .{
+        .max_mutants = 64,
+        .min_score = 100.0,
+    });
+    defer err_res.deinit(gpa);
+    try testing.expect(err_res.errored > 0);
+    try testing.expectEqual(
+        err_res.total_tested(),
+        err_res.killed + err_res.survived + err_res.errored + err_res.timed_out,
+    );
+    try testing.expect(err_res.score_pct < 100.0);
+    try testing.expectEqual(MutateStatus.below_threshold, err_res.status);
+    try testing.expectEqual(exit_gate_failed, err_res.exit_code());
+
+    // 2. Timed-out mutants (and all-errored/timed-out cases) never inflate score to 100%.
+    var synthetic: MutateResult = .{
+        .killed = 2,
+        .killed_oracle = 2,
+        .errored = 1,
+        .timed_out = 1,
+        .equivalent_or_error = 1,
+        .skipped_timeout = 1,
+        .min_score = 80.0,
+    };
+    try synthetic.reports.appendNTimes(gpa, .{
+        .site = .{
+            .id = 0,
+            .kind = .relational_flip,
+            .module_index = 0,
+            .file_name = &.{},
+            .def_name = &.{},
+            .line = 1,
+            .col = 1,
+            .byte_start = 0,
+            .byte_end = 0,
+            .replacement = &.{},
+            .before_snippet = &.{},
+            .after_snippet = &.{},
+        },
+        .outcome = .killed,
+    }, 4);
+    defer synthetic.deinit(gpa);
+    try finalize_score(gpa, &synthetic, 10);
+    try testing.expectEqual(@as(u32, 4), synthetic.total_tested());
+    try testing.expectApproxEqAbs(@as(f64, 50.0), synthetic.score_pct, 0.01);
+    try testing.expectEqual(MutateStatus.below_threshold, synthetic.status);
+
+    var all_bad: MutateResult = .{
+        .errored = 2,
+        .timed_out = 1,
+        .equivalent_or_error = 2,
+        .skipped_timeout = 1,
+    };
+    defer all_bad.deinit(gpa);
+    try finalize_score(gpa, &all_bad, 10);
+    try testing.expectEqual(MutateStatus.inconclusive, all_bad.status);
+    try testing.expectEqual(exit_gate_failed, all_bad.exit_code());
+
+    // 3. Deadlock kills are tracked separately from oracle kills in counts and output.
+    const dl_tla =
+        \\---- MODULE MutDeadlock ----
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Step == x = 0 /\ x' = 1
+        \\Back == x = 1 /\ x' = 0
+        \\Next == Step \/ Back
+        \\TrueInv == x = x
+        \\====
+    ;
+    const dl_cfg = "INIT Init\nNEXT Next\nINVARIANT TrueInv\nCHECK_DEADLOCK TRUE\n";
+    var dl_res = try run_buffers(gpa, io, dl_tla, dl_cfg, .{ .max_mutants = 32 });
+    defer dl_res.deinit(gpa);
+    try testing.expect(dl_res.killed_deadlock > 0);
+    try testing.expectEqual(@as(u32, 0), dl_res.killed_oracle);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), dl_res.oracle_score_pct, 0.01);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try write_text(&aw.writer, &dl_res);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "deadlock=") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "Oracle-only score:") != null);
+    aw.clearRetainingCapacity();
+    try write_json(&aw.writer, &dl_res);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"killed_deadlock\":") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"killed_oracle\":0") != null);
 }

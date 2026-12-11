@@ -133,12 +133,27 @@ pub const SuiteManifest = struct {
     }
 };
 
+pub const CaseOutcome = enum(u8) {
+    passed,
+    failed,
+    inconclusive,
+    skipped,
+
+    pub fn label(self: CaseOutcome) []const u8 {
+        const s = @tagName(self);
+        assert(s.len > 0);
+        assert(@intFromEnum(self) <= @intFromEnum(CaseOutcome.skipped));
+        return s;
+    }
+};
+
 pub const CaseResult = struct {
     name: []u8,
     spec: []u8,
     expected: ExpectVerdict,
     actual: []u8,
     passed: bool,
+    outcome: CaseOutcome = .passed,
     distinct: u64 = 0,
     generated: u64 = 0,
     violated_name: ?[]u8 = null,
@@ -169,6 +184,7 @@ pub const SuiteOptions = struct {
 pub const SuiteStatus = enum(u8) {
     ok,
     fail,
+    inconclusive,
     manifest_error,
 
     pub fn label(self: SuiteStatus) []const u8 {
@@ -185,16 +201,18 @@ pub const SuiteResult = struct {
     message: ?[]u8 = null,
     passed: u32 = 0,
     failed: u32 = 0,
+    inconclusive: u32 = 0,
+    skipped: u32 = 0,
     elapsed_ms: u64 = 0,
     results: std.ArrayList(CaseResult) = .empty,
 
     pub fn exit_code(self: *const SuiteResult) u8 {
-        assert(self.passed + self.failed == self.results.items.len or
+        assert(self.passed + self.failed + self.inconclusive == self.results.items.len or
             self.status == .manifest_error);
         assert(@intFromEnum(self.status) <= @intFromEnum(SuiteStatus.manifest_error));
         return switch (self.status) {
             .ok => 0,
-            .fail => exit_gate_failed,
+            .fail, .inconclusive => exit_gate_failed,
             .manifest_error => types.CheckStatus.config_error.exit_code(),
         };
     }
@@ -347,6 +365,23 @@ fn parse_json_case(
     return c;
 }
 
+fn parse_json_opt_str(
+    gpa: Allocator,
+    doc: *const conform.JsonDoc,
+    obj_id: u32,
+    key: []const u8,
+    err_buf: *std.ArrayList(u8),
+) ParseError!?[]u8 {
+    assert(doc.node(obj_id).kind == .obj);
+    assert(key.len > 0);
+    const id = doc.get(obj_id, key) orelse return null;
+    if (doc.node(id).kind != .str) {
+        try append_err(gpa, err_buf, "'{s}' must be a string.", .{key});
+        return error.InvalidManifest;
+    }
+    return try gpa.dupe(u8, doc.str(id));
+}
+
 fn parse_json_case_strings(
     gpa: Allocator,
     doc: *const conform.JsonDoc,
@@ -356,33 +391,62 @@ fn parse_json_case_strings(
 ) ParseError!void {
     assert(doc.node(obj_id).kind == .obj);
     assert(c.spec.len == 0);
-    if (doc.get(obj_id, "name")) |id| {
-        if (doc.node(id).kind == .str) c.name = try gpa.dupe(u8, doc.str(id));
-    }
-    if (doc.get(obj_id, "spec")) |id| {
-        if (doc.node(id).kind == .str) c.spec = try gpa.dupe(u8, doc.str(id));
-    }
-    if (doc.get(obj_id, "config")) |id| {
-        if (doc.node(id).kind == .str) c.config = try gpa.dupe(u8, doc.str(id));
-    }
-    if (doc.get(obj_id, "trace")) |id| {
-        if (doc.node(id).kind == .str) c.trace = try gpa.dupe(u8, doc.str(id));
-    }
-    if (doc.get(obj_id, "expect")) |id| {
-        if (doc.node(id).kind != .str) {
-            try err_buf.appendSlice(gpa, "'expect' must be a string.");
-            return error.InvalidManifest;
-        }
-        c.expect = ExpectVerdict.parse(doc.str(id)) orelse {
-            try append_err(gpa, err_buf, "Unknown expect verdict '{s}'.", .{doc.str(id)});
+    if (try parse_json_opt_str(gpa, doc, obj_id, "name", err_buf)) |s| c.name = s;
+    if (try parse_json_opt_str(gpa, doc, obj_id, "spec", err_buf)) |s| c.spec = s;
+    if (try parse_json_opt_str(gpa, doc, obj_id, "config", err_buf)) |s| c.config = s;
+    if (try parse_json_opt_str(gpa, doc, obj_id, "trace", err_buf)) |s| c.trace = s;
+    if (try parse_json_opt_str(gpa, doc, obj_id, "expect", err_buf)) |s| {
+        defer gpa.free(s);
+        c.expect = ExpectVerdict.parse(s) orelse {
+            try append_err(gpa, err_buf, "Unknown expect verdict '{s}'.", .{s});
             return error.UnknownVerdict;
         };
         c.expect_set = true;
     }
-    const viol = doc.get(obj_id, "expect_violated") orelse doc.get(obj_id, "violated_name");
-    if (viol) |id| {
-        if (doc.node(id).kind == .str) c.expect_violated = try gpa.dupe(u8, doc.str(id));
+    if (try parse_json_opt_str(gpa, doc, obj_id, "expect_violated", err_buf)) |s| {
+        c.expect_violated = s;
+    } else if (try parse_json_opt_str(gpa, doc, obj_id, "violated_name", err_buf)) |s| {
+        c.expect_violated = s;
     }
+}
+
+fn parse_json_opt_bool(
+    gpa: Allocator,
+    doc: *const conform.JsonDoc,
+    obj_id: u32,
+    key: []const u8,
+    err_buf: *std.ArrayList(u8),
+) ParseError!?bool {
+    assert(doc.node(obj_id).kind == .obj);
+    assert(key.len > 0);
+    const id = doc.get(obj_id, key) orelse return null;
+    if (doc.node(id).kind != .bool) {
+        try append_err(gpa, err_buf, "'{s}' must be a boolean.", .{key});
+        return error.InvalidManifest;
+    }
+    return doc.node(id).int != 0;
+}
+
+fn parse_json_opt_uint(
+    gpa: Allocator,
+    doc: *const conform.JsonDoc,
+    obj_id: u32,
+    key: []const u8,
+    min_val: i64,
+    max_val: i64,
+    err_buf: *std.ArrayList(u8),
+) ParseError!?u64 {
+    assert(doc.node(obj_id).kind == .obj);
+    assert(min_val <= max_val);
+    const id = doc.get(obj_id, key) orelse return null;
+    const n = doc.node(id);
+    if (n.kind != .int or n.int < min_val or n.int > max_val) {
+        try append_err(gpa, err_buf, "'{s}' must be an integer in {d}..{d}.", .{
+            key, min_val, max_val,
+        });
+        return error.InvalidManifest;
+    }
+    return @intCast(n.int);
 }
 
 fn parse_json_case_gates(
@@ -394,41 +458,45 @@ fn parse_json_case_gates(
 ) ParseError!void {
     assert(doc.node(obj_id).kind == .obj);
     assert(c.observations.items.len == 0);
-    if (doc.get(obj_id, "deadlock")) |id| {
-        if (doc.node(id).kind == .bool) c.check_deadlock = doc.node(id).int != 0;
+    if (try parse_json_opt_bool(gpa, doc, obj_id, "deadlock", err_buf)) |b| c.check_deadlock = b;
+    if (try parse_json_opt_bool(gpa, doc, obj_id, "strict", err_buf)) |b| c.strict = b;
+    if (try parse_json_opt_bool(gpa, doc, obj_id, "stutter", err_buf)) |b| c.stutter = b;
+    if (try parse_json_opt_bool(gpa, doc, obj_id, "vacuity", err_buf)) |b| c.vacuity_gate = b;
+    if (try parse_json_opt_uint(gpa, doc, obj_id, "workers", 1, workers_max, err_buf)) |v| {
+        c.workers = @intCast(v);
     }
-    if (doc.get(obj_id, "strict")) |id| {
-        if (doc.node(id).kind == .bool) c.strict = doc.node(id).int != 0;
+    if (try parse_json_opt_uint(gpa, doc, obj_id, "max_mutants", 0, 4096, err_buf)) |v| {
+        c.max_mutants = @intCast(v);
     }
-    if (doc.get(obj_id, "stutter")) |id| {
-        if (doc.node(id).kind == .bool) c.stutter = doc.node(id).int != 0;
+    const max_i64 = std.math.maxInt(i64);
+    if (try parse_json_opt_uint(gpa, doc, obj_id, "timeout_ms", 0, max_i64, err_buf)) |v| {
+        c.timeout_ms = v;
     }
-    if (doc.get(obj_id, "vacuity")) |id| {
-        if (doc.node(id).kind == .bool) c.vacuity_gate = doc.node(id).int != 0;
+    if (try parse_json_opt_uint(gpa, doc, obj_id, "min_distinct", 0, max_i64, err_buf)) |v| {
+        c.min_distinct = v;
     }
-    if (doc.get(obj_id, "workers")) |id| {
-        const n = doc.node(id);
-        if (n.kind == .int and n.int >= 1 and n.int <= workers_max) c.workers = @intCast(n.int);
+    if (try parse_json_opt_uint(gpa, doc, obj_id, "max_distinct", 0, max_i64, err_buf)) |v| {
+        c.max_distinct = v;
     }
-    if (doc.get(obj_id, "max_mutants")) |id| {
-        const n = doc.node(id);
-        if (n.kind == .int and n.int >= 0) c.max_mutants = @intCast(@min(n.int, 4096));
-    }
-    if (doc.get(obj_id, "timeout_ms")) |id| {
-        const n = doc.node(id);
-        if (n.kind == .int and n.int >= 0) c.timeout_ms = @intCast(n.int);
-    }
-    if (doc.get(obj_id, "min_distinct")) |id| {
-        const n = doc.node(id);
-        if (n.kind == .int and n.int >= 0) c.min_distinct = @intCast(n.int);
-    }
-    if (doc.get(obj_id, "max_distinct")) |id| {
-        const n = doc.node(id);
-        if (n.kind == .int and n.int >= 0) c.max_distinct = @intCast(n.int);
-    }
+    try parse_json_case_score_and_obs(gpa, doc, obj_id, c, err_buf);
+}
+
+fn parse_json_case_score_and_obs(
+    gpa: Allocator,
+    doc: *const conform.JsonDoc,
+    obj_id: u32,
+    c: *SuiteCase,
+    err_buf: *std.ArrayList(u8),
+) ParseError!void {
+    assert(doc.node(obj_id).kind == .obj);
+    assert(c.observations.items.len == 0);
     if (doc.get(obj_id, "min_mutation_score")) |id| {
-        const raw = doc.raw(id);
-        const f = std.fmt.parseFloat(f64, raw) catch {
+        const n = doc.node(id);
+        if (n.kind != .int and n.kind != .num) {
+            try err_buf.appendSlice(gpa, "'min_mutation_score' must be a number 0..100.");
+            return error.InvalidManifest;
+        }
+        const f = std.fmt.parseFloat(f64, doc.raw(id)) catch {
             try err_buf.appendSlice(gpa, "'min_mutation_score' must be a number 0..100.");
             return error.InvalidManifest;
         };
@@ -444,9 +512,25 @@ fn parse_json_case_gates(
             return error.InvalidManifest;
         }
         for (doc.items(id)) |elem| {
-            if (doc.node(elem).kind != .str) continue;
-            if (c.observations.items.len >= vacuity.observations_cap) break;
-            try c.observations.append(gpa, try gpa.dupe(u8, doc.str(elem)));
+            if (doc.node(elem).kind != .str) {
+                try err_buf.appendSlice(gpa, "'observations' entries must be strings.");
+                return error.InvalidManifest;
+            }
+            const s = doc.str(elem);
+            if (s.len == 0) {
+                try err_buf.appendSlice(gpa, "'observations' entries must not be empty.");
+                return error.InvalidManifest;
+            }
+            if (c.observations.items.len >= vacuity.observations_cap) {
+                try append_err(
+                    gpa,
+                    err_buf,
+                    "Too many 'observations' entries (max {d}).",
+                    .{vacuity.observations_cap},
+                );
+                return error.InvalidManifest;
+            }
+            try c.observations.append(gpa, try gpa.dupe(u8, s));
         }
     }
 }
@@ -588,13 +672,13 @@ fn apply_toml_case_kv(
         if (c.expect_violated) |old| gpa.free(old);
         c.expect_violated = try gpa.dupe(u8, s);
     } else if (std.mem.eql(u8, key, "deadlock")) {
-        c.check_deadlock = std.ascii.eqlIgnoreCase(s, "true");
+        c.check_deadlock = try parse_toml_bool(gpa, key, s, err_buf);
     } else if (std.mem.eql(u8, key, "strict")) {
-        c.strict = std.ascii.eqlIgnoreCase(s, "true");
+        c.strict = try parse_toml_bool(gpa, key, s, err_buf);
     } else if (std.mem.eql(u8, key, "stutter")) {
-        c.stutter = std.ascii.eqlIgnoreCase(s, "true");
+        c.stutter = try parse_toml_bool(gpa, key, s, err_buf);
     } else if (std.mem.eql(u8, key, "vacuity")) {
-        c.vacuity_gate = std.ascii.eqlIgnoreCase(s, "true");
+        c.vacuity_gate = try parse_toml_bool(gpa, key, s, err_buf);
     } else if (std.mem.eql(u8, key, "min_mutation_score")) {
         const f = std.fmt.parseFloat(f64, s) catch return error.InvalidManifest;
         if (!std.math.isFinite(f) or f < 0.0 or f > 100.0) return error.InvalidManifest;
@@ -602,25 +686,61 @@ fn apply_toml_case_kv(
     } else if (std.mem.eql(u8, key, "max_mutants")) {
         c.max_mutants = std.fmt.parseUnsigned(u32, s, 10) catch return error.InvalidManifest;
     } else if (std.mem.eql(u8, key, "observations")) {
-        try parse_toml_string_list(gpa, val, &c.observations);
+        try parse_toml_string_list(gpa, val, &c.observations, err_buf);
     }
+}
+
+fn parse_toml_bool(
+    gpa: Allocator,
+    key: []const u8,
+    s: []const u8,
+    err_buf: *std.ArrayList(u8),
+) ParseError!bool {
+    assert(key.len > 0);
+    assert(s.len <= manifest_size_max);
+    if (std.ascii.eqlIgnoreCase(s, "true")) return true;
+    if (std.ascii.eqlIgnoreCase(s, "false")) return false;
+    try append_err(gpa, err_buf, "'{s}' must be true or false.", .{key});
+    return error.InvalidManifest;
 }
 
 fn parse_toml_string_list(
     gpa: Allocator,
     val: []const u8,
     out: *std.ArrayList([]u8),
+    err_buf: *std.ArrayList(u8),
 ) ParseError!void {
     assert(out.items.len <= vacuity.observations_cap);
     assert(val.len <= manifest_size_max);
-    var inner = std.mem.trim(u8, val, " \t");
-    if (inner.len >= 2 and inner[0] == '[' and inner[inner.len - 1] == ']') {
-        inner = inner[1 .. inner.len - 1];
+    const trimmed = std.mem.trim(u8, val, " \t");
+    if (trimmed.len < 2 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') {
+        try err_buf.appendSlice(gpa, "'observations' must be an array of quoted strings.");
+        return error.InvalidManifest;
     }
+    const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t");
+    if (inner.len == 0) return;
     var it = std.mem.splitScalar(u8, inner, ',');
     while (it.next()) |part| {
-        const item = unquote_toml(std.mem.trim(u8, part, " \t"));
-        if (item.len == 0 or out.items.len >= vacuity.observations_cap) continue;
+        const p = std.mem.trim(u8, part, " \t");
+        if (p.len == 0 and it.rest().len == 0) continue;
+        if (p.len < 2 or p[0] != '"' or p[p.len - 1] != '"') {
+            try err_buf.appendSlice(gpa, "'observations' entries must be non-empty strings.");
+            return error.InvalidManifest;
+        }
+        const item = unquote_toml(p);
+        if (item.len == 0) {
+            try err_buf.appendSlice(gpa, "'observations' entries must not be empty.");
+            return error.InvalidManifest;
+        }
+        if (out.items.len >= vacuity.observations_cap) {
+            try append_err(
+                gpa,
+                err_buf,
+                "Too many 'observations' entries (max {d}).",
+                .{vacuity.observations_cap},
+            );
+            return error.InvalidManifest;
+        }
         try out.append(gpa, try gpa.dupe(u8, item));
     }
 }
@@ -701,20 +821,67 @@ pub fn run_manifest_source(
     };
     errdefer res.deinit(gpa);
     const default_workers: u32 = if (opts.workers > 1) opts.workers else manifest.workers;
-    for (manifest.cases.items) |*c| {
-        if (opts.filter) |flt| {
-            const match_name = std.mem.indexOf(u8, c.name, flt) != null;
-            const match_spec = std.mem.indexOf(u8, c.spec, flt) != null;
-            if (!match_name and !match_spec) continue;
+    var matched_count: u32 = 0;
+    var skipped_count: u32 = 0;
+    for (manifest.cases.items, 0..) |*c, idx| {
+        if (!case_matches_filter(c, opts.filter)) {
+            skipped_count += 1;
+            continue;
         }
+        matched_count += 1;
         const cr = try run_one_case(gpa, io, base_dir, c, default_workers, opts.library_dirs);
-        if (cr.passed) res.passed += 1 else res.failed += 1;
+        switch (cr.outcome) {
+            .passed => res.passed += 1,
+            .failed => res.failed += 1,
+            .inconclusive => res.inconclusive += 1,
+            .skipped => res.skipped += 1,
+        }
         try res.results.append(gpa, cr);
-        if (opts.fail_fast and !cr.passed) break;
+        if (opts.fail_fast and !cr.passed) {
+            skipped_count += @intCast(manifest.cases.items.len - idx - 1);
+            break;
+        }
     }
+    res.skipped += skipped_count;
     res.elapsed_ms = elapsed_ms_since(io, start);
-    res.status = if (res.failed == 0) .ok else .fail;
+    try finalize_suite_status(gpa, &res, manifest.cases.items.len, matched_count, opts.filter);
     return res;
+}
+
+fn case_matches_filter(c: *const SuiteCase, filter: ?[]const u8) bool {
+    assert(c.spec.len > 0);
+    assert(c.name.len > 0);
+    const flt = filter orelse return true;
+    return std.mem.indexOf(u8, c.name, flt) != null or
+        std.mem.indexOf(u8, c.spec, flt) != null;
+}
+
+fn finalize_suite_status(
+    gpa: Allocator,
+    res: *SuiteResult,
+    total_manifest_cases: usize,
+    matched_count: u32,
+    filter: ?[]const u8,
+) !void {
+    assert(matched_count <= total_manifest_cases);
+    assert(res.passed + res.failed + res.inconclusive == res.results.items.len);
+    if (total_manifest_cases == 0) {
+        res.status = .fail;
+        res.message = try gpa.dupe(u8, "Suite manifest contains 0 cases.");
+    } else if (matched_count == 0) {
+        res.status = .fail;
+        res.message = try std.fmt.allocPrint(
+            gpa,
+            "Suite filter '{s}' matched 0 of {d} case(s).",
+            .{ filter orelse "", total_manifest_cases },
+        );
+    } else if (res.failed > 0) {
+        res.status = .fail;
+    } else if (res.inconclusive > 0) {
+        res.status = .inconclusive;
+    } else {
+        res.status = .ok;
+    }
 }
 
 fn resolve_rel_path(gpa: Allocator, io: std.Io, base_dir: []const u8, path: []const u8) ![]u8 {
@@ -754,9 +921,28 @@ fn run_one_case(
     var paths = try mutate.resolve_spec_paths(gpa, spec_raw, cfg_raw);
     defer paths.deinit(gpa);
     if (c.trace != null or c.expect.is_conform()) {
-        return run_conform_case(gpa, io, base_dir, c, &paths, start);
+        return run_conform_case(
+            gpa,
+            io,
+            base_dir,
+            c,
+            &paths,
+            default_workers,
+            library_dirs,
+            start,
+        );
     }
     return run_model_case(gpa, io, c, &paths, default_workers, library_dirs, start);
+}
+
+fn has_model_quality_gates(c: *const SuiteCase) bool {
+    assert(c.spec.len > 0);
+    assert(c.observations.items.len <= vacuity.observations_cap);
+    return c.vacuity_gate or
+        c.observations.items.len > 0 or
+        c.min_mutation_score != null or
+        c.min_distinct != null or
+        c.max_distinct != null;
 }
 
 fn run_conform_case(
@@ -765,6 +951,8 @@ fn run_conform_case(
     base_dir: []const u8,
     c: *const SuiteCase,
     paths: *const mutate.ResolvedPaths,
+    default_workers: u32,
+    library_dirs: []const []const u8,
     start: std.Io.Timestamp,
 ) !CaseResult {
     assert(paths.spec_path.len > 0);
@@ -798,35 +986,145 @@ fn run_conform_case(
     );
     defer conf.deinit(gpa);
     const actual_verdict = map_conform_verdict(conf.kind);
-    var passed = actual_verdict == c.expect;
-    var reason: ?[]u8 = null;
-    errdefer if (reason) |r| gpa.free(r);
-    if (!passed) {
-        reason = try std.fmt.allocPrint(
-            gpa,
-            "Expected {s}, got {s} ({s})",
-            .{ c.expect.label(), actual_verdict.label(), conf.message orelse @tagName(conf.kind) },
-        );
-    } else if (c.expect_violated) |want| {
-        const got = conf.violated_name orelse "";
-        if (!std.mem.eql(u8, want, got)) {
-            passed = false;
-            reason = try std.fmt.allocPrint(
-                gpa,
-                "Expected violated '{s}', got '{s}'",
-                .{ want, got },
-            );
-        }
-    }
-    return .{
+    var cr: CaseResult = .{
         .name = try gpa.dupe(u8, c.name),
         .spec = try gpa.dupe(u8, c.spec),
         .expected = c.expect,
         .actual = try gpa.dupe(u8, actual_verdict.label()),
-        .passed = passed,
+        .passed = actual_verdict == c.expect,
+        .outcome = if (actual_verdict == c.expect) .passed else .failed,
         .violated_name = if (conf.violated_name) |v| try gpa.dupe(u8, v) else null,
-        .failure_reason = reason,
-        .elapsed_ms = elapsed_ms_since(io, start),
+    };
+    errdefer cr.deinit(gpa);
+    try finish_conform_case(
+        gpa,
+        io,
+        c,
+        paths,
+        default_workers,
+        library_dirs,
+        &conf,
+        actual_verdict,
+        &cr,
+    );
+    cr.elapsed_ms = elapsed_ms_since(io, start);
+    return cr;
+}
+
+fn finish_conform_case(
+    gpa: Allocator,
+    io: std.Io,
+    c: *const SuiteCase,
+    paths: *const mutate.ResolvedPaths,
+    default_workers: u32,
+    library_dirs: []const []const u8,
+    conf: *const conform.ConformResult,
+    actual_verdict: ExpectVerdict,
+    cr: *CaseResult,
+) !void {
+    assert(default_workers >= 1);
+    assert(cr.name.len > 0);
+    if (!cr.passed) {
+        cr.failure_reason = try std.fmt.allocPrint(
+            gpa,
+            "Expected {s}, got {s} ({s})",
+            .{ c.expect.label(), actual_verdict.label(), conf.message orelse @tagName(conf.kind) },
+        );
+        return;
+    }
+    if (c.expect_violated) |want| {
+        const got = conf.violated_name orelse "";
+        if (!std.mem.eql(u8, want, got)) {
+            cr.passed = false;
+            cr.outcome = .failed;
+            cr.failure_reason = try std.fmt.allocPrint(
+                gpa,
+                "Expected violated '{s}', got '{s}'",
+                .{ want, got },
+            );
+            return;
+        }
+    }
+    if (!has_model_quality_gates(c)) return;
+    const workers: u32 = if (c.workers > 0) c.workers else default_workers;
+    if (c.expect != .conform_ok and c.expect != .conform_divergence) {
+        cr.passed = false;
+        cr.outcome = .inconclusive;
+        cr.failure_reason = try gpa.dupe(
+            u8,
+            "Model quality gates on trace case require expect=conform_ok or conform_divergence.",
+        );
+        return;
+    }
+    try run_trace_model_gates(gpa, io, c, paths, workers, library_dirs, cr);
+}
+
+fn run_trace_model_gates(
+    gpa: Allocator,
+    io: std.Io,
+    c: *const SuiteCase,
+    paths: *const mutate.ResolvedPaths,
+    workers: u32,
+    library_dirs: []const []const u8,
+    cr: *CaseResult,
+) !void {
+    assert(cr.passed);
+    assert(workers >= 1);
+    if (c.min_distinct != null or c.max_distinct != null) {
+        var chk = pipeline.check_file(gpa, io, paths.spec_path, paths.config_path, .{
+            .workers = workers,
+            .check_deadlock = c.check_deadlock,
+            .quiet = true,
+            .no_warning = true,
+            .library_dirs = library_dirs,
+        });
+        defer chk.deinit(gpa);
+        cr.distinct = chk.distinct;
+        cr.generated = chk.generated;
+        if (chk.status != .ok) {
+            cr.passed = false;
+            cr.outcome = .inconclusive;
+            cr.failure_reason = try std.fmt.allocPrint(
+                gpa,
+                "Model check failed before distinct gate ({s}): {s}",
+                .{ chk.status.label(), chk.message orelse "check failed" },
+            );
+            return;
+        }
+        try check_distinct_bounds(gpa, c, cr);
+        if (!cr.passed) return;
+    }
+    if (c.vacuity_gate or c.observations.items.len > 0) {
+        try run_case_vacuity_gate(gpa, io, c, paths, workers, library_dirs, cr);
+        if (!cr.passed) return;
+    }
+    if (c.min_mutation_score) |min_s| {
+        try run_case_mutation_gate(gpa, io, c, paths, workers, library_dirs, min_s, cr);
+    }
+}
+
+fn check_distinct_bounds(gpa: Allocator, c: *const SuiteCase, cr: *CaseResult) !void {
+    assert(cr.passed);
+    assert(c.spec.len > 0);
+    if (c.min_distinct) |min_d| if (cr.distinct < min_d) {
+        cr.passed = false;
+        cr.outcome = .failed;
+        cr.failure_reason = try std.fmt.allocPrint(
+            gpa,
+            "Distinct states {d} < min_distinct {d}",
+            .{ cr.distinct, min_d },
+        );
+        return;
+    };
+    if (c.max_distinct) |max_d| if (cr.distinct > max_d) {
+        cr.passed = false;
+        cr.outcome = .failed;
+        cr.failure_reason = try std.fmt.allocPrint(
+            gpa,
+            "Distinct states {d} > max_distinct {d}",
+            .{ cr.distinct, max_d },
+        );
+        return;
     };
 }
 
@@ -875,6 +1173,7 @@ fn run_model_case(
         .expected = c.expect,
         .actual = try gpa.dupe(u8, actual_v.label()),
         .passed = actual_v == c.expect,
+        .outcome = if (actual_v == c.expect) .passed else .failed,
         .distinct = chk.distinct,
         .generated = chk.generated,
         .violated_name = if (chk.violated_name) |v| try gpa.dupe(u8, v) else null,
@@ -913,6 +1212,7 @@ fn check_case_extra_assertions(
         const got = cr.violated_name orelse "";
         if (!std.mem.eql(u8, want, got)) {
             cr.passed = false;
+            cr.outcome = .failed;
             cr.failure_reason = try std.fmt.allocPrint(
                 gpa,
                 "Expected violated '{s}', got '{s}'",
@@ -921,25 +1221,19 @@ fn check_case_extra_assertions(
             return;
         }
     }
-    if (c.min_distinct) |min_d| if (cr.distinct < min_d) {
-        cr.passed = false;
-        cr.failure_reason = try std.fmt.allocPrint(
-            gpa,
-            "Distinct states {d} < min_distinct {d}",
-            .{ cr.distinct, min_d },
-        );
+    try check_distinct_bounds(gpa, c, cr);
+    if (!cr.passed) return;
+    if (c.expect != .ok) {
+        if (c.vacuity_gate or c.observations.items.len > 0 or c.min_mutation_score != null) {
+            cr.passed = false;
+            cr.outcome = .inconclusive;
+            cr.failure_reason = try gpa.dupe(
+                u8,
+                "Quality gates (vacuity/observations/min_mutation_score) require expect=ok.",
+            );
+        }
         return;
-    };
-    if (c.max_distinct) |max_d| if (cr.distinct > max_d) {
-        cr.passed = false;
-        cr.failure_reason = try std.fmt.allocPrint(
-            gpa,
-            "Distinct states {d} > max_distinct {d}",
-            .{ cr.distinct, max_d },
-        );
-        return;
-    };
-    if (c.expect != .ok) return;
+    }
     if (c.vacuity_gate or c.observations.items.len > 0) {
         try run_case_vacuity_gate(gpa, io, c, paths, workers, library_dirs, cr);
         if (!cr.passed) return;
@@ -973,10 +1267,19 @@ fn run_case_vacuity_gate(
     cr.vacuity_issues = vres.issue_count();
     if (vres.status != .ok) {
         cr.passed = false;
+        cr.outcome = if (vres.status == .inconclusive or vres.status == .spec_error)
+            .inconclusive
+        else
+            .failed;
         cr.failure_reason = try std.fmt.allocPrint(
             gpa,
-            "Quality gate failed ({s}): {d} vacuity/observation issue(s)",
-            .{ vres.status.label(), cr.vacuity_issues },
+            "Quality gate failed ({s}): {d} vacuity/observation issue(s){s}{s}",
+            .{
+                vres.status.label(),
+                cr.vacuity_issues,
+                if (vres.message != null) " -- " else "",
+                vres.message orelse "",
+            },
         );
     }
 }
@@ -1005,11 +1308,30 @@ fn run_case_mutation_gate(
     cr.mutation_score = mres.score_pct;
     if (mres.status != .ok) {
         cr.passed = false;
-        cr.failure_reason = try std.fmt.allocPrint(
-            gpa,
-            "Mutation score {d:.1}% < {d:.1}% ({d}/{d} killed)",
-            .{ mres.score_pct, min_score, mres.killed, mres.valid_mutants() },
-        );
+        cr.outcome = switch (mres.status) {
+            .inconclusive, .no_oracles, .spec_error => .inconclusive,
+            else => .failed,
+        };
+        if (mres.status == .below_threshold) {
+            cr.failure_reason = try std.fmt.allocPrint(
+                gpa,
+                "Mutation score {d:.1}% < {d:.1}% ({d}/{d} killed, {d} errored, {d} timed_out)",
+                .{
+                    mres.score_pct,
+                    min_score,
+                    mres.killed,
+                    mres.total_tested(),
+                    mres.errored,
+                    mres.timed_out,
+                },
+            );
+        } else {
+            cr.failure_reason = try std.fmt.allocPrint(
+                gpa,
+                "Mutation gate failed ({s}): {s}",
+                .{ mres.status.label(), mres.message orelse "check failed" },
+            );
+        }
     }
 }
 
@@ -1047,6 +1369,7 @@ fn make_case_fail(
         .expected = c.expect,
         .actual = try gpa.dupe(u8, actual),
         .passed = false,
+        .outcome = .failed,
         .failure_reason = try gpa.dupe(u8, reason),
         .elapsed_ms = elapsed_ms_since(io, start),
     };
@@ -1061,30 +1384,37 @@ pub fn write_text(w: *std.Io.Writer, res: *const SuiteResult) std.Io.Writer.Erro
         try w.print("Suite manifest error: {s}\n", .{res.message orelse "invalid manifest"});
         return;
     }
-    const total = res.passed + res.failed;
-    try w.print("Suite: {s} ({d} case(s))\n", .{ res.suite_name, total });
+    const executed = res.passed + res.failed + res.inconclusive;
+    try w.print("Suite: {s} ({d} case(s))\n", .{ res.suite_name, executed });
+    if (res.message) |m| try w.print("Note: {s}\n", .{m});
     try w.writeAll(
         "STATUS  CASE                        EXPECTED            ACTUAL              TIME\n",
     );
     for (res.results.items) |*cr| {
-        const tag: []const u8 = if (cr.passed) "PASS" else "FAIL";
+        const tag: []const u8 = switch (cr.outcome) {
+            .passed => "PASS",
+            .failed => "FAIL",
+            .inconclusive => "INCONC",
+            .skipped => "SKIP",
+        };
         try w.print("{s:<6}  {s:<26}  {s:<18}  {s:<18}  {d}ms", .{
             tag, cr.name, cr.expected.label(), cr.actual, cr.elapsed_ms,
         });
         if (cr.mutation_score) |ms| try w.print(" [mut={d:.1}%]", .{ms});
         try w.writeByte('\n');
     }
-    if (res.failed > 0) {
+    if (res.failed > 0 or res.inconclusive > 0) {
         try w.writeAll("\nFailures:\n");
         for (res.results.items) |*cr| {
             if (cr.passed) continue;
             const why = cr.failure_reason orelse "verdict mismatch";
-            try w.print("  FAIL {s}: {s}\n", .{ cr.name, why });
+            try w.print("  {s} {s}: {s}\n", .{ cr.outcome.label(), cr.name, why });
         }
     }
-    try w.print("\nResult: {d}/{d} passed, {d} failed ({d}ms)\n", .{
-        res.passed, total, res.failed, res.elapsed_ms,
-    });
+    try w.print(
+        "\nResult: {d}/{d} passed, {d} failed, {d} inconclusive, {d} skipped ({d}ms)\n",
+        .{ res.passed, executed, res.failed, res.inconclusive, res.skipped, res.elapsed_ms },
+    );
 }
 
 pub fn write_json(w: *std.Io.Writer, res: *const SuiteResult) std.Io.Writer.Error!void {
@@ -1100,9 +1430,18 @@ pub fn write_json(w: *std.Io.Writer, res: *const SuiteResult) std.Io.Writer.Erro
         try w.writeAll(",\"message\":");
         try mutate.write_json_string(w, m);
     }
-    try w.print(",\"total\":{d},\"passed\":{d},\"failed\":{d},\"elapsed_ms\":{d},\"cases\":[", .{
-        res.passed + res.failed, res.passed, res.failed, res.elapsed_ms,
-    });
+    try w.print(
+        ",\"total\":{d},\"passed\":{d},\"failed\":{d},\"inconclusive\":{d}," ++
+            "\"skipped\":{d},\"elapsed_ms\":{d},\"cases\":[",
+        .{
+            res.passed + res.failed + res.inconclusive,
+            res.passed,
+            res.failed,
+            res.inconclusive,
+            res.skipped,
+            res.elapsed_ms,
+        },
+    );
     for (res.results.items, 0..) |*cr, i| {
         if (i > 0) try w.writeByte(',');
         try write_case_json(w, cr);
@@ -1117,8 +1456,10 @@ fn write_case_json(w: *std.Io.Writer, cr: *const CaseResult) std.Io.Writer.Error
     try mutate.write_json_string(w, cr.name);
     try w.writeAll(",\"spec\":");
     try mutate.write_json_string(w, cr.spec);
-    try w.print(",\"passed\":{s},\"expected\":\"{s}\",\"actual\":", .{
-        if (cr.passed) "true" else "false", cr.expected.label(),
+    try w.print(",\"passed\":{s},\"outcome\":\"{s}\",\"expected\":\"{s}\",\"actual\":", .{
+        if (cr.passed) "true" else "false",
+        cr.outcome.label(),
+        cr.expected.label(),
     });
     try mutate.write_json_string(w, cr.actual);
     try w.print(",\"distinct\":{d},\"generated\":{d},\"vacuity_issues\":{d}", .{
@@ -1298,7 +1639,7 @@ test "suite runs JSON manifest with ok, invariant, conform, vacuity, obs, mutati
         \\Inc == x < 3 /\ x' = x + 1
         \\Reset == x = 3 /\ x' = 0
         \\Next == Inc \/ Reset
-        \\Safe == x \in 0..3
+        \\Safe == x \in 0..3 /\ (x > 0 => x <= 3)
         \\Broken == x < 2
         \\AtMax == x = 3
         \\====
@@ -1455,4 +1796,75 @@ test "suite verifies deadlock, assumption, parse_error, config_error, filter and
     const fcode = try run_cli(gpa, io, 2, &.{}, &.{ "--filter", "dl", suite_p }, &aw.writer);
     try testing.expectEqual(@as(u8, 0), fcode);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "1/1 passed, 0 failed") != null);
+}
+
+test "suite fails closed on empty-match filter, malformed observations, and trace quality gates" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "T.tla", .data =
+        \\---- MODULE T ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 0)
+        \\Safe == x >= 0 => x \in 0..2
+        \\====
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "T.cfg",
+        .data = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.ndjson", .data = "{\"x\":0}\n{\"x\":1}\n" });
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+
+    // 1. Empty-match --filter must fail closed (never ok / 0).
+    const ok_manifest =
+        \\{"name":"F","cases":[{"name":"t","spec":"T.tla","expect":"ok"}]}
+    ;
+    var flt_res = try run_manifest_source(gpa, io, ok_manifest, base, "f.json", .{
+        .filter = "no-such-case",
+    });
+    defer flt_res.deinit(gpa);
+    try testing.expectEqual(SuiteStatus.fail, flt_res.status);
+    try testing.expectEqual(exit_gate_failed, flt_res.exit_code());
+    try testing.expect(std.mem.indexOf(u8, flt_res.message.?, "matched 0") != null);
+
+    // 2. Malformed observation entries in JSON and TOML must fail with manifest_error.
+    const bad_obs_json =
+        \\{"cases":[{"name":"bad-obs","spec":"T.tla","observations":[123]}]}
+    ;
+    var bad_j = try run_manifest_source(gpa, io, bad_obs_json, base, "bad.json", .{});
+    defer bad_j.deinit(gpa);
+    try testing.expectEqual(SuiteStatus.manifest_error, bad_j.status);
+
+    const bad_obs_toml =
+        \\[[cases]]
+        \\name = "bad-toml-obs"
+        \\spec = "T.tla"
+        \\observations = ["Ok", ""]
+    ;
+    var bad_t = try run_manifest_source(gpa, io, bad_obs_toml, base, "bad.toml", .{});
+    defer bad_t.deinit(gpa);
+    try testing.expectEqual(SuiteStatus.manifest_error, bad_t.status);
+
+    // 3. Trace case with failing model quality gate (unreachable observation) must fail!
+    const trace_gate_manifest =
+        \\{
+        \\  "cases": [{
+        \\    "name": "trace-gate",
+        \\    "spec": "T.tla",
+        \\    "trace": "ok.ndjson",
+        \\    "expect": "conform_ok",
+        \\    "observations": ["x = 99"]
+        \\  }]
+        \\}
+    ;
+    var tg = try run_manifest_source(gpa, io, trace_gate_manifest, base, "tg.json", .{});
+    defer tg.deinit(gpa);
+    try testing.expectEqual(SuiteStatus.fail, tg.status);
+    try testing.expectEqual(@as(u32, 1), tg.failed);
+    try testing.expect(!tg.results.items[0].passed);
 }
