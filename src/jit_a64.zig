@@ -1420,6 +1420,7 @@ const JitCompiler = struct {
             .load_def_cache,
             .except_var_begin,
             .bit_test_slot,
+            .eq_cur_bitset_const,
             .check_packed_type,
             .dup,
             .jmp_if_cached,
@@ -2234,7 +2235,8 @@ const JitCompiler = struct {
             return false;
         }
         if (op0.op == .mk_record and
-            (op1.op == .in_cur_bitset or (op1.op == .assign_nxt_set_add and (op1.flags & 1) == 0)))
+            (op1.op == .in_cur_bitset or (op1.op == .assign_nxt_set_add and (op1.flags & 1) == 0 and
+                op1.flags < 4)))
         {
             return self.try_emit_fused_rec_bitset(op0, op1, abs_pc, rel);
         }
@@ -2664,6 +2666,7 @@ const JitCompiler = struct {
             .load_cur_var,
             .load_nxt_var,
             .bit_test_slot,
+            .eq_cur_bitset_const,
             .in_cur_bitset,
             .load_cur_var_idx1,
             .load_cur_var_idx1_field,
@@ -3197,6 +3200,7 @@ const JitCompiler = struct {
                 if (inst.flags != 0) try self.a.eor_rr32(.x0, .x0, .x9);
                 try self.tos_push_reg(.x0);
             },
+            .eq_cur_bitset_const => return self.emit_tier_a_load_var_inline(inst, abs_pc),
             .in_cur_bitset => try self.emit_in_cur_bitset(inst, abs_pc, rel),
             .load_cur_var_idx1 => try self.emit_load_idx1(inst, abs_pc, rel),
             .load_cur_var_idx1_field => try self.emit_load_idx1_field(inst, abs_pc, rel),
@@ -5286,11 +5290,11 @@ const JitCompiler = struct {
         const sc = self.schema orelse {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
         };
-        const is_const = (inst.flags & 1) != 0;
-        const is_del = (inst.flags & 2) != 0;
-        if (inst.a >= sc.n_vars or inst.a >= 64) {
+        if (inst.flags >= 4 or inst.a >= sc.n_vars or inst.a >= 64) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
         }
+        const is_const = (inst.flags & 1) != 0;
+        const is_del = (inst.flags & 2) != 0;
         if (!is_const) return self.emit_assign_set_add_dyn(sc, inst.a, is_del, abs_pc, rel);
         if (inst.b == packed_row.BitsetUniv.bit_none) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
