@@ -43,6 +43,9 @@ nix run github:voiys/tiger-tla -- -workers auto Spec.tla
 
 # mise
 mise use github:voiys/tiger-tla
+
+# Coding agent skill (Claude Code, Cursor, Codex, OpenCode, etc. via skills.sh)
+npx skills add voiys/tiger-tla
 ```
 
 The command is `ttla` (installers also link `tiger-tla` as an alias).

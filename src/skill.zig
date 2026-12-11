@@ -7,7 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const error_codes = @import("error_codes.zig");
 
-pub const skill_version = "0.10.1";
+pub const skill_version = "0.11.0";
 pub const resource_uri = "ttla://skill";
 
 pub const mcp_tool_names = [_][]const u8{
@@ -27,7 +27,7 @@ pub const skill_markdown =
     \\  code (async flows, optimistic UI, auth/session lifecycles, retries, webhooks, cancellations,
     \\  caches, queues, locks, partial failures, distributed protocols) or to write, check, debug,
     \\  mutate, and validate TLA+ / PlusCal specs and execution traces without Java.
-    \\version: 0.10.1
+    \\version: 0.11.0
     \\---
     \\
     \\# tiger-tla (`ttla`)
