@@ -5056,6 +5056,25 @@ const TaskKind = enum(u8) {
     emit_narrow_check,
     action_quant_filter,
     action_second_bound,
+    card_filter,
+};
+
+const CardFilterCtx = struct {
+    outer_bound: ast.Bound,
+    outer_pred: NodeId,
+    outer_env: u32,
+    outer_bind: u16,
+    has_inner: bool,
+    inner_bound: ast.Bound = undefined,
+    inner_pred: NodeId = invalid,
+    inner_env: u32 = invalid,
+    inner_bind: u16 = 0,
+    saved_local: u16 = 0,
+    acc_slot: u16 = 0,
+    init_pc: u32 = 0,
+    body_rel: u16 = 0,
+    skip_pc1: u32 = 0,
+    bind_base: u32 = 0,
 };
 
 const MapFilterCtx = struct {
@@ -5314,6 +5333,7 @@ const Compiler = struct {
     op_ctxs: std.ArrayList(OnePointCtx) = .empty,
     mf_ctxs: std.ArrayList(MapFilterCtx) = .empty,
     bsa_ctxs: std.ArrayList(BoxSubActCtx) = .empty,
+    cf_ctxs: std.ArrayList(CardFilterCtx) = .empty,
     flat_except_ups: std.ArrayList(FlatExceptUpdate) = .empty,
     flat_except_paths: std.ArrayList(ast.ExceptPathElem) = .empty,
     ev_ctxs: std.ArrayList(ExceptVarCtx) = .empty,
@@ -5371,13 +5391,14 @@ const Compiler = struct {
         assert(self.code.items.len == self.spans.items.len);
         assert(self.next_local <= max_unit_locals);
         inline for (.{
-            &self.code,            &self.spans,             &self.consts,     &self.def_keys,
-            &self.field_names,     &self.tasks,             &self.binds,      &self.patches,
-            &self.thunk_patches,   &self.flat_bounds,       &self.qf_ctxs,    &self.ff_ctxs,
-            &self.sfp_ctxs,        &self.unroll_ctxs,       &self.beta_ctxs,  &self.ho_ctxs,
-            &self.qh_ctxs,         &self.op_ctxs,           &self.mf_ctxs,    &self.bsa_ctxs,
-            &self.flat_except_ups, &self.flat_except_paths, &self.ev_ctxs,    &self.inv_clauses,
-            &self.range_sets,      &self.rec_defs,          &self.ps_filters, &self.dead_ranges,
+            &self.code,          &self.spans,           &self.consts,            &self.def_keys,
+            &self.field_names,   &self.tasks,           &self.binds,             &self.patches,
+            &self.thunk_patches, &self.flat_bounds,     &self.qf_ctxs,           &self.ff_ctxs,
+            &self.sfp_ctxs,      &self.unroll_ctxs,     &self.beta_ctxs,         &self.ho_ctxs,
+            &self.qh_ctxs,       &self.op_ctxs,         &self.mf_ctxs,           &self.bsa_ctxs,
+            &self.cf_ctxs,       &self.flat_except_ups, &self.flat_except_paths, &self.ev_ctxs,
+            &self.inv_clauses,   &self.range_sets,      &self.rec_defs,          &self.ps_filters,
+            &self.dead_ranges,
         }) |list| list.deinit(self.gpa);
     }
 
@@ -7364,6 +7385,7 @@ const Compiler = struct {
         self.op_ctxs.clearRetainingCapacity();
         self.mf_ctxs.clearRetainingCapacity();
         self.bsa_ctxs.clearRetainingCapacity();
+        self.cf_ctxs.clearRetainingCapacity();
         self.flat_except_ups.clearRetainingCapacity();
         self.flat_except_paths.clearRetainingCapacity();
         self.ev_ctxs.clearRetainingCapacity();
@@ -7404,6 +7426,7 @@ const Compiler = struct {
         self.op_ctxs.clearRetainingCapacity();
         self.mf_ctxs.clearRetainingCapacity();
         self.bsa_ctxs.clearRetainingCapacity();
+        self.cf_ctxs.clearRetainingCapacity();
         self.flat_except_ups.clearRetainingCapacity();
         self.flat_except_paths.clearRetainingCapacity();
         self.ev_ctxs.clearRetainingCapacity();
@@ -7762,6 +7785,7 @@ const Compiler = struct {
                 .action_second_bound,
                 => try self.step_action_helper(ti),
                 .action_quant_filter => try self.step_action_quant_filter(ti),
+                .card_filter => try self.step_card_filter(ti),
                 .action => try self.step_compile_action(ti),
                 .enabled_guard => try self.step_compile_enabled_guard(ti),
                 .field_proj => try self.step_compile_field_proj(ti),
@@ -11869,6 +11893,40 @@ const Compiler = struct {
         return sp == 0;
     }
 
+    const ResolvedConstBind = struct {
+        is_val: bool,
+        val: ValueId = none,
+        node: NodeId = invalid,
+        env: u32 = invalid,
+    };
+
+    fn resolve_const_lex_bind(self: *const Compiler, lb0: LexBind) ?ResolvedConstBind {
+        assert(lb0.name != invalid);
+        assert(self.env.frozen);
+        var lb = lb0;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            if (lb.kind == .const_val) return .{ .is_val = true, .val = lb.val };
+            if (lb.kind != .thunk) return null;
+            if (lb.bind_base == 0) return .{ .is_val = false, .node = lb.node, .env = lb.env };
+            switch (self.env.node(lb.node)) {
+                .bool_lit, .int_lit, .str_lit => {
+                    return .{ .is_val = false, .node = lb.node, .env = lb.env };
+                },
+                .ident => |id| {
+                    if (id.module_alias != invalid) return null;
+                    if (self.lookup_bind(id.name, lb.bind_base)) |nxt| {
+                        lb = nxt;
+                        continue;
+                    }
+                    return .{ .is_val = false, .node = lb.node, .env = lb.env };
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
     fn expr_uses_non_const_binds(self: *const Compiler, root: NodeId, bind_limit: u16) bool {
         assert(root != invalid and bind_limit > 0);
         assert(bind_limit <= self.binds.items.len);
@@ -11884,8 +11942,7 @@ const Compiler = struct {
                 .ident => |id| {
                     if (id.module_alias == invalid) {
                         if (self.lookup_bind(id.name, bind_limit)) |lb| {
-                            if (lb.kind != .const_val and
-                                !(lb.kind == .thunk and lb.bind_base == 0)) return true;
+                            if (self.resolve_const_lex_bind(lb) == null) return true;
                         }
                     }
                 },
@@ -11913,7 +11970,7 @@ const Compiler = struct {
                 },
                 .field_access => |fa| if (!push_nodes_cap(&stk, &sp, &.{fa.rec})) return true,
                 .label => |lb| if (!push_nodes_cap(&stk, &sp, &.{lb.body})) return true,
-                .if_expr, .fcn_def, .set_map, .set_filter, .choose, .let_in => {
+                .if_expr, .quant, .fcn_def, .set_map, .set_filter, .choose, .let_in => {
                     if (!push_expr_children_cap(self.env, &stk, &sp, stk[sp])) return true;
                 },
                 else => return true,
@@ -11926,19 +11983,18 @@ const Compiler = struct {
         self: *Compiler,
         base_env: u32,
         bind_limit: u16,
-    ) error{OutOfMemory}!u32 {
+    ) error{OutOfMemory}!?u32 {
         assert(base_env < self.env.cells.items.len);
         assert(bind_limit <= self.binds.items.len);
         assert(self.env.frozen);
-        var chain: [16]LexBind = undefined;
+        var chain: [32]struct { name: StrId, rb: ResolvedConstBind } = undefined;
         var n: usize = 0;
         var cur = bind_limit;
         while (cur > 0) {
             const lb = self.binds.items[cur - 1];
-            if ((lb.kind == .const_val or (lb.kind == .thunk and lb.bind_base == 0)) and
-                n < chain.len)
-            {
-                chain[n] = lb;
+            if (self.resolve_const_lex_bind(lb)) |rb| {
+                if (n >= chain.len) return null;
+                chain[n] = .{ .name = lb.name, .rb = rb };
                 n += 1;
             }
             cur = lb.prev;
@@ -11949,14 +12005,14 @@ const Compiler = struct {
         while (k > 0) {
             k -= 1;
             const id: u32 = @intCast(self.env.cells.items.len);
-            const is_th = chain[k].kind == .thunk;
+            const rb = chain[k].rb;
             try self.env.cells.append(self.env.gpa, .{
-                .kind = if (is_th) .thunk else .val,
+                .kind = if (rb.is_val) .val else .thunk,
                 .name = chain[k].name,
                 .next = eff_env,
                 .scope = scope,
-                .a = if (is_th) chain[k].node else chain[k].val,
-                .b = if (is_th) chain[k].env else 0,
+                .a = if (rb.is_val) rb.val else rb.node,
+                .b = if (rb.is_val) 0 else rb.env,
             });
             eff_env = id;
         }
@@ -12042,7 +12098,10 @@ const Compiler = struct {
         if (!const_fold_candidate(self.env.node(t.node))) return false;
         const mark = self.env.mark_scratch();
         const eff_env = if (t.bind_limit != 0)
-            try self.push_const_binds_to_env(t.env, t.bind_limit)
+            (try self.push_const_binds_to_env(t.env, t.bind_limit)) orelse {
+                self.env.restore_scratch_env(mark);
+                return false;
+            }
         else
             t.env;
         const mi = MaskAnalyzer.analyze(self.env, t.node, eff_env, false);
@@ -13238,9 +13297,7 @@ const Compiler = struct {
             return self.compile_fold_builtin(ti, info.id, args);
         }
         if (info.id == .cardinality and args.len == 1) {
-            if (self.resolve_in_filter(args[0], t.env, t.bind_limit)) |fl| {
-                return self.compile_card_filter(ti, fl);
-            }
+            if (try self.try_compile_card_filter(ti, args[0])) return;
         }
         if (try self.try_compile_ho_seq(ti, info.id, args)) return;
         const is_assert = info.id == .assert_op;
@@ -13717,14 +13774,67 @@ const Compiler = struct {
         _ = self.tasks.pop();
     }
 
-    fn compile_card_filter(
+    fn try_compile_card_filter(
         self: *Compiler,
         ti: usize,
-        fl: InFilter,
-    ) error{OutOfMemory}!void {
-        assert(ti < self.tasks.items.len);
-        assert(!fl.bound.is_tuple and fl.bound.names.len == 1 and fl.bound.set_node != invalid);
+        arg: NodeId,
+    ) error{OutOfMemory}!bool {
+        assert(ti < self.tasks.items.len and arg != invalid);
         const t = self.tasks.items[ti];
+        const outer = (try self.resolve_quant_filter_src(arg, t)) orelse return self.aborted;
+        var inner_opt: ?QuantFilterSrc = null;
+        const depth_after = self.inline_depth + @intFromBool(outer.pushed_apply);
+        if (depth_after < max_inline_depth) {
+            const saved_d = self.inline_depth;
+            self.inline_depth = depth_after;
+            inner_opt = try self.resolve_quant_filter_src(outer.bound.set_node, .{
+                .kind = .expr,
+                .node = outer.bound.set_node,
+                .env = outer.env,
+                .primed = t.primed,
+                .bind_limit = outer.bind,
+            });
+            self.inline_depth = saved_d;
+            if (self.aborted) return true;
+        }
+        const ci: u32 = @intCast(self.cf_ctxs.items.len);
+        try self.cf_ctxs.append(self.gpa, .{
+            .outer_bound = outer.bound,
+            .outer_pred = outer.pred,
+            .outer_env = outer.env,
+            .outer_bind = outer.bind,
+            .has_inner = inner_opt != null,
+            .inner_bound = if (inner_opt) |in| in.bound else outer.bound,
+            .inner_pred = if (inner_opt) |in| in.pred else invalid,
+            .inner_env = if (inner_opt) |in| in.env else invalid,
+            .inner_bind = if (inner_opt) |in| in.bind else 0,
+        });
+        _ = self.tasks.pop();
+        if (outer.pushed_apply) {
+            self.inline_depth += 1;
+            try self.push_task(.{ .kind = .pop_depth });
+            try self.push_task(.{ .kind = .pop_binds, .aux1 = outer.apply_bbase });
+        }
+        if (inner_opt) |in| {
+            if (in.pushed_apply) {
+                self.inline_depth += 1;
+                try self.push_task(.{ .kind = .pop_depth });
+                try self.push_task(.{ .kind = .pop_binds, .aux1 = in.apply_bbase });
+            }
+        }
+        try self.push_task(.{
+            .kind = .card_filter,
+            .node = t.node,
+            .primed = t.primed,
+            .aux1 = ci,
+        });
+        return true;
+    }
+
+    fn step_card_filter_init(self: *Compiler, ti: usize, ci: usize) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len and ci < self.cf_ctxs.items.len);
+        const t = self.tasks.items[ti];
+        const ctx = self.cf_ctxs.items[ci];
         if (t.step == 0) {
             const saved = self.next_local;
             const vbase = self.alloc_locals(2) orelse return;
@@ -13735,53 +13845,84 @@ const Compiler = struct {
             const zci = (try self.intern_const(zero_v)) orelse return;
             _ = try self.emit(.{ .op = .load_const, .a = zci }, t.node);
             _ = try self.emit(.{ .op = .store_local, .a = vbase }, t.node);
-            self.tasks.items[ti].slot = saved;
-            self.tasks.items[ti].aux1 = vbase;
+            self.cf_ctxs.items[ci].saved_local = saved;
+            self.cf_ctxs.items[ci].acc_slot = vbase;
             self.tasks.items[ti].step = 1;
             try self.push_task(.{
                 .kind = .expr,
-                .node = fl.bound.set_node,
-                .env = fl.set_env,
+                .node = if (ctx.has_inner) ctx.inner_bound.set_node else ctx.outer_bound.set_node,
+                .env = if (ctx.has_inner) ctx.inner_env else ctx.outer_env,
                 .primed = t.primed,
-                .bind_limit = fl.set_bind,
+                .bind_limit = if (ctx.has_inner) ctx.inner_bind else ctx.outer_bind,
             });
             return;
         }
-        const acc_slot: u16 = @intCast(t.aux1);
-        const vslot: u16 = acc_slot + 1;
-        if (t.step == 1) {
-            _ = try self.emit(.{ .op = .check_set }, t.node);
-            const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = vslot }, t.node);
-            self.tasks.items[ti].aux2 = ipc;
-            self.tasks.items[ti].aux4 = self.rel_pc();
-            const br = (try self.bind_single_bound(fl.bound, vslot, 0, fl.set_bind)) orelse return;
-            self.tasks.items[ti].aux3 = br.base;
-            self.tasks.items[ti].step = 2;
+        const vslot: u16 = ctx.acc_slot + 1;
+        _ = try self.emit(.{ .op = .check_set }, t.node);
+        self.cf_ctxs.items[ci].init_pc = try self.emit(
+            .{ .op = .iter_push, .flags = 0, .a = vslot },
+            t.node,
+        );
+        self.cf_ctxs.items[ci].body_rel = self.rel_pc();
+        const bnd = if (ctx.has_inner) ctx.inner_bound else ctx.outer_bound;
+        const bl = if (ctx.has_inner) ctx.inner_bind else ctx.outer_bind;
+        const br = (try self.bind_single_bound(bnd, vslot, 0, bl)) orelse return;
+        self.cf_ctxs.items[ci].bind_base = br.base;
+        self.tasks.items[ti].step = if (ctx.has_inner) 2 else 3;
+        try self.push_task(.{
+            .kind = .expr,
+            .node = if (ctx.has_inner) ctx.inner_pred else ctx.outer_pred,
+            .env = if (ctx.has_inner) ctx.inner_env else ctx.outer_env,
+            .primed = t.primed,
+            .bind_limit = br.head,
+        });
+    }
+
+    fn step_card_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        const t = self.tasks.items[ti];
+        const ci: usize = t.aux1;
+        assert(ci < self.cf_ctxs.items.len);
+        if (t.step <= 1) return self.step_card_filter_init(ti, ci);
+        const ctx = self.cf_ctxs.items[ci];
+        self.binds.shrinkRetainingCapacity(ctx.bind_base);
+        if (t.step == 2) {
+            self.cf_ctxs.items[ci].skip_pc1 = try self.emit(.{ .op = .jmp_false }, t.node);
+            const vslot: u16 = ctx.acc_slot + 1;
+            const br = (try self.bind_single_bound(
+                ctx.outer_bound,
+                vslot,
+                0,
+                ctx.outer_bind,
+            )) orelse return;
+            self.cf_ctxs.items[ci].bind_base = br.base;
+            self.tasks.items[ti].step = 3;
             try self.push_task(.{
                 .kind = .expr,
-                .node = fl.pred,
-                .env = fl.set_env,
+                .node = ctx.outer_pred,
+                .env = ctx.outer_env,
                 .primed = t.primed,
                 .bind_limit = br.head,
             });
             return;
         }
-        self.binds.shrinkRetainingCapacity(t.aux3);
-        const jskip = try self.emit(.{ .op = .jmp_false }, t.node);
+        const jskip2 = try self.emit(.{ .op = .jmp_false }, t.node);
         const one_v = self.env.pool.mk_int(1) catch {
             self.aborted = true;
             return;
         };
         const oci = (try self.intern_const(one_v)) orelse return;
-        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
+        _ = try self.emit(.{ .op = .load_local, .a = ctx.acc_slot }, t.node);
         _ = try self.emit(.{ .op = .load_const, .a = oci }, t.node);
         _ = try self.emit(.{ .op = .add, .a = 2 }, t.node);
-        _ = try self.emit(.{ .op = .store_local, .a = acc_slot }, t.node);
-        self.code.items[jskip].a = self.rel_pc();
-        _ = try self.emit(.{ .op = .iter_next, .a = @intCast(t.aux4) }, t.node);
-        self.code.items[t.aux2].b = self.rel_pc();
-        _ = try self.emit(.{ .op = .load_local, .a = acc_slot }, t.node);
-        self.release_locals(t.slot);
+        _ = try self.emit(.{ .op = .store_local, .a = ctx.acc_slot }, t.node);
+        const skip_rel = self.rel_pc();
+        self.code.items[jskip2].a = skip_rel;
+        if (ctx.has_inner) self.code.items[ctx.skip_pc1].a = skip_rel;
+        _ = try self.emit(.{ .op = .iter_next, .a = ctx.body_rel }, t.node);
+        self.code.items[ctx.init_pc].b = self.rel_pc();
+        _ = try self.emit(.{ .op = .load_local, .a = ctx.acc_slot }, t.node);
+        self.release_locals(ctx.saved_local);
         _ = self.tasks.pop();
     }
 

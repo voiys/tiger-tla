@@ -1982,7 +1982,7 @@ const JitCompiler = struct {
         shape_id: u16,
         n: usize,
         perm: []const u8,
-        j_slows: *[10]u32,
+        j_slows: *[16]u32,
         n_slow: *usize,
     ) error{OutOfMemory}!void {
         assert(n >= 1 and n <= 8 and univ.rec_slots.len > 0);
@@ -2056,12 +2056,61 @@ const JitCompiler = struct {
             );
         }
         if (op0.op == .mk_record and
-            (op1.op == .in_cur_bitset or (op1.op == .assign_nxt_set_add and (op1.flags & 1) == 0 and
-                op1.flags < 4)))
+            (op1.op == .in_cur_bitset or (op1.op == .assign_nxt_set_add and
+                (op1.flags == 4 or ((op1.flags & 1) == 0 and op1.flags < 4)))))
         {
             return self.try_emit_fused_rec_bitset(op0, op1, abs_pc, rel);
         }
+        if (op0.op == .load_cur_var and op1.op == .except_var_write and op1.flags == 0) {
+            return self.try_emit_fused_ev_write_cur_var(op0, op1, abs_pc, rel);
+        }
         return false;
+    }
+
+    fn emit_rec_bitset_del_add(
+        self: *JitCompiler,
+        sc: *const PackedSchema,
+        n: usize,
+        vi: u16,
+    ) error{OutOfMemory}!void {
+        assert(n >= 1 and n <= 8 and vi < sc.n_vars);
+        assert(vi < 64);
+        const start_b: i32 = @as(i32, sc.var_slot_start[vi]) * 4;
+        const bit: u64 = @as(u64, 1) << @intCast(vi);
+        // Save add_bit (rcx) in r9d; del_bit is in rdx. Both survive emit_ensure_nxt_copied.
+        try self.a.mov_rr32(.r9, .rcx);
+        try self.emit_ensure_nxt_copied();
+        try self.a.mov_rm64(.r10, .rbx, off_nxtp);
+        // Clear del_bit in nxt_packed.
+        try self.a.mov_rr32(.r8, .rdx);
+        try self.a.shift_ri32(.shr, .r8, 5);
+        try self.a.mov_rr32(.rcx, .rdx);
+        try self.a.alu_ri32(.and_op, .rcx, 31);
+        try self.a.mov_ri32(.rsi, 1);
+        try self.a.shl_cl32(.rsi);
+        try self.a.not_r32(.rsi);
+        try self.a.mov_rm32_sib(.rax, .r10, .r8, 2, start_b);
+        try self.a.alu_rr32(.and_op, .rax, .rsi);
+        try self.a.mov_mr32_sib(.r10, .r8, 2, start_b, .rax);
+        // Set add_bit in nxt_packed (re-loads in case del_bit and add_bit share a word).
+        try self.a.mov_rr32(.r8, .r9);
+        try self.a.shift_ri32(.shr, .r8, 5);
+        try self.a.mov_rr32(.rcx, .r9);
+        try self.a.alu_ri32(.and_op, .rcx, 31);
+        try self.a.mov_ri32(.rsi, 1);
+        try self.a.shl_cl32(.rsi);
+        try self.a.mov_rm32_sib(.rax, .r10, .r8, 2, start_b);
+        try self.a.alu_rr32(.or_op, .rax, .rsi);
+        try self.a.mov_mr32_sib(.r10, .r8, 2, start_b, .rax);
+        try self.a.mov_mi32(.rbx, off_nxt_dirty, 1);
+        try self.a.alu_ri64(.sub, .r13, @intCast((n + 1) * 4));
+        try self.a.mov_ri64(.r10, bit);
+        try self.a.alu_mr64(.or_op, .rbx, off_nmask, .r10);
+        try self.a.mov_rm32(.rdx, .rbx, off_nasg);
+        try self.a.mov_rm64(.r8, .rbx, off_trail);
+        try self.a.mov_mi8_sib(.r8, .rdx, 0, 0, @intCast(vi));
+        try self.a.alu_ri32(.add, .rdx, 1);
+        try self.a.mov_mr32(.rbx, off_nasg, .rdx);
     }
 
     fn emit_rec_bitset_apply(
@@ -2073,6 +2122,9 @@ const JitCompiler = struct {
     ) error{OutOfMemory}!void {
         assert(n >= 1 and n <= 8 and vi < sc.n_vars);
         assert(vi < 64);
+        if (op1.op == .assign_nxt_set_add and op1.flags == 4) {
+            return self.emit_rec_bitset_del_add(sc, n, vi);
+        }
         try self.a.alu_ri64(.sub, .r13, @intCast(n * 4));
         const start_b: i32 = @as(i32, sc.var_slot_start[vi]) * 4;
         if (op1.op == .in_cur_bitset) {
@@ -2130,14 +2182,15 @@ const JitCompiler = struct {
         const vi = op1.a;
         if (n < 1 or n > 8 or vi >= sc.n_vars or vi >= 64) return false;
         const univ = sc.bitset_univ_of_var(vi) orelse return false;
-        if (univ.rec_slots.len == 0) return false;
+        const is_del_add = op1.op == .assign_nxt_set_add and op1.flags == 4;
+        if (univ.rec_slots.len == 0 or (is_del_add and univ.perm_to_bit.len == 0)) return false;
         var sorted: [8]value.StrId = undefined;
         var perm: [8]u8 = undefined;
         sort_rec_fields_perm(self.model.field_names[op0.b..][0..n], &sorted, &perm);
         const shape_id = univ.find_rec_shape(sorted[0..n]) orelse return false;
         try self.flush_tos();
 
-        var j_slows: [10]u32 = undefined;
+        var j_slows: [16]u32 = undefined;
         var n_slow: usize = 0;
         const bit: u64 = @as(u64, 1) << @intCast(vi);
         if (op1.op == .assign_nxt_set_add) {
@@ -2147,6 +2200,18 @@ const JitCompiler = struct {
             n_slow += 1;
         }
         try self.emit_rec_bitset_probe(univ, shape_id, n, perm[0..n], &j_slows, &n_slow);
+        if (is_del_add) {
+            const del_off: i32 = -@as(i32, @intCast((n + 1) * 4));
+            try self.a.mov_rm32(.rax, .r13, del_off);
+            try self.a.alu_ri32(.cmp, .rax, @intCast(univ.perm_to_bit.len));
+            j_slows[n_slow] = try self.a.jcc_rel32(.ae);
+            n_slow += 1;
+            try self.a.mov_ri64(.r11, @intFromPtr(univ.perm_to_bit.ptr));
+            try self.a.mov_rm16_zx_sib(.rdx, .r11, .rax, 1, 0);
+            try self.a.alu_ri32(.cmp, .rdx, packed_row.BitsetUniv.bit_none);
+            j_slows[n_slow] = try self.a.jcc_rel32(.e);
+            n_slow += 1;
+        }
         try self.emit_rec_bitset_apply(sc, op1, n, vi);
         const j_done = try self.a.jmp_rel32();
         const slow_pos = self.a.pos();
@@ -2179,7 +2244,58 @@ const JitCompiler = struct {
         if (op1.op == .assign_nxt and op1.flags == 0) {
             return self.try_emit_fused_assign_const_packed(c_vid, op1.a, abs_pc, rel);
         }
+        if (op1.op == .except_var_write and op1.flags == 0 and op1.a >= 1 and op1.a <= 4 and
+            self.cur_ev_nodes[op1.a - 1] != invalid_u16)
+        {
+            return self.try_emit_fused_ev_write_const(c_vid, op1, abs_pc, rel);
+        }
         return false;
+    }
+
+    const ConstLeafFrame = struct { ni: u16, val: ValueId, base: u16 };
+
+    fn push_const_children(
+        sc: *const PackedSchema,
+        pool: *const value.ValuePool,
+        fr: ConstLeafFrame,
+        stk: *[packed_row.max_shape_depth + 2]ConstLeafFrame,
+        sp: *usize,
+    ) bool {
+        assert(fr.ni < sc.nodes.len and fr.val != none);
+        assert(sp.* <= stk.len);
+        const nd = sc.nodes[fr.ni];
+        const e = pool.get(fr.val);
+        var vals_opt: ?[]const ValueId = null;
+        if (nd.kind == .fixed_record) {
+            const kids = pool.record_kids(fr.val) orelse return false;
+            if (e.n != nd.len) return false;
+            const sf = sc.field_names[nd.key_start..][0..nd.len];
+            if (!std.mem.eql(value.StrId, kids[0..nd.len], sf)) {
+                return false;
+            }
+            vals_opt = kids[nd.len..][0..nd.len];
+        } else if (nd.kind == .fixed_tuple) {
+            const vals = pool.tuple_kids(fr.val) orelse return false;
+            if (vals.len != nd.len) return false;
+            vals_opt = vals;
+        } else if (nd.kind == .fixed_fcn) {
+            if (e.tag != .fcn or e.n != nd.len) return false;
+            const keys = sc.dom_keys[nd.key_start..][0..nd.len];
+            const vdom = pool.kids_slice(fr.val)[0..nd.len];
+            for (0..nd.len) |k| {
+                const ki: u16 = @intCast(k);
+                if (keys[k] != vdom[k] and sc.lookup_key(fr.ni, pool, vdom[k]) != ki) return false;
+            }
+        } else return false;
+        if (sp.* + nd.len > stk.len) return false;
+        for (0..nd.len) |k| {
+            const ki: u16 = @intCast(k);
+            const step = sc.child_at(fr.ni, ki);
+            const cv = if (vals_opt) |vs| vs[k] else pool.fcn_val_at(fr.val, ki);
+            stk[sp.*] = .{ .ni = step.child_node, .val = cv, .base = fr.base + step.rel_slot };
+            sp.* += 1;
+        }
+        return true;
     }
 
     fn extract_const_leaves(
@@ -2196,11 +2312,7 @@ const JitCompiler = struct {
         if (sc.nodes[root_node].kind == .leaf or sc.nodes[root_node].kind == .bitset_set) {
             return null;
         }
-        var stk: [packed_row.max_shape_depth + 2]struct {
-            ni: u16,
-            val: ValueId,
-            base: u16,
-        } = undefined;
+        var stk: [packed_row.max_shape_depth + 2]ConstLeafFrame = undefined;
         var sp: usize = 1;
         stk[0] = .{ .ni = root_node, .val = root_val, .base = 0 };
         while (sp > 0) {
@@ -2213,40 +2325,173 @@ const JitCompiler = struct {
                 continue;
             }
             if (nd.kind == .bitset_set or value.ValuePool.is_scratch(fr.val)) return null;
-            const e = pool.get(fr.val);
-            if (nd.kind == .fixed_record) {
-                const kids = pool.record_kids(fr.val) orelse return null;
-                if (e.n != nd.len) return null;
-                const fnames = kids[0..nd.len];
-                const vals = kids[nd.len..][0..nd.len];
-                const sfields = sc.field_names[nd.key_start..][0..nd.len];
-                for (0..nd.len) |k| {
-                    if (fnames[k] != sfields[k]) return null;
-                    const step = sc.child_at(fr.ni, @intCast(k));
-                    if (sp >= stk.len) return null;
-                    stk[sp] = .{
-                        .ni = step.child_node,
-                        .val = vals[k],
-                        .base = fr.base + step.rel_slot,
-                    };
-                    sp += 1;
-                }
-            } else if (nd.kind == .fixed_tuple) {
-                const vals = pool.tuple_kids(fr.val) orelse return null;
-                if (vals.len != nd.len) return null;
-                for (0..nd.len) |k| {
-                    const step = sc.child_at(fr.ni, @intCast(k));
-                    if (sp >= stk.len) return null;
-                    stk[sp] = .{
-                        .ni = step.child_node,
-                        .val = vals[k],
-                        .base = fr.base + step.rel_slot,
-                    };
-                    sp += 1;
-                }
-            } else return null;
+            if (!push_const_children(sc, pool, fr, &stk, &sp)) return null;
         }
         return total;
+    }
+
+    fn nodes_structurally_equal(sc: *const PackedSchema, a0: u16, b0: u16) bool {
+        assert(a0 < sc.nodes.len and b0 < sc.nodes.len);
+        assert(sc.active);
+        var stk: [32]struct { a: u16, b: u16 } = undefined;
+        var sp: usize = 1;
+        stk[0] = .{ .a = a0, .b = b0 };
+        while (sp > 0) {
+            sp -= 1;
+            const pair = stk[sp];
+            if (pair.a == pair.b) continue;
+            const na = sc.nodes[pair.a];
+            const nb = sc.nodes[pair.b];
+            if (na.kind != nb.kind or na.len != nb.len or na.dom_kind != nb.dom_kind or
+                na.slot_count != nb.slot_count) return false;
+            switch (na.kind) {
+                .leaf => continue,
+                .bitset_set => if (na.key_start != nb.key_start) return false else continue,
+                .fixed_record => {
+                    const fa = sc.field_names[na.key_start..][0..na.len];
+                    const fb = sc.field_names[nb.key_start..][0..nb.len];
+                    if (!std.mem.eql(value.StrId, fa, fb)) return false;
+                },
+                .fixed_fcn => switch (na.dom_kind) {
+                    .int_range => if (na.int_lo != nb.int_lo) return false,
+                    .perm_keys => {
+                        const ka = sc.dom_keys[na.key_start..][0..na.len];
+                        const kb = sc.dom_keys[nb.key_start..][0..nb.len];
+                        if (!std.mem.eql(ValueId, ka, kb)) return false;
+                    },
+                    else => return false,
+                },
+                .fixed_tuple => {},
+            }
+            if (na.uniform and nb.uniform) {
+                if (sp >= stk.len) return false;
+                stk[sp] = .{ .a = na.child_node, .b = nb.child_node };
+                sp += 1;
+            } else {
+                for (0..na.len) |k| {
+                    const sa = sc.child_at(pair.a, @intCast(k));
+                    const sb = sc.child_at(pair.b, @intCast(k));
+                    if (sa.rel_slot != sb.rel_slot or sp >= stk.len) return false;
+                    stk[sp] = .{ .a = sa.child_node, .b = sb.child_node };
+                    sp += 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn try_emit_fused_ev_write_cur_var(
+        self: *JitCompiler,
+        op0: Inst,
+        op1: Inst,
+        abs_pc: u32,
+        rel: u32,
+    ) error{OutOfMemory}!bool {
+        assert(op0.op == .load_cur_var and op1.op == .except_var_write);
+        assert(abs_pc + 1 < self.code.len and self.schema != null);
+        const sc = self.schema.?;
+        const depth = op1.a;
+        if (op0.a >= sc.n_vars or depth < 1 or depth > 4) return false;
+        const tnode = self.cur_ev_nodes[depth - 1];
+        if (tnode == invalid_u16) return false;
+        const tnd = sc.nodes[tnode];
+        if (tnd.kind == .leaf or tnd.slot_count == 0 or tnd.slot_count > 32) return false;
+        if (!nodes_structurally_equal(sc, sc.var_roots[op0.a], tnode)) return false;
+        try self.flush_tos();
+        try self.a.mov_rm64(.r10, .rbx, off_vm);
+        try self.a.cmp_mi8(.r10, vm_off_ev_packed, 0);
+        const j1 = try self.a.jcc_rel32(.e);
+        try self.a.mov_rm16_zx(.rax, .r10, vm_off_ev_ldepth);
+        try self.a.test_rr32(.rax, .rax);
+        const j2 = try self.a.jcc_rel32(.ne);
+        try self.a.mov_rm16_zx(.rax, .r10, vm_off_ev_nodes + @as(i32, depth - 1) * 2);
+        try self.a.alu_ri32(.cmp, .rax, tnode);
+        const j3 = try self.a.jcc_rel32(.ne);
+        try self.a.alu_mi32(.cmp, .rbx, off_ev_dirty, 0);
+        const j_mat = try self.a.jcc_rel32(.ne);
+        self.a.patch_rel32(try self.a.call_rel32(), self.shared_ev_mat_pos);
+        self.a.patch_rel32(j_mat, self.a.pos());
+        try self.a.mov_rm16_zx(.rdx, .r10, vm_off_ev_slots + @as(i32, depth - 1) * 2);
+        try self.a.mov_rm64(.r9, .rbx, off_ev_dst);
+        try self.a.lea64_sib(.r9, .r9, .rdx, 2, 0);
+        const src_off: i32 = @as(i32, sc.var_slot_start[op0.a]) * 4;
+        try self.emit_copy_dwords_fixed(.r9, 0, .r12, src_off, tnd.slot_count);
+        try self.a.mov_mi32(.rbx, off_ev_leaf, 0);
+        try self.a.mov_mi32(.rbx, off_ev_dirty, 1);
+        const j_ok = try self.a.jmp_rel32();
+        const slow_pos = self.a.pos();
+        for ([_]u32{ j1, j2, j3 }) |jp| self.a.patch_rel32(jp, slow_pos);
+        try self.emit_tier_a_load_var_inline(op0, abs_pc);
+        try self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc + 1);
+        self.a.patch_rel32(j_ok, self.a.pos());
+        _ = rel;
+        return true;
+    }
+
+    fn try_emit_fused_ev_write_const(
+        self: *JitCompiler,
+        c_vid: ValueId,
+        op1: Inst,
+        abs_pc: u32,
+        rel: u32,
+    ) error{OutOfMemory}!bool {
+        assert(abs_pc < self.code.len and self.schema != null);
+        assert(c_vid != none and op1.a >= 1 and op1.a <= 4);
+        const sc = self.schema.?;
+        const depth = op1.a;
+        const tnode = self.cur_ev_nodes[depth - 1];
+        var lvids: [16]ValueId = undefined;
+        const cnt = extract_const_leaves(sc, self.pool, tnode, c_vid, &lvids) orelse return false;
+        try self.flush_tos();
+        var misses: [4 + 16]u32 = undefined;
+        var n_miss: usize = 0;
+        try self.a.mov_rm64(.r10, .rbx, off_vm);
+        try self.a.cmp_mi8(.r10, vm_off_ev_packed, 0);
+        misses[n_miss] = try self.a.jcc_rel32(.e);
+        n_miss += 1;
+        try self.a.mov_rm16_zx(.rax, .r10, vm_off_ev_ldepth);
+        try self.a.test_rr32(.rax, .rax);
+        misses[n_miss] = try self.a.jcc_rel32(.ne);
+        n_miss += 1;
+        try self.a.mov_rm16_zx(.rax, .r10, vm_off_ev_nodes + @as(i32, depth - 1) * 2);
+        try self.a.alu_ri32(.cmp, .rax, tnode);
+        misses[n_miss] = try self.a.jcc_rel32(.ne);
+        n_miss += 1;
+        try self.a.mov_rm64(.r8, .rbx, off_p2l_ptr);
+        try self.a.mov_rm32(.rcx, .rbx, off_p2l_len);
+        var max_v: u32 = 0;
+        for (lvids[0..cnt]) |lv| max_v = @max(max_v, lv);
+        try self.a.alu_ri32(.cmp, .rcx, @bitCast(max_v));
+        misses[n_miss] = try self.a.jcc_rel32(.be);
+        n_miss += 1;
+        for (lvids[0..cnt]) |lv| {
+            try self.a.alu_mi32(.cmp, .r8, @as(i32, @intCast(lv)) * 4, -1);
+            misses[n_miss] = try self.a.jcc_rel32(.e);
+            n_miss += 1;
+        }
+        try self.a.alu_mi32(.cmp, .rbx, off_ev_dirty, 0);
+        const j_mat = try self.a.jcc_rel32(.ne);
+        self.a.patch_rel32(try self.a.call_rel32(), self.shared_ev_mat_pos);
+        self.a.patch_rel32(j_mat, self.a.pos());
+        try self.a.mov_rm16_zx(.rdx, .r10, vm_off_ev_slots + @as(i32, depth - 1) * 2);
+        try self.a.mov_rm64(.r9, .rbx, off_ev_dst);
+        try self.a.lea64_sib(.r9, .r9, .rdx, 2, 0);
+        try self.a.mov_rm64(.r8, .rbx, off_p2l_ptr);
+        for (lvids[0..cnt], 0..) |lv, k| {
+            try self.a.mov_rm32(.rax, .r8, @as(i32, @intCast(lv)) * 4);
+            try self.a.mov_mr32(.r9, @as(i32, @intCast(k)) * 4, .rax);
+        }
+        try self.a.mov_mi32(.rbx, off_ev_leaf, 0);
+        try self.a.mov_mi32(.rbx, off_ev_dirty, 1);
+        const j_ok = try self.a.jmp_rel32();
+        const slow_pos = self.a.pos();
+        for (misses[0..n_miss]) |jp| self.a.patch_rel32(jp, slow_pos);
+        try self.a.mov_ri32(.rax, c_vid);
+        try self.emit_stack_push_eax();
+        try self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
+        self.a.patch_rel32(j_ok, self.a.pos());
+        _ = rel;
+        return true;
     }
 
     fn try_emit_fused_assign_const_packed(
