@@ -2034,18 +2034,21 @@ const Product = struct {
 
     inline fn adj_to_of(self: *const Product, j: u32) u32 {
         assert(j < self.edge_count());
+        assert(!self.live_view or self.live != null);
         if (self.live_view) return self.live.?.edge_to[j];
         return self.adj_to.items[j];
     }
 
     inline fn adj_edge_of(self: *const Product, j: u32) u32 {
         assert(j < self.edge_count());
+        assert(!self.live_view or self.live != null);
         if (self.live_view) return j;
         return self.adj_edge.items[j];
     }
 
     inline fn inits(self: *const Product) []const u32 {
         assert(self.has_inits);
+        assert(!self.live_view or self.live != null);
         if (self.live_view) return self.init_ref;
         assert(self.init_nodes.items.len > 0);
         return self.init_nodes.items;
@@ -2206,11 +2209,14 @@ const ProductIndex = struct {
 
     fn key(s: u32, p: u32) u64 {
         assert(s < invalid_id and p < invalid_id);
+        assert(p <= particles_max);
         return (@as(u64, s) << 32) | p;
     }
 
     fn node(self: *ProductIndex, gpa: std.mem.Allocator, prod: *Product, s: u32, p: u32) Error!u32 {
         assert(p < self.p_count);
+        assert(s < invalid_id);
+        assert(prod.n_state.items.len == prod.n_part.items.len);
         if (self.dense) {
             const cell = @as(usize, s) * self.p_count + p;
             assert(cell < self.node_of.len);
@@ -2240,6 +2246,8 @@ const ProductIndex = struct {
         p: u32,
     ) Error!bool {
         assert(p < self.p_count);
+        assert(s < chk.live.state_count);
+        assert(tab.particle_count() == self.p_count);
         if (self.trivial) return true;
         const preds = tab.preds_of(p);
         if (preds.len == 0) return true;

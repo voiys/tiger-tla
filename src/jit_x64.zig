@@ -2926,26 +2926,14 @@ const JitCompiler = struct {
         return self.emit_tier_a_load_var_inline(inst, abs_pc);
     }
 
-    fn emit_inst_rest(
+    fn emit_inst_set_ops(
         self: *JitCompiler,
         inst: Inst,
         abs_pc: u32,
-        rel: u32,
     ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and rel < self.unit_len);
-        assert(self.unit_base + rel == abs_pc);
+        assert(abs_pc < self.code.len);
+        assert(self.code[abs_pc].op == inst.op);
         switch (inst.op) {
-            .eq_cur_nxt_var, .eq_nxt_var_except1, .eq_fcn_except1 => {
-                return self.emit_tier_a_load_var_inline(inst, abs_pc);
-            },
-            .field_access => return self.emit_field_access(inst, abs_pc, rel),
-            .fcn_apply => return self.emit_fcn_apply(inst, abs_pc, rel),
-            .in_set, .not_in_set => return self.emit_membership(inst, abs_pc, rel),
-            .in_domain => return self.emit_tier_a_u32_stack(
-                @intFromPtr(&rt.jit_op_in_domain),
-                @intFromBool(inst.flags == 0),
-                abs_pc,
-            ),
             .set_cup, .set_diff => if (inst.flags <= 1) {
                 return self.emit_set_cup_diff_cached(inst, abs_pc);
             } else {
@@ -2969,24 +2957,54 @@ const JitCompiler = struct {
                     abs_pc,
                 );
             },
+            else => unreachable,
+        }
+    }
+
+    fn emit_inst_rest(
+        self: *JitCompiler,
+        inst: Inst,
+        abs_pc: u32,
+        rel: u32,
+    ) error{OutOfMemory}!void {
+        assert(abs_pc < self.code.len and rel < self.unit_len);
+        assert(self.unit_base + rel == abs_pc);
+        assert(self.code[abs_pc].op == inst.op);
+        const misc_fn = @intFromPtr(&rt.jit_op_stack_misc);
+        assert(misc_fn != 0);
+        switch (inst.op) {
+            .eq_cur_nxt_var, .eq_nxt_var_except1, .eq_fcn_except1 => {
+                return self.emit_tier_a_load_var_inline(inst, abs_pc);
+            },
+            .field_access => return self.emit_field_access(inst, abs_pc, rel),
+            .fcn_apply => return self.emit_fcn_apply(inst, abs_pc, rel),
+            .in_set, .not_in_set => return self.emit_membership(inst, abs_pc, rel),
+            .in_domain => return self.emit_tier_a_u32_stack(
+                @intFromPtr(&rt.jit_op_in_domain),
+                @intFromBool(inst.flags == 0),
+                abs_pc,
+            ),
+            .set_cup,
+            .set_diff,
+            .set_cap,
+            .seq_cat,
+            .fcn_single,
+            .fcn_combine,
+            .fcn_set,
+            .powerset,
+            .big_union,
+            .domain,
+            => return self.emit_inst_set_ops(inst, abs_pc),
             .call_builtin => return self.emit_builtin_op(inst, abs_pc, rel),
             .check_in_set => return self.emit_check_in_set(inst, abs_pc, rel),
             .check_set => if (inst.flags == 3)
-                return self.emit_tier_a_inst_stack(
-                    @intFromPtr(&rt.jit_op_stack_misc),
-                    inst,
-                    abs_pc,
-                )
+                return self.emit_tier_a_inst_stack(misc_fn, inst, abs_pc)
             else
                 return self.emit_check_set(inst, abs_pc, rel),
             .mk_tuple => if (inst.a == 2)
                 return self.emit_mk_tuple2(abs_pc)
             else
-                return self.emit_tier_a_inst_stack(
-                    @intFromPtr(&rt.jit_op_stack_misc),
-                    inst,
-                    abs_pc,
-                ),
+                return self.emit_tier_a_inst_stack(misc_fn, inst, abs_pc),
             .mk_record,
             .mk_rec_set,
             .mk_set,
@@ -2994,11 +3012,7 @@ const JitCompiler = struct {
             .subseteq,
             .set_enum_subseteq,
             .assert_true,
-            => return self.emit_tier_a_inst_stack(
-                @intFromPtr(&rt.jit_op_stack_misc),
-                inst,
-                abs_pc,
-            ),
+            => return self.emit_tier_a_inst_stack(misc_fn, inst, abs_pc),
             .build_begin, .build_push_filter, .build_push_val, .build_push_kv, .build_end => {
                 return self.emit_tier_a_inst_stack(@intFromPtr(&rt.jit_op_build), inst, abs_pc);
             },

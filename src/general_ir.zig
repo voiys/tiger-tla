@@ -5147,6 +5147,23 @@ const MaskAnalyzer = struct {
         }
     }
 
+    fn note_rec_def_visit(self: *MaskAnalyzer, d: DefId, scope: u32, primed: bool) bool {
+        assert(d < self.env.store.defs.items.len);
+        assert(scope < self.env.scopes.items.len);
+        assert(self.visited_rec_len <= self.visited_rec.len);
+        const key = (@as(u64, d) << 32) | (@as(u64, scope) << 1) | @intFromBool(primed);
+        for (self.visited_rec[0..self.visited_rec_len]) |seen| {
+            if (seen == key) return false;
+        }
+        if (self.visited_rec_len >= self.visited_rec.len) {
+            self.mark_opaque();
+            return false;
+        }
+        self.visited_rec[self.visited_rec_len] = key;
+        self.visited_rec_len += 1;
+        return true;
+    }
+
     fn step_def_sym(
         self: *MaskAnalyzer,
         d: DefId,
@@ -5157,6 +5174,7 @@ const MaskAnalyzer = struct {
     ) void {
         assert(d < self.env.store.defs.items.len);
         assert(scope < self.env.scopes.items.len);
+        assert(caller_scope < self.env.scopes.items.len);
         var target_d = d;
         var target_scope = scope;
         var cur_caller = caller_scope;
@@ -5205,18 +5223,10 @@ const MaskAnalyzer = struct {
             self.mark_opaque();
             return;
         }
-        if (self.env.def_of(target_d).is_recursive) {
-            const key = (@as(u64, target_d) << 32) | (@as(u64, target_scope) << 1) |
-                @intFromBool(primed);
-            for (self.visited_rec[0..self.visited_rec_len]) |seen| {
-                if (seen == key) return;
-            }
-            if (self.visited_rec_len >= self.visited_rec.len) {
-                self.mark_opaque();
-                return;
-            }
-            self.visited_rec[self.visited_rec_len] = key;
-            self.visited_rec_len += 1;
+        if (self.env.def_of(target_d).is_recursive and
+            !self.note_rec_def_visit(target_d, target_scope, primed))
+        {
+            return;
         }
         self.push_def_body(target_d, target_scope, primed);
     }
@@ -5750,14 +5760,14 @@ const Compiler = struct {
         assert(self.code.items.len == self.spans.items.len);
         assert(self.next_local <= max_unit_locals);
         inline for (.{
-            &self.code,              &self.spans,           &self.consts,      &self.def_keys,
-            &self.field_names,       &self.tasks,           &self.binds,       &self.patches,
-            &self.thunk_patches,     &self.flat_bounds,     &self.qf_ctxs,     &self.ff_ctxs,
-            &self.sfp_ctxs,          &self.unroll_ctxs,     &self.beta_ctxs,   &self.ho_ctxs,
-            &self.hf_ctxs,           &self.qh_ctxs,         &self.op_ctxs,     &self.mf_ctxs,
-            &self.bsa_ctxs,          &self.cf_ctxs,         &self.flat_except_ups,
-            &self.flat_except_paths, &self.ev_ctxs,         &self.inv_clauses, &self.range_sets,
-            &self.rec_defs,          &self.ps_filters,      &self.dead_ranges,
+            &self.code,          &self.spans,       &self.consts,          &self.def_keys,
+            &self.field_names,   &self.tasks,       &self.binds,           &self.patches,
+            &self.thunk_patches, &self.flat_bounds, &self.qf_ctxs,         &self.ff_ctxs,
+            &self.sfp_ctxs,      &self.unroll_ctxs, &self.beta_ctxs,       &self.ho_ctxs,
+            &self.hf_ctxs,       &self.qh_ctxs,     &self.op_ctxs,         &self.mf_ctxs,
+            &self.bsa_ctxs,      &self.cf_ctxs,     &self.flat_except_ups, &self.flat_except_paths,
+            &self.ev_ctxs,       &self.inv_clauses, &self.range_sets,      &self.rec_defs,
+            &self.ps_filters,    &self.dead_ranges,
         }) |list| list.deinit(self.gpa);
     }
 
