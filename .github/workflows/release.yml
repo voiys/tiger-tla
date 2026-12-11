@@ -59,7 +59,7 @@ jobs:
 
       - name: Build native ReleaseSafe artifact
         if: matrix.archive != 'wasm'
-        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix stage
+        run: zig build dist -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix stage
 
       - name: Build wasm32-freestanding artifact
         if: matrix.archive == 'wasm'

@@ -44,7 +44,8 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    b.installArtifact(exe);
+    const install_exe = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_exe.step);
 
     const c_lib = b.addLibrary(.{
         .name = "tiger_tla",
@@ -62,10 +63,17 @@ pub fn build(b: *std.Build) void {
     });
     c_lib.bundle_compiler_rt = true;
     c_lib.installHeader(b.path("include/tiger_tla.h"), "tiger_tla.h");
-    b.installArtifact(c_lib);
+    const install_sdk = b.addInstallArtifact(c_lib, .{});
+
+    const sdk_step = b.step("sdk", "Build and install libtiger_tla.a and tiger_tla.h");
+    sdk_step.dependOn(&install_sdk.step);
+
+    const dist_step = b.step("dist", "Build and install ttla CLI and C SDK");
+    dist_step.dependOn(&install_exe.step);
+    dist_step.dependOn(&install_sdk.step);
 
     const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.step.dependOn(&install_exe.step);
     if (b.args) |args| {
         run_cmd.addArgs(args);
     }

@@ -60,7 +60,7 @@ ${table(
     ["`ttla pcal FILE`", "Translate the PlusCal algorithm in a module to TLA+."],
     ["`ttla conform SPEC TRACE`", "Decide whether a recorded execution is a behaviour of the spec."],
     ["`ttla mutate SPEC`", "Run spec mutation testing to verify invariants catch injected faults."],
-    ["`ttla quality SPEC`", "Run combined vacuity, observation reachability and mutation quality gates."],
+    ["`ttla quality SPEC`", "Run vacuity, dead-action, and observation reachability checks (use `ttla mutate` or `ttla suite` for mutation testing)."],
     ["`ttla suite FILE`", "Execute a multi-spec verification manifest (`.json`, `.toml`, `.cfg`)."],
     ["`ttla typecheck SPEC`", "Run the Snowcat Type System 1.2 static typechecker for `@type:` annotations."],
     ["`ttla lsp`", "Run the Language Server Protocol 3.17 server on stdio."],
@@ -122,11 +122,7 @@ Any other option ends the run with \`Error: unsupported option NAME\`, the usage
     {
       heading: "Mode precedence",
       body: md`
-When several mode options are given, one mode runs:
-
-1. \`--prove\` (inductive proof)
-2. \`--trace\` (trace validation)
-3. the model check, which is exhaustive unless \`-simulate\` or \`--symbolic\` is given
+Execution modes (\`--prove\`, \`--trace\`, \`--vacuity\`/\`--observation\`, \`--gpu\`, \`--gpu-sim\`, \`--dump-gpu-kernel\`, \`--export-btor2\`, \`--portfolio\`, \`--symbolic\`, \`--symbolic=ic3\`, and \`-simulate\`) are mutually exclusive and fail with exit code 151 when combined. Only \`--portfolio --symbolic=ic3\` (racing IC3 alongside guided hunters and BFS) and \`--vacuity --observation\` may be combined.
 
 Value limits: \`-workers\` 1 to 1024; \`-fp\` 0 to 130; \`--triage-depth\` and \`--max-hidden-steps\` at most 1024; \`-depth\`, \`-dfid\`, \`-maxSetSize\`, \`--checkpoint-levels\` and \`conform -limit\` at least 1; \`-fpmem\` an integer from 1 to 1,048,576 (MiB) or a fraction above 0.
 `,
@@ -345,7 +341,7 @@ ${table(
 ### conform result
 
 \`\`\`json
-{"kind":"ok","matched":4,"observations":4,"candidates":1}
+{"kind":"ok","matched":4,"observations":4,"ignored":0,"candidates":1}
 \`\`\`
 
 ${table(
@@ -354,7 +350,10 @@ ${table(
     ["`kind`", "string", "`ok`, `init_mismatch`, `step_mismatch`, `parse_error`, `limit`, `invariant_violation`, `property_violation`, `action_property_violation`, `assumption`, `runtime_error`."],
     ["`matched`", "integer", "Observations matched before the check stopped."],
     ["`observations`", "integer", "Observations read from the trace, not counting skipped entries."],
+    ["`ignored`", "integer", "Wrapped entries skipped because they had neither `action` nor `state`."],
     ["`candidates`", "integer", "Spec states consistent with the matched observations."],
+    ["`ambiguous`", "boolean", "Present and `true` when `candidates > 1` or `notes` is present."],
+    ["`notes`", "string", "Present when some (not all) consistent spec states violate an invariant or property."],
     ["`message`", "string", "Present for every kind except a plain `ok`."],
   ],
 )}

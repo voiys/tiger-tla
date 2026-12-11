@@ -4,7 +4,7 @@ description: Use `ttla` to find subtle edge cases, races, and broken state trans
   code (async flows, optimistic UI, auth/session lifecycles, retries, webhooks, cancellations,
   caches, queues, locks, partial failures, distributed protocols) or to write, check, debug,
   mutate, and validate TLA+ / PlusCal specs and execution traces without Java.
-version: 0.11.0
+version: 0.11.1
 ---
 
 # tiger-tla (`ttla`)
@@ -18,15 +18,20 @@ failures, search its state space without Java, and read minimal counterexample t
 1. **Write a tiny throwaway spec in `/tmp`.** Model one concrete promise from the code with
    2-3 actors, keys, or queue slots (`/tmp/Flow.tla`). Keep specs ephemeral in `/tmp` by
    default so they do not drift from the codebase.
-2. **Repair and typecheck.** Run `ttla fix --auto-cfg --write /tmp/Flow.tla` to normalize
-   Unicode/syntax and generate `/tmp/Flow.cfg`, then `ttla typecheck /tmp/Flow.tla` to catch
-   structural or `@type:` issues before searching.
+2. **Repair, configure, and typecheck.** Run `ttla fix --auto-cfg --write /tmp/Flow.tla` to
+   normalize Unicode/syntax and scaffold `/tmp/Flow.cfg`, then **explicitly inspect and
+   edit `/tmp/Flow.cfg` to list every `CONSTANT`, `INVARIANT`, and `PROPERTY` you want
+   checked** — never blindly trust `--auto-cfg` alone, because it only infers
+   conventional operator names (`TypeOK`, `Inv`, `Safety`, etc.) and can leave custom
+   invariants unchecked (causing silent zero-invariant passes). Then run
+   `ttla typecheck /tmp/Flow.tla` to catch structural or `@type:` issues before searching.
 3. **Hunt bugs fast.** Run `ttla -workers auto --portfolio --diff-trace /tmp/Flow.tla`.
    `--portfolio` races guided bug-hunters (`--hunters N`) against exhaustive BFS;
    `--diff-trace` prints State 1 in full, then only changed variables per step. Pass `-json`
    when parsing verdicts programmatically.
-4. **Kill verification theater.** An exit 0 check proves nothing if the invariant is vacuous
-   or an action never fires. Run:
+4. **Kill verification theater.** An exit 0 check proves nothing if `.cfg` omits your
+   `INVARIANT` / `PROPERTY` entries, the invariant is vacuous, or an action never fires.
+   Verify `.cfg` checks your properties, then run:
    - `ttla quality --observation <InterestingState> /tmp/Flow.tla` (or `--vacuity
      --observation <Op>`) to catch dead `Init`, vacuous invariants, and dead/stutter-only
      `Next` actions, and to produce witness traces proving key states are reachable (exit 24
@@ -62,7 +67,7 @@ ttla fix [--write] [--auto-cfg] [-json] SPEC[.tla]     normalize Unicode, fix-it
 ttla typecheck [-json] [-DTLA-Library=DIRS] SPEC[.tla] Snowcat TS 1.2 static typechecker
 ttla quality [options] SPEC[.tla]                      vacuity, dead-action & witnesses
 ttla mutate [options] SPEC[.tla]                       spec mutation (--min-score P)
-ttla conform [options] SPEC[.tla] TRACE                trace conformance (NDJSON / ITF)
+ttla conform [options] SPEC[.tla] TRACE                trace conformance (NDJSON / Quint ITF)
 ttla suite [options] SUITE.(json|toml|cfg)             multi-spec verification manifest
 ttla explain <CODE|EXIT|--list> [-json]                explain RFC #15 or exit code
 ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] F[.tla] translate PlusCal to TLA+
@@ -88,7 +93,7 @@ ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]  Java TLC command line, un
 | Re-run after invariant edits | `--cache` |
 | Unbounded / symbolic / IC3 | `--symbolic`, `--symbolic=ic3`, `--export-btor2`, `--prove` |
 | Interchangeable actors | `--auto-symmetry` |
-| Validate NDJSON / ITF log | `--trace run.ndjson Spec.tla` (`--trace-format auto|itf`) |
+| Validate NDJSON / Quint ITF log | `--trace run.ndjson Spec.tla` (`--trace-format auto\|itf`; no native `.qnt` parser; Apalache stdlib ops supported) |
 | Trace coverage gates | `--require-all-actions`, `--require-all-fields`, `--max-stutters N` |
 | Export diagrams / traces | `--dump-mermaid`, `--dump-svg`, `--dump-itf`, `-dumpTrace cbor` |
 | Disk spill / GPU / AOT | `-store /tmp/st -fpmem 64 -checkpoint 15`, `--gpu`, `--aot` |
@@ -115,7 +120,7 @@ ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]  Java TLC command line, un
 | 21 | `E5011` | Trace file parse or input error |
 | 22 | `E5012` | `conform` state candidate limit exceeded |
 | 23 | `E5013` | `--trace` coverage gate failed |
-| 24 | `-` | `quality`, `mutate`, `--vacuity`, `--observation`, or `suite` gate failed |
+| 24 | `E5014` | `quality`, `mutate`, `--vacuity`, `--observation`, or `suite` gate failed |
 | 75 | `E3001` | Evaluation error in spec/action/nested expression (TLC EC 2100) |
 | 76 | `E3002` | Evaluation error in invariant (TLC EC 2111) |
 | 77 | `E5007` | Temporal property is a tautology |
@@ -159,7 +164,7 @@ ttla -version
   `irm https://raw.githubusercontent.com/voiys/tiger-tla/main/install.ps1 | iex`
 - Nix: `nix run github:voiys/tiger-tla -- -workers auto Spec.tla`
 - mise: `mise use github:voiys/tiger-tla`
-- GitHub Actions: `uses: voiys/tiger-tla@v0.10.1`
+- GitHub Actions: `uses: voiys/tiger-tla@v0.11.1`
 
 ## 8. Minimal verified example & TLA+ pitfalls
 
