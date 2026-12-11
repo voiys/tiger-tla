@@ -67,6 +67,7 @@ pub const Op = enum(u8) {
     load_nxt_var,
     eq_cur_nxt_var,
     eq_nxt_var_except1,
+    eq_fcn_except1,
     load_cur_var_idx1,
     load_cur_var_idx2,
     load_cur_var_field,
@@ -958,7 +959,7 @@ pub const PackedCode = struct {
                 stk[sp.*] = .{ .s = re, .n = rl };
                 sp.* += 1;
             },
-            .load_nxt_var, .eq_cur_nxt_var, .eq_nxt_var_except1 => return false,
+            .load_nxt_var, .eq_cur_nxt_var, .eq_nxt_var_except1, .eq_fcn_except1 => return false,
             .eval_enabled, .fallback_ast => return false,
             else => {},
         }
@@ -4719,6 +4720,7 @@ const TaskKind = enum(u8) {
     assign_rhs,
     emit_call_def,
     emit_eq_nxt_var_except1,
+    emit_eq_fcn_except1,
     emit_load_local,
     emit_load_const,
     emit_store_local,
@@ -7346,6 +7348,7 @@ const Compiler = struct {
                 .emit_let_thunks => try self.step_emit_let_thunks(ti),
                 .emit_call_def,
                 .emit_eq_nxt_var_except1,
+                .emit_eq_fcn_except1,
                 .emit_load_local,
                 .emit_load_const,
                 .emit_store_local,
@@ -7421,6 +7424,10 @@ const Compiler = struct {
                 .op = .eq_nxt_var_except1,
                 .flags = @intCast(t.aux1),
                 .a = t.slot,
+            },
+            .emit_eq_fcn_except1 => .{
+                .op = .eq_fcn_except1,
+                .flags = @intCast(t.aux1),
             },
             .emit_load_local => .{ .op = .load_local, .a = t.slot },
             .emit_load_const => .{ .op = .load_const, .a = t.slot },
@@ -12468,6 +12475,7 @@ const Compiler = struct {
             .load_nxt_var,
             .eq_cur_nxt_var,
             .eq_nxt_var_except1,
+            .eq_fcn_except1,
             .load_cur_slot,
             .bit_test_slot,
             .in_cur_bitset,
@@ -13462,10 +13470,9 @@ const Compiler = struct {
                     if (try self.try_compile_set_empty_cmp(ti, args[0], args[1], kind == .eq)) {
                         return;
                     }
-                    if (kind == .eq and
-                        try self.try_compile_eq_nxt_var_except1(ti, args[0], args[1]))
-                    {
-                        return;
+                    if (kind == .eq) {
+                        if (try self.try_compile_eq_nxt_var_except1(ti, args[0], args[1])) return;
+                        if (try self.try_compile_eq_fcn_except1(ti, args[0], args[1])) return;
                     }
                 }
             },
@@ -14424,6 +14431,70 @@ const Compiler = struct {
         try self.push_task(.{
             .kind = .expr,
             .node = m.key,
+            .env = t.env,
+            .primed = false,
+            .bind_limit = t.bind_limit,
+        });
+        return true;
+    }
+
+    fn try_compile_eq_fcn_except1(
+        self: *Compiler,
+        ti: usize,
+        lhs: NodeId,
+        rhs: NodeId,
+    ) error{OutOfMemory}!bool {
+        assert(ti < self.tasks.items.len and lhs != invalid and rhs != invalid);
+        if (self.is_action_unit) return false;
+        const t = self.tasks.items[ti];
+        const ex = switch (self.env.node(rhs)) {
+            .except => |e| e,
+            else => return false,
+        };
+        if (self.expr_uses_at(ex.base) or self.expr_uses_at(lhs)) return false;
+        const ups = AstStore.get_slice(
+            ast.ExceptUpdate,
+            &self.env.store.except_updates,
+            ex.updates,
+        );
+        if (ups.len != 1) return false;
+        const path = AstStore.get_slice(
+            ast.ExceptPathElem,
+            &self.env.store.except_paths,
+            ups[0].path,
+        );
+        if (path.len != 1 or path[0].is_field or path[0].key_node == invalid) return false;
+        const m = self.match_except1_rhs(ups[0].value, t.env, t.bind_limit) orelse return false;
+        _ = self.tasks.pop();
+        try self.push_task(.{
+            .kind = .emit_eq_fcn_except1,
+            .node = t.node,
+            .aux1 = m.mode,
+        });
+        try self.push_task(.{
+            .kind = .expr,
+            .node = m.rhs,
+            .env = t.env,
+            .primed = false,
+            .bind_limit = t.bind_limit,
+        });
+        try self.push_task(.{
+            .kind = .expr,
+            .node = path[0].key_node,
+            .env = t.env,
+            .primed = false,
+            .bind_limit = t.bind_limit,
+        });
+        try self.push_task(.{
+            .kind = .expr,
+            .node = ex.base,
+            .env = t.env,
+            .primed = false,
+            .bind_limit = t.bind_limit,
+        });
+        try self.push_task(.{
+            .kind = .expr,
+            .node = lhs,
             .env = t.env,
             .primed = false,
             .bind_limit = t.bind_limit,
@@ -19682,6 +19753,7 @@ pub const VmExec = struct {
     rec_memo_perm: ?*const value.Arena = null,
     rec_memo_model: ?*const CompiledModel = null,
     rec_memo_gen: u64 = 0,
+    rec_memo_promoted: u32 = 0,
     rec_memo_probes: [max_rec_defs]u16 = .{0} ** max_rec_defs,
     rec_memo_hits: [max_rec_defs]u16 = .{0} ** max_rec_defs,
     inv_memo: []InvMemoSlot = &.{},
@@ -20463,6 +20535,7 @@ pub const VmExec = struct {
             .eq_nxt_var_except1 => {
                 return self.exec_var_load_op(.eq_nxt_var_except1, rc.*, inst, st);
             },
+            .eq_fcn_except1 => return self.exec_var_load_op(.eq_fcn_except1, rc.*, inst, st),
             .load_cur_var_idx1 => self.exec_var_load_op(.load_cur_var_idx1, rc.*, inst, st),
             .load_cur_var_idx2 => self.exec_var_load_op(.load_cur_var_idx2, rc.*, inst, st),
             .load_cur_var_field => self.exec_var_load_op(.load_cur_var_field, rc.*, inst, st),
@@ -20776,6 +20849,7 @@ pub const VmExec = struct {
             .load_nxt_var,
             .eq_cur_nxt_var,
             .eq_nxt_var_except1,
+            .eq_fcn_except1,
             .load_cur_var_idx1,
             .load_cur_var_idx2,
             .load_cur_var_field,
@@ -20958,6 +21032,7 @@ pub const VmExec = struct {
             .load_nxt_var,
             .eq_cur_nxt_var,
             .eq_nxt_var_except1,
+            .eq_fcn_except1,
             .load_cur_var_idx1,
             .load_cur_var_idx2,
             .load_cur_var_field,
@@ -21229,6 +21304,7 @@ pub const VmExec = struct {
             self.rec_memo_model = rc.model;
             self.rec_memo_gen +%= 1;
             if (self.rec_memo_gen == 0) self.rec_memo_gen = 1;
+            self.rec_memo_promoted = 0;
             @memset(&self.rec_memo_probes, 0);
             @memset(&self.rec_memo_hits, 0);
         }
@@ -21847,31 +21923,10 @@ pub const VmExec = struct {
                     .result = res,
                 };
             } else if (!rc.pool.has_lazy_above(res, 0)) {
-                const mp = try self.ensure_rec_memo_pool(rc);
-                if (mp.scratch_count() >= rec_memo_arena_cap) {
-                    mp.reset_scratch();
-                    self.rec_memo_gen +%= 1;
-                    if (self.rec_memo_gen == 0) self.rec_memo_gen = 1;
-                }
-                const err_len = mp.err_msg.items.len;
-                const cached = mp.clone_to_scratch_from(rc.pool, res) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.EvalFailed => blk: {
-                        mp.err_msg.shrinkRetainingCapacity(err_len);
-                        break :blk none;
-                    },
-                };
-                if (cached != none) {
-                    self.rec_memo[fr.memo_slot] = .{
-                        .gen = self.rec_memo_gen,
-                        .key_fp = fr.memo_key,
-                        .def_id = fr.def_id,
-                        .is_perm = false,
-                        .result = cached,
-                        .local_epoch = rc.pool.scratch_epoch,
-                        .local_pool = rc.pool,
-                        .local_result = res,
-                    };
+                if (try self.try_store_rec_memo_perm(rc.pool, fr, res)) {
+                    self.stack[st.sp - 1] = self.rec_memo[fr.memo_slot].result;
+                } else {
+                    try self.store_rec_memo_scratch(rc, fr, res);
                 }
             }
         }
@@ -21888,6 +21943,69 @@ pub const VmExec = struct {
         if (st.call_depth == 0) {
             rc.code = rc_orig.code;
             rc.spans = rc_orig.spans;
+        }
+    }
+
+    fn try_store_rec_memo_perm(
+        self: *VmExec,
+        pool: *ValuePool,
+        fr: CallFrame,
+        res: ValueId,
+    ) error{OutOfMemory}!bool {
+        assert(res != none and pool.empty_set != none);
+        if (pool.shared_perm != null or self.rec_memo_promoted >= 4096) return false;
+        if (!pool.get(res).fin) return false;
+        const err_len = pool.err_msg.items.len;
+        const pv = pool.promote(res) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                pool.err_msg.shrinkRetainingCapacity(err_len);
+                return false;
+            },
+        };
+        self.rec_memo_promoted += 1;
+        self.rec_memo[fr.memo_slot] = .{
+            .gen = self.rec_memo_gen,
+            .key_fp = fr.memo_key,
+            .def_id = fr.def_id,
+            .is_perm = true,
+            .result = pv,
+        };
+        return true;
+    }
+
+    fn store_rec_memo_scratch(
+        self: *VmExec,
+        rc: *const RunCtx,
+        fr: CallFrame,
+        res: ValueId,
+    ) error{OutOfMemory}!void {
+        assert(res != none and rc.pool.empty_set != none);
+        const mp = try self.ensure_rec_memo_pool(rc);
+        if (mp.scratch_count() >= rec_memo_arena_cap) {
+            mp.reset_scratch();
+            self.rec_memo_gen +%= 1;
+            if (self.rec_memo_gen == 0) self.rec_memo_gen = 1;
+        }
+        const err_len = mp.err_msg.items.len;
+        const cached = mp.clone_to_scratch_from(rc.pool, res) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => blk: {
+                mp.err_msg.shrinkRetainingCapacity(err_len);
+                break :blk none;
+            },
+        };
+        if (cached != none) {
+            self.rec_memo[fr.memo_slot] = .{
+                .gen = self.rec_memo_gen,
+                .key_fp = fr.memo_key,
+                .def_id = fr.def_id,
+                .is_perm = false,
+                .result = cached,
+                .local_epoch = rc.pool.scratch_epoch,
+                .local_pool = rc.pool,
+                .local_result = res,
+            };
         }
     }
 
@@ -22199,6 +22317,86 @@ pub const VmExec = struct {
             break :blk rc.pool.fcn_replace(cur_v, k, tgt) catch |err| return map_err(err);
         } else cur_v;
         const eq = rc.pool.value_eq(nxt_v, upd) catch |err| return map_err(err);
+        self.stack[st.sp] = @intFromBool(eq);
+        st.sp += 1;
+        return .ok;
+    }
+
+    fn eq_fcn_except1_inplace(
+        pool: *ValuePool,
+        lhs_val: ValueId,
+        base_val: ValueId,
+        k: u32,
+        tgt: ValueId,
+    ) error{OutOfMemory}!?bool {
+        assert(lhs_val != none and base_val != none and tgt != none);
+        const bt = pool.tag(base_val);
+        if (pool.tag(lhs_val) != bt) return null;
+        const bn = pool.get(base_val).n;
+        if (pool.get(lhs_val).n != bn) return null;
+        const lv_k = pool.fcn_val_at(lhs_val, k);
+        if (lv_k != tgt) {
+            const same = pool.value_eq(lv_k, tgt) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+            if (!same) return false;
+        }
+        const bk = pool.kids_slice(base_val);
+        const lk = pool.kids_slice(lhs_val);
+        const v_off: usize = if (bt == .tuple) 0 else bn;
+        if (bt == .record) {
+            if (!std.mem.eql(ValueId, bk[0..bn], lk[0..bn])) return false;
+        } else if (bt == .fcn) {
+            for (0..bn) |j| {
+                if (bk[j] == lk[j]) continue;
+                const same = pool.value_eq(bk[j], lk[j]) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return null,
+                };
+                if (!same) return false;
+            }
+        }
+        for (0..bn) |j| {
+            if (j == k) continue;
+            const a = bk[v_off + j];
+            const b = lk[v_off + j];
+            if (a == b) continue;
+            const same = pool.value_eq(a, b) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+            if (!same) return false;
+        }
+        return true;
+    }
+
+    fn exec_eq_fcn_except1(
+        self: *VmExec,
+        pool: *ValuePool,
+        mode: u8,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp >= 4 and st.sp <= max_vm_stack);
+        assert(mode <= 2);
+        const rhs_val = self.stack[st.sp - 1];
+        const key_val = self.stack[st.sp - 2];
+        const base_val = self.stack[st.sp - 3];
+        const lhs_val = self.stack[st.sp - 4];
+        st.sp -= 4;
+        const bt = pool.tag(base_val);
+        if (bt != .tuple and bt != .record and bt != .fcn) return .fallback;
+        const found = pool.fcn_find(base_val, key_val) catch |err| return map_err(err);
+        const eq = if (found) |k| blk: {
+            const old_val = pool.fcn_val_at(base_val, k);
+            const tgt = (try eval_except1_target(pool, old_val, rhs_val, mode)) orelse
+                return .eval_failed;
+            if (try eq_fcn_except1_inplace(pool, lhs_val, base_val, k, tgt)) |fast| {
+                break :blk fast;
+            }
+            const upd = pool.fcn_replace(base_val, k, tgt) catch |err| return map_err(err);
+            break :blk pool.value_eq(lhs_val, upd) catch |err| return map_err(err);
+        } else pool.value_eq(lhs_val, base_val) catch |err| return map_err(err);
         self.stack[st.sp] = @intFromBool(eq);
         st.sp += 1;
         return .ok;
@@ -22519,9 +22717,8 @@ pub const VmExec = struct {
                 return .ok;
             },
             .eq_cur_nxt_var => return self.exec_eq_cur_nxt_var(rc, inst.a, st),
-            .eq_nxt_var_except1 => {
-                return self.exec_eq_nxt_var_except1(rc, inst.a, inst.flags, st);
-            },
+            .eq_nxt_var_except1 => return self.exec_eq_nxt_var_except1(rc, inst.a, inst.flags, st),
+            .eq_fcn_except1 => return self.exec_eq_fcn_except1(rc.pool, inst.flags, st),
             .load_cur_var_idx1 => return self.exec_load_var_idx1(rc, inst.a, inst.flags != 0, st),
             .load_cur_var_idx2 => return self.exec_load_var_idx2(rc, inst.a, inst.flags, st),
             .load_cur_var_field => {
@@ -28966,9 +29163,12 @@ test "wave30: eq_nxt_var_except1 (direct, @+k, @-k, OOD key) matches interp and 
         \\Next ==
         \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![i] = "b"] /\ c' = [c EXCEPT ![i] = @ + 1]
         \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![9] = "b"] /\ c' = [c EXCEPT ![i] = @ - 1]
+        \\Derived == [i \in 0..2 |-> c[i]]
         \\Imp ==
         \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![i] = "b"] /\ c' = [c EXCEPT ![i] = @ + 1]
+        \\     /\ Derived' = [Derived EXCEPT ![i] = @ + 1]
         \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![9] = "b"] /\ c' = [c EXCEPT ![i] = @ - 1]
+        \\     /\ Derived' = [Derived EXCEPT ![i] = @ - 1]
         \\Prop == [][Imp]_<<f, c>>
         \\====
     ;
@@ -28991,10 +29191,13 @@ test "wave30: eq_nxt_var_except1 (direct, @+k, @-k, OOD key) matches interp and 
     const imp = env.compiled.implied_actions[0];
     try testing.expect(imp.entry != invalid_pc);
     var n_exc: u32 = 0;
+    var n_fexc: u32 = 0;
     for (env.compiled.code[imp.entry..][0..imp.code_len]) |inst| {
         if (inst.op == .eq_nxt_var_except1) n_exc += 1;
+        if (inst.op == .eq_fcn_except1) n_fexc += 1;
     }
     try testing.expectEqual(@as(u32, 4), n_exc);
+    try testing.expectEqual(@as(u32, 2), n_fexc);
     var inits: std.ArrayList(ValueId) = .empty;
     defer inits.deinit(gpa);
     try env.eval_init(&inits);

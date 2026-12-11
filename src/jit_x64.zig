@@ -1415,6 +1415,7 @@ const JitCompiler = struct {
             .build_push_val,
             => -1,
             .build_push_kv, .check_in_set => -2,
+            .eq_fcn_except1 => -3,
             else => 0,
         };
     }
@@ -2554,7 +2555,7 @@ const JitCompiler = struct {
         assert(abs_pc < self.code.len and rel < self.unit_len);
         assert(self.unit_base + rel == abs_pc);
         switch (inst.op) {
-            .eq_cur_nxt_var, .eq_nxt_var_except1 => {
+            .eq_cur_nxt_var, .eq_nxt_var_except1, .eq_fcn_except1 => {
                 return self.emit_tier_a_load_var_inline(inst, abs_pc);
             },
             .field_access => return self.emit_field_access(inst, abs_pc, rel),

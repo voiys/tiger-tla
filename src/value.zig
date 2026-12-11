@@ -8075,6 +8075,19 @@ pub const ValuePool = struct {
 
     /// Copies a value from `src_pool` (sharing the same permanent arena) into `self`'s scratch
     /// arena. Permanent values are returned unchanged; caller ensures no lazy nodes (`min=0`).
+    fn try_clone_flat(self: *ValuePool, src_pool: *const ValuePool, v: ValueId) Error!?ValueId {
+        assert(is_scratch(v) and self.consistent());
+        const e = src_pool.get(v);
+        if (e.tag != .record and e.tag != .fcn and e.tag != .tuple) return null;
+        const kids = src_pool.kids_slice(v);
+        if (kids.len > 16) return null;
+        const r = value_kid_range(e);
+        for (kids[r[0]..r[1]]) |k| if (is_scratch(k)) return null;
+        var buf: [16]ValueId = undefined;
+        @memcpy(buf[0..kids.len], kids);
+        return try self.alloc(.scratch, e, buf[0..kids.len]);
+    }
+
     pub fn clone_to_scratch_from(
         self: *ValuePool,
         src_pool: *const ValuePool,
@@ -8085,6 +8098,7 @@ pub const ValuePool = struct {
         assert((self.shared_perm orelse &self.arenas[0]) ==
             (src_pool.shared_perm orelse &src_pool.arenas[0]));
         if (!is_scratch(v)) return v;
+        if (try self.try_clone_flat(src_pool, v)) |flat| return flat;
         self.pro_map.clear();
         const base = self.pro_stack.items.len;
         defer truncate_list(&self.pro_stack, base);
