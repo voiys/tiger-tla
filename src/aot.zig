@@ -17,6 +17,9 @@ const types = @import("types.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const emit = @import("aot_c_emit.zig");
 const eval = @import("eval.zig");
+const host_rt = @import("gpu_host_rt.zig");
+const gpu_jit_rt = @import("gpu_jit_rt.zig");
+const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 
 const Allocator = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
@@ -96,6 +99,41 @@ pub fn check_file(
     return check_env(gpa, io, &loaded.env, opts, cfg);
 }
 
+/// Default-mode sub-10ms native x86_64 JIT auto-tier over `gpu_ir.GpuProgram`.
+/// Returns `null` on decline, violation, or bail so the caller falls back cleanly to `general_bfs`.
+pub fn try_run_jit(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+) Error!?types.CheckResult {
+    if (comptime !gpu_jit_x64.supported) return null;
+    assert(env.frozen);
+    assert(opts.workers >= 1);
+    if (opts.record_graph or opts.force_zero_fp or opts.fp_spill_threshold > 0 or
+        opts.exact_keys or env.any_shadowed_ops != 0) return null;
+    if (options_decline(opts) != null or env_decline(env) != null) return null;
+    var diag: gpu_ir.LowerDiag = .{};
+    const prev_echo = env.ctx.echo;
+    env.ctx.echo = false;
+    defer env.ctx.echo = prev_echo;
+    var prog = gpu_ir.lower_env(gpa, env, opts, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GpuUnsupported => return null,
+    };
+    defer prog.deinit(gpa);
+    if (prog.has_liveness or !prog.exact_generated) return null;
+    var jp = gpu_jit_x64.compile(gpa, &prog) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unsupported => return null,
+    };
+    defer jp.deinit(gpa);
+    const lib = jp.make_library();
+    return switch (try run_program_inner(gpa, env, &lib, &prog, opts, &jp)) {
+        .checked => |r| r,
+        .declined => null,
+    };
+}
+
 fn check_env(
     gpa: Allocator,
     io: std.Io,
@@ -116,7 +154,7 @@ fn check_env(
     };
     defer prog.deinit(gpa);
     if (prog.has_liveness) return .{ .declined = "temporal properties need the default engine" };
-    if (!prog.lowered_from_bitpack) note_generated_semantics(&prog);
+    if (!prog.exact_generated) note_generated_semantics(&prog);
     if (try assumptions_decline(env, opts)) |why| return .{ .declined = why };
     var decline: emit.Decline = .{};
     const source = emit.emit(gpa, &prog, &decline) catch |err| switch (err) {
@@ -129,7 +167,7 @@ fn check_env(
         return .{ .declined = why };
     }
     defer lib.close();
-    return run_program(gpa, &lib, &prog, opts);
+    return run_program(gpa, env, &lib, &prog, opts);
 }
 
 /// Options whose semantics the AOT tier does not reproduce.
@@ -164,7 +202,7 @@ fn env_decline(env: *const eval.ModelEnv) ?[]const u8 {
         return "constant-only models need the default engine";
     }
     if (env.var_count() == 0) return "a spec without variables needs the default engine";
-    if (env.live_props.items.len != 0 or env.fairness.items.len != 0) {
+    if (env.live_props.items.len != 0) {
         return "temporal properties need the default engine";
     }
     if (env.action_constraints.items.len != 0 or env.postconditions.items.len != 0 or
@@ -218,8 +256,18 @@ const WorkFn = *const fn (sh: *Shared, w: *Worker) callconv(.c) c_int;
 const SeedFn = *const fn (sh: *Shared, w: *Worker, states: [*]const u64, n: u64) callconv(.c) c_int;
 const RehashFn = *const fn (sh: *Shared, old: [*]const u64, lo: u64, hi: u64) callconv(.c) c_int;
 
+pub const HostEvalFn = *const fn (
+    host_ctx: ?*anyopaque,
+    worker_id: u32,
+    region_id: u32,
+    cur: [*]const u64,
+    os: ?[*]u64,
+    oa: ?[*]u64,
+    out_val: ?*u64,
+) callconv(.c) c_int;
+
 /// The C ABI shared with `aot_c_emit.c_prelude` (verified at load via `ttla_aot_layout`).
-const Shared = extern struct {
+pub const Shared = extern struct {
     tab: [*]u64,
     tab_mask: u64,
     grow_at: u64,
@@ -229,9 +277,13 @@ const Shared = extern struct {
     front_len: u64,
     cursor: *u64,
     chunk: u64,
+    host_ctx: ?*anyopaque = null,
+    host_eval: ?HostEvalFn = null,
+    jit_ctx: ?*anyopaque = null,
+    single_worker: u64 = 0,
 };
 
-const Worker = extern struct {
+pub const Worker = extern struct {
     sh: *Shared,
     out: [*]u64,
     out_len: u64,
@@ -248,7 +300,7 @@ const Worker = extern struct {
     viol_inv: i32,
     check_deadlock: u32,
     deg_max: u32,
-    pad0: u32,
+    worker_id: u32,
     viol_state: [8]u64,
     deg_hist: [emit.deg_cap]u64,
     pad_end: u64,
@@ -258,9 +310,9 @@ comptime {
     assert(@sizeOf(Worker) % 64 == 0);
 }
 
-const Library = struct {
-    dl: std.DynLib,
-    abi: AbiFn,
+pub const Library = struct {
+    dl: ?std.DynLib = null,
+    abi: ?AbiFn = null,
     work: WorkFn,
     seed: SeedFn,
     rehash: RehashFn,
@@ -268,8 +320,8 @@ const Library = struct {
 
     fn close(self: *Library) void {
         assert(self.lanes >= 1 and self.lanes <= 8);
-        assert(self.abi() == emit.abi_version);
-        self.dl.close();
+        if (self.abi) |a| assert(a() == emit.abi_version);
+        if (self.dl) |*d| d.close();
         self.* = undefined;
     }
 
@@ -610,17 +662,41 @@ const RunEnd = union(enum) {
 
 fn run_program(
     gpa: Allocator,
+    env: *eval.ModelEnv,
     lib: *const Library,
     prog: *const gpu_ir.GpuProgram,
     opts: types.CheckOptions,
+) Error!Outcome {
+    assert(prog.vars.len > 0);
+    assert(lib.lanes >= 1);
+    return run_program_inner(gpa, env, lib, prog, opts, null);
+}
+
+fn run_program_inner(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    lib: *const Library,
+    prog: *const gpu_ir.GpuProgram,
+    opts: types.CheckOptions,
+    jp: ?*const gpu_jit_rt.JitProg,
 ) Error!Outcome {
     assert(prog.init_states.len <= gpu_ir.max_init_states);
     assert(lib.lanes == gpu_ir.kind_lanes(prog.word_kind));
     const workers = @min(@max(opts.workers, 1), workers_max);
     const deadlock = opts.check_deadlock and prog.check_deadlock;
+    var hrt: ?host_rt.HostRuntime = if (prog.host_regions.len > 0)
+        try host_rt.HostRuntime.init(gpa, env, prog, workers)
+    else
+        null;
+    defer if (hrt) |*h| h.deinit();
     var eng: Engine = undefined;
     try eng.init(gpa, lib, workers, deadlock, prog.init_states.len);
     defer eng.deinit();
+    if (jp) |j| eng.shared.jit_ctx = @constCast(j);
+    if (hrt) |*h| {
+        eng.shared.host_ctx = h;
+        eng.shared.host_eval = host_rt.HostRuntime.eval_c;
+    }
     var stats: Stats = .{};
     switch (try eng.run(prog.init_states, &stats)) {
         .ok => {},
@@ -696,12 +772,13 @@ const Engine = struct {
         errdefer gpa.free(self.ws);
         self.outs = try gpa.alloc([]u64, workers);
         errdefer gpa.free(self.outs);
-        for (self.ws, self.outs) |*w, *o| {
+        for (self.ws, self.outs, 0..) |*w, *o, wid| {
             o.* = &.{};
             w.* = std.mem.zeroes(Worker);
             w.sh = &self.shared;
             w.out = self.tab.ptr;
             w.check_deadlock = @intFromBool(deadlock);
+            w.worker_id = @intCast(wid);
         }
         try self.pool.init(self, workers);
     }
@@ -826,16 +903,18 @@ const Engine = struct {
             assert(rounds < 1 << 20);
             try self.prepare_round(rest);
             const n_rest = rest.len / self.lanes;
-            if (self.ws.len == 1 or n_rest < @max(@as(u64, 128), self.ws.len * 32)) {
+            if (self.ws.len == 1 or n_rest < @max(@as(u64, 256), self.ws.len * 64)) {
+                self.shared.single_worker = 1;
                 self.job = .work;
                 self.run_job(0);
             } else {
-                self.pool.run(.work);
+                self.shared.single_worker = 0;
+                try self.pool.run(.work);
             }
             if (self.round_failure()) |why| return .{ .declined = why };
             const left = try self.leftovers(rest);
             if (owned) |o| self.gpa.free(o);
-            owned = left;
+            owned = if (left.len > 0) left else null;
             rest = left;
         }
         return .ok;
@@ -883,6 +962,7 @@ const Engine = struct {
         for (self.ws) |w| {
             if (w.status != emit.status_done) count += w.left_hi - w.left_lo;
         }
+        if (count == 0) return &.{};
         const out = try self.gpa.alloc(u64, count * lanes);
         var at: usize = 0;
         for (self.ws) |w| {
@@ -911,7 +991,14 @@ const Engine = struct {
         self.shared.grow_at = new_slots / 2;
         self.old_tab = old;
         self.rehash_failed.store(0, .monotonic);
-        self.pool.run(.rehash);
+        if (self.ws.len == 1 or old.len / self.lanes < 32768) {
+            self.shared.single_worker = 1;
+            self.job = .rehash;
+            self.run_job(0);
+        } else {
+            self.shared.single_worker = 0;
+            try self.pool.run(.rehash);
+        }
         self.old_tab = &.{};
         table_free(old);
         assert(self.rehash_failed.load(.monotonic) == 0);
@@ -924,8 +1011,9 @@ const Engine = struct {
             .work => _ = self.lib.work(&self.shared, &self.ws[id]),
             .rehash => {
                 const slots_old = self.old_tab.len / self.lanes;
-                const lo = slots_old * id / self.ws.len;
-                const hi = slots_old * (id + 1) / self.ws.len;
+                const n_w: usize = if (self.shared.single_worker != 0) 1 else self.ws.len;
+                const lo = slots_old * id / n_w;
+                const hi = slots_old * (id + 1) / n_w;
                 if (self.lib.rehash(&self.shared, self.old_tab.ptr, lo, hi) != 0) {
                     self.rehash_failed.store(1, .monotonic);
                 }
@@ -1090,6 +1178,7 @@ const Pool = struct {
     threads: []std.Thread,
     start: SpinBarrier,
     done: SpinBarrier,
+    spawned: bool = false,
     quit: bool = false,
 
     fn init(self: *Pool, eng: *Engine, workers: u32) Error!void {
@@ -1101,37 +1190,46 @@ const Pool = struct {
             .start = .{ .total = workers },
             .done = .{ .total = workers },
         };
-        var spawned: usize = 0;
+    }
+
+    fn ensure_spawned(self: *Pool) Error!void {
+        assert(!self.quit);
+        assert(self.threads.len + 1 == self.start.total);
+        if (self.spawned or self.threads.len == 0) return;
+        var count: usize = 0;
         errdefer {
             self.quit = true;
-            if (spawned > 0) {
-                const missing: u32 = @intCast(self.threads.len - spawned);
+            if (count > 0) {
+                const missing: u32 = @intCast(self.threads.len - count);
                 _ = self.start.arrived.fetchAdd(missing, .acq_rel);
                 self.start.wait();
             }
-            for (self.threads[0..spawned]) |t| t.join();
-            eng.gpa.free(self.threads);
+            for (self.threads[0..count]) |t| t.join();
         }
-        while (spawned < self.threads.len) : (spawned += 1) {
-            const id: u32 = @intCast(spawned + 1);
+        while (count < self.threads.len) : (count += 1) {
+            const id: u32 = @intCast(count + 1);
             const cfg: std.Thread.SpawnConfig = .{ .stack_size = worker_stack_size };
-            self.threads[spawned] = std.Thread.spawn(cfg, thread_main, .{ self, id }) catch
+            self.threads[count] = std.Thread.spawn(cfg, thread_main, .{ self, id }) catch
                 return error.OutOfMemory;
         }
+        self.spawned = true;
     }
 
     fn deinit(self: *Pool) void {
         assert(!self.quit);
         assert(self.threads.len + 1 == self.start.total);
         self.quit = true;
-        if (self.threads.len > 0) self.start.wait();
-        for (self.threads) |t| t.join();
+        if (self.spawned and self.threads.len > 0) {
+            self.start.wait();
+            for (self.threads) |t| t.join();
+        }
         self.eng.gpa.free(self.threads);
     }
 
-    fn run(self: *Pool, job: Job) void {
+    fn run(self: *Pool, job: Job) Error!void {
         assert(!self.quit);
         assert(self.start.total == self.done.total);
+        try self.ensure_spawned();
         self.eng.job = job;
         if (self.threads.len > 0) self.start.wait();
         self.eng.run_job(0);

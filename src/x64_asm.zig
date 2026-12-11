@@ -747,6 +747,42 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 2);
     }
 
+    pub fn shr_cl64(self: *Asm, dst: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15);
+        try self.emit_rex(1, 0, 0, dst.hi(), true);
+        try self.emit2(0xD3, modrm(3, 5, dst.lo()));
+        assert(self.buf.items.len >= 3);
+    }
+
+    pub fn shl_cl64(self: *Asm, dst: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15);
+        try self.emit_rex(1, 0, 0, dst.hi(), true);
+        try self.emit2(0xD3, modrm(3, 4, dst.lo()));
+        assert(self.buf.items.len >= 3);
+    }
+
+    pub fn not_r64(self: *Asm, dst: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15);
+        try self.emit_rex(1, 0, 0, dst.hi(), true);
+        try self.emit2(0xF7, modrm(3, 2, dst.lo()));
+        assert(self.buf.items.len >= 3);
+    }
+
+    pub fn neg_r64(self: *Asm, dst: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15);
+        try self.emit_rex(1, 0, 0, dst.hi(), true);
+        try self.emit2(0xF7, modrm(3, 3, dst.lo()));
+        assert(self.buf.items.len >= 3);
+    }
+
+    pub fn imul_rr64(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
+        assert(@intFromEnum(dst) <= 15 and @intFromEnum(src) <= 15);
+        try self.emit_rex(1, dst.hi(), 0, src.hi(), true);
+        try self.emit2(0x0F, 0xAF);
+        try self.emit1(modrm(3, dst.lo(), src.lo()));
+        assert(self.buf.items.len >= 4);
+    }
+
     pub fn bsf32(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
         assert(@intFromEnum(dst) <= 15 and @intFromEnum(src) <= 15);
         try self.emit_rex(0, dst.hi(), 0, src.hi(), false);

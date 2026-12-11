@@ -2438,6 +2438,7 @@ const Emitter = struct {
             .test_mask_none => |m| try self.emit_mop("OP_MASK_NONE", m),
             .write_zero_mask => |m| try self.emit_mop("OP_WZERO", m),
             .emit_state => try self.emit_zop("OP_EMIT"),
+            .emit_state_mult, .host_eval_scalar, .host_write_place => try self.emit_zop("OP_BAIL"),
             .bail => try self.emit_zop("OP_BAIL"),
             else => unreachable,
         }

@@ -1079,6 +1079,11 @@ pub fn jit_try_call_memo(ctx: *JitCtx, def_id: u32) callconv(.c) u32 {
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
     assert(sp <= general_ir.max_vm_stack and def_id < rc.model.rec_defs.len);
+    if (vm.skip_top_rec_memo) {
+        if (ctx.st_inited == 0) return 1;
+        const st: *const general_ir.VmExec.VmState = @ptrFromInt(ctx.st_ptr);
+        if (st.call_depth == 0) return 1;
+    }
     const hit = (vm.try_rec_memo_hit_jit(rc, @intCast(def_id), &sp) catch {
         ctx.outcome_tag = out_oom;
         return 2;
