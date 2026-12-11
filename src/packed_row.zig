@@ -409,6 +409,7 @@ pub const PackedSchema = struct {
     slot_var_idx: [max_flat_slots]u8 = .{0} ** max_flat_slots,
     slot_is_raw: [max_flat_slots]bool = .{false} ** max_flat_slots,
     has_raw_slots: bool = false,
+    view_var_mask: u64 = std.math.maxInt(u64),
     nodes: []ShapeNode = &.{},
     dom_keys: []ValueId = &.{},
     dom_fps: []Fp128 = &.{},
@@ -2331,14 +2332,17 @@ pub fn slot_fp_full(
     const gfps = leaves.val_fps.items;
     var lo: u64 = 0;
     var hi: u64 = 0;
+    const vmask = schema.view_var_mask;
     if (!schema.has_raw_slots) {
         for (slots, 0..) |lid, s| {
+            if ((vmask & (@as(u64, 1) << @intCast(schema.slot_var_idx[s]))) == 0) continue;
             const vf = gfps[lid];
             lo ^= slot_term_lo(s, vf.lo);
             hi ^= slot_term_hi(s, vf.hi);
         }
     } else {
         for (slots, 0..) |lid, s| {
+            if ((vmask & (@as(u64, 1) << @intCast(schema.slot_var_idx[s]))) == 0) continue;
             const vf = if (schema.slot_is_raw[s]) raw_word_fp(lid) else gfps[lid];
             lo ^= slot_term_lo(s, vf.lo);
             hi ^= slot_term_hi(s, vf.hi);
@@ -2405,6 +2409,7 @@ inline fn slot_fp_delta64(
             const s = s_base + @ctz(diff);
             diff &= diff - 1;
             apply_slot_delta64(
+                schema.view_var_mask,
                 gfps,
                 leaves,
                 wbuf,
@@ -2423,6 +2428,7 @@ inline fn slot_fp_delta64(
     while (s_base < cur_slots.len) : (s_base += 1) {
         if (cur_slots[s_base] == nxt_slots[s_base]) continue;
         apply_slot_delta64(
+            schema.view_var_mask,
             gfps,
             leaves,
             wbuf,
@@ -2473,6 +2479,7 @@ noinline fn slot_fp_delta_wide(
             const s = s_base + @ctz(diff);
             diff &= diff - 1;
             apply_slot_delta(
+                schema.view_var_mask,
                 gfps,
                 leaves,
                 wbuf,
@@ -2491,6 +2498,7 @@ noinline fn slot_fp_delta_wide(
     while (s_base < cur_slots.len) : (s_base += 1) {
         if (cur_slots[s_base] == nxt_slots[s_base]) continue;
         apply_slot_delta(
+            schema.view_var_mask,
             gfps,
             leaves,
             wbuf,
@@ -2509,6 +2517,7 @@ noinline fn slot_fp_delta_wide(
 }
 
 inline fn apply_slot_delta64(
+    view_mask: u64,
     gfps: []const Fp128,
     leaves: *const PackedLeafPool,
     wbuf: ?*const WorkerLeafBuf,
@@ -2523,8 +2532,10 @@ inline fn apply_slot_delta64(
     d0: *u64,
 ) void {
     assert(old_lid != new_lid and s < 64);
-    changed.* |= (@as(u64, 1) << @intCast(vi));
+    const vbit: u64 = @as(u64, 1) << @intCast(vi);
+    changed.* |= vbit;
     d0.* |= (@as(u64, 1) << @intCast(s));
+    if ((view_mask & vbit) == 0) return;
     const of = gfps[old_lid];
     const nf = if (has_local) WorkerLeafBuf.fp_of(leaves, wbuf, new_lid) else gfps[new_lid];
     lo.* ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
@@ -2532,6 +2543,7 @@ inline fn apply_slot_delta64(
 }
 
 inline fn apply_slot_delta(
+    view_mask: u64,
     gfps: []const Fp128,
     leaves: *const PackedLeafPool,
     wbuf: ?*const WorkerLeafBuf,
@@ -2546,8 +2558,10 @@ inline fn apply_slot_delta(
     dmask: *SlotMask,
 ) void {
     assert(old_lid != new_lid and s < max_flat_slots);
-    changed.* |= (@as(u64, 1) << @intCast(vi));
+    const vbit: u64 = @as(u64, 1) << @intCast(vi);
+    changed.* |= vbit;
     slot_mask_set(dmask, s);
+    if ((view_mask & vbit) == 0) return;
     const of = gfps[old_lid];
     const nf = if (has_local) WorkerLeafBuf.fp_of(leaves, wbuf, new_lid) else gfps[new_lid];
     lo.* ^= slot_term_lo(s, of.lo) ^ slot_term_lo(s, nf.lo);
@@ -2570,8 +2584,10 @@ inline fn apply_slot_delta_raw64(
     d0: *u64,
 ) void {
     assert(old_lid != new_lid and s < 64);
-    changed.* |= (@as(u64, 1) << @intCast(vi));
+    const vbit: u64 = @as(u64, 1) << @intCast(vi);
+    changed.* |= vbit;
     d0.* |= (@as(u64, 1) << @intCast(s));
+    if ((schema.view_var_mask & vbit) == 0) return;
     const raw = schema.slot_is_raw[s];
     const of = if (raw) raw_word_fp(old_lid) else gfps[old_lid];
     const nf = if (raw)
@@ -2670,8 +2686,10 @@ inline fn apply_slot_delta_raw(
     dmask: *SlotMask,
 ) void {
     assert(old_lid != new_lid and s < max_flat_slots);
-    changed.* |= (@as(u64, 1) << @intCast(vi));
+    const vbit: u64 = @as(u64, 1) << @intCast(vi);
+    changed.* |= vbit;
     slot_mask_set(dmask, s);
+    if ((schema.view_var_mask & vbit) == 0) return;
     const raw = schema.slot_is_raw[s];
     const of = if (raw) raw_word_fp(old_lid) else gfps[old_lid];
     const nf = if (raw)

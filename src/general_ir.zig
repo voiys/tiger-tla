@@ -17681,68 +17681,15 @@ const Compiler = struct {
     fn expr_uses_at(self: *const Compiler, root: NodeId) bool {
         assert(root != invalid);
         assert(self.env.frozen);
-        var stk: [32]NodeId = undefined;
+        var stk: [128]NodeId = undefined;
         var sp: usize = 1;
         stk[0] = root;
         var steps: u32 = 0;
         while (sp > 0 and steps < 64) : (steps += 1) {
             sp -= 1;
-            switch (self.env.node(stk[sp])) {
-                .bool_lit, .int_lit, .str_lit, .ident => {},
-                .at_val => return true,
-                .apply => |a| {
-                    const args = self.env.node_ids(a.args);
-                    if (sp + args.len > stk.len) return true;
-                    for (args) |arg| {
-                        stk[sp] = arg;
-                        sp += 1;
-                    }
-                },
-                .op => |o| {
-                    const args = self.env.node_ids(o.args);
-                    if (sp + args.len > stk.len) return true;
-                    for (args) |arg| {
-                        stk[sp] = arg;
-                        sp += 1;
-                    }
-                },
-                .if_expr => |i| {
-                    if (sp + 3 > stk.len) return true;
-                    stk[sp] = i.cond;
-                    stk[sp + 1] = i.then_br;
-                    stk[sp + 2] = i.else_br;
-                    sp += 3;
-                },
-                .fcn_apply => |fa| {
-                    const args = self.env.node_ids(fa.args);
-                    if (sp + 1 + args.len > stk.len) return true;
-                    stk[sp] = fa.fcn;
-                    sp += 1;
-                    for (args) |arg| {
-                        stk[sp] = arg;
-                        sp += 1;
-                    }
-                },
-                .field_access => |fa| {
-                    if (sp >= stk.len) return true;
-                    stk[sp] = fa.rec;
-                    sp += 1;
-                },
-                .record, .record_set => |r| {
-                    const fds = AstStore.get_slice(ast.FieldNode, &self.env.store.field_nodes, r);
-                    if (sp + fds.len > stk.len) return true;
-                    for (fds) |fd| {
-                        stk[sp] = fd.node;
-                        sp += 1;
-                    }
-                },
-                .label => |lb| {
-                    if (sp >= stk.len) return true;
-                    stk[sp] = lb.body;
-                    sp += 1;
-                },
-                else => return true,
-            }
+            const nid = stk[sp];
+            if (self.env.node(nid) == .at_val) return true;
+            if (!push_expr_children_cap(self.env, &stk, &sp, nid)) return true;
         }
         return sp > 0;
     }
@@ -20367,6 +20314,8 @@ pub const PackedExecCtx = struct {
     pcode: ?*const PackedCode = null,
     live_jit: ?*const jit_backend.NativeJit = null,
     type_cache: ?*const packed_row.LeafRangeCache = null,
+    dense_bits_ptr: usize = 0,
+    dense_table_ptr: usize = 0,
     shape_mismatch: bool = false,
     mismatch_var_mask: u64 = 0,
 };

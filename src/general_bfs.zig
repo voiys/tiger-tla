@@ -11057,12 +11057,16 @@ const Checker = struct {
     spill_buf: std.ArrayList(value.Fp128) = .empty,
     recent_fps: []RecentFpSet = &.{},
     recent_rr: u32 = 0,
+    packed_cur_buf: [packed_row.max_flat_slots]packed_row.LeafId =
+        .{0} ** packed_row.max_flat_slots,
     fast_cands: [32]FastPackedCand = undefined,
     dense_cands: [32]DenseCand = undefined,
     packed_inv_read_mask: u64 = std.math.maxInt(u64),
     dense_active: bool = false,
     dense_bits: []u64 = &.{},
+    dense_flat_table: []u32 = &.{},
     dense_slot_radix: [64]u16 = .{0} ** 64,
+    dense_slot_weight: [64]u32 = .{0} ** 64,
     dense_slot_rc: [64]u16 = .{general_ir.invalid_u16} ** 64,
     dense_rc_elems: [packed_row.max_range_caches][]ValueId = .{&.{}} ** packed_row.max_range_caches,
     dense_ord_rows: [packed_row.max_range_caches]std.ArrayList(u16) =
@@ -11262,6 +11266,7 @@ const Checker = struct {
         self.record_next_accs.deinit(gpa);
         if (self.recent_fps.len > 0) gpa.free(self.recent_fps);
         if (self.dense_bits.len > 0) gpa.free(self.dense_bits);
+        if (self.dense_flat_table.len > 0) gpa.free(self.dense_flat_table);
         for (&self.dense_rc_elems) |*sl| if (sl.len > 0) gpa.free(sl.*);
         for (&self.dense_ord_rows) |*r| r.deinit(gpa);
         self.packed_rows.deinit(gpa);
@@ -12094,7 +12099,8 @@ const Checker = struct {
         assert(self.n == self.env.var_count());
         const ckpt = self.opts.store_dir != null or self.opts.recover_dir != null or
             self.opts.checkpoint_mins > 0 or self.opts.checkpoint_levels > 0;
-        return !ckpt and self.env.view == null and !self.has_symmetry() and self.n <= 64;
+        return !ckpt and (self.env.view == null or self.packed_active) and !self.has_symmetry() and
+            self.n <= 64;
     }
 
     fn state_acc(self: *const Checker, id: u32) value.Fp128 {
@@ -13483,6 +13489,115 @@ const Checker = struct {
         assert(self.record_curr_accs.items.len == self.count() - next_first);
     }
 
+    fn resolve_single_view_var(
+        self: *const Checker,
+        nid0: ast.NodeId,
+        env0: u32,
+    ) ?u6 {
+        assert(nid0 != intern.invalid_id and env0 < self.env.cells.items.len);
+        assert(self.n <= 64);
+        var nid = nid0;
+        var env_id = env0;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            switch (self.env.node(nid)) {
+                .label => |lb| nid = lb.body,
+                .ident => |id| {
+                    const res = self.env.resolve_ref(
+                        id.name,
+                        id.module_alias,
+                        env_id,
+                        &.{},
+                    ) catch return null;
+                    if (res.kind != .sym) return null;
+                    if (res.sym.kind == .variable) {
+                        const vi = self.env.var_index.get(res.name) orelse return null;
+                        if (vi >= self.n) return null;
+                        return @intCast(vi);
+                    }
+                    if (res.sym.kind != .def) return null;
+                    var d = res.sym.id;
+                    var sc = res.scope;
+                    var oh: u8 = 0;
+                    while (oh < 8) : (oh += 1) {
+                        if (self.env.def_impure.items[d]) return null;
+                        const ov = self.env.def_over.get(d) orelse break;
+                        if (ov.val != none or ov.def == intern.invalid_id or ov.table_len > 0 or
+                            ov.builtin != intern.invalid_id) return null;
+                        d = ov.def;
+                        sc = self.env.over_scope(ov);
+                    } else return null;
+                    const def = self.env.def_of(d);
+                    if (def.body == intern.invalid_id or def.is_recursive or
+                        self.env.def_params(d).len != 0) return null;
+                    nid = def.body;
+                    env_id = self.env.scopes.items[sc].root;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    fn resolve_view_var_mask(self: *const Checker) ?u64 {
+        assert(self.env.frozen);
+        assert(self.n == self.env.var_count());
+        const v = self.env.view orelse return std.math.maxInt(u64);
+        if (self.n == 0 or self.n > 64) return null;
+        var nid = v.node;
+        var env_id = v.env;
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            switch (self.env.node(nid)) {
+                .label => |lb| nid = lb.body,
+                .ident => |id| {
+                    const res = self.env.resolve_ref(
+                        id.name,
+                        id.module_alias,
+                        env_id,
+                        &.{},
+                    ) catch return null;
+                    if (res.kind != .sym) return null;
+                    if (res.sym.kind == .variable) {
+                        const vi = self.env.var_index.get(res.name) orelse return null;
+                        if (vi >= self.n) return null;
+                        return @as(u64, 1) << @intCast(vi);
+                    }
+                    if (res.sym.kind != .def) return null;
+                    var d = res.sym.id;
+                    var sc = res.scope;
+                    var oh: u8 = 0;
+                    while (oh < 8) : (oh += 1) {
+                        if (self.env.def_impure.items[d]) return null;
+                        const ov = self.env.def_over.get(d) orelse break;
+                        if (ov.val != none or ov.def == intern.invalid_id or ov.table_len > 0 or
+                            ov.builtin != intern.invalid_id) return null;
+                        d = ov.def;
+                        sc = self.env.over_scope(ov);
+                    } else return null;
+                    const def = self.env.def_of(d);
+                    if (def.body == intern.invalid_id or def.is_recursive or
+                        self.env.def_params(d).len != 0) return null;
+                    nid = def.body;
+                    env_id = self.env.scopes.items[sc].root;
+                },
+                .op => |o| {
+                    if (o.kind != .tuple) return null;
+                    const args = self.env.node_ids(o.args);
+                    if (args.len == 0) return null;
+                    var mask: u64 = 0;
+                    for (args) |a| {
+                        const vi = self.resolve_single_view_var(a, env_id) orelse return null;
+                        mask |= @as(u64, 1) << vi;
+                    }
+                    return if (mask != 0) mask else null;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
     fn can_init_packed(self: *const Checker) bool {
         assert(self.metadata_valid());
         assert(!self.packed_active);
@@ -13492,10 +13607,12 @@ const Checker = struct {
             if (h.on_step_fn != null) return false;
             if (h.periodic_live_fn != null and h.periodic_live_packed_fn == null) return false;
         }
+        const bad_view = self.resolve_view_var_mask() == null or
+            (self.env.view != null and self.has_symmetry());
         const bad_sym = self.has_symmetry() and (self.direct_sym.small_m < 2 or self.record);
         return !(self.disk_frontier_active() or self.opts.store_dir != null or
             self.fp_spill_limit > 0 or self.opts.checkpoint_mins > 0 or
-            self.opts.checkpoint_levels > 0 or self.env.view != null or
+            self.opts.checkpoint_levels > 0 or bad_view or
             bad_sym or self.por_plan.active() or
             self.opts.continue_on_error or self.opts.wants_exact_graph() or
             self.exact_keys_active() or self.opts.force_zero_fp or
@@ -13524,6 +13641,7 @@ const Checker = struct {
             return;
         }
         errdefer schema.deinit(self.gpa);
+        schema.view_var_mask = self.resolve_view_var_mask().?;
         var leaves: packed_row.PackedLeafPool = .empty;
         errdefer leaves.deinit(self.gpa);
         const dst_list = if (self.frontier) |*front| &front.curr_packed else &self.packed_rows;
@@ -13565,6 +13683,7 @@ const Checker = struct {
         self.packed_sym = sym_plan;
         sym_plan = .{};
         self.packed_active = true;
+        if (self.env.view != null) self.view_keys.clearAndFree(self.gpa);
         self.pure_state_constraints_only = self.compute_pure_state_constraints_only();
         try self.init_packed_tables();
         self.packed_inv_read_mask = self.compute_packed_inv_read_mask();
@@ -13657,6 +13776,31 @@ const Checker = struct {
                 ord_row.appendAssumeCapacity(found);
             }
         }
+        if (self.dense_flat_table.len > 0) self.rebuild_dense_flat_table();
+    }
+
+    fn rebuild_dense_flat_table(self: *Checker) void {
+        assert(self.packed_active and self.dense_active);
+        const n_slots: usize = self.packed_schema.total_slots;
+        assert(self.dense_flat_table.len == n_slots * 256);
+        const invalid_w: u32 = 0x8000_0000;
+        for (0..n_slots) |si| {
+            const slot_tbl = self.dense_flat_table[si * 256 ..][0..256];
+            @memset(slot_tbl, invalid_w);
+            const w = self.dense_slot_weight[si];
+            const rc = self.dense_slot_rc[si];
+            if (rc == general_ir.invalid_u16) {
+                const lim: usize = @min(@as(usize, self.dense_slot_radix[si]), 256);
+                for (0..lim) |v| slot_tbl[v] = @as(u32, @intCast(v)) * w;
+            } else {
+                const ords = self.dense_ord_rows[rc].items;
+                const lim: usize = @min(ords.len, 256);
+                for (0..lim) |lid| {
+                    const o = ords[lid];
+                    if (o != general_ir.invalid_u16) slot_tbl[lid] = @as(u32, o) * w;
+                }
+            }
+        }
     }
 
     inline fn encode_dense_state(
@@ -13665,6 +13809,18 @@ const Checker = struct {
     ) ?u32 {
         assert(self.dense_active);
         assert(t_slots.len == self.packed_schema.total_slots and t_slots.len <= 64);
+        if (self.dense_flat_table.len > 0) {
+            var acc: u32 = 0;
+            var err_bits: u32 = 0;
+            for (t_slots, 0..) |lid, si| {
+                if (lid >= 256) return null;
+                const v = self.dense_flat_table[si * 256 + lid];
+                err_bits |= v;
+                acc +%= v;
+            }
+            if ((err_bits & 0x8000_0000) != 0) return null;
+            return acc;
+        }
         var idx: u64 = 0;
         for (t_slots, 0..) |lid, si| {
             const rad = self.dense_slot_radix[si];
@@ -13784,20 +13940,46 @@ const Checker = struct {
             self.clear_dense_plan();
             return;
         }
+        try self.activate_dense_bitmap(total, n_inits);
+    }
+
+    fn activate_dense_bitmap(self: *Checker, total: u64, n_inits: u32) BfsError!void {
+        assert(total >= dense_min_states and total <= dense_max_states);
+        assert(self.packed_active and !self.dense_active);
         const n_words: usize = @intCast((total + 63) / 64);
         const bits = try self.gpa.alloc(u64, n_words);
+        errdefer self.gpa.free(bits);
         @memset(bits, 0);
+        const stride: usize = self.packed_schema.total_slots;
+        var flat_ok = stride > 0 and stride <= 64;
+        var w_acc: u32 = 1;
+        var si_r: usize = stride;
+        while (si_r > 0) {
+            si_r -= 1;
+            self.dense_slot_weight[si_r] = w_acc;
+            const rad = self.dense_slot_radix[si_r];
+            if (rad > 256) flat_ok = false;
+            w_acc *%= @as(u32, rad);
+        }
+        if (flat_ok) {
+            const tbl = try self.gpa.alloc(u32, stride * 256);
+            @memset(tbl, 0x8000_0000);
+            self.dense_flat_table = tbl;
+        }
         self.dense_bits = bits;
         self.dense_active = true;
         try self.sync_dense_ords();
         const front = &self.frontier.?;
-        const stride: usize = self.packed_schema.total_slots;
         for (0..n_inits) |i| {
             const init_row = front.curr_packed.items[i * stride ..][0..stride];
             const idx = self.encode_dense_state(init_row) orelse {
                 self.dense_active = false;
                 self.gpa.free(self.dense_bits);
                 self.dense_bits = &.{};
+                if (self.dense_flat_table.len > 0) {
+                    self.gpa.free(self.dense_flat_table);
+                    self.dense_flat_table = &.{};
+                }
                 self.clear_dense_plan();
                 return;
             };
@@ -13992,6 +14174,8 @@ const Checker = struct {
             assert(!sym_plan.active);
             try self.record_curr_accs.resize(self.gpa, n_inits);
             self.record_accs_first = 0;
+        } else if (!sym_plan.active) {
+            try self.state_accs.resize(self.gpa, n_inits);
         }
         var i: u32 = 0;
         while (i < n_inits) : (i += 1) {
@@ -14133,10 +14317,11 @@ const Checker = struct {
         assert(self.packed_active);
         assert(sid < self.total_distinct);
         defer self.env.reset_scratch();
-        var cur_copy: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
-        const raw_cur = self.read_packed_row(sid, &cur_copy);
-        if (raw_cur.ptr != &cur_copy) @memcpy(cur_copy[0..raw_cur.len], raw_cur);
-        const cur_slots = cur_copy[0..raw_cur.len];
+        const raw_cur = self.read_packed_row(sid, &self.packed_cur_buf);
+        if (raw_cur.ptr != &self.packed_cur_buf) {
+            @memcpy(self.packed_cur_buf[0..raw_cur.len], raw_cur);
+        }
+        const cur_slots = self.packed_cur_buf[0..raw_cur.len];
         value.truncate_list(&self.packed_rows, 0);
         value.truncate_list(&self.acts, 0);
         if (!try self.sync_leaf_range_cache()) {
@@ -14181,8 +14366,7 @@ const Checker = struct {
             (self.hooks == null or self.hooks.?.on_step_fn == null) and
             self.env.constraints.items.len == 0 and
             self.env.action_constraints.items.len == 0 and
-            self.env.implied_actions.items.len == 0 and
-            self.env.view == null;
+            self.env.implied_actions.items.len == 0;
     }
 
     const MasterExpRes = union(enum) { ok, shape_mismatch, eval_err: Failure };
@@ -14212,6 +14396,10 @@ const Checker = struct {
             .bitset_masks = self.packed_code.bitset_masks,
             .pcode = if (self.packed_code.code.len > 0) &self.packed_code else null,
             .type_cache = if (self.packed_code.type_sets.len > 0) &self.packed_type_cache else null,
+            .dense_bits_ptr = if (self.dense_active and self.dense_flat_table.len > 0 and
+                self.can_fast_stutter()) @intFromPtr(self.dense_bits.ptr) else 0,
+            .dense_table_ptr = if (self.dense_active and self.dense_flat_table.len > 0 and
+                self.can_fast_stutter()) @intFromPtr(self.dense_flat_table.ptr) else 0,
         };
         return self.expand_actions_packed_master_dispatch(
             cm,

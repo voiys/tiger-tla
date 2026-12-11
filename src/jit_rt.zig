@@ -127,6 +127,8 @@ pub const JitCtx = extern struct {
     batch_entries_ptr: usize = 0,
     batch_rows_base: usize = 0,
     batch_acts_base: usize = 0,
+    dense_bits_ptr: usize = 0,
+    dense_table_ptr: usize = 0,
 };
 
 pub const CodeBuf = struct {
@@ -247,6 +249,7 @@ pub inline fn exec_run(
     ctx.nxt_dirty = 0;
     ctx.ev_dirty = 0;
     ctx.stutter_ok = 0;
+    ctx.dense_bits_ptr = 0;
     ctx.stutter_count = 0;
     ctx.batch_active = 0;
     ctx.entry_pc = entry;
@@ -414,6 +417,8 @@ pub inline fn prepare_packed_actions(
     };
     setup_packed_ctx(ctx, &batch.rc, pctx);
     ctx.stutter_ok = batch.stutter_ok;
+    ctx.dense_bits_ptr = if (stutter_ok) pctx.dense_bits_ptr else 0;
+    ctx.dense_table_ptr = if (stutter_ok) pctx.dense_table_ptr else 0;
     return batch;
 }
 
