@@ -960,6 +960,20 @@ pub const ProductCursor = struct {
     }
 };
 
+pub const ScratchEnumDirty = struct {
+    slot: u32,
+    deep: bool,
+    prep: bool,
+};
+
+pub const PoolScratchMark = struct {
+    entries: u32,
+    ids: u32,
+    lazy_end: u32,
+    dirty_len: u32,
+    prev_mark_entries: u32,
+};
+
 pub const ValuePool = struct {
     gpa: std.mem.Allocator,
     strings: *intern.StringPool,
@@ -1013,6 +1027,10 @@ pub const ValuePool = struct {
     scratch_lazy_end: u32 = 0,
     /// Upper bound (`max_handle + 1`) of lazy handles promoted into the permanent arena.
     perm_lazy_end: u32 = 0,
+    /// Undo log for pre-mark scratch entries mutated during rewindable loops.
+    scratch_enum_dirty: std.ArrayList(ScratchEnumDirty) = .empty,
+    scratch_rewind_depth: u32 = 0,
+    scratch_mark_entries: u32 = 0,
     /// Reusable scratch buffers for packed-row materialization (avoids per-call stack `memset`).
     mat_vals: [256]ValueId = .{none} ** 256,
     mat_bitset: [512]ValueId = .{none} ** 512,
@@ -1139,6 +1157,7 @@ pub const ValuePool = struct {
         self.worker_enums.deinit(gpa);
         self.worker_fps.deinit(gpa);
         self.worker_flags.deinit(gpa);
+        self.scratch_enum_dirty.deinit(gpa);
     }
 
     /// Initializes a thread-local worker `ValuePool` sharing `master`'s permanent arena read-only.
@@ -1218,6 +1237,7 @@ pub const ValuePool = struct {
         self.worker_enums.deinit(gpa);
         self.worker_fps.deinit(gpa);
         self.worker_flags.deinit(gpa);
+        self.scratch_enum_dirty.deinit(gpa);
     }
 
     /// Re-binds read-only arenas before a parallel BFS level.
@@ -1267,10 +1287,96 @@ pub const ValuePool = struct {
         assert(self.mem_stack.items.len == 0);
         self.scratch_epoch +%= 1;
         self.scratch_lazy_end = 0;
+        self.scratch_rewind_depth = 0;
+        self.scratch_mark_entries = 0;
+        truncate_list(&self.scratch_enum_dirty, 0);
         self.arenas[1].reset();
         self.worker_enums.clear();
         self.worker_fps.clear();
         self.worker_flags.clear();
+    }
+
+    /// Captures a scratch-arena watermark so a loop body can reclaim temporary allocations.
+    pub fn push_scratch_mark(self: *ValuePool) PoolScratchMark {
+        assert(self.shared_perm == null);
+        assert(self.arenas[1].entries.items.len <= arena_entries_max);
+        const entries: u32 = @intCast(self.arenas[1].entries.items.len);
+        const mark: PoolScratchMark = .{
+            .entries = entries,
+            .ids = @intCast(self.arenas[1].ids.items.len),
+            .lazy_end = self.scratch_lazy_end,
+            .dirty_len = @intCast(self.scratch_enum_dirty.items.len),
+            .prev_mark_entries = self.scratch_mark_entries,
+        };
+        self.scratch_rewind_depth += 1;
+        self.scratch_mark_entries = entries;
+        return mark;
+    }
+
+    /// Advances an active scratch watermark forward to keep newly built values alive.
+    pub fn advance_scratch_mark(self: *ValuePool, mark: *PoolScratchMark) void {
+        assert(self.shared_perm == null);
+        assert(self.scratch_rewind_depth > 0);
+        const entries: u32 = @intCast(self.arenas[1].entries.items.len);
+        assert(entries >= mark.entries);
+        mark.entries = entries;
+        mark.ids = @intCast(self.arenas[1].ids.items.len);
+        mark.lazy_end = self.scratch_lazy_end;
+        mark.dirty_len = @intCast(self.scratch_enum_dirty.items.len);
+        self.scratch_mark_entries = entries;
+    }
+
+    /// Pops an active scratch watermark without rewinding.
+    pub fn pop_scratch_mark(self: *ValuePool, mark: PoolScratchMark) void {
+        assert(self.shared_perm == null);
+        assert(self.scratch_rewind_depth > 0);
+        self.scratch_rewind_depth -= 1;
+        self.scratch_mark_entries = mark.prev_mark_entries;
+        if (self.scratch_rewind_depth == 0) truncate_list(&self.scratch_enum_dirty, 0);
+    }
+
+    /// Rewinds scratch arena allocations back to `mark`, restoring any pre-mark lazy flags/enums.
+    pub fn rewind_scratch(self: *ValuePool, mark: PoolScratchMark) void {
+        assert(self.shared_perm == null);
+        assert(mark.entries <= self.arenas[1].entries.items.len);
+        assert(mark.ids <= self.arenas[1].ids.items.len);
+        assert(mark.dirty_len <= self.scratch_enum_dirty.items.len);
+        const ar = &self.arenas[1];
+        truncate_list(&ar.entries, mark.entries);
+        truncate_list(&ar.fps, mark.entries);
+        truncate_list(&ar.enums, mark.entries);
+        truncate_list(&ar.ids, mark.ids);
+        var i = self.scratch_enum_dirty.items.len;
+        while (i > mark.dirty_len) {
+            i -= 1;
+            const rec = self.scratch_enum_dirty.items[i];
+            if (rec.slot < mark.entries) {
+                ar.entries.items[rec.slot].deep = rec.deep;
+                ar.entries.items[rec.slot].prep = rec.prep;
+                const ev = ar.enums.items[rec.slot];
+                if (ev != none and is_scratch(ev) and self.local_slot(ev) >= mark.entries) {
+                    ar.enums.items[rec.slot] = none;
+                }
+            }
+        }
+        truncate_list(&self.scratch_enum_dirty, mark.dirty_len);
+        self.scratch_lazy_end = mark.lazy_end;
+        self.scratch_mark_entries = mark.entries;
+        self.scratch_epoch +%= 1;
+    }
+
+    fn note_scratch_dirty(self: *ValuePool, x: ValueId) error{OutOfMemory}!void {
+        assert(x != none);
+        if (self.scratch_rewind_depth == 0 or !is_scratch(x)) return;
+        assert(!self.is_readonly_id(x));
+        const slot_idx = self.local_slot(x);
+        if (slot_idx >= self.scratch_mark_entries) return;
+        const e = self.arenas[1].entries.items[slot_idx];
+        try self.scratch_enum_dirty.append(self.gpa, .{
+            .slot = slot_idx,
+            .deep = e.deep,
+            .prep = e.prep,
+        });
     }
 
     pub fn scratch_count(self: *const ValuePool) u32 {
@@ -1324,7 +1430,7 @@ pub const ValuePool = struct {
         return .{ .ar = &self.arenas[1], .idx = idx };
     }
 
-    inline fn local_slot(self: *const ValuePool, id: ValueId) u32 {
+    pub inline fn local_slot(self: *const ValuePool, id: ValueId) u32 {
         assert(id != none);
         assert(!self.is_readonly_id(id));
         if (id & scratch_bit == 0) return id;
@@ -3949,12 +4055,14 @@ pub const ValuePool = struct {
             return;
         }
         if (t == .prep) {
+            try self.note_scratch_dirty(x);
             self.entry_ptr(x).prep = true;
             return;
         }
         const skip_mat = e.tag == .seq_set or
             (e.tag == .subset and self.known_size(e.a) > subset_enum_max) or
             (e.tag == .k_subset and e.b > 0 and e.i > 50);
+        try self.note_scratch_dirty(x);
         if (is_set_tag(e.tag) and self.enumerable(x) and
             !skip_mat and (e.tag != .set_enum or e.b != 0))
         {
@@ -5495,6 +5603,7 @@ pub const ValuePool = struct {
             if (self.is_readonly_id(s)) {
                 try self.worker_enums.put(self.gpa, s, mat);
             } else {
+                try self.note_scratch_dirty(s);
                 self.arena_of(s).enums.items[self.local_slot(s)] = mat;
             }
             return mat;

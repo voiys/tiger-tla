@@ -183,6 +183,38 @@ const LazyFn = struct {
 const MemoKey = struct { handle: u32, fp: u64 };
 const MemoVal = struct { arg: ValueId, result: ValueId };
 
+const OpMemoKey = struct {
+    def: DefId,
+    denv: u32,
+    lazy: u8,
+    argc: u8,
+    hash: u64,
+};
+
+const OpMemoVal = struct {
+    args: [4]ValueId,
+    result: ValueId,
+};
+
+const MemoStat = struct {
+    probes: u32 = 0,
+    hits: u32 = 0,
+    disabled: bool = false,
+};
+
+const EvalMark = struct {
+    pool: value.PoolScratchMark,
+    cells: u32,
+    scopes: u32,
+    lazy: u32,
+    frame_depth: u32,
+    keep_pool: value.PoolScratchMark = undefined,
+    keep_cells: u32 = 0,
+    keep_scopes: u32 = 0,
+    keep_lazy: u32 = 0,
+    has_keep: bool = false,
+};
+
 const NodeCacheKind = enum(u8) { empty, value, variable, user_def, builtin, expr, lambda };
 
 const NodeCache = struct {
@@ -205,6 +237,7 @@ const Op = enum(u8) {
     assert_error,
     set_filter_bin,
     cdot_eval,
+    memo_call,
 };
 
 const Frame = struct {
@@ -270,6 +303,7 @@ const Cp = struct {
     aux_base: u32 = 0,
     binders: u32 = 0,
     alt_kind: GoalKind = .expr,
+    has_eval_mark: bool = false,
 };
 
 const EnabledBind = struct {
@@ -376,6 +410,11 @@ pub const ModelEnv = struct {
     lazy_fns: std.ArrayList(LazyFn) = .empty,
     lazy_index: value.EpochMap(u64, u32) = .empty,
     memo: value.EpochMap(MemoKey, MemoVal) = .empty,
+    perm_op_memo: std.AutoHashMapUnmanaged(OpMemoKey, OpMemoVal) = .empty,
+    scratch_op_memo: value.EpochMap(OpMemoKey, OpMemoVal) = .empty,
+    eval_marks: std.ArrayList(EvalMark) = .empty,
+    init_row_scr_floor: u32 = 0,
+    op_memo_stats: std.ArrayList(MemoStat) = .empty,
     frames: std.ArrayList(Frame) = .empty,
     vstack: std.ArrayList(ValueId) = .empty,
     aux: std.ArrayList(u32) = .empty,
@@ -409,6 +448,7 @@ pub const ModelEnv = struct {
     frozen: bool = false,
     epoch: u32 = 1,
     reads_cur: u64 = 0,
+    has_cur_state: bool = false,
     reads_nxt: u64 = 0,
     impure_calls: u64 = 0,
     cur: u32 = invalid,
@@ -622,12 +662,14 @@ pub const ModelEnv = struct {
             &self.drivers,            &self.goals,              &self.cps,
             &self.trail,              &self.state_mem,          &self.hos,
             &self.scratch_list,       &self.inst_module,        &self.mod_local,
-            &self.enabled_binds,      &self.node_cache,
+            &self.enabled_binds,      &self.node_cache,         &self.eval_marks,
+            &self.op_memo_stats,
         }) |list| list.deinit(gpa);
         inline for (.{
-            &self.mod_by_name, &self.builtin_names, &self.def_cache,   &self.tlc_cache,
-            &self.def_over,    &self.const_vals,    &self.scope_cache, &self.scope_tmp,
-            &self.var_index,   &self.lazy_index,    &self.memo,        &self.builtin_over,
+            &self.mod_by_name,  &self.builtin_names,   &self.def_cache,   &self.tlc_cache,
+            &self.def_over,     &self.const_vals,      &self.scope_cache, &self.scope_tmp,
+            &self.var_index,    &self.lazy_index,      &self.memo,        &self.builtin_over,
+            &self.perm_op_memo, &self.scratch_op_memo,
         }) |map| map.deinit(gpa);
         self.ce_rows.deinit(gpa);
         self.ce_acts.deinit(gpa);
@@ -655,6 +697,10 @@ pub const ModelEnv = struct {
         target.lazy_fns = .empty;
         target.lazy_index = .empty;
         target.memo = .empty;
+        target.perm_op_memo = .empty;
+        target.scratch_op_memo = .empty;
+        target.eval_marks = .empty;
+        target.op_memo_stats = .empty;
         target.frames = .empty;
         target.vstack = .empty;
         target.aux = .empty;
@@ -697,12 +743,15 @@ pub const ModelEnv = struct {
         for (self.cdot_bufs.items) |*cb| cb.deinit(gpa);
         self.cdot_bufs.deinit(gpa);
         inline for (.{
-            &self.cells,        &self.scopes,        &self.lazy_fns,   &self.frames,
-            &self.vstack,       &self.aux,           &self.drivers,    &self.goals,
-            &self.cps,          &self.trail,         &self.state_mem,  &self.hos,
-            &self.scratch_list, &self.enabled_binds, &self.node_cache,
+            &self.cells,         &self.scopes,        &self.lazy_fns,   &self.frames,
+            &self.vstack,        &self.aux,           &self.drivers,    &self.goals,
+            &self.cps,           &self.trail,         &self.state_mem,  &self.hos,
+            &self.scratch_list,  &self.enabled_binds, &self.node_cache, &self.eval_marks,
+            &self.op_memo_stats,
         }) |list| list.deinit(gpa);
-        inline for (.{ &self.scope_tmp, &self.lazy_index, &self.memo }) |map| map.deinit(gpa);
+        inline for (.{
+            &self.scope_tmp, &self.lazy_index, &self.memo, &self.scratch_op_memo,
+        }) |map| map.deinit(gpa);
     }
 
     pub fn deinit_worker(self: *ModelEnv) void {
@@ -5083,6 +5132,8 @@ pub const ModelEnv = struct {
         value.truncate_list(&self.lazy_fns, self.lazy_frozen);
         self.lazy_index.clear();
         self.memo.clear();
+        self.scratch_op_memo.clear();
+        value.truncate_list(&self.eval_marks, 0);
         value.truncate_list(&self.goals, 0);
         self.cdot_extra_generated = 0;
         self.scope_tmp.clear();
@@ -5120,6 +5171,79 @@ pub const ModelEnv = struct {
         value.truncate_list(&self.lazy_fns, mark.lazy);
         if (scopes_shrank) self.scope_tmp.clear();
         if (lazy_shrank) self.lazy_index.clear();
+        self.scratch_op_memo.clear();
+    }
+
+    fn can_rewind_eval(self: *const ModelEnv) bool {
+        assert(self.cells.items.len >= self.cells_frozen);
+        assert(self.frames.items.len > 0);
+        return !self.is_worker and self.pool.shared_perm == null;
+    }
+
+    fn push_eval_mark(self: *ModelEnv, frame_depth: u32) Error!void {
+        assert(self.can_rewind_eval());
+        assert(frame_depth < self.frames.items.len);
+        const pm = self.pool.push_scratch_mark();
+        errdefer self.pool.pop_scratch_mark(pm);
+        try self.eval_marks.append(self.gpa, .{
+            .pool = pm,
+            .cells = @intCast(self.cells.items.len),
+            .scopes = @intCast(self.scopes.items.len),
+            .lazy = @intCast(self.lazy_fns.items.len),
+            .frame_depth = frame_depth,
+        });
+    }
+
+    fn pop_eval_mark(self: *ModelEnv) void {
+        assert(self.eval_marks.items.len > 0);
+        const m = self.eval_marks.pop().?;
+        assert(self.pool.scratch_rewind_depth > 0);
+        self.pool.pop_scratch_mark(m.pool);
+    }
+
+    fn unwind_eval_marks(self: *ModelEnv, min_depth: usize) void {
+        assert(min_depth <= self.frames.items.len);
+        while (self.eval_marks.items.len > 0) {
+            const top_m = self.eval_marks.items[self.eval_marks.items.len - 1];
+            if (top_m.frame_depth < min_depth) break;
+            self.pop_eval_mark();
+        }
+        assert(min_depth > 0 or self.eval_marks.items.len == 0);
+    }
+
+    fn rewind_to_state(
+        self: *ModelEnv,
+        pm: value.PoolScratchMark,
+        cells_len: u32,
+        scopes_len: u32,
+        lazy_len: u32,
+    ) void {
+        assert(!self.is_worker and self.pool.shared_perm == null);
+        assert(cells_len >= self.cells_frozen and cells_len <= self.cells.items.len);
+        const scopes_shrank = scopes_len < self.scopes.items.len;
+        const lazy_shrank = lazy_len < self.lazy_fns.items.len;
+        self.pool.rewind_scratch(pm);
+        value.truncate_list(&self.cells, cells_len);
+        value.truncate_list(&self.scopes, scopes_len);
+        value.truncate_list(&self.lazy_fns, lazy_len);
+        if (scopes_shrank) self.scope_tmp.clear();
+        if (lazy_shrank) self.lazy_index.clear();
+        self.memo.clear();
+        self.scratch_op_memo.clear();
+        self.bump_epoch();
+    }
+
+    fn maybe_rewind_quant_mark(self: *ModelEnv) void {
+        assert(self.eval_marks.items.len > 0);
+        const m = self.eval_marks.items[self.eval_marks.items.len - 1];
+        const cur_e = self.pool.scratch_count();
+        assert(cur_e >= m.pool.entries);
+        const scr_delta = cur_e - m.pool.entries;
+        const cell_delta = self.cells.items.len - m.cells;
+        const scope_delta = self.scopes.items.len - m.scopes;
+        if (scr_delta >= 16384 or cell_delta >= 16384 or scope_delta >= 32) {
+            self.rewind_to_state(m.pool, m.cells, m.scopes, m.lazy);
+        }
     }
 
     /// Drops whatever the machine was doing (after an error).
@@ -5129,6 +5253,7 @@ pub const ModelEnv = struct {
         value.truncate_list(&self.hos, 0);
         for (self.cursors.items) |*c| c.deinit(self.gpa);
         value.truncate_list(&self.cursors, 0);
+        self.unwind_eval_marks(0);
         self.truncate_cdot_bufs(0);
         value.truncate_list(&self.frames, 0);
         value.truncate_list(&self.vstack, 0);
@@ -5140,6 +5265,8 @@ pub const ModelEnv = struct {
         value.truncate_list(&self.pool.mem_stack, 0);
         value.truncate_list(&self.state_mem, 2 * @as(usize, self.var_count()));
         self.cur = 0;
+        self.has_cur_state = false;
+        self.init_row_scr_floor = 0;
         self.nxt = invalid;
         self.init_mode = false;
         self.prime_depth = 0;
@@ -6741,6 +6868,7 @@ pub const ModelEnv = struct {
                 var cur = self.cursors.pop().?;
                 cur.deinit(self.gpa);
             }
+            self.unwind_eval_marks(idx + 1);
             while (self.drivers.items.len > af.c) {
                 self.drv_cleanup(@intCast(self.drivers.items.len - 1));
             }
@@ -6796,6 +6924,7 @@ pub const ModelEnv = struct {
             .assert_error => try self.finish(self.pool.mk_bool(false)),
             .set_filter_bin => try self.step_set_filter_bin(f),
             .cdot_eval => try self.step_cdot_eval(f),
+            .memo_call => try self.step_memo_call(f),
         }
     }
 
@@ -7333,9 +7462,253 @@ pub const ModelEnv = struct {
             "The operator {s} has no definition.",
             .{self.name_text(self.def_of(d).name)},
         );
+        if (!f.lazy and self.can_memo_const_call(d, denv, args)) {
+            return self.start_memo_call(f, d, denv, args);
+        }
         const env = try self.bind_args(d, denv, args, f.env);
         assert(env < self.cells.items.len);
         try self.push_body(f, self.def_of(d).body, env, 100, 0, 0);
+    }
+
+    fn can_memo_const_call(
+        self: *const ModelEnv,
+        d: DefId,
+        denv: u32,
+        args: []const NodeId,
+    ) bool {
+        assert(d < self.store.defs.items.len);
+        assert(denv < self.cells.items.len);
+        if (self.is_worker or !self.frozen or self.step_budget != null) return false;
+        if (self.has_cur_state or self.nxt != invalid or self.init_mode) return false;
+        if (args.len == 0 or args.len > 4) return false;
+        if (d >= self.def_level.items.len) return false;
+        if (self.def_level.items[d] != 0 or self.def_impure.items[d]) return false;
+        if (d < self.op_memo_stats.items.len and self.op_memo_stats.items[d].disabled) return false;
+        if (self.cells.items[denv].kind != .root) return false;
+        for (self.def_params(d)) |prm| {
+            if (prm.arity != 0) return false;
+        }
+        return true;
+    }
+
+    fn start_memo_call(
+        self: *ModelEnv,
+        f: Frame,
+        d: DefId,
+        denv: u32,
+        args: []const NodeId,
+    ) Error!void {
+        assert(args.len >= 1 and args.len <= 4);
+        assert(f.vbase <= self.vstack.items.len);
+        self.top().step = 100;
+        try self.push_op(.memo_call, f.lazy, d, denv);
+        const t = self.top();
+        t.env = f.env;
+        t.d = @intCast(args.len);
+        try self.aux.appendSlice(self.gpa, args);
+    }
+
+    fn memo_val_small(self: *const ModelEnv, root: ValueId, budget: u32) bool {
+        assert(root != none);
+        assert(budget > 0);
+        const p = &self.pool;
+        if (p.has_lazy_above(root, 0)) return false;
+        const FrameItem = struct { id: ValueId, idx: u32, end: u32 };
+        var stack: [32]FrameItem = undefined;
+        var sp: usize = 0;
+        var cur: ValueId = root;
+        var rem: u32 = budget;
+        while (true) {
+            if (rem == 0) return false;
+            rem -= 1;
+            const e = p.get(cur);
+            switch (e.tag) {
+                .bool_v, .int_v, .str_v, .model_v => {},
+                .set_enum, .tuple => if (e.n > 0) {
+                    if (e.n > rem or sp >= stack.len) return false;
+                    stack[sp] = .{ .id = cur, .idx = 0, .end = e.n };
+                    sp += 1;
+                },
+                .record => if (e.n > 0) {
+                    if (e.n > rem or sp >= stack.len) return false;
+                    stack[sp] = .{ .id = cur, .idx = e.n, .end = e.n * 2 };
+                    sp += 1;
+                },
+                .fcn => if (e.n > 0) {
+                    if (e.n * 2 > rem or sp >= stack.len) return false;
+                    stack[sp] = .{ .id = cur, .idx = 0, .end = e.n * 2 };
+                    sp += 1;
+                },
+                .interval, .subset, .fcn_set, .rec_set, .cross => {
+                    const sz = p.known_size(cur);
+                    if (sz < 0 or sz > rem) return false;
+                    rem -= @intCast(sz);
+                },
+                .union_set => if (e.n > 0) {
+                    if (e.n > rem or sp >= stack.len) return false;
+                    stack[sp] = .{ .id = cur, .idx = 0, .end = e.n };
+                    sp += 1;
+                },
+                .cup, .cap, .diff => {
+                    if (sp + 2 > stack.len) return false;
+                    stack[sp] = .{ .id = e.b, .idx = 0, .end = 0 };
+                    sp += 1;
+                    cur = e.a;
+                    continue;
+                },
+                else => return false,
+            }
+            while (sp > 0) {
+                const top_f = &stack[sp - 1];
+                if (top_f.end == 0) {
+                    cur = top_f.id;
+                    sp -= 1;
+                    break;
+                }
+                if (top_f.idx < top_f.end) {
+                    cur = p.kid(top_f.id, top_f.idx);
+                    top_f.idx += 1;
+                    break;
+                }
+                sp -= 1;
+            } else return true;
+        }
+    }
+
+    fn note_memo_probe(self: *ModelEnv, d: DefId, is_hit: bool) Error!void {
+        assert(d < self.store.defs.items.len);
+        if (d >= self.op_memo_stats.items.len) {
+            const old = self.op_memo_stats.items.len;
+            try self.op_memo_stats.resize(self.gpa, self.store.defs.items.len);
+            @memset(self.op_memo_stats.items[old..], .{});
+        }
+        const st = &self.op_memo_stats.items[d];
+        assert(!st.disabled);
+        st.probes += 1;
+        if (is_hit) st.hits += 1;
+        if (st.probes >= 1024 and st.hits * 8 < st.probes) {
+            st.disabled = true;
+        }
+    }
+
+    fn memo_args_hash(
+        self: *ModelEnv,
+        d: DefId,
+        denv: u32,
+        lazy: bool,
+        xs: []const ValueId,
+    ) Error!?u64 {
+        assert(xs.len >= 1 and xs.len <= 4);
+        assert(d < self.store.defs.items.len);
+        var h: u64 = (@as(u64, d) *% 0x9E37_79B9_7F4A_7C15) ^
+            (@as(u64, denv) *% 0xBF58_476D_1CE4_E5B9) ^
+            @intFromBool(lazy);
+        for (xs) |x| {
+            if (!self.memo_val_small(x, 256)) return null;
+            const fp = self.pool.value_fp(x) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+            h = (h ^ fp.lo) *% 0x94D0_49BB_1331_11EB;
+            h = (h ^ fp.hi) *% 0xBF58_476D_1CE4_E5B9;
+        }
+        return h;
+    }
+
+    fn memo_lookup(self: *ModelEnv, key: OpMemoKey, xs: []const ValueId) Error!?ValueId {
+        assert(xs.len == key.argc);
+        assert(xs.len >= 1 and xs.len <= 4);
+        const hit = if (key.denv < self.cells_frozen)
+            self.perm_op_memo.get(key)
+        else
+            self.scratch_op_memo.get(key);
+        const val = hit orelse return null;
+        for (xs, 0..) |x, i| {
+            if (!try self.pool.value_eq(val.args[i], x)) return null;
+        }
+        return val.result;
+    }
+
+    fn memo_store(self: *ModelEnv, key: OpMemoKey, xs: []const ValueId, res: ValueId) Error!void {
+        assert(xs.len == key.argc);
+        assert(res != none);
+        if (self.pool.has_lazy_above(res, 0)) return;
+        const rtag = self.pool.tag(res);
+        if (rtag == .lazy_fcn or rtag == .filter_set) return;
+        if (key.denv < self.cells_frozen) {
+            if (self.perm_op_memo.count() >= 4096) return;
+            if (!self.memo_val_small(res, 4096)) return;
+            var pargs: [4]ValueId = .{ none, none, none, none };
+            for (xs, 0..) |x, i| {
+                pargs[i] = self.pool.promote(x) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return,
+                };
+            }
+            const pres = self.pool.promote(res) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return,
+            };
+            try self.perm_op_memo.put(self.gpa, key, .{ .args = pargs, .result = pres });
+            return;
+        }
+        if (self.scratch_op_memo.len >= 16384) return;
+        var sargs: [4]ValueId = .{ none, none, none, none };
+        for (xs, 0..) |x, i| sargs[i] = x;
+        try self.scratch_op_memo.put(self.gpa, key, .{ .args = sargs, .result = res });
+    }
+
+    fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
+        assert(f.op == .memo_call);
+        assert(f.d >= 1 and f.d <= 4);
+        if (f.step == 2) return self.finish(self.take());
+        if (f.step == 1) {
+            const res = self.take();
+            const xs = self.vstack.items[f.vbase .. f.vbase + f.d];
+            if (self.impure_calls == f.x) {
+                const key: OpMemoKey = .{
+                    .def = f.a,
+                    .denv = f.b,
+                    .lazy = @intFromBool(f.lazy),
+                    .argc = @intCast(f.d),
+                    .hash = f.y,
+                };
+                try self.memo_store(key, xs, res);
+            }
+            return self.finish(res);
+        }
+        const have: u32 = @intCast(self.vstack.items.len - f.vbase);
+        if (have < f.d) {
+            return self.push_eval(self.aux.items[f.abase + have], f.env, true);
+        }
+        const xs = self.vstack.items[f.vbase .. f.vbase + f.d];
+        const h_opt = try self.memo_args_hash(f.a, f.b, f.lazy, xs);
+        if (h_opt) |h| {
+            const key: OpMemoKey = .{
+                .def = f.a,
+                .denv = f.b,
+                .lazy = @intFromBool(f.lazy),
+                .argc = @intCast(f.d),
+                .hash = h,
+            };
+            if (try self.memo_lookup(key, xs)) |cached| {
+                try self.note_memo_probe(f.a, true);
+                return self.finish(cached);
+            }
+            try self.note_memo_probe(f.a, false);
+        }
+        var env = f.b;
+        const params = self.def_params(f.a);
+        for (params, xs) |prm, v| env = try self.bind_val(env, prm.name, v);
+        const t = self.top();
+        if (h_opt) |h| {
+            t.step = 1;
+            t.x = self.impure_calls;
+            t.y = h;
+        } else {
+            t.step = 2;
+        }
+        try self.push_eval(self.def_of(f.a).body, env, f.lazy);
     }
 
     fn call_lambda(
@@ -9609,11 +9982,22 @@ pub const ModelEnv = struct {
             const t = self.top();
             t.step = 1;
             t.d = count;
+            if (self.can_rewind_eval()) {
+                try self.push_eval_mark(@intCast(self.frames.items.len - 1));
+                t.c = 1;
+            }
             return self.push_eval(body, try self.binders_env(f.abase, count, f.env), false);
         }
         const b = try self.want_bool(self.take(), if (forall) "\\A" else "\\E");
-        if (b != forall) return self.finish(self.pool.mk_bool(b));
-        if (!self.binders_next(f.abase, f.d, true)) return self.finish(self.pool.mk_bool(forall));
+        if (f.c == 1) self.maybe_rewind_quant_mark();
+        if (b != forall) {
+            if (f.c == 1) self.pop_eval_mark();
+            return self.finish(self.pool.mk_bool(b));
+        }
+        if (!self.binders_next(f.abase, f.d, true)) {
+            if (f.c == 1) self.pop_eval_mark();
+            return self.finish(self.pool.mk_bool(forall));
+        }
         try self.push_eval(body, try self.binders_env(f.abase, f.d, f.env), false);
     }
 
@@ -9635,36 +10019,12 @@ pub const ModelEnv = struct {
             return self.push_eval(bound.set_node, f.env, false);
         }
         if (f.step == 1) {
-            const s = self.take();
-            if (!self.pool.is_set(s)) return self.pool.fail_value(
-                "Attempted to quantify over the non-set value ",
-                s,
-                "",
-            );
-            const t = self.top();
-            if (self.pool.should_stream(s)) {
-                const plan = if (!forall)
-                    try self.extract_prefix_prune(s, bound, body, f.env)
-                else
-                    PrunePlan{};
-                var cur = try value.ProductCursor.init(
-                    &self.pool,
-                    s,
-                    plan.range_override,
-                    plan.prune,
-                );
-                errdefer cur.deinit(self.gpa);
-                t.a = try self.push_cursor(cur);
-                t.x = 1;
-            } else {
-                t.a = try self.pool.elems(s);
-                t.b = 0;
-                t.x = 0;
-            }
-            t.step = 2;
+            try self.ev_quant_single_init(forall, bound, body, f.env);
         } else {
             const bv = try self.want_bool(self.take(), if (forall) "\\A" else "\\E");
+            if (f.c == 1) self.maybe_rewind_quant_mark();
             if (bv != forall) {
+                if (f.c == 1) self.pop_eval_mark();
                 if (f.x == 1) self.pop_cursor(f.a);
                 return self.finish(self.pool.mk_bool(bv));
             }
@@ -9672,16 +10032,61 @@ pub const ModelEnv = struct {
         const t = self.top();
         const next_v: ValueId = if (t.x == 1)
             (try self.cursors.items[t.a].next(&self.pool)) orelse {
+                if (t.c == 1) self.pop_eval_mark();
                 self.pop_cursor(t.a);
                 return self.finish(self.pool.mk_bool(forall));
             }
         else blk: {
-            if (t.b >= self.pool.elem_count(t.a)) return self.finish(self.pool.mk_bool(forall));
+            if (t.b >= self.pool.elem_count(t.a)) {
+                if (t.c == 1) self.pop_eval_mark();
+                return self.finish(self.pool.mk_bool(forall));
+            }
             const v = self.pool.elem_at(t.a, t.b);
             t.b += 1;
             break :blk v;
         };
         try self.push_eval(body, try self.bind_bound(f.env, bound, next_v), false);
+    }
+
+    fn ev_quant_single_init(
+        self: *ModelEnv,
+        forall: bool,
+        bound: ast.Bound,
+        body: NodeId,
+        env: u32,
+    ) Error!void {
+        assert(self.frames.items.len > 0);
+        const s = self.take();
+        if (!self.pool.is_set(s)) return self.pool.fail_value(
+            "Attempted to quantify over the non-set value ",
+            s,
+            "",
+        );
+        const t = self.top();
+        if (self.pool.should_stream(s)) {
+            const plan = if (!forall)
+                try self.extract_prefix_prune(s, bound, body, env)
+            else
+                PrunePlan{};
+            var cur = try value.ProductCursor.init(
+                &self.pool,
+                s,
+                plan.range_override,
+                plan.prune,
+            );
+            errdefer cur.deinit(self.gpa);
+            t.a = try self.push_cursor(cur);
+            t.x = 1;
+        } else {
+            t.a = try self.pool.elems(s);
+            t.b = 0;
+            t.x = 0;
+        }
+        if (self.can_rewind_eval()) {
+            try self.push_eval_mark(@intCast(self.frames.items.len - 1));
+            t.c = 1;
+        }
+        t.step = 2;
     }
 
     fn ev_choose(self: *ModelEnv, f: Frame, bound: ast.Bound, body: NodeId) Error!void {
@@ -9847,39 +10252,97 @@ pub const ModelEnv = struct {
             return self.push_eval(bound.set_node, f.env, false);
         }
         if (f.step == 1) {
-            const s = self.take();
-            if (!self.pool.is_set(s)) return self.pool.fail_value(
-                "Attempted to filter the non-set value ",
-                s,
-                "",
-            );
-            if (f.lazy or !self.pool.enumerable(s)) return self.finish(
-                try self.pool.mk_filter_set(s, try self.lazy_handle(f.node, f.env)),
-            );
-            const t = self.top();
-            if (self.pool.should_stream(s)) {
-                t.a = try self.set_filter_open_part(s, bound, pred, f.env);
-                t.x = 1;
-            } else if (self.can_stream_union(s)) {
-                t.d = s;
-                t.c = 1;
-                t.a = try self.set_filter_open_part(self.pool.kid(s, 0), bound, pred, f.env);
-                t.x = 2;
-            } else {
-                t.a = try self.pool.elems(s);
-                t.b = 0;
-                t.x = 0;
+            if (try self.ev_set_filter_init(f, bound, pred)) return;
+        } else {
+            const keep = try self.want_bool(self.take(), "set filter predicate");
+            if (keep) {
+                const kept_v = if (f.x != 0) f.b else self.pool.elem_at(f.a, f.b - 1);
+                try self.aux.append(self.gpa, kept_v);
             }
-            t.step = 2;
-        } else if (try self.want_bool(self.take(), "set filter predicate")) {
-            const kept_v = if (f.x != 0) f.b else self.pool.elem_at(f.a, f.b - 1);
-            try self.aux.append(self.gpa, kept_v);
+            if (f.y == 1) self.set_filter_rewind(keep);
         }
         const x = (try self.set_filter_next(bound, pred, f.env)) orelse {
+            if (self.top().y == 1) self.pop_eval_mark();
             const kept = try self.copy_vals(self.aux.items[f.abase..]);
             return self.finish(try self.pool.mk_set_filtered(kept));
         };
+        if (self.top().y == 1) self.set_filter_note_keep(self.top().x == 1);
         try self.push_eval(pred, try self.bind_bound(f.env, bound, x), false);
+    }
+
+    fn ev_set_filter_init(
+        self: *ModelEnv,
+        f: Frame,
+        bound: ast.Bound,
+        pred: NodeId,
+    ) Error!bool {
+        assert(self.frames.items.len > 0);
+        const s = self.take();
+        if (!self.pool.is_set(s)) return self.pool.fail_value(
+            "Attempted to filter the non-set value ",
+            s,
+            "",
+        );
+        if (f.lazy or !self.pool.enumerable(s)) {
+            try self.finish(try self.pool.mk_filter_set(s, try self.lazy_handle(f.node, f.env)));
+            return true;
+        }
+        const t = self.top();
+        if (self.pool.should_stream(s)) {
+            t.a = try self.set_filter_open_part(s, bound, pred, f.env);
+            t.x = 1;
+        } else if (self.can_stream_union(s)) {
+            t.d = s;
+            t.c = 1;
+            t.a = try self.set_filter_open_part(self.pool.kid(s, 0), bound, pred, f.env);
+            t.x = 2;
+        } else {
+            t.a = try self.pool.elems(s);
+            t.b = 0;
+            t.x = 0;
+        }
+        if (self.can_rewind_eval() and (t.x != 0 or self.pool.elem_count(t.a) >= 256)) {
+            try self.push_eval_mark(@intCast(self.frames.items.len - 1));
+            t.y = 1;
+        }
+        t.step = 2;
+        return false;
+    }
+
+    fn set_filter_note_keep(self: *ModelEnv, can_drop_elem: bool) void {
+        assert(self.eval_marks.items.len > 0);
+        const m = &self.eval_marks.items[self.eval_marks.items.len - 1];
+        assert(self.pool.scratch_rewind_depth > 0);
+        if (!can_drop_elem) {
+            self.pool.advance_scratch_mark(&m.pool);
+            m.cells = @intCast(self.cells.items.len);
+            m.scopes = @intCast(self.scopes.items.len);
+            m.lazy = @intCast(self.lazy_fns.items.len);
+            m.has_keep = false;
+            return;
+        }
+        m.keep_pool = m.pool;
+        self.pool.advance_scratch_mark(&m.keep_pool);
+        m.keep_cells = @intCast(self.cells.items.len);
+        m.keep_scopes = @intCast(self.scopes.items.len);
+        m.keep_lazy = @intCast(self.lazy_fns.items.len);
+        m.has_keep = true;
+    }
+
+    fn set_filter_rewind(self: *ModelEnv, kept: bool) void {
+        assert(self.eval_marks.items.len > 0);
+        const m = &self.eval_marks.items[self.eval_marks.items.len - 1];
+        assert(self.pool.scratch_rewind_depth > 0);
+        if (kept and m.has_keep) {
+            self.rewind_to_state(m.keep_pool, m.keep_cells, m.keep_scopes, m.keep_lazy);
+            m.pool = m.keep_pool;
+            m.cells = m.keep_cells;
+            m.scopes = m.keep_scopes;
+            m.lazy = m.keep_lazy;
+        } else {
+            self.rewind_to_state(m.pool, m.cells, m.scopes, m.lazy);
+        }
+        m.has_keep = false;
     }
 
     fn ev_set_map(self: *ModelEnv, f: Frame, elem: NodeId, bounds: RangeSlice) Error!void {
@@ -10734,7 +11197,34 @@ pub const ModelEnv = struct {
         const d = self.drv(di);
         assert(cp.trail == self.trail_len(d.mode));
         assert(cp.n_assigned == d.n_assigned);
-        try self.cps.append(self.gpa, cp);
+        var pushed = cp;
+        if (d.mode == .init and self.can_rewind_eval()) {
+            try self.push_eval_mark(@intCast(self.frames.items.len - 1));
+            pushed.has_eval_mark = true;
+        }
+        errdefer if (pushed.has_eval_mark) self.pop_eval_mark();
+        try self.cps.append(self.gpa, pushed);
+    }
+
+    fn pop_cp(self: *ModelEnv) void {
+        assert(self.cps.items.len > 0);
+        const cp = self.cps.pop().?;
+        assert(!cp.has_eval_mark or self.eval_marks.items.len > 0);
+        if (cp.has_eval_mark) self.pop_eval_mark();
+    }
+
+    fn maybe_rewind_cp_mark(self: *ModelEnv, cp: Cp) void {
+        if (!cp.has_eval_mark) return;
+        assert(self.eval_marks.items.len > 0);
+        const m = self.eval_marks.items[self.eval_marks.items.len - 1];
+        assert(self.pool.scratch_rewind_depth > 0);
+        if (m.pool.entries < self.init_row_scr_floor) return;
+        const scr_delta = self.pool.arenas[1].entries.items.len - m.pool.entries;
+        const cell_delta = self.cells.items.len - m.cells;
+        const scope_delta = self.scopes.items.len - m.scopes;
+        if (scr_delta >= 16384 or cell_delta >= 16384 or scope_delta >= 32) {
+            self.rewind_to_state(m.pool, m.cells, m.scopes, m.lazy);
+        }
     }
 
     fn cp_here(self: *ModelEnv, di: u32, kind: CpKind) Cp {
@@ -11519,6 +12009,7 @@ pub const ModelEnv = struct {
             assert(cp.goals_len <= self.goals.items.len);
             value.truncate_list(&self.goals, cp.goals_len);
             d.goals = cp.goals;
+            self.maybe_rewind_cp_mark(cp);
             if (try self.drv_resume_cp(di, ci, cp)) return;
         }
     }
@@ -11531,20 +12022,20 @@ pub const ModelEnv = struct {
         switch (cp.kind) {
             .disj => {
                 const alt = self.node_ids(self.node(cp.node).op.args)[cp.idx];
-                if (last) _ = self.cps.pop() else self.cps.items[ci].idx += 1;
+                if (last) self.pop_cp() else self.cps.items[ci].idx += 1;
                 value.truncate_list(&self.aux, cp.aux_base);
                 try self.drv_prepend(di, .expr, alt, cp.env);
             },
             .elems => {
                 const x = self.pool.elem_at(cp.set, cp.idx);
-                if (last) _ = self.cps.pop() else self.cps.items[ci].idx += 1;
+                if (last) self.pop_cp() else self.cps.items[ci].idx += 1;
                 value.truncate_list(&self.aux, cp.aux_base);
                 try self.drv_assign(di, cp.var_idx, x);
             },
             .exists => {
                 value.truncate_list(&self.aux, cp.aux_base + cp.binders * binder_width);
                 if (!self.binders_next(cp.aux_base, cp.binders, true)) {
-                    _ = self.cps.pop();
+                    self.pop_cp();
                     value.truncate_list(&self.aux, cp.aux_base);
                     return false;
                 }
@@ -11556,14 +12047,14 @@ pub const ModelEnv = struct {
                 );
             },
             .alt_goal => {
-                _ = self.cps.pop();
+                self.pop_cp();
                 value.truncate_list(&self.aux, cp.aux_base);
                 try self.drv_prepend(di, cp.alt_kind, cp.node, cp.env);
             },
             .cdot_rhs => {
                 value.truncate_list(&self.aux, cp.aux_base);
                 if (cp.idx >= cp.count) {
-                    _ = self.cps.pop();
+                    self.pop_cp();
                     assert(cp.state_mem_len <= self.state_mem.items.len);
                     value.truncate_list(&self.state_mem, cp.state_mem_len);
                     self.truncate_cdot_bufs(cp.cdot_buf);
@@ -11598,7 +12089,7 @@ pub const ModelEnv = struct {
         assert(di < self.drivers.items.len);
         const d = self.drv(di);
         self.undo_trail(d, d.trail_base);
-        value.truncate_list(&self.cps, d.cp_base);
+        while (self.cps.items.len > d.cp_base) self.pop_cp();
         assert(d.goals_base <= self.goals.items.len);
         value.truncate_list(&self.goals, d.goals_base);
         assert(d.state_mem_base <= self.state_mem.items.len);
@@ -11633,6 +12124,8 @@ pub const ModelEnv = struct {
         assert(self.drivers.items.len == 0);
         self.load_state(0, cur);
         self.cur = 0;
+        self.has_cur_state = cur != null;
+        self.init_row_scr_floor = 0;
         if (nxt) |n| {
             self.load_state(self.var_count(), n);
             self.nxt = self.var_count();
@@ -11717,7 +12210,16 @@ pub const ModelEnv = struct {
             assert(guard < std.math.maxInt(u64));
             const r = try self.run(0);
             if (r == .done) break;
-            try rows.appendSlice(self.gpa, self.state_mem.items[target .. target + n]);
+            const emitted = self.state_mem.items[target .. target + n];
+            try rows.appendSlice(self.gpa, emitted);
+            if (self.init_mode) {
+                for (emitted) |v| {
+                    if (value.ValuePool.is_scratch(v)) {
+                        const end = self.pool.local_slot(v) + 1;
+                        if (end > self.init_row_scr_floor) self.init_row_scr_floor = end;
+                    }
+                }
+            }
             if (acts) |list| try list.append(self.gpa, ai);
         }
         _ = self.vstack.pop();
@@ -11791,6 +12293,7 @@ pub const ModelEnv = struct {
             for (AstStore.get_slice(ast.AssumeDecl, &self.store.assumes, assumes)) |a| {
                 if (a.is_axiom) continue;
                 if (try self.check_assumption(a, env, index)) |fa| return fa;
+                if (self.frozen) self.reset_scratch();
                 index += 1;
             }
         }
@@ -13164,4 +13667,32 @@ test "streaming ProductCursor and certified PrefixPruner on large function sets"
     try t.expect(b.id("Pick"), "<<{1, 2}, {1, 2}, {1, 2}, {1, 2}>>");
     try t.expect(b.app("Cardinality", &.{b.id("Break")}), "478");
     try t.expect(b.id("BigEx"), "TRUE");
+}
+
+test "wave30: constant-op memoization and quantifier scratch rewind bound scratch growth" {
+    const gpa = testing.allocator;
+    const src =
+        \\---- MODULE MemBound ----
+        \\EXTENDS Naturals, FiniteSets
+        \\Pow(S) == SUBSET S
+        \\CountPow(n) == Cardinality(Pow(1..n))
+        \\ASSUME \A i \in 1..500 : CountPow(4) = 16 /\ Cardinality({x \in 1..50 : x > i % 5}) > 0
+        \\====
+    ;
+    var strings: intern.StringPool = undefined;
+    try intern.StringPool.init_in_place(&strings, gpa);
+    defer strings.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    const mod = try @import("parser.zig").parse_module(gpa, &strings, &store, src);
+    var cfg: ast.CfgSpec = undefined;
+    try @import("cfg_parser.zig").parse(gpa, &strings, "", &cfg);
+    defer cfg.deinit(gpa);
+    var env: ModelEnv = undefined;
+    try ModelEnv.init_in_place(&env, gpa, &strings, &store, mod, &cfg);
+    defer env.deinit();
+    try testing.expect((try env.check_assumptions()) == null);
+    try testing.expect(env.perm_op_memo.count() >= 1);
+    try testing.expect(env.pool.arenas[1].entries.items.len < 65536);
 }
