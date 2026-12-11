@@ -3499,7 +3499,9 @@ pub const ModelEnv = struct {
             return self.parse_fail("Unknown operator {s}.", .{self.name_text(name)});
         };
         const req = stdlib.builtin_std_mask(bi);
-        if (req != 0 and (it.std_mask & req) != req) {
+        if (req != 0 and (it.std_mask & req) != req and
+            !(req == stdlib.std_mask_community_only and self.is_module_community_op(m, name)))
+        {
             return self.parse_fail(
                 "Operator {s} is not defined (missing EXTENDS).",
                 .{self.name_text(name)},
