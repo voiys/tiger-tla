@@ -1363,6 +1363,7 @@ const JitCompiler = struct {
             .load_cur_slot,
             .load_cur_var,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .load_cur_var_field,
             .load_def_cache,
             .except_var_begin,
@@ -2491,6 +2492,7 @@ const JitCompiler = struct {
             .load_cur_slot,
             .load_cur_var,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .bit_test_slot,
             .in_cur_bitset,
             .load_schema_dom_idx1,
@@ -3018,6 +3020,7 @@ const JitCompiler = struct {
                 try self.tos_push_reg(.rax);
             },
             .load_nxt_var => try self.emit_load_nxt_var(inst, abs_pc, rel),
+            .eq_cur_nxt_var => try self.emit_tier_a_load_var_inline(inst, abs_pc),
             .in_cur_bitset => try self.emit_in_cur_bitset(inst, abs_pc, rel),
             .load_schema_dom_idx1 => try self.emit_load_schema_dom_idx1(inst, abs_pc, rel),
             .load_cur_var_idx1 => try self.emit_load_idx1(inst, abs_pc, rel),
@@ -5900,6 +5903,7 @@ const JitCompiler = struct {
     fn emit_call_def_memo_probe(
         self: *JitCompiler,
         def_id: u16,
+        primed: bool,
         abs_pc: u32,
         rel: u32,
     ) error{OutOfMemory}!void {
@@ -5907,7 +5911,11 @@ const JitCompiler = struct {
         try self.a.mov_mr64(.rbx, off_sp, .r13);
         try self.a.mov_rr64(.rdi, .rbx);
         try self.a.mov_ri32(.rsi, def_id);
-        try self.a.call_abs(@intFromPtr(&rt.jit_try_call_memo));
+        const helper = if (primed)
+            @intFromPtr(&rt.jit_try_call_memo_primed)
+        else
+            @intFromPtr(&rt.jit_try_call_memo);
+        try self.a.call_abs(helper);
         try self.a.mov_rm64(.r13, .rbx, off_sp);
         try self.a.mov_rm64(.rbp, .rbx, off_pent);
         try self.a.alu_ri32(.cmp, .rax, 1);
@@ -5926,10 +5934,16 @@ const JitCompiler = struct {
         assert(abs_pc < self.code.len and rel < self.unit_len);
         assert(self.code.len > 0);
         try self.flush_tos();
-        if (inst.flags != 0 or inst.a >= self.model.rec_defs.len) {
+        if (inst.a >= self.model.rec_defs.len) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
         }
         const def = self.model.rec_defs[inst.a];
+        if (inst.flags != 0) {
+            if (def.arity == 0 and def.is_pure) {
+                return self.emit_call_def_memo_probe(inst.a, true, abs_pc, rel);
+            }
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
+        }
         if (def.arity == 0 and inst.a < 64) {
             try self.a.alu_mi32(.cmp, .rbx, off_pdepth, 0);
             const j1 = try self.a.jcc_rel32(.ne);
@@ -5947,11 +5961,11 @@ const JitCompiler = struct {
             }
             const j_done = try self.a.jmp_rel32();
             self.a.patch_rel32(j2, self.a.pos());
-            try self.emit_call_def_memo_probe(inst.a, abs_pc, rel);
+            try self.emit_call_def_memo_probe(inst.a, false, abs_pc, rel);
             self.a.patch_rel32(j_done, self.a.pos());
             return;
         }
-        if (def.is_pure) return self.emit_call_def_memo_probe(inst.a, abs_pc, rel);
+        if (def.is_pure) return self.emit_call_def_memo_probe(inst.a, false, abs_pc, rel);
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
     }
 

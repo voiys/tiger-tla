@@ -1044,6 +1044,21 @@ pub fn jit_try_call_memo(ctx: *JitCtx, def_id: u32) callconv(.c) u32 {
     return 0;
 }
 
+pub fn jit_try_call_memo_primed(ctx: *JitCtx, def_id: u32) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    assert(sp <= general_ir.max_vm_stack and def_id < rc.model.rec_defs.len);
+    if (ctx.primed_depth != 0) return 1;
+    _ = (vm.try_rec_memo_hit_jit_primed(rc, @intCast(def_id), &sp) catch {
+        ctx.outcome_tag = out_oom;
+        return 2;
+    }) orelse return 1;
+    ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+    refresh_perm(ctx, rc.pool);
+    return 0;
+}
+
 pub fn jit_op_eval_enabled(ctx: *JitCtx, inst_bits: u64, abs_pc: u32) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
@@ -1070,7 +1085,9 @@ pub fn jit_op_load_var(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     const inst: Inst = @bitCast(inst_bits);
-    if (ctx.nxt_copied == 0 and (inst.op == .load_nxt_var or inst.flags != 0)) {
+    if (ctx.nxt_copied == 0 and
+        (inst.op == .load_nxt_var or inst.op == .eq_cur_nxt_var or inst.flags != 0))
+    {
         ensure_nxt_copied(ctx);
     }
     const st = ensure_st(ctx);

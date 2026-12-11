@@ -1411,6 +1411,7 @@ const JitCompiler = struct {
             .load_cur_slot,
             .load_cur_var,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .load_cur_var_field,
             .load_def_cache,
             .except_var_begin,
@@ -2658,6 +2659,7 @@ const JitCompiler = struct {
             .load_cur_slot,
             .load_cur_var,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .bit_test_slot,
             .in_cur_bitset,
             .load_cur_var_idx1,
@@ -3178,6 +3180,7 @@ const JitCompiler = struct {
                 self.tos_depth += 1;
             },
             .load_nxt_var => try self.emit_load_nxt_var(inst, abs_pc, rel),
+            .eq_cur_nxt_var => try self.emit_tier_a_load_var_inline(inst, abs_pc),
             .bit_test_slot => {
                 if (self.schema == null) return self.emit_tier_a_load_var_inline(inst, abs_pc);
                 if (inst.b == invalid_u16) {
@@ -5974,10 +5977,16 @@ const JitCompiler = struct {
         assert(abs_pc < self.code.len and rel < self.unit_len);
         assert(self.unit_base + rel == abs_pc);
         try self.flush_tos();
-        if (inst.flags != 0 or inst.a >= self.model.rec_defs.len) {
+        if (inst.a >= self.model.rec_defs.len) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
         }
         const def = self.model.rec_defs[inst.a];
+        if (inst.flags != 0) {
+            if (def.arity == 0 and def.is_pure) {
+                return self.emit_call_def_memo_probe(inst.a, true, abs_pc, rel);
+            }
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
+        }
         if (def.arity == 0 and inst.a < 64) {
             try self.a.ldr_u32(.x0, r_ctx, off_pdepth);
             const j1 = try self.a.cbnz_placeholder(false, .x0);
@@ -5997,17 +6006,18 @@ const JitCompiler = struct {
             }
             const j_done = try self.a.b_placeholder();
             self.a.patch_cond(j2);
-            try self.emit_call_def_memo_probe(inst.a, abs_pc, rel);
+            try self.emit_call_def_memo_probe(inst.a, false, abs_pc, rel);
             self.a.patch_b(j_done);
             return;
         }
-        if (def.is_pure) return self.emit_call_def_memo_probe(inst.a, abs_pc, rel);
+        if (def.is_pure) return self.emit_call_def_memo_probe(inst.a, false, abs_pc, rel);
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
     }
 
     fn emit_call_def_memo_probe(
         self: *JitCompiler,
         def_id: u16,
+        primed: bool,
         abs_pc: u32,
         rel: u32,
     ) error{OutOfMemory}!void {
@@ -6016,7 +6026,11 @@ const JitCompiler = struct {
         try self.a.str_u64(r_sp, r_ctx, off_sp);
         try self.a.mov_rr64(.x0, r_ctx);
         try self.a.mov_ri32(.x1, def_id);
-        try self.a.call_abs(@intFromPtr(&rt.jit_try_call_memo));
+        const helper = if (primed)
+            @intFromPtr(&rt.jit_try_call_memo_primed)
+        else
+            @intFromPtr(&rt.jit_try_call_memo);
+        try self.a.call_abs(helper);
         try self.a.ldr_u64(r_sp, r_ctx, off_sp);
         try self.a.ldp_off(r_pent, r_pids, r_ctx, off_pent);
         try self.a.cmp_ri32(.x0, 1);

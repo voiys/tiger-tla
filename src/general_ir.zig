@@ -47,7 +47,7 @@ pub const max_vm_thunks: usize = 64;
 const max_rec_defs: usize = 256;
 const rec_memo_size: usize = 8192;
 const rec_memo_mask: usize = rec_memo_size - 1;
-const rec_memo_arena_cap: u32 = 16_384;
+const rec_memo_arena_cap: u32 = 65_536;
 const inv_memo_size: usize = 4096;
 const inv_memo_mask: usize = inv_memo_size - 1;
 const inv_memo_sites: usize = 128;
@@ -65,6 +65,7 @@ pub const Op = enum(u8) {
     load_def_cache,
     load_cur_var,
     load_nxt_var,
+    eq_cur_nxt_var,
     load_cur_var_idx1,
     load_cur_var_idx2,
     load_cur_var_field,
@@ -956,7 +957,7 @@ pub const PackedCode = struct {
                 stk[sp.*] = .{ .s = re, .n = rl };
                 sp.* += 1;
             },
-            .load_nxt_var, .eval_enabled, .fallback_ast => return false,
+            .load_nxt_var, .eq_cur_nxt_var, .eval_enabled, .fallback_ast => return false,
             else => {},
         }
         return true;
@@ -6945,7 +6946,15 @@ const Compiler = struct {
     ) error{OutOfMemory}!bool {
         assert(root_env < self.env.cells.items.len);
         assert(span != invalid);
-        const is_inst = self.env.scopes.items[self.env.scope_of(root_env)].inst != invalid;
+        var is_inst = self.env.scopes.items[self.env.scope_of(root_env)].inst != invalid;
+        if (!is_inst and !self.is_action_unit) {
+            for (self.env.scopes.items) |sc| {
+                if (sc.inst != invalid) {
+                    is_inst = true;
+                    break;
+                }
+            }
+        }
         const has_lt = self.has_local_thunks(root_env) or
             (self.is_action_unit and self.has_set_def_thunks);
         return self.begin_unit_top_cache_flags(is_inst, has_lt, span);
@@ -11499,6 +11508,7 @@ const Compiler = struct {
         assert(node != invalid);
         assert(env_id < self.env.cells.items.len);
         if (self.inline_depth >= max_inline_depth) return false;
+        if ((self.is_action_unit and t.primed) or env_id >= self.env.cells_frozen) return false;
         const cslot = self.alloc_inst_cache_slot(node, env_id, t.primed) orelse return false;
         _ = self.tasks.pop();
         const jpc = try self.emit(.{ .op = .jmp_if_cached, .a = cslot, .b = 0 }, t.node);
@@ -11941,6 +11951,11 @@ const Compiler = struct {
                 else => false,
             };
         }
+        if (env.def_level.items[d] == 1 and env.def_params(d).len == 0 and
+            env.node(def.body) == .fcn_def)
+        {
+            return true;
+        }
         // Keep set-valued aliases inlined so quantifier-filter fusion and tuple-proj folding fire.
         switch (env.node(def.body)) {
             .set_filter, .set_map, .fcn_def, .op => return false,
@@ -12331,6 +12346,7 @@ const Compiler = struct {
             .load_cur_var_idx2_field,
             => (inst.flags & 1) != 0,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .load_cur_slot,
             .bit_test_slot,
             .in_cur_bitset,
@@ -13684,6 +13700,135 @@ const Compiler = struct {
         return true;
     }
 
+    const UnchSub = struct { node: NodeId, env: u32, bl: u16 };
+
+    fn unwrap_unch_sub(self: *const Compiler, n0: NodeId, env0: u32, bl0: u16) UnchSub {
+        assert(n0 != invalid and env0 < self.env.cells.items.len);
+        var cur: UnchSub = .{ .node = n0, .env = env0, .bl = bl0 };
+        var hops: u8 = 0;
+        while (hops < 8) : (hops += 1) {
+            switch (self.env.node(cur.node)) {
+                .label => |lb| cur.node = lb.body,
+                .ident => |id| {
+                    if (id.module_alias == invalid) {
+                        if (self.lookup_bind(id.name, cur.bl)) |lb| {
+                            if (lb.kind != .thunk) break;
+                            cur = .{ .node = lb.node, .env = lb.env, .bl = lb.bind_base };
+                            continue;
+                        }
+                    }
+                    const res = self.env.resolve_ref(
+                        id.name,
+                        id.module_alias,
+                        cur.env,
+                        &.{},
+                    ) catch break;
+                    if (res.kind == .expr) {
+                        cur = .{ .node = res.node, .env = res.env, .bl = 0 };
+                    } else if (res.kind == .sym and res.sym.kind == .def and
+                        !self.env.def_over.contains(res.sym.id))
+                    {
+                        const d = self.env.def_of(res.sym.id);
+                        if (d.body == invalid or d.is_recursive or
+                            self.env.def_impure.items[res.sym.id] or
+                            self.env.def_params(res.sym.id).len != 0) break;
+                        cur = .{
+                            .node = d.body,
+                            .env = self.env.scopes.items[res.scope].root,
+                            .bl = 0,
+                        };
+                    } else break;
+                },
+                else => break,
+            }
+        }
+        return cur;
+    }
+
+    fn emit_unch_plain_vars(
+        self: *Compiler,
+        pvars: []const u16,
+        has_prefix: bool,
+        span: NodeId,
+    ) error{OutOfMemory}!void {
+        assert(pvars.len > 0 and pvars.len <= 16);
+        assert(span != invalid);
+        var jpcs: [16]u32 = undefined;
+        var nj: usize = 0;
+        for (pvars, 0..) |vi, k| {
+            if (has_prefix or k > 0) {
+                jpcs[nj] = try self.emit(.{ .op = .jmp_false_keep }, span);
+                nj += 1;
+            }
+            _ = try self.emit(.{ .op = .eq_cur_nxt_var, .a = vi }, span);
+        }
+        const end_pc = self.rel_pc();
+        for (jpcs[0..nj]) |jpc| self.code.items[jpc].a = end_pc;
+    }
+
+    fn try_compile_unch_split(
+        self: *Compiler,
+        ti: usize,
+        sub: UnchSub,
+    ) error{OutOfMemory}!bool {
+        assert(ti < self.tasks.items.len and sub.node != invalid);
+        if (self.is_action_unit) return false;
+        const t = self.tasks.items[ti];
+        if (self.as_cur_var_id(sub.node, sub.env, sub.bl)) |vi| {
+            _ = self.tasks.pop();
+            _ = try self.emit(.{ .op = .eq_cur_nxt_var, .a = @intCast(vi) }, t.node);
+            return true;
+        }
+        const op = switch (self.env.node(sub.node)) {
+            .op => |o| if (o.kind == .tuple) o else return false,
+            else => return false,
+        };
+        const args = self.env.node_ids(op.args);
+        if (args.len == 0 or args.len > 16) return false;
+        var pvars: [16]u16 = undefined;
+        var p_len: usize = 0;
+        var other: [16]NodeId = undefined;
+        var o_len: usize = 0;
+        for (args) |arg| {
+            if (self.as_cur_var_id(arg, sub.env, sub.bl)) |vi| {
+                pvars[p_len] = @intCast(vi);
+                p_len += 1;
+            } else {
+                other[o_len] = arg;
+                o_len += 1;
+            }
+        }
+        if (p_len == 0 and o_len != 1) return false;
+        if (o_len == 0) {
+            _ = self.tasks.pop();
+            try self.emit_unch_plain_vars(pvars[0..p_len], false, t.node);
+            return true;
+        }
+        if (t.step == 0 or t.step == 1) {
+            if (t.step == 1 and o_len >= 2) {
+                _ = try self.emit(.{ .op = .mk_tuple, .a = @intCast(o_len) }, t.node);
+            }
+            self.tasks.items[ti].step = t.step + 1;
+            var k = o_len;
+            while (k > 0) {
+                k -= 1;
+                try self.push_task(.{
+                    .kind = .expr,
+                    .node = other[k],
+                    .env = sub.env,
+                    .primed = t.step == 1,
+                    .bind_limit = sub.bl,
+                });
+            }
+            return true;
+        }
+        _ = self.tasks.pop();
+        if (o_len >= 2) _ = try self.emit(.{ .op = .mk_tuple, .a = @intCast(o_len) }, t.node);
+        _ = try self.emit(.{ .op = .eq }, t.node);
+        if (p_len > 0) try self.emit_unch_plain_vars(pvars[0..p_len], true, t.node);
+        return true;
+    }
+
     fn compile_expr_unchanged(self: *Compiler, ti: usize, sub: NodeId) error{OutOfMemory}!void {
         assert(ti < self.tasks.items.len);
         assert(sub != invalid);
@@ -13692,6 +13837,8 @@ const Compiler = struct {
             self.aborted = true;
             return;
         }
+        const uw = self.unwrap_unch_sub(sub, t.env, t.bind_limit);
+        if (try self.try_compile_unch_split(ti, uw)) return;
         switch (t.step) {
             0 => {
                 self.tasks.items[ti].step = 1;
@@ -15933,6 +16080,11 @@ const Compiler = struct {
         if (d == invalid) return false;
         const def = self.env.def_of(d);
         if (def.body == invalid or def.is_recursive or self.env.def_impure.items[d]) return false;
+        if (all_args.len == 0 and res.kind == .sym and res.scope < self.env.scopes_frozen and
+            self.env.def_level.items[d] == 1 and is_memo_worthy_op(self.env, d))
+        {
+            return false;
+        }
         return self.body_may_produce_record(def.body, field);
     }
 
@@ -19958,6 +20110,7 @@ pub const VmExec = struct {
             },
             .load_cur_var => self.exec_var_load_op(.load_cur_var, rc.*, inst, st),
             .load_nxt_var => self.exec_var_load_op(.load_nxt_var, rc.*, inst, st),
+            .eq_cur_nxt_var => self.exec_var_load_op(.eq_cur_nxt_var, rc.*, inst, st),
             .load_cur_var_idx1 => self.exec_var_load_op(.load_cur_var_idx1, rc.*, inst, st),
             .load_cur_var_idx2 => self.exec_var_load_op(.load_cur_var_idx2, rc.*, inst, st),
             .load_cur_var_field => self.exec_var_load_op(.load_cur_var_field, rc.*, inst, st),
@@ -20269,6 +20422,7 @@ pub const VmExec = struct {
             .load_def_cache,
             .load_cur_var,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .load_cur_var_idx1,
             .load_cur_var_idx2,
             .load_cur_var_field,
@@ -20449,6 +20603,7 @@ pub const VmExec = struct {
             },
             .load_cur_var,
             .load_nxt_var,
+            .eq_cur_nxt_var,
             .load_cur_var_idx1,
             .load_cur_var_idx2,
             .load_cur_var_field,
@@ -20817,6 +20972,29 @@ pub const VmExec = struct {
             return res;
         }
         return null;
+    }
+
+    pub noinline fn try_rec_memo_hit_jit_primed(
+        self: *VmExec,
+        rc: *const RunCtx,
+        def_id: u16,
+        sp: *usize,
+    ) error{OutOfMemory}!?ValueId {
+        assert(def_id < rc.model.rec_defs.len and sp.* <= max_vm_stack);
+        assert(rc.pool.empty_set != none);
+        const def = rc.model.rec_defs[def_id];
+        if (!def.is_pure or def.arity != 0 or def.entry == invalid_pc) return null;
+        var rc_nxt = rc.*;
+        var pc_nxt: PackedExecCtx = undefined;
+        if (rc.packed_ctx) |pc| {
+            const ns = pc.nxt_slots orelse return null;
+            pc_nxt = pc.*;
+            pc_nxt.cur_slots = ns;
+            rc_nxt.packed_ctx = &pc_nxt;
+        } else if (rc.nxt) |nxt| {
+            rc_nxt.cur = nxt;
+        } else return null;
+        return self.try_rec_memo_hit_jit(&rc_nxt, def_id, sp);
     }
 
     fn probe_rec_memo(
@@ -21480,6 +21658,49 @@ pub const VmExec = struct {
         return true;
     }
 
+    fn exec_eq_cur_nxt_var(
+        self: *VmExec,
+        rc: RunCtx,
+        vi: u16,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp <= max_vm_stack);
+        assert(rc.pool.empty_set != none);
+        if (st.sp >= max_vm_stack) return .fallback;
+        if (rc.packed_ctx) |pctx| {
+            const ns = pctx.nxt_slots orelse return .fallback;
+            const start: usize = pctx.schema.var_slot_start[vi];
+            const cnt: usize = pctx.schema.var_slot_count[vi];
+            var eq = true;
+            for (0..cnt) |k| {
+                const si = start + k;
+                const a = pctx.cur_slots[si];
+                const b = ns[si];
+                if (a == b) continue;
+                if (pctx.schema.slot_is_raw[si] or
+                    ((a | b) & packed_row.local_leaf_bit) == 0)
+                {
+                    eq = false;
+                    break;
+                }
+                const va = packed_row.WorkerLeafBuf.val_of(pctx.leaves, pctx.wbuf, a);
+                const vb = packed_row.WorkerLeafBuf.val_of(pctx.leaves, pctx.wbuf, b);
+                if (!(rc.pool.value_eq(va, vb) catch |err| return map_err(err))) {
+                    eq = false;
+                    break;
+                }
+            }
+            self.stack[st.sp] = @intFromBool(eq);
+            st.sp += 1;
+            return .ok;
+        }
+        const nr = rc.nxt orelse return .fallback;
+        const eq = rc.pool.value_eq(rc.cur[vi], nr[vi]) catch |err| return map_err(err);
+        self.stack[st.sp] = @intFromBool(eq);
+        st.sp += 1;
+        return .ok;
+    }
+
     fn read_cur_var_packed(
         self: *VmExec,
         pctx: *const PackedExecCtx,
@@ -21794,6 +22015,7 @@ pub const VmExec = struct {
                 st.sp += 1;
                 return .ok;
             },
+            .eq_cur_nxt_var => return self.exec_eq_cur_nxt_var(rc, inst.a, st),
             .load_cur_var_idx1 => return self.exec_load_var_idx1(rc, inst.a, inst.flags != 0, st),
             .load_cur_var_idx2 => return self.exec_load_var_idx2(rc, inst.a, inst.flags, st),
             .load_cur_var_field => {
@@ -28091,4 +28313,77 @@ test "wave30: primed rec_fcn and CONSTANT operator override match AST oracle" {
     const ar = try env.eval_pred(env.implied_actions.items[0], row0, succs.items[0..n]);
     try testing.expectEqual(EvalBoolResult{ .ok = ar }, vr);
     try testing.expect(ar);
+}
+
+test "wave30: UNCHANGED plain-var split, 0-arg fcn_def memo, and primed call_def JIT parity" {
+    const tla =
+        \\---- MODULE UnchMemoJit ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, c
+        \\vars == <<a, b, c>>
+        \\Derived == [i \in {1, 2} |-> IF i = 1 THEN a + 1 ELSE a * 2]
+        \\Tok == LET x == CHOOSE v \in {1, 2, 3} : \E y \in {1, 2, 3} : y = v /\ y = a
+        \\       IN [pos |-> x, val |-> x + 10]
+        \\Init == a = 1 /\ b = 0 /\ c = 0
+        \\Next ==
+        \\  \/ (a' = (a % 3) + 1 /\ UNCHANGED <<b, c>>)
+        \\  \/ (b' = (b + 1) % 2 /\ UNCHANGED <<a, c>>)
+        \\Imp ==
+        \\  \/ (Tok.pos = a /\ Tok'.pos = a' /\ Derived'[1] = a' + 1 /\ UNCHANGED <<b, c>>)
+        \\  \/ (b' # b /\ UNCHANGED <<a, c, Derived, Tok>>)
+        \\  \/ UNCHANGED <<vars, Derived, Tok>>
+        \\Prop == [][Imp]_vars
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try strings.init_in_place(gpa);
+    defer strings.deinit(gpa);
+    var store: AstStore = undefined;
+    AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var diag: parser.Diagnostic = .{};
+    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
+    var cfg: ast.CfgSpec = undefined;
+    ast.CfgSpec.init_in_place(&cfg);
+    defer cfg.deinit(gpa);
+    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nPROPERTY Prop\n", &cfg);
+    var env: ModelEnv = undefined;
+    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
+    defer env.deinit();
+    const imp = env.compiled.implied_actions[0];
+    try testing.expect(imp.entry != invalid_pc);
+    try testing.expect(env.compiled.rec_defs.len >= 2);
+    var has_eq_var = false;
+    for (env.compiled.code[imp.entry..][0..imp.code_len]) |inst| {
+        if (inst.op == .eq_cur_nxt_var) has_eq_var = true;
+    }
+    try testing.expect(has_eq_var);
+    var inits: std.ArrayList(ValueId) = .empty;
+    defer inits.deinit(gpa);
+    try env.eval_init(&inits);
+    const n = env.var_count();
+    const row0 = inits.items[0..n];
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var succs: std.ArrayList(ValueId) = .empty;
+    defer succs.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+    try env.eval_next(row0, &succs, &acts);
+    // Run twice to exercise both cold rec_memo miss and warm jit_try_call_memo_primed hit.
+    for (0..2) |_| {
+        var k: usize = 0;
+        while (k < succs.items.len) : (k += n) {
+            const nxt = succs.items[k .. k + n];
+            const ar = try env.eval_pred(env.implied_actions.items[0], row0, nxt);
+            const ir = try vm_int.eval_bool(&env.compiled, imp.entry, &env, row0, nxt);
+            const jr = try vm_jit.eval_bool(&env.compiled, imp.entry, &env, row0, nxt);
+            try testing.expectEqual(EvalBoolResult{ .ok = ar }, ir);
+            try testing.expectEqual(EvalBoolResult{ .ok = ar }, jr);
+            try testing.expect(ar);
+        }
+    }
 }
