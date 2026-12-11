@@ -66,6 +66,7 @@ pub const Op = enum(u8) {
     load_cur_var,
     load_nxt_var,
     eq_cur_nxt_var,
+    eq_nxt_var_except1,
     load_cur_var_idx1,
     load_cur_var_idx2,
     load_cur_var_field,
@@ -957,7 +958,8 @@ pub const PackedCode = struct {
                 stk[sp.*] = .{ .s = re, .n = rl };
                 sp.* += 1;
             },
-            .load_nxt_var, .eq_cur_nxt_var, .eval_enabled, .fallback_ast => return false,
+            .load_nxt_var, .eq_cur_nxt_var, .eq_nxt_var_except1 => return false,
+            .eval_enabled, .fallback_ast => return false,
             else => {},
         }
         return true;
@@ -4716,6 +4718,7 @@ const TaskKind = enum(u8) {
     except_var,
     assign_rhs,
     emit_call_def,
+    emit_eq_nxt_var_except1,
     emit_load_local,
     emit_load_const,
     emit_store_local,
@@ -7342,6 +7345,7 @@ const Compiler = struct {
                 .finish_inst_cache, .finish_thunk_ret => try self.step_finish_cache_task(t),
                 .emit_let_thunks => try self.step_emit_let_thunks(ti),
                 .emit_call_def,
+                .emit_eq_nxt_var_except1,
                 .emit_load_local,
                 .emit_load_const,
                 .emit_store_local,
@@ -7412,6 +7416,11 @@ const Compiler = struct {
                 .flags = @intFromBool(t.primed),
                 .a = t.slot,
                 .b = 0,
+            },
+            .emit_eq_nxt_var_except1 => .{
+                .op = .eq_nxt_var_except1,
+                .flags = @intCast(t.aux1),
+                .a = t.slot,
             },
             .emit_load_local => .{ .op = .load_local, .a = t.slot },
             .emit_load_const => .{ .op = .load_const, .a = t.slot },
@@ -12458,6 +12467,7 @@ const Compiler = struct {
             => (inst.flags & 1) != 0,
             .load_nxt_var,
             .eq_cur_nxt_var,
+            .eq_nxt_var_except1,
             .load_cur_slot,
             .bit_test_slot,
             .in_cur_bitset,
@@ -13452,6 +13462,11 @@ const Compiler = struct {
                     if (try self.try_compile_set_empty_cmp(ti, args[0], args[1], kind == .eq)) {
                         return;
                     }
+                    if (kind == .eq and
+                        try self.try_compile_eq_nxt_var_except1(ti, args[0], args[1]))
+                    {
+                        return;
+                    }
                 }
             },
             .eqv => return self.compile_simple_op(ti, .eqv, args),
@@ -14300,6 +14315,118 @@ const Compiler = struct {
             .env = tgt.body_env,
             .bind_limit = head,
             .aux1 = @intFromBool(want_eq),
+        });
+        return true;
+    }
+
+    const ExceptEqMatch = struct {
+        vi: u16,
+        key: NodeId,
+        rhs: NodeId,
+        mode: u8,
+    };
+
+    fn match_except1_rhs(
+        self: *const Compiler,
+        val: NodeId,
+        env: u32,
+        bl: u16,
+    ) ?struct { rhs: NodeId, mode: u8 } {
+        assert(val != invalid and env < self.env.cells.items.len);
+        if (!self.expr_uses_at(val)) {
+            if (!self.is_trivial_total_expr(val, env, bl)) return null;
+            return .{ .rhs = val, .mode = 0 };
+        }
+        const op = switch (self.env.node(val)) {
+            .op => |o| o,
+            else => return null,
+        };
+        const oargs = self.env.node_ids(op.args);
+        if (oargs.len != 2) return null;
+        if (op.kind == .add) {
+            if (self.env.node(oargs[0]) == .at_val and !self.expr_uses_at(oargs[1]) and
+                self.is_trivial_total_expr(oargs[1], env, bl))
+            {
+                return .{ .rhs = oargs[1], .mode = 1 };
+            }
+            if (self.env.node(oargs[1]) == .at_val and !self.expr_uses_at(oargs[0]) and
+                self.is_trivial_total_expr(oargs[0], env, bl))
+            {
+                return .{ .rhs = oargs[0], .mode = 1 };
+            }
+        } else if (op.kind == .sub) {
+            if (self.env.node(oargs[0]) == .at_val and !self.expr_uses_at(oargs[1]) and
+                self.is_trivial_total_expr(oargs[1], env, bl))
+            {
+                return .{ .rhs = oargs[1], .mode = 2 };
+            }
+        }
+        return null;
+    }
+
+    fn match_eq_nxt_var_except1(
+        self: *Compiler,
+        var_side: NodeId,
+        exc_side: NodeId,
+        env: u32,
+        bl: u16,
+    ) ?ExceptEqMatch {
+        assert(var_side != invalid and exc_side != invalid);
+        const vi = self.as_primed_var_id(var_side, env, bl) orelse return null;
+        const ex = switch (self.env.node(exc_side)) {
+            .except => |e| e,
+            else => return null,
+        };
+        const base_vi = self.as_cur_var_id(ex.base, env, bl) orelse return null;
+        if (base_vi != vi) return null;
+        const ups = AstStore.get_slice(
+            ast.ExceptUpdate,
+            &self.env.store.except_updates,
+            ex.updates,
+        );
+        if (ups.len != 1) return null;
+        const path = AstStore.get_slice(
+            ast.ExceptPathElem,
+            &self.env.store.except_paths,
+            ups[0].path,
+        );
+        if (path.len != 1 or path[0].is_field or path[0].key_node == invalid) return null;
+        const m = self.match_except1_rhs(ups[0].value, env, bl) orelse return null;
+        return .{ .vi = @intCast(vi), .key = path[0].key_node, .rhs = m.rhs, .mode = m.mode };
+    }
+
+    fn try_compile_eq_nxt_var_except1(
+        self: *Compiler,
+        ti: usize,
+        lhs: NodeId,
+        rhs: NodeId,
+    ) error{OutOfMemory}!bool {
+        assert(ti < self.tasks.items.len and lhs != invalid and rhs != invalid);
+        if (self.is_action_unit or !self.allow_nxt_reads) return false;
+        const t = self.tasks.items[ti];
+        const m = self.match_eq_nxt_var_except1(lhs, rhs, t.env, t.bind_limit) orelse
+            self.match_eq_nxt_var_except1(rhs, lhs, t.env, t.bind_limit) orelse
+            return false;
+        _ = self.tasks.pop();
+        try self.push_task(.{
+            .kind = .emit_eq_nxt_var_except1,
+            .node = t.node,
+            .slot = m.vi,
+            .aux1 = m.mode,
+        });
+        try self.push_task(.{
+            .kind = .expr,
+            .node = m.rhs,
+            .env = t.env,
+            .primed = false,
+            .bind_limit = t.bind_limit,
+        });
+        try self.push_task(.{
+            .kind = .expr,
+            .node = m.key,
+            .env = t.env,
+            .primed = false,
+            .bind_limit = t.bind_limit,
         });
         return true;
     }
@@ -19570,6 +19697,7 @@ pub const VmExec = struct {
     nested_vm_gpa: ?std.mem.Allocator = null,
     call0_vals: [64]ValueId = undefined,
     call0_primed_vals: [64]ValueId = undefined,
+    jit_call0_primed_mask: u64 = 0,
     ps_elem_bits: [max_vm_cps][16]u16 = undefined,
     err_node: NodeId = invalid,
     disable_jit: bool = false,
@@ -20332,6 +20460,9 @@ pub const VmExec = struct {
             .load_cur_var => self.exec_var_load_op(.load_cur_var, rc.*, inst, st),
             .load_nxt_var => self.exec_var_load_op(.load_nxt_var, rc.*, inst, st),
             .eq_cur_nxt_var => self.exec_var_load_op(.eq_cur_nxt_var, rc.*, inst, st),
+            .eq_nxt_var_except1 => {
+                return self.exec_var_load_op(.eq_nxt_var_except1, rc.*, inst, st);
+            },
             .load_cur_var_idx1 => self.exec_var_load_op(.load_cur_var_idx1, rc.*, inst, st),
             .load_cur_var_idx2 => self.exec_var_load_op(.load_cur_var_idx2, rc.*, inst, st),
             .load_cur_var_field => self.exec_var_load_op(.load_cur_var_field, rc.*, inst, st),
@@ -20644,6 +20775,7 @@ pub const VmExec = struct {
             .load_cur_var,
             .load_nxt_var,
             .eq_cur_nxt_var,
+            .eq_nxt_var_except1,
             .load_cur_var_idx1,
             .load_cur_var_idx2,
             .load_cur_var_field,
@@ -20825,6 +20957,7 @@ pub const VmExec = struct {
             .load_cur_var,
             .load_nxt_var,
             .eq_cur_nxt_var,
+            .eq_nxt_var_except1,
             .load_cur_var_idx1,
             .load_cur_var_idx2,
             .load_cur_var_field,
@@ -21879,6 +22012,36 @@ pub const VmExec = struct {
         return true;
     }
 
+    fn packed_slots_eql(
+        pctx: *const PackedExecCtx,
+        pool: *ValuePool,
+        start: usize,
+        cnt: usize,
+        skip_rel: usize,
+    ) error{OutOfMemory}!?bool {
+        assert(pctx.nxt_slots != null and start + cnt <= pctx.cur_slots.len);
+        assert(pool.empty_set != none);
+        const ns = pctx.nxt_slots.?;
+        for (0..cnt) |k| {
+            if (k == skip_rel) continue;
+            const si = start + k;
+            const a = pctx.cur_slots[si];
+            const b = ns[si];
+            if (a == b) continue;
+            if (pctx.schema.slot_is_raw[si] or ((a | b) & packed_row.local_leaf_bit) == 0) {
+                return false;
+            }
+            const va = packed_row.WorkerLeafBuf.val_of(pctx.leaves, pctx.wbuf, a);
+            const vb = packed_row.WorkerLeafBuf.val_of(pctx.leaves, pctx.wbuf, b);
+            const same = pool.value_eq(va, vb) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+            if (!same) return false;
+        }
+        return true;
+    }
+
     fn exec_eq_cur_nxt_var(
         self: *VmExec,
         rc: RunCtx,
@@ -21889,34 +22052,153 @@ pub const VmExec = struct {
         assert(rc.pool.empty_set != none);
         if (st.sp >= max_vm_stack) return .fallback;
         if (rc.packed_ctx) |pctx| {
-            const ns = pctx.nxt_slots orelse return .fallback;
+            if (pctx.nxt_slots == null) return .fallback;
             const start: usize = pctx.schema.var_slot_start[vi];
             const cnt: usize = pctx.schema.var_slot_count[vi];
-            var eq = true;
-            for (0..cnt) |k| {
-                const si = start + k;
-                const a = pctx.cur_slots[si];
-                const b = ns[si];
-                if (a == b) continue;
-                if (pctx.schema.slot_is_raw[si] or
-                    ((a | b) & packed_row.local_leaf_bit) == 0)
-                {
-                    eq = false;
-                    break;
-                }
-                const va = packed_row.WorkerLeafBuf.val_of(pctx.leaves, pctx.wbuf, a);
-                const vb = packed_row.WorkerLeafBuf.val_of(pctx.leaves, pctx.wbuf, b);
-                if (!(rc.pool.value_eq(va, vb) catch |err| return map_err(err))) {
-                    eq = false;
-                    break;
-                }
-            }
+            const eq = (try packed_slots_eql(pctx, rc.pool, start, cnt, cnt)) orelse
+                return .eval_failed;
             self.stack[st.sp] = @intFromBool(eq);
             st.sp += 1;
             return .ok;
         }
         const nr = rc.nxt orelse return .fallback;
         const eq = rc.pool.value_eq(rc.cur[vi], nr[vi]) catch |err| return map_err(err);
+        self.stack[st.sp] = @intFromBool(eq);
+        st.sp += 1;
+        return .ok;
+    }
+
+    fn key_compatible_with_dom(
+        schema: *const packed_row.PackedSchema,
+        pool: *const ValuePool,
+        nd: packed_row.ShapeNode,
+        key_val: ValueId,
+    ) bool {
+        assert(key_val != none and nd.len > 0);
+        return switch (nd.dom_kind) {
+            .int_range, .tuple_idx => ValuePool.is_small_int(key_val) or
+                pool.tag(key_val) == .int_v,
+            .rec_fields => pool.tag(key_val) == .str_v,
+            .perm_keys => blk: {
+                const k0 = schema.dom_keys[nd.key_start];
+                break :blk pool.tag(key_val) == pool.tag(k0);
+            },
+        };
+    }
+
+    fn eval_except1_target(
+        pool: *ValuePool,
+        old_val: ValueId,
+        rhs_val: ValueId,
+        mode: u8,
+    ) error{OutOfMemory}!?ValueId {
+        assert(old_val != none and rhs_val != none);
+        assert(mode <= 2);
+        if (mode == 0) return rhs_val;
+        const fn_id: stdlib.Fn = if (mode == 1) .plus else .minus;
+        return stdlib.arith(pool, fn_id, old_val, rhs_val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+    }
+
+    fn exec_eq_nxt_var_except1(
+        self: *VmExec,
+        rc: RunCtx,
+        vi: u16,
+        mode: u8,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp >= 2 and st.sp <= max_vm_stack);
+        assert(mode <= 2);
+        const rhs_val = self.stack[st.sp - 1];
+        const key_val = self.stack[st.sp - 2];
+        st.sp -= 2;
+        if (rc.packed_ctx) |pctx| {
+            if (pctx.nxt_slots) |ns| {
+                const root_ni = pctx.schema.var_roots[vi];
+                const nd = pctx.schema.nodes[root_ni];
+                if ((nd.kind == .fixed_fcn or nd.kind == .fixed_tuple) and
+                    nd.slot_count == nd.len and
+                    key_compatible_with_dom(pctx.schema, rc.pool, nd, key_val))
+                {
+                    const start: usize = pctx.schema.var_slot_start[vi];
+                    const cnt: usize = nd.slot_count;
+                    if (pctx.schema.lookup_key(root_ni, rc.pool, key_val)) |didx| {
+                        const rel: usize = pctx.schema.child_at(root_ni, didx).rel_slot;
+                        const old_val = packed_row.WorkerLeafBuf.val_of(
+                            pctx.leaves,
+                            pctx.wbuf,
+                            pctx.cur_slots[start + rel],
+                        );
+                        const tgt = (try eval_except1_target(
+                            rc.pool,
+                            old_val,
+                            rhs_val,
+                            mode,
+                        )) orelse return .eval_failed;
+                        const nxt_val = packed_row.WorkerLeafBuf.val_of(
+                            pctx.leaves,
+                            pctx.wbuf,
+                            ns[start + rel],
+                        );
+                        const match_at = if (nxt_val == tgt)
+                            true
+                        else
+                            rc.pool.value_eq(nxt_val, tgt) catch |err| return map_err(err);
+                        const eq = if (!match_at)
+                            false
+                        else
+                            (try packed_slots_eql(pctx, rc.pool, start, cnt, rel)) orelse
+                                return .eval_failed;
+                        self.stack[st.sp] = @intFromBool(eq);
+                        st.sp += 1;
+                        return .ok;
+                    }
+                    const eq = (try packed_slots_eql(pctx, rc.pool, start, cnt, cnt)) orelse
+                        return .eval_failed;
+                    self.stack[st.sp] = @intFromBool(eq);
+                    st.sp += 1;
+                    return .ok;
+                }
+            }
+        }
+        return self.exec_eq_nxt_var_except1_slow(rc, vi, key_val, rhs_val, mode, st);
+    }
+
+    noinline fn exec_eq_nxt_var_except1_slow(
+        self: *VmExec,
+        rc: RunCtx,
+        vi: u16,
+        key_val: ValueId,
+        rhs_val: ValueId,
+        mode: u8,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp < max_vm_stack and mode <= 2);
+        assert(rc.pool.empty_set != none);
+        const cur_v: ValueId = if (rc.packed_ctx) |pctx| blk: {
+            const r = try self.read_cur_var_packed(pctx, rc.pool, vi, st);
+            if (r != .ok) return r;
+            st.sp -= 1;
+            break :blk self.stack[st.sp];
+        } else rc.cur[vi];
+        const nxt_v: ValueId = if (rc.packed_ctx) |pctx| blk: {
+            const r = try self.read_nxt_var_packed(pctx, rc.pool, vi, st);
+            if (r != .ok) return r;
+            st.sp -= 1;
+            break :blk self.stack[st.sp];
+        } else (rc.nxt orelse return .fallback)[vi];
+        const tag = rc.pool.tag(cur_v);
+        if (tag != .tuple and tag != .record and tag != .fcn) return .fallback;
+        const found = rc.pool.fcn_find(cur_v, key_val) catch |err| return map_err(err);
+        const upd = if (found) |k| blk: {
+            const old_val = rc.pool.fcn_val_at(cur_v, k);
+            const tgt = (try eval_except1_target(rc.pool, old_val, rhs_val, mode)) orelse
+                return .eval_failed;
+            break :blk rc.pool.fcn_replace(cur_v, k, tgt) catch |err| return map_err(err);
+        } else cur_v;
+        const eq = rc.pool.value_eq(nxt_v, upd) catch |err| return map_err(err);
         self.stack[st.sp] = @intFromBool(eq);
         st.sp += 1;
         return .ok;
@@ -22237,6 +22519,9 @@ pub const VmExec = struct {
                 return .ok;
             },
             .eq_cur_nxt_var => return self.exec_eq_cur_nxt_var(rc, inst.a, st),
+            .eq_nxt_var_except1 => {
+                return self.exec_eq_nxt_var_except1(rc, inst.a, inst.flags, st);
+            },
             .load_cur_var_idx1 => return self.exec_load_var_idx1(rc, inst.a, inst.flags != 0, st),
             .load_cur_var_idx2 => return self.exec_load_var_idx2(rc, inst.a, inst.flags, st),
             .load_cur_var_field => {
@@ -28670,4 +28955,99 @@ test "wave30: LET INSTANCE with cfg operator override compiles parallel_safe and
     try testing.expectEqual(@as(usize, 1), ast_rows.items.len);
     try testing.expectEqual(ast_rows.items.len, vm_rows.items.len);
     try testing.expect(try env.pool.value_eq(ast_rows.items[0], vm_rows.items[0]));
+}
+
+test "wave30: eq_nxt_var_except1 (direct, @+k, @-k, OOD key) matches interp and AST in JIT" {
+    const tla =
+        \\---- MODULE ExceptEqJit ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, c
+        \\Init == f = [i \in 0..2 |-> "w"] /\ c = [i \in 0..2 |-> 1]
+        \\Next ==
+        \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![i] = "b"] /\ c' = [c EXCEPT ![i] = @ + 1]
+        \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![9] = "b"] /\ c' = [c EXCEPT ![i] = @ - 1]
+        \\Imp ==
+        \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![i] = "b"] /\ c' = [c EXCEPT ![i] = @ + 1]
+        \\  \/ \E i \in 0..2 : f' = [f EXCEPT ![9] = "b"] /\ c' = [c EXCEPT ![i] = @ - 1]
+        \\Prop == [][Imp]_<<f, c>>
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try strings.init_in_place(gpa);
+    defer strings.deinit(gpa);
+    var store: AstStore = undefined;
+    AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var diag: parser.Diagnostic = .{};
+    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
+    var cfg: ast.CfgSpec = undefined;
+    ast.CfgSpec.init_in_place(&cfg);
+    defer cfg.deinit(gpa);
+    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nPROPERTY Prop\n", &cfg);
+    var env: ModelEnv = undefined;
+    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
+    defer env.deinit();
+    const imp = env.compiled.implied_actions[0];
+    try testing.expect(imp.entry != invalid_pc);
+    var n_exc: u32 = 0;
+    for (env.compiled.code[imp.entry..][0..imp.code_len]) |inst| {
+        if (inst.op == .eq_nxt_var_except1) n_exc += 1;
+    }
+    try testing.expectEqual(@as(u32, 4), n_exc);
+    var inits: std.ArrayList(ValueId) = .empty;
+    defer inits.deinit(gpa);
+    try env.eval_init(&inits);
+    const n = env.var_count();
+    const row0 = inits.items[0..n];
+    var schema = try packed_row.PackedSchema.infer_from_inits(gpa, &env.pool, row0, n);
+    defer schema.deinit(gpa);
+    var pcode = try PackedCode.build(gpa, &env.compiled, &schema, &env.pool, &env.def_cache);
+    defer pcode.deinit(gpa);
+    try pcode.ensure_jit(gpa, &env.compiled, &env.pool, &schema);
+    var leaves: packed_row.PackedLeafPool = .empty;
+    defer leaves.deinit(gpa);
+    var lctx: TestLeafCtx = .{ .leaves = &leaves, .gpa = gpa };
+    const interner: packed_row.LeafInterner = .{
+        .ctx = &lctx,
+        .leaves = &leaves,
+        .intern_fn = TestLeafCtx.intern_fn,
+    };
+    var s0: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+    var s1: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+    try pack_test_row(&schema, interner, &env.pool, row0, s0[0..schema.total_slots]);
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var succs: std.ArrayList(ValueId) = .empty;
+    defer succs.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+    try env.eval_next(row0, &succs, &acts);
+    const pentry = pcode.imp_entries[0];
+    var k: usize = 0;
+    while (k < succs.items.len) : (k += n) {
+        const nxt = succs.items[k .. k + n];
+        try pack_test_row(&schema, interner, &env.pool, nxt, s1[0..schema.total_slots]);
+        var pctx: PackedExecCtx = .{
+            .schema = &schema,
+            .leaves = &leaves,
+            .cur_slots = s0[0..schema.total_slots],
+            .nxt_slots = s1[0..schema.total_slots],
+            .pcode = &pcode,
+            .code = pcode.code,
+            .spans = pcode.spans,
+        };
+        const ar = try env.eval_pred(env.implied_actions.items[0], row0, nxt);
+        try testing.expectEqual(
+            EvalBoolResult{ .ok = ar },
+            try vm_int.eval_bool(&env.compiled, imp.entry, &env, row0, nxt),
+        );
+        try testing.expectEqual(
+            EvalBoolResult{ .ok = ar },
+            try vm_jit.eval_bool_packed(&env.compiled, pentry, &env, &pctx),
+        );
+        try testing.expect(ar);
+    }
 }

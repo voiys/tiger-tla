@@ -104,6 +104,8 @@ const vm_off_ev_packed: i32 = @intCast(@offsetOf(VmExec, "except_packed"));
 const vm_off_ev_direct: i32 = @intCast(@offsetOf(VmExec, "except_direct"));
 const vm_off_ev_ldepth: i32 = @intCast(@offsetOf(VmExec, "except_leaf_depth"));
 const vm_off_call0: i32 = @intCast(@offsetOf(VmExec, "call0_vals"));
+const vm_off_call0_primed: i32 = @intCast(@offsetOf(VmExec, "call0_primed_vals"));
+const vm_off_call0_pmask: i32 = @intCast(@offsetOf(VmExec, "jit_call0_primed_mask"));
 const vm_off_thunk_ret: i32 = @intCast(@offsetOf(VmExec, "thunk_ret"));
 const bs_off_elems: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "elems_ptr"));
 const bs_off_mask: i32 = @intCast(@offsetOf(rt.JitBitsetDesc, "mask_ptr"));
@@ -1408,6 +1410,7 @@ const JitCompiler = struct {
             .fcn_set,
             .load_cur_var_idx2,
             .load_cur_var_idx2_field,
+            .eq_nxt_var_except1,
             .build_push_filter,
             .build_push_val,
             => -1,
@@ -2492,7 +2495,6 @@ const JitCompiler = struct {
             .load_cur_slot,
             .load_cur_var,
             .load_nxt_var,
-            .eq_cur_nxt_var,
             .bit_test_slot,
             .in_cur_bitset,
             .load_schema_dom_idx1,
@@ -2552,6 +2554,9 @@ const JitCompiler = struct {
         assert(abs_pc < self.code.len and rel < self.unit_len);
         assert(self.unit_base + rel == abs_pc);
         switch (inst.op) {
+            .eq_cur_nxt_var, .eq_nxt_var_except1 => {
+                return self.emit_tier_a_load_var_inline(inst, abs_pc);
+            },
             .field_access => return self.emit_field_access(inst, abs_pc, rel),
             .fcn_apply => return self.emit_fcn_apply(inst, abs_pc, rel),
             .in_set, .not_in_set => return self.emit_membership(inst, abs_pc, rel),
@@ -3020,7 +3025,6 @@ const JitCompiler = struct {
                 try self.tos_push_reg(.rax);
             },
             .load_nxt_var => try self.emit_load_nxt_var(inst, abs_pc, rel),
-            .eq_cur_nxt_var => try self.emit_tier_a_load_var_inline(inst, abs_pc),
             .in_cur_bitset => try self.emit_in_cur_bitset(inst, abs_pc, rel),
             .load_schema_dom_idx1 => try self.emit_load_schema_dom_idx1(inst, abs_pc, rel),
             .load_cur_var_idx1 => try self.emit_load_idx1(inst, abs_pc, rel),
@@ -5925,6 +5929,39 @@ const JitCompiler = struct {
         try self.push_cold_at(.err_ret, j_err, abs_pc, rel);
     }
 
+    fn emit_call_def_primed(
+        self: *JitCompiler,
+        def: general_ir.CompiledDef,
+        def_id: u16,
+        abs_pc: u32,
+        rel: u32,
+    ) error{OutOfMemory}!void {
+        assert(abs_pc < self.code.len and rel < self.unit_len);
+        assert(def_id < self.model.rec_defs.len);
+        if (def.arity == 0 and def_id < 64) {
+            try self.a.alu_mi32(.cmp, .rbx, off_pdepth, 0);
+            const j1 = try self.a.jcc_rel32(.ne);
+            try self.a.mov_rm64(.r8, .rbx, off_vm);
+            const bit: u64 = @as(u64, 1) << @intCast(def_id);
+            try self.a.mov_ri64(.rax, bit);
+            try self.a.test_mr64(.r8, vm_off_call0_pmask, .rax);
+            const j2 = try self.a.jcc_rel32(.e);
+            try self.a.mov_rm32(.rax, .r8, vm_off_call0_primed + @as(i32, def_id) * 4);
+            try self.emit_stack_push_eax();
+            try self.push_cold_at(.tier_b_call_ret, j1, abs_pc, rel);
+            if (!def.is_pure) {
+                try self.push_cold_at(.tier_b_call_ret, j2, abs_pc, rel);
+                return;
+            }
+            const j_done = try self.a.jmp_rel32();
+            self.a.patch_rel32(j2, self.a.pos());
+            try self.emit_call_def_memo_probe(def_id, true, abs_pc, rel);
+            self.a.patch_rel32(j_done, self.a.pos());
+            return;
+        }
+        return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
+    }
+
     fn emit_call_def(
         self: *JitCompiler,
         inst: Inst,
@@ -5939,10 +5976,7 @@ const JitCompiler = struct {
         }
         const def = self.model.rec_defs[inst.a];
         if (inst.flags != 0) {
-            if (def.arity == 0 and def.is_pure) {
-                return self.emit_call_def_memo_probe(inst.a, true, abs_pc, rel);
-            }
-            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
+            return self.emit_call_def_primed(def, inst.a, abs_pc, rel);
         }
         if (def.arity == 0 and inst.a < 64) {
             try self.a.alu_mi32(.cmp, .rbx, off_pdepth, 0);
