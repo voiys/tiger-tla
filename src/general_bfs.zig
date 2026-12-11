@@ -20877,6 +20877,143 @@ test "wave22: PackedCode remaps SortSeq and SelectSeq jump targets" {
     try testing.expectEqual(@as(u32, 3), c.count());
 }
 
+fn expect_setup_parse_failed(tla: []const u8, cfg_src: []const u8) !void {
+    assert(tla.len > 0);
+    assert(cfg_src.len > 0);
+    const gpa = testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try intern.StringPool.init_in_place(&strings, gpa);
+    defer strings.deinit(gpa);
+    var store: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&store);
+    defer store.deinit(gpa);
+    var cfg: ast.CfgSpec = undefined;
+    ast.CfgSpec.init_in_place(&cfg);
+    defer cfg.deinit(gpa);
+    const root = try @import("parser.zig").parse_module(gpa, &strings, &store, tla);
+    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    var env: eval.ModelEnv = undefined;
+    const res = eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
+    if (res) |_| {
+        env.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expectEqual(error.ParseFailed, err);
+    }
+}
+
+test "wave30: x86_64 JIT batch resets st_inited between Tier A load_var and Tier B loop" {
+    const tla =
+        \\---- MODULE W30BatchStInited ----
+        \\EXTENDS Integers, Sequences
+        \\VARIABLES node, pending
+        \\Init ==
+        \\    /\ node = [r \in {1, 2} |-> [flag |-> (r = 2), val |-> 0, sub |-> <<0>>]]
+        \\    /\ pending = <<1, 2>>
+        \\Act(self) ==
+        \\    /\ node[self].sub[1] = 0
+        \\    /\ node[self].val = 0
+        \\    /\ node[self].flag
+        \\    /\ Len(SelectSeq(pending, LAMBDA c : c > 0)) > 0
+        \\    /\ node' = [node EXCEPT ![self].val = self]
+        \\    /\ pending' = pending
+        \\Next == \E self \in {1, 2} : Act(self)
+        \\TypeOK == \A r \in {1, 2} : node[r].val \in {0, r}
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, tla, cfg);
+    var c = try Checker.init(
+        testing.allocator,
+        &m.env,
+        .{ .check_deadlock = false, .workers = 1 },
+        false,
+        false,
+        null,
+    );
+    defer c.deinit();
+    c.vm.interp_steps = 300_000;
+    const f = try c.run();
+    try testing.expect(f.status == .ok);
+    try testing.expect(c.packed_active);
+    try testing.expect(c.packed_code.jit_tried);
+    try testing.expectEqual(@as(u32, 2), c.count());
+}
+
+test "wave30: bound variable or param before VARIABLE decl is allowed, after is rejected" {
+    const ok_tla =
+        \\---- MODULE W30DeclOrderOk ----
+        \\EXTENDS Integers, Sequences
+        \\SeqToSet(seq) == {seq[i] : i \in 1..Len(seq)}
+        \\Inc(i) == i + 1
+        \\VARIABLES i, s
+        \\Init == i = 1 /\ s = SeqToSet(<<10, 20>>)
+        \\Next == i < 2 /\ i' = Inc(i) /\ s' = s
+        \\Inv == s = {10, 20} /\ i \in {1, 2}
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, ok_tla, cfg);
+    var c = try Checker.init(
+        testing.allocator,
+        &m.env,
+        .{ .check_deadlock = false, .workers = 1 },
+        false,
+        false,
+        null,
+    );
+    defer c.deinit();
+    const f = try c.run();
+    try testing.expect(f.status == .ok);
+    try testing.expectEqual(@as(u32, 2), c.count());
+
+    const bad_bound =
+        \\---- MODULE W30DeclOrderBadBound ----
+        \\VARIABLES i
+        \\Init == i = 1 /\ (\E i \in {1, 2} : i = 1)
+        \\Next == i' = i
+        \\====
+    ;
+    try expect_setup_parse_failed(bad_bound, "INIT Init\nNEXT Next\n");
+
+    const bad_param =
+        \\---- MODULE W30DeclOrderBadParam ----
+        \\VARIABLES i
+        \\Op(i) == i
+        \\Init == i = Op(1)
+        \\Next == i' = i
+        \\====
+    ;
+    try expect_setup_parse_failed(bad_param, "INIT Init\nNEXT Next\n");
+}
+
+test "wave30: eval_const_node with RECURSIVE op preserves active eval frames and vstack" {
+    const tla =
+        \\---- MODULE W30ConstRecAssume ----
+        \\EXTENDS Integers, FiniteSets
+        \\RECURSIVE Sum(_, _)
+        \\Sum(f, S) ==
+        \\    IF S = {} THEN 0
+        \\    ELSE LET x == CHOOSE y \in S : TRUE IN f[x] + Sum(f, S \ {x})
+        \\Break == {B \in [1..3 -> 1..4] :
+        \\    Sum(B, 1..3) = 4 /\ \A a \in 1..3 : \A b \in (a + 1)..3 : B[a] =< B[b]}
+        \\ASSUME <<"tag", Cardinality(Break)>> = <<"tag", 1>>
+        \\====
+    ;
+    var m: Model = undefined;
+    _ = try m.init();
+    defer m.deinit();
+    try parse_test_model(&m, tla, "");
+    const fail = try m.env.check_assumptions();
+    try testing.expect(fail == null);
+}
+
 test {
     _ = packed_row;
 }

@@ -79,6 +79,8 @@ pub const Sym = struct {
     /// a LOCAL member of an extended module (or what its LOCAL instance imports): kept in the
     /// table for passes that read it directly, but not visible to name resolution here
     hidden: bool = false,
+    /// Packed (line << 32) | col where a module-local VARIABLE was declared (0 = from top/EXTENDS).
+    decl_pos: u64 = 0,
 };
 
 const SymTable = std.AutoHashMapUnmanaged(StrId, Sym);
@@ -1531,6 +1533,17 @@ pub const ModelEnv = struct {
 
     /// The declarations of module `m` in the table of `into` (`own`: `m` is `into`; otherwise
     /// `into` extends `m` and LOCAL members are hidden).
+    fn check_dup_sym(self: *ModelEnv, into: ModuleId, name: StrId) SetupError!void {
+        assert(into < self.mod_syms.items.len);
+        assert(name != invalid);
+        if (self.mod_syms.items[into].get(name)) |prev| {
+            if (!prev.hidden) return self.parse_fail(
+                "Multiply-defined symbol {s}.",
+                .{self.name_text(name)},
+            );
+        }
+    }
+
     fn add_own_syms(self: *ModelEnv, into: ModuleId, m: ModuleId, own: bool) SetupError!void {
         assert(self.cells.items.len >= self.cells_frozen);
         assert(own == (into == m));
@@ -1538,6 +1551,7 @@ pub const ModelEnv = struct {
         const mname = self.mod_name(m);
         const community_mod = stdlib.is_community_module(mname);
         const std_mod = stdlib.is_std_module(mname);
+        const check_dup = own and !std_mod and !community_mod;
         for (AstStore.get_slice(DefId, &self.store.def_ids, mod.defs)) |d| {
             const def = self.def_of(d);
             const hidden = def.is_local and !own;
@@ -1552,40 +1566,21 @@ pub const ModelEnv = struct {
                     sym = .{ .kind = .builtin, .id = bi, .local = def.is_local, .hidden = hidden };
                 }
             }
-            if (own and !std_mod and !community_mod and !def.is_statement) {
-                if (self.mod_syms.items[into].get(def.name)) |prev| {
-                    if (!prev.hidden) return self.parse_fail(
-                        "Multiply-defined symbol {s}.",
-                        .{self.name_text(def.name)},
-                    );
-                }
-            }
+            if (check_dup and !def.is_statement) try self.check_dup_sym(into, def.name);
             try self.put_new(into, def.name, sym);
             if (!hidden and sym.kind == .def) self.note_shadowed(into, def.name);
             if (own) {
                 for (self.def_params(d)) |prm| self.note_shadowed(into, prm.name);
             }
         }
-        for (self.str_ids(mod.variables)) |v| {
-            if (own and !std_mod and !community_mod) {
-                if (self.mod_syms.items[into].get(v)) |prev| {
-                    if (!prev.hidden) return self.parse_fail(
-                        "Multiply-defined symbol {s}.",
-                        .{self.name_text(v)},
-                    );
-                }
-            }
-            try self.put_new(into, v, .{ .kind = .variable, .id = v });
+        const vpos = AstStore.get_slice(u64, &self.store.var_pos, mod.var_pos);
+        for (self.str_ids(mod.variables), 0..) |v, vi| {
+            if (check_dup) try self.check_dup_sym(into, v);
+            const decl_pos: u64 = if (own and vi < vpos.len) vpos[vi] else 0;
+            try self.put_new(into, v, .{ .kind = .variable, .id = v, .decl_pos = decl_pos });
         }
         for (AstStore.get_slice(ast.Param, &self.store.params, mod.constants)) |c| {
-            if (own and !std_mod and !community_mod) {
-                if (self.mod_syms.items[into].get(c.name)) |prev| {
-                    if (!prev.hidden) return self.parse_fail(
-                        "Multiply-defined symbol {s}.",
-                        .{self.name_text(c.name)},
-                    );
-                }
-            }
+            if (check_dup) try self.check_dup_sym(into, c.name);
             try self.put_new(into, c.name, .{ .kind = .constant, .id = c.name });
             self.note_shadowed(into, c.name);
         }
@@ -2684,6 +2679,34 @@ pub const ModelEnv = struct {
         return null;
     }
 
+    fn loc_pos(loc: ast.SrcLoc) u64 {
+        assert(loc.line_end == 0 or loc.line_end >= loc.line_start);
+        assert(loc.line_start <= std.math.maxInt(u32));
+        return (@as(u64, loc.line_start) << 32) | loc.col_start;
+    }
+
+    /// True if `name` is a declared VARIABLE already in scope at `use_pos` in module `m0`
+    /// Respects TLA+ top-to-bottom order: variables declared later are not yet in scope.
+    fn var_in_scope_at(self: *const ModelEnv, m0: ModuleId, name: StrId, use_pos: u64) bool {
+        assert(m0 < self.mod_syms.items.len);
+        assert(name != invalid);
+        var m = m0;
+        var pos = use_pos;
+        var hops: u32 = 0;
+        while (m != invalid and hops < hops_max) : (hops += 1) {
+            if (self.mod_syms.items[m].get(name)) |s| {
+                if (!s.hidden) {
+                    if (s.kind != .variable) return false;
+                    if (s.decl_pos == 0 or pos == 0 or s.decl_pos < pos) return true;
+                }
+            }
+            const mod = self.store.modules.items[m];
+            pos = mod.start_pos;
+            m = mod.parent_module;
+        }
+        return false;
+    }
+
     fn static_name_level(
         self: *ModelEnv,
         name: StrId,
@@ -2829,7 +2852,7 @@ pub const ModelEnv = struct {
             }
             for (AstStore.get_slice(DefId, &self.store.def_ids, mod.defs)) |d| {
                 const def = self.def_of(d);
-                try self.validate_def_params(m, self.def_params(d));
+                try self.validate_def_params(m, loc_pos(def.loc), self.def_params(d));
                 if (def.inst_id != invalid) {
                     try self.validate_inst(def.inst_id, m, self.def_params(d));
                     continue;
@@ -2857,13 +2880,14 @@ pub const ModelEnv = struct {
     fn validate_def_params(
         self: *ModelEnv,
         m: ModuleId,
+        def_pos: u64,
         params: []const ast.Param,
     ) SetupError!void {
         assert(m < self.mod_syms.items.len);
         assert(params.len <= self.store.params.items.len);
         for (params, 0..) |p0, i| {
-            if (self.lookup_sym_with_parent(m, p0.name)) |sym| {
-                if (sym.kind == .variable) return self.parse_fail(
+            if (self.var_in_scope_at(m, p0.name, def_pos)) {
+                return self.parse_fail(
                     "Parameter {s} shadows declared variable.",
                     .{self.name_text(p0.name)},
                 );
@@ -3351,8 +3375,8 @@ pub const ModelEnv = struct {
                     "Bound variable {s} shadows an existing symbol in scope.",
                     .{self.name_text(nm)},
                 );
-                if (self.lookup_sym_with_parent(m, nm)) |sym| {
-                    if (sym.kind == .variable) return self.parse_fail(
+                if (self.var_in_scope_at(m, nm, loc_pos(self.store.loc_of(it.node)))) {
+                    return self.parse_fail(
                         "Bound variable {s} shadows declared variable.",
                         .{self.name_text(nm)},
                     );
@@ -3388,8 +3412,8 @@ pub const ModelEnv = struct {
                 "Bound variable {s} shadows an existing symbol in scope.",
                 .{self.name_text(nm)},
             );
-            if (self.lookup_sym_with_parent(m, nm)) |sym| {
-                if (sym.kind == .variable) return self.parse_fail(
+            if (self.var_in_scope_at(m, nm, loc_pos(self.store.loc_of(it.node)))) {
+                return self.parse_fail(
                     "Bound variable {s} shadows declared variable.",
                     .{self.name_text(nm)},
                 );

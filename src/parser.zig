@@ -386,8 +386,10 @@ const Let = struct {
 const Module = struct {
     imports: std.ArrayList(ast.StrId) = .empty,
     name: ast.StrId,
+    start_pos: u64 = 0,
     extends: Range,
     variables: std.ArrayList(ast.StrId) = .empty,
+    var_pos: std.ArrayList(u64) = .empty,
     constants: std.ArrayList(ast.Param) = .empty,
     defs: std.ArrayList(ast.DefId) = .empty,
     insts: std.ArrayList(ast.InstId) = .empty,
@@ -1630,6 +1632,21 @@ const Parser = struct {
         }
     }
 
+    fn collect_var_names(
+        self: *Parser,
+        names: *std.ArrayList(ast.StrId),
+        positions: *std.ArrayList(u64),
+    ) !void {
+        assert(self.pos < self.tokens.len);
+        assert(names.items.len == positions.items.len);
+        while (true) {
+            const tok = self.peek(0);
+            try names.append(self.scratch, try self.name(false));
+            try positions.append(self.scratch, (@as(u64, tok.line) << 32) | tok.col);
+            if (!self.eat(",")) break;
+        }
+    }
+
     fn let(self: *Parser, input: Let) !void {
         var frame = input;
         assert(self.tokens[frame.start].is("LET"));
@@ -1986,14 +2003,19 @@ const Parser = struct {
     fn module_header(self: *Parser) !Module {
         assert(self.frames.items.len == 0);
         assert(self.pos < self.tokens.len);
-        if (self.peek(0).kind != .sep) return error.ExpectedModuleHeader;
+        const hdr = self.peek(0);
+        if (hdr.kind != .sep) return error.ExpectedModuleHeader;
         _ = self.next();
         try self.expect("MODULE");
         const name_id = try self.name(false);
         if (self.peek(0).kind != .sep) return error.ExpectedModuleHeader;
         _ = self.next();
         const extends = if (self.eat("EXTENDS")) try self.name_list(true) else Range{};
-        return .{ .name = name_id, .extends = extends };
+        return .{
+            .name = name_id,
+            .start_pos = (@as(u64, hdr.line) << 32) | hdr.col,
+            .extends = extends,
+        };
     }
 
     fn module_unit(self: *Parser, active: *Module) !void {
@@ -2002,7 +2024,7 @@ const Parser = struct {
         assert(token.kind != .eof);
         if (token.is("VARIABLE") or token.is("VARIABLES")) {
             _ = self.next();
-            try self.collect_names(&active.variables, true);
+            try self.collect_var_names(&active.variables, &active.var_pos);
         } else if (token.is("RECURSIVE")) {
             _ = self.next();
             try self.declarations(&active.recursive);
@@ -2199,6 +2221,7 @@ const Parser = struct {
         assert(self.frames.items.len == 0);
         defer active.imports.deinit(self.scratch);
         defer active.variables.deinit(self.scratch);
+        defer active.var_pos.deinit(self.scratch);
         defer active.constants.deinit(self.scratch);
         defer active.defs.deinit(self.scratch);
         defer active.insts.deinit(self.scratch);
@@ -2217,8 +2240,10 @@ const Parser = struct {
         }
         const id = try self.store.add_module(self.gpa, .{
             .name = active.name,
+            .start_pos = active.start_pos,
             .extends = active.extends,
             .variables = try self.slice(ast.StrId, &self.store.str_ids, active.variables.items),
+            .var_pos = try self.slice(u64, &self.store.var_pos, active.var_pos.items),
             .constants = try self.slice(ast.Param, &self.store.params, active.constants.items),
             .defs = try self.slice(ast.DefId, &self.store.def_ids, active.defs.items),
             .insts = try self.slice(ast.InstId, &self.store.inst_ids, active.insts.items),

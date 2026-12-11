@@ -178,6 +178,7 @@ const off_ev_leaf: i32 = @intCast(@offsetOf(JitCtx, "except_is_leaf"));
 const off_ev_dst: i32 = @intCast(@offsetOf(JitCtx, "except_dst"));
 const off_ev_touched: i32 = @intCast(@offsetOf(JitCtx, "except_touched"));
 const off_tb_used: i32 = @intCast(@offsetOf(JitCtx, "tier_b_used"));
+const off_st_inited: i32 = @intCast(@offsetOf(JitCtx, "st_inited"));
 const off_epc: i32 = @intCast(@offsetOf(JitCtx, "entry_pc"));
 const off_en_mode: i32 = @intCast(@offsetOf(JitCtx, "enabled_mode"));
 const off_bs_descs: i32 = @intCast(@offsetOf(JitCtx, "bs_descs_ptr"));
@@ -627,6 +628,7 @@ const JitCompiler = struct {
         try self.a.alu_rm32(.or_op, .rax, .rbx, off_cp);
         try self.a.alu_rm32(.or_op, .rax, .rbx, off_lp);
         try self.a.alu_rm32(.or_op, .rax, .rbx, off_tp);
+        try self.a.alu_rm32(.or_op, .rax, .rbx, off_st_inited);
         self.a.patch_rel32(try self.a.jcc_rel32(.e), next_pos);
         try self.a.alu_rr32(.xor_op, .rax, .rax);
         try self.a.mov_mr64(.rbx, off_nmask, .rax);
@@ -637,6 +639,7 @@ const JitCompiler = struct {
         try self.a.mov_mr32(.rbx, off_ncopied, .rax);
         try self.a.mov_mr32(.rbx, off_nxt_dirty, .rax);
         try self.a.mov_mr32(.rbx, off_ev_dirty, .rax);
+        try self.a.mov_mr32(.rbx, off_st_inited, .rax);
         self.a.patch_rel32(try self.a.jmp_rel32(), next_pos);
         self.a.patch_rel32(j_clean, self.a.pos());
         try self.a.mov_mi32(.rbx, off_otag, rt.out_batch_step);

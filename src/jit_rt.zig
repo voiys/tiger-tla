@@ -595,11 +595,13 @@ inline fn ensure_nxt_copied(ctx: *JitCtx) void {
 }
 
 inline fn ensure_st(ctx: *JitCtx) *VmState {
+    assert(ctx.st_ptr != 0);
     const st: *VmState = @ptrFromInt(ctx.st_ptr);
     if (ctx.st_inited == 0) {
-        assert(ctx.st_ptr != 0);
         st.* = .{ .base = ctx.entry_pc, .pc = ctx.entry_pc };
         ctx.st_inited = 1;
+    } else {
+        assert(st.base == ctx.entry_pc or st.call_depth > 0);
     }
     return st;
 }

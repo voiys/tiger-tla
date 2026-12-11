@@ -3182,14 +3182,26 @@ pub fn eval_const_node(
     assert(env.frozen);
     assert(node != invalid and env_id < env.cells.items.len);
     if (env.any_shadowed_ops != 0) return null;
+    const saved_frames = env.frames.items.len;
+    const saved_vstack = env.vstack.items.len;
+    const mark = env.mark_scratch();
+    errdefer env.restore_scratch_env(mark);
     const mi = MaskAnalyzer.analyze(env, node, env_id, false);
-    if (!mi.parallel_safe or !mi.closed or mi.read_cur != 0 or mi.read_nxt != 0) return null;
+    if (!mi.parallel_safe or !mi.closed or mi.read_cur != 0 or mi.read_nxt != 0) {
+        env.restore_scratch_env(mark);
+        return null;
+    }
     var c = Compiler.init(env.gpa, env);
     defer c.deinit();
     c.allow_const_fold = false;
+    c.preserve_env_scratch = true;
     const entry = try c.compile_unit_expr(node, env_id, false, false);
-    if (entry == invalid_pc) return null;
+    if (entry == invalid_pc) {
+        env.restore_scratch_env(mark);
+        return null;
+    }
     try c.compile_pending_rec_defs();
+    env.restore_scratch_env(mark);
     for (c.rec_defs.items) |rd| {
         if (rd.entry == invalid_pc) return null;
     }
@@ -3204,6 +3216,8 @@ pub fn eval_const_node(
     var vm: VmExec = .{};
     defer vm.deinit(env.gpa);
     const res = try vm.eval_val(&cm, entry, env, &.{}, null);
+    assert(env.frames.items.len == saved_frames);
+    assert(env.vstack.items.len == saved_vstack);
     if (res == .ok) return res.ok;
     env.pool.err_msg.clearRetainingCapacity();
     return null;
@@ -4831,6 +4845,7 @@ const Compiler = struct {
     env_thunk_len: u16 = 0,
     env_thunk_enabled: bool = false,
     allow_const_fold: bool = true,
+    preserve_env_scratch: bool = false,
     in_enabled_def: bool = false,
     next_local: u16 = 0,
     max_unit_local: u16 = 0,
@@ -12022,6 +12037,16 @@ const Compiler = struct {
         return true;
     }
 
+    fn cleanup_rec_scratch(self: *Compiler, mark: eval.ModelEnv.ScratchMark) void {
+        assert(self.env.frozen);
+        assert(self.env.cells.items.len >= mark.cells);
+        if (self.preserve_env_scratch) {
+            self.env.restore_scratch_env(mark);
+        } else {
+            self.env.reset_scratch();
+        }
+    }
+
     fn compile_one_rec_def(self: *Compiler, idx: usize) error{OutOfMemory}!void {
         assert(idx < self.rec_defs.items.len);
         const rd = self.rec_defs.items[idx];
@@ -12029,6 +12054,7 @@ const Compiler = struct {
         if (rd.kind == .rec_fcn) return self.compile_rec_fcn_def(idx);
         if (rd.kind == .enabled_act) return self.compile_enabled_act_def(idx);
         assert(rd.scope < self.env.scopes.items.len);
+        const mark = self.env.mark_scratch();
         const def = self.env.def_of(rd.def_id);
         self.reset_unit(false, false);
         const entry: u32 = @intCast(self.code.items.len);
@@ -12036,10 +12062,8 @@ const Compiler = struct {
         assert(prms.len == rd.arity);
         if (rd.arity > 0) {
             _ = self.alloc_locals(rd.arity) orelse {
-                self.rec_defs.items[idx].entry = invalid_pc;
-                _ = self.rollback_unit();
-                self.env.reset_scratch();
-                return;
+                self.aborted = true;
+                return self.finish_rec_def(idx, entry, mark);
             };
         }
         var head: u16 = 0;
@@ -12050,10 +12074,8 @@ const Compiler = struct {
                 .prev = head,
                 .slot = @intCast(k),
             })) orelse {
-                self.rec_defs.items[idx].entry = invalid_pc;
-                _ = self.rollback_unit();
-                self.env.reset_scratch();
-                return;
+                self.aborted = true;
+                return self.finish_rec_def(idx, entry, mark);
             };
         }
         try self.push_task(.{
@@ -12066,10 +12088,15 @@ const Compiler = struct {
         });
         try self.run_tasks();
         if (!self.aborted) _ = try self.emit(.{ .op = .ret_def }, def.body);
-        self.finish_rec_def(idx, entry);
+        self.finish_rec_def(idx, entry, mark);
     }
 
-    fn finish_rec_def(self: *Compiler, idx: usize, entry: u32) void {
+    fn finish_rec_def(
+        self: *Compiler,
+        idx: usize,
+        entry: u32,
+        mark: eval.ModelEnv.ScratchMark,
+    ) void {
         assert(idx < self.rec_defs.items.len);
         assert(entry <= self.code.items.len);
         if (!self.aborted) {
@@ -12080,20 +12107,21 @@ const Compiler = struct {
             self.rec_defs.items[idx].entry = invalid_pc;
             _ = self.rollback_unit();
         }
-        self.env.reset_scratch();
+        self.cleanup_rec_scratch(mark);
     }
 
     fn compile_rec_fcn_def(self: *Compiler, idx: usize) error{OutOfMemory}!void {
         assert(idx < self.rec_defs.items.len);
         const rd = self.rec_defs.items[idx];
         assert(rd.kind == .rec_fcn and rd.arity >= 1 and rd.arity <= 4);
+        const mark = self.env.mark_scratch();
         const fd = self.env.node(rd.node).fcn_def;
         const b = AstStore.get_slice(ast.Bound, &self.env.store.bounds, fd.bounds)[0];
         self.reset_unit(false, false);
         const entry: u32 = @intCast(self.code.items.len);
         _ = self.alloc_locals(rd.arity) orelse {
             self.aborted = true;
-            return self.finish_rec_def(idx, entry);
+            return self.finish_rec_def(idx, entry, mark);
         };
         const n_cap: u8 = rd.arity - 1;
         var head: u16 = 0;
@@ -12103,7 +12131,7 @@ const Compiler = struct {
                 .kind = .slot,
                 .prev = head,
                 .slot = @intCast(k),
-            })) orelse return self.finish_rec_def(idx, entry);
+            })) orelse return self.finish_rec_def(idx, entry, mark);
         }
         const cap_head = head;
         head = (try self.push_bind(.{
@@ -12111,7 +12139,7 @@ const Compiler = struct {
             .kind = .slot,
             .prev = head,
             .slot = n_cap,
-        })) orelse return self.finish_rec_def(idx, entry);
+        })) orelse return self.finish_rec_def(idx, entry, mark);
         head = (try self.push_bind(.{
             .name = rd.rec_fcn_name,
             .kind = .rec_fcn,
@@ -12119,7 +12147,7 @@ const Compiler = struct {
             .def_id = @intCast(idx),
             .slot = 0,
             .aux = n_cap,
-        })) orelse return self.finish_rec_def(idx, entry);
+        })) orelse return self.finish_rec_def(idx, entry, mark);
         _ = try self.emit(.{ .op = .load_local, .a = n_cap }, rd.node);
         try self.push_task(.{
             .kind = .expr,
@@ -12139,13 +12167,14 @@ const Compiler = struct {
             try self.run_tasks();
         }
         if (!self.aborted) _ = try self.emit(.{ .op = .ret_def }, fd.body);
-        self.finish_rec_def(idx, entry);
+        self.finish_rec_def(idx, entry, mark);
     }
 
     fn compile_enabled_act_def(self: *Compiler, idx: usize) error{OutOfMemory}!void {
         assert(idx < self.rec_defs.items.len);
         const rd = self.rec_defs.items[idx];
         assert(rd.kind == .enabled_act and rd.arity <= 4);
+        const mark = self.env.mark_scratch();
         self.reset_unit(true, true);
         self.in_enabled_def = true;
         defer self.in_enabled_def = false;
@@ -12153,7 +12182,7 @@ const Compiler = struct {
         if (rd.arity > 0) {
             _ = self.alloc_locals(rd.arity) orelse {
                 self.aborted = true;
-                return self.finish_rec_def(idx, entry);
+                return self.finish_rec_def(idx, entry, mark);
             };
         }
         var head: u16 = 0;
@@ -12163,7 +12192,7 @@ const Compiler = struct {
                 .kind = .slot,
                 .prev = head,
                 .slot = @intCast(k),
-            })) orelse return self.finish_rec_def(idx, entry);
+            })) orelse return self.finish_rec_def(idx, entry, mark);
         }
         try self.push_task(.{
             .kind = .action,
@@ -12173,7 +12202,7 @@ const Compiler = struct {
         });
         try self.run_tasks();
         if (!self.aborted) _ = try self.emit(.{ .op = .emit_action }, rd.node);
-        self.finish_rec_def(idx, entry);
+        self.finish_rec_def(idx, entry, mark);
     }
 
     fn rec_op_read_var(inst: Inst) ?u16 {

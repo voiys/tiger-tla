@@ -246,8 +246,10 @@ pub const AssumeDecl = struct {
 pub const ModuleAst = struct {
     name: StrId,
     parent_module: ModuleId = invalid_id,
+    start_pos: u64 = 0,
     extends: RangeSlice,
     variables: RangeSlice,
+    var_pos: RangeSlice = .{},
     constants: RangeSlice,
     defs: RangeSlice,
     insts: RangeSlice,
@@ -276,6 +278,7 @@ pub const AstStore = struct {
     assumes: std.ArrayList(AssumeDecl),
     modules: std.ArrayList(ModuleAst),
     module_ids: std.ArrayList(ModuleId),
+    var_pos: std.ArrayList(u64),
 
     pub fn init_in_place(target: *AstStore) void {
         target.* = .{
@@ -297,6 +300,7 @@ pub const AstStore = struct {
             .assumes = .empty,
             .modules = .empty,
             .module_ids = .empty,
+            .var_pos = .empty,
         };
         assert(target.nodes.items.len == 0);
         assert(target.nodes.items.len == target.locs.items.len);
@@ -323,6 +327,7 @@ pub const AstStore = struct {
         self.assumes.deinit(gpa);
         self.modules.deinit(gpa);
         self.module_ids.deinit(gpa);
+        self.var_pos.deinit(gpa);
     }
 
     pub fn add_node(self: *AstStore, gpa: std.mem.Allocator, expr: Expr, loc: SrcLoc) !NodeId {
