@@ -11190,7 +11190,7 @@ const Checker = struct {
         .{std.ArrayList(u16).empty} ** packed_row.max_range_caches,
 
     const DedupRef = struct { worker_id: u16, succ_idx: u32 };
-    const recent_fp_len: usize = 2048;
+    const recent_fp_len: usize = 8192;
     const recent_fp_mask: usize = recent_fp_len - 1;
     const recent_fp_min_states: u32 = 2048;
     const fast_fp_min_states: u32 = 4096;
@@ -15061,6 +15061,132 @@ const Checker = struct {
         return null;
     }
 
+    fn init_batch_pctx(
+        self: *Checker,
+        cur_slots: []const packed_row.LeafId,
+        interner: packed_row.LeafInterner,
+    ) general_ir.PackedExecCtx {
+        assert(self.packed_active);
+        assert(cur_slots.len == self.packed_schema.total_slots);
+        return .{
+            .schema = &self.packed_schema,
+            .leaves = &self.packed_leaves,
+            .interner = interner,
+            .op_cache = &self.packed_op_cache,
+            .cur_slots = cur_slots,
+            .out_packed_rows = &self.packed_rows,
+            .out_packed_gpa = self.gpa,
+            .code = if (self.packed_code.code.len > 0) self.packed_code.code else null,
+            .spans = if (self.packed_code.spans.len > 0) self.packed_code.spans else null,
+            .rec_entries = self.packed_code.rec_entries,
+            .bitset_descs = self.packed_code.bitset_descs,
+            .bitset_masks = self.packed_code.bitset_masks,
+            .pcode = if (self.packed_code.code.len > 0) &self.packed_code else null,
+            .type_cache = if (self.packed_code.type_sets.len > 0) &self.packed_type_cache else null,
+        };
+    }
+
+    inline fn expand_one_in_batch(
+        self: *Checker,
+        cm: *const general_ir.CompiledModel,
+        n_acts: usize,
+        p_entries: []const u32,
+        cur_slots: []const packed_row.LeafId,
+        interner: packed_row.LeafInterner,
+        pctx: *general_ir.PackedExecCtx,
+        bp_opt: ?*general_ir.VmExec.PackedActionBatch,
+        stutters: *u32,
+    ) BfsError!MasterExpRes {
+        assert(self.packed_active and cur_slots.len == self.packed_schema.total_slots);
+        const bp = bp_opt orelse {
+            return self.expand_actions_packed_master(cur_slots, interner, stutters);
+        };
+        pctx.cur_slots = cur_slots;
+        bp.orig_cur_slots = cur_slots;
+        bp.vm.jit_ctx.cur_ptr = @intFromPtr(cur_slots.ptr);
+        var active = self.packed_dispatch.compute_active_mask(cur_slots, n_acts);
+        return self.run_native_action_batch_master(
+            cm,
+            p_entries,
+            cur_slots,
+            interner,
+            pctx,
+            bp,
+            &active,
+            stutters,
+        );
+    }
+
+    fn expand_batch_packed_loop(
+        self: *Checker,
+        front_first: u32,
+        level_end: u32,
+        deadlock: bool,
+        interner: packed_row.LeafInterner,
+        deferred_fail: *?Failure,
+    ) BfsError!usize {
+        assert(self.packed_active and self.frontier != null and self.head < level_end);
+        const stride: usize = self.packed_schema.total_slots;
+        const cm = &self.env.compiled;
+        const n_acts = self.env.actions.items.len;
+        const p_entries = self.packed_code.action_entries;
+        const first_off = (self.head - front_first) * stride;
+        var pctx = self.init_batch_pctx(
+            self.frontier.?.curr_packed.items[first_off..][0..stride],
+            interner,
+        );
+        const ok = self.can_fast_stutter();
+        var batch_opt = self.vm.prepare_action_batch(cm, self.env, &pctx, self.n, &self.acts, ok);
+        const fast_native = n_acts <= 64 and p_entries.len > 0 and batch_opt != null and
+            general_ir.VmExec.batch_has_native_loop(&batch_opt.?);
+        var n_states: usize = 0;
+        while (n_states < 16 and self.head < level_end and self.acts.items.len < 64) {
+            const sid = self.head;
+            const c_off = (sid - front_first) * stride;
+            const cur_slots = self.frontier.?.curr_packed.items[c_off..][0..stride];
+            const s_start: u32 = @intCast(self.acts.items.len);
+            var stutters: u32 = 0;
+            const bp_opt = if (fast_native) &batch_opt.? else null;
+            const exp_res = try self.expand_one_in_batch(
+                cm,
+                n_acts,
+                p_entries,
+                cur_slots,
+                interner,
+                &pctx,
+                bp_opt,
+                &stutters,
+            );
+            self.env.reset_scratch();
+            if (exp_res == .shape_mismatch) {
+                self.need_restart_unpacked = true;
+                return n_states;
+            }
+            if (exp_res == .eval_err) {
+                deferred_fail.* = exp_res.eval_err;
+                return n_states;
+            }
+            const s_end: u32 = @intCast(self.acts.items.len);
+            if ((s_end - s_start) + stutters == 0 and deadlock) {
+                deferred_fail.* = .{
+                    .status = .deadlock,
+                    .message = try self.gpa.dupe(u8, "Deadlock reached."),
+                    .trace_to = sid,
+                };
+                return n_states;
+            }
+            self.head += 1;
+            self.generated += stutters;
+            self.batch_sids[n_states] = sid;
+            self.batch_accs[n_states] = self.state_acc(sid);
+            self.batch_succ_start[n_states] = s_start;
+            self.batch_succ_end[n_states] = s_end;
+            self.batch_fresh[n_states] = 0;
+            n_states += 1;
+        }
+        return n_states;
+    }
+
     fn step_serial_packed_batch(
         self: *Checker,
         lvl: u32,
@@ -15069,7 +15195,6 @@ const Checker = struct {
     ) BfsError!?Failure {
         assert(self.packed_active and self.frontier != null and self.head < level_end);
         const front_first = self.frontier.?.first;
-        const stride: usize = self.packed_schema.total_slots;
         value.truncate_list(&self.packed_rows, 0);
         value.truncate_list(&self.acts, 0);
         if (!try self.sync_leaf_range_cache()) {
@@ -15082,42 +15207,15 @@ const Checker = struct {
             .leaves = &self.packed_leaves,
             .intern_fn = intern_leaf_master_cb,
         };
-        var n_states: usize = 0;
         var deferred_fail: ?Failure = null;
-        while (n_states < 16 and self.head < level_end and self.acts.items.len < 48) {
-            const sid = self.head;
-            const c_off = (sid - front_first) * stride;
-            const cur_slots = self.frontier.?.curr_packed.items[c_off..][0..stride];
-            const s_start: u32 = @intCast(self.acts.items.len);
-            var stutters: u32 = 0;
-            const exp_res = try self.expand_actions_packed_master(cur_slots, interner, &stutters);
-            self.env.reset_scratch();
-            if (exp_res == .shape_mismatch) {
-                self.need_restart_unpacked = true;
-                return null;
-            }
-            if (exp_res == .eval_err) {
-                deferred_fail = exp_res.eval_err;
-                break;
-            }
-            const s_end: u32 = @intCast(self.acts.items.len);
-            if ((s_end - s_start) + stutters == 0 and deadlock) {
-                deferred_fail = .{
-                    .status = .deadlock,
-                    .message = try self.gpa.dupe(u8, "Deadlock reached."),
-                    .trace_to = sid,
-                };
-                break;
-            }
-            self.head += 1;
-            self.generated += stutters;
-            self.batch_sids[n_states] = sid;
-            self.batch_accs[n_states] = self.state_acc(sid);
-            self.batch_succ_start[n_states] = s_start;
-            self.batch_succ_end[n_states] = s_end;
-            self.batch_fresh[n_states] = 0;
-            n_states += 1;
-        }
+        const n_states = try self.expand_batch_packed_loop(
+            front_first,
+            level_end,
+            deadlock,
+            interner,
+            &deferred_fail,
+        );
+        if (self.need_restart_unpacked) return null;
         if (n_states > 0) {
             if (try self.commit_batch_packed(lvl, front_first, n_states)) |f| return f;
             if (self.need_restart_unpacked) return null;

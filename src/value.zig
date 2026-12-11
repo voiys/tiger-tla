@@ -7881,6 +7881,10 @@ pub const ValuePool = struct {
         assert(src != none);
         if (!is_scratch(src)) return src;
         var e = self.get(src);
+        if (self.shared_perm == null) {
+            if (e.tag == .str_v) return self.mk_str(e.a);
+            if (e.tag == .model_v) return self.mk_model(e.a);
+        }
         const kbase = self.kid_buf.items.len;
         defer truncate_list(&self.kid_buf, kbase);
         if (has_kids(e.tag)) {

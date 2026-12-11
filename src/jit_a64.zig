@@ -2235,8 +2235,8 @@ const JitCompiler = struct {
             return false;
         }
         if (op0.op == .mk_record and
-            (op1.op == .in_cur_bitset or (op1.op == .assign_nxt_set_add and (op1.flags & 1) == 0 and
-                op1.flags < 4)))
+            ((op1.op == .in_cur_bitset and (op1.flags & 2) == 0) or
+                (op1.op == .assign_nxt_set_add and (op1.flags & 1) == 0 and op1.flags < 4)))
         {
             return self.try_emit_fused_rec_bitset(op0, op1, abs_pc, rel);
         }
@@ -2795,6 +2795,7 @@ const JitCompiler = struct {
             .emit_action,
             => return self.emit_action_op(inst, abs_pc, rel),
             .assign_nxt_in,
+            .bitset_nxt_upd,
             .choice_powerset_init,
             => return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc),
             .quant_init,
@@ -3257,6 +3258,7 @@ const JitCompiler = struct {
         rel: u32,
     ) error{OutOfMemory}!void {
         assert(abs_pc < self.code.len and rel < self.unit_len);
+        if ((inst.flags & 2) != 0) return self.emit_tier_a_load_var_inline(inst, abs_pc);
         const sc = self.schema orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
         if (inst.a >= sc.n_vars) return self.emit_tier_a_load_var_inline(inst, abs_pc);
         const univ = sc.bitset_univ_of_var(inst.a) orelse {

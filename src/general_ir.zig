@@ -167,6 +167,7 @@ pub const Op = enum(u8) {
     guard_check,
     assign_nxt,
     assign_nxt_set_add,
+    bitset_nxt_upd,
     assign_nxt_in,
     unchanged_var,
     unchanged_mask,
@@ -964,7 +965,8 @@ pub const PackedCode = struct {
                 add_var_slots(schema, inst.a, m),
             .load_cur_var_idx2 => return (inst.flags & 1) == 0 and
                 add_var_slots(schema, inst.a, m),
-            .in_cur_bitset, .check_cur_fcn, .eq_cur_bitset_const => return add_var_slots(
+            .in_cur_bitset => return (inst.flags & 2) == 0 and add_var_slots(schema, inst.a, m),
+            .check_cur_fcn, .eq_cur_bitset_const => return add_var_slots(
                 schema,
                 inst.a,
                 m,
@@ -1255,6 +1257,7 @@ pub const PackedCode = struct {
             .fallback_ast,
             .assign_nxt,
             .assign_nxt_set_add,
+            .bitset_nxt_upd,
             .assign_nxt_in,
             .unchanged_var,
             .unchanged_mask,
@@ -1372,6 +1375,7 @@ pub const PackedCode = struct {
         const out_entry: u32 = @intCast(out.code.items.len);
         try specialize_body(model, schema, pool, entry, body_len, out);
         if (schema.has_raw_slots and body_len <= 4096) {
+            fuse_bitset_build_loops(schema, out.code.items[out_entry..]);
             try attach_bitset_masks(
                 out.gpa,
                 model,
@@ -1666,10 +1670,11 @@ pub const PackedCode = struct {
         const nx = body[nx_idx];
         const enc_vi: u16 = if (is_nxt) (vi | 0x8000) else vi;
         return switch (nx.op) {
-            .in_set, .not_in_set => if (skip_chk or is_nxt) null else .{
+            .in_set, .not_in_set => if (skip_chk) null else .{
                 .inst = .{
                     .op = .in_cur_bitset,
-                    .flags = @intFromBool(nx.op == .not_in_set),
+                    .flags = @as(u8, @intFromBool(nx.op == .not_in_set)) |
+                        (if (is_nxt) @as(u8, 2) else 0),
                     .a = vi,
                 },
                 .consumed = 2,
@@ -1985,7 +1990,11 @@ pub const PackedCode = struct {
         assert(idx < out.len);
         assert(term_op == .guard_check or term_op == .quant_next or term_op == .build_push_filter);
         const op = out[idx].op;
-        if (op == term_op) return true;
+        if (op == term_op or
+            (term_op == .build_push_filter and op == .bitset_nxt_upd and out[idx].flags >= 4))
+        {
+            return true;
+        }
         if (term_op == .build_push_filter and op == .jmp_false and
             out[idx].a < out.len and out[out[idx].a].op == .iter_next)
         {
@@ -1996,7 +2005,11 @@ pub const PackedCode = struct {
         var hops: u8 = 0;
         while (cur < out.len and hops < 16) : (hops += 1) {
             const cop = out[cur].op;
-            if (cop == term_op) return true;
+            if (cop == term_op or
+                (term_op == .build_push_filter and cop == .bitset_nxt_upd and out[cur].flags >= 4))
+            {
+                return true;
+            }
             if (term_op == .build_push_filter and cop == .jmp_false and
                 out[cur].a < out.len and out[out[cur].a].op == .iter_next)
             {
@@ -2109,6 +2122,110 @@ pub const PackedCode = struct {
         const off: u16 = @intCast(out_masks.items.len);
         try out_masks.appendSlice(gpa, mask[0..cnt]);
         return off;
+    }
+
+    fn has_jump_to(out: []const Inst, target: usize) bool {
+        assert(target < out.len);
+        assert(out.len <= 4096);
+        for (out) |inst| {
+            const hit = switch (inst.op) {
+                .jmp,
+                .jmp_false,
+                .jmp_true,
+                .jmp_false_keep,
+                .jmp_true_keep,
+                .jmp_if_cached,
+                .choice_disj,
+                .iter_next,
+                => inst.a == target,
+                .iter_push,
+                .iter_push_bitset,
+                .pair_iter_push,
+                .seq_iter_push,
+                .quant_init,
+                .quant_init_bitset,
+                .pair_quant_init,
+                .choose_init,
+                .except_var_step,
+                => inst.b == target,
+                .quant_next, .choose_next => inst.a == target or inst.b == target,
+                else => false,
+            };
+            if (hit) return true;
+        }
+        return false;
+    }
+
+    fn body_safe_for_bitset_fuse(out: []const Inst, lo: usize, hi: usize) bool {
+        assert(lo <= hi and hi <= out.len);
+        assert(out.len <= 4096);
+        for (out[lo..hi]) |inst| {
+            switch (inst.op) {
+                .build_begin,
+                .build_end,
+                .build_push_val,
+                .build_push_filter,
+                .build_push_kv,
+                .choice_disj,
+                .choice_iter_init,
+                .choice_iter_bitset,
+                .choice_powerset_init,
+                .assign_nxt,
+                .assign_nxt_set_add,
+                .assign_nxt_in,
+                .bitset_nxt_upd,
+                .except_var_begin,
+                .except_var_end,
+                .unchanged_var,
+                .unchanged_mask,
+                .emit_action,
+                .fallback_ast,
+                .ret_val,
+                .ret_bool,
+                .ret_def,
+                => return false,
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    fn fuse_bitset_build_loops(schema: *const packed_row.PackedSchema, out: []Inst) void {
+        assert(schema.active and out.len <= 4096);
+        if (out.len < 6) return;
+        var i: usize = 0;
+        while (i + 5 < out.len) : (i += 1) {
+            if (out[i].op != .build_begin or out[i].flags > 1) continue;
+            const ip_idx: usize = if (out[i + 1].op == .load_local) i + 2 else i + 1;
+            if (ip_idx + 4 >= out.len) continue;
+            const ip = out[ip_idx];
+            if (ip.op != .iter_push and ip.op != .iter_push_bitset) continue;
+            const body_lo = ip_idx + 1;
+            const end_rel: usize = ip.b;
+            if (end_rel < body_lo + 2 or end_rel + 1 >= out.len) continue;
+            if (out[end_rel].op != .build_end) continue;
+            const asg = out[end_rel + 1];
+            if (asg.op != .assign_nxt_set_add or (asg.flags != 8 and asg.flags != 10)) continue;
+            const vi = asg.a;
+            if (vi >= schema.n_vars or vi >= 64) continue;
+            if (schema.bitset_univ_of_var(vi) == null) continue;
+            const push_pc = end_rel - 2;
+            const nxt_pc = end_rel - 1;
+            if (out[nxt_pc].op != .iter_next or out[nxt_pc].a != body_lo) continue;
+            const pop_op = out[push_pc];
+            if (pop_op.op != .build_push_val and pop_op.op != .build_push_filter) continue;
+            if (has_jump_to(out, end_rel + 1)) continue;
+            if (!body_safe_for_bitset_fuse(out, body_lo, push_pc)) continue;
+            const is_del = asg.flags == 10;
+            out[i] = .{ .op = .bitset_nxt_upd, .flags = 1, .a = vi };
+            out[push_pc] = if (pop_op.op == .build_push_val)
+                .{ .op = .bitset_nxt_upd, .flags = if (is_del) 2 else 0, .a = vi }
+            else
+                .{ .op = .bitset_nxt_upd, .flags = if (is_del) 6 else 4, .a = vi, .b = pop_op.a };
+            out[end_rel] = .{ .op = .bitset_nxt_upd, .flags = 3, .a = vi };
+            out[end_rel + 1] = .{ .op = .bitset_nxt_upd, .flags = 3, .a = vi };
+            i = end_rel + 1;
+        }
     }
 
     fn attach_bitset_masks(
@@ -13171,6 +13288,7 @@ const Compiler = struct {
             .load_schema_dom_idx1,
             .assign_nxt,
             .assign_nxt_set_add,
+            .bitset_nxt_upd,
             .assign_nxt_in,
             .unchanged_var,
             .unchanged_mask,
@@ -21285,6 +21403,7 @@ pub const VmExec = struct {
             .guard_check => self.exec_action_op(.guard_check, rc.*, inst, cur_pc, st),
             .assign_nxt => self.exec_action_op(.assign_nxt, rc.*, inst, cur_pc, st),
             .assign_nxt_set_add => self.exec_action_op(.assign_nxt_set_add, rc.*, inst, cur_pc, st),
+            .bitset_nxt_upd => self.exec_action_op(.bitset_nxt_upd, rc.*, inst, cur_pc, st),
             .assign_nxt_in => self.exec_action_op(.assign_nxt_in, rc.*, inst, cur_pc, st),
             .unchanged_var => self.exec_action_op(.unchanged_var, rc.*, inst, cur_pc, st),
             .unchanged_mask => self.exec_action_op(.unchanged_mask, rc.*, inst, cur_pc, st),
@@ -21600,6 +21719,7 @@ pub const VmExec = struct {
             .guard_check,
             .assign_nxt,
             .assign_nxt_set_add,
+            .bitset_nxt_upd,
             .assign_nxt_in,
             .unchanged_var,
             .unchanged_mask,
@@ -21772,6 +21892,7 @@ pub const VmExec = struct {
             .guard_check,
             .assign_nxt,
             .assign_nxt_set_add,
+            .bitset_nxt_upd,
             .assign_nxt_in,
             .unchanged_var,
             .unchanged_mask,
@@ -23141,15 +23262,23 @@ pub const VmExec = struct {
         const pctx = rc.packed_ctx.?;
         assert(st.sp > 0);
         assert(inst.a < pctx.schema.n_vars);
+        const is_nxt = (inst.flags & 2) != 0;
+        const want_not = (inst.flags & 1) != 0;
+        const base_slots = if (!is_nxt) pctx.cur_slots else if (pctx.nxt_slots) |ns| ns else blk: {
+            if (inst.a >= 64) return .fallback;
+            const bit: u64 = @as(u64, 1) << @intCast(inst.a);
+            if ((st.nxt_packed_mask & bit) == 0) return .fallback;
+            break :blk self.nxt_packed[0..pctx.schema.total_slots];
+        };
         const elem = self.stack[st.sp - 1];
         const univ = pctx.schema.bitset_univ_of_var(inst.a).?;
         const b_opt = univ.lookup(rc.pool, elem) catch |err| return map_err(err);
         const hit = if (b_opt) |b| blk: {
             const start = pctx.schema.var_slot_start[inst.a];
             const cnt = pctx.schema.var_slot_count[inst.a];
-            break :blk packed_row.BitsetUniv.test_bit(pctx.cur_slots[start..][0..cnt], b);
+            break :blk packed_row.BitsetUniv.test_bit(base_slots[start..][0..cnt], b);
         } else false;
-        self.stack[st.sp - 1] = rc.pool.mk_bool(hit != (inst.flags != 0));
+        self.stack[st.sp - 1] = rc.pool.mk_bool(hit != want_not);
         return .ok;
     }
 
@@ -23887,6 +24016,7 @@ pub const VmExec = struct {
             .choice_iter_bitset => return self.exec_choice_iter_bitset(rc, inst, span, st),
             .choice_powerset_init => return self.exec_choice_powerset_init(rc, inst, span, st),
             .assign_nxt_set_add => return self.exec_assign_nxt_set_add(rc, inst, span, st),
+            .bitset_nxt_upd => return self.exec_bitset_nxt_upd(rc, inst, span, st),
             .assign_nxt_in => return self.exec_assign_nxt_in(rc, inst, span, st),
             .emit_action => return self.exec_emit_action(rc, span, st),
             else => unreachable,
@@ -24136,6 +24266,57 @@ pub const VmExec = struct {
         if (res == .eval_failed) return self.fail_outcome(.eval_failed, span);
         if (res == .action_done) return self.backtrack(rc, span, st);
         return null;
+    }
+
+    noinline fn exec_bitset_nxt_upd(
+        self: *VmExec,
+        rc: RunCtx,
+        inst: Inst,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(span != invalid);
+        const pctx = rc.packed_ctx orelse return .fallback;
+        const vi = inst.a;
+        assert(vi < pctx.schema.n_vars and vi < 64);
+        if (inst.flags == 3) return null;
+        if (inst.flags == 1) {
+            const bit: u64 = @as(u64, 1) << @intCast(vi);
+            if ((st.nxt_packed_mask & bit) != 0) return .fallback;
+            st.nxt_packed_mask |= bit;
+            self.trail[st.n_assigned] = @intCast(vi);
+            st.n_assigned += 1;
+            return null;
+        }
+        const univ = pctx.schema.bitset_univ_of_var(vi) orelse return .fallback;
+        const is_filter = inst.flags >= 4;
+        const is_del = (inst.flags & 2) != 0;
+        const elem: ValueId = if (is_filter) blk: {
+            assert(st.sp > 0);
+            st.sp -= 1;
+            const bv = self.stack[st.sp];
+            if (rc.pool.tag(bv) != .bool_v) return self.fail_outcome(.eval_failed, span);
+            if (!rc.pool.bool_of(bv)) return null;
+            break :blk self.locals[st.local_base + inst.b];
+        } else blk: {
+            assert(st.sp > 0);
+            st.sp -= 1;
+            break :blk self.stack[st.sp];
+        };
+        const b_opt = univ.lookup(rc.pool, elem) catch |err| {
+            return self.fail_outcome(try map_err(err), span);
+        };
+        if (b_opt) |b| {
+            const start = pctx.schema.var_slot_start[vi];
+            const w = &self.nxt_packed[start + (b >> 5)];
+            const bmask: packed_row.LeafId = @as(packed_row.LeafId, 1) << @intCast(b & 31);
+            if (is_del) w.* &= ~bmask else w.* |= bmask;
+            return null;
+        }
+        if (is_del) return null;
+        pctx.shape_mismatch = true;
+        pctx.mismatch_var_mask |= (@as(u64, 1) << @intCast(vi));
+        return .fallback;
     }
 
     noinline fn exec_assign_nxt_set_add(

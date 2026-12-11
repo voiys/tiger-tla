@@ -2866,15 +2866,23 @@ inline fn mix_child_fp(
 /// (`Tail`, `Append`, `SetCup`, `SetDiff`). Entries map `(perm_a, perm_b) -> perm_res` and are
 /// strictly read-only safe because permanent IDs in `arenas[0]` are immutable.
 pub const WorkerOpCache = struct {
-    const size: usize = 512;
-    const mask: usize = size - 1;
+    pub const size: usize = 512;
+    pub const mask: usize = size - 1;
+    pub const hash_mul_a: u32 = 0x9E37_79B1;
+    pub const hash_mul_b: u32 = 0x85EB_CA77;
+    pub const hash_mul_op: u32 = 0xC2B2_AE3D;
 
-    const Entry = struct {
-        op: u8 = 0,
+    pub const Entry = extern struct {
         a: ValueId = none,
         b: ValueId = none,
         res: ValueId = none,
+        op: u8 = 0,
+        _pad: [3]u8 = .{ 0, 0, 0 },
     };
+
+    comptime {
+        assert(@sizeOf(Entry) == 16);
+    }
 
     entries: [size]Entry = .{Entry{}} ** size,
 
@@ -2910,10 +2918,8 @@ pub const WorkerOpCache = struct {
     inline fn hash_key(op: u8, a: ValueId, b: ValueId) usize {
         assert(op >= 1 and op <= 6);
         assert(size == mask + 1);
-        const x = (@as(u64, a) *% 0x9E37_79B9_7F4A_7C15) ^
-            (@as(u64, b) *% 0x517C_C1B7_2722_0A95) ^
-            (@as(u64, op) *% 0xBF58_476D_1CE4_E5B9);
-        return @intCast((x ^ (x >> 32)) & mask);
+        const h: u32 = (a *% hash_mul_a) ^ (b *% hash_mul_b) ^ (@as(u32, op) *% hash_mul_op);
+        return @intCast((h ^ (h >> 16)) & mask);
     }
 };
 
