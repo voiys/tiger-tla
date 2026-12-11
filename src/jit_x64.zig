@@ -2566,7 +2566,7 @@ const JitCompiler = struct {
             .set_cup, .set_cap, .set_diff, .seq_cat, .fcn_single, .fcn_combine, .fcn_set => {
                 return self.emit_tier_a_u32_stack(
                     @intFromPtr(&rt.jit_op_binary_stdlib),
-                    @intFromEnum(inst.op),
+                    @as(u32, @intFromEnum(inst.op)) | (@as(u32, inst.flags) << 8),
                     abs_pc,
                 );
             },

@@ -856,8 +856,35 @@ pub fn jit_op_binary_stdlib(ctx: *JitCtx, op_u32: u32) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
-    assert(sp >= 2);
-    const st = vm.exec_binary_stdlib_jit(@enumFromInt(op_u32), rc, rc.pool, &sp) catch {
+    assert(sp >= 2 and rc.pool.empty_set != none);
+    const op: general_ir.Op = @enumFromInt(op_u32 & 0xFF);
+    const flags: u8 = @truncate(op_u32 >> 8);
+    if ((op == .set_cup or op == .set_diff) and flags <= 1) {
+        const a = vm.stack[sp - 2];
+        const b = vm.stack[sp - 1];
+        if (!ValuePool.is_scratch(a) and !ValuePool.is_scratch(b)) {
+            if (rc.packed_ctx) |pctx| {
+                if (pctx.op_cache) |oc| {
+                    const cop: u8 = if (flags == 1)
+                        (if (op == .set_cup)
+                            packed_row.WorkerOpCache.op_cup_elem
+                        else
+                            packed_row.WorkerOpCache.op_diff_elem)
+                    else
+                        (if (op == .set_cup)
+                            packed_row.WorkerOpCache.op_cup
+                        else
+                            packed_row.WorkerOpCache.op_diff);
+                    if (oc.get(cop, a, b)) |hit| {
+                        vm.stack[sp - 2] = hit;
+                        ctx.sp_ptr = ctx.stack_base + (sp - 1) * @sizeOf(ValueId);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    const st = vm.exec_binary_stdlib_jit(op, flags, rc, rc.pool, &sp) catch {
         ctx.outcome_tag = out_oom;
         return 1;
     };
