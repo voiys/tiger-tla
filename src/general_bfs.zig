@@ -11055,8 +11055,16 @@ const Checker = struct {
     dedup_refs: std.ArrayList(DedupRef) = .empty,
     dedup_hits: std.ArrayList(bool) = .empty,
     spill_buf: std.ArrayList(value.Fp128) = .empty,
+    recent_fps: []RecentFpSet = &.{},
+    recent_rr: u32 = 0,
 
     const DedupRef = struct { worker_id: u16, succ_idx: u32 };
+    const recent_fp_sets: usize = 4096;
+    const recent_fp_mask: usize = recent_fp_sets - 1;
+    const recent_fp_min_states: u32 = 2048;
+    const RecentFpSet = struct {
+        fps: [4]value.Fp128 align(64) = .{value.Fp128.zero} ** 4,
+    };
     const ckpt_flag_frontier: u8 = 0x01;
     const ckpt_flag_disk_fp: u8 = 0x02;
     const ckpt_flag_trace_log: u8 = 0x04;
@@ -11230,6 +11238,7 @@ const Checker = struct {
         self.packed_all.deinit(gpa);
         self.record_curr_accs.deinit(gpa);
         self.record_next_accs.deinit(gpa);
+        if (self.recent_fps.len > 0) gpa.free(self.recent_fps);
         self.packed_rows.deinit(gpa);
         self.fps.deinit(gpa);
     }
@@ -14181,6 +14190,146 @@ const Checker = struct {
         return .ok;
     }
 
+    fn ensure_recent_fps(self: *Checker) BfsError!void {
+        assert(!self.record);
+        assert(self.packed_active);
+        if (self.recent_fps.len > 0 or self.total_distinct < recent_fp_min_states) return;
+        const buf = try self.gpa.alloc(RecentFpSet, recent_fp_sets);
+        @memset(buf, .{});
+        self.recent_fps = buf;
+    }
+
+    inline fn recent_fp_hit(self: *const Checker, fp: value.Fp128) bool {
+        assert(self.recent_fps.len == 0 or self.recent_fps.len == recent_fp_sets);
+        assert(!self.record);
+        if (self.recent_fps.len == 0 or fp.eql(.zero)) return false;
+        const idx: usize = @intCast((fp.hi ^ (fp.lo >> 17)) & recent_fp_mask);
+        const set = &self.recent_fps[idx];
+        inline for (0..4) |w| {
+            if (set.fps[w].eql(fp)) return true;
+        }
+        return false;
+    }
+
+    inline fn recent_fp_insert(self: *Checker, fp: value.Fp128) void {
+        assert(self.recent_fps.len == 0 or self.recent_fps.len == recent_fp_sets);
+        assert(!self.record);
+        if (self.recent_fps.len == 0 or fp.eql(.zero)) return;
+        const idx: usize = @intCast((fp.hi ^ (fp.lo >> 17)) & recent_fp_mask);
+        self.recent_fps[idx].fps[self.recent_rr & 3] = fp;
+        self.recent_rr +%= 1;
+    }
+
+    fn sync_packed_batch_leaves(self: *Checker, n_succ: usize) BfsError!bool {
+        assert(self.packed_active);
+        assert(self.packed_rows.items.len >= n_succ * self.packed_schema.total_slots);
+        if (self.leaf_range_synced >= self.packed_leaves.val_ids.items.len) return true;
+        const stride: usize = self.packed_schema.total_slots;
+        const raw = &self.packed_schema.slot_is_raw;
+        const vidx = &self.packed_schema.slot_var_idx;
+        for (0..n_succ) |k| {
+            const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+            for (t_slots, 0..) |lid, si| {
+                if (!raw[si] and lid >= self.leaf_range_synced) {
+                    self.packed_leaves.mark_var(lid, vidx[si]);
+                }
+            }
+        }
+        return self.sync_leaf_range_cache();
+    }
+
+    const FastPackedCand = struct {
+        k: usize,
+        fp: value.Fp128,
+        acc: value.Fp128,
+        changed_mask: u64,
+    };
+
+    fn collect_fast_packed_cands(
+        self: *const Checker,
+        cur_slots: []const packed_row.LeafId,
+        cur_acc: value.Fp128,
+        base: usize,
+        end: usize,
+        cands: *[32]FastPackedCand,
+    ) usize {
+        assert(self.packed_active and !self.record);
+        assert(base <= end and end - base <= cands.len);
+        const stride: usize = self.packed_schema.total_slots;
+        var n_cands: usize = 0;
+        for (base..end) |k| {
+            const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+            const sf = packed_row.slot_fp_delta(
+                &self.packed_schema,
+                &self.packed_leaves,
+                null,
+                cur_slots,
+                t_slots,
+                cur_acc,
+            );
+            const fp = mix128(sf.acc);
+            if (self.recent_fp_hit(fp)) continue;
+            const g: usize = @intCast(fp.lo & self.fps.group_mask);
+            @prefetch(&self.fps.groups[g], .{ .rw = .write, .locality = 1 });
+            cands[n_cands] = .{ .k = k, .fp = fp, .acc = sf.acc, .changed_mask = sf.changed_mask };
+            n_cands += 1;
+        }
+        return n_cands;
+    }
+
+    fn commit_serial_packed_fast(
+        self: *Checker,
+        sid: u32,
+        lvl: u32,
+        cur_slots: []const packed_row.LeafId,
+        cur_acc: value.Fp128,
+        fresh: *u32,
+    ) BfsError!?Failure {
+        assert(self.packed_active and !self.record and !self.packed_sym.active);
+        assert(self.env.implied_actions.items.len == 0);
+        const n_succ = self.acts.items.len;
+        if (!try self.sync_packed_batch_leaves(n_succ)) {
+            self.need_restart_unpacked = true;
+            return null;
+        }
+        try self.ensure_recent_fps();
+        const stride: usize = self.packed_schema.total_slots;
+        var base: usize = 0;
+        var cands: [32]FastPackedCand = undefined;
+        while (base < n_succ) {
+            const end = @min(n_succ, base + cands.len);
+            const n_cands = self.collect_fast_packed_cands(cur_slots, cur_acc, base, end, &cands);
+            for (cands[0..n_cands]) |c| {
+                const hit = try self.fps.put(self.gpa, c.fp, self.total_distinct);
+                self.recent_fp_insert(c.fp);
+                if (hit != null) continue;
+                fresh.* += 1;
+                const t_slots = self.packed_rows.items[c.k * stride ..][0..stride];
+                const ai: i32 = @intCast(self.acts.items[c.k]);
+                _ = try self.store_serial_packed_state(
+                    sid,
+                    lvl,
+                    t_slots,
+                    c.acc,
+                    ai,
+                    @intCast(c.k),
+                );
+                if (try self.check_serial_packed_preds(
+                    sid,
+                    lvl,
+                    cur_slots,
+                    t_slots,
+                    c.changed_mask,
+                    ai,
+                    true,
+                    true,
+                )) |f| return f;
+            }
+            base = end;
+        }
+        return null;
+    }
+
     fn commit_serial_packed_succs(
         self: *Checker,
         sid: u32,
@@ -14193,6 +14342,19 @@ const Checker = struct {
         const cur_acc: value.Fp128 = if (self.packed_sym.active) .zero else self.state_acc(sid);
         self.generated += self.env.cdot_extra_generated;
         var fresh: u32 = 0;
+        const env = self.env;
+        if (!self.record and !self.packed_sym.active and
+            env.constraints.items.len == 0 and env.action_constraints.items.len == 0 and
+            env.implied_actions.items.len == 0)
+        {
+            self.generated += self.acts.items.len;
+            if (try self.commit_serial_packed_fast(sid, lvl, cur_slots, cur_acc, &fresh)) |f| {
+                return .{ .failure = f };
+            }
+            if (self.need_restart_unpacked) return .fallback_unpacked;
+            try self.record_outdegree(fresh);
+            return .ok;
+        }
         var k: usize = 0;
         while (k < self.acts.items.len) : (k += 1) {
             self.generated += 1;
@@ -14274,7 +14436,7 @@ const Checker = struct {
     ) BfsError!u32 {
         assert(self.packed_active);
         assert(t_slots.len == self.packed_schema.total_slots);
-        const id = self.count();
+        const id = self.total_distinct;
         if (self.frontier) |*front| {
             try front.next_packed.ensureUnusedCapacity(self.gpa, t_slots.len);
             if (!self.packed_sym.active) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
@@ -14335,6 +14497,18 @@ const Checker = struct {
         return .{ .fp = mix128(sf.acc), .acc = sf.acc };
     }
 
+    fn sync_packed_one_leaves(self: *Checker, t_slots: []const packed_row.LeafId) BfsError!bool {
+        assert(self.packed_active);
+        assert(t_slots.len == self.packed_schema.total_slots);
+        if (self.leaf_range_synced >= self.packed_leaves.val_ids.items.len) return true;
+        for (t_slots, 0..) |lid, si| {
+            if (!self.packed_schema.slot_is_raw[si] and lid >= self.leaf_range_synced) {
+                self.packed_leaves.mark_var(lid, self.packed_schema.slot_var_idx[si]);
+            }
+        }
+        return self.sync_leaf_range_cache();
+    }
+
     fn process_serial_packed_one(
         self: *Checker,
         sid: u32,
@@ -14348,12 +14522,7 @@ const Checker = struct {
     ) BfsError!?Failure {
         assert(self.packed_active);
         assert(s_slots.len == t_slots.len);
-        for (t_slots, 0..) |lid, si| {
-            if (!self.packed_schema.slot_is_raw[si] and lid >= self.leaf_range_synced) {
-                self.packed_leaves.mark_var(lid, self.packed_schema.slot_var_idx[si]);
-            }
-        }
-        if (!try self.sync_leaf_range_cache()) {
+        if (!try self.sync_packed_one_leaves(t_slots)) {
             self.need_restart_unpacked = true;
             return null;
         }
@@ -14372,20 +14541,26 @@ const Checker = struct {
         }
         var unseen = true;
         if (in_model) {
-            const hit = try self.fps.put(self.gpa, key.fp, self.count());
-            unseen = hit == null;
-            const dst_id = if (unseen) blk: {
-                fresh.* += 1;
-                break :blk try self.store_serial_packed_state(
-                    sid,
-                    lvl,
-                    t_slots,
-                    key.acc,
-                    ai,
-                    ordinal,
-                );
-            } else hit.?;
-            if (self.record) _ = try self.append_edge_meta(sid, dst_id, ai);
+            if (!self.record) try self.ensure_recent_fps();
+            if (!self.record and self.recent_fp_hit(key.fp)) {
+                unseen = false;
+            } else {
+                const hit = try self.fps.put(self.gpa, key.fp, self.total_distinct);
+                if (!self.record) self.recent_fp_insert(key.fp);
+                unseen = hit == null;
+                const dst_id = if (unseen) blk: {
+                    fresh.* += 1;
+                    break :blk try self.store_serial_packed_state(
+                        sid,
+                        lvl,
+                        t_slots,
+                        key.acc,
+                        ai,
+                        ordinal,
+                    );
+                } else hit.?;
+                if (self.record) _ = try self.append_edge_meta(sid, dst_id, ai);
+            }
         }
         return self.check_serial_packed_preds(
             sid,
