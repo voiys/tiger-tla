@@ -96,6 +96,7 @@ fn build_word_mask(vars: []const VarLayoutInfo, kind: WordKind, var_mask: u64) W
     assert(vars.len <= 64);
     var m = gpu_ir.word_zero;
     var vm = var_mask;
+    var has_bits = false;
     while (vm != 0) {
         const vi: u6 = @intCast(@ctz(vm));
         vm &= vm - 1;
@@ -104,9 +105,10 @@ fn build_word_mask(vars: []const VarLayoutInfo, kind: WordKind, var_mask: u64) W
         const end: u32 = v.offset + v.width;
         while (off < end) : (off += 1) {
             m = gpu_ir.word_set_bit(kind, m, off);
+            has_bits = true;
         }
     }
-    assert(var_mask == 0 or !gpu_ir.word_eql(kind, m, gpu_ir.word_zero));
+    assert(!has_bits or !gpu_ir.word_eql(kind, m, gpu_ir.word_zero));
     return m;
 }
 

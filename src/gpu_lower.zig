@@ -3944,6 +3944,7 @@ const ExtCompiler = struct {
             assert(lid < self.tables.sequences.items.len);
             return;
         }
+        if (dnode.kind != .function) return error.Bail;
         const lid = self.tables.find_fcn(pl.off) orelse return error.Bail;
         const fdom = dnode.kind.function;
         _ = try self.compile_expr(t.with(fargs[0]), any_int_kind);
@@ -5654,9 +5655,6 @@ fn discover_var_domains(
     }
     for (env.constraints.items) |c| {
         try scan_term_for_domains(ctx, pool, vars, .{ .node = c.node, .env = c.env }, false);
-    }
-    for (env.init_preds.items) |ip| {
-        try scan_term_for_domains(ctx, pool, vars, .{ .node = ip.node, .env = ip.env }, false);
     }
     dom_infer.infer_missing_domains(
         ctx,

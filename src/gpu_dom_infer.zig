@@ -132,9 +132,6 @@ fn scan_extra_constraints(
     for (ctx.env.constraints.items) |c| {
         try scan_extra_term(ctx, pool, vars, extra, .{ .node = c.node, .env = c.env });
     }
-    for (ctx.env.init_preds.items) |ip| {
-        try scan_extra_term(ctx, pool, vars, extra, .{ .node = ip.node, .env = ip.env });
-    }
     assert(extra.fields.items.len <= 1024);
 }
 
