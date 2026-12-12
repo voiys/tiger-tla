@@ -1,5 +1,5 @@
 {
-  "release": "v0.11.0",
+  "release": "v0.11.1",
   "speedup_vs_tlc": "27.5\u00d7",
   "quick_suite": "51.2 ms",
   "suite2_total": "3.46 s",
