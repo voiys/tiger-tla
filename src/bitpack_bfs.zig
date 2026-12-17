@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ir = @import("bitpack_ir.zig");
+const spin_barrier = @import("spin_barrier.zig");
 const types = @import("types.zig");
 
 const Bail = ir.Bail;
@@ -650,58 +651,16 @@ pub noinline fn StaticHashSet(comptime Word: type) type {
     };
 }
 
-const ThreadGate = enum(u32) { pending, running, cancelled };
+const ThreadGate = spin_barrier.ThreadGate;
+const SpinBarrier = spin_barrier.SpinBarrier;
 
-const SpinBarrier = struct {
-    total: u32,
-    arrived: std.atomic.Value(u32) = .init(0),
-    generation: std.atomic.Value(u32) = .init(0),
-    waiters: std.atomic.Value(u32) = .init(0),
-
-    fn init(total: u32) SpinBarrier {
-        assert(total > 0);
-        assert(total <= workers_max);
-        return .{ .total = total };
-    }
-
-    fn wait(self: *SpinBarrier) void {
-        assert(self.total > 0);
-        assert(self.total <= workers_max);
-        if (comptime is_wasm) return;
-        const gen = self.generation.load(.acquire);
-        const prev = self.arrived.fetchAdd(1, .acq_rel);
-        assert(prev < self.total);
-        if (prev + 1 == self.total) {
-            self.arrived.store(0, .monotonic);
-            self.generation.store(gen +% 1, .seq_cst);
-            if (self.waiters.load(.seq_cst) != 0) {
-                var io_t: std.Io.Threaded = .init_single_threaded;
-                io_t.io().futexWake(u32, &self.generation.raw, std.math.maxInt(u32));
-            }
-            return;
-        }
-        var spins: u32 = 0;
-        while (self.generation.load(.acquire) == gen) {
-            if (spins < barrier_spin_limit) {
-                std.atomic.spinLoopHint();
-                spins += 1;
-                continue;
-            }
-            self.wait_parked(gen);
-        }
-    }
-
-    fn wait_parked(self: *SpinBarrier, gen: u32) void {
-        assert(self.total > 1);
-        assert(self.total <= workers_max);
-        _ = self.waiters.fetchAdd(1, .seq_cst);
-        defer _ = self.waiters.fetchSub(1, .acq_rel);
-        if (self.generation.load(.seq_cst) == gen) {
-            var io_t: std.Io.Threaded = .init_single_threaded;
-            io_t.io().futexWaitUncancelable(u32, &self.generation.raw, gen);
-        }
-    }
-};
+fn barrier_init(total: u32) SpinBarrier {
+    assert(total > 0);
+    assert(total <= workers_max);
+    var barrier = SpinBarrier.init(total, null);
+    barrier.spin_limit = barrier_spin_limit;
+    return barrier;
+}
 
 const OutdegreeAcc = struct {
     hist: [64]u32 = @splat(0),
@@ -1729,9 +1688,9 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 .rolling_frontier = rolling,
                 .states = states,
                 .next_states = next_states,
-                .start = SpinBarrier.init(workers),
-                .expanded = SpinBarrier.init(workers),
-                .merged = SpinBarrier.init(workers),
+                .start = barrier_init(workers),
+                .expanded = barrier_init(workers),
+                .merged = barrier_init(workers),
             };
             for (self.chunks[0..workers]) |*chunk| chunk.* = .{ .candidates = &.{}, .radix = &.{} };
             errdefer self.deinit_seen(gpa);

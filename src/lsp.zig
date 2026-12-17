@@ -4,6 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const assert = std.debug.assert;
+/// Shared JSON-RPC framing and accessors (also used by the MCP server).
+pub const jsonrpc = @import("jsonrpc.zig");
 const lsp_an = @import("lsp_analyze.zig");
 const lsp_cat = @import("lsp_catalog.zig");
 const lsp_feat = @import("lsp_features.zig");
@@ -14,7 +16,15 @@ const Range = lsp_text.Range;
 const DocView = lsp_feat.DocView;
 
 pub const server_version = build_options.version;
-const max_rpc_bytes: usize = 16 * 1024 * 1024;
+const max_rpc_bytes: usize = jsonrpc.max_message_bytes;
+const read_framed_message = jsonrpc.read_framed_message;
+const strip_content_length = jsonrpc.strip_content_length;
+const append_json_id = jsonrpc.append_json_id;
+const get_obj_field = jsonrpc.get_field;
+const get_str = jsonrpc.get_str;
+const get_int = jsonrpc.get_int;
+const get_bool = jsonrpc.get_bool;
+const get_arr_field = jsonrpc.get_arr;
 
 pub const Document = struct {
     uri: []u8,
@@ -62,6 +72,39 @@ pub const Document = struct {
         assert(self.text.items.len <= lsp_text.max_doc_bytes);
         return .{ .uri = self.uri, .text = self.text.items, .analysis = &self.analysis };
     }
+};
+
+/// The document requests that all share one lookup-then-write shape.
+const Feature = enum {
+    semantic_tokens,
+    completion,
+    hover,
+    definition,
+    references,
+    document_symbol,
+    signature_help,
+    code_action,
+
+    /// The result sent when the document is not open.
+    fn empty_result(comptime self: Feature) []const u8 {
+        return switch (self) {
+            .semantic_tokens => "{\"data\":[]}",
+            .completion => "{\"isIncomplete\":false,\"items\":[]}",
+            .hover, .definition, .signature_help => "null",
+            .references, .document_symbol, .code_action => "[]",
+        };
+    }
+};
+
+const feature_methods = [_]struct { method: []const u8, feature: Feature }{
+    .{ .method = "textDocument/semanticTokens/full", .feature = .semantic_tokens },
+    .{ .method = "textDocument/completion", .feature = .completion },
+    .{ .method = "textDocument/hover", .feature = .hover },
+    .{ .method = "textDocument/definition", .feature = .definition },
+    .{ .method = "textDocument/references", .feature = .references },
+    .{ .method = "textDocument/documentSymbol", .feature = .document_symbol },
+    .{ .method = "textDocument/signatureHelp", .feature = .signature_help },
+    .{ .method = "textDocument/codeAction", .feature = .code_action },
 };
 
 pub const Server = struct {
@@ -189,25 +232,12 @@ pub const Server = struct {
     ) !void {
         assert(method.len > 0);
         assert(out_msgs.items.len <= 1024);
-        if (std.mem.eql(u8, method, "textDocument/semanticTokens/full")) {
-            try self.on_semantic_tokens(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/completion")) {
-            try self.on_completion(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/hover")) {
-            try self.on_hover(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/definition")) {
-            try self.on_definition(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/references")) {
-            try self.on_references(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/documentSymbol")) {
-            try self.on_document_symbol(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/signatureHelp")) {
-            try self.on_signature_help(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/codeAction")) {
-            try self.on_code_action(id, params, out_msgs);
-        } else if (id != null) {
-            try self.push_error(id, -32601, "Method not found", out_msgs);
+        inline for (feature_methods) |entry| {
+            if (std.mem.eql(u8, method, entry.method)) {
+                return self.on_feature(entry.feature, id, params, out_msgs);
+            }
         }
+        if (id != null) try self.push_error(id, -32601, "Method not found", out_msgs);
     }
 
     fn push_initialize_result(
@@ -413,156 +443,71 @@ pub const Server = struct {
         return p.view();
     }
 
-    fn on_semantic_tokens(
+    /// Answers one document feature request: `empty_result` when the document is not open,
+    /// otherwise the JSON the matching `lsp_feat.write_*` produces.
+    fn on_feature(
         self: *Server,
+        comptime feature: Feature,
         id: ?std.json.Value,
         params: ?std.json.Value,
         out_msgs: *std.ArrayList([]u8),
     ) !void {
         assert(out_msgs.items.len <= 1024);
         const doc = self.lookup_doc(params) orelse {
-            return self.push_result(id, "{\"data\":[]}", out_msgs);
+            return self.push_result(id, feature.empty_result(), out_msgs);
         };
         assert(doc.uri.len > 0);
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.gpa);
-        try lsp_feat.write_semantic_tokens(
-            self.gpa,
-            doc.view(),
-            self.partner_view(doc),
-            &self.catalog,
-            &buf,
-        );
+        try self.write_feature(feature, doc, params, &buf);
         try self.push_result(id, buf.items, out_msgs);
     }
 
-    fn on_completion(
+    fn write_feature(
         self: *Server,
-        id: ?std.json.Value,
+        comptime feature: Feature,
+        doc: *const Document,
         params: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
+        buf: *std.ArrayList(u8),
     ) !void {
-        assert(out_msgs.items.len <= 1024);
-        const doc = self.lookup_doc(params) orelse {
-            return self.push_result(id, "{\"isIncomplete\":false,\"items\":[]}", out_msgs);
-        };
+        assert(doc.uri.len > 0);
+        assert(buf.items.len == 0);
+        const view = doc.view();
+        const partner = self.partner_view(doc);
         const pos = parse_position(get_obj_field(params, "position")) orelse Position{};
-        assert(doc.uri.len > 0);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try lsp_feat.write_completion(
-            self.gpa,
-            doc.view(),
-            self.partner_view(doc),
-            pos,
-            &self.catalog,
-            &buf,
-        );
-        try self.push_result(id, buf.items, out_msgs);
-    }
-
-    fn on_hover(
-        self: *Server,
-        id: ?std.json.Value,
-        params: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(out_msgs.items.len <= 1024);
-        const doc = self.lookup_doc(params) orelse return self.push_result(id, "null", out_msgs);
-        const pos = parse_position(get_obj_field(params, "position")) orelse Position{};
-        assert(doc.uri.len > 0);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try lsp_feat.write_hover(
-            self.gpa,
-            doc.view(),
-            self.partner_view(doc),
-            pos,
-            &self.catalog,
-            &buf,
-        );
-        try self.push_result(id, buf.items, out_msgs);
-    }
-
-    fn on_definition(
-        self: *Server,
-        id: ?std.json.Value,
-        params: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(out_msgs.items.len <= 1024);
-        const doc = self.lookup_doc(params) orelse return self.push_result(id, "null", out_msgs);
-        const pos = parse_position(get_obj_field(params, "position")) orelse Position{};
-        assert(doc.uri.len > 0);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try lsp_feat.write_definition(self.gpa, doc.view(), self.partner_view(doc), pos, &buf);
-        try self.push_result(id, buf.items, out_msgs);
-    }
-
-    fn on_references(
-        self: *Server,
-        id: ?std.json.Value,
-        params: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(out_msgs.items.len <= 1024);
-        const doc = self.lookup_doc(params) orelse return self.push_result(id, "[]", out_msgs);
-        const pos = parse_position(get_obj_field(params, "position")) orelse Position{};
-        const ctx = get_obj_field(params, "context");
-        const inc = get_bool(ctx, "includeDeclaration") orelse true;
-        assert(doc.uri.len > 0);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try lsp_feat.write_references(self.gpa, doc.view(), self.partner_view(doc), pos, inc, &buf);
-        try self.push_result(id, buf.items, out_msgs);
-    }
-
-    fn on_document_symbol(
-        self: *Server,
-        id: ?std.json.Value,
-        params: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(out_msgs.items.len <= 1024);
-        const doc = self.lookup_doc(params) orelse return self.push_result(id, "[]", out_msgs);
-        assert(doc.uri.len > 0);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try lsp_feat.write_document_symbols(self.gpa, doc.view(), &buf);
-        try self.push_result(id, buf.items, out_msgs);
-    }
-
-    fn on_signature_help(
-        self: *Server,
-        id: ?std.json.Value,
-        params: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(out_msgs.items.len <= 1024);
-        const doc = self.lookup_doc(params) orelse return self.push_result(id, "null", out_msgs);
-        const pos = parse_position(get_obj_field(params, "position")) orelse Position{};
-        assert(doc.uri.len > 0);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try lsp_feat.write_signature_help(self.gpa, doc.view(), pos, &self.catalog, &buf);
-        try self.push_result(id, buf.items, out_msgs);
-    }
-
-    fn on_code_action(
-        self: *Server,
-        id: ?std.json.Value,
-        params: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(out_msgs.items.len <= 1024);
-        const doc = self.lookup_doc(params) orelse return self.push_result(id, "[]", out_msgs);
-        const range = parse_range(get_obj_field(params, "range")) orelse Range{};
-        assert(doc.uri.len > 0);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try lsp_feat.write_code_actions(self.gpa, doc.view(), self.partner_view(doc), range, &buf);
-        try self.push_result(id, buf.items, out_msgs);
+        const gpa = self.gpa;
+        switch (feature) {
+            .semantic_tokens => try lsp_feat.write_semantic_tokens(
+                gpa,
+                view,
+                partner,
+                &self.catalog,
+                buf,
+            ),
+            .completion => try lsp_feat.write_completion(
+                gpa,
+                view,
+                partner,
+                pos,
+                &self.catalog,
+                buf,
+            ),
+            .hover => try lsp_feat.write_hover(gpa, view, partner, pos, &self.catalog, buf),
+            .definition => try lsp_feat.write_definition(gpa, view, partner, pos, buf),
+            .references => {
+                const ctx = get_obj_field(params, "context");
+                const inc = get_bool(ctx, "includeDeclaration") orelse true;
+                try lsp_feat.write_references(gpa, view, partner, pos, inc, buf);
+            },
+            .document_symbol => try lsp_feat.write_document_symbols(gpa, view, buf),
+            .signature_help => {
+                try lsp_feat.write_signature_help(gpa, view, pos, &self.catalog, buf);
+            },
+            .code_action => {
+                const range = parse_range(get_obj_field(params, "range")) orelse Range{};
+                try lsp_feat.write_code_actions(gpa, view, partner, range, buf);
+            },
+        }
     }
 
     fn lookup_doc(self: *const Server, params: ?std.json.Value) ?*Document {
@@ -610,59 +555,14 @@ pub fn run_stream(gpa: std.mem.Allocator, reader: *std.Io.Reader, writer: *std.I
             out_msgs.clearRetainingCapacity();
         }
         for (out_msgs.items) |msg| {
-            try writer.print("Content-Length: {d}\r\n\r\n", .{msg.len});
-            try writer.writeAll(msg);
+            try jsonrpc.write_framed_message(writer, msg);
         }
         try writer.flush();
     }
     return if (server.shutdown_requested or !server.exit_requested) 0 else 1;
 }
 
-fn read_framed_message(gpa: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
-    var content_len: ?usize = null;
-    var header_line: std.ArrayList(u8) = .empty;
-    defer header_line.deinit(gpa);
-    var headers_seen: u32 = 0;
-    while (headers_seen < 64) : (headers_seen += 1) {
-        header_line.clearRetainingCapacity();
-        var saw_nl = false;
-        while (header_line.items.len < 4096) {
-            const b = try reader.takeByte();
-            if (b == '\n') {
-                saw_nl = true;
-                break;
-            }
-            if (b != '\r') try header_line.append(gpa, b);
-        }
-        if (!saw_nl) return error.InvalidHeader;
-        if (header_line.items.len == 0) break;
-        if (std.ascii.startsWithIgnoreCase(header_line.items, "Content-Length:")) {
-            const raw = std.mem.trim(u8, header_line.items["Content-Length:".len..], " \t");
-            content_len = std.fmt.parseUnsigned(usize, raw, 10) catch return error.InvalidHeader;
-        }
-    }
-    const len = content_len orelse return error.MissingContentLength;
-    assert(headers_seen <= 64);
-    if (len == 0 or len > max_rpc_bytes) return error.MessageTooLarge;
-    const buf = try gpa.alloc(u8, len);
-    errdefer gpa.free(buf);
-    try reader.readSliceAll(buf);
-    assert(buf.len == len);
-    return buf;
-}
-
 // ---- JSON & URI helpers ----
-
-fn strip_content_length(raw: []const u8) []const u8 {
-    assert(raw.len <= max_rpc_bytes);
-    const trimmed = std.mem.trimStart(u8, raw, " \t\r\n");
-    if (!std.ascii.startsWithIgnoreCase(trimmed, "Content-Length:")) return trimmed;
-    const sep = std.mem.indexOf(u8, trimmed, "\r\n\r\n") orelse
-        (std.mem.indexOf(u8, trimmed, "\n\n") orelse return trimmed);
-    const off: usize = if (trimmed[sep] == '\r') sep + 4 else sep + 2;
-    assert(off <= trimmed.len);
-    return trimmed[off..];
-}
 
 fn is_cfg_doc(uri: []const u8, lang: []const u8) bool {
     assert(uri.len > 0);
@@ -678,52 +578,6 @@ fn uri_stem(uri: []const u8) []const u8 {
     if (std.ascii.endsWithIgnoreCase(uri, ".tla")) return uri[0 .. uri.len - 4];
     if (std.ascii.endsWithIgnoreCase(uri, ".cfg")) return uri[0 .. uri.len - 4];
     return uri;
-}
-
-fn append_json_id(gpa: std.mem.Allocator, out: *std.ArrayList(u8), id: std.json.Value) !void {
-    assert(out.items.len <= max_rpc_bytes);
-    switch (id) {
-        .integer => |n| try out.print(gpa, "{d}", .{n}),
-        .string => |s| try lsp_text.append_json_string(gpa, out, s),
-        else => try out.appendSlice(gpa, "null"),
-    }
-    assert(out.items.len > 0);
-}
-
-fn get_obj_field(val: ?std.json.Value, key: []const u8) ?std.json.Value {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const v = val orelse return null;
-    if (v != .object) return null;
-    return v.object.get(key);
-}
-
-fn get_str(val: ?std.json.Value, key: []const u8) ?[]const u8 {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .string) f.string else null;
-}
-
-fn get_int(val: ?std.json.Value, key: []const u8) ?i64 {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .integer) f.integer else null;
-}
-
-fn get_bool(val: ?std.json.Value, key: []const u8) ?bool {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .bool) f.bool else null;
-}
-
-fn get_arr_field(val: ?std.json.Value, key: []const u8) ?[]const std.json.Value {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .array) f.array.items else null;
 }
 
 fn parse_position(val: ?std.json.Value) ?Position {

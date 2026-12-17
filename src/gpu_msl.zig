@@ -1690,6 +1690,25 @@ const ProgUsage = struct {
     vm_act_has_loops: bool = false,
 };
 
+/// MSL `simd_alloc_*` helper template: (fn qualifier, name suffix, atomic address space).
+const simd_alloc_fmt =
+    "{s} u32 simd_alloc_{s}({s} atomic_uint* ctr) {{\n" ++
+    "    u64 mask = (u64)(simd_vote::vote_t)simd_ballot(true);\n" ++
+    "    u32 total = popcnt64(mask);\n" ++
+    "    u32 rank = simd_prefix_exclusive_sum(1u);\n" ++
+    "    u32 base = 0u;\n" ++
+    "    if (simd_is_first()) {{\n" ++
+    "        base = atomic_fetch_add_explicit(ctr, total, memory_order_relaxed);\n" ++
+    "    }}\n" ++
+    "    return simd_broadcast_first(base) + rank;\n" ++
+    "}}\n\n";
+
+/// Linear-probe loop head shared by the MSL and CUDA `visited_insert` emitters.
+const probe_loop_head =
+    "    u32 slot = (u32)(mix ^ (mix >> 32)) & table_mask;\n" ++
+    "    u32 limit = (max_probe <= table_mask) ? max_probe : (table_mask + 1u);\n" ++
+    "    for (u32 p = 0u; p < limit; ++p) {{\n";
+
 const Emitter = struct {
     gpa: Allocator,
     buf: std.ArrayList(u8) = .empty,
@@ -1867,29 +1886,10 @@ const Emitter = struct {
         const fq = self.fn_qual();
         assert(self.target == .msl);
         assert(fq.len > 0);
-        try self.fmt(
-            "{s} u32 simd_alloc_dev(device atomic_uint* ctr) {{\n" ++
-                "    u64 mask = (u64)(simd_vote::vote_t)simd_ballot(true);\n" ++
-                "    u32 total = popcnt64(mask);\n" ++
-                "    u32 rank = simd_prefix_exclusive_sum(1u);\n" ++
-                "    u32 base = 0u;\n" ++
-                "    if (simd_is_first()) {{\n" ++
-                "        base = atomic_fetch_add_explicit(ctr, total, memory_order_relaxed);\n" ++
-                "    }}\n" ++
-                "    return simd_broadcast_first(base) + rank;\n" ++
-                "}}\n\n" ++
-                "{s} u32 simd_alloc_tg(threadgroup atomic_uint* ctr) {{\n" ++
-                "    u64 mask = (u64)(simd_vote::vote_t)simd_ballot(true);\n" ++
-                "    u32 total = popcnt64(mask);\n" ++
-                "    u32 rank = simd_prefix_exclusive_sum(1u);\n" ++
-                "    u32 base = 0u;\n" ++
-                "    if (simd_is_first()) {{\n" ++
-                "        base = atomic_fetch_add_explicit(ctr, total, memory_order_relaxed);\n" ++
-                "    }}\n" ++
-                "    return simd_broadcast_first(base) + rank;\n" ++
-                "}}\n\n",
-            .{ fq, fq },
-        );
+        const spaces = [_][2][]const u8{ .{ "dev", "device" }, .{ "tg", "threadgroup" } };
+        inline for (spaces) |space| {
+            try self.fmt(simd_alloc_fmt, .{ fq, space[0], space[1] });
+        }
     }
 
     fn emit_scalar_word_ops(self: *Emitter, kind: WordKind) Allocator.Error!void {
@@ -2264,9 +2264,7 @@ const Emitter = struct {
                 "    StateWord key, u32 table_mask, u32 max_probe\n" ++
                 ") {{\n" ++
                 "    u64 mix = mix_word(key); u32 ready = fp30_tag(mix) | 2u;\n" ++
-                "    u32 slot = (u32)(mix ^ (mix >> 32)) & table_mask;\n" ++
-                "    u32 limit = (max_probe <= table_mask) ? max_probe : (table_mask + 1u);\n" ++
-                "    for (u32 p = 0u; p < limit; ++p) {{\n" ++
+                probe_loop_head ++
                 "        u32 cur = atomic_load_explicit(&tags[slot], memory_order_relaxed);\n" ++
                 "        if (cur == 0u) return 1;\n" ++
                 "        if (cur == ready && eql_slot_msl(slots, slot, key)) return 0;\n" ++
@@ -2315,9 +2313,7 @@ const Emitter = struct {
                 "    u64 mix = mix_word(key); u64 fp = fp62_tag(mix);\n" ++
                 "    unsigned long long writing = (unsigned long long)(fp | 1ULL);\n" ++
                 "    unsigned long long ready = (unsigned long long)(fp | 2ULL);\n" ++
-                "    u32 slot = (u32)(mix ^ (mix >> 32)) & table_mask;\n" ++
-                "    u32 limit = (max_probe <= table_mask) ? max_probe : (table_mask + 1u);\n" ++
-                "    for (u32 p = 0u; p < limit; ++p) {{\n" ++
+                probe_loop_head ++
                 "        unsigned long long cur = atomicAdd(&tags[slot], 0ULL);\n" ++
                 "        if (cur == 0ULL) {{\n" ++
                 "            unsigned long long old = atomicCAS(&tags[slot], 0ULL, writing);\n" ++

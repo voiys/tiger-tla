@@ -31,7 +31,6 @@ pub const exit_gate_failed: u8 = mutate.exit_gate_failed;
 pub const observations_cap: usize = 64;
 const obligations_per_inv_max: usize = 32;
 const inv_walk_steps_max: u32 = 8192;
-const workers_max: u32 = 1024;
 
 comptime {
     assert(exit_gate_failed == 24);
@@ -243,13 +242,7 @@ pub const VacuityResult = struct {
 
 // ==================================================================== runner
 
-fn elapsed_ms_since(io: std.Io, start: std.Io.Timestamp) u64 {
-    if (comptime builtin.target.os.tag == .freestanding) return 0;
-    const ms = start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
-    assert(ms < 1 << 50);
-    assert(start.nanoseconds >= 0);
-    return @intCast(@max(ms, 0));
-}
+const elapsed_ms_since = mutate.elapsed_ms_since;
 
 pub fn run_buffers(
     gpa: Allocator,
@@ -260,12 +253,10 @@ pub fn run_buffers(
 ) !VacuityResult {
     assert(tla_src.len > 0);
     assert(opts.workers >= 1);
-    const start = std.Io.Timestamp.now(io, .awake);
-    const spec = mutate.LoadedSpec.load_buffers(gpa, io, tla_src, cfg_src) catch |err| {
-        return make_spec_error(gpa, err, elapsed_ms_since(io, start));
+    const source: mutate.SpecSource = .{
+        .buffers = .{ .tla_src = tla_src, .cfg_src = cfg_src },
     };
-    defer spec.destroy(gpa);
-    return run_loaded(gpa, io, spec, opts, start);
+    return mutate.run_source(VacuityResult, run_loaded, gpa, io, source, opts);
 }
 
 pub fn run_file(
@@ -277,29 +268,12 @@ pub fn run_file(
 ) !VacuityResult {
     assert(spec_path.len > 0);
     assert(opts.workers >= 1);
-    const start = std.Io.Timestamp.now(io, .awake);
-    const spec = mutate.LoadedSpec.load_file(
-        gpa,
-        io,
-        spec_path,
-        cfg_path_opt,
-        opts.library_dirs,
-    ) catch |err| {
-        return make_spec_error(gpa, err, elapsed_ms_since(io, start));
-    };
-    defer spec.destroy(gpa);
-    return run_loaded(gpa, io, spec, opts, start);
-}
-
-fn make_spec_error(gpa: Allocator, err: anyerror, elapsed: u64) !VacuityResult {
-    assert(elapsed < 1 << 50);
-    const msg = try std.fmt.allocPrint(
-        gpa,
-        "Failed to load specification: {s}",
-        .{@errorName(err)},
-    );
-    assert(msg.len > 0);
-    return .{ .status = .spec_error, .message = msg, .elapsed_ms = elapsed };
+    const source: mutate.SpecSource = .{ .file = .{
+        .spec_path = spec_path,
+        .cfg_path = cfg_path_opt,
+        .library_dirs = opts.library_dirs,
+    } };
+    return mutate.run_source(VacuityResult, run_loaded, gpa, io, source, opts);
 }
 
 fn run_loaded(
@@ -315,12 +289,7 @@ fn run_loaded(
     errdefer res.deinit(gpa);
     const base_buf = try spec.build_combined(gpa, 0, spec.sources.items[0].bytes);
     defer gpa.free(base_buf);
-    const check_opts: types.CheckOptions = .{
-        .workers = opts.workers,
-        .check_deadlock = opts.check_deadlock,
-        .quiet = true,
-        .no_warning = true,
-    };
+    const check_opts = mutate.baseline_check_options(opts.workers, opts.check_deadlock);
     var base = pipeline.check_buffers(gpa, io, base_buf, spec.cfg_text, check_opts);
     defer base.deinit(gpa);
     res.baseline_status = base.status;
@@ -330,14 +299,7 @@ fn run_loaded(
     res.baseline_init_distinct = base.init_distinct;
     if (base.status != .ok) {
         res.status = .baseline_failed;
-        res.message = try std.fmt.allocPrint(
-            gpa,
-            "Baseline specification failed ({s}): {s}",
-            .{
-                base.status.label(),
-                base.violated_name orelse (base.message orelse "check failed"),
-            },
-        );
+        res.message = try mutate.baseline_failure_message(gpa, &base);
         res.elapsed_ms = elapsed_ms_since(io, start);
         return res;
     }
@@ -1448,18 +1410,60 @@ pub fn run_flag_cli(
 }
 
 const QualityCli = struct {
-    spec: ?[]const u8 = null,
+    base: mutate.CliBase = .{},
     config: ?[]const u8 = null,
     opts: VacuityOptions = .{},
-    help: bool = false,
     obs_list: std.ArrayList([]const u8) = .empty,
-    lib_dirs: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *QualityCli, gpa: Allocator) void {
         assert(self.obs_list.items.len <= observations_cap);
-        assert(self.lib_dirs.items.len <= 256);
         self.obs_list.deinit(gpa);
-        self.lib_dirs.deinit(gpa);
+        self.base.deinit(gpa);
+    }
+
+    pub fn parse_flag(self: *QualityCli, arg: []const u8) bool {
+        assert(self.opts.workers >= 1);
+        assert(self.obs_list.items.len <= observations_cap);
+        if (std.mem.eql(u8, arg, "-deadlock")) {
+            self.opts.check_deadlock = false;
+        } else if (std.mem.eql(u8, arg, "--no-vacuity")) {
+            self.opts.check_vacuity = false;
+        } else if (std.mem.eql(u8, arg, "--vacuity") or std.mem.eql(u8, arg, "-vacuity")) {
+            self.opts.check_vacuity = true;
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    pub fn parse_valued(
+        self: *QualityCli,
+        gpa: Allocator,
+        cpu_count: u32,
+        arg: []const u8,
+        val: []const u8,
+        w: *std.Io.Writer,
+    ) !bool {
+        assert(arg.len > 0 and arg[0] == '-');
+        assert(cpu_count >= 1);
+        if (std.mem.eql(u8, arg, "-config") or std.mem.eql(u8, arg, "--config")) {
+            if (val.len == 0) return false;
+            self.config = val;
+        } else if (std.mem.eql(u8, arg, "--observation") or
+            std.mem.eql(u8, arg, "-observation"))
+        {
+            if (val.len == 0 or self.obs_list.items.len >= observations_cap) {
+                try w.writeAll("Error: invalid or too many --observation predicates.\n");
+                return false;
+            }
+            try self.obs_list.append(gpa, val);
+        } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
+            self.opts.workers = mutate.parse_workers(val, cpu_count) orelse return false;
+        } else {
+            try w.print("Error: unsupported quality option {s}\n", .{arg});
+            return false;
+        }
+        return true;
     }
 };
 
@@ -1475,114 +1479,18 @@ pub fn run_quality_cli(
     assert(argv.len < std.math.maxInt(u32));
     var cli: QualityCli = .{};
     defer cli.deinit(gpa);
-    for (env_libs) |d| try cli.lib_dirs.append(gpa, d);
-    if (!try parse_quality_args(gpa, cpu_count, argv, &cli, w)) return exit_usage;
-    if (cli.help) {
-        try w.writeAll(quality_usage);
-        return 0;
-    }
-    const spec_arg = cli.spec orelse {
-        try w.writeAll("Error: quality requires a SPEC[.tla] argument.\n" ++ quality_usage);
-        return exit_usage;
+    const text: mutate.CliText = .{
+        .usage = quality_usage,
+        .missing = "Error: quality requires a SPEC[.tla] argument.\n",
     };
+    if (try mutate.start_cli(QualityCli, gpa, cpu_count, env_libs, argv, w, &cli, text)) |code| {
+        return code;
+    }
     cli.opts.observations = cli.obs_list.items;
-    cli.opts.library_dirs = cli.lib_dirs.items;
-    var paths = try mutate.resolve_spec_paths(gpa, spec_arg, cli.config);
+    cli.opts.library_dirs = cli.base.lib_dirs.items;
+    var paths = try mutate.resolve_spec_paths(gpa, cli.base.positional.?, cli.config);
     defer paths.deinit(gpa);
     return run_flag_cli(gpa, io, paths.spec_path, paths.config_path, cli.opts, w);
-}
-
-fn parse_quality_args(
-    gpa: Allocator,
-    cpu_count: u32,
-    argv: []const []const u8,
-    out: *QualityCli,
-    w: *std.Io.Writer,
-) !bool {
-    assert(cpu_count >= 1);
-    assert(out.spec == null);
-    var i: usize = 0;
-    while (i < argv.len) : (i += 1) {
-        const arg = argv[i];
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-help") or
-            std.mem.eql(u8, arg, "-h"))
-        {
-            out.help = true;
-            return true;
-        } else if (std.mem.eql(u8, arg, "-json") or std.mem.eql(u8, arg, "--json")) {
-            out.opts.json_output = true;
-        } else if (std.mem.eql(u8, arg, "-deadlock")) {
-            out.opts.check_deadlock = false;
-        } else if (std.mem.eql(u8, arg, "--no-vacuity")) {
-            out.opts.check_vacuity = false;
-        } else if (std.mem.eql(u8, arg, "--vacuity") or std.mem.eql(u8, arg, "-vacuity")) {
-            out.opts.check_vacuity = true;
-        } else if (std.mem.startsWith(u8, arg, "-DTLA-Library=")) {
-            try append_libs(gpa, &out.lib_dirs, arg["-DTLA-Library=".len..]);
-        } else if (arg.len > 0 and arg[0] == '-') {
-            if (!try parse_quality_valued(gpa, cpu_count, argv, &i, out, w)) return false;
-        } else if (out.spec == null) {
-            if (arg.len == 0) return false;
-            out.spec = arg;
-        } else {
-            try w.print("Error: unexpected extra argument {s}\n", .{arg});
-            return false;
-        }
-    }
-    return true;
-}
-
-fn parse_quality_valued(
-    gpa: Allocator,
-    cpu_count: u32,
-    argv: []const []const u8,
-    idx: *usize,
-    out: *QualityCli,
-    w: *std.Io.Writer,
-) !bool {
-    const arg = argv[idx.*];
-    assert(arg.len > 0 and arg[0] == '-');
-    assert(cpu_count >= 1);
-    if (idx.* + 1 >= argv.len) {
-        try w.print("Error: missing value for option {s}\n", .{arg});
-        return false;
-    }
-    const val = argv[idx.* + 1];
-    if (std.mem.eql(u8, arg, "-config") or std.mem.eql(u8, arg, "--config")) {
-        if (val.len == 0) return false;
-        out.config = val;
-    } else if (std.mem.eql(u8, arg, "--observation") or std.mem.eql(u8, arg, "-observation")) {
-        if (val.len == 0 or out.obs_list.items.len >= observations_cap) {
-            try w.writeAll("Error: invalid or too many --observation predicates.\n");
-            return false;
-        }
-        try out.obs_list.append(gpa, val);
-    } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
-        if (std.mem.eql(u8, val, "auto")) {
-            out.opts.workers = @min(cpu_count, workers_max);
-        } else {
-            const n = std.fmt.parseUnsigned(u32, val, 10) catch 0;
-            if (n == 0 or n > workers_max) return false;
-            out.opts.workers = n;
-        }
-    } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
-        try append_libs(gpa, &out.lib_dirs, val);
-    } else {
-        try w.print("Error: unsupported quality option {s}\n", .{arg});
-        return false;
-    }
-    idx.* += 1;
-    return true;
-}
-
-fn append_libs(gpa: Allocator, list: *std.ArrayList([]const u8), raw: []const u8) !void {
-    assert(list.items.len <= 256);
-    assert(raw.len < std.math.maxInt(u32));
-    const sep: u8 = if (comptime builtin.target.os.tag == .windows) ';' else ':';
-    var it = std.mem.splitScalar(u8, raw, sep);
-    while (it.next()) |item| {
-        if (item.len > 0 and list.items.len < 256) try list.append(gpa, item);
-    }
 }
 
 // ==================================================================== tests

@@ -697,23 +697,6 @@ const BtorBuilder = struct {
         });
     }
 
-    fn resize_s(self: *BtorBuilder, a: u32, target_w: u32) BtorError!u32 {
-        const w = self.width_of(a);
-        assert(target_w >= 1);
-        assert(target_w <= max_bv_bits);
-        if (w == target_w) return a;
-        if (target_w < w) return self.slice(a, target_w - 1, 0);
-        const sid = try self.sort(target_w);
-        return self.emit_cached(.{
-            .nid = 0,
-            .op = .sext,
-            .sid = sid,
-            .width = target_w,
-            .a = a,
-            .b = target_w - w,
-        });
-    }
-
     fn format_btor2(
         self: *const BtorBuilder,
         gpa: Allocator,

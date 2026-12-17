@@ -1045,6 +1045,19 @@ pub const ValuePool = struct {
         strings: *intern.StringPool,
     ) !void {
         assert(strings.buckets.items.len == @as(usize, strings.mask) + 1);
+        target.reset_blank(gpa, strings);
+        errdefer target.deinit();
+        try target.buckets.resize(gpa, 1024);
+        @memset(target.buckets.items, none);
+        try target.init_constants();
+        assert(target.empty_set != none);
+        assert(target.consistent());
+    }
+
+    /// Overwrites `target` with an empty pool (no entries, buckets, constants) bound to `strings`.
+    fn reset_blank(target: *ValuePool, gpa: std.mem.Allocator, strings: *intern.StringPool) void {
+        assert(strings.buckets.items.len == @as(usize, strings.mask) + 1);
+        assert(std.math.isPowerOfTwo(strings.buckets.items.len));
         target.* = .{
             .gpa = gpa,
             .strings = strings,
@@ -1076,12 +1089,6 @@ pub const ValuePool = struct {
             .kid_buf = .empty,
             .set_scratch = .empty,
         };
-        errdefer target.deinit();
-        try target.buckets.resize(gpa, 1024);
-        @memset(target.buckets.items, none);
-        try target.init_constants();
-        assert(target.empty_set != none);
-        assert(target.consistent());
     }
 
     fn init_constants(self: *ValuePool) Error!void {
@@ -1136,9 +1143,18 @@ pub const ValuePool = struct {
         assert(self.buckets.items.len == 0 or std.math.isPowerOfTwo(self.buckets.items.len));
         const gpa = self.gpa;
         self.arenas[0].deinit(gpa);
-        self.arenas[1].deinit(gpa);
         self.buckets.deinit(gpa);
         self.small_ints.deinit(gpa);
+        self.deinit_local();
+    }
+
+    /// Frees everything a pool owns besides the permanent arena, buckets and small ints
+    /// (the only state a worker pool owns).
+    fn deinit_local(self: *ValuePool) void {
+        const gpa = self.gpa;
+        assert(self.arenas[1].entries.items.len <= arena_entries_max);
+        assert(self.small_ints_ro.len == 0 or self.shared_perm != null);
+        self.arenas[1].deinit(gpa);
         self.str_vals.deinit(gpa);
         self.model_vals.deinit(gpa);
         self.str_hashes.deinit(gpa);
@@ -1172,41 +1188,15 @@ pub const ValuePool = struct {
     ) error{OutOfMemory}!void {
         assert(master.consistent());
         assert(master.shared_perm == null);
-        target.* = .{
-            .gpa = gpa,
-            .strings = master.strings,
-            .arenas = .{ .{}, .{} },
-            .buckets = .empty,
-            .bucket_used = 0,
-            .small_ints = .empty,
-            .str_vals = .empty,
-            .model_vals = .empty,
-            .str_hashes = .empty,
-            .bool_ids = master.bool_ids,
-            .inf_ids = master.inf_ids,
-            .empty_tuple = master.empty_tuple,
-            .empty_set = master.empty_set,
-            .err_msg = .empty,
-            .cmp_stack = .empty,
-            .eq_stack = .empty,
-            .mem_stack = .empty,
-            .ens_stack = .empty,
-            .fp_stack = .empty,
-            .fmt_stack = .empty,
-            .pro_stack = .empty,
-            .pro_map = .empty,
-            .sort_tmp = .empty,
-            .sort_buf = .empty,
-            .gen_idx = .empty,
-            .gen_kids = .empty,
-            .mat_out = .empty,
-            .kid_buf = .empty,
-            .set_scratch = .empty,
-            .shared_perm = &master.arenas[0],
-            .shared_perm_pool = master,
-            .small_ints_ro = master.small_ints.items,
-            .perm_lazy_end = master.perm_lazy_end,
-        };
+        target.reset_blank(gpa, master.strings);
+        target.bool_ids = master.bool_ids;
+        target.inf_ids = master.inf_ids;
+        target.empty_tuple = master.empty_tuple;
+        target.empty_set = master.empty_set;
+        target.shared_perm = &master.arenas[0];
+        target.shared_perm_pool = master;
+        target.small_ints_ro = master.small_ints.items;
+        target.perm_lazy_end = master.perm_lazy_end;
         errdefer target.deinit_worker();
         try target.str_vals.appendSlice(gpa, master.str_vals.items);
         try target.model_vals.appendSlice(gpa, master.model_vals.items);
@@ -1217,31 +1207,7 @@ pub const ValuePool = struct {
     pub fn deinit_worker(self: *ValuePool) void {
         assert(self.shared_perm != null);
         assert(self.arenas[0].entries.items.len == 0);
-        const gpa = self.gpa;
-        self.arenas[1].deinit(gpa);
-        self.str_vals.deinit(gpa);
-        self.model_vals.deinit(gpa);
-        self.str_hashes.deinit(gpa);
-        self.err_msg.deinit(gpa);
-        self.cmp_stack.deinit(gpa);
-        self.eq_stack.deinit(gpa);
-        self.mem_stack.deinit(gpa);
-        self.ens_stack.deinit(gpa);
-        self.fp_stack.deinit(gpa);
-        self.fmt_stack.deinit(gpa);
-        self.pro_stack.deinit(gpa);
-        self.pro_map.deinit(gpa);
-        self.sort_tmp.deinit(gpa);
-        self.sort_buf.deinit(gpa);
-        self.gen_idx.deinit(gpa);
-        self.gen_kids.deinit(gpa);
-        self.mat_out.deinit(gpa);
-        self.kid_buf.deinit(gpa);
-        self.set_scratch.deinit(gpa);
-        self.worker_enums.deinit(gpa);
-        self.worker_fps.deinit(gpa);
-        self.worker_flags.deinit(gpa);
-        self.scratch_enum_dirty.deinit(gpa);
+        self.deinit_local();
     }
 
     /// Re-binds read-only arenas before a parallel BFS level.
@@ -2824,19 +2790,6 @@ pub const ValuePool = struct {
         };
         if (handle + 1 > self.scratch_lazy_end) self.scratch_lazy_end = handle + 1;
         return self.alloc(.scratch, e, &.{});
-    }
-
-    /// A lazily evaluated function (recursive or over a non-enumerable domain), with overrides
-    /// from EXCEPT (later pairs win).
-    pub fn mk_lazy_fcn(
-        self: *ValuePool,
-        handle: u32,
-        keys: []const ValueId,
-        vals: []const ValueId,
-    ) Error!ValueId {
-        assert(keys.len == vals.len);
-        assert(handle != none);
-        return self.mk_lazy_fcn_dom(handle, none, keys, vals);
     }
 
     /// Lazy function with an optional evaluated domain value stored in `e.i`.
@@ -8206,7 +8159,7 @@ pub const ValuePool = struct {
                 continue;
             }
             const src = try self.promote_source(x, allow_lazy);
-            if (try self.promote_push_kids(src)) continue;
+            if (try self.push_scratch_kids(self, src, true)) continue;
             const p = try self.promote_build(x, src);
             assert(!is_scratch(p));
             try self.pro_map.put(self.gpa, x, p);
@@ -8239,47 +8192,45 @@ pub const ValuePool = struct {
         return x;
     }
 
-    fn promote_push_kids(self: *ValuePool, src: ValueId) Error!bool {
+    /// Pushes onto `pro_stack` every scratch child of `src` (a node of `src_pool`) not yet mapped.
+    /// `lazy_i` also follows a `lazy_fcn`'s domain id stored in `e.i` (only same-pool promotion
+    /// can reach lazy functions). Returns whether anything was pushed.
+    fn push_scratch_kids(
+        self: *ValuePool,
+        src_pool: *const ValuePool,
+        src: ValueId,
+        comptime lazy_i: bool,
+    ) Error!bool {
         assert(src != none);
         assert(self.consistent());
-        const e = self.get(src);
+        const e = src_pool.get(src);
         var pushed = false;
         if (has_kids(e.tag)) {
             const r = value_kid_range(e);
-            const kids = self.kids_slice(src)[r[0]..r[1]];
-            for (kids) |c| {
-                if (is_scratch(c) and !self.pro_map.contains(c)) {
-                    try self.pro_stack.append(self.gpa, c);
-                    pushed = true;
-                }
+            for (src_pool.kids_slice(src)[r[0]..r[1]]) |c| {
+                pushed = (try self.push_pending(c)) or pushed;
             }
-            if (e.tag == .lazy_fcn and e.i != none) {
-                const c: ValueId = @intCast(e.i);
-                if (is_scratch(c) and !self.pro_map.contains(c)) {
-                    try self.pro_stack.append(self.gpa, c);
-                    pushed = true;
-                }
+            if (lazy_i and e.tag == .lazy_fcn and e.i != none) {
+                pushed = (try self.push_pending(@intCast(e.i))) or pushed;
             }
             return pushed;
         }
         switch (e.tag) {
-            .subset, .seq_set, .k_subset, .filter_set => {
-                if (is_scratch(e.a) and !self.pro_map.contains(e.a)) {
-                    try self.pro_stack.append(self.gpa, e.a);
-                    pushed = true;
-                }
-            },
+            .subset, .seq_set, .k_subset, .filter_set => pushed = try self.push_pending(e.a),
             .fcn_set, .cup, .cap, .diff => {
-                for ([_]ValueId{ e.a, e.b }) |c| {
-                    if (is_scratch(c) and !self.pro_map.contains(c)) {
-                        try self.pro_stack.append(self.gpa, c);
-                        pushed = true;
-                    }
-                }
+                pushed = try self.push_pending(e.a);
+                pushed = (try self.push_pending(e.b)) or pushed;
             },
             else => {},
         }
         return pushed;
+    }
+
+    inline fn push_pending(self: *ValuePool, c: ValueId) Error!bool {
+        assert(self.consistent());
+        if (!is_scratch(c) or self.pro_map.contains(c)) return false;
+        try self.pro_stack.append(self.gpa, c);
+        return true;
     }
 
     fn promote_build(self: *ValuePool, x: ValueId, src: ValueId) Error!ValueId {
@@ -8316,10 +8267,25 @@ pub const ValuePool = struct {
             e.i = @intFromBool(self.any_has_lazy(kids[r[0]..r[1]]));
         }
         self.promoted_flags(&e, kids);
+        return self.intern_promoted(self, x, src, e, kids);
+    }
+
+    /// Hash-conses the promoted entry `e` into the permanent arena, carrying over the cached
+    /// fingerprint of `src` (or `x`) from `src_pool`.
+    fn intern_promoted(
+        self: *ValuePool,
+        src_pool: *const ValuePool,
+        x: ValueId,
+        src: ValueId,
+        e: Entry,
+        kids: []const u32,
+    ) Error!ValueId {
+        assert(x != none and src != none);
+        assert(self.consistent());
         const h = self.struct_hash(e, kids);
         if (self.intern_find(h, e, kids)) |found| return found;
-        const src_fp = self.fp_cached(src);
-        const fp = if (!src_fp.is_zero()) src_fp else self.fp_cached(x);
+        const src_fp = src_pool.fp_cached(src);
+        const fp = if (!src_fp.is_zero()) src_fp else src_pool.fp_cached(x);
         const id = try self.alloc(.perm, e, kids);
         if ((e.tag == .filter_set or e.tag == .lazy_fcn) and e.b + 1 > self.perm_lazy_end) {
             self.perm_lazy_end = e.b + 1;
@@ -8350,52 +8316,12 @@ pub const ValuePool = struct {
                 continue;
             }
             const src = try src_pool.promote_source(x, false);
-            if (try self.promote_from_push_kids(src_pool, src)) continue;
+            if (try self.push_scratch_kids(src_pool, src, false)) continue;
             const id = try self.promote_from_build(src_pool, x, src);
             try self.pro_map.put(self.gpa, x, id);
             _ = self.pro_stack.pop();
         }
         return self.promoted(v);
-    }
-
-    fn promote_from_push_kids(
-        self: *ValuePool,
-        src_pool: *const ValuePool,
-        src: ValueId,
-    ) Error!bool {
-        assert(src != none);
-        assert(self.shared_perm == null);
-        const e = src_pool.get(src);
-        var pushed = false;
-        if (has_kids(e.tag)) {
-            const r = value_kid_range(e);
-            const kids = src_pool.kids_slice(src)[r[0]..r[1]];
-            for (kids) |c| {
-                if (is_scratch(c) and !self.pro_map.contains(c)) {
-                    try self.pro_stack.append(self.gpa, c);
-                    pushed = true;
-                }
-            }
-            return pushed;
-        }
-        switch (e.tag) {
-            .subset, .seq_set, .k_subset, .filter_set => {
-                if (is_scratch(e.a) and !self.pro_map.contains(e.a)) {
-                    try self.pro_stack.append(self.gpa, e.a);
-                    pushed = true;
-                }
-            },
-            .fcn_set, .cup, .cap, .diff => {
-                for ([_]ValueId{ e.a, e.b }) |c| {
-                    if (is_scratch(c) and !self.pro_map.contains(c)) {
-                        try self.pro_stack.append(self.gpa, c);
-                        pushed = true;
-                    }
-                }
-            },
-            else => {},
-        }
-        return pushed;
     }
 
     fn promote_from_build(
@@ -8426,21 +8352,7 @@ pub const ValuePool = struct {
         }
         const kids = self.kid_buf.items[kbase..];
         self.promoted_flags(&e, kids);
-        const h = self.struct_hash(e, kids);
-        if (self.intern_find(h, e, kids)) |found| return found;
-        const src_fp = src_pool.fp_cached(src);
-        const fp = if (!src_fp.is_zero()) src_fp else src_pool.fp_cached(x);
-        const id = try self.alloc(.perm, e, kids);
-        if ((e.tag == .filter_set or e.tag == .lazy_fcn) and e.b + 1 > self.perm_lazy_end) {
-            self.perm_lazy_end = e.b + 1;
-        }
-        if (!fp.is_zero()) {
-            self.arenas[0].fps.items[slot(id)] = fp;
-        } else if (e.deep) {
-            _ = try self.try_fp_direct(id);
-        }
-        try self.intern_insert(h, id);
-        return id;
+        return self.intern_promoted(src_pool, x, src, e, kids);
     }
 
     /// Copies a value from `src_pool` (sharing the same permanent arena) into `self`'s scratch
@@ -8485,7 +8397,7 @@ pub const ValuePool = struct {
                 _ = self.pro_stack.pop();
                 continue;
             }
-            if (try self.clone_push_kids(src_pool, src)) continue;
+            if (try self.push_scratch_kids(src_pool, src, false)) continue;
             const id = try self.clone_build_node(src_pool, x, src);
             try self.pro_map.put(self.gpa, x, id);
             _ = self.pro_stack.pop();
@@ -8512,46 +8424,6 @@ pub const ValuePool = struct {
             if (c != none) return c;
         }
         return x;
-    }
-
-    fn clone_push_kids(
-        self: *ValuePool,
-        src_pool: *const ValuePool,
-        src: ValueId,
-    ) Error!bool {
-        assert(src != none and is_scratch(src));
-        const e = src_pool.get(src);
-        assert(e.tag != .filter_set and e.tag != .lazy_fcn);
-        var pushed = false;
-        if (has_kids(e.tag)) {
-            const r = value_kid_range(e);
-            const kids = src_pool.kids_slice(src)[r[0]..r[1]];
-            for (kids) |c| {
-                if (is_scratch(c) and !self.pro_map.contains(c)) {
-                    try self.pro_stack.append(self.gpa, c);
-                    pushed = true;
-                }
-            }
-            return pushed;
-        }
-        switch (e.tag) {
-            .subset, .seq_set, .k_subset => {
-                if (is_scratch(e.a) and !self.pro_map.contains(e.a)) {
-                    try self.pro_stack.append(self.gpa, e.a);
-                    pushed = true;
-                }
-            },
-            .fcn_set, .cup, .cap, .diff => {
-                for ([_]ValueId{ e.a, e.b }) |c| {
-                    if (is_scratch(c) and !self.pro_map.contains(c)) {
-                        try self.pro_stack.append(self.gpa, c);
-                        pushed = true;
-                    }
-                }
-            },
-            else => {},
-        }
-        return pushed;
     }
 
     fn clone_build_node(

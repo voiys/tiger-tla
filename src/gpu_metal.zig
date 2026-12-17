@@ -1395,53 +1395,6 @@ fn dispatch_wide_wave(
     return out_total;
 }
 
-fn dispatch_one_wave(
-    ctx: *MetalCtx,
-    prog: *const GpuProgram,
-    bufs: *MetalBuffers,
-    wide: ?*WideCommitBufs,
-    cur_in: **MetalBuf,
-    cur_out: **MetalBuf,
-    flen: u32,
-    chk_dl: u32,
-    cfg: GpuRunConfig,
-    max_pow: u6,
-    res: *GpuRunResult,
-) MetalError!u32 {
-    assert(flen > 0 and flen <= bufs.frontier_cap);
-    assert(bufs.table_pow2 >= 8 and bufs.table_pow2 <= max_pow);
-    if (wide) |w| {
-        return dispatch_wide_wave(
-            ctx,
-            prog,
-            bufs,
-            w,
-            cur_in,
-            cur_out,
-            flen,
-            chk_dl,
-            cfg,
-            max_pow,
-            res,
-        );
-    }
-    buf_as(*u32, bufs.out_count).* = 0;
-    const args = build_wave_args(
-        bufs,
-        cur_in.*,
-        cur_out.*,
-        bufs.frontier_cap,
-        bufs.out_count,
-        flen,
-        chk_dl,
-        cfg,
-    );
-    if (MetalBridge.ttla_metal_dispatch_wave(ctx, &args) != 0) return error.MetalDispatchFailed;
-    res.generated += buf_as(*u64, bufs.gen_count).*;
-    if (buf_as(*u32, bufs.viol_flag).* != 0) return 0;
-    return buf_as(*u32, bufs.out_count).*;
-}
-
 fn dispatch_bfs_batch(
     ctx: *MetalCtx,
     prog: *const GpuProgram,

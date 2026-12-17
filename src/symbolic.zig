@@ -4039,13 +4039,13 @@ const SchemaInfer = struct {
 
     fn mask_set(m: *[2]u64, vi: u32) void {
         assert(vi < 128);
-        assert(@intFromPtr(m) != 0);
         m[vi >> 6] |= @as(u64, 1) << @intCast(vi & 63);
+        assert(mask_has(m.*, vi));
     }
 
     fn mask_has(m: [2]u64, vi: u32) bool {
         assert(vi < 128);
-        assert((m[0] | m[1]) == (m[0] | m[1]));
+        assert((vi >> 6) < m.len);
         return (m[vi >> 6] & (@as(u64, 1) << @intCast(vi & 63))) != 0;
     }
 
@@ -8702,6 +8702,41 @@ const Lowerer = struct {
         }
     }
 
+    /// Starts iterating a quantifier domain of `qlen` values stored from `qstart` in `quant_vals`.
+    fn enter_domain_frame(self: *Lowerer, f: *Frame, qstart: u32, qlen: u32) void {
+        assert(f.step == 0);
+        assert(qstart + qlen <= self.quant_vals.items.len);
+        f.a = qstart;
+        f.b = qlen;
+        f.step = 1;
+        f.c = @intCast(self.vstack.items.len);
+    }
+
+    /// Binds `vname` to the next domain value of `f` and schedules `body` under that binding.
+    /// Returns false once every domain value has been visited (results are on `vstack`).
+    fn push_next_domain_bind(
+        self: *Lowerer,
+        f: *Frame,
+        vname: StrId,
+        body: NodeId,
+    ) SymError!bool {
+        assert(f.step >= 1);
+        const idx = f.step - 1;
+        if (idx >= f.b) return false;
+        const kv = self.quant_vals.items[f.a + idx];
+        const ksym = try self.sym_from_const_value(kv);
+        const bhead = try self.push_bind(.{
+            .kind = .val,
+            .name = vname,
+            .next = f.bind,
+            .a = ksym,
+        });
+        f.step += 1;
+        const fc = f.*;
+        try self.push_eval(body, fc.env, bhead, .both, fc.primed);
+        return true;
+    }
+
     fn step_set_filter(self: *Lowerer) SymError!void {
         assert(self.frames.items.len > 0);
         const f = &self.frames.items[self.frames.items.len - 1];
@@ -8715,26 +8750,9 @@ const Lowerer = struct {
             if (!try self.extract_fin_domain(set_id, &self.quant_vals, &self.quant_bits)) {
                 return error.Unsupported;
             }
-            f.a = qstart;
-            f.b = @intCast(self.quant_vals.items.len - qstart);
-            f.step = 1;
-            f.c = @intCast(self.vstack.items.len);
+            self.enter_domain_frame(f, qstart, @intCast(self.quant_vals.items.len - qstart));
         }
-        const idx = f.step - 1;
-        if (idx < f.b) {
-            const kv = self.quant_vals.items[f.a + idx];
-            const ksym = try self.sym_from_const_value(kv);
-            const bhead = try self.push_bind(.{
-                .kind = .val,
-                .name = vname,
-                .next = f.bind,
-                .a = ksym,
-            });
-            f.step += 1;
-            const fc = f.*;
-            try self.push_eval(sf.pred, fc.env, bhead, .both, fc.primed);
-            return;
-        }
+        if (try self.push_next_domain_bind(f, vname, sf.pred)) return;
         const qstart = f.a;
         const qlen = f.b;
         const base = f.c;
@@ -8776,26 +8794,9 @@ const Lowerer = struct {
             f.def_lit = self.get_val_def(set_id);
             const qstart = (try self.push_const_quant_domain(set_id)) orelse
                 return error.Unsupported;
-            f.a = qstart;
-            f.b = @intCast(self.quant_vals.items.len - qstart);
-            f.step = 1;
-            f.c = @intCast(self.vstack.items.len);
+            self.enter_domain_frame(f, qstart, @intCast(self.quant_vals.items.len - qstart));
         }
-        const idx = f.step - 1;
-        if (idx < f.b) {
-            const kv = self.quant_vals.items[f.a + idx];
-            const ksym = try self.sym_from_const_value(kv);
-            const bhead = try self.push_bind(.{
-                .kind = .val,
-                .name = vname,
-                .next = f.bind,
-                .a = ksym,
-            });
-            f.step += 1;
-            const fc = f.*;
-            try self.push_eval(sm.elem, fc.env, bhead, .both, fc.primed);
-            return;
-        }
+        if (try self.push_next_domain_bind(f, vname, sm.elem)) return;
         const qstart = f.a;
         const qlen = f.b;
         const base = f.c;
@@ -8827,26 +8828,9 @@ const Lowerer = struct {
             }
             const qlen: u32 = @intCast(self.quant_vals.items.len - qstart);
             if (qlen == 0) return error.Unsupported;
-            f.a = qstart;
-            f.b = qlen;
-            f.step = 1;
-            f.c = @intCast(self.vstack.items.len);
+            self.enter_domain_frame(f, qstart, qlen);
         }
-        const idx = f.step - 1;
-        if (idx < f.b) {
-            const kv = self.quant_vals.items[f.a + idx];
-            const ksym = try self.sym_from_const_value(kv);
-            const bhead = try self.push_bind(.{
-                .kind = .val,
-                .name = vname,
-                .next = f.bind,
-                .a = ksym,
-            });
-            f.step += 1;
-            const fc = f.*;
-            try self.push_eval(ch.body, fc.env, bhead, .both, fc.primed);
-            return;
-        }
+        if (try self.push_next_domain_bind(f, vname, ch.body)) return;
         try self.finish_choose(f.*);
     }
 
@@ -9011,26 +8995,9 @@ const Lowerer = struct {
             f.def_lit = self.get_val_def(dom_id);
             const qstart = (try self.push_const_quant_domain(dom_id)) orelse
                 return error.Unsupported;
-            f.a = qstart;
-            f.b = @intCast(self.quant_vals.items.len - qstart);
-            f.step = 1;
-            f.c = @intCast(self.vstack.items.len);
+            self.enter_domain_frame(f, qstart, @intCast(self.quant_vals.items.len - qstart));
         }
-        const idx = f.step - 1;
-        if (idx < f.b) {
-            const kv = self.quant_vals.items[f.a + idx];
-            const ksym = try self.sym_from_const_value(kv);
-            const bhead = try self.push_bind(.{
-                .kind = .val,
-                .name = vname,
-                .next = f.bind,
-                .a = ksym,
-            });
-            f.step += 1;
-            const fc = f.*;
-            try self.push_eval(fd.body, fc.env, bhead, .both, fc.primed);
-            return;
-        }
+        if (try self.push_next_domain_bind(f, vname, fd.body)) return;
         const qstart = f.a;
         const qlen = f.b;
         const base = f.c;
@@ -9357,25 +9324,6 @@ const Lowerer = struct {
         f.a += 1;
         f.c = 0;
         f.step = 0;
-    }
-
-    fn alloc_fresh_like_elem(self: *Lowerer, base_id: SymValId) SymError!SymValId {
-        assert(base_id < self.vals.items.len);
-        return switch (self.vals.items[base_id]) {
-            .tuple_v => |t| if (t.len > 0)
-                self.alloc_fresh_like(self.val_ids.items[t.start])
-            else
-                error.Unsupported,
-            .record_v => |r| if (r.len > 0)
-                self.alloc_fresh_like(self.fields.items[r.start].val)
-            else
-                error.Unsupported,
-            .fcn_v => |f| if (f.len > 0)
-                self.alloc_fresh_like(self.fcn_entries.items[f.start].val)
-            else
-                error.Unsupported,
-            else => error.Unsupported,
-        };
     }
 
     fn lookup_record_field(self: *const Lowerer, rec_id: SymValId, name: StrId) ?SymValId {
@@ -11562,6 +11510,28 @@ const Driver = struct {
         return .{ .lit = try low.solver.mk_or(disj.items), .def = def_acc };
     }
 
+    /// Lowers each of `preds` over (`cur`, `nxt`) and returns (conjunction, conjoined defs).
+    fn conj_pred_pair(
+        gpa: Allocator,
+        low: *Lowerer,
+        preds: []const eval.Pred,
+        cur: []const SymValId,
+        nxt: ?[]const SymValId,
+    ) SymError!LitDef {
+        assert(cur.len == low.env.var_count());
+        assert(nxt == null or nxt.?.len == low.env.var_count());
+        if (preds.len == 0) return .{ .lit = smt.lit_true, .def = smt.lit_true };
+        var conj: std.ArrayList(smt.Lit) = .empty;
+        defer conj.deinit(gpa);
+        var def_acc: smt.Lit = smt.lit_true;
+        for (preds) |p| {
+            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, false);
+            def_acc = try conj_def_pair(low, def_acc, low.last_def);
+            try conj.append(gpa, lit);
+        }
+        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+    }
+
     fn encode_constraints_pair(
         self: *Driver,
         low: *Lowerer,
@@ -11569,18 +11539,7 @@ const Driver = struct {
     ) SymError!LitDef {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
-        if (self.env.constraints.items.len == 0) {
-            return .{ .lit = smt.lit_true, .def = smt.lit_true };
-        }
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        var def_acc: smt.Lit = smt.lit_true;
-        for (self.env.constraints.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .pos, 0, false);
-            def_acc = try conj_def_pair(low, def_acc, low.last_def);
-            try conj.append(self.gpa, lit);
-        }
-        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+        return conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null);
     }
 
     fn encode_action_constraints_pair(
@@ -11591,18 +11550,7 @@ const Driver = struct {
     ) SymError!LitDef {
         assert(cur.len == self.env.var_count() and nxt.len == self.env.var_count());
         assert(self.env.frozen);
-        if (self.env.action_constraints.items.len == 0) {
-            return .{ .lit = smt.lit_true, .def = smt.lit_true };
-        }
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        var def_acc: smt.Lit = smt.lit_true;
-        for (self.env.action_constraints.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, false);
-            def_acc = try conj_def_pair(low, def_acc, low.last_def);
-            try conj.append(self.gpa, lit);
-        }
-        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+        return conj_pred_pair(self.gpa, low, self.env.action_constraints.items, cur, nxt);
     }
 
     fn encode_all_invs_pos(self: *Driver, low: *Lowerer, st: []const SymValId) SymError!smt.Lit {
@@ -12735,18 +12683,7 @@ const Prover = struct {
     ) SymError!Driver.LitDef {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
-        if (self.env.constraints.items.len == 0) {
-            return .{ .lit = smt.lit_true, .def = smt.lit_true };
-        }
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        var def_acc: smt.Lit = smt.lit_true;
-        for (self.env.constraints.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .pos, 0, false);
-            def_acc = try Driver.conj_def_pair(low, def_acc, low.last_def);
-            try conj.append(self.gpa, lit);
-        }
-        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+        return Driver.conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null);
     }
 
     fn encode_action_constraints_pair(
@@ -12757,18 +12694,7 @@ const Prover = struct {
     ) SymError!Driver.LitDef {
         assert(cur.len == self.env.var_count() and nxt.len == self.env.var_count());
         assert(self.env.frozen);
-        if (self.env.action_constraints.items.len == 0) {
-            return .{ .lit = smt.lit_true, .def = smt.lit_true };
-        }
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        var def_acc: smt.Lit = smt.lit_true;
-        for (self.env.action_constraints.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, false);
-            def_acc = try Driver.conj_def_pair(low, def_acc, low.last_def);
-            try conj.append(self.gpa, lit);
-        }
-        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+        return Driver.conj_pred_pair(self.gpa, low, self.env.action_constraints.items, cur, nxt);
     }
 
     fn encode_all_invs_pos(self: *Prover, low: *Lowerer, st: []const SymValId) SymError!smt.Lit {

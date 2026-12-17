@@ -458,7 +458,7 @@ fn init_test_pool(gpa: std.mem.Allocator, strings: *intern.StringPool, pool: *Va
     errdefer strings.deinit(gpa);
     try pool.init_in_place(gpa, strings);
     assert(pool.consistent());
-    assert(strings.count() >= 0);
+    assert(pool.empty_set != value.none);
 }
 
 test "apalache_ops: SetAsFun, FunAsSeq, Guess, Gen, erasure ops" {

@@ -12,8 +12,12 @@ const intern = @import("intern.zig");
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const value = @import("value.zig");
+const json_doc = @import("json_doc.zig");
 
 const Allocator = std.mem.Allocator;
+const JsonKind = json_doc.JsonKind;
+const JsonNode = json_doc.JsonNode;
+const JsonDoc = json_doc.JsonDoc;
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const StrId = intern.StrId;
@@ -1014,80 +1018,6 @@ fn combine_fcns(gpa: Allocator, pool: *ValuePool, a: ValueId, b: ValueId) Decode
 
 // ============================================================ Iterative JSON Parser
 
-const JsonKind = enum(u8) { null, bool, int, num, str, arr, obj };
-
-const JsonNode = struct {
-    kind: JsonKind,
-    int_val: i64 = 0,
-    start: u32 = 0,
-    end: u32 = 0,
-    a: u32 = 0,
-    b: u32 = 0,
-};
-
-const JsonDoc = struct {
-    src: []const u8,
-    nodes: std.ArrayList(JsonNode) = .empty,
-    kids: std.ArrayList(u32) = .empty,
-    text: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *JsonDoc, gpa: Allocator) void {
-        assert(self.nodes.items.len <= json_nodes_max);
-        assert(self.kids.items.len <= json_nodes_max * 2);
-        self.nodes.deinit(gpa);
-        self.kids.deinit(gpa);
-        self.text.deinit(gpa);
-    }
-
-    fn node(self: *const JsonDoc, id: u32) JsonNode {
-        assert(id < self.nodes.items.len);
-        assert(self.nodes.items[id].end >= self.nodes.items[id].start);
-        return self.nodes.items[id];
-    }
-
-    fn str(self: *const JsonDoc, id: u32) []const u8 {
-        const n = self.node(id);
-        assert(n.kind == .str);
-        return self.text.items[n.a .. n.a + n.b];
-    }
-
-    fn items(self: *const JsonDoc, id: u32) []const u32 {
-        const n = self.node(id);
-        assert(n.kind == .arr);
-        return self.kids.items[n.a .. n.a + n.b];
-    }
-
-    fn entry_count(self: *const JsonDoc, id: u32) u32 {
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        return n.b;
-    }
-
-    fn entry_key(self: *const JsonDoc, id: u32, k: u32) []const u8 {
-        const n = self.node(id);
-        assert(n.kind == .obj and k < n.b);
-        return self.str(self.kids.items[n.a + 2 * k]);
-    }
-
-    fn entry_val(self: *const JsonDoc, id: u32, k: u32) u32 {
-        const n = self.node(id);
-        assert(n.kind == .obj and k < n.b);
-        return self.kids.items[n.a + 2 * k + 1];
-    }
-
-    fn get(self: *const JsonDoc, obj_id: u32, key: []const u8) ?u32 {
-        const n = self.node(obj_id);
-        assert(n.kind == .obj);
-        var k: u32 = 0;
-        while (k < n.b) : (k += 1) {
-            if (std.mem.eql(u8, self.entry_key(obj_id, k), key)) {
-                return self.entry_val(obj_id, k);
-            }
-        }
-        return null;
-    }
-};
-
 const JsonFrame = struct {
     is_obj: bool,
     node_id: u32,
@@ -1257,7 +1187,7 @@ fn parse_json_scalar(
         pos.* += 4;
         return add_json_node(gpa, doc, .{
             .kind = .bool,
-            .int_val = 1,
+            .int = 1,
             .start = @intCast(start),
             .end = @intCast(pos.*),
         });
@@ -1266,7 +1196,7 @@ fn parse_json_scalar(
         pos.* += 5;
         return add_json_node(gpa, doc, .{
             .kind = .bool,
-            .int_val = 0,
+            .int = 0,
             .start = @intCast(start),
             .end = @intCast(pos.*),
         });
@@ -1383,7 +1313,7 @@ fn parse_json_number(
         const iv = std.fmt.parseInt(i64, raw, 10) catch return error.InvalidBigInt;
         return add_json_node(gpa, doc, .{
             .kind = .int,
-            .int_val = iv,
+            .int = iv,
             .start = @intCast(start),
             .end = @intCast(pos.*),
         });
@@ -1494,10 +1424,10 @@ fn decode_trace_header(
         res.vars = vars_out;
     }
     if (doc.get(root_id, "loop")) |loop_id| {
-        if (doc.node(loop_id).kind != .int or doc.node(loop_id).int_val < 0) {
+        if (doc.node(loop_id).kind != .int or doc.node(loop_id).int < 0) {
             return error.InvalidItf;
         }
-        res.loop_to = @intCast(doc.node(loop_id).int_val);
+        res.loop_to = @intCast(doc.node(loop_id).int);
     }
     if (doc.get(root_id, "#meta")) |meta_id| {
         if (doc.node(meta_id).kind == .obj) {
@@ -1530,8 +1460,8 @@ fn decode_trace_states(
         if (doc.get(sid, "#meta")) |sm_id| {
             if (doc.node(sm_id).kind == .obj) {
                 if (doc.get(sm_id, "index")) |idx_id| {
-                    if (doc.node(idx_id).kind == .int and doc.node(idx_id).int_val >= 0) {
-                        st_idx = @intCast(doc.node(idx_id).int_val);
+                    if (doc.node(idx_id).kind == .int and doc.node(idx_id).int >= 0) {
+                        st_idx = @intCast(doc.node(idx_id).int);
                     }
                 }
                 if (doc.get(sm_id, "action")) |act_id| {
@@ -1660,8 +1590,8 @@ fn build_itf_value(
     assert(pool.consistent());
     assert(out[j] == none);
     return switch (n.kind) {
-        .bool => pool.mk_bool(n.int_val != 0),
-        .int => pool.mk_int(n.int_val),
+        .bool => pool.mk_bool(n.int != 0),
+        .int => pool.mk_int(n.int),
         .str => pool.mk_str_text(doc.str(j)),
         .null, .num => error.InvalidItf,
         .arr => blk: {
@@ -1869,10 +1799,10 @@ fn emit_one_ndjson_node(
     const n = doc.node(j);
     assert(j < doc.nodes.items.len);
     switch (n.kind) {
-        .bool => try out.appendSlice(gpa, if (n.int_val != 0) "true" else "false"),
+        .bool => try out.appendSlice(gpa, if (n.int != 0) "true" else "false"),
         .int => {
             var buf: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "{d}", .{n.int_val}) catch unreachable;
+            const s = std.fmt.bufPrint(&buf, "{d}", .{n.int}) catch unreachable;
             try out.appendSlice(gpa, s);
         },
         .str => try write_json_str(gpa, out, doc.str(j)),

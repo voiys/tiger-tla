@@ -11836,19 +11836,6 @@ fn val_kind_card(vk: ValKind) ?u32 {
     return c;
 }
 
-fn replace_term(
-    gpa: Allocator,
-    src: []const Term,
-    idx: usize,
-    repl: Term,
-) Allocator.Error![]const Term {
-    assert(idx < src.len);
-    const out = try gpa.dupe(Term, src);
-    out[idx] = repl;
-    assert(out.len == src.len);
-    return out;
-}
-
 fn append_u16(gpa: Allocator, src: []const u16, extra: u16) Allocator.Error![]const u16 {
     assert(src.len < 64);
     const out = try gpa.alloc(u16, src.len + 1);

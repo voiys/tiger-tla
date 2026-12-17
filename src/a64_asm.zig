@@ -436,13 +436,6 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
-    /// `STR Xt, [Xn, Xm, LSL #3]`
-    pub fn str_reg64_lsl3(self: *Asm, src: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(idx != .sp_zr);
-        try self.emit(0xF8207800 | (idx.enc() << 16) | (base.enc() << 5) | src.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
     /// `LDRB Wt, [Xn, Xm]`
     pub fn ldrb_reg(self: *Asm, dst: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
         assert(dst != .sp_zr and idx != .sp_zr);
@@ -596,18 +589,6 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
-    pub fn adds_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(true, false, true, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn subs_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(true, true, true, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
     pub fn adds_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
         assert(dst != .sp_zr);
         try self.emit_addsub_reg(false, false, true, dst, rn, rm, .lsl, 0);
@@ -629,18 +610,6 @@ pub const Asm = struct {
     pub fn cmp_rr64(self: *Asm, rn: Reg, rm: Reg) error{OutOfMemory}!void {
         assert(rn != .sp_zr and rm != .sp_zr);
         try self.emit_addsub_reg(true, true, true, xzr, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn neg64(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        try self.emit(0xCB0003E0 | (src.enc() << 16) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn negs64(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        try self.emit(0xEB0003E0 | (src.enc() << 16) | dst.enc());
         assert(self.buf.items.len >= 4);
     }
 
@@ -706,12 +675,6 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
-    pub fn tst_rr32(self: *Asm, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x6A00001F | (rm.enc() << 16) | (rn.enc() << 5));
-        assert(self.buf.items.len >= 4);
-    }
-
     pub fn lsl_ri64(self: *Asm, dst: Reg, src: Reg, amt: u6) error{OutOfMemory}!void {
         assert(dst != .sp_zr and src != .sp_zr);
         if (amt == 0) return self.mov_rr64(dst, src);
@@ -725,13 +688,6 @@ pub const Asm = struct {
         assert(dst != .sp_zr and src != .sp_zr);
         if (amt == 0) return self.mov_rr64(dst, src);
         try self.emit(0xD340FC00 | (@as(u32, amt) << 16) | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn asr_ri64(self: *Asm, dst: Reg, src: Reg, amt: u6) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        if (amt == 0) return self.mov_rr64(dst, src);
-        try self.emit(0x9340FC00 | (@as(u32, amt) << 16) | (src.enc() << 5) | dst.enc());
         assert(self.buf.items.len >= 4);
     }
 
@@ -912,14 +868,6 @@ pub const Asm = struct {
     pub fn b_placeholder(self: *Asm) error{OutOfMemory}!u32 {
         const at = self.pos();
         try self.emit(0x14000000);
-        assert(self.pos() == at + 4);
-        assert((at & 3) == 0);
-        return at;
-    }
-
-    pub fn bl_placeholder(self: *Asm) error{OutOfMemory}!u32 {
-        const at = self.pos();
-        try self.emit(0x94000000);
         assert(self.pos() == at + 4);
         assert((at & 3) == 0);
         return at;

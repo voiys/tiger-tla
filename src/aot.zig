@@ -22,6 +22,7 @@ const host_rt = @import("gpu_host_rt.zig");
 const gpu_jit_rt = @import("gpu_jit_rt.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 const gpu_jit_a64 = @import("gpu_jit_a64.zig");
+const SpinBarrier = @import("spin_barrier.zig").SpinBarrier;
 
 const Allocator = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
@@ -1356,52 +1357,7 @@ fn table_slots(workers: u32, n_init: usize) u64 {
 
 // ====================================================================== worker pool
 
-const barrier_spin_limit: u32 = 256;
 const worker_stack_size: usize = 8 * 1024 * 1024;
-
-const SpinBarrier = struct {
-    total: u32,
-    arrived: std.atomic.Value(u32) = .init(0),
-    generation: std.atomic.Value(u32) = .init(0),
-    waiters: std.atomic.Value(u32) = .init(0),
-
-    fn wait(self: *SpinBarrier) void {
-        assert(self.total > 0);
-        assert(self.total <= workers_max);
-        const gen = self.generation.load(.acquire);
-        const prev = self.arrived.fetchAdd(1, .acq_rel);
-        assert(prev < self.total);
-        if (prev + 1 == self.total) {
-            self.arrived.store(0, .monotonic);
-            self.generation.store(gen +% 1, .seq_cst);
-            if (self.waiters.load(.seq_cst) != 0) {
-                var io_t: std.Io.Threaded = .init_single_threaded;
-                io_t.io().futexWake(u32, &self.generation.raw, std.math.maxInt(u32));
-            }
-            return;
-        }
-        var spins: u32 = 0;
-        while (self.generation.load(.acquire) == gen) {
-            if (spins < barrier_spin_limit) {
-                std.atomic.spinLoopHint();
-                spins += 1;
-                continue;
-            }
-            self.park(gen);
-        }
-    }
-
-    fn park(self: *SpinBarrier, gen: u32) void {
-        assert(self.total > 1);
-        assert(self.total <= workers_max);
-        _ = self.waiters.fetchAdd(1, .seq_cst);
-        defer _ = self.waiters.fetchSub(1, .acq_rel);
-        if (self.generation.load(.seq_cst) == gen) {
-            var io_t: std.Io.Threaded = .init_single_threaded;
-            io_t.io().futexWaitUncancelable(u32, &self.generation.raw, gen);
-        }
-    }
-};
 
 /// `workers - 1` persistent threads plus the calling thread; one job per `run`.
 const Pool = struct {
@@ -1418,8 +1374,8 @@ const Pool = struct {
         self.* = .{
             .eng = eng,
             .threads = try eng.gpa.alloc(std.Thread, workers - 1),
-            .start = .{ .total = workers },
-            .done = .{ .total = workers },
+            .start = .init(workers, null),
+            .done = .init(workers, null),
         };
     }
 

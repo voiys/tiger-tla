@@ -22,7 +22,7 @@ pub const exit_gate_failed: u8 = mutate.exit_gate_failed;
 pub const manifest_size_max: u32 = 4 * 1024 * 1024;
 const trace_size_max: u32 = 64 * 1024 * 1024;
 const cases_max: u32 = 4096;
-const workers_max: u32 = 1024;
+const workers_max: u32 = mutate.workers_max;
 
 comptime {
     assert(exit_gate_failed == 24);
@@ -754,13 +754,7 @@ fn parse_toml_string_list(
 
 // ==================================================================== runner
 
-fn elapsed_ms_since(io: std.Io, start: std.Io.Timestamp) u64 {
-    if (comptime builtin.target.os.tag == .freestanding) return 0;
-    const ms = start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
-    assert(ms < 1 << 50);
-    assert(start.nanoseconds >= 0);
-    return @intCast(@max(ms, 0));
-}
+const elapsed_ms_since = mutate.elapsed_ms_since;
 
 pub fn run_file(
     gpa: Allocator,
@@ -1510,15 +1504,43 @@ const suite_usage =
 ;
 
 const SuiteCli = struct {
-    manifest_path: ?[]const u8 = null,
+    base: mutate.CliBase = .{},
     opts: SuiteOptions = .{},
-    help: bool = false,
-    lib_dirs: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *SuiteCli, gpa: Allocator) void {
         assert(self.opts.workers >= 1);
-        assert(self.lib_dirs.items.len <= 256);
-        self.lib_dirs.deinit(gpa);
+        self.base.deinit(gpa);
+    }
+
+    pub fn parse_flag(self: *SuiteCli, arg: []const u8) bool {
+        assert(self.opts.workers >= 1);
+        assert(self.opts.workers <= mutate.workers_max);
+        if (!std.mem.eql(u8, arg, "--fail-fast")) return false;
+        self.opts.fail_fast = true;
+        return true;
+    }
+
+    pub fn parse_valued(
+        self: *SuiteCli,
+        gpa: Allocator,
+        cpu_count: u32,
+        arg: []const u8,
+        val: []const u8,
+        w: *std.Io.Writer,
+    ) !bool {
+        _ = gpa;
+        assert(arg.len > 0 and arg[0] == '-');
+        assert(cpu_count >= 1);
+        if (std.mem.eql(u8, arg, "--filter") or std.mem.eql(u8, arg, "-filter")) {
+            if (val.len == 0) return false;
+            self.opts.filter = val;
+        } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
+            self.opts.workers = mutate.parse_workers(val, cpu_count) orelse return false;
+        } else {
+            try w.print("Error: unsupported suite option {s}\n", .{arg});
+            return false;
+        }
+        return true;
     }
 };
 
@@ -1534,18 +1556,15 @@ pub fn run_cli(
     assert(argv.len < std.math.maxInt(u32));
     var cli: SuiteCli = .{};
     defer cli.deinit(gpa);
-    for (env_libs) |d| try cli.lib_dirs.append(gpa, d);
-    if (!try parse_suite_args(gpa, cpu_count, argv, &cli, w)) return exit_usage;
-    if (cli.help) {
-        try w.writeAll(suite_usage);
-        return 0;
-    }
-    const path = cli.manifest_path orelse {
-        try w.writeAll("Error: suite requires a SUITE.(json|toml|cfg) file.\n" ++ suite_usage);
-        return exit_usage;
+    const text: mutate.CliText = .{
+        .usage = suite_usage,
+        .missing = "Error: suite requires a SUITE.(json|toml|cfg) file.\n",
     };
-    cli.opts.library_dirs = cli.lib_dirs.items;
-    var res = try run_file(gpa, io, path, cli.opts);
+    if (try mutate.start_cli(SuiteCli, gpa, cpu_count, env_libs, argv, w, &cli, text)) |code| {
+        return code;
+    }
+    cli.opts.library_dirs = cli.base.lib_dirs.items;
+    var res = try run_file(gpa, io, cli.base.positional.?, cli.opts);
     defer res.deinit(gpa);
     if (cli.opts.json_output) {
         try write_json(w, &res);
@@ -1553,89 +1572,6 @@ pub fn run_cli(
         try write_text(w, &res);
     }
     return res.exit_code();
-}
-
-fn parse_suite_args(
-    gpa: Allocator,
-    cpu_count: u32,
-    argv: []const []const u8,
-    out: *SuiteCli,
-    w: *std.Io.Writer,
-) !bool {
-    assert(cpu_count >= 1);
-    assert(out.manifest_path == null);
-    var i: usize = 0;
-    while (i < argv.len) : (i += 1) {
-        const arg = argv[i];
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-help") or
-            std.mem.eql(u8, arg, "-h"))
-        {
-            out.help = true;
-            return true;
-        } else if (std.mem.eql(u8, arg, "-json") or std.mem.eql(u8, arg, "--json")) {
-            out.opts.json_output = true;
-        } else if (std.mem.eql(u8, arg, "--fail-fast")) {
-            out.opts.fail_fast = true;
-        } else if (std.mem.startsWith(u8, arg, "-DTLA-Library=")) {
-            try append_libs(gpa, &out.lib_dirs, arg["-DTLA-Library=".len..]);
-        } else if (arg.len > 0 and arg[0] == '-') {
-            if (!try parse_suite_valued(gpa, cpu_count, argv, &i, out, w)) return false;
-        } else if (out.manifest_path == null) {
-            if (arg.len == 0) return false;
-            out.manifest_path = arg;
-        } else {
-            try w.print("Error: unexpected extra argument {s}\n", .{arg});
-            return false;
-        }
-    }
-    return true;
-}
-
-fn parse_suite_valued(
-    gpa: Allocator,
-    cpu_count: u32,
-    argv: []const []const u8,
-    idx: *usize,
-    out: *SuiteCli,
-    w: *std.Io.Writer,
-) !bool {
-    const arg = argv[idx.*];
-    assert(arg.len > 0 and arg[0] == '-');
-    assert(cpu_count >= 1);
-    if (idx.* + 1 >= argv.len) {
-        try w.print("Error: missing value for option {s}\n", .{arg});
-        return false;
-    }
-    const val = argv[idx.* + 1];
-    if (std.mem.eql(u8, arg, "--filter") or std.mem.eql(u8, arg, "-filter")) {
-        if (val.len == 0) return false;
-        out.opts.filter = val;
-    } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
-        if (std.mem.eql(u8, val, "auto")) {
-            out.opts.workers = @min(cpu_count, workers_max);
-        } else {
-            const n = std.fmt.parseUnsigned(u32, val, 10) catch 0;
-            if (n == 0 or n > workers_max) return false;
-            out.opts.workers = n;
-        }
-    } else if (std.mem.eql(u8, arg, "-DTLA-Library")) {
-        try append_libs(gpa, &out.lib_dirs, val);
-    } else {
-        try w.print("Error: unsupported suite option {s}\n", .{arg});
-        return false;
-    }
-    idx.* += 1;
-    return true;
-}
-
-fn append_libs(gpa: Allocator, list: *std.ArrayList([]const u8), raw: []const u8) !void {
-    assert(list.items.len <= 256);
-    assert(raw.len < std.math.maxInt(u32));
-    const sep: u8 = if (comptime builtin.target.os.tag == .windows) ';' else ':';
-    var it = std.mem.splitScalar(u8, raw, sep);
-    while (it.next()) |item| {
-        if (item.len > 0 and list.items.len < 256) try list.append(gpa, item);
-    }
 }
 
 // ==================================================================== tests

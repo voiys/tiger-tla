@@ -16,6 +16,7 @@ const eval = eng.eval;
 const intern = eng.intern;
 const lsp_an = eng.lsp_analyze;
 const lsp_cat = eng.lsp_catalog;
+const jsonrpc = eng.lsp.jsonrpc;
 const lsp_text = eng.lsp_text;
 const module_loader = eng.module_loader;
 const parser = eng.parser;
@@ -29,10 +30,15 @@ const unicode_norm = eng.unicode_norm;
 pub const server_version = build_options.version;
 const default_protocol_version = "2025-03-26";
 const allow_os_io = builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
-const max_rpc_bytes: usize = 16 * 1024 * 1024;
+const max_rpc_bytes: usize = jsonrpc.max_message_bytes;
+const strip_content_length = jsonrpc.strip_content_length;
+const append_json_id = jsonrpc.append_json_id;
+const get_obj_field = jsonrpc.get_field;
+const get_str = jsonrpc.get_str;
+const get_int = jsonrpc.get_int;
+const get_bool = jsonrpc.get_bool;
+const get_arr_field = jsonrpc.get_arr;
 const max_file_bytes: usize = 16 * 1024 * 1024;
-const max_headers: u32 = 64;
-const max_header_len: usize = 4096;
 const max_explore_states: u32 = 2000;
 const max_explore_depth: u32 = 64;
 const max_smoke_depth: u32 = 1000;
@@ -1732,7 +1738,7 @@ pub fn run_stream(
 
 fn read_message(gpa: std.mem.Allocator, reader: *std.Io.Reader, framing: *Framing) ![]u8 {
     assert(max_rpc_bytes > 0);
-    assert(max_headers == 64);
+    assert(jsonrpc.max_headers == 64);
     var ws_skipped: usize = 0;
     while (ws_skipped < max_rpc_bytes) : (ws_skipped += 1) {
         const b = try reader.takeByte();
@@ -1742,7 +1748,7 @@ fn read_message(gpa: std.mem.Allocator, reader: *std.Io.Reader, framing: *Framin
             return read_ndjson_line(gpa, reader, b);
         }
         framing.* = .content_length;
-        return read_content_length_msg(gpa, reader, b);
+        return jsonrpc.read_content_length_message(gpa, reader, b);
     }
     return error.MessageTooLarge;
 }
@@ -1765,40 +1771,6 @@ fn read_ndjson_line(gpa: std.mem.Allocator, reader: *std.Io.Reader, first: u8) !
     return line.toOwnedSlice(gpa);
 }
 
-fn read_content_length_msg(gpa: std.mem.Allocator, reader: *std.Io.Reader, first: u8) ![]u8 {
-    assert(first != '{' and first != '[');
-    var content_len: ?usize = null;
-    var header_line: std.ArrayList(u8) = .empty;
-    defer header_line.deinit(gpa);
-    var headers_seen: u32 = 0;
-    while (headers_seen < max_headers) : (headers_seen += 1) {
-        header_line.clearRetainingCapacity();
-        if (headers_seen == 0) try header_line.append(gpa, first);
-        var saw_nl = false;
-        while (header_line.items.len < max_header_len) {
-            const b = try reader.takeByte();
-            if (b == '\n') {
-                saw_nl = true;
-                break;
-            }
-            if (b != '\r') try header_line.append(gpa, b);
-        }
-        if (!saw_nl) return error.InvalidHeader;
-        if (header_line.items.len == 0) break;
-        if (std.ascii.startsWithIgnoreCase(header_line.items, "Content-Length:")) {
-            const raw = std.mem.trim(u8, header_line.items["Content-Length:".len..], " \t");
-            content_len = std.fmt.parseUnsigned(usize, raw, 10) catch return error.InvalidHeader;
-        }
-    }
-    const len = content_len orelse return error.MissingContentLength;
-    if (len == 0 or len > max_rpc_bytes) return error.MessageTooLarge;
-    const buf = try gpa.alloc(u8, len);
-    errdefer gpa.free(buf);
-    try reader.readSliceAll(buf);
-    assert(buf.len == len);
-    return buf;
-}
-
 fn write_message(writer: *std.Io.Writer, msg: []const u8, framing: Framing) !void {
     assert(msg.len > 0);
     assert(msg.len <= max_rpc_bytes);
@@ -1808,70 +1780,12 @@ fn write_message(writer: *std.Io.Writer, msg: []const u8, framing: Framing) !voi
             try writer.writeByte('\n');
         },
         .content_length => {
-            try writer.print("Content-Length: {d}\r\n\r\n", .{msg.len});
-            try writer.writeAll(msg);
+            try jsonrpc.write_framed_message(writer, msg);
         },
     }
 }
 
 // ---- JSON helpers ----
-
-fn strip_content_length(raw: []const u8) []const u8 {
-    assert(raw.len <= max_rpc_bytes);
-    const trimmed = std.mem.trimStart(u8, raw, " \t\r\n");
-    if (!std.ascii.startsWithIgnoreCase(trimmed, "Content-Length:")) return trimmed;
-    const sep = std.mem.indexOf(u8, trimmed, "\r\n\r\n") orelse
-        (std.mem.indexOf(u8, trimmed, "\n\n") orelse return trimmed);
-    const off: usize = if (trimmed[sep] == '\r') sep + 4 else sep + 2;
-    assert(off <= trimmed.len);
-    return trimmed[off..];
-}
-
-fn append_json_id(gpa: std.mem.Allocator, out: *std.ArrayList(u8), id: std.json.Value) !void {
-    assert(out.items.len <= max_rpc_bytes);
-    switch (id) {
-        .integer => |n| try out.print(gpa, "{d}", .{n}),
-        .string => |s| try lsp_text.append_json_string(gpa, out, s),
-        else => try out.appendSlice(gpa, "null"),
-    }
-    assert(out.items.len > 0);
-}
-
-fn get_obj_field(val: ?std.json.Value, key: []const u8) ?std.json.Value {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const v = val orelse return null;
-    if (v != .object) return null;
-    return v.object.get(key);
-}
-
-fn get_str(val: ?std.json.Value, key: []const u8) ?[]const u8 {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .string) f.string else null;
-}
-
-fn get_int(val: ?std.json.Value, key: []const u8) ?i64 {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .integer) f.integer else null;
-}
-
-fn get_bool(val: ?std.json.Value, key: []const u8) ?bool {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .bool) f.bool else null;
-}
-
-fn get_arr_field(val: ?std.json.Value, key: []const u8) ?[]const std.json.Value {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_obj_field(val, key) orelse return null;
-    return if (f == .array) f.array.items else null;
-}
 
 fn clamp_u32(val: ?i64, default_val: u32, min_val: u32, max_val: u32) u32 {
     assert(min_val <= max_val);

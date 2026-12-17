@@ -26,11 +26,15 @@ const cfg_parser = @import("cfg_parser.zig");
 const module_loader = @import("module_loader.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
+const json_doc = @import("json_doc.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const ModelEnv = eval.ModelEnv;
+const JsonKind = json_doc.JsonKind;
+const JsonNode = json_doc.JsonNode;
+const JsonDoc = json_doc.JsonDoc;
 const StrId = intern.StrId;
 const invalid = intern.invalid_id;
 const none_u32: u32 = std.math.maxInt(u32);
@@ -703,105 +707,6 @@ fn init_trace_env(gpa: Allocator, io: std.Io, m: *TraceModel) Error!?TraceResult
 
 // ==================================================================== Iterative NDJSON Parser
 
-const JsonKind = enum(u8) { null, bool, int, num, str, arr, obj };
-
-const JsonNode = struct {
-    kind: JsonKind,
-    line: u32,
-    start: u32,
-    end: u32 = 0,
-    a: u32 = 0,
-    b: u32 = 0,
-    int: i64 = 0,
-};
-
-const JsonDoc = struct {
-    src: []const u8 = "",
-    nodes: std.ArrayList(JsonNode) = .empty,
-    kids: std.ArrayList(u32) = .empty,
-    text: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *JsonDoc, gpa: Allocator) void {
-        assert(self.kids.items.len <= std.math.maxInt(u32));
-        assert(self.text.items.len <= std.math.maxInt(u32));
-        self.nodes.deinit(gpa);
-        self.kids.deinit(gpa);
-        self.text.deinit(gpa);
-        self.* = .{};
-    }
-
-    fn clear_retaining_capacity(self: *JsonDoc) void {
-        assert(self.kids.items.len <= std.math.maxInt(u32));
-        assert(self.text.items.len <= std.math.maxInt(u32));
-        self.src = "";
-        self.nodes.clearRetainingCapacity();
-        self.kids.clearRetainingCapacity();
-        self.text.clearRetainingCapacity();
-    }
-
-    fn node(self: *const JsonDoc, id: u32) JsonNode {
-        assert(id < self.nodes.items.len);
-        const n = self.nodes.items[id];
-        assert(n.start <= self.src.len);
-        return n;
-    }
-
-    fn str(self: *const JsonDoc, id: u32) []const u8 {
-        const n = self.node(id);
-        assert(n.kind == .str);
-        assert(n.a + n.b <= self.text.items.len);
-        return self.text.items[n.a .. n.a + n.b];
-    }
-
-    fn raw(self: *const JsonDoc, id: u32) []const u8 {
-        const n = self.node(id);
-        assert(n.start <= n.end);
-        assert(n.end <= self.src.len);
-        return self.src[n.start..n.end];
-    }
-
-    fn items(self: *const JsonDoc, id: u32) []const u32 {
-        const n = self.node(id);
-        assert(n.kind == .arr);
-        assert(n.a + n.b <= self.kids.items.len);
-        return self.kids.items[n.a .. n.a + n.b];
-    }
-
-    fn entry_count(self: *const JsonDoc, id: u32) usize {
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        assert(n.a + n.b * 2 <= self.kids.items.len);
-        return n.b;
-    }
-
-    fn entry_key(self: *const JsonDoc, id: u32, idx: usize) u32 {
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        assert(idx < n.b);
-        return self.kids.items[n.a + idx * 2];
-    }
-
-    fn entry_val(self: *const JsonDoc, id: u32, idx: usize) u32 {
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        assert(idx < n.b);
-        return self.kids.items[n.a + idx * 2 + 1];
-    }
-
-    fn get(self: *const JsonDoc, id: u32, key: []const u8) ?u32 {
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        assert(key.len <= std.math.maxInt(u32));
-        var k: usize = 0;
-        while (k < n.b) : (k += 1) {
-            if (std.mem.eql(u8, self.str(self.entry_key(id, k)), key)) {
-                return self.entry_val(id, k);
-            }
-        }
-        return null;
-    }
-};
-
 const JsonParseError = error{ OutOfMemory, InvalidJson };
 
 const JsonFrame = struct {
@@ -1064,65 +969,17 @@ const JsonParser = struct {
     fn parse_escape(self: *JsonParser) JsonParseError!void {
         assert(self.pos < self.end and self.src[self.pos] == '\\');
         self.pos += 1;
-        if (self.pos >= self.end) return self.fail("unterminated escape in JSON string");
-        const ch = self.src[self.pos];
-        self.pos += 1;
-        const mapped: ?u8 = switch (ch) {
-            '"' => '"',
-            '\\' => '\\',
-            '/' => '/',
-            'b' => 0x08,
-            'f' => 0x0c,
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            else => null,
+        json_doc.decode_escape(
+            self.gpa,
+            &self.doc.text,
+            self.src,
+            &self.pos,
+            self.end,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail(escape_message(err)),
         };
-        if (mapped) |b| {
-            try self.doc.text.append(self.gpa, b);
-            return;
-        }
-        if (ch != 'u') return self.fail("invalid escape sequence in JSON string");
-        try self.parse_unicode_escape();
         assert(self.pos <= self.end);
-    }
-
-    fn parse_unicode_escape(self: *JsonParser) JsonParseError!void {
-        assert(self.pos <= self.end);
-        const hi = try self.read_hex4();
-        var cp: u21 = hi;
-        if (hi >= 0xd800 and hi <= 0xdbff) {
-            if (self.end - self.pos < 6 or self.src[self.pos] != '\\' or
-                self.src[self.pos + 1] != 'u')
-            {
-                return self.fail("invalid UTF-16 surrogate pair in JSON string");
-            }
-            self.pos += 2;
-            const lo = try self.read_hex4();
-            if (lo < 0xdc00 or lo > 0xdfff) {
-                return self.fail("invalid low surrogate in JSON string");
-            }
-            cp = 0x10000 + ((@as(u21, hi - 0xd800) << 10) | @as(u21, lo - 0xdc00));
-        } else if (hi >= 0xdc00 and hi <= 0xdfff) {
-            return self.fail("unexpected lone low surrogate in JSON string");
-        }
-        var utf8_buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &utf8_buf) catch {
-            return self.fail("invalid Unicode codepoint in JSON string");
-        };
-        try self.doc.text.appendSlice(self.gpa, utf8_buf[0..n]);
-        assert(n >= 1 and n <= 4);
-    }
-
-    fn read_hex4(self: *JsonParser) JsonParseError!u16 {
-        assert(self.pos <= self.end);
-        if (self.end - self.pos < 4) return self.fail("truncated \\uXXXX escape");
-        const v = std.fmt.parseInt(u16, self.src[self.pos .. self.pos + 4], 16) catch {
-            return self.fail("invalid hex digit in \\uXXXX escape");
-        };
-        self.pos += 4;
-        assert(self.pos <= self.end);
-        return v;
     }
 
     fn parse_number(self: *JsonParser) JsonParseError!u32 {
@@ -1191,6 +1048,22 @@ const JsonParser = struct {
         });
     }
 };
+
+fn escape_message(err: json_doc.EscapeError) []const u8 {
+    const msg_pair = "invalid UTF-16 surrogate pair in JSON string";
+    assert(err != error.OutOfMemory);
+    return switch (err) {
+        error.OutOfMemory => unreachable,
+        error.Unterminated => "unterminated escape in JSON string",
+        error.BadEscape => "invalid escape sequence in JSON string",
+        error.ShortHex => "truncated \\uXXXX escape",
+        error.BadHex => "invalid hex digit in \\uXXXX escape",
+        error.SurrogateUnpaired, error.SurrogateTruncated => msg_pair,
+        error.SurrogateLow => "invalid low surrogate in JSON string",
+        error.SurrogateLone => "unexpected lone low surrogate in JSON string",
+        error.BadCodepoint => "invalid Unicode codepoint in JSON string",
+    };
+}
 
 fn is_digit(ch: u8) bool {
     const ok = ch >= '0' and ch <= '9';
@@ -1488,9 +1361,9 @@ const Matcher = struct {
         const eff_count = if (open) count - 1 else count;
         if (!open and eff_count != total) return false;
         if (eff_count > total) return false;
-        var k: usize = 0;
+        var k: u32 = 0;
         while (k < count) : (k += 1) {
-            const key = self.doc.str(self.doc.entry_key(j, k));
+            const key = self.doc.entry_key(j, k);
             if (std.mem.eql(u8, key, "...")) continue;
             const slot = self.find_record_field(v, key) orelse return false;
             const got = try self.child(self.doc.entry_val(j, k), p.fcn_val_at(v, slot));
@@ -1522,9 +1395,9 @@ const Matcher = struct {
         const eff_count = if (open) count - 1 else count;
         if (!open and eff_count != total) return false;
         if (eff_count > total) return false;
-        var k: usize = 0;
+        var k: u32 = 0;
         while (k < count) : (k += 1) {
-            const key = self.doc.str(self.doc.entry_key(j, k));
+            const key = self.doc.entry_key(j, k);
             if (std.mem.eql(u8, key, "...")) continue;
             const slot = (try self.find_fcn_key(v, key)) orelse return false;
             const got = try self.child(self.doc.entry_val(j, k), p.fcn_val_at(v, slot));
@@ -1556,9 +1429,9 @@ const Matcher = struct {
         const eff_count = if (open) count - 1 else count;
         if (!open and eff_count != total) return false;
         if (eff_count > total) return false;
-        var k: usize = 0;
+        var k: u32 = 0;
         while (k < count) : (k += 1) {
-            const key = self.doc.str(self.doc.entry_key(j, k));
+            const key = self.doc.entry_key(j, k);
             if (std.mem.eql(u8, key, "...")) continue;
             const idx1 = std.fmt.parseInt(u32, key, 10) catch return false;
             if (idx1 == 0 or idx1 > total) return false;
@@ -1966,9 +1839,9 @@ const Engine = struct {
         assert(self.doc.node(obj_id).kind == .obj);
         assert(base + self.n == self.obs_vals.items.len);
         const count = self.doc.entry_count(obj_id);
-        var k: usize = 0;
+        var k: u32 = 0;
         while (k < count) : (k += 1) {
-            const key = self.doc.str(self.doc.entry_key(obj_id, k));
+            const key = self.doc.entry_key(obj_id, k);
             const val_id = self.doc.entry_val(obj_id, k);
             if (!strict_keys and is_envelope_key(key) and self.var_named(key) == null) continue;
             const vi = self.var_named(key) orelse {
@@ -2143,9 +2016,9 @@ const Engine = struct {
         }
         assert(an.kind == .obj);
         const count = self.doc.entry_count(args_id);
-        var k: usize = 0;
+        var k: u32 = 0;
         while (k < count) : (k += 1) {
-            const key = self.doc.str(self.doc.entry_key(args_id, k));
+            const key = self.doc.entry_key(args_id, k);
             const val_j = self.doc.entry_val(args_id, k);
             const bv = self.find_param(key) orelse return false;
             if (!try self.matcher.matches(val_j, bv)) return false;

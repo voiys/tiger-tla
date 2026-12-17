@@ -165,13 +165,6 @@ pub const TempExprPool = struct {
         return self.kids.items[n.kids_start..end];
     }
 
-    pub fn atom_info(self: *const TempExprPool, id: TempId) AtomInfo {
-        const n = self.node(id);
-        assert(n.kind == .atom);
-        assert(n.a < self.atoms.items.len);
-        return self.atoms.items[n.a];
-    }
-
     pub fn bool_const(self: *TempExprPool, gpa: std.mem.Allocator, value: bool) Error!TempId {
         const id = try self.leaf(gpa, .bool_const, level_constant, @intFromBool(value));
         assert(self.node(id).kind == .bool_const);
@@ -3608,6 +3601,35 @@ const Search = struct {
         return null;
     }
 
+    /// Clears every still-pending literal of `rem` that holds at (`s`, `e`), recording `wit` for
+    /// it in `sp_wit`; returns how many were newly satisfied.
+    fn scan_pem_lits(
+        self: *Search,
+        rem: []u64,
+        lits: []const TempId,
+        s: u32,
+        e: ?u32,
+        wit: Target,
+    ) Error!usize {
+        assert(rem.len == mask_words_len(lits.len));
+        assert(self.masks.sp_wit.items.len >= lits.len);
+        var hit: usize = 0;
+        for (rem, 0..) |*word_ptr, wi| {
+            var w = word_ptr.*;
+            while (w != 0) {
+                const bit: usize = @ctz(w);
+                w &= w - 1;
+                const k = (wi << 6) + bit;
+                if (try self.chk.eval_pred(lits[k], s, e)) {
+                    self.masks.sp_wit.items[k] = wit;
+                    mask_clear(rem, k);
+                    hit += 1;
+                }
+            }
+        }
+        return hit;
+    }
+
     fn collect_pem_ae_state(self: *Search, members: []const u32, lits: []const TempId) Error!bool {
         assert(members.len > 0);
         assert(lits.len <= invalid_id);
@@ -3619,20 +3641,8 @@ const Search = struct {
         fill_mask_bits(rem, lits.len);
         var left = lits.len;
         for (members) |m| {
-            const s = self.prod.state_of(m);
-            for (rem, 0..) |*word_ptr, wi| {
-                var w = word_ptr.*;
-                while (w != 0) {
-                    const bit: usize = @ctz(w);
-                    w &= w - 1;
-                    const k = (wi << 6) + bit;
-                    if (try self.chk.eval_pred(lits[k], s, null)) {
-                        self.masks.sp_wit.items[k] = .{ .node = m, .adj = invalid_id };
-                        mask_clear(rem, k);
-                        left -= 1;
-                    }
-                }
-            }
+            const wit: Target = .{ .node = m, .adj = invalid_id };
+            left -= try self.scan_pem_lits(rem, lits, self.prod.state_of(m), null, wit);
             if (left == 0) break;
         }
         if (left != 0) return false;
@@ -3659,23 +3669,10 @@ const Search = struct {
             const s = self.prod.state_of(m);
             var j = self.prod.adj_begin(m);
             const end = self.prod.adj_begin(m + 1);
-            while (j < end) : (j += 1) {
+            while (j < end and left > 0) : (j += 1) {
                 if (!try self.internal(m, j, cid)) continue;
                 const e = self.prod.adj_edge_of(j);
-                for (rem, 0..) |*word_ptr, wi| {
-                    var w = word_ptr.*;
-                    while (w != 0) {
-                        const bit: usize = @ctz(w);
-                        w &= w - 1;
-                        const k = (wi << 6) + bit;
-                        if (try self.chk.eval_pred(lits[k], s, e)) {
-                            self.masks.sp_wit.items[k] = .{ .node = m, .adj = j };
-                            mask_clear(rem, k);
-                            left -= 1;
-                        }
-                    }
-                }
-                if (left == 0) break;
+                left -= try self.scan_pem_lits(rem, lits, s, e, .{ .node = m, .adj = j });
             }
             if (left == 0) break;
         }

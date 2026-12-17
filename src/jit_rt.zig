@@ -924,21 +924,6 @@ pub fn jit_op_binary_stdlib(ctx: *JitCtx, op_u32: u32) callconv(.c) u32 {
     return jit_status_to_u32(ctx, st);
 }
 
-pub fn jit_op_advance_bitset(ctx: *JitCtx) callconv(.c) u32 {
-    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
-    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
-    assert(ctx.lp > 0);
-    const lf = &vm.loops[ctx.lp - 1];
-    return switch (vm.advance_loop_bitset_pub(rc.pool, rc.packed_ctx.?, lf)) {
-        .more => 1,
-        .done => 0,
-        .eval_failed => blk: {
-            ctx.outcome_tag = out_eval_failed;
-            break :blk 2;
-        },
-    };
-}
-
 pub fn jit_op_build(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);

@@ -304,14 +304,6 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 3);
     }
 
-    pub fn mov_mr8(self: *Asm, base: Reg, disp: i32, src: Reg) error{OutOfMemory}!void {
-        assert(@backingInt(base) <= 15 and @backingInt(src) <= 15);
-        try self.emit_rex(0, src.hi(), 0, base.hi(), @backingInt(src) >= 4);
-        try self.emit1(0x88);
-        try self.emit_modrm_disp(src.lo(), base, disp);
-        assert(self.buf.items.len >= 2);
-    }
-
     pub fn mov_mr16(self: *Asm, base: Reg, disp: i32, src: Reg) error{OutOfMemory}!void {
         assert(@backingInt(base) <= 15 and @backingInt(src) <= 15);
         try self.emit1(0x66);
@@ -489,34 +481,6 @@ pub const Asm = struct {
         try self.emit_rex(1, dst.hi(), 0, src.hi(), true);
         try self.emit2(0x63, modrm(3, dst.lo(), src.lo()));
         assert(self.buf.items.len >= 3);
-    }
-
-    pub fn mov_rm32_sib_or(
-        self: *Asm,
-        base: Reg,
-        disp: i32,
-        imm: u32,
-    ) error{OutOfMemory}!void {
-        assert(@backingInt(base) <= 15);
-        try self.emit_rex(0, 0, 0, base.hi(), false);
-        try self.emit1(0x81);
-        try self.emit_modrm_disp(1, base, disp);
-        try self.emit_u32(imm);
-        assert(self.buf.items.len >= 6);
-    }
-
-    pub fn mov_rm32_sib_and(
-        self: *Asm,
-        base: Reg,
-        disp: i32,
-        imm: u32,
-    ) error{OutOfMemory}!void {
-        assert(@backingInt(base) <= 15);
-        try self.emit_rex(0, 0, 0, base.hi(), false);
-        try self.emit1(0x81);
-        try self.emit_modrm_disp(4, base, disp);
-        try self.emit_u32(imm);
-        assert(self.buf.items.len >= 6);
     }
 
     pub fn lea32(self: *Asm, dst: Reg, base: Reg, disp: i32) error{OutOfMemory}!void {
@@ -891,26 +855,11 @@ pub const Asm = struct {
         return patch_pos;
     }
 
-    pub fn rep_movsd(self: *Asm) error{OutOfMemory}!void {
-        const before = self.buf.items.len;
-        try self.emit2(0xF3, 0xA5);
-        assert(self.buf.items.len == before + 2);
-        assert(self.buf.items[before] == 0xF3);
-    }
-
     pub fn repe_cmpsd(self: *Asm) error{OutOfMemory}!void {
         const before = self.buf.items.len;
         try self.emit2(0xF3, 0xA7);
         assert(self.buf.items.len == before + 2);
         assert(self.buf.items[before] == 0xF3);
-    }
-
-    pub fn btr_mr64(self: *Asm, base: Reg, disp: i32, bit_reg: Reg) error{OutOfMemory}!void {
-        assert(@backingInt(base) <= 15 and @backingInt(bit_reg) <= 15);
-        try self.emit_rex(1, bit_reg.hi(), 0, base.hi(), true);
-        try self.emit2(0x0F, 0xB3);
-        try self.emit_modrm_disp(bit_reg.lo(), base, disp);
-        assert(self.buf.items.len >= 4);
     }
 
     pub fn btr_rr64(self: *Asm, dst: Reg, bit_reg: Reg) error{OutOfMemory}!void {

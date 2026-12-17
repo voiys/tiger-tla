@@ -22,6 +22,7 @@ const stdlib = @import("stdlib.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
 const por = @import("por.zig");
+const spin_barrier = @import("spin_barrier.zig");
 const disk_store = @import("disk_store.zig");
 
 const ValueId = value.ValueId;
@@ -2121,72 +2122,29 @@ const WorkerLocalSym = struct {
         value.truncate_list(&self.ephem_pm_hi, 0);
     }
 
-    fn append_local(
+    /// Appends the orbit of `vid` to the persistent (`ephem == false`) or ephemeral lane.
+    fn append_orbit(
         self: *WorkerLocalSym,
+        comptime ephem: bool,
         gpa: std.mem.Allocator,
         dsym: *DirectSym,
         pool: *value.ValuePool,
         vid: ValueId,
     ) value.Error!bool {
+        const lane = if (ephem) &self.ephem_orbs else &self.orbs;
+        const lo = if (ephem) &self.ephem_pm_lo else &self.pm_lo;
+        const hi = if (ephem) &self.ephem_pm_hi else &self.pm_hi;
+        const fps = if (ephem) &self.ephem_sym_fps else &self.sym_fps;
         assert(dsym.small_m >= 2 and vid != none);
-        assert(self.pm_lo.items.len == self.pm_hi.items.len);
+        assert(lo.items.len == hi.items.len);
         try dsym.ensure_orbit_cache(gpa);
         const orb = (try dsym.orb_eval_value(gpa, pool, vid)) orelse return false;
         if (self.flat_mode) {
-            try PackedSymPlan.append_compact_leaf_flat(
-                gpa,
-                dsym,
-                orb,
-                dsym.small_m,
-                pad_group_m(dsym.small_m),
-                &self.orbs,
-                &self.pm_lo,
-                &self.pm_hi,
-            );
+            const pad = pad_group_m(dsym.small_m);
+            const m = dsym.small_m;
+            try PackedSymPlan.append_compact_leaf_flat(gpa, dsym, orb, m, pad, lane, lo, hi);
         } else {
-            try PackedSymPlan.append_compact_leaf(
-                gpa,
-                dsym,
-                orb,
-                dsym.small_m,
-                &self.orbs,
-                &self.sym_fps,
-            );
-        }
-        return true;
-    }
-
-    fn append_ephem(
-        self: *WorkerLocalSym,
-        gpa: std.mem.Allocator,
-        dsym: *DirectSym,
-        pool: *value.ValuePool,
-        vid: ValueId,
-    ) value.Error!bool {
-        assert(dsym.small_m >= 2 and vid != none);
-        assert(self.ephem_pm_lo.items.len == self.ephem_pm_hi.items.len);
-        try dsym.ensure_orbit_cache(gpa);
-        const orb = (try dsym.orb_eval_value(gpa, pool, vid)) orelse return false;
-        if (self.flat_mode) {
-            try PackedSymPlan.append_compact_leaf_flat(
-                gpa,
-                dsym,
-                orb,
-                dsym.small_m,
-                pad_group_m(dsym.small_m),
-                &self.ephem_orbs,
-                &self.ephem_pm_lo,
-                &self.ephem_pm_hi,
-            );
-        } else {
-            try PackedSymPlan.append_compact_leaf(
-                gpa,
-                dsym,
-                orb,
-                dsym.small_m,
-                &self.ephem_orbs,
-                &self.ephem_sym_fps,
-            );
+            try PackedSymPlan.append_compact_leaf(gpa, dsym, orb, dsym.small_m, lane, fps);
         }
         return true;
     }
@@ -6758,6 +6716,7 @@ const ReplayBindings = struct {
 };
 
 const max_general_workers: u32 = 16;
+const worker_spin_limit: u32 = 64;
 const parallel_frontier_min_default: u32 = 512;
 const parallel_packed_level_min: u32 = 1024;
 const parallel_packed_spawn_min: u32 = 4096;
@@ -6765,48 +6724,8 @@ const parallel_packed_large_frontier: u32 = 32_768;
 const parallel_packed_large_level: u32 = 8_192;
 const parallel_commit_min_staged: usize = 4096;
 
-const ThreadGate = enum(u32) { pending, running, cancelled };
-
-const SpinBarrier = struct {
-    total: u32,
-    io: ?std.Io = null,
-    arrived: std.atomic.Value(u32) = .init(0),
-    generation: std.atomic.Value(u32) = .init(0),
-
-    fn init(total: u32, io: ?std.Io) SpinBarrier {
-        assert(total > 0);
-        assert(total <= max_general_workers);
-        return .{ .total = total, .io = io };
-    }
-
-    fn wait(self: *SpinBarrier) void {
-        assert(self.total > 0);
-        const gen = self.generation.load(.acquire);
-        const prev = self.arrived.fetchAdd(1, .acq_rel);
-        assert(prev < self.total);
-        if (prev + 1 == self.total) {
-            self.arrived.store(0, .monotonic);
-            self.generation.store(gen +% 1, .release);
-            if (comptime builtin.target.os.tag != .freestanding) {
-                if (self.io) |io| io.futexWake(u32, &self.generation.raw, self.total);
-            }
-            return;
-        }
-        var spins: u32 = 0;
-        while (self.generation.load(.acquire) == gen) {
-            if (spins < 64) {
-                std.atomic.spinLoopHint();
-                spins += 1;
-            } else if (comptime builtin.target.os.tag != .freestanding) {
-                if (self.io) |io| {
-                    io.futexWaitUncancelable(u32, &self.generation.raw, gen);
-                } else {
-                    std.Thread.yield() catch {};
-                }
-            }
-        }
-    }
-};
+const ThreadGate = spin_barrier.ThreadGate;
+const SpinBarrier = spin_barrier.SpinBarrier;
 
 const LevelSlot = struct {
     meta: std.atomic.Value(u32) = .init(0),
@@ -6996,6 +6915,481 @@ const PermFrame = struct {
 
 const max_flat_curr_stage: u32 = 4_000_000;
 
+/// Evaluation, action-expansion and symmetry-permutation methods whose bodies are identical for
+/// the serial `Checker` and the parallel `GeneralWorker`; each struct re-exports them as methods.
+const SharedEval = struct {
+    inline fn perm_maps(self: anytype) []const PermMap {
+        const maps = if (comptime @TypeOf(self.perms) == []const PermMap)
+            self.perms
+        else
+            self.perms.items;
+        assert(maps.len <= sym_group_max);
+        assert(self.env.frozen);
+        return maps;
+    }
+
+    inline fn flat_perm_list(self: anytype) []const FlatPerm {
+        const list = if (comptime @TypeOf(self.flat_perms) == []const FlatPerm)
+            self.flat_perms
+        else
+            self.flat_perms.items;
+        assert(list.len <= perm_maps(self).len);
+        assert(self.env.frozen);
+        return list;
+    }
+
+    /// Incremental clause evaluation is skipped under `continue_on_error`; workers never run
+    /// in that mode (`parallel_ok` rejects it), so they always allow it.
+    inline fn inc_eval_allowed(self: anytype) bool {
+        const Self = @typeInfo(@TypeOf(self)).pointer.child;
+        assert(self.env.frozen);
+        assert(self.n == self.env.var_count());
+        if (comptime @hasField(Self, "opts")) return !self.opts.continue_on_error;
+        return true;
+    }
+
+    fn eval_view(self: anytype, v: Pred, input: []const ValueId) value.Error!ValueId {
+        assert(input.len == self.n);
+        assert(v.node != invalid);
+        const cm = &self.env.compiled;
+        if (cm.view) |cv| {
+            if (cv.entry != general_ir.invalid_pc and cv.source_node == v.node) {
+                const res = try self.vm.eval_val(cm, cv.entry, self.env, input, null);
+                switch (res) {
+                    .ok => |val| return val,
+                    .fallback, .eval_failed => {},
+                }
+            }
+        }
+        self.eval_fallbacks += 1;
+        return self.env.eval_value(v, input, null);
+    }
+
+    fn eval_compiled_pred(
+        self: anytype,
+        p: Pred,
+        cp: ?general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+    ) value.Error!bool {
+        assert(p.node != invalid);
+        assert(cur.len == self.n);
+        if (cp) |c| {
+            const cm = &self.env.compiled;
+            const can_memo = nxt == null and c.source_node == p.node and
+                c.masks_closed and c.is_pure_total and c.read_cur_mask != 0;
+            if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
+                const res = if (can_memo)
+                    try self.vm.eval_bool_memo(cm, c.entry, self.env, cur, c.read_cur_mask)
+                else
+                    try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
+                switch (res) {
+                    .ok => |b| return b,
+                    .fallback, .eval_failed => {},
+                }
+            }
+            if (can_memo) {
+                const pr = try self.vm.probe_ast_inv_memo(
+                    cm,
+                    p.node,
+                    &self.env.pool,
+                    cur,
+                    c.read_cur_mask,
+                );
+                if (pr.hit) |b| return b;
+                self.eval_fallbacks += 1;
+                const b = try self.env.eval_pred(p, cur, null);
+                if (pr.active) self.vm.store_ast_inv_memo(cm, p.node, pr, b);
+                return b;
+            }
+        }
+        self.eval_fallbacks += 1;
+        return self.env.eval_pred(p, cur, nxt);
+    }
+
+    fn eval_pred_unpacked_inc(
+        self: anytype,
+        p: Pred,
+        cp: ?general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+        s_row: ?[]const ValueId,
+        dirty: u64,
+    ) value.Error!bool {
+        assert(p.node != invalid);
+        assert(cur.len == self.n);
+        if (nxt == null and s_row != null and inc_eval_allowed(self)) {
+            if (cp) |ci| {
+                if (ci.source_node == p.node and ci.masks_closed and ci.is_pure_total) {
+                    if (ci.all_covered) return true;
+                    if ((dirty & ci.read_cur_mask) == 0) return true;
+                    if (ci.clause_len > 0) {
+                        const r = try eval_clauses_unpacked(
+                            &self.vm,
+                            self.env,
+                            ci,
+                            s_row.?,
+                            cur,
+                            dirty,
+                        );
+                        if (r == .hold) return true;
+                        if (r == .violated) return false;
+                    }
+                }
+            }
+        }
+        return self.eval_compiled_pred(p, cp, cur, nxt);
+    }
+
+    fn all_hold_compiled(
+        self: anytype,
+        preds: []const Pred,
+        compiled: []const general_ir.CompiledPred,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+        s_row: ?[]const ValueId,
+    ) value.Error!bool {
+        assert(preds.len <= std.math.maxInt(u32));
+        assert(cur.len == self.n);
+        const dirty: u64 = if (nxt == null and s_row != null and inc_eval_allowed(self))
+            unpacked_dirty_mask(s_row.?, cur, null)
+        else
+            std.math.maxInt(u64);
+        for (preds, 0..) |p, k| {
+            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
+            if (!try self.eval_pred_unpacked_inc(p, cp, cur, nxt, s_row, dirty)) return false;
+        }
+        return true;
+    }
+
+    fn expand_one_action(
+        self: anytype,
+        ai: u32,
+        cur: []const ValueId,
+        record_ords: bool,
+    ) value.Error!void {
+        assert(cur.len == self.n);
+        assert(ai < self.env.actions.items.len);
+        const env = self.env;
+        const cm = &env.compiled;
+        const ca = cm.actions[ai];
+        const before = self.acts.items.len;
+        if (ca.index_var != general_ir.invalid_u16) {
+            if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return;
+        }
+        var handled = false;
+        if (ca.fast_body_entry != general_ir.invalid_pc) {
+            const ar = try self.vm.exec_action(
+                cm,
+                ca.fast_body_entry,
+                env,
+                cur,
+                self.n,
+                &self.rows,
+                &self.acts,
+                ai,
+            );
+            handled = ar == .done;
+        } else if (ca.guard_entry != general_ir.invalid_pc) {
+            const gr = try self.vm.eval_bool(cm, ca.guard_entry, env, cur, null);
+            if (gr == .ok and !gr.ok) return;
+        }
+        if (!handled) {
+            self.eval_fallbacks += 1;
+            try env.eval_next_one(ai, cur, &self.rows, &self.acts);
+        }
+        if (record_ords) {
+            const added = self.acts.items.len - before;
+            try self.por_ords.ensureUnusedCapacity(self.gpa, added);
+            for (0..added) |ord| self.por_ords.appendAssumeCapacity(@intCast(ord));
+        }
+    }
+
+    fn expand_actions(self: anytype, cur: []const ValueId) value.Error!void {
+        assert(cur.len == self.n);
+        const env = self.env;
+        assert(env.compiled.actions.len == env.actions.items.len);
+        for (env.actions.items, 0..) |_, ai| {
+            try self.expand_one_action(@intCast(ai), cur, false);
+        }
+    }
+
+    inline fn permuted(self: anytype, id: ValueId, permutation: u32) value.Error!?ValueId {
+        assert(id != none);
+        assert(permutation < perm_maps(self).len);
+        const pool = &self.env.pool;
+        const e = pool.get(id);
+        return switch (e.tag) {
+            .bool_v, .int_v, .str_v, .interval => id,
+            .tuple, .record, .fcn, .set_enum => if (e.n == 0)
+                id
+            else
+                self.perm_memo.get((@as(u64, permutation) << 32) | id),
+            .model_v => blk: {
+                if (flat_perm_list(self).len > 0 and !value.ValuePool.is_scratch(id)) {
+                    const fp = &flat_perm_list(self)[permutation];
+                    for (fp.from_id[0..fp.len], 0..) |fid, idx| {
+                        if (fid == id) break :blk fp.to_id[idx];
+                    }
+                    break :blk id;
+                }
+                break :blk try self.permuted_model_slow(id, permutation);
+            },
+            else => self.perm_memo.get((@as(u64, permutation) << 32) | id),
+        };
+    }
+
+    noinline fn permuted_model_slow(
+        self: anytype,
+        id: ValueId,
+        permutation: u32,
+    ) value.Error!ValueId {
+        assert(id != none);
+        assert(permutation < perm_maps(self).len);
+        const pool = &self.env.pool;
+        return if (perm_maps(self)[permutation].get(pool.str_of(id))) |to|
+            try pool.mk_model(to)
+        else
+            id;
+    }
+
+    fn permute(self: anytype, root: ValueId, permutation: u32) value.Error!ValueId {
+        assert(root != none);
+        assert(permutation < perm_maps(self).len);
+        if (try self.permuted(root, permutation)) |id| return id;
+        assert(self.perm_work.items.len == 0);
+        try self.perm_work.append(self.gpa, .{ .id = root });
+        defer value.truncate_list(&self.perm_work, 0);
+        while (self.perm_work.items.len > 0) {
+            const top = self.perm_work.items.len - 1;
+            const fr = self.perm_work.items[top];
+            if (!fr.expanded) {
+                if (try self.permuted(fr.id, permutation) != null) {
+                    value.truncate_list(&self.perm_work, top);
+                    continue;
+                }
+                const src = if (self.env.pool.is_fcn_like(fr.id))
+                    fr.id
+                else
+                    try self.env.pool.elems(fr.id);
+                self.perm_work.items[top].src = src;
+                self.perm_work.items[top].expanded = true;
+                if (try self.permute_push_children(src, permutation)) continue;
+            }
+            const cur = self.perm_work.items[top];
+            const image = try self.permute_build(cur.src, permutation);
+            const key = (@as(u64, permutation) << 32) | cur.id;
+            try self.perm_memo.put(self.gpa, key, image);
+            value.truncate_list(&self.perm_work, top);
+        }
+        return (try self.permuted(root, permutation)).?;
+    }
+
+    fn permute_push_children(
+        self: anytype,
+        src: ValueId,
+        permutation: u32,
+    ) value.Error!bool {
+        const pool = &self.env.pool;
+        const entry = pool.get(src);
+        assert(entry.tag == .set_enum or pool.is_fcn_like(src));
+        const kids = StoredValue.kid_count(entry);
+        const first = if (entry.tag == .record) entry.n else 0;
+        assert(first <= kids);
+        const before = self.perm_work.items.len;
+        for (pool.kids_slice(src)[first..kids]) |child| {
+            switch (pool.tag(child)) {
+                .bool_v, .int_v, .str_v, .interval, .model_v => continue,
+                else => {},
+            }
+            if (try self.permuted(child, permutation) == null) {
+                try self.perm_work.append(self.gpa, .{ .id = child });
+            }
+        }
+        return self.perm_work.items.len != before;
+    }
+
+    fn permute_build(self: anytype, src: ValueId, permutation: u32) value.Error!ValueId {
+        const pool = &self.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .set_enum or pool.is_fcn_like(src));
+        assert(permutation < perm_maps(self).len);
+        var unchanged = true;
+        try self.perm_values.resize(self.gpa, e.n);
+        const values = self.perm_values.items;
+        const start = if (e.tag == .record or e.tag == .fcn) e.n else 0;
+        const src_vals = pool.kids_slice(src)[start .. start + e.n];
+        for (values, src_vals) |*item, orig| {
+            item.* = (try self.permuted(orig, permutation)).?;
+            unchanged = unchanged and item.* == orig;
+        }
+        if (e.tag == .fcn) return self.permute_build_fcn(src, permutation, unchanged);
+        if (unchanged) return src;
+        return switch (e.tag) {
+            .tuple => pool.mk_tuple(values),
+            .set_enum => if (e.b == 0 and try_sort_model_set(pool, values))
+                pool.mk_set_sorted(.scratch, values)
+            else
+                pool.mk_set(values),
+            .record => blk: {
+                try self.perm_keys.resize(self.gpa, e.n);
+                @memcpy(self.perm_keys.items, pool.kids_slice(src)[0..e.n]);
+                break :blk pool.mk_record_sorted(.scratch, self.perm_keys.items, values);
+            },
+            else => unreachable,
+        };
+    }
+
+    fn permute_build_fcn(
+        self: anytype,
+        src: ValueId,
+        permutation: u32,
+        same_values: bool,
+    ) value.Error!ValueId {
+        const pool = &self.env.pool;
+        const e = pool.get(src);
+        assert(e.tag == .fcn);
+        assert(e.n == self.perm_values.items.len);
+        try self.perm_keys.resize(self.gpa, e.n);
+        var same_keys = true;
+        const src_keys = pool.kids_slice(src)[0..e.n];
+        for (self.perm_keys.items, src_keys) |*key, orig| {
+            key.* = (try self.permuted(orig, permutation)).?;
+            same_keys = same_keys and key.* == orig;
+        }
+        if (same_keys and same_values) return src;
+        const keys = self.perm_keys.items;
+        if (same_keys or try_sort_model_pairs(pool, keys, self.perm_values.items)) {
+            return pool.mk_fcn_sorted(.scratch, self.perm_keys.items, self.perm_values.items);
+        }
+        return pool.mk_fcn_pairs(self.perm_keys.items, self.perm_values.items);
+    }
+
+    fn try_perm_lazy(self: anytype, base: []const ValueId, perm_idx: u32) value.Error!bool {
+        assert(base.len == self.n);
+        assert(perm_idx < perm_maps(self).len);
+        const order = self.perm_order.items;
+        const pool = &self.env.pool;
+        for (order, 0..) |slot, k| {
+            const v = try self.permute(base[slot], perm_idx);
+            self.perm_candidate.items[slot] = v;
+            const b = self.perm_best.items[slot];
+            if (v == b and pool.get(v).deep) continue;
+            const cmp = try pool.value_cmp(v, b);
+            if (cmp == .gt) return false;
+            if (cmp == .lt) {
+                for (order[k + 1 ..]) |rem| {
+                    self.perm_candidate.items[rem] = try self.permute(base[rem], perm_idx);
+                }
+                std.mem.swap(std.ArrayList(ValueId), &self.perm_best, &self.perm_candidate);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn canonical(
+        self: anytype,
+        base: []const ValueId,
+        seed_perm: u32,
+        out_perm: *u32,
+    ) value.Error![]const ValueId {
+        assert(base.len == self.n);
+        assert(perm_maps(self).len > 0);
+        try self.perm_best.resize(self.gpa, base.len);
+        @memcpy(self.perm_best.items, base);
+        try self.perm_candidate.resize(self.gpa, base.len);
+        try self.perm_order.resize(self.gpa, base.len);
+        for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
+        self.canonical_order(base);
+        var best_p: u32 = 0;
+        if (seed_perm > 0 and seed_perm - 1 < perm_maps(self).len) {
+            if (try self.try_perm_lazy(base, seed_perm - 1)) best_p = seed_perm;
+        }
+        for (0..perm_maps(self).len) |i| {
+            if (i + 1 == seed_perm) continue;
+            if (try self.try_perm_lazy(base, @intCast(i))) best_p = @intCast(i + 1);
+        }
+        out_perm.* = best_p;
+        return self.perm_best.items;
+    }
+
+    fn canonical_order(self: anytype, base: []const ValueId) void {
+        const order = self.perm_order.items;
+        assert(order.len == base.len);
+        assert(base.len == self.n);
+        if (order.len <= 64) {
+            var weights: [64]u64 = undefined;
+            for (base, 0..) |v, idx| weights[idx] = self.weight(v);
+            var i: usize = 1;
+            while (i < order.len) : (i += 1) {
+                const slot = order[i];
+                const cost = weights[slot];
+                var j = i;
+                while (j > 0 and weights[order[j - 1]] > cost) : (j -= 1) {
+                    order[j] = order[j - 1];
+                }
+                order[j] = slot;
+            }
+            return;
+        }
+        var i: usize = 1;
+        while (i < order.len) : (i += 1) {
+            const slot = order[i];
+            const cost = self.weight(base[slot]);
+            var j = i;
+            while (j > 0 and self.weight(base[order[j - 1]]) > cost) : (j -= 1) {
+                order[j] = order[j - 1];
+            }
+            order[j] = slot;
+        }
+    }
+
+    /// Runs the compiled predicate on packed slots; null means the AST fallback must decide.
+    inline fn eval_packed_compiled(
+        self: anytype,
+        p: Pred,
+        cp: ?general_ir.CompiledPred,
+        packed_entry: u32,
+        pctx: *general_ir.PackedExecCtx,
+    ) value.Error!?bool {
+        assert(p.node != invalid);
+        assert(pctx.schema.active);
+        if (cp) |ci| {
+            const entry = if (pctx.code != null and packed_entry != general_ir.invalid_pc)
+                packed_entry
+            else
+                ci.entry;
+            if (ci.source_node == p.node and entry != general_ir.invalid_pc) {
+                var saved_code: ?[]const general_ir.Inst = null;
+                var saved_spans: ?[]const ast.NodeId = null;
+                if (pctx.code != null and packed_entry == general_ir.invalid_pc) {
+                    saved_code = pctx.code;
+                    saved_spans = pctx.spans;
+                    pctx.code = null;
+                    pctx.spans = null;
+                }
+                defer if (saved_code != null) {
+                    pctx.code = saved_code;
+                    pctx.spans = saved_spans;
+                };
+                const res = try self.vm.eval_pred_packed_auto(
+                    &self.env.compiled,
+                    ci,
+                    entry,
+                    self.env,
+                    pctx,
+                );
+                switch (res) {
+                    .ok => |b| return b,
+                    .fallback, .eval_failed => {},
+                }
+            }
+        }
+        return null;
+    }
+};
+
 const GeneralWorker = struct {
     gpa: std.mem.Allocator,
     env_storage: ModelEnv,
@@ -7059,6 +7453,23 @@ const GeneralWorker = struct {
     cur_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined,
     mat_cur_buf: [packed_row.max_vars]ValueId = undefined,
     mat_nxt_buf: [packed_row.max_vars]ValueId = undefined,
+
+    const eval_view = SharedEval.eval_view;
+    const eval_packed_compiled = SharedEval.eval_packed_compiled;
+    const eval_compiled_pred = SharedEval.eval_compiled_pred;
+    const eval_pred_unpacked_inc = SharedEval.eval_pred_unpacked_inc;
+    const all_hold_compiled = SharedEval.all_hold_compiled;
+    const expand_one_action = SharedEval.expand_one_action;
+    const expand_actions = SharedEval.expand_actions;
+    const permuted = SharedEval.permuted;
+    const permuted_model_slow = SharedEval.permuted_model_slow;
+    const permute = SharedEval.permute;
+    const permute_push_children = SharedEval.permute_push_children;
+    const permute_build = SharedEval.permute_build;
+    const permute_build_fcn = SharedEval.permute_build_fcn;
+    const try_perm_lazy = SharedEval.try_perm_lazy;
+    const canonical = SharedEval.canonical;
+    const canonical_order = SharedEval.canonical_order;
 
     fn init_in_place(
         self: *GeneralWorker,
@@ -7177,236 +7588,6 @@ const GeneralWorker = struct {
         assert(self.initialized);
         assert(v != none);
         return sym_order_weight(&self.env.pool, v);
-    }
-
-    fn canonical_order(self: *GeneralWorker, base: []const ValueId) void {
-        const order = self.perm_order.items;
-        assert(order.len == base.len);
-        assert(self.initialized);
-        if (order.len <= 64) {
-            var weights: [64]u64 = undefined;
-            for (base, 0..) |v, idx| weights[idx] = self.weight(v);
-            var i: usize = 1;
-            while (i < order.len) : (i += 1) {
-                const slot = order[i];
-                const cost = weights[slot];
-                var j = i;
-                while (j > 0 and weights[order[j - 1]] > cost) : (j -= 1) {
-                    order[j] = order[j - 1];
-                }
-                order[j] = slot;
-            }
-            return;
-        }
-        var i: usize = 1;
-        while (i < order.len) : (i += 1) {
-            const slot = order[i];
-            const cost = self.weight(base[slot]);
-            var j = i;
-            while (j > 0 and self.weight(base[order[j - 1]]) > cost) : (j -= 1) {
-                order[j] = order[j - 1];
-            }
-            order[j] = slot;
-        }
-    }
-
-    inline fn permuted(self: *GeneralWorker, id: ValueId, permutation: u32) value.Error!?ValueId {
-        assert(id != none);
-        assert(permutation < self.perms.len);
-        const pool = &self.env.pool;
-        const e = pool.get(id);
-        return switch (e.tag) {
-            .bool_v, .int_v, .str_v, .interval => id,
-            .tuple, .record, .fcn, .set_enum => if (e.n == 0)
-                id
-            else
-                self.perm_memo.get((@as(u64, permutation) << 32) | id),
-            .model_v => blk: {
-                if (self.flat_perms.len > 0 and !value.ValuePool.is_scratch(id)) {
-                    const fp = &self.flat_perms[permutation];
-                    for (fp.from_id[0..fp.len], 0..) |fid, idx| {
-                        if (fid == id) break :blk fp.to_id[idx];
-                    }
-                    break :blk id;
-                }
-                break :blk try self.permuted_model_slow(id, permutation);
-            },
-            else => self.perm_memo.get((@as(u64, permutation) << 32) | id),
-        };
-    }
-
-    noinline fn permuted_model_slow(
-        self: *GeneralWorker,
-        id: ValueId,
-        permutation: u32,
-    ) value.Error!ValueId {
-        assert(id != none);
-        assert(permutation < self.perms.len);
-        const pool = &self.env.pool;
-        return if (self.perms[permutation].get(pool.str_of(id))) |to|
-            try pool.mk_model(to)
-        else
-            id;
-    }
-
-    fn permute(self: *GeneralWorker, root: ValueId, permutation: u32) value.Error!ValueId {
-        assert(root != none);
-        assert(permutation < self.perms.len);
-        if (try self.permuted(root, permutation)) |id| return id;
-        assert(self.perm_work.items.len == 0);
-        try self.perm_work.append(self.gpa, .{ .id = root });
-        defer value.truncate_list(&self.perm_work, 0);
-        while (self.perm_work.items.len > 0) {
-            const top = self.perm_work.items.len - 1;
-            const fr = self.perm_work.items[top];
-            if (!fr.expanded) {
-                if (try self.permuted(fr.id, permutation) != null) {
-                    value.truncate_list(&self.perm_work, top);
-                    continue;
-                }
-                const src = if (self.env.pool.is_fcn_like(fr.id))
-                    fr.id
-                else
-                    try self.env.pool.elems(fr.id);
-                self.perm_work.items[top].src = src;
-                self.perm_work.items[top].expanded = true;
-                if (try self.permute_push_children(src, permutation)) continue;
-            }
-            const cur = self.perm_work.items[top];
-            const image = try self.permute_build(cur.src, permutation);
-            const key = (@as(u64, permutation) << 32) | cur.id;
-            try self.perm_memo.put(self.gpa, key, image);
-            value.truncate_list(&self.perm_work, top);
-        }
-        return (try self.permuted(root, permutation)).?;
-    }
-
-    fn permute_push_children(
-        self: *GeneralWorker,
-        src: ValueId,
-        permutation: u32,
-    ) value.Error!bool {
-        const pool = &self.env.pool;
-        const entry = pool.get(src);
-        assert(entry.tag == .set_enum or pool.is_fcn_like(src));
-        const kids = StoredValue.kid_count(entry);
-        const first = if (entry.tag == .record) entry.n else 0;
-        assert(first <= kids);
-        const before = self.perm_work.items.len;
-        for (pool.kids_slice(src)[first..kids]) |child| {
-            switch (pool.tag(child)) {
-                .bool_v, .int_v, .str_v, .interval, .model_v => continue,
-                else => {},
-            }
-            if (try self.permuted(child, permutation) == null) {
-                try self.perm_work.append(self.gpa, .{ .id = child });
-            }
-        }
-        return self.perm_work.items.len != before;
-    }
-
-    fn permute_build(self: *GeneralWorker, src: ValueId, permutation: u32) value.Error!ValueId {
-        const pool = &self.env.pool;
-        const e = pool.get(src);
-        assert(e.tag == .set_enum or pool.is_fcn_like(src));
-        assert(permutation < self.perms.len);
-        var unchanged = true;
-        try self.perm_values.resize(self.gpa, e.n);
-        const values = self.perm_values.items;
-        const start = if (e.tag == .record or e.tag == .fcn) e.n else 0;
-        const src_vals = pool.kids_slice(src)[start .. start + e.n];
-        for (values, src_vals) |*item, orig| {
-            item.* = (try self.permuted(orig, permutation)).?;
-            unchanged = unchanged and item.* == orig;
-        }
-        if (e.tag == .fcn) return self.permute_build_fcn(src, permutation, unchanged);
-        if (unchanged) return src;
-        return switch (e.tag) {
-            .tuple => pool.mk_tuple(values),
-            .set_enum => if (e.b == 0 and try_sort_model_set(pool, values))
-                pool.mk_set_sorted(.scratch, values)
-            else
-                pool.mk_set(values),
-            .record => blk: {
-                try self.perm_keys.resize(self.gpa, e.n);
-                @memcpy(self.perm_keys.items, pool.kids_slice(src)[0..e.n]);
-                break :blk pool.mk_record_sorted(.scratch, self.perm_keys.items, values);
-            },
-            else => unreachable,
-        };
-    }
-
-    fn permute_build_fcn(
-        self: *GeneralWorker,
-        src: ValueId,
-        permutation: u32,
-        same_values: bool,
-    ) value.Error!ValueId {
-        const pool = &self.env.pool;
-        const e = pool.get(src);
-        assert(e.tag == .fcn);
-        assert(e.n == self.perm_values.items.len);
-        try self.perm_keys.resize(self.gpa, e.n);
-        var same_keys = true;
-        const src_keys = pool.kids_slice(src)[0..e.n];
-        for (self.perm_keys.items, src_keys) |*key, orig| {
-            key.* = (try self.permuted(orig, permutation)).?;
-            same_keys = same_keys and key.* == orig;
-        }
-        if (same_keys and same_values) return src;
-        if (same_keys or try_sort_model_pairs(pool, self.perm_keys.items, self.perm_values.items)) {
-            return pool.mk_fcn_sorted(.scratch, self.perm_keys.items, self.perm_values.items);
-        }
-        return pool.mk_fcn_pairs(self.perm_keys.items, self.perm_values.items);
-    }
-
-    fn try_perm_lazy(self: *GeneralWorker, base: []const ValueId, perm_idx: u32) value.Error!bool {
-        assert(base.len == self.n);
-        assert(perm_idx < self.perms.len);
-        const order = self.perm_order.items;
-        const pool = &self.env.pool;
-        for (order, 0..) |slot, k| {
-            const v = try self.permute(base[slot], perm_idx);
-            self.perm_candidate.items[slot] = v;
-            const b = self.perm_best.items[slot];
-            if (v == b and pool.get(v).deep) continue;
-            const cmp = try pool.value_cmp(v, b);
-            if (cmp == .gt) return false;
-            if (cmp == .lt) {
-                for (order[k + 1 ..]) |rem| {
-                    self.perm_candidate.items[rem] = try self.permute(base[rem], perm_idx);
-                }
-                std.mem.swap(std.ArrayList(ValueId), &self.perm_best, &self.perm_candidate);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    fn canonical(
-        self: *GeneralWorker,
-        base: []const ValueId,
-        seed_perm: u32,
-        out_perm: *u32,
-    ) value.Error![]const ValueId {
-        assert(base.len == self.n);
-        assert(self.perms.len > 0);
-        try self.perm_best.resize(self.gpa, base.len);
-        @memcpy(self.perm_best.items, base);
-        try self.perm_candidate.resize(self.gpa, base.len);
-        try self.perm_order.resize(self.gpa, base.len);
-        for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
-        self.canonical_order(base);
-        var best_p: u32 = 0;
-        if (seed_perm > 0 and seed_perm - 1 < self.perms.len) {
-            if (try self.try_perm_lazy(base, seed_perm - 1)) best_p = seed_perm;
-        }
-        for (0..self.perms.len) |i| {
-            if (i + 1 == seed_perm) continue;
-            if (try self.try_perm_lazy(base, @intCast(i))) best_p = @intCast(i + 1);
-        }
-        out_perm.* = best_p;
-        return self.perm_best.items;
     }
 
     inline fn stage_resolved(self: *const GeneralWorker, id: ValueId) ValueId {
@@ -7790,120 +7971,6 @@ const GeneralWorker = struct {
         return start;
     }
 
-    fn eval_view(self: *GeneralWorker, v: Pred, input: []const ValueId) value.Error!ValueId {
-        assert(input.len == self.n);
-        assert(v.node != invalid);
-        const cm = &self.env.compiled;
-        if (cm.view) |cv| {
-            if (cv.entry != general_ir.invalid_pc and cv.source_node == v.node) {
-                const res = try self.vm.eval_val(cm, cv.entry, self.env, input, null);
-                switch (res) {
-                    .ok => |val| return val,
-                    .fallback, .eval_failed => {},
-                }
-            }
-        }
-        self.eval_fallbacks += 1;
-        return self.env.eval_value(v, input, null);
-    }
-
-    fn eval_compiled_pred(
-        self: *GeneralWorker,
-        p: Pred,
-        cp: ?general_ir.CompiledPred,
-        cur: []const ValueId,
-        nxt: ?[]const ValueId,
-    ) value.Error!bool {
-        assert(p.node != invalid);
-        assert(cur.len == self.n);
-        if (cp) |c| {
-            const cm = &self.env.compiled;
-            const can_memo = nxt == null and c.source_node == p.node and
-                c.masks_closed and c.is_pure_total and c.read_cur_mask != 0;
-            if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
-                const res = if (can_memo)
-                    try self.vm.eval_bool_memo(cm, c.entry, self.env, cur, c.read_cur_mask)
-                else
-                    try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
-                switch (res) {
-                    .ok => |b| return b,
-                    .fallback, .eval_failed => {},
-                }
-            }
-            if (can_memo) {
-                const pr = try self.vm.probe_ast_inv_memo(
-                    cm,
-                    p.node,
-                    &self.env.pool,
-                    cur,
-                    c.read_cur_mask,
-                );
-                if (pr.hit) |b| return b;
-                self.eval_fallbacks += 1;
-                const b = try self.env.eval_pred(p, cur, null);
-                if (pr.active) self.vm.store_ast_inv_memo(cm, p.node, pr, b);
-                return b;
-            }
-        }
-        self.eval_fallbacks += 1;
-        return self.env.eval_pred(p, cur, nxt);
-    }
-
-    fn eval_pred_unpacked_inc(
-        self: *GeneralWorker,
-        p: Pred,
-        cp: ?general_ir.CompiledPred,
-        cur: []const ValueId,
-        nxt: ?[]const ValueId,
-        s_row: ?[]const ValueId,
-        dirty: u64,
-    ) value.Error!bool {
-        assert(p.node != invalid);
-        assert(cur.len == self.n);
-        if (nxt == null and s_row != null) {
-            if (cp) |ci| {
-                if (ci.source_node == p.node and ci.masks_closed and ci.is_pure_total) {
-                    if (ci.all_covered) return true;
-                    if ((dirty & ci.read_cur_mask) == 0) return true;
-                    if (ci.clause_len > 0) {
-                        const r = try eval_clauses_unpacked(
-                            &self.vm,
-                            self.env,
-                            ci,
-                            s_row.?,
-                            cur,
-                            dirty,
-                        );
-                        if (r == .hold) return true;
-                        if (r == .violated) return false;
-                    }
-                }
-            }
-        }
-        return self.eval_compiled_pred(p, cp, cur, nxt);
-    }
-
-    fn all_hold_compiled(
-        self: *GeneralWorker,
-        preds: []const Pred,
-        compiled: []const general_ir.CompiledPred,
-        cur: []const ValueId,
-        nxt: ?[]const ValueId,
-        s_row: ?[]const ValueId,
-    ) value.Error!bool {
-        assert(preds.len <= std.math.maxInt(u32));
-        assert(cur.len == self.n);
-        const dirty: u64 = if (nxt == null and s_row != null)
-            unpacked_dirty_mask(s_row.?, cur, null)
-        else
-            std.math.maxInt(u64);
-        for (preds, 0..) |p, k| {
-            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
-            if (!try self.eval_pred_unpacked_inc(p, cp, cur, nxt, s_row, dirty)) return false;
-        }
-        return true;
-    }
-
     fn any_false_compiled(
         self: *GeneralWorker,
         preds: []const Pred,
@@ -7924,58 +7991,6 @@ const GeneralWorker = struct {
             if (!try self.eval_pred_unpacked_inc(p, cp, cur, nxt, s_row, dirty)) return true;
         }
         return false;
-    }
-
-    fn expand_one_action(
-        self: *GeneralWorker,
-        ai: u32,
-        cur: []const ValueId,
-        record_ords: bool,
-    ) value.Error!void {
-        assert(cur.len == self.n);
-        assert(ai < self.env.actions.items.len);
-        const env = self.env;
-        const cm = &env.compiled;
-        const ca = cm.actions[ai];
-        const before = self.acts.items.len;
-        if (ca.index_var != general_ir.invalid_u16) {
-            if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return;
-        }
-        var handled = false;
-        if (ca.fast_body_entry != general_ir.invalid_pc) {
-            const ar = try self.vm.exec_action(
-                cm,
-                ca.fast_body_entry,
-                env,
-                cur,
-                self.n,
-                &self.rows,
-                &self.acts,
-                ai,
-            );
-            handled = ar == .done;
-        } else if (ca.guard_entry != general_ir.invalid_pc) {
-            const gr = try self.vm.eval_bool(cm, ca.guard_entry, env, cur, null);
-            if (gr == .ok and !gr.ok) return;
-        }
-        if (!handled) {
-            self.eval_fallbacks += 1;
-            try env.eval_next_one(ai, cur, &self.rows, &self.acts);
-        }
-        if (record_ords) {
-            const added = self.acts.items.len - before;
-            try self.por_ords.ensureUnusedCapacity(self.gpa, added);
-            for (0..added) |ord| self.por_ords.appendAssumeCapacity(@intCast(ord));
-        }
-    }
-
-    fn expand_actions(self: *GeneralWorker, cur: []const ValueId) value.Error!void {
-        assert(cur.len == self.n);
-        const env = self.env;
-        assert(env.compiled.actions.len == env.actions.items.len);
-        for (env.actions.items, 0..) |_, ai| {
-            try self.expand_one_action(@intCast(ai), cur, false);
-        }
     }
 
     fn fingerprint_full(
@@ -8636,7 +8651,8 @@ const GeneralWorker = struct {
         if (value.ValuePool.is_scratch(vid) and ctx.w.leaf_buf.ephem_fps.items.len < 256) {
             const lid = try ctx.w.leaf_buf.append_ephem(ctx.w.gpa, vid, vfp);
             if (ctx.w.direct_sym.small_m >= 2) {
-                const ok = ctx.w.local_sym.append_ephem(
+                const ok = ctx.w.local_sym.append_orbit(
+                    true,
                     ctx.w.gpa,
                     &ctx.w.direct_sym,
                     pool,
@@ -8656,7 +8672,8 @@ const GeneralWorker = struct {
             vid;
         const lid = try ctx.w.leaf_buf.append_local(ctx.w.gpa, staged, vid, vfp);
         if (ctx.w.direct_sym.small_m >= 2) {
-            const ok = ctx.w.local_sym.append_local(
+            const ok = ctx.w.local_sym.append_orbit(
+                false,
                 ctx.w.gpa,
                 &ctx.w.direct_sym,
                 pool,
@@ -8680,37 +8697,7 @@ const GeneralWorker = struct {
     ) value.Error!bool {
         assert(p.node != invalid);
         assert(pctx.schema.active);
-        if (cp) |ci| {
-            const entry = if (pctx.code != null and packed_entry != general_ir.invalid_pc)
-                packed_entry
-            else
-                ci.entry;
-            if (ci.source_node == p.node and entry != general_ir.invalid_pc) {
-                var saved_code: ?[]const general_ir.Inst = null;
-                var saved_spans: ?[]const ast.NodeId = null;
-                if (pctx.code != null and packed_entry == general_ir.invalid_pc) {
-                    saved_code = pctx.code;
-                    saved_spans = pctx.spans;
-                    pctx.code = null;
-                    pctx.spans = null;
-                }
-                defer if (saved_code != null) {
-                    pctx.code = saved_code;
-                    pctx.spans = saved_spans;
-                };
-                const res = try self.vm.eval_pred_packed_auto(
-                    &self.env.compiled,
-                    ci,
-                    entry,
-                    self.env,
-                    pctx,
-                );
-                switch (res) {
-                    .ok => |b| return b,
-                    .fallback, .eval_failed => {},
-                }
-            }
-        }
+        if (try self.eval_packed_compiled(p, cp, packed_entry, pctx)) |b| return b;
         const cur_row = try materialize_row_buf(
             pctx.schema,
             pctx.leaves,
@@ -8777,42 +8764,6 @@ const GeneralWorker = struct {
             }
         }
         return self.eval_compiled_pred_packed(p, cp, packed_entry, pctx);
-    }
-
-    fn all_hold_packed(
-        self: *GeneralWorker,
-        preds: []const Pred,
-        compiled: []const general_ir.CompiledPred,
-        packed_entries: []const u32,
-        pred_slot_masks: []const packed_row.SlotMask,
-        pctx: *general_ir.PackedExecCtx,
-        s_slots: ?[]const packed_row.LeafId,
-        ck: ?*const Checker,
-        changed_mask: u64,
-        dirty_mask: packed_row.SlotMask,
-    ) value.Error!bool {
-        assert(preds.len <= std.math.maxInt(u32));
-        assert(pctx.schema.active);
-        for (preds, 0..) |p, k| {
-            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
-            const pe = if (k < packed_entries.len) packed_entries[k] else general_ir.invalid_pc;
-            const pm: ?packed_row.SlotMask = if (k < pred_slot_masks.len)
-                pred_slot_masks[k]
-            else
-                null;
-            if (!try self.eval_pred_packed_maybe_inc(
-                p,
-                cp,
-                pe,
-                pm,
-                pctx,
-                s_slots,
-                ck,
-                changed_mask,
-                dirty_mask,
-            )) return false;
-        }
-        return true;
     }
 
     fn any_false_packed(
@@ -9564,7 +9515,7 @@ const GeneralWorker = struct {
         var in_model = true;
         if (env.constraints.items.len > 0) {
             var cctx = ck.make_pred_pctx(t_slots, null, &self.leaf_buf, &self.op_cache);
-            in_model = self.all_hold_packed(
+            in_model = !(self.any_false_packed(
                 env.constraints.items,
                 env.compiled.constraints,
                 ck.packed_code.con_entries,
@@ -9574,11 +9525,11 @@ const GeneralWorker = struct {
                 ck,
                 changed_mask,
                 dirty_mask,
-            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null);
         }
         if (in_model and env.action_constraints.items.len > 0) {
             var actx = ck.make_pred_pctx(s_slots, t_slots, &self.leaf_buf, &self.op_cache);
-            in_model = self.all_hold_packed(
+            in_model = !(self.any_false_packed(
                 env.action_constraints.items,
                 env.compiled.action_constraints,
                 ck.packed_code.acon_entries,
@@ -9588,7 +9539,7 @@ const GeneralWorker = struct {
                 null,
                 std.math.maxInt(u64),
                 packed_row.slot_mask_all,
-            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null);
         }
         return in_model;
     }
@@ -11603,6 +11554,8 @@ const GeneralWorkerPool = struct {
             .start = SpinBarrier.init(count, ck.env.ctx.io),
             .done = SpinBarrier.init(count, ck.env.ctx.io),
         };
+        pool.start.spin_limit = worker_spin_limit;
+        pool.done.spin_limit = worker_spin_limit;
         errdefer pool.deinit();
         for (pool.workers) |*w| try w.init_in_place(gpa, ck);
         return pool;
@@ -12464,6 +12417,23 @@ const Checker = struct {
         self.fps.deinit(gpa);
     }
 
+    const eval_view = SharedEval.eval_view;
+    const eval_packed_compiled = SharedEval.eval_packed_compiled;
+    const eval_compiled_pred = SharedEval.eval_compiled_pred;
+    const eval_pred_unpacked_inc = SharedEval.eval_pred_unpacked_inc;
+    const all_hold_compiled = SharedEval.all_hold_compiled;
+    const expand_one_action = SharedEval.expand_one_action;
+    const expand_actions = SharedEval.expand_actions;
+    const permuted = SharedEval.permuted;
+    const permuted_model_slow = SharedEval.permuted_model_slow;
+    const permute = SharedEval.permute;
+    const permute_push_children = SharedEval.permute_push_children;
+    const permute_build = SharedEval.permute_build;
+    const permute_build_fcn = SharedEval.permute_build_fcn;
+    const try_perm_lazy = SharedEval.try_perm_lazy;
+    const canonical = SharedEval.canonical;
+    const canonical_order = SharedEval.canonical_order;
+
     inline fn metadata_valid(self: *const Checker) bool {
         assert(self.total_distinct <= disk_seen_id);
         assert(self.level.items.len == self.act.items.len);
@@ -13029,245 +12999,10 @@ const Checker = struct {
         }
     }
 
-    /// Reuse symmetry images of shared subvalues across an expansion.
-    fn permute(self: *Checker, root: ValueId, permutation: u32) value.Error!ValueId {
-        assert(root != none);
-        assert(permutation < self.perms.items.len);
-        if (try self.permuted(root, permutation)) |id| return id;
-        assert(self.perm_work.items.len == 0);
-        try self.perm_work.append(self.gpa, .{ .id = root });
-        defer value.truncate_list(&self.perm_work, 0);
-        while (self.perm_work.items.len > 0) {
-            const top = self.perm_work.items.len - 1;
-            const fr = self.perm_work.items[top];
-            if (!fr.expanded) {
-                if (try self.permuted(fr.id, permutation) != null) {
-                    value.truncate_list(&self.perm_work, top);
-                    continue;
-                }
-                const src = if (self.env.pool.is_fcn_like(fr.id))
-                    fr.id
-                else
-                    try self.env.pool.elems(fr.id);
-                self.perm_work.items[top].src = src;
-                self.perm_work.items[top].expanded = true;
-                if (try self.permute_push_children(src, permutation)) continue;
-            }
-            const cur = self.perm_work.items[top];
-            const image = try self.permute_build(cur.src, permutation);
-            const key = (@as(u64, permutation) << 32) | cur.id;
-            try self.perm_memo.put(self.gpa, key, image);
-            value.truncate_list(&self.perm_work, top);
-        }
-        return (try self.permuted(root, permutation)).?;
-    }
-
-    inline fn permuted(self: *Checker, id: ValueId, permutation: u32) value.Error!?ValueId {
-        assert(id != none);
-        assert(permutation < self.perms.items.len);
-        const pool = &self.env.pool;
-        const e = pool.get(id);
-        return switch (e.tag) {
-            .bool_v, .int_v, .str_v, .interval => id,
-            .tuple, .record, .fcn, .set_enum => if (e.n == 0)
-                id
-            else
-                self.perm_memo.get((@as(u64, permutation) << 32) | id),
-            .model_v => blk: {
-                if (self.flat_perms.items.len > 0 and !value.ValuePool.is_scratch(id)) {
-                    const fp = &self.flat_perms.items[permutation];
-                    for (fp.from_id[0..fp.len], 0..) |fid, idx| {
-                        if (fid == id) break :blk fp.to_id[idx];
-                    }
-                    break :blk id;
-                }
-                break :blk try self.permuted_model_slow(id, permutation);
-            },
-            else => self.perm_memo.get((@as(u64, permutation) << 32) | id),
-        };
-    }
-
-    noinline fn permuted_model_slow(
-        self: *Checker,
-        id: ValueId,
-        permutation: u32,
-    ) value.Error!ValueId {
-        assert(id != none);
-        assert(permutation < self.perms.items.len);
-        const pool = &self.env.pool;
-        return if (self.perms.items[permutation].get(pool.str_of(id))) |to|
-            try pool.mk_model(to)
-        else
-            id;
-    }
-
-    fn permute_push_children(
-        self: *Checker,
-        src: ValueId,
-        permutation: u32,
-    ) value.Error!bool {
-        const pool = &self.env.pool;
-        const entry = pool.get(src);
-        assert(entry.tag == .set_enum or pool.is_fcn_like(src));
-        const kids = StoredValue.kid_count(entry);
-        const first = if (entry.tag == .record) entry.n else 0;
-        assert(first <= kids);
-        const before = self.perm_work.items.len;
-        for (pool.kids_slice(src)[first..kids]) |child| {
-            const tag = pool.tag(child);
-            switch (tag) {
-                .bool_v, .int_v, .str_v, .interval, .model_v => continue,
-                else => {},
-            }
-            if (try self.permuted(child, permutation) == null) {
-                try self.perm_work.append(self.gpa, .{ .id = child });
-            }
-        }
-        return self.perm_work.items.len != before;
-    }
-
-    fn permute_build(self: *Checker, src: ValueId, permutation: u32) value.Error!ValueId {
-        const pool = &self.env.pool;
-        const e = pool.get(src);
-        assert(e.tag == .set_enum or pool.is_fcn_like(src));
-        assert(permutation < self.perms.items.len);
-        var unchanged = true;
-        try self.perm_values.resize(self.gpa, e.n);
-        const values = self.perm_values.items;
-        const start = if (e.tag == .record or e.tag == .fcn) e.n else 0;
-        const src_vals = pool.kids_slice(src)[start .. start + e.n];
-        for (values, src_vals) |*item, orig| {
-            item.* = (try self.permuted(orig, permutation)).?;
-            unchanged = unchanged and item.* == orig;
-        }
-        if (e.tag == .fcn) return self.permute_build_fcn(src, permutation, unchanged);
-        if (unchanged) return src;
-        return switch (e.tag) {
-            .tuple => pool.mk_tuple(values),
-            .set_enum => if (e.b == 0 and try_sort_model_set(pool, values))
-                pool.mk_set_sorted(.scratch, values)
-            else
-                pool.mk_set(values),
-            .record => blk: {
-                try self.perm_keys.resize(self.gpa, e.n);
-                @memcpy(self.perm_keys.items, pool.kids_slice(src)[0..e.n]);
-                break :blk pool.mk_record_sorted(.scratch, self.perm_keys.items, values);
-            },
-            else => unreachable,
-        };
-    }
-
-    fn permute_build_fcn(
-        self: *Checker,
-        src: ValueId,
-        permutation: u32,
-        same_values: bool,
-    ) value.Error!ValueId {
-        const pool = &self.env.pool;
-        const e = pool.get(src);
-        assert(e.tag == .fcn);
-        assert(e.n == self.perm_values.items.len);
-        try self.perm_keys.resize(self.gpa, e.n);
-        var same_keys = true;
-        const src_keys = pool.kids_slice(src)[0..e.n];
-        for (self.perm_keys.items, src_keys) |*key, orig| {
-            key.* = (try self.permuted(orig, permutation)).?;
-            same_keys = same_keys and key.* == orig;
-        }
-        if (same_keys and same_values) return src;
-        if (same_keys or try_sort_model_pairs(pool, self.perm_keys.items, self.perm_values.items)) {
-            return pool.mk_fcn_sorted(.scratch, self.perm_keys.items, self.perm_values.items);
-        }
-        return pool.mk_fcn_pairs(self.perm_keys.items, self.perm_values.items);
-    }
-
     fn weight(self: *const Checker, v: ValueId) u64 {
         assert(self.metadata_valid());
         assert(v != none);
         return sym_order_weight(&self.env.pool, v);
-    }
-
-    /// Lazy prefix-pruning check of one permutation `perm_idx` against `self.perm_best`.
-    fn try_perm_lazy(self: *Checker, base: []const ValueId, perm_idx: u32) value.Error!bool {
-        assert(base.len == self.n);
-        assert(perm_idx < self.perms.items.len);
-        const order = self.perm_order.items;
-        const pool = &self.env.pool;
-        for (order, 0..) |slot, k| {
-            const v = try self.permute(base[slot], perm_idx);
-            self.perm_candidate.items[slot] = v;
-            const b = self.perm_best.items[slot];
-            if (v == b and pool.get(v).deep) continue;
-            const cmp = try pool.value_cmp(v, b);
-            if (cmp == .gt) return false;
-            if (cmp == .lt) {
-                for (order[k + 1 ..]) |rem| {
-                    self.perm_candidate.items[rem] = try self.permute(base[rem], perm_idx);
-                }
-                std.mem.swap(std.ArrayList(ValueId), &self.perm_best, &self.perm_candidate);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// The smallest image of the state under explicit symmetry permutations, testing the
-    /// parent's winning permutation first and pruning variables lazily in `perm_order`.
-    fn canonical(
-        self: *Checker,
-        base: []const ValueId,
-        seed_perm: u32,
-        out_perm: *u32,
-    ) value.Error![]const ValueId {
-        assert(base.len == self.n);
-        assert(self.perms.items.len > 0);
-        try self.perm_best.resize(self.gpa, base.len);
-        @memcpy(self.perm_best.items, base);
-        try self.perm_candidate.resize(self.gpa, base.len);
-        try self.perm_order.resize(self.gpa, base.len);
-        for (self.perm_order.items, 0..) |*i, k| i.* = @intCast(k);
-        self.canonical_order(base);
-        var best_p: u32 = 0;
-        if (seed_perm > 0 and seed_perm - 1 < self.perms.items.len) {
-            if (try self.try_perm_lazy(base, seed_perm - 1)) best_p = seed_perm;
-        }
-        for (0..self.perms.items.len) |i| {
-            if (i + 1 == seed_perm) continue;
-            if (try self.try_perm_lazy(base, @intCast(i))) best_p = @intCast(i + 1);
-        }
-        out_perm.* = best_p;
-        return self.perm_best.items;
-    }
-
-    fn canonical_order(self: *Checker, base: []const ValueId) void {
-        const order = self.perm_order.items;
-        assert(order.len == base.len);
-        assert(self.metadata_valid());
-        if (order.len <= 64) {
-            var weights: [64]u64 = undefined;
-            for (base, 0..) |v, idx| weights[idx] = self.weight(v);
-            var i: usize = 1;
-            while (i < order.len) : (i += 1) {
-                const slot = order[i];
-                const cost = weights[slot];
-                var j = i;
-                while (j > 0 and weights[order[j - 1]] > cost) : (j -= 1) {
-                    order[j] = order[j - 1];
-                }
-                order[j] = slot;
-            }
-            return;
-        }
-        var i: usize = 1;
-        while (i < order.len) : (i += 1) {
-            const slot = order[i];
-            const cost = self.weight(base[slot]);
-            var j = i;
-            while (j > 0 and self.weight(base[order[j - 1]]) > cost) : (j -= 1) {
-                order[j] = order[j - 1];
-            }
-            order[j] = slot;
-        }
     }
 
     const StateKey = struct {
@@ -13446,120 +13181,6 @@ const Checker = struct {
     }
 
     // ---------------------------------------------------------------- predicates
-
-    fn eval_view(self: *Checker, v: Pred, input: []const ValueId) value.Error!ValueId {
-        assert(input.len == self.n);
-        assert(v.node != invalid);
-        const cm = &self.env.compiled;
-        if (cm.view) |cv| {
-            if (cv.entry != general_ir.invalid_pc and cv.source_node == v.node) {
-                const res = try self.vm.eval_val(cm, cv.entry, self.env, input, null);
-                switch (res) {
-                    .ok => |val| return val,
-                    .fallback, .eval_failed => {},
-                }
-            }
-        }
-        self.eval_fallbacks += 1;
-        return self.env.eval_value(v, input, null);
-    }
-
-    fn eval_compiled_pred(
-        self: *Checker,
-        p: Pred,
-        cp: ?general_ir.CompiledPred,
-        cur: []const ValueId,
-        nxt: ?[]const ValueId,
-    ) value.Error!bool {
-        assert(p.node != invalid);
-        assert(cur.len == self.n);
-        if (cp) |c| {
-            const cm = &self.env.compiled;
-            const can_memo = nxt == null and c.source_node == p.node and
-                c.masks_closed and c.is_pure_total and c.read_cur_mask != 0;
-            if (c.entry != general_ir.invalid_pc and c.source_node == p.node) {
-                const res = if (can_memo)
-                    try self.vm.eval_bool_memo(cm, c.entry, self.env, cur, c.read_cur_mask)
-                else
-                    try self.vm.eval_bool(cm, c.entry, self.env, cur, nxt);
-                switch (res) {
-                    .ok => |b| return b,
-                    .fallback, .eval_failed => {},
-                }
-            }
-            if (can_memo) {
-                const pr = try self.vm.probe_ast_inv_memo(
-                    cm,
-                    p.node,
-                    &self.env.pool,
-                    cur,
-                    c.read_cur_mask,
-                );
-                if (pr.hit) |b| return b;
-                self.eval_fallbacks += 1;
-                const b = try self.env.eval_pred(p, cur, null);
-                if (pr.active) self.vm.store_ast_inv_memo(cm, p.node, pr, b);
-                return b;
-            }
-        }
-        self.eval_fallbacks += 1;
-        return self.env.eval_pred(p, cur, nxt);
-    }
-
-    fn eval_pred_unpacked_inc(
-        self: *Checker,
-        p: Pred,
-        cp: ?general_ir.CompiledPred,
-        cur: []const ValueId,
-        nxt: ?[]const ValueId,
-        s_row: ?[]const ValueId,
-        dirty: u64,
-    ) value.Error!bool {
-        assert(p.node != invalid);
-        assert(cur.len == self.n);
-        if (nxt == null and s_row != null and !self.opts.continue_on_error) {
-            if (cp) |ci| {
-                if (ci.source_node == p.node and ci.masks_closed and ci.is_pure_total) {
-                    if (ci.all_covered) return true;
-                    if ((dirty & ci.read_cur_mask) == 0) return true;
-                    if (ci.clause_len > 0) {
-                        const r = try eval_clauses_unpacked(
-                            &self.vm,
-                            self.env,
-                            ci,
-                            s_row.?,
-                            cur,
-                            dirty,
-                        );
-                        if (r == .hold) return true;
-                        if (r == .violated) return false;
-                    }
-                }
-            }
-        }
-        return self.eval_compiled_pred(p, cp, cur, nxt);
-    }
-
-    fn all_hold_compiled(
-        self: *Checker,
-        preds: []const Pred,
-        compiled: []const general_ir.CompiledPred,
-        cur: []const ValueId,
-        nxt: ?[]const ValueId,
-        s_row: ?[]const ValueId,
-    ) value.Error!bool {
-        assert(preds.len <= std.math.maxInt(u32));
-        assert(cur.len == self.n);
-        const dirty: u64 = if (nxt == null and s_row != null and !self.opts.continue_on_error)
-            unpacked_dirty_mask(s_row.?, cur, null)
-        else
-            std.math.maxInt(u64);
-        for (preds, 0..) |p, k| {
-            const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
-            if (!try self.eval_pred_unpacked_inc(p, cp, cur, nxt, s_row, dirty)) return false;
-        }
-        return true;
-    }
 
     /// The first violated predicate (index), or null; skips PINS-untouched invariants when valid.
     fn first_false_compiled(
@@ -14975,11 +14596,15 @@ const Checker = struct {
         assert(self.record_curr_accs.items.len == self.count() - next_first);
     }
 
-    fn resolve_single_view_var(
+    const ViewHead = struct { nid: ast.NodeId, env_id: u32, var_idx: ?u6 = null };
+
+    /// Peels labels and zero-arity definitions off a VIEW expression: stops at a state variable
+    /// (`var_idx` set) or at the first other node, which the caller classifies.
+    fn peel_view_node(
         self: *const Checker,
         nid0: ast.NodeId,
         env0: u32,
-    ) ?u6 {
+    ) ?ViewHead {
         assert(nid0 != intern.invalid_id and env0 < self.env.cells.items.len);
         assert(self.n <= 64);
         var nid = nid0;
@@ -14999,7 +14624,7 @@ const Checker = struct {
                     if (res.sym.kind == .variable) {
                         const vi = self.env.var_index.get(res.name) orelse return null;
                         if (vi >= self.n) return null;
-                        return @intCast(vi);
+                        return .{ .nid = nid, .env_id = env_id, .var_idx = @intCast(vi) };
                     }
                     if (res.sym.kind != .def) return null;
                     var d = res.sym.id;
@@ -15019,10 +14644,21 @@ const Checker = struct {
                     nid = def.body;
                     env_id = self.env.scopes.items[sc].root;
                 },
-                else => return null,
+                else => return .{ .nid = nid, .env_id = env_id },
             }
         }
         return null;
+    }
+
+    fn resolve_single_view_var(
+        self: *const Checker,
+        nid0: ast.NodeId,
+        env0: u32,
+    ) ?u6 {
+        assert(nid0 != intern.invalid_id and env0 < self.env.cells.items.len);
+        assert(self.n <= 64);
+        const head = self.peel_view_node(nid0, env0) orelse return null;
+        return head.var_idx;
     }
 
     fn resolve_view_var_mask(self: *const Checker) ?u64 {
@@ -15030,58 +14666,21 @@ const Checker = struct {
         assert(self.n == self.env.var_count());
         const v = self.env.view orelse return std.math.maxInt(u64);
         if (self.n == 0 or self.n > 64) return null;
-        var nid = v.node;
-        var env_id = v.env;
-        var hops: u8 = 0;
-        while (hops < 8) : (hops += 1) {
-            switch (self.env.node(nid)) {
-                .label => |lb| nid = lb.body,
-                .ident => |id| {
-                    const res = self.env.resolve_ref(
-                        id.name,
-                        id.module_alias,
-                        env_id,
-                        &.{},
-                    ) catch return null;
-                    if (res.kind != .sym) return null;
-                    if (res.sym.kind == .variable) {
-                        const vi = self.env.var_index.get(res.name) orelse return null;
-                        if (vi >= self.n) return null;
-                        return @as(u64, 1) << @intCast(vi);
-                    }
-                    if (res.sym.kind != .def) return null;
-                    var d = res.sym.id;
-                    var sc = res.scope;
-                    var oh: u8 = 0;
-                    while (oh < 8) : (oh += 1) {
-                        if (self.env.def_impure.items[d]) return null;
-                        const ov = self.env.def_over.get(d) orelse break;
-                        if (ov.val != none or ov.def == intern.invalid_id or ov.table_len > 0 or
-                            ov.builtin != intern.invalid_id) return null;
-                        d = ov.def;
-                        sc = self.env.over_scope(ov);
-                    } else return null;
-                    const def = self.env.def_of(d);
-                    if (def.body == intern.invalid_id or def.is_recursive or
-                        self.env.def_params(d).len != 0) return null;
-                    nid = def.body;
-                    env_id = self.env.scopes.items[sc].root;
-                },
-                .op => |o| {
-                    if (o.kind != .tuple) return null;
-                    const args = self.env.node_ids(o.args);
-                    if (args.len == 0) return null;
-                    var mask: u64 = 0;
-                    for (args) |a| {
-                        const vi = self.resolve_single_view_var(a, env_id) orelse return null;
-                        mask |= @as(u64, 1) << vi;
-                    }
-                    return if (mask != 0) mask else null;
-                },
-                else => return null,
-            }
+        const head = self.peel_view_node(v.node, v.env) orelse return null;
+        if (head.var_idx) |vi| return @as(u64, 1) << vi;
+        const o = switch (self.env.node(head.nid)) {
+            .op => |o| o,
+            else => return null,
+        };
+        if (o.kind != .tuple) return null;
+        const args = self.env.node_ids(o.args);
+        if (args.len == 0) return null;
+        var mask: u64 = 0;
+        for (args) |arg| {
+            const vi = self.resolve_single_view_var(arg, head.env_id) orelse return null;
+            mask |= @as(u64, 1) << vi;
         }
-        return null;
+        return if (mask != 0) mask else null;
     }
 
     fn can_init_packed(self: *const Checker) bool {
@@ -17311,37 +16910,7 @@ const Checker = struct {
     ) value.Error!bool {
         assert(p.node != invalid);
         assert(pctx.schema.active);
-        if (cp) |ci| {
-            const entry = if (pctx.code != null and packed_entry != general_ir.invalid_pc)
-                packed_entry
-            else
-                ci.entry;
-            if (ci.source_node == p.node and entry != general_ir.invalid_pc) {
-                var saved_code: ?[]const general_ir.Inst = null;
-                var saved_spans: ?[]const ast.NodeId = null;
-                if (pctx.code != null and packed_entry == general_ir.invalid_pc) {
-                    saved_code = pctx.code;
-                    saved_spans = pctx.spans;
-                    pctx.code = null;
-                    pctx.spans = null;
-                }
-                defer if (saved_code != null) {
-                    pctx.code = saved_code;
-                    pctx.spans = saved_spans;
-                };
-                const res = try self.vm.eval_pred_packed_auto(
-                    &self.env.compiled,
-                    ci,
-                    entry,
-                    self.env,
-                    pctx,
-                );
-                switch (res) {
-                    .ok => |b| return b,
-                    .fallback, .eval_failed => {},
-                }
-            }
-        }
+        if (try self.eval_packed_compiled(p, cp, packed_entry, pctx)) |b| return b;
         var cur_buf: [packed_row.max_vars]ValueId = undefined;
         var nxt_buf: [packed_row.max_vars]ValueId = undefined;
         const cur_row = try materialize_row_buf(
@@ -19591,59 +19160,6 @@ const Checker = struct {
         try self.record_outdegree(fresh);
         assert(self.outdeg_count == self.head);
         return null;
-    }
-
-    fn expand_one_action(
-        self: *Checker,
-        ai: u32,
-        cur: []const ValueId,
-        record_ords: bool,
-    ) value.Error!void {
-        assert(cur.len == self.n);
-        assert(ai < self.env.actions.items.len);
-        const env = self.env;
-        const cm = &env.compiled;
-        const ca = cm.actions[ai];
-        const before = self.acts.items.len;
-        if (ca.index_var != general_ir.invalid_u16) {
-            if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return;
-        }
-        var handled = false;
-        if (ca.fast_body_entry != general_ir.invalid_pc) {
-            const ar = try self.vm.exec_action(
-                cm,
-                ca.fast_body_entry,
-                env,
-                cur,
-                self.n,
-                &self.rows,
-                &self.acts,
-                ai,
-            );
-            handled = ar == .done;
-        } else if (ca.guard_entry != general_ir.invalid_pc) {
-            const gr = try self.vm.eval_bool(cm, ca.guard_entry, env, cur, null);
-            if (gr == .ok and !gr.ok) return;
-        }
-        if (!handled) {
-            self.eval_fallbacks += 1;
-            try env.eval_next_one(ai, cur, &self.rows, &self.acts);
-        }
-        if (record_ords) {
-            const added = self.acts.items.len - before;
-            try self.por_ords.ensureUnusedCapacity(self.gpa, added);
-            for (0..added) |ord| self.por_ords.appendAssumeCapacity(@intCast(ord));
-        }
-    }
-
-    /// Expands all actions from `cur` using `CompiledModel` fast paths with exact AST fallback.
-    fn expand_actions(self: *Checker, cur: []const ValueId) value.Error!void {
-        assert(cur.len == self.n);
-        const env = self.env;
-        assert(env.compiled.actions.len == env.actions.items.len);
-        for (env.actions.items, 0..) |_, ai| {
-            try self.expand_one_action(@intCast(ai), cur, false);
-        }
     }
 
     /// One generated successor `t` (by action `ai`) of state `sid` (`s`, at level `lvl`).

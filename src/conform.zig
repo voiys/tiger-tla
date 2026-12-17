@@ -37,6 +37,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const simulate = @import("simulate.zig");
+const json_doc = @import("json_doc.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -56,103 +57,14 @@ pub const exit_limit: u8 = 22;
 
 // ==================================================================== JSON
 
-pub const JsonKind = enum(u8) { null, bool, int, num, str, arr, obj };
-
-/// One JSON value. `str`: bytes `text[a..a+b]`. `arr`: `b` node ids at `kids[a..]`. `obj`: `b`
-/// entries at `kids[a..a+2b]`, each a key (a `str` node) then a value. `bool`: `int` 0 or 1.
-/// `start..end` is the value's source text, `line` the 1-based line it starts on.
-pub const JsonNode = struct {
-    kind: JsonKind,
-    line: u32,
-    start: u32,
-    end: u32 = 0,
-    a: u32 = 0,
-    b: u32 = 0,
-    int: i64 = 0,
-};
+pub const JsonKind = json_doc.JsonKind;
+pub const JsonNode = json_doc.JsonNode;
+pub const JsonDoc = json_doc.JsonDoc;
 
 pub const json_depth_max: u32 = 256;
 
 /// Key of a JSON object meaning "the record or function may have further keys".
 pub const rest_key = "...";
-
-pub const JsonDoc = struct {
-    src: []const u8 = "",
-    nodes: std.ArrayList(JsonNode) = .empty,
-    kids: std.ArrayList(u32) = .empty,
-    text: std.ArrayList(u8) = .empty,
-
-    pub fn deinit(self: *JsonDoc, gpa: std.mem.Allocator) void {
-        assert(self.kids.items.len <= std.math.maxInt(u32));
-        assert(self.text.items.len <= std.math.maxInt(u32));
-        self.nodes.deinit(gpa);
-        self.kids.deinit(gpa);
-        self.text.deinit(gpa);
-        self.* = .{};
-    }
-
-    pub fn node(self: *const JsonDoc, id: u32) JsonNode {
-        assert(id < self.nodes.items.len);
-        const n = self.nodes.items[id];
-        assert(n.start <= self.src.len);
-        return n;
-    }
-
-    pub fn str(self: *const JsonDoc, id: u32) []const u8 {
-        const n = self.node(id);
-        assert(n.kind == .str);
-        assert(n.a + n.b <= self.text.items.len);
-        return self.text.items[n.a .. n.a + n.b];
-    }
-
-    /// The elements of an array.
-    pub fn items(self: *const JsonDoc, id: u32) []const u32 {
-        const n = self.node(id);
-        assert(n.kind == .arr);
-        assert(n.a + n.b <= self.kids.items.len);
-        return self.kids.items[n.a .. n.a + n.b];
-    }
-
-    pub fn entry_count(self: *const JsonDoc, id: u32) u32 {
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        assert(n.a + 2 * n.b <= self.kids.items.len);
-        return n.b;
-    }
-
-    pub fn entry_key(self: *const JsonDoc, id: u32, k: u32) []const u8 {
-        assert(k < self.entry_count(id));
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        return self.str(self.kids.items[n.a + 2 * k]);
-    }
-
-    pub fn entry_val(self: *const JsonDoc, id: u32, k: u32) u32 {
-        assert(k < self.entry_count(id));
-        const n = self.node(id);
-        assert(n.kind == .obj);
-        return self.kids.items[n.a + 2 * k + 1];
-    }
-
-    /// The value of the first entry with `key`, or null.
-    pub fn get(self: *const JsonDoc, id: u32, key: []const u8) ?u32 {
-        assert(self.node(id).kind == .obj);
-        assert(key.len > 0);
-        var k: u32 = 0;
-        while (k < self.entry_count(id)) : (k += 1) {
-            if (std.mem.eql(u8, self.entry_key(id, k), key)) return self.entry_val(id, k);
-        }
-        return null;
-    }
-
-    /// The source text of a value.
-    pub fn raw(self: *const JsonDoc, id: u32) []const u8 {
-        const n = self.node(id);
-        assert(n.end >= n.start);
-        assert(n.end <= self.src.len);
-        return self.src[n.start..n.end];
-    }
-};
 
 /// A JSON syntax error: message and 1-based line.
 pub const JsonDiag = struct {
@@ -417,49 +329,28 @@ const Parser = struct {
     fn escape(p: *Parser) JsonError!void {
         assert(p.pos > 0);
         assert(p.src[p.pos - 1] == '\\');
-        const c = p.peek() orelse return p.fail("unterminated JSON string");
-        p.pos += 1;
-        const simple: ?u8 = switch (c) {
-            '"' => '"',
-            '\\' => '\\',
-            '/' => '/',
-            'b' => 0x08,
-            'f' => 0x0c,
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'u' => null,
-            else => return p.fail("invalid escape in a JSON string"),
+        var at: usize = p.pos;
+        json_doc.decode_escape(p.gpa, &p.doc.text, p.src, &at, p.end) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return p.fail(escape_message(err));
         };
-        if (simple) |s| return p.doc.text.append(p.gpa, s);
-        var cp: u21 = try p.hex4();
-        if (cp >= 0xD800 and cp <= 0xDBFF) {
-            if (!std.mem.startsWith(u8, p.src[p.pos..p.end], "\\u")) {
-                return p.fail("unpaired surrogate in a JSON string");
-            }
-            p.pos += 2;
-            const lo = try p.hex4();
-            if (lo < 0xDC00 or lo > 0xDFFF) return p.fail("unpaired surrogate in a JSON string");
-            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-        } else if (cp >= 0xDC00 and cp <= 0xDFFF) {
-            return p.fail("unpaired surrogate in a JSON string");
-        }
-        var buf: [4]u8 = undefined;
-        const len = std.unicode.utf8Encode(cp, &buf) catch return p.fail("invalid \\u escape");
-        try p.doc.text.appendSlice(p.gpa, buf[0..len]);
-    }
-
-    fn hex4(p: *Parser) JsonError!u21 {
-        assert(p.pos <= p.end);
-        if (p.end - p.pos < 4) return p.fail("invalid \\u escape in a JSON string");
-        const h = std.fmt.parseInt(u16, p.src[p.pos .. p.pos + 4], 16) catch {
-            return p.fail("invalid \\u escape in a JSON string");
-        };
-        p.pos += 4;
-        assert(p.pos <= p.end);
-        return h;
+        p.pos = @intCast(at);
     }
 };
+
+fn escape_message(err: json_doc.EscapeError) []const u8 {
+    const msg_hex = "invalid \\u escape in a JSON string";
+    const msg_surrogate = "unpaired surrogate in a JSON string";
+    assert(err != error.OutOfMemory);
+    return switch (err) {
+        error.OutOfMemory => unreachable,
+        error.Unterminated => "unterminated JSON string",
+        error.BadEscape => "invalid escape in a JSON string",
+        error.ShortHex, error.BadHex, error.SurrogateTruncated => msg_hex,
+        error.SurrogateUnpaired, error.SurrogateLow, error.SurrogateLone => msg_surrogate,
+        error.BadCodepoint => "invalid \\u escape",
+    };
+}
 
 /// Parses `src[start..end]` as one JSON value (only whitespace may follow it).
 fn parse_span(

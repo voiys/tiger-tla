@@ -273,6 +273,189 @@ const VarDomain = struct {
 
 const empty_var_domains: [max_por_vars]VarDomain = @splat(VarDomain{});
 
+/// Binding-scope, variable-resolution and EXCEPT-walk primitives shared by the POR `Analyzer`
+/// and `general_ir.MaskAnalyzer`. `Self` provides `env`, `work`/`wsp`, `bound`/`bound_is_thunk`/
+/// `bsp`, and `mark_opaque`; a `bound_dom` field opts into per-name domain tracking
+/// (`bound_dom_for_node`, `push_bound_names_doms`).
+pub const ScopeOps = struct {
+    pub fn bound_thunk(self: anytype, name: StrId) ?bool {
+        assert(name != invalid);
+        assert(self.bsp <= self.bound.len);
+        var k = self.bsp;
+        while (k > 0) {
+            k -= 1;
+            if (self.bound[k] == name) return self.bound_is_thunk[k];
+        }
+        return null;
+    }
+
+    pub fn is_bound(self: anytype, name: StrId) bool {
+        assert(name != invalid);
+        assert(self.bsp <= self.bound.len);
+        return self.bound_thunk(name) != null;
+    }
+
+    pub fn resolve_var(self: anytype, name: StrId, alias: StrId, env: u32) ?u32 {
+        assert(name != invalid);
+        assert(env < self.env.cells.items.len);
+        var cur_name = name;
+        var cur_alias = alias;
+        var cur_env = env;
+        var hop: u32 = 0;
+        while (hop < 16) : (hop += 1) {
+            if (cur_alias == invalid and self.is_bound(cur_name)) return null;
+            const res = self.env.resolve_ref(cur_name, cur_alias, cur_env, &.{}) catch {
+                return null;
+            };
+            if (res.kind == .sym and res.sym.kind == .variable) {
+                return self.env.var_index.get(res.name);
+            }
+            if (res.kind == .expr) {
+                const e = self.env.node(res.node);
+                if (e == .ident) {
+                    cur_name = e.ident.name;
+                    cur_alias = e.ident.module_alias;
+                    cur_env = res.env;
+                    continue;
+                }
+            }
+            return null;
+        }
+        return null;
+    }
+
+    pub fn as_primed_var(self: anytype, n: NodeId, env: u32) ?u32 {
+        assert(n != invalid);
+        assert(env < self.env.cells.items.len);
+        const e = self.env.node(n);
+        if (e != .op or e.op.kind != .prime) return null;
+        const inner = self.env.node_ids(e.op.args)[0];
+        const ie = self.env.node(inner);
+        if (ie != .ident) return null;
+        return self.resolve_var(ie.ident.name, ie.ident.module_alias, env);
+    }
+
+    pub fn step_except(
+        self: anytype,
+        base: NodeId,
+        updates_r: ast.RangeSlice,
+        env: u32,
+        primed: bool,
+    ) void {
+        assert(base != invalid);
+        assert(env < self.env.cells.items.len);
+        self.push(.{ .kind = .expr, .node = base, .env = env, .primed = primed });
+        const ups_store = &self.env.store.except_updates;
+        const ups = AstStore.get_slice(ast.ExceptUpdate, ups_store, updates_r);
+        for (ups) |up| {
+            self.push(.{ .kind = .expr, .node = up.value, .env = env, .primed = primed });
+            const path = AstStore.get_slice(
+                ast.ExceptPathElem,
+                &self.env.store.except_paths,
+                up.path,
+            );
+            for (path) |pe| {
+                if (!pe.is_field) {
+                    self.push(
+                        .{ .kind = .expr, .node = pe.key_node, .env = env, .primed = primed },
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn push_bound_names(self: anytype, names: []const StrId, is_thunk: bool) bool {
+        const Self = @typeInfo(@TypeOf(self)).pointer.child;
+        const has_doms = @hasField(Self, "bound_dom");
+        assert(self.bsp <= self.bound.len);
+        assert(names.len <= std.math.maxInt(u16));
+        if (self.bsp + names.len > self.bound.len or self.wsp + 1 >= self.work.len) {
+            self.mark_opaque();
+            return false;
+        }
+        for (names) |nm| {
+            self.bound[self.bsp] = nm;
+            self.bound_is_thunk[self.bsp] = is_thunk;
+            if (comptime has_doms) self.bound_dom[self.bsp] = none;
+            self.bsp += 1;
+        }
+        self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
+        return true;
+    }
+
+    pub fn step_quant(
+        self: anytype,
+        bounds_r: ast.RangeSlice,
+        body: NodeId,
+        env: u32,
+        is_action: bool,
+        primed: bool,
+    ) void {
+        const Self = @typeInfo(@TypeOf(self)).pointer.child;
+        const has_doms = @hasField(Self, "bound_dom");
+        assert(body != invalid);
+        assert(env < self.env.cells.items.len);
+        const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
+        var names_buf: [32]StrId = undefined;
+        var doms_buf: [32]ValueId = undefined;
+        var nc: usize = 0;
+        for (bs) |b| {
+            const nms = self.env.str_ids(b.names);
+            if (nc + nms.len > names_buf.len) {
+                self.mark_opaque();
+                return;
+            }
+            if (comptime has_doms) {
+                const bdom = self.bound_dom_for_node(b, env, names_buf[0..nc]);
+                @memset(doms_buf[nc .. nc + nms.len], bdom);
+            }
+            @memcpy(names_buf[nc .. nc + nms.len], nms);
+            nc += nms.len;
+        }
+        const pushed = if (comptime has_doms)
+            self.push_bound_names_doms(names_buf[0..nc], doms_buf[0..nc])
+        else
+            self.push_bound_names(names_buf[0..nc], false);
+        if (pushed) {
+            self.push(.{
+                .kind = if (is_action) .action else .expr,
+                .node = body,
+                .env = env,
+                .primed = primed,
+            });
+        }
+        for (bs) |b| {
+            if (b.set_node != invalid) {
+                self.push(.{ .kind = .expr, .node = b.set_node, .env = env, .primed = primed });
+            }
+        }
+    }
+
+    pub fn step_single_bound(
+        self: anytype,
+        b: ast.Bound,
+        body: NodeId,
+        env: u32,
+        primed: bool,
+    ) void {
+        const Self = @typeInfo(@TypeOf(self)).pointer.child;
+        const has_doms = @hasField(Self, "bound_dom");
+        assert(body != invalid);
+        assert(env < self.env.cells.items.len);
+        const nms = self.env.str_ids(b.names);
+        var doms_buf: [32]ValueId = undefined;
+        const pushed = if (comptime has_doms) blk: {
+            if (nms.len > doms_buf.len) break :blk self.push_bound_names(nms, false);
+            @memset(doms_buf[0..nms.len], self.bound_dom_for_node(b, env, &.{}));
+            break :blk self.push_bound_names_doms(nms, doms_buf[0..nms.len]);
+        } else self.push_bound_names(nms, false);
+        if (pushed) self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
+        if (b.set_node != invalid) {
+            self.push(.{ .kind = .expr, .node = b.set_node, .env = env, .primed = primed });
+        }
+    }
+};
+
 const Analyzer = struct {
     env: *ModelEnv,
     slots: *SlotTable,
@@ -295,6 +478,29 @@ const Analyzer = struct {
     closed: bool = true,
     has_enabled: bool = false,
     has_fallible_op: bool = false,
+
+    const bound_thunk = ScopeOps.bound_thunk;
+    const is_bound = ScopeOps.is_bound;
+    const resolve_var = ScopeOps.resolve_var;
+    const as_primed_var = ScopeOps.as_primed_var;
+    const step_except = ScopeOps.step_except;
+    const push_bound_names = ScopeOps.push_bound_names;
+    const step_quant = ScopeOps.step_quant;
+    const step_single_bound = ScopeOps.step_single_bound;
+
+    fn push(self: *Analyzer, w: WorkItem) void {
+        assert(self.wsp <= self.work.len);
+        assert(self.bsp <= self.bound.len);
+        if (self.wsp >= self.work.len) return self.mark_opaque();
+        self.work[self.wsp] = w;
+        self.wsp += 1;
+    }
+
+    fn mark_opaque(self: *Analyzer) void {
+        assert(self.wsp <= self.work.len);
+        assert(self.bsp <= self.bound.len);
+        self.closed = false;
+    }
 
     fn run(
         env: *ModelEnv,
@@ -351,17 +557,6 @@ const Analyzer = struct {
         };
     }
 
-    fn push(self: *Analyzer, w: WorkItem) void {
-        assert(self.wsp <= self.work.len);
-        assert(self.bsp <= self.bound.len);
-        if (self.wsp >= self.work.len) {
-            self.closed = false;
-            return;
-        }
-        self.work[self.wsp] = w;
-        self.wsp += 1;
-    }
-
     fn begin_branch(self: *Analyzer) bool {
         assert(self.brsp <= self.branches.len);
         assert(self.wsp <= self.work.len);
@@ -408,23 +603,6 @@ const Analyzer = struct {
             top.unch_inter & self.conj_unchanged;
     }
 
-    fn bound_thunk(self: *const Analyzer, name: StrId) ?bool {
-        assert(name != invalid);
-        assert(self.bsp <= self.bound.len);
-        var k = self.bsp;
-        while (k > 0) {
-            k -= 1;
-            if (self.bound[k] == name) return self.bound_is_thunk[k];
-        }
-        return null;
-    }
-
-    fn is_bound(self: *const Analyzer, name: StrId) bool {
-        assert(name != invalid);
-        assert(self.bsp <= self.bound.len);
-        return self.bound_thunk(name) != null;
-    }
-
     fn bound_dom_of(self: *const Analyzer, name: StrId) ValueId {
         assert(name != invalid);
         assert(self.bsp <= self.bound.len);
@@ -444,23 +622,6 @@ const Analyzer = struct {
             return self.bound_dom_of(e.ident.name);
         }
         return none;
-    }
-
-    fn push_bound_names(self: *Analyzer, names: []const StrId, is_thunk: bool) bool {
-        assert(self.bsp <= self.bound.len);
-        assert(names.len <= std.math.maxInt(u16));
-        if (self.bsp + names.len > self.bound.len or self.wsp + 1 >= self.work.len) {
-            self.closed = false;
-            return false;
-        }
-        for (names) |nm| {
-            self.bound[self.bsp] = nm;
-            self.bound_is_thunk[self.bsp] = is_thunk;
-            self.bound_dom[self.bsp] = none;
-            self.bsp += 1;
-        }
-        self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
-        return true;
     }
 
     fn push_bound_names_doms(
@@ -1034,34 +1195,6 @@ const Analyzer = struct {
         for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
     }
 
-    fn step_except(
-        self: *Analyzer,
-        base: NodeId,
-        updates_r: ast.RangeSlice,
-        env: u32,
-        primed: bool,
-    ) void {
-        assert(base != invalid);
-        assert(env < self.env.cells.items.len);
-        self.push(.{ .kind = .expr, .node = base, .env = env, .primed = primed });
-        const ups = AstStore.get_slice(ast.ExceptUpdate, &self.env.store.except_updates, updates_r);
-        for (ups) |up| {
-            self.push(.{ .kind = .expr, .node = up.value, .env = env, .primed = primed });
-            const path = AstStore.get_slice(
-                ast.ExceptPathElem,
-                &self.env.store.except_paths,
-                up.path,
-            );
-            for (path) |pe| {
-                if (!pe.is_field) {
-                    self.push(
-                        .{ .kind = .expr, .node = pe.key_node, .env = env, .primed = primed },
-                    );
-                }
-            }
-        }
-    }
-
     fn step_let(
         self: *Analyzer,
         defs_r: ast.RangeSlice,
@@ -1114,71 +1247,6 @@ const Analyzer = struct {
         if (b.is_tuple or b.set_node == invalid or self.expr_uses_bound(b.set_node)) return none;
         if (node_mentions_any_name(self.env, b.set_node, prior_names)) return none;
         return eval_const_set(self.env, b.set_node, env) orelse none;
-    }
-
-    fn step_quant(
-        self: *Analyzer,
-        bounds_r: ast.RangeSlice,
-        body: NodeId,
-        env: u32,
-        is_action: bool,
-        primed: bool,
-    ) void {
-        assert(body != invalid);
-        assert(env < self.env.cells.items.len);
-        const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
-        var names_buf: [32]StrId = undefined;
-        var doms_buf: [32]ValueId = undefined;
-        var nc: usize = 0;
-        for (bs) |b| {
-            const nms = self.env.str_ids(b.names);
-            if (nc + nms.len > names_buf.len) {
-                self.closed = false;
-                return;
-            }
-            const bdom = self.bound_dom_for_node(b, env, names_buf[0..nc]);
-            @memcpy(names_buf[nc .. nc + nms.len], nms);
-            @memset(doms_buf[nc .. nc + nms.len], bdom);
-            nc += nms.len;
-        }
-        if (self.push_bound_names_doms(names_buf[0..nc], doms_buf[0..nc])) {
-            self.push(.{
-                .kind = if (is_action) .action else .expr,
-                .node = body,
-                .env = env,
-                .primed = primed,
-            });
-        }
-        for (bs) |b| {
-            if (b.set_node != invalid) {
-                self.push(.{ .kind = .expr, .node = b.set_node, .env = env, .primed = primed });
-            }
-        }
-    }
-
-    fn step_single_bound(
-        self: *Analyzer,
-        b: ast.Bound,
-        body: NodeId,
-        env: u32,
-        primed: bool,
-    ) void {
-        assert(body != invalid);
-        assert(env < self.env.cells.items.len);
-        const nms = self.env.str_ids(b.names);
-        var doms_buf: [32]ValueId = @splat(none);
-        if (nms.len <= doms_buf.len) {
-            const bdom = self.bound_dom_for_node(b, env, &.{});
-            @memset(doms_buf[0..nms.len], bdom);
-            if (self.push_bound_names_doms(nms, doms_buf[0..nms.len])) {
-                self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
-            }
-        } else if (self.push_bound_names(nms, false)) {
-            self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
-        }
-        if (b.set_node != invalid) {
-            self.push(.{ .kind = .expr, .node = b.set_node, .env = env, .primed = primed });
-        }
     }
 
     fn step_ref(
@@ -1328,44 +1396,6 @@ const Analyzer = struct {
         if (prms.len > 0 and !self.push_bound_names(pnames[0..prms.len], true)) return;
         const denv = self.env.scopes.items[target_scope].root;
         self.push(.{ .kind = .expr, .node = def.body, .env = denv, .primed = primed });
-    }
-
-    fn resolve_var(self: *Analyzer, name: StrId, alias: StrId, env: u32) ?u32 {
-        assert(name != invalid);
-        assert(env < self.env.cells.items.len);
-        var cur_name = name;
-        var cur_alias = alias;
-        var cur_env = env;
-        var hop: u32 = 0;
-        while (hop < 16) : (hop += 1) {
-            if (cur_alias == invalid and self.is_bound(cur_name)) return null;
-            const res = self.env.resolve_ref(cur_name, cur_alias, cur_env, &.{}) catch return null;
-            if (res.kind == .sym and res.sym.kind == .variable) {
-                return self.env.var_index.get(res.name);
-            }
-            if (res.kind == .expr) {
-                const e = self.env.node(res.node);
-                if (e == .ident) {
-                    cur_name = e.ident.name;
-                    cur_alias = e.ident.module_alias;
-                    cur_env = res.env;
-                    continue;
-                }
-            }
-            return null;
-        }
-        return null;
-    }
-
-    fn as_primed_var(self: *Analyzer, n: NodeId, env: u32) ?u32 {
-        assert(n != invalid);
-        assert(env < self.env.cells.items.len);
-        const e = self.env.node(n);
-        if (e != .op or e.op.kind != .prime) return null;
-        const inner = self.env.node_ids(e.op.args)[0];
-        const ie = self.env.node(inner);
-        if (ie != .ident) return null;
-        return self.resolve_var(ie.ident.name, ie.ident.module_alias, env);
     }
 
     fn eval_const_key(self: *Analyzer, root: NodeId, root_env: u32) ?ValueId {

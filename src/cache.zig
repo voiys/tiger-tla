@@ -673,21 +673,6 @@ fn hash_sorted_clauses(gpa: Allocator, h: *Blake3, clauses: []const []const u8) 
     assert(sorted.len == clauses.len);
 }
 
-/// Stage 2 State-Space Key: hashes ONLY `Init`/`Next`/`SPECIFICATION`/
-/// `CONSTRAINT`/`ACTION_CONSTRAINT`/`VIEW`/`SYMMETRY`/constants and the
-/// transitive state-space AST closure of the sorted modules (excluding
-/// `INVARIANT` and `PROPERTY` lists and invariant-only definitions so editing
-/// invariants hits Stage 2).
-pub fn compute_stage2_key(gpa: Allocator, input: *const KeyInput) Error!Digest {
-    assert(input.build_version.len > 0);
-    assert(input.modules.len <= std.math.maxInt(u32));
-    const mods = try sorted_modules(gpa, input.modules);
-    defer gpa.free(mods);
-    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
-    defer parsed.deinit(gpa);
-    return compute_stage2_with_bundle(gpa, input, mods, &parsed);
-}
-
 fn compute_stage2_with_bundle(
     gpa: Allocator,
     input: *const KeyInput,
@@ -718,18 +703,6 @@ fn compute_stage2_with_bundle(
     var out: Digest = undefined;
     h.final(&out);
     return out;
-}
-
-/// Computes a canonical digest of the normalized `INVARIANT` and `PROPERTY`
-/// clauses (names + AST bodies when available + `extra_invariant_clauses`).
-pub fn compute_invariants_hash(gpa: Allocator, input: *const KeyInput) Error!Digest {
-    assert(input.build_version.len > 0);
-    assert(input.modules.len <= std.math.maxInt(u32));
-    const mods = try sorted_modules(gpa, input.modules);
-    defer gpa.free(mods);
-    var parsed = try ParsedBundle.parse(gpa, mods, input.cfg_bytes);
-    defer parsed.deinit(gpa);
-    return compute_invariants_with_bundle(gpa, input, &parsed);
 }
 
 fn compute_invariants_with_bundle(
@@ -2063,44 +2036,6 @@ fn free_var_names(gpa: Allocator, names: [][]const u8) void {
 }
 
 // ==================================================================== Stage 2 Invariant Re-Check
-
-/// Restores all cached rows from `entry` into `pool` (promoted permanent values).
-/// Returns `false` cleanly if `entry.encoded_rows` is corrupt or truncated.
-pub fn decode_stage2_rows(
-    gpa: Allocator,
-    pool: *ValuePool,
-    entry: *const Stage2Entry,
-    out_rows: *std.ArrayList(ValueId),
-) Error!bool {
-    assert(pool.consistent());
-    assert(entry.var_names.len == entry.var_count);
-    if (entry.packed_kind != 0) return false;
-    const start_len = out_rows.items.len;
-    var cur: disk_store.Cursor = .{ .data = entry.encoded_rows };
-    const row_buf = try gpa.alloc(ValueId, entry.var_count);
-    defer gpa.free(row_buf);
-    var s: u32 = 0;
-    while (s < entry.state_count) : (s += 1) {
-        disk_store.decode_row(gpa, pool, &cur, entry.var_count, row_buf) catch |err| {
-            out_rows.shrinkRetainingCapacity(start_len);
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return false;
-        };
-        for (row_buf) |v| {
-            const pv = pool.promote(v) catch |err| {
-                out_rows.shrinkRetainingCapacity(start_len);
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                return false;
-            };
-            try out_rows.append(gpa, pv);
-        }
-    }
-    if (cur.pos != cur.data.len) {
-        out_rows.shrinkRetainingCapacity(start_len);
-        return false;
-    }
-    return true;
-}
 
 /// Evaluates all `env.invariants` directly over cached Stage 2 state rows
 /// WITHOUT re-running BFS. Streams one row at a time into scratch memory.

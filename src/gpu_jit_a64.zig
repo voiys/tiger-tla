@@ -14,6 +14,7 @@ const aot = @import("aot.zig");
 const emit = @import("aot_c_emit.zig");
 const a64 = @import("a64_asm.zig");
 const jrt = @import("gpu_jit_rt.zig");
+const common = @import("gpu_jit_common.zig");
 
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
@@ -23,13 +24,22 @@ const Asm = a64.Asm;
 const Reg = a64.Reg;
 const Cc = a64.Cc;
 const ExecCtx = jrt.ExecCtx;
+const FinalOffs = common.FinalOffs;
+const FieldEqGuard = common.FieldEqGuard;
+const ValCase = common.ValCase;
+const LeadingGuard = common.LeadingGuard;
+const PredFlags = common.PredFlags;
+const StackEff = common.StackEff;
+const LoopKind = common.LoopKind;
+const LoopInfo = common.LoopInfo;
+const max_jtab_span = common.max_jtab_span;
 
 pub const supported: bool = builtin.target.cpu.arch == .aarch64 and
     (builtin.target.os.tag == .macos or builtin.target.os.tag == .linux);
-pub const Error = error{ OutOfMemory, Unsupported };
+pub const Error = common.Error;
 
-const max_stack: u32 = 64;
-const max_loops: usize = 16;
+const max_stack = common.max_stack;
+const max_loops = common.max_loops;
 const page_size: usize = jrt.page_size;
 const far_tape_threshold: usize = 1024;
 
@@ -63,39 +73,19 @@ const darwin_jit = if (builtin.target.os.tag == .macos) struct {
     extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 } else struct {};
 
-fn compile_inv_offs(
-    gpa: Allocator,
-    c: *Compiler,
-    invs: []const gpu_ir.GpuInvariant,
-) Error![]u32 {
-    assert(c.lanes >= 1 and c.lanes <= 8);
-    const out = try gpa.alloc(u32, invs.len);
-    errdefer gpa.free(out);
-    for (invs, out) |inv, *dst| {
-        dst.* = if (inv.fast) |fp|
-            try c.compile_fast_pred(fp)
-        else if (inv.ops.len > 0)
-            try c.compile_pred(inv.ops)
-        else
-            return error.Unsupported;
-    }
-    assert(out.len == invs.len);
-    return out;
-}
-
-fn compile_pred_list(gpa: Allocator, c: *Compiler, ranges: []const ir.Range) Error![]u32 {
-    assert(c.lanes >= 1 and c.lanes <= 8);
-    const out = try gpa.alloc(u32, ranges.len);
-    errdefer gpa.free(out);
-    for (ranges, out) |r, *dst| dst.* = try c.compile_pred(r);
-    assert(out.len == ranges.len);
-    return out;
-}
-
 pub fn compile(gpa: Allocator, prog: *const GpuProgram) Error!jrt.JitProg {
     assert(prog.vars.len > 0);
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     return compile_with_sym(gpa, prog, null);
+}
+
+/// Driver hooks for `common.compile_program`.
+pub const new_compiler = Compiler.init;
+
+pub fn action_declined(act: gpu_ir.GpuAction) bool {
+    assert(act.ops.len > 0 or act.pop_grid != null);
+    assert(act.entry <= act.ops.len);
+    return act.pop_grid != null or act.action_id >= (1 << 24);
 }
 
 pub fn compile_with_sym(
@@ -103,69 +93,9 @@ pub fn compile_with_sym(
     prog: *const GpuProgram,
     sym_override: ?*const jrt.JitSym,
 ) Error!jrt.JitProg {
-    if (comptime !supported) return error.Unsupported;
     assert(prog.vars.len > 0);
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    if (program_decline_reason(prog) != null) return error.Unsupported;
-
-    const lanes = gpu_ir.kind_lanes(prog.word_kind);
-    var c: Compiler = .{
-        .gpa = gpa,
-        .prog = prog,
-        .lanes = lanes,
-        .cons_mask = jrt.cons_read_mask(prog),
-        .a = Asm.init(gpa),
-    };
-    defer c.deinit();
-
-    const inv_offs = try compile_inv_offs(gpa, &c, prog.invariants);
-    defer gpa.free(inv_offs);
-    const cons_off: ?u32 = if (prog.constraints_fast) |fp|
-        try c.compile_fast_pred(fp)
-    else if (prog.constraints) |r|
-        try c.compile_pred(r)
-    else
-        null;
-    const dom_off: ?u32 = if (!prog.trusted_domains) blk: {
-        if (prog.state_domain) |r| break :blk try c.compile_pred(r);
-        break :blk null;
-    } else null;
-    const impl_offs = try compile_pred_list(gpa, &c, prog.implied_actions);
-    defer gpa.free(impl_offs);
-    const impl_init_offs = try compile_pred_list(gpa, &c, prog.implied_inits);
-    defer gpa.free(impl_init_offs);
-
-    const bit_off = try c.compile_bit_rules();
-    const delta_offs = try gpa.alloc(u32, prog.delta_rules.len);
-    defer gpa.free(delta_offs);
-    for (prog.delta_rules, delta_offs) |dr, *dst| dst.* = try c.compile_delta_rule(dr);
-
-    const act_offs = try gpa.alloc(u32, prog.actions.len);
-    defer gpa.free(act_offs);
-    const act_guards = try gpa.alloc(LeadingGuard, prog.actions.len);
-    defer gpa.free(act_guards);
-    for (prog.actions, act_offs, act_guards) |act, *dst, *lg| {
-        if (act.pop_grid != null or act.action_id >= (1 << 24)) return error.Unsupported;
-        lg.* = c.classify_action_guard(act);
-        dst.* = try c.compile_action(act, lg.*);
-    }
-    const expand_off = try c.compile_expand_all(bit_off, delta_offs, act_offs, act_guards);
-    var sym_plan: ?jrt.JitSym = if (prog.symmetry) |sym|
-        try jrt.JitSym.from_gpu_sym(gpa, prog.total_bits, sym)
-    else
-        null;
-    errdefer if (sym_plan) |*s| s.deinit(gpa);
-    const sym_ref: ?*const jrt.JitSym = if (sym_plan) |*sp| sp else sym_override;
-    const sym_off: ?u32 = if (sym_ref) |sp| try c.compile_sym_canon(sp) else null;
-    return finalize_code(gpa, prog, lanes, c.a.buf.items, sym_plan, .{
-        .expand_off = expand_off,
-        .inv_offs = inv_offs,
-        .cons_off = cons_off,
-        .dom_off = dom_off,
-        .impl_offs = impl_offs,
-        .impl_init_offs = impl_init_offs,
-        .sym_off = sym_off,
-    });
+    return common.compile_program(@This(), gpa, prog, sym_override);
 }
 
 /// Frees AArch64 executable memory (`MAP_JIT` / Linux `mmap`) before releasing `JitProg` slices.
@@ -272,16 +202,6 @@ fn tapes_decline_reason(prog: *const GpuProgram) ?[]const u8 {
     return null;
 }
 
-const FinalOffs = struct {
-    expand_off: u32,
-    inv_offs: []const u32,
-    cons_off: ?u32,
-    dom_off: ?u32,
-    impl_offs: []const u32,
-    impl_init_offs: []const u32,
-    sym_off: ?u32 = null,
-};
-
 fn write_darwin_exec(ptr: [*]align(page_size) u8, bytes: []const u8) void {
     assert(bytes.len > 0);
     assert(@intFromPtr(ptr) % page_size == 0);
@@ -371,7 +291,8 @@ fn free_exec_mem(ptr: [*]align(page_size) u8, len: usize) void {
     }
 }
 
-fn finalize_code(
+/// Driver hook for `common.compile_program`.
+pub fn finalize_code(
     gpa: Allocator,
     prog: *const GpuProgram,
     lanes: u8,
@@ -384,37 +305,7 @@ fn finalize_code(
     const mem = alloc_exec_mem(bytes) orelse return error.Unsupported;
     errdefer free_exec_mem(mem.ptr, mem.len);
 
-    const base = @intFromPtr(mem.ptr);
-    const inv_fns = try offs_to_preds(gpa, base, offs.inv_offs);
-    errdefer if (inv_fns.len > 0) gpa.free(inv_fns);
-    const impl_fns = try offs_to_preds(gpa, base, offs.impl_offs);
-    errdefer if (impl_fns.len > 0) gpa.free(impl_fns);
-    const impl_init_fns = try offs_to_preds(gpa, base, offs.impl_init_offs);
-    errdefer if (impl_init_fns.len > 0) gpa.free(impl_init_fns);
-
-    return .{
-        .code_ptr = mem.ptr,
-        .code_len = mem.len,
-        .prog = prog,
-        .lanes = lanes,
-        .expand_fn = @ptrFromInt(base + offs.expand_off),
-        .inv_fns = inv_fns,
-        .cons_fn = if (offs.cons_off) |o| @ptrFromInt(base + o) else null,
-        .dom_fn = if (offs.dom_off) |o| @ptrFromInt(base + o) else null,
-        .impl_fns = impl_fns,
-        .impl_init_fns = impl_init_fns,
-        .sym = sym_plan,
-        .sym_fn = if (offs.sym_off) |o| @ptrFromInt(base + o) else null,
-    };
-}
-
-fn offs_to_preds(gpa: Allocator, base: usize, offs: []const u32) Error![]const jrt.PredFn {
-    assert(base != 0);
-    if (offs.len == 0) return &.{};
-    const out = try gpa.alloc(jrt.PredFn, offs.len);
-    for (offs, out) |o, *dst| dst.* = @ptrFromInt(base + o);
-    assert(out.len == offs.len);
-    return out;
+    return common.link_prog(gpa, prog, lanes, mem.ptr[0..mem.len], sym_plan, offs);
 }
 
 const Patch = struct {
@@ -425,22 +316,6 @@ const Patch = struct {
 const JumpPatch = struct {
     patch: Patch,
     target_pc: u32,
-};
-
-const LoopKind = enum(u8) { ints, idx, set };
-
-const LoopInfo = struct {
-    pc: u32,
-    end: u32,
-    mode: ir.LoopMode,
-    slot: u4,
-    kind: LoopKind,
-    base: i32 = 0,
-    values: ir.Range = .{},
-    h0: i32 = -1,
-    stored: u16 = 0,
-    frame_off: u32 = 0,
-    body_pos: u32 = 0,
 };
 
 const TapeCtx = struct {
@@ -476,25 +351,12 @@ const TapeCtx = struct {
         return k < 0 or self.loops.items[@intCast(k)].mode == .emit;
     }
 
-    fn floor_at(self: *const TapeCtx, pc: u32) i32 {
-        assert(pc <= self.ops.len);
-        const k = self.ctx[pc];
-        if (k < 0) return 0;
-        const h0 = self.loops.items[@intCast(k)].h0;
-        assert(h0 >= 0);
-        return h0;
+    /// Analysis hook for `common`: this backend reports no decline reasons.
+    pub fn reject(self: *const TapeCtx, reason: []const u8) error{Unsupported} {
+        assert(reason.len > 0);
+        assert(self.ops.len > 0);
+        return error.Unsupported;
     }
-};
-
-const FieldEqGuard = struct { off: u16, width: u8, max_code: u64, imm: u64 };
-const ValCase = struct { val: u64, lo: usize, hi: usize };
-const max_jtab_span: u64 = 256;
-
-const LeadingGuard = union(enum) {
-    none,
-    guard_mask: struct { mask: WordVal, val: WordVal },
-    field_eq: FieldEqGuard,
-    bit_test: struct { bit: u16, want: u1, skip_ops: u32, then_fe: ?FieldEqGuard = null },
 };
 
 const Compiler = struct {
@@ -504,7 +366,19 @@ const Compiler = struct {
     cons_mask: ?WordVal = null,
     a: Asm,
 
-    fn deinit(self: *Compiler) void {
+    pub fn init(gpa: Allocator, prog: *const GpuProgram, lanes: u8) Compiler {
+        assert(lanes >= 1 and lanes <= 8);
+        assert(prog.vars.len > 0);
+        return .{
+            .gpa = gpa,
+            .prog = prog,
+            .lanes = lanes,
+            .cons_mask = jrt.cons_read_mask(prog),
+            .a = Asm.init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *Compiler) void {
         assert(self.lanes >= 1 and self.lanes <= 8);
         assert(self.prog.vars.len > 0);
         self.a.deinit();
@@ -531,17 +405,9 @@ const Compiler = struct {
         return if (idx == 0) r_tos0 else r_tos1;
     }
 
-    fn discard_above(t: *TapeCtx, live_h: u32) void {
-        assert(live_h <= max_stack);
-        assert(t.cache_slot[0] == -1 or t.cache_slot[0] != t.cache_slot[1]);
-        const lim: i32 = @intCast(live_h);
-        if (t.cache_slot[0] >= lim) t.cache_slot[0] = -1;
-        if (t.cache_slot[1] >= lim) t.cache_slot[1] = -1;
-    }
-
     fn flush_cache(self: *Compiler, t: *TapeCtx, live_h: u32) Error!void {
         assert(live_h <= max_stack);
-        discard_above(t, live_h);
+        common.discard_above(t, live_h);
         for (0..2) |k| {
             const s = t.cache_slot[k];
             if (s >= 0) {
@@ -554,7 +420,7 @@ const Compiler = struct {
 
     fn alloc_cache_slot(self: *Compiler, t: *TapeCtx, h: u32) Error!Reg {
         assert(h < max_stack);
-        discard_above(t, h + 1);
+        common.discard_above(t, h + 1);
         const hi: i32 = @intCast(h);
         if (t.cache_slot[0] == hi) return r_tos0;
         if (t.cache_slot[1] == hi) return r_tos1;
@@ -920,57 +786,7 @@ const Compiler = struct {
 
     // ---------------------------------------------------------------- expand_all & dispatch
 
-    fn classify_action_guard(self: *const Compiler, act: gpu_ir.GpuAction) LeadingGuard {
-        assert(self.lanes >= 1 and self.lanes <= 8);
-        assert(self.prog.vars.len > 0);
-        if (act.has_guard_mask) {
-            return .{ .guard_mask = .{ .mask = act.guard_mask, .val = act.guard_val } };
-        }
-        if (act.compact_len > 0 or act.slow_guard != null or act.ops.len == 0) return .none;
-        const ops = slice_ops(self.prog, act.ops) orelse return .none;
-        if (act.entry >= ops.len) return .none;
-        const tail = ops[act.entry..];
-        if (self.match_field_eq(tail)) |fe| return .{ .field_eq = fe };
-        if (tail.len >= 2 and tail[0] == .read_bit and tail[0].read_bit < self.prog.total_bits) {
-            const bit = tail[0].read_bit;
-            if (tail[1] == .guard_bail_if_false) {
-                const fe2 = self.match_field_eq(tail[2..]);
-                return .{ .bit_test = .{
-                    .bit = bit,
-                    .want = 1,
-                    .skip_ops = if (fe2 != null) 6 else 2,
-                    .then_fe = fe2,
-                } };
-            }
-            if (tail.len >= 3 and tail[1] == .bool_not and tail[2] == .guard_bail_if_false) {
-                const fe2 = self.match_field_eq(tail[3..]);
-                return .{ .bit_test = .{
-                    .bit = bit,
-                    .want = 0,
-                    .skip_ops = if (fe2 != null) 7 else 3,
-                    .then_fe = fe2,
-                } };
-            }
-        }
-        return .none;
-    }
-
-    fn match_field_eq(self: *const Compiler, tail: []const GpuOp) ?FieldEqGuard {
-        assert(self.lanes >= 1 and self.lanes <= 8);
-        assert(self.prog.total_bits < gpu_ir.kind_bits(self.prog.word_kind));
-        if (tail.len < 4) return null;
-        if (tail[0] != .read_field or tail[1] != .push or
-            tail[2] != .eq or tail[3] != .guard_bail_if_false) return null;
-        const rf = tail[0].read_field;
-        const f = rf.field;
-        if (rf.source != .current or f.int_base != null or f.width == 0 or f.width > 64) {
-            return null;
-        }
-        if (@as(u32, f.offset) + f.width > self.prog.total_bits) return null;
-        return .{ .off = f.offset, .width = f.width, .max_code = f.max_code, .imm = tail[1].push };
-    }
-
-    fn compile_expand_all(
+    pub fn compile_expand_all(
         self: *Compiler,
         bit_off: ?u32,
         delta_offs: []const u32,
@@ -1087,7 +903,7 @@ const Compiler = struct {
         while (i < act_offs.len and act_guards[i] == .field_eq) {
             const g = act_guards[i].field_eq;
             if (g.off != first.off or g.width != first.width or g.max_code != first.max_code) break;
-            if (cases_has_val(cases.items, g.imm)) break;
+            if (common.cases_has_val(cases.items, g.imm)) break;
             const lo = i;
             while (i < act_offs.len and act_guards[i] == .field_eq) {
                 const g2 = act_guards[i].field_eq;
@@ -1116,14 +932,16 @@ const Compiler = struct {
         fails: *std.ArrayList(u32),
     ) Error!usize {
         assert(start_i < act_offs.len and self.lanes >= 1);
-        if (single_active_lane(self.lanes, mask)) |ln| {
+        if (common.single_active_lane(self.lanes, mask)) |ln| {
             const m = mask[ln];
             const tz: u6 = @intCast(@ctz(m));
             const wd: u8 = @intCast(@popCount(m));
             const contig = (m >> tz) == ir.mask64(wd);
             var cases: std.ArrayList(ValCase) = .empty;
             defer cases.deinit(self.gpa);
-            const end_i = try self.collect_mask_cases(
+            const end_i = try common.collect_mask_cases(
+                self.gpa,
+                self.lanes,
                 act_guards,
                 start_i,
                 mask,
@@ -1151,40 +969,6 @@ const Compiler = struct {
         const np = self.a.pos();
         for (skips.items) |p| self.a.patch_b_to(p, np);
         return start_i + 1;
-    }
-
-    fn collect_mask_cases(
-        self: *Compiler,
-        act_guards: []const LeadingGuard,
-        start_i: usize,
-        mask: WordVal,
-        ln: usize,
-        contig: bool,
-        cases: *std.ArrayList(ValCase),
-    ) Error!usize {
-        assert(start_i < act_guards.len and ln < self.lanes);
-        const m = mask[ln];
-        const tz: u6 = @intCast(@ctz(m));
-        var i = start_i;
-        while (i < act_guards.len and act_guards[i] == .guard_mask) {
-            const g = act_guards[i].guard_mask;
-            if (!mask_words_eql(self.lanes, g.mask, mask)) break;
-            if (!mask_val_valid(self.lanes, g.val, ln, m)) break;
-            const key = if (contig) g.val[ln] >> tz else g.val[ln];
-            if (cases_has_val(cases.items, key)) break;
-            const lo = i;
-            while (i < act_guards.len and act_guards[i] == .guard_mask) {
-                const g2 = act_guards[i].guard_mask;
-                if (!mask_words_eql(self.lanes, g2.mask, mask)) break;
-                if (!mask_val_valid(self.lanes, g2.val, ln, m)) break;
-                const k2 = if (contig) g2.val[ln] >> tz else g2.val[ln];
-                if (k2 != key) break;
-                i += 1;
-            }
-            try cases.append(self.gpa, .{ .val = key, .lo = lo, .hi = i });
-        }
-        assert(i >= start_i);
-        return i;
     }
 
     fn emit_val_dispatch(
@@ -1289,7 +1073,7 @@ const Compiler = struct {
         assert(cases.len >= 4);
         const sorted = try self.gpa.dupe(ValCase, cases);
         defer self.gpa.free(sorted);
-        std.mem.sort(ValCase, sorted, {}, val_case_less);
+        std.mem.sort(ValCase, sorted, {}, common.val_case_less);
         const Node = struct { lo: usize, hi: usize, patch: ?u32 };
         var stack: [64]Node = undefined;
         var sp: usize = 1;
@@ -1329,9 +1113,9 @@ const Compiler = struct {
 
     // ---------------------------------------------------------------- tape compilation
 
-    fn compile_pred(self: *Compiler, range: ir.Range) Error!u32 {
+    pub fn compile_pred(self: *Compiler, range: ir.Range) Error!u32 {
         assert(range.len > 0);
-        const ops = slice_ops(self.prog, range) orelse return error.Unsupported;
+        const ops = common.slice_ops(self.prog, range) orelse return error.Unsupported;
         var t = try self.init_tape(ops, false, 0, 0, gpu_ir.all_invariants);
         defer self.deinit_tape(&t);
         try self.analyze_tape(&t);
@@ -1357,10 +1141,10 @@ const Compiler = struct {
         return start;
     }
 
-    fn compile_action(self: *Compiler, act: gpu_ir.GpuAction, lg: LeadingGuard) Error!u32 {
+    pub fn compile_action(self: *Compiler, act: gpu_ir.GpuAction, lg: LeadingGuard) Error!u32 {
         assert(self.lanes >= 1 and self.lanes <= 8);
         if (act.ops.len == 0) return error.Unsupported;
-        const ops = slice_ops(self.prog, act.ops) orelse return error.Unsupported;
+        const ops = common.slice_ops(self.prog, act.ops) orelse return error.Unsupported;
         const skip_ops: u32 = switch (lg) {
             .field_eq => 4,
             .bit_test => |bt| bt.skip_ops,
@@ -1413,9 +1197,9 @@ const Compiler = struct {
         errdefer self.gpa.free(bail_at);
         const pc_pos = try self.gpa.alloc(u32, ops.len + 1);
         errdefer self.gpa.free(pc_pos);
-        const is_tgt = try mark_jump_targets(self.gpa, ops);
+        const is_tgt = try common.mark_jump_targets(true, self.gpa, ops);
         errdefer self.gpa.free(is_tgt);
-        const pflags = if (is_action) PredFlags{} else scan_pred_flags(ops);
+        const pflags = if (is_action) PredFlags{} else common.scan_pred_flags(true, ops);
         assert(in_h.len == ops.len + 1);
         return .{
             .ops = ops,
@@ -1427,7 +1211,7 @@ const Compiler = struct {
             .use_far = ops.len > far_tape_threshold,
             .is_action = is_action,
             .entry = entry,
-            .first_write_pc = if (is_action) compute_first_write_pc(ops, entry) else 0,
+            .first_write_pc = if (is_action) common.compute_first_write_pc(true, ops, entry) else 0,
             .pred_uses_locals = pflags.uses_locals,
             .pred_uses_at = pflags.uses_at,
             .aid = aid,
@@ -1583,40 +1367,40 @@ const Compiler = struct {
         switch (op0) {
             .read_field => |rf| if (try self.try_fuse_read_field_eq(t, i, h, rf)) return 4,
             .push => |v| return try self.try_fuse_push(t, i, h, v, op1),
-            .read_bit => |bit| if (is_branch_op(op1)) {
+            .read_bit => |bit| if (common.is_branch_op(op1)) {
                 try self.emit_fused_read_bit_br(t, pc1, bit, op1, h);
                 return 2;
             },
-            .bool_not => if (is_branch_op(op1)) {
+            .bool_not => if (common.is_branch_op(op1)) {
                 try self.load_slot(t, .x0, h - 1);
                 try self.emit_as_bool(t, .x0);
-                discard_above(t, h - 1);
+                common.discard_above(t, h - 1);
                 if (op1 != .guard_bail_if_false) try self.flush_cache(t, h - 1);
                 try self.a.cmp_ri32(.x0, 0);
                 try self.emit_branch_cc(t, pc1, op1, .eq);
                 return 2;
             },
-            .eq => if (is_branch_op(op1)) {
+            .eq => if (common.is_branch_op(op1)) {
                 try self.load_slot(t, .x0, h - 2);
                 try self.load_slot(t, .x1, h - 1);
-                discard_above(t, h - 2);
+                common.discard_above(t, h - 2);
                 if (op1 != .guard_bail_if_false) try self.flush_cache(t, h - 2);
                 try self.a.cmp_rr64(.x0, .x1);
                 try self.emit_branch_cc(t, pc1, op1, .eq);
                 return 2;
             },
-            .int_cmp => |cmp| if (is_branch_op(op1)) {
+            .int_cmp => |cmp| if (common.is_branch_op(op1)) {
                 try self.load_slot(t, .x0, h - 2);
                 try self.emit_as_int(t, .x0, .x2);
                 try self.load_slot(t, .x1, h - 1);
                 try self.emit_as_int(t, .x1, .x2);
-                discard_above(t, h - 2);
+                common.discard_above(t, h - 2);
                 if (op1 != .guard_bail_if_false) try self.flush_cache(t, h - 2);
                 try self.a.cmp_rr32(.x0, .x1);
                 try self.emit_branch_cc(t, pc1, op1, cmp_cc(cmp));
                 return 2;
             },
-            .test_mask_any, .test_mask_none => if (is_branch_op(op1)) {
+            .test_mask_any, .test_mask_none => if (common.is_branch_op(op1)) {
                 try self.emit_fused_mask_br(t, pc1, op0, op1, h);
                 return 2;
             },
@@ -1639,7 +1423,7 @@ const Compiler = struct {
         }
         if (@as(u32, f.offset) + f.width > self.prog.total_bits) return false;
         if (!can_fuse(t, i + 1) or !can_fuse(t, i + 2) or !can_fuse(t, i + 3)) return false;
-        if (t.ops[i + 1] != .push or t.ops[i + 2] != .eq or !is_branch_op(t.ops[i + 3])) {
+        if (t.ops[i + 1] != .push or t.ops[i + 2] != .eq or !common.is_branch_op(t.ops[i + 3])) {
             return false;
         }
         try self.emit_gf(r_cur, f.offset, f.width, .x0, .x2);
@@ -1721,10 +1505,10 @@ const Compiler = struct {
         if (int_cmp != null and iv_opt == null) return 0;
         try self.load_slot(t, .x0, h - 1);
         if (int_cmp != null) try self.emit_as_int(t, .x0, .x2);
-        const fused_br = can_fuse(t, i + 2) and is_branch_op(t.ops[i + 2]);
+        const fused_br = can_fuse(t, i + 2) and common.is_branch_op(t.ops[i + 2]);
         if (fused_br) {
             const br = t.ops[i + 2];
-            discard_above(t, h - 1);
+            common.discard_above(t, h - 1);
             if (br != .guard_bail_if_false) try self.flush_cache(t, h - 1);
             if (iv_opt) |iv| {
                 try self.emit_cmp_i32_imm(.x0, iv);
@@ -1784,7 +1568,7 @@ const Compiler = struct {
         br: GpuOp,
         h: u32,
     ) Error!void {
-        assert(is_branch_op(br));
+        assert(common.is_branch_op(br));
         if (bit >= self.prog.total_bits) {
             t.cache_slot = .{ -1, -1 };
             return self.emit_bail_jmp(t);
@@ -1807,7 +1591,7 @@ const Compiler = struct {
         br: GpuOp,
         h: u32,
     ) Error!void {
-        assert(is_branch_op(br));
+        assert(common.is_branch_op(br));
         const m: WordVal = switch (op) {
             .test_mask_any => |w| w,
             .test_mask_none => |w| w,
@@ -1834,7 +1618,7 @@ const Compiler = struct {
         br: GpuOp,
         cc_true: Cc,
     ) Error!void {
-        assert(is_branch_op(br) and br_pc < t.ops.len);
+        assert(common.is_branch_op(br) and br_pc < t.ops.len);
         switch (br) {
             .jump_if_true => |tgt| {
                 const p = try self.emit_patch_jcc(t.use_far, cc_true);
@@ -1962,7 +1746,7 @@ const Compiler = struct {
         assert(t.ops.len > 0 and pc < t.ops.len);
         switch (op) {
             .push => |v| try self.store_imm_slot(t, h, v),
-            .drop => discard_above(t, h - 1),
+            .drop => common.discard_above(t, h - 1),
             .dup => {
                 try self.load_slot(t, .x0, h - 1);
                 try self.store_slot(t, h, .x0);
@@ -1976,7 +1760,7 @@ const Compiler = struct {
             },
             .store_local => |slot| {
                 try self.load_slot(t, .x0, h - 1);
-                discard_above(t, h - 1);
+                common.discard_above(t, h - 1);
                 try self.emit_store_local_reg(t, pc, slot, .x0);
             },
             .at => {
@@ -1987,7 +1771,7 @@ const Compiler = struct {
             },
             .save_at => {
                 try self.load_slot(t, .x0, h - 1);
-                discard_above(t, h - 1);
+                common.discard_above(t, h - 1);
                 try self.a.str_u64(.x0, r_ctx, off_atv);
                 try self.a.movz(false, .x1, 1, 0);
                 try self.a.str_u32(.x1, r_ctx, off_ath);
@@ -2450,7 +2234,7 @@ const Compiler = struct {
             },
             .guard_bail_if_false => {
                 try self.load_slot(t, .x0, h - 1);
-                discard_above(t, h - 1);
+                common.discard_above(t, h - 1);
                 try self.emit_as_bool(t, .x0);
                 try self.a.cmp_ri32(.x0, 0);
                 try self.emit_branch_cc(t, pc, op, .ne);
@@ -2519,7 +2303,7 @@ const Compiler = struct {
 
     fn emit_loop_begin(self: *Compiler, t: *TapeCtx, pc: u32, h: u32) Error!void {
         assert(pc < t.ops.len);
-        const k = find_loop(t, pc) orelse unreachable;
+        const k = common.find_loop(t, pc) orelse unreachable;
         const l = &t.loops.items[k];
         assert(l.h0 >= 0);
         const h0: u32 = @intCast(l.h0);
@@ -2851,7 +2635,7 @@ const Compiler = struct {
             return self.emit_bail_jmp(t);
         }
         try self.load_slot(t, .x0, h - 1);
-        discard_above(t, h - 1);
+        common.discard_above(t, h - 1);
         const limit = @min(f.max_code, ir.mask64(f.width));
         if (f.int_base) |base| {
             try self.emit_as_int(t, .x0, .x2);
@@ -2999,7 +2783,7 @@ const Compiler = struct {
         try self.a.mov_rr64(.x0, r_ctx);
         try self.a.mov_ri32(.x1, t.aid);
         try self.a.mov_ri64(.x2, t.im);
-        try self.a.call_abs(self.cand_fn_addr(t.skip_cons));
+        try self.a.call_abs(common.cand_fn_addr(self.prog, self.lanes, t.skip_cons));
         const j_ok = try self.a.cbz_placeholder(false, .x0);
         try self.emit_done_jmp(t);
         self.a.patch_cond(j_ok);
@@ -3042,27 +2826,6 @@ const Compiler = struct {
         try self.a.blr(.x10);
         try self.emit_bail_cbnz(t, false, .x0);
         assert(self.a.pos() > 0);
-    }
-
-    fn cand_fn_addr(self: *const Compiler, skip_cons: bool) usize {
-        assert(self.lanes >= 1 and self.lanes <= 8);
-        const fast = skip_cons or (self.prog.constraints == null and
-            self.prog.constraints_fast == null and self.prog.implied_actions.len == 0);
-        const addr: usize = if (fast) switch (self.lanes) {
-            1 => @intFromPtr(&jrt.jit_emit_cand_fast_1),
-            2 => @intFromPtr(&jrt.jit_emit_cand_fast_2),
-            4 => @intFromPtr(&jrt.jit_emit_cand_fast_4),
-            8 => @intFromPtr(&jrt.jit_emit_cand_fast_8),
-            else => unreachable,
-        } else switch (self.lanes) {
-            1 => @intFromPtr(&jrt.jit_emit_cand_1),
-            2 => @intFromPtr(&jrt.jit_emit_cand_2),
-            4 => @intFromPtr(&jrt.jit_emit_cand_4),
-            8 => @intFromPtr(&jrt.jit_emit_cand_8),
-            else => unreachable,
-        };
-        assert(addr != 0);
-        return addr;
     }
 
     // ---------------------------------------------------------------- fast preds & rules
@@ -3255,7 +3018,7 @@ const Compiler = struct {
     }
 
     /// Zero-frame leaf `PredFn(ctx: x0, s: x1, nx: x2, out_ok: x3) -> c_int` for `GpuFastPred`.
-    fn compile_fast_pred(self: *Compiler, fp: gpu_ir.GpuFastPred) Error!u32 {
+    pub fn compile_fast_pred(self: *Compiler, fp: gpu_ir.GpuFastPred) Error!u32 {
         assert(self.lanes >= 1 and self.lanes <= 8);
         const start = self.a.pos();
         var bails: std.ArrayList(u32) = .empty;
@@ -3383,11 +3146,11 @@ const Compiler = struct {
         try self.a.mov_ri32(.x1, action_id);
         try self.a.mov_ri64(.x2, inv_mask);
         try self.a.movz(true, .x3, 1, 0);
-        try self.a.call_abs(self.cand_fn_addr(false));
+        try self.a.call_abs(common.cand_fn_addr(self.prog, self.lanes, false));
         assert(self.a.pos() > 0);
     }
 
-    fn compile_bit_rules(self: *Compiler) Error!?u32 {
+    pub fn compile_bit_rules(self: *Compiler) Error!?u32 {
         assert(self.lanes >= 1 and self.lanes <= 8);
         if (self.prog.bit_rules.len == 0) return null;
         const start = self.a.pos();
@@ -3458,7 +3221,7 @@ const Compiler = struct {
         assert(self.a.pos() > 0);
     }
 
-    fn compile_delta_rule(self: *Compiler, dr: gpu_ir.GpuDeltaRule) Error!u32 {
+    pub fn compile_delta_rule(self: *Compiler, dr: gpu_ir.GpuDeltaRule) Error!u32 {
         const prog = self.prog;
         if (dr.slow_start > prog.rule_guards.len or
             dr.slow_len > prog.rule_guards.len - dr.slow_start) return error.Unsupported;
@@ -3657,7 +3420,7 @@ const Compiler = struct {
         @memset(t.in_h, -1);
         @memset(t.ctx, -1);
         @memset(t.bail_at, false);
-        try self.scan_loops(t);
+        try common.scan_loops(self.gpa, t);
         t.in_h[t.entry] = 0;
         var pc: u32 = t.entry;
         while (pc < t.ops.len) : (pc += 1) {
@@ -3675,50 +3438,17 @@ const Compiler = struct {
         assert(t.max_h <= max_stack);
     }
 
-    fn scan_loops(self: *Compiler, t: *TapeCtx) Error!void {
-        assert(t.ops.len < std.math.maxInt(u32));
-        var stack: [max_loops]u32 = undefined;
-        var depth: usize = 0;
-        for (t.ops, 0..) |op, i| {
-            const pc: u32 = @intCast(i);
-            while (depth > 0 and pc >= t.loops.items[stack[depth - 1]].end) depth -= 1;
-            t.ctx[pc] = if (depth > 0) @intCast(stack[depth - 1]) else -1;
-            if (op == .store_local and depth > 0) {
-                const li = &t.loops.items[stack[depth - 1]];
-                if (op.store_local != li.slot) li.stored |= @as(u16, 1) << op.store_local;
-            }
-            const info = loop_info(op, pc) orelse continue;
-            const parent_end: u32 = if (depth > 0)
-                t.loops.items[stack[depth - 1]].end
-            else
-                @intCast(t.ops.len + 1);
-            const valid = info.end > pc + 1 and info.end <= t.ops.len and
-                t.ops[info.end - 1] == .loop_end and depth < max_loops and info.end < parent_end;
-            if (!valid) {
-                t.bail_at[pc] = true;
-                continue;
-            }
-            t.is_target[pc + 1] = true;
-            t.is_target[info.end - 1] = true;
-            t.is_target[info.end] = true;
-            try t.loops.append(self.gpa, info);
-            stack[depth] = @intCast(t.loops.items.len - 1);
-            depth += 1;
-        }
-        assert(depth <= max_loops);
-    }
-
     fn analyze_op(self: *Compiler, t: *TapeCtx, pc: u32) Error!void {
         const op = t.ops[pc];
         const h = t.in_h[pc];
         assert(pc < t.ops.len);
         assert(h >= 0 and h <= max_stack);
         if (h > t.max_h) t.max_h = h;
-        const e = stack_effect(op);
-        if (t.bail_at[pc] or h - @as(i32, e.pop) < t.floor_at(pc) or
+        const e = common.stack_effect(op);
+        if (t.bail_at[pc] or h - @as(i32, e.pop) < common.floor_at(t, pc) or
             h - @as(i32, e.pop) + @as(i32, e.push) > max_stack or
             op == .bail or ((op == .emit_state or op == .emit_state_mult) and !t.can_emit(pc)) or
-            (op_writes(op) and !t.can_emit(pc)))
+            (common.op_writes(op) and !t.can_emit(pc)))
         {
             t.bail_at[pc] = true;
             return;
@@ -3726,21 +3456,21 @@ const Compiler = struct {
         const nh = h - @as(i32, e.pop) + @as(i32, e.push);
         if (nh > t.max_h) t.max_h = nh;
         switch (op) {
-            .jump => |tgt| try analyze_jump(t, pc, tgt, nh, false),
-            .jump_if_false, .jump_if_true => |tgt| try analyze_jump(t, pc, tgt, nh, true),
+            .jump => |tgt| try common.analyze_jump(t, pc, tgt, nh, false),
+            .jump_if_false, .jump_if_true => |tgt| try common.analyze_jump(t, pc, tgt, nh, true),
             .loop_int, .loop_idx, .loop_set_bit => {
                 try self.analyze_loop_begin(t, pc, h - @as(i32, e.pop));
             },
-            .loop_end => try analyze_loop_end(t, pc, h),
+            .loop_end => try common.analyze_loop_end(t, pc, h),
             .pop_count, .pop_rule, .bool_pop_grid => return error.Unsupported,
-            else => try merge_h(t, pc + 1, nh),
+            else => try common.merge_h(t, pc + 1, nh),
         }
     }
 
     fn analyze_loop_begin(self: *Compiler, t: *TapeCtx, pc: u32, h0: i32) Error!void {
         assert(pc < t.ops.len);
         assert(h0 >= 0 and h0 <= max_stack);
-        const li = find_loop(t, pc) orelse unreachable;
+        const li = common.find_loop(t, pc) orelse unreachable;
         const loop = &t.loops.items[li];
         if (loop.mode == .emit and !t.can_emit(pc)) {
             t.bail_at[pc] = true;
@@ -3757,8 +3487,8 @@ const Compiler = struct {
         const after_h = h0 + @intFromBool(loop.mode != .emit);
         if (after_h > max_stack) return error.Unsupported;
         if (after_h > t.max_h) t.max_h = after_h;
-        try merge_h(t, pc + 1, h0);
-        try merge_h(t, loop.end, after_h);
+        try common.merge_h(t, pc + 1, h0);
+        try common.merge_h(t, loop.end, after_h);
     }
 
     // ---------------------------------------------------------------- native sym canonicalizer
@@ -3766,87 +3496,6 @@ const Compiler = struct {
     const sym_state_regs = [4]Reg{ .x3, .x4, .x5, .x6 };
     const sym_best_regs = [4]Reg{ .x7, .x8, .x9, .x10 };
     const sym_cand_regs = [4]Reg{ .x11, .x12, .x13, .x14 };
-
-    fn sym_leaf_jittable(
-        sym: *const jrt.JitSym,
-        instr: jrt.SymInstr,
-        shift: u16,
-        lim: u32,
-        est: *u32,
-    ) bool {
-        assert(lim >= 64 and lim <= 256);
-        assert(shift < lim);
-        switch (instr) {
-            .copy_field => |cf| {
-                if (cf.width == 0 or cf.width > 64) return false;
-                if (@as(u32, cf.src_off) + shift + cf.width > lim) return false;
-                if (@as(u32, cf.dst_off) + shift + cf.width > lim) return false;
-                est.* +|= 5;
-                return true;
-            },
-            .map_enum => |me| {
-                if (me.width == 0 or me.width > 64 or me.domain_len == 0) return false;
-                if (@as(u32, me.src_off) + shift + me.width > lim) return false;
-                if (@as(u32, me.dst_off) + shift + me.width > lim) return false;
-                if (@as(u64, me.table_start) + me.domain_len > sym.maps.len) return false;
-                est.* +|= 10;
-                return true;
-            },
-            .map_subset => |ms| {
-                if (ms.len == 0 or ms.len > 32) return false;
-                if (@as(u32, ms.src_off) + shift + ms.len > lim) return false;
-                if (@as(u64, ms.map_start) + ms.len > sym.maps.len) return false;
-                for (sym.maps[ms.map_start..][0..ms.len]) |db| {
-                    if (@as(u32, db) + shift >= lim) return false;
-                }
-                est.* +|= @as(u32, ms.len) * 2;
-                return true;
-            },
-            .map_wide_subset, .map_seq => return false,
-        }
-    }
-
-    fn sym_plan_jittable(sym: *const jrt.JitSym, active: usize) bool {
-        assert(active >= 1 and active <= 4);
-        assert(sym.perm_count >= 1 and sym.perm_count <= jrt.max_sym_perms);
-        const lim: u32 = @intCast(active * 64);
-        var est: u32 = 0;
-        for (0..sym.perm_count) |p| {
-            for (active..8) |ln| {
-                if (sym.perm_inv[p][ln] != 0) return false;
-            }
-            const r = sym.perm_ranges[p];
-            if (r.start > sym.instrs.len or r.len > sym.instrs.len - r.start) return false;
-            for (sym.instrs[r.start..][0..r.len]) |instr| {
-                if (instr == .map_seq) {
-                    const sq = instr.map_seq;
-                    if (sq.capacity > 16 or sq.len_width > 64) return false;
-                    if (@as(u32, sq.src_len_off) + sq.len_width > lim) return false;
-                    if (@as(u32, sq.dst_len_off) + sq.len_width > lim) return false;
-                    if (sq.body_start > sym.seq_body.len or
-                        sq.body_len > sym.seq_body.len - sq.body_start)
-                    {
-                        return false;
-                    }
-                    const body = sym.seq_body[sq.body_start..][0..sq.body_len];
-                    est +|= 8;
-                    for (0..sq.capacity) |idx| {
-                        const sh = std.math.cast(u16, idx * @as(usize, sq.stride)) orelse {
-                            return false;
-                        };
-                        if (sh >= lim) return false;
-                        for (body) |bi| {
-                            if (!sym_leaf_jittable(sym, bi, sh, lim, &est)) return false;
-                        }
-                    }
-                } else if (!sym_leaf_jittable(sym, instr, 0, lim, &est)) {
-                    return false;
-                }
-            }
-            est +|= 24;
-        }
-        return est <= 8192;
-    }
 
     fn emit_sym_extract(self: *Compiler, dst: Reg, off: u16, width: u8) Error!void {
         assert(width >= 1 and width <= 64);
@@ -3997,14 +3646,14 @@ const Compiler = struct {
     }
 
     /// Emits a zero-frame leaf AArch64 `SymCanonFn(state, out, maps) -> u32` for `L <= 4`.
-    fn compile_sym_canon(self: *Compiler, sym: *const jrt.JitSym) Error!?u32 {
+    pub fn compile_sym_canon(self: *Compiler, sym: *const jrt.JitSym) Error!?u32 {
         assert(self.lanes >= 1 and self.lanes <= 8);
         if (self.lanes > 4) return null;
         const active: usize = @min(
             @as(usize, self.lanes),
             @max(@as(usize, 1), (self.prog.total_bits + 63) / 64),
         );
-        if (!sym_plan_jittable(sym, active)) return null;
+        if (!common.sym_plan_jittable(sym, active)) return null;
 
         const start = self.a.pos();
         for (0..active) |i| {
@@ -4074,143 +3723,6 @@ fn saved_local_off(l: LoopInfo, slot: u4, lanes: u8) i32 {
     return @intCast(off);
 }
 
-fn loop_info(op: GpuOp, pc: u32) ?LoopInfo {
-    assert(pc < std.math.maxInt(u32));
-    const out: LoopInfo = switch (op) {
-        .loop_int => |l| .{ .pc = pc, .end = l.end, .mode = l.mode, .slot = l.slot, .kind = .ints },
-        .loop_idx => |li| .{
-            .pc = pc,
-            .end = li.loop.end,
-            .mode = li.loop.mode,
-            .slot = li.loop.slot,
-            .kind = .idx,
-            .values = li.values,
-        },
-        .loop_set_bit => |ls| .{
-            .pc = pc,
-            .end = ls.loop.end,
-            .mode = ls.loop.mode,
-            .slot = ls.loop.slot,
-            .kind = .set,
-            .base = ls.base,
-        },
-        else => return null,
-    };
-    assert(out.pc == pc);
-    return out;
-}
-
-fn find_loop(t: *const TapeCtx, pc: u32) ?usize {
-    assert(pc < t.ops.len);
-    assert(t.loops.items.len <= t.ops.len);
-    for (t.loops.items, 0..) |l, i| {
-        if (l.pc == pc) return i;
-    }
-    return null;
-}
-
-fn analyze_jump(t: *TapeCtx, pc: u32, target: u32, h: i32, falls: bool) Error!void {
-    assert(pc < t.ops.len);
-    assert(h >= 0 and h <= max_stack);
-    if (falls) try merge_h(t, pc + 1, h);
-    const k = t.ctx[pc];
-    const bad = target <= pc or target > t.ops.len or
-        (k >= 0 and target >= t.loops.items[@intCast(k)].end);
-    if (bad) {
-        if (falls) return error.Unsupported;
-        t.bail_at[pc] = true;
-        return;
-    }
-    if (t.ctx[target] != k) return error.Unsupported;
-    try merge_h(t, target, h);
-}
-
-fn analyze_loop_end(t: *TapeCtx, pc: u32, h: i32) Error!void {
-    assert(pc < t.ops.len);
-    assert(h >= 0 and h <= max_stack);
-    const k = t.ctx[pc];
-    if (k < 0 or t.loops.items[@intCast(k)].end != pc + 1) {
-        t.bail_at[pc] = true;
-        return;
-    }
-    const loop = t.loops.items[@intCast(k)];
-    const want = loop.h0 + @intFromBool(loop.mode != .emit);
-    if (h != want) return error.Unsupported;
-    try merge_h(t, pc + 1, want);
-}
-
-fn merge_h(t: *TapeCtx, target: u32, h: i32) Error!void {
-    assert(target <= t.ops.len);
-    assert(h >= 0 and h <= max_stack);
-    if (t.in_h[target] < 0) {
-        t.in_h[target] = h;
-    } else if (t.in_h[target] != h) {
-        return error.Unsupported;
-    }
-}
-
-fn op_writes(op: GpuOp) bool {
-    const tag = @backingInt(op);
-    assert(tag < 128);
-    assert(@sizeOf(GpuOp) > 0);
-    return switch (op) {
-        .assign_field, .patch_field, .or_bit, .clear_bit, .patch_bit_set, .patch_bit_clear => true,
-        .patch_bit_set_dyn, .unchanged, .copy_unchanged, .mark_assigned, .except_update => true,
-        .seq_tail, .seq_append, .seq_copy, .bool_pop_grid, .write_zero_mask => true,
-        .host_write_place => true,
-        else => false,
-    };
-}
-
-fn cases_has_val(cases: []const ValCase, val: u64) bool {
-    assert(cases.len <= 1 << 20);
-    for (cases) |cs| {
-        if (cs.val == val) return true;
-    }
-    assert(cases.len == 0 or cases[0].val != val);
-    return false;
-}
-
-fn val_case_less(_: void, a: ValCase, b: ValCase) bool {
-    assert(a.lo < a.hi and b.lo < b.hi);
-    assert(a.val != b.val or a.lo == b.lo);
-    return a.val < b.val;
-}
-
-fn single_active_lane(lanes: u8, mask: WordVal) ?usize {
-    assert(lanes >= 1 and lanes <= 8);
-    var found: ?usize = null;
-    for (0..lanes) |ln| {
-        if (mask[ln] == 0) continue;
-        if (found != null) return null;
-        found = ln;
-    }
-    assert(found == null or found.? < lanes);
-    return found;
-}
-
-fn mask_words_eql(lanes: u8, a: WordVal, b: WordVal) bool {
-    assert(lanes >= 1 and lanes <= 8);
-    for (0..lanes) |ln| {
-        if (a[ln] != b[ln]) return false;
-    }
-    assert(a[0] == b[0]);
-    return true;
-}
-
-fn mask_val_valid(lanes: u8, val: WordVal, active_ln: usize, active_mask: u64) bool {
-    assert(lanes >= 1 and lanes <= 8);
-    assert(active_ln < lanes and active_mask != 0);
-    for (0..lanes) |ln| {
-        if (ln == active_ln) {
-            if ((val[ln] & ~active_mask) != 0) return false;
-        } else if (val[ln] != 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
 fn cmp_cc(cmp: ir.IntCmp) Cc {
     assert(@backingInt(cmp) <= @backingInt(ir.IntCmp.ge));
     const cc: Cc = switch (cmp) {
@@ -4239,209 +3751,6 @@ fn ucmp_cc(cmp: ir.IntCmp) Cc {
     return cc;
 }
 
-fn is_branch_op(op: GpuOp) bool {
-    const tag = @backingInt(op);
-    assert(tag < 128);
-    assert(@sizeOf(GpuOp) > 0);
-    return op == .jump_if_false or op == .jump_if_true or op == .guard_bail_if_false;
-}
-
-fn jump_target_of(op: GpuOp) ?u32 {
-    const tag = @backingInt(op);
-    assert(tag < 128);
-    assert(@sizeOf(GpuOp) > 0);
-    return switch (op) {
-        .jump, .jump_if_false, .jump_if_true => |tgt| tgt,
-        .loop_int => |l| l.end,
-        .loop_idx => |l| l.loop.end,
-        .loop_set_bit => |l| l.loop.end,
-        else => null,
-    };
-}
-
-fn mark_jump_targets(gpa: Allocator, ops: []const GpuOp) Error![]bool {
-    assert(ops.len > 0);
-    const flags = try gpa.alloc(bool, ops.len + 1);
-    @memset(flags, false);
-    for (ops) |op| {
-        if (jump_target_of(op)) |tgt| {
-            if (tgt <= ops.len) flags[tgt] = true;
-        }
-    }
-    assert(flags.len == ops.len + 1);
-    return flags;
-}
-
-const PredFlags = struct { uses_locals: bool = false, uses_at: bool = false };
-
-fn scan_pred_flags(ops: []const GpuOp) PredFlags {
-    assert(ops.len > 0);
-    var out: PredFlags = .{};
-    for (ops) |op| {
-        switch (op) {
-            .load_local, .store_local => out.uses_locals = true,
-            .at, .save_at => out.uses_at = true,
-            .loop_int, .loop_idx, .loop_set_bit => {
-                out.uses_locals = true;
-                out.uses_at = true;
-            },
-            else => {},
-        }
-    }
-    assert(ops.len <= std.math.maxInt(u32));
-    return out;
-}
-
-fn is_pure_guard_op(op: GpuOp) bool {
-    const tag = @backingInt(op);
-    assert(tag < 128);
-    assert(@sizeOf(GpuOp) > 0);
-    return switch (op) {
-        .push,
-        .drop,
-        .dup,
-        .eq,
-        .bool_not,
-        .int_cmp,
-        .int_in_range,
-        .int_in_bit_mask,
-        .int_in_slice,
-        .int_add,
-        .int_sub,
-        .int_mul,
-        .int_div_floor,
-        .int_mod,
-        .int_neg,
-        .set_union,
-        .set_inter,
-        .set_diff,
-        .set_subseteq,
-        .set_card,
-        .set_bit_test,
-        .set_add_int,
-        .set_rem_int,
-        .read_bit,
-        .test_mask_any,
-        .test_mask_all,
-        .test_mask_none,
-        .lut_lookup,
-        .jump,
-        .jump_if_false,
-        .jump_if_true,
-        .guard_bail_if_false,
-        .bail,
-        => true,
-        .read_field => |r| r.source == .current,
-        .seq_len, .seq_head, .seq_index => |r| r.source == .current,
-        .fcn_index => |r| r.source == .current,
-        else => false,
-    };
-}
-
-fn compute_first_write_pc(ops: []const GpuOp, entry: u32) u32 {
-    assert(ops.len > 0 and entry <= ops.len);
-    var k: u32 = entry;
-    while (k < ops.len and is_pure_guard_op(ops[k])) : (k += 1) {}
-    var changed = true;
-    while (changed and k > entry) {
-        changed = false;
-        for (ops[entry..k], entry..) |op, i| {
-            if (jump_target_of(op)) |tgt| {
-                if (tgt > k) {
-                    k = @intCast(i);
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if (changed) continue;
-        for (ops[k..]) |op| {
-            if (jump_target_of(op)) |tgt| {
-                if (tgt >= entry and tgt < k) {
-                    k = tgt;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-    }
-    assert(k >= entry and k <= ops.len);
-    return k;
-}
-
-fn slice_ops(prog: *const GpuProgram, r: ir.Range) ?[]const GpuOp {
-    assert(r.len > 0);
-    if (r.start > prog.ops.len or r.len > prog.ops.len - r.start) return null;
-    assert(r.start + r.len <= prog.ops.len);
-    return prog.ops[r.start..][0..r.len];
-}
-
-const StackEff = struct { pop: u8, push: u8 };
-
-fn stack_effect(op: GpuOp) StackEff {
-    assert(@backingInt(op) < 128);
-    const e: StackEff = switch (op) {
-        .push,
-        .load_local,
-        .read_bit,
-        .read_next_bit,
-        .read_field,
-        .pop_count,
-        .pop_rule,
-        .seq_len,
-        .seq_head,
-        .at,
-        .test_mask_any,
-        .test_mask_all,
-        .test_mask_none,
-        .host_eval_scalar,
-        => .{ .pop = 0, .push = 1 },
-        .dup => .{ .pop = 1, .push = 2 },
-        .drop,
-        .store_local,
-        .save_at,
-        .jump_if_false,
-        .jump_if_true,
-        .guard_bail_if_false,
-        .assign_field,
-        .patch_field,
-        .patch_bit_set_dyn,
-        .seq_append,
-        .emit_state_mult,
-        .loop_set_bit,
-        => .{ .pop = 1, .push = 0 },
-        .eq,
-        .int_cmp,
-        .int_add,
-        .int_sub,
-        .int_mul,
-        .int_div_floor,
-        .int_mod,
-        .set_union,
-        .set_inter,
-        .set_diff,
-        .set_subseteq,
-        .set_bit_test,
-        .set_add_int,
-        .set_rem_int,
-        => .{ .pop = 2, .push = 1 },
-        .bool_not,
-        .int_neg,
-        .int_in_range,
-        .int_in_bit_mask,
-        .int_in_slice,
-        .set_card,
-        .seq_index,
-        .fcn_index,
-        .lut_lookup,
-        => .{ .pop = 1, .push = 1 },
-        .except_update, .loop_int => .{ .pop = 2, .push = 0 },
-        else => .{ .pop = 0, .push = 0 },
-    };
-    assert(e.pop <= 2 and e.push <= 2);
-    return e;
-}
-
 // =========================================================================
 // Tests (Native Apple Silicon / ARM64 Execution & Parity)
 // =========================================================================
@@ -4454,48 +3763,7 @@ const test_dummy_vars = [_]gpu_ir.VarInfo{.{ .name = "x", .offset = 0, .width = 
 fn test_base_prog(kind: gpu_ir.WordKind, total_bits: u32, smask: WordVal) GpuProgram {
     assert(total_bits < gpu_ir.kind_bits(kind));
     assert(total_bits > 0);
-    return .{
-        .spec_name = "JitA64Test",
-        .word_kind = kind,
-        .total_bits = total_bits,
-        .state_mask = smask,
-        .required_assignments = 0,
-        .check_deadlock = false,
-        .trusted_domains = true,
-        .hash_layout = gpu_ir.HashLayout.for_word_kind(kind),
-        .vars = &test_dummy_vars,
-        .init_states = &.{},
-        .bit_rules = &.{},
-        .delta_rules = &.{},
-        .actions = &.{},
-        .ops = &.{},
-        .compact_guards = &.{},
-        .rule_guards = &.{},
-        .rule_updates = &.{},
-        .pred_ops = &.{},
-        .pattern_masks = &.{},
-        .pattern_values = &.{},
-        .reject_bits = &.{},
-        .pop_grid_cells = &.{},
-        .sequences = &.{},
-        .functions = &.{},
-        .values = &.{},
-        .invariants = &.{},
-        .except_invs = &.{},
-        .action_inv_indices = &.{},
-        .inv_indices = &.{},
-        .constraints = null,
-        .constraints_fast = null,
-        .implied_inits = &.{},
-        .implied_actions = &.{},
-        .state_fields = &.{},
-        .state_sequences = &.{},
-        .state_domain = null,
-        .view = null,
-        .symmetry = null,
-        .lowered_from_bitpack = true,
-        .arena = undefined,
-    };
+    return common.test_prog("JitA64Test", kind, total_bits, smask, &test_dummy_vars, &.{});
 }
 
 const PredEvalRes = struct { status: c_int, ok: u32 };

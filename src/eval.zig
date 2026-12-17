@@ -2827,38 +2827,6 @@ pub const ModelEnv = struct {
         return false;
     }
 
-    fn static_name_level(
-        self: *ModelEnv,
-        name: StrId,
-        alias: StrId,
-        m: ModuleId,
-        info: *LevelInfo,
-    ) Error!u8 {
-        assert(self.cells.items.len >= self.cells_frozen);
-        assert(name != invalid);
-        const mod = if (alias != invalid) (self.alias_module(alias, m) orelse return 0) else m;
-        const s = self.lookup_sym_with_parent(mod, name) orelse {
-            const bi = self.builtin_names.get(name) orelse builtin_index(self.name_text(name));
-            if (bi) |b| {
-                if (is_impure(stdlib.table[b].info.id)) info.impure = true;
-            }
-            return 0;
-        };
-        return switch (s.kind) {
-            .variable => 1,
-            .constant, .inst => 0,
-            .builtin => blk: {
-                const id = stdlib.table[s.id].info.id;
-                if (is_impure(id)) info.impure = true;
-                break :blk 0;
-            },
-            .def => blk: {
-                if (self.def_impure.items[s.id]) info.impure = true;
-                break :blk self.def_level.items[s.id];
-            },
-        };
-    }
-
     /// The module that the (possibly chained, `A!B`) instance alias names from module `m`, or
     /// null when it does not name a user module.
     fn alias_module(self: *const ModelEnv, alias: StrId, m: ModuleId) ?ModuleId {

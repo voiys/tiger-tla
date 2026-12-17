@@ -1085,13 +1085,6 @@ pub fn jit_int_mod(a: u64, b: u64, out: *u64) callconv(.c) c_int {
     return 0;
 }
 
-pub fn jit_popcnt64(v: u64) callconv(.c) u64 {
-    const c: u64 = @popCount(v);
-    assert(c <= 64);
-    assert((v == 0) == (c == 0));
-    return c;
-}
-
 pub fn jit_lut_lookup(
     ctx: *ExecCtx,
     start: u32,
@@ -1118,45 +1111,6 @@ pub fn jit_patch_bit_set_dyn(ctx: *ExecCtx, bit_v: u64) callconv(.c) c_int {
     if ((ctx.oa[ln] & bit) == 0) return 1;
     ctx.os[ln] |= bit;
     assert(ln < lanes);
-    return 0;
-}
-
-pub fn jit_seq_len(
-    ctx: *ExecCtx,
-    src_ptr: [*]const u64,
-    layout: u32,
-    check_oa: u32,
-    out: *u64,
-) callconv(.c) c_int {
-    const seqs = ctx.jp.prog.sequences;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
-    if (layout >= seqs.len) return 1;
-    const seq = seqs[layout];
-    const oa_opt: ?[*]const u64 = if (check_oa != 0) &ctx.oa else null;
-    const len = read_field_rt(ctx.jp.prog, src_ptr, oa_opt, seq.len) orelse return 1;
-    if (len > seq.capacity) return 1;
-    out.* = len;
-    assert(len <= seq.capacity);
-    return 0;
-}
-
-pub fn jit_seq_head(
-    ctx: *ExecCtx,
-    src_ptr: [*]const u64,
-    layout: u32,
-    check_oa: u32,
-    out: *u64,
-) callconv(.c) c_int {
-    const seqs = ctx.jp.prog.sequences;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
-    if (layout >= seqs.len) return 1;
-    const seq = seqs[layout];
-    const oa_opt: ?[*]const u64 = if (check_oa != 0) &ctx.oa else null;
-    const len = read_field_rt(ctx.jp.prog, src_ptr, oa_opt, seq.len) orelse return 1;
-    if (len == 0 or len > seq.capacity) return 1;
-    const v = read_field_rt(ctx.jp.prog, src_ptr, oa_opt, seq.first) orelse return 1;
-    out.* = v;
-    assert(len >= 1);
     return 0;
 }
 

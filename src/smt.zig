@@ -983,12 +983,6 @@ pub const Solver = struct {
         return neg(eq);
     }
 
-    pub fn mk_xor(self: *Solver, a: Lit, b: Lit) Error!Lit {
-        assert(var_of(a) < self.vals.items.len);
-        assert(var_of(b) < self.vals.items.len);
-        return neg(try self.mk_iff(a, b));
-    }
-
     /// Allocates an uninterpreted finite-domain integer variable constrained to `0 <= v < size`.
     pub fn new_finite(self: *Solver, domain_size: u32) Error!ArithVar {
         assert(self.trail_lim.items.len == 0);
@@ -1217,34 +1211,6 @@ pub const Solver = struct {
             disj.appendAssumeCapacity(try self.mk_and(&.{ eq_i, bit }));
         }
         return self.mk_or(disj.items);
-    }
-
-    pub fn finite_set_subset(self: *Solver, a: FiniteSet, b: FiniteSet) Error!Lit {
-        assert(self.trail_lim.items.len == 0);
-        assert(a.len == b.len);
-        var conj: std.ArrayList(Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        try conj.ensureTotalCapacity(self.gpa, a.len);
-        for (0..a.len) |i| {
-            const ba = self.set_lits.items[a.start + i];
-            const bb = self.set_lits.items[b.start + i];
-            conj.appendAssumeCapacity(try self.mk_imp(ba, bb));
-        }
-        return self.mk_and(conj.items);
-    }
-
-    pub fn finite_set_eq(self: *Solver, a: FiniteSet, b: FiniteSet) Error!Lit {
-        assert(self.trail_lim.items.len == 0);
-        assert(a.len == b.len);
-        var conj: std.ArrayList(Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        try conj.ensureTotalCapacity(self.gpa, a.len);
-        for (0..a.len) |i| {
-            const ba = self.set_lits.items[a.start + i];
-            const bb = self.set_lits.items[b.start + i];
-            conj.appendAssumeCapacity(try self.mk_iff(ba, bb));
-        }
-        return self.mk_and(conj.items);
     }
 
     pub fn finite_set_union(self: *Solver, a: FiniteSet, b: FiniteSet) Error!FiniteSet {

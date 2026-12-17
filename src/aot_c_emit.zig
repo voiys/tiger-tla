@@ -16,6 +16,8 @@ const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
 const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
+const common = @import("gpu_jit_common.zig");
+const LoopInfo = common.LoopInfo;
 
 /// Bumped whenever the C ABI (structs, entry points, status codes) changes.
 pub const abi_version: u32 = 5;
@@ -38,12 +40,6 @@ pub const viol_deadlock: u32 = 2;
 pub const viol_implied: u32 = 6;
 
 pub const Error = error{ Unsupported, OutOfMemory, WriteFailed };
-
-pub const Emitted = struct {
-    source: []u8,
-    lanes: u32,
-    reason: []const u8,
-};
 
 pub const Decline = struct {
     reason: []const u8 = "",
@@ -1056,22 +1052,7 @@ const TapeSpec = struct {
     action: ?gpu_ir.GpuAction = null,
 };
 
-const LoopKind = enum { ints, idx, set };
-
-const LoopInfo = struct {
-    pc: u32,
-    end: u32,
-    mode: ir.LoopMode,
-    slot: u4,
-    kind: LoopKind,
-    base: i32 = 0,
-    values: ir.Range = .{},
-    h0: i32 = -1,
-    stored: u16 = 0,
-};
-
 const max_stack: i32 = 64;
-const max_loops: usize = 16;
 
 const Tape = struct {
     em: *Emitter,
@@ -1099,6 +1080,13 @@ const Tape = struct {
         self.loops.deinit(gpa);
     }
 
+    /// Analysis hook for `common`: records the decline reason and fails.
+    pub fn reject(self: *Tape, reason: []const u8) Error {
+        assert(reason.len > 0);
+        assert(self.ops.len > 0);
+        return self.em.unsupported(reason);
+    }
+
     fn is_action(self: *const Tape) bool {
         assert(self.ops.len <= std.math.maxInt(u32));
         assert(self.in_h.len == self.ops.len + 1);
@@ -1120,15 +1108,6 @@ const Tape = struct {
         const act = self.spec.action orelse return true;
         return act.action_id != gpu_ir.no_action;
     }
-
-    fn floor_at(self: *const Tape, pc: u32) i32 {
-        assert(pc <= self.ops.len);
-        const k = self.ctx[pc];
-        if (k < 0) return 0;
-        const h0 = self.loops.items[@intCast(k)].h0;
-        assert(h0 >= 0);
-        return h0;
-    }
 };
 
 fn compile_tape(em: *Emitter, name: []const u8, ops: []const GpuOp, spec: TapeSpec) Error!void {
@@ -1149,7 +1128,7 @@ fn compile_tape(em: *Emitter, name: []const u8, ops: []const GpuOp, spec: TapeSp
     @memset(t.in_h, -1);
     @memset(t.ctx, -1);
     @memset(t.bail_at, false);
-    try scan_loops(&t);
+    try common.scan_loops(gpa, &t);
     const entry: u32 = if (spec.action) |a| a.entry else 0;
     assert(entry <= ops.len);
     t.in_h[entry] = 0;
@@ -1161,125 +1140,18 @@ fn compile_tape(em: *Emitter, name: []const u8, ops: []const GpuOp, spec: TapeSp
     try emit_tape_fn(&t, name, entry);
 }
 
-/// Static loop nesting. Invalid loop ops (the simulator bails on them) become bail ops.
-fn scan_loops(t: *Tape) Error!void {
-    const gpa = t.em.gpa;
-    assert(t.ops.len < std.math.maxInt(u32));
-    var stack: [max_loops]u32 = undefined;
-    var depth: usize = 0;
-    for (t.ops, 0..) |op, i| {
-        const pc: u32 = @intCast(i);
-        while (depth > 0 and pc >= t.loops.items[stack[depth - 1]].end) depth -= 1;
-        t.ctx[pc] = if (depth > 0) @intCast(stack[depth - 1]) else -1;
-        if (op == .store_local and depth > 0) {
-            const li = &t.loops.items[stack[depth - 1]];
-            if (op.store_local != li.slot) li.stored |= @as(u16, 1) << op.store_local;
-        }
-        const info = loop_info(op, pc) orelse continue;
-        const parent_end: u32 = if (depth > 0)
-            t.loops.items[stack[depth - 1]].end
-        else
-            @intCast(t.ops.len + 1);
-        const valid = info.end > pc + 1 and info.end <= t.ops.len and
-            t.ops[info.end - 1] == .loop_end and depth < max_loops and info.end < parent_end;
-        if (!valid) {
-            t.bail_at[pc] = true;
-            continue;
-        }
-        try t.loops.append(gpa, info);
-        stack[depth] = @intCast(t.loops.items.len - 1);
-        depth += 1;
-    }
-    assert(depth <= max_loops);
-}
-
-fn loop_info(op: GpuOp, pc: u32) ?LoopInfo {
-    assert(pc < std.math.maxInt(u32));
-    const out: LoopInfo = switch (op) {
-        .loop_int => |l| .{ .pc = pc, .end = l.end, .mode = l.mode, .slot = l.slot, .kind = .ints },
-        .loop_idx => |li| .{
-            .pc = pc,
-            .end = li.loop.end,
-            .mode = li.loop.mode,
-            .slot = li.loop.slot,
-            .kind = .idx,
-            .values = li.values,
-        },
-        .loop_set_bit => |ls| .{
-            .pc = pc,
-            .end = ls.loop.end,
-            .mode = ls.loop.mode,
-            .slot = ls.loop.slot,
-            .kind = .set,
-            .base = ls.base,
-        },
-        else => return null,
-    };
-    assert(out.pc == pc);
-    return out;
-}
-
-const Effect = struct { pop: u8, push: u8 };
-
-fn stack_effect(op: GpuOp) Effect {
-    const e: Effect = switch (op) {
-        .push, .load_local, .read_bit, .read_next_bit, .read_field => .{ .pop = 0, .push = 1 },
-        .pop_count, .pop_rule, .test_mask_any, .test_mask_all => .{ .pop = 0, .push = 1 },
-        .test_mask_none => .{ .pop = 0, .push = 1 },
-        .at, .seq_len, .seq_head, .host_eval_scalar => .{ .pop = 0, .push = 1 },
-        .drop, .store_local, .save_at, .assign_field, .patch_field => .{ .pop = 1, .push = 0 },
-        .patch_bit_set_dyn, .seq_append, .guard_bail_if_false => .{ .pop = 1, .push = 0 },
-        .emit_state_mult => .{ .pop = 1, .push = 0 },
-        .jump_if_false, .jump_if_true, .loop_set_bit => .{ .pop = 1, .push = 0 },
-        .dup => .{ .pop = 1, .push = 2 },
-        .eq, .int_cmp, .int_add, .int_sub, .int_mul => .{ .pop = 2, .push = 1 },
-        .int_div_floor, .int_mod => .{ .pop = 2, .push = 1 },
-        .set_union, .set_inter, .set_diff, .set_subseteq => .{ .pop = 2, .push = 1 },
-        .set_bit_test, .set_add_int, .set_rem_int => .{ .pop = 2, .push = 1 },
-        .bool_not, .int_neg, .int_in_range, .int_in_bit_mask => .{ .pop = 1, .push = 1 },
-        .int_in_slice => .{ .pop = 1, .push = 1 },
-        .set_card, .seq_index, .fcn_index, .lut_lookup => .{ .pop = 1, .push = 1 },
-        .except_update, .loop_int => .{ .pop = 2, .push = 0 },
-        else => .{ .pop = 0, .push = 0 },
-    };
-    assert(e.pop <= 2);
-    assert(e.push <= 2);
-    return e;
-}
-
-fn merge_height(t: *Tape, target: u32, h: i32) Error!void {
-    assert(target <= t.ops.len);
-    assert(h >= 0 and h <= max_stack);
-    const cur = t.in_h[target];
-    if (cur < 0) {
-        t.in_h[target] = h;
-        return;
-    }
-    if (cur != h) return t.em.unsupported("tape stack heights disagree at a join point");
-}
-
 /// Static checks shared by every op kind; returns false when the op statically bails.
 fn op_reachable_ok(t: *Tape, pc: u32, op: GpuOp, h: i32) bool {
     assert(pc < t.ops.len);
     assert(h >= 0);
-    const e = stack_effect(op);
-    if (h - @as(i32, e.pop) < t.floor_at(pc)) return false;
+    const e = common.stack_effect(op);
+    if (h - @as(i32, e.pop) < common.floor_at(t, pc)) return false;
     if (h - @as(i32, e.pop) + @as(i32, e.push) > max_stack) return false;
     if (op == .bail) return false;
-    if (op_writes(op) and !t.can_emit(pc)) return false;
+    if (common.op_writes(op) and !t.can_emit(pc)) return false;
     if (op_reads_current(op) and !t.current_ok()) return false;
     if ((op == .emit_state or op == .emit_state_mult) and !t.can_emit(pc)) return false;
     return true;
-}
-
-fn op_writes(op: GpuOp) bool {
-    return switch (op) {
-        .assign_field, .patch_field, .or_bit, .clear_bit, .patch_bit_set, .patch_bit_clear => true,
-        .patch_bit_set_dyn, .unchanged, .copy_unchanged, .mark_assigned, .except_update => true,
-        .seq_tail, .seq_append, .seq_copy, .bool_pop_grid, .write_zero_mask => true,
-        .host_write_place => true,
-        else => false,
-    };
 }
 
 fn op_reads_current(op: GpuOp) bool {
@@ -1304,38 +1176,28 @@ fn analyze_op(t: *Tape, pc: u32) Error!void {
         t.bail_at[pc] = true;
         return;
     }
-    const e = stack_effect(op);
+    const e = common.stack_effect(op);
     const after = h - @as(i32, e.pop) + @as(i32, e.push);
     if (after > t.max_h) t.max_h = after;
     switch (op) {
-        .jump => |target| try analyze_jump(t, pc, target, h, false),
-        .jump_if_false, .jump_if_true => |target| try analyze_jump(t, pc, target, h - 1, true),
+        .jump => |target| try common.analyze_jump(t, pc, target, h, false),
+        .jump_if_false, .jump_if_true => |target| try common.analyze_jump(
+            t,
+            pc,
+            target,
+            h - 1,
+            true,
+        ),
         .loop_int, .loop_idx, .loop_set_bit => try analyze_loop_begin(t, pc, h - @as(i32, e.pop)),
-        .loop_end => try analyze_loop_end(t, pc, h),
-        else => try merge_height(t, pc + 1, after),
+        .loop_end => try common.analyze_loop_end(t, pc, h),
+        else => try common.merge_h(t, pc + 1, after),
     }
-}
-
-fn analyze_jump(t: *Tape, pc: u32, target: u32, h: i32, falls: bool) Error!void {
-    assert(pc < t.ops.len);
-    assert(h >= 0);
-    if (falls) try merge_height(t, pc + 1, h);
-    const k = t.ctx[pc];
-    const bad_target = target < pc + 1 or target > t.ops.len or
-        (k >= 0 and target >= t.loops.items[@intCast(k)].end);
-    if (bad_target) {
-        if (falls) return t.em.unsupported("conditional jump with a bail target");
-        t.bail_at[pc] = true;
-        return;
-    }
-    if (t.ctx[target] != k) return t.em.unsupported("jump into a nested loop body");
-    try merge_height(t, target, h);
 }
 
 fn analyze_loop_begin(t: *Tape, pc: u32, h0: i32) Error!void {
     assert(pc < t.ops.len);
     assert(h0 >= 0);
-    const li = find_loop(t, pc) orelse unreachable;
+    const li = common.find_loop(t, pc) orelse unreachable;
     const loop = &t.loops.items[li];
     if (loop.mode == .emit and !t.can_emit(pc)) {
         t.bail_at[pc] = true;
@@ -1346,31 +1208,8 @@ fn analyze_loop_begin(t: *Tape, pc: u32, h0: i32) Error!void {
         return;
     }
     loop.h0 = h0;
-    try merge_height(t, pc + 1, h0);
-    try merge_height(t, loop.end, h0 + @intFromBool(loop.mode != .emit));
-}
-
-fn analyze_loop_end(t: *Tape, pc: u32, h: i32) Error!void {
-    assert(pc < t.ops.len);
-    assert(h >= 0);
-    const k = t.ctx[pc];
-    if (k < 0 or t.loops.items[@intCast(k)].end != pc + 1) {
-        t.bail_at[pc] = true;
-        return;
-    }
-    const loop = t.loops.items[@intCast(k)];
-    const want = loop.h0 + @intFromBool(loop.mode != .emit);
-    if (h != want) return t.em.unsupported("loop body leaves an unbalanced stack");
-    try merge_height(t, pc + 1, want);
-}
-
-fn find_loop(t: *const Tape, pc: u32) ?usize {
-    assert(pc < t.ops.len);
-    assert(t.loops.items.len <= t.ops.len);
-    for (t.loops.items, 0..) |l, i| {
-        if (l.pc == pc) return i;
-    }
-    return null;
+    try common.merge_h(t, pc + 1, h0);
+    try common.merge_h(t, loop.end, h0 + @intFromBool(loop.mode != .emit));
 }
 
 // ---------------------------------------------------------------------- tape emission
@@ -1465,7 +1304,7 @@ fn emit_tape_luts(t: *Tape) Error!void {
 fn emit_tape_locals(t: *Tape) Error!void {
     const w = t.em.w;
     assert(t.max_h <= max_stack);
-    assert(t.loops.items.len <= max_loops * 1024);
+    assert(t.loops.items.len <= common.max_loops * 1024);
     try w.writeAll("  u64 atv = 0; u32 ath = 0, lm = 0; (void)atv; (void)ath; (void)lm;\n  u64");
     for (0..16) |i| try w.print("{s} l{d} = 0", .{ if (i == 0) "" else ",", i });
     try w.writeAll(";\n");
@@ -1671,7 +1510,7 @@ fn emit_loop_next(t: *Tape, k: usize) Error!void {
 fn emit_loop_begin(t: *Tape, pc: u32, h: u32) Error!void {
     assert(t.ops[pc] == .loop_int or t.ops[pc] == .loop_idx or t.ops[pc] == .loop_set_bit);
     const w = t.em.w;
-    const k = find_loop(t, pc).?;
+    const k = common.find_loop(t, pc).?;
     const l = t.loops.items[k];
     assert(l.h0 >= 0);
     const h0: u32 = @intCast(l.h0);

@@ -24,6 +24,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const pipeline = @import("pipeline.zig");
 const trace_viz = @import("trace_viz.zig");
+const jsonrpc = @import("jsonrpc.zig");
 const lsp_text = @import("lsp_text.zig");
 
 const Allocator = std.mem.Allocator;
@@ -32,7 +33,13 @@ const StrId = intern.StrId;
 const invalid = intern.invalid_id;
 
 const has_native_io = builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
-const max_dap_bytes: usize = 16 * 1024 * 1024;
+const max_dap_bytes: usize = jsonrpc.max_message_bytes;
+const read_framed_message = jsonrpc.read_framed_message;
+const strip_content_length = jsonrpc.strip_content_length;
+const get_field = jsonrpc.get_field;
+const get_str = jsonrpc.get_str;
+const get_int = jsonrpc.get_int;
+const get_bool = jsonrpc.get_bool;
 const max_history_steps: usize = 65_536;
 const max_breakpoints: usize = 256;
 const max_var_handles: usize = 32_768;
@@ -2391,8 +2398,7 @@ pub fn run_stream(
             out_msgs.clearRetainingCapacity();
         }
         for (out_msgs.items) |msg| {
-            try writer.print("Content-Length: {d}\r\n\r\n", .{msg.len});
-            try writer.writeAll(msg);
+            try jsonrpc.write_framed_message(writer, msg);
         }
         try writer.flush();
     }
@@ -2439,39 +2445,6 @@ pub fn run_tcp(
     var sw = stream.writer(io, &wbuf);
     assert(rbuf.len == 8192);
     return run_stream(gpa, io, opts, &sr.interface, &sw.interface);
-}
-
-fn read_framed_message(gpa: Allocator, reader: *std.Io.Reader) ![]u8 {
-    var content_len: ?usize = null;
-    var header_line: std.ArrayList(u8) = .empty;
-    defer header_line.deinit(gpa);
-    var headers_seen: u32 = 0;
-    while (headers_seen < 64) : (headers_seen += 1) {
-        header_line.clearRetainingCapacity();
-        var saw_nl = false;
-        while (header_line.items.len < 4096) {
-            const b = try reader.takeByte();
-            if (b == '\n') {
-                saw_nl = true;
-                break;
-            }
-            if (b != '\r') try header_line.append(gpa, b);
-        }
-        if (!saw_nl) return error.InvalidHeader;
-        if (header_line.items.len == 0) break;
-        if (std.ascii.startsWithIgnoreCase(header_line.items, "Content-Length:")) {
-            const raw = std.mem.trim(u8, header_line.items["Content-Length:".len..], " \t");
-            content_len = std.fmt.parseUnsigned(usize, raw, 10) catch return error.InvalidHeader;
-        }
-    }
-    const len = content_len orelse return error.MissingContentLength;
-    assert(headers_seen <= 64);
-    if (len == 0 or len > max_dap_bytes) return error.MessageTooLarge;
-    const buf = try gpa.alloc(u8, len);
-    errdefer gpa.free(buf);
-    try reader.readSliceAll(buf);
-    assert(buf.len == len);
-    return buf;
 }
 
 // ==================================================================== Value & Utility Helpers
@@ -2681,46 +2654,6 @@ fn read_file_native(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
         try std.Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     return dir.readFileAlloc(io, base, gpa, .limited(4 * 1024 * 1024));
-}
-
-fn strip_content_length(raw: []const u8) []const u8 {
-    assert(raw.len <= max_dap_bytes);
-    const trimmed = std.mem.trimStart(u8, raw, " \t\r\n");
-    if (!std.ascii.startsWithIgnoreCase(trimmed, "Content-Length:")) return trimmed;
-    const sep = std.mem.indexOf(u8, trimmed, "\r\n\r\n") orelse
-        (std.mem.indexOf(u8, trimmed, "\n\n") orelse return trimmed);
-    const off: usize = if (trimmed[sep] == '\r') sep + 4 else sep + 2;
-    assert(off <= trimmed.len);
-    return trimmed[off..];
-}
-
-fn get_field(val: ?std.json.Value, key: []const u8) ?std.json.Value {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const v = val orelse return null;
-    if (v != .object) return null;
-    return v.object.get(key);
-}
-
-fn get_str(val: ?std.json.Value, key: []const u8) ?[]const u8 {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_field(val, key) orelse return null;
-    return if (f == .string) f.string else null;
-}
-
-fn get_int(val: ?std.json.Value, key: []const u8) ?i64 {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_field(val, key) orelse return null;
-    return if (f == .integer) f.integer else null;
-}
-
-fn get_bool(val: ?std.json.Value, key: []const u8) ?bool {
-    assert(key.len > 0);
-    assert(key.len <= 64);
-    const f = get_field(val, key) orelse return null;
-    return if (f == .bool) f.bool else null;
 }
 
 // ==================================================================== Unit Tests
