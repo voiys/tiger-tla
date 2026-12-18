@@ -47,6 +47,12 @@ pub const caps = struct {
     pub const ev_meta_rel = false;
     /// Record-bitset `del+add` / `bitset_nxt_upd` fusions are lowered.
     pub const rec_bitset_ext = true;
+    /// `in_cur_bitset` with `flags & 2` (nxt state) lowers inline on x64.
+    pub const in_nxt_bitset = true;
+    /// `eq_cur_bitset_const` lowers inline on x64.
+    pub const eq_cur_bitset_const_inline = true;
+    /// `emit_action` checks the dense visited table and stutter counter on x64.
+    pub const dense_check = true;
 };
 
 pub fn cc(c: Cond) x64.Cc {
@@ -411,7 +417,7 @@ pub fn lea64(a: *Asm, dst: Reg, base: Reg, disp: u32) Err!void {
 
 /// `dst = base + (idx << shift)`; shifts above 3 go through `dst` (`dst != base`, clobbers flags).
 pub fn lea_idx64(a: *Asm, dst: Reg, base: Reg, idx: Reg, shift: u6) Err!void {
-    assert(dst != .rsp and dst != base and idx != .rsp);
+    assert(dst != .rsp and (shift <= 3 or dst != base) and idx != .rsp);
     assert(shift <= 4);
     const at = a.pos();
     if (shift <= 3) {
@@ -523,6 +529,121 @@ pub fn add64(a: *Asm, dst: Reg, src: Reg) Err!void {
     try a.alu_rr64(.add, dst, src);
     assert(a.pos() > at);
 }
+
+pub fn sub64(a: *Asm, dst: Reg, src: Reg) Err!void {
+    assert(dst != .rsp and src != .rsp);
+    const at = a.pos();
+    try a.alu_rr64(.sub, dst, src);
+    assert(a.pos() > at);
+}
+
+pub fn or64(a: *Asm, dst: Reg, src: Reg) Err!void {
+    assert(dst != .rsp and src != .rsp);
+    const at = a.pos();
+    try a.alu_rr64(.or_op, dst, src);
+    assert(a.pos() > at);
+}
+
+/// `dst = @as(u64, @as(u32, src *% imm))` (32-bit `imul` zero-extended; for bounded small indices).
+pub fn mul_idx64(a: *Asm, dst: Reg, src: Reg, imm: u32) Err!void {
+    assert(dst != .rsp and src != .rsp and imm > 0);
+    assert(imm <= std.math.maxInt(i32));
+    const at = a.pos();
+    try a.imul_rri32(dst, src, @intCast(imm));
+    assert(a.pos() >= at + 3);
+}
+
+/// `if (cond) dst = src` (32-bit `cmovcc`).
+pub fn cmovcc32(a: *Asm, c: Cond, dst: Reg, src: Reg) Err!void {
+    assert(dst != .rsp and src != .rsp);
+    const at = a.pos();
+    try a.cmovcc32(cc(c), dst, src);
+    assert(a.pos() > at);
+}
+
+pub fn ld8_idx(a: *Asm, dst: Reg, base: Reg, idx: Reg) Err!void {
+    assert(dst != .rsp and base != .rsp and idx != .rsp);
+    const at = a.pos();
+    try a.mov_rm8_zx_sib(dst, base, idx, 0, 0);
+    assert(a.pos() > at);
+}
+
+pub fn ld16_idx(a: *Asm, dst: Reg, base: Reg, idx: Reg) Err!void {
+    assert(dst != .rsp and base != .rsp and idx != .rsp);
+    const at = a.pos();
+    try a.mov_rm16_zx_sib(dst, base, idx, 1, 0);
+    assert(a.pos() > at);
+}
+
+/// Compares `r` with `u32 [base + idx * 4]`.
+pub fn cmp_mem32_idx(a: *Asm, r: Reg, base: Reg, idx: Reg) Err!void {
+    assert(r != .rsp and base != .rsp and idx != .rsp);
+    const at = a.pos();
+    try a.alu_rm32_sib(.cmp, r, base, idx, 2, 0);
+    assert(a.pos() > at);
+}
+
+/// Compares `r` with `u32 [base + off]`.
+pub fn cmp_mem32(a: *Asm, r: Reg, base: Reg, off: i32) Err!void {
+    assert(r != .rsp and base != .rsp);
+    const at = a.pos();
+    try a.alu_rm32(.cmp, r, base, off);
+    assert(a.pos() > at);
+}
+
+pub fn sext32_to_64(a: *Asm, dst: Reg, src: Reg) Err!void {
+    assert(dst != .rsp and src != .rsp);
+    const at = a.pos();
+    try a.movsx_r64_r32(dst, src);
+    assert(a.pos() > at);
+}
+
+pub fn shli64(a: *Asm, r: Reg, n: u6) Err!void {
+    assert(r != .rsp and n > 0);
+    const at = a.pos();
+    try a.shift_ri64(.shl, r, n);
+    assert(a.pos() > at);
+}
+
+/// Count trailing zeros of non-zero 32-bit `src` (`bsf`).
+pub fn ctz32(a: *Asm, dst: Reg, src: Reg) Err!void {
+    assert(dst != .rsp and src != .rsp);
+    const at = a.pos();
+    try a.bsf32(dst, src);
+    assert(a.pos() > at);
+}
+
+/// `[base + disp] = imm` (8-bit); `t` is unused.
+pub fn st8_imm(a: *Asm, base: Reg, disp: i32, imm: u8, t: Reg) Err!void {
+    assert(base != .rsp and t != base);
+    const at = a.pos();
+    try a.mov_mi8(base, disp, imm);
+    assert(a.pos() > at);
+}
+
+/// `[base + disp] = imm` (16-bit); `t` is unused.
+pub fn st16_imm(a: *Asm, base: Reg, disp: i32, imm: u16, t: Reg) Err!void {
+    assert(base != .rsp and t != base);
+    const at = a.pos();
+    try a.mov_mi16(base, disp, imm);
+    assert(a.pos() > at);
+}
+
+fn MemBr(comptime is8: bool, comptime c: Cond) type {
+    return struct {
+        pub fn emit(a: *Asm, base: Reg, off: i32) Err!Miss {
+            assert(base != .rsp);
+            if (is8) try a.cmp_mi8(base, off, 0) else try a.alu_mi32(.cmp, base, off, 0);
+            const m = try jcc(a, c);
+            assert(m.is_cond and m.pos > 0);
+            return m;
+        }
+    };
+}
+
+pub const jz_mem8 = MemBr(true, .eq).emit;
+pub const jnz_mem8 = MemBr(true, .ne).emit;
+pub const jz_mem32 = MemBr(false, .eq).emit;
 
 fn Alu3(comptime op: x64.AluOp) type {
     return struct {
