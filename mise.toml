@@ -14,20 +14,20 @@ description = "Fast debug unit tests for parser, lexer, AST, cfg, and PlusCal (~
 run = "zig build test-parser -Doptimize=debug --summary all"
 
 [tasks.test-eval]
-description = "Unit tests for value, stdlib, and evaluator (pass -Doptimize=debug -Dtest-filter=X for ~9s loop)"
-run = "zig build test-eval --summary all"
+description = "Fast debug unit tests for value, stdlib, and evaluator (~16s)"
+run = "zig build test-eval -Doptimize=debug --summary all"
 
 [tasks.test-bfs]
-description = "Unit tests for IR, BFS, POR, symmetry, liveness, and cache"
-run = "zig build test-bfs --summary all"
+description = "Fast debug unit tests for IR, BFS, POR, symmetry, liveness, and cache (~40s)"
+run = "zig build test-bfs -Doptimize=debug --summary all"
 
 [tasks.test-gpu]
-description = "Unit tests for GPU lowering, MSL codegen, sim, and Metal"
-run = "zig build test-gpu --summary all"
+description = "Fast debug unit tests for GPU lowering, MSL codegen, sim, and Metal (~32s)"
+run = "zig build test-gpu -Doptimize=debug --summary all"
 
 [tasks.test-jit]
-description = "Unit tests for x64/arm64 JIT and AOT runtime"
-run = "zig build test-jit --summary all"
+description = "Fast debug unit tests for x64/arm64 JIT and AOT runtime (~25s)"
+run = "zig build test-jit -Doptimize=debug --summary all"
 
 [tasks.test-core]
 description = "Unit tests for the core model-checker engine (skips CLI/SDK/WASM/leaf tools)"
@@ -46,16 +46,20 @@ description = "Run TigerStyle formatting, line-length, function-length, and asse
 run = "zig build style-check"
 
 [tasks.lint]
-description = "Run fast pre-commit guardrails (ast-grep, zlinter, zwanzig, jscpd)"
-run = "python3 tools/hygiene/lint_runner.py --mode precommit --staged"
+description = "Run fast pre-commit guardrails (zigmax, ast-grep, zlinter, zwanzig, jscpd)"
+run = "sh tools/lint/run.sh lint --mode precommit --staged"
 
 [tasks.lint-sweep]
-description = "Run full-repo wide lint & consolidation sweep across all 4 tools"
-run = "python3 tools/hygiene/lint_runner.py --mode sweep"
+description = "Run full-repo wide lint & consolidation sweep across all tools"
+run = "sh tools/lint/run.sh lint --mode sweep"
 
 [tasks.lint-test]
 description = "Run positive/negative canary tests for all guardrail suites"
-run = "python3 tools/hygiene/lint_runner.py --mode self-test"
+run = "sh tools/lint/run.sh lint --mode self-test"
+
+[tasks.check-versions]
+description = "Verify manifests, skills, server.json, and action.yml match build.zig.zon"
+run = "zig build check-versions"
 
 [tasks.ast-clones]
 description = "Run native Zig AST Type-3 structural function-clone detector (~0.3s)"

@@ -57,7 +57,7 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
   `else_expr` as same-level, flat CLI flag dispatch chains report false depth 29.
 - **Guarding against inline `// zlinter-disable*` gaming:** `zlinter` has no CLI flag to ignore
   disable comments, so enforce TWO layers: (1) `tiger_disable_guard` requires explicit rule ID +
-  `- <rationale>`, and (2) `lint_runner.py` parses `--format json` `suppressedMessages` and fails
+  `- <rationale>`, and (2) `tiger-lint` (`tools/lint/runner/`) parses `--format json` `suppressedMessages` and fails
   loud if any non-suppressible rule (`tiger_*`, `no_unused`, `no_empty_block`,
   `no_hidden_allocations`, `require_fmt`) was suppressed inline.
 - **Loopholes closed vs legacy `style_check.zig`:** `noinline fn` was previously invisible (hid 6
@@ -87,11 +87,11 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
   decls, passing `> 1` partial staged files turns on cross-file `pub` analysis and false-positives
   on exports used by unstaged files. Also, mixing `--config <file>` with `--skip <rule>` in
   `zwanzig v0.18.0` overrides `enabled_rules` and re-enables all other rules! For `> 1` staged
-  files, `lint_runner.py` reads `enabled_rules` from `.zwanzig.precommit.json` and passes explicit
+  files, `tiger-lint` reads `enabled_rules` from `.zwanzig.precommit.json` and passes explicit
   `--do` flags minus `unused-decl`; `zlinter` `no_unused` covers single-file dead code and
   full-repo `sweep` runs cross-file `unused-decl`.
 - **Silent `--do` typo trap:** `--do unknown-rule` exits `0` with no error. Always lock rule lists
-  in `.zwanzig*.json` and guard with `lint_runner.py --mode self-test` negative canaries.
+  in `.zwanzig*.json` and guard with `zig build lint-test` (`tiger-lint --mode self-test`) negative canaries.
 - **6 noisy rules to keep disabled (`8,894` FPs on TigerStyle / Zig `0.17.1`):**
   `identifier-style` (expects `camelCase` fns), `unused-parameter` (misses uses in labeled
   `switch` arms / `comptime Word: type` / `inline for`), `optional-unwrap` (flags `ArrayList.pop().?`
@@ -136,8 +136,10 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
 3. **Modularity ratchet (`tiger_file_length`):** Hard cap tightened from `2,000` -> **`1,000` lines**
    for all new/unpinned files, with a non-blocking split warning at **`750` lines**, a legacy
    monolith split reminder above **`2,000` lines**, and an automatic stale-pin error when a pinned
-   file shrinks to `<= 1,000` lines (`lint_runner.py --mode self-test` also rejects pins for deleted
-   files). `zig-assert-false` was burned down to `0` hits and promoted to pre-commit `error`.
+   file shrinks to `<= 1,000` lines (`zig build lint-test` also rejects pins for deleted files).
+   `zig-assert-false`, `zig-raw-mod-syms`, and `zig-no-pipeline-cycle` are pre-commit `error`
+   gates, and `zigmax` (`tools/lint/runner/zigmax.zig`) forbids brand-new non-Zig code outside
+   explicit justified boundaries with a shrink-only legacy burn-down table.
 4. **Legacy recursion ratchet burn-down (`137` pinned intra-file cycles):** convert recursive AST /
    inference walkers to explicit bounded stack worklists and tighten `tiger_no_recursion.zig`
    ratchet entries as each cycle is eliminated.

@@ -17,10 +17,20 @@ jobs:
         with:
           version: 0.17.1
       - name: Check formatting
-        run: zig fmt --check src/ build.zig tools/
+        run: zig fmt --check --exclude tools/lint/zig-pkg src/ build.zig tools/
       - name: Check version & manifest sync
         if: matrix.os == 'ubuntu-latest'
-        run: python3 packaging/check_version_sync.py
+        run: zig build check-versions
+      - name: Check TigerStyle & Zigmax static guardrails
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          (cd tools/lint && zig build test install)
+          sh tools/lint/run.sh precommit
+          sh tools/lint/run.sh precommit --include tools/lint/runner
+          sh tools/lint/run.sh lint --mode zigmax
+          sh tools/lint/run.sh lint --mode ensure-zwanzig -- --config .zwanzig.precommit.json src
+          zig test tools/check_version_sync.zig
+          zig test tools/gen_homebrew_formula.zig
       - name: Check TigerStyle rules
         run: zig build style-check
       - name: Build ReleaseSafe

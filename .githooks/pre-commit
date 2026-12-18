@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 cd "$(git rev-parse --show-toplevel)"
-exec python3 tools/hygiene/lint_runner.py --mode precommit --staged
+exec sh tools/lint/run.sh lint --mode precommit --staged

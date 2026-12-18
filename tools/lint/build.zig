@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
 
     const install_all = b.step(
         "install-linters",
-        "Install zig-out/bin/zlinter-{precommit,sweep} and ast-clones",
+        "Install zig-out/bin/zlinter-{precommit,sweep}, ast-clones, and tiger-lint",
     );
     inline for (.{ Mode.precommit, Mode.sweep }) |mode| {
         const run = addLinter(b, mode);
@@ -74,6 +74,19 @@ pub fn build(b: *std.Build) void {
     run_clones.has_side_effects = true;
     b.step("ast-clones", "Run native Zig AST Type-3 function-clone detector")
         .dependOn(&run_clones.step);
+
+    const runner_mod = b.createModule(.{
+        .root_source_file = b.path("runner/main.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    const runner_exe = b.addExecutable(.{
+        .name = "tiger-lint",
+        .root_module = runner_mod,
+    });
+    const install_runner = b.addInstallArtifact(runner_exe, .{});
+    install_all.dependOn(&install_runner.step);
+    b.getInstallStep().dependOn(&install_runner.step);
 }
 
 /// One test binary per rule file so a failing rule is named in the output.
@@ -102,6 +115,14 @@ fn addTestStep(
     });
     const clones_test = b.addTest(.{ .name = "ast_clones", .root_module = clones_test_mod });
     test_step.dependOn(&b.addRunArtifact(clones_test).step);
+
+    const runner_test_mod = b.createModule(.{
+        .root_source_file = b.path("runner/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const runner_test = b.addTest(.{ .name = "tiger_lint", .root_module = runner_test_mod });
+    test_step.dependOn(&b.addRunArtifact(runner_test).step);
 }
 
 /// Builds the zlinter run step for `mode`, cwd pinned to the repo root.

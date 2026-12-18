@@ -756,19 +756,21 @@ fn add_style_check(b: *std.Build) void {
 fn add_lint_steps(b: *std.Build) void {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
     const run_pre = b.addSystemCommand(&.{
-        "python3",
-        "tools/hygiene/lint_runner.py",
+        "sh",
+        "tools/lint/run.sh",
+        "lint",
         "--mode",
         "precommit",
         "--staged",
     });
     run_pre.addPassthruArgs();
-    b.step("lint", "Run fast pre-commit guardrails (ast-grep, zlinter, zwanzig, jscpd)")
+    b.step("lint", "Run fast pre-commit guardrails (zigmax, ast-grep, zlinter, zwanzig, jscpd)")
         .dependOn(&run_pre.step);
 
     const run_sweep = b.addSystemCommand(&.{
-        "python3",
-        "tools/hygiene/lint_runner.py",
+        "sh",
+        "tools/lint/run.sh",
+        "lint",
         "--mode",
         "sweep",
     });
@@ -777,13 +779,39 @@ fn add_lint_steps(b: *std.Build) void {
         .dependOn(&run_sweep.step);
 
     const run_self = b.addSystemCommand(&.{
-        "python3",
-        "tools/hygiene/lint_runner.py",
+        "sh",
+        "tools/lint/run.sh",
+        "lint",
         "--mode",
         "self-test",
     });
     b.step("lint-test", "Run negative/positive canary tests for all lint rules")
         .dependOn(&run_self.step);
+
+    const ver_exe = b.addExecutable(.{
+        .name = "check_version_sync",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_version_sync.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    b.step("check-versions", "Verify all manifests, skills, server.json, and action.yml match")
+        .dependOn(&b.addRunArtifact(ver_exe).step);
+
+    const form_exe = b.addExecutable(.{
+        .name = "gen_homebrew_formula",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gen_homebrew_formula.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const run_form = b.addRunArtifact(form_exe);
+    run_form.addPassthruArgs();
+    b.step("gen-formula", "Generate Homebrew formula, flake.nix, and release checksum manifests")
+        .dependOn(&run_form.step);
+    std.debug.assert(pkg_version.len > 0);
 }
 
 fn attach_metal_bridge(

@@ -1,31 +1,30 @@
 #!/bin/sh
-# Run an installed TigerStyle linter against the repo.
+# Run an installed TigerStyle linter or unified pure-Zig runner against the repo.
 #
-#   tools/lint/run.sh precommit [zlinter args...]   fast gate, ~0.3s
-#   tools/lint/run.sh sweep [zlinter args...]       gate plus legacy backlog
+#   tools/lint/run.sh lint [tiger-lint args...]     unified pure-Zig runner (precommit/sweep/self-test)
+#   tools/lint/run.sh precommit [zlinter args...]   fast zlinter gate, ~0.3s
+#   tools/lint/run.sh sweep [zlinter args...]       zlinter gate plus legacy backlog
+#   tools/lint/run.sh ast-clones [args...]          native Zig AST Type-3 clone detector
 #
-# Without `--include` it lints src, tools and build.zig (not tools/lint).
-# Examples: `run.sh precommit --include src/eval.zig --quiet`,
-# `run.sh sweep --format json --rule tiger_max_nesting`.
-# The binaries are rebuilt first when a rule or build file is newer.
+# The binaries are rebuilt automatically when any rule, runner, or build file is newer.
 set -eu
 
-mode=${1:?usage: run.sh <precommit|sweep|ast-clones> [args...]}
+mode=${1:?usage: run.sh <lint|precommit|sweep|ast-clones> [args...]}
 shift
 case "$mode" in
-precommit | sweep | ast-clones) ;;
+lint | precommit | sweep | ast-clones) ;;
 *)
-    echo "run.sh: unknown mode '$mode' (precommit, sweep, or ast-clones)" >&2
+    echo "run.sh: unknown mode '$mode' (lint, precommit, sweep, or ast-clones)" >&2
     exit 2
     ;;
 esac
 
 here=$(cd "$(dirname "$0")" && pwd)
-if [ "$mode" = "ast-clones" ]; then
-    bin="$here/zig-out/bin/ast-clones"
-else
-    bin="$here/zig-out/bin/zlinter-$mode"
-fi
+case "$mode" in
+lint) bin="$here/zig-out/bin/tiger-lint" ;;
+ast-clones) bin="$here/zig-out/bin/ast-clones" ;;
+*) bin="$here/zig-out/bin/zlinter-$mode" ;;
+esac
 zig_cmd=$(command -v zig) || {
     echo "run.sh: zig not found on PATH" >&2
     exit 2
@@ -41,15 +40,16 @@ if [ -z "$zig_exe" ] || [ -z "$lib_dir" ]; then
     exit 2
 fi
 
-stale=$(find "$here/rules" "$here/ast_clones.zig" "$here/build.zig" "$here/build.zig.zon" -newer "$bin" 2>/dev/null | head -n 1)
+stale=$(find "$here/rules" "$here/runner" "$here/ast_clones.zig" "$here/build.zig" "$here/build.zig.zon" -newer "$bin" 2>/dev/null | head -n 1)
 if [ ! -x "$bin" ] || [ -n "$stale" ]; then
     (cd "$here" && "$zig_exe" build install >&2)
 fi
 
-cd "${ZLINTER_CWD:-$here/../..}"
-if [ "$mode" = "ast-clones" ]; then
+if [ "$mode" = "lint" ] || [ "$mode" = "ast-clones" ]; then
+    cd "$here/../.."
     exec "$bin" "$@"
 fi
+cd "${ZLINTER_CWD:-$here/../..}"
 case " $* " in
 *" --include "*) ;;
 *) set -- --include src tools build.zig --exclude tools/lint "$@" ;;
