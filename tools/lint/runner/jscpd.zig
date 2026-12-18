@@ -21,6 +21,9 @@ const companion_name = "hygiene-baseline.json";
 pub const update_hint = "tiger-lint --mode jscpd-ratchet --update-baseline";
 pub const err_prefix = "jscpd_ratchet: ERROR: ";
 const jscpd_timeout_s: i64 = 60;
+/// Oldest jscpd this runner supports; older builds lack flags or change the report format.
+const min_version = [3]u32{ 5, 4, 4 };
+const min_version_text = "5.4.4";
 const max_listed: usize = 25;
 /// Largest line/token/count value accepted from jscpd or baseline JSON; keeps all later
 /// arithmetic (sums, `tokens * 2`) far from `i64` overflow.
@@ -28,11 +31,12 @@ const max_report_int: i64 = 1 << 40;
 
 const Strs = []const []const u8;
 
+pub const fail_on_empty = "--fail-on-empty";
 const base_flags = [_][]const u8{
-    "--format",        "zig",
-    "--max-size",      "10mb",
-    "--max-lines",     "100000",
-    "--fail-on-empty",
+    "--format",    "zig",
+    "--max-size",  "10mb",
+    "--max-lines", "100000",
+    fail_on_empty,
 };
 const ignore_flags = [_][]const u8{ "--ignore-identifiers=consistent", "--ignore-literals" };
 pub const t1_flags = base_flags ++ [_][]const u8{ "-l", "10", "-k", "100" };
@@ -52,6 +56,40 @@ const testHit = clones.testHit;
 // ---------------------------------------------------------------------------
 // running jscpd
 // ---------------------------------------------------------------------------
+
+/// `jscpd <major>.<minor>.<patch>` (surrounding whitespace ignored) as numbers, else null.
+fn parseVersion(text: []const u8) ?[3]u32 {
+    const prefix = "jscpd ";
+    const body = std.mem.trim(u8, text, " \t\r\n");
+    if (!std.mem.startsWith(u8, body, prefix)) return null;
+    var out: [3]u32 = undefined;
+    var parts = std.mem.splitScalar(u8, body[prefix.len..], '.');
+    for (&out) |*slot| {
+        const piece = parts.next() orelse return null;
+        slot.* = std.fmt.parseInt(u32, piece, 10) catch return null;
+    }
+    if (parts.next() != null) return null;
+    return out;
+}
+
+fn versionOk(text: []const u8) bool {
+    const v = parseVersion(text) orelse return false;
+    return std.mem.order(u32, &v, &min_version) != .lt;
+}
+
+/// Fail loud unless `exe --version` reports jscpd >= 5.4.4 (a stale PATH entry lacks flags).
+pub fn checkVersion(job: *Job, exe: []const u8) !void {
+    assert(exe.len > 0);
+    const r = try proc.run(job, &.{ exe, "--version" }, .{ .timeout_s = jscpd_timeout_s });
+    const got = std.mem.trim(u8, r.stdout, " \t\r\n");
+    if (r.code == 0 and versionOk(got)) return;
+    return job.fail(
+        err_prefix ++ "jscpd >= " ++ min_version_text ++ " required (got '{s}' from {s}, " ++
+            "exit {d}); run 'mise use jscpd@" ++ min_version_text ++
+            "' or remove stale PATH entry",
+        .{ got, exe, r.code },
+    );
+}
 
 /// Run jscpd with the JSON reporter into `out_dir` and return its parsed report.
 fn runJscpd(job: *Job, flags: Strs, paths: Strs, out_dir: []const u8, cwd: []const u8) !Json {
@@ -291,6 +329,7 @@ const Dual = struct {
 pub fn dualScan(job: *Job, baseline: []const u8, extra_t1: Strs, root: []const u8) !Dual {
     assert(baseline.len > 0);
     assert(root.len > 0);
+    try checkVersion(job, try proc.needTool(job, "jscpd")); // once, before the parallel scans
     const a = job.alloc();
     const tmp = try proc.makeTemp(job, "hygiene-pre-");
     defer proc.removeTree(job, tmp);
@@ -539,6 +578,15 @@ fn reportFailure(job: *Job, r1: TierResult, r2: TierResult) !void {
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
+
+test "jscpd version parser accepts only jscpd x.y.z at or above the minimum" {
+    try std.testing.expectEqual([3]u32{ 5, 4, 4 }, parseVersion("jscpd 5.4.4\n").?);
+    try std.testing.expectEqual(min_version, parseVersion("jscpd " ++ min_version_text).?);
+    const good = [_][]const u8{ "jscpd 5.4.4\n", "jscpd 5.5.0\n", "jscpd 6.0.0\n" };
+    const bad = [_][]const u8{ "jscpd 5.4.3\n", "garbage", "jscpd 5.4\n", "jscpd 5.4.4.1\n" };
+    for (good) |text| try std.testing.expect(versionOk(text));
+    for (bad) |text| try std.testing.expect(!versionOk(text));
+}
 
 test "check tier flags total and per-file growth, passes equal and shrinking" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

@@ -1,12 +1,14 @@
 //! jscpd sweep: prod-only (test blocks blanked, line numbers preserved) Type-1 plus
 //! aggressive Type-3-med clone analysis with consolidation targets, N-way clusters and bloat
 //! hotspots, plus non-Zig AST similarity and the baseline rewrite (`--update-baseline`).
+//! Also scans a tests-only copy (T3, raw totals) and `tools/` (T1) for duplication visibility.
 
 const std = @import("std");
 const proc = @import("proc.zig");
 const lex = @import("jscpd_lex.zig");
 const jscpd = @import("jscpd.zig");
 const clones = @import("jscpd_clones.zig");
+const cluster = @import("jscpd_cluster.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Job = proc.Job;
@@ -14,10 +16,14 @@ const Json = proc.Json;
 const Hit = clones.Hit;
 const Span = clones.Span;
 const Strs = []const []const u8;
+pub const Cluster = cluster.Cluster;
 
 pub const big_file_prod_loc: i64 = 2000;
 pub const deep_nest: i64 = 5;
 pub const deep_fn_weight: i64 = 20;
+const test_src_dir = "test_src";
+const tools_dir = "tools";
+const tools_ignore = [_][]const u8{ "--ignore", "**/zig-pkg/**,**/zig-out/**,**/.zig-cache/**" };
 const non_zig_dirs = [_][]const u8{ "sdk", "tools", "include", "site/src" };
 const non_zig_flags = [_][]const u8{
     "--similarity=0.75",
@@ -46,13 +52,6 @@ pub const Pair = struct {
     unique_side2: i64,
     roi: i64,
     largest: []const u8,
-};
-
-pub const Cluster = struct {
-    copies: usize,
-    avg_lines: f64,
-    score: f64,
-    locations: Strs,
 };
 
 pub const Hotspot = struct {
@@ -112,22 +111,41 @@ pub const Sweep = struct {
     hotspots: []const Hotspot,
     non_zig_similarity: NonZig,
     per_file_loc: std.json.ArrayHashMap(LocPair),
+    test_dup_lines: i64,
+    test_clones: i64,
+    tools_dup_lines: i64,
+    tools_clones: i64,
 };
 
-fn round1(x: f64) f64 {
-    assert(!std.math.isNan(x));
-    assert(!std.math.isInf(x));
-    return @round(x * 10.0) / 10.0;
-}
+/// `statistics.total` of one scan.
+const Totals = struct {
+    lines: i64,
+    clones: i64,
+};
 
 // ---------------------------------------------------------------------------
 // prod copy
 // ---------------------------------------------------------------------------
 
-/// Write a test-stripped, line-preserving copy of `src/` into `dest_src`.
-fn buildProdCopy(job: *Job, dest_src: []const u8) ![]const FileInfo {
-    assert(dest_src.len > 0);
-    assert(std.fs.path.isAbsolute(dest_src));
+/// Spans covering every byte of `[0, len)` outside the sorted, disjoint `spans`.
+fn complement(a: Allocator, spans: []const lex.Span, len: usize) ![]const lex.Span {
+    assert(len < proc.max_file_bytes);
+    var out: std.ArrayList(lex.Span) = .empty;
+    var at: usize = 0;
+    for (spans) |sp| {
+        assert(sp.start >= at);
+        if (sp.start > at) try out.append(a, .{ .start = at, .end = sp.start });
+        at = sp.end;
+    }
+    if (at < len) try out.append(a, .{ .start = at, .end = len });
+    return out.items;
+}
+
+/// Write line-preserving copies of `src/`: test blocks blanked into `dests[0]` (prod), all
+/// non-test code blanked into `dests[1]` (tests only).
+fn buildProdCopy(job: *Job, dests: [2][]const u8) ![]const FileInfo {
+    assert(dests[0].len > 0);
+    assert(std.fs.path.isAbsolute(dests[1]));
     const a = job.alloc();
     const src_root = try std.fs.path.join(a, &.{ job.ctx.root, jscpd.src_dir });
     if (!try proc.isDir(job, src_root)) {
@@ -141,9 +159,12 @@ fn buildProdCopy(job: *Job, dest_src: []const u8) ![]const FileInfo {
         const toks = try lex.tokenize(a, text);
         const spans = try lex.findTestSpans(a, text, toks, try lex.matchPairs(job, toks, shown));
         const stripped = try lex.blankSpans(a, text, spans);
-        const out_path = try std.fs.path.join(a, &.{ dest_src, rel });
-        try proc.makeParent(job, out_path);
-        try proc.writeFile(job, out_path, stripped);
+        const only_tests = try lex.blankSpans(a, text, try complement(a, spans, text.len));
+        for ([2][]const u8{ stripped, only_tests }, dests) |body, dest| {
+            const out_path = try std.fs.path.join(a, &.{ dest, rel });
+            try proc.makeParent(job, out_path);
+            try proc.writeFile(job, out_path, body);
+        }
         if (std.mem.count(u8, stripped, "\n") != std.mem.count(u8, text, "\n")) {
             return job.fail(jscpd.err_prefix ++ "{s}: stripping changed the line count", .{shown});
         }
@@ -218,168 +239,6 @@ fn roiPairs(a: Allocator, hits: []const Hit) ![]const Pair {
     }
     std.mem.sort(Pair, out.items, {}, pairRoiLess);
     return out.items;
-}
-
-/// Disjoint-set over clone regions (iterative find with path halving).
-const Dsu = struct {
-    parent: std.ArrayList(u32) = .empty,
-
-    fn add(self: *Dsu, a: Allocator) !u32 {
-        assert(self.parent.items.len < std.math.maxInt(u32));
-        const id: u32 = @intCast(self.parent.items.len);
-        try self.parent.append(a, id);
-        return id;
-    }
-
-    fn find(self: *Dsu, x: u32) u32 {
-        assert(x < self.parent.items.len);
-        var cur = x;
-        while (self.parent.items[cur] != cur) {
-            self.parent.items[cur] = self.parent.items[self.parent.items[cur]];
-            cur = self.parent.items[cur];
-        }
-        return cur;
-    }
-
-    fn join(self: *Dsu, x: u32, y: u32) void {
-        assert(x < self.parent.items.len);
-        assert(y < self.parent.items.len);
-        const rx = self.find(x);
-        const ry = self.find(y);
-        if (rx != ry) self.parent.items[rx] = ry;
-    }
-};
-
-const Node = struct {
-    file: []const u8,
-    s: i64,
-    e: i64,
-    id: u32,
-};
-
-/// Clone regions interned by `(file, start, end)` with their disjoint-set ids.
-const Graph = struct {
-    dsu: Dsu = .{},
-    nodes: std.ArrayList(Node) = .empty,
-    seen: std.StringHashMapUnmanaged(u32) = .empty,
-
-    fn intern(self: *Graph, a: Allocator, file: []const u8, s: i64, e: i64) !u32 {
-        assert(file.len > 0);
-        assert(s <= e);
-        const key = try std.fmt.allocPrint(a, "{s}:{d}:{d}", .{ file, s, e });
-        const slot = try self.seen.getOrPut(a, key);
-        if (slot.found_existing) return slot.value_ptr.*;
-        const id = try self.dsu.add(a);
-        slot.value_ptr.* = id;
-        try self.nodes.append(a, .{ .file = file, .s = s, .e = e, .id = id });
-        return id;
-    }
-};
-
-fn nodeFileLess(_: void, l: Node, r: Node) bool {
-    assert(l.file.len > 0);
-    assert(r.file.len > 0);
-    const o = std.mem.order(u8, l.file, r.file);
-    if (o != .eq) return o == .lt;
-    if (l.s != r.s) return l.s < r.s;
-    if (l.e != r.e) return l.e < r.e;
-    return l.id < r.id;
-}
-
-/// Union regions of one file that overlap by at least half of the smaller region.
-fn unionOverlaps(dsu: *Dsu, nodes: []const Node) void {
-    assert(nodes.len == 0 or nodes[0].s <= nodes[nodes.len - 1].s);
-    assert(nodes.len == 0 or std.mem.eql(u8, nodes[0].file, nodes[nodes.len - 1].file));
-    var i: usize = 0;
-    while (i < nodes.len) : (i += 1) {
-        var j = i + 1;
-        while (j < nodes.len and std.mem.eql(u8, nodes[j].file, nodes[i].file)) : (j += 1) {
-            if (nodes[j].s > nodes[i].e) break;
-            const overlap = @min(nodes[i].e, nodes[j].e) - nodes[j].s + 1;
-            const shorter = @min(nodes[i].e - nodes[i].s + 1, nodes[j].e - nodes[j].s + 1);
-            if (overlap * 2 >= shorter) dsu.join(nodes[i].id, nodes[j].id);
-        }
-    }
-}
-
-const RootNode = struct {
-    root: u32,
-    node: Node,
-};
-
-fn rootNodeLess(_: void, l: RootNode, r: RootNode) bool {
-    assert(l.node.file.len > 0);
-    assert(r.node.file.len > 0);
-    if (l.root != r.root) return l.root < r.root;
-    return nodeFileLess({}, l.node, r.node);
-}
-
-fn clusterLess(_: void, l: Cluster, r: Cluster) bool {
-    assert(l.locations.len > 0);
-    assert(r.locations.len > 0);
-    if (l.score != r.score) return l.score > r.score;
-    return std.mem.order(u8, l.locations[0], r.locations[0]) == .lt;
-}
-
-/// One cluster from a run of same-root nodes (sorted by file, then span).
-fn makeCluster(a: Allocator, run: []const RootNode) !?Cluster {
-    assert(run.len > 0);
-    assert(run[0].node.file.len > 0);
-    var locs: std.ArrayList([]const u8) = .empty;
-    var total: i64 = 0;
-    var i: usize = 0;
-    while (i < run.len) {
-        var spans: std.ArrayList(Span) = .empty;
-        const file = run[i].node.file;
-        while (i < run.len and std.mem.eql(u8, run[i].node.file, file)) : (i += 1) {
-            try spans.append(a, .{ .s = run[i].node.s, .e = run[i].node.e });
-        }
-        for (try clones.mergeSpans(a, spans.items)) |m| {
-            total += m.e - m.s + 1;
-            try locs.append(a, try std.fmt.allocPrint(a, "{s}:{d}-{d}", .{ file, m.s, m.e }));
-        }
-    }
-    if (locs.items.len < 2) return null;
-    const copies: f64 = @floatFromInt(locs.items.len);
-    const avg = @as(f64, @floatFromInt(total)) / copies;
-    return .{
-        .copies = locs.items.len,
-        .avg_lines = round1(avg),
-        .score = round1(avg * (copies - 1.0)),
-        .locations = locs.items,
-    };
-}
-
-/// N-way clone clusters, ranked by `avg_lines * (copies - 1)`.
-fn buildClusters(a: Allocator, hits: []const Hit) ![]const Cluster {
-    assert(hits.len == 0 or hits[0].f1.len > 0);
-    var g: Graph = .{};
-    for (hits) |h| {
-        const x = try g.intern(a, h.f1, h.s1, h.e1);
-        const y = try g.intern(a, h.f2, h.s2, h.e2);
-        g.dsu.join(x, y);
-    }
-    const nodes = g.nodes.items;
-    std.mem.sort(Node, nodes, {}, nodeFileLess);
-    var start: usize = 0;
-    for (nodes, 0..) |n, i| {
-        if (i + 1 < nodes.len and std.mem.eql(u8, nodes[i + 1].file, n.file)) continue;
-        unionOverlaps(&g.dsu, nodes[start .. i + 1]);
-        start = i + 1;
-    }
-    const keyed = try a.alloc(RootNode, nodes.len);
-    for (nodes, keyed) |n, *slot| slot.* = .{ .root = g.dsu.find(n.id), .node = n };
-    std.mem.sort(RootNode, keyed, {}, rootNodeLess);
-    var rows: std.ArrayList(Cluster) = .empty;
-    var i: usize = 0;
-    while (i < keyed.len) {
-        var j = i;
-        while (j < keyed.len and keyed[j].root == keyed[i].root) j += 1;
-        if (try makeCluster(a, keyed[i..j])) |c| try rows.append(a, c);
-        i = j;
-    }
-    std.mem.sort(Cluster, rows.items, {}, clusterLess);
-    return rows.items;
 }
 
 // ---------------------------------------------------------------------------
@@ -510,58 +369,97 @@ fn newScan(job: *Job, tmp: []const u8, name: []const u8, flags: Strs, paths: Str
     return jscpd.Scan.init(job.ctx, flags, paths, .{ out, job.ctx.root });
 }
 
+/// `flags` minus `--fail-on-empty` (these trees may hold no matching files or clones) plus `extra`.
+fn lenientFlags(a: Allocator, flags: Strs, extra: Strs) !Strs {
+    assert(flags.len > 0);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (flags) |f| {
+        if (!std.mem.eql(u8, f, jscpd.fail_on_empty)) try out.append(a, f);
+    }
+    try out.appendSlice(a, extra);
+    return out.items;
+}
+
+/// Duplicated lines and clones of a report; zero when the scan did not run.
+fn totalsOf(job: *Job, report: ?Json) !Totals {
+    assert(job.ctx.root.len > 0);
+    const r = report orelse return .{ .lines = 0, .clones = 0 };
+    return .{
+        .lines = try jscpd.reportTotal(job, r, "duplicatedLines"),
+        .clones = try jscpd.reportTotal(job, r, "clones"),
+    };
+}
+
 pub fn analyze(job: *Job) !Sweep {
     assert(job.ctx.root.len > 0);
     assert(job.out.items.len == 0);
+    try jscpd.checkVersion(job, try proc.needTool(job, "jscpd"));
     const a = job.alloc();
     const tmp = try proc.makeTemp(job, "hygiene-sweep-");
     defer proc.removeTree(job, tmp);
     const prod_src = try std.fs.path.join(a, &.{ tmp, jscpd.src_dir });
-    const files = try buildProdCopy(job, prod_src);
+    const test_src = try std.fs.path.join(a, &.{ tmp, test_src_dir });
+    const files = try buildProdCopy(job, .{ prod_src, test_src });
     const dirs = try existingNonZigDirs(job);
-    const paths: Strs = &.{prod_src};
-    var s1 = try newScan(job, tmp, "t1", &jscpd.t1_flags, paths);
+    const tools_abs = try std.fs.path.join(a, &.{ job.ctx.root, tools_dir });
+    const prod_paths: Strs = &.{prod_src};
+    const test_paths: Strs = &.{test_src};
+    var s1 = try newScan(job, tmp, "t1", &jscpd.t1_flags, prod_paths);
     defer s1.deinit();
-    var s3 = try newScan(job, tmp, "t3", &jscpd.t3_flags, paths);
+    var s3 = try newScan(job, tmp, "t3", &jscpd.t3_flags, prod_paths);
     defer s3.deinit();
+    var st = try newScan(job, tmp, "test", try lenientFlags(a, &jscpd.t3_flags, &.{}), test_paths);
+    defer st.deinit();
     var sz: ?jscpd.Scan = if (dirs.len > 0)
         try newScan(job, tmp, "nonzig", &non_zig_flags, dirs)
     else
         null;
     defer if (sz) |*scan| scan.deinit();
-    var ptrs: [3]*jscpd.Scan = .{ &s1, &s3, &s1 };
-    var n_ptrs: usize = 2;
-    if (sz) |*scan| {
-        ptrs[2] = scan;
-        n_ptrs = 3;
-    }
-    try startAll(ptrs[0..n_ptrs]);
+    const tools_flags = try lenientFlags(a, &jscpd.t1_flags, &tools_ignore);
+    var sl: ?jscpd.Scan = if (try proc.isDir(job, tools_abs))
+        try newScan(job, tmp, "tools", tools_flags, &.{tools_dir})
+    else
+        null;
+    defer if (sl) |*scan| scan.deinit();
+    const opt_nz: ?*jscpd.Scan = if (sz) |*scan| scan else null;
+    const opt_tools: ?*jscpd.Scan = if (sl) |*scan| scan else null;
+    try startAll(&.{ &s1, &s3, &st, opt_nz, opt_tools });
     const r1 = try s1.result(job);
     const r3 = try s3.result(job);
+    const r_test = try st.result(job);
+    const r_tools: ?Json = if (sl) |*scan| try scan.result(job) else null;
     const non_zig: NonZig = if (sz) |*scan|
         try nonZigFromReport(job, try scan.result(job))
     else
         .{ .clones = 0, .duplicated_lines = 0, .hits = &.{} };
     const t3_raw = try jscpd.hitsFromReport(job, r3, prod_src);
     const filt = try clones.filterT2(job, t3_raw, tmp);
-    return assemble(job, files, .{ .filt = filt, .raw = t3_raw.len, .r1 = r1, .non_zig = non_zig });
+    return assemble(job, files, .{
+        .filt = filt,
+        .raw = t3_raw.len,
+        .r1 = r1,
+        .non_zig = non_zig,
+        .test_t3 = try totalsOf(job, r_test),
+        .tools_t1 = try totalsOf(job, r_tools),
+    });
 }
 
-/// Start every scan; join all before returning.
-fn startAll(scans: []const *jscpd.Scan) !void {
-    assert(scans.len >= 2);
+/// Start every scan that exists; join all before returning.
+fn startAll(scans: []const ?*jscpd.Scan) !void {
+    assert(scans.len >= 3);
     var started: usize = 0;
     var failure: ?anyerror = null;
-    for (scans) |s| {
+    for (scans) |slot| {
+        const s = slot orelse continue;
         s.start() catch |e| {
             failure = e;
             break;
         };
         started += 1;
     }
-    for (scans) |s| s.join();
+    for (scans) |slot| if (slot) |s| s.join();
     if (failure) |e| return e;
-    assert(started == scans.len);
+    assert(started >= 3);
 }
 
 const Inputs = struct {
@@ -569,6 +467,8 @@ const Inputs = struct {
     raw: usize,
     r1: Json,
     non_zig: NonZig,
+    test_t3: Totals,
+    tools_t1: Totals,
 };
 
 fn assemble(job: *Job, files: []const FileInfo, in: Inputs) !Sweep {
@@ -576,6 +476,7 @@ fn assemble(job: *Job, files: []const FileInfo, in: Inputs) !Sweep {
     const filt = in.filt;
     const a = job.alloc();
     const t3_pf = try clones.perFileUnique(a, filt.kept);
+    const t1 = try totalsOf(job, in.r1);
     var prod: i64 = 0;
     var tests: i64 = 0;
     var over: std.ArrayList([]const u8) = .empty;
@@ -602,8 +503,8 @@ fn assemble(job: *Job, files: []const FileInfo, in: Inputs) !Sweep {
         .test_loc = tests,
         .files_over_2000_prod_loc = over.items,
         .deep_functions = deep.items,
-        .t1_prod_dup_lines = try jscpd.reportTotal(job, in.r1, "duplicatedLines"),
-        .t1_prod_clones = try jscpd.reportTotal(job, in.r1, "clones"),
+        .t1_prod_dup_lines = t1.lines,
+        .t1_prod_clones = t1.clones,
         .t3_raw_clones = in.raw,
         .t3_self_overlap_dropped = filt.self_overlap,
         .t3_low_density_dropped = filt.low_density,
@@ -611,16 +512,15 @@ fn assemble(job: *Job, files: []const FileInfo, in: Inputs) !Sweep {
         .t3_dup_lines = clones.sumCounts(t3_pf),
         .t3_per_file_unique_dup = try countsMap(a, t3_pf),
         .pairs = try roiPairs(a, filt.kept),
-        .clusters = try buildClusters(a, filt.kept),
+        .clusters = try cluster.buildClusters(a, filt.kept),
         .hotspots = try hotspotsOf(a, files, t3_pf),
         .non_zig_similarity = in.non_zig,
         .per_file_loc = loc,
+        .test_dup_lines = in.test_t3.lines,
+        .test_clones = in.test_t3.clones,
+        .tools_dup_lines = in.tools_t1.lines,
+        .tools_clones = in.tools_t1.clones,
     };
-}
-
-test "round1 rounds to one decimal" {
-    try std.testing.expectEqual(@as(f64, 12.5), round1(12.46));
-    try std.testing.expectEqual(@as(f64, 3.0), round1(2.96));
 }
 
 test "roi pairs group by file pair and rank by min unique side" {
@@ -639,23 +539,6 @@ test "roi pairs group by file pair and rank by min unique side" {
     try std.testing.expectEqual(@as(usize, 2), pairs[1].hits);
     try std.testing.expectEqual(@as(i64, 20), pairs[1].unique_side1);
     try std.testing.expectEqual(@as(i64, 23), pairs[1].unique_side2);
-}
-
-test "clusters join transitive and overlapping regions" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const hits = [_]Hit{
-        clones.testHit("src/a.zig", .{ 1, 20 }, "src/b.zig", .{ 1, 20 }, false),
-        clones.testHit("src/b.zig", .{ 2, 21 }, "src/c.zig", .{ 5, 24 }, false),
-        clones.testHit("src/x.zig", .{ 1, 10 }, "src/y.zig", .{ 1, 10 }, false),
-    };
-    const rows = try buildClusters(a, &hits);
-    try std.testing.expectEqual(@as(usize, 2), rows.len);
-    try std.testing.expectEqual(@as(usize, 3), rows[0].copies);
-    try std.testing.expectApproxEqAbs(@as(f64, 40.7), rows[0].score, 0.001);
-    try std.testing.expectEqual(@as(usize, 2), rows[1].copies);
-    try std.testing.expectEqualStrings("src/x.zig:1-10", rows[1].locations[0]);
 }
 
 test "non-zig report parsing fails loud instead of defaulting to zero" {
@@ -683,4 +566,31 @@ test "non-zig report parsing fails loud instead of defaulting to zero" {
     const bad = try std.json.parseFromSliceLeaky(Json, a, no_lines, .{});
     try std.testing.expectError(error.ToolFailure, nonZigFromReport(&job, bad));
     try std.testing.expect(std.mem.indexOf(u8, job.out.items, "lacks 'lines'") != null);
+}
+
+test "complement spans cover exactly the bytes outside the test blocks" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tests = [_]lex.Span{ .{ .start = 2, .end = 4 }, .{ .start = 6, .end = 7 } };
+    const rest = try complement(a, &tests, 10);
+    try std.testing.expectEqual(@as(usize, 3), rest.len);
+    try std.testing.expectEqual(@as(usize, 4), rest[1].start);
+    try std.testing.expectEqual(@as(usize, 10), rest[2].end);
+    const none = try complement(a, &.{}, 5);
+    try std.testing.expectEqual(@as(usize, 1), none.len);
+    try std.testing.expectEqual(@as(usize, 5), none[0].end);
+}
+
+test "lenient flags drop only fail-on-empty and append the extras" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try lenientFlags(arena.allocator(), &jscpd.t1_flags, &tools_ignore);
+    try std.testing.expectEqual(jscpd.t1_flags.len - 1 + tools_ignore.len, got.len);
+    for (got) |f| try std.testing.expect(!std.mem.eql(u8, f, jscpd.fail_on_empty));
+    try std.testing.expectEqualStrings("--ignore", got[got.len - 2]);
+}
+
+test {
+    _ = cluster;
 }

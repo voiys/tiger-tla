@@ -130,6 +130,10 @@ fn printSummary(job: *Job, sw: sweep.Sweep, comp: ?Json, baseline: []const u8) !
         "  files > {d} prod LOC: {d}   functions with brace depth >= {d}: {d}\n",
         .{ big_file_prod_loc, sw.files_over_2000_prod_loc.len, deep_nest, sw.deep_functions.len },
     );
+    try job.say(
+        "  test-only T3 dup: {d} lines ({d} clones)   tools/ T1 dup: {d} lines ({d} clones)\n",
+        .{ sw.test_dup_lines, sw.test_clones, sw.tools_dup_lines, sw.tools_clones },
+    );
 }
 
 fn printPairs(job: *Job, pairs: []const sweep.Pair) !void {
@@ -137,7 +141,27 @@ fn printPairs(job: *Job, pairs: []const sweep.Pair) !void {
         "\nTop {d} T3-med consolidation targets (ranked by min unique lines per side)\n",
         .{top_pairs},
     );
-    for (pairs[0..@min(pairs.len, top_pairs)], 1..) |r, i| {
+    try printPairRows(job, pairs[0..@min(pairs.len, top_pairs)]);
+}
+
+/// Top cross-file pairs (already ROI-ranked): intra-file monoliths otherwise hide them.
+fn printCrossFilePairs(job: *Job, pairs: []const sweep.Pair) !void {
+    assert(pairs.len == 0 or pairs[0].roi >= 0);
+    var cross: std.ArrayList(sweep.Pair) = .empty;
+    for (pairs) |r| {
+        if (!std.mem.eql(u8, r.file1, r.file2)) try cross.append(job.alloc(), r);
+    }
+    const shown = @min(cross.items.len, top_pairs);
+    try job.say(
+        "\nTop {d} cross-file T3-med consolidation targets (of {d} cross-file pairs)\n",
+        .{ shown, cross.items.len },
+    );
+    try printPairRows(job, cross.items[0..shown]);
+}
+
+fn printPairRows(job: *Job, rows: []const sweep.Pair) !void {
+    assert(rows.len <= top_pairs);
+    for (rows, 1..) |r, i| {
         const kind = if (std.mem.eql(u8, r.file1, r.file2)) "intra-file" else "cross-file";
         const roi_u: u64 = @intCast(@max(r.roi, 0));
         try job.say("  {d:>2}. roi={d:<4} {d}/{d} lines, {d} hit(s), {s}\n", .{
@@ -206,6 +230,7 @@ pub fn runSweep(job: *Job, baseline: []const u8, json_out: ?[]const u8) !bool {
     if (json_out) |path| try writeJson(job, path, sw);
     try printSummary(job, sw, comp, baseline);
     try printPairs(job, sw.pairs);
+    try printCrossFilePairs(job, sw.pairs);
     try printClusters(job, sw.clusters);
     try printHotspots(job, sw.hotspots);
     try printNonZig(job, sw.non_zig_similarity);
