@@ -94,16 +94,40 @@ const Feature = enum {
     }
 };
 
-const feature_methods = [_]struct { method: []const u8, feature: Feature }{
-    .{ .method = "textDocument/semanticTokens/full", .feature = .semantic_tokens },
-    .{ .method = "textDocument/completion", .feature = .completion },
-    .{ .method = "textDocument/hover", .feature = .hover },
-    .{ .method = "textDocument/definition", .feature = .definition },
-    .{ .method = "textDocument/references", .feature = .references },
-    .{ .method = "textDocument/documentSymbol", .feature = .document_symbol },
-    .{ .method = "textDocument/signatureHelp", .feature = .signature_help },
-    .{ .method = "textDocument/codeAction", .feature = .code_action },
+const LspMethod = enum {
+    initialize,
+    noop,
+    shutdown,
+    exit,
+    did_open,
+    did_change,
+    did_close,
+    did_save,
 };
+
+const lsp_methods = std.StaticStringMap(LspMethod).initComptime(.{
+    .{ "initialize", .initialize },
+    .{ "initialized", .noop },
+    .{ "$/cancelRequest", .noop },
+    .{ "$/setTrace", .noop },
+    .{ "shutdown", .shutdown },
+    .{ "exit", .exit },
+    .{ "textDocument/didOpen", .did_open },
+    .{ "textDocument/didChange", .did_change },
+    .{ "textDocument/didClose", .did_close },
+    .{ "textDocument/didSave", .did_save },
+});
+
+const feature_methods = std.StaticStringMap(Feature).initComptime(.{
+    .{ "textDocument/semanticTokens/full", .semantic_tokens },
+    .{ "textDocument/completion", .completion },
+    .{ "textDocument/hover", .hover },
+    .{ "textDocument/definition", .definition },
+    .{ "textDocument/references", .references },
+    .{ "textDocument/documentSymbol", .document_symbol },
+    .{ "textDocument/signatureHelp", .signature_help },
+    .{ "textDocument/codeAction", .code_action },
+});
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -159,29 +183,24 @@ pub const Server = struct {
     ) !void {
         assert(method.len > 0);
         assert(out_msgs.items.len <= 1024);
-        if (std.mem.eql(u8, method, "initialize")) {
-            self.initialized = true;
-            try self.push_initialize_result(id, out_msgs);
-        } else if (std.mem.eql(u8, method, "initialized") or
-            std.mem.eql(u8, method, "$/cancelRequest") or
-            std.mem.eql(u8, method, "$/setTrace"))
-        {
-            return;
-        } else if (std.mem.eql(u8, method, "shutdown")) {
-            self.shutdown_requested = true;
-            try jsonrpc.push_result(self.gpa, id, "null", out_msgs);
-        } else if (std.mem.eql(u8, method, "exit")) {
-            self.exit_requested = true;
-        } else if (std.mem.eql(u8, method, "textDocument/didOpen")) {
-            try self.on_did_open(params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/didChange")) {
-            try self.on_did_change(params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/didClose")) {
-            try self.on_did_close(params, out_msgs);
-        } else if (std.mem.eql(u8, method, "textDocument/didSave")) {
-            try self.on_did_save(params, out_msgs);
-        } else {
-            try self.dispatch_feature(id, method, params, out_msgs);
+        const kind = lsp_methods.get(method) orelse {
+            return self.dispatch_feature(id, method, params, out_msgs);
+        };
+        switch (kind) {
+            .initialize => {
+                self.initialized = true;
+                try self.push_initialize_result(id, out_msgs);
+            },
+            .noop => return,
+            .shutdown => {
+                self.shutdown_requested = true;
+                try jsonrpc.push_result(self.gpa, id, "null", out_msgs);
+            },
+            .exit => self.exit_requested = true,
+            .did_open => try self.on_did_open(params, out_msgs),
+            .did_change => try self.on_did_change(params, out_msgs),
+            .did_close => try self.on_did_close(params, out_msgs),
+            .did_save => try self.on_did_save(params, out_msgs),
         }
     }
 
@@ -194,10 +213,10 @@ pub const Server = struct {
     ) !void {
         assert(method.len > 0);
         assert(out_msgs.items.len <= 1024);
-        inline for (feature_methods) |entry| {
-            if (std.mem.eql(u8, method, entry.method)) {
-                return self.on_feature(entry.feature, id, params, out_msgs);
-            }
+        if (feature_methods.get(method)) |feature| {
+            return switch (feature) {
+                inline else => |f| self.on_feature(f, id, params, out_msgs),
+            };
         }
         if (id != null) try jsonrpc.push_error(self.gpa, id, -32601, "Method not found", out_msgs);
     }

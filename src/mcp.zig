@@ -79,6 +79,25 @@ pub const Server = struct {
         return jsonrpc.handle_request(self, raw_input, out_msgs);
     }
 
+    const mcp_methods = std.StaticStringMap(enum {
+        initialize,
+        noop,
+        ping,
+        shutdown,
+        exit,
+        tools_list,
+        tools_call,
+        resources_list,
+        resources_read,
+    }).initComptime(.{
+        .{ "initialize", .initialize },         .{ "notifications/initialized", .noop },
+        .{ "initialized", .noop },              .{ "notifications/cancelled", .noop },
+        .{ "$/cancelRequest", .noop },          .{ "ping", .ping },
+        .{ "shutdown", .shutdown },             .{ "exit", .exit },
+        .{ "tools/list", .tools_list },         .{ "tools/call", .tools_call },
+        .{ "resources/list", .resources_list }, .{ "resources/read", .resources_read },
+    });
+
     pub fn dispatch(
         self: *Server,
         id: ?std.json.Value,
@@ -88,34 +107,34 @@ pub const Server = struct {
     ) !void {
         assert(method.len > 0);
         assert(out_msgs.items.len <= 1024);
-        if (std.mem.eql(u8, method, "initialize")) {
-            self.initialized = true;
-            try self.on_initialize(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "notifications/initialized") or
-            std.mem.eql(u8, method, "initialized") or
-            std.mem.eql(u8, method, "notifications/cancelled") or
-            std.mem.eql(u8, method, "$/cancelRequest"))
-        {
-            if (id != null) try jsonrpc.push_result(self.gpa, id, "{}", out_msgs);
-        } else if (std.mem.eql(u8, method, "ping")) {
-            try jsonrpc.push_result(self.gpa, id, "{}", out_msgs);
-        } else if (std.mem.eql(u8, method, "shutdown")) {
-            self.shutdown_requested = true;
-            try jsonrpc.push_result(self.gpa, id, "{}", out_msgs);
-        } else if (std.mem.eql(u8, method, "exit")) {
-            self.exit_requested = true;
-        } else if (std.mem.eql(u8, method, "tools/list")) {
-            try jsonrpc.push_result(self.gpa, id, tools_list_json, out_msgs);
-        } else if (std.mem.eql(u8, method, "tools/call")) {
-            try self.on_tools_call(id, params, out_msgs);
-        } else if (std.mem.eql(u8, method, "resources/list")) {
-            try self.on_resources_list(id, out_msgs);
-        } else if (std.mem.eql(u8, method, "resources/read")) {
-            try self.on_resources_read(id, params, out_msgs);
-        } else if (id != null) {
-            try jsonrpc.push_error(self.gpa, id, -32601, "Method not found", out_msgs);
+        const kind = mcp_methods.get(method) orelse {
+            if (id != null) {
+                try jsonrpc.push_error(self.gpa, id, -32601, "Method not found", out_msgs);
+            }
+            return;
+        };
+        switch (kind) {
+            .initialize => {
+                self.initialized = true;
+                try self.on_initialize(id, params, out_msgs);
+            },
+            .noop => if (id != null) try jsonrpc.push_result(self.gpa, id, "{}", out_msgs),
+            .ping => try jsonrpc.push_result(self.gpa, id, "{}", out_msgs),
+            .shutdown => {
+                self.shutdown_requested = true;
+                try jsonrpc.push_result(self.gpa, id, "{}", out_msgs);
+            },
+            .exit => self.exit_requested = true,
+            .tools_list => try jsonrpc.push_result(self.gpa, id, tools_list_json, out_msgs),
+            .tools_call => try self.on_tools_call(id, params, out_msgs),
+            .resources_list => try self.on_resources_list(id, out_msgs),
+            .resources_read => try self.on_resources_read(id, params, out_msgs),
         }
     }
+
+    const protocol_versions = std.StaticStringMap(void).initComptime(.{
+        .{ "2024-11-05", {} }, .{ "2025-03-26", {} }, .{ "2025-06-18", {} },
+    });
 
     fn on_initialize(
         self: *Server,
@@ -126,12 +145,7 @@ pub const Server = struct {
         assert(self.initialized);
         assert(out_msgs.items.len <= 1024);
         const req_ver = get_str(params, "protocolVersion") orelse default_protocol_version;
-        const ver: []const u8 = if (std.mem.eql(u8, req_ver, "2024-11-05") or
-            std.mem.eql(u8, req_ver, "2025-03-26") or
-            std.mem.eql(u8, req_ver, "2025-06-18"))
-            req_ver
-        else
-            default_protocol_version;
+        const ver = if (protocol_versions.has(req_ver)) req_ver else default_protocol_version;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.gpa);
         try buf.appendSlice(self.gpa, "{\"protocolVersion\":");
@@ -222,41 +236,32 @@ pub const Server = struct {
         };
         const args = get_obj_field(params, "arguments");
         assert(name.len > 0);
-        const outcome = try self.dispatch_tool(name, args);
-        if (outcome == null) {
-            try jsonrpc.push_error(self.gpa, id, -32602, "Unknown tool", out_msgs);
-            return;
-        }
-        const res = outcome.?;
+        const res = (try self.dispatch_tool(name, args)) orelse
+            return jsonrpc.push_error(self.gpa, id, -32602, "Unknown tool", out_msgs);
         defer self.gpa.free(res.payload);
         try self.push_tool_result(id, res.payload, res.is_error, out_msgs);
     }
 
+    const Tool = enum { parse, symbol, smoke, explore, check, conform, explain };
+    const tool_map = std.StaticStringMap(Tool).initComptime(.{
+        .{ "sany_parse", .parse },     .{ "sany_symbol", .symbol }, .{ "tlc_smoke", .smoke },
+        .{ "tlc_explore", .explore },  .{ "tlc_check", .check },    .{ "ttla_conform", .conform },
+        .{ "ttla_explain", .explain },
+    });
+
     fn dispatch_tool(self: *Server, name: []const u8, args: ?std.json.Value) !?ToolOutcome {
         assert(name.len > 0);
         assert(name.len <= 128);
-        if (std.mem.eql(u8, name, "sany_parse")) {
-            return try run_sany_parse(self.gpa, self.io, args);
-        }
-        if (std.mem.eql(u8, name, "sany_symbol")) {
-            return try run_sany_symbol(self.gpa, self.io, args);
-        }
-        if (std.mem.eql(u8, name, "tlc_smoke")) {
-            return try run_tlc_smoke(self.gpa, self.io, args);
-        }
-        if (std.mem.eql(u8, name, "tlc_explore")) {
-            return try run_tlc_explore(self.gpa, self.io, args);
-        }
-        if (std.mem.eql(u8, name, "tlc_check")) {
-            return try run_tlc_check(self.gpa, self.io, args);
-        }
-        if (std.mem.eql(u8, name, "ttla_conform")) {
-            return try run_ttla_conform(self.gpa, self.io, args);
-        }
-        if (std.mem.eql(u8, name, "ttla_explain")) {
-            return try run_ttla_explain(self.gpa, args);
-        }
-        return null;
+        const tool = tool_map.get(name) orelse return null;
+        return switch (tool) {
+            .parse => try run_sany_parse(self.gpa, self.io, args),
+            .symbol => try run_sany_symbol(self.gpa, self.io, args),
+            .smoke => try run_tlc_smoke(self.gpa, self.io, args),
+            .explore => try run_tlc_explore(self.gpa, self.io, args),
+            .check => try run_tlc_check(self.gpa, self.io, args),
+            .conform => try run_ttla_conform(self.gpa, self.io, args),
+            .explain => try run_ttla_explain(self.gpa, args),
+        };
     }
 
     fn push_tool_result(
@@ -374,15 +379,7 @@ fn read_disk_file(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     assert(path.len > 0);
     assert(max_file_bytes == 16 * 1024 * 1024);
     if (comptime !allow_os_io) return error.FileSystemUnsupported;
-    const limit: std.Io.Limit = .limited(max_file_bytes);
-    if (std.fs.path.isAbsolute(path)) {
-        const dir_p = std.fs.path.dirname(path) orelse "/";
-        const base = std.fs.path.basename(path);
-        var dir = try std.Io.Dir.openDirAbsolute(io, dir_p, .{});
-        defer dir.close(io);
-        return dir.readFileAlloc(io, base, gpa, limit);
-    }
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, limit);
+    return eng.mem_util.read_file_capped(gpa, io, path, max_file_bytes);
 }
 
 fn make_tool_error(
@@ -1179,6 +1176,65 @@ fn run_tlc_prove(
     return try prove_inline_buffers(gpa, io, spec, triage_depth, diff_trace);
 }
 
+const InlineEnvErr = union(enum) {
+    parse: struct { name: []const u8, line: u32, col: u32 },
+    cfg: []const u8,
+    setup: []const u8,
+};
+
+const InlineEnv = struct {
+    strings: intern.StringPool,
+    store: ast.AstStore,
+    cfg: ast.CfgSpec,
+    env: eval.ModelEnv,
+
+    fn deinit(self: *InlineEnv, gpa: std.mem.Allocator) void {
+        self.env.deinit();
+        self.cfg.deinit(gpa);
+        self.store.deinit(gpa);
+        self.strings.deinit(gpa);
+    }
+
+    fn init(
+        self: *InlineEnv,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        spec: *const LoadedSpec,
+        cfg_src: []const u8,
+        eb: *std.ArrayList(u8),
+        oe: *InlineEnvErr,
+    ) error{ OutOfMemory, InitFailed }!void {
+        assert(spec.tla_src.len > 0);
+        assert(eb.items.len == 0);
+        const s, const st, const c = .{ &self.strings, &self.store, &self.cfg };
+        try s.init_in_place(gpa);
+        errdefer s.deinit(gpa);
+        ast.AstStore.init_in_place(st);
+        errdefer st.deinit(gpa);
+        ast.CfgSpec.init_in_place(c);
+        errdefer c.deinit(gpa);
+        var diag: parser.Diagnostic = .{};
+        var ld: module_loader.Loaded = undefined;
+        module_loader.load_source(gpa, io, s, st, spec.tla_src, &ld, &diag) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            oe.* = .{ .parse = .{ .name = @errorName(e), .line = diag.line, .col = diag.column } };
+            return error.InitFailed;
+        };
+        const root = ld.root;
+        ld.deinit(gpa);
+        cfg_parser.parse(gpa, s, cfg_src, c) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            oe.* = .{ .cfg = @errorName(e) };
+            return error.InitFailed;
+        };
+        eval.ModelEnv.init_in_place_seeded(&self.env, gpa, s, st, root, c, eb, io, null) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            oe.* = .{ .setup = if (eb.items.len > 0) eb.items else @errorName(e) };
+            return error.InitFailed;
+        };
+    }
+};
+
 fn prove_inline_buffers(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1194,52 +1250,26 @@ fn prove_inline_buffers(
         "Missing `.cfg` configuration for `--prove`.",
         .{},
     );
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    var loaded: module_loader.Loaded = undefined;
-    module_loader.load_source(gpa, io, &strings, &store, spec.tla_src, &loaded, &diag) catch |e| {
-        return try make_tool_error(
-            gpa,
-            "E1001",
-            "Parse failed for prove: {s} at line {d}, col {d}",
-            .{ @errorName(e), diag.line, diag.column },
-        );
-    };
-    const root = loaded.root;
-    loaded.deinit(gpa);
-    cfg_parser.parse(gpa, &strings, cfg_src, &cfg) catch |e| {
-        return try make_tool_error(gpa, "E2002", "Config parse failed: {s}", .{@errorName(e)});
-    };
-    var env: eval.ModelEnv = undefined;
+    var ie: InlineEnv = undefined;
     var err_buf: std.ArrayList(u8) = .empty;
     defer err_buf.deinit(gpa);
-    eval.ModelEnv.init_in_place_seeded(
-        &env,
-        gpa,
-        &strings,
-        &store,
-        root,
-        &cfg,
-        &err_buf,
-        io,
-        null,
-    ) catch |e| {
-        const msg = if (err_buf.items.len > 0) err_buf.items else @errorName(e);
-        return try make_tool_error(gpa, "E3001", "Model setup failed: {s}", .{msg});
+    var ie_err: InlineEnvErr = undefined;
+    ie.init(gpa, io, spec, cfg_src, &err_buf, &ie_err) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InitFailed => return switch (ie_err) {
+            .parse => |p| try make_tool_error(
+                gpa,
+                "E1001",
+                "Parse failed for prove: {s} at line {d}, col {d}",
+                .{ p.name, p.line, p.col },
+            ),
+            .cfg => |name| try make_tool_error(gpa, "E2002", "Config parse failed: {s}", .{name}),
+            .setup => |msg| try make_tool_error(gpa, "E3001", "Model setup failed: {s}", .{msg}),
+        },
     };
-    defer env.deinit();
-    var pr = try symbolic.prove_model(gpa, &env, .{
-        .triage_depth = triage_depth,
-        .diff_trace = diff_trace,
-    });
+    defer ie.deinit(gpa);
+    const opts: symbolic.ProveOptions = .{ .triage_depth = triage_depth, .diff_trace = diff_trace };
+    var pr = try symbolic.prove_model(gpa, &ie.env, opts);
     defer pr.deinit(gpa);
     return try format_prove_outcome(gpa, &pr, spec);
 }
@@ -1414,14 +1444,7 @@ fn run_everystate_conform(
         .limit = clamp_u32(get_int(args, "limit"), 100_000, 1, 10_000_000),
     };
     var res: conform.ConformResult = if (spec.use_file_pipeline and spec.spec_path != null)
-        try pipeline.check_conform_file(
-            gpa,
-            io,
-            spec.spec_path.?,
-            spec.cfg_path,
-            trace_bytes,
-            opts,
-        )
+        try pipeline.check_conform_file(gpa, io, spec.spec_path.?, spec.cfg_path, trace_bytes, opts)
     else
         try conform_inline_buffers(gpa, io, spec, trace_bytes, opts);
     defer res.deinit(gpa);
@@ -1441,50 +1464,23 @@ fn conform_inline_buffers(
         .kind = .runtime_error,
         .message = try gpa.dupe(u8, "Missing configuration (.cfg) for conform."),
     };
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    var loaded: module_loader.Loaded = undefined;
-    module_loader.load_source(gpa, io, &strings, &store, spec.tla_src, &loaded, &diag) catch |e| {
-        return .{
-            .kind = .runtime_error,
-            .message = try std.fmt.allocPrint(gpa, "Parse failed: {s}", .{@errorName(e)}),
-        };
-    };
-    const root = loaded.root;
-    loaded.deinit(gpa);
-    cfg_parser.parse(gpa, &strings, cfg_src, &cfg) catch |e| {
-        return .{
-            .kind = .runtime_error,
-            .message = try std.fmt.allocPrint(gpa, "Config error: {s}", .{@errorName(e)}),
-        };
-    };
-    var env: eval.ModelEnv = undefined;
+    var ie: InlineEnv = undefined;
     var err_buf: std.ArrayList(u8) = .empty;
     defer err_buf.deinit(gpa);
-    eval.ModelEnv.init_in_place_seeded(
-        &env,
-        gpa,
-        &strings,
-        &store,
-        root,
-        &cfg,
-        &err_buf,
-        io,
-        null,
-    ) catch |e| {
-        const msg = if (err_buf.items.len > 0) err_buf.items else @errorName(e);
-        return .{ .kind = .runtime_error, .message = try gpa.dupe(u8, msg) };
+    var ie_err: InlineEnvErr = undefined;
+    ie.init(gpa, io, spec, cfg_src, &err_buf, &ie_err) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InitFailed => return .{
+            .kind = .runtime_error,
+            .message = switch (ie_err) {
+                .parse => |p| try std.fmt.allocPrint(gpa, "Parse failed: {s}", .{p.name}),
+                .cfg => |name| try std.fmt.allocPrint(gpa, "Config error: {s}", .{name}),
+                .setup => |msg| try gpa.dupe(u8, msg),
+            },
+        },
     };
-    defer env.deinit();
-    return conform.check_trace(gpa, &env, trace_bytes, opts);
+    defer ie.deinit(gpa);
+    return conform.check_trace(gpa, &ie.env, trace_bytes, opts);
 }
 
 fn format_conform_json(gpa: std.mem.Allocator, res: *const conform.ConformResult) !ToolOutcome {

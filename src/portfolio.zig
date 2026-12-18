@@ -28,6 +28,7 @@ const btor2 = @import("btor2.zig");
 const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
+const spec_load = @import("spec_load.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -410,42 +411,27 @@ fn load_isolated_file(
 ) error{OutOfMemory}!?types.CheckResult {
     assert(spec_path.len > 0);
     assert(!self.env_ready);
-    var loaded: module_loader.Loaded = undefined;
-    var diag: module_loader.LoadDiagnostic = .{};
-    defer diag.deinit(gpa);
-    module_loader.load_diag_opts(
+    var files = switch (try spec_load.load_spec_and_cfg(
         gpa,
         io,
         &self.strings,
         &self.store,
         spec_path,
-        &loaded,
-        &diag,
-        .{ .library_dirs = library_dirs },
-    ) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        const msg = try std.fmt.allocPrint(gpa, "Failed to load {s}: {s}", .{
-            spec_path, @errorName(err),
-        });
-        return .{ .status = .parse_error, .message = msg };
+        cfg_path_opt,
+        library_dirs,
+        null,
+    )) {
+        .ok => |f| f,
+        .fail => |fail| {
+            const status: types.CheckStatus = if (fail.phase == .load_spec)
+                .parse_error
+            else
+                .config_error;
+            return .{ .status = status, .message = fail.message };
+        },
     };
-    defer loaded.deinit(gpa);
-    const derived = if (std.mem.endsWith(u8, spec_path, ".tla"))
-        try std.mem.concat(gpa, u8, &.{ spec_path[0 .. spec_path.len - 4], ".cfg" })
-    else
-        try std.mem.concat(gpa, u8, &.{ spec_path, ".cfg" });
-    defer gpa.free(derived);
-    const cp = cfg_path_opt orelse derived;
-    const lim: std.Io.Limit = .limited(1 << 20);
-    const cfg_text = std.Io.Dir.cwd().readFileAlloc(io, cp, gpa, lim) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        const msg = try std.fmt.allocPrint(gpa, "Failed to read config {s}: {s}", .{
-            cp, @errorName(err),
-        });
-        return .{ .status = .config_error, .message = msg };
-    };
-    defer gpa.free(cfg_text);
-    return finish_isolated_setup(self, gpa, io, loaded.root, cfg_text, opts);
+    defer files.deinit(gpa);
+    return finish_isolated_setup(self, gpa, io, files.loaded.root, files.cfg_text, opts);
 }
 
 fn load_isolated_buffers(
@@ -813,21 +799,13 @@ fn verify_and_build_result(
         gpa.free(hit.msg);
         return null;
     }
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(gpa);
-    for (0..trace_acts.len) |k| {
-        const r = trace_rows[k * n .. (k + 1) * n];
-        const nxt: ?[]const ValueId = if (k + 1 < trace_acts.len)
-            trace_rows[(k + 1) * n .. (k + 2) * n]
-        else
-            null;
-        const prev: ?[]const ValueId = if (diff_trace and k > 0)
-            trace_rows[(k - 1) * n .. k * n]
-        else
-            null;
-        try simulate.write_state_diff(gpa, env, &buf, k + 1, trace_acts[k], r, nxt, prev);
-    }
-    const trace_text = try buf.toOwnedSlice(gpa);
+    const trace_text = try spec_load.format_trace_text(
+        gpa,
+        env,
+        trace_rows,
+        trace_acts,
+        diff_trace,
+    );
     errdefer gpa.free(trace_text);
     const vname = if (hit.name) |nm| try gpa.dupe(u8, nm) else null;
     return .{

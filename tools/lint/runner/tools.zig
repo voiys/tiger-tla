@@ -175,7 +175,10 @@ pub fn astClonesSweep(job: *Job) !bool {
     assert(job.ctx.root.len > 0);
     assert(job.out.items.len == 0);
     const a = job.alloc();
-    const r = try runSh(job, &.{ "ast-clones", "src" }, .{
+    const r = try runSh(job, &.{
+        "ast-clones", "--min-sim", "0.65", "--min-nodes", "25", "--min-lines", "8", "--top", "50",
+        "src",
+    }, .{
         .cwd = job.ctx.root,
         .timeout_s = proc.t_med,
     });

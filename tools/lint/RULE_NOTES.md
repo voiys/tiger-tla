@@ -18,7 +18,7 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
 | **`ast-grep` (`0.51.4`)** | Hard `error` structural bans across Zig, C11, Python, TS/JS + `ast-grep test` canaries | `warning`/`info` debt (`assert(a and b)`, `while (true)`, `catch {}`, `@panic`, `debug.print`, Py/TS debt) + guarded auto-codemods | Multi-language, `< 80 ms` staged, zero Zig recompile |
 | **`zlinter` (`0.17.x`)** | Compiler-exact Zig `0.17.1` built-ins + 7 custom `tiger_*` AST rules + inline suppression audit | Legacy backlog built-ins (`no_panic`, `require_braces`, `import_ordering`, `no_redundant_comptime`, `require_labeled_continue`, `no_inferred_error_unions`, `require_exhaustive_enum_switch`, `max_positional_args(8)`, `no_deprecated`) | Exact `std.zig.Ast` parser; replaces regex/line-splitting loopholes |
 | **`zwanzig` (`v0.18.0`)** | 10-rule fast AST/hygiene set (`~30 ms` staged; drops `unused-decl` on `> 1` partial files) | Adds ZIR/CFG engines (`store-violations-engine`, `slice-bounds-engine`, `unreachable-code-engine`, `empty-catch-engine`) + full-repo cross-file `unused-decl` | Intra-procedural ZIR/CFG dataflow + cross-file dead-decl detection |
-| **`jscpd` (`5.4.3`)** | Refactor-safe Type-1 clone ratchet (`-l 10 -k 100 --max-size 10mb`, `~260 ms`) | Prod-only (test-stripped, 1:1 line numbers) Type-1 + Type-2 (`--ignore-identifiers=consistent`, filtered) + consolidation ROI clusters + Zig bloat metrics | Token/rolling-hash clone detection across modules |
+| **`jscpd` (`5.4.4`)** | Refactor-safe Type-1 clone ratchet (`-l 10 -k 100 --max-size 10mb`, `~260 ms`) | Prod-only (test-stripped, 1:1 line numbers) Type-1 + Type-2 (`--ignore-identifiers=consistent`, filtered) + consolidation ROI clusters + Zig bloat metrics + informational complexity summary (`--summary-by complexity`) | Token/rolling-hash clone detection across modules |
 
 ---
 
@@ -102,7 +102,7 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
   alloc/free/open/close; adding our internal pools/arenas unlocks real leak/double-free coverage in
   wide sweeps.
 
-### `jscpd` (`5.4.3`) + Native `ast-clones` (Zig AST Type-3)
+### `jscpd` (`5.4.4`) + Native `ast-clones` (Zig AST Type-3)
 - **`--max-size 10mb` is mandatory:** default `1mb` silently skips `src/general_ir.zig` (`1.28 MB`).
 - **Threshold sweet spots (empirically calibrated on 244.5k prod LOC):**
   - Pre-commit dual ratchet (`~240 ms` parallel): Type-1 exact (`-l 10 -k 100`) **plus** Type-2
@@ -111,19 +111,38 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
   - Wide token sweep (`~420 ms`): prod-only `T3-med` (`-l 7 -k 60 --ignore-identifiers=consistent
     --ignore-literals --max-gap-lines 5`, import-block + density + self-overlap filtered), which
     bridges 1–5L mid-function edits into full 25–98L clone pairs, plus `--similarity=0.75` over
-    authored non-Zig code (`sdk/`, `tools/`, `include/`, `site/src/`, excluding `*.gen.ts`).
+    authored non-Zig code (`sdk/`, `tools/`, `include/`, `site/src/`, excluding `*.gen.ts`), plus
+    an informational-only top-10 `--summary --summary-by complexity` table (`CX`, `LOC`, `CX/1kL`,
+    `DUP%`).
+  - Trend and advisory modes: `--mode jscpd-history [--range <RANGE>] [--limit <N>]` wraps
+    `jscpd --history=<RANGE> --history-limit <N>` (default `origin/main..HEAD`, limit `10`), and
+    `--baseline-from-ref <REF>` on `jscpd-ratchet` prints an advisory `--new-only` summary without
+    replacing the refactor-safe ratchet. Every invocation passes `--output <temp_dir>` so `report/`
+    is never written into the repo root.
   - Native Zig AST Type-3 (`tools/lint/ast_clones.zig`, `~300 ms`): fills the gap where `jscpd
-    --similarity` has no Zig grammar. Bottom-up post-order subtree multiset Jaccard (`min_sim=0.68`,
-    `min_nodes=30`, `min_lines=10`, `min_unique=14`) skipping `test` blocks and `assert(...)` calls
-    (avoiding TigerStyle assertion-boilerplate FPs) catches reordered statements and near-miss
-    functions across files (`match_rec_set_fold` ↔ `match_rec_set_extrema`, `to_compact_guard` ↔
-    `to_compact_guard_val`, `write_alias` / `alias_text` / `format_alias`).
+    --similarity` has no Zig grammar. Sweep invokes it with `--min-sim 0.65 --min-nodes 25
+    --min-lines 8 --top 50` (bottom-up post-order subtree multiset Jaccard, default `min_unique=14`)
+    skipping `test` blocks and `assert(...)` calls (avoiding TigerStyle assertion-boilerplate FPs)
+    to catch reordered statements and near-miss functions across files (`match_rec_set_fold` ↔
+    `match_rec_set_extrema`, `to_compact_guard` ↔ `to_compact_guard_val`, `write_alias` /
+    `alias_text` / `format_alias`).
 - **Refactor-safe pre-commit ratchet:** naive `--fail-on-new-clones` false-fails when a refactor
   shrinks/splits a legacy clone (changing its fingerprint). Pass automatically when net dup lines
   `<=` baseline AND no staged file increased its unique duplicated lines.
-- **Why `jscpd --health` complexity is misleading on Zig:** it computes `CX` as whole-file branch
-  count (`>= 50` flags 78/96 files even when every function is `<= 70` lines). Track per-module
-  prod LOC, per-function nesting depth `>= 5`, and prod Type-2 clone density instead.
+- **Rejected `jscpd 5.4.4` flags (empirical measurements — do not re-enable as gates):**
+  - `--health` / `--dashboard`: **95.3% FP** on Zig — computes `CX` as whole-file branch count
+    (`>= 50` flags 78/96 files even when every function is `<= 70` lines). Keep complexity strictly
+    informational (`--summary-by complexity` in `sweep`), and track per-module prod LOC,
+    per-function nesting depth `>= 5`, and prod Type-2 clone density instead.
+  - `--semantic` / `--similarity` on Zig: **no Zig AST grammar** in `jscpd 5.4.4`; silently skips
+    Zig files with zero hits. Keep `--similarity=0.75` scoped to non-Zig dirs and rely on native
+    `tools/lint/ast_clones.zig` for Zig AST Type-3 clones.
+  - `--ignore-identifiers=blind`: **+35.7% cross-file FP** compared to `consistent`, merging
+    structurally unrelated code that happens to share token shapes. Always use
+    `--ignore-identifiers=consistent`.
+  - `--max-gap-lines 8` on blanked prod copies: produces an **858L bogus gap bridge** across
+    blanked `test` blocks (matching unrelated code on either side of a blanked gap). Keep
+    `--max-gap-lines 5`.
 
 ---
 

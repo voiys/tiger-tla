@@ -1110,8 +1110,14 @@ fn add_clause(
     try norm.pems.append(gpa, pem);
 }
 
-fn has_action(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) Error!bool {
+fn expr_matches(
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    root: TempId,
+    comptime pred: fn (TempNode) bool,
+) Error!bool {
     assert(root < pool.nodes.items.len);
+    assert(pool.atoms.items.len <= pool.nodes.items.len);
     var stack: std.ArrayList(TempId) = .empty;
     defer stack.deinit(gpa);
     try stack.append(gpa, root);
@@ -1119,15 +1125,27 @@ fn has_action(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) E
     while (stack.pop()) |x| : (steps += 1) {
         if (steps >= steps_max) return error.StepLimitExceeded;
         const n = pool.node(x);
+        if (pred(n)) return true;
         switch (n.kind) {
-            .atom => if (n.level == level_action) return true,
             .not_op, .always, .eventually => try stack.append(gpa, n.a),
             .and_op, .or_op => try stack.appendSlice(gpa, pool.kids_of(x)),
-            .bool_const => {},
+            .atom, .bool_const => {},
         }
     }
     assert(stack.items.len == 0);
     return false;
+}
+
+fn is_action_node(n: TempNode) bool {
+    assert(@backingInt(n.kind) <= @backingInt(TempKind.eventually));
+    assert(n.level <= level_temporal);
+    return n.kind == .atom and n.level == level_action;
+}
+
+fn has_action(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) Error!bool {
+    assert(root < pool.nodes.items.len);
+    assert(pool.atoms.items.len <= pool.nodes.items.len);
+    return expr_matches(gpa, pool, root, is_action_node);
 }
 
 fn build_tableau(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) Error!Tableau {
@@ -1880,7 +1898,7 @@ fn gather_todo(done: []u64, sat: []u64, todo: []u64, idxs: []const u32) ?usize {
     return left;
 }
 
-const Checker = struct {
+pub const Checker = struct {
     gpa: std.mem.Allocator,
     pool: *const TempExprPool,
     csr: *const types.CsrGraph,
@@ -1890,7 +1908,7 @@ const Checker = struct {
     edge_cache: []std.ArrayList(u8),
     eval_stack: std.ArrayList(EvalFrame),
 
-    fn init(
+    pub fn init(
         gpa: std.mem.Allocator,
         pool: *const TempExprPool,
         csr: *const types.CsrGraph,
@@ -1917,7 +1935,7 @@ const Checker = struct {
         };
     }
 
-    fn deinit(self: *Checker) void {
+    pub fn deinit(self: *Checker) void {
         assert(self.state_cache.len == self.edge_cache.len);
         assert(self.state_cache.len == self.pool.atoms.items.len);
         for (self.state_cache) |*c| c.deinit(self.gpa);
@@ -1956,7 +1974,7 @@ const Checker = struct {
         }
     }
 
-    fn eval_atom(self: *Checker, atom_index: u32, state: u32, edge: ?u32) Error!bool {
+    pub fn eval_atom(self: *Checker, atom_index: u32, state: u32, edge: ?u32) Error!bool {
         assert(atom_index < self.pool.atoms.items.len);
         assert(state < self.live.state_count);
         const info = self.pool.atoms.items[atom_index];
@@ -2043,7 +2061,7 @@ const Checker = struct {
 
     /// Evaluates a non-temporal formula at `state` (and along `edge` for action atoms), with
     /// fast inline paths for leaf atoms/negations and a fixed stack for composite formulas.
-    fn eval_pred(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
+    pub fn eval_pred(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
         assert(self.pool.level(root) <= level_action);
         assert(state < self.live.state_count);
         const rn = self.pool.node(root);
@@ -2931,79 +2949,128 @@ const Search = struct {
                 self.next_index += 1;
                 continue;
             }
-            if (try self.visit(root)) |cx| return cx;
+            if (try self.tarjan_visit(MainTarjan, root, 0)) |cx| return cx;
         }
         return null;
     }
 
-    fn open(self: *Search, n: u32) Error!void {
-        assert(self.index[n] == invalid_id);
-        assert(!self.on_stack[n] and self.prod.is_active(n));
-        self.index[n] = self.next_index;
-        self.low[n] = self.next_index;
-        self.next_index += 1;
-        try self.stack.append(self.chk.gpa, n);
-        self.on_stack[n] = true;
-        try self.call_n.append(self.chk.gpa, n);
-        try self.call_j.append(self.chk.gpa, self.prod.adj_begin(n));
-    }
-
-    fn visit(self: *Search, root: u32) Error!?Counterexample {
-        assert(self.call_n.items.len == 0);
-        try self.open(root);
-        const max_steps: u64 = @as(u64, self.prod.node_count()) * 2 + 1;
-        var steps: u64 = 0;
-        while (self.call_n.items.len > 0) : (steps += 1) {
-            if (steps >= max_steps) return error.StepLimitExceeded;
-            const n = self.call_n.items[self.call_n.items.len - 1];
-            if (try self.advance(n)) |w| {
-                try self.open(w);
-                continue;
-            }
-            _ = self.call_n.pop();
-            _ = self.call_j.pop();
-            if (self.call_n.items.len > 0) {
-                const parent = self.call_n.items[self.call_n.items.len - 1];
-                self.low[parent] = @min(self.low[parent], self.low[n]);
-            }
-            if (self.low[n] == self.index[n]) {
-                if (try self.close_component(n)) |cx| return cx;
-            }
+    const MainTarjan = struct {
+        const Result = ?Counterexample;
+        const empty: Result = null;
+        const check_active = true;
+        inline fn state(self: *Search) *Search {
+            assert(self.index.len == self.low.len);
+            assert(self.prod.node_count() == self.index.len);
+            return self;
         }
-        assert(self.call_j.items.len == 0);
-        return null;
-    }
-
-    /// Scans the remaining edges of the top frame; returns an unvisited successor to descend into.
-    fn advance(self: *Search, n: u32) Error!?u32 {
-        const frame = self.call_j.items.len - 1;
-        assert(self.call_n.items[frame] == n);
-        const end = self.prod.adj_begin(n + 1);
-        var j = self.call_j.items[frame];
-        assert(j <= end);
-        const has_ea = self.ea_state.items.len > 0 or self.ea_action.items.len > 0;
-        if (!has_ea) {
-            const adj_to = if (self.prod.live_view)
-                self.prod.live.?.edge_to
-            else
-                self.prod.adj_to.items;
-            while (j < end) : (j += 1) {
-                const w = adj_to[j];
-                if (!self.prod.is_active(w)) continue;
-                if (self.index[w] == invalid_id) {
-                    self.call_j.items[frame] = j + 1;
-                    return w;
-                }
-                if (self.on_stack[w]) self.low[n] = @min(self.low[n], self.index[w]);
-            }
-            self.call_j.items[frame] = end;
+        inline fn step(self: *Search, n: u32, _: u32) Error!?u32 {
+            assert(n < self.prod.node_count());
+            assert(self.call_n.items.len > 0);
+            return Search.advance(self, n);
+        }
+        inline fn finish(self: *Search, n: u32) Error!?Result {
+            assert(self.on_stack[n]);
+            assert(self.low[n] == self.index[n]);
+            if (try Search.close_component(self, n)) |cx| return @as(Result, cx);
             return null;
         }
+    };
+
+    const SubTarjanAdapter = struct {
+        const Result = void;
+        const empty: Result = {};
+        const check_active = false;
+        inline fn state(self: *Search) *SubTarjan {
+            assert(self.sub.index.len == self.sub.low.len);
+            assert(self.sub.index.len == self.prod.node_count());
+            return &self.sub;
+        }
+        inline fn step(self: *Search, n: u32, gen: u32) Error!?u32 {
+            assert(n < self.prod.node_count());
+            assert(self.sub.member_gen[n] == gen);
+            return Search.sub_advance(self, n, gen);
+        }
+        inline fn finish(self: *Search, n: u32) Error!?Result {
+            assert(self.sub.on_stack[n]);
+            assert(self.sub.low[n] == self.sub.index[n]);
+            try Search.sub_close_comp(self, n);
+            return null;
+        }
+    };
+
+    inline fn tarjan_open(
+        self: *Search,
+        comptime Adapter: type,
+        n: u32,
+    ) Error!void {
+        const st = Adapter.state(self);
+        assert(st.index[n] == invalid_id);
+        assert(!st.on_stack[n]);
+        if (comptime Adapter.check_active) assert(self.prod.is_active(n));
+        st.index[n] = st.next_index;
+        st.low[n] = st.next_index;
+        st.next_index += 1;
+        try st.stack.append(self.chk.gpa, n);
+        st.on_stack[n] = true;
+        try st.call_n.append(self.chk.gpa, n);
+        try st.call_j.append(self.chk.gpa, self.prod.adj_begin(n));
+    }
+
+    fn tarjan_visit(
+        self: *Search,
+        comptime Adapter: type,
+        root: u32,
+        gen: u32,
+    ) Error!Adapter.Result {
+        const st = Adapter.state(self);
+        assert(st.call_n.items.len == 0);
+        if (comptime !Adapter.check_active) assert(st.member_gen[root] == gen);
+        try self.tarjan_open(Adapter, root);
+        const max_steps: u64 = @as(u64, self.prod.node_count()) * 2 + 1;
+        var steps: u64 = 0;
+        while (st.call_n.items.len > 0) : (steps += 1) {
+            if (steps >= max_steps) return error.StepLimitExceeded;
+            const n = st.call_n.items[st.call_n.items.len - 1];
+            if (try Adapter.step(self, n, gen)) |w| {
+                try self.tarjan_open(Adapter, w);
+                continue;
+            }
+            _ = st.call_n.pop();
+            _ = st.call_j.pop();
+            if (st.call_n.items.len > 0) {
+                const parent = st.call_n.items[st.call_n.items.len - 1];
+                st.low[parent] = @min(st.low[parent], st.low[n]);
+            }
+            if (st.low[n] == st.index[n]) {
+                if (try Adapter.finish(self, n)) |res| return res;
+            }
+        }
+        assert(st.call_j.items.len == 0);
+        return Adapter.empty;
+    }
+
+    inline fn advance_scan(
+        self: *Search,
+        comptime check_ea: bool,
+        n: u32,
+        frame: usize,
+        j_start: u32,
+        end: u32,
+    ) Error!?u32 {
+        assert(self.call_n.items[frame] == n);
+        assert(j_start <= end);
+        const adj_to: []const u32 = if (comptime !check_ea)
+            (if (self.prod.live_view) self.prod.live.?.edge_to else self.prod.adj_to.items)
+        else
+            &.{};
+        var j = j_start;
         while (j < end) : (j += 1) {
-            const w = self.prod.adj_to_of(j);
+            const w = if (comptime !check_ea) adj_to[j] else self.prod.adj_to_of(j);
             if (!self.prod.is_active(w)) continue;
-            if (!try self.edge_ok(n, j)) continue;
-            if (!try self.node_ea_ok(w)) continue;
+            if (comptime check_ea) {
+                if (!try self.edge_ok(n, j)) continue;
+                if (!try self.node_ea_ok(w)) continue;
+            }
             if (self.index[w] == invalid_id) {
                 self.call_j.items[frame] = j + 1;
                 return w;
@@ -3012,6 +3079,20 @@ const Search = struct {
         }
         self.call_j.items[frame] = end;
         return null;
+    }
+
+    /// Scans the remaining edges of the top frame; returns an unvisited successor to descend into.
+    fn advance(self: *Search, n: u32) Error!?u32 {
+        const frame = self.call_j.items.len - 1;
+        assert(self.call_n.items[frame] == n);
+        const end = self.prod.adj_begin(n + 1);
+        const j = self.call_j.items[frame];
+        assert(j <= end);
+        const has_ea = self.ea_state.items.len > 0 or self.ea_action.items.len > 0;
+        return if (!has_ea)
+            self.advance_scan(false, n, frame, j, end)
+        else
+            self.advance_scan(true, n, frame, j, end);
     }
 
     fn close_component(self: *Search, n: u32) Error!?Counterexample {
@@ -3419,44 +3500,7 @@ const Search = struct {
         sub.scc_cids.clearRetainingCapacity();
         for (nodes) |root| {
             if (sub.index[root] != invalid_id) continue;
-            try self.sub_visit(root, gen);
-        }
-    }
-
-    fn sub_open(self: *Search, n: u32) Error!void {
-        const sub = &self.sub;
-        assert(sub.index[n] == invalid_id);
-        assert(!sub.on_stack[n]);
-        sub.index[n] = sub.next_index;
-        sub.low[n] = sub.next_index;
-        sub.next_index += 1;
-        try sub.stack.append(self.chk.gpa, n);
-        sub.on_stack[n] = true;
-        try sub.call_n.append(self.chk.gpa, n);
-        try sub.call_j.append(self.chk.gpa, self.prod.adj_begin(n));
-    }
-
-    fn sub_visit(self: *Search, root: u32, gen: u32) Error!void {
-        const sub = &self.sub;
-        assert(sub.call_n.items.len == 0);
-        assert(sub.member_gen[root] == gen);
-        try self.sub_open(root);
-        const max_steps: u64 = @as(u64, self.prod.node_count()) * 2 + 1;
-        var steps: u64 = 0;
-        while (sub.call_n.items.len > 0) : (steps += 1) {
-            if (steps >= max_steps) return error.StepLimitExceeded;
-            const n = sub.call_n.items[sub.call_n.items.len - 1];
-            if (try self.sub_advance(n, gen)) |w| {
-                try self.sub_open(w);
-                continue;
-            }
-            _ = sub.call_n.pop();
-            _ = sub.call_j.pop();
-            if (sub.call_n.items.len > 0) {
-                const parent = sub.call_n.items[sub.call_n.items.len - 1];
-                sub.low[parent] = @min(sub.low[parent], sub.low[n]);
-            }
-            if (sub.low[n] == sub.index[n]) try self.sub_close_comp(n);
+            try self.tarjan_visit(SubTarjanAdapter, root, gen);
         }
     }
 
@@ -3873,27 +3917,18 @@ const Search = struct {
 /// Whether `neg_simp` (negated property in simplified NNF) is a pure co-safety formula:
 /// no `[]` operator and no action-level atom anywhere (so any violation has a finite witness
 /// reaching a tableau particle with `next.len == 0`).
+fn is_non_safety_node(n: TempNode) bool {
+    assert(@backingInt(n.kind) <= @backingInt(TempKind.eventually));
+    assert(n.level <= level_temporal);
+    return n.kind == .always or is_action_node(n);
+}
+
 fn is_safety_neg(gpa: std.mem.Allocator, pool: *const TempExprPool, root: TempId) Error!bool {
     assert(root < pool.nodes.items.len);
+    assert(pool.atoms.items.len <= pool.nodes.items.len);
     const rn = pool.node(root);
     if (rn.kind == .bool_const) return rn.a == 1;
-    var stack: std.ArrayList(TempId) = .empty;
-    defer stack.deinit(gpa);
-    try stack.append(gpa, root);
-    var steps: u32 = 0;
-    while (stack.pop()) |x| : (steps += 1) {
-        if (steps >= steps_max) return error.StepLimitExceeded;
-        const n = pool.node(x);
-        switch (n.kind) {
-            .always => return false,
-            .atom => if (n.level == level_action) return false,
-            .not_op, .eventually => try stack.append(gpa, n.a),
-            .and_op, .or_op => try stack.appendSlice(gpa, pool.kids_of(x)),
-            .bool_const => {},
-        }
-    }
-    assert(stack.items.len == 0);
-    return true;
+    return !try expr_matches(gpa, pool, root, is_non_safety_node);
 }
 
 /// If `prop` is a pure-safety temporal property, returns the particle tableau for `~prop`;
@@ -4377,759 +4412,7 @@ pub const SafetyMonitor = struct {
 
 // ---- tests ----
 
-const testing = std.testing;
-
-const TestEdge = struct {
-    src: u32,
-    dst: u32,
-    act: i32,
-};
-
-fn test_graph(
-    gpa: std.mem.Allocator,
-    state_count: u32,
-    inits: []const u32,
-    edges: []const TestEdge,
-) !types.CsrGraph {
-    assert(state_count > 0);
-    assert(inits.len > 0);
-    const offsets = try gpa.alloc(u32, state_count + 1);
-    @memset(offsets, 0);
-    for (edges) |e| offsets[e.src + 1] += 1;
-    var s: u32 = 0;
-    while (s < state_count) : (s += 1) offsets[s + 1] += offsets[s];
-    const dst = try gpa.alloc(u32, edges.len);
-    const acts = try gpa.alloc(i32, edges.len);
-    const fill = try gpa.alloc(u32, state_count);
-    defer gpa.free(fill);
-    @memcpy(fill, offsets[0..state_count]);
-    for (edges) |e| {
-        dst[fill[e.src]] = e.dst;
-        acts[fill[e.src]] = e.act;
-        fill[e.src] += 1;
-    }
-    const level = try gpa.alloc(u32, state_count);
-    @memset(level, 0);
-    const parent = try gpa.alloc(u32, state_count);
-    @memset(parent, invalid_id);
-    const in_act = try gpa.alloc(i32, state_count);
-    @memset(in_act, -1);
-    const graph: types.CsrGraph = .{
-        .state_count = state_count,
-        .init_indices = try gpa.dupe(u32, inits),
-        .offsets = offsets,
-        .edges = dst,
-        .edge_acts = acts,
-        .parent = parent,
-        .level = level,
-        .in_act = in_act,
-    };
-    graph.validate();
-    return graph;
-}
-
-/// Synthetic model: state predicates and ENABLED atoms are bitmasks over state indices; an action
-/// atom `<<A>>` holds on an edge labelled with its action that changes the state.
-const TestModel = struct {
-    state_truth: []const u32,
-    enabled_truth: []const u32,
-    angle_act: []const i32,
-
-    fn evaluator(self: *const TestModel) GraphEvaluator {
-        assert(self.state_truth.len < 32);
-        assert(self.angle_act.len < 32);
-        return .{
-            .ctx = self,
-            .state_atom_fn = state_atom,
-            .action_atom_fn = action_atom,
-            .enabled_angle_fn = enabled_angle,
-        };
-    }
-
-    fn state_atom(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
-        const self: *const TestModel = @ptrCast(@alignCast(ctx));
-        assert(atom_id < self.state_truth.len);
-        assert(state_idx < 32);
-        return (self.state_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
-    }
-
-    fn enabled_angle(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
-        const self: *const TestModel = @ptrCast(@alignCast(ctx));
-        assert(atom_id < self.enabled_truth.len);
-        assert(state_idx < 32);
-        return (self.enabled_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
-    }
-
-    fn action_atom(
-        ctx: *const anyopaque,
-        src: u32,
-        dst: u32,
-        act_id: i32,
-        _: u32,
-        atom_id: u32,
-    ) EvalError!bool {
-        const self: *const TestModel = @ptrCast(@alignCast(ctx));
-        assert(atom_id < self.angle_act.len);
-        assert(src < 32);
-        return act_id == self.angle_act[atom_id] and src != dst;
-    }
-};
-
-fn expect_violation(verdict: Verdict) !Counterexample {
-    switch (verdict) {
-        .violated => |cx| {
-            assert(cx.states.len == cx.actions.len);
-            assert(cx.states.len > 0);
-            return cx;
-        },
-        .satisfied => return error.TestExpectedViolation,
-    }
-}
-
-test "pool hash-conses, folds constants and flattens junctions" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const p = try pool.add_atom(gpa, .state_pred, 7);
-    const q = try pool.add_atom(gpa, .state_pred, 8);
-    const p_again = try pool.add_atom(gpa, .state_pred, 7);
-    try testing.expectEqual(p, p_again);
-    try testing.expectEqual(p, try pool.negate(gpa, try pool.negate(gpa, p)));
-    const t = try pool.bool_const(gpa, true);
-    try testing.expectEqual(t, try pool.disj2(gpa, p, t));
-    try testing.expectEqual(p, try pool.conj2(gpa, p, t));
-    const pq = try pool.conj2(gpa, p, q);
-    const pq_again = try pool.conj2(gpa, p, q);
-    try testing.expectEqual(pq, pq_again);
-    const nested = try pool.conj2(gpa, pq, try pool.add_atom(gpa, .state_pred, 9));
-    try testing.expectEqual(@as(usize, 3), pool.kids_of(nested).len);
-    try testing.expectEqual(TempKind.always, pool.node(try pool.always(gpa, t)).kind);
-    const act = try pool.add_atom(gpa, .action_pred, 1);
-    try testing.expectEqual(level_action, pool.level(try pool.disj2(gpa, p, act)));
-    try testing.expectEqual(level_temporal, pool.level(try pool.eventually(gpa, p)));
-    for (0..600) |i| _ = try pool.add_atom(gpa, .state_pred, @intCast(100 + i));
-    try testing.expectEqual(p, try pool.add_atom(gpa, .state_pred, 7));
-}
-
-test "normalize: []<> and <>[] become PEM constraints" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const p = try pool.add_atom(gpa, .state_pred, 0);
-    const q = try pool.add_atom(gpa, .state_pred, 1);
-    const ae = try pool.always(gpa, try pool.eventually(gpa, p));
-    const ea = try pool.eventually(gpa, try pool.always(gpa, q));
-    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{ ae, ea });
-    defer norm.deinit(gpa);
-    // ~([]<>p /\ <>[]q) = <>[]~p \/ []<>~q: two PEMs sharing the trivial tableau.
-    try testing.expectEqual(@as(usize, 2), norm.pems.items.len);
-    try testing.expectEqual(@as(u32, 1), norm.branch_count());
-    const first = norm.pems.items[0];
-    try testing.expectEqual(@as(u32, 1), first.ea.len);
-    try testing.expectEqual(try pool.negate(gpa, p), norm.range_lits(first.ea)[0]);
-    const second = norm.pems.items[1];
-    try testing.expectEqual(@as(u32, 1), second.ae_state.len);
-    try testing.expectEqual(try pool.negate(gpa, q), norm.range_lits(second.ae_state)[0]);
-    try testing.expectEqual(try pool.bool_const(gpa, true), norm.groups.items[0].tf);
-}
-
-test "normalize: WF and SF fairness split into action constraints" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const en = try pool.add_atom(gpa, .enabled_angle, 0);
-    const ang = try pool.add_atom(gpa, .action_pred, 0);
-    const p = try pool.add_atom(gpa, .state_pred, 0);
-    const wf = try pool.weak_fair(gpa, en, ang);
-    const sf = try pool.strong_fair(gpa, en, ang);
-    const prop = try pool.always(gpa, try pool.eventually(gpa, p));
-    var weak = try normalize_temporal(gpa, &pool, &.{wf}, &.{prop});
-    defer weak.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), weak.pems.items.len);
-    try testing.expectEqual(@as(u32, 1), weak.pems.items[0].ae_action.len);
-    try testing.expectEqual(@as(u32, 1), weak.pems.items[0].ea.len);
-    var strong = try normalize_temporal(gpa, &pool, &.{sf}, &.{prop});
-    defer strong.deinit(gpa);
-    // SF = <>[]~en \/ []<>ang: kept as a single Streett pair on 1 PEM instead of 2^k DNF split.
-    try testing.expectEqual(@as(usize, 1), strong.pems.items.len);
-    try testing.expectEqual(@as(u32, 1), strong.branch_count());
-    try testing.expectEqual(@as(u32, 1), strong.pems.items[0].ea.len);
-    try testing.expectEqual(@as(u32, 1), strong.pems.items[0].streett.len);
-    const bare = try pool.always(gpa, ang);
-    const outcome = normalize_temporal(gpa, &pool, &.{}, &.{bare});
-    try testing.expectError(error.ActionOutsideFairness, outcome);
-}
-
-test "normalize: ~> builds a tableau with a promise" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const p = try pool.add_atom(gpa, .state_pred, 0);
-    const q = try pool.add_atom(gpa, .state_pred, 1);
-    const lt = try pool.leads_to(gpa, p, q);
-    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{lt});
-    defer norm.deinit(gpa);
-    try testing.expectEqual(@as(u32, 1), norm.branch_count());
-    const tab = &norm.groups.items[0].tableau;
-    try testing.expectEqual(@as(usize, 1), tab.promises.items.len);
-    try testing.expectEqual(@as(usize, 2), tab.init.items.len);
-    try testing.expectEqual(@as(u32, 3), tab.particle_count());
-    try testing.expectEqual(FormKind.eventually, tab.form_kinds.items[0]);
-    var empty = try normalize_temporal(gpa, &pool, &.{}, &.{});
-    defer empty.deinit(gpa);
-    try testing.expectEqual(@as(u32, 0), empty.branch_count());
-}
-
-test "check: stuttering violation of <>Q without fairness" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const q = try pool.add_atom(gpa, .state_pred, 0);
-    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{try pool.eventually(gpa, q)});
-    defer norm.deinit(gpa);
-    var graph = try test_graph(gpa, 2, &.{0}, &.{.{ .src = 0, .dst = 1, .act = 0 }});
-    defer graph.deinit(gpa);
-    const model: TestModel = .{ .state_truth = &.{0b10}, .enabled_truth = &.{}, .angle_act = &.{} };
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()));
-    defer cx.deinit(gpa);
-    try testing.expectEqualSlices(u32, &.{0}, cx.states);
-    try testing.expectEqual(@as(i64, -1), cx.loop_to);
-}
-
-test "check: P ~> Q holds under WF and fails by stuttering without it" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const p = try pool.add_atom(gpa, .state_pred, 0);
-    const q = try pool.add_atom(gpa, .state_pred, 1);
-    const en = try pool.add_atom(gpa, .enabled_angle, 0);
-    const wf = try pool.weak_fair(gpa, en, try pool.add_atom(gpa, .action_pred, 0));
-    const lt = try pool.leads_to(gpa, p, q);
-    var graph = try test_graph(gpa, 2, &.{0}, &.{.{ .src = 0, .dst = 1, .act = 0 }});
-    defer graph.deinit(gpa);
-    const model: TestModel = .{
-        .state_truth = &.{ 0b01, 0b10 },
-        .enabled_truth = &.{0b01},
-        .angle_act = &.{0},
-    };
-    const ev = model.evaluator();
-    var fair = try normalize_temporal(gpa, &pool, &.{wf}, &.{lt});
-    defer fair.deinit(gpa);
-    try testing.expect(try check_liveness(gpa, &pool, &fair, &graph, ev) == .satisfied);
-    var unfair = try normalize_temporal(gpa, &pool, &.{}, &.{lt});
-    defer unfair.deinit(gpa);
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &unfair, &graph, ev));
-    defer cx.deinit(gpa);
-    try testing.expectEqualSlices(u32, &.{0}, cx.states);
-    try testing.expectEqual(@as(i64, -1), cx.loop_to);
-}
-
-/// States 0, 1, 2 (x = 1 only in state 1). A: 0 -> 1 (enabled in 0). B: 0 -> 2 -> 0.
-/// The cycle 0 -> 2 -> 0 is weakly fair to A (A is disabled in 2) but not strongly fair.
-fn sf_wf_fixture(gpa: std.mem.Allocator) !types.CsrGraph {
-    const graph = try test_graph(gpa, 3, &.{0}, &.{
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 0, .dst = 2, .act = 1 },
-        .{ .src = 2, .dst = 0, .act = 1 },
-    });
-    assert(graph.state_count == 3);
-    assert(graph.edges.len == 3);
-    return graph;
-}
-
-const sf_wf_model: TestModel = .{
-    .state_truth = &.{0b010},
-    .enabled_truth = &.{ 0b001, 0b101 },
-    .angle_act = &.{ 0, 1 },
-};
-
-test "check: SF passes where WF leaves a fair lasso violation" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const x1 = try pool.add_atom(gpa, .state_pred, 0);
-    const en_a = try pool.add_atom(gpa, .enabled_angle, 0);
-    const en_b = try pool.add_atom(gpa, .enabled_angle, 1);
-    const ang_a = try pool.add_atom(gpa, .action_pred, 0);
-    const ang_b = try pool.add_atom(gpa, .action_pred, 1);
-    const wf_b = try pool.weak_fair(gpa, en_b, ang_b);
-    const prop = try pool.always(gpa, try pool.eventually(gpa, x1));
-    var graph = try sf_wf_fixture(gpa);
-    defer graph.deinit(gpa);
-    const ev = sf_wf_model.evaluator();
-
-    const sf_a = try pool.strong_fair(gpa, en_a, ang_a);
-    var strong = try normalize_temporal(gpa, &pool, &.{ sf_a, wf_b }, &.{prop});
-    defer strong.deinit(gpa);
-    try testing.expect(try check_liveness(gpa, &pool, &strong, &graph, ev) == .satisfied);
-
-    const wf_a = try pool.weak_fair(gpa, en_a, ang_a);
-    var weak = try normalize_temporal(gpa, &pool, &.{ wf_a, wf_b }, &.{prop});
-    defer weak.deinit(gpa);
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &weak, &graph, ev));
-    defer cx.deinit(gpa);
-    // A valid lasso alternates 0 and 2 via B and never visits state 1 (x = 1).
-    try testing.expect(cx.states.len >= 3);
-    for (cx.states, 0..) |s, i| try testing.expectEqual(@as(u32, if (i % 2 == 0) 0 else 2), s);
-    try testing.expectEqual(@as(i32, -1), cx.actions[0]);
-    for (cx.actions[1..]) |a| try testing.expectEqual(@as(i32, 1), a);
-    try testing.expectEqual(@as(i64, 1), cx.loop_to);
-    try testing.expectEqual(@as(i32, 1), cx.loop_action);
-}
-
-test "check: WF on B alone lets the 0-2 cycle violate []<>x" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const x1 = try pool.add_atom(gpa, .state_pred, 0);
-    const en_b = try pool.add_atom(gpa, .enabled_angle, 1);
-    const ang_b = try pool.add_atom(gpa, .action_pred, 1);
-    const prop = try pool.always(gpa, try pool.eventually(gpa, x1));
-    var graph = try sf_wf_fixture(gpa);
-    defer graph.deinit(gpa);
-    const wf_b = try pool.weak_fair(gpa, en_b, ang_b);
-    var norm = try normalize_temporal(gpa, &pool, &.{wf_b}, &.{prop});
-    defer norm.deinit(gpa);
-    const ev = sf_wf_model.evaluator();
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, ev));
-    defer cx.deinit(gpa);
-    try testing.expectEqual(@as(u32, 0), cx.states[0]);
-    try testing.expect(cx.loop_to >= 0);
-    for (cx.states) |s| try testing.expect(s != 1);
-}
-
-test "check: action atom in state position fails loudly" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    var graph = try test_graph(gpa, 1, &.{0}, &.{});
-    defer graph.deinit(gpa);
-    const model: TestModel = .{ .state_truth = &.{}, .enabled_truth = &.{}, .angle_act = &.{0} };
-    _ = try pool.add_atom(gpa, .action_pred, 0);
-    var live = try LiveGraph.build(gpa, &graph);
-    defer live.deinit(gpa);
-    var chk = try Checker.init(gpa, &pool, &graph, &live, model.evaluator());
-    defer chk.deinit();
-    const act = try pool.atom(gpa, 0, level_action);
-    try testing.expectError(error.ActionInStatePosition, chk.eval_pred(act, 0, null));
-    try testing.expectEqual(false, try chk.eval_pred(act, 0, 0));
-    try testing.expectEqual(@as(u32, 1), chk.live.edge_count());
-    try testing.expectEqual(@as(i32, -1), chk.live.edge_act[0]);
-}
-
-test "liveness 2-bit packed state and edge caches pack 4 entries per byte across boundaries" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const s_atom = try pool.add_atom(gpa, .state_pred, 0);
-    const e_atom = try pool.add_atom(gpa, .action_pred, 0);
-    _ = s_atom;
-    _ = e_atom;
-    var edges: [13]TestEdge = undefined;
-    for (&edges, 0..) |*e, i| {
-        e.* = .{ .src = @intCast(i), .dst = @intCast((i + 1) % 13), .act = @intCast(i & 1) };
-    }
-    var graph = try test_graph(gpa, 13, &.{0}, &edges);
-    defer graph.deinit(gpa);
-    const model: TestModel = .{
-        .state_truth = &.{0b1_0110_1001_0101},
-        .enabled_truth = &.{},
-        .angle_act = &.{1},
-    };
-    var live = try LiveGraph.build(gpa, &graph);
-    defer live.deinit(gpa);
-    var chk = try Checker.init(gpa, &pool, &graph, &live, model.evaluator());
-    defer chk.deinit();
-    for (0..13) |s| {
-        const exp = ((model.state_truth[0] >> @intCast(s)) & 1) != 0;
-        try testing.expectEqual(exp, try chk.eval_atom(0, @intCast(s), null));
-        try testing.expectEqual(exp, try chk.eval_atom(0, @intCast(s), null));
-        const e0 = chk.live.edge_start[s];
-        const act_exp = chk.live.edge_act[e0] == 1;
-        try testing.expectEqual(act_exp, try chk.eval_atom(1, @intCast(s), e0));
-        try testing.expectEqual(act_exp, try chk.eval_atom(1, @intCast(s), e0));
-    }
-    try testing.expectEqual(@as(usize, 4), chk.state_cache[0].items.len);
-    try testing.expectEqual(
-        (@as(usize, chk.live.edge_count()) + 3) / 4,
-        chk.edge_cache[1].items.len,
-    );
-}
-
-test "wave18: Streett SCC pruning finds fair sub-SCC lasso across multi-SF pairs without 2^k DNF" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    // Single SCC {0, 1, 2, 3}: 0 <-> 1 (act 0), 1 <-> 2 (act 1), 2 <-> 3 (act 2).
-    // Action 3 (never taken) is enabled at state 0 only; action 4 (never taken) at state 1 only.
-    // Property []<>goal (goal holds nowhere). Pruning removes state 0 (SF_3), then state 1 (SF_4),
-    // leaving fair sub-SCC {2, 3} with cycle 2 <-> 3 (act 2)!
-    var graph = try test_graph(gpa, 4, &.{0}, &.{
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 1, .dst = 0, .act = 0 },
-        .{ .src = 1, .dst = 2, .act = 1 },
-        .{ .src = 2, .dst = 1, .act = 1 },
-        .{ .src = 2, .dst = 3, .act = 2 },
-        .{ .src = 3, .dst = 2, .act = 2 },
-    });
-    defer graph.deinit(gpa);
-    const goal = try pool.add_atom(gpa, .state_pred, 0);
-    const en3 = try pool.add_atom(gpa, .enabled_angle, 0);
-    const en4 = try pool.add_atom(gpa, .enabled_angle, 1);
-    const act3 = try pool.add_atom(gpa, .action_pred, 0);
-    const act4 = try pool.add_atom(gpa, .action_pred, 1);
-    const act2 = try pool.add_atom(gpa, .action_pred, 2);
-    const sf3 = try pool.strong_fair(gpa, en3, act3);
-    const sf4 = try pool.strong_fair(gpa, en4, act4);
-    const act_ea_pair = try pool.disj2(
-        gpa,
-        try pool.eventually(gpa, try pool.always(gpa, act2)),
-        try pool.always(gpa, try pool.eventually(gpa, act3)),
-    );
-    const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
-    var norm = try normalize_temporal(gpa, &pool, &.{ sf3, sf4, act_ea_pair }, &.{prop});
-    defer norm.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), norm.pems.items.len);
-    try testing.expectEqual(@as(u32, 3), norm.pems.items[0].streett.len);
-    const model: TestModel = .{
-        .state_truth = &.{0b0000},
-        .enabled_truth = &.{ 0b0001, 0b0010 },
-        .angle_act = &.{ 3, 4, 2 },
-    };
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()));
-    defer cx.deinit(gpa);
-    try testing.expectEqual(@as(u32, 0), cx.states[0]);
-    try testing.expect(cx.loop_to >= 0);
-    try testing.expectEqual(@as(i32, 2), cx.loop_action);
-}
-
-test "wave30: 2-particle transient-init live_view matches full lasso prefix when s0 != t0" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    // Negated `a0 => <>a1` is `a0 /\ []~a1`: 2-particle transient-init tableau `p0 -> p1 -> p1`.
-    const a0 = try pool.add_atom(gpa, .state_pred, 0);
-    const a1 = try pool.add_atom(gpa, .state_pred, 1);
-    const prop = try pool.implies(gpa, a0, try pool.eventually(gpa, a1));
-    var graph = try test_graph(gpa, 2, &.{0}, &.{
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 1, .dst = 1, .act = 1 },
-    });
-    defer graph.deinit(gpa);
-    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{prop});
-    defer norm.deinit(gpa);
-    const model: TestModel = .{
-        .state_truth = &.{ 0b01, 0b00 },
-        .enabled_truth = &.{},
-        .angle_act = &.{},
-    };
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()));
-    defer cx.deinit(gpa);
-    try testing.expectEqual(@as(u32, 0), cx.states[0]);
-}
-
-test "wave30: sparse tableau product (>8 particles) and precomputed state_bits" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    // 2 states: 0 -> 1, 1 -> 1. Disjunction of 4 leads-to negates to 4 promises -> > 8 particles.
-    var graph = try test_graph(gpa, 2, &.{0}, &.{
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 1, .dst = 1, .act = 0 },
-    });
-    defer graph.deinit(gpa);
-    var props: [4]TempId = undefined;
-    for (0..4) |i| {
-        const p = try pool.add_atom(gpa, .state_pred, @intCast(i * 2));
-        const q = try pool.add_atom(gpa, .state_pred, @intCast(i * 2 + 1));
-        props[i] = try pool.leads_to(gpa, p, q);
-    }
-    const disj = try pool.junction(gpa, false, &props);
-    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{disj});
-    defer norm.deinit(gpa);
-    try testing.expect(norm.groups.items[0].tableau.particle_count() > 8);
-    // Case A: P0..P3 and Q3 hold at state 1 -> satisfied via precomputed state_bits (even with
-    // state_truth all-zero, proving the bitset fast path is actually used).
-    var bits: [8][1]u64 = undefined;
-    var slices: [8][]const u64 = undefined;
-    for (0..4) |i| {
-        bits[i * 2] = .{0b10};
-        bits[i * 2 + 1] = .{0b00};
-        slices[i * 2] = &bits[i * 2];
-        slices[i * 2 + 1] = &bits[i * 2 + 1];
-    }
-    bits[7] = .{0b10};
-    const truth: [8]u32 = @splat(0);
-    const model: TestModel = .{ .state_truth = &truth, .enabled_truth = &.{}, .angle_act = &.{} };
-    var ev = model.evaluator();
-    ev.state_bits = &slices;
-    const res_ok = try check_liveness(gpa, &pool, &norm, &graph, ev);
-    try testing.expect(res_ok == .satisfied);
-    // Case B: Q3 cleared -> 0 -> 1 -> 1... violates all 4 leads-to; tests lazy BFS prev path.
-    bits[7] = .{0b00};
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, ev));
-    defer cx.deinit(gpa);
-    try testing.expectEqual(@as(u32, 0), cx.states[0]);
-    try testing.expectEqual(@as(usize, 2), cx.states.len);
-    try testing.expectEqual(@as(u32, 1), cx.states[1]);
-}
-
-const QuotientSelfLoopModel = struct {
-    state_truth: []const u32,
-    enabled_truth: []const u32,
-    angle_act: []const i32,
-
-    fn evaluator(self: *const QuotientSelfLoopModel) GraphEvaluator {
-        assert(self.enabled_truth.len <= 16);
-        assert(self.angle_act.len <= 16);
-        return .{
-            .ctx = self,
-            .state_atom_fn = state_atom,
-            .action_atom_fn = action_atom,
-            .enabled_angle_fn = enabled_angle,
-        };
-    }
-
-    fn state_atom(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
-        const self: *const QuotientSelfLoopModel = @ptrCast(@alignCast(ctx));
-        assert(atom_id < self.state_truth.len);
-        assert(state_idx < 32);
-        return (self.state_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
-    }
-
-    fn enabled_angle(ctx: *const anyopaque, state_idx: u32, atom_id: u32) EvalError!bool {
-        const self: *const QuotientSelfLoopModel = @ptrCast(@alignCast(ctx));
-        assert(atom_id < self.enabled_truth.len);
-        assert(state_idx < 32);
-        return (self.enabled_truth[atom_id] >> @intCast(state_idx)) & 1 == 1;
-    }
-
-    fn action_atom(
-        ctx: *const anyopaque,
-        src: u32,
-        _: u32,
-        act_id: i32,
-        _: u32,
-        atom_id: u32,
-    ) EvalError!bool {
-        const self: *const QuotientSelfLoopModel = @ptrCast(@alignCast(ctx));
-        assert(atom_id < self.angle_act.len);
-        assert(src < 32);
-        return act_id == self.angle_act[atom_id];
-    }
-};
-
-test "fairness cache and precomputed bits do not alias state_pred with enabled_angle on ext_id" {
-    const gpa = testing.allocator;
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-
-    // State atom P and ENABLED atom both share ext_id == 0!
-    // P is TRUE only at state 1; ENABLED(A) is TRUE at state 0; A transitions 0 -> 1.
-    // Property `<>P` holds iff ENABLED(A) is recognized as TRUE (not aliased onto P=FALSE).
-    const p = try pool.add_atom(gpa, .state_pred, 0);
-    const en_a = try pool.add_atom(gpa, .enabled_angle, 0);
-    const act_a = try pool.add_atom(gpa, .action_pred, 0);
-    const wf_a = try pool.weak_fair(gpa, en_a, act_a);
-    const prop = try pool.eventually(gpa, p);
-
-    var graph = try test_graph(gpa, 2, &.{0}, &.{.{ .src = 0, .dst = 1, .act = 0 }});
-    defer graph.deinit(gpa);
-
-    const state_bit0 = [_]u64{0b10};
-    const state_slices = [_][]const u64{&state_bit0};
-    const model: TestModel = .{
-        .state_truth = &.{0b00},
-        .enabled_truth = &.{0b01},
-        .angle_act = &.{0},
-    };
-    var ev = model.evaluator();
-    ev.state_bits = &state_slices;
-
-    var norm = try normalize_temporal(gpa, &pool, &.{wf_a}, &.{prop});
-    defer norm.deinit(gpa);
-    try testing.expect(try check_liveness(gpa, &pool, &norm, &graph, ev) == .satisfied);
-
-    // Now test explicit enabled_bits overriding enabled_truth independently of state_bits[0].
-    const en_bit0 = [_]u64{0b01};
-    const en_slices = [_][]const u64{&en_bit0};
-    const model_en_bits: TestModel = .{
-        .state_truth = &.{0b00},
-        .enabled_truth = &.{0b00},
-        .angle_act = &.{0},
-    };
-    var ev2 = model_en_bits.evaluator();
-    ev2.state_bits = &state_slices;
-    ev2.enabled_bits = &en_slices;
-    try testing.expect(try check_liveness(gpa, &pool, &norm, &graph, ev2) == .satisfied);
-}
-
-test "symmetry quotient self-loops under WF preserve alternating steps without stuttering" {
-    const gpa = testing.allocator;
-    for ([_]bool{ false, true }) |with_sym_rows| {
-        var pool = try TempExprPool.init(gpa);
-        defer pool.deinit(gpa);
-
-        // Two interchangeable processes step on the single quotient representative state 0:
-        // act 0 (P1) and act 1 (P2), both self-loops 0 -> 0. Both have WF(<Pi>_v).
-        // Under []<>goal with goal FALSE at 0, the fair alternating lasso 0 -> 0 -> 0
-        // violates []<>goal and must project as a real cycle (loop_to >= 0), not stuttering.
-        const goal = try pool.add_atom(gpa, .state_pred, 0);
-        const en1 = try pool.add_atom(gpa, .enabled_angle, 0);
-        const en2 = try pool.add_atom(gpa, .enabled_angle, 1);
-        const a1 = try pool.add_atom(gpa, .action_pred, 0);
-        const a2 = try pool.add_atom(gpa, .action_pred, 1);
-        const wf1 = try pool.weak_fair(gpa, en1, a1);
-        const wf2 = try pool.weak_fair(gpa, en2, a2);
-        const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
-
-        var graph = try test_graph(gpa, 1, &.{0}, &.{
-            .{ .src = 0, .dst = 0, .act = 0 },
-            .{ .src = 0, .dst = 0, .act = 1 },
-        });
-        defer graph.deinit(gpa);
-        if (with_sym_rows) {
-            const sym = try gpa.alloc(u32, 2);
-            sym[0] = 0;
-            sym[1] = 1;
-            graph.sym_succ_rows = sym;
-        }
-
-        const qm: QuotientSelfLoopModel = .{
-            .state_truth = &.{0b0},
-            .enabled_truth = &.{ 0b1, 0b1 },
-            .angle_act = &.{ 0, 1 },
-        };
-        var norm = try normalize_temporal(gpa, &pool, &.{ wf1, wf2 }, &.{prop});
-        defer norm.deinit(gpa);
-
-        var cx = try expect_violation(
-            try check_liveness(gpa, &pool, &norm, &graph, qm.evaluator()),
-        );
-        defer cx.deinit(gpa);
-        try testing.expect(cx.loop_to >= 0);
-        const ls: usize = @intCast(cx.loop_to);
-        try testing.expect(ls < cx.states.len);
-        var saw_a0 = cx.loop_action == 0;
-        var saw_a1 = cx.loop_action == 1;
-        for (cx.actions[ls + 1 ..]) |a| {
-            if (a == 0) saw_a0 = true;
-            if (a == 1) saw_a1 = true;
-        }
-        try testing.expect(saw_a0 and saw_a1);
-    }
-
-    // Explicit same-state non-distinguishable self-loop without sym_succ_rows still stutters.
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const goal = try pool.add_atom(gpa, .state_pred, 0);
-    const prop = try pool.eventually(gpa, goal);
-    var graph = try test_graph(gpa, 1, &.{0}, &.{.{ .src = 0, .dst = 0, .act = 2 }});
-    defer graph.deinit(gpa);
-    const model: TestModel = .{ .state_truth = &.{0b0}, .enabled_truth = &.{}, .angle_act = &.{} };
-    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{prop});
-    defer norm.deinit(gpa);
-    var cx = try expect_violation(
-        try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()),
-    );
-    defer cx.deinit(gpa);
-    try testing.expectEqual(@as(i64, -1), cx.loop_to);
-}
-
-test "track2: LiveGraph O(1) edge dedup preserves distinct actions and drops exact duplicates" {
-    const gpa = testing.allocator;
-    // State 0 has duplicate (0->1, act=0), multiple distinct actions to 1 (acts 0, 1, 2, 3)
-    // interleaved with duplicates, plus edge (0->2, act=0) duplicated.
-    var graph = try test_graph(gpa, 3, &.{0}, &.{
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 0, .dst = 1, .act = 1 },
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 0, .dst = 1, .act = 2 },
-        .{ .src = 0, .dst = 1, .act = 1 },
-        .{ .src = 0, .dst = 1, .act = 3 },
-        .{ .src = 0, .dst = 1, .act = 2 },
-        .{ .src = 0, .dst = 2, .act = 0 },
-        .{ .src = 0, .dst = 2, .act = 0 },
-        .{ .src = 1, .dst = 2, .act = 0 },
-        .{ .src = 2, .dst = 0, .act = 0 },
-    });
-    defer graph.deinit(gpa);
-
-    var live = try LiveGraph.build(gpa, &graph);
-    defer live.deinit(gpa);
-    // State 0: 4 distinct actions to 1 + 1 to 2 + 1 stutter self-loop = 6 edges.
-    try testing.expectEqual(@as(u32, 6), live.edge_start[1] - live.edge_start[0]);
-    try testing.expectEqualSlices(u32, &.{ 1, 1, 1, 1, 2, 0 }, live.edge_to[0..6]);
-    try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 3, 0, -1 }, live.edge_act[0..6]);
-    // States 1 and 2 have degree 1 + stutter = 2 edges each.
-    try testing.expectEqual(@as(u32, 2), live.edge_start[2] - live.edge_start[1]);
-    try testing.expectEqual(@as(u32, 2), live.edge_start[3] - live.edge_start[2]);
-}
-
-test "track2: SCC witness-mask aggregation matches multi-WF and multi-SF semantics" {
-    const gpa = testing.allocator;
-    // 4-state cycle 0 -> 1 -> 2 -> 3 -> 0 with 4 distinct actions (acts 0..3) and a shortcut
-    // 0 -> 2 (act 4) creating an unfair sub-SCC {0, 2, 3} that omits act 0 & act 1.
-    // Under WF(act 0..2) + SF(act 3) and property []<>(state 1):
-    // - Full SCC {0,1,2,3} visits state 1 (so []<>s1 holds there).
-    // - With []<>(~s1), sub-SCC {0,2,3} has act 0 enabled at 0 (not taken), so WF(act 0) rejects it
-    //   and property <>s1 holds!
-    var pool = try TempExprPool.init(gpa);
-    defer pool.deinit(gpa);
-    const s1 = try pool.add_atom(gpa, .state_pred, 0);
-    const s3 = try pool.add_atom(gpa, .state_pred, 1);
-    const en0 = try pool.add_atom(gpa, .enabled_angle, 0);
-    const en1 = try pool.add_atom(gpa, .enabled_angle, 1);
-    const en2 = try pool.add_atom(gpa, .enabled_angle, 2);
-    const en3 = try pool.add_atom(gpa, .enabled_angle, 3);
-    const a0 = try pool.add_atom(gpa, .action_pred, 0);
-    const a1 = try pool.add_atom(gpa, .action_pred, 1);
-    const a2 = try pool.add_atom(gpa, .action_pred, 2);
-    const a3 = try pool.add_atom(gpa, .action_pred, 3);
-    const wf0 = try pool.weak_fair(gpa, en0, a0);
-    const wf1 = try pool.weak_fair(gpa, en1, a1);
-    const sf2 = try pool.strong_fair(gpa, en2, a2);
-    const sf3 = try pool.strong_fair(gpa, en3, a3);
-
-    var graph = try test_graph(gpa, 4, &.{0}, &.{
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 1, .dst = 2, .act = 1 },
-        .{ .src = 2, .dst = 3, .act = 2 },
-        .{ .src = 3, .dst = 0, .act = 3 },
-        .{ .src = 0, .dst = 2, .act = 4 },
-        .{ .src = 0, .dst = 0, .act = 5 },
-    });
-    defer graph.deinit(gpa);
-
-    const model: TestModel = .{
-        .state_truth = &.{ 0b0010, 0b1000 },
-        .enabled_truth = &.{ 0b0001, 0b0010, 0b0100, 0b1000 },
-        .angle_act = &.{ 0, 1, 2, 3 },
-    };
-
-    // Case 1: Under SF(a0) + WF(a1) + SF(a2) + SF(a3), []<>(s1) AND []<>(s3) BOTH hold.
-    const sf0 = try pool.strong_fair(gpa, en0, a0);
-    const prop_ok = try pool.conj2(
-        gpa,
-        try pool.always(gpa, try pool.eventually(gpa, s1)),
-        try pool.always(gpa, try pool.eventually(gpa, s3)),
-    );
-    var norm_ok = try normalize_temporal(gpa, &pool, &.{ sf0, wf1, sf2, sf3 }, &.{prop_ok});
-    defer norm_ok.deinit(gpa);
-    try testing.expect(
-        try check_liveness(gpa, &pool, &norm_ok, &graph, model.evaluator()) == .satisfied,
-    );
-
-    // Case 2: Under WF(a0) (weak, NOT strong!), the cycle 0 -> 2 -> 3 -> 0 disables a0 at 2,3
-    // and never visits state 1, so []<>(s1) is VIOLATED via a valid lasso over {0, 2, 3}!
-    const prop_bad = try pool.always(gpa, try pool.eventually(gpa, s1));
-    var norm_bad = try normalize_temporal(gpa, &pool, &.{ wf0, wf1, sf2, sf3 }, &.{prop_bad});
-    defer norm_bad.deinit(gpa);
-    var cx = try expect_violation(
-        try check_liveness(gpa, &pool, &norm_bad, &graph, model.evaluator()),
-    );
-    defer cx.deinit(gpa);
-    try testing.expect(cx.loop_to >= 0);
-    for (cx.states) |st| try testing.expect(st != 1);
+test {
+    _ = @import("liveness_tests_core.zig");
+    _ = @import("liveness_tests_fair.zig");
 }

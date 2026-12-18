@@ -9,6 +9,7 @@ const lex = @import("jscpd_lex.zig");
 const jscpd = @import("jscpd.zig");
 const clones = @import("jscpd_clones.zig");
 const cluster = @import("jscpd_cluster.zig");
+const radar = @import("jscpd_radar.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Job = proc.Job;
@@ -17,6 +18,7 @@ const Hit = clones.Hit;
 const Span = clones.Span;
 const Strs = []const []const u8;
 pub const Cluster = cluster.Cluster;
+pub const ComplexityRow = radar.ComplexityRow;
 
 pub const big_file_prod_loc: i64 = 2000;
 pub const deep_nest: i64 = 5;
@@ -109,6 +111,7 @@ pub const Sweep = struct {
     pairs: []const Pair,
     clusters: []const Cluster,
     hotspots: []const Hotspot,
+    complexity_summary: []const ComplexityRow,
     non_zig_similarity: NonZig,
     per_file_loc: std.json.ArrayHashMap(LocPair),
     test_dup_lines: i64,
@@ -410,6 +413,8 @@ pub fn analyze(job: *Job) !Sweep {
     defer s3.deinit();
     var st = try newScan(job, tmp, "test", try lenientFlags(a, &jscpd.t3_flags, &.{}), test_paths);
     defer st.deinit();
+    var scx = try newScan(job, tmp, "cx", &radar.cx_flags, &.{jscpd.src_dir});
+    defer scx.deinit();
     var sz: ?jscpd.Scan = if (dirs.len > 0)
         try newScan(job, tmp, "nonzig", &non_zig_flags, dirs)
     else
@@ -423,10 +428,11 @@ pub fn analyze(job: *Job) !Sweep {
     defer if (sl) |*scan| scan.deinit();
     const opt_nz: ?*jscpd.Scan = if (sz) |*scan| scan else null;
     const opt_tools: ?*jscpd.Scan = if (sl) |*scan| scan else null;
-    try startAll(&.{ &s1, &s3, &st, opt_nz, opt_tools });
+    try startAll(&.{ &s1, &s3, &st, &scx, opt_nz, opt_tools });
     const r1 = try s1.result(job);
     const r3 = try s3.result(job);
     const r_test = try st.result(job);
+    const r_cx = try scx.result(job);
     const r_tools: ?Json = if (sl) |*scan| try scan.result(job) else null;
     const non_zig: NonZig = if (sz) |*scan|
         try nonZigFromReport(job, try scan.result(job))
@@ -438,6 +444,7 @@ pub fn analyze(job: *Job) !Sweep {
         .filt = filt,
         .raw = t3_raw.len,
         .r1 = r1,
+        .complexity = try radar.parseComplexity(job, r_cx),
         .non_zig = non_zig,
         .test_t3 = try totalsOf(job, r_test),
         .tools_t1 = try totalsOf(job, r_tools),
@@ -466,6 +473,7 @@ const Inputs = struct {
     filt: clones.Filtered,
     raw: usize,
     r1: Json,
+    complexity: []const ComplexityRow,
     non_zig: NonZig,
     test_t3: Totals,
     tools_t1: Totals,
@@ -514,6 +522,7 @@ fn assemble(job: *Job, files: []const FileInfo, in: Inputs) !Sweep {
         .pairs = try roiPairs(a, filt.kept),
         .clusters = try cluster.buildClusters(a, filt.kept),
         .hotspots = try hotspotsOf(a, files, t3_pf),
+        .complexity_summary = in.complexity,
         .non_zig_similarity = in.non_zig,
         .per_file_loc = loc,
         .test_dup_lines = in.test_t3.lines,
@@ -593,4 +602,5 @@ test "lenient flags drop only fail-on-empty and append the extras" {
 
 test {
     _ = cluster;
+    _ = radar;
 }

@@ -5,6 +5,7 @@ const proc = @import("proc.zig");
 const jscpd = @import("jscpd.zig");
 const clones = @import("jscpd_clones.zig");
 const sweep = @import("jscpd_sweep.zig");
+const radar = @import("jscpd_radar.zig");
 const assert = std.debug.assert;
 const Job = proc.Job;
 const Json = proc.Json;
@@ -233,6 +234,7 @@ pub fn runSweep(job: *Job, baseline: []const u8, json_out: ?[]const u8) !bool {
     try printCrossFilePairs(job, sw.pairs);
     try printClusters(job, sw.clusters);
     try printHotspots(job, sw.hotspots);
+    try radar.printComplexity(job, sw.complexity_summary);
     try printNonZig(job, sw.non_zig_similarity);
     return true;
 }

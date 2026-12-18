@@ -28,6 +28,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const json_doc = @import("json_doc.zig");
 const json_parse = @import("json_parse.zig");
+const json_match = @import("json_match.zig");
 const mem_util = @import("mem_util.zig");
 
 const Allocator = std.mem.Allocator;
@@ -755,149 +756,79 @@ fn failure_message(f: json_parse.Failure) []const u8 {
 // ==================================================================== Typed JSON Matcher
 
 const Matcher = struct {
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    pool: *ValuePool,
-    memo: std.AutoHashMapUnmanaged(u64, bool) = .empty,
-    stack: std.ArrayList(u64) = .empty,
-    adj: std.ArrayList(bool) = .empty,
-    match_r: std.ArrayList(u32) = .empty,
-    visited: std.ArrayList(bool) = .empty,
-    bfs_q: std.ArrayList(u32) = .empty,
-    parent_l: std.ArrayList(u32) = .empty,
-    parent_r: std.ArrayList(u32) = .empty,
-    missing: bool = false,
+    core: json_match.Core,
 
     fn init(gpa: Allocator, doc: *const JsonDoc, pool: *ValuePool) Matcher {
         assert(pool.consistent());
         assert(doc.nodes.items.len < none_u32);
-        return .{ .gpa = gpa, .doc = doc, .pool = pool };
+        return .{ .core = json_match.Core.init(gpa, doc, pool) };
     }
 
     fn deinit(self: *Matcher) void {
-        assert(self.stack.items.len == 0);
-        assert(self.pool.consistent());
-        mem_util.deinit_fields(self, self.gpa);
-    }
-
-    fn pair(j: u32, v: ValueId) u64 {
-        assert(j != none_u32);
-        assert(v != value.none);
-        return (@as(u64, j) << 32) | v;
+        assert(self.core.stack.items.len == 0);
+        assert(self.core.pool.consistent());
+        self.core.deinit();
     }
 
     fn matches(self: *Matcher, j: u32, v: ValueId) value.Error!bool {
-        assert(self.stack.items.len == 0);
-        assert(j < self.doc.nodes.items.len);
-        self.memo.clearRetainingCapacity();
-        try self.stack.append(self.gpa, pair(j, v));
-        var guard: u64 = 0;
-        while (self.stack.items.len > 0) : (guard += 1) {
-            assert(guard < 1 << 36);
-            const len = self.stack.items.len;
-            const top = self.stack.items[len - 1];
-            if (self.memo.contains(top)) {
-                _ = self.stack.pop();
-                continue;
+        assert(self.core.stack.items.len == 0);
+        assert(j < self.core.doc.nodes.items.len);
+        return self.core.matches(j, v, self);
+    }
+
+    pub fn step_obj(_: *Matcher, core: *json_match.Core, j: u32, v: ValueId) value.Error!?bool {
+        assert(core.doc.node(j).kind == .obj);
+        assert(v != value.none);
+        const count = core.doc.entry_count(j);
+        if (count == 1) {
+            if (core.doc.get(j, "$set")) |arr_id| {
+                if (core.doc.node(arr_id).kind != .arr or !core.pool.is_set(v)) return false;
+                return core.set_items_step(core.doc.items(arr_id), v);
             }
-            self.missing = false;
-            const got = self.step(@intCast(top >> 32), @truncate(top)) catch |err| {
-                self.stack.clearRetainingCapacity();
-                return err;
-            };
-            if (got) |b| {
-                try self.memo.put(self.gpa, top, b);
-                self.stack.shrinkRetainingCapacity(len - 1);
-            } else {
-                assert(self.stack.items.len > len);
+            if (core.doc.get(j, "$model")) |m_id| {
+                if (core.doc.node(m_id).kind != .str or core.pool.tag(v) != .model_v) return false;
+                return std.mem.eql(u8, core.pool.text_of(v), core.doc.str(m_id));
+            }
+            if (core.doc.get(j, "$fcn")) |f_id| return fcn_pairs_step(core, f_id, v);
+        }
+        if (core.doc.get(j, "$type")) |t_id| {
+            if (core.doc.node(t_id).kind == .str and (count == 2 or count == 1)) {
+                return typed_obj_step(core, j, core.doc.str(t_id), v);
             }
         }
-        return self.memo.get(pair(j, v)).?;
-    }
-
-    fn child(self: *Matcher, j: u32, v: ValueId) Error!?bool {
-        assert(j < self.doc.nodes.items.len);
-        assert(v != value.none);
-        if (self.memo.get(pair(j, v))) |b| return b;
-        try self.stack.append(self.gpa, pair(j, v));
-        self.missing = true;
-        return null;
-    }
-
-    fn step(self: *Matcher, j: u32, v: ValueId) value.Error!?bool {
-        const jn = self.doc.node(j);
-        const p = self.pool;
-        const t = p.tag(v);
-        assert(t != .undef);
-        assert(jn.end >= jn.start);
-        return switch (jn.kind) {
-            .bool => t == .bool_v and p.bool_of(v) == (jn.int != 0),
-            .int => t == .int_v and p.int_of(v) == jn.int,
-            .str => (t == .str_v or t == .model_v) and
-                std.mem.eql(u8, p.text_of(v), self.doc.str(j)),
-            .null, .num => false,
-            .arr => if (t == .tuple)
-                self.tuple_step(j, v)
-            else if (p.is_set(v))
-                self.set_items_step(self.doc.items(j), v)
-            else
-                false,
-            .obj => self.obj_dispatch_step(j, v),
+        return switch (core.pool.tag(v)) {
+            .record => kv_obj_step(core, j, v, .record),
+            .fcn => kv_obj_step(core, j, v, .fcn),
+            .tuple => kv_obj_step(core, j, v, .tuple),
+            else => false,
         };
     }
 
-    fn obj_dispatch_step(self: *Matcher, j: u32, v: ValueId) value.Error!?bool {
-        assert(self.doc.node(j).kind == .obj);
-        assert(v != value.none);
-        const count = self.doc.entry_count(j);
-        if (count == 1) {
-            if (self.doc.get(j, "$set")) |arr_id| {
-                if (self.doc.node(arr_id).kind != .arr or !self.pool.is_set(v)) return false;
-                return self.set_items_step(self.doc.items(arr_id), v);
-            }
-            if (self.doc.get(j, "$model")) |m_id| {
-                if (self.doc.node(m_id).kind != .str or self.pool.tag(v) != .model_v) return false;
-                return std.mem.eql(u8, self.pool.text_of(v), self.doc.str(m_id));
-            }
-            if (self.doc.get(j, "$fcn")) |f_id| return self.fcn_pairs_step(f_id, v);
-        }
-        if (self.doc.get(j, "$type")) |t_id| {
-            if (self.doc.node(t_id).kind == .str and (count == 2 or count == 1)) {
-                return self.typed_obj_step(j, self.doc.str(t_id), v);
-            }
-        }
-        const t = self.pool.tag(v);
-        if (t == .record) return self.record_step(j, v);
-        if (t == .fcn) return self.fcn_obj_step(j, v);
-        if (t == .tuple) return self.tuple_obj_step(j, v);
-        return false;
-    }
-
     fn typed_obj_step(
-        self: *Matcher,
+        core: *json_match.Core,
         j: u32,
         ty: []const u8,
         v: ValueId,
     ) value.Error!?bool {
         assert(ty.len > 0);
-        assert(self.doc.node(j).kind == .obj);
-        const val_id = self.doc.get(j, "value") orelse
-            self.doc.get(j, "values") orelse
-            self.doc.get(j, "elements") orelse return false;
-        const vn = self.doc.node(val_id);
-        const p = self.pool;
+        assert(core.doc.node(j).kind == .obj);
+        const val_id = core.doc.get(j, "value") orelse
+            core.doc.get(j, "values") orelse
+            core.doc.get(j, "elements") orelse return false;
+        const vn = core.doc.node(val_id);
+        const p = core.pool;
         const t = p.tag(v);
         if (std.mem.eql(u8, ty, "set")) {
             if (vn.kind != .arr or !p.is_set(v)) return false;
-            return self.set_items_step(self.doc.items(val_id), v);
+            return core.set_items_step(core.doc.items(val_id), v);
         }
         if (std.mem.eql(u8, ty, "seq") or std.mem.eql(u8, ty, "tuple")) {
             if (vn.kind != .arr or t != .tuple) return false;
-            return self.tuple_step(val_id, v);
+            return core.tuple_step(val_id, v);
         }
         if (std.mem.eql(u8, ty, "model")) {
             if (vn.kind != .str or t != .model_v) return false;
-            return std.mem.eql(u8, p.text_of(v), self.doc.str(val_id));
+            return std.mem.eql(u8, p.text_of(v), core.doc.str(val_id));
         }
         if (std.mem.eql(u8, ty, "int")) {
             return vn.kind == .int and t == .int_v and p.int_of(v) == vn.int;
@@ -907,248 +838,134 @@ const Matcher = struct {
         }
         if (std.mem.eql(u8, ty, "str") or std.mem.eql(u8, ty, "string")) {
             return vn.kind == .str and t == .str_v and
-                std.mem.eql(u8, p.text_of(v), self.doc.str(val_id));
+                std.mem.eql(u8, p.text_of(v), core.doc.str(val_id));
         }
         if (std.mem.eql(u8, ty, "record")) {
             if (vn.kind != .obj or t != .record) return false;
-            return self.record_step(val_id, v);
+            return kv_obj_step(core, val_id, v, .record);
         }
         if (std.mem.eql(u8, ty, "fcn") or std.mem.eql(u8, ty, "function")) {
-            return self.fcn_pairs_step(val_id, v);
+            return fcn_pairs_step(core, val_id, v);
         }
         return false;
     }
 
-    fn tuple_step(self: *Matcher, arr_id: u32, v: ValueId) value.Error!?bool {
-        const xs = self.doc.items(arr_id);
-        assert(self.pool.tag(v) == .tuple);
-        if (xs.len != self.pool.fcn_len(v)) return false;
-        for (xs, 0..) |x, k| {
-            const got = try self.child(x, self.pool.fcn_val_at(v, @intCast(k)));
+    const KvKind = enum { record, fcn, tuple };
+
+    fn kv_obj_step(
+        core: *json_match.Core,
+        j: u32,
+        v: ValueId,
+        kind: KvKind,
+    ) value.Error!?bool {
+        const p = core.pool;
+        assert(switch (kind) {
+            .record => p.tag(v) == .record,
+            .fcn => p.tag(v) == .fcn,
+            .tuple => p.tag(v) == .tuple,
+        });
+        const total = p.fcn_len(v);
+        const count = core.step_kv_open(j, total) orelse return false;
+        var k: u32 = 0;
+        while (k < count) : (k += 1) {
+            const key = core.doc.entry_key(j, k);
+            if (std.mem.eql(u8, key, json_match.rest_key)) continue;
+            const slot = (try find_kv_slot(p, v, key, total, kind)) orelse return false;
+            const got = try core.child(core.doc.entry_val(j, k), p.fcn_val_at(v, slot));
             if (got == false) return false;
         }
-        assert(self.missing or xs.len == self.pool.fcn_len(v));
-        return if (self.missing) null else true;
+        return if (core.missing) null else true;
     }
 
-    fn set_items_step(self: *Matcher, xs: []const u32, v: ValueId) value.Error!?bool {
-        assert(self.pool.is_set(v));
-        if (!self.pool.enumerable(v)) return false;
-        const es = try self.pool.elems(v);
-        const n = self.pool.elem_count(es);
-        if (xs.len != n) return false;
-        if (n == 0) return true;
-        const area = std.math.mul(usize, n, n) catch return error.OutOfMemory;
-        self.adj.clearRetainingCapacity();
-        try self.adj.appendNTimes(self.gpa, false, area);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            var row_possible = false;
-            var col: usize = 0;
-            while (col < n) : (col += 1) {
-                const elem = self.pool.elem_at(es, @intCast(col));
-                const got = try self.child(xs[i], elem);
-                if (got == null or got == true) row_possible = true;
-                if (got == true) self.adj.items[i * n + col] = true;
-            }
-            if (!row_possible) return false;
-        }
-        if (self.missing) return null;
-        assert(self.adj.items.len == area);
-        return try self.has_perfect_matching(n);
-    }
-
-    /// Iterative BFS augmenting-path bipartite matching (zero recursion).
-    fn has_perfect_matching(self: *Matcher, n: usize) Error!bool {
-        assert(n > 0);
-        assert(self.adj.items.len == n * n);
-        self.match_r.clearRetainingCapacity();
-        try self.match_r.appendNTimes(self.gpa, none_u32, n);
-        var u: usize = 0;
-        while (u < n) : (u += 1) {
-            if (!try self.augment_bfs(@intCast(u), n)) return false;
-        }
-        return true;
-    }
-
-    fn augment_bfs(self: *Matcher, start_u: u32, n: usize) Error!bool {
-        assert(start_u < n);
-        self.visited.clearRetainingCapacity();
-        try self.visited.appendNTimes(self.gpa, false, n);
-        self.parent_l.clearRetainingCapacity();
-        try self.parent_l.appendNTimes(self.gpa, none_u32, n);
-        self.parent_r.clearRetainingCapacity();
-        try self.parent_r.appendNTimes(self.gpa, none_u32, n);
-        self.bfs_q.clearRetainingCapacity();
-        try self.bfs_q.append(self.gpa, start_u);
-        var head: usize = 0;
-        var found_r: u32 = none_u32;
-        while (head < self.bfs_q.items.len and found_r == none_u32) : (head += 1) {
-            const u = self.bfs_q.items[head];
-            var v: usize = 0;
-            while (v < n) : (v += 1) {
-                if (self.visited.items[v] or !self.adj.items[@as(usize, u) * n + v]) continue;
-                self.visited.items[v] = true;
-                self.parent_l.items[v] = u;
-                const owner = self.match_r.items[v];
-                if (owner == none_u32) {
-                    found_r = @intCast(v);
-                    break;
+    fn find_kv_slot(
+        p: *ValuePool,
+        v: ValueId,
+        key: []const u8,
+        total: u32,
+        kind: KvKind,
+    ) value.Error!?u32 {
+        assert(key.len <= std.math.maxInt(u32));
+        assert(total == p.fcn_len(v));
+        switch (kind) {
+            .record => {
+                var i: u32 = 0;
+                while (i < total) : (i += 1) {
+                    if (std.mem.eql(u8, p.strings.get(p.kid(v, i)), key)) return i;
                 }
-                self.parent_r.items[owner] = @intCast(v);
-                try self.bfs_q.append(self.gpa, owner);
-            }
+                return null;
+            },
+            .fcn => {
+                var i: u32 = 0;
+                while (i < total) : (i += 1) {
+                    const dk = try p.fcn_dom_at(v, i);
+                    if (fcn_key_matches_str(p, dk, key)) return i;
+                }
+                return null;
+            },
+            .tuple => {
+                const idx1 = std.fmt.parseInt(u32, key, 10) catch return null;
+                if (idx1 == 0 or idx1 > total) return null;
+                return idx1 - 1;
+            },
         }
-        if (found_r == none_u32) return false;
-        var cur_r = found_r;
-        var guard: usize = 0;
-        while (cur_r != none_u32) : (guard += 1) {
-            assert(guard <= n);
-            const u = self.parent_l.items[cur_r];
-            const prev_r = self.parent_r.items[u];
-            self.match_r.items[cur_r] = u;
-            cur_r = prev_r;
-        }
-        return true;
     }
 
-    fn record_step(self: *Matcher, j: u32, v: ValueId) value.Error!?bool {
-        const p = self.pool;
-        assert(p.tag(v) == .record);
-        const total = p.fcn_len(v);
-        const open = self.doc.get(j, "...") != null;
-        const count = self.doc.entry_count(j);
-        const eff_count = if (open) count - 1 else count;
-        if (!open and eff_count != total) return false;
-        if (eff_count > total) return false;
-        var k: u32 = 0;
-        while (k < count) : (k += 1) {
-            const key = self.doc.entry_key(j, k);
-            if (std.mem.eql(u8, key, "...")) continue;
-            const slot = self.find_record_field(v, key) orelse return false;
-            const got = try self.child(self.doc.entry_val(j, k), p.fcn_val_at(v, slot));
-            if (got == false) return false;
-        }
-        assert(eff_count <= total);
-        return if (self.missing) null else true;
-    }
-
-    fn find_record_field(self: *const Matcher, v: ValueId, key: []const u8) ?u32 {
-        const p = self.pool;
-        assert(p.tag(v) == .record);
-        assert(key.len <= std.math.maxInt(u32));
-        const total = p.fcn_len(v);
-        var i: u32 = 0;
-        while (i < total) : (i += 1) {
-            const name = p.strings.get(p.kid(v, i));
-            if (std.mem.eql(u8, name, key)) return i;
-        }
-        return null;
-    }
-
-    fn fcn_obj_step(self: *Matcher, j: u32, v: ValueId) value.Error!?bool {
-        const p = self.pool;
-        assert(p.tag(v) == .fcn);
-        const total = p.fcn_len(v);
-        const open = self.doc.get(j, "...") != null;
-        const count = self.doc.entry_count(j);
-        const eff_count = if (open) count - 1 else count;
-        if (!open and eff_count != total) return false;
-        if (eff_count > total) return false;
-        var k: u32 = 0;
-        while (k < count) : (k += 1) {
-            const key = self.doc.entry_key(j, k);
-            if (std.mem.eql(u8, key, "...")) continue;
-            const slot = (try self.find_fcn_key(v, key)) orelse return false;
-            const got = try self.child(self.doc.entry_val(j, k), p.fcn_val_at(v, slot));
-            if (got == false) return false;
-        }
-        assert(eff_count <= total);
-        return if (self.missing) null else true;
-    }
-
-    fn find_fcn_key(self: *Matcher, v: ValueId, key: []const u8) value.Error!?u32 {
-        const p = self.pool;
-        assert(p.tag(v) == .fcn);
-        assert(key.len <= std.math.maxInt(u32));
-        const total = p.fcn_len(v);
-        var i: u32 = 0;
-        while (i < total) : (i += 1) {
-            const dk = try p.fcn_dom_at(v, i);
-            if (fcn_key_matches_str(p, dk, key)) return i;
-        }
-        return null;
-    }
-
-    fn tuple_obj_step(self: *Matcher, j: u32, v: ValueId) value.Error!?bool {
-        const p = self.pool;
-        assert(p.tag(v) == .tuple);
-        const total = p.fcn_len(v);
-        const open = self.doc.get(j, "...") != null;
-        const count = self.doc.entry_count(j);
-        const eff_count = if (open) count - 1 else count;
-        if (!open and eff_count != total) return false;
-        if (eff_count > total) return false;
-        var k: u32 = 0;
-        while (k < count) : (k += 1) {
-            const key = self.doc.entry_key(j, k);
-            if (std.mem.eql(u8, key, "...")) continue;
-            const idx1 = std.fmt.parseInt(u32, key, 10) catch return false;
-            if (idx1 == 0 or idx1 > total) return false;
-            const got = try self.child(self.doc.entry_val(j, k), p.fcn_val_at(v, idx1 - 1));
-            if (got == false) return false;
-        }
-        assert(eff_count <= total);
-        return if (self.missing) null else true;
-    }
-
-    fn fcn_pairs_step(self: *Matcher, arr_id: u32, v: ValueId) value.Error!?bool {
-        assert(arr_id < self.doc.nodes.items.len);
-        if (self.doc.node(arr_id).kind != .arr) return false;
-        const p = self.pool;
+    fn fcn_pairs_step(
+        core: *json_match.Core,
+        arr_id: u32,
+        v: ValueId,
+    ) value.Error!?bool {
+        assert(arr_id < core.doc.nodes.items.len);
+        if (core.doc.node(arr_id).kind != .arr) return false;
+        const p = core.pool;
         const t = p.tag(v);
         if (t != .fcn and t != .record and t != .tuple) return false;
-        const pairs = self.doc.items(arr_id);
+        const pairs = core.doc.items(arr_id);
         const total = p.fcn_len(v);
         if (pairs.len != total) return false;
         if (total == 0) return true;
         const area = std.math.mul(usize, pairs.len, total) catch return error.OutOfMemory;
-        self.adj.clearRetainingCapacity();
-        try self.adj.appendNTimes(self.gpa, false, area);
+        core.adj.clearRetainingCapacity();
+        try core.adj.appendNTimes(core.gpa, false, area);
         var i: usize = 0;
         while (i < pairs.len) : (i += 1) {
-            if (self.doc.node(pairs[i]).kind != .arr) return false;
-            const kv = self.doc.items(pairs[i]);
+            if (core.doc.node(pairs[i]).kind != .arr) return false;
+            const kv = core.doc.items(pairs[i]);
             if (kv.len != 2) return false;
             var possible = false;
             var col: u32 = 0;
             while (col < total) : (col += 1) {
-                const ok_k = try self.fcn_domain_matches(kv[0], v, col);
+                const ok_k = try fcn_domain_matches(core, kv[0], v, col);
                 if (ok_k == false) continue;
-                const ok_v = try self.child(kv[1], p.fcn_val_at(v, col));
+                const ok_v = try core.child(kv[1], p.fcn_val_at(v, col));
                 if (ok_v == false) continue;
                 possible = true;
-                if (ok_k == true and ok_v == true) self.adj.items[i * total + col] = true;
+                if (ok_k == true and ok_v == true) core.adj.items[i * total + col] = true;
             }
             if (!possible) return false;
         }
-        if (self.missing) return null;
-        assert(self.adj.items.len == area);
-        return try self.has_perfect_matching(total);
+        if (core.missing) return null;
+        assert(core.adj.items.len == area);
+        return try core.has_perfect_matching(total);
     }
 
-    fn fcn_domain_matches(self: *Matcher, kj: u32, v: ValueId, col: u32) value.Error!?bool {
-        const p = self.pool;
+    fn fcn_domain_matches(
+        core: *json_match.Core,
+        kj: u32,
+        v: ValueId,
+        col: u32,
+    ) value.Error!?bool {
+        const p = core.pool;
         assert(col < p.fcn_len(v));
         const t = p.tag(v);
         assert(t == .fcn or t == .record or t == .tuple);
-        if (t == .fcn) return self.child(kj, try p.fcn_dom_at(v, col));
+        if (t == .fcn) return core.child(kj, try p.fcn_dom_at(v, col));
         if (t == .record) {
-            const kn = self.doc.node(kj);
+            const kn = core.doc.node(kj);
             return kn.kind == .str and
-                std.mem.eql(u8, self.doc.str(kj), p.strings.get(p.kid(v, col)));
+                std.mem.eql(u8, core.doc.str(kj), p.strings.get(p.kid(v, col)));
         }
-        const kn = self.doc.node(kj);
+        const kn = core.doc.node(kj);
         return kn.kind == .int and kn.int == @as(i64, @intCast(col)) + 1;
     }
 };
@@ -1525,38 +1342,32 @@ const Engine = struct {
 
     // ---------------------------------------------------------------- Fingerprints & Storage
 
+    const fp_seed: u64 = 0x5452_4143_4530_3031;
+
     fn row_fp(self: *Engine, r: []const ValueId) value.Error!u64 {
         assert(r.len == self.n);
         assert(self.env.pool.consistent());
-        var h: u64 = 0x5452_4143_4530_3031;
-        for (r) |v| {
-            const fp = (try self.env.pool.value_fp(v)).fold64();
-            h = ValuePool.mix_add(h, fp);
-        }
-        return ValuePool.mix_finish(h);
+        return json_match.row_fp(&self.env.pool, fp_seed, r);
     }
 
     fn same_row(self: *Engine, a: []const ValueId, b: []const ValueId) value.Error!bool {
         assert(a.len == self.n);
         assert(b.len == self.n);
-        for (a, b) |x, y| {
-            if (!try self.env.pool.value_eq(x, y)) return false;
-        }
-        return true;
+        return json_match.same_row(&self.env.pool, a, b);
     }
 
     fn find_matched_key(self: *Engine, t: []const ValueId) value.Error!u64 {
         assert(t.len == self.n);
         assert(self.matched.count() <= self.next.items.len);
-        var key = try self.row_fp(t);
-        const cap = self.matched.count() + 1;
-        var probe: usize = 0;
-        while (probe < cap) : (probe += 1) {
-            const slot = self.matched.get(key) orelse return key;
-            if (try self.same_row(self.row(self.next.items[slot.pos]), t)) return key;
-            key = ValuePool.mix_finish(key +% 1);
-        }
-        unreachable;
+        return json_match.find_matched_key(
+            &self.env.pool,
+            fp_seed,
+            &self.matched,
+            self.rows.items,
+            self.n,
+            self.next.items,
+            t,
+        );
     }
 
     fn find_visited_key(self: *Engine, t: []const ValueId, clean: bool) value.Error!u64 {
@@ -1865,6 +1676,80 @@ const Engine = struct {
         return null;
     }
 
+    const SlotAdmission = enum { skip, limit, accept };
+
+    fn check_slot_admission(
+        self: *const Engine,
+        slot_opt: ?Slot,
+        clean: bool,
+        hidden: u32,
+        stutters: u32,
+    ) SlotAdmission {
+        assert(self.opts.state_limit >= 1);
+        assert(self.next.items.len <= self.opts.state_limit);
+        if (slot_opt) |existing| {
+            return if (is_better_slot(existing, clean, hidden, stutters)) .accept else .skip;
+        }
+        if (self.next.items.len >= self.opts.state_limit) return .limit;
+        return .accept;
+    }
+
+    fn store_matched_slot(
+        self: *Engine,
+        key: u64,
+        slot_opt: ?Slot,
+        nid: u32,
+        clean: bool,
+        hidden: u32,
+        stutters: u32,
+    ) Error!void {
+        assert(nid < self.nodes.items.len);
+        assert(self.matched.count() <= self.next.items.len);
+        const new_slot: Slot = .{
+            .pos = if (slot_opt) |ex| ex.pos else @intCast(self.next.items.len),
+            .clean = clean,
+            .hidden = hidden,
+            .stutters = stutters,
+        };
+        if (slot_opt) |ex| {
+            self.next.items[ex.pos] = nid;
+        } else {
+            try self.next.append(self.gpa, nid);
+        }
+        try self.matched.put(self.gpa, key, new_slot);
+    }
+
+    fn state_limit_error(self: *Engine, line: u32) Error!TraceResult {
+        assert(line >= 1);
+        assert(self.next.items.len >= self.opts.state_limit);
+        return make_error(
+            self.gpa,
+            .runtime_error,
+            exit_runtime_error,
+            line,
+            "Consistent frontier exceeds state_limit ({d}) at line {d}.",
+            .{ self.opts.state_limit, line },
+        );
+    }
+
+    fn eval_succs_from(
+        self: *Engine,
+        nid: u32,
+        line: u32,
+        err_prefix: []const u8,
+    ) Error!?TraceResult {
+        assert(nid < self.nodes.items.len);
+        assert(line >= 1);
+        self.cur.clearRetainingCapacity();
+        try self.cur.appendSlice(self.gpa, self.row(nid));
+        self.succ_rows.clearRetainingCapacity();
+        self.succ_acts.clearRetainingCapacity();
+        self.env.eval_next(self.cur.items, &self.succ_rows, &self.succ_acts) catch |err| {
+            return try self.eval_error(err, line, err_prefix);
+        };
+        return null;
+    }
+
     fn record_direct_initial_match(self: *Engine, nid: u32, oi: u32) Error!?TraceResult {
         assert(oi == 0);
         assert(nid < self.nodes.items.len);
@@ -1875,31 +1760,13 @@ const Engine = struct {
         const nd = &self.nodes.items[nid];
         const clean = nd.violated_inv == none_u32;
         const slot_opt = self.matched.get(key);
-        if (slot_opt) |existing| {
-            if (!is_better_slot(existing, clean, nd.hidden_total, nd.stutter_total)) return null;
-        } else if (self.next.items.len >= self.opts.state_limit) {
-            return try make_error(
-                self.gpa,
-                .runtime_error,
-                exit_runtime_error,
-                line,
-                "Consistent frontier exceeds state_limit ({d}) at line {d}.",
-                .{ self.opts.state_limit, line },
-            );
+        switch (self.check_slot_admission(slot_opt, clean, nd.hidden_total, nd.stutter_total)) {
+            .skip => return null,
+            .limit => return try self.state_limit_error(line),
+            .accept => {},
         }
         nd.obs_idx = oi;
-        const new_slot: Slot = .{
-            .pos = if (slot_opt) |ex| ex.pos else @intCast(self.next.items.len),
-            .clean = clean,
-            .hidden = nd.hidden_total,
-            .stutters = nd.stutter_total,
-        };
-        if (slot_opt) |ex| {
-            self.next.items[ex.pos] = nid;
-        } else {
-            try self.next.append(self.gpa, nid);
-        }
-        try self.matched.put(self.gpa, key, new_slot);
+        try self.store_matched_slot(key, slot_opt, nid, clean, nd.hidden_total, nd.stutter_total);
         return null;
     }
 
@@ -1942,14 +1809,8 @@ const Engine = struct {
         assert(fid < self.nodes.items.len);
         assert(oi < self.obs.items.len);
         const o = self.obs.items[oi];
-        self.cur.clearRetainingCapacity();
-        try self.cur.appendSlice(self.gpa, self.row(fid));
+        if (try self.eval_succs_from(fid, o.line, "Evaluating Next failed: ")) |res| return res;
         const s = self.cur.items;
-        self.succ_rows.clearRetainingCapacity();
-        self.succ_acts.clearRetainingCapacity();
-        self.env.eval_next(s, &self.succ_rows, &self.succ_acts) catch |err| {
-            return try self.eval_error(err, o.line, "Evaluating Next failed: ");
-        };
         for (self.succ_acts.items, 0..) |ai, k| {
             const act_ok = self.action_matches_hint(ai, o) catch |err| {
                 return try self.eval_error(err, o.line, "Action hint evaluation failed: ");
@@ -2007,17 +1868,10 @@ const Engine = struct {
         const new_hidden = pnode.hidden_total + hidden_added;
         const new_stut = pnode.stutter_total + @intFromBool(is_stutter);
         const slot_opt = self.matched.get(key);
-        if (slot_opt) |existing| {
-            if (!is_better_slot(existing, clean, new_hidden, new_stut)) return null;
-        } else if (self.next.items.len >= self.opts.state_limit) {
-            return try make_error(
-                self.gpa,
-                .runtime_error,
-                exit_runtime_error,
-                line,
-                "Consistent frontier exceeds state_limit ({d}) at line {d}.",
-                .{ self.opts.state_limit, line },
-            );
+        switch (self.check_slot_admission(slot_opt, clean, new_hidden, new_stut)) {
+            .skip => return null,
+            .limit => return try self.state_limit_error(line),
+            .accept => {},
         }
         const nd: StepNode = .{
             .parent = parent,
@@ -2032,18 +1886,7 @@ const Engine = struct {
         const id = self.add_node(t, nd) catch |err| {
             return try self.eval_error(err, line, "State promotion error: ");
         };
-        const new_slot: Slot = .{
-            .pos = if (slot_opt) |ex| ex.pos else @intCast(self.next.items.len),
-            .clean = clean,
-            .hidden = new_hidden,
-            .stutters = new_stut,
-        };
-        if (slot_opt) |ex| {
-            self.next.items[ex.pos] = id;
-        } else {
-            try self.next.append(self.gpa, id);
-        }
-        try self.matched.put(self.gpa, key, new_slot);
+        try self.store_matched_slot(key, slot_opt, id, clean, new_hidden, new_stut);
         return null;
     }
 
@@ -2105,14 +1948,8 @@ const Engine = struct {
     fn expand_hidden_layer(self: *Engine, uid: u32, line: u32) Error!?TraceResult {
         assert(uid < self.nodes.items.len);
         assert(line >= 1);
-        self.cur.clearRetainingCapacity();
-        try self.cur.appendSlice(self.gpa, self.row(uid));
+        if (try self.eval_succs_from(uid, line, "Hidden step Next failed: ")) |res| return res;
         const s = self.cur.items;
-        self.succ_rows.clearRetainingCapacity();
-        self.succ_acts.clearRetainingCapacity();
-        self.env.eval_next(s, &self.succ_rows, &self.succ_acts) catch |err| {
-            return try self.eval_error(err, line, "Hidden step Next failed: ");
-        };
         for (self.succ_acts.items, 0..) |ai, k| {
             const t = self.succ_rows.items[k * self.n ..][0..self.n];
             if (try self.push_hidden_state(uid, s, t, ai, line)) |err_res| return err_res;
@@ -2756,559 +2593,6 @@ fn free_diffs(gpa: Allocator, list: *std.ArrayList(VarDiff)) void {
     assert(list.items.len == 0);
 }
 
-// ==================================================================== Unit Tests
-
-const testing = std.testing;
-
-const counter_tla =
-    \\---- MODULE Counter ----
-    \\EXTENDS Naturals
-    \\VARIABLES x, y
-    \\Init == x = 0 /\ y = 0
-    \\IncX == x < 3 /\ x' = x + 1 /\ y' = y
-    \\IncY == y < 2 /\ y' = y + 1 /\ x' = x
-    \\Reset == x = 3 /\ x' = 0 /\ y' = 0
-    \\Next == IncX \/ IncY \/ Reset
-    \\Safe == x <= 3 /\ y <= 2
-    \\Tight == x <= 1
-    \\====
-;
-
-const counter_cfg =
-    \\INIT Init
-    \\NEXT Next
-    \\INVARIANT Safe
-;
-
-const set_rec_tla =
-    \\---- MODULE SetRec ----
-    \\EXTENDS Naturals, Sequences
-    \\CONSTANTS m1, m2
-    \\VARIABLES s, r, q
-    \\Init == s = {m1} /\ r = [a |-> 1, b |-> "hi"] /\ q = <<1, 2>>
-    \\Add == s' = s \union {m2} /\ r' = [r EXCEPT !.a = 2] /\ q' = Append(q, 3)
-    \\Next == Add
-    \\====
-;
-
-const set_rec_cfg =
-    \\CONSTANTS m1 = m1 m2 = m2
-    \\INIT Init
-    \\NEXT Next
-;
-
-const param_tla =
-    \\---- MODULE ParamAct ----
-    \\EXTENDS Naturals
-    \\VARIABLES bag
-    \\Init == bag = {}
-    \\Put(p, v) == p \notin bag /\ bag' = bag \union {p} /\ v \in {10, 20}
-    \\Next == \E p \in {1, 2}, v \in {10, 20} : Put(p, v)
-    \\====
-;
-
-const param_cfg =
-    \\INIT Init
-    \\NEXT Next
-;
-
-test "trace: valid full trace with action hints and formatters" {
-    const gpa = testing.allocator;
-    const ndjson =
-        \\{"x": 0, "y": 0}
-        \\{"action": "IncX", "state": {"x": 1, "y": 0}}
-        \\{"action": "IncY", "state": {"x": 1, "y": 1}}
-        \\{"action": "IncX", "x": 2, "y": 1}
-    ;
-    var res = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, ndjson, .{});
-    defer res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, res.status);
-    try testing.expectEqual(@as(u8, 0), res.exit_code);
-    try testing.expectEqual(@as(u32, 4), res.lines_processed);
-    try testing.expectEqual(@as(u32, 4), res.states_matched);
-    try testing.expectEqual(@as(u32, 0), res.hidden_steps_used);
-    try testing.expectEqual(@as(u32, 0), res.stutter_count);
-    try testing.expectEqual(@as(u32, 0), res.diverged_line);
-    try testing.expectEqual(@as(usize, 2), res.covered_actions.len);
-    try testing.expectEqual(@as(usize, 1), res.missing_actions.len);
-    try testing.expectEqualStrings("Reset", res.missing_actions[0]);
-
-    const txt = try format_text(gpa, &res);
-    defer gpa.free(txt);
-    try testing.expect(std.mem.indexOf(u8, txt, "Trace validation: ok") != null);
-
-    const js = try format_json(gpa, &res);
-    defer gpa.free(js);
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, js, .{});
-    defer parsed.deinit();
-    try testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
-    try testing.expectEqual(@as(i64, 4), parsed.value.object.get("states_matched").?.integer);
-}
-
-test "trace: partial state observations and typed JSON ($set, $model, $type, partial record)" {
-    const gpa = testing.allocator;
-    const ndjson =
-        \\{"s": {"$set": [{"$model": "m1"}]}, "r": {"a": 1, "...": true}}
-        \\{"s": {"$type": "set", "value": ["m1", "m2"]}, "q": [1, 2, 3]}
-    ;
-    var res = validate_ndjson(gpa, .failing, set_rec_tla, set_rec_cfg, ndjson, .{});
-    defer res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, res.status);
-    try testing.expectEqual(@as(u32, 2), res.states_matched);
-    try testing.expectEqual(@as(usize, 3), res.covered_fields.len);
-    try testing.expectEqual(@as(usize, 0), res.missing_fields.len);
-}
-
-test "trace: parameterized action args array and object hints" {
-    const gpa = testing.allocator;
-    const ok_ndjson =
-        \\{"bag": {"$set": []}}
-        \\{"action": "Put", "args": [1, 10], "state": {"bag": {"$set": [1]}}}
-        \\{"action": "Put", "args": {"p": 2, "v": 20}, "state": {"bag": {"$set": [1, 2]}}}
-    ;
-    var ok = validate_ndjson(gpa, .failing, param_tla, param_cfg, ok_ndjson, .{});
-    defer ok.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, ok.status);
-    try testing.expectEqual(@as(u32, 3), ok.states_matched);
-
-    const bad_ndjson =
-        \\{"bag": {"$set": []}}
-        \\{"action": "Put", "args": [2, 10], "state": {"bag": {"$set": [1]}}}
-    ;
-    var bad = validate_ndjson(gpa, .failing, param_tla, param_cfg, bad_ndjson, .{});
-    defer bad.deinit(gpa);
-    try testing.expectEqual(TraceStatus.diverged, bad.status);
-    try testing.expectEqual(@as(u32, 2), bad.diverged_line);
-}
-
-test "trace: diverged trace pinpoints 1-based line, variable diff, and candidate actions" {
-    const gpa = testing.allocator;
-    const ndjson =
-        \\{"x": 0, "y": 0}
-        \\
-        \\{"x": 1, "y": 0}
-        \\{"x": 99, "y": 0}
-    ;
-    var res = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, ndjson, .{});
-    defer res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.diverged, res.status);
-    try testing.expectEqual(exit_diverged, res.exit_code);
-    try testing.expectEqual(@as(u32, 4), res.diverged_line);
-    try testing.expectEqual(@as(u32, 2), res.states_matched);
-    try testing.expect(res.diffs.len >= 1);
-    try testing.expectEqualStrings("x", res.diffs[0].variable);
-    try testing.expectEqualStrings("99", res.diffs[0].observed);
-    try testing.expect(res.candidate_actions.len >= 2);
-    try testing.expect(res.matched_prefix != null);
-
-    const txt = try format_text(gpa, &res);
-    defer gpa.free(txt);
-    try testing.expect(std.mem.indexOf(u8, txt, "Diverged at line: 4") != null);
-    try testing.expect(std.mem.indexOf(u8, txt, "Variable diffs:") != null);
-}
-
-test "trace: hidden-step bridging succeeds within budget and fails when exhausted" {
-    const gpa = testing.allocator;
-    const ndjson =
-        \\{"x": 0, "y": 0}
-        \\{"x": 3, "y": 0}
-    ;
-    var fail_res = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        counter_cfg,
-        ndjson,
-        .{ .max_hidden_steps = 1 },
-    );
-    defer fail_res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.diverged, fail_res.status);
-    try testing.expectEqual(@as(u32, 2), fail_res.diverged_line);
-
-    var ok_res = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        counter_cfg,
-        ndjson,
-        .{ .max_hidden_steps = 2 },
-    );
-    defer ok_res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, ok_res.status);
-    try testing.expectEqual(@as(u32, 2), ok_res.states_matched);
-    try testing.expectEqual(@as(u32, 2), ok_res.hidden_steps_used);
-}
-
-test "trace: invariant checking across matched trace" {
-    const gpa = testing.allocator;
-    const tight_cfg =
-        \\INIT Init
-        \\NEXT Next
-        \\INVARIANT Tight
-    ;
-    const ndjson =
-        \\{"x": 0, "y": 0}
-        \\{"x": 1, "y": 0}
-        \\{"x": 2, "y": 0}
-    ;
-    var viol = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        tight_cfg,
-        ndjson,
-        .{ .check_invariants = true },
-    );
-    defer viol.deinit(gpa);
-    try testing.expectEqual(TraceStatus.diverged, viol.status);
-    try testing.expectEqual(exit_invariant, viol.exit_code);
-    try testing.expectEqual(@as(u32, 3), viol.diverged_line);
-    try testing.expectEqualStrings("Tight", viol.violated_invariant.?);
-
-    var skip = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        tight_cfg,
-        ndjson,
-        .{ .check_invariants = false },
-    );
-    defer skip.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, skip.status);
-}
-
-test "trace: coverage gates (require_all_actions, require_all_fields, max_stutters)" {
-    const gpa = testing.allocator;
-    const partial_trace =
-        \\{"x": 0}
-        \\{"x": 1}
-    ;
-    var act_fail = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        counter_cfg,
-        partial_trace,
-        .{ .require_all_actions = true },
-    );
-    defer act_fail.deinit(gpa);
-    try testing.expectEqual(TraceStatus.coverage_failed, act_fail.status);
-    try testing.expectEqual(exit_coverage_failed, act_fail.exit_code);
-    try testing.expect(act_fail.missing_actions.len > 0);
-
-    var fld_fail = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        counter_cfg,
-        partial_trace,
-        .{ .require_all_fields = true },
-    );
-    defer fld_fail.deinit(gpa);
-    try testing.expectEqual(TraceStatus.coverage_failed, fld_fail.status);
-    try testing.expectEqual(@as(usize, 1), fld_fail.missing_fields.len);
-    try testing.expectEqualStrings("y", fld_fail.missing_fields[0]);
-
-    // Alternating omissions across rows must still fail --require-all-fields.
-    const alt_trace =
-        \\{"x": 0}
-        \\{"y": 0}
-    ;
-    var alt_fail = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        counter_cfg,
-        alt_trace,
-        .{ .require_all_fields = true },
-    );
-    defer alt_fail.deinit(gpa);
-    try testing.expectEqual(TraceStatus.coverage_failed, alt_fail.status);
-    try testing.expectEqual(@as(usize, 2), alt_fail.missing_fields.len);
-    try testing.expectEqual(@as(usize, 0), alt_fail.covered_fields.len);
-
-    const stutter_trace =
-        \\{"x": 0, "y": 0}
-        \\{"x": 0, "y": 0}
-        \\{"x": 0, "y": 0}
-        \\{"x": 1, "y": 0}
-    ;
-    var stut_fail = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        counter_cfg,
-        stutter_trace,
-        .{ .max_stutters = 1 },
-    );
-    defer stut_fail.deinit(gpa);
-    try testing.expectEqual(TraceStatus.coverage_failed, stut_fail.status);
-    try testing.expectEqual(@as(u32, 2), stut_fail.stutter_count);
-
-    const full =
-        \\{"x": 0, "y": 0}
-        \\{"action": "IncX", "state": {"x": 1, "y": 0}}
-        \\{"action": "IncY", "state": {"x": 1, "y": 1}}
-        \\{"action": "IncX", "state": {"x": 2, "y": 1}}
-        \\{"action": "IncX", "state": {"x": 3, "y": 1}}
-        \\{"action": "Reset", "state": {"x": 0, "y": 0}}
-    ;
-    var full_ok = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, full, .{
-        .require_all_actions = true,
-        .require_all_fields = true,
-        .max_stutters = 0,
-    });
-    defer full_ok.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, full_ok.status);
-    try testing.expectEqual(@as(usize, 3), full_ok.covered_actions.len);
-    try testing.expectEqual(@as(usize, 0), full_ok.missing_actions.len);
-    try testing.expectEqual(@as(usize, 2), full_ok.covered_fields.len);
-    try testing.expectEqual(@as(usize, 0), full_ok.missing_fields.len);
-}
-
-test "trace: malformed JSON and spec errors return clean diagnostics" {
-    const gpa = testing.allocator;
-    const bad_json =
-        \\{"x": 0, "y": 0}
-        \\{"x": 1, BAD}
-    ;
-    var parse_res = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, bad_json, .{});
-    defer parse_res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.parse_error, parse_res.status);
-    try testing.expectEqual(exit_parse_error, parse_res.exit_code);
-    try testing.expectEqual(@as(u32, 2), parse_res.diverged_line);
-
-    var spec_res = validate_ndjson(
-        gpa,
-        .failing,
-        "not a tla module",
-        counter_cfg,
-        "{\"x\": 0}",
-        .{},
-    );
-    defer spec_res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.spec_error, spec_res.status);
-    try testing.expectEqual(exit_spec_error, spec_res.exit_code);
-}
-
-test "trace: JSON failures keep their line-numbered NDJSON diagnostics" {
-    const gpa = testing.allocator;
-    const deep: [129]u8 = @splat('[');
-    const cases = [_]struct { []const u8, u32, []const u8 }{
-        .{ "{\"x\": 0}\n{\"x\": 1, BAD}", 2, "expected string key in JSON object" },
-        .{ "{\"x\": 0} {}", 1, "unexpected trailing characters on NDJSON line" },
-        .{ "{\"x\": \"\\ud800\"}", 1, "invalid UTF-16 surrogate pair in JSON string" },
-        .{ "{\"x\": 01}", 1, "expected ',' or closing delimiter" },
-        .{ "{\"x\": [1,", 1, "unexpected end of JSON value" },
-        .{ "{\"x\": 1", 1, "unterminated JSON array or object" },
-        .{ "\n{\"x\" 1}", 2, "expected ':' after JSON object key" },
-        .{ "{\"x\": 1.}", 1, "invalid fraction in JSON number" },
-        .{ &deep, 1, "JSON nesting depth exceeds limit" },
-    };
-    for (cases) |c| {
-        var res = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, c[0], .{});
-        defer res.deinit(gpa);
-        const fmt = "NDJSON parse error on line {d}: {s}";
-        const want = try std.fmt.allocPrint(gpa, fmt, .{ c[1], c[2] });
-        defer gpa.free(want);
-        try testing.expectEqual(TraceStatus.parse_error, res.status);
-        try testing.expectEqual(c[1], res.diverged_line);
-        try testing.expectEqualStrings(want, res.message.?);
-    }
-}
-
-test "trace: hidden-step invariant violation is caught" {
-    const gpa = testing.allocator;
-    const tight_cfg =
-        \\INIT Init
-        \\NEXT Next
-        \\INVARIANT Tight
-    ;
-    const ndjson =
-        \\{"x": 0, "y": 0}
-        \\{"x": 3, "y": 0}
-    ;
-    var res = validate_ndjson(
-        gpa,
-        .failing,
-        counter_tla,
-        tight_cfg,
-        ndjson,
-        .{ .max_hidden_steps = 2, .check_invariants = true },
-    );
-    defer res.deinit(gpa);
-    try testing.expectEqual(TraceStatus.diverged, res.status);
-    try testing.expectEqual(exit_invariant, res.exit_code);
-    try testing.expectEqualStrings("Tight", res.violated_invariant.?);
-}
-
-test "trace: $fcn encoding, JSON escapes, unknown variable, and empty trace" {
-    const gpa = testing.allocator;
-    const fcn_tla =
-        \\---- MODULE FcnMod ----
-        \\EXTENDS Naturals
-        \\VARIABLES f, msg
-        \\Init == f = [i \in {1, 2} |-> i * 10] /\ msg = "A"
-        \\Next == f' = [f EXCEPT ![1] = 99] /\ msg' = "B"
-        \\====
-    ;
-    const fcn_cfg = "INIT Init\nNEXT Next\n";
-    const ok_ndjson =
-        \\{"f": {"$fcn": [[1, 10], [2, 20]]}, "msg": "\u0041"}
-        \\{"f": {"1": 99, "2": 20}, "msg": "B"}
-    ;
-    var ok = validate_ndjson(gpa, .failing, fcn_tla, fcn_cfg, ok_ndjson, .{ .diff_trace = false });
-    defer ok.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, ok.status);
-    try testing.expectEqual(@as(u32, 2), ok.states_matched);
-
-    var unk = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, "{\"nope\": 1}", .{});
-    defer unk.deinit(gpa);
-    try testing.expectEqual(TraceStatus.parse_error, unk.status);
-    try testing.expectEqual(@as(u32, 1), unk.diverged_line);
-
-    var empty = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, "   \n\n  ", .{});
-    defer empty.deinit(gpa);
-    try testing.expectEqual(TraceStatus.parse_error, empty.status);
-    try testing.expectEqual(exit_parse_error, empty.exit_code);
-}
-
-/// `examples/competitors/tla-next/tests/fixtures/tlc-continue/Continue.tla` and `Continue.cfg`.
-const continue_tla =
-    \\---- MODULE Continue ----
-    \\EXTENDS Naturals
-    \\VARIABLES x,y
-    \\Init == x = 1 /\ y = 1
-    \\Next == /\ x' = x + 1
-    \\        /\ \/ /\ x = 1
-    \\              /\ y' \in {1,2}
-    \\           \/ /\ UNCHANGED y
-    \\Inv1 == y < 2
-    \\Inv2 == x < 30
-    \\Constraint == Inv1 /\ Inv2
-    \\====
-;
-
-const continue_cfg =
-    \\INIT Init
-    \\NEXT Next
-    \\CONSTRAINT Constraint
-    \\INVARIANT Inv1
-    \\INVARIANT Inv2
-;
-
-/// Renders three observations of `Continue` (`y = 1`, `x` = 1, 3, 5); bit `2*i` of `drop`
-/// deletes `x` from observation `i` and bit `2*i + 1` deletes `y`.
-fn continue_obs_trace(buf: []u8, drop: u32) []const u8 {
-    assert(drop < 64);
-    assert(buf.len >= 128);
-    const xs = [3]u8{ '1', '3', '5' };
-    var w: std.Io.Writer = .fixed(buf);
-    for (xs, 0..) |xv, i| {
-        const sh: u5 = @intCast(2 * i);
-        const keep_x = (drop >> sh) & 1 == 0;
-        const keep_y = (drop >> (sh + 1)) & 1 == 0;
-        w.writeAll("{") catch unreachable;
-        if (keep_x) w.print("\"x\": {c}", .{xv}) catch unreachable;
-        if (keep_x and keep_y) w.writeAll(", ") catch unreachable;
-        if (keep_y) w.writeAll("\"y\": 1") catch unreachable;
-        w.writeAll("}\n") catch unreachable;
-    }
-    return w.buffered();
-}
-
-test "trace: hidden-step matching is monotone under observation field deletion (Continue)" {
-    const gpa = testing.allocator;
-    var buf: [256]u8 = undefined;
-    // Accepted base trace: 1 -> 2 -> 3 -> 4 -> 5 with one hidden step between observations.
-    var base = validate_ndjson(gpa, .failing, continue_tla, continue_cfg, continue_obs_trace(
-        &buf,
-        0,
-    ), .{ .max_hidden_steps = 1 });
-    defer base.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, base.status);
-    try testing.expectEqual(@as(u32, 2), base.hidden_steps_used);
-    // Astra's repro: deleting only `x` from observation 2 used to diverge at line 3, because
-    // the direct match x = 2 hid the one-hidden-step endpoint x = 3.
-    var no_x2 = validate_ndjson(gpa, .failing, continue_tla, continue_cfg, continue_obs_trace(
-        &buf,
-        1 << 2,
-    ), .{ .max_hidden_steps = 1 });
-    defer no_x2.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, no_x2.status);
-    try testing.expectEqual(@as(u8, 0), no_x2.exit_code);
-    try testing.expectEqual(@as(u32, 2), no_x2.hidden_steps_used);
-    // Every field-deletion pattern (coverage gates off) must keep the trace accepted.
-    var drop: u32 = 0;
-    while (drop < 64) : (drop += 1) {
-        var res = validate_ndjson(gpa, .failing, continue_tla, continue_cfg, continue_obs_trace(
-            &buf,
-            drop,
-        ), .{ .max_hidden_steps = 1 });
-        defer res.deinit(gpa);
-        if (res.status != .ok) std.debug.print("field-deletion pattern {d} rejected\n", .{drop});
-        try testing.expectEqual(TraceStatus.ok, res.status);
-        try testing.expect(res.hidden_steps_used <= 2);
-    }
-    // The budget still binds: x = 1 -> 5 needs three hidden steps, not one.
-    var gap = validate_ndjson(gpa, .failing, continue_tla, continue_cfg,
-        \\{"x": 1, "y": 1}
-        \\{"x": 5}
-    , .{ .max_hidden_steps = 1 });
-    defer gap.deinit(gpa);
-    try testing.expectEqual(TraceStatus.diverged, gap.status);
-}
-
-test "trace: v0123 args hints (#38) and hidden-step clean-path dedup" {
-    const gpa = testing.allocator;
-    const arg_tla =
-        \\---- MODULE ArgHint ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Bump(d) == x < 4 /\ x' = x + d
-        \\Next == \E d \in {1, 2} : Bump(d)
-        \\====
-    ;
-    const arg_cfg = "INIT Init\nNEXT Next\n";
-    var r1 = validate_ndjson(gpa, .failing, arg_tla, arg_cfg,
-        \\{"state":{"x":0}}
-        \\{"action":"Bump","args":[2],"state":{"x":2}}
-        \\{"action":"Bump","args":{"d":1},"state":{"x":3}}
-    , .{});
-    defer r1.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, r1.status);
-    try testing.expectEqual(@as(u8, 0), r1.exit_code);
-
-    const hid_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    const hid_trace =
-        \\{"state":{"x":0}}
-        \\{"state":{"x":4}}
-    ;
-    const hid_a =
-        \\---- MODULE HidA ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == (x = 0 /\ x' = 1) \/ (x = 0 /\ x' = 2)
-        \\  \/ ((x = 1 \/ x = 2) /\ x' = 3) \/ (x = 3 /\ x' = 4)
-        \\Inv == x # 1
-        \\====
-    ;
-    const hid_b =
-        \\---- MODULE HidB ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == (x = 0 /\ x' = 2) \/ (x = 0 /\ x' = 1)
-        \\  \/ ((x = 1 \/ x = 2) /\ x' = 3) \/ (x = 3 /\ x' = 4)
-        \\Inv == x # 1
-        \\====
-    ;
-    var ra = validate_ndjson(gpa, .failing, hid_a, hid_cfg, hid_trace, .{ .max_hidden_steps = 2 });
-    defer ra.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, ra.status);
-    var rb = validate_ndjson(gpa, .failing, hid_b, hid_cfg, hid_trace, .{ .max_hidden_steps = 2 });
-    defer rb.deinit(gpa);
-    try testing.expectEqual(TraceStatus.ok, rb.status);
+test {
+    _ = @import("trace_tests.zig");
 }

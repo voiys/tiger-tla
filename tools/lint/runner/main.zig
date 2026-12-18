@@ -3,7 +3,8 @@
 //!   --mode precommit (--staged | --files f ...)   fast, scoped to changed files
 //!   --mode sweep                                  whole-repo report
 //!   --mode self-test                              prove the tooling itself still works
-//!   --mode jscpd-ratchet (precommit|sweep|--update-baseline) [...]
+//!   --mode jscpd-ratchet (precommit|sweep|--update-baseline) [--baseline-from-ref REF] [...]
+//!   --mode jscpd-history [--range RANGE] [--limit N]
 //!   --mode ensure-zwanzig [-- zwanzig args ...]
 //!   --mode zigmax                                 whole-repo non-Zig language policy
 //!
@@ -17,6 +18,7 @@ const cli = @import("cli.zig");
 const tools = @import("tools.zig");
 const zwanzig = @import("zwanzig.zig");
 const jscpd = @import("jscpd.zig");
+const jscpd_radar = @import("jscpd_radar.zig");
 const jscpd_report = @import("jscpd_report.zig");
 const suppression = @import("suppression.zig");
 const selftest = @import("selftest.zig");
@@ -72,6 +74,7 @@ fn dispatch(a: Allocator, ctx: *const proc.Ctx, parsed: cli.Cli) !u8 {
         .sweep => modeSweep(a, ctx),
         .self_test => modeSelfTest(a, ctx),
         .jscpd_ratchet => modeJscpd(&job, parsed.jscpd),
+        .jscpd_history => modeJscpdHistory(&job, parsed.history),
         .ensure_zwanzig => modeEnsure(&job, parsed.passthrough),
         .zigmax => modeZigmax(&job),
     };
@@ -399,6 +402,18 @@ fn modeJscpd(job: *Job, opts: cli.JscpdOpts) !u8 {
         .precommit => try jscpd.precommit(job, baseline, opts.files, scan_root),
         .sweep => try jscpd_report.runSweep(job, baseline, json_out),
     };
+    if (opts.baseline_from_ref) |ref| {
+        try jscpd_radar.runBaselineFromRef(job, ref, scan_root);
+    }
+    const text = std.mem.trimEnd(u8, job.out.items, "\n");
+    try proc.printOut(job.ctx.io, "{s}\n", .{text});
+    return if (ok) 0 else 1;
+}
+
+fn modeJscpdHistory(job: *Job, opts: cli.HistoryOpts) !u8 {
+    assert(opts.range.len > 0);
+    assert(opts.limit > 0);
+    const ok = try jscpd_radar.runHistory(job, opts.range, opts.limit);
     const text = std.mem.trimEnd(u8, job.out.items, "\n");
     try proc.printOut(job.ctx.io, "{s}\n", .{text});
     return if (ok) 0 else 1;
@@ -501,6 +516,7 @@ test "every runner module is reachable from the test root" {
     _ = @import("jscpd.zig");
     _ = @import("jscpd_clones.zig");
     _ = @import("jscpd_lex.zig");
+    _ = @import("jscpd_radar.zig");
     _ = @import("jscpd_sweep.zig");
     _ = @import("jscpd_report.zig");
     _ = @import("selftest.zig");

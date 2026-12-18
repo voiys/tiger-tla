@@ -17,6 +17,8 @@ const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const ModelEnv = eval.ModelEnv;
 
@@ -263,6 +265,39 @@ pub const TestModel = struct {
     }
 };
 
+/// A string pool, value pool and builtin context for one test.
+pub const TestPools = struct {
+    strings: intern.StringPool,
+    pool: value.ValuePool,
+    ctx: stdlib.Ctx,
+
+    pub fn init(self: *TestPools) !void {
+        try self.strings.init_in_place(testing.allocator);
+        errdefer self.strings.deinit(testing.allocator);
+        try self.pool.init_in_place(testing.allocator, &self.strings);
+        self.ctx = stdlib.Ctx.init(testing.allocator, &self.pool);
+        assert(self.pool.consistent());
+        assert(self.ctx.pool == &self.pool);
+    }
+
+    pub fn deinit(self: *TestPools) void {
+        assert(self.pool.consistent());
+        assert(self.ctx.pool == &self.pool);
+        self.ctx.deinit();
+        self.pool.deinit();
+        self.strings.deinit(testing.allocator);
+    }
+
+    pub fn expect(self: *TestPools, v: value.ValueId, want: []const u8) !void {
+        assert(v != value.none);
+        assert(want.len <= std.math.maxInt(u32));
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try self.pool.format_value(v, &out);
+        try testing.expectEqualStrings(want, out.items);
+    }
+};
+
 const toggle_spec =
     \\---- MODULE Toggle ----
     \\VARIABLE x
@@ -348,4 +383,12 @@ test "TestModel builds a frozen env in place, plain and loaded, and leaks nothin
     defer loaded.deinit(gpa);
     try testing.expectEqual(@as(u32, 1), loaded.env.var_count());
     try testing.expect(loaded.env.frozen);
+}
+
+test "TestPools initializes, formats a value and leaks nothing" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const v = try t.pool.mk_int(42);
+    try t.expect(v, "42");
 }

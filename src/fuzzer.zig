@@ -1427,10 +1427,9 @@ fn plan_por_model(rng: Random) PorModelPlan {
     return p;
 }
 
-fn write_por_vars_decl(w: *Writer, p: *const PorModelPlan) Writer.Error!void {
+fn write_por_vars_list(w: *Writer, p: *const PorModelPlan) Writer.Error!void {
     assert(p.n_actors >= 1);
     assert(p.n_actors <= por_actors_max);
-    try w.writeAll("VARIABLES ");
     var first = true;
     for (0..p.n_actors) |i| {
         if (!first) try w.writeAll(", ");
@@ -1439,15 +1438,15 @@ fn write_por_vars_decl(w: *Writer, p: *const PorModelPlan) Writer.Error!void {
     }
     if (p.has_shared) try w.writeAll(", sh");
     if (p.has_pc) try w.writeAll(", pc");
+}
+
+fn write_por_vars_decl(w: *Writer, p: *const PorModelPlan) Writer.Error!void {
+    assert(p.n_actors >= 1);
+    assert(p.n_actors <= por_actors_max);
+    try w.writeAll("VARIABLES ");
+    try write_por_vars_list(w, p);
     try w.writeAll("\nvars == <<");
-    first = true;
-    for (0..p.n_actors) |i| {
-        if (!first) try w.writeAll(", ");
-        try w.print("a{d}", .{i});
-        first = false;
-    }
-    if (p.has_shared) try w.writeAll(", sh");
-    if (p.has_pc) try w.writeAll(", pc");
+    try write_por_vars_list(w, p);
     try w.writeAll(">>\n\n");
 }
 
@@ -2365,10 +2364,23 @@ fn emit_sym_sentinel_int(rng: Random, tla: *Writer, cfg: *Writer) !bool {
     } else {
         try tla.print("Inv == owner \\in P \\cup {{None}} /\\ epoch <= {d}\n====\n", .{lim});
     }
-    try cfg.writeAll("CONSTANTS P = ");
-    try write_model_set(cfg, "p", k);
-    try cfg.writeAll("\nNone = None\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    try write_p_cfg(cfg, k, "None = None", null);
     return true;
+}
+
+fn write_p_cfg(
+    cfg: *Writer,
+    k: u8,
+    extra: ?[]const u8,
+    view_name: ?[]const u8,
+) Writer.Error!void {
+    assert(k >= 2 and k <= 4);
+    assert(cfg.end == 0);
+    try cfg.writeAll(if (extra != null) "CONSTANTS P = " else "CONSTANT P = ");
+    try write_model_set(cfg, "p", k);
+    if (extra) |ex| try cfg.print("\n{s}", .{ex});
+    try cfg.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (view_name) |v| try cfg.print("VIEW {s}\n", .{v});
 }
 
 fn emit_asym_pinned(rng: Random, tla: *Writer, cfg: *Writer) !bool {
@@ -2384,9 +2396,7 @@ fn emit_asym_pinned(rng: Random, tla: *Writer, cfg: *Writer) !bool {
     } else {
         try tla.writeAll("Inv == x \\in P\n====\n");
     }
-    try cfg.writeAll("CONSTANTS P = ");
-    try write_model_set(cfg, "p", k);
-    try cfg.writeAll("\nLeader = p1\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    try write_p_cfg(cfg, k, "Leader = p1", null);
     return false;
 }
 
@@ -2397,23 +2407,14 @@ fn emit_asym_breaker(rng: Random, tla: *Writer, cfg: *Writer) !bool {
     const kind = rng.intRangeAtMost(u8, 0, 3);
     try tla.writeAll("---- MODULE AsymBreak ----\nEXTENDS Naturals, TLC\n");
     try tla.writeAll("CONSTANT P\nVARIABLE x\n");
-    if (kind == 0) {
-        try tla.writeAll("Init == x = CHOOSE p \\in P : TRUE\nNext == x' \\in P\n");
-        try tla.writeAll("Inv == x \\in P\n====\n");
-    } else if (kind == 1) {
-        try tla.writeAll("Init == x \\in P\nNext == x' \\in P\n");
-        try tla.writeAll("Inv == ToString(x) # \"p1\"\n====\n");
-    } else if (kind == 2) {
-        try tla.writeAll("Init == x \\in P\nNext == TLCGet(\"level\") < 2 /\\ x' \\in P\n");
-        try tla.writeAll("Inv == x \\in P\n====\n");
-    } else {
-        try tla.writeAll("Init == x \\in P\nNext == x' \\in P\n");
-        try tla.writeAll("V == ToString(x)\nInv == x \\in P\n====\n");
-    }
-    try cfg.writeAll("CONSTANT P = ");
-    try write_model_set(cfg, "p", k);
-    try cfg.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
-    if (kind == 3) try cfg.writeAll("VIEW V\n");
+    const bodies = [_][]const u8{
+        "Init == x = CHOOSE p \\in P : TRUE\nNext == x' \\in P\nInv == x \\in P\n====\n",
+        "Init == x \\in P\nNext == x' \\in P\nInv == ToString(x) # \"p1\"\n====\n",
+        "Init == x \\in P\nNext == TLCGet(\"level\") < 2 /\\ x' \\in P\nInv == x \\in P\n====\n",
+        "Init == x \\in P\nNext == x' \\in P\nV == ToString(x)\nInv == x \\in P\n====\n",
+    };
+    try tla.writeAll(bodies[kind]);
+    try write_p_cfg(cfg, k, null, if (kind == 3) "V" else null);
     return false;
 }
 
@@ -2427,19 +2428,15 @@ fn emit_sym_cex(rng: Random, tla: *Writer, cfg: *Writer) !bool {
     try tla.writeAll("Init == phase = [p \\in P |-> \"idle\"] /\\ active = {}\n");
     try tla.writeAll("Start(p) == phase[p] = \"idle\" /\\ " ++
         "phase' = [phase EXCEPT ![p] = \"run\"] /\\ active' = active \\cup {{p}}\n");
-    if (mode == 0) {
-        try tla.writeAll("Next == \\E p \\in P : Start(p)\n");
-        try tla.writeAll("Inv == TRUE\n====\n");
-    } else if (mode == 1) {
-        try tla.writeAll("Next == (\\E p \\in P : Start(p)) \\/ UNCHANGED <<phase, active>>\n");
-        try tla.writeAll("Inv == Cardinality(active) < 2\n====\n");
-    } else {
-        try tla.writeAll("Next == (\\E p \\in P : Start(p)) \\/ UNCHANGED <<phase, active>>\n");
-        try tla.writeAll("Inv == Cardinality(active) < 1\n====\n");
-    }
-    try cfg.writeAll("CONSTANT P = ");
-    try write_model_set(cfg, "p", k);
-    try cfg.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    const bodies = [_][]const u8{
+        "Next == \\E p \\in P : Start(p)\nInv == TRUE\n====\n",
+        "Next == (\\E p \\in P : Start(p)) \\/ UNCHANGED <<phase, active>>\n" ++
+            "Inv == Cardinality(active) < 2\n====\n",
+        "Next == (\\E p \\in P : Start(p)) \\/ UNCHANGED <<phase, active>>\n" ++
+            "Inv == Cardinality(active) < 1\n====\n",
+    };
+    try tla.writeAll(bodies[mode]);
+    try write_p_cfg(cfg, k, null, null);
     return true;
 }
 
@@ -2728,12 +2725,7 @@ fn gen_vp_rec_except(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlu
         );
     }
     try tw.writeAll("====\n");
-    try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
-    if (use_view) try cw.writeAll("VIEW View\n");
-    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try write_check_deadlock(cw, check_dl);
-    assert(tw.end > 0 and cw.end > 0);
-    return .{ .has_view = use_view, .has_action_constraint = use_act };
+    return write_vp_cfg(cw, tw, true, 0, false, use_view, use_act, check_dl);
 }
 
 fn write_vp_seq_actions(
@@ -2826,11 +2818,10 @@ fn gen_vp_seq_subset(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlu
         );
     }
     try write_vp_seq_actions(tw, seq_max, set_hi, with_rec, saturate);
-    const next_line = if (saturate)
+    try tw.writeAll(if (saturate)
         "Next == ActPush \\/ ActPop\n"
     else
-        "Next == ActPush \\/ ActPop \\/ ActSub \\/ ActPick\n";
-    try tw.writeAll(next_line);
+        "Next == ActPush \\/ ActPop \\/ ActSub \\/ ActPick\n");
     if (use_view) try tw.writeAll("View == <<q, s>>\n");
     if (use_act) {
         try tw.print(
@@ -2844,12 +2835,7 @@ fn gen_vp_seq_subset(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlu
         try tw.print("Inv == Len(q) <= {d} /\\ Cardinality(s) <= {d}\n", .{ seq_max, set_hi });
     }
     try tw.writeAll("====\n");
-    try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
-    if (use_view) try cw.writeAll("VIEW View\n");
-    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try write_check_deadlock(cw, check_dl);
-    assert(tw.end > 0 and cw.end > 0);
-    return .{ .has_view = use_view, .has_action_constraint = use_act };
+    return write_vp_cfg(cw, tw, true, 0, false, use_view, use_act, check_dl);
 }
 
 fn gen_vp_bags(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
@@ -2899,11 +2885,10 @@ fn gen_vp_bags(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags
             cap,
         },
     );
-    const next_line = if (allow_rem)
+    try tw.writeAll(if (allow_rem)
         "Next == ActAdd \\/ ActRem \\/ ActUnion\n"
     else
-        "Next == ActAdd \\/ ActUnion\n";
-    try tw.writeAll(next_line);
+        "Next == ActAdd \\/ ActUnion\n");
     if (use_view) try tw.writeAll("View == <<bg, log>>\n");
     if (use_act) {
         try tw.print("ActCons == BagCardinality(bg') <= {d} /\\ Len(log') <= 2\n", .{cap});
@@ -2915,122 +2900,161 @@ fn gen_vp_bags(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags
             "    /\\ {s}\n====\n",
         .{if (bug_inv) "BagCardinality(bg) < 2" else "BagCardinality(bg) <= 3"},
     );
-    try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    if (use_view) try cw.writeAll("VIEW View\n");
-    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try write_check_deadlock(cw, check_dl);
-    assert(tw.end > 0 and cw.end > 0);
-    return .{ .has_view = use_view, .has_action_constraint = use_act };
+    return write_vp_cfg(cw, tw, false, 0, false, use_view, use_act, check_dl);
 }
 
-fn gen_vp_sym_explicit(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
-    assert(tw.end == 0 and cw.end == 0);
-    const n_nodes: u8 = rng.intRangeAtMost(u8, 2, 3);
-    const use_view = rng.uintLessThan(u8, 3) == 0;
-    const use_act = rng.boolean();
-    const bug_inv = rng.uintLessThan(u8, 5) == 0;
-    const allow_reset = rng.uintLessThan(u8, 4) != 0;
-    const check_dl = rng.boolean();
-    try tw.print(
-        "---- MODULE {s} ----\nEXTENDS Integers, FiniteSets, TLC\n\n" ++
-            "CONSTANTS Nodes\nVARIABLES st, grp, aux\n\n" ++
-            "Perms == Permutations(Nodes)\n" ++
-            "Init ==\n    /\\ st = [n \\in Nodes |-> [lvl |-> 0, active |-> FALSE]]\n" ++
-            "    /\\ grp = {{}}\n    /\\ aux = 0\n\n" ++
-            "ActBump(n) ==\n    /\\ st[n].lvl < 1\n" ++
-            "    /\\ LET nxt == st[n].lvl + 1 IN\n" ++
-            "        st' = [st EXCEPT ![n].lvl = nxt, ![n].active = TRUE]\n" ++
-            "    /\\ grp' = UNION {{grp, {{n}}}}\n    /\\ aux' = 1 - aux\n\n" ++
-            "ActPair(n, m) ==\n    /\\ n /= m /\\ st[n].active /\\ ~st[m].active\n" ++
-            "    /\\ st' = [st EXCEPT ![n].active = FALSE, ![m].active = TRUE]\n" ++
-            "    /\\ grp' = (grp \\ {{n}}) \\cup {{m}}\n    /\\ UNCHANGED aux\n\n" ++
-            "ActReset(n) ==\n    /\\ st[n].lvl = 1\n" ++
-            "    /\\ st' = [st EXCEPT ![n].lvl = 0, ![n].active = FALSE]\n" ++
-            "    /\\ grp' = grp \\ {{n}}\n    /\\ aux' = 0\n\n",
-        .{module_name},
-    );
-    const next_line = if (allow_reset)
-        "Next == (\\E n \\in Nodes : ActBump(n) \\/ ActReset(n)) " ++
-            "\\/ (\\E n, m \\in Nodes : ActPair(n, m))\n"
-    else
-        "Next == (\\E n \\in Nodes : ActBump(n)) " ++
-            "\\/ (\\E n, m \\in Nodes : ActPair(n, m))\n";
-    try tw.writeAll(next_line);
-    if (use_view) try tw.writeAll("View == <<st, grp>>\n");
-    if (use_act) {
-        try tw.writeAll(
-            "ActCons == Cardinality(grp') <= Cardinality(Nodes) /\\ " ++
-                "~(aux = 1 /\\ aux' = 1 /\\ grp = grp')\n",
-        );
+fn write_vp_cfg(
+    cw: *Writer,
+    tw: *const Writer,
+    has_typeok: bool,
+    n_nodes: u8,
+    has_sym: bool,
+    use_view: bool,
+    use_act: bool,
+    check_dl: bool,
+) Writer.Error!VoprPlusFlags {
+    assert(tw.end > 0);
+    assert(cw.end == 0);
+    if (n_nodes > 0) {
+        try cw.writeAll("CONSTANT Nodes = ");
+        try write_model_set(cw, "n", n_nodes);
+        try cw.writeAll("\n");
     }
-    const inv_expr = if (bug_inv)
-        "Cardinality(grp) < Cardinality(Nodes)"
-    else
-        "\\A n \\in Nodes : st[n].lvl \\in 0..1";
-    try tw.print("Inv == {s}\n====\n", .{inv_expr});
-    try cw.writeAll("CONSTANT Nodes = ");
-    try write_model_set(cw, "n", n_nodes);
-    try cw.writeAll("\nSYMMETRY Perms\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (has_sym) try cw.writeAll("SYMMETRY Perms\n");
+    try cw.writeAll("INIT Init\nNEXT Next\n");
+    if (has_typeok) try cw.writeAll("INVARIANT TypeOK\n");
+    try cw.writeAll("INVARIANT Inv\n");
     if (use_view) try cw.writeAll("VIEW View\n");
     if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
     try write_check_deadlock(cw, check_dl);
-    assert(tw.end > 0 and cw.end > 0);
-    return .{ .has_symmetry = true, .has_view = use_view, .has_action_constraint = use_act };
+    assert(cw.end > 0);
+    return .{ .has_symmetry = has_sym, .has_view = use_view, .has_action_constraint = use_act };
 }
 
-fn gen_vp_auto_sym(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
+const VoprTemplate = struct {
+    has_sym: bool,
+    a1: []const u8,
+    a2: []const u8,
+    a3: []const u8,
+    view: ?[]const u8,
+    act_cons: []const u8,
+    inv_bug: []const u8,
+    inv_ok: []const u8,
+};
+
+const vp_sym_tpls = [2]VoprTemplate{
+    .{
+        .has_sym = true,
+        .a1 = "ActBump(n)",
+        .a2 = " \\/ ActReset(n)",
+        .a3 = "ActPair(n, m)",
+        .view = "View == <<st, grp>>\n",
+        .act_cons = "ActCons == Cardinality(grp') <= Cardinality(Nodes) " ++
+            "/\\ ~(aux = 1 /\\ aux' = 1 /\\ grp = grp')\n",
+        .inv_bug = "Cardinality(grp) < Cardinality(Nodes)",
+        .inv_ok = "\\A n \\in Nodes : st[n].lvl \\in 0..1",
+    },
+    .{
+        .has_sym = false,
+        .a1 = "ActInc(n)",
+        .a2 = " \\/ ActDrop(n)",
+        .a3 = "ActTransfer(n, m)",
+        .view = null,
+        .act_cons = "ActCons == Cardinality(chosen') <= Cardinality(Nodes)\n",
+        .inv_bug = "Cardinality(chosen) < Cardinality(Nodes)",
+        .inv_ok = "\\A n \\in Nodes : st[n].cnt >= 0",
+    },
+};
+
+fn gen_vp_sym_tpl(rng: Random, tw: *Writer, cw: *Writer, idx: u1) Writer.Error!VoprPlusFlags {
     assert(tw.end == 0 and cw.end == 0);
+    const tpl = vp_sym_tpls[idx];
     const n_nodes: u8 = rng.intRangeAtMost(u8, 2, 3);
     const hi: u8 = if (n_nodes == 3) 1 else 2;
-    const use_act = rng.uintLessThan(u8, 5) < 2;
+    const use_view = if (tpl.has_sym) rng.uintLessThan(u8, 3) == 0 else false;
+    const use_act = if (tpl.has_sym) rng.boolean() else rng.uintLessThan(u8, 5) < 2;
     const bug_inv = rng.uintLessThan(u8, 5) == 0;
-    const allow_drop = rng.uintLessThan(u8, 4) != 0;
+    const allow_extra = rng.uintLessThan(u8, 4) != 0;
     const check_dl = rng.boolean();
-    try tw.print(
-        "---- MODULE {s} ----\nEXTENDS Integers, FiniteSets\n\n" ++
-            "CONSTANTS Nodes\nVARIABLES st, chosen\n\n" ++
-            "Init ==\n    /\\ st = [n \\in Nodes |-> [cnt |-> 0, flag |-> FALSE]]\n" ++
-            "    /\\ chosen = {{}}\n\n" ++
-            "ActInc(n) ==\n    /\\ st[n].cnt < {d}\n" ++
-            "    /\\ LET nxt == st[n].cnt + 1 IN\n" ++
-            "        st' = [st EXCEPT ![n].cnt = nxt, ![n].flag = (nxt = {d})]\n" ++
-            "    /\\ chosen' = UNION {{chosen, {{n}}}}\n\n" ++
-            "ActTransfer(n, m) ==\n    /\\ n /= m /\\ st[n].cnt > 0 /\\ st[m].cnt < {d}\n" ++
-            "    /\\ st' = [st EXCEPT ![n].cnt = @ - 1, ![m].cnt = @ + 1]\n" ++
-            "    /\\ chosen' = chosen \\ {{n}}\n\n" ++
-            "ActDrop(n) ==\n    /\\ n \\in chosen /\\ chosen' = chosen \\ {{n}} /\\ " ++
-            "UNCHANGED st\n\n",
-        .{ module_name, hi, hi, hi },
-    );
-    const next_line = if (allow_drop)
-        "Next == (\\E n \\in Nodes : ActInc(n) \\/ ActDrop(n)) " ++
-            "\\/ (\\E n, m \\in Nodes : ActTransfer(n, m))\n"
-    else
-        "Next == (\\E n \\in Nodes : ActInc(n)) " ++
-            "\\/ (\\E n, m \\in Nodes : ActTransfer(n, m))\n";
-    try tw.writeAll(next_line);
-    if (use_act) try tw.writeAll("ActCons == Cardinality(chosen') <= Cardinality(Nodes)\n");
-    const inv_expr = if (bug_inv)
-        "Cardinality(chosen) < Cardinality(Nodes)"
-    else
-        "\\A n \\in Nodes : st[n].cnt >= 0";
-    try tw.print("Inv == {s}\n====\n", .{inv_expr});
-    try cw.writeAll("CONSTANT Nodes = ");
-    try write_model_set(cw, "n", n_nodes);
-    try cw.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+    if (tpl.has_sym) {
+        try tw.print(
+            "---- MODULE {s} ----\nEXTENDS Integers, FiniteSets, TLC\n\n" ++
+                "CONSTANTS Nodes\nVARIABLES st, grp, aux\n\n" ++
+                "Perms == Permutations(Nodes)\n" ++
+                "Init ==\n    /\\ st = [n \\in Nodes |-> [lvl |-> 0, active |-> FALSE]]\n" ++
+                "    /\\ grp = {{}}\n    /\\ aux = 0\n\n" ++
+                "ActBump(n) ==\n    /\\ st[n].lvl < 1\n" ++
+                "    /\\ LET nxt == st[n].lvl + 1 IN\n" ++
+                "        st' = [st EXCEPT ![n].lvl = nxt, ![n].active = TRUE]\n" ++
+                "    /\\ grp' = UNION {{grp, {{n}}}}\n    /\\ aux' = 1 - aux\n\n" ++
+                "ActPair(n, m) ==\n    /\\ n /= m /\\ st[n].active /\\ ~st[m].active\n" ++
+                "    /\\ st' = [st EXCEPT ![n].active = FALSE, ![m].active = TRUE]\n" ++
+                "    /\\ grp' = (grp \\ {{n}}) \\cup {{m}}\n    /\\ UNCHANGED aux\n\n" ++
+                "ActReset(n) ==\n    /\\ st[n].lvl = 1\n" ++
+                "    /\\ st' = [st EXCEPT ![n].lvl = 0, ![n].active = FALSE]\n" ++
+                "    /\\ grp' = grp \\ {{n}}\n    /\\ aux' = 0\n\n",
+            .{module_name},
+        );
+    } else {
+        try tw.print(
+            "---- MODULE {s} ----\nEXTENDS Integers, FiniteSets\n\n" ++
+                "CONSTANTS Nodes\nVARIABLES st, chosen\n\n" ++
+                "Init ==\n    /\\ st = [n \\in Nodes |-> [cnt |-> 0, flag |-> FALSE]]\n" ++
+                "    /\\ chosen = {{}}\n\n" ++
+                "ActInc(n) ==\n    /\\ st[n].cnt < {d}\n" ++
+                "    /\\ LET nxt == st[n].cnt + 1 IN\n" ++
+                "        st' = [st EXCEPT ![n].cnt = nxt, ![n].flag = (nxt = {d})]\n" ++
+                "    /\\ chosen' = UNION {{chosen, {{n}}}}\n\n" ++
+                "ActTransfer(n, m) ==\n    /\\ n /= m /\\ st[n].cnt > 0 /\\ st[m].cnt < {d}\n" ++
+                "    /\\ st' = [st EXCEPT ![n].cnt = @ - 1, ![m].cnt = @ + 1]\n" ++
+                "    /\\ chosen' = chosen \\ {{n}}\n\n" ++
+                "ActDrop(n) ==\n    /\\ n \\in chosen /\\ chosen' = chosen \\ {{n}} /\\ " ++
+                "UNCHANGED st\n\n",
+            .{ module_name, hi, hi, hi },
+        );
+    }
+    try tw.print("Next == (\\E n \\in Nodes : {s}{s}) \\/ (\\E n, m \\in Nodes : {s})\n", .{
+        tpl.a1, if (allow_extra) tpl.a2 else "", tpl.a3,
+    });
+    if (use_view) if (tpl.view) |vl| try tw.writeAll(vl);
+    if (use_act) try tw.writeAll(tpl.act_cons);
+    try tw.print("Inv == {s}\n====\n", .{if (bug_inv) tpl.inv_bug else tpl.inv_ok});
+    return write_vp_cfg(cw, tw, false, n_nodes, tpl.has_sym, use_view, use_act, check_dl);
+}
+
+fn write_vp_live_tail(
+    rng: Random,
+    tw: *Writer,
+    cw: *Writer,
+    use_act: bool,
+    props: [4][]const u8,
+    inv_name: []const u8,
+    extra_inv_def: ?[]const u8,
+) Writer.Error!VoprPlusFlags {
+    assert(inv_name.len > 0);
+    assert(tw.end > 0);
+    const fair_a = rng.boolean();
+    const strong_b = rng.boolean();
+    const prop_kind = rng.uintLessThan(u8, 4);
+    if (fair_a) try tw.writeAll(" /\\ WF_vars(ActA)");
+    if (strong_b) try tw.writeAll(" /\\ SF_vars(ActB)");
+    try tw.writeAll("\n");
+    if (use_act) try tw.writeAll("ActCons == Len(q') <= 2\n");
+    try tw.print("Prop == {s}\n", .{props[prop_kind]});
+    if (extra_inv_def) |def| try tw.writeAll(def);
+    try tw.writeAll("====\n");
+    try cw.print("SPECIFICATION Spec\nINVARIANT {s}\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n", .{
+        inv_name,
+    });
     if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try write_check_deadlock(cw, check_dl);
-    assert(tw.end > 0 and cw.end > 0);
-    return .{ .has_action_constraint = use_act };
+    assert(cw.end > 0);
+    return .{ .has_action_constraint = use_act, .has_liveness = true };
 }
 
 fn gen_vp_live_packed(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
     assert(tw.end == 0 and cw.end == 0);
     const use_inst = rng.boolean();
     const use_act = rng.uintLessThan(u8, 3) == 0;
-    const fair_a = rng.boolean();
-    const strong_b = rng.boolean();
-    const prop_kind = rng.uintLessThan(u8, 4);
     try tw.print(
         "---- MODULE {s} ----\nEXTENDS Integers, Sequences, FiniteSets\n\n" ++
             "VARIABLES pc, q, s, f\nvars == <<pc, q, s, f>>\n\n",
@@ -3049,25 +3073,13 @@ fn gen_vp_live_packed(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPl
             "    /\\ q' = IF Len(q) > 0 THEN Tail(q) ELSE <<>>\n" ++
             "    /\\ s' = s \\ {{1}} /\\ f' = [f EXCEPT ![2] = 1 - @]\n\n" ++
             "ActIdle == pc' = pc /\\ UNCHANGED <<q, s, f>>\n\n" ++
-            "Next == ActA \\/ ActB \\/ ActIdle\n",
+            "Next == ActA \\/ ActB \\/ ActIdle\nSpec == Init /\\ [][Next]_vars",
         .{inc_pc},
     );
-    try tw.writeAll("Spec == Init /\\ [][Next]_vars");
-    if (fair_a) try tw.writeAll(" /\\ WF_vars(ActA)");
-    if (strong_b) try tw.writeAll(" /\\ SF_vars(ActB)");
-    try tw.writeAll("\n");
-    if (use_act) try tw.writeAll("ActCons == Len(q') <= 2\n");
-    const props = [_][]const u8{
-        "<>(pc = 2)",
-        "[]<>(pc = 0)",
-        "(pc = 1) ~> (pc = 2)",
-        "<>[] (pc \\in 0..2)",
+    const props = [4][]const u8{
+        "<>(pc = 2)", "[]<>(pc = 0)", "(pc = 1) ~> (pc = 2)", "<>[] (pc \\in 0..2)",
     };
-    try tw.print("Prop == {s}\n====\n", .{props[prop_kind]});
-    try cw.writeAll("SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n");
-    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    assert(tw.end > 0 and cw.end > 0);
-    return .{ .has_action_constraint = use_act, .has_liveness = true };
+    return write_vp_live_tail(rng, tw, cw, use_act, props, "TypeOK", null);
 }
 
 fn gen_vp_live_rich(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
@@ -3075,9 +3087,6 @@ fn gen_vp_live_rich(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlus
     const use_bags = rng.boolean();
     const use_inst = rng.boolean();
     const use_act = rng.uintLessThan(u8, 3) == 0;
-    const fair_a = rng.boolean();
-    const strong_b = rng.boolean();
-    const prop_kind = rng.uintLessThan(u8, 4);
     try tw.print(
         "---- MODULE {s} ----\nEXTENDS Integers, Sequences, FiniteSets{s}\n\n" ++
             "VARIABLES tbl, q, bag_or_set\nvars == <<tbl, q, bag_or_set>>\n\n",
@@ -3109,23 +3118,12 @@ fn gen_vp_live_rich(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlus
             "Next == ActA \\/ ActB\nSpec == Init /\\ [][Next]_vars",
         .{ init_bs, step_a, upd_add, upd_rem },
     );
-    if (fair_a) try tw.writeAll(" /\\ WF_vars(ActA)");
-    if (strong_b) try tw.writeAll(" /\\ SF_vars(ActB)");
-    try tw.writeAll("\n");
-    if (use_act) try tw.writeAll("ActCons == Len(q') <= 2\n");
-    const props = [_][]const u8{
-        "<>(tbl[1].a = 1)",
-        "[]<>(Len(q) = 0)",
-        "(Len(q) > 0) ~> (Len(q) = 0)",
-        "<>[] (tbl[1].a \\in 0..1)",
+    const props = [4][]const u8{
+        "<>(tbl[1].a = 1)",             "[]<>(Len(q) = 0)",
+        "(Len(q) > 0) ~> (Len(q) = 0)", "<>[] (tbl[1].a \\in 0..1)",
     };
-    try tw.print("Prop == {s}\nInv == tbl[1].a \\in 0..1 /\\ Len(q) <= 2\n====\n", .{
-        props[prop_kind],
-    });
-    try cw.writeAll("SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n");
-    if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    assert(tw.end > 0 and cw.end > 0);
-    return .{ .has_action_constraint = use_act, .has_liveness = true };
+    const inv = "Inv == tbl[1].a \\in 0..1 /\\ Len(q) <= 2\n";
+    return write_vp_live_tail(rng, tw, cw, use_act, props, "Inv", inv);
 }
 
 pub fn generate_vopr_plus(bufs: *Buffers, seed: u64) Writer.Error!VoprPlusCase {
@@ -3140,8 +3138,8 @@ pub fn generate_vopr_plus(bufs: *Buffers, seed: u64) Writer.Error!VoprPlusCase {
         .rec_except_helper => try gen_vp_rec_except(rng, &tw, &cw),
         .seq_subset_choose => try gen_vp_seq_subset(rng, &tw, &cw),
         .bags_combo => try gen_vp_bags(rng, &tw, &cw),
-        .symmetry_explicit => try gen_vp_sym_explicit(rng, &tw, &cw),
-        .auto_sym_combo => try gen_vp_auto_sym(rng, &tw, &cw),
+        .symmetry_explicit => try gen_vp_sym_tpl(rng, &tw, &cw, 0),
+        .auto_sym_combo => try gen_vp_sym_tpl(rng, &tw, &cw, 1),
         .fairness_liveness => if (rng.boolean())
             try gen_vp_live_packed(rng, &tw, &cw)
         else

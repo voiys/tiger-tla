@@ -1617,6 +1617,7 @@ fn csv_read(ctx: *Ctx, columns: ValueId, delim_v: ValueId, path_v: ValueId) Erro
     if (delim.len == 0) return p.fail("CSVRead: the delimiter is empty.", .{});
     const bytes = read_file(io, p.gpa, path) catch |err| switch (err) {
         error.FileNotFound => return p.empty_tuple,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return p.fail("CSVRead failed on {s}: {s}", .{ path, @errorName(err) }),
     };
     defer p.gpa.free(bytes);
@@ -1652,6 +1653,7 @@ fn csv_records(ctx: *Ctx, path_v: ValueId) Error!ValueId {
     const path = try str_arg(p, path_v, "CSVRecords", 0);
     const bytes = read_file(io, p.gpa, path) catch |err| switch (err) {
         error.FileNotFound => return p.mk_int(0),
+        error.OutOfMemory => return error.OutOfMemory,
         else => return p.fail("CSVRecords failed on {s}: {s}", .{ path, @errorName(err) }),
     };
     defer p.gpa.free(bytes);
@@ -1705,6 +1707,7 @@ fn json_deserialize(ctx: *Ctx, id: Fn, path_v: ValueId) Error!ValueId {
     const io = try io_of(ctx, op);
     const path = try str_arg(p, path_v, op, 0);
     const bytes = read_file(io, p.gpa, path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return p.fail("{s} failed on {s}: {s}", .{ op, path, @errorName(err) });
     };
     defer p.gpa.free(bytes);
@@ -1813,6 +1816,7 @@ fn cbor_deserialize(ctx: *Ctx, path_v: ValueId) Error!ValueId {
     const path = try p.gpa.dupe(u8, p.text_of(path_v));
     defer p.gpa.free(path);
     const bytes = read_file(io, p.gpa, path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.FileNotFound) {
             return p.fail("CBORDeserialize could not read {s}: the file does not exist.", .{path});
         }
@@ -2994,36 +2998,7 @@ pub fn dot_di_graph_format(
 const testing = std.testing;
 
 /// A string pool, value pool and builtin context for one test.
-const TestPools = struct {
-    strings: intern.StringPool,
-    pool: ValuePool,
-    ctx: Ctx,
-
-    fn init(self: *TestPools) !void {
-        try self.strings.init_in_place(testing.allocator);
-        try self.pool.init_in_place(testing.allocator, &self.strings);
-        self.ctx = Ctx.init(testing.allocator, &self.pool);
-        assert(self.pool.consistent());
-        assert(self.ctx.pool == &self.pool);
-    }
-
-    fn deinit(self: *TestPools) void {
-        assert(self.pool.consistent());
-        assert(self.ctx.pool == &self.pool);
-        self.ctx.deinit();
-        self.pool.deinit();
-        self.strings.deinit(testing.allocator);
-    }
-
-    fn expect(self: *TestPools, v: ValueId, want: []const u8) !void {
-        assert(v != none);
-        assert(want.len > 0);
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(testing.allocator);
-        try self.pool.format_value(v, &out);
-        try testing.expectEqualStrings(want, out.items);
-    }
-};
+const TestPools = @import("test_support.zig").TestPools;
 
 test "community: every override is a definition of its bundled module with the same arity" {
     const ast = @import("ast.zig");

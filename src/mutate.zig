@@ -442,12 +442,7 @@ pub const LoadedSpec = struct {
         s.root = loaded.root;
         var paths = try resolve_spec_paths(gpa, spec_path, cfg_path_opt);
         defer paths.deinit(gpa);
-        s.cfg_text = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            paths.config_path,
-            gpa,
-            .limited(cfg_size_max),
-        );
+        s.cfg_text = try mem_util.read_file_capped(gpa, io, paths.config_path, cfg_size_max);
         try cfg_parser.parse(gpa, &s.strings, s.cfg_text, &s.cfg);
         for (raw_sources.items, 0..) |slice, i| {
             if (i > 0 and bundled.get(slice.name) != null) continue;
@@ -1594,6 +1589,7 @@ pub fn run_source(
         .file => |f| LoadedSpec.load_file(gpa, io, f.spec_path, f.cfg_path, f.library_dirs),
     };
     const spec = loaded catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         const elapsed = elapsed_ms_since(io, start);
         assert(elapsed < 1 << 50);
         const msg = try std.fmt.allocPrint(
@@ -2176,6 +2172,11 @@ fn parse_valued_cli(
     const val = argv[idx.* + 1];
     if (std.mem.eql(u8, arg, "-DTLA-Library")) {
         try append_lib_list(gpa, &out.base.lib_dirs, val);
+    } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
+        out.opts.workers = parse_workers(val, cpu_count) orelse {
+            try w.print("Error: invalid workers value: {s}\n", .{val});
+            return false;
+        };
     } else if (!try out.parse_valued(gpa, cpu_count, arg, val, w)) {
         return false;
     }
@@ -2257,11 +2258,6 @@ const ParsedCli = struct {
         if (std.mem.eql(u8, arg, "-config") or std.mem.eql(u8, arg, "--config")) {
             if (val.len == 0) return false;
             self.config = val;
-        } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
-            self.opts.workers = parse_workers(val, cpu_count) orelse {
-                try w.print("Error: invalid workers value: {s}\n", .{val});
-                return false;
-            };
         } else if (std.mem.eql(u8, arg, "--min-score") or std.mem.eql(u8, arg, "-min-score")) {
             const f = std.fmt.parseFloat(f64, val) catch -1.0;
             if (!std.math.isFinite(f) or f < 0.0 or f > 100.0) {
@@ -2297,6 +2293,15 @@ const ParsedCli = struct {
     }
 };
 
+/// Emits `res` using `mod.write_json` or `mod.write_text` and returns `res.exit_code()`.
+pub fn write_report(w: *std.Io.Writer, json: bool, res: anytype, comptime mod: type) !u8 {
+    comptime assert(@hasDecl(mod, "write_json"));
+    comptime assert(@hasDecl(mod, "write_text"));
+    assert(res.elapsed_ms < 1 << 50);
+    if (json) try mod.write_json(w, res) else try mod.write_text(w, res);
+    return res.exit_code();
+}
+
 pub fn run_cli(
     gpa: Allocator,
     io: std.Io,
@@ -2322,12 +2327,7 @@ pub fn run_cli(
     defer paths.deinit(gpa);
     var res = try run_file(gpa, io, paths.spec_path, paths.config_path, parsed.opts);
     defer res.deinit(gpa);
-    if (parsed.opts.json_output) {
-        try write_json(w, &res);
-    } else {
-        try write_text(w, &res);
-    }
-    return res.exit_code();
+    return write_report(w, parsed.opts.json_output, &res, @This());
 }
 
 // ==================================================================== tests

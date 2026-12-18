@@ -14,6 +14,7 @@ const cfg_parser = @import("cfg_parser.zig");
 const module_loader = @import("module_loader.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
+const mem_util = @import("mem_util.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -1848,7 +1849,7 @@ pub fn try_render_spec_anim_svg(
     defer loaded.deinit(gpa);
 
     if (cfg_path) |cp| {
-        const cfg_src = read_file_native(gpa, io, cp) catch null;
+        const cfg_src = mem_util.read_file_capped(gpa, io, cp, 4 * 1024 * 1024) catch null;
         if (cfg_src) |cs| {
             defer gpa.free(cs);
             var cfg_diag: cfg_parser.Diagnostic = .{};
@@ -2031,20 +2032,6 @@ pub fn find_matching_row(
         }
     }
     return first_match;
-}
-
-fn read_file_native(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    assert(path.len > 0);
-    assert(has_native_io);
-    const dir_path = std.fs.path.dirname(path) orelse ".";
-    const base = std.fs.path.basename(path);
-    assert(base.len > 0);
-    var dir = if (std.fs.path.isAbsolute(dir_path))
-        try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
-    else
-        try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-    defer dir.close(io);
-    return dir.readFileAlloc(io, base, gpa, .limited(4 * 1024 * 1024));
 }
 
 // ==================================================================== Text & Escaping Utilities

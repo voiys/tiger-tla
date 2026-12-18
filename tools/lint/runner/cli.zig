@@ -11,6 +11,8 @@ pub const usage =
     \\  --mode self-test                                 prove the tooling still works
     \\  --mode jscpd-ratchet (precommit | sweep | --update-baseline)
     \\        [--files FILE ...] [--baseline PATH] [--root DIR] [--json-out PATH]
+    \\        [--baseline-from-ref REF]
+    \\  --mode jscpd-history [--range RANGE] [--limit N]
     \\  --mode ensure-zwanzig [-- ZWANZIG_ARGS ...]      print / run the pinned zwanzig
     \\  --mode zigmax                                    whole-repo non-Zig language policy
     \\
@@ -19,8 +21,19 @@ pub const usage =
 const root_marker = "tools/lint/build.zig";
 const root_env = "TIGER_LINT_ROOT";
 
-const Mode = enum { precommit, sweep, self_test, jscpd_ratchet, ensure_zwanzig, zigmax };
+const Mode = enum {
+    precommit,
+    sweep,
+    self_test,
+    jscpd_ratchet,
+    jscpd_history,
+    ensure_zwanzig,
+    zigmax,
+};
 const JscpdAction = enum { precommit, sweep, update_baseline };
+pub const default_history_range = "origin/main..HEAD";
+pub const default_history_limit: u32 = 10;
+const max_history_limit: u32 = 1000;
 
 pub const JscpdOpts = struct {
     action: JscpdAction = .sweep,
@@ -28,6 +41,12 @@ pub const JscpdOpts = struct {
     baseline: ?[]const u8 = null,
     root: ?[]const u8 = null,
     json_out: ?[]const u8 = null,
+    baseline_from_ref: ?[]const u8 = null,
+};
+
+pub const HistoryOpts = struct {
+    range: []const u8 = default_history_range,
+    limit: u32 = default_history_limit,
 };
 
 pub const Cli = struct {
@@ -35,6 +54,7 @@ pub const Cli = struct {
     staged: bool = false,
     files: []const []const u8 = &.{},
     jscpd: JscpdOpts = .{},
+    history: HistoryOpts = .{},
     passthrough: ?[]const []const u8 = null,
 };
 
@@ -49,6 +69,9 @@ const Raw = struct {
     baseline: ?[]const u8 = null,
     root: ?[]const u8 = null,
     json_out: ?[]const u8 = null,
+    baseline_from_ref: ?[]const u8 = null,
+    range: ?[]const u8 = null,
+    limit: ?[]const u8 = null,
     passthrough: ?[]const []const u8 = null,
 };
 
@@ -98,6 +121,12 @@ fn collect(a: Allocator, argv: []const []const u8, why: *[]const u8) ParseError!
             raw.root = try takeValue(argv, &i, why);
         } else if (std.mem.eql(u8, arg, "--json-out")) {
             raw.json_out = try takeValue(argv, &i, why);
+        } else if (std.mem.eql(u8, arg, "--baseline-from-ref")) {
+            raw.baseline_from_ref = try takeValue(argv, &i, why);
+        } else if (std.mem.eql(u8, arg, "--range")) {
+            raw.range = try takeValue(argv, &i, why);
+        } else if (std.mem.eql(u8, arg, "--limit")) {
+            raw.limit = try takeValue(argv, &i, why);
         } else if (!std.mem.startsWith(u8, arg, "--")) {
             try raw.words.append(a, arg);
         } else {
@@ -113,6 +142,7 @@ fn parseMode(text: []const u8) ?Mode {
         .{ .text = "sweep", .mode = .sweep },
         .{ .text = "self-test", .mode = .self_test },
         .{ .text = "jscpd-ratchet", .mode = .jscpd_ratchet },
+        .{ .text = "jscpd-history", .mode = .jscpd_history },
         .{ .text = "ensure-zwanzig", .mode = .ensure_zwanzig },
         .{ .text = "zigmax", .mode = .zigmax },
     };
@@ -129,7 +159,11 @@ fn jscpdOpts(raw: Raw, why: *[]const u8) ParseError!JscpdOpts {
         .baseline = raw.baseline,
         .root = raw.root,
         .json_out = raw.json_out,
+        .baseline_from_ref = raw.baseline_from_ref,
     };
+    if (raw.range != null or raw.limit != null) {
+        return usageErr(why, "--range/--limit only apply to --mode jscpd-history");
+    }
     const word: ?[]const u8 = if (raw.words.items.len == 1) raw.words.items[0] else null;
     const have_action = word != null;
     const exact_one = if (raw.update_baseline) !have_action else have_action;
@@ -147,7 +181,42 @@ fn jscpdOpts(raw: Raw, why: *[]const u8) ParseError!JscpdOpts {
     if (opts.json_out != null and opts.action != .sweep) {
         return usageErr(why, "--json-out is only valid with the sweep action");
     }
+    if (opts.baseline_from_ref) |ref| {
+        if (opts.action == .update_baseline) {
+            return usageErr(why, "--baseline-from-ref is not valid with --update-baseline");
+        }
+        if (std.mem.startsWith(u8, ref, "-")) {
+            return usageErr(why, "--baseline-from-ref must not start with '-'");
+        }
+    }
     return opts;
+}
+
+fn historyOpts(raw: Raw, why: *[]const u8) ParseError!HistoryOpts {
+    assert(why.*.len == 0);
+    assert(max_history_limit >= default_history_limit);
+    const bad_ratchet = raw.update_baseline or raw.baseline != null or raw.root != null or
+        raw.json_out != null or raw.baseline_from_ref != null;
+    if (bad_ratchet or raw.staged or raw.files != null or raw.passthrough != null) {
+        return usageErr(why, "unrecognized arguments for --mode jscpd-history");
+    }
+    if (raw.words.items.len > 0) {
+        return usageErr(why, "unrecognized arguments for --mode jscpd-history");
+    }
+    const range = raw.range orelse default_history_range;
+    if (std.mem.startsWith(u8, range, "-")) {
+        return usageErr(why, "--range must not start with '-'");
+    }
+    const limit: u32 = if (raw.limit) |text| blk: {
+        const parsed = std.fmt.parseInt(u32, text, 10) catch {
+            return usageErr(why, "--limit must be a positive integer");
+        };
+        if (parsed == 0 or parsed > max_history_limit) {
+            return usageErr(why, "--limit must be between 1 and 1000");
+        }
+        break :blk parsed;
+    } else default_history_limit;
+    return .{ .range = range, .limit = limit };
 }
 
 /// Parse argv (without the program name). `why` receives a human message on `Usage`.
@@ -159,6 +228,15 @@ pub fn parse(a: Allocator, argv: []const []const u8, why: *[]const u8) ParseErro
     const scoped = raw.staged or raw.files != null;
     if (mode == .jscpd_ratchet) {
         return .{ .mode = mode, .jscpd = try jscpdOpts(raw, why) };
+    }
+    if (mode == .jscpd_history) {
+        return .{ .mode = mode, .history = try historyOpts(raw, why) };
+    }
+    if (raw.range != null or raw.limit != null) {
+        return usageErr(why, "--range/--limit only apply to --mode jscpd-history");
+    }
+    if (raw.baseline_from_ref != null) {
+        return usageErr(why, "--baseline-from-ref only applies to --mode jscpd-ratchet");
     }
     if (mode != .precommit and scoped) {
         return usageErr(why, "--staged/--files only apply to --mode precommit");
@@ -274,6 +352,42 @@ test "jscpd-ratchet needs exactly one action and validates option scope" {
     try expectUsage(&bad_files, "--files is only valid");
     const bad_json = [_][]const u8{ "--mode", "jscpd-ratchet", "precommit", "--json-out", "x" };
     try expectUsage(&bad_json, "--json-out is only valid");
+    const with_ref = [_][]const u8{
+        "--mode", "jscpd-ratchet", "precommit", "--baseline-from-ref", "origin/main",
+    };
+    const parsed_ref = try parse(arena.allocator(), &with_ref, &why);
+    try std.testing.expectEqualStrings("origin/main", parsed_ref.jscpd.baseline_from_ref.?);
+    const bad_ref_upd = [_][]const u8{
+        "--mode", "jscpd-ratchet", "--update-baseline", "--baseline-from-ref", "HEAD",
+    };
+    try expectUsage(&bad_ref_upd, "--baseline-from-ref is not valid");
+    const bad_ref_dash = [_][]const u8{
+        "--mode", "jscpd-ratchet", "sweep", "--baseline-from-ref", "-bad",
+    };
+    try expectUsage(&bad_ref_dash, "must not start with '-'");
+    try expectUsage(&.{ "--mode", "sweep", "--baseline-from-ref", "HEAD" }, "only applies");
+}
+
+test "jscpd-history uses defaults and validates range and limit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var why: []const u8 = "";
+    const def = try parse(arena.allocator(), &.{ "--mode", "jscpd-history" }, &why);
+    try std.testing.expect(def.mode == .jscpd_history);
+    try std.testing.expectEqualStrings(default_history_range, def.history.range);
+    try std.testing.expectEqual(default_history_limit, def.history.limit);
+    const custom = [_][]const u8{
+        "--mode", "jscpd-history", "--range", "HEAD~5..HEAD", "--limit", "5",
+    };
+    const c = try parse(arena.allocator(), &custom, &why);
+    try std.testing.expectEqualStrings("HEAD~5..HEAD", c.history.range);
+    try std.testing.expectEqual(@as(u32, 5), c.history.limit);
+    try expectUsage(&.{ "--mode", "jscpd-history", "--limit", "0" }, "between 1 and 1000");
+    try expectUsage(&.{ "--mode", "jscpd-history", "--limit", "1001" }, "between 1 and 1000");
+    try expectUsage(&.{ "--mode", "jscpd-history", "--limit", "abc" }, "positive integer");
+    try expectUsage(&.{ "--mode", "jscpd-history", "--range", "-bad" }, "must not start with '-'");
+    try expectUsage(&.{ "--mode", "jscpd-history", "--staged" }, "unrecognized arguments");
+    try expectUsage(&.{ "--mode", "sweep", "--range", "HEAD~1..HEAD" }, "only apply");
 }
 
 test "ensure-zwanzig keeps passthrough arguments verbatim" {

@@ -1400,12 +1400,7 @@ pub fn run_flag_cli(
     assert(config_path.len > 0);
     var res = try run_file(gpa, io, spec_path, config_path, opts);
     defer res.deinit(gpa);
-    if (opts.json_output) {
-        try write_json(w, &res);
-    } else {
-        try write_text(w, &res);
-    }
-    return res.exit_code();
+    return mutate.write_report(w, opts.json_output, &res, @This());
 }
 
 const QualityCli = struct {
@@ -1456,8 +1451,6 @@ const QualityCli = struct {
                 return false;
             }
             try self.obs_list.append(gpa, val);
-        } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
-            self.opts.workers = mutate.parse_workers(val, cpu_count) orelse return false;
         } else {
             try w.print("Error: unsupported quality option {s}\n", .{arg});
             return false;

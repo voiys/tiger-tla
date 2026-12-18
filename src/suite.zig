@@ -786,6 +786,7 @@ pub fn run_file(
         gpa,
         .limited(manifest_size_max),
     ) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         const msg = try std.fmt.allocPrint(
             gpa,
             "Cannot read suite manifest {s}: {s}",
@@ -985,6 +986,7 @@ fn run_conform_case(
         gpa,
         .limited(trace_size_max),
     ) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         const msg = try std.fmt.allocPrint(gpa, "Cannot read trace {s}: {s}", .{
             trace_path, @errorName(err),
         });
@@ -1534,8 +1536,6 @@ const SuiteCli = struct {
         if (std.mem.eql(u8, arg, "--filter") or std.mem.eql(u8, arg, "-filter")) {
             if (val.len == 0) return false;
             self.opts.filter = val;
-        } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
-            self.opts.workers = mutate.parse_workers(val, cpu_count) orelse return false;
         } else {
             try w.print("Error: unsupported suite option {s}\n", .{arg});
             return false;
@@ -1566,12 +1566,7 @@ pub fn run_cli(
     cli.opts.library_dirs = cli.base.lib_dirs.items;
     var res = try run_file(gpa, io, cli.base.positional.?, cli.opts);
     defer res.deinit(gpa);
-    if (cli.opts.json_output) {
-        try write_json(w, &res);
-    } else {
-        try write_text(w, &res);
-    }
-    return res.exit_code();
+    return mutate.write_report(w, cli.opts.json_output, &res, @This());
 }
 
 // ==================================================================== tests

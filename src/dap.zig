@@ -365,7 +365,8 @@ pub const DapSession = struct {
 
         const cfg_path = try resolve_cfg_path_owned(self.gpa, spec_path, cfg_path_opt);
         defer self.gpa.free(cfg_path);
-        const cfg_src = read_file_native(self.gpa, io, cfg_path) catch null;
+        const cfg_src = mem_util.read_file_capped(self.gpa, io, cfg_path, 4 * 1024 * 1024) catch
+            null;
         if (cfg_src) |cs| {
             defer self.gpa.free(cs);
             var cdiag: cfg_parser.Diagnostic = .{};
@@ -733,6 +734,37 @@ pub const DapSession = struct {
         return jsonrpc.handle_batch(self, DapSession.handle_message, raw_input);
     }
 
+    const dap_commands = std.StaticStringMap(enum {
+        initialize,
+        launch,
+        configuration_done,
+        set_breakpoints,
+        set_exc_bp,
+        threads,
+        stack_trace,
+        scopes,
+        variables,
+        step_forward,
+        step_back,
+        cont,
+        reverse_continue,
+        pause,
+        evaluate,
+        terminate,
+        disconnect,
+    }).initComptime(.{
+        .{ "initialize", .initialize },                .{ "launch", .launch },
+        .{ "attach", .launch },                        .{ "threads", .threads },
+        .{ "configurationDone", .configuration_done }, .{ "setBreakpoints", .set_breakpoints },
+        .{ "scopes", .scopes },                        .{ "setExceptionBreakpoints", .set_exc_bp },
+        .{ "stackTrace", .stack_trace },               .{ "variables", .variables },
+        .{ "next", .step_forward },                    .{ "stepIn", .step_forward },
+        .{ "stepOut", .step_forward },                 .{ "stepBack", .step_back },
+        .{ "continue", .cont },                        .{ "pause", .pause },
+        .{ "reverseContinue", .reverse_continue },     .{ "evaluate", .evaluate },
+        .{ "terminate", .terminate },                  .{ "disconnect", .disconnect },
+    });
+
     fn dispatch_command(
         self: *DapSession,
         req_seq: i64,
@@ -742,64 +774,44 @@ pub const DapSession = struct {
     ) !void {
         assert(cmd.len > 0);
         assert(out_msgs.items.len <= 1024);
-        if (std.mem.eql(u8, cmd, "initialize")) {
-            try self.on_initialize(req_seq, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "launch") or std.mem.eql(u8, cmd, "attach")) {
-            try self.on_launch(req_seq, cmd, args, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "configurationDone")) {
-            self.configured = true;
-            try self.push_ok(req_seq, cmd, null, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "setBreakpoints")) {
-            try self.on_set_breakpoints(req_seq, args, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "setExceptionBreakpoints")) {
-            try self.push_ok(req_seq, cmd, "{\"breakpoints\":[]}", out_msgs);
-        } else if (std.mem.eql(u8, cmd, "threads")) {
-            try self.on_threads(req_seq, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "stackTrace")) {
-            try self.on_stack_trace(req_seq, args, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "scopes")) {
-            try self.on_scopes(req_seq, args, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "variables")) {
-            try self.on_variables(req_seq, args, out_msgs);
-        } else {
-            try self.dispatch_control(req_seq, cmd, args, out_msgs);
-        }
-    }
-
-    fn dispatch_control(
-        self: *DapSession,
-        req_seq: i64,
-        cmd: []const u8,
-        args: ?std.json.Value,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(cmd.len > 0);
-        assert(out_msgs.items.len <= 1024);
-        if (std.mem.eql(u8, cmd, "next") or
-            std.mem.eql(u8, cmd, "stepIn") or
-            std.mem.eql(u8, cmd, "stepOut"))
-        {
-            try self.on_step_forward(req_seq, cmd, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "stepBack")) {
-            try self.on_step_back(req_seq, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "continue")) {
-            try self.on_continue(req_seq, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "reverseContinue")) {
-            try self.on_reverse_continue(req_seq, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "pause")) {
-            try self.push_ok(req_seq, cmd, null, out_msgs);
-            try self.push_stopped(.pause, "Paused by user", out_msgs);
-        } else if (std.mem.eql(u8, cmd, "evaluate")) {
-            try self.on_evaluate(req_seq, args, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "terminate")) {
-            self.should_exit = true;
-            try self.push_ok(req_seq, cmd, null, out_msgs);
-            try self.push_event("terminated", null, out_msgs);
-        } else if (std.mem.eql(u8, cmd, "disconnect")) {
-            self.should_exit = true;
-            try self.push_ok(req_seq, cmd, null, out_msgs);
-        } else {
-            try self.push_error(req_seq, cmd, "Unsupported DAP command", out_msgs);
+        const kind = dap_commands.get(cmd) orelse
+            return self.push_error(req_seq, cmd, "Unsupported DAP command", out_msgs);
+        switch (kind) {
+            .initialize => try self.on_initialize(req_seq, out_msgs),
+            .launch => try self.on_launch(req_seq, cmd, args, out_msgs),
+            .configuration_done => {
+                self.configured = true;
+                try self.push_ok(req_seq, cmd, null, out_msgs);
+            },
+            .set_breakpoints => try self.on_set_breakpoints(req_seq, args, out_msgs),
+            .set_exc_bp => try self.push_ok(
+                req_seq,
+                cmd,
+                "{\"breakpoints\":[]}",
+                out_msgs,
+            ),
+            .threads => try self.on_threads(req_seq, out_msgs),
+            .stack_trace => try self.on_stack_trace(req_seq, args, out_msgs),
+            .scopes => try self.on_scopes(req_seq, args, out_msgs),
+            .variables => try self.on_variables(req_seq, args, out_msgs),
+            .step_forward => try self.on_step_forward(req_seq, cmd, out_msgs),
+            .step_back => try self.on_step_back(req_seq, out_msgs),
+            .cont => try self.on_continue(req_seq, out_msgs),
+            .reverse_continue => try self.on_reverse_continue(req_seq, out_msgs),
+            .pause => {
+                try self.push_ok(req_seq, cmd, null, out_msgs);
+                try self.push_stopped(.pause, "Paused by user", out_msgs);
+            },
+            .evaluate => try self.on_evaluate(req_seq, args, out_msgs),
+            .terminate => {
+                self.should_exit = true;
+                try self.push_ok(req_seq, cmd, null, out_msgs);
+                try self.push_event("terminated", null, out_msgs);
+            },
+            .disconnect => {
+                self.should_exit = true;
+                try self.push_ok(req_seq, cmd, null, out_msgs);
+            },
         }
     }
 
@@ -1994,6 +2006,7 @@ pub const DapSession = struct {
             &pdiag,
         ) catch |err| {
             cp.restore(&b.store);
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             const msg = try std.fmt.allocPrint(
                 self.gpa,
                 "Parse error: {s} (col {d})",
@@ -2508,19 +2521,6 @@ fn resolve_cfg_path_owned(gpa: Allocator, spec_path: []const u8, cfg_opt: ?[]con
         return out;
     }
     return try std.mem.concat(gpa, u8, &.{ spec_path, ".cfg" });
-}
-
-fn read_file_native(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    assert(path.len > 0);
-    assert(has_native_io);
-    const dir_path = std.fs.path.dirname(path) orelse ".";
-    const base = std.fs.path.basename(path);
-    var dir = if (std.fs.path.isAbsolute(dir_path))
-        try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
-    else
-        try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-    defer dir.close(io);
-    return dir.readFileAlloc(io, base, gpa, .limited(4 * 1024 * 1024));
 }
 
 // ==================================================================== Unit Tests

@@ -1,5 +1,6 @@
 //! Comptime deinit/clear of every unmanaged std container field of a struct (std shapes only).
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Names = []const []const u8;
@@ -173,7 +174,7 @@ pub fn ensure_dir_path(io: std.Io, dir_path: []const u8) !void {
 }
 
 test "ensure_dir_path handles symlinks, nested subdirs, and rejects regular files" {
-    if (@import("builtin").target.os.tag == .freestanding) return error.SkipZigTest;
+    if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -197,4 +198,64 @@ test "ensure_dir_path handles symlinks, nested subdirs, and rejects regular file
     var d = try tmp.dir.openDir(io, "real/sub/deep", .{});
     d.close(io);
     try std.testing.expectError(error.NotDir, ensure_dir_path(io, file_path));
+}
+
+/// Reads at most `max_bytes` from `path` (absolute or cwd-relative).
+pub fn read_file_capped(
+    gpa: Allocator,
+    io: std.Io,
+    path: []const u8,
+    max_bytes: usize,
+) ![]u8 {
+    assert(path.len > 0);
+    assert(max_bytes > 0);
+    const limit: std.Io.Limit = .limited(max_bytes);
+    if (std.fs.path.isAbsolute(path)) {
+        const dir_path = std.fs.path.dirname(path) orelse "/";
+        const base = std.fs.path.basename(path);
+        if (base.len == 0) return error.BadPathName;
+        var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+        defer dir.close(io);
+        return dir.readFileAlloc(io, base, gpa, limit);
+    }
+    const base = std.fs.path.basename(path);
+    if (base.len == 0) return error.BadPathName;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, limit);
+}
+
+/// Writes `data` to `path` (absolute or cwd-relative), replacing any existing file.
+pub fn write_file_at(io: std.Io, path: []const u8, data: []const u8) !void {
+    assert(path.len > 0);
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const base = std.fs.path.basename(path);
+    assert(base.len <= path.len);
+    if (base.len == 0) return error.BadPathName;
+    var dir = if (std.fs.path.isAbsolute(dir_path))
+        try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
+    else
+        try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = base, .data = data });
+}
+
+test "read_file_capped and write_file_at round-trip, enforce cap, and reject root" {
+    if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/note.txt", .{&tmp.sub_path});
+    defer gpa.free(rel);
+    try write_file_at(io, rel, "hello world");
+    const got = try read_file_capped(gpa, io, rel, 64);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("hello world", got);
+    try std.testing.expectError(error.StreamTooLong, read_file_capped(gpa, io, rel, 4));
+    try std.testing.expectError(error.BadPathName, read_file_capped(gpa, io, "/", 64));
+    try std.testing.expectError(error.BadPathName, write_file_at(io, "/", "x"));
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_len = try std.Io.Dir.cwd().realPathFile(io, rel, &abs_buf);
+    const abs_got = try read_file_capped(gpa, io, abs_buf[0..abs_len], 64);
+    defer gpa.free(abs_got);
+    try std.testing.expectEqualStrings("hello world", abs_got);
 }

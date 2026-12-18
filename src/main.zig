@@ -997,21 +997,13 @@ pub const SpecPaths = struct {
 pub fn resolve_paths(gpa: std.mem.Allocator, spec: []const u8, config: ?[]const u8) !SpecPaths {
     assert(spec.len > 0);
     if (config) |c| assert(c.len > 0);
-    const spec_path = if (std.mem.endsWith(u8, spec, ".tla"))
-        try gpa.dupe(u8, spec)
-    else
-        try std.mem.concat(gpa, u8, &.{ spec, ".tla" });
-    errdefer gpa.free(spec_path);
-    const file = std.fs.path.basename(spec_path);
-    const module_name = file[0 .. file.len - ".tla".len];
-    const config_path = if (config) |c|
-        (if (std.mem.endsWith(u8, c, ".cfg"))
-            try gpa.dupe(u8, c)
-        else
-            try std.mem.concat(gpa, u8, &.{ c, ".cfg" }))
-    else
-        try std.mem.concat(gpa, u8, &.{ spec_path[0 .. spec_path.len - ".tla".len], ".cfg" });
-    return .{ .spec_path = spec_path, .config_path = config_path, .module_name = module_name };
+    const resolved = try tiger_tla.mutate.resolve_spec_paths(gpa, spec, config);
+    const file = std.fs.path.basename(resolved.spec_path);
+    return .{
+        .spec_path = resolved.spec_path,
+        .config_path = resolved.config_path,
+        .module_name = file[0 .. file.len - ".tla".len],
+    };
 }
 
 // ---- engine hook ----
@@ -2434,15 +2426,7 @@ fn execute_pcal(
 fn write_file_path(io: std.Io, path: []const u8, data: []const u8) !void {
     assert(path.len > 0);
     assert(data.len <= tiger_tla.lexer.source_size_max);
-    const dir_path = std.fs.path.dirname(path) orelse ".";
-    const base = std.fs.path.basename(path);
-    if (base.len == 0) return error.BadPathName;
-    var dir = if (std.fs.path.isAbsolute(dir_path))
-        try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
-    else
-        try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-    defer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = base, .data = data });
+    return tiger_tla.mem_util.write_file_at(io, path, data);
 }
 
 fn run_lsp_cli(
@@ -2469,15 +2453,7 @@ fn run_lsp_cli(
 fn read_file_path(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     assert(path.len > 0);
     assert(path.len <= std.fs.max_path_bytes);
-    const limit: std.Io.Limit = .limited(tiger_tla.lexer.source_size_max);
-    if (std.fs.path.isAbsolute(path)) {
-        const dir_path = std.fs.path.dirname(path) orelse "/";
-        const base = std.fs.path.basename(path);
-        var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
-        defer dir.close(io);
-        return dir.readFileAlloc(io, base, gpa, limit);
-    }
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, limit);
+    return tiger_tla.mem_util.read_file_capped(gpa, io, path, tiger_tla.lexer.source_size_max);
 }
 
 const fix_usage =
@@ -3097,6 +3073,7 @@ fn execute_check_request(
         return;
     }
     const raw_tla = read_file_path(gpa, env.io, request.spec_path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         result.* = .{
             .status = .parse_error,
             .message = try std.fmt.allocPrint(

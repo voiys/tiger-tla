@@ -1,0 +1,55 @@
+id: zig-no-oom-swallow-allocprint
+language: zig
+severity: error
+message: "Do not call allocPrint/allocPrintSentinel inside a catch handler without checking/forwarding error.OutOfMemory first."
+note: "Add `if (err == error.OutOfMemory) return error.OutOfMemory;` (or handle `error.OutOfMemory` in a switch) before formatting the error message."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: catch_expression
+  all:
+    - has:
+        follows:
+          regex: "^catch$"
+          stopBy: end
+        not:
+          kind: payload
+        all:
+          - any:
+              - kind: call_expression
+                has:
+                  field: function
+                  any:
+                    - kind: field_expression
+                      has:
+                        field: member
+                        regex: "^allocPrint(Sentinel)?$"
+                    - kind: identifier
+                      regex: "^allocPrint(Sentinel)?$"
+              - has:
+                  stopBy: end
+                  kind: call_expression
+                  has:
+                    field: function
+                    any:
+                      - kind: field_expression
+                        has:
+                          field: member
+                          regex: "^allocPrint(Sentinel)?$"
+                      - kind: identifier
+                        regex: "^allocPrint(Sentinel)?$"
+          - not:
+              has:
+                stopBy: end
+                kind: identifier
+                regex: "^OutOfMemory$"
+    - not:
+        matches: in-zig-test

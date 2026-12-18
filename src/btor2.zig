@@ -24,8 +24,7 @@ const eval = @import("eval.zig");
 const types = @import("types.zig");
 const gpu_lower = @import("gpu_lower.zig");
 const simulate = @import("simulate.zig");
-const module_loader = @import("module_loader.zig");
-const cfg_parser = @import("cfg_parser.zig");
+const spec_load = @import("spec_load.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
@@ -2788,6 +2787,15 @@ const ExprLowerer = struct {
         assert(self.b.bv1 == 1);
         if (cond == self.b.one1) return yes;
         if (cond == self.b.zero1) return no;
+        if (try self.sym_ite_leaf(cond, yes, no)) |res| return res;
+        if (yes == .bv_set) return self.sym_ite_set_const(cond, yes.bv_set, no, false);
+        if (no == .bv_set) return self.sym_ite_set_const(cond, no.bv_set, yes, true);
+        return self.sym_ite_compound(cond, yes, no);
+    }
+
+    fn sym_ite_leaf(self: *ExprLowerer, cond: u32, yes: SymVal, no: SymVal) BtorError!?SymVal {
+        assert(self.b.width_of(cond) == 1);
+        assert(self.b.bv1 == 1);
         if (yes == .bv_bool and no == .bv_bool) {
             return .{ .bv_bool = try self.b.ite(cond, yes.bv_bool, no.bv_bool) };
         }
@@ -2803,16 +2811,10 @@ const ExprLowerer = struct {
             } };
         }
         if (yes == .bv_enum and no == .const_val) {
-            const idx = find_val_index(&self.env.pool, yes.bv_enum.vals, no.const_val) orelse
-                return error.Unsupported;
-            const cn = try self.b.const_u64(self.b.width_of(yes.bv_enum.nid), idx);
-            return .{ .bv_enum = .{
-                .nid = try self.b.ite(cond, yes.bv_enum.nid, cn),
-                .vals = yes.bv_enum.vals,
-            } };
+            return try self.sym_ite_enum_const(cond, yes.bv_enum, no.const_val, false);
         }
         if (no == .bv_enum and yes == .const_val) {
-            return self.sym_ite(try self.b.un_op(.not_op, cond), no, yes);
+            return try self.sym_ite_enum_const(cond, no.bv_enum, yes.const_val, true);
         }
         if (yes == .const_val and no == .const_val) {
             if (self.env.pool.value_eq(yes.const_val, no.const_val) catch false) return yes;
@@ -2829,18 +2831,46 @@ const ExprLowerer = struct {
                 .vals = yes.bv_set.vals,
             } };
         }
-        if (yes == .bv_set) {
-            const nm = (try self.const_set_as_mask(no, yes.bv_set.vals)) orelse
-                return error.Unsupported;
-            return .{ .bv_set = .{
-                .nid = try self.b.ite(cond, yes.bv_set.nid, nm),
-                .vals = yes.bv_set.vals,
-            } };
-        }
-        if (no == .bv_set) {
-            return self.sym_ite(try self.b.un_op(.not_op, cond), no, yes);
-        }
-        return self.sym_ite_compound(cond, yes, no);
+        return null;
+    }
+
+    fn sym_ite_enum_const(
+        self: *ExprLowerer,
+        cond: u32,
+        bv: anytype,
+        cv: ValueId,
+        flip: bool,
+    ) BtorError!SymVal {
+        assert(self.b.width_of(cond) == 1);
+        assert(bv.vals.len > 0);
+        const idx = find_val_index(&self.env.pool, bv.vals, cv) orelse
+            return error.Unsupported;
+        const cn = try self.b.const_u64(self.b.width_of(bv.nid), idx);
+        const t_nid = if (flip) cn else bv.nid;
+        const f_nid = if (flip) bv.nid else cn;
+        return .{ .bv_enum = .{
+            .nid = try self.b.ite(cond, t_nid, f_nid),
+            .vals = bv.vals,
+        } };
+    }
+
+    fn sym_ite_set_const(
+        self: *ExprLowerer,
+        cond: u32,
+        bv: anytype,
+        other: SymVal,
+        flip: bool,
+    ) BtorError!SymVal {
+        assert(self.b.width_of(cond) == 1);
+        assert(self.b.bv1 == 1);
+        const mask = (try self.const_set_as_mask(other, bv.vals)) orelse
+            return error.Unsupported;
+        const t_nid = if (flip) mask else bv.nid;
+        const f_nid = if (flip) bv.nid else mask;
+        return .{ .bv_set = .{
+            .nid = try self.b.ite(cond, t_nid, f_nid),
+            .vals = bv.vals,
+        } };
     }
 
     fn sym_ite_compound(self: *ExprLowerer, cond: u32, yes: SymVal, no: SymVal) BtorError!SymVal {
@@ -2877,50 +2907,7 @@ const ExprLowerer = struct {
     fn sym_ite_scalar(self: *ExprLowerer, cond: u32, yes: SymVal, no: SymVal) BtorError!SymVal {
         assert(self.b.width_of(cond) == 1);
         assert(self.b.bv1 == 1);
-        if (yes == .bv_bool and no == .bv_bool) {
-            return .{ .bv_bool = try self.b.ite(cond, yes.bv_bool, no.bv_bool) };
-        }
-        if (yes == .bv_int and no == .bv_int) {
-            return .{ .bv_int = try self.b.ite(cond, yes.bv_int, no.bv_int) };
-        }
-        if (yes == .bv_enum and no == .bv_enum and yes.bv_enum.vals.ptr == no.bv_enum.vals.ptr) {
-            return .{ .bv_enum = .{
-                .nid = try self.b.ite(cond, yes.bv_enum.nid, no.bv_enum.nid),
-                .vals = yes.bv_enum.vals,
-            } };
-        }
-        if (yes == .bv_enum and no == .const_val) {
-            const idx = find_val_index(&self.env.pool, yes.bv_enum.vals, no.const_val) orelse
-                return error.Unsupported;
-            const cn = try self.b.const_u64(self.b.width_of(yes.bv_enum.nid), idx);
-            return .{ .bv_enum = .{
-                .nid = try self.b.ite(cond, yes.bv_enum.nid, cn),
-                .vals = yes.bv_enum.vals,
-            } };
-        }
-        if (no == .bv_enum and yes == .const_val) {
-            const idx = find_val_index(&self.env.pool, no.bv_enum.vals, yes.const_val) orelse
-                return error.Unsupported;
-            const cn = try self.b.const_u64(self.b.width_of(no.bv_enum.nid), idx);
-            return .{ .bv_enum = .{
-                .nid = try self.b.ite(cond, cn, no.bv_enum.nid),
-                .vals = no.bv_enum.vals,
-            } };
-        }
-        if (yes == .const_val and no == .const_val) {
-            if (self.env.pool.value_eq(yes.const_val, no.const_val) catch false) return yes;
-            const vals = try self.arena.alloc(ValueId, 2);
-            vals[0] = no.const_val;
-            vals[1] = yes.const_val;
-            return .{ .bv_enum = .{ .nid = cond, .vals = vals } };
-        }
-        if (yes == .bv_set and no == .bv_set and yes.bv_set.vals.ptr == no.bv_set.vals.ptr) {
-            return .{ .bv_set = .{
-                .nid = try self.b.ite(cond, yes.bv_set.nid, no.bv_set.nid),
-                .vals = yes.bv_set.vals,
-            } };
-        }
-        return error.Unsupported;
+        return (try self.sym_ite_leaf(cond, yes, no)) orelse error.Unsupported;
     }
 
     fn start_case(self: *ExprLowerer, nid: NodeId, ce: anytype, cur_env: u32) BtorError!void {
@@ -5782,21 +5769,13 @@ fn build_violation_result(
     const n = env.var_count();
     assert(trace_acts.len >= 1);
     assert(trace_rows.len == trace_acts.len * n);
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(gpa);
-    for (0..trace_acts.len) |k| {
-        const r = trace_rows[k * n .. (k + 1) * n];
-        const nxt: ?[]const ValueId = if (k + 1 < trace_acts.len)
-            trace_rows[(k + 1) * n .. (k + 2) * n]
-        else
-            null;
-        const prev: ?[]const ValueId = if (diff_trace and k > 0)
-            trace_rows[(k - 1) * n .. k * n]
-        else
-            null;
-        try simulate.write_state_diff(gpa, env, &buf, k + 1, trace_acts[k], r, nxt, prev);
-    }
-    const trace_text = try buf.toOwnedSlice(gpa);
+    const trace_text = try spec_load.format_trace_text(
+        gpa,
+        env,
+        trace_rows,
+        trace_acts,
+        diff_trace,
+    );
     errdefer gpa.free(trace_text);
     const owned_msg = try gpa.dupe(u8, msg);
     errdefer gpa.free(owned_msg);
@@ -5920,6 +5899,7 @@ fn run_ic3_with_solver(
     var exp_opts = opts.export_opts;
     exp_opts.check_deadlock = opts.check_deadlock and env.check_deadlock;
     var exported = export_model(gpa, env, exp_opts) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{
             .status = .runtime_error,
             .message = try std.fmt.allocPrint(gpa, "BTOR2 export failed: {s}", .{@errorName(err)}),
@@ -6118,18 +6098,22 @@ fn run_and_interpret_argv(
         .stdout_limit = .limited(max_solver_output),
         .stderr_limit = .limited(1024 * 1024),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(solver_timeout_s), .clock = .awake } },
-    }) catch return .{
-        .status = .runtime_error,
-        .message = try std.fmt.allocPrint(
-            gpa,
-            "Failed to invoke IC3 solver '{s}'.",
-            .{solver_path},
-        ),
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{
+            .status = .runtime_error,
+            .message = try std.fmt.allocPrint(
+                gpa,
+                "Failed to invoke IC3 solver '{s}'.",
+                .{solver_path},
+            ),
+        };
     };
     defer gpa.free(run.stdout);
     defer gpa.free(run.stderr);
 
-    var parsed = parse_witness(gpa, run.stdout, expect_bads) catch {
+    var parsed = parse_witness(gpa, run.stdout, expect_bads) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{
             .status = .runtime_error,
             .message = try std.fmt.allocPrint(
@@ -6212,13 +6196,16 @@ fn interpret_solver_verdict(
                 exported,
                 parsed,
                 opts.diff_trace,
-            ) catch |err| .{
-                .status = .runtime_error,
-                .message = try std.fmt.allocPrint(
-                    gpa,
-                    "BTOR2 witness from '{s}' failed replay verification: {s}",
-                    .{ solver_path, @errorName(err) },
-                ),
+            ) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return .{
+                    .status = .runtime_error,
+                    .message = try std.fmt.allocPrint(
+                        gpa,
+                        "BTOR2 witness from '{s}' failed replay verification: {s}",
+                        .{ solver_path, @errorName(err) },
+                    ),
+                };
             };
         },
         .unsat => {
@@ -6301,42 +6288,20 @@ pub const LoadedSpec = struct {
     ) !?[]u8 {
         assert(spec_path.len > 0);
         assert(!self.env_ready);
-        var loaded: module_loader.Loaded = undefined;
-        var diag: module_loader.LoadDiagnostic = .{};
-        defer diag.deinit(gpa);
-        module_loader.load_diag_opts(
+        var files = switch (try spec_load.load_spec_and_cfg(
             gpa,
             io,
             &self.strings,
             &self.store,
             spec_path,
-            &loaded,
-            &diag,
-            .{ .library_dirs = library_dirs },
-        ) catch |err| {
-            return try std.fmt.allocPrint(gpa, "Failed to load {s}: {s}", .{
-                spec_path, @errorName(err),
-            });
+            cfg_path,
+            library_dirs,
+            &self.cfg,
+        )) {
+            .ok => |f| f,
+            .fail => |fail| return fail.message,
         };
-        defer loaded.deinit(gpa);
-        const derived = if (std.mem.endsWith(u8, spec_path, ".tla"))
-            try std.mem.concat(gpa, u8, &.{ spec_path[0 .. spec_path.len - 4], ".cfg" })
-        else
-            try std.mem.concat(gpa, u8, &.{ spec_path, ".cfg" });
-        defer gpa.free(derived);
-        const cp = cfg_path orelse derived;
-        const lim: std.Io.Limit = .limited(1 << 20);
-        const cfg_text = std.Io.Dir.cwd().readFileAlloc(io, cp, gpa, lim) catch |err| {
-            return try std.fmt.allocPrint(gpa, "Failed to read config {s}: {s}", .{
-                cp, @errorName(err),
-            });
-        };
-        defer gpa.free(cfg_text);
-        cfg_parser.parse(gpa, &self.strings, cfg_text, &self.cfg) catch |err| {
-            return try std.fmt.allocPrint(gpa, "Failed to parse config {s}: {s}", .{
-                cp, @errorName(err),
-            });
-        };
+        defer files.deinit(gpa);
         var err_buf: std.ArrayList(u8) = .empty;
         defer err_buf.deinit(gpa);
         ModelEnv.init_in_place_io(
@@ -6344,11 +6309,12 @@ pub const LoadedSpec = struct {
             gpa,
             &self.strings,
             &self.store,
-            loaded.root,
+            files.loaded.root,
             &self.cfg,
             &err_buf,
             io,
         ) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             const detail = if (err_buf.items.len > 0) err_buf.items else @errorName(err);
             return try std.fmt.allocPrint(gpa, "Model setup failed: {s}", .{detail});
         };
@@ -6377,6 +6343,7 @@ pub fn export_file(
         return .{ .ok = false, .message = err_msg };
     }
     var exported = export_model(gpa, &spec.env, opts) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{
             .ok = false,
             .message = try std.fmt.allocPrint(gpa, "BTOR2 export failed: {s}", .{@errorName(err)}),
@@ -6385,6 +6352,7 @@ pub fn export_file(
     defer exported.deinit(gpa);
     const wf: std.Io.Dir.WriteFileOptions = .{ .sub_path = out_path, .data = exported.btor2_text };
     std.Io.Dir.cwd().writeFile(io, wf) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{
             .ok = false,
             .message = try std.fmt.allocPrint(gpa, "Failed to write {s}: {s}", .{
@@ -6430,347 +6398,6 @@ pub fn run_ic3_file(
 
 // ==================================================================== Unit tests
 
-test "BTOR2 export: DieHard lowers cleanly and simulates counterexample witness" {
-    const gpa = std.testing.allocator;
-    const tla =
-        \\---- MODULE DieHard ----
-        \\EXTENDS Integers
-        \\VARIABLES small, big
-        \\TypeOK == small \in 0..3 /\ big \in 0..5
-        \\Init == small = 0 /\ big = 0
-        \\FillSmall == small' = 3 /\ UNCHANGED big
-        \\FillBig == big' = 5 /\ UNCHANGED small
-        \\EmptySmall == small' = 0 /\ UNCHANGED big
-        \\EmptyBig == big' = 0 /\ UNCHANGED small
-        \\SmallToBig ==
-        \\  IF big + small <= 5 THEN big' = big + small /\ small' = 0
-        \\  ELSE big' = 5 /\ small' = small - (5 - big)
-        \\BigToSmall ==
-        \\  IF big + small <= 3 THEN small' = big + small /\ big' = 0
-        \\  ELSE small' = 3 /\ big' = big - (3 - small)
-        \\Next == FillSmall \/ FillBig \/ EmptySmall \/ EmptyBig \/ SmallToBig \/ BigToSmall
-        \\NotFour == big # 4
-        \\====
-    ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK NotFour\nCHECK_DEADLOCK FALSE\n";
-    var tm = try simulate.TestModel.create(gpa, tla, cfg);
-    defer tm.destroy(gpa);
-    var exp = try export_model(gpa, &tm.env, .{});
-    defer exp.deinit(gpa);
-    try std.testing.expect(!exp.use_init_done);
-    try std.testing.expect(exp.exact_domains);
-    try std.testing.expectEqual(@as(usize, 2), exp.states.len);
-    try std.testing.expectEqual(@as(usize, 2), exp.bads.len);
-    try std.testing.expect(std.mem.indexOf(u8, exp.btor2_text, "sort bitvec 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, exp.btor2_text, "inv_NotFour") != null);
-}
-
-test "BTOR2 export: multi-state Init emits __init_done latch and witness decodes cleanly" {
-    const gpa = std.testing.allocator;
-    const tla =
-        \\---- MODULE MultiCounter ----
-        \\EXTENDS Integers
-        \\VARIABLES x, y
-        \\TypeOK == x \in 0..4 /\ y \in 0..4
-        \\Init == x \in 0..2 /\ y = x
-        \\Next == x < 4 /\ x' = x + 1 /\ y' = y + 1
-        \\Inv == x < 4
-        \\====
-    ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var tm = try simulate.TestModel.create(gpa, tla, cfg);
-    defer tm.destroy(gpa);
-    var exp = try export_model(gpa, &tm.env, .{});
-    defer exp.deinit(gpa);
-    try std.testing.expect(exp.use_init_done);
-    try std.testing.expect(std.mem.indexOf(u8, exp.btor2_text, "__init_done") != null);
-    // Construct a minimal BTOR2 witness using #0..#3 state assignments and verify replay.
-    const wit_text =
-        \\sat
-        \\b0
-        \\#0
-        \\0 0 __init_done#0
-        \\1 000 x#0
-        \\2 000 y#0
-        \\@0
-        \\0 010 __init_x@0
-        \\1 010 __init_y@0
-        \\#1
-        \\0 1 __init_done#1
-        \\1 010 x#1
-        \\2 010 y#1
-        \\@1
-        \\#2
-        \\0 1 __init_done#2
-        \\1 011 x#2
-        \\2 011 y#2
-        \\@2
-        \\#3
-        \\0 1 __init_done#3
-        \\1 100 x#3
-        \\2 100 y#3
-        \\@3
-        \\.
-    ;
-    var parsed = try parse_witness(gpa, wit_text, 1);
-    defer parsed.deinit(gpa);
-    try std.testing.expectEqual(WitnessVerdict.sat, parsed.verdict);
-    var res = try decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false);
-    defer res.deinit(gpa);
-    try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
-    try std.testing.expectEqual(@as(u32, 3), res.depth);
-    try std.testing.expect(res.trace_text != null);
-}
-
-test "BTOR2 export: records, fixed-domain functions, bitsets, and witness unsat parsing" {
-    const gpa = std.testing.allocator;
-    const tla =
-        \\---- MODULE MiniCommit ----
-        \\VARIABLES st, done, msgs
-        \\Nodes == {"a", "b"}
-        \\TypeOK == /\ st \in [Nodes -> {"work", "prep", "comm"}]
-        \\          /\ done \in BOOLEAN
-        \\          /\ msgs \subseteq Nodes
-        \\Init == st = [n \in Nodes |-> "work"] /\ done = FALSE /\ msgs = {}
-        \\Prep(n) == /\ st[n] = "work"
-        \\           /\ st' = [st EXCEPT ![n] = "prep"]
-        \\           /\ msgs' = msgs \cup {n}
-        \\           /\ UNCHANGED done
-        \\Finish == /\ ~done /\ msgs = Nodes /\ done' = TRUE /\ UNCHANGED <<st, msgs>>
-        \\Next == Finish \/ \E n \in Nodes : Prep(n)
-        \\Safe == done => msgs = Nodes
-        \\====
-    ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Safe\nCHECK_DEADLOCK FALSE\n";
-    var tm = try simulate.TestModel.create(gpa, tla, cfg);
-    defer tm.destroy(gpa);
-    var exp = try export_model(gpa, &tm.env, .{});
-    defer exp.deinit(gpa);
-    try std.testing.expect(exp.exact_domains);
-    try std.testing.expectEqual(@as(usize, 4), exp.states.len);
-    try std.testing.expectEqual(@as(usize, 2), exp.bads.len);
-    // Partial unsat (only b0) must stay unknown; both b0 and b1 => unsat.
-    var p_partial = try parse_witness(gpa, "unsat\nb0\n", 2);
-    defer p_partial.deinit(gpa);
-    try std.testing.expectEqual(WitnessVerdict.unknown, p_partial.verdict);
-    var p_all = try parse_witness(gpa, "unsat\nb0\nunsat\nb1\n", 2);
-    defer p_all.deinit(gpa);
-    try std.testing.expectEqual(WitnessVerdict.unsat, p_all.verdict);
-}
-
-test "BTOR2 witness simulator reconstructs intermediate states from input-only trace" {
-    const gpa = std.testing.allocator;
-    const tla =
-        \\---- MODULE StepSim ----
-        \\EXTENDS Integers
-        \\VARIABLES x
-        \\TypeOK == x \in 0..3
-        \\Init == x = 0
-        \\Next == x < 3 /\ x' = x + 1
-        \\Inv == x < 2
-        \\====
-    ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var tm = try simulate.TestModel.create(gpa, tla, cfg);
-    defer tm.destroy(gpa);
-    var exp = try export_model(gpa, &tm.env, .{});
-    defer exp.deinit(gpa);
-    // Input-only witness (no #1, #2 state lines): simulator must reconstruct x=0 -> 1 -> 2!
-    const wit_text =
-        \\sat
-        \\b0
-        \\#0
-        \\0 00 x#0
-        \\@0
-        \\@1
-        \\@2
-        \\.
-    ;
-    var parsed = try parse_witness(gpa, wit_text, 1);
-    defer parsed.deinit(gpa);
-    var res = try decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false);
-    defer res.deinit(gpa);
-    try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
-    try std.testing.expectEqual(@as(u32, 3), res.depth);
-}
-
-fn constraint_witness(gpa: Allocator, steps: u32) BtorError!ParsedWitness {
-    assert(steps >= 1);
-    assert(steps <= 8);
-    var buf: [256]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    w.writeAll("sat\nb0\n#0\n0 000 x#0\n") catch unreachable;
-    var f: u32 = 0;
-    while (f <= steps) : (f += 1) w.print("@{d}\n", .{f}) catch unreachable;
-    w.writeAll(".\n") catch unreachable;
-    return parse_witness(gpa, w.buffered(), 1);
-}
-
-test "BTOR2 CONSTRAINT: invariants are checked on generated successors outside CONSTRAINT" {
-    const gpa = std.testing.allocator;
-    // pipeline.zig's ConstraintTrap: TLC generates x = 3 (outside C), checks Inv on it, and
-    // reports the violation; only exploration *from* x = 3 is cut off.
-    const tla =
-        \\---- MODULE ConstraintTrap ----
-        \\EXTENDS Integers
-        \\VARIABLE x
-        \\TypeOK == x \in 0..7
-        \\Init == x = 0
-        \\Next == x' = x + 1
-        \\C == x < 3
-        \\Inv == x < 3
-        \\====
-    ;
-    const cfg = "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var tm = try simulate.TestModel.create(gpa, tla, cfg);
-    defer tm.destroy(gpa);
-    var exp = try export_model(gpa, &tm.env, .{});
-    defer exp.deinit(gpa);
-    try std.testing.expect(exp.exact_domains);
-    try std.testing.expectEqual(@as(usize, 1), exp.states.len);
-    try std.testing.expectEqual(@as(usize, 1), exp.bads.len);
-    // Three steps from x = 0 must reach x = 3 (the old encoding folded C over the successor
-    // into the guard, so x stuttered at 2 and the violation was unreachable for IC3).
-    var parsed = try constraint_witness(gpa, 3);
-    defer parsed.deinit(gpa);
-    var res = try decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false);
-    defer res.deinit(gpa);
-    try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
-    try std.testing.expectEqual(@as(u32, 4), res.depth);
-    // A fourth step must not happen: x = 3 is outside C, so it is never expanded.
-    var parsed4 = try constraint_witness(gpa, 4);
-    defer parsed4.deinit(gpa);
-    const frames = try simulate_witness(gpa, &exp, &parsed4);
-    defer free_frame_states(gpa, frames);
-    try std.testing.expectEqual(@as(usize, 5), frames.len);
-    try std.testing.expectEqual(frames[3].values[0], frames[4].values[0]);
-}
-
-test "BTOR2 CONSTRAINT: deadlock is only reported on states inside the model" {
-    const gpa = std.testing.allocator;
-    const tla =
-        \\---- MODULE ConstraintNoDeadlock ----
-        \\EXTENDS Integers
-        \\VARIABLE x
-        \\TypeOK == x \in 0..7
-        \\Init == x = 0
-        \\Next == x' = x + 1
-        \\C == x < 3
-        \\====
-    ;
-    var tm = try simulate.TestModel.create(gpa, tla, "INIT Init\nNEXT Next\nCONSTRAINT C\n");
-    defer tm.destroy(gpa);
-    var exp = try export_model(gpa, &tm.env, .{ .check_deadlock = true });
-    defer exp.deinit(gpa);
-    try std.testing.expect(exp.deadlock_encoded);
-    try std.testing.expectEqual(@as(usize, 1), exp.bads.len);
-    try std.testing.expectEqual(BadKind.deadlock, exp.bads[0].kind);
-    // x = 3 is reachable but outside C: TLC never expands it, so it is no deadlock. A witness
-    // ending there must not replay as one (Next is always enabled, so no state deadlocks).
-    var parsed = try constraint_witness(gpa, 3);
-    defer parsed.deinit(gpa);
-    try std.testing.expectError(
-        error.TraceReplayFailed,
-        decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false),
-    );
-}
-
-test "BTOR2 ACTION_CONSTRAINT: violating step is generated and checked, then not expanded" {
-    const gpa = std.testing.allocator;
-    const tla =
-        \\---- MODULE ActionTrap ----
-        \\EXTENDS Integers
-        \\VARIABLE x
-        \\TypeOK == x \in 0..7
-        \\Init == x = 0
-        \\Next == x' = x + 1
-        \\AC == x' < 2
-        \\Inv == x < 2
-        \\====
-    ;
-    const cfg = "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var tm = try simulate.TestModel.create(gpa, tla, cfg);
-    defer tm.destroy(gpa);
-    var exp = try export_model(gpa, &tm.env, .{});
-    defer exp.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 2), exp.states.len);
-    try std.testing.expect(std.mem.indexOf(u8, exp.btor2_text, "__ac_ok") != null);
-    // x = 2 comes from a step violating AC: TLC still checks Inv on it (violated, depth 3).
-    var parsed = try constraint_witness(gpa, 2);
-    defer parsed.deinit(gpa);
-    var res = try decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false);
-    defer res.deinit(gpa);
-    try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
-    try std.testing.expectEqual(@as(u32, 3), res.depth);
-    // ...but x = 2 is never expanded: the next step stutters.
-    var parsed3 = try constraint_witness(gpa, 3);
-    defer parsed3.deinit(gpa);
-    const frames = try simulate_witness(gpa, &exp, &parsed3);
-    defer free_frame_states(gpa, frames);
-    try std.testing.expectEqual(frames[2].values[0], frames[3].values[0]);
-}
-
-test "IC3 never claims a proof while temporal or action PROPERTYs are unchecked" {
-    if (comptime builtin.target.os.tag == .freestanding) return;
-    const gpa = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    const lasso =
-        \\---- MODULE Lasso ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == x' = 1 - x
-        \\Spec == Init /\ [][Next]_x /\ WF_x(Next)
-        \\Prop == <>(x = 5)
-        \\Inv == x \in 0..1
-        \\Steps == [][x' # x]_x
-        \\====
-    ;
-    const cfgs = [_][]const u8{
-        // Astra's repro: no invariant at all, so BTOR2 has zero bads.
-        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
-        // Passing invariant + failing liveness.
-        "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
-        // Action property only.
-        "SPECIFICATION Spec\nPROPERTY Steps\nCHECK_DEADLOCK FALSE\n",
-    };
-    for (cfgs) |cfg| {
-        var tm = try simulate.TestModel.create(gpa, lasso, cfg);
-        defer tm.destroy(gpa);
-        try std.testing.expect(unencoded_obligation(&tm.env) != null);
-        try std.testing.expect((try ic3_fallback_reason(gpa, &tm.env, true)) != null);
-        var res = try run_ic3(gpa, io, &tm.env, .{ .solver_path = "/usr/bin/false" });
-        defer res.deinit(gpa);
-        try std.testing.expect(res.status != .ok);
-        try std.testing.expect(!res.symbolic_proved);
-    }
-    // A pure-safety spec keeps the IC3 route (no fallback reason).
-    var safe = try simulate.TestModel.create(gpa, lasso, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    defer safe.destroy(gpa);
-    try std.testing.expect(unencoded_obligation(&safe.env) == null);
-    try std.testing.expect((try ic3_fallback_reason(gpa, &safe.env, true)) == null);
-}
-
-test "IC3 evaluates ASSUME before claiming anything" {
-    if (comptime builtin.target.os.tag == .freestanding) return;
-    const gpa = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const tla =
-        \\---- MODULE AssumeBad ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\ASSUME 1 = 2
-        \\Init == x = 0
-        \\Next == x' = x
-        \\====
-    ;
-    var tm = try simulate.TestModel.create(gpa, tla, "INIT Init\nNEXT Next\n");
-    defer tm.destroy(gpa);
-    var res = try run_ic3(gpa, threaded.io(), &tm.env, .{ .solver_path = "/usr/bin/false" });
-    defer res.deinit(gpa);
-    try std.testing.expectEqual(types.CheckStatus.assumption, res.status);
-    try std.testing.expect(!res.symbolic_proved);
+test {
+    _ = @import("btor2_tests_export.zig");
 }

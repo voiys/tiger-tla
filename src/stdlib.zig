@@ -3929,62 +3929,53 @@ test {
 }
 
 const T = struct {
-    strings: intern.StringPool,
-    pool: ValuePool,
-    ctx: Ctx,
+    pools: @import("test_support.zig").TestPools,
 
     fn init(self: *T) !void {
-        try self.strings.init_in_place(testing.allocator);
-        try self.pool.init_in_place(testing.allocator, &self.strings);
-        self.ctx = Ctx.init(testing.allocator, &self.pool);
-        assert(self.pool.consistent());
-        assert(self.ctx.pool == &self.pool);
+        try self.pools.init();
+        assert(self.pools.pool.consistent());
+        assert(self.pools.ctx.pool == &self.pools.pool);
     }
 
     fn deinit(self: *T) void {
-        assert(self.pool.consistent());
-        assert(self.ctx.pool == &self.pool);
-        self.ctx.deinit();
-        self.pool.deinit();
-        self.strings.deinit(testing.allocator);
+        assert(self.pools.pool.consistent());
+        assert(self.pools.ctx.pool == &self.pools.pool);
+        self.pools.deinit();
     }
 
     fn int(self: *T, x: i64) !ValueId {
-        assert(self.pool.consistent());
-        assert(self.ctx.pool == &self.pool);
-        return self.pool.mk_int(x);
+        assert(self.pools.pool.consistent());
+        assert(self.pools.ctx.pool == &self.pools.pool);
+        return self.pools.pool.mk_int(x);
     }
 
     fn seq(self: *T, xs: []const i64) !ValueId {
         var buf: [16]ValueId = undefined;
-        assert(self.pool.consistent());
+        assert(self.pools.pool.consistent());
         assert(xs.len <= buf.len);
-        for (xs, 0..) |x, k| buf[k] = try self.pool.mk_int(x);
-        return self.pool.mk_tuple(buf[0..xs.len]);
+        for (xs, 0..) |x, k| buf[k] = try self.pools.pool.mk_int(x);
+        return self.pools.pool.mk_tuple(buf[0..xs.len]);
     }
 
     fn set(self: *T, xs: []const i64) !ValueId {
         var buf: [16]ValueId = undefined;
-        assert(self.pool.consistent());
+        assert(self.pools.pool.consistent());
         assert(xs.len <= buf.len);
-        for (xs, 0..) |x, k| buf[k] = try self.pool.mk_int(x);
-        return self.pool.mk_set(buf[0..xs.len]);
+        for (xs, 0..) |x, k| buf[k] = try self.pools.pool.mk_int(x);
+        return self.pools.pool.mk_set(buf[0..xs.len]);
     }
 
     fn callb(self: *T, name: []const u8, args: []const ValueId) !ValueId {
         assert(name.len <= std.math.maxInt(u32));
         assert(args.len <= std.math.maxInt(u32));
         const info = find(name) orelse return error.TestUnexpectedResult;
-        return call(&self.ctx, info.id, args);
+        return call(&self.pools.ctx, info.id, args);
     }
 
     fn expect(self: *T, v: ValueId, want: []const u8) !void {
         assert(v != none);
         assert(want.len <= std.math.maxInt(u32));
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(testing.allocator);
-        try self.pool.format_value(v, &out);
-        try testing.expectEqualStrings(want, out.items);
+        return self.pools.expect(v, want);
     }
 
     /// Runs a higher-order builtin, answering its operator calls with `op`.
@@ -4002,7 +3993,7 @@ const T = struct {
         var last_v: ValueId = none;
         var guard: u32 = 0;
         while (guard < 10_000) : (guard += 1) {
-            switch (try ho_step(&self.ctx, &st, args, last_v)) {
+            switch (try ho_step(&self.pools.ctx, &st, args, last_v)) {
                 .done => |v| return v,
                 .call => |c| last_v = try op(self, c),
             }
@@ -4014,32 +4005,32 @@ const T = struct {
 fn op_is_even(t: *T, c: HoCall) anyerror!ValueId {
     assert(c.argc >= 1);
     assert(c.argc <= 2);
-    return t.pool.mk_bool(@mod(t.pool.int_of(c.argv[0]), 2) == 0);
+    return t.pools.pool.mk_bool(@mod(t.pools.pool.int_of(c.argv[0]), 2) == 0);
 }
 
 fn op_plus(t: *T, c: HoCall) anyerror!ValueId {
     assert(c.argc >= 1);
     assert(c.argc <= 2);
-    return arith(&t.pool, .plus, c.argv[0], c.argv[1]);
+    return arith(&t.pools.pool, .plus, c.argv[0], c.argv[1]);
 }
 
 fn op_minus(t: *T, c: HoCall) anyerror!ValueId {
     assert(c.argc >= 1);
     assert(c.argc <= 2);
-    return arith(&t.pool, .minus, c.argv[0], c.argv[1]);
+    return arith(&t.pools.pool, .minus, c.argv[0], c.argv[1]);
 }
 
 fn op_greater(t: *T, c: HoCall) anyerror!ValueId {
     assert(c.argc >= 1);
     assert(c.argc <= 2);
-    return arith(&t.pool, .gt, c.argv[0], c.argv[1]);
+    return arith(&t.pools.pool, .gt, c.argv[0], c.argv[1]);
 }
 
 test "Naturals and Integers: floor division, Euclidean modulus, 32-bit overflow" {
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    const p = &t.pool;
+    const p = &t.pools.pool;
     try testing.expectEqual(
         @as(i64, -4),
         p.int_of(try arith(p, .div_floor, try t.int(-7), try t.int(2))),
@@ -4071,9 +4062,10 @@ test "Sequences: Len, Append, Head, Tail, SubSeq, \\o, errors" {
     try t.init();
     defer t.deinit();
     const s = try t.seq(&.{ 1, 2, 3 });
-    try testing.expectEqual(@as(i64, 3), t.pool.int_of(try t.callb("Len", &.{s})));
+    const p = &t.pools.pool;
+    try testing.expectEqual(@as(i64, 3), p.int_of(try t.callb("Len", &.{s})));
     try t.expect(try t.callb("Append", &.{ s, try t.int(4) }), "<<1, 2, 3, 4>>");
-    try testing.expectEqual(@as(i64, 1), t.pool.int_of(try t.callb("Head", &.{s})));
+    try testing.expectEqual(@as(i64, 1), p.int_of(try t.callb("Head", &.{s})));
     try t.expect(try t.callb("Tail", &.{s}), "<<2, 3>>");
     try t.expect(try t.callb("SubSeq", &.{ s, try t.int(2), try t.int(3) }), "<<2, 3>>");
     try t.expect(try t.callb("SubSeq", &.{ s, try t.int(3), try t.int(2) }), "<<>>");
@@ -4081,20 +4073,20 @@ test "Sequences: Len, Append, Head, Tail, SubSeq, \\o, errors" {
         error.EvalFailed,
         t.callb("SubSeq", &.{ s, try t.int(0), try t.int(2) }),
     );
-    try t.expect(try seq_concat(&t.pool, s, try t.seq(&.{9})), "<<1, 2, 3, 9>>");
-    try testing.expectError(error.EvalFailed, t.callb("Head", &.{t.pool.empty_tuple}));
-    const ab = try seq_concat(&t.pool, try t.pool.mk_str_text("ab"), try t.pool.mk_str_text("cd"));
+    try t.expect(try seq_concat(p, s, try t.seq(&.{9})), "<<1, 2, 3, 9>>");
+    try testing.expectError(error.EvalFailed, t.callb("Head", &.{p.empty_tuple}));
+    const ab = try seq_concat(p, try p.mk_str_text("ab"), try p.mk_str_text("cd"));
     try t.expect(ab, "\"abcd\"");
-    try testing.expectEqual(@as(i64, 4), t.pool.int_of(try t.callb("Len", &.{ab})));
+    try testing.expectEqual(@as(i64, 4), p.int_of(try t.callb("Len", &.{ab})));
     const nat = try t.callb("Nat", &.{});
-    try testing.expect(try t.pool.contains(try t.callb("Seq", &.{nat}), s));
+    try testing.expect(try p.contains(try t.callb("Seq", &.{nat}), s));
 }
 
 test "FiniteSets, TLC, Bags, FiniteSetsExt, SequencesExt, Functions, Bitwise" {
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    const p = &t.pool;
+    const p = &t.pools.pool;
     const s = try t.set(&.{ 3, 1, 2 });
     try testing.expectEqual(@as(i64, 3), p.int_of(try t.callb("Cardinality", &.{s})));
     try testing.expectError(error.EvalFailed, t.callb("Cardinality", &.{try t.callb("Nat", &.{})}));
@@ -4116,9 +4108,9 @@ test "FiniteSets, TLC, Bags, FiniteSetsExt, SequencesExt, Functions, Bitwise" {
     try t.expect(try t.callb("InsertAt", &.{ q, try t.int(2), try t.int(9) }), "<<1, 9, 2, 3>>");
     try t.expect(try t.callb("Range", &.{q}), "{1, 2, 3}");
     try t.expect(try t.callb("Print", &.{ q, try t.int(5) }), "5");
-    try testing.expectEqualStrings("<<1, 2, 3>>  5\n", t.ctx.print_log.items);
+    try testing.expectEqualStrings("<<1, 2, 3>>  5\n", t.pools.ctx.print_log.items);
     try testing.expectError(error.EvalFailed, t.callb("Assert", &.{ p.mk_bool(false), q }));
-    try testing.expect(t.ctx.assert_failed);
+    try testing.expect(t.pools.ctx.assert_failed);
     try testing.expectEqual(
         @as(i64, 4),
         p.int_of(try t.callb("&", &.{ try t.int(12), try t.int(6) })),
@@ -4166,14 +4158,14 @@ test "TLCGet config and -D properties, LongestCommonPrefix" {
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    const p = &t.pool;
+    const p = &t.pools.pool;
     const cdot = try p.mk_str_text("-Dtlc2.tool.impl.Tool.cdot");
     try testing.expectEqual(try p.mk_str_text("true"), try t.callb("TLCGet", &.{cdot}));
     const other_d = try p.mk_str_text("-Dtlc2.tool.impl.Tool.unknown");
     try testing.expectEqual(other_d, try t.callb("TLCGet", &.{other_d}));
     try testing.expectError(error.EvalFailed, t.callb("TLCGet", &.{try p.mk_str_text("D")}));
-    t.ctx.config.deadlock = false;
-    t.ctx.config.seed = -7;
+    t.pools.ctx.config.deadlock = false;
+    t.pools.ctx.config.seed = -7;
     try t.expect(
         try t.callb("TLCGet", &.{try p.mk_str_text("config")}),
         "[mode |-> \"bfs\", deadlock |-> FALSE, worker |-> 1, seed |-> \"-7\", " ++
@@ -4206,7 +4198,7 @@ test "SequencesExt!BoundedSeq and SeqOf match UNION {[1..m -> S] : m \\in 0..n}"
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    const p = &t.pool;
+    const p = &t.pools.pool;
     const s = try t.set(&.{ 1, 2 });
     const empty = try p.mk_set(&.{});
     try t.expect(try p.elems(try t.callb("BoundedSeq", &.{ s, try p.mk_int(0) })), "{<<>>}");
@@ -4232,7 +4224,7 @@ test "zero-alloc sorted two-pointer set union, intersect, difference, and single
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    const p = &t.pool;
+    const p = &t.pools.pool;
     const s = try t.set(&.{ 1, 3, 5, 7 });
     const s2 = try t.set(&.{ 2, 3, 6, 7, 8 });
     const x3 = try t.set(&.{3});
@@ -4280,7 +4272,7 @@ test "wave30: IsFiniteSet and Cardinality on infinite, Seq, cap, and diff sets" 
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    const p = &t.pool;
+    const p = &t.pools.pool;
 
     const nat = try t.callb("Nat", &.{});
     const ints = try t.callb("Int", &.{});
@@ -4327,7 +4319,7 @@ test "v014: lazy UNION (SUBSET S) and KSubset/membership avoid large powerset en
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    const p = &t.pool;
+    const p = &t.pools.pool;
 
     const iv27 = try p.mk_interval(1, 27);
     const sub27 = try p.mk_subset(iv27);

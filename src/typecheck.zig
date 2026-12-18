@@ -1455,13 +1455,26 @@ const TypeParser = struct {
         _ = self.bump();
         const sid = try self.strings.intern(self.gpa, name_tok.text);
         const tail = try self.ts.add(self.gpa, .{ .type_var = sid });
-        const fslice = try self.ts.add_fields(self.gpa, field_buf.items[top.start..]);
-        field_buf.shrinkRetainingCapacity(top.start);
+        try self.finish_record(frames, vals, field_buf, top.start, tail);
+        expect_primary.* = false;
+    }
+
+    fn finish_record(
+        self: *TypeParser,
+        frames: *std.ArrayList(TFrame),
+        vals: *std.ArrayList(TypeId),
+        field_buf: *std.ArrayList(TypeField),
+        start: u32,
+        row_tail: TypeId,
+    ) TypeParseError!void {
+        assert(frames.items.len > 0);
+        assert(start <= field_buf.items.len);
+        const fs = try self.ts.add_fields(self.gpa, field_buf.items[start..]);
+        field_buf.shrinkRetainingCapacity(start);
         _ = frames.pop();
         try vals.append(self.gpa, try self.ts.add(self.gpa, .{
-            .record = .{ .fields = fslice, .row_tail = tail },
+            .record = .{ .fields = fs, .row_tail = row_tail },
         }));
-        expect_primary.* = false;
     }
 
     fn step_reduce(
@@ -1606,17 +1619,15 @@ const TypeParser = struct {
         assert(vals.items.len > 0);
         const top = frames.items[frames.items.len - 1];
         switch (top.kind) {
-            .set_arg => {
+            .set_arg, .seq_arg => {
                 if (self.bump().kind != .rparen) return error.BadTypeSyntax;
                 const inner = vals.pop().?;
                 _ = frames.pop();
-                try vals.append(self.gpa, try self.ts.add(self.gpa, .{ .set = inner }));
-            },
-            .seq_arg => {
-                if (self.bump().kind != .rparen) return error.BadTypeSyntax;
-                const inner = vals.pop().?;
-                _ = frames.pop();
-                try vals.append(self.gpa, try self.ts.add(self.gpa, .{ .seq = inner }));
+                const node: TypeNode = if (top.kind == .set_arg)
+                    .{ .set = inner }
+                else
+                    .{ .seq = inner };
+                try vals.append(self.gpa, try self.ts.add(self.gpa, node));
             },
             .variant_case_payload => {
                 if (self.bump().kind != .rparen) return error.BadTypeSyntax;
@@ -1689,24 +1700,14 @@ const TypeParser = struct {
             _ = self.bump();
             if (self.peek().kind == top.close_tok) {
                 _ = self.bump();
-                const fs = try self.ts.add_fields(self.gpa, field_buf.items[top.start..]);
-                field_buf.shrinkRetainingCapacity(top.start);
-                _ = frames.pop();
-                try vals.append(self.gpa, try self.ts.add(self.gpa, .{
-                    .record = .{ .fields = fs, .row_tail = none_type },
-                }));
+                try self.finish_record(frames, vals, field_buf, top.start, none_type);
                 return;
             }
             try self.parse_next_record_entry(frames, vals, field_buf, expect_primary);
             return;
         }
         if (self.bump().kind != top.close_tok) return error.BadTypeSyntax;
-        const fs = try self.ts.add_fields(self.gpa, field_buf.items[top.start..]);
-        field_buf.shrinkRetainingCapacity(top.start);
-        _ = frames.pop();
-        try vals.append(self.gpa, try self.ts.add(self.gpa, .{
-            .record = .{ .fields = fs, .row_tail = none_type },
-        }));
+        try self.finish_record(frames, vals, field_buf, top.start, none_type);
     }
 
     fn resolve_alias(self: *TypeParser, name: []const u8) TypeParseError!TypeId {
@@ -2728,23 +2729,45 @@ const Checker = struct {
         try self.vals.append(self.gpa, ty);
     }
 
+    const FrameSpan = struct { loc: SrcLoc, base: u32 };
+
+    fn begin_list_frame(
+        self: *Checker,
+        idx: usize,
+        kids: []const NodeId,
+        head: ?NodeId,
+    ) !void {
+        assert(idx < self.frames.items.len);
+        assert(self.frames.items[idx].phase == 0);
+        self.frames.items[idx].phase = 1;
+        self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
+        try self.push_children_rev(kids);
+        if (head) |h| try self.frames.append(self.gpa, .{ .kind = .expr, .node = h });
+    }
+
+    fn frame_span(self: *const Checker, idx: usize, expected_len: usize) FrameSpan {
+        assert(idx < self.frames.items.len);
+        const base = self.frames.items[idx].val_mark;
+        assert(self.vals.items.len == base + expected_len);
+        return .{ .loc = self.store.locs.items[self.frames.items[idx].node], .base = base };
+    }
+
+    fn pop_val_frame(self: *Checker, base: u32) void {
+        assert(base <= self.vals.items.len);
+        assert(self.frames.items.len > 0);
+        self.vals.shrinkRetainingCapacity(base);
+        _ = self.frames.pop();
+    }
+
     fn step_op(self: *Checker, idx: usize, kind: ast.OpKind, args_r: RangeSlice) !void {
         assert(idx < self.frames.items.len);
         const kids = AstStore.get_slice(NodeId, &self.store.node_ids, args_r);
-        if (self.frames.items[idx].phase == 0) {
-            self.frames.items[idx].phase = 1;
-            self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
-            try self.push_children_rev(kids);
-            return;
-        }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const base = self.frames.items[idx].val_mark;
-        assert(self.vals.items.len == base + kids.len);
-        const arg_tys = try self.gpa.dupe(TypeId, self.vals.items[base..]);
+        if (self.frames.items[idx].phase == 0) return self.begin_list_frame(idx, kids, null);
+        const sp = self.frame_span(idx, kids.len);
+        const arg_tys = try self.gpa.dupe(TypeId, self.vals.items[sp.base..]);
         defer self.gpa.free(arg_tys);
-        self.vals.shrinkRetainingCapacity(base);
-        _ = self.frames.pop();
-        const res = try self.check_op_kind(kind, arg_tys, loc);
+        self.pop_val_frame(sp.base);
+        const res = try self.check_op_kind(kind, arg_tys, sp.loc);
         try self.vals.append(self.gpa, res);
     }
 
@@ -2953,22 +2976,14 @@ const Checker = struct {
     fn step_apply(self: *Checker, idx: usize, op_name: StrId, args_r: RangeSlice) !void {
         assert(idx < self.frames.items.len);
         const kids = AstStore.get_slice(NodeId, &self.store.node_ids, args_r);
-        if (self.frames.items[idx].phase == 0) {
-            self.frames.items[idx].phase = 1;
-            self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
-            try self.push_children_rev(kids);
-            return;
-        }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const base = self.frames.items[idx].val_mark;
-        assert(self.vals.items.len == base + kids.len);
-        const arg_tys = try self.gpa.dupe(TypeId, self.vals.items[base..]);
+        if (self.frames.items[idx].phase == 0) return self.begin_list_frame(idx, kids, null);
+        const sp = self.frame_span(idx, kids.len);
+        const arg_tys = try self.gpa.dupe(TypeId, self.vals.items[sp.base..]);
         defer self.gpa.free(arg_tys);
-        self.vals.shrinkRetainingCapacity(base);
-        _ = self.frames.pop();
+        self.pop_val_frame(sp.base);
 
         const name_txt = self.strings.get(op_name);
-        if (try self.check_variant_builtin(name_txt, kids, arg_tys, loc)) |vty| {
+        if (try self.check_variant_builtin(name_txt, kids, arg_tys, sp.loc)) |vty| {
             try self.vals.append(self.gpa, vty);
             return;
         }
@@ -2976,7 +2991,7 @@ const Checker = struct {
             try self.vals.append(self.gpa, try self.ts.fresh_meta(self.gpa));
             return;
         };
-        const res = try self.apply_callee_type(callee, arg_tys, loc, name_txt);
+        const res = try self.apply_callee_type(callee, arg_tys, sp.loc, name_txt);
         try self.vals.append(self.gpa, res);
     }
 
@@ -3116,48 +3131,30 @@ const Checker = struct {
     fn step_apply_expr(self: *Checker, idx: usize, callee: NodeId, args_r: RangeSlice) !void {
         assert(idx < self.frames.items.len);
         const kids = AstStore.get_slice(NodeId, &self.store.node_ids, args_r);
-        if (self.frames.items[idx].phase == 0) {
-            self.frames.items[idx].phase = 1;
-            self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
-            try self.push_children_rev(kids);
-            try self.frames.append(self.gpa, .{ .kind = .expr, .node = callee });
-            return;
-        }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const base = self.frames.items[idx].val_mark;
-        assert(self.vals.items.len == base + 1 + kids.len);
-        const callee_ty = self.vals.items[base];
-        const arg_tys = try self.gpa.dupe(TypeId, self.vals.items[base + 1 ..]);
+        if (self.frames.items[idx].phase == 0) return self.begin_list_frame(idx, kids, callee);
+        const sp = self.frame_span(idx, 1 + kids.len);
+        const callee_ty = self.vals.items[sp.base];
+        const arg_tys = try self.gpa.dupe(TypeId, self.vals.items[sp.base + 1 ..]);
         defer self.gpa.free(arg_tys);
-        self.vals.shrinkRetainingCapacity(base);
-        _ = self.frames.pop();
-        const res = try self.apply_callee_type(callee_ty, arg_tys, loc, "operator call");
+        self.pop_val_frame(sp.base);
+        const res = try self.apply_callee_type(callee_ty, arg_tys, sp.loc, "operator call");
         try self.vals.append(self.gpa, res);
     }
 
     fn step_fcn_apply(self: *Checker, idx: usize, fcn: NodeId, args_r: RangeSlice) !void {
         assert(idx < self.frames.items.len);
         const kids = AstStore.get_slice(NodeId, &self.store.node_ids, args_r);
-        if (self.frames.items[idx].phase == 0) {
-            self.frames.items[idx].phase = 1;
-            self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
-            try self.push_children_rev(kids);
-            try self.frames.append(self.gpa, .{ .kind = .expr, .node = fcn });
-            return;
-        }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const base = self.frames.items[idx].val_mark;
-        assert(self.vals.items.len == base + 1 + kids.len);
-        const fcn_ty = self.ts.find(self.vals.items[base]);
+        if (self.frames.items[idx].phase == 0) return self.begin_list_frame(idx, kids, fcn);
+        const sp = self.frame_span(idx, 1 + kids.len);
+        const fcn_ty = self.ts.find(self.vals.items[sp.base]);
         const key_ty = if (kids.len == 1)
-            self.vals.items[base + 1]
+            self.vals.items[sp.base + 1]
         else
             try self.ts.add(self.gpa, .{
-                .tuple = try self.ts.add_ids(self.gpa, self.vals.items[base + 1 ..]),
+                .tuple = try self.ts.add_ids(self.gpa, self.vals.items[sp.base + 1 ..]),
             });
-        self.vals.shrinkRetainingCapacity(base);
-        _ = self.frames.pop();
-        const res = try self.index_type(fcn_ty, key_ty, kids, loc);
+        self.pop_val_frame(sp.base);
+        const res = try self.index_type(fcn_ty, key_ty, kids, sp.loc);
         try self.vals.append(self.gpa, res);
     }
 
@@ -3295,16 +3292,13 @@ const Checker = struct {
             try self.frames.append(self.gpa, .{ .kind = .expr, .node = cond });
             return;
         }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const base = self.frames.items[idx].val_mark;
-        assert(self.vals.items.len == base + 3);
-        const c_ty = self.vals.items[base];
-        const t_ty = self.vals.items[base + 1];
-        const e_ty = self.vals.items[base + 2];
-        self.vals.shrinkRetainingCapacity(base);
-        _ = self.frames.pop();
-        try self.unify(c_ty, try self.ts.add(self.gpa, .bool_t), loc, "IF condition");
-        try self.unify(t_ty, e_ty, loc, "IF branches");
+        const sp = self.frame_span(idx, 3);
+        const c_ty = self.vals.items[sp.base];
+        const t_ty = self.vals.items[sp.base + 1];
+        const e_ty = self.vals.items[sp.base + 2];
+        self.pop_val_frame(sp.base);
+        try self.unify(c_ty, try self.ts.add(self.gpa, .bool_t), sp.loc, "IF condition");
+        try self.unify(t_ty, e_ty, sp.loc, "IF branches");
         try self.vals.append(self.gpa, t_ty);
     }
 
@@ -3325,22 +3319,19 @@ const Checker = struct {
             }
             return;
         }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const base = self.frames.items[idx].val_mark;
         const has_other: usize = if (other != ast.invalid_id) 1 else 0;
-        assert(self.vals.items.len == base + arms.len * 2 + has_other);
+        const sp = self.frame_span(idx, arms.len * 2 + has_other);
         const bool_t = try self.ts.add(self.gpa, .bool_t);
         const res = try self.ts.fresh_meta(self.gpa);
         var k: usize = 0;
         while (k < arms.len) : (k += 1) {
-            try self.unify(self.vals.items[base + 2 * k], bool_t, loc, "CASE guard");
-            try self.unify(self.vals.items[base + 2 * k + 1], res, loc, "CASE arm");
+            try self.unify(self.vals.items[sp.base + 2 * k], bool_t, sp.loc, "CASE guard");
+            try self.unify(self.vals.items[sp.base + 2 * k + 1], res, sp.loc, "CASE arm");
         }
         if (has_other == 1) {
-            try self.unify(self.vals.items[base + arms.len * 2], res, loc, "CASE OTHER");
+            try self.unify(self.vals.items[sp.base + arms.len * 2], res, sp.loc, "CASE OTHER");
         }
-        self.vals.shrinkRetainingCapacity(base);
-        _ = self.frames.pop();
+        self.pop_val_frame(sp.base);
         try self.vals.append(self.gpa, res);
     }
 
@@ -3357,23 +3348,21 @@ const Checker = struct {
             }
             return;
         }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const base = self.frames.items[idx].val_mark;
-        assert(self.vals.items.len == base + fields.len);
+        const sp = self.frame_span(idx, fields.len);
         const fbuf = try self.gpa.alloc(TypeField, fields.len);
         defer self.gpa.free(fbuf);
         for (fields, 0..) |fn_node, k| {
-            const vty = self.vals.items[base + k];
+            const vty = self.vals.items[sp.base + k];
             if (is_set) {
                 const elem = try self.ts.fresh_meta(self.gpa);
-                try self.unify(vty, try self.ts.add(self.gpa, .{ .set = elem }), loc, "record set");
+                const set_t = try self.ts.add(self.gpa, .{ .set = elem });
+                try self.unify(vty, set_t, sp.loc, "record set");
                 fbuf[k] = .{ .name = fn_node.name, .ty = elem };
             } else {
                 fbuf[k] = .{ .name = fn_node.name, .ty = vty };
             }
         }
-        self.vals.shrinkRetainingCapacity(base);
-        _ = self.frames.pop();
+        self.pop_val_frame(sp.base);
         const rec_t = try self.ts.add(self.gpa, .{
             .record = .{ .fields = try self.ts.add_fields(self.gpa, fbuf), .row_tail = none_type },
         });
@@ -3408,23 +3397,46 @@ const Checker = struct {
             const loc = self.store.locs.items[self.frames.items[idx].node];
             const set_ty = self.vals.pop().?;
             const elem_ty = try self.bind_one_bound(b, set_ty, loc);
-            self.frames.items[idx].aux_type = elem_ty;
-            self.frames.items[idx].phase = 2;
-            try self.frames.append(self.gpa, .{ .kind = .expr, .node = body });
-            return;
+            return self.finish_bound_phase1(idx, @intCast(self.vals.items.len), elem_ty, body);
         }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const body_ty = self.vals.pop().?;
-        const elem_ty = self.frames.items[idx].aux_type;
-        const smark = self.frames.items[idx].scope_mark;
-        self.scope.shrinkRetainingCapacity(smark);
-        _ = self.frames.pop();
-        try self.unify(body_ty, try self.ts.add(self.gpa, .bool_t), loc, @tagName(kind));
+        const done = self.finish_bound_phase2(idx);
+        try self.unify(done.body_ty, try self.ts.add(self.gpa, .bool_t), done.loc, @tagName(kind));
         const res = if (kind == .set_filter)
-            try self.ts.add(self.gpa, .{ .set = elem_ty })
+            try self.ts.add(self.gpa, .{ .set = done.aux_type })
         else
-            elem_ty;
+            done.aux_type;
         try self.vals.append(self.gpa, res);
+    }
+
+    const BoundDone = struct { loc: SrcLoc, body_ty: TypeId, aux_type: TypeId };
+
+    fn finish_bound_phase1(
+        self: *Checker,
+        idx: usize,
+        base: u32,
+        aux_type: TypeId,
+        body: NodeId,
+    ) !void {
+        assert(idx < self.frames.items.len);
+        assert(base <= self.vals.items.len);
+        self.vals.shrinkRetainingCapacity(base);
+        if (aux_type != none_type) self.frames.items[idx].aux_type = aux_type;
+        self.frames.items[idx].phase = 2;
+        try self.frames.append(self.gpa, .{ .kind = .expr, .node = body });
+    }
+
+    fn finish_bound_phase2(self: *Checker, idx: usize) BoundDone {
+        assert(idx < self.frames.items.len);
+        assert(self.vals.items.len > 0);
+        const f = self.frames.items[idx];
+        const body_ty = self.vals.pop().?;
+        self.scope.shrinkRetainingCapacity(f.scope_mark);
+        _ = self.frames.pop();
+        return .{
+            .loc = self.store.locs.items[f.node],
+            .body_ty = body_ty,
+            .aux_type = f.aux_type,
+        };
     }
 
     /// Phase 0 of a bound form: marks the frame, then schedules the bound domains (last first).
@@ -3461,27 +3473,19 @@ const Checker = struct {
         const bounds = AstStore.get_slice(ast.Bound, &self.store.bounds, bounds_r);
         if (self.frames.items[idx].phase == 0) return self.begin_bound_frame(idx, bounds);
         if (self.frames.items[idx].phase == 1) {
-            const loc = self.store.locs.items[self.frames.items[idx].node];
-            const base = self.frames.items[idx].val_mark;
-            assert(self.vals.items.len == base + bounds.len);
+            const sp = self.frame_span(idx, bounds.len);
             for (bounds, 0..) |b, k| {
-                _ = try self.bind_one_bound(b, self.vals.items[base + k], loc);
+                _ = try self.bind_one_bound(b, self.vals.items[sp.base + k], sp.loc);
             }
-            self.vals.shrinkRetainingCapacity(base);
-            self.frames.items[idx].phase = 2;
-            try self.frames.append(self.gpa, .{ .kind = .expr, .node = body });
-            return;
+            return self.finish_bound_phase1(idx, sp.base, none_type, body);
         }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const body_ty = self.vals.pop().?;
-        self.scope.shrinkRetainingCapacity(self.frames.items[idx].scope_mark);
-        _ = self.frames.pop();
+        const done = self.finish_bound_phase2(idx);
         if (kind == .quant) {
             const bool_t = try self.ts.add(self.gpa, .bool_t);
-            try self.unify(body_ty, bool_t, loc, "quantifier body");
+            try self.unify(done.body_ty, bool_t, done.loc, "quantifier body");
             try self.vals.append(self.gpa, bool_t);
         } else {
-            try self.vals.append(self.gpa, try self.ts.add(self.gpa, .{ .set = body_ty }));
+            try self.vals.append(self.gpa, try self.ts.add(self.gpa, .{ .set = done.body_ty }));
         }
     }
 
@@ -3497,13 +3501,11 @@ const Checker = struct {
         const bounds = AstStore.get_slice(ast.Bound, &self.store.bounds, bounds_r);
         if (self.frames.items[idx].phase == 0) return self.begin_bound_frame(idx, bounds);
         if (self.frames.items[idx].phase == 1) {
-            const loc = self.store.locs.items[self.frames.items[idx].node];
-            const base = self.frames.items[idx].val_mark;
-            assert(self.vals.items.len == base + bounds.len);
+            const sp = self.frame_span(idx, bounds.len);
             var dom_elems: std.ArrayList(TypeId) = .empty;
             defer dom_elems.deinit(self.gpa);
             for (bounds, 0..) |b, k| {
-                const et = try self.bind_one_bound(b, self.vals.items[base + k], loc);
+                const et = try self.bind_one_bound(b, self.vals.items[sp.base + k], sp.loc);
                 const names = AstStore.get_slice(StrId, &self.store.str_ids, b.names);
                 if (b.is_tuple) {
                     try dom_elems.append(self.gpa, et);
@@ -3511,7 +3513,6 @@ const Checker = struct {
                     for (names) |_| try dom_elems.append(self.gpa, et);
                 }
             }
-            self.vals.shrinkRetainingCapacity(base);
             const dom_ty = if (dom_elems.items.len == 1)
                 dom_elems.items[0]
             else
@@ -3523,18 +3524,12 @@ const Checker = struct {
             if (rec_name != invalid_str) {
                 try self.scope.append(self.gpa, .{ .name = rec_name, .ty = fcn_ty });
             }
-            self.frames.items[idx].aux_type = fcn_ty;
-            self.frames.items[idx].phase = 2;
-            try self.frames.append(self.gpa, .{ .kind = .expr, .node = body });
-            return;
+            return self.finish_bound_phase1(idx, sp.base, fcn_ty, body);
         }
-        const loc = self.store.locs.items[self.frames.items[idx].node];
-        const body_ty = self.vals.pop().?;
-        const fcn_ty = self.frames.items[idx].aux_type;
-        self.scope.shrinkRetainingCapacity(self.frames.items[idx].scope_mark);
-        _ = self.frames.pop();
-        try self.unify(body_ty, self.ts.nodes.items[fcn_ty].fun.cod, loc, "function body");
-        try self.vals.append(self.gpa, fcn_ty);
+        const done = self.finish_bound_phase2(idx);
+        const cod = self.ts.nodes.items[done.aux_type].fun.cod;
+        try self.unify(done.body_ty, cod, done.loc, "function body");
+        try self.vals.append(self.gpa, done.aux_type);
     }
 
     fn bind_one_bound(self: *Checker, b: ast.Bound, set_ty: TypeId, loc: SrcLoc) !TypeId {
@@ -4137,164 +4132,6 @@ pub fn format_json(gpa: Allocator, file_label: []const u8, res: *const Result) !
     return out.toOwnedSlice(gpa);
 }
 
-// ============================================================ Unit tests
-
-const testing = std.testing;
-
-test "typecheck: full Snowcat TS 1.2 grammar with aliases, row records, and variants" {
-    const gpa = testing.allocator;
-    const spec =
-        \\---- MODULE SnowcatValid ----
-        \\EXTENDS Integers, Sequences, Apalache, Variants, Option
-        \\(*
-        \\  @typeAlias: pid = PID;
-        \\  @typeAlias: entry = {
-        \\    // numeric id
-        \\    id: Int,
-        \\    tag: Str
-        \\  };
-        \\  @typeAlias: msg = Ping(Int) | Pong({ ok: Bool, id: Int });
-        \\*)
-        \\Typedefs == TRUE
-        \\
-        \\CONSTANTS
-        \\  \* @type: Set($pid);
-        \\  Procs
-        \\
-        \\VARIABLES
-        \\  \* @type: $pid -> Int;
-        \\  clock,
-        \\  \* @type: Set($msg);
-        \\  msgs,
-        \\  \* @type: Seq($entry);
-        \\  log,
-        \\  \* @type: Some(Int) | None(UNIT);
-        \\  leader
-        \\
-        \\\* @type: ({ id: Int, a }) => Int;
-        \\GetId(r) == r.id
-        \\
-        \\\* @type: (Int, Str) => <<Int, Str>>;
-        \\MkPair(n, s) == <<n, s>>
-        \\
-        \\Init ==
-        \\  /\ clock := [p \in Procs |-> 0]
-        \\  /\ msgs := { Variant("Ping", 1), Variant("Pong", [ok |-> TRUE, id |-> 2]) }
-        \\  /\ log := <<[id |-> 1, tag |-> "init"]>>
-        \\  /\ leader := Some(1)
-        \\
-        \\Next ==
-        \\  /\ \E p \in Procs :
-        \\       clock' := [clock EXCEPT ![p] = @ + 1]
-        \\  /\ msgs' := msgs \cup { Variant("Ping", GetId(Head(log))) }
-        \\  /\ log' := Append(log, [id |-> 2, tag |-> "step"])
-        \\  /\ leader' := OptionMap(LAMBDA x : x + 1, leader)
-        \\
-        \\Inv ==
-        \\  /\ ApaFoldSet(LAMBDA acc, x : acc + x, 0, VariantFilter("Ping", msgs)) >= 0
-        \\  /\ OptionGetOrElse(leader, 0) >= 0
-        \\  /\ MkPair(1, "a")[1] = 1
-        \\====
-    ;
-    var res = try check_source(gpa, spec);
-    defer res.deinit(gpa);
-    try testing.expect(!res.has_errors());
-    try testing.expectEqual(@as(u32, 3), res.alias_count);
-    try testing.expectEqual(@as(usize, 4), res.var_types.items.len);
-
-    const js = try format_json(gpa, "SnowcatValid.tla", &res);
-    defer gpa.free(js);
-    try testing.expect(std.mem.indexOf(u8, js, "\"ok\":true") != null);
-}
-
-test "typecheck: detects type mismatch, missing field, arity mismatch, undeclared alias" {
-    const gpa = testing.allocator;
-    const bad =
-        \\---- MODULE SnowcatBad ----
-        \\EXTENDS Integers
-        \\VARIABLES
-        \\  \* @type: Int;
-        \\  x,
-        \\  \* @type: $missingAlias;
-        \\  bad_alias,
-        \\  \* @type: { a: Int, b: Str };
-        \\  rec
-        \\
-        \\\* @type: (Int, Int) => Int;
-        \\Add(p, q) == p + q
-        \\
-        \\BadArithmetic == x + "not_an_int"
-        \\BadField == rec.nonexistent
-        \\BadArity == Add(1)
-        \\BadPrime == x' = "oops"
-        \\====
-    ;
-    var res = try check_source(gpa, bad);
-    defer res.deinit(gpa);
-    try testing.expect(res.has_errors());
-
-    var saw_alias = false;
-    var saw_mismatch = false;
-    var saw_field = false;
-    var saw_arity = false;
-    for (res.diagnostics.items) |d| {
-        if (d.code == .undeclared_alias) saw_alias = true;
-        if (d.code == .type_mismatch) saw_mismatch = true;
-        if (d.code == .missing_field) saw_field = true;
-        if (d.code == .arity_mismatch) saw_arity = true;
-    }
-    try testing.expect(saw_alias);
-    try testing.expect(saw_mismatch);
-    try testing.expect(saw_field);
-    try testing.expect(saw_arity);
-
-    const txt = try format_text(gpa, "SnowcatBad.tla", &res);
-    defer gpa.free(txt);
-    try testing.expect(std.mem.indexOf(u8, txt, "SnowcatBad.tla:") != null);
-}
-
-test "typecheck: detects closed variant tag mismatch and tuple out-of-bounds" {
-    const gpa = testing.allocator;
-    const bad =
-        \\---- MODULE VariantBad ----
-        \\EXTENDS Variants
-        \\VARIABLE
-        \\  \* @type: A(Int) | B(Str);
-        \\  v,
-        \\  \* @type: <<Int, Str>>;
-        \\  pair
-        \\Init ==
-        \\  /\ v = Variant("C", 1)
-        \\  /\ pair[3] = 0
-        \\====
-    ;
-    var res = try check_source(gpa, bad);
-    defer res.deinit(gpa);
-    var saw_variant = false;
-    var saw_oob = false;
-    for (res.diagnostics.items) |d| {
-        if (d.code == .variant_mismatch) saw_variant = true;
-        if (d.code == .index_out_of_bounds) saw_oob = true;
-    }
-    try testing.expect(saw_variant);
-    try testing.expect(saw_oob);
-}
-
-test "typecheck: supports legacy TS 1 record syntax [f: T] and LET annotations" {
-    const gpa = testing.allocator;
-    const spec =
-        \\---- MODULE LegacyRec ----
-        \\EXTENDS Integers
-        \\VARIABLE
-        \\  \* @type: [ a: Int, b: Bool ];
-        \\  r
-        \\Init ==
-        \\  LET \* @type: Int => Int;
-        \\      Inc(n) == n + 1
-        \\  IN r = [a |-> Inc(0), b |-> TRUE]
-        \\====
-    ;
-    var res = try check_source(gpa, spec);
-    defer res.deinit(gpa);
-    try testing.expect(!res.has_errors());
+test {
+    _ = @import("typecheck_tests.zig");
 }

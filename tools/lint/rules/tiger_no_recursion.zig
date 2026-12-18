@@ -629,7 +629,6 @@ pub const legacy_pins = [_]RecursionPin{
     .{ .path = "src/btor2.zig", .fn_name = "step_expr_compound" },
     .{ .path = "src/btor2.zig", .fn_name = "step_frame" },
     .{ .path = "src/btor2.zig", .fn_name = "sym_eq" },
-    .{ .path = "src/btor2.zig", .fn_name = "sym_ite" },
     .{ .path = "src/eval.zig", .fn_name = "alias_label" },
     .{ .path = "src/eval.zig", .fn_name = "alias_target" },
     .{ .path = "src/eval.zig", .fn_name = "bind_arg" },

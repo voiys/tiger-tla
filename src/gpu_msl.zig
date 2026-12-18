@@ -363,6 +363,17 @@ const k_vm_eval_vals =
     \\
 ;
 
+const k_vm_eval_fcns_tail =
+    \\                if (fc.elem_w > 64u || off > K_TOTAL_BITS ||
+    \\                    fc.elem_w > K_TOTAL_BITS - off) return false;
+    \\                u64 raw = get_field(sw, off, fc.elem_w); u64 dec = 0ULL;
+    \\                if (!vm_decode_field(raw, fc.max_code, fc.has_base != 0u, fc.elem_base, dec))
+    \\                    return false;
+    \\                stk[sp++] = dec;
+    \\            } break;
+    \\
+;
+
 const k_vm_eval_fcns_nokeys =
     \\            case OP_FCN_INDEX: {
     \\                if (sp <= floor) return false;
@@ -374,15 +385,8 @@ const k_vm_eval_fcns_nokeys =
     \\                if ((op.flags & 1u) != 0u && !has_nxt) return false;
     \\                StateWord sw = (op.flags & 1u) ? nxt : cur;
     \\                u32 off = (u32)fc.first_off + (u32)d * (u32)fc.stride;
-    \\                if (fc.elem_w > 64u || off > K_TOTAL_BITS ||
-    \\                    fc.elem_w > K_TOTAL_BITS - off) return false;
-    \\                u64 raw = get_field(sw, off, fc.elem_w); u64 dec = 0ULL;
-    \\                if (!vm_decode_field(raw, fc.max_code, fc.has_base != 0u, fc.elem_base, dec))
-    \\                    return false;
-    \\                stk[sp++] = dec;
-    \\            } break;
     \\
-;
+++ k_vm_eval_fcns_tail;
 
 const k_vm_eval_fcns_keys =
     \\            case OP_FCN_INDEX: {
@@ -403,15 +407,8 @@ const k_vm_eval_fcns_keys =
     \\                if ((op.flags & 1u) != 0u && !has_nxt) return false;
     \\                StateWord sw = (op.flags & 1u) ? nxt : cur;
     \\                u32 off = (u32)fc.first_off + idx * (u32)fc.stride;
-    \\                if (fc.elem_w > 64u || off > K_TOTAL_BITS ||
-    \\                    fc.elem_w > K_TOTAL_BITS - off) return false;
-    \\                u64 raw = get_field(sw, off, fc.elem_w); u64 dec = 0ULL;
-    \\                if (!vm_decode_field(raw, fc.max_code, fc.has_base != 0u, fc.elem_base, dec))
-    \\                    return false;
-    \\                stk[sp++] = dec;
-    \\            } break;
     \\
-;
+++ k_vm_eval_fcns_tail;
 
 const k_vm_eval_loops_head =
     \\            case OP_LOOP_INT: {
@@ -607,16 +604,24 @@ const k_vm_act_seqs =
     \\
 ;
 
-const k_vm_act_fcns_nokeys =
-    \\            case OP_FCN_INDEX: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
-    \\                i32 ki = 0;
-    \\                if (!vm_as_i32(k, ki)) TTLA_VM_BAIL();
-    \\                i64 d = (i64)ki - (i64)fc.key_base;
-    \\                if (d < 0LL || d >= (i64)fc.count) TTLA_VM_BAIL();
-    \\                StateWord sw = (op.flags & 1u) ? st : cur;
-    \\                u32 off = (u32)fc.first_off + (u32)d * (u32)fc.stride;
+const k_vm_act_fcn_key_lookup =
+    \\                u32 idx = fc.count;
+    \\                if (fc.has_keys != 0u) {
+    \\                    for (u32 i = 0u; i < fc.count; ++i) {
+    \\                        if (K_VALUES[fc.keys_start + i] == k) { idx = i; break; }
+    \\                    }
+    \\                } else {
+    \\                    i32 ki = 0;
+    \\                    if (!vm_as_i32(k, ki)) TTLA_VM_BAIL();
+    \\                    i64 d = (i64)ki - (i64)fc.key_base;
+    \\                    if (d >= 0LL && d < (i64)fc.count) idx = (u32)d;
+    \\                }
+    \\                if (idx >= fc.count) TTLA_VM_BAIL();
+    \\
+;
+
+const k_vm_act_fcn_read_tail =
+    \\                u32 off = (u32)fc.first_off + idx * (u32)fc.stride;
     \\                if (fc.elem_w > 64u || off > K_TOTAL_BITS ||
     \\                    fc.elem_w > K_TOTAL_BITS - off) TTLA_VM_BAIL();
     \\                if ((op.flags & 1u) != 0u) {
@@ -633,81 +638,58 @@ const k_vm_act_fcns_nokeys =
     \\                    TTLA_VM_BAIL();
     \\                stk[sp++] = dec;
     \\            } break;
-    \\            case OP_EXCEPT_UPD: {
-    \\                if (!can_emit || sp < floor + 2u) TTLA_VM_BAIL();
-    \\                u64 val = stk[--sp]; u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
-    \\                i32 ki = 0;
-    \\                if (!vm_as_i32(k, ki)) TTLA_VM_BAIL();
-    \\                i64 d = (i64)ki - (i64)fc.key_base;
-    \\                if (d < 0LL || d >= (i64)fc.count) TTLA_VM_BAIL();
+    \\
+;
+
+const k_vm_act_except_tail =
     \\                u64 enc = 0ULL;
     \\                if (!vm_encode_field(val, fc.elem_w, fc.max_code,
     \\                        fc.has_base != 0u, fc.elem_base, enc)) TTLA_VM_BAIL();
-    \\                u32 off = (u32)fc.first_off + (u32)d * (u32)fc.stride;
+    \\                u32 off = (u32)fc.first_off + idx * (u32)fc.stride;
     \\                if (!vm_write_range(st, asgn, off, fc.elem_w, enc, true)) TTLA_VM_BAIL();
     \\                if (fc.has_assign != 0u) logical |= (1ULL << fc.assign_slot);
     \\            } break;
     \\
 ;
 
+const k_vm_act_fcn_nokey_idx =
+    \\                i32 ki = 0;
+    \\                if (!vm_as_i32(k, ki)) TTLA_VM_BAIL();
+    \\                i64 d = (i64)ki - (i64)fc.key_base;
+    \\                if (d < 0LL || d >= (i64)fc.count) TTLA_VM_BAIL();
+    \\                u32 idx = (u32)d;
+    \\
+;
+
+const k_vm_act_fcns_nokeys =
+    \\            case OP_FCN_INDEX: {
+    \\                if (sp <= floor) TTLA_VM_BAIL();
+    \\                u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
+    \\
+++ k_vm_act_fcn_nokey_idx ++
+    \\                StateWord sw = (op.flags & 1u) ? st : cur;
+    \\
+++ k_vm_act_fcn_read_tail ++
+    \\            case OP_EXCEPT_UPD: {
+    \\                if (!can_emit || sp < floor + 2u) TTLA_VM_BAIL();
+    \\                u64 val = stk[--sp]; u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
+    \\
+++ k_vm_act_fcn_nokey_idx ++ k_vm_act_except_tail;
+
 const k_vm_act_fcns_keys =
     \\            case OP_FCN_INDEX: {
     \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
-    \\                u32 idx = fc.count;
-    \\                if (fc.has_keys != 0u) {
-    \\                    for (u32 i = 0u; i < fc.count; ++i) {
-    \\                        if (K_VALUES[fc.keys_start + i] == k) { idx = i; break; }
-    \\                    }
-    \\                } else {
-    \\                    i32 ki = 0;
-    \\                    if (!vm_as_i32(k, ki)) TTLA_VM_BAIL();
-    \\                    i64 d = (i64)ki - (i64)fc.key_base;
-    \\                    if (d >= 0LL && d < (i64)fc.count) idx = (u32)d;
-    \\                }
-    \\                if (idx >= fc.count) TTLA_VM_BAIL();
+    \\
+++ k_vm_act_fcn_key_lookup ++
     \\                StateWord sw = (op.flags & 1u) ? st : cur;
-    \\                u32 off = (u32)fc.first_off + idx * (u32)fc.stride;
-    \\                if (fc.elem_w > 64u || off > K_TOTAL_BITS ||
-    \\                    fc.elem_w > K_TOTAL_BITS - off) TTLA_VM_BAIL();
-    \\                if ((op.flags & 1u) != 0u) {
-    \\                    if (fc.elem_w > 0u) {
-    \\                        if (get_field(asgn, off, fc.elem_w) != mask64(fc.elem_w))
-    \\                            TTLA_VM_BAIL();
-    \\                    } else if (fc.has_assign != 0u &&
-    \\                        (logical & (1ULL << fc.assign_slot)) == 0ULL) {
-    \\                        TTLA_VM_BAIL();
-    \\                    }
-    \\                }
-    \\                u64 raw = get_field(sw, off, fc.elem_w); u64 dec = 0ULL;
-    \\                if (!vm_decode_field(raw, fc.max_code, fc.has_base != 0u, fc.elem_base, dec))
-    \\                    TTLA_VM_BAIL();
-    \\                stk[sp++] = dec;
-    \\            } break;
+    \\
+++ k_vm_act_fcn_read_tail ++
     \\            case OP_EXCEPT_UPD: {
     \\                if (!can_emit || sp < floor + 2u) TTLA_VM_BAIL();
     \\                u64 val = stk[--sp]; u64 k = stk[--sp]; FcnSpec fc = K_FUNCTIONS[op.u32_a];
-    \\                u32 idx = fc.count;
-    \\                if (fc.has_keys != 0u) {
-    \\                    for (u32 i = 0u; i < fc.count; ++i) {
-    \\                        if (K_VALUES[fc.keys_start + i] == k) { idx = i; break; }
-    \\                    }
-    \\                } else {
-    \\                    i32 ki = 0;
-    \\                    if (!vm_as_i32(k, ki)) TTLA_VM_BAIL();
-    \\                    i64 d = (i64)ki - (i64)fc.key_base;
-    \\                    if (d >= 0LL && d < (i64)fc.count) idx = (u32)d;
-    \\                }
-    \\                if (idx >= fc.count) TTLA_VM_BAIL();
-    \\                u64 enc = 0ULL;
-    \\                if (!vm_encode_field(val, fc.elem_w, fc.max_code,
-    \\                        fc.has_base != 0u, fc.elem_base, enc)) TTLA_VM_BAIL();
-    \\                u32 off = (u32)fc.first_off + idx * (u32)fc.stride;
-    \\                if (!vm_write_range(st, asgn, off, fc.elem_w, enc, true)) TTLA_VM_BAIL();
-    \\                if (fc.has_assign != 0u) logical |= (1ULL << fc.assign_slot);
-    \\            } break;
     \\
-;
+++ k_vm_act_fcn_key_lookup ++ k_vm_act_except_tail;
 
 const k_vm_act_popgrid =
     \\            case OP_POP_GRID: {
@@ -921,6 +903,10 @@ const k_flush_msl =
     \\            : 0u;
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+++ k_flush_drain_loop;
+
+const k_flush_drain_loop =
     \\    for (u32 i = lid; i < staged; i += tg_size) {
     \\        u32 dst = tg_base + i;
     \\        if (dst < params.frontier_out_cap) {
@@ -944,18 +930,8 @@ const k_flush_cuda =
     \\        tg_base = (staged > 0u) ? atomicAdd(out_count, staged) : 0u;
     \\    }
     \\    __syncthreads();
-    \\    for (u32 i = lid; i < staged; i += tg_size) {
-    \\        u32 dst = tg_base + i;
-    \\        if (dst < params.frontier_out_cap) {
-    \\            frontier_out[dst] = tg_stage[i];
-    \\        } else {
-    \\            record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
-    \\                tg_stage[i], word_zero(), 0xFFFFFFFFu);
-    \\        }
-    \\    }
-    \\}
     \\
-;
+++ k_flush_drain_loop;
 
 const k_cand_body_prefix =
     \\    local_gen += 1u; local_emitted += 1u;
@@ -1377,6 +1353,10 @@ const k_msl_rehash_exact =
     \\            if (!moved) failed = true;
     \\        }
     \\    }
+    \\
+++ k_msl_rehash_counters;
+
+const k_msl_rehash_counters =
     \\    u32 m_cnt = popcnt64((u64)(simd_vote::vote_t)simd_ballot(moved));
     \\    if (m_cnt > 0u && simd_is_first()) {
     \\        atomic_fetch_add_explicit(&counters[0], m_cnt, memory_order_relaxed);
@@ -1433,16 +1413,220 @@ const k_msl_rehash_wide =
     \\            }
     \\        }
     \\    }
-    \\    u32 m_cnt = popcnt64((u64)(simd_vote::vote_t)simd_ballot(moved));
-    \\    if (m_cnt > 0u && simd_is_first()) {
-    \\        atomic_fetch_add_explicit(&counters[0], m_cnt, memory_order_relaxed);
+    \\
+++ k_msl_rehash_counters;
+
+const k_wide_field_ops = [_][]const u8{
+    \\@FQ@ u64 get_field(StateWord v, u32 off, u32 w) {
+    \\    if (w == 0u) return 0ULL;
+    \\    u32 lane = off >> 6u; u32 sh = off & 63u;
+    \\    u64 raw = v.w[lane] >> sh;
+    \\    if (sh + w > 64u) raw |= v.w[lane + 1u] << (64u - sh);
+    \\    return raw & mask64(w);
+    \\}
+    \\
+    ,
+    \\@FQ@ StateWord set_field(StateWord v, u32 off, u32 w, u64 raw) {
+    \\    if (w == 0u) return v;
+    \\    u32 lane = off >> 6u; u32 sh = off & 63u;
+    \\    u64 m = mask64(w); u64 rv = raw & m;
+    \\    v.w[lane] = (v.w[lane] & ~(m << sh)) | (rv << sh);
+    \\    if (sh + w > 64u) {
+    \\        u32 rem = 64u - sh; u64 hm = mask64(w - rem);
+    \\        v.w[lane + 1u] = (v.w[lane + 1u] & ~hm) | ((rv >> rem) & hm);
     \\    }
-    \\    u32 f_cnt = popcnt64((u64)(simd_vote::vote_t)simd_ballot(failed));
-    \\    if (f_cnt > 0u && simd_is_first()) {
-    \\        atomic_fetch_add_explicit(&counters[1], f_cnt, memory_order_relaxed);
+    \\    return v;
+    \\}
+    \\
+    ,
+    \\@FQ@ bool test_bit(StateWord v, u32 b) {
+    \\    return get_field(v, b, 1u) != 0ULL;
+    \\}
+    \\@FQ@ StateWord set_bit(StateWord v, u32 b) {
+    \\    return set_field(v, b, 1u, 1ULL);
+    \\}
+    \\@FQ@ StateWord clear_bit(StateWord v, u32 b) {
+    \\    return set_field(v, b, 1u, 0ULL);
+    \\}
+    \\
+    ,
+    \\@FQ@ u32 word_popcount(StateWord v, StateWord m) {
+    \\    u32 c = 0u;
+    \\    for (u32 i = 0u; i < @L@u; ++i) c += popcnt64(v.w[i] & m.w[i]);
+    \\    return c;
+    \\}
+    \\@FQ@ u64 mix_word(StateWord v) {
+    \\    u64 h = 0x9e3779b97f4a7c15ULL;
+    \\    for (u32 i = 0u; i < @L@u; ++i) h = mix64(h ^ v.w[i]);
+    \\    return h;
+    \\}
+    \\@FQ@ u32 hash_word(StateWord v) {
+    \\    u64 m = mix_word(v); return (u32)(m ^ (m >> 32));
+    \\}
+    \\
+    \\
+    ,
+};
+
+const k_vm_core_helpers = [_][]const u8{
+    \\@FQ@ bool vm_decode_field(
+    \\    u64 raw, u64 max_code, bool has_base, i32 base, @TR@u64& out
+    \\) {
+    \\    if (raw > max_code) return false;
+    \\    if (!has_base) { out = raw; return true; }
+    \\    i64 v = (i64)base + (i64)raw;
+    \\    if (v < -2147483648LL || v > 2147483647LL) return false;
+    \\    out = (u64)v; return true;
+    \\}
+    \\
+    \\
+    ,
+    \\@FQ@ bool vm_encode_field(
+    \\    u64 val, u32 width, u64 max_code, bool has_base,
+    \\    i32 base, @TR@u64& out
+    \\) {
+    \\    u64 raw = val;
+    \\    if (has_base) {
+    \\        i64 s = (i64)val;
+    \\        if (s < -2147483648LL || s > 2147483647LL) return false;
+    \\        i64 d = s - (i64)base;
+    \\        if (d < 0LL) return false;
+    \\        raw = (u64)d;
+    \\    }
+    \\    if (raw > max_code || raw > mask64(width)) return false;
+    \\    out = raw; return true;
+    \\}
+    \\
+    \\
+    ,
+    \\@FQ@ bool vm_int_cmp(u8 cmp, i32 a, i32 b) {
+    \\    switch (cmp) {
+    \\        case 0u: return a == b; case 1u: return a != b;
+    \\        case 2u: return a < b;  case 3u: return a <= b;
+    \\        case 4u: return a > b;  default: return a >= b;
     \\    }
     \\}
     \\
+    \\@FQ@ i64 vm_div_floor(i64 a, i64 b) {
+    \\    i64 q = a / b; i64 r = a % b;
+    \\    if (r != 0LL && ((r < 0LL) != (b < 0LL))) q -= 1LL;
+    \\    return q;
+    \\}
+    \\
+    \\@FQ@ i64 vm_mod_euclid(i64 a, i64 b) {
+    \\    i64 r = a % b; return (r < 0LL) ? (r + b) : r;
+    \\}
+    \\
+    \\
+    ,
+};
+
+const k_vm_int_helpers = [_][]const u8{
+    \\@FQ@ bool vm_as_i32(u64 raw, @TR@i32& out) {
+    \\    i64 s = (i64)raw;
+    \\    if (s < -2147483648LL || s > 2147483647LL) return false;
+    \\    out = (i32)s; return true;
+    \\}
+    \\
+    \\@FQ@ bool vm_fit_i32(i64 s, @TR@u64& out) {
+    \\    if (s < -2147483648LL || s > 2147483647LL) return false;
+    \\    out = (u64)s; return true;
+    \\}
+    \\
+    \\
+    ,
+};
+
+const k_vm_write_helpers = [_][]const u8{
+    \\@FQ@ bool vm_write_range(
+    \\    @TR@StateWord& st, @TR@StateWord& asgn,
+    \\    u32 off, u32 w, u64 raw, bool patch
+    \\) {
+    \\    if (w > 64u || off > K_TOTAL_BITS ||
+    \\        w > K_TOTAL_BITS - off) return false;
+    \\    if (w == 0u) return true;
+    \\    u64 m = mask64(w);
+    \\    if (get_field(K_STATE_MASK, off, w) != m) return false;
+    \\    u64 ov = get_field(asgn, off, w);
+    \\    if (patch) { if (ov != m) return false; }
+    \\    else if (ov != 0ULL && (get_field(st, off, w) & ov) != (raw & ov))
+    \\        return false;
+    \\    st = set_field(st, off, w, raw & m);
+    \\    asgn = set_field(asgn, off, w, m);
+    \\    return true;
+    \\}
+    \\
+    \\@FQ@ bool vm_write_mask(
+    \\    @TR@StateWord& st, @TR@StateWord& asgn,
+    \\    StateWord val, StateWord mask
+    \\) {
+    \\    if (!word_eql(word_and(mask, K_STATE_MASK), mask)) return false;
+    \\    StateWord ov = word_and(asgn, mask);
+    \\    if (!word_eql(word_and(ov, val), word_and(ov, st))) return false;
+    \\    st = word_or(word_and(st, word_not(mask)), word_and(val, mask));
+    \\    asgn = word_or(asgn, mask);
+    \\    return true;
+    \\}
+    \\
+    \\
+    ,
+};
+
+const k_vm_seq_read_helper = [_][]const u8{
+    \\@FQ@ bool vm_seq_read(
+    \\    u8 mode, u8 flags, u32 seq_id, i32 idx, StateWord cur, StateWord nxt,
+    \\    StateWord asgn, bool has_nxt, bool chk_asgn, @TR@u64& out
+    \\) {
+    \\    bool from_nxt = (flags & 1u) != 0u;
+    \\    if (from_nxt && !has_nxt) return false;
+    \\    SeqSpec sq = K_SEQUENCES[seq_id];
+    \\    StateWord sw = from_nxt ? nxt : cur;
+    \\    if (from_nxt && chk_asgn && sq.len_w > 0u &&
+    \\        get_field(asgn, sq.len_off, sq.len_w) != mask64(sq.len_w))
+    \\        return false;
+    \\    u64 l = get_field(sw, sq.len_off, sq.len_w);
+    \\    if (l > (u64)sq.len_max) return false;
+    \\    if (mode == 0u) { out = l; return true; }
+    \\    u32 ei = (mode == 1u) ? 1u : (u32)idx;
+    \\    if ((mode == 2u && idx < 1) || (u64)ei > l) return false;
+    \\    u32 off = (u32)sq.first_off + (ei - 1u) * (u32)sq.stride;
+    \\    if (from_nxt && chk_asgn && sq.elem_w > 0u &&
+    \\        get_field(asgn, off, sq.elem_w) != mask64(sq.elem_w)) return false;
+    \\    u64 raw = get_field(sw, off, sq.elem_w);
+    \\    return vm_decode_field(raw, sq.max_code, sq.has_base != 0u,
+    \\        sq.int_base, out);
+    \\}
+    \\
+    \\
+    ,
+};
+
+const k_bfs_step_entry_cuda_head =
+    \\extern "C" __global__ void bfs_step(
+    \\    BfsParams params,
+    \\    const StateWord* __restrict__ frontier_in,
+    \\    StateWord* __restrict__ frontier_out,
+    \\    u32* __restrict__ out_count,
+    \\    unsigned long long* __restrict__ generated_count,
+    \\    u32* __restrict__ violation_flag,
+    \\    ViolationRecord* __restrict__ violation_out,
+    \\    
+;
+
+const k_bfs_step_entry_cuda_body =
+    \\ visited_primary,
+    \\    StateWord* __restrict__ visited_slots
+    \\) {
+    \\    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u32 lid = threadIdx.x; u32 tg_size = blockDim.x;
+    \\    __shared__ StateWord tg_stage[TTLA_TG_STAGE_CAP];
+    \\    __shared__ u32 tg_count; __shared__ u32 tg_gen;
+    \\    __shared__ u32 tg_base;
+    \\    if (lid == 0u) { tg_count = 0u; tg_gen = 0u; }
+    \\    __syncthreads();
+    \\    u32 local_gen = 0u; u32 local_emitted = 0u;
+    \\    if (gid < params.frontier_in_len && *violation_flag == 0u) {
+    \\        StateWord cur = frontier_in[gid];
     \\
 ;
 
@@ -1775,53 +1959,57 @@ const Emitter = struct {
         try self.emit_wide_field_ops(lanes);
     }
 
-    fn emit_wide_field_ops(self: *Emitter, lanes: u8) Allocator.Error!void {
+    /// Emits a template substituting `@FQ@` (fn qualifier), `@TR@` (thread addr space),
+    /// and `@L@` (wide StateWord lane count when non-zero).
+    fn emit_tpl(self: *Emitter, tpl: []const u8, lanes: u8) Allocator.Error!void {
         const fq = self.fn_qual();
-        assert(lanes == 2 or lanes == 4 or lanes == 8);
+        const tr = self.thr_ref();
         assert(fq.len > 0);
-        try self.fmt(
-            "{s} u64 get_field(StateWord v, u32 off, u32 w) {{\n" ++
-                "    if (w == 0u) return 0ULL;\n" ++
-                "    u32 lane = off >> 6u; u32 sh = off & 63u;\n" ++
-                "    u64 raw = v.w[lane] >> sh;\n" ++
-                "    if (sh + w > 64u) raw |= v.w[lane + 1u] << (64u - sh);\n" ++
-                "    return raw & mask64(w);\n" ++
-                "}}\n" ++
-                "{s} StateWord set_field(StateWord v, u32 off, u32 w, u64 raw) {{\n" ++
-                "    if (w == 0u) return v;\n" ++
-                "    u32 lane = off >> 6u; u32 sh = off & 63u;\n" ++
-                "    u64 m = mask64(w); u64 rv = raw & m;\n" ++
-                "    v.w[lane] = (v.w[lane] & ~(m << sh)) | (rv << sh);\n" ++
-                "    if (sh + w > 64u) {{\n" ++
-                "        u32 rem = 64u - sh; u64 hm = mask64(w - rem);\n" ++
-                "        v.w[lane + 1u] = (v.w[lane + 1u] & ~hm) | ((rv >> rem) & hm);\n" ++
-                "    }}\n" ++
-                "    return v;\n" ++
-                "}}\n" ++
-                "{s} bool test_bit(StateWord v, u32 b) {{\n" ++
-                "    return get_field(v, b, 1u) != 0ULL;\n" ++
-                "}}\n" ++
-                "{s} StateWord set_bit(StateWord v, u32 b) {{\n" ++
-                "    return set_field(v, b, 1u, 1ULL);\n" ++
-                "}}\n" ++
-                "{s} StateWord clear_bit(StateWord v, u32 b) {{\n" ++
-                "    return set_field(v, b, 1u, 0ULL);\n" ++
-                "}}\n" ++
-                "{s} u32 word_popcount(StateWord v, StateWord m) {{\n" ++
-                "    u32 c = 0u;\n" ++
-                "    for (u32 i = 0u; i < {d}u; ++i) c += popcnt64(v.w[i] & m.w[i]);\n" ++
-                "    return c;\n" ++
-                "}}\n" ++
-                "{s} u64 mix_word(StateWord v) {{\n" ++
-                "    u64 h = 0x9e3779b97f4a7c15ULL;\n" ++
-                "    for (u32 i = 0u; i < {d}u; ++i) h = mix64(h ^ v.w[i]);\n" ++
-                "    return h;\n" ++
-                "}}\n" ++
-                "{s} u32 hash_word(StateWord v) {{\n" ++
-                "    u64 m = mix_word(v); return (u32)(m ^ (m >> 32));\n" ++
-                "}}\n\n",
-            .{ fq, fq, fq, fq, fq, fq, lanes, fq, lanes, fq },
-        );
+        assert(lanes == 0 or lanes == 2 or lanes == 4 or lanes == 8);
+        var i: usize = 0;
+        var seg_start: usize = 0;
+        while (i < tpl.len) {
+            if (tpl[i] != '@') {
+                i += 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, tpl[i..], "@FQ@")) {
+                try self.str(tpl[seg_start..i]);
+                try self.str(fq);
+                i += 4;
+                seg_start = i;
+            } else if (std.mem.startsWith(u8, tpl[i..], "@TR@")) {
+                try self.str(tpl[seg_start..i]);
+                try self.str(tr);
+                i += 4;
+                seg_start = i;
+            } else if (std.mem.startsWith(u8, tpl[i..], "@L@")) {
+                assert(lanes > 0);
+                try self.str(tpl[seg_start..i]);
+                try self.fmt("{d}", .{lanes});
+                i += 3;
+                seg_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        try self.str(tpl[seg_start..]);
+    }
+
+    fn emit_tpl_table(
+        self: *Emitter,
+        entries: []const []const u8,
+        lanes: u8,
+    ) Allocator.Error!void {
+        assert(entries.len > 0);
+        assert(lanes == 0 or lanes == 2 or lanes == 4 or lanes == 8);
+        for (entries) |entry| try self.emit_tpl(entry, lanes);
+    }
+
+    fn emit_wide_field_ops(self: *Emitter, lanes: u8) Allocator.Error!void {
+        assert(lanes == 2 or lanes == 4 or lanes == 8);
+        assert(self.buf.items.len > 0);
+        try self.emit_tpl_table(&k_wide_field_ops, lanes);
     }
 
     fn emit_structs_and_hash_table(self: *Emitter) Allocator.Error!void {
@@ -2673,144 +2861,17 @@ const Emitter = struct {
 
     fn emit_vm_helpers(self: *Emitter) Allocator.Error!void {
         if (!self.usage.needs_vm_helpers) return;
-        const fq = self.fn_qual();
-        const tr = self.thr_ref();
-        assert(fq.len > 0);
         assert(self.usage.needs_vm_helpers);
-        try self.fmt(
-            "{s} bool vm_decode_field(\n" ++
-                "    u64 raw, u64 max_code, bool has_base, i32 base, {s}u64& out\n" ++
-                ") {{\n" ++
-                "    if (raw > max_code) return false;\n" ++
-                "    if (!has_base) {{ out = raw; return true; }}\n" ++
-                "    i64 v = (i64)base + (i64)raw;\n" ++
-                "    if (v < -2147483648LL || v > 2147483647LL) return false;\n" ++
-                "    out = (u64)v; return true;\n" ++
-                "}}\n\n" ++
-                "{s} bool vm_encode_field(\n" ++
-                "    u64 val, u32 width, u64 max_code, bool has_base,\n" ++
-                "    i32 base, {s}u64& out\n" ++
-                ") {{\n" ++
-                "    u64 raw = val;\n" ++
-                "    if (has_base) {{\n" ++
-                "        i64 s = (i64)val;\n" ++
-                "        if (s < -2147483648LL || s > 2147483647LL) return false;\n" ++
-                "        i64 d = s - (i64)base;\n" ++
-                "        if (d < 0LL) return false;\n" ++
-                "        raw = (u64)d;\n" ++
-                "    }}\n" ++
-                "    if (raw > max_code || raw > mask64(width)) return false;\n" ++
-                "    out = raw; return true;\n" ++
-                "}}\n\n" ++
-                "{s} bool vm_int_cmp(u8 cmp, i32 a, i32 b) {{\n" ++
-                "    switch (cmp) {{\n" ++
-                "        case 0u: return a == b; case 1u: return a != b;\n" ++
-                "        case 2u: return a < b;  case 3u: return a <= b;\n" ++
-                "        case 4u: return a > b;  default: return a >= b;\n" ++
-                "    }}\n" ++
-                "}}\n\n" ++
-                "{s} i64 vm_div_floor(i64 a, i64 b) {{\n" ++
-                "    i64 q = a / b; i64 r = a % b;\n" ++
-                "    if (r != 0LL && ((r < 0LL) != (b < 0LL))) q -= 1LL;\n" ++
-                "    return q;\n" ++
-                "}}\n\n" ++
-                "{s} i64 vm_mod_euclid(i64 a, i64 b) {{\n" ++
-                "    i64 r = a % b; return (r < 0LL) ? (r + b) : r;\n" ++
-                "}}\n\n",
-            .{ fq, tr, fq, tr, fq, fq, fq },
-        );
-        try self.emit_vm_int_helpers();
-        try self.emit_vm_write_helpers();
-        if (self.usage.needs_k_seqs) try self.emit_seq_vm_helpers();
+        assert(self.buf.items.len > 0);
+        try self.emit_tpl_table(&k_vm_core_helpers, 0);
+        try self.emit_tpl_table(&k_vm_int_helpers, 0);
+        try self.emit_tpl_table(&k_vm_write_helpers, 0);
+        if (self.usage.needs_k_seqs) {
+            assert(self.prog.sequences.len > 0);
+            try self.emit_tpl_table(&k_vm_seq_read_helper, 0);
+            try self.emit_seq_write_helper();
+        }
         if (self.usage.needs_vm_eval) try self.emit_vm_eval_fn();
-    }
-
-    fn emit_vm_int_helpers(self: *Emitter) Allocator.Error!void {
-        const fq = self.fn_qual();
-        const tr = self.thr_ref();
-        assert(fq.len > 0);
-        assert(self.usage.needs_vm_helpers);
-        try self.fmt(
-            "{s} bool vm_as_i32(u64 raw, {s}i32& out) {{\n" ++
-                "    i64 s = (i64)raw;\n" ++
-                "    if (s < -2147483648LL || s > 2147483647LL) return false;\n" ++
-                "    out = (i32)s; return true;\n" ++
-                "}}\n\n" ++
-                "{s} bool vm_fit_i32(i64 s, {s}u64& out) {{\n" ++
-                "    if (s < -2147483648LL || s > 2147483647LL) return false;\n" ++
-                "    out = (u64)s; return true;\n" ++
-                "}}\n\n",
-            .{ fq, tr, fq, tr },
-        );
-    }
-
-    fn emit_vm_write_helpers(self: *Emitter) Allocator.Error!void {
-        const fq = self.fn_qual();
-        const tr = self.thr_ref();
-        assert(fq.len > 0);
-        assert(self.usage.needs_vm_helpers);
-        try self.fmt(
-            "{s} bool vm_write_range(\n" ++
-                "    {s}StateWord& st, {s}StateWord& asgn,\n" ++
-                "    u32 off, u32 w, u64 raw, bool patch\n) {{\n" ++
-                "    if (w > 64u || off > K_TOTAL_BITS ||\n" ++
-                "        w > K_TOTAL_BITS - off) return false;\n" ++
-                "    if (w == 0u) return true;\n" ++
-                "    u64 m = mask64(w);\n" ++
-                "    if (get_field(K_STATE_MASK, off, w) != m) return false;\n" ++
-                "    u64 ov = get_field(asgn, off, w);\n" ++
-                "    if (patch) {{ if (ov != m) return false; }}\n" ++
-                "    else if (ov != 0ULL && (get_field(st, off, w) & ov) != (raw & ov))\n" ++
-                "        return false;\n" ++
-                "    st = set_field(st, off, w, raw & m);\n" ++
-                "    asgn = set_field(asgn, off, w, m);\n" ++
-                "    return true;\n" ++
-                "}}\n\n" ++
-                "{s} bool vm_write_mask(\n" ++
-                "    {s}StateWord& st, {s}StateWord& asgn,\n" ++
-                "    StateWord val, StateWord mask\n) {{\n" ++
-                "    if (!word_eql(word_and(mask, K_STATE_MASK), mask)) return false;\n" ++
-                "    StateWord ov = word_and(asgn, mask);\n" ++
-                "    if (!word_eql(word_and(ov, val), word_and(ov, st))) return false;\n" ++
-                "    st = word_or(word_and(st, word_not(mask)), word_and(val, mask));\n" ++
-                "    asgn = word_or(asgn, mask);\n" ++
-                "    return true;\n" ++
-                "}}\n\n",
-            .{ fq, tr, tr, fq, tr, tr },
-        );
-    }
-
-    fn emit_seq_vm_helpers(self: *Emitter) Allocator.Error!void {
-        const fq = self.fn_qual();
-        const tr = self.thr_ref();
-        assert(fq.len > 0);
-        assert(self.prog.sequences.len > 0);
-        try self.fmt(
-            "{s} bool vm_seq_read(\n" ++
-                "    u8 mode, u8 flags, u32 seq_id, i32 idx, StateWord cur, StateWord nxt,\n" ++
-                "    StateWord asgn, bool has_nxt, bool chk_asgn, {s}u64& out\n) {{\n" ++
-                "    bool from_nxt = (flags & 1u) != 0u;\n" ++
-                "    if (from_nxt && !has_nxt) return false;\n" ++
-                "    SeqSpec sq = K_SEQUENCES[seq_id];\n" ++
-                "    StateWord sw = from_nxt ? nxt : cur;\n" ++
-                "    if (from_nxt && chk_asgn && sq.len_w > 0u &&\n" ++
-                "        get_field(asgn, sq.len_off, sq.len_w) != mask64(sq.len_w))\n" ++
-                "        return false;\n" ++
-                "    u64 l = get_field(sw, sq.len_off, sq.len_w);\n" ++
-                "    if (l > (u64)sq.len_max) return false;\n" ++
-                "    if (mode == 0u) {{ out = l; return true; }}\n" ++
-                "    u32 ei = (mode == 1u) ? 1u : (u32)idx;\n" ++
-                "    if ((mode == 2u && idx < 1) || (u64)ei > l) return false;\n" ++
-                "    u32 off = (u32)sq.first_off + (ei - 1u) * (u32)sq.stride;\n" ++
-                "    if (from_nxt && chk_asgn && sq.elem_w > 0u &&\n" ++
-                "        get_field(asgn, off, sq.elem_w) != mask64(sq.elem_w)) return false;\n" ++
-                "    u64 raw = get_field(sw, off, sq.elem_w);\n" ++
-                "    return vm_decode_field(raw, sq.max_code, sq.has_base != 0u,\n" ++
-                "        sq.int_base, out);\n" ++
-                "}}\n\n",
-            .{ fq, tr },
-        );
-        try self.emit_seq_write_helper();
     }
 
     fn emit_seq_write_helper(self: *Emitter) Allocator.Error!void {
@@ -3886,30 +3947,9 @@ const Emitter = struct {
     fn emit_kernel_entry_cuda(self: *Emitter, vp: []const u8) Allocator.Error!void {
         assert(self.target == .cuda);
         assert(vp.len > 0);
-        try self.fmt(
-            "extern \"C\" __global__ void bfs_step(\n" ++
-                "    BfsParams params,\n" ++
-                "    const StateWord* __restrict__ frontier_in,\n" ++
-                "    StateWord* __restrict__ frontier_out,\n" ++
-                "    u32* __restrict__ out_count,\n" ++
-                "    unsigned long long* __restrict__ generated_count,\n" ++
-                "    u32* __restrict__ violation_flag,\n" ++
-                "    ViolationRecord* __restrict__ violation_out,\n" ++
-                "    {s} visited_primary,\n" ++
-                "    StateWord* __restrict__ visited_slots\n" ++
-                ") {{\n" ++
-                "    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;\n" ++
-                "    u32 lid = threadIdx.x; u32 tg_size = blockDim.x;\n" ++
-                "    __shared__ StateWord tg_stage[TTLA_TG_STAGE_CAP];\n" ++
-                "    __shared__ u32 tg_count; __shared__ u32 tg_gen;\n" ++
-                "    __shared__ u32 tg_base;\n" ++
-                "    if (lid == 0u) {{ tg_count = 0u; tg_gen = 0u; }}\n" ++
-                "    __syncthreads();\n" ++
-                "    u32 local_gen = 0u; u32 local_emitted = 0u;\n" ++
-                "    if (gid < params.frontier_in_len && *violation_flag == 0u) {{\n" ++
-                "        StateWord cur = frontier_in[gid];\n",
-            .{vp},
-        );
+        try self.str(k_bfs_step_entry_cuda_head);
+        try self.str(vp);
+        try self.str(k_bfs_step_entry_cuda_body);
         try self.emit_kernel_expand_body();
         try self.str(k_flush_cuda);
     }
@@ -4809,32 +4849,43 @@ const Emitter = struct {
         }
     }
 
-    fn emit_direct_fcn_index(self: *Emitter, r: ir.FunctionRead, sp: u8) Allocator.Error!void {
-        assert(r.layout < self.prog.functions.len and sp >= 1);
-        const fc = self.prog.functions[r.layout];
-        const sw = if (r.source == .next) "st" else "cur";
-        const stride = if (fc.stride == 0) fc.first.width else fc.stride;
+    fn emit_direct_fcn_key_lookup(
+        self: *Emitter,
+        fc: anytype,
+        key_reg: u8,
+    ) Allocator.Error!void {
+        assert(key_reg < 64);
+        assert(self.buf.items.len <= self.buf.capacity);
         try self.fmt("    {{ u32 idx = {d}u;\n", .{fc.count});
         if (fc.keys) |kr| {
             try self.fmt(
                 "      for (u32 i = 0u; i < {d}u; ++i)\n" ++
                     "          if (K_VALUES[{d}u + i] == s{d}) {{ idx = i; break; }}\n",
-                .{ fc.count, kr.start, sp - 1 },
+                .{ fc.count, kr.start, key_reg },
             );
         } else {
             try self.fmt(
                 "      i32 ki = 0; if (!vm_as_i32(s{d}, ki)) TTLA_VM_BAIL();\n" ++
                     "      i64 d = (i64)ki - (i64)({d});\n" ++
                     "      if (d >= 0LL && d < (i64){d}u) idx = (u32)d;\n",
-                .{ sp - 1, fc.key_base, fc.count },
+                .{ key_reg, fc.key_base, fc.count },
             );
         }
+        try self.fmt("      if (idx >= {d}u) TTLA_VM_BAIL();\n", .{fc.count});
+    }
+
+    fn emit_direct_fcn_index(self: *Emitter, r: ir.FunctionRead, sp: u8) Allocator.Error!void {
+        assert(r.layout < self.prog.functions.len);
+        assert(sp >= 1);
+        const fc = self.prog.functions[r.layout];
+        const sw = if (r.source == .next) "st" else "cur";
+        const stride = if (fc.stride == 0) fc.first.width else fc.stride;
+        try self.emit_direct_fcn_key_lookup(fc, sp - 1);
         try self.fmt(
-            "      if (idx >= {d}u) TTLA_VM_BAIL();\n" ++
-                "      u32 off = {d}u + idx * {d}u;\n" ++
+            "      u32 off = {d}u + idx * {d}u;\n" ++
                 "      if ({d}u > 64u || off > K_TOTAL_BITS ||\n" ++
                 "          {d}u > K_TOTAL_BITS - off) TTLA_VM_BAIL();\n",
-            .{ fc.count, fc.first.offset, stride, fc.first.width, fc.first.width },
+            .{ fc.first.offset, stride, fc.first.width, fc.first.width },
         );
         if (r.source == .next) {
             if (fc.first.width > 0) {
@@ -4864,33 +4915,19 @@ const Emitter = struct {
     }
 
     fn emit_direct_except_upd(self: *Emitter, layout: u32, sp: u8) Allocator.Error!void {
-        assert(layout < self.prog.functions.len and sp >= 2);
+        assert(layout < self.prog.functions.len);
+        assert(sp >= 2);
         const fc = self.prog.functions[layout];
         const stride = if (fc.stride == 0) fc.first.width else fc.stride;
-        try self.fmt("    {{ u32 idx = {d}u;\n", .{fc.count});
-        if (fc.keys) |kr| {
-            try self.fmt(
-                "      for (u32 i = 0u; i < {d}u; ++i)\n" ++
-                    "          if (K_VALUES[{d}u + i] == s{d}) {{ idx = i; break; }}\n",
-                .{ fc.count, kr.start, sp - 2 },
-            );
-        } else {
-            try self.fmt(
-                "      i32 ki = 0; if (!vm_as_i32(s{d}, ki)) TTLA_VM_BAIL();\n" ++
-                    "      i64 d = (i64)ki - (i64)({d});\n" ++
-                    "      if (d >= 0LL && d < (i64){d}u) idx = (u32)d;\n",
-                .{ sp - 2, fc.key_base, fc.count },
-            );
-        }
+        try self.emit_direct_fcn_key_lookup(fc, sp - 2);
         try self.fmt(
-            "      if (idx >= {d}u) TTLA_VM_BAIL(); u64 enc = 0ULL;\n" ++
+            "      u64 enc = 0ULL;\n" ++
                 "      if (!vm_encode_field(s{d}, {d}u, 0x{x}ULL,\n" ++
                 "          {s}, {d}, enc)) TTLA_VM_BAIL();\n" ++
                 "      u32 off = {d}u + idx * {d}u;\n" ++
                 "      if (!vm_write_range(st, asgn, off, {d}u, enc, true))\n" ++
                 "          TTLA_VM_BAIL(); }}\n",
             .{
-                fc.count,
                 sp - 1,
                 fc.first.width,
                 fc.first.max_code,
@@ -5929,410 +5966,6 @@ pub fn emit_kernel_mode(
 // Tests
 // =========================================================================
 
-test "gpu_msl: emits complete MSL 3.1 and CUDA C++ kernels for example specs" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const specs = [_][]const u8{
-        "examples/tlaplus-examples/transaction_commit/TCommit.tla",
-        "examples/tlaplus-examples/transaction_commit/TwoPhase.tla",
-        "examples/tlaplus-examples/transaction_commit/PaxosCommit.tla",
-        "examples/tlaplus-examples/lamport_mutex/MCLamportMutex.tla",
-        "examples/tlaplus-examples/PaxosHowToWinATuringAward/MCVoting.tla",
-        "examples/fast-suite/Commit/Commit.tla",
-        "examples/fast-suite/Pipeline36/Pipeline36.tla",
-        "examples/fast-suite/Queue/Queue.tla",
-        "examples/fast-suite/GameOfLife/GameOfLife.tla",
-        "examples/fast-suite/Philosophers/Philosophers.tla",
-    };
-    for (specs) |spec_path| {
-        std.Io.Dir.cwd().access(io, spec_path, .{}) catch continue;
-        var loaded: gpu_ir.LoadedEnv = undefined;
-        try loaded.load_file(gpa, io, spec_path, null, &.{});
-        defer loaded.deinit(gpa);
-        var diag: gpu_ir.LowerDiag = .{};
-        var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-        defer prog.deinit(gpa);
-
-        const msl_src = try emit_kernel(gpa, &prog, .msl);
-        defer gpa.free(msl_src);
-        try testing.expect(std.mem.indexOf(u8, msl_src, "#include <metal_stdlib>") != null);
-        try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void bfs_step(") != null);
-        try testing.expect(std.mem.indexOf(u8, msl_src, "threadgroup StateWord tg_stage") != null);
-        try testing.expect(std.mem.indexOf(
-            u8,
-            msl_src,
-            "atomic_compare_exchange_weak_explicit",
-        ) != null);
-
-        const cuda_src = try emit_kernel(gpa, &prog, .cuda);
-        defer gpa.free(cuda_src);
-        try testing.expect(std.mem.indexOf(
-            u8,
-            cuda_src,
-            "extern \"C\" __global__ void bfs_step(",
-        ) != null);
-        try testing.expect(std.mem.indexOf(u8, cuda_src, "__shared__ StateWord tg_stage") != null);
-        try testing.expect(std.mem.indexOf(u8, cuda_src, "atomicCAS") != null);
-    }
-}
-
-test "gpu_msl: dense bitmap, hash rehash kernels, and noinline VM emitted per visited mode" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const specs = [_][]const u8{
-        "examples/tlaplus-examples/transaction_commit/TCommit.tla",
-        "examples/fast-suite/Commit/Commit.tla",
-        "examples/tlaplus-examples/lamport_mutex/MCLamportMutex.tla",
-    };
-    for (specs) |spec_path| {
-        std.Io.Dir.cwd().access(io, spec_path, .{}) catch continue;
-        var loaded: gpu_ir.LoadedEnv = undefined;
-        try loaded.load_file(gpa, io, spec_path, null, &.{});
-        defer loaded.deinit(gpa);
-        var diag: gpu_ir.LowerDiag = .{};
-        var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-        defer prog.deinit(gpa);
-        const hash_src = try emit_kernel_mode(gpa, &prog, .msl, .hash);
-        defer gpa.free(hash_src);
-        try testing.expect(std.mem.indexOf(u8, hash_src, "visited=hash") != null);
-        try testing.expect(std.mem.indexOf(u8, hash_src, "kernel void rehash_table(") != null);
-        if (prog.hash_layout.strategy != .exact_u32) {
-            try testing.expect(std.mem.indexOf(u8, hash_src, "load_slot_msl(old_slots") != null);
-        }
-        if (prog.actions.len > 0) {
-            const ni = "__attribute__((noinline)) static void vm_exec_action(";
-            const da = "exec_act_0(";
-            const has_act = std.mem.indexOf(u8, hash_src, ni) != null or
-                std.mem.indexOf(u8, hash_src, da) != null;
-            try testing.expect(has_act);
-        }
-        if (!gpu_ir.dense_visited_eligible(&prog)) continue;
-        const auto_src = try emit_kernel(gpa, &prog, .msl);
-        defer gpa.free(auto_src);
-        try testing.expect(std.mem.indexOf(u8, auto_src, "visited=dense_bitmap") != null);
-        const fetch_or = "atomic_fetch_or_explicit(word, bit";
-        try testing.expect(std.mem.indexOf(u8, auto_src, fetch_or) != null);
-        try testing.expect(std.mem.indexOf(u8, auto_src, "kernel void rehash_table(") == null);
-        const cuda_src = try emit_kernel(gpa, &prog, .cuda);
-        defer gpa.free(cuda_src);
-        try testing.expect(std.mem.indexOf(u8, cuda_src, "atomicOr(&vis[k >> 5u], bit)") != null);
-    }
-}
-
-test "gpu_msl: record_violation and exact visited_insert retry weak CAS on expected value" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tla_src =
-        \\---- MODULE MslRetrySpec ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\TypeOK == x \in 0..3
-        \\Init == x = 0
-        \\Next == x' = (x + 1) % 4
-        \\Inv == x < 3
-        \\====
-    ;
-    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-
-    const msl_src = try emit_kernel_mode(gpa, &prog, .msl, .hash);
-    defer gpa.free(msl_src);
-
-    const rv_hdr = "void record_violation(";
-    const rv_start = std.mem.indexOf(u8, msl_src, rv_hdr) orelse return error.TestUnexpectedResult;
-    const rv_end_rel = std.mem.indexOf(u8, msl_src[rv_start..], "\n}\n") orelse
-        return error.TestUnexpectedResult;
-    const rv_fn = msl_src[rv_start .. rv_start + rv_end_rel];
-    const retry_pos = std.mem.indexOf(u8, rv_fn, "while (exp == 0u") orelse
-        return error.TestUnexpectedResult;
-    const cas_pos = std.mem.indexOf(
-        u8,
-        rv_fn,
-        "atomic_compare_exchange_weak_explicit(",
-    ) orelse return error.TestUnexpectedResult;
-    try testing.expect(retry_pos < cas_pos);
-    try testing.expect(std.mem.indexOf(u8, rv_fn, "violation_flag, &exp, kind") != null);
-    try testing.expect(std.mem.indexOf(u8, rv_fn, "tries <") != null);
-
-    const vi_hdr = "int visited_insert(";
-    const vi_start = std.mem.indexOf(u8, msl_src, vi_hdr) orelse return error.TestUnexpectedResult;
-    const vi_end_rel = std.mem.indexOf(u8, msl_src[vi_start..], "\n}\n") orelse
-        return error.TestUnexpectedResult;
-    const vi_fn = msl_src[vi_start .. vi_start + vi_end_rel];
-    try testing.expect(std.mem.indexOf(u8, vi_fn, "while (exp == 0xFFFFFFFFu") != null);
-    try testing.expect(std.mem.indexOf(u8, vi_fn, "if (exp == 0xFFFFFFFFu) continue;") == null);
-}
-
-test "gpu_msl: div/mod zero, i32 overflow, and tri-state predicate bail emit TTLA_VIOL_BAIL" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tla_src =
-        \\---- MODULE DivZeroBailSpec ----
-        \\EXTENDS Integers
-        \\VARIABLE x
-        \\TypeOK == x \in 0..3
-        \\Init == x = 0
-        \\Next == x < 3 /\ x' = x + 1
-        \\BadInv == (1 \div x) = 1
-        \\BadCon == (x % (x - x)) = 0
-        \\====
-    ;
-    const cfg_src =
-        \\INIT Init
-        \\NEXT Next
-        \\CONSTRAINT BadCon
-        \\INVARIANT TypeOK
-        \\INVARIANT BadInv
-        \\CHECK_DEADLOCK FALSE
-        \\
-    ;
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-
-    const msl_src = try emit_kernel_mode(gpa, &prog, .msl, .hash);
-    defer gpa.free(msl_src);
-
-    // Checked i32 narrowing & overflow helpers emitted and used by arithmetic ops.
-    try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_as_i32(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_fit_i32(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_fit_i32((i64)l + (i64)r, res)") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_div_floor((i64)l, (i64)r)") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_mod_euclid((i64)l, (i64)r)") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "(i32)(l + r)") == null);
-
-    // Tri-state predicate returns (-1 = bail, 0 = false, 1 = true) propagate to TTLA_VIOL_BAIL.
-    try testing.expect(std.mem.indexOf(u8, msl_src, "int check_constraints(StateWord s)") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "int eval_invariant(StateWord s,") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "int check_all_invariants(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "int check_implied_actions(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "if (con_rc < 0)") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "if (inv_rc < 0)") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "TTLA_VIOL_BAIL") != null);
-
-    // Cold bytecode interpreter stays noinline to avoid Metal compiler OOM.
-    try testing.expect(std.mem.indexOf(
-        u8,
-        msl_src,
-        "__attribute__((noinline)) static bool vm_eval_value(",
-    ) != null);
-}
-
-test "gpu_msl: MSL SIMD-group ballot compaction, indirect commit kernels, and CUDA wide spin bail" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tla_src =
-        \\---- MODULE WideCompactSpec ----
-        \\EXTENDS Naturals
-        \\VARIABLES a, b, c, d, e, f, g
-        \\TypeOK == /\ a \in 0..1023 /\ b \in 0..1023 /\ c \in 0..1023
-        \\          /\ d \in 0..1023 /\ e \in 0..1023 /\ f \in 0..1023 /\ g \in 0..1023
-        \\Init == a = 0 /\ b = 0 /\ c = 0 /\ d = 0 /\ e = 0 /\ f = 0 /\ g = 0
-        \\Next ==
-        \\  \/ (a < 15 /\ a' = a + 1 /\ UNCHANGED <<b, c, d, e, f, g>>)
-        \\  \/ (b < 15 /\ b' = b + 1 /\ UNCHANGED <<a, c, d, e, f, g>>)
-        \\====
-    ;
-    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-
-    const msl_src = try emit_kernel_mode(gpa, &prog, .msl, .hash);
-    defer gpa.free(msl_src);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "simd_ballot(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "simd_prefix_exclusive_sum(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "simd_is_first()") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "simd_broadcast_first(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "simd_sum(local_gen)") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "simd_alloc_tg(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "simd_alloc_dev(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void commit_claim_indirect(") != null);
-    try testing.expect(
-        std.mem.indexOf(u8, msl_src, "kernel void commit_finalize_indirect(") != null,
-    );
-    try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void commit_step_indirect(") != null);
-
-    // CUDA wide table: coherent slot helpers and clean -1 bail on 4096-spin timeout.
-    const cuda_src = try emit_kernel_mode(gpa, &prog, .cuda, .hash);
-    defer gpa.free(cuda_src);
-    try testing.expect(std.mem.indexOf(u8, cuda_src, "store_slot_cuda(") != null);
-    try testing.expect(std.mem.indexOf(u8, cuda_src, "eql_slot_cuda(") != null);
-    const spin_bail = "if ((cur & 3ULL) == 1ULL) return -1;";
-    try testing.expect(std.mem.indexOf(u8, cuda_src, spin_bail) != null);
-}
-
-test "gpu_msl: asgn conflict/patch checks, unassigned next-reads, and indirect distinct count" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const direct_tla =
-        \\---- MODULE MslAsgnDirect ----
-        \\EXTENDS Naturals
-        \\VARIABLES x, y
-        \\TypeOK == x \in 0..2 /\ y \in 0..2
-        \\Init == x = 0 /\ y = 0
-        \\Next ==
-        \\  \/ (x' = 1 /\ UNCHANGED x /\ y' = 1)
-        \\  \/ (x' = 1 /\ x' = 2 /\ y' = y)
-        \\  \/ (y' = x' /\ x' = 1)
-        \\  \/ (x' = 0 /\ y' = 0)
-        \\====
-    ;
-    const vm_tla =
-        \\---- MODULE MslAsgnVm ----
-        \\EXTENDS Naturals
-        \\VARIABLES x, y
-        \\TypeOK == x \in 0..2 /\ y \in 0..2
-        \\Init == x = 0 /\ y = 1
-        \\Next == (\A i \in 0..y : i >= 0) /\ x' = (IF y = 1 THEN 1 ELSE 0)
-        \\     /\ UNCHANGED x /\ y' = 1
-        \\====
-    ;
-    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-
-    // Direct action path: helpers always emitted, overlapping writes & unassigned next-reads
-    // checked, and bfs_advance_indirect adds final-wave distinct states before violation exit.
-    {
-        var loaded: gpu_ir.LoadedEnv = undefined;
-        try loaded.load_buffers(gpa, io, direct_tla, cfg_src);
-        defer loaded.deinit(gpa);
-        var diag: gpu_ir.LowerDiag = .{};
-        var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-        defer prog.deinit(gpa);
-
-        const msl_src = try emit_kernel_mode(gpa, &prog, .msl, .dense_bitmap);
-        defer gpa.free(msl_src);
-        try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_write_range(") != null);
-        try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_write_mask(") != null);
-        try testing.expect(
-            std.mem.indexOf(u8, msl_src, "if (!vm_write_mask(st, asgn, cur,") != null,
-        );
-        try testing.expect(std.mem.indexOf(u8, msl_src, "if (!vm_write_range(st, asgn,") != null);
-        try testing.expect(std.mem.indexOf(u8, msl_src, "if (get_field(asgn,") != null);
-
-        // Moderate #2: dist += (u64)add runs before early violation exit in bfs_advance_indirect.
-        const adv_hdr = "kernel void bfs_advance_indirect(";
-        const adv_start = std.mem.indexOf(u8, msl_src, adv_hdr) orelse
-            return error.TestUnexpectedResult;
-        const adv_fn = msl_src[adv_start..];
-        const add_pos = std.mem.indexOf(u8, adv_fn, "dist += (u64)add;") orelse
-            return error.TestUnexpectedResult;
-        const viol_pos = std.mem.indexOf(u8, adv_fn, "if (v != 0u)") orelse
-            return error.TestUnexpectedResult;
-        try testing.expect(add_pos < viol_pos);
-    }
-
-    // VM interpreter path (`uses_loops && uses_jumps` forces `vm_exec_action`).
-    {
-        var loaded: gpu_ir.LoadedEnv = undefined;
-        try loaded.load_buffers(gpa, io, vm_tla, cfg_src);
-        defer loaded.deinit(gpa);
-        var diag: gpu_ir.LowerDiag = .{};
-        var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-        defer prog.deinit(gpa);
-
-        const msl_src = try emit_kernel_mode(gpa, &prog, .msl, .hash);
-        defer gpa.free(msl_src);
-        const vm_hdr = "void vm_exec_action(";
-        const vm_start = std.mem.indexOf(u8, msl_src, vm_hdr) orelse
-            return error.TestUnexpectedResult;
-        const vm_fn = msl_src[vm_start..];
-        try testing.expect(std.mem.indexOf(u8, vm_fn, "!vm_write_range(st, asgn,") != null);
-        try testing.expect(std.mem.indexOf(u8, vm_fn, "!vm_write_mask(st, asgn, cur,") != null);
-        try testing.expect(std.mem.indexOf(u8, vm_fn, "!test_bit(asgn, op.u16_a)") != null);
-        try testing.expect(std.mem.indexOf(u8, vm_fn, "get_field(asgn, op.u16_a,") != null);
-    }
-}
-
-test "gpu_msl: OP_SEQ_* helpers emit bounds checks, dense fast path, and indirect BFS" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tla_src =
-        \\---- MODULE SeqOpsMsl ----
-        \\EXTENDS Naturals, Sequences
-        \\VARIABLES q, last
-        \\TypeOK == /\ q \in Seq(1..3) /\ Len(q) <= 4 /\ last \in 0..3
-        \\Init == q = <<>> /\ last = 0
-        \\Enq == \E v \in 1..3 : /\ Len(q) < 4
-        \\                       /\ ~(\E i \in 1..Len(q) : q[i] = v)
-        \\                       /\ q' = Append(q, v)
-        \\                       /\ last' = last
-        \\Deq == Len(q) > 0 /\ last' = Head(q) /\ q' = Tail(q)
-        \\Copy == q' = q /\ last' = last
-        \\Next == Enq \/ Deq \/ Copy
-        \\====
-    ;
-    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-    try testing.expect(prog.sequences.len > 0);
-    const msl_src = try emit_kernel(gpa, &prog, .msl);
-    defer gpa.free(msl_src);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_seq_read(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_seq_write(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_write_range(") != null);
-    const rd_bnd = "if (l > (u64)sq.len_max) return false;";
-    const wr_bnd = "if (l >= (u32)dst.len_max) return false;";
-    try testing.expect(std.mem.indexOf(u8, msl_src, rd_bnd) != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, wr_bnd) != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "bool dense_ok =") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void bfs_step_indirect(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void bfs_advance_indirect(") != null);
-}
-
-test "gpu_msl: TCommit collapses bipartite patterns to SWAR and direct-compiles actions" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const spec_path = "examples/tlaplus-examples/transaction_commit/TCommit.tla";
-    std.Io.Dir.cwd().access(io, spec_path, .{}) catch return error.SkipZigTest;
-    const tla_src = try std.Io.Dir.cwd().readFileAlloc(io, spec_path, gpa, .limited(256 * 1024));
-    defer gpa.free(tla_src);
-    const cfg_src =
-        \\CONSTANT RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12}
-        \\INIT TCInit
-        \\NEXT TCNext
-        \\INVARIANTS TCTypeOK TCConsistent
-        \\CHECK_DEADLOCK FALSE
-        \\
-    ;
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-    const msl_src = try emit_kernel(gpa, &prog, .msl);
-    defer gpa.free(msl_src);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "K_PATTERN_MASKS") == null);
-    try testing.expect(
-        std.mem.indexOf(u8, msl_src, "exec_act_0(") != null or
-            std.mem.indexOf(u8, msl_src, "eval_delta_0(") != null,
-    );
-    try testing.expect(std.mem.indexOf(u8, msl_src, "K_OPS[") == null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_exec_action(") == null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void bfs_step_indirect(") != null);
+test {
+    _ = @import("gpu_msl_tests_emit.zig");
 }
