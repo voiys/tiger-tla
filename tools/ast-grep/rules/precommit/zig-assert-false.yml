@@ -1,8 +1,8 @@
 id: zig-assert-false
 language: zig
-severity: warning
+severity: error
 message: "assert(false) outside a test is an unconditional crash with no message."
-note: "Use `unreachable` for impossible paths, or `@panic(\"reason\")` / a returned error when it is reachable."
+note: "Assert the positive invariant (e.g. `assert(found != null)`), use `unreachable` for provably impossible paths, or return an error."
 files:
   - "**/*.zig"
 ignores:

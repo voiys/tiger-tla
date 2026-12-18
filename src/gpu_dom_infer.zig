@@ -1935,6 +1935,7 @@ fn obs_one_to_dom(
     work: anytype,
 ) Err!DomId {
     assert(vi < vars.len);
+    assert(vi < extra.seq_elem.len);
     switch (shape.*) {
         .empty => return error.Bail,
         .boolean => return pool.add(.boolean),
@@ -1982,7 +1983,6 @@ fn obs_one_to_dom(
             return sid;
         },
     }
-    assert(false);
 }
 
 fn materialize_empty_seq(ctx: ExtCtx, pool: *DomPool, hint_val: Id, cap: u16) Err!DomId {

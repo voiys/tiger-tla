@@ -133,17 +133,22 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
    files, then promote `zig-assert-compound-and` to pre-commit `error`.
 2. **OOM-preserving `catch` enforcement:** extend AST checks to flag `catch {}` on error sets that
    include `OutOfMemory` (real bug class caught in `src/dap.zig`).
-3. **Legacy recursion ratchet burn-down (`137` pinned intra-file cycles):** convert recursive AST /
+3. **Modularity ratchet (`tiger_file_length`):** Hard cap tightened from `2,000` -> **`1,000` lines**
+   for all new/unpinned files, with a non-blocking split warning at **`750` lines**, a legacy
+   monolith split reminder above **`2,000` lines**, and an automatic stale-pin error when a pinned
+   file shrinks to `<= 1,000` lines (`lint_runner.py --mode self-test` also rejects pins for deleted
+   files). `zig-assert-false` was burned down to `0` hits and promoted to pre-commit `error`.
+4. **Legacy recursion ratchet burn-down (`137` pinned intra-file cycles):** convert recursive AST /
    inference walkers to explicit bounded stack worklists and tighten `tiger_no_recursion.zig`
    ratchet entries as each cycle is eliminated.
-4. **Legacy monolith & clone burn-down (`~6.7k–9.0k` LOC immediate ROI):**
-   - `jit_a64.zig` <-> `jit_x64.zig` (`~2.2k` Type-2 prod dup lines)
-   - `gpu_jit_a64.zig` <-> `gpu_jit_x64.zig` (`~1.9k` Type-2 prod dup lines)
-   - `general_ir.zig` & `symbolic.zig` intra-file clones (`~3.0k` combined)
-   - `bitpack_infer.zig` <-> `gpu_lower.zig` (`CompileScope` & symmetry helpers, `~700` lines)
+5. **Legacy monolith & clone burn-down (`~8k–14k` LOC remaining ROI after deleting `aot_c_emit`, `bitpack_bfs`, and `bitpack_infer`):**
+   - `jit_a64.zig` <-> `jit_x64.zig` (`~2.5k` Type-2 prod dup lines)
+   - `gpu_jit_a64.zig` <-> `gpu_jit_x64.zig` (`~1.7k` Type-2 prod dup lines)
+   - `general_ir.zig` & `symbolic.zig` intra-file clones + vertical splits (`~3.9k` combined T2 dup)
+   - `general_bfs.zig` intra-file clones + vertical splits (`~1.3k` T2 dup)
    Tighten `tiger_file_length.zig` and `tools/hygiene/jscpd-baseline.json` after every reduction
    wave so LOC and clone count can only move monotonically downward.
-5. **Custom `oxlint`-style single-pass Zig AST linter (future):** combine `zlinter`'s `std.zig.Ast`
+6. **Custom `oxlint`-style single-pass Zig AST linter (future):** combine `zlinter`'s `std.zig.Ast`
    rules + `ast-grep`'s Zig patterns + `jscpd`'s prod-only metrics into one zero-dep `< 100 ms`
    binary with built-in ratchet files, `else if`-flattened nesting, type-aware assert quality, and
    non-suppressible rule enforcement baked into the runner.

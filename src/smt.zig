@@ -1954,13 +1954,9 @@ pub const Solver = struct {
 
     fn col_remove_row(list: *std.ArrayList(u32), ridx: u32) void {
         assert(list.items.len <= list.capacity);
-        for (list.items, 0..) |r, idx| {
-            if (r == ridx) {
-                _ = list.swapRemove(idx);
-                return;
-            }
-        }
-        assert(false);
+        const idx = std.mem.findScalar(u32, list.items, ridx);
+        assert(idx != null);
+        _ = list.swapRemove(idx.?);
     }
 
     fn pivot(self: *Solver, ridx: u32, enter_col: u32, target_basic_val: Rat) Error!void {

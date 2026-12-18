@@ -13,7 +13,44 @@ const BuildCfg = struct {
     sdk_metal: bool,
     is_free: bool,
     wasm_optimize: std.lang.Optimize,
+    test_filter: ?[]const u8,
 };
+
+fn parse_sdk_opts(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+) struct { threads: bool, jit: bool, metal: bool, is_free: bool } {
+    std.debug.assert(b.graph.host.result.os.tag != .freestanding);
+    const profile = b.option(
+        SdkProfile,
+        "sdk-profile",
+        "SDK capability profile: portable (default, no threads/JIT/Metal) or native",
+    ) orelse .portable;
+    const threads = b.option(
+        bool,
+        "sdk-threads",
+        "Enable worker threads and packed JIT tier in tiger_tla SDK",
+    ) orelse (profile == .native);
+    const jit = b.option(
+        bool,
+        "sdk-jit",
+        "Enable native executable-memory JIT in tiger_tla SDK",
+    ) orelse (profile == .native);
+    const metal = b.option(
+        bool,
+        "sdk-metal",
+        "Link Metal.framework into tiger_tla SDK (macOS only; default false)",
+    ) orelse false;
+    if (metal and target.result.os.tag != .macos) {
+        std.debug.panic("-Dsdk-metal=true is only supported for macOS targets", .{});
+    }
+    const is_free = target.result.cpu.arch == .wasm32 or target.result.os.tag == .freestanding;
+    if (is_free and (threads or jit)) {
+        std.debug.panic("-Dsdk-threads and -Dsdk-jit are unsupported on freestanding/WASM", .{});
+    }
+    std.debug.assert(!metal or target.result.os.tag == .macos);
+    return .{ .threads = threads, .jit = jit, .metal = metal, .is_free = is_free };
+}
 
 fn parse_build_cfg(b: *std.Build) BuildCfg {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
@@ -35,48 +72,29 @@ fn parse_build_cfg(b: *std.Build) BuildCfg {
     ) orelse (target.result.os.tag == .macos and
         target.result.cpu.arch == .aarch64 and
         b.graph.host.result.os.tag == .macos);
-    const sdk_profile = b.option(
-        SdkProfile,
-        "sdk-profile",
-        "SDK capability profile: portable (default, no threads/JIT/Metal) or native",
-    ) orelse .portable;
-    const sdk_threads = b.option(
-        bool,
-        "sdk-threads",
-        "Enable worker threads and bitpack tier in tiger_tla SDK",
-    ) orelse (sdk_profile == .native);
-    const sdk_jit = b.option(
-        bool,
-        "sdk-jit",
-        "Enable native executable-memory JIT in tiger_tla SDK",
-    ) orelse (sdk_profile == .native);
-    const sdk_metal = b.option(
-        bool,
-        "sdk-metal",
-        "Link Metal.framework into tiger_tla SDK (macOS only; default false)",
-    ) orelse false;
     const wasm_optimize = b.option(
         std.lang.Optimize,
         "wasm-optimize",
         "Optimization mode for WASM artifacts (default: small)",
     ) orelse .small;
-    if (sdk_metal and target.result.os.tag != .macos) {
-        std.debug.panic("-Dsdk-metal=true is only supported for macOS targets", .{});
-    }
-    const is_free = target.result.cpu.arch == .wasm32 or target.result.os.tag == .freestanding;
-    if (is_free and (sdk_threads or sdk_jit)) {
-        std.debug.panic("-Dsdk-threads and -Dsdk-jit are unsupported on freestanding/WASM", .{});
-    }
+    const test_filter = b.option(
+        []const u8,
+        "test-filter",
+        "Only run unit tests whose name contains this substring",
+    );
+    const sdk = parse_sdk_opts(b, target);
+    std.debug.assert(pkg_version.len > 0);
     return .{
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .cli_metal = enable_metal and target.result.os.tag == .macos,
-        .sdk_threads = sdk_threads,
-        .sdk_jit = sdk_jit,
-        .sdk_metal = sdk_metal,
-        .is_free = is_free,
+        .sdk_threads = sdk.threads,
+        .sdk_jit = sdk.jit,
+        .sdk_metal = sdk.metal,
+        .is_free = sdk.is_free,
         .wasm_optimize = wasm_optimize,
+        .test_filter = test_filter,
     };
 }
 
@@ -204,6 +222,22 @@ pub fn build(b: *std.Build) void {
     add_lint_steps(b);
 }
 
+fn make_engine_opts(
+    b: *std.Build,
+    enable_metal: bool,
+    enable_threads: bool,
+    enable_jit: bool,
+) *std.Build.Step.Options {
+    std.debug.assert(b.graph.host.result.os.tag != .freestanding);
+    std.debug.assert(pkg_version.len > 0);
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "version", pkg_version);
+    opts.addOption(bool, "enable_metal", enable_metal);
+    opts.addOption(bool, "enable_threads", enable_threads);
+    opts.addOption(bool, "enable_jit", enable_jit);
+    return opts;
+}
+
 fn make_engine_mod(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -213,11 +247,7 @@ fn make_engine_mod(
     enable_jit: bool,
 ) *std.Build.Module {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
-    const opts = b.addOptions();
-    opts.addOption([]const u8, "version", pkg_version);
-    opts.addOption(bool, "enable_metal", enable_metal);
-    opts.addOption(bool, "enable_threads", enable_threads);
-    opts.addOption(bool, "enable_jit", enable_jit);
+    const opts = make_engine_opts(b, enable_metal, enable_threads, enable_jit);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/internal.zig"),
         .target = target,
@@ -262,6 +292,21 @@ fn add_pkgconfig_install(
     return b.addInstallFileWithDir(pc_file, .lib, "pkgconfig/tiger_tla.pc");
 }
 
+fn add_filtered_test(
+    b: *std.Build,
+    cfg: BuildCfg,
+    root_module: *std.Build.Module,
+) *std.Build.Step.Run {
+    std.debug.assert(b.graph.host.result.os.tag != .freestanding);
+    const filter_one = [1][]const u8{cfg.test_filter orelse ""};
+    const filters: []const []const u8 = if (cfg.test_filter != null) &filter_one else &.{};
+    std.debug.assert(filters.len <= 1);
+    return b.addRunArtifact(b.addTest(.{
+        .root_module = root_module,
+        .filters = filters,
+    }));
+}
+
 fn add_mod_test(
     b: *std.Build,
     cfg: BuildCfg,
@@ -269,15 +314,111 @@ fn add_mod_test(
     imports: []const std.Build.Module.Import,
 ) *std.Build.Step.Run {
     std.debug.assert(src_path.len > 0);
-    const t = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path(src_path),
-            .target = cfg.target,
-            .optimize = cfg.optimize,
-            .imports = imports,
-        }),
+    const mod = b.createModule(.{
+        .root_source_file = b.path(src_path),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .imports = imports,
     });
-    return b.addRunArtifact(t);
+    return add_filtered_test(b, cfg, mod);
+}
+
+fn add_suite_test(
+    b: *std.Build,
+    cfg: BuildCfg,
+    suite_name: []const u8,
+    step_name: ?[]const u8,
+    desc: []const u8,
+    with_metal: bool,
+) *std.Build.Step.Run {
+    std.debug.assert(suite_name.len > 0);
+    const use_metal = with_metal and cfg.cli_metal;
+    const test_opts = b.addOptions();
+    test_opts.addOption([]const u8, "suite", suite_name);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/test_suites.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+    });
+    mod.addOptions("build_options", make_engine_opts(b, use_metal, !cfg.is_free, !cfg.is_free));
+    mod.addOptions("test_options", test_opts);
+    if (use_metal) attach_metal_bridge(b, mod, cfg.target);
+    const run = add_filtered_test(b, cfg, mod);
+    if (step_name) |sn| {
+        std.debug.assert(desc.len > 0);
+        b.step(sn, desc).dependOn(&run.step);
+    }
+    return run;
+}
+
+const SuiteSpec = struct { suite: []const u8, step: []const u8, desc: []const u8, metal: bool };
+
+fn add_layer_test_steps(
+    b: *std.Build,
+    cfg: BuildCfg,
+    run_exe_tests: *std.Build.Step.Run,
+) struct { all: *std.Build.Step.Run, core: *std.Build.Step.Run, tools: *std.Build.Step.Run } {
+    std.debug.assert(b.graph.host.result.os.tag != .freestanding);
+    const specs = [_]SuiteSpec{
+        .{
+            .suite = "parser",
+            .step = "test-parser",
+            .desc = "Run parser/lexer/AST/PlusCal tests",
+            .metal = false,
+        },
+        .{
+            .suite = "eval",
+            .step = "test-eval",
+            .desc = "Run value/stdlib/evaluator tests",
+            .metal = false,
+        },
+        .{
+            .suite = "bfs",
+            .step = "test-bfs",
+            .desc = "Run IR/BFS/POR/symmetry/liveness/cache tests",
+            .metal = false,
+        },
+        .{
+            .suite = "gpu",
+            .step = "test-gpu",
+            .desc = "Run GPU lowering/MSL/sim/Metal tests",
+            .metal = true,
+        },
+        .{
+            .suite = "jit",
+            .step = "test-jit",
+            .desc = "Run x64/arm64 JIT and AOT runtime tests",
+            .metal = false,
+        },
+    };
+    for (specs) |s| {
+        _ = add_suite_test(b, cfg, s.suite, s.step, s.desc, s.metal);
+    }
+    const run_core = add_suite_test(
+        b,
+        cfg,
+        "core",
+        "test-core",
+        "Run core engine tests (excludes leaf tools, C-API, fuzzer, WASM)",
+        true,
+    );
+    const run_tools = add_suite_test(
+        b,
+        cfg,
+        "tools",
+        "test-tools",
+        "Run leaf tooling tests (symbolic, SMT, btor2, LSP, DAP, trace, API)",
+        false,
+    );
+    const run_all = add_suite_test(b, cfg, "all", null, "", true);
+    const cli_step = b.step(
+        "test-cli",
+        "Run core engine and ttla CLI tests (fast inner-loop gate)",
+    );
+    cli_step.dependOn(&run_core.step);
+    cli_step.dependOn(&run_exe_tests.step);
+    std.debug.assert(pkg_version.len > 0);
+    return .{ .all = run_all, .core = run_core, .tools = run_tools };
 }
 
 fn add_tests(
@@ -294,18 +435,15 @@ fn add_tests(
         .{ .name = "tiger_tla", .module = cli_pub_mod },
         .{ .name = "tiger_tla_internal", .module = cli_engine_mod },
     };
-    const run_lib_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_engine_mod }));
-    const exe_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = cfg.target,
-            .optimize = cfg.optimize,
-            .imports = &cli_imports,
-        }),
+    const exe_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .imports = &cli_imports,
     });
-    attach_cli_skill_imports(b, exe_tests.root_module);
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-    const run_c_tests = b.addRunArtifact(b.addTest(.{ .root_module = c_lib.root_module }));
+    attach_cli_skill_imports(b, exe_test_mod);
+    const run_exe_tests = add_filtered_test(b, cfg, exe_test_mod);
+    const run_c_tests = add_filtered_test(b, cfg, c_lib.root_module);
 
     const fuzz_exe = b.addExecutable(.{
         .name = "fuzzer",
@@ -323,7 +461,7 @@ fn add_tests(
         "Run the differential fuzzer (-- --seed N --iters M --tlc /abs/path/to/tlc)",
     ).dependOn(&run_fuzz.step);
 
-    const run_fuzz_tests = b.addRunArtifact(b.addTest(.{ .root_module = fuzz_exe.root_module }));
+    const run_fuzz_tests = add_filtered_test(b, cfg, fuzz_exe.root_module);
     const run_wasm_tests = add_mod_test(b, cfg, "src/wasm.zig", &.{
         .{ .name = "tiger_tla", .module = pub_mod },
         .{ .name = "tiger_tla_internal", .module = sdk_engine_mod },
@@ -332,13 +470,25 @@ fn add_tests(
         .{ .name = "tiger_tla", .module = pub_mod },
     });
 
+    const layers = add_layer_test_steps(b, cfg, run_exe_tests);
+    const extras_step = b.step(
+        "test-extras",
+        "Run leaf tooling, C-API, fuzzer, and WASM unit tests",
+    );
+    extras_step.dependOn(&layers.tools.step);
+    extras_step.dependOn(&run_c_tests.step);
+    extras_step.dependOn(&run_fuzz_tests.step);
+    extras_step.dependOn(&run_wasm_tests.step);
+    extras_step.dependOn(&run_wasm_core_tests.step);
+
     const test_step = b.step("test", "Run all unit tests");
-    test_step.dependOn(&run_lib_tests.step);
+    test_step.dependOn(&layers.all.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_c_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
     test_step.dependOn(&run_wasm_core_tests.step);
+    std.debug.assert(pkg_version.len > 0);
 }
 
 fn add_c_smoke(

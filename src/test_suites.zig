@@ -1,0 +1,128 @@
+//! Comptime-partitioned unit test suites for fast subsystem iteration.
+//!
+//! Imports `internal.zig` directly inside the root `src/` module so Zig discovers
+//! `test` blocks only for the selected suite without duplicating `@import(...)` lines.
+//! A comptime assertion guarantees every module in `internal.zig` is assigned to a suite.
+
+const std = @import("std");
+const opts = @import("test_options");
+const internal = @import("internal.zig");
+
+const Suite = enum { parser, eval, bfs, gpu, jit, core, tools, all };
+
+const parser_mods = [_][]const u8{
+    "intern",
+    "types",
+    "ast",
+    "lexer",
+    "parser",
+    "cfg_parser",
+    "bundled",
+    "module_loader",
+    "pcal",
+};
+
+const eval_mods = [_][]const u8{
+    "value",
+    "cbor",
+    "community",
+    "apalache_ops",
+    "stdlib",
+    "eval",
+};
+
+const bfs_mods = [_][]const u8{
+    "spin_barrier",
+    "general_ir",
+    "por",
+    "auto_symmetry",
+    "general_bfs",
+    "packed_row",
+    "liveness",
+    "simulate",
+    "dump",
+    "disk_store",
+    "cache",
+};
+
+const gpu_mods = [_][]const u8{
+    "bitpack_ir",
+    "gpu_ir",
+    "gpu_dom_infer",
+    "gpu_lower",
+    "gpu_lower_rules",
+    "gpu_msl",
+    "gpu_sim",
+    "gpu_metal",
+    "gpu_host_rt",
+};
+
+const jit_mods = [_][]const u8{
+    "x64_asm",
+    "a64_asm",
+    "jit_rt",
+    "jit_common",
+    "jit_x64",
+    "jit_a64",
+    "gpu_jit_rt",
+    "gpu_jit_common",
+    "gpu_jit_x64",
+    "gpu_jit_a64",
+    "aot",
+};
+
+const core_mods = parser_mods ++ eval_mods ++ bfs_mods ++ gpu_mods ++ jit_mods ++
+    [_][]const u8{"pipeline"};
+
+const tools_mods = [_][]const u8{
+    "smt",
+    "symbolic",
+    "btor2",
+    "portfolio",
+    "trace",
+    "conform",
+    "itf",
+    "typecheck",
+    "api",
+    "json_v1",
+    "json_doc",
+    "jsonrpc",
+    "lsp_text",
+    "lsp_lex",
+    "lsp_catalog",
+    "lsp_analyze_ast",
+    "lsp_analyze",
+    "lsp_features",
+    "lsp",
+    "error_codes",
+    "unicode_norm",
+    "mutate",
+    "vacuity",
+    "suite",
+    "trace_viz",
+    "dap",
+};
+
+const all_mods = core_mods ++ tools_mods;
+
+comptime {
+    std.debug.assert(all_mods.len == std.meta.declarations(internal).len);
+}
+
+test {
+    const suite = comptime std.meta.stringToEnum(Suite, opts.suite) orelse
+        @compileError("unknown test suite: " ++ opts.suite);
+    const mods = comptime switch (suite) {
+        .parser => &parser_mods,
+        .eval => &eval_mods,
+        .bfs => &bfs_mods,
+        .gpu => &gpu_mods,
+        .jit => &jit_mods,
+        .core => &core_mods,
+        .tools => &tools_mods,
+        .all => &all_mods,
+    };
+    inline for (mods) |name| {
+        _ = @field(internal, name);
+    }
+}

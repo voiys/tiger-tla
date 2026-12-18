@@ -29,7 +29,7 @@ Optimize strictly in order: **Safety → Performance → Developer Experience**.
 - **Explicit bounds on every loop:** Every `while` loop must have a clear, statically-reasoned upper bound or monotonic progress invariant.
 - **Explicit allocator ownership & zero leaks:** Pass `gpa: std.mem.Allocator` explicitly; keep hot-path temporaries in scratch arenas reset per step; verify zero leaks with `std.testing.allocator`.
 - **OOM atomicity:** Pair every fallible allocation with `errdefer` so partial mutations roll back cleanly on `error.OutOfMemory`.
-- **Zero external dependencies:** Use only the Zig standard library (Zig `0.16.0`).
+- **Zero external dependencies:** Use only the Zig standard library (Zig `0.17.1`). Root `build.zig.zon` stays at `.dependencies = .{}`.
 - **Handle all errors explicitly:** Never swallow errors silently with `catch {}` unless explicitly justified and documented; distinguish programmer bugs (`assert`) from operational/input errors (`error.*`).
 - **Explicitly sized integers:** Prefer `u32`, `u64`, `i64` over `usize` in structs, file formats, and protocol boundaries (`@intCast` cleanly at slice-indexing edges so 32-bit targets like `wasm32` compile cleanly).
 - **Initialize in place for large structs:** Avoid copying multi-KB structs on the stack; pass `out: *T` or use `init_in_place`.
@@ -49,7 +49,8 @@ Optimize strictly in order: **Safety → Performance → Developer Experience**.
 ## Verification Checklist Before Finishing
 
 ```sh
-zig fmt --check src/ tools/ build.zig
-zig build style-check
-zig build test --summary all
+zig build lint                 # fast staged guardrails (ast-grep, zlinter, zwanzig, jscpd)
+zig build style-check          # zig fmt --check + TigerStyle assertion density
+mise run test-cli              # fast debug core + CLI loop (or test-parser/eval/bfs/gpu/jit)
+zig build test --summary all   # full ReleaseSafe gate (core + CLI + leaf tools/C-API/WASM)
 ```

@@ -6,8 +6,40 @@ description = "Build tiger-tla CLI and static C library (ReleaseSafe)"
 run = "zig build"
 
 [tasks.test]
-description = "Run all unit, CLI, C-ABI, and fuzzer tests"
+description = "Run all unit, CLI, C-ABI, and fuzzer tests (ReleaseSafe)"
 run = "zig build test --summary all"
+
+[tasks.test-parser]
+description = "Fast debug unit tests for parser, lexer, AST, cfg, and PlusCal (~8s)"
+run = "zig build test-parser -Doptimize=debug --summary all"
+
+[tasks.test-eval]
+description = "Unit tests for value, stdlib, and evaluator (pass -Doptimize=debug -Dtest-filter=X for ~9s loop)"
+run = "zig build test-eval --summary all"
+
+[tasks.test-bfs]
+description = "Unit tests for IR, BFS, POR, symmetry, liveness, and cache"
+run = "zig build test-bfs --summary all"
+
+[tasks.test-gpu]
+description = "Unit tests for GPU lowering, MSL codegen, sim, and Metal"
+run = "zig build test-gpu --summary all"
+
+[tasks.test-jit]
+description = "Unit tests for x64/arm64 JIT and AOT runtime"
+run = "zig build test-jit --summary all"
+
+[tasks.test-core]
+description = "Unit tests for the core model-checker engine (skips CLI/SDK/WASM/leaf tools)"
+run = "zig build test-core --summary all"
+
+[tasks.test-cli]
+description = "Unit tests for core engine + ttla CLI driver (skips C-API/fuzzer/WASM/leaf tools)"
+run = "zig build test-cli --summary all"
+
+[tasks.test-extras]
+description = "Unit tests for leaf tools, C-API, fuzzer, and WASM"
+run = "zig build test-extras --summary all"
 
 [tasks.style]
 description = "Run TigerStyle formatting, line-length, function-length, and assertion checks"

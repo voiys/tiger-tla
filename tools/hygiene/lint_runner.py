@@ -437,6 +437,20 @@ def print_summary(results: list[ToolResult], wall_ms: int) -> int:
     return 0
 
 
+def print_warnings(results: list[ToolResult]) -> None:
+    for r in results:
+        if not r.ok or not r.output:
+            continue
+        warns = [ln for ln in r.output.splitlines() if ln.startswith("warn ")]
+        if not warns:
+            continue
+        print(f"\n== {r.name} warnings ({len(warns)}) ==")
+        for ln in warns[:15]:
+            print(f"  {ln}")
+        if len(warns) > 15:
+            print(f"  ... and {len(warns) - 15} more")
+
+
 def print_failures(results: list[ToolResult]) -> None:
     for r in results:
         if not r.ok:
@@ -474,6 +488,7 @@ def mode_precommit(args: argparse.Namespace) -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             futures = [pool.submit(timed, name, fn) for name, fn in jobs]
             results = [f.result() for f in futures]
+        print_warnings(results)
         print_failures(results)
         return print_summary(results, int((time.monotonic() - start) * 1000))
 
@@ -660,9 +675,28 @@ def tool_ast_grep_selftest():
     return p.returncode == 0, combined(p)
 
 
+def check_file_length_pins() -> str | None:
+    rule_path = LINT_DIR / "rules" / "tiger_file_length.zig"
+    text = rule_path.read_text(encoding="utf-8")
+    table_start = text.find("pub const legacy_limits =")
+    if table_start < 0:
+        return f"missing legacy_limits table in {rule_path}"
+    missing = [
+        m.group(1)
+        for m in re.finditer(r'\.path\s*=\s*"([^"]+)"', text[table_start:])
+        if not (REPO_ROOT / m.group(1)).is_file()
+    ]
+    if missing:
+        return "stale legacy_limits pins for deleted files: " + ", ".join(missing)
+    return None
+
+
 def tool_lint_zig_tests():
     if not LINT_DIR.is_dir():
         raise ToolFailure(f"{LINT_DIR} does not exist")
+    pin_err = check_file_length_pins()
+    if pin_err:
+        return False, pin_err
     zig = need_tool("zig")
     p = run([zig, "build", "test", "install"], T_LONG, cwd=LINT_DIR)
     return p.returncode == 0, combined(p)
