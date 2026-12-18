@@ -36,6 +36,9 @@ pub const Miss = struct {
     is_cond: bool = true,
 };
 
+/// Pinned per-run pointers: callee-saved registers on a64, loaded from the context on x64.
+pub const Pin = enum(u8) { pids, nxtp, sbase, cbase };
+
 pub const ColdKind = enum(u8) {
     leaf,
     eval_failed,
@@ -122,23 +125,33 @@ pub inline fn as_miss(patch: anytype) Miss {
 }
 
 const required_decls = [_][]const u8{
-    "mac",                    "R",                      "Miss",
-    "reg_w0",                 "reg_w1",                 "reg_w2",
-    "reg_w3",                 "arch_supported",         "finalize_exec",
-    "emit_shared_stubs",      "compile_unit",           "deinit",
-    "emit_check_u64_err",     "emit_step_budget_check", "emit_tier_a_arith_direct",
-    "emit_tier_a_inst_stack", "emit_tier_b_direct",     "emit_one_cold_arch",
+    "mac",                      "R",                      "Miss",
+    "reg_w0",                   "reg_w1",                 "reg_w2",
+    "reg_w3",                   "arch_supported",         "finalize_exec",
+    "emit_shared_stubs",        "compile_unit",           "deinit",
+    "emit_check_u64_err",       "emit_check_u32_err",     "emit_step_budget_check",
+    "emit_tier_a_arith_direct", "emit_tier_a_inst_stack", "emit_tier_b_direct",
+    "emit_one_cold_arch",       "emit_load_pinned",       "emit_reload_perm",
+    "emit_resolve_entry",       "pin_reg",                "emit_membership",
+    "emit_check_in_set",        "emit_check_set",         "emit_inline_rec_field_w0",
+    "emit_inline_apply1_w0_w1",
 };
 
 const required_mac = [_][]const u8{
-    "Asm",    "Reg",      "R",         "caps",      "mov32",   "mov64",  "movi32",
-    "movi64", "ld8",      "ld16",      "ld32",      "ld64",    "st16",   "st32",
-    "st64",   "ld32_idx", "st32_post", "ld32_pre",  "addi32",  "addi64", "subi32",
-    "subi64", "add32",    "sub32",     "and32",     "or32",    "xor32",  "shli32",
-    "shri32", "muli32",   "lowbit32",  "xori32",    "cmpi32",  "cmpi64", "cmp32",
-    "cmp64",  "test32",   "setcc",     "jcc",       "jz32",    "jnz32",  "jz64",
-    "jnz64",  "jneg32",   "jnone32",   "jnz_mem32", "jmp",     "patch",  "bind",
-    "jmp_to", "jcc_to",   "jnz32_to",  "call_abs",  "call_to", "ret",    "replace2",
+    "Asm",         "Reg",         "R",       "caps",         "mov32",     "mov64",
+    "movi32",      "movi64",      "ld8",     "ld16",         "ld32",      "ld64",
+    "st16",        "st32",        "st64",    "ld32_idx",     "st32_post", "ld32_pre",
+    "addi32",      "addi64",      "subi32",  "subi64",       "add32",     "sub32",
+    "and32",       "or32",        "xor32",   "shli32",       "shri32",    "muli32",
+    "lowbit32",    "xori32",      "cmpi32",  "cmpi64",       "cmp32",     "cmp64",
+    "test32",      "setcc",       "jcc",     "jz32",         "jnz32",     "jz64",
+    "jnz64",       "jneg32",      "jnone32", "jnz_mem32",    "jmp",       "patch",
+    "bind",        "jmp_to",      "jcc_to",  "jnz32_to",     "call_abs",  "call_to",
+    "ret",         "replace2",    "lea32",   "lea64",        "lea_idx64", "st32_imm",
+    "st32_idx",    "st8_idx_imm", "jz64_to", "jz_mem32_to",  "jmp_reg",   "cmp_mem64",
+    "jtest_mem64", "or_mem64",    "mul32",   "add_rebias32", "eq_bool32", "or3_32",
+    "and3_32",     "andi32",      "andn32",  "shri3_32",     "shl_var32", "shr_var32",
+    "add64",       "entry_addr",
 };
 
 /// Comptime proof that backend `C` provides every hook the shared `jit_lower_*` modules call.
@@ -152,7 +165,14 @@ pub fn conform(comptime C: type) void {
     inline for (required_mac) |name| {
         if (!@hasDecl(C.mac, name)) @compileError(@typeName(C) ++ ".mac lacks `" ++ name ++ "`");
     }
-    comptime assert(C.R.tos.len == 2 and C.R.arg.len >= 4);
+    comptime assert(C.R.tos.len == 2 and C.R.arg.len >= 6);
+    inline for (.{ C.R.w0, C.R.w1, C.R.w2, C.R.w3, C.R.w4 }) |w| {
+        comptime assert(w != C.R.tos[0] and w != C.R.tos[1] and w != C.R.sp and w != C.R.ctx);
+    }
+    comptime assert(C.R.w0 == C.R.ret and C.R.entry != C.R.ids);
+    inline for (.{ C.R.entry, C.R.ids }) |e| {
+        comptime assert(e != C.R.tos[0] and e != C.R.tos[1] and e != C.R.sp and e != C.R.pent);
+    }
 }
 
 test "Cond.invert pairs and as_miss normalisation" {
