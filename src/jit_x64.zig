@@ -13,6 +13,10 @@ const general_ir = @import("general_ir.zig");
 const x64 = @import("x64_asm.zig");
 const jc = @import("jit_common.zig");
 const rt = @import("jit_rt.zig");
+const arch = @import("jit_arch.zig");
+const mac_x64 = @import("jit_mac_x64.zig");
+const lt = @import("jit_lower_tos.zig");
+const lc = @import("jit_lower_cold.zig");
 
 const ValueId = value.ValueId;
 const PackedSchema = packed_row.PackedSchema;
@@ -37,51 +41,9 @@ pub const NativeJit = jc.NativeJit(supported, compile_units, free_exec_mem);
 
 // ---------------------------------------------------------------- codegen compiler
 
-const ColdKind = enum(u8) {
-    leaf,
-    eval_failed,
-    err_ret,
-    tier_a_load_var,
-    tier_a_stack_misc,
-    tier_a_eq_push,
-    tier_a_arith,
-    tier_a_neg,
-    tier_a_field,
-    tier_a_apply1,
-    tier_a_mem,
-    tier_a_intern_ev,
-    tier_a_intern_ev_rec,
-    tier_a_intern_assign,
-    tier_a_intern_assign_rec,
-    tier_b_except,
-    tier_b_action,
-    tier_b_loop,
-    tier_b_call_ret,
-    guard_fail,
-    fused_cmp_slow,
-    fused_eq_slow,
-    fused_eq_const_slow,
-    fused_cmp_const_slow,
-    fused_add_const_slow,
-};
-
-const ColdStub = struct {
-    kind: ColdKind,
-    patch_pos: u32,
-    abs_pc: u32,
-    rel_pc: u32,
-    resume_pos: u32 = 0,
-    aux: u64 = 0,
-    aux2: u32 = 0,
-    aux3: u32 = 0,
-    tos_in: u8 = 0,
-    tos_out: u8 = 0,
-};
-
-const BranchFixup = struct {
-    patch_pos: u32,
-    target_rel: u32,
-};
+const ColdKind = arch.ColdKind;
+const ColdStub = arch.ColdStub;
+const JumpPatch = arch.JumpPatch;
 
 const JitCompiler = struct {
     gpa: std.mem.Allocator,
@@ -96,7 +58,7 @@ const JitCompiler = struct {
     exit_action_done_pos: u32 = 0,
     exit_fallback_pos: u32 = 0,
     shared_err_exit_pos: u32 = 0,
-    shared_copy_nxt_pos: u32 = 0,
+    shared_ensure_nxt_pos: u32 = 0,
     shared_ev_mat_pos: u32 = 0,
     shared_resolve_scratch_pos: u32 = 0,
     shared_next_bitset_pos: u32 = 0,
@@ -112,24 +74,70 @@ const JitCompiler = struct {
     tos_depth: u8 = 0,
     is_target: std.ArrayList(bool) = .empty,
     block_hw: std.ArrayList(u16) = .empty,
-    unit_offs: std.ArrayList(u32) = .empty,
-    fixups: std.ArrayList(BranchFixup) = .empty,
+    rel_offs: std.ArrayList(u32) = .empty,
+    jumps: std.ArrayList(JumpPatch) = .empty,
     colds: std.ArrayList(ColdStub) = .empty,
 
-    fn deinit(self: *JitCompiler) void {
-        assert(self.unit_offs.items.len <= self.unit_offs.capacity);
+    pub fn deinit(self: *JitCompiler) void {
+        assert(self.rel_offs.items.len <= self.rel_offs.capacity);
         assert(self.colds.items.len <= self.colds.capacity);
         self.a.deinit();
         self.is_target.deinit(self.gpa);
         self.block_hw.deinit(self.gpa);
-        self.unit_offs.deinit(self.gpa);
-        self.fixups.deinit(self.gpa);
+        self.rel_offs.deinit(self.gpa);
+        self.jumps.deinit(self.gpa);
         self.colds.deinit(self.gpa);
+    }
+
+    // ---------------------------------------------------------------- shared lowering hooks
+    // TOS/cold plumbing and slot loaders live in `jit_lower_tos`; they resolve at comptime here.
+
+    pub const mac = mac_x64;
+    pub const R = mac_x64.R;
+    pub const Miss = arch.Miss;
+    pub const arch_supported = supported;
+    pub const finalize_exec = map_exec;
+    pub const flush_tos = lt.flush_tos;
+    pub const flush_to_max = lt.flush_to_max;
+    pub const tos_push_imm = lt.tos_push_imm;
+    pub const tos_push_reg = lt.tos_push_reg;
+    pub const tos_load_1 = lt.tos_load_1;
+    pub const tos_load_at = lt.tos_load_at;
+    pub const tos_load_2 = lt.tos_load_2;
+    pub const tos_replace_1 = lt.tos_replace_1;
+    pub const tos_replace_1_imm = lt.tos_replace_1_imm;
+    pub const tos_replace_2_with_1 = lt.tos_replace_2_with_1;
+    pub const tos_pop_1_commit = lt.tos_pop_1_commit;
+    pub const tos_pop_2_commit = lt.tos_pop_2_commit;
+    pub const emit_stack_push_w0 = lt.emit_stack_push_w0;
+    pub const emit_load_cur_tos_slot = lt.emit_load_cur_tos_slot;
+    pub const push_cold = lt.push_cold;
+    pub const cold = lt.cold;
+    pub const push_cold_at = lt.push_cold_at;
+    pub const patch_load_colds = lt.patch_load_colds;
+    pub const push_load_colds = lt.push_load_colds;
+    pub const emit_leaf_resolve_w0 = lt.emit_leaf_resolve_w0;
+    pub const emit_load_w0_slot = lt.emit_load_w0_slot;
+    pub const emit_load_w0_indexed = lt.emit_load_w0_indexed;
+    pub const emit_scale_reg = lt.emit_scale_reg;
+    pub const emit_add_regs = lt.emit_add_regs;
+    pub const emit_jump_if_w0_none = lt.emit_jump_if_w0_none;
+    pub const emit_bit_test_slot = lt.emit_bit_test_slot;
+    pub const emit_ensure_nxt_copied = lt.emit_ensure_nxt_copied;
+    pub const emit_jump_to_rel = lt.emit_jump_to_rel;
+    pub const emit_cond_jump_to_rel = lt.emit_cond_jump_to_rel;
+
+    /// Back-edge step budget: falls back to the interpreter once `steps_rem` runs out.
+    pub fn emit_step_budget_check(self: *JitCompiler) error{OutOfMemory}!void {
+        assert(self.exit_fallback_pos > 0 and self.code.len > 0);
+        try self.a.alu_mi64(.sub, .rbx, jc.off_steps, 1);
+        const jf = try self.a.jcc_rel32(.le);
+        self.a.patch_rel32(jf, self.exit_fallback_pos);
     }
 
     // ---------------------------------------------------------------- shared stubs
 
-    fn emit_shared_stubs(self: *JitCompiler) error{OutOfMemory}!void {
+    pub fn emit_shared_stubs(self: *JitCompiler) error{OutOfMemory}!void {
         assert(self.a.pos() == 0);
         try self.a.push_r(.rbx);
         try self.a.push_r(.rbp);
@@ -172,7 +180,7 @@ const JitCompiler = struct {
         self.a.patch_rel32(p3, self.exit_epilogue_pos);
 
         // shared_copy_nxt: copies cur_slots[0..stride] into nxt_packed. Clobbers rax,rdi,rsi,rcx.
-        self.shared_copy_nxt_pos = self.a.pos();
+        self.shared_ensure_nxt_pos = self.a.pos();
         try self.a.mov_rm64(.rdi, .rbx, jc.off_nxtp);
         if (self.schema) |sc| {
             try self.emit_copy_dwords_fixed(.rdi, 0, .r12, 0, sc.total_slots);
@@ -203,7 +211,7 @@ const JitCompiler = struct {
         sc: *const PackedSchema,
     ) error{OutOfMemory}!void {
         assert(sc.active and sc.total_slots > 0 and sc.total_slots <= 64);
-        assert(self.shared_copy_nxt_pos > 0);
+        assert(self.shared_ensure_nxt_pos > 0);
         self.shared_dense_check_pos = self.a.pos();
         try self.emit_ensure_nxt_copied();
         try self.a.mov_rm64(.rsi, .rbx, jc.off_nxtp);
@@ -257,7 +265,7 @@ const JitCompiler = struct {
     /// Materializes lazy direct EXCEPT target into nxt_packed[var_start..] on first dirty write.
     /// Entry: r10 = vm_ptr. Preserves r10, rsi, rdx; returns r9 = ctx.except_dst.
     fn emit_shared_ev_materialize(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.shared_copy_nxt_pos > 0 and self.code.len > 0);
+        assert(self.shared_ensure_nxt_pos > 0 and self.code.len > 0);
         self.shared_ev_mat_pos = self.a.pos();
         try self.a.cmp_mi8(.r10, jc.vm_off_ev_direct, 0);
         const j_buf = try self.a.jcc_rel32(.e);
@@ -451,7 +459,7 @@ const JitCompiler = struct {
     /// shared_resolve_scratch(eax = scratch ValueId) -> r8 = &entry, r9 = ids_base.
     /// Clobbers rax, rdx, r8, r9, flags; preserves rcx, rsi, rdi, r10..r15, rbx, rbp.
     fn emit_shared_resolve_scratch(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.shared_copy_nxt_pos > 0 and self.code.len > 0);
+        assert(self.shared_ensure_nxt_pos > 0 and self.code.len > 0);
         assert(@sizeOf(value.Entry) == 24);
         self.shared_resolve_scratch_pos = self.a.pos();
         try self.a.alu_ri32(.and_op, .rax, 0x7FFF_FFFF);
@@ -475,7 +483,7 @@ const JitCompiler = struct {
     /// shared_next_bitset(eax = desc_idx, ecx = start_bit) -> eax = next_bit or -1, edx = elem.
     /// Preserves rbx, rbp, r12, r13, r14, r15, r9.
     fn emit_shared_next_bitset(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.shared_copy_nxt_pos > 0 and self.code.len > 0);
+        assert(self.shared_ensure_nxt_pos > 0 and self.code.len > 0);
         assert(@sizeOf(rt.JitBitsetDesc) == 32);
         self.shared_next_bitset_pos = self.a.pos();
         try self.a.shift_ri32(.shl, .rax, 5);
@@ -538,15 +546,6 @@ const JitCompiler = struct {
         self.a.patch_rel32(j_none2, none_pos);
         try self.a.mov_ri32(.rax, 0xFFFF_FFFF);
         try self.a.ret();
-    }
-
-    fn emit_ensure_nxt_copied(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.shared_copy_nxt_pos > 0 and self.code.len > 0);
-        try self.a.alu_mi32(.cmp, .rbx, jc.off_ncopied, 0);
-        const j_ok = try self.a.jcc_rel32(.ne);
-        const c = try self.a.call_rel32();
-        self.a.patch_rel32(c, self.shared_copy_nxt_pos);
-        self.a.patch_rel32(j_ok, self.a.pos());
     }
 
     fn emit_bt_unwind_trail(self: *JitCompiler) error{OutOfMemory}!void {
@@ -779,239 +778,13 @@ const JitCompiler = struct {
         assert(self.a.pos() > 0);
     }
 
-    fn push_cold(self: *JitCompiler, stub: ColdStub) error{OutOfMemory}!void {
-        assert(stub.abs_pc < self.code.len and stub.rel_pc < self.unit_len);
-        assert(self.code.len > 0);
-        try self.colds.append(self.gpa, stub);
-    }
-
-    fn push_cold_at(
-        self: *JitCompiler,
-        kind: ColdKind,
-        patch_pos: u32,
-        abs_pc: u32,
-        rel_pc: u32,
-    ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and rel_pc < self.unit_len);
-        assert(self.code.len > 0);
-        try self.colds.append(self.gpa, .{
-            .kind = kind,
-            .patch_pos = patch_pos,
-            .abs_pc = abs_pc,
-            .rel_pc = rel_pc,
-            .tos_in = self.tos_depth,
-        });
-    }
-
     // ---------------------------------------------------------------- 2-reg TOS cache (r10d, r11d)
-
-    pub fn flush_tos(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2);
-        assert(self.code.len > 0);
-        if (self.tos_depth == 1) {
-            try self.a.mov_mr32(.r13, 0, .r10);
-            try self.a.alu_ri64(.add, .r13, 4);
-        } else if (self.tos_depth == 2) {
-            try self.a.mov_mr32(.r13, 0, .r10);
-            try self.a.mov_mr32(.r13, 4, .r11);
-            try self.a.alu_ri64(.add, .r13, 8);
-        }
-        self.tos_depth = 0;
-    }
-
-    pub fn flush_to_max(self: *JitCompiler, max_d: u8) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2 and max_d <= 2);
-        assert(self.code.len > 0);
-        if (max_d == 0) return self.flush_tos();
-        if (max_d == 1 and self.tos_depth == 2) {
-            try self.a.mov_mr32(.r13, 0, .r10);
-            try self.a.alu_ri64(.add, .r13, 4);
-            try self.a.mov_rr32(.r10, .r11);
-            self.tos_depth = 1;
-        }
-    }
-
-    pub fn tos_push_reg(self: *JitCompiler, src: x64.Reg) error{OutOfMemory}!void {
-        assert(src != .r10 and src != .r11 and self.tos_depth <= 2);
-        assert(self.code.len > 0);
-        try self.flush_to_max(1);
-        const dst: x64.Reg = if (self.tos_depth == 0) .r10 else .r11;
-        try self.a.mov_rr32(dst, src);
-        self.tos_depth += 1;
-    }
-
-    pub fn tos_push_imm(self: *JitCompiler, imm: u32) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2);
-        assert(self.code.len > 0);
-        try self.flush_to_max(1);
-        const dst: x64.Reg = if (self.tos_depth == 0) .r10 else .r11;
-        try self.a.mov_ri32(dst, imm);
-        self.tos_depth += 1;
-    }
-
-    pub fn tos_load_1(self: *JitCompiler, dst: x64.Reg) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2 and dst != .r10 and dst != .r11);
-        assert(self.code.len > 0);
-        switch (self.tos_depth) {
-            0 => try self.a.mov_rm32(dst, .r13, -4),
-            1 => try self.a.mov_rr32(dst, .r10),
-            2 => try self.a.mov_rr32(dst, .r11),
-            else => unreachable,
-        }
-    }
-
-    pub fn tos_load_at(self: *JitCompiler, dst: x64.Reg, from_top: u8) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2 and from_top <= 1);
-        assert(dst != .r10 and dst != .r11);
-        if (from_top == 0) return self.tos_load_1(dst);
-        switch (self.tos_depth) {
-            0 => try self.a.mov_rm32(dst, .r13, -8),
-            1 => try self.a.mov_rm32(dst, .r13, -4),
-            2 => try self.a.mov_rr32(dst, .r10),
-            else => unreachable,
-        }
-    }
-
-    pub fn tos_load_2(self: *JitCompiler, dst_a: x64.Reg, dst_b: x64.Reg) error{OutOfMemory}!void {
-        assert(dst_a != dst_b and self.tos_depth <= 2);
-        assert(dst_a != .r10 and dst_a != .r11 and dst_b != .r10 and dst_b != .r11);
-        try self.tos_load_at(dst_a, 1);
-        try self.tos_load_at(dst_b, 0);
-    }
-
-    pub fn tos_replace_1(self: *JitCompiler, src: x64.Reg) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2 and src != .r10 and src != .r11);
-        assert(self.code.len > 0);
-        switch (self.tos_depth) {
-            0 => {
-                try self.a.alu_ri64(.sub, .r13, 4);
-                try self.a.mov_rr32(.r10, src);
-                self.tos_depth = 1;
-            },
-            1 => try self.a.mov_rr32(.r10, src),
-            2 => try self.a.mov_rr32(.r11, src),
-            else => unreachable,
-        }
-    }
-
-    pub fn tos_replace_1_imm(self: *JitCompiler, imm: u32) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2);
-        assert(self.code.len > 0);
-        switch (self.tos_depth) {
-            0 => {
-                try self.a.alu_ri64(.sub, .r13, 4);
-                try self.a.mov_ri32(.r10, imm);
-                self.tos_depth = 1;
-            },
-            1 => try self.a.mov_ri32(.r10, imm),
-            2 => try self.a.mov_ri32(.r11, imm),
-            else => unreachable,
-        }
-    }
-
-    pub fn tos_replace_2_with_1(self: *JitCompiler, src: x64.Reg) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2 and src != .r10 and src != .r11);
-        assert(self.code.len > 0);
-        if (self.tos_depth == 0) {
-            try self.a.alu_ri64(.sub, .r13, 8);
-        } else if (self.tos_depth == 1) {
-            try self.a.alu_ri64(.sub, .r13, 4);
-        }
-        try self.a.mov_rr32(.r10, src);
-        self.tos_depth = 1;
-    }
-
-    fn tos_pop_1_commit(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2);
-        assert(self.code.len > 0);
-        if (self.tos_depth == 0) {
-            try self.a.alu_ri64(.sub, .r13, 4);
-        } else {
-            self.tos_depth -= 1;
-        }
-    }
-
-    fn tos_pop_2_commit(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2);
-        assert(self.code.len > 0);
-        if (self.tos_depth == 0) {
-            try self.a.alu_ri64(.sub, .r13, 8);
-        } else if (self.tos_depth == 1) {
-            try self.a.alu_ri64(.sub, .r13, 4);
-            self.tos_depth = 0;
-        } else {
-            self.tos_depth = 0;
-        }
-    }
-
-    fn emit_jump_to_rel(self: *JitCompiler, rel_pc: u32, target_rel: u32) error{OutOfMemory}!void {
-        assert(target_rel < self.unit_len and rel_pc < self.unit_len);
-        assert(self.code.len > 0);
-        if (target_rel <= rel_pc) {
-            try self.a.alu_mi64(.sub, .rbx, jc.off_steps, 1);
-            const jf = try self.a.jcc_rel32(.le);
-            self.a.patch_rel32(jf, self.exit_fallback_pos);
-        }
-        const p = try self.a.jmp_rel32();
-        try self.fixups.append(self.gpa, .{ .patch_pos = p, .target_rel = target_rel });
-    }
-
-    fn emit_jcc_to_rel(
-        self: *JitCompiler,
-        cc: x64.Cc,
-        rel_pc: u32,
-        target_rel: u32,
-    ) error{OutOfMemory}!void {
-        assert(target_rel < self.unit_len and rel_pc < self.unit_len);
-        assert(self.code.len > 0);
-        if (target_rel <= rel_pc) {
-            const inv: x64.Cc = @fromBackingInt(@intCast(@backingInt(cc) ^ 1));
-            const skip = try self.a.jcc_rel32(inv);
-            try self.a.alu_mi64(.sub, .rbx, jc.off_steps, 1);
-            const jf = try self.a.jcc_rel32(.le);
-            self.a.patch_rel32(jf, self.exit_fallback_pos);
-            const j = try self.a.jmp_rel32();
-            try self.fixups.append(self.gpa, .{ .patch_pos = j, .target_rel = target_rel });
-            self.a.patch_rel32(skip, self.a.pos());
-            return;
-        }
-        const p = try self.a.jcc_rel32(cc);
-        try self.fixups.append(self.gpa, .{ .patch_pos = p, .target_rel = target_rel });
-    }
-
-    pub fn emit_stack_push_w0(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0);
-        try self.a.mov_mr32(.r13, 0, .rax);
-        try self.a.alu_ri64(.add, .r13, 4);
-        assert(self.a.pos() > 0);
-    }
-
-    pub fn emit_leaf_resolve_w0(
-        self: *JitCompiler,
-        abs_pc: u32,
-        rel: u32,
-    ) error{OutOfMemory}!void {
-        assert(self.schema != null and abs_pc < self.code.len);
-        assert(self.code.len > 0);
-        try self.a.test_rr32(.rax, .rax);
-        const j_cold = try self.a.jcc_rel32(.s);
-        try self.a.mov_rm32_sib(.rax, .r15, .rax, 2, 0);
-        const resume_pos = self.a.pos();
-        try self.push_cold(.{
-            .kind = .leaf,
-            .patch_pos = j_cold,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-            .resume_pos = resume_pos,
-            .tos_in = self.tos_depth,
-        });
-    }
 
     // ---------------------------------------------------------------- unit analysis
 
     // ---------------------------------------------------------------- unit compilation
 
-    fn compile_unit(self: *JitCompiler, unit: UnitSpan) error{OutOfMemory}!void {
+    pub fn compile_unit(self: *JitCompiler, unit: UnitSpan) error{OutOfMemory}!void {
         assert(unit.len > 0 and @as(usize, unit.entry) + unit.len <= self.code.len);
         self.unit_base = unit.entry;
         self.unit_len = unit.len;
@@ -1019,11 +792,11 @@ const JitCompiler = struct {
         self.cur_ev_child = invalid_u16;
         self.cur_ev_nodes = @splat(invalid_u16);
         self.tos_depth = 0;
-        self.unit_offs.clearRetainingCapacity();
-        self.fixups.clearRetainingCapacity();
+        self.rel_offs.clearRetainingCapacity();
+        self.jumps.clearRetainingCapacity();
         self.colds.clearRetainingCapacity();
-        try self.unit_offs.resize(self.gpa, unit.len);
-        @memset(self.unit_offs.items, invalid_pc);
+        try self.rel_offs.resize(self.gpa, unit.len);
+        @memset(self.rel_offs.items, invalid_pc);
         try jc.mark_branch_targets(self.gpa, self.code, unit, &self.is_target);
         try jc.compute_block_high_waters(
             self.gpa,
@@ -1044,7 +817,7 @@ const JitCompiler = struct {
             const hw = self.block_hw.items[rel];
             if (hw > 0) try self.flush_tos();
             const pos = self.a.pos();
-            self.unit_offs.items[rel] = pos;
+            self.rel_offs.items[rel] = pos;
             self.pc_to_off[abs_pc] = pos;
             if (hw > 0) {
                 assert(self.tos_depth == 0);
@@ -1053,7 +826,7 @@ const JitCompiler = struct {
                 const jf = try self.a.jcc_rel32(.a);
                 self.a.patch_rel32(jf, self.exit_fallback_pos);
             }
-            const step: u32 = if (try jc.try_emit_fused(self, abs_pc, rel)) |extra|
+            const step: u32 = if (try lt.try_emit_fused(self, abs_pc, rel)) |extra|
                 1 + extra
             else blk: {
                 try jc.emit_inst(self, self.code[abs_pc], abs_pc, rel);
@@ -1063,12 +836,8 @@ const JitCompiler = struct {
             if (rel < unit.len and self.is_target.items[rel]) try self.flush_tos();
         }
         try self.flush_tos();
-        try self.emit_cold_stubs();
-        for (self.fixups.items) |fx| {
-            assert(fx.target_rel < self.unit_offs.items.len);
-            assert(self.unit_offs.items[fx.target_rel] != invalid_pc);
-            self.a.patch_rel32(fx.patch_pos, self.unit_offs.items[fx.target_rel]);
-        }
+        try lc.emit_cold_stubs(self);
+        lt.patch_unit_jumps(self);
     }
 
     // ---------------------------------------------------------------- peephole fusion
@@ -1097,11 +866,7 @@ const JitCompiler = struct {
         const res_pos = self.a.pos();
         const op_u32: u32 = @backingInt(if (is_add) Op.add else Op.sub);
         for ([_]u32{ j1, j2 }) |jp| {
-            try self.push_cold(.{
-                .kind = .fused_add_const_slow,
-                .patch_pos = jp,
-                .abs_pc = arith_abs,
-                .rel_pc = arith_rel,
+            try self.cold(.fused_add_const_slow, jp, arith_abs, arith_rel, .{
                 .resume_pos = res_pos,
                 .aux = c_vid,
                 .aux2 = op_u32,
@@ -1123,12 +888,7 @@ const JitCompiler = struct {
         try self.tos_load_1(.rax);
         try self.a.alu_ri32(.cmp, .rax, 1);
         const jf = try self.a.jcc_rel32(.a);
-        try self.push_cold(.{
-            .kind = .eval_failed,
-            .patch_pos = jf,
-            .abs_pc = not_abs,
-            .rel_pc = not_rel,
-        });
+        try self.cold(.eval_failed, jf, not_abs, not_rel, .{});
         try self.tos_pop_1_commit();
         try self.a.alu_ri32(.cmp, .rax, 1);
         if (br.op == .guard_check) {
@@ -1140,8 +900,8 @@ const JitCompiler = struct {
             self.a.patch_rel32(j_ok, self.a.pos());
             return;
         }
-        const cc: x64.Cc = if (br.op == .jmp_false) .e else .b;
-        try self.emit_jcc_to_rel(cc, not_rel + 1, br.a);
+        const cond: arch.Cond = if (br.op == .jmp_false) .eq else .lo;
+        try self.emit_cond_jump_to_rel(cond, not_rel + 1, br.a);
     }
 
     pub fn emit_fused_cmp_const_br(
@@ -1182,11 +942,7 @@ const JitCompiler = struct {
         self.a.patch_rel32(j_end, self.a.pos());
         const br_flag: u32 = @intFromBool(br.op == .jmp_true);
         const packed_aux: u64 = (@as(u64, c_vid) << 32) | @backingInt(cmp_op);
-        try self.push_cold(.{
-            .kind = .fused_cmp_const_slow,
-            .patch_pos = j1,
-            .abs_pc = cmp_abs,
-            .rel_pc = cmp_rel,
+        try self.cold(.fused_cmp_const_slow, j1, cmp_abs, cmp_rel, .{
             .resume_pos = fall_pos,
             .aux = packed_aux,
             .aux2 = take_pos,
@@ -1215,12 +971,7 @@ const JitCompiler = struct {
             const j_done = try self.a.jcc_rel32(.e);
             self.a.patch_rel32(j_done, self.exit_action_done_pos);
             const j_gf = try self.a.jmp_rel32();
-            try self.push_cold(.{
-                .kind = .guard_fail,
-                .patch_pos = j_gf,
-                .abs_pc = br_abs,
-                .rel_pc = br_rel,
-            });
+            try self.cold(.guard_fail, j_gf, br_abs, br_rel, .{});
             return;
         }
         try self.emit_jump_to_rel(br_rel, br.a);
@@ -1265,11 +1016,7 @@ const JitCompiler = struct {
         self.a.patch_rel32(j_end, self.a.pos());
         const br_flag: u32 = @intFromBool(br.op == .jmp_true);
         for ([_]u32{ j1, j2 }) |jp| {
-            try self.push_cold(.{
-                .kind = .fused_cmp_slow,
-                .patch_pos = jp,
-                .abs_pc = cmp_abs,
-                .rel_pc = cmp_rel,
+            try self.cold(.fused_cmp_slow, jp, cmp_abs, cmp_rel, .{
                 .resume_pos = fall_pos,
                 .aux = @backingInt(cmp_op),
                 .aux2 = take_pos,
@@ -1438,6 +1185,7 @@ const JitCompiler = struct {
         const n_slow = try self.emit_eq_const_tag_guard(c_vid, ce, is_small, &slow_j, &j_eq2);
         if (tos_in == 0) try self.a.alu_ri64(.sub, .r13, 4);
         const ne_after = self.a.pos();
+        self.tos_depth = 0;
         if (!take_on_eq) try self.emit_branch_outcome(br, !is_eq, eq_abs + 1, eq_rel + 1);
         const j_done = try self.a.jmp_rel32();
 
@@ -1448,13 +1196,8 @@ const JitCompiler = struct {
         const eq_after = self.a.pos();
         if (take_on_eq) try self.emit_branch_outcome(br, is_eq, eq_abs + 1, eq_rel + 1);
         self.a.patch_rel32(j_done, self.a.pos());
-        self.tos_depth = 0;
         for (slow_j[0..n_slow]) |jp| {
-            try self.push_cold(.{
-                .kind = .fused_eq_const_slow,
-                .patch_pos = jp,
-                .abs_pc = eq_abs,
-                .rel_pc = eq_rel,
+            try self.cold(.fused_eq_const_slow, jp, eq_abs, eq_rel, .{
                 .resume_pos = eq_after,
                 .aux = c_vid,
                 .aux2 = ne_after,
@@ -2193,6 +1936,7 @@ const JitCompiler = struct {
         self.a.patch_rel32(j.j_ne2, ne_pos);
         if (tos_in < 2) try self.a.alu_ri64(.sub, .r13, @as(i32, 2 - tos_in) * 4);
         const ne_after = self.a.pos();
+        self.tos_depth = 0;
         if (!take_on_eq) try self.emit_branch_outcome(br, !is_eq, eq_abs + 1, eq_rel + 1);
         const j_done = try self.a.jmp_rel32();
 
@@ -2204,13 +1948,8 @@ const JitCompiler = struct {
         if (take_on_eq) try self.emit_branch_outcome(br, is_eq, eq_abs + 1, eq_rel + 1);
 
         self.a.patch_rel32(j_done, self.a.pos());
-        self.tos_depth = 0;
         for (j.slow) |jp| {
-            try self.push_cold(.{
-                .kind = .fused_eq_slow,
-                .patch_pos = jp,
-                .abs_pc = eq_abs,
-                .rel_pc = eq_rel,
+            try self.cold(.fused_eq_slow, jp, eq_abs, eq_rel, .{
                 .resume_pos = eq_after,
                 .aux2 = ne_after,
                 .tos_in = tos_in,
@@ -2314,25 +2053,20 @@ const JitCompiler = struct {
             .build_begin, .build_push_filter, .build_push_val, .build_push_kv, .build_end => {
                 return self.emit_tier_a_inst_stack(@intFromPtr(&rt.jit_op_build), inst, abs_pc);
             },
-            else => return jc.emit_inst_tier_b(self, inst, abs_pc, rel),
+            else => return lc.emit_inst_tier_b(self, inst, abs_pc, rel),
         }
     }
 
     // ---------------------------------------------------------------- Tier A / B callers
 
-    fn emit_check_u64_err(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
+    pub fn emit_check_u64_err(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
         assert(abs_pc < self.code.len and self.shared_err_exit_pos > 0);
         assert(self.code.len > 0);
         try self.a.mov_rm64(.rbp, .rbx, jc.off_pent);
         try self.a.mov_rr64(.rdx, .rax);
         try self.a.shift_ri64(.shr, .rdx, 32);
         const j_err = try self.a.jcc_rel32(.ne);
-        try self.push_cold(.{
-            .kind = .err_ret,
-            .patch_pos = j_err,
-            .abs_pc = abs_pc,
-            .rel_pc = abs_pc - self.unit_base,
-        });
+        try self.cold(.err_ret, j_err, abs_pc, abs_pc - self.unit_base, .{});
     }
 
     fn emit_mk_tuple2(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
@@ -2374,12 +2108,7 @@ const JitCompiler = struct {
         if (kind == .eval_enabled) try self.a.mov_rm64(.r15, .rbx, jc.off_gleaf);
         try self.a.test_rr32(.rax, .rax);
         const j_err = try self.a.jcc_rel32(.ne);
-        try self.push_cold(.{
-            .kind = .err_ret,
-            .patch_pos = j_err,
-            .abs_pc = abs_pc,
-            .rel_pc = abs_pc - self.unit_base,
-        });
+        try self.cold(.err_ret, j_err, abs_pc, abs_pc - self.unit_base, .{});
     }
 
     pub fn emit_tier_a_inst_stack(
@@ -2554,11 +2283,7 @@ const JitCompiler = struct {
             j_miss = try self.a.jmp_rel32();
             self.a.patch_rel32(j_hit, self.a.pos());
         }
-        try self.push_cold(.{
-            .kind = miss_kind,
-            .patch_pos = j_miss,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
+        try self.cold(miss_kind, j_miss, abs_pc, rel, .{
             .resume_pos = resume_pos,
             .aux = @bitCast(self.code[abs_pc]),
         });
@@ -2587,11 +2312,7 @@ const JitCompiler = struct {
                 try self.a.lea32(out_reg, key_reg, -lo_id);
                 try self.a.alu_ri32(.cmp, out_reg, @intCast(nd.len));
                 const j = try self.a.jcc_rel32(.ae);
-                try self.push_cold(.{
-                    .kind = miss_kind,
-                    .patch_pos = j,
-                    .abs_pc = abs_pc,
-                    .rel_pc = rel,
+                try self.cold(miss_kind, j, abs_pc, rel, .{
                     .resume_pos = resume_pos,
                     .aux = @bitCast(self.code[abs_pc]),
                 });
@@ -2611,48 +2332,12 @@ const JitCompiler = struct {
         }
     }
 
-    pub const Miss = u32;
     pub const reg_w0: x64.Reg = .rax;
     pub const reg_w1: x64.Reg = .rcx;
     pub const reg_w2: x64.Reg = .rdx;
     pub const reg_w3: x64.Reg = .rsi;
     pub const native_bitset_nxt_upd = true;
     pub const native_pair_loop = true;
-
-    /// w0 = 32-bit slot `slot` of `base`.
-    pub fn emit_load_w0_slot(self: *JitCompiler, base: x64.Reg, slot: u32) error{OutOfMemory}!void {
-        assert(slot < 1 << 20 and self.code.len > 0);
-        try self.a.mov_rm32(reg_w0, base, @as(i32, @intCast(slot)) * 4);
-    }
-
-    /// w0 = 32-bit slot `w2 + first_slot` of `base`.
-    pub fn emit_load_w0_indexed(
-        self: *JitCompiler,
-        base: x64.Reg,
-        first_slot: u32,
-    ) error{OutOfMemory}!void {
-        assert(first_slot < 1 << 20 and self.code.len > 0);
-        try self.a.mov_rm32_sib(reg_w0, base, reg_w2, 2, @as(i32, @intCast(first_slot)) * 4);
-    }
-
-    /// `reg *= n` (32-bit); emits nothing for `n == 1`.
-    pub fn emit_scale_reg(self: *JitCompiler, reg: x64.Reg, n: u32) error{OutOfMemory}!void {
-        assert(n >= 1 and n < 1 << 20);
-        if (n != 1) try self.a.imul_rri32(reg, reg, @intCast(n));
-    }
-
-    /// `dst += src` (32-bit).
-    pub fn emit_add_regs(self: *JitCompiler, dst: x64.Reg, src: x64.Reg) error{OutOfMemory}!void {
-        assert(dst != src and self.code.len > 0);
-        try self.a.alu_rr32(.add, dst, src);
-    }
-
-    /// Branches (patched later by a cold stub) when w0 is the `none` ValueId.
-    pub fn emit_jump_if_w0_none(self: *JitCompiler) error{OutOfMemory}!Miss {
-        assert(self.code.len > 0);
-        try self.a.alu_ri32(.cmp, reg_w0, -1);
-        return self.a.jcc_rel32(.e);
-    }
 
     /// Maps the ValueId in `key` to a domain index in `out`; false when the key is not mappable.
     pub fn emit_dom_idx(
@@ -2666,60 +2351,6 @@ const JitCompiler = struct {
     ) error{OutOfMemory}!bool {
         assert(node_idx < sc.nodes.len and key != out);
         return self.emit_key_to_dom_idx(sc, node_idx, key, out, .tier_a_load_var, abs_pc, rel, 0);
-    }
-
-    pub fn patch_load_colds(
-        self: *JitCompiler,
-        start: usize,
-        resume_pos: u32,
-        tos_in: u8,
-        tos_out: u8,
-    ) void {
-        assert(start <= self.colds.items.len and resume_pos > 0);
-        assert(tos_in <= 2 and tos_out <= 2);
-        self.patch_last_cold_resume(start, resume_pos);
-        self.patch_last_cold_tos(start, tos_in, tos_out);
-    }
-
-    pub const reg_cur: x64.Reg = .r12;
-
-    /// Pushes the unpacked cur slot `slot` straight into the next free cached-TOS register.
-    pub fn emit_load_cur_tos_slot(self: *JitCompiler, slot: u32) error{OutOfMemory}!void {
-        assert(self.tos_depth < 2 and slot < 1 << 20);
-        const dst: x64.Reg = if (self.tos_depth == 0) .r10 else .r11;
-        try self.a.mov_rm32(dst, .r12, @as(i32, @intCast(slot)) * 4);
-        self.tos_depth += 1;
-    }
-
-    /// w0 = bit `inst.b` of cur slot `inst.a`, inverted when `inst.flags != 0`.
-    pub fn emit_bit_test_slot(self: *JitCompiler, inst: Inst) error{OutOfMemory}!void {
-        assert(inst.b != invalid_u16 and self.schema != null);
-        try self.emit_load_w0_slot(.r12, inst.a);
-        try self.a.shift_ri32(.shr, reg_w0, @intCast(inst.b));
-        try self.a.alu_ri32(.and_op, reg_w0, 1);
-        if (inst.flags != 0) try self.a.alu_ri32(.xor_op, reg_w0, 1);
-    }
-
-    pub fn push_load_colds(
-        self: *JitCompiler,
-        patches: []const u32,
-        inst: Inst,
-        abs_pc: u32,
-        rel: u32,
-        res_pos: u32,
-    ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and rel < self.unit_len);
-        assert(self.code.len > 0);
-        for (patches) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_load_var,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
-                .resume_pos = res_pos,
-                .aux = @bitCast(inst),
-            });
-        }
     }
 
     pub fn emit_load_base_reg(
@@ -2745,7 +2376,7 @@ const JitCompiler = struct {
             try self.a.alu_mi32(.cmp, .rbx, jc.off_ncopied, 0);
             const j2 = try self.a.jcc_rel32(.e);
             try self.a.mov_rm64(.r10, .rbx, jc.off_nxtp);
-            try self.push_load_colds(&.{ j1, j2 }, inst, abs_pc, rel, 0);
+            try self.push_load_colds(&.{ .{ .pos = j1 }, .{ .pos = j2 } }, inst, abs_pc, rel, 0);
         } else {
             try self.a.mov_rm64(.r10, .rbx, jc.off_nxtb);
         }
@@ -2823,33 +2454,14 @@ const JitCompiler = struct {
         try self.a.alu_ri32(.and_op, .rax, 1);
         if ((inst.flags & 1) != 0) try self.a.alu_ri32(.xor_op, .rax, 1);
         try self.tos_replace_1(.rax);
-        try self.push_load_colds(&.{ j1, j2, j3 }, inst, abs_pc, rel, self.a.pos());
-        self.patch_last_cold_resume(saved_c, self.a.pos());
-        self.patch_last_cold_tos(saved_c, tos_in, self.tos_depth);
-    }
-
-    fn patch_last_cold_resume(self: *JitCompiler, start_idx: usize, resume_pos: u32) void {
-        assert(start_idx <= self.colds.items.len and resume_pos > 0);
-        assert(self.code.len > 0);
-        for (self.colds.items[start_idx..]) |*cs| {
-            if (cs.kind == .tier_a_load_var and cs.resume_pos == 0) cs.resume_pos = resume_pos;
-        }
-    }
-
-    fn patch_last_cold_tos(
-        self: *JitCompiler,
-        start_idx: usize,
-        tos_in: u8,
-        tos_out: u8,
-    ) void {
-        assert(start_idx <= self.colds.items.len and tos_in <= 2 and tos_out <= 2);
-        assert(self.code.len > 0);
-        for (self.colds.items[start_idx..]) |*cs| {
-            if (cs.kind == .tier_a_load_var) {
-                cs.tos_in = tos_in;
-                cs.tos_out = tos_out;
-            }
-        }
+        try self.push_load_colds(
+            &.{ .{ .pos = j1 }, .{ .pos = j2 }, .{ .pos = j3 } },
+            inst,
+            abs_pc,
+            rel,
+            self.a.pos(),
+        );
+        self.patch_load_colds(saved_c, self.a.pos(), tos_in, self.tos_depth);
     }
 
     /// Resolves any `eax` ValueId (perm, shared_curr, or scratch) to `r8 = &entry`, `r9 = ids`.
@@ -2871,16 +2483,16 @@ const JitCompiler = struct {
     pub fn emit_inline_rec_field_w0(
         self: *JitCompiler,
         fname: u32,
-        misses: *[4]u32,
+        misses: *[4]Miss,
     ) error{OutOfMemory}!void {
         assert(self.code.len > 0 and self.a.pos() > 0);
         try self.emit_resolve_entry_r8_ids_r9();
         try self.a.mov_rm8_zx(.rdx, .r8, jc.entry_off_tag);
         try self.a.alu_ri32(.cmp, .rdx, jc.tag_record);
-        misses[0] = try self.a.jcc_rel32(.ne);
+        misses[0] = .{ .pos = try self.a.jcc_rel32(.ne) };
         try self.a.mov_rm32(.rcx, .r8, jc.entry_off_n);
         try self.a.test_rr32(.rcx, .rcx);
-        misses[1] = try self.a.jcc_rel32(.e);
+        misses[1] = .{ .pos = try self.a.jcc_rel32(.e) };
         try self.a.mov_rm32(.rdx, .r8, jc.entry_off_a);
         try self.a.lea64_sib(.r9, .r9, .rdx, 2, 0);
         try self.a.alu_ri32(.cmp, .rcx, 8);
@@ -2892,13 +2504,13 @@ const JitCompiler = struct {
         try self.a.alu_ri32(.add, .rsi, 1);
         try self.a.alu_rr32(.cmp, .rsi, .rcx);
         self.a.patch_rel32(try self.a.jcc_rel32(.b), lp);
-        misses[2] = try self.a.jmp_rel32();
+        misses[2] = .{ .pos = try self.a.jmp_rel32(), .is_cond = false };
         self.a.patch_rel32(j_bs, self.a.pos());
         try self.a.alu_rr32(.xor_op, .rdx, .rdx);
         try self.a.mov_rr32(.rdi, .rcx);
         const blp = self.a.pos();
         try self.a.alu_rr32(.cmp, .rdx, .rdi);
-        misses[3] = try self.a.jcc_rel32(.ae);
+        misses[3] = .{ .pos = try self.a.jcc_rel32(.ae) };
         try self.a.lea32_sib(.rsi, .rdx, .rdi, 0, 0);
         try self.a.shift_ri32(.shr, .rsi, 1);
         try self.a.cmp_mi32_sib(.r9, .rsi, 2, 0, @bitCast(fname));
@@ -2918,7 +2530,7 @@ const JitCompiler = struct {
 
     pub fn emit_inline_apply1_w0_w1(
         self: *JitCompiler,
-        misses: *[5]u32,
+        misses: *[5]Miss,
     ) error{OutOfMemory}!void {
         assert(self.code.len > 0 and self.a.pos() > 0);
         // Input: eax = f, ecx = arg. Output: eax = result.
@@ -2928,7 +2540,7 @@ const JitCompiler = struct {
         const j_not_tup = try self.a.jcc_rel32(.ne);
         try self.a.lea32(.rsi, .rcx, -@as(i32, jc.small_int_zero + 1));
         try self.a.alu_rm32(.cmp, .rsi, .r8, jc.entry_off_n);
-        misses[0] = try self.a.jcc_rel32(.ae);
+        misses[0] = .{ .pos = try self.a.jcc_rel32(.ae) };
         try self.a.mov_rm32(.rdx, .r8, jc.entry_off_a);
         try self.a.alu_rr32(.add, .rdx, .rsi);
         try self.a.mov_rm32_sib(.rax, .r9, .rdx, 2, 0);
@@ -2936,12 +2548,12 @@ const JitCompiler = struct {
 
         self.a.patch_rel32(j_not_tup, self.a.pos());
         try self.a.alu_ri32(.cmp, .rdx, jc.tag_fcn);
-        misses[1] = try self.a.jcc_rel32(.ne);
+        misses[1] = .{ .pos = try self.a.jcc_rel32(.ne) };
         try self.a.mov_rm32(.rdi, .r8, jc.entry_off_n);
         try self.a.alu_ri32(.cmp, .rdi, 16);
-        misses[2] = try self.a.jcc_rel32(.a);
+        misses[2] = .{ .pos = try self.a.jcc_rel32(.a) };
         try self.a.test_rr32(.rdi, .rdi);
-        misses[3] = try self.a.jcc_rel32(.e);
+        misses[3] = .{ .pos = try self.a.jcc_rel32(.e) };
         try self.a.mov_rm32(.rdx, .r8, jc.entry_off_a);
         try self.a.lea64_sib(.r9, .r9, .rdx, 2, 0);
         try self.a.alu_rr32(.xor_op, .rsi, .rsi);
@@ -2951,7 +2563,7 @@ const JitCompiler = struct {
         try self.a.alu_ri32(.add, .rsi, 1);
         try self.a.alu_rr32(.cmp, .rsi, .rdi);
         self.a.patch_rel32(try self.a.jcc_rel32(.b), lp);
-        misses[4] = try self.a.jmp_rel32();
+        misses[4] = .{ .pos = try self.a.jmp_rel32(), .is_cond = false };
         self.a.patch_rel32(j_hit, self.a.pos());
         try self.a.alu_rr32(.add, .rsi, .rdi);
         try self.a.mov_rm32_sib(.rax, .r9, .rsi, 2, 0);
@@ -2992,11 +2604,7 @@ const JitCompiler = struct {
         }
         const res_pos = self.a.pos();
         for ([_]u32{ j1, j2, j3, j4 }) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_load_var,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_load_var, jp, abs_pc, rel, .{
                 .resume_pos = res_pos,
                 .aux = @bitCast(inst),
                 .tos_in = tos_in,
@@ -3060,8 +2668,7 @@ const JitCompiler = struct {
         const off: i32 = (@as(i32, sc.var_slot_start[tc.var_idx]) + @as(i32, ts.rel_slot)) * 4;
         try self.a.mov_rm32_sib(.rax, .r12, .rdx, 2, off);
         try self.emit_check_packed_type_slot(ts.set_idx, inst.flags != 0, false, inst, abs_pc, rel);
-        self.patch_last_cold_resume(saved_c, self.a.pos());
-        self.patch_last_cold_tos(saved_c, tos_in, self.tos_depth);
+        self.patch_load_colds(saved_c, self.a.pos(), tos_in, self.tos_depth);
     }
 
     // ---------------------------------------------------------------- arith & eq
@@ -3077,11 +2684,7 @@ const JitCompiler = struct {
         try self.a.mov_ri32(.rcx, jc.small_int_zero * 2);
         try self.a.alu_rr32(.sub, .rcx, .rax);
         try self.tos_replace_1(.rcx);
-        try self.push_cold(.{
-            .kind = .tier_a_neg,
-            .patch_pos = j_cold,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
+        try self.cold(.tier_a_neg, j_cold, abs_pc, rel, .{
             .resume_pos = self.a.pos(),
             .tos_in = tos_in,
             .tos_out = self.tos_depth,
@@ -3142,11 +2745,7 @@ const JitCompiler = struct {
         const op_u: u64 = @backingInt(inst.op);
         const patches = [_]?u32{ j1, j2, j3 };
         for (patches) |mp| if (mp) |p| {
-            try self.push_cold(.{
-                .kind = .tier_a_arith,
-                .patch_pos = p,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_arith, p, abs_pc, rel, .{
                 .resume_pos = res_pos,
                 .aux = op_u,
                 .tos_in = tos_in,
@@ -3195,11 +2794,7 @@ const JitCompiler = struct {
         try self.tos_replace_2_with_1(.rax);
         const res_pos = self.a.pos();
         for (j.slow) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_eq_push,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_eq_push, jp, abs_pc, rel, .{
                 .resume_pos = res_pos,
                 .aux = @intFromBool(inst.op == .ne),
                 .tos_in = tos_in,
@@ -3283,20 +2878,15 @@ const JitCompiler = struct {
         };
         try self.a.alu_ri32(.cmp, reg, 1);
         const jf = try self.a.jcc_rel32(.a);
-        try self.push_cold(.{
-            .kind = .eval_failed,
-            .patch_pos = jf,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-        });
+        try self.cold(.eval_failed, jf, abs_pc, rel, .{});
         if (!had_reg) {
             try self.a.alu_ri64(.sub, .r13, 4);
             try self.a.alu_ri32(.cmp, .rax, 1);
         } else {
             self.tos_depth = 0;
         }
-        const cc: x64.Cc = if (inst.op == .jmp_false) .b else .e;
-        try self.emit_jcc_to_rel(cc, rel, inst.a);
+        const cond: arch.Cond = if (inst.op == .jmp_false) .lo else .eq;
+        try self.emit_cond_jump_to_rel(cond, rel, inst.a);
     }
 
     fn emit_jmp_keep(
@@ -3311,14 +2901,9 @@ const JitCompiler = struct {
         try self.a.mov_rm32(.rax, .r13, -4);
         try self.a.alu_ri32(.cmp, .rax, 1);
         const jf = try self.a.jcc_rel32(.a);
-        try self.push_cold(.{
-            .kind = .eval_failed,
-            .patch_pos = jf,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-        });
-        const cc: x64.Cc = if (inst.op == .jmp_false_keep) .b else .e;
-        try self.emit_jcc_to_rel(cc, rel, inst.a);
+        try self.cold(.eval_failed, jf, abs_pc, rel, .{});
+        const cond: arch.Cond = if (inst.op == .jmp_false_keep) .lo else .eq;
+        try self.emit_cond_jump_to_rel(cond, rel, inst.a);
         try self.a.alu_ri64(.sub, .r13, 4);
     }
 
@@ -3334,12 +2919,7 @@ const JitCompiler = struct {
         try self.a.mov_rm32(.rax, .r13, -4);
         try self.a.alu_ri32(.cmp, .rax, 1);
         const jf = try self.a.jcc_rel32(.a);
-        try self.push_cold(.{
-            .kind = .eval_failed,
-            .patch_pos = jf,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-        });
+        try self.cold(.eval_failed, jf, abs_pc, rel, .{});
         const j_true = try self.a.jcc_rel32(.e);
         try self.a.mov_mi32(.r13, -4, 1);
         try self.emit_jump_to_rel(rel, inst.a);
@@ -3358,12 +2938,7 @@ const JitCompiler = struct {
         };
         try self.a.alu_ri32(.cmp, reg, 1);
         const jf = try self.a.jcc_rel32(.a);
-        try self.push_cold(.{
-            .kind = .eval_failed,
-            .patch_pos = jf,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-        });
+        try self.cold(.eval_failed, jf, abs_pc, rel, .{});
         if (!had_reg) {
             try self.a.alu_ri64(.sub, .r13, 4);
             try self.a.alu_ri32(.cmp, .rax, 1);
@@ -3375,12 +2950,7 @@ const JitCompiler = struct {
         const j_done = try self.a.jcc_rel32(.e);
         self.a.patch_rel32(j_done, self.exit_action_done_pos);
         const j_gf = try self.a.jmp_rel32();
-        try self.push_cold(.{
-            .kind = .guard_fail,
-            .patch_pos = j_gf,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-        });
+        try self.cold(.guard_fail, j_gf, abs_pc, rel, .{});
         self.a.patch_rel32(j_ok, self.a.pos());
     }
 
@@ -3397,16 +2967,12 @@ const JitCompiler = struct {
         const tos_in = self.tos_depth;
         const fname = self.model.field_names[inst.a];
         try self.tos_load_1(.rax);
-        var misses: [4]u32 = undefined;
+        var misses: [4]Miss = undefined;
         try self.emit_inline_rec_field_w0(fname, &misses);
         try self.tos_replace_1(.rax);
         const res_pos = self.a.pos();
         for (misses) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_field,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_field, jp, abs_pc, rel, .{
                 .resume_pos = res_pos,
                 .aux = inst.a,
                 .tos_in = tos_in,
@@ -3426,16 +2992,12 @@ const JitCompiler = struct {
         if (inst.a == 1) {
             const tos_in = self.tos_depth;
             try self.tos_load_2(.rax, .rcx);
-            var misses: [5]u32 = undefined;
+            var misses: [5]Miss = undefined;
             try self.emit_inline_apply1_w0_w1(&misses);
             try self.tos_replace_2_with_1(.rax);
             const res_pos = self.a.pos();
             for (misses) |jp| {
-                try self.push_cold(.{
-                    .kind = .tier_a_apply1,
-                    .patch_pos = jp,
-                    .abs_pc = abs_pc,
-                    .rel_pc = rel,
+                try self.cold(.tier_a_apply1, jp, abs_pc, rel, .{
                     .resume_pos = res_pos,
                     .tos_in = tos_in,
                     .tos_out = self.tos_depth,
@@ -3583,11 +3145,7 @@ const JitCompiler = struct {
         );
         const res_pos = self.a.pos();
         for ([_]u32{ j2, j3, j4, dm.j_nd, dm.j_other, j7 }) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_mem,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_mem, jp, abs_pc, rel, .{
                 .resume_pos = res_pos,
                 .aux = want_in,
                 .tos_in = tos_in,
@@ -3665,11 +3223,7 @@ const JitCompiler = struct {
         const res_pos = self.a.pos();
         const ibits: u64 = @bitCast(inst);
         for ([_]u32{ j1, j2, j3, j4, j5, j6, j7 }) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_stack_misc,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_stack_misc, jp, abs_pc, rel, .{
                 .resume_pos = res_pos,
                 .aux = ibits,
                 .tos_in = tos_in,
@@ -3722,11 +3276,7 @@ const JitCompiler = struct {
         self.a.patch_rel32(j_done, self.a.pos());
         try self.tos_replace_1(.rax);
         const res_pos = self.a.pos();
-        try self.push_cold(.{
-            .kind = .tier_a_stack_misc,
-            .patch_pos = j2,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
+        try self.cold(.tier_a_stack_misc, j2, abs_pc, rel, .{
             .resume_pos = res_pos,
             .aux = @bitCast(inst),
             .tos_in = tos_in,
@@ -3800,22 +3350,14 @@ const JitCompiler = struct {
         const n_extra = try self.emit_builtin_body(fn_id, &extra_j);
         const res_pos = self.a.pos();
         const ibits: u64 = @bitCast(inst);
-        try self.push_cold(.{
-            .kind = .tier_a_stack_misc,
-            .patch_pos = j2,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
+        try self.cold(.tier_a_stack_misc, j2, abs_pc, rel, .{
             .resume_pos = res_pos,
             .aux = ibits,
             .tos_in = tos_in,
             .tos_out = self.tos_depth,
         });
         for (extra_j[0..n_extra]) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_stack_misc,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_stack_misc, jp, abs_pc, rel, .{
                 .resume_pos = res_pos,
                 .aux = ibits,
                 .tos_in = tos_in,
@@ -4143,11 +3685,7 @@ const JitCompiler = struct {
             const st_pos = self.a.pos();
             try self.a.mov_mr32(.r9, @as(i32, rel_slots[k]) * 4, .rsi);
             for ([_]u32{ jc1, jc2, jc3 }) |jp| {
-                try self.push_cold(.{
-                    .kind = kind,
-                    .patch_pos = jp,
-                    .abs_pc = abs_pc,
-                    .rel_pc = rel,
+                try self.cold(kind, jp, abs_pc, rel, .{
                     .resume_pos = st_pos,
                     .aux = @as(u64, @as(u32, @bitCast(stk_off))),
                     .aux2 = aux2,
@@ -4253,19 +3791,9 @@ const JitCompiler = struct {
         try self.a.mov_mr32_sib(.r9, .rdx, 2, 0, .rsi);
         self.a.patch_rel32(j_same, self.a.pos());
         try self.a.mov_mi32(.rbx, jc.off_ev_leaf, 0);
-        try self.push_cold(.{
-            .kind = .tier_b_except,
-            .patch_pos = j1,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-            .tos_in = tos_in,
-        });
+        try self.cold(.tier_b_except, j1, abs_pc, rel, .{ .tos_in = tos_in });
         for ([_]u32{ j2, j3, j4 }) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_intern_ev,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_intern_ev, jp, abs_pc, rel, .{
                 .resume_pos = store_pos,
                 .tos_in = tos_in,
             });
@@ -5144,19 +4672,9 @@ const JitCompiler = struct {
         try self.a.mov_mi8_sib(.r8, .rdx, 0, 0, @intCast(vi));
         try self.a.alu_ri32(.add, .rdx, 1);
         try self.a.mov_mr32(.rbx, jc.off_nasg, .rdx);
-        try self.push_cold(.{
-            .kind = dup_cold,
-            .patch_pos = j1,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-            .tos_in = tos_in,
-        });
+        try self.cold(dup_cold, j1, abs_pc, rel, .{ .tos_in = tos_in });
         for ([_]u32{ j2, j3, j4 }) |jp| {
-            try self.push_cold(.{
-                .kind = .tier_a_intern_assign,
-                .patch_pos = jp,
-                .abs_pc = abs_pc,
-                .rel_pc = rel,
+            try self.cold(.tier_a_intern_assign, jp, abs_pc, rel, .{
                 .resume_pos = store_pos,
                 .aux = vi,
                 .tos_in = tos_in,
@@ -5199,13 +4717,7 @@ const JitCompiler = struct {
         try self.a.mov_mi8_sib(.r9, .rdx, 0, 0, @intCast(vi));
         try self.a.alu_ri32(.add, .rdx, 1);
         try self.a.mov_mr32(.rbx, jc.off_nasg, .rdx);
-        try self.push_cold(.{
-            .kind = .tier_b_action,
-            .patch_pos = j_dup,
-            .abs_pc = abs_pc,
-            .rel_pc = rel,
-            .tos_in = tos_in,
-        });
+        try self.cold(.tier_b_action, j_dup, abs_pc, rel, .{ .tos_in = tos_in });
     }
 
     // ---------------------------------------------------------------- loops, quantifiers, calls
@@ -5883,44 +5395,12 @@ const JitCompiler = struct {
 
     // ---------------------------------------------------------------- cold stubs
 
-    fn emit_cold_stubs(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.exit_epilogue_pos > 0 and self.shared_err_exit_pos > 0);
-        assert(self.code.len > 0);
-        var ci: usize = 0;
-        while (ci < self.colds.items.len) : (ci += 1) {
-            const cs = self.colds.items[ci];
-            self.a.patch_rel32(cs.patch_pos, self.a.pos());
-            try self.emit_one_cold(cs);
-        }
-    }
+    // ---------------------------------------------------------------- ISA-specific cold stubs
 
-    fn emit_cold_flush_in(self: *JitCompiler, n: u8) error{OutOfMemory}!void {
-        assert(n <= 2 and self.code.len > 0);
-        if (n == 1) {
-            try self.a.mov_mr32(.r13, 0, .r10);
-            try self.a.alu_ri64(.add, .r13, 4);
-        } else if (n == 2) {
-            try self.a.mov_mr32(.r13, 0, .r10);
-            try self.a.mov_mr32(.r13, 4, .r11);
-            try self.a.alu_ri64(.add, .r13, 8);
-        }
-    }
-
-    fn emit_cold_reload_out(self: *JitCompiler, n: u8) error{OutOfMemory}!void {
-        assert(n <= 2 and self.code.len > 0);
-        if (n == 1) {
-            try self.a.alu_ri64(.sub, .r13, 4);
-            try self.a.mov_rm32(.r10, .r13, 0);
-        } else if (n == 2) {
-            try self.a.alu_ri64(.sub, .r13, 8);
-            try self.a.mov_rm32(.r10, .r13, 0);
-            try self.a.mov_rm32(.r11, .r13, 4);
-        }
-    }
-
-    fn emit_one_cold(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
+    /// Cold kinds whose entry/exit sequence is x64-specific; the rest live in `jit_lower_cold`.
+    pub fn emit_one_cold_arch(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
         assert(cs.abs_pc < self.code.len and self.tos_depth == 0);
-        assert(self.code.len > 0);
+        assert(cs.tos_in <= 2);
         switch (cs.kind) {
             .leaf => {
                 if (cs.tos_in >= 1) try self.a.mov_mr32(.r13, 0, .r10);
@@ -5946,107 +5426,13 @@ const JitCompiler = struct {
                 try self.a.mov_ri32(.rsi, cs.abs_pc);
                 self.a.patch_rel32(try self.a.jmp_rel32(), self.shared_guard_fail_pos);
             },
-            .tier_a_load_var, .tier_a_stack_misc => {
-                const fn_p = if (cs.kind == .tier_a_load_var)
-                    @intFromPtr(&rt.jit_op_load_var)
-                else
-                    @intFromPtr(&rt.jit_op_stack_misc);
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.emit_tier_a_inst_stack(fn_p, @bitCast(cs.aux), cs.abs_pc);
-                try self.emit_cold_reload_out(cs.tos_out);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
-            },
-            .tier_b_except, .tier_b_action, .tier_b_loop, .tier_b_call_ret => {
-                const fn_p = switch (cs.kind) {
-                    .tier_b_except => @intFromPtr(&rt.jit_op_except),
-                    .tier_b_action => @intFromPtr(&rt.jit_op_action),
-                    .tier_b_loop => @intFromPtr(&rt.jit_op_loop),
-                    .tier_b_call_ret => @intFromPtr(&rt.jit_op_call_ret),
-                    else => unreachable,
-                };
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.emit_tier_b_direct(fn_p, cs.abs_pc);
-            },
-            else => try self.emit_one_cold_tier_a(cs),
-        }
-    }
-
-    fn emit_one_cold_tier_a(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
-        assert(cs.abs_pc < self.code.len and self.tos_depth == 0);
-        assert(self.code.len > 0);
-        switch (cs.kind) {
-            .tier_a_eq_push => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_rm32(.rsi, .r13, -8);
-                try self.a.mov_rm32(.rdx, .r13, -4);
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_eq_slow));
-                try self.emit_check_u64_err(cs.abs_pc);
-                if (cs.aux != 0) try self.a.alu_ri32(.xor_op, .rax, 1);
-                try self.a.mov_mr32(.r13, -8, .rax);
-                try self.a.alu_ri64(.sub, .r13, 4);
-                try self.emit_cold_reload_out(cs.tos_out);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
-            },
-            .tier_a_arith => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.emit_tier_a_arith_direct(@fromBackingInt(@intCast(cs.aux)), cs.abs_pc);
-                try self.emit_cold_reload_out(cs.tos_out);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
-            },
-            .tier_a_neg => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_rm32(.rsi, .r13, -4);
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_neg_slow));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.mov_mr32(.r13, -4, .rax);
-                try self.emit_cold_reload_out(cs.tos_out);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
-            },
-            .tier_a_field, .tier_a_apply1, .tier_a_mem => try self.emit_one_cold_tier_a_val(cs),
-            .tier_a_intern_ev, .tier_a_intern_ev_rec => try self.emit_one_cold_intern(cs),
-            .tier_a_intern_assign, .tier_a_intern_assign_rec => try self.emit_one_cold_intern(cs),
-            else => try self.emit_one_cold_fused(cs),
-        }
-    }
-
-    fn emit_one_cold_tier_a_val(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
-        assert(cs.abs_pc < self.code.len and self.tos_depth == 0);
-        assert(self.code.len > 0);
-        try self.emit_cold_flush_in(cs.tos_in);
-        switch (cs.kind) {
-            .tier_a_field => {
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_rm32(.rsi, .r13, -4);
-                try self.a.mov_ri32(.rdx, @intCast(cs.aux));
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_field_access));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.mov_mr32(.r13, -4, .rax);
-            },
-            .tier_a_apply1 => {
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_rm32(.rsi, .r13, -8);
-                try self.a.mov_rm32(.rdx, .r13, -4);
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_fcn_apply1));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.mov_mr32(.r13, -8, .rax);
-                try self.a.alu_ri64(.sub, .r13, 4);
-            },
-            .tier_a_mem => {
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_ri32(.rsi, @intCast(cs.aux));
-                try self.a.mov_rm32(.rdx, .r13, -8);
-                try self.a.mov_rm32(.rcx, .r13, -4);
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_membership));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.mov_mr32(.r13, -8, .rax);
-                try self.a.alu_ri64(.sub, .r13, 4);
-            },
+            .tier_a_intern_ev,
+            .tier_a_intern_ev_rec,
+            .tier_a_intern_assign,
+            .tier_a_intern_assign_rec,
+            => try self.emit_one_cold_intern(cs),
             else => unreachable,
         }
-        try self.emit_cold_reload_out(cs.tos_out);
-        self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
     }
 
     fn emit_one_cold_intern(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
@@ -6084,81 +5470,34 @@ const JitCompiler = struct {
         const j = try self.a.jmp_rel32();
         self.a.patch_rel32(j, cs.resume_pos);
     }
-
-    fn emit_one_cold_fused(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
-        assert(cs.abs_pc < self.code.len and self.tos_depth == 0);
-        assert(self.code.len > 0);
-        switch (cs.kind) {
-            .fused_add_const_slow => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_ri32(.rsi, cs.aux2);
-                try self.a.mov_rm32(.rdx, .r13, -4);
-                try self.a.mov_ri32(.rcx, @intCast(cs.aux));
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_arith_slow));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.mov_mr32(.r13, -4, .rax);
-                try self.emit_cold_reload_out(cs.tos_out);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
-            },
-            .fused_cmp_slow => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_ri32(.rsi, @intCast(cs.aux));
-                try self.a.mov_rm32(.rdx, .r13, -8);
-                try self.a.mov_rm32(.rcx, .r13, -4);
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_arith_slow));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.alu_ri64(.sub, .r13, 8);
-                try self.a.alu_ri32(.cmp, .rax, @intCast(cs.aux3));
-                self.a.patch_rel32(try self.a.jcc_rel32(.e), cs.aux2);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
-            },
-            .fused_cmp_const_slow => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_ri32(.rsi, @truncate(cs.aux));
-                try self.a.mov_rm32(.rdx, .r13, -4);
-                try self.a.mov_ri32(.rcx, @truncate(cs.aux >> 32));
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_arith_slow));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.alu_ri64(.sub, .r13, 4);
-                try self.a.alu_ri32(.cmp, .rax, @intCast(cs.aux3));
-                self.a.patch_rel32(try self.a.jcc_rel32(.e), cs.aux2);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.resume_pos);
-            },
-            .fused_eq_slow => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_rm32(.rsi, .r13, -8);
-                try self.a.mov_rm32(.rdx, .r13, -4);
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_eq_slow));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.alu_ri64(.sub, .r13, 8);
-                try self.a.test_rr32(.rax, .rax);
-                self.a.patch_rel32(try self.a.jcc_rel32(.ne), cs.resume_pos);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.aux2);
-            },
-            .fused_eq_const_slow => {
-                try self.emit_cold_flush_in(cs.tos_in);
-                try self.a.mov_rr64(.rdi, .rbx);
-                try self.a.mov_rm32(.rsi, .r13, -4);
-                try self.a.mov_ri32(.rdx, @intCast(cs.aux));
-                try self.a.call_abs(@intFromPtr(&rt.jit_op_eq_slow));
-                try self.emit_check_u64_err(cs.abs_pc);
-                try self.a.alu_ri64(.sub, .r13, 4);
-                try self.a.test_rr32(.rax, .rax);
-                self.a.patch_rel32(try self.a.jcc_rel32(.ne), cs.resume_pos);
-                self.a.patch_rel32(try self.a.jmp_rel32(), cs.aux2);
-            },
-            else => unreachable,
-        }
-    }
 };
 
 fn free_exec_mem(ptr: [*]align(page_size) u8, len: usize) void {
     assert(len > 0 and len % page_size == 0);
     _ = std.os.linux.munmap(ptr, len);
+}
+
+/// Maps `bytes` read+execute (null on mmap/mprotect failure).
+fn map_exec(bytes: []const u8) ?struct { ptr: [*]align(page_size) u8, len: usize } {
+    assert(bytes.len > 0 and page_size >= 4096);
+    const map_len = std.mem.alignForward(usize, bytes.len, page_size);
+    const raw = std.os.linux.mmap(
+        null,
+        map_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (std.os.linux.errno(raw) != .SUCCESS) return null;
+    const ptr: [*]align(page_size) u8 = @ptrFromInt(raw);
+    @memcpy(ptr[0..bytes.len], bytes);
+    const mp = std.os.linux.mprotect(ptr, map_len, .{ .READ = true, .EXEC = true });
+    if (std.os.linux.errno(mp) != .SUCCESS) {
+        _ = std.os.linux.munmap(ptr, map_len);
+        return null;
+    }
+    return .{ .ptr = ptr, .len = map_len };
 }
 
 fn compile_units(
@@ -6170,61 +5509,52 @@ fn compile_units(
     code: []const Inst,
     units: []const UnitSpan,
 ) error{OutOfMemory}!rt.CodeBuf {
-    assert(code.len > 0 and units.len > 0);
-    if (comptime !supported) return .{};
-    const pc_to_off = try gpa.alloc(u32, code.len);
-    errdefer gpa.free(pc_to_off);
-    @memset(pc_to_off, invalid_pc);
+    return lc.compile_units(JitCompiler, gpa, model, pool, pcode, schema, code, units);
+}
 
+comptime {
+    arch.conform(JitCompiler);
+}
+
+test "x64 lowering emits fused eq and eq_const branches on every host" {
+    const intern = @import("intern.zig");
+    const gpa = std.testing.allocator;
+    var strings: intern.StringPool = undefined;
+    try intern.StringPool.init_in_place(&strings, gpa);
+    defer strings.deinit(gpa);
+    var pool: value.ValuePool = undefined;
+    try value.ValuePool.init_in_place(&pool, gpa, &strings);
+    defer pool.deinit();
+    const zero = try pool.mk_int(0);
+    const consts = [_]value.ValueId{zero};
+    const model: CompiledModel = .{ .consts = &consts };
+    const code = [_]Inst{
+        .{ .op = .load_cur_var, .a = 0 },
+        .{ .op = .load_const, .a = 0 },
+        .{ .op = .eq },
+        .{ .op = .jmp_false, .a = 8 },
+        .{ .op = .load_cur_var, .a = 0 },
+        .{ .op = .load_cur_var, .a = 1 },
+        .{ .op = .eq },
+        .{ .op = .jmp_false, .a = 8 },
+        .{ .op = .ret_bool },
+    };
+    const units = [_]UnitSpan{.{ .entry = 0, .len = code.len }};
+    const pc_to_off = try gpa.alloc(u32, code.len);
+    defer gpa.free(pc_to_off);
+    @memset(pc_to_off, rt.invalid_pc);
     var comp: JitCompiler = .{
         .gpa = gpa,
-        .model = model,
-        .pool = pool,
-        .pcode = pcode,
-        .schema = schema,
-        .code = code,
+        .model = &model,
+        .pool = &pool,
+        .pcode = null,
+        .schema = null,
+        .code = &code,
         .a = x64.Asm.init(gpa),
         .pc_to_off = pc_to_off,
     };
     defer comp.deinit();
-
-    try comp.emit_shared_stubs();
-    for (units) |u| try comp.compile_unit(u);
-    const bytes = comp.a.buf.items;
-    assert(bytes.len > 0);
-
-    const bs_descs = try jc.build_jit_bitset_descs(gpa, pcode, schema);
-    errdefer if (bs_descs.len > 0) gpa.free(bs_descs);
-
-    const map_len = std.mem.alignForward(usize, bytes.len, page_size);
-    const raw = std.os.linux.mmap(
-        null,
-        map_len,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-        -1,
-        0,
-    );
-    if (std.os.linux.errno(raw) != .SUCCESS) {
-        if (bs_descs.len > 0) gpa.free(bs_descs);
-        gpa.free(pc_to_off);
-        return .{};
-    }
-    const ptr: [*]align(page_size) u8 = @ptrFromInt(raw);
-    @memcpy(ptr[0..bytes.len], bytes);
-    const mp = std.os.linux.mprotect(ptr, map_len, .{ .READ = true, .EXEC = true });
-    if (std.os.linux.errno(mp) != .SUCCESS) {
-        _ = std.os.linux.munmap(ptr, map_len);
-        if (bs_descs.len > 0) gpa.free(bs_descs);
-        gpa.free(pc_to_off);
-        return .{};
-    }
-    return .{
-        .code_ptr = ptr,
-        .code_len = map_len,
-        .pc_to_off = pc_to_off,
-        .bs_descs = bs_descs,
-        .code_src_ptr = @intFromPtr(code.ptr),
-        .batch_tramp_off = comp.batch_tramp_pos,
-    };
+    try lc.Emitter(JitCompiler).run(&comp, &units);
+    try std.testing.expect(comp.a.buf.items.len > 0);
+    try std.testing.expect(pc_to_off[0] != rt.invalid_pc);
 }

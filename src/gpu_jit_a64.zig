@@ -14,6 +14,10 @@ const aot = @import("aot.zig");
 const a64 = @import("a64_asm.zig");
 const jrt = @import("gpu_jit_rt.zig");
 const common = @import("gpu_jit_common.zig");
+const lower_tape = @import("gpu_jit_lower_tape.zig");
+const lower_write = @import("gpu_jit_lower_write.zig");
+const lower_rules = @import("gpu_jit_lower_rules.zig");
+const lower_seq = @import("gpu_jit_lower_seq.zig");
 const jit_common = @import("jit_common.zig");
 
 const Allocator = std.mem.Allocator;
@@ -223,6 +227,13 @@ const JumpPatch = struct {
     target_pc: u32,
 };
 
+/// `cbz` / `cbnz` selector for the compare-and-branch emitters.
+const Cb = enum { z, nz };
+/// Immediate ALU op selector for `Compiler.emit_logic_imm`.
+const LogicOp = enum { and_, orr, bic, sub };
+const SpDir = enum { sub, add };
+const XferDir = enum { save, restore };
+
 const TapeCtx = struct {
     ops: []const GpuOp,
     in_h: []i32,
@@ -374,22 +385,18 @@ const Compiler = struct {
 
     // ---------------------------------------------------------------- encoding & branch helpers
 
-    fn emit_sub_sp(self: *Compiler, bytes: u32) Error!void {
+    /// `sp -/+= bytes` as up to two 12-bit immediates (high half first).
+    fn emit_adj_sp(self: *Compiler, comptime dir: SpDir, bytes: u32) Error!void {
         assert((bytes & 15) == 0);
         assert(bytes <= 65536);
         const hi = bytes & ~@as(u32, 0xFFF);
         const lo = bytes & 0xFFF;
-        if (hi > 0) try self.a.sub_ri64(a64.sp, a64.sp, hi);
-        if (lo > 0) try self.a.sub_ri64(a64.sp, a64.sp, lo);
-    }
-
-    fn emit_add_sp(self: *Compiler, bytes: u32) Error!void {
-        assert((bytes & 15) == 0);
-        assert(bytes <= 65536);
-        const hi = bytes & ~@as(u32, 0xFFF);
-        const lo = bytes & 0xFFF;
-        if (hi > 0) try self.a.add_ri64(a64.sp, a64.sp, hi);
-        if (lo > 0) try self.a.add_ri64(a64.sp, a64.sp, lo);
+        inline for (.{ hi, lo }) |part| {
+            if (part > 0) switch (dir) {
+                .sub => try self.a.sub_ri64(a64.sp, a64.sp, part),
+                .add => try self.a.add_ri64(a64.sp, a64.sp, part),
+            };
+        }
     }
 
     fn emit_far_jcc(self: *Compiler, cc: Cc) Error!u32 {
@@ -401,18 +408,12 @@ const Compiler = struct {
         return p;
     }
 
-    fn emit_far_cbz(self: *Compiler, is64: bool, reg: Reg) Error!u32 {
+    fn emit_far_cb(self: *Compiler, comptime k: Cb, is64: bool, reg: Reg) Error!u32 {
         assert(reg != .sp_zr);
-        const skip = try self.a.cbnz_placeholder(is64, reg);
-        const p = try self.a.b_placeholder();
-        self.a.patch_cond(skip);
-        assert(self.a.pos() == p + 4);
-        return p;
-    }
-
-    fn emit_far_cbnz(self: *Compiler, is64: bool, reg: Reg) Error!u32 {
-        assert(reg != .sp_zr);
-        const skip = try self.a.cbz_placeholder(is64, reg);
+        const skip = switch (k) {
+            .z => try self.a.cbnz_placeholder(is64, reg),
+            .nz => try self.a.cbz_placeholder(is64, reg),
+        };
         const p = try self.a.b_placeholder();
         self.a.patch_cond(skip);
         assert(self.a.pos() == p + 4);
@@ -431,26 +432,23 @@ const Compiler = struct {
         return .{ .pos = p, .is_cond = true };
     }
 
-    fn emit_patch_cbz(self: *Compiler, use_far: bool, is64: bool, reg: Reg) Error!Patch {
+    fn emit_patch_cb(
+        self: *Compiler,
+        use_far: bool,
+        comptime k: Cb,
+        is64: bool,
+        reg: Reg,
+    ) Error!Patch {
         assert(reg != .sp_zr);
         if (use_far) {
-            const p = try self.emit_far_cbz(is64, reg);
+            const p = try self.emit_far_cb(k, is64, reg);
             assert((p & 3) == 0);
             return .{ .pos = p, .is_cond = false };
         }
-        const p = try self.a.cbz_placeholder(is64, reg);
-        assert((p & 3) == 0);
-        return .{ .pos = p, .is_cond = true };
-    }
-
-    fn emit_patch_cbnz(self: *Compiler, use_far: bool, is64: bool, reg: Reg) Error!Patch {
-        assert(reg != .sp_zr);
-        if (use_far) {
-            const p = try self.emit_far_cbnz(is64, reg);
-            assert((p & 3) == 0);
-            return .{ .pos = p, .is_cond = false };
-        }
-        const p = try self.a.cbnz_placeholder(is64, reg);
+        const p = switch (k) {
+            .z => try self.a.cbz_placeholder(is64, reg),
+            .nz => try self.a.cbnz_placeholder(is64, reg),
+        };
         assert((p & 3) == 0);
         return .{ .pos = p, .is_cond = true };
     }
@@ -472,16 +470,9 @@ const Compiler = struct {
         assert(t.bail_patches.items.len > 0);
     }
 
-    fn emit_bail_cbz(self: *Compiler, t: *TapeCtx, is64: bool, reg: Reg) Error!void {
+    fn emit_bail_cb(self: *Compiler, t: *TapeCtx, comptime k: Cb, is64: bool, reg: Reg) Error!void {
         assert(t.ops.len > 0);
-        const p = try self.emit_patch_cbz(t.use_far, is64, reg);
-        try t.bail_patches.append(self.gpa, p);
-        assert(t.bail_patches.items.len > 0);
-    }
-
-    fn emit_bail_cbnz(self: *Compiler, t: *TapeCtx, is64: bool, reg: Reg) Error!void {
-        assert(t.ops.len > 0);
-        const p = try self.emit_patch_cbnz(t.use_far, is64, reg);
+        const p = try self.emit_patch_cb(t.use_far, k, is64, reg);
         try t.bail_patches.append(self.gpa, p);
         assert(t.bail_patches.items.len > 0);
     }
@@ -556,55 +547,36 @@ const Compiler = struct {
         assert(self.a.pos() > 0);
     }
 
-    fn emit_sub_u64_imm(self: *Compiler, dst: Reg, src: Reg, v: u64) Error!void {
+    /// `dst = src <op> v` for a 64-bit immediate: identity and trivial cases fold, `sub` uses the
+    /// 12-bit immediate form, everything else materialises `v` in `x17`.
+    fn emit_logic_imm(
+        self: *Compiler,
+        comptime op: LogicOp,
+        dst: Reg,
+        src: Reg,
+        v: u64,
+    ) Error!void {
         assert(dst != .x17 and src != .x17 and dst != .sp_zr and src != .sp_zr);
-        if (v == 0) {
+        const identity: u64 = if (op == .and_) std.math.maxInt(u64) else 0;
+        if (v == identity) {
             if (dst != src) try self.a.mov_rr64(dst, src);
             return;
         }
-        if (v <= 4095) {
-            try self.a.sub_ri64(dst, src, @intCast(v));
-        } else {
-            try self.a.mov_ri64(.x17, v);
-            try self.a.sub_rr64(dst, src, .x17);
-        }
-        assert(self.a.pos() > 0);
-    }
-
-    fn emit_and_u64_imm(self: *Compiler, dst: Reg, src: Reg, mask: u64) Error!void {
-        assert(dst != .x17 and src != .x17 and dst != .sp_zr and src != .sp_zr);
-        if (mask == std.math.maxInt(u64)) {
-            if (dst != src) try self.a.mov_rr64(dst, src);
-            return;
-        }
-        if (mask == 0) {
+        if (op == .and_ and v == 0) {
             try self.a.movz(false, dst, 0, 0);
             return;
         }
-        try self.a.mov_ri64(.x17, mask);
-        try self.a.and_rr64(dst, src, .x17);
-        assert(self.a.pos() > 0);
-    }
-
-    fn emit_orr_u64_imm(self: *Compiler, dst: Reg, src: Reg, bits: u64) Error!void {
-        assert(dst != .x17 and src != .x17 and dst != .sp_zr and src != .sp_zr);
-        if (bits == 0) {
-            if (dst != src) try self.a.mov_rr64(dst, src);
+        if (op == .sub and v <= 4095) {
+            try self.a.sub_ri64(dst, src, @intCast(v));
             return;
         }
-        try self.a.mov_ri64(.x17, bits);
-        try self.a.orr_rr64(dst, src, .x17);
-        assert(self.a.pos() > 0);
-    }
-
-    fn emit_bic_u64_imm(self: *Compiler, dst: Reg, src: Reg, bits: u64) Error!void {
-        assert(dst != .x17 and src != .x17 and dst != .sp_zr and src != .sp_zr);
-        if (bits == 0) {
-            if (dst != src) try self.a.mov_rr64(dst, src);
-            return;
+        try self.a.mov_ri64(.x17, v);
+        switch (op) {
+            .and_ => try self.a.and_rr64(dst, src, .x17),
+            .orr => try self.a.orr_rr64(dst, src, .x17),
+            .bic => try self.a.bic_rr64(dst, src, .x17),
+            .sub => try self.a.sub_rr64(dst, src, .x17),
         }
-        try self.a.mov_ri64(.x17, bits);
-        try self.a.bic_rr64(dst, src, .x17);
         assert(self.a.pos() > 0);
     }
 
@@ -678,9 +650,9 @@ const Compiler = struct {
                 continue;
             }
             try self.a.ldr_u64(.x0, base, @intCast(ln * 8));
-            if (m != std.math.maxInt(u64)) try self.emit_and_u64_imm(.x0, .x0, m);
+            if (m != std.math.maxInt(u64)) try self.emit_logic_imm(.and_, .x0, .x0, m);
             if (v == 0) {
-                try fails.append(self.gpa, try self.emit_far_cbnz(true, .x0));
+                try fails.append(self.gpa, try self.emit_far_cb(.nz, true, .x0));
             } else {
                 try self.emit_cmp_u64_imm(.x0, v);
                 try fails.append(self.gpa, try self.emit_far_jcc(.ne));
@@ -722,7 +694,7 @@ const Compiler = struct {
             const np = self.a.pos();
             for (skips.items) |p| self.a.patch_b_to(p, np);
         }
-        try common.emit_expand_actions(Compiler, self, act_offs, act_guards, &fails, &bails);
+        try lower_tape.emit_expand_actions(Compiler, self, act_offs, act_guards, &fails, &bails);
         try self.a.movz(false, .x0, 0, 0);
         if (bails.items.len > 0) {
             const j_ok = try self.a.b_placeholder();
@@ -788,7 +760,7 @@ const Compiler = struct {
         assert(span >= 4 and span <= max_jtab_span);
         assert(min_v <= std.math.maxInt(u64) - (span - 1));
         try self.a.mov_rr64(.x0, r_val);
-        if (min_v != 0) try self.emit_sub_u64_imm(.x0, .x0, min_v);
+        if (min_v != 0) try self.emit_logic_imm(.sub, .x0, .x0, min_v);
         try self.emit_cmp_u64_imm(.x0, span);
         const j_oob = try self.emit_far_jcc(.cs);
         const adr_pos = try self.a.adr_placeholder(.x1);
@@ -809,9 +781,9 @@ const Compiler = struct {
         try self.a.ldr_u64(.x0, r_cur, ln);
         try self.a.ubfx64(.x0, .x0, sh, 1);
         const p = if (bt.want == 1)
-            try self.emit_far_cbz(false, .x0)
+            try self.emit_far_cb(.z, false, .x0)
         else
-            try self.emit_far_cbnz(false, .x0);
+            try self.emit_far_cb(.nz, false, .x0);
         assert(p + 4 == self.a.pos());
         return p;
     }
@@ -821,7 +793,7 @@ const Compiler = struct {
         assert(ln < self.lanes);
         assert(m != 0);
         try self.a.ldr_u64(r_val, r_cur, @intCast(ln * 8));
-        if (m != std.math.maxInt(u64)) try self.emit_and_u64_imm(r_val, r_val, m);
+        if (m != std.math.maxInt(u64)) try self.emit_logic_imm(.and_, r_val, r_val, m);
     }
 
     pub fn isa_branch_eq(self: *Compiler, t: *TapeCtx, pc: usize, br: GpuOp) Error!void {
@@ -834,7 +806,7 @@ const Compiler = struct {
         assert(off < self.a.pos() and (off & 3) == 0);
         try self.a.mov_rr64(.x0, r_ctx);
         try self.a.bl_to(off);
-        try fails.append(self.gpa, try self.emit_far_cbnz(false, .x0));
+        try fails.append(self.gpa, try self.emit_far_cb(.nz, false, .x0));
         assert(fails.items.len > 0);
     }
 
@@ -1000,7 +972,7 @@ const Compiler = struct {
             if (t.pred_uses_locals) try self.a.str_u64(a64.xzr, r_ctx, off_lm);
             if (t.pred_uses_at) try self.a.str_u32(a64.xzr, r_ctx, off_ath);
         }
-        if (fsz > 0) try self.emit_sub_sp(fsz);
+        if (fsz > 0) try self.emit_adj_sp(.sub, fsz);
         assert(self.a.pos() > 0);
     }
 
@@ -1013,7 +985,7 @@ const Compiler = struct {
             try self.a.ldr_u64(.x1, r_ctx, off_oa + @as(i32, @intCast(ln * 8)));
             try self.a.orr_rr64(.x0, .x0, .x1);
         }
-        try self.emit_bail_cbnz(t, true, .x0);
+        try self.emit_bail_cb(t, .nz, true, .x0);
         self.a.patch_cond(j_emitted);
         try self.a.movz(false, .x0, 0, 0);
         try self.emit_done_jmp(t);
@@ -1028,7 +1000,7 @@ const Compiler = struct {
         const done_pos = self.a.pos();
         for (t.done_patches.items) |p| self.patch_to(p, done_pos);
         for (t.jmp_patches.items) |jp| self.patch_to(jp.patch, t.pc_pos[jp.target_pc]);
-        if (fsz > 0) try self.emit_add_sp(fsz);
+        if (fsz > 0) try self.emit_adj_sp(.add, fsz);
         const save_bytes: i32 = if (t.is_action) 32 else 48;
         if (!t.is_action) try self.a.ldp_off(.x21, .x22, a64.sp, 32);
         try self.a.ldp_off(.x19, .x20, a64.sp, 16);
@@ -1093,7 +1065,7 @@ const Compiler = struct {
         const pc1: u32 = @intCast(i + 1);
         switch (op0) {
             .read_field => |rf| {
-                if (try common.try_fuse_read_field_eq(Compiler, self, t, i, h, rf)) return 4;
+                if (try lower_tape.try_fuse_read_field_eq(Compiler, self, t, i, h, rf)) return 4;
             },
             .push => |v| return try self.try_fuse_push(t, i, h, v, op1),
             .read_bit => |bit| if (common.is_branch_op(op1)) {
@@ -1150,7 +1122,7 @@ const Compiler = struct {
         assert(h <= max_stack);
         switch (op1) {
             .seq_index => |r| {
-                const fused = try common.try_emit_const_seq_index(Compiler, self, t, r, v, h);
+                const fused = try lower_seq.try_emit_const_seq_index(Compiler, self, t, r, v, h);
                 return if (fused) 2 else 0;
             },
             .store_local => |slot| {
@@ -1274,7 +1246,7 @@ const Compiler = struct {
         for (0..self.lanes) |ln| {
             if (m[ln] == 0) continue;
             try self.a.ldr_u64(.x1, r_cur, @intCast(ln * 8));
-            try self.emit_and_u64_imm(.x1, .x1, m[ln]);
+            try self.emit_logic_imm(.and_, .x1, .x1, m[ln]);
             try self.a.orr_rr64(.x0, .x0, .x1);
         }
         try self.a.cmp_ri64(.x0, 0);
@@ -1397,10 +1369,10 @@ const Compiler = struct {
                 const st_bit: u6 = @as(u6, 16) + slot;
                 try self.a.ldr_u64(.x2, a64.sp, meta_off);
                 const j_saved = try self.a.tbnz_placeholder(.x2, st_bit);
-                try self.emit_orr_u64_imm(.x2, .x2, @as(u64, 1) << st_bit);
+                try self.emit_logic_imm(.orr, .x2, .x2, @as(u64, 1) << st_bit);
                 try self.a.ldr_u64(.x3, r_ctx, off_lm);
                 const j_absent = try self.a.tbz_placeholder(.x3, slot);
-                try self.emit_orr_u64_imm(.x2, .x2, @as(u64, 1) << (@as(u6, 32) + slot));
+                try self.emit_logic_imm(.orr, .x2, .x2, @as(u64, 1) << (@as(u6, 32) + slot));
                 try self.a.ldr_u64(.x4, r_ctx, off_locals + @as(i32, slot) * 8);
                 try self.a.str_u64(.x4, a64.sp, sv_off);
                 self.a.patch_tb(j_absent);
@@ -1410,7 +1382,7 @@ const Compiler = struct {
         }
         try self.a.str_u64(val, r_ctx, off_locals + @as(i32, slot) * 8);
         try self.a.ldr_u64(.x2, r_ctx, off_lm);
-        try self.emit_orr_u64_imm(.x2, .x2, @as(u64, 1) << slot);
+        try self.emit_logic_imm(.orr, .x2, .x2, @as(u64, 1) << slot);
         try self.a.str_u64(.x2, r_ctx, off_lm);
     }
 
@@ -1426,7 +1398,7 @@ const Compiler = struct {
             .load_local => |slot| {
                 try self.a.ldr_u64(.x0, r_ctx, off_lm);
                 try self.a.ubfx64(.x0, .x0, slot, 1);
-                try self.emit_bail_cbz(t, false, .x0);
+                try self.emit_bail_cb(t, .z, false, .x0);
                 try self.a.ldr_u64(.x0, r_ctx, off_locals + @as(i32, slot) * 8);
                 try self.store_slot(t, h, .x0);
             },
@@ -1437,7 +1409,7 @@ const Compiler = struct {
             },
             .at => {
                 try self.a.ldr_u32(.x0, r_ctx, off_ath);
-                try self.emit_bail_cbz(t, false, .x0);
+                try self.emit_bail_cb(t, .z, false, .x0);
                 try self.a.ldr_u64(.x0, r_ctx, off_atv);
                 try self.store_slot(t, h, .x0);
             },
@@ -1555,7 +1527,7 @@ const Compiler = struct {
         try self.a.mov_ri32(.x2, r.len);
         try self.a.add_ri64(.x4, a64.sp, @intCast(slot_disp(h - 1)));
         try self.a.call_abs(@intFromPtr(&jrt.jit_int_in_slice));
-        try self.emit_bail_cbnz(t, false, .x0);
+        try self.emit_bail_cb(t, .nz, false, .x0);
         assert(self.a.pos() > 0);
     }
 
@@ -1751,10 +1723,10 @@ const Compiler = struct {
                 if (t.is_action) {
                     try self.a.ldr_u64(.x0, r_ctx, off_oa + ln);
                     try self.a.ubfx64(.x0, .x0, sh, 1);
-                    try self.emit_bail_cbz(t, false, .x0);
+                    try self.emit_bail_cb(t, .z, false, .x0);
                     try self.a.ldr_u64(.x0, r_ctx, off_os + ln);
                 } else {
-                    try self.emit_bail_cbz(t, true, r_nx);
+                    try self.emit_bail_cb(t, .z, true, r_nx);
                     try self.a.ldr_u64(.x0, r_nx, ln);
                 }
                 try self.a.ubfx64(.x0, .x0, sh, 1);
@@ -1779,10 +1751,10 @@ const Compiler = struct {
                     if (f.assignment) |slot| {
                         try self.a.ldr_u64(.x0, r_ctx, off_lg);
                         try self.a.ubfx64(.x0, .x0, slot, 1);
-                        try self.emit_bail_cbz(t, false, .x0);
+                        try self.emit_bail_cb(t, .z, false, .x0);
                     }
                 } else {
-                    try self.emit_bail_cbz(t, true, r_nx);
+                    try self.emit_bail_cb(t, .z, true, r_nx);
                 }
             }
             try self.a.movz(false, .x0, 0, 0);
@@ -1793,7 +1765,7 @@ const Compiler = struct {
                     try self.a.add_ri64(.x8, r_ctx, off_os);
                     break :blk .x8;
                 }
-                try self.emit_bail_cbz(t, true, r_nx);
+                try self.emit_bail_cb(t, .z, true, r_nx);
                 break :blk r_nx;
             };
             try self.emit_gf(base_reg, f.offset, f.width, .x0, .x2);
@@ -1854,7 +1826,7 @@ const Compiler = struct {
             for (0..self.lanes) |ln| {
                 if (m[ln] == 0) continue;
                 try self.a.ldr_u64(.x1, r_cur, @intCast(ln * 8));
-                try self.emit_and_u64_imm(.x1, .x1, m[ln]);
+                try self.emit_logic_imm(.and_, .x1, .x1, m[ln]);
                 try self.a.orr_rr64(.x0, .x0, .x1);
             }
             try self.a.cmp_ri64(.x0, 0);
@@ -1899,9 +1871,9 @@ const Compiler = struct {
                 try self.flush_cache(t, h - 1);
                 try self.emit_as_bool(t, .x0);
                 const p = if (op == .jump_if_false)
-                    try self.emit_patch_cbz(t.use_far, false, .x0)
+                    try self.emit_patch_cb(t.use_far, .z, false, .x0)
                 else
-                    try self.emit_patch_cbnz(t.use_far, false, .x0);
+                    try self.emit_patch_cb(t.use_far, .nz, false, .x0);
                 try t.jmp_patches.append(self.gpa, .{ .patch = p, .target_pc = tgt });
             },
             .guard_bail_if_false => {
@@ -1957,7 +1929,7 @@ const Compiler = struct {
             },
             .set => {
                 try self.a.ldr_u64(.x2, a64.sp, base_off);
-                const j_empty = try self.emit_far_cbz(true, .x2);
+                const j_empty = try self.emit_far_cb(.z, true, .x2);
                 try self.a.rbit64(.x3, .x2);
                 try self.a.clz64(.x3, .x3);
                 try self.a.sub_ri64(.x4, .x2, 1);
@@ -2010,9 +1982,9 @@ const Compiler = struct {
         try self.a.lsl_ri64(.x4, .x4, 1);
         try self.a.orr_rr64(.x3, .x3, .x4);
         try self.a.str_u64(.x3, a64.sp, base_off + 32);
-        if (l.mode == .emit) try self.emit_loop_save_out(base_off);
+        if (l.mode == .emit) try self.emit_loop_xfer_out(.save, base_off);
         try self.a.str_u64(.x0, r_ctx, off_locals + @as(i32, l.slot) * 8);
-        try self.emit_orr_u64_imm(.x2, .x2, @as(u64, 1) << l.slot);
+        try self.emit_logic_imm(.orr, .x2, .x2, @as(u64, 1) << l.slot);
         try self.a.str_u64(.x2, r_ctx, off_lm);
         const j_body = try self.a.b_placeholder();
         self.a.patch_b(j_empty);
@@ -2029,35 +2001,38 @@ const Compiler = struct {
         l.body_pos = self.a.pos();
     }
 
-    fn emit_loop_save_out(self: *Compiler, base_off: i32) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
-        assert((base_off & 7) == 0);
-        try self.a.ldr_u64(.x4, r_ctx, off_lg);
-        try self.a.str_u64(.x4, a64.sp, base_off + 40);
-        const os_off = base_off + 48;
-        const oa_off = os_off + @as(i32, self.lanes) * 8;
-        for (0..self.lanes) |ln| {
-            const d: i32 = @intCast(ln * 8);
-            try self.a.ldr_u64(.x4, r_ctx, off_os + d);
-            try self.a.str_u64(.x4, a64.sp, os_off + d);
-            try self.a.ldr_u64(.x4, r_ctx, off_oa + d);
-            try self.a.str_u64(.x4, a64.sp, oa_off + d);
+    /// Copies one `ExecCtx` word between `[r_ctx + ctx_off]` and `[sp + sp_off]` through `x4`.
+    fn emit_ctx_word_xfer(
+        self: *Compiler,
+        comptime dir: XferDir,
+        ctx_off: i32,
+        sp_off: i32,
+    ) Error!void {
+        assert(ctx_off >= 0 and sp_off >= 0);
+        assert(((ctx_off | sp_off) & 7) == 0);
+        switch (dir) {
+            .save => {
+                try self.a.ldr_u64(.x4, r_ctx, ctx_off);
+                try self.a.str_u64(.x4, a64.sp, sp_off);
+            },
+            .restore => {
+                try self.a.ldr_u64(.x4, a64.sp, sp_off);
+                try self.a.str_u64(.x4, r_ctx, ctx_off);
+            },
         }
     }
 
-    fn emit_loop_restore_out(self: *Compiler, base_off: i32) Error!void {
+    /// Saves (`.save`) or restores the loop's `lg`, `os`, and `oa` out-state words around the body.
+    fn emit_loop_xfer_out(self: *Compiler, comptime dir: XferDir, base_off: i32) Error!void {
         assert(self.lanes >= 1 and self.lanes <= 8);
         assert((base_off & 7) == 0);
-        try self.a.ldr_u64(.x4, a64.sp, base_off + 40);
-        try self.a.str_u64(.x4, r_ctx, off_lg);
+        try self.emit_ctx_word_xfer(dir, off_lg, base_off + 40);
         const os_off = base_off + 48;
         const oa_off = os_off + @as(i32, self.lanes) * 8;
         for (0..self.lanes) |ln| {
             const d: i32 = @intCast(ln * 8);
-            try self.a.ldr_u64(.x4, a64.sp, os_off + d);
-            try self.a.str_u64(.x4, r_ctx, off_os + d);
-            try self.a.ldr_u64(.x4, a64.sp, oa_off + d);
-            try self.a.str_u64(.x4, r_ctx, off_oa + d);
+            try self.emit_ctx_word_xfer(dir, off_os + d, os_off + d);
+            try self.emit_ctx_word_xfer(dir, off_oa + d, oa_off + d);
         }
     }
 
@@ -2066,7 +2041,7 @@ const Compiler = struct {
         assert((base_off & 7) == 0);
         try self.a.ldr_u64(.x2, a64.sp, base_off + 32);
         try self.a.ubfx64(.x3, .x2, 16, 16); // stored mask
-        const j_none = try self.emit_far_cbz(true, .x3);
+        const j_none = try self.emit_far_cb(.z, true, .x3);
         try self.a.ubfx64(.x4, .x2, 32, 16); // present mask
         try self.a.ldr_u64(.x5, r_ctx, off_lm);
         try self.a.bic_rr64(.x5, .x5, .x3);
@@ -2112,12 +2087,12 @@ const Compiler = struct {
         try self.a.ldr_u64(.x2, a64.sp, base_off + 32);
         try self.a.ubfx64(.x3, .x2, 1, 1);
         try self.a.str_u32(.x3, r_ctx, off_ath);
-        if (l.mode == .emit) try self.emit_loop_restore_out(base_off);
+        if (l.mode == .emit) try self.emit_loop_xfer_out(.restore, base_off);
         var j_short: ?u32 = null;
         if (l.mode == .all) {
-            j_short = try self.emit_far_cbz(false, .x10);
+            j_short = try self.emit_far_cb(.z, false, .x10);
         } else if (l.mode == .any) {
-            j_short = try self.emit_far_cbnz(false, .x10);
+            j_short = try self.emit_far_cb(.nz, false, .x10);
         }
         const j_done = try self.emit_loop_next(t, k);
         try self.a.str_u64(.x0, r_ctx, off_locals + @as(i32, l.slot) * 8);
@@ -2132,7 +2107,7 @@ const Compiler = struct {
         const j_rest_end = try self.a.b_placeholder();
         self.a.patch_tb(j_clr);
         try self.a.ldr_u64(.x3, r_ctx, off_lm);
-        try self.emit_bic_u64_imm(.x3, .x3, @as(u64, 1) << l.slot);
+        try self.emit_logic_imm(.bic, .x3, .x3, @as(u64, 1) << l.slot);
         try self.a.str_u64(.x3, r_ctx, off_lm);
         self.a.patch_b(j_rest_end);
         if (l.mode != .emit) try self.a.str_u64(.x10, a64.sp, slot_disp(h0));
@@ -2150,7 +2125,7 @@ const Compiler = struct {
             try self.a.add_ri64(dst, r_ctx, off_os);
             return 1;
         }
-        try self.emit_bail_cbz(t, true, r_nx);
+        try self.emit_bail_cb(t, .z, true, r_nx);
         try self.a.mov_rr64(dst, r_nx);
         assert(self.a.pos() > 0);
         return 0;
@@ -2191,7 +2166,7 @@ const Compiler = struct {
             },
             else => unreachable,
         }
-        try self.emit_bail_cbnz(t, false, .x0);
+        try self.emit_bail_cb(t, .nz, false, .x0);
         assert(self.a.pos() > 0);
     }
 
@@ -2211,7 +2186,7 @@ const Compiler = struct {
         const seq = self.prog.sequences[r.layout];
         try self.emit_read_field(t, .{ .field = seq.len, .source = r.source }, h);
         try self.load_slot(t, .x0, h);
-        if (is_head) try self.emit_bail_cbz(t, true, .x0);
+        if (is_head) try self.emit_bail_cb(t, .z, true, .x0);
         try self.emit_cmp_u64_imm(.x0, seq.capacity);
         try self.emit_bail_jcc(t, .hi);
         if (is_head) try self.emit_read_field(t, .{ .field = seq.first, .source = r.source }, h);
@@ -2282,12 +2257,12 @@ const Compiler = struct {
             .copy_unchanged => |cu| {
                 try self.emit_unchanged(t, cu.mask);
                 try self.a.ldr_u64(.x0, r_ctx, off_lg);
-                try self.emit_orr_u64_imm(.x0, .x0, cu.logical);
+                try self.emit_logic_imm(.orr, .x0, .x0, cu.logical);
                 try self.a.str_u64(.x0, r_ctx, off_lg);
             },
             .mark_assigned => |a| {
                 try self.a.ldr_u64(.x0, r_ctx, off_lg);
-                try self.emit_orr_u64_imm(.x0, .x0, @as(u64, 1) << a);
+                try self.emit_logic_imm(.orr, .x0, .x0, @as(u64, 1) << a);
                 try self.a.str_u64(.x0, r_ctx, off_lg);
             },
             .write_zero_mask => |m| try self.emit_write_zero_mask(t, m),
@@ -2345,7 +2320,7 @@ const Compiler = struct {
         }
         if (f.assignment) |a| {
             try self.a.ldr_u64(.x2, r_ctx, off_lg);
-            try self.emit_orr_u64_imm(.x2, .x2, @as(u64, 1) << a);
+            try self.emit_logic_imm(.orr, .x2, .x2, @as(u64, 1) << a);
             try self.a.str_u64(.x2, r_ctx, off_lg);
         }
         assert(self.a.pos() > 0);
@@ -2438,7 +2413,7 @@ const Compiler = struct {
         }
         try self.flush_cache(t, live_h);
         var j_zero: ?u32 = null;
-        if (mult_slot != null) j_zero = try self.emit_far_cbz(true, .x3);
+        if (mult_slot != null) j_zero = try self.emit_far_cb(.z, true, .x3);
         for (0..self.lanes) |ln| {
             try self.a.ldr_u64(.x0, r_ctx, off_oa + @as(i32, @intCast(ln * 8)));
             try self.emit_cmp_u64_imm(.x0, self.prog.state_mask[ln]);
@@ -2481,7 +2456,7 @@ const Compiler = struct {
         try self.flush_cache(t, live_h);
         try self.a.ldr_u64(.x9, r_ctx, off_sh);
         try self.a.ldr_u64(.x10, .x9, off_sh_host_eval);
-        try self.emit_bail_cbz(t, true, .x10);
+        try self.emit_bail_cb(t, .z, true, .x10);
         try self.a.ldr_u64(.x0, .x9, off_sh_host_ctx);
         try self.a.ldr_u32(.x1, r_ctx, off_wid);
         try self.a.mov_ri32(.x2, rid);
@@ -2496,7 +2471,7 @@ const Compiler = struct {
             try self.a.movz(true, .x6, 0, 0);
         }
         try self.a.blr(.x10);
-        try self.emit_bail_cbnz(t, false, .x0);
+        try self.emit_bail_cb(t, .nz, false, .x0);
         assert(self.a.pos() > 0);
     }
 
@@ -2577,7 +2552,7 @@ const Compiler = struct {
             .constant => |c| try self.a.movz(false, .x0, @intFromBool(c), 0),
             .test_ => |pt| try self.emit_pred_test(base, pt, bails),
             .program => |r| try self.emit_fast_pred_prog(base, r, bails),
-            .reject_patterns => |r| try common.emit_fast_reject_pats(Compiler, self, base, r),
+            .reject_patterns => |r| try lower_rules.emit_fast_reject_pats(Compiler, self, base, r),
             .reject_table => |tbl| try self.emit_fast_reject_tbl(base, tbl, bails),
         }
         assert(self.a.pos() > 0);
@@ -2602,7 +2577,7 @@ const Compiler = struct {
             },
             .constant => |c| {
                 try self.a.lsl_ri64(.x8, .x8, 1);
-                if (c) try self.emit_orr_u64_imm(.x8, .x8, 1);
+                if (c) try self.emit_logic_imm(.orr, .x8, .x8, 1);
             },
             .not => {
                 try self.a.movz(true, .x2, 1, 0);
@@ -2702,7 +2677,7 @@ const Compiler = struct {
                 try self.a.mov_ri64(.x0, cg.imm);
                 try self.a.lsr_rr64(.x0, .x0, .x2);
                 try self.a.ubfx64(.x0, .x0, 0, 1);
-                try fails.append(self.gpa, try self.emit_far_cbz(false, .x0));
+                try fails.append(self.gpa, try self.emit_far_cb(.z, false, .x0));
             },
             .limit_lt => {
                 try self.emit_gf(base, cg.off_a, cg.width_a, .x0, .x2);
@@ -2751,7 +2726,7 @@ const Compiler = struct {
         if (act.slow_guard) |sg| {
             if (sg >= self.prog.rule_guards.len) return error.Unsupported;
             try self.emit_fast_pred_inline(r_cur, self.prog.rule_guards[sg], &slow_bails);
-            try skips.append(self.gpa, try self.emit_far_cbz(false, .x0));
+            try skips.append(self.gpa, try self.emit_far_cb(.z, false, .x0));
         }
         for (slow_bails.items) |p| {
             try t.bail_patches.append(self.gpa, .{ .pos = p, .is_cond = false });
@@ -2777,8 +2752,8 @@ const Compiler = struct {
                 try self.a.mov_ri64(.x0, st);
             } else {
                 try self.a.ldr_u64(.x0, r_cur, d);
-                if (kp != std.math.maxInt(u64)) try self.emit_and_u64_imm(.x0, .x0, kp);
-                if (st != 0) try self.emit_orr_u64_imm(.x0, .x0, st);
+                if (kp != std.math.maxInt(u64)) try self.emit_logic_imm(.and_, .x0, .x0, kp);
+                if (st != 0) try self.emit_logic_imm(.orr, .x0, .x0, st);
             }
             try self.a.str_u64(.x0, r_ctx, off_os + d);
         }
@@ -2818,7 +2793,7 @@ const Compiler = struct {
                 try self.emit_write_base_os(br.write_keep, br.write_set);
             }
             try self.emit_call_cand_rule(br.action_id, br.check_inv_mask);
-            try fails.append(self.gpa, try self.emit_far_cbnz(false, .x0));
+            try fails.append(self.gpa, try self.emit_far_cb(.nz, false, .x0));
             const next_pos = self.a.pos();
             for (skips.items) |p| self.a.patch_b_to(p, next_pos);
         }
@@ -2843,9 +2818,9 @@ const Compiler = struct {
         const gv = br.guard_val[0];
         if (gm != 0) {
             try self.a.mov_rr64(.x0, r_val);
-            if (gm != std.math.maxInt(u64)) try self.emit_and_u64_imm(.x0, .x0, gm);
+            if (gm != std.math.maxInt(u64)) try self.emit_logic_imm(.and_, .x0, .x0, gm);
             if (gv == 0) {
-                try skips.append(self.gpa, try self.emit_far_cbnz(true, .x0));
+                try skips.append(self.gpa, try self.emit_far_cb(.nz, true, .x0));
             } else {
                 try self.emit_cmp_u64_imm(.x0, gv);
                 try skips.append(self.gpa, try self.emit_far_jcc(.ne));
@@ -2859,8 +2834,8 @@ const Compiler = struct {
             try self.a.mov_ri64(.x0, st);
         } else {
             try self.a.mov_rr64(.x0, r_val);
-            if (kp != std.math.maxInt(u64)) try self.emit_and_u64_imm(.x0, .x0, kp);
-            if (st != 0) try self.emit_orr_u64_imm(.x0, .x0, st);
+            if (kp != std.math.maxInt(u64)) try self.emit_logic_imm(.and_, .x0, .x0, kp);
+            if (st != 0) try self.emit_logic_imm(.orr, .x0, .x0, st);
         }
         try self.a.str_u64(.x0, r_ctx, off_os);
         assert(self.a.pos() > 0);
@@ -2886,7 +2861,7 @@ const Compiler = struct {
         try self.emit_compact_guards_fail(r_cur, dr.compact_start, dr.compact_len, &skips);
         for (prog.rule_guards[dr.slow_start..][0..dr.slow_len]) |fp| {
             try self.emit_fast_pred_inline(r_cur, fp, &bails);
-            try skips.append(self.gpa, try self.emit_far_cbz(false, .x0));
+            try skips.append(self.gpa, try self.emit_far_cb(.z, false, .x0));
         }
         try self.emit_write_base_os(dr.rule.write_keep, dr.rule.write_set);
         for (prog.rule_updates[dr.update_start..][0..dr.update_len]) |u| {
@@ -2921,14 +2896,14 @@ const Compiler = struct {
             .field => |fu| {
                 if (fu.condition) |cond| {
                     try self.emit_fast_pred_inline(r_cur, cond, bails);
-                    const j_no = try self.emit_far_cbz(false, .x0);
-                    try common.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
+                    const j_no = try self.emit_far_cb(.z, false, .x0);
+                    try lower_write.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
                     const j_end = try self.a.b_placeholder();
                     self.a.patch_b(j_no);
-                    try common.emit_update_val(Compiler, self, fu.field, fu.no, bails);
+                    try lower_write.emit_update_val(Compiler, self, fu.field, fu.no, bails);
                     self.a.patch_b(j_end);
                 } else {
-                    try common.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
+                    try lower_write.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
                 }
             },
             .conditional => |cw| try self.emit_cond_write(cw, bails),
@@ -2944,7 +2919,7 @@ const Compiler = struct {
     ) Error!void {
         assert(self.lanes >= 1 and self.lanes <= 8);
         try self.emit_fast_pred_inline(r_cur, cw.condition, bails);
-        const j_no = try self.emit_far_cbz(false, .x0);
+        const j_no = try self.emit_far_cb(.z, false, .x0);
         try self.emit_masked_os_write(cw.mask, cw.yes_keep, cw.yes_set);
         const j_end = try self.a.b_placeholder();
         self.a.patch_b(j_no);
@@ -2964,10 +2939,10 @@ const Compiler = struct {
             if (mask[ln] == 0) continue;
             const d: i32 = @intCast(ln * 8);
             try self.a.ldr_u64(.x8, r_ctx, off_os + d);
-            try self.emit_bic_u64_imm(.x8, .x8, mask[ln]);
+            try self.emit_logic_imm(.bic, .x8, .x8, mask[ln]);
             try self.a.ldr_u64(.x0, r_cur, d);
-            try self.emit_and_u64_imm(.x0, .x0, keep[ln]);
-            if (set[ln] != 0) try self.emit_orr_u64_imm(.x0, .x0, set[ln]);
+            try self.emit_logic_imm(.and_, .x0, .x0, keep[ln]);
+            if (set[ln] != 0) try self.emit_logic_imm(.orr, .x0, .x0, set[ln]);
             try self.a.orr_rr64(.x8, .x8, .x0);
             try self.a.str_u64(.x8, r_ctx, off_os + d);
         }
@@ -4318,7 +4293,7 @@ test "gpu_jit_a64: seq_copy, dynamic ops, emit_mult, nested loops, implied viol,
         .{ .val = 5, .lo = 3, .hi = 4 },
     };
     const jt_start = c.a.pos();
-    try common.emit_val_dispatch(Compiler, &c, &act_offs, &dense, &fails);
+    try lower_tape.emit_val_dispatch(Compiler, &c, &act_offs, &dense, &fails);
     const jt_words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, c.a.buf.items[jt_start..]));
     try testing.expect(std.mem.indexOfScalar(u32, jt_words, 0xD61F0040) != null); // br x2
 
@@ -4330,7 +4305,7 @@ test "gpu_jit_a64: seq_copy, dynamic ops, emit_mult, nested loops, implied viol,
         .{ .val = 4000, .lo = 4, .hi = 5 },
     };
     const bs_start = c.a.pos();
-    try common.emit_val_dispatch(Compiler, &c, &act_offs, &sparse, &fails);
+    try lower_tape.emit_val_dispatch(Compiler, &c, &act_offs, &sparse, &fails);
     const bs_words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, c.a.buf.items[bs_start..]));
     try testing.expect(std.mem.indexOfScalar(u32, bs_words, 0xD61F0040) == null);
 

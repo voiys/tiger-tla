@@ -1,0 +1,413 @@
+//! x86_64 macro namespace over `x64_asm.Asm`: 1:1 comptime wrappers the cross-ISA `jit_lower_*`
+//! modules call as `C.mac.op(&self.a, ...)`. Reproduces today's instruction selection exactly.
+//! Hazards: ALU/imul/shift/test clobber flags (only mov/lea preserve them); `call_abs` clobbers
+//! `r11` (TOS1), so the TOS cache must be flushed before any call.
+const std = @import("std");
+const assert = std.debug.assert;
+const x64 = @import("x64_asm.zig");
+const arch = @import("jit_arch.zig");
+
+pub const Asm = x64.Asm;
+pub const Reg = x64.Reg;
+const Err = error{OutOfMemory};
+const Miss = arch.Miss;
+const Cond = arch.Cond;
+
+pub const R = struct {
+    pub const ctx: Reg = .rbx;
+    pub const cur: Reg = .r12;
+    pub const sp: Reg = .r13;
+    pub const loc: Reg = .r14;
+    pub const gleaf: Reg = .r15;
+    pub const pent: Reg = .rbp;
+    pub const tos = [2]Reg{ .r10, .r11 };
+    pub const arg = [4]Reg{ .rdi, .rsi, .rdx, .rcx };
+    pub const ret: Reg = .rax;
+};
+
+pub const caps = struct {
+    /// `r10`/`r11` double as TOS cache and scratch: scratch users must see `tos_depth == 0`.
+    pub const scratch_overlaps_tos = true;
+    /// `tos_replace_1_imm` writes the immediate straight into the TOS register.
+    pub const replace_imm_via_w0 = false;
+};
+
+pub fn cc(c: Cond) x64.Cc {
+    const r: x64.Cc = switch (c) {
+        .eq => .e,
+        .ne => .ne,
+        .lo => .b,
+        .hs => .ae,
+        .hi => .a,
+        .ls => .be,
+        .mi => .s,
+        .pl => .ns,
+        .lt => .l,
+        .ge => .ge,
+        .gt => .g,
+        .le => .le,
+    };
+    assert(@backingInt(c) <= @backingInt(Cond.le));
+    return r;
+}
+
+fn LdSt(comptime is_load: bool, comptime op: anytype) type {
+    return struct {
+        pub fn emit(a: *Asm, r: Reg, base: Reg, disp: i32) Err!void {
+            assert(base != .rsp);
+            assert(r != .rsp);
+            const at = a.pos();
+            if (is_load) try op(a, r, base, disp) else try op(a, base, disp, r);
+            assert(a.pos() > at);
+        }
+    };
+}
+
+pub const ld8 = LdSt(true, Asm.mov_rm8_zx).emit;
+pub const ld16 = LdSt(true, Asm.mov_rm16_zx).emit;
+pub const ld32 = LdSt(true, Asm.mov_rm32).emit;
+pub const ld64 = LdSt(true, Asm.mov_rm64).emit;
+pub const st16 = LdSt(false, Asm.mov_mr16).emit;
+pub const st32 = LdSt(false, Asm.mov_mr32).emit;
+pub const st64 = LdSt(false, Asm.mov_mr64).emit;
+
+pub fn mov32(a: *Asm, dst: Reg, src: Reg) Err!void {
+    assert(dst != .rsp);
+    assert(src != .rsp);
+    const at = a.pos();
+    try a.mov_rr32(dst, src);
+    assert(a.pos() > at);
+}
+
+/// Emits nothing when `dst == src`.
+pub fn mov64(a: *Asm, dst: Reg, src: Reg) Err!void {
+    assert(dst != .rsp);
+    assert(src != .rsp);
+    const at = a.pos();
+    try a.mov_rr64(dst, src);
+    assert((dst == src) == (a.pos() == at));
+}
+
+pub fn movi32(a: *Asm, dst: Reg, imm: u32) Err!void {
+    assert(dst != .rsp);
+    const at = a.pos();
+    try a.mov_ri32(dst, imm);
+    assert(a.pos() >= at + 5);
+}
+
+pub fn movi64(a: *Asm, dst: Reg, imm: u64) Err!void {
+    assert(dst != .rsp);
+    const at = a.pos();
+    try a.mov_ri64(dst, imm);
+    assert(a.pos() >= at + 5);
+}
+
+/// `dst = [base + (idx + slot_off) * 4]`; keeps `idx` intact (the displacement carries `slot_off`).
+pub fn ld32_idx(a: *Asm, dst: Reg, base: Reg, idx: Reg, slot_off: u32) Err!void {
+    assert(idx != .rsp);
+    assert(slot_off < (1 << 28));
+    const at = a.pos();
+    try a.mov_rm32_sib(dst, base, idx, 2, @as(i32, @intCast(slot_off)) * 4);
+    assert(a.pos() > at);
+}
+
+/// `*base = src; base += n`.
+pub fn st32_post(a: *Asm, src: Reg, base: Reg, n: u8) Err!void {
+    assert(n > 0);
+    assert(src != base);
+    const at = a.pos();
+    try a.mov_mr32(base, 0, src);
+    try a.alu_ri64(.add, base, n);
+    assert(a.pos() > at);
+}
+
+/// `base -= n; dst = *base`.
+pub fn ld32_pre(a: *Asm, dst: Reg, base: Reg, n: u8) Err!void {
+    assert(n > 0);
+    assert(dst != base);
+    const at = a.pos();
+    try a.alu_ri64(.sub, base, n);
+    try a.mov_rm32(dst, base, 0);
+    assert(a.pos() > at);
+}
+
+fn AluImm(comptime w64: bool, comptime op: x64.AluOp) type {
+    return struct {
+        pub fn emit(a: *Asm, r: Reg, imm: u32) Err!void {
+            assert(r != .rsp and imm <= std.math.maxInt(i32));
+            const at = a.pos();
+            if (w64) try a.alu_ri64(op, r, @intCast(imm)) else try a.alu_ri32(op, r, @intCast(imm));
+            assert(a.pos() >= at + 3);
+        }
+    };
+}
+
+pub const addi32 = AluImm(false, .add).emit;
+pub const addi64 = AluImm(true, .add).emit;
+pub const subi32 = AluImm(false, .sub).emit;
+pub const subi64 = AluImm(true, .sub).emit;
+
+fn Alu2(comptime op: x64.AluOp) type {
+    return struct {
+        pub fn emit(a: *Asm, dst: Reg, src: Reg) Err!void {
+            assert(dst != .rsp and src != .rsp);
+            const at = a.pos();
+            try a.alu_rr32(op, dst, src);
+            assert(a.pos() >= at + 2);
+        }
+    };
+}
+
+pub const add32 = Alu2(.add).emit;
+pub const sub32 = Alu2(.sub).emit;
+pub const and32 = Alu2(.and_op).emit;
+pub const or32 = Alu2(.or_op).emit;
+pub const xor32 = Alu2(.xor_op).emit;
+
+pub fn shli32(a: *Asm, r: Reg, n: u5) Err!void {
+    assert(r != .rsp and n > 0);
+    const at = a.pos();
+    try a.shift_ri32(.shl, r, n);
+    assert(a.pos() >= at + 3);
+}
+
+pub fn shri32(a: *Asm, r: Reg, n: u5) Err!void {
+    assert(r != .rsp and n > 0);
+    const at = a.pos();
+    try a.shift_ri32(.shr, r, n);
+    assert(a.pos() >= at + 3);
+}
+
+pub fn muli32(a: *Asm, r: Reg, n: u32) Err!void {
+    assert(r != .rsp and n >= 1);
+    assert(n < (1 << 20));
+    const at = a.pos();
+    try a.imul_rri32(r, r, @intCast(n));
+    assert(a.pos() >= at + 3);
+}
+
+/// `r &= 1`, then `r ^= 1` when `invert`.
+pub fn lowbit32(a: *Asm, r: Reg, invert: bool) Err!void {
+    assert(r != .rsp);
+    const at = a.pos();
+    try a.alu_ri32(.and_op, r, 1);
+    if (invert) try a.alu_ri32(.xor_op, r, 1);
+    assert(a.pos() >= at + 3);
+}
+
+/// `r ^= imm`.
+pub fn xori32(a: *Asm, r: Reg, imm: u32) Err!void {
+    assert(r != .rsp);
+    const at = a.pos();
+    try a.alu_ri32(.xor_op, r, @bitCast(imm));
+    assert(a.pos() >= at + 3);
+}
+
+pub fn cmpi32(a: *Asm, r: Reg, imm: u32) Err!void {
+    assert(r != .rsp);
+    const at = a.pos();
+    try a.alu_ri32(.cmp, r, @bitCast(imm));
+    assert(a.pos() >= at + 3);
+}
+
+pub fn cmpi64(a: *Asm, r: Reg, imm: u32) Err!void {
+    assert(r != .rsp and imm <= std.math.maxInt(i32));
+    const at = a.pos();
+    try a.alu_ri64(.cmp, r, @intCast(imm));
+    assert(a.pos() >= at + 4);
+}
+
+pub fn cmp32(a: *Asm, x: Reg, y: Reg) Err!void {
+    assert(x != .rsp and y != .rsp);
+    const at = a.pos();
+    try a.alu_rr32(.cmp, x, y);
+    assert(a.pos() >= at + 2);
+}
+
+pub fn cmp64(a: *Asm, x: Reg, y: Reg) Err!void {
+    assert(x != .rsp and y != .rsp);
+    const at = a.pos();
+    try a.alu_rr64(.cmp, x, y);
+    assert(a.pos() >= at + 3);
+}
+
+/// Sets Z/S from `r` (`test r, r`).
+pub fn test32(a: *Asm, r: Reg) Err!void {
+    assert(r != .rsp);
+    const at = a.pos();
+    try a.test_rr32(r, r);
+    assert(a.pos() >= at + 2);
+}
+
+pub fn setcc(a: *Asm, c: Cond, dst: Reg) Err!void {
+    assert(dst != .rsp);
+    const at = a.pos();
+    try a.setcc(cc(c), dst);
+    try a.movzx_r32_r8(dst, dst);
+    assert(a.pos() >= at + 6);
+}
+
+pub fn jcc(a: *Asm, c: Cond) Err!Miss {
+    const at = a.pos();
+    const pos = try a.jcc_rel32(cc(c));
+    assert(pos == at + 2 and a.pos() == at + 6);
+    return .{ .pos = pos };
+}
+
+fn TestMiss(comptime is64: bool, comptime c: Cond) type {
+    return struct {
+        pub fn emit(a: *Asm, r: Reg) Err!Miss {
+            assert(r != .rsp);
+            if (is64) try a.test_rr64(r, r) else try a.test_rr32(r, r);
+            const m = try jcc(a, c);
+            assert(m.is_cond and m.pos > 0);
+            return m;
+        }
+    };
+}
+
+pub const jz32 = TestMiss(false, .eq).emit;
+pub const jnz32 = TestMiss(false, .ne).emit;
+pub const jz64 = TestMiss(true, .eq).emit;
+pub const jnz64 = TestMiss(true, .ne).emit;
+
+/// Branch when the sign bit of `r` is set.
+pub fn jneg32(a: *Asm, r: Reg) Err!Miss {
+    assert(r != .rsp);
+    try a.test_rr32(r, r);
+    const m = try jcc(a, .mi);
+    assert(m.is_cond and m.pos > 0);
+    return m;
+}
+
+/// Branch when `r` is the all-ones `none` ValueId.
+pub fn jnone32(a: *Asm, r: Reg) Err!Miss {
+    assert(r != .rsp);
+    try a.alu_ri32(.cmp, r, -1);
+    const m = try jcc(a, .eq);
+    assert(m.is_cond and m.pos > 0);
+    return m;
+}
+
+/// Branch when the `u32` at `[base + off]` is non-zero.
+pub fn jnz_mem32(a: *Asm, base: Reg, off: i32) Err!Miss {
+    assert(base != .rsp);
+    try a.alu_mi32(.cmp, base, off, 0);
+    const m = try jcc(a, .ne);
+    assert(m.is_cond and m.pos > 0);
+    return m;
+}
+
+/// Unconditional forward branch; `is_cond` is exact (`false`).
+pub fn jmp(a: *Asm) Err!Miss {
+    const at = a.pos();
+    const pos = try a.jmp_rel32();
+    assert(pos == at + 1 and a.pos() == at + 5);
+    return .{ .pos = pos, .is_cond = false };
+}
+
+pub fn patch(a: *Asm, m: Miss, target: u32) void {
+    assert(@as(usize, m.pos) + 4 <= a.buf.items.len);
+    assert(target <= a.pos());
+    a.patch_rel32(m.pos, target);
+}
+
+pub fn bind(a: *Asm, m: Miss) void {
+    assert(@as(usize, m.pos) + 4 <= a.buf.items.len);
+    patch(a, m, a.pos());
+}
+
+pub fn jmp_to(a: *Asm, target: u32) Err!void {
+    assert(target <= a.pos());
+    const at = a.pos();
+    a.patch_rel32(try a.jmp_rel32(), target);
+    assert(a.pos() == at + 5);
+}
+
+pub fn jcc_to(a: *Asm, c: Cond, target: u32) Err!void {
+    assert(target <= a.pos());
+    const at = a.pos();
+    a.patch_rel32(try a.jcc_rel32(cc(c)), target);
+    assert(a.pos() == at + 6);
+}
+
+/// `test r, r; jnz target`.
+pub fn jnz32_to(a: *Asm, r: Reg, target: u32) Err!void {
+    assert(r != .rsp and target <= a.pos());
+    try a.test_rr32(r, r);
+    try jcc_to(a, .ne, target);
+}
+
+/// Absolute call; clobbers `r11` (TOS1).
+pub fn call_abs(a: *Asm, addr: usize) Err!void {
+    assert(addr != 0);
+    const at = a.pos();
+    try a.call_abs(addr);
+    assert(a.pos() >= at + 8);
+}
+
+pub fn call_to(a: *Asm, target: u32) Err!void {
+    assert(target <= a.pos());
+    const at = a.pos();
+    a.patch_rel32(try a.call_rel32(), target);
+    assert(a.pos() == at + 5);
+}
+
+pub fn ret(a: *Asm) Err!void {
+    const at = a.pos();
+    try a.ret();
+    assert(a.pos() == at + 1);
+}
+
+/// Pops two 32-bit stack slots and pushes `src` (`mov [sp-8], src; sub sp, 4`).
+pub fn replace2(a: *Asm, src: Reg) Err!void {
+    assert(src != R.sp and src != .rsp);
+    const at = a.pos();
+    try st32(a, src, R.sp, -8);
+    try subi64(a, R.sp, 4);
+    assert(a.pos() > at);
+}
+
+fn bytes_eq(a: *const Asm, want: []const u8) !void {
+    try std.testing.expectEqualSlices(u8, want, a.buf.items);
+}
+
+test "x64 mac: encodings match today's instruction selection" {
+    var m = Asm.init(std.testing.allocator);
+    defer m.deinit();
+    try movi32(&m, .rax, 5);
+    try ld32(&m, .rax, R.sp, -4);
+    try st32_post(&m, R.tos[0], R.sp, 4);
+    try ld32_pre(&m, R.tos[0], R.sp, 4);
+    try replace2(&m, .rax);
+    var raw = Asm.init(std.testing.allocator);
+    defer raw.deinit();
+    try raw.mov_ri32(.rax, 5);
+    try raw.mov_rm32(.rax, .r13, -4);
+    try raw.mov_mr32(.r13, 0, .r10);
+    try raw.alu_ri64(.add, .r13, 4);
+    try raw.alu_ri64(.sub, .r13, 4);
+    try raw.mov_rm32(.r10, .r13, 0);
+    try raw.mov_mr32(.r13, -8, .rax);
+    try raw.alu_ri64(.sub, .r13, 4);
+    try bytes_eq(&m, raw.buf.items);
+    try std.testing.expectEqualSlices(u8, &.{ 0xB8, 5, 0, 0, 0 }, m.buf.items[0..5]);
+}
+
+test "x64 mac: Miss.is_cond is exact, patches and macros hit the right bytes" {
+    var m = Asm.init(std.testing.allocator);
+    defer m.deinit();
+    const j = try jmp(&m);
+    const c = try jcc(&m, .lo);
+    try std.testing.expect(!j.is_cond and c.is_cond);
+    try ret(&m);
+    bind(&m, j);
+    bind(&m, c);
+    try bytes_eq(&m, &.{ 0xE9, 7, 0, 0, 0, 0x0F, 0x82, 1, 0, 0, 0, 0xC3 });
+    var d = Asm.init(std.testing.allocator);
+    defer d.deinit();
+    try mov64(&d, .rax, .rax);
+    try std.testing.expectEqual(@as(u32, 0), d.pos());
+    try test32(&d, .rax);
+    try std.testing.expectEqual(@as(u32, 2), d.pos());
+}

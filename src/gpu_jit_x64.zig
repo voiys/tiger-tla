@@ -380,7 +380,7 @@ const Compiler = struct {
             const np = self.a.pos();
             for (skips.items) |p| self.a.patch_rel32(p, np);
         }
-        try common.emit_expand_actions(
+        try common.lt.emit_expand_actions(
             Compiler,
             self,
             act_offs,
@@ -710,7 +710,7 @@ const Compiler = struct {
         const op1 = t.ops[i + 1];
         switch (op0) {
             .read_field => |rf| {
-                if (try common.try_fuse_read_field_eq(Compiler, self, t, i, h, rf)) return 4;
+                if (try common.lt.try_fuse_read_field_eq(Compiler, self, t, i, h, rf)) return 4;
             },
             .push => |v| return try self.try_fuse_push(t, i, h, v, op1),
             .read_bit => |bit| if (common.is_branch_op(op1)) {
@@ -767,7 +767,7 @@ const Compiler = struct {
         assert(h <= max_stack);
         switch (op1) {
             .seq_index => |r| {
-                if (try common.try_emit_const_seq_index(Compiler, self, t, r, v, h)) return 2;
+                if (try common.lseq.try_emit_const_seq_index(Compiler, self, t, r, v, h)) return 2;
                 return 0;
             },
             .store_local => |slot| {
@@ -1974,7 +1974,7 @@ const Compiler = struct {
             .constant => |c| try self.a.mov_ri32(.rax, @intFromBool(c)),
             .test_ => |t| try self.emit_pred_test(base, t, bails),
             .program => |r| try self.emit_fast_pred_prog(base, r, bails),
-            .reject_patterns => |r| try common.emit_fast_reject_pats(Compiler, self, base, r),
+            .reject_patterns => |r| try common.lr.emit_fast_reject_pats(Compiler, self, base, r),
             .reject_table => |tbl| try self.emit_fast_reject_tbl(base, tbl, bails),
         }
         assert(self.a.pos() > 0);
@@ -2316,13 +2316,13 @@ const Compiler = struct {
                     try self.emit_fast_pred_inline(.r12, cond, bails);
                     try self.a.test_rr32(.rax, .rax);
                     const j_no = try self.a.jcc_rel32(.e);
-                    try common.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
+                    try common.lw.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
                     const j_end = try self.a.jmp_rel32();
                     self.a.patch_rel32(j_no, self.a.pos());
-                    try common.emit_update_val(Compiler, self, fu.field, fu.no, bails);
+                    try common.lw.emit_update_val(Compiler, self, fu.field, fu.no, bails);
                     self.a.patch_rel32(j_end, self.a.pos());
                 } else {
-                    try common.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
+                    try common.lw.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
                 }
             },
             .conditional => |cw| try self.emit_cond_write(cw, bails),
@@ -2891,7 +2891,7 @@ test "gpu_jit_x64: inline popcnt, lea-rip, jump table, bsearch, and 2-reg TOS ca
         .{ .val = 13, .lo = 3, .hi = 4 },
     };
     const before_jt = c.a.pos();
-    try common.emit_val_dispatch(Compiler, &c, &act_offs, &dense, &fails);
+    try common.lt.emit_val_dispatch(Compiler, &c, &act_offs, &dense, &fails);
     // Dense jump table emits `lea rcx, [rip + disp32]` (`48 8d 0d`) + `jmp rax` (`ff e0`).
     const jt_code = c.a.buf.items[before_jt..];
     try testing.expect(std.mem.indexOf(u8, jt_code, &.{ 0x48, 0x8D, 0x0D }) != null);
@@ -2912,7 +2912,7 @@ test "gpu_jit_x64: inline popcnt, lea-rip, jump table, bsearch, and 2-reg TOS ca
         .{ .val = 11000, .lo = 1, .hi = 2 },
     };
     const before_bs = c.a.pos();
-    try common.emit_val_dispatch(Compiler, &c, &act_offs, &sparse, &fails);
+    try common.lt.emit_val_dispatch(Compiler, &c, &act_offs, &sparse, &fails);
     // Sparse binary search uses `jae` (`0f 83`) and no jump table (`ff e0`).
     try testing.expect(std.mem.indexOf(u8, c.a.buf.items[before_bs..], &.{ 0x0F, 0x83 }) != null);
     try testing.expect(std.mem.indexOf(u8, c.a.buf.items[before_bs..], &.{ 0xFF, 0xE0 }) == null);
