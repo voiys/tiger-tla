@@ -3603,7 +3603,7 @@ test "format helpers: commas, probability, timestamp, duration" {
     try testing.expectEqualStrings("05s|02min 05s|02h 01min|42ms", w2.buffered());
 }
 
-fn test_env(io: std.Io) RunEnv {
+pub fn test_env(io: std.Io) RunEnv {
     const env: RunEnv = .{ .io = io, .cpu_count = 4, .prog_name = "ttla" };
     assert(env.cpu_count >= 1);
     assert(env.prog_name.len > 0);
@@ -4687,10 +4687,8 @@ test "cli --perf-json emits additive perf block without breaking plain -json" {
     try testing.expect(p1.value.object.get("perf") == null);
 
     aw.clearRetainingCapacity();
-    const perf_argv: []const []const u8 = &.{
-        "--perf-json", "--tier", "general", "-workers", "1", spec_p,
-    };
-    const rc2 = try run_cli(gpa, env, perf_argv, pipeline_runner, &aw.writer);
+    const pa = [_][]const u8{ "--perf-json", "--tier", "general", "-workers", "1", spec_p };
+    const rc2 = try run_cli(gpa, env, &pa, pipeline_runner, &aw.writer);
     try testing.expectEqual(@as(u8, 0), rc2);
     const p2 = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
     defer p2.deinit();
@@ -4704,4 +4702,5 @@ test "cli --perf-json emits additive perf block without breaking plain -json" {
 test {
     _ = mcp;
     _ = skill;
+    _ = @import("cli_fuzztla_tests.zig");
 }

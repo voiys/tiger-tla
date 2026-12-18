@@ -4,8 +4,8 @@ Status: **draft, not submitted.** Nothing has been pushed, forked or opened upst
 
 Recommendation: fix findings F1, F2, F4 and F5 (verdict-affecting), F6 (failure code) and F3 (a
 dangling slice) in
-ttla, cut a patch release, set `TTLA_VERSION` and `executable` to it, rerun
-`tools/fuzztla/run_upstream_check.sh --release vX.Y.Z --samples 1000`, then open the PR. The
+ttla, cut a patch release, set `TTLA_VERSION` and `executable` to it, rerun the manual FuzzTLA
+campaign (see `docs/IDEAS.md` §4), then open the PR. The
 adapter and the Makefile target themselves are ready; they need only the version bump.
 
 ## 1. What was audited
@@ -385,15 +385,9 @@ ttla X.Y.Z (commit <sha>).
 
 ## 7. Rerun
 
-```sh
-# from the tiger-tla checkout; needs JDK 25, Maven, python3 >= 3.11, git, curl, tar
-tools/fuzztla/run_upstream_check.sh --release v0.10.0 --samples 1000 --max-cpus 8 --workdir /tmp/fz
-tools/fuzztla/run_upstream_check.sh --ttla-bin zig-out/bin/ttla --samples 1000 --workdir /tmp/fz
-```
-
-It probes the contract first and stops if any probe fails; it exits 1 on any wrong verdict,
-aggregator failure or ttla crash, and lists the entry hashes. `--no-memory-limit` is for hosts
-without a systemd user manager (containers, CI, macOS).
+`tools/fuzztla/run_upstream_check.sh` was retired after its 4 generic-checker contract probes were
+moved into `src/cli_fuzztla_tests.zig` (runs with `zig build test-cli`). Run full differential
+campaigns manually using `tools/fuzztla/ttla.toml` as documented in `docs/IDEAS.md` §4.
 
 ## 8. Post-Wave-29 rerun (F1–F6 + lazy `Variants`/`Option`/`Apalache` fixed, 500 samples on upstream `68911d65`)
 

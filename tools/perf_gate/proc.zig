@@ -118,7 +118,10 @@ pub fn fileSize(ctx: *const Ctx, path: []const u8) !?u64 {
 }
 
 pub fn exists(ctx: *const Ctx, path: []const u8) bool {
-    _ = Dir.cwd().statFile(ctx.io, path, .{}) catch return false;
+    _ = Dir.cwd().statFile(ctx.io, path, .{}) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return false,
+    };
     return true;
 }
 

@@ -47,3 +47,19 @@ invalid:
     fn f(x: []const u8) void {
         write(get_name(deleteFile(x))) catch {};
     }
+  - |
+    fn f() void {
+        write() catch {
+            // ignore
+        };
+    }
+  - |
+    fn f() void {
+        write() catch |_| {};
+    }
+  - |
+    fn f() void {
+        write() catch |e| {
+            _ = e;
+        };
+    }

@@ -1,0 +1,28 @@
+id: zig-no-oom-swallow-catch-return-false
+language: zig
+severity: warning
+message: "Do not use bare `catch return false`, which silently swallows error.OutOfMemory."
+note: "Forward `error.OutOfMemory` with `try` or `catch |e| switch (e) { error.OutOfMemory => return error.OutOfMemory, else => return false }`."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: catch_expression
+  all:
+    - has:
+        follows:
+          regex: "^catch$"
+          stopBy: end
+        kind: return_expression
+        has:
+          kind: boolean
+          regex: "^false$"
+    - not:
+        matches: in-zig-test

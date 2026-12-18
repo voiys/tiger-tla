@@ -53,9 +53,7 @@ const allowed_exact = [_][]const u8{
 
 /// Shrink-only legacy scripts slated to be ported to Zig 0.17.1 or deleted.
 /// Strictly sorted. Remove an entry the moment its file is deleted.
-pub const legacy_burndown = [_][]const u8{
-    "tools/fuzztla/run_upstream_check.sh",
-};
+pub const legacy_burndown = [_][]const u8{};
 
 fn hasGovernedExt(rel: []const u8) bool {
     const ext = std.fs.path.extension(rel);
@@ -74,7 +72,8 @@ fn classifyGoverned(rel: []const u8) Verdict {
     for (allowed_prefixes) |p| {
         if (std.mem.startsWith(u8, rel, p)) return .allowed;
     }
-    for (legacy_burndown) |leg| {
+    const pins: []const []const u8 = &legacy_burndown;
+    for (pins) |leg| {
         if (std.mem.eql(u8, rel, leg)) return .legacy;
     }
     return .forbidden;
@@ -157,7 +156,8 @@ pub fn auditFiles(job: *Job, files: []const []const u8, work_root: []const u8) !
 pub fn checkBurndownPins(job: *Job) ![]const []const u8 {
     const a = job.alloc();
     var missing: std.ArrayList([]const u8) = .empty;
-    for (legacy_burndown) |rel| {
+    const pins: []const []const u8 = &legacy_burndown;
+    for (pins) |rel| {
         const full = try std.fs.path.join(a, &.{ job.ctx.root, rel });
         if (!try proc.isFile(job, full)) try missing.append(a, rel);
     }
@@ -202,7 +202,12 @@ pub fn sweep(job: *Job) !bool {
 /// Pure classification canary: extension rules (any case), allowlist, legacy pin.
 fn classifyCanary(job: *Job) !void {
     const bad = [_][]const u8{
-        "tools/new_helper.py", "tools/new_script.sh", "src/hack.js", "tools/HACK.PY", "src/x.Sh",
+        "tools/new_helper.py",
+        "tools/new_script.sh",
+        "src/hack.js",
+        "tools/HACK.PY",
+        "src/x.Sh",
+        "tools/fuzztla/run_upstream_check.sh",
     };
     for (bad) |p| {
         if (classify(p) != .forbidden) return job.fail("zigmax failed to forbid {s}", .{p});
@@ -219,9 +224,6 @@ fn classifyCanary(job: *Job) !void {
         if (v != .zig_or_data and v != .allowed) {
             return job.fail("zigmax wrongly blocked {s}", .{p});
         }
-    }
-    if (classify("tools/fuzztla/run_upstream_check.sh") != .legacy) {
-        return job.fail("zigmax failed to mark tools/fuzztla/run_upstream_check.sh as legacy", .{});
     }
 }
 
@@ -283,7 +285,10 @@ test "classify separates zig, justified boundaries, legacy burndown, and forbidd
     try std.testing.expectEqual(Verdict.allowed, classify("src/metal_host.m"));
     try std.testing.expectEqual(Verdict.allowed, classify("include/tiger_tla.h"));
     try std.testing.expectEqual(Verdict.allowed, classify("site/src/pages/index.ts"));
-    try std.testing.expectEqual(Verdict.legacy, classify("tools/fuzztla/run_upstream_check.sh"));
+    try std.testing.expectEqual(
+        Verdict.forbidden,
+        classify("tools/fuzztla/run_upstream_check.sh"),
+    );
     try std.testing.expectEqual(Verdict.forbidden, classify("tools/perf_gate.py"));
     try std.testing.expectEqual(Verdict.forbidden, classify("bench/sync_release_assets.py"));
     try std.testing.expectEqual(Verdict.forbidden, classify("tools/hygiene/lint_runner.py"));
@@ -296,7 +301,10 @@ test "extension matching is case-insensitive" {
     try std.testing.expectEqual(Verdict.forbidden, classify("tools/HACK.Sh"));
     try std.testing.expectEqual(Verdict.forbidden, classify("src/x.JS"));
     try std.testing.expectEqual(Verdict.allowed, classify("sdk/js/Core.MJS"));
-    try std.testing.expectEqual(Verdict.legacy, classify("tools/fuzztla/run_upstream_check.sh"));
+    try std.testing.expectEqual(
+        Verdict.forbidden,
+        classify("tools/fuzztla/run_upstream_check.sh"),
+    );
     try std.testing.expectEqual(Verdict.zig_or_data, classify("tools/readme.PYX"));
 }
 
@@ -322,10 +330,11 @@ test "governed shebang scripts follow the same allowlist as extensions" {
 }
 
 test "legacy_burndown table is strictly sorted with no duplicates" {
-    for (legacy_burndown, 0..) |path, idx| {
+    const pins: []const []const u8 = &legacy_burndown;
+    for (pins, 0..) |path, idx| {
         try std.testing.expect(hasGovernedExt(path));
         if (idx > 0) {
-            try std.testing.expect(std.mem.lessThan(u8, legacy_burndown[idx - 1], path));
+            try std.testing.expect(std.mem.lessThan(u8, pins[idx - 1], path));
         }
     }
 }

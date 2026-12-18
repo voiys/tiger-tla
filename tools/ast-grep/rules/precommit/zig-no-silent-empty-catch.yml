@@ -21,7 +21,9 @@ rule:
           regex: "^catch$"
           stopBy: end
         kind: block
-        regex: "^\\{\\s*\\}$"
+        any:
+          - regex: "^\\{\\s*(//[^\\n]*\\s*)*\\}$"
+          - regex: "^\\{\\s*(//[^\\n]*\\s*)*_\\s*=\\s*[A-Za-z0-9_]+\\s*;\\s*(//[^\\n]*\\s*)*\\}$"
     - not:
         has:
           precedes:
