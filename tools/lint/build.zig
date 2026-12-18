@@ -25,11 +25,19 @@ const tiger_rules = [_][]const u8{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    addTestStep(b, target, optimize);
+    const zlinter_dep = b.dependency("zlinter", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zlinter_fast = b.dependency("zlinter", .{
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    addTestStep(b, target, optimize, zlinter_dep);
 
     const install_all = b.step(
         "install-linters",
-        "Install zig-out/bin/zlinter-precommit and zig-out/bin/zlinter-sweep",
+        "Install zig-out/bin/zlinter-{precommit,sweep} and ast-clones",
     );
     inline for (.{ Mode.precommit, Mode.sweep }) |mode| {
         const run = addLinter(b, mode);
@@ -46,6 +54,26 @@ pub fn build(b: *std.Build) void {
         install_all.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);
     }
+
+    const ast_clones_mod = b.createModule(.{
+        .root_source_file = b.path("ast_clones.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "zlinter", .module = zlinter_fast.module("zlinter") }},
+    });
+    const ast_clones_exe = b.addExecutable(.{
+        .name = "ast-clones",
+        .root_module = ast_clones_mod,
+    });
+    const install_clones = b.addInstallArtifact(ast_clones_exe, .{});
+    install_all.dependOn(&install_clones.step);
+    b.getInstallStep().dependOn(&install_clones.step);
+    const run_clones = b.addRunArtifact(ast_clones_exe);
+    run_clones.setCwd(b.path("../.."));
+    run_clones.addPassthruArgs();
+    run_clones.has_side_effects = true;
+    b.step("ast-clones", "Run native Zig AST Type-3 function-clone detector")
+        .dependOn(&run_clones.step);
 }
 
 /// One test binary per rule file so a failing rule is named in the output.
@@ -53,12 +81,9 @@ fn addTestStep(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.OptimizeMode,
+    zlinter_dep: *std.Build.Dependency,
 ) void {
-    const zlinter_dep = b.dependency("zlinter", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const test_step = b.step("test", "Run the TigerStyle custom rule canary tests");
+    const test_step = b.step("test", "Run the TigerStyle custom rule and ast-clones tests");
     for (tiger_rules) |name| {
         const module = b.createModule(.{
             .root_source_file = b.path(b.fmt("rules/{s}.zig", .{name})),
@@ -69,6 +94,14 @@ fn addTestStep(
         const rule_test = b.addTest(.{ .name = name, .root_module = module });
         test_step.dependOn(&b.addRunArtifact(rule_test).step);
     }
+    const clones_test_mod = b.createModule(.{
+        .root_source_file = b.path("ast_clones.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zlinter", .module = zlinter_dep.module("zlinter") }},
+    });
+    const clones_test = b.addTest(.{ .name = "ast_clones", .root_module = clones_test_mod });
+    test_step.dependOn(&b.addRunArtifact(clones_test).step);
 }
 
 /// Builds the zlinter run step for `mode`, cwd pinned to the repo root.

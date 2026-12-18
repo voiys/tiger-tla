@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Duplication ratchet + sweep report built on jscpd (stdlib only).
+"""Duplication ratchet + aggressive sweep report built on jscpd (stdlib only).
 
 Modes
-  --mode precommit [--files f ...] [--baseline B]
-        Refactor-safe ratchet over `src/` (tests included, same invocation the
-        baseline was generated with). Passes only if total duplicated lines did
-        not grow AND no target file's unique duplicated-line count grew.
+  --mode precommit [--files f ...] [--baseline B] [--root R]
+        Refactor-safe dual ratchet over `src/` running Type-1 (exact) AND
+        Type-2 (`--ignore-identifiers=consistent --ignore-literals`, import
+        blocks filtered) in parallel. Passes only if neither total nor any
+        target file's unique duplicated-line count grew.
   --mode sweep [--baseline B] [--json-out P]
-        Prod-only (test blocks blanked, line numbers preserved) Type-1 + Type-2
-        clone report with ROI targets, N-way clusters and bloat hotspots.
+        Prod-only (test blocks blanked, line numbers preserved) Type-1 +
+        aggressive Type-3-med (`-l 7 -k 60 --ignore-identifiers=consistent
+        --ignore-literals --max-gap-lines 5`) clone report with ROI targets,
+        N-way clusters, bloat hotspots, plus non-Zig AST `--similarity=0.75`
+        over `sdk/`, `tools/`, `include/`, and `site/src/`.
   --update-baseline [--baseline B]
-        Rewrite the jscpd baseline (B) and the companion hygiene-baseline.json
-        (same directory) from the current tree.
+        Rewrite the jscpd baseline (B) and companion hygiene-baseline.json
+        from the current tree.
 
 Everything fails loud: missing baseline, missing jscpd, unexpected jscpd exit,
 unresolvable clone file names, timeouts.
@@ -36,23 +40,37 @@ DEFAULT_BASELINE = REPO_ROOT / "tools" / "hygiene" / "jscpd-baseline.json"
 COMPANION_NAME = "hygiene-baseline.json"
 UPDATE_HINT = "python3 tools/hygiene/jscpd_ratchet.py --update-baseline"
 
-JSCPD_COMMON = [
+JSCPD_BASE = [
     "--format", "zig",
     "--max-size", "10mb",
     "--max-lines", "100000",
-    "-l", "10",
-    "-k", "100",
     "--fail-on-empty",
 ]
+JSCPD_PRECOMMIT_T1 = [*JSCPD_BASE, "-l", "10", "-k", "100"]
+JSCPD_PRECOMMIT_T2 = [
+    *JSCPD_BASE, "-l", "10", "-k", "100",
+    "--ignore-identifiers=consistent", "--ignore-literals",
+]
+JSCPD_SWEEP_T3 = [
+    *JSCPD_BASE, "-l", "7", "-k", "60",
+    "--ignore-identifiers=consistent", "--ignore-literals",
+    "--max-gap-lines", "5",
+]
+NON_ZIG_DIRS = ("sdk", "tools", "include", "site/src")
+NON_ZIG_IGNORE = (
+    "**/node_modules/**,**/dist/**,**/.zig-cache/**,**/zig-out/**,"
+    "**/tools/lint/**,**/*.gen.ts"
+)
 JSCPD_TIMEOUT_S = 60
 
 T2_MIN_TOKENS_PER_LINE = 4.5
+IMPORT_LINE_RATIO_MAX = 0.75
 BIG_FILE_PROD_LOC = 2000
-DEEP_NEST = 5  # brace nesting inside a function body (the body braces themselves are depth 0)
+DEEP_NEST = 5  # brace nesting inside a function body (body braces themselves are depth 0)
 DEEP_FN_WEIGHT = 20
 MAX_LISTED = 25
-TOP_PAIRS = 12
-TOP_CLUSTERS = 10
+TOP_PAIRS = 15
+TOP_CLUSTERS = 12
 TOP_HOTSPOTS = 10
 
 
@@ -72,12 +90,20 @@ def jscpd_bin() -> str:
     return found
 
 
-def run_jscpd(scan_path: str, extra: list[str], out_dir: Path, cwd: Path = REPO_ROOT) -> dict:
-    cmd = [jscpd_bin(), *JSCPD_COMMON, *extra, "--silent", "--reporters", "json",
-           "--output", str(out_dir), scan_path]
+def run_jscpd_cmd(
+    flags: list[str],
+    scan_paths: list[str],
+    out_dir: Path,
+    cwd: Path = REPO_ROOT,
+) -> dict:
+    cmd = [
+        jscpd_bin(), *flags, "--silent", "--no-tips", "--reporters", "json",
+        "--output", str(out_dir), *scan_paths,
+    ]
     try:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
-                              timeout=JSCPD_TIMEOUT_S)
+        proc = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=JSCPD_TIMEOUT_S
+        )
     except subprocess.TimeoutExpired:
         die(f"jscpd timed out after {JSCPD_TIMEOUT_S}s: {' '.join(cmd)}")
     if proc.returncode != 0:
@@ -100,8 +126,10 @@ class Hit:
         self.lines, self.tokens, self.is_new = lines, tokens, is_new
 
     def fmt(self) -> str:
-        return (f"{self.f1}:{self.s1}-{self.e1} <-> {self.f2}:{self.s2}-{self.e2} "
-                f"({self.lines} lines, {self.tokens} tokens)")
+        return (
+            f"{self.f1}:{self.s1}-{self.e1} <-> {self.f2}:{self.s2}-{self.e2} "
+            f"({self.lines} lines, {self.tokens} tokens)"
+        )
 
     def touches(self, files: set[str]) -> bool:
         return self.f1 in files or self.f2 in files
@@ -120,8 +148,10 @@ def hits_from_report(report: dict, scan_root: Path | None) -> list[Hit]:
                 die(f"jscpd reported unknown file {rel!r}")
             names.append(rel)
         a, b = d["firstFile"], d["secondFile"]
-        out.append(Hit(names[0], a["start"], a["end"], names[1], b["start"], b["end"],
-                       d["lines"], d["tokens"], bool(d.get("isNew", False))))
+        out.append(Hit(
+            names[0], a["start"], a["end"], names[1], b["start"], b["end"],
+            d["lines"], d["tokens"], bool(d.get("isNew", False)),
+        ))
     return out
 
 
@@ -158,6 +188,10 @@ def per_file_unique(hits: list[Hit]) -> dict[str, int]:
     return {f: union_len(sp) for f, sp in sorted(by_file.items())}
 
 
+def total_unique_lines(hits: list[Hit]) -> int:
+    return sum(per_file_unique(hits).values())
+
+
 # --------------------------------------------------------------------------
 # Zig lexing helpers (regex tokenizer: comments/strings/chars skipped)
 # --------------------------------------------------------------------------
@@ -176,10 +210,12 @@ _TOKEN_RE = re.compile(
     re.VERBOSE,
 )
 _TEST_HEAD_RE = re.compile(
-    r"""(?:\s|//[^\n]*\n)*(?:"(?:[^"\\\n]|\\.)*"|@"(?:[^"\\\n]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*)?(?:\s|//[^\n]*\n)*\{""")
+    r"""(?:\s|//[^\n]*\n)*(?:"(?:[^"\\\n]|\\.)*"|@"(?:[^"\\\n]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*)?(?:\s|//[^\n]*\n)*\{"""
+)
 _FN_HEAD_RE = re.compile(r"""\s+(?:[A-Za-z_][A-Za-z0-9_]*|@"[^"\n]*")\s*\(""")
 _TYPE_LIT_TAIL_RE = re.compile(
-    r"(?:\berror|\bstruct|\benum|\bunion|\bopaque)\s*(?:\((?:[^()]|\([^()]*\))*\))?\s*$")
+    r"(?:\berror|\bstruct|\benum|\bunion|\bopaque)\s*(?:\((?:[^()]|\([^()]*\))*\))?\s*$"
+)
 
 
 class Tok:
@@ -228,7 +264,6 @@ def find_test_spans(text: str, toks: list[Tok], pairs: dict[int, int]) -> list[t
             head = _TEST_HEAD_RE.match(text, t.pos + 4)
             if head:
                 brace_pos = head.end() - 1
-                # first token after `test` must be that brace (or the head has skipped literals only)
                 j = k + 1
                 if j < len(toks) and toks[j].kind == "{" and toks[j].pos == brace_pos:
                     close = pairs[j]
@@ -297,9 +332,6 @@ def deep_functions(text: str, toks: list[Tok], pairs: dict[int, int]) -> list[tu
             j += 1
         if body is None:
             continue
-        # Depth of control-flow/aggregate-init braces; nested container bodies
-        # (struct/union/enum/opaque/error literals) are skipped, their own fns are
-        # measured separately.
         d = mx = 0
         q = body
         while q <= pairs[body]:
@@ -317,46 +349,32 @@ def deep_functions(text: str, toks: list[Tok], pairs: dict[int, int]) -> list[tu
 
 
 # --------------------------------------------------------------------------
-# Sweep analysis
+# Filtering & clustering
 # --------------------------------------------------------------------------
 
-def build_prod_copy(dest_src: Path) -> dict:
-    """Write a test-stripped, line-preserving copy of src/ into dest_src."""
-    files: dict[str, dict] = {}
-    src_root = REPO_ROOT / SRC_DIR
-    if not src_root.is_dir():
-        die(f"{src_root} does not exist")
-    for path in sorted(src_root.rglob("*.zig")):
-        rel = path.relative_to(src_root).as_posix()
-        with path.open(encoding="utf-8", newline="") as f:
-            text = f.read()
-        toks = tokenize(text)
-        pairs = match_pairs(toks, f"{SRC_DIR}/{rel}")
-        spans = find_test_spans(text, toks, pairs)
-        stripped = blank_spans(text, spans)
-        out_path = dest_src / rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with out_path.open("w", encoding="utf-8", newline="") as f:
-            f.write(stripped)
-        if stripped.count("\n") != text.count("\n"):
-            die(f"{SRC_DIR}/{rel}: stripping changed the line count")
-        # token structure of the stripped text for function-depth analysis
-        s_toks = tokenize(stripped)
-        s_pairs = match_pairs(s_toks, f"{SRC_DIR}/{rel}")
-        prod = count_loc(stripped)
-        files[f"{SRC_DIR}/{rel}"] = {
-            "prod_loc": prod,
-            "test_loc": count_loc(text) - prod,
-            "functions": deep_functions(stripped, s_toks, s_pairs),
-        }
-    if not files:
-        die("no .zig files found under src/")
-    return files
+def load_file_lines(root: Path, rel: str, cache: dict[str, list[str]]) -> list[str]:
+    if rel not in cache:
+        cache[rel] = (root / rel).read_text(encoding="utf-8").splitlines()
+    return cache[rel]
 
 
-def filter_t2(hits: list[Hit]) -> tuple[list[Hit], int, int]:
+def span_is_imports(lines: list[str], start: int, end: int) -> bool:
+    code = 0
+    imp = 0
+    for ln in lines[max(0, start - 1):min(len(lines), end)]:
+        s = ln.strip()
+        if not s or s.startswith("//"):
+            continue
+        code += 1
+        if "@import(" in s:
+            imp += 1
+    return code > 0 and (imp / code) >= IMPORT_LINE_RATIO_MAX
+
+
+def filter_t2(hits: list[Hit], root: Path) -> tuple[list[Hit], int, int, int]:
     kept: list[Hit] = []
-    self_overlap = low_density = 0
+    self_overlap = low_density = import_blocks = 0
+    line_cache: dict[str, list[str]] = {}
     for h in hits:
         if h.f1 == h.f2 and h.s1 <= h.e2 and h.s2 <= h.e1:
             self_overlap += 1
@@ -364,8 +382,13 @@ def filter_t2(hits: list[Hit]) -> tuple[list[Hit], int, int]:
         if h.tokens / max(h.lines, 1) < T2_MIN_TOKENS_PER_LINE:
             low_density += 1
             continue
+        l1 = load_file_lines(root, h.f1, line_cache)
+        l2 = load_file_lines(root, h.f2, line_cache)
+        if span_is_imports(l1, h.s1, h.e1) or span_is_imports(l2, h.s2, h.e2):
+            import_blocks += 1
+            continue
         kept.append(h)
-    return kept, self_overlap, low_density
+    return kept, self_overlap, low_density, import_blocks
 
 
 def roi_pairs(hits: list[Hit]) -> list[dict]:
@@ -413,7 +436,7 @@ def clusters(hits: list[Hit]) -> list[dict]:
     by_file: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
     for (f, s, e), idx in spans.items():
         by_file[f].append((s, e, idx))
-    for f, items in by_file.items():
+    for _, items in by_file.items():
         items.sort()
         for a in range(len(items)):
             sa, ea, ia = items[a]
@@ -446,35 +469,103 @@ def clusters(hits: list[Hit]) -> list[dict]:
     return rows
 
 
+# --------------------------------------------------------------------------
+# Sweep analysis
+# --------------------------------------------------------------------------
+
+def build_prod_copy(dest_src: Path) -> dict:
+    """Write a test-stripped, line-preserving copy of src/ into dest_src."""
+    files: dict[str, dict] = {}
+    src_root = REPO_ROOT / SRC_DIR
+    if not src_root.is_dir():
+        die(f"{src_root} does not exist")
+    for path in sorted(src_root.rglob("*.zig")):
+        rel = path.relative_to(src_root).as_posix()
+        with path.open(encoding="utf-8", newline="") as f:
+            text = f.read()
+        toks = tokenize(text)
+        pairs = match_pairs(toks, f"{SRC_DIR}/{rel}")
+        spans = find_test_spans(text, toks, pairs)
+        stripped = blank_spans(text, spans)
+        out_path = dest_src / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8", newline="") as f:
+            f.write(stripped)
+        if stripped.count("\n") != text.count("\n"):
+            die(f"{SRC_DIR}/{rel}: stripping changed the line count")
+        s_toks = tokenize(stripped)
+        s_pairs = match_pairs(s_toks, f"{SRC_DIR}/{rel}")
+        prod = count_loc(stripped)
+        files[f"{SRC_DIR}/{rel}"] = {
+            "prod_loc": prod,
+            "test_loc": count_loc(text) - prod,
+            "functions": deep_functions(stripped, s_toks, s_pairs),
+        }
+    if not files:
+        die("no .zig files found under src/")
+    return files
+
+
+def scan_non_zig_similarity(out_dir: Path) -> dict:
+    dirs = [d for d in NON_ZIG_DIRS if (REPO_ROOT / d).is_dir()]
+    if not dirs:
+        return {"clones": 0, "duplicated_lines": 0, "hits": []}
+    flags = [
+        "--similarity=0.75",
+        "--format", "typescript,javascript,python,c",
+        "--ignore", NON_ZIG_IGNORE,
+        "--max-size", "10mb",
+        "--max-lines", "100000",
+    ]
+    rep = run_jscpd_cmd(flags, dirs, out_dir, cwd=REPO_ROOT)
+    hits = []
+    for d in rep.get("duplicates", []):
+        a, b = d["firstFile"], d["secondFile"]
+        hits.append({
+            "format": d.get("format", "?"),
+            "kind": d.get("kind", "exact"),
+            "lines": d.get("lines", 0),
+            "tokens": d.get("tokens", 0),
+            "a": f"{a['name']}:{a['start']}-{a['end']}",
+            "b": f"{b['name']}:{b['start']}-{b['end']}",
+        })
+    hits.sort(key=lambda h: (-h["lines"], h["a"]))
+    tot = rep.get("statistics", {}).get("total", {})
+    return {
+        "clones": tot.get("clones", len(hits)),
+        "duplicated_lines": tot.get("duplicatedLines", 0),
+        "hits": hits[:10],
+    }
+
+
 def analyze_sweep() -> dict:
     with tempfile.TemporaryDirectory(prefix="hygiene-sweep-") as tmp:
         tmp_path = Path(tmp)
         prod_src = tmp_path / SRC_DIR
         files = build_prod_copy(prod_src)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(run_jscpd, str(prod_src), [], tmp_path / "t1")
-            f2 = pool.submit(run_jscpd, str(prod_src),
-                             ["--ignore-identifiers=consistent"], tmp_path / "t2")
-            r1, r2 = f1.result(), f2.result()
-        t1_hits = hits_from_report(r1, prod_src)
-        t2_raw = hits_from_report(r2, prod_src)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(run_jscpd_cmd, JSCPD_PRECOMMIT_T1, [str(prod_src)], tmp_path / "t1")
+            f3 = pool.submit(run_jscpd_cmd, JSCPD_SWEEP_T3, [str(prod_src)], tmp_path / "t3")
+            fnz = pool.submit(scan_non_zig_similarity, tmp_path / "nonzig")
+            r1, r3, non_zig = f1.result(), f3.result(), fnz.result()
+        t3_raw = hits_from_report(r3, prod_src)
+        t3_hits, self_overlap, low_density, imp_dropped = filter_t2(t3_raw, tmp_path)
 
-    t2_hits, self_overlap, low_density = filter_t2(t2_raw)
-    t2_per_file = per_file_unique(t2_hits)
+    t3_per_file = per_file_unique(t3_hits)
     prod_loc = sum(v["prod_loc"] for v in files.values())
     test_loc = sum(v["test_loc"] for v in files.values())
 
     hotspots = []
     for f, v in files.items():
         deep = [fn for fn in v["functions"] if fn[2] >= DEEP_NEST]
-        dup = t2_per_file.get(f, 0)
+        dup = t3_per_file.get(f, 0)
         density = dup / v["prod_loc"] if v["prod_loc"] else 0.0
         big = max(0, v["prod_loc"] - BIG_FILE_PROD_LOC)
         score = dup + DEEP_FN_WEIGHT * len(deep) + big // 10
         if score:
             hotspots.append({
-                "file": f, "prod_loc": v["prod_loc"], "t2_dup_lines": dup,
-                "t2_density": round(density, 4), "deep_functions": len(deep),
+                "file": f, "prod_loc": v["prod_loc"], "t3_dup_lines": dup,
+                "t3_density": round(density, 4), "deep_functions": len(deep),
                 "deepest": max((d[2] for d in deep), default=0),
                 "over_2000": v["prod_loc"] > BIG_FILE_PROD_LOC, "score": score,
             })
@@ -483,27 +574,34 @@ def analyze_sweep() -> dict:
     return {
         "prod_loc": prod_loc,
         "test_loc": test_loc,
-        "files_over_2000_prod_loc": sorted(f for f, v in files.items() if v["prod_loc"] > BIG_FILE_PROD_LOC),
+        "files_over_2000_prod_loc": sorted(
+            f for f, v in files.items() if v["prod_loc"] > BIG_FILE_PROD_LOC
+        ),
         "deep_functions": sorted(
             ({"file": f, "name": n, "line": ln, "depth": d}
              for f, v in files.items() for n, ln, d in v["functions"] if d >= DEEP_NEST),
-            key=lambda r: (-r["depth"], r["file"], r["line"])),
+            key=lambda r: (-r["depth"], r["file"], r["line"]),
+        ),
         "t1_prod_dup_lines": r1["statistics"]["total"]["duplicatedLines"],
         "t1_prod_clones": r1["statistics"]["total"]["clones"],
-        "t2_raw_clones": len(t2_raw),
-        "t2_self_overlap_dropped": self_overlap,
-        "t2_low_density_dropped": low_density,
-        "type2_dup_lines": sum(t2_per_file.values()),
-        "type2_per_file_unique_dup": t2_per_file,
-        "pairs": roi_pairs(t2_hits),
-        "clusters": clusters(t2_hits),
+        "t3_raw_clones": len(t3_raw),
+        "t3_self_overlap_dropped": self_overlap,
+        "t3_low_density_dropped": low_density,
+        "t3_import_blocks_dropped": imp_dropped,
+        "t3_dup_lines": sum(t3_per_file.values()),
+        "t3_per_file_unique_dup": t3_per_file,
+        "pairs": roi_pairs(t3_hits),
+        "clusters": clusters(t3_hits),
         "hotspots": hotspots,
-        "per_file_loc": {f: {"prod_loc": v["prod_loc"], "test_loc": v["test_loc"]} for f, v in files.items()},
+        "non_zig_similarity": non_zig,
+        "per_file_loc": {
+            f: {"prod_loc": v["prod_loc"], "test_loc": v["test_loc"]} for f, v in files.items()
+        },
     }
 
 
 # --------------------------------------------------------------------------
-# Baselines
+# Baselines & dual T1+T2 precommit scans
 # --------------------------------------------------------------------------
 
 def companion_path(baseline: Path) -> Path:
@@ -520,35 +618,48 @@ def load_companion(baseline: Path, require: bool) -> dict | None:
     return json.loads(comp.read_text(encoding="utf-8"))
 
 
-def precommit_scan(
+def precommit_dual_scan(
     baseline: Path,
-    extra: list[str],
+    extra_t1: list[str],
     src_dir: str = SRC_DIR,
     root: Path = REPO_ROOT,
-) -> tuple[dict, list[Hit]]:
+) -> tuple[dict, list[Hit], list[Hit]]:
     with tempfile.TemporaryDirectory(prefix="hygiene-pre-") as tmp:
-        report = run_jscpd(src_dir, ["--baseline", str(baseline), *extra], Path(tmp), cwd=root)
-    return report, hits_from_report(report, root / src_dir)
+        tp = Path(tmp)
+        t1_flags = [*JSCPD_PRECOMMIT_T1, "--baseline", str(baseline), *extra_t1]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(run_jscpd_cmd, t1_flags, [src_dir], tp / "t1", root)
+            f2 = pool.submit(run_jscpd_cmd, JSCPD_PRECOMMIT_T2, [src_dir], tp / "t2", root)
+            r1, r2 = f1.result(), f2.result()
+    t1_hits = hits_from_report(r1, root / src_dir)
+    t2_raw = hits_from_report(r2, root / src_dir)
+    t2_hits, _, _, _ = filter_t2(t2_raw, root)
+    return r1, t1_hits, t2_hits
 
 
 def cmd_update_baseline(baseline: Path) -> int:
     baseline.parent.mkdir(parents=True, exist_ok=True)
-    report, hits = precommit_scan(baseline, ["--update-baseline"])
+    r1, t1_hits, t2_hits = precommit_dual_scan(baseline, ["--update-baseline"])
+    t2_pf = per_file_unique(t2_hits)
     sweep = analyze_sweep()
     comp = {
-        "version": 1,
-        "total_dup_lines": report["statistics"]["total"]["duplicatedLines"],
-        "per_file_unique_dup": per_file_unique(hits),
+        "version": 2,
+        "total_dup_lines": r1["statistics"]["total"]["duplicatedLines"],
+        "per_file_unique_dup": per_file_unique(t1_hits),
+        "t2_precommit_dup_lines": sum(t2_pf.values()),
+        "t2_precommit_per_file_unique_dup": t2_pf,
         "prod_loc": sweep["prod_loc"],
         "test_loc": sweep["test_loc"],
         "t1_prod_dup_lines": sweep["t1_prod_dup_lines"],
-        "type2_dup_lines": sweep["type2_dup_lines"],
+        "t3_dup_lines": sweep["t3_dup_lines"],
     }
     comp_path = companion_path(baseline)
     comp_path.write_text(json.dumps(comp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"baseline written: {baseline}\ncompanion written: {comp_path}\n"
-          f"  total_dup_lines={comp['total_dup_lines']} type2_dup_lines={comp['type2_dup_lines']} "
-          f"prod_loc={comp['prod_loc']} test_loc={comp['test_loc']}")
+    print(
+        f"baseline written: {baseline}\ncompanion written: {comp_path}\n"
+        f"  t1_dup={comp['total_dup_lines']} t2_precommit_dup={comp['t2_precommit_dup_lines']} "
+        f"t3_sweep_dup={comp['t3_dup_lines']} prod_loc={comp['prod_loc']} test_loc={comp['test_loc']}"
+    )
     return 0
 
 
@@ -573,51 +684,83 @@ def normalize_targets(files: list[str] | None) -> set[str] | None:
     return out
 
 
+def check_tier(
+    label: str,
+    net: int,
+    base_net: int,
+    cur_pf: dict[str, int],
+    base_pf: dict[str, int],
+    hits: list[Hit],
+    targets: set[str] | None,
+) -> tuple[list[str], list[Hit]]:
+    check = targets if targets is not None else set(cur_pf) | set(base_pf)
+    grown = {
+        f: (base_pf.get(f, 0), cur_pf.get(f, 0))
+        for f in sorted(check)
+        if cur_pf.get(f, 0) > base_pf.get(f, 0)
+    }
+    problems: list[str] = []
+    if net > base_net:
+        problems.append(f"[{label}] total duplicated lines grew {base_net} -> {net} (+{net - base_net})")
+    for f, (b, c) in grown.items():
+        problems.append(f"[{label}] {f}: unique duplicated lines grew {b} -> {c} (+{c - b})")
+    if not problems:
+        return [], []
+    scope = set(grown) if grown else check
+    new_hits = [h for h in hits if h.is_new and h.touches(scope)]
+    listing = new_hits or [h for h in hits if h.touches(scope)]
+    return problems, listing
+
+
 def cmd_precommit(baseline: Path, files: list[str] | None, root: Path = REPO_ROOT) -> int:
     comp = load_companion(baseline, require=True)
+    if "t2_precommit_dup_lines" not in comp or "t2_precommit_per_file_unique_dup" not in comp:
+        die(f"outdated companion baseline (missing T2 precommit fields); run: {UPDATE_HINT}")
     targets = normalize_targets(files)
     if targets is not None and not targets:
         print("jscpd-ratchet: no src/**/*.zig targets, nothing to check")
         return 0
-    report, hits = precommit_scan(baseline, [], SRC_DIR, root)
-    net = report["statistics"]["total"]["duplicatedLines"]
-    base_net = comp["total_dup_lines"]
-    cur = per_file_unique(hits)
-    base_pf = comp["per_file_unique_dup"]
-    check = targets if targets is not None else set(cur) | set(base_pf)
 
-    grown = {f: (base_pf.get(f, 0), cur.get(f, 0)) for f in sorted(check)
-             if cur.get(f, 0) > base_pf.get(f, 0)}
-    problems: list[str] = []
-    if net > base_net:
-        problems.append(f"total duplicated lines grew {base_net} -> {net} (+{net - base_net})")
-    for f, (b, c) in grown.items():
-        problems.append(f"{f}: unique duplicated lines grew {b} -> {c} (+{c - b})")
+    r1, t1_hits, t2_hits = precommit_dual_scan(baseline, [], SRC_DIR, root)
+    t1_net = r1["statistics"]["total"]["duplicatedLines"]
+    t1_pf = per_file_unique(t1_hits)
+    t2_pf = per_file_unique(t2_hits)
+    t2_net = sum(t2_pf.values())
 
+    p1, list1 = check_tier(
+        "T1-exact", t1_net, comp["total_dup_lines"], t1_pf, comp["per_file_unique_dup"], t1_hits, targets
+    )
+    p2, list2 = check_tier(
+        "T2-renamed", t2_net, comp["t2_precommit_dup_lines"], t2_pf,
+        comp["t2_precommit_per_file_unique_dup"], t2_hits, targets,
+    )
+    problems = p1 + p2
     if problems:
         print("jscpd-ratchet: FAIL")
         for p in problems:
             print(f"  - {p}")
-        scope = set(grown) if grown else check
-        new_hits = [h for h in hits if h.is_new and h.touches(scope)]
-        listing = new_hits or [h for h in hits if h.touches(set(grown))]
-        label = "new clones touching target files" if new_hits else "clones in the files that grew"
-        if listing:
-            print(f"  {label}:")
+        for tier_label, listing in (("T1-exact", list1), ("T2-renamed", list2)):
+            if not listing:
+                continue
+            print(f"  {tier_label} clones touching target files:")
             ordered = sorted(listing, key=lambda h: (not h.is_new, -h.lines, h.f1, h.s1))
             for h in ordered[:MAX_LISTED]:
                 print(f"    {'NEW ' if h.is_new else ''}{h.fmt()}")
             if len(ordered) > MAX_LISTED:
                 print(f"    ... +{len(ordered) - MAX_LISTED} more")
-        print("  fix: extract the duplicated block into one shared function (or a comptime-generic "
-              "helper) and call it from every site; do not add suppressions or reshuffle code to "
-              "dodge the detector. If you really removed duplication elsewhere, lock it in with "
-              f"`{UPDATE_HINT}`.")
+        print(
+            "  fix: extract the duplicated block into one shared function (or comptime-generic "
+            "helper) and call it from every site; do not rename vars/literals to dodge the "
+            f"detector. If you removed duplication elsewhere, lock it in with `{UPDATE_HINT}`."
+        )
         return 1
 
-    msg = f"jscpd-ratchet: ok (dup lines {net} <= baseline {base_net}"
-    if net < base_net:
-        msg += f"; improved by {base_net - net}, run `{UPDATE_HINT}` to lock it in"
+    msg = (
+        f"jscpd-ratchet: ok (T1 {t1_net} <= {comp['total_dup_lines']}, "
+        f"T2 {t2_net} <= {comp['t2_precommit_dup_lines']}"
+    )
+    if t1_net < comp["total_dup_lines"] or t2_net < comp["t2_precommit_dup_lines"]:
+        msg += f"; improved, run `{UPDATE_HINT}` to lock it in"
     print(msg + ")")
     return 0
 
@@ -639,38 +782,57 @@ def cmd_sweep(baseline: Path, json_out: Path | None) -> int:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(json.dumps(sweep, indent=2) + "\n", encoding="utf-8")
 
-    print("== jscpd sweep (prod-only: test blocks blanked, line numbers preserved) ==")
+    print("== jscpd sweep (prod-only: T1 exact + T3-med -l7 -k60 id=cons +lit gap=5) ==")
     if comp is None:
         print(f"!! no baseline at {baseline} (or companion) - trend unavailable; run: {UPDATE_HINT}")
     print(f"  {'metric':<22}{'now':>9}{'base':>9}{'delta':>9}")
-    for label, key in (("prod_loc", "prod_loc"), ("test_loc", "test_loc"),
-                       ("t1_prod_dup_lines", "t1_prod_dup_lines"),
-                       ("type2_dup_lines", "type2_dup_lines")):
+    for label, key in (
+        ("prod_loc", "prod_loc"),
+        ("test_loc", "test_loc"),
+        ("t1_prod_dup_lines", "t1_prod_dup_lines"),
+        ("t3_dup_lines", "t3_dup_lines"),
+    ):
         print(trend_line(label, sweep[key], comp.get(key) if comp else None))
-    print(f"  type2 raw clones {sweep['t2_raw_clones']}, dropped self-overlap "
-          f"{sweep['t2_self_overlap_dropped']}, dropped low-density(<{T2_MIN_TOKENS_PER_LINE} tok/line) "
-          f"{sweep['t2_low_density_dropped']}")
-    print(f"  files > {BIG_FILE_PROD_LOC} prod LOC: {len(sweep['files_over_2000_prod_loc'])}   "
-          f"functions with brace depth >= {DEEP_NEST}: {len(sweep['deep_functions'])}")
+    print(
+        f"  t3 raw clones {sweep['t3_raw_clones']}, dropped self-overlap "
+        f"{sweep['t3_self_overlap_dropped']}, low-density(<{T2_MIN_TOKENS_PER_LINE} tok/line) "
+        f"{sweep['t3_low_density_dropped']}, import-blocks {sweep['t3_import_blocks_dropped']}"
+    )
+    print(
+        f"  files > {BIG_FILE_PROD_LOC} prod LOC: {len(sweep['files_over_2000_prod_loc'])}   "
+        f"functions with brace depth >= {DEEP_NEST}: {len(sweep['deep_functions'])}"
+    )
 
-    print(f"\nTop {TOP_PAIRS} consolidation targets (ranked by min unique lines per side)")
+    print(f"\nTop {TOP_PAIRS} T3-med consolidation targets (ranked by min unique lines per side)")
     for i, r in enumerate(sweep["pairs"][:TOP_PAIRS], 1):
         kind = "intra-file" if r["file1"] == r["file2"] else "cross-file"
-        print(f"  {i:>2}. roi={r['roi']:<4} {r['unique_side1']}/{r['unique_side2']} lines, "
-              f"{r['hits']} hit(s), {kind}\n      {r['file1']} <-> {r['file2']}\n      largest: {r['largest']}")
+        print(
+            f"  {i:>2}. roi={r['roi']:<4} {r['unique_side1']}/{r['unique_side2']} lines, "
+            f"{r['hits']} hit(s), {kind}\n      {r['file1']} <-> {r['file2']}\n      largest: {r['largest']}"
+        )
 
-    print(f"\nTop {TOP_CLUSTERS} N-way clone clusters (avg_lines * (copies - 1))")
+    print(f"\nTop {TOP_CLUSTERS} T3-med N-way clone clusters (avg_lines * (copies - 1))")
     for i, r in enumerate(sweep["clusters"][:TOP_CLUSTERS], 1):
         locs = r["locations"]
         shown = ", ".join(locs[:4]) + (f", +{len(locs) - 4} more" if len(locs) > 4 else "")
         print(f"  {i:>2}. score={r['score']:<7} copies={r['copies']} avg={r['avg_lines']} lines\n      {shown}")
 
-    print(f"\nTop {TOP_HOTSPOTS} bloat hotspots (score = t2_dup_lines + {DEEP_FN_WEIGHT}*deep_fns + (prod_loc-2000)/10)")
-    print(f"  {'file':<34}{'prod_loc':>9}{'t2_dup':>8}{'dens':>7}{'deepfn':>8}{'maxdep':>8}")
+    print(f"\nTop {TOP_HOTSPOTS} bloat hotspots (score = t3_dup_lines + {DEEP_FN_WEIGHT}*deep_fns + (prod_loc-2000)/10)")
+    print(f"  {'file':<34}{'prod_loc':>9}{'t3_dup':>8}{'dens':>7}{'deepfn':>8}{'maxdep':>8}")
     for r in sweep["hotspots"][:TOP_HOTSPOTS]:
         flag = " >2000" if r["over_2000"] else ""
-        print(f"  {r['file']:<34}{r['prod_loc']:>9}{r['t2_dup_lines']:>8}"
-              f"{r['t2_density']:>7.1%}{r['deep_functions']:>8}{r['deepest']:>8}{flag}")
+        print(
+            f"  {r['file']:<34}{r['prod_loc']:>9}{r['t3_dup_lines']:>8}"
+            f"{r['t3_density']:>7.1%}{r['deep_functions']:>8}{r['deepest']:>8}{flag}"
+        )
+
+    nz = sweep["non_zig_similarity"]
+    print(
+        f"\nNon-Zig AST similarity (--similarity=0.75 across sdk/tools/include/site/src): "
+        f"{nz['clones']} clones, {nz['duplicated_lines']} dup lines"
+    )
+    for h in nz["hits"][:6]:
+        print(f"  [{h['format']} {h['kind']}] {h['a']} <-> {h['b']} ({h['lines']}L)")
     return 0
 
 

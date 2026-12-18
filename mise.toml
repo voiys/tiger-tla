@@ -25,6 +25,10 @@ run = "python3 tools/hygiene/lint_runner.py --mode sweep"
 description = "Run positive/negative canary tests for all guardrail suites"
 run = "python3 tools/hygiene/lint_runner.py --mode self-test"
 
+[tasks.ast-clones]
+description = "Run native Zig AST Type-3 structural function-clone detector (~0.3s)"
+run = "sh tools/lint/run.sh ast-clones src"
+
 [tasks.hooks-install]
 description = "Enable versioned .githooks pre-commit guardrails"
 run = "bash tools/hygiene/install_hooks.sh"

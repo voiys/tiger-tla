@@ -102,13 +102,22 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
   alloc/free/open/close; adding our internal pools/arenas unlocks real leak/double-free coverage in
   wide sweeps.
 
-### `jscpd` (`5.4.3`)
+### `jscpd` (`5.4.3`) + Native `ast-clones` (Zig AST Type-3)
 - **`--max-size 10mb` is mandatory:** default `1mb` silently skips `src/general_ir.zig` (`1.28 MB`).
-- **Threshold sweet spots:**
-  - Pre-commit exact ratchet: `-l 10 -k 100` (`0.21s`, eliminates 1,819 5–9L Zig boilerplate hits).
-  - Wide consolidation sweep: `-l 10 -k 100 --ignore-identifiers=consistent` on prod-only
-    test-stripped copy (`0.33s`), filtering out self-overlapping spans (`f1 == f2`) and sparse
-    enum/import lists (`tokens / lines < 4.5`).
+- **Threshold sweet spots (empirically calibrated on 244.5k prod LOC):**
+  - Pre-commit dual ratchet (`~240 ms` parallel): Type-1 exact (`-l 10 -k 100`) **plus** Type-2
+    (`-l 10 -k 100 --ignore-identifiers=consistent --ignore-literals`), dropping `@import(...)`
+    blocks so renaming variables or tweaking constants can no longer bypass pre-commit.
+  - Wide token sweep (`~420 ms`): prod-only `T3-med` (`-l 7 -k 60 --ignore-identifiers=consistent
+    --ignore-literals --max-gap-lines 5`, import-block + density + self-overlap filtered), which
+    bridges 1–5L mid-function edits into full 25–98L clone pairs, plus `--similarity=0.75` over
+    authored non-Zig code (`sdk/`, `tools/`, `include/`, `site/src/`, excluding `*.gen.ts`).
+  - Native Zig AST Type-3 (`tools/lint/ast_clones.zig`, `~300 ms`): fills the gap where `jscpd
+    --similarity` has no Zig grammar. Bottom-up post-order subtree multiset Jaccard (`min_sim=0.68`,
+    `min_nodes=30`, `min_lines=10`, `min_unique=14`) skipping `test` blocks and `assert(...)` calls
+    (avoiding TigerStyle assertion-boilerplate FPs) catches reordered statements and near-miss
+    functions across files (`match_rec_set_fold` ↔ `match_rec_set_extrema`, `to_compact_guard` ↔
+    `to_compact_guard_val`, `write_alias` / `alias_text` / `format_alias`).
 - **Refactor-safe pre-commit ratchet:** naive `--fail-on-new-clones` false-fails when a refactor
   shrinks/splits a legacy clone (changing its fingerprint). Pass automatically when net dup lines
   `<=` baseline AND no staged file increased its unique duplicated lines.

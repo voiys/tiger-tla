@@ -10,18 +10,22 @@
 # The binaries are rebuilt first when a rule or build file is newer.
 set -eu
 
-mode=${1:?usage: run.sh <precommit|sweep> [zlinter args...]}
+mode=${1:?usage: run.sh <precommit|sweep|ast-clones> [args...]}
 shift
 case "$mode" in
-precommit | sweep) ;;
+precommit | sweep | ast-clones) ;;
 *)
-    echo "run.sh: unknown mode '$mode' (precommit or sweep)" >&2
+    echo "run.sh: unknown mode '$mode' (precommit, sweep, or ast-clones)" >&2
     exit 2
     ;;
 esac
 
 here=$(cd "$(dirname "$0")" && pwd)
-bin="$here/zig-out/bin/zlinter-$mode"
+if [ "$mode" = "ast-clones" ]; then
+    bin="$here/zig-out/bin/ast-clones"
+else
+    bin="$here/zig-out/bin/zlinter-$mode"
+fi
 zig_cmd=$(command -v zig) || {
     echo "run.sh: zig not found on PATH" >&2
     exit 2
@@ -37,12 +41,15 @@ if [ -z "$zig_exe" ] || [ -z "$lib_dir" ]; then
     exit 2
 fi
 
-stale=$(find "$here/rules" "$here/build.zig" "$here/build.zig.zon" -newer "$bin" 2>/dev/null | head -n 1)
+stale=$(find "$here/rules" "$here/ast_clones.zig" "$here/build.zig" "$here/build.zig.zon" -newer "$bin" 2>/dev/null | head -n 1)
 if [ ! -x "$bin" ] || [ -n "$stale" ]; then
     (cd "$here" && "$zig_exe" build install >&2)
 fi
 
 cd "${ZLINTER_CWD:-$here/../..}"
+if [ "$mode" = "ast-clones" ]; then
+    exec "$bin" "$@"
+fi
 case " $* " in
 *" --include "*) ;;
 *) set -- --include src tools build.zig --exclude tools/lint "$@" ;;

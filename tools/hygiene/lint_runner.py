@@ -574,12 +574,21 @@ def tool_suppression_sweep():
     return ok, (f"scanned {len(files)} file(s): 0 forbidden suppressions" if ok else out)
 
 
+def tool_ast_clones_sweep():
+    run_sh = LINT_DIR / "run.sh"
+    if not run_sh.is_file():
+        raise ToolFailure(f"missing {run_sh}")
+    p = run(["sh", str(run_sh), "ast-clones", "src"], T_MED)
+    return p.returncode == 0, combined(p)
+
+
 def mode_sweep(_args: argparse.Namespace) -> int:
     jobs = [
         ("ast-grep", tool_ast_grep_sweep),
         ("zlinter", tool_zlinter_sweep),
         ("zwanzig", tool_zwanzig_sweep),
         ("jscpd-sweep", tool_jscpd_sweep),
+        ("ast-clones", tool_ast_clones_sweep),
         ("suppression-audit", tool_suppression_sweep),
     ]
     start = time.monotonic()
@@ -616,7 +625,7 @@ pub fn snake_case_fn(my_val: u32) u32 {
 }
 """
 
-CANARY_DUP_ZIG = """\
+CANARY_DUP_T2_ZIG = """\
 const std = @import("std");
 
 pub fn alpha(items: []const u64, seed: u64) u64 {
@@ -631,16 +640,16 @@ pub fn alpha(items: []const u64, seed: u64) u64 {
     return acc ^ seed;
 }
 
-pub fn beta(items: []const u64, seed: u64) u64 {
-    std.debug.assert(items.len > 0);
-    std.debug.assert(seed < 1000);
-    var acc: u64 = seed;
-    for (items, 0..) |v, idx| {
-        const mixed = (v ^ (@as(u64, idx) *% 0x9e3779b97f4a7c15)) +% 17;
-        acc = (acc *% 31) ^ (mixed >> 3);
-        acc +%= (mixed << 5) ^ v;
+pub fn beta(values: []const u64, init_v: u64) u64 {
+    std.debug.assert(values.len > 0);
+    std.debug.assert(init_v < 2048);
+    var total: u64 = init_v;
+    for (values, 0..) |elem, pos| {
+        const scrambled = (elem ^ (@as(u64, pos) *% 0x517cc1b727220a95)) +% 41;
+        total = (total *% 63) ^ (scrambled >> 4);
+        total +%= (scrambled << 2) ^ elem;
     }
-    return acc ^ seed;
+    return total ^ init_v;
 }
 """
 
@@ -734,15 +743,20 @@ def tool_jscpd_canary():
         root = Path(tmp)
         (root / "src").mkdir()
         (root / "tools" / "hygiene").mkdir(parents=True)
-        (root / "src" / "dup.zig").write_text(CANARY_DUP_ZIG, encoding="utf-8")
+        (root / "src" / "dup.zig").write_text(CANARY_DUP_T2_ZIG, encoding="utf-8")
         baseline = root / "tools" / "hygiene" / "jscpd-baseline.json"
         baseline.write_text(
+            json.dumps({"version": 2, "fingerprints": {}}),
+            encoding="utf-8",
+        )
+        companion = root / "tools" / "hygiene" / "hygiene-baseline.json"
+        companion.write_text(
             json.dumps({
-                "version": 1,
-                "config": {"min_lines": 10, "min_tokens": 100, "ignore_identifiers": False},
-                "total_duplicated_lines": 0,
-                "total_clones": 0,
-                "per_file_duplicated_lines": {},
+                "version": 2,
+                "total_dup_lines": 0,
+                "per_file_unique_dup": {},
+                "t2_precommit_dup_lines": 0,
+                "t2_precommit_per_file_unique_dup": {},
             }),
             encoding="utf-8",
         )
@@ -761,9 +775,43 @@ def tool_jscpd_canary():
             ],
             T_SHORT,
         )
-        if p.returncode != 1:
-            return False, f"jscpd canary should exit 1 on 11L clone, got {p.returncode}:\n{combined(p)}"
-    return True, "rejected 11L intra-file clone regression"
+        out = combined(p)
+        if p.returncode != 1 or "[T2-renamed]" not in out:
+            return False, f"jscpd canary should fail with [T2-renamed], got rc={p.returncode}:\n{out}"
+
+        # Clean file (>100 tokens, no clones) must pass with rc=0
+        clean_src = CANARY_DUP_T2_ZIG.split("pub fn beta")[0] + (
+            "pub fn gamma(a: i64, b: i64, c: i64) i64 {\n"
+            "    if (a == 0) return b - c;\n"
+            "    if (b == 0) return a + c;\n"
+            "    var out: i64 = a *% b;\n"
+            "    if (c > 0) {\n"
+            "        out += @divTrunc(out, c);\n"
+            "    } else if (c < 0) {\n"
+            "        out -= c *% 2;\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+        )
+        (root / "src" / "dup.zig").write_text(clean_src, encoding="utf-8")
+        p_ok = run(
+            [
+                sys.executable,
+                str(HYGIENE / "jscpd_ratchet.py"),
+                "--mode",
+                "precommit",
+                "--root",
+                str(root),
+                "--baseline",
+                str(baseline),
+                "--files",
+                "src/dup.zig",
+            ],
+            T_SHORT,
+        )
+        if p_ok.returncode != 0:
+            return False, f"jscpd canary clean file failed (rc={p_ok.returncode}):\n{combined(p_ok)}"
+    return True, "rejected renamed-var+literal T2 clone and passed clean file"
 
 
 def mode_self_test(_args: argparse.Namespace) -> int:
