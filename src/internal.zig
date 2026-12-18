@@ -37,7 +37,6 @@ pub const gpu_lower = @import("gpu_lower.zig");
 pub const gpu_msl = @import("gpu_msl.zig");
 pub const gpu_sim = @import("gpu_sim.zig");
 pub const gpu_metal = @import("gpu_metal.zig");
-pub const aot_c_emit = @import("aot_c_emit.zig");
 pub const aot = @import("aot.zig");
 pub const gpu_host_rt = @import("gpu_host_rt.zig");
 pub const gpu_jit_rt = @import("gpu_jit_rt.zig");
@@ -95,7 +94,6 @@ test {
     _ = json_doc;
     _ = jsonrpc;
     _ = x64_asm;
-    _ = aot_c_emit;
     _ = aot;
     _ = gpu_host_rt;
     _ = gpu_jit_rt;

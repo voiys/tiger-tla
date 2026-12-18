@@ -1,5 +1,5 @@
 //! Shared GPU-IR static analysis and compile orchestration for the native JIT backends
-//! (`gpu_jit_a64`, `gpu_jit_x64`) and the C emitter (`aot_c_emit`).
+//! (`gpu_jit_a64`, `gpu_jit_x64`).
 //!
 //! Everything here is ISA-independent: leading-guard classification, value-dispatch case
 //! collection, jump-target / first-write / stack-height analysis, symmetry-plan jittability,

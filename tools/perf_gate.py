@@ -90,7 +90,6 @@ SUBTIER_RANK: dict[str, int] = {
     "bitpack_atomic": 75,
     "bitpack_paged": 78,
     "bitpack_direct": 80,
-    "aot_c": 82,
     "jit_host_rt": 85,
     "jit_pure": 90,
     "gpu_sim": 92,

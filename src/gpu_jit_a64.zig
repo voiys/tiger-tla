@@ -11,7 +11,6 @@ const assert = std.debug.assert;
 const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
-const emit = @import("aot_c_emit.zig");
 const a64 = @import("a64_asm.zig");
 const jrt = @import("gpu_jit_rt.zig");
 const common = @import("gpu_jit_common.zig");
@@ -729,7 +728,7 @@ const Compiler = struct {
             const j_ok = try self.a.b_placeholder();
             const bpos = self.a.pos();
             for (bails.items) |p| self.a.patch_b_to(p, bpos);
-            try self.a.mov_ri32(.x0, emit.status_bail);
+            try self.a.mov_ri32(.x0, aot.status_bail);
             self.a.patch_b(j_ok);
         }
         const done_pos = self.a.pos();
@@ -903,7 +902,7 @@ const Compiler = struct {
                 try self.emit_action_tail_check(&t);
             }
         }
-        try self.emit_epilogue(&t, fsz, emit.status_bail);
+        try self.emit_epilogue(&t, fsz, aot.status_bail);
         assert(self.a.pos() > start);
         return start;
     }
@@ -2901,7 +2900,7 @@ const Compiler = struct {
         const j_ret2 = try self.a.b_placeholder();
         const bail_pos = self.a.pos();
         for (bails.items) |p| self.a.patch_b_to(p, bail_pos);
-        try self.a.mov_ri32(.x0, emit.status_bail);
+        try self.a.mov_ri32(.x0, aot.status_bail);
         const end_pos = self.a.pos();
         self.a.patch_b_to(j_ret, end_pos);
         self.a.patch_b_to(j_ret2, end_pos);
@@ -3426,7 +3425,7 @@ fn test_bfs_levels(
         sh.front_len = cur_len;
         w.out_len = 0;
         const wr = jrt.work_entry(sh, w);
-        if (wr != emit.status_done) {
+        if (wr != aot.status_done) {
             return .{
                 .status = wr,
                 .viol_kind = w.viol_kind,
@@ -3462,7 +3461,7 @@ fn test_run_jit_bfs(
     const tab = try gpa.alloc(u64, cap_slots * lanes);
     defer gpa.free(tab);
     @memset(tab, 0);
-    const out_cap: usize = emit.max_fresh + 1024;
+    const out_cap: usize = aot.max_fresh + 1024;
     const out_buf = try gpa.alloc(u64, out_cap * lanes);
     defer gpa.free(out_buf);
     const front = try gpa.alloc(u64, prog.init_states.len * lanes);
@@ -3894,8 +3893,8 @@ test "gpu_jit_a64: multi-lane cross-lane fields, jump tables, fast preds, bit/de
     // Note: from (a=0, b=0), bit_rule sets b=1 while a=0 -> violates b <= a!
     const jit_r = try test_run_jit_bfs(gpa, &prog_r, false, null, null);
     const sim_r = try gpu_sim.run_sim(gpa, &prog_r, .{ .check_deadlock = false });
-    try testing.expectEqual(emit.status_violation, jit_r.status);
-    try testing.expectEqual(emit.viol_invariant, jit_r.viol_kind);
+    try testing.expectEqual(aot.status_violation, jit_r.status);
+    try testing.expectEqual(aot.viol_invariant, jit_r.viol_kind);
     try testing.expectEqual(types.CheckStatus.invariant, sim_r.status);
 }
 
@@ -4124,7 +4123,7 @@ test "gpu_jit_a64: host_eval C-ABI callbacks, null-host bail, and decline reason
 
     // Without host callback (null): must bail cleanly with status_bail.
     const bail_res = try test_run_jit_bfs(gpa, &prog, false, null, null);
-    try testing.expectEqual(emit.status_bail, bail_res.status);
+    try testing.expectEqual(aot.status_bail, bail_res.status);
 
     // Decline reasons: empty actions, VIEW, pop_grid, pop_count.
     var empty_p = test_base_prog(.w64, 4, .{ 0xF, 0, 0, 0, 0, 0, 0, 0 });
@@ -4413,8 +4412,8 @@ test "gpu_jit_a64: seq_copy, dynamic ops, emit_mult, nested loops, implied viol,
 
     const jit_r = try test_run_jit_bfs(gpa, &prog, false, null, null);
     const sim_r = try gpu_sim.run_sim(gpa, &prog, .{ .check_deadlock = false });
-    try testing.expectEqual(emit.status_violation, jit_r.status);
-    try testing.expectEqual(emit.viol_implied, jit_r.viol_kind);
+    try testing.expectEqual(aot.status_violation, jit_r.status);
+    try testing.expectEqual(aot.viol_implied, jit_r.viol_kind);
     try testing.expectEqual(types.CheckStatus.action_property, sim_r.status);
     try testing.expectEqual(sim_r.generated, jit_r.generated);
 }

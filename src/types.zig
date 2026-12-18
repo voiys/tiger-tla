@@ -172,7 +172,6 @@ pub const SubTier = enum(u8) {
     unknown,
     jit_pure,
     jit_host_rt,
-    aot_c,
     bitpack_direct,
     bitpack_paged,
     bitpack_atomic,

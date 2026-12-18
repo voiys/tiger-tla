@@ -57,7 +57,7 @@ ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]      Java TLC CLI, unchang
 
 - Bug hunt / JSON: `-workers auto --portfolio --hunters 2 --diff-trace`, `-json`, `--perf-report -json`
 - Terminating / config: `-deadlock` (or `CHECK_DEADLOCK FALSE`), `-config Other.cfg`, `--unicode`, `--auto-cfg`, `-DTLA-Library=dirA:dirB`
-- Scale / proofs: `--cache`, `--auto-symmetry`, `--por`, `--prove`, `--symbolic`, `--symbolic=ic3`, `--export-btor2`, `--gpu`, `--aot`, `-store /tmp/st -fpmem 64 -checkpoint 15`, `-simulate num=1000 -depth 100`
+- Scale / proofs: `--cache`, `--auto-symmetry`, `--por`, `--prove`, `--symbolic`, `--symbolic=ic3`, `--export-btor2`, `--gpu`, `-store /tmp/st -fpmem 64 -checkpoint 15`, `-simulate num=1000 -depth 100`
 - Evidence / traces: `--vacuity --observation Op`, `--oracle-only --min-score 80`, `--trace run.ndjson --trace-format auto|itf --require-all-actions --require-all-fields --max-stutters 0`, `--dump-itf`, `--dump-mermaid`, `--dump-svg`
 
 ## 5. Output contract, exit codes & RFC #15

@@ -229,8 +229,6 @@ test "invalid: a pin does not cover a differently named file" {
 
 /// Files over `Config.max_lines` when the rule landed, at their size then.
 pub const legacy_limits = [_]FileLimit{
-    .{ .path = "src/aot.zig", .max_lines = 2117 },
-    .{ .path = "src/aot_c_emit.zig", .max_lines = 2591 },
     .{ .path = "src/auto_symmetry.zig", .max_lines = 2322 },
     .{ .path = "src/bitpack_bfs.zig", .max_lines = 3666 },
     .{ .path = "src/bitpack_infer.zig", .max_lines = 10089 },
@@ -246,9 +244,9 @@ pub const legacy_limits = [_]FileLimit{
     .{ .path = "src/general_bfs.zig", .max_lines = 24075 },
     .{ .path = "src/general_ir.zig", .max_lines = 33787 },
     .{ .path = "src/gpu_dom_infer.zig", .max_lines = 2176 },
-    .{ .path = "src/gpu_jit_a64.zig", .max_lines = 4530 },
-    .{ .path = "src/gpu_jit_rt.zig", .max_lines = 2209 },
-    .{ .path = "src/gpu_jit_x64.zig", .max_lines = 3300 },
+    .{ .path = "src/gpu_jit_a64.zig", .max_lines = 4529 },
+    .{ .path = "src/gpu_jit_rt.zig", .max_lines = 2206 },
+    .{ .path = "src/gpu_jit_x64.zig", .max_lines = 3299 },
     .{ .path = "src/gpu_lower.zig", .max_lines = 13761 },
     .{ .path = "src/gpu_metal.zig", .max_lines = 2366 },
     .{ .path = "src/gpu_msl.zig", .max_lines = 6600 },
@@ -257,7 +255,7 @@ pub const legacy_limits = [_]FileLimit{
     .{ .path = "src/jit_a64.zig", .max_lines = 5517 },
     .{ .path = "src/jit_x64.zig", .max_lines = 6230 },
     .{ .path = "src/liveness.zig", .max_lines = 5266 },
-    .{ .path = "src/main.zig", .max_lines = 5033 },
+    .{ .path = "src/main.zig", .max_lines = 4794 },
     .{ .path = "src/mcp.zig", .max_lines = 2107 },
     .{ .path = "src/mutate.zig", .max_lines = 2874 },
     .{ .path = "src/packed_row.zig", .max_lines = 3320 },

@@ -49,7 +49,7 @@ Similarly, to isolate temporal/liveness overhead vs safety BFS:
 | `perf.tier == "general"` because of huge sets/sequences | Bound set/sequence domains or replace `SUBSET` / string keys with small integer/model domains ([rewrite.md](rewrite.md)) |
 | Interchangeable processes / nodes / keys | Try `--auto-symmetry` ([reduce.md](reduce.md)) |
 | Memory exceeds RAM on multi-million-state run | `-store /tmp/st -fpmem 64 -checkpoint 15` (disk spill + checkpoint recovery) |
-| Large pure-safety bitpacked model on Apple Silicon | Try `--gpu` (Metal GPU BFS) or `--aot` (AOT C codegen) |
+| Large pure-safety bitpacked model on Apple Silicon | Try `--gpu` (Metal GPU BFS) |
 | Unbounded integer counters or huge `CONSTANT` values | Try `--prove`, `--symbolic`, or `--symbolic=ic3` ([prove.md](prove.md)) |
 
 ## Decision router

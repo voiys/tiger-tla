@@ -12,7 +12,6 @@ const assert = std.debug.assert;
 const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
-const emit = @import("aot_c_emit.zig");
 const x64 = @import("x64_asm.zig");
 const jrt = @import("gpu_jit_rt.zig");
 const common = @import("gpu_jit_common.zig");
@@ -394,7 +393,7 @@ const Compiler = struct {
             const j_ok = try self.a.jmp_rel32();
             const bpos = self.a.pos();
             for (bail_patches.items) |p| self.a.patch_rel32(p, bpos);
-            try self.a.mov_ri32(.rax, emit.status_bail);
+            try self.a.mov_ri32(.rax, aot.status_bail);
             self.a.patch_rel32(j_ok, self.a.pos());
         }
         const done_pos = self.a.pos();
@@ -591,7 +590,7 @@ const Compiler = struct {
         t.pc_pos[ops.len] = self.a.pos();
         if (t.first_write_pc == ops.len) try self.emit_zero_action_ctx();
         try self.emit_action_tail_check(&t);
-        try self.emit_epilogue(&t, fsz, emit.status_bail);
+        try self.emit_epilogue(&t, fsz, aot.status_bail);
         assert(self.a.pos() > start);
         return start;
     }
@@ -2293,7 +2292,7 @@ const Compiler = struct {
         const j_ret2 = try self.a.jmp_rel32();
         const bail_pos = self.a.pos();
         for (bails.items) |p| self.a.patch_rel32(p, bail_pos);
-        try self.a.mov_ri32(.rax, emit.status_bail);
+        try self.a.mov_ri32(.rax, aot.status_bail);
         const end_pos = self.a.pos();
         self.a.patch_rel32(j_ret, end_pos);
         self.a.patch_rel32(j_ret2, end_pos);
