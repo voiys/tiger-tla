@@ -348,58 +348,13 @@ pub const GpuVisitedTable = struct {
 // Bit-Exact GPU IR Evaluator & Transition Engine
 // =========================================================================
 
-const EvalErr = error{Bail};
+const EvalErr = ir.Bail;
 
-fn as_int(v: u64) EvalErr!i32 {
-    const signed: i64 = @bitCast(v);
-    const narrow = std.math.cast(i32, signed) orelse return error.Bail;
-    assert(@as(i64, narrow) == signed);
-    assert(ir.int_value(narrow) == v);
-    return narrow;
-}
-
-fn as_bool(v: u64) EvalErr!bool {
-    if (v > 1) return error.Bail;
-    const b = v == 1;
-    assert(@as(u64, @intFromBool(b)) == v);
-    return b;
-}
-
-fn int_compare(op: ir.IntCmp, lhs: anytype, rhs: @TypeOf(lhs)) bool {
-    assert(@backingInt(op) <= @backingInt(ir.IntCmp.ge));
-    assert(@sizeOf(@TypeOf(lhs)) >= 4);
-    return switch (op) {
-        .eq => lhs == rhs,
-        .ne => lhs != rhs,
-        .lt => lhs < rhs,
-        .le => lhs <= rhs,
-        .gt => lhs > rhs,
-        .ge => lhs >= rhs,
-    };
-}
-
-fn field_decode(field: ir.Field, raw: u64) EvalErr!u64 {
-    assert(field.width <= 64);
-    assert(raw <= ir.mask64(field.width));
-    if (raw > field.max_code) return error.Bail;
-    const base = field.int_base orelse return raw;
-    if (raw > std.math.maxInt(u32)) return error.Bail;
-    const v = std.math.cast(i32, @as(i64, base) + @as(i64, @intCast(raw))) orelse
-        return error.Bail;
-    return ir.int_value(v);
-}
-
-fn field_encode(field: ir.Field, v: u64) EvalErr!u64 {
-    assert(field.width <= 64);
-    const raw = if (field.int_base) |base| code: {
-        const dist = @as(i64, try as_int(v)) - base;
-        if (dist < 0) return error.Bail;
-        break :code @as(u64, @intCast(dist));
-    } else v;
-    if (raw > field.max_code or raw > ir.mask64(field.width)) return error.Bail;
-    assert(raw <= field.max_code and raw <= ir.mask64(field.width));
-    return raw;
-}
+const as_int = ir.as_int;
+const as_bool = ir.as_bool;
+const int_compare = ir.int_compare;
+const slice_pool = ir.pool_slice;
+const set_member_bit = ir.set_member_bit;
 
 fn eval_pred_test(kind: WordKind, pt: GpuPredTest, state: WordVal) bool {
     assert(!gpu_ir.word_eql(kind, state, gpu_ir.word_empty(kind)));
@@ -498,60 +453,9 @@ const Transition = struct {
     mult: u64 = 1,
 };
 
-const Stack = struct {
-    values: [64]u64 = undefined,
-    len: u32 = 0,
-    floor: u32 = 0,
+const Stack = ir.Stack;
 
-    fn push(self: *Stack, v: u64) EvalErr!void {
-        assert(self.len <= self.values.len);
-        if (self.len == self.values.len) return error.Bail;
-        self.values[self.len] = v;
-        self.len += 1;
-        assert(self.len <= self.values.len);
-    }
-
-    fn pop(self: *Stack) EvalErr!u64 {
-        assert(self.len <= self.values.len);
-        assert(self.floor <= self.len);
-        if (self.len == self.floor) return error.Bail;
-        self.len -= 1;
-        return self.values[self.len];
-    }
-};
-
-const LoopValues = union(enum) {
-    ints: struct { next: i64, last: i32 },
-    indices: []const u64,
-    set: struct { bits: u64, base: i32 },
-
-    fn next_val(self: *LoopValues) EvalErr!?u64 {
-        assert(@sizeOf(LoopValues) <= 32);
-        return switch (self.*) {
-            .ints => |*it| blk: {
-                if (it.next > it.last) break :blk null;
-                const cur = ir.int_value(@intCast(it.next));
-                it.next += 1;
-                assert(it.next <= @as(i64, it.last) + 1);
-                break :blk cur;
-            },
-            .indices => |*xs| blk: {
-                if (xs.len == 0) break :blk null;
-                const cur = xs.*[0];
-                xs.* = xs.*[1..];
-                break :blk cur;
-            },
-            .set => |*s| blk: {
-                if (s.bits == 0) break :blk null;
-                const bit = @ctz(s.bits);
-                assert(bit < 64);
-                s.bits &= s.bits - 1;
-                const raw = @as(i64, s.base) + bit;
-                break :blk ir.int_value(std.math.cast(i32, raw) orelse return error.Bail);
-            },
-        };
-    }
-};
+const LoopValues = ir.LoopValues;
 
 const VmOutput = struct {
     state: WordVal = gpu_ir.word_zero,
@@ -767,9 +671,12 @@ const GpuVm = struct {
                 const lhs = try as_int(try st.pop());
                 try st.push(@intFromBool(int_compare(cmp, lhs, rhs)));
             },
-            .int_add, .int_sub, .int_mul, .int_div_floor, .int_mod, .int_neg => {
-                try eval_arith(st, op);
-            },
+            .int_add => try ir.arithmetic(st, .add),
+            .int_sub => try ir.arithmetic(st, .sub),
+            .int_mul => try ir.arithmetic(st, .mul),
+            .int_div_floor => try ir.arithmetic(st, .div_floor),
+            .int_mod => try ir.arithmetic(st, .mod),
+            .int_neg => try ir.arithmetic(st, .neg),
             .int_in_range => |r| {
                 const v = try as_int(try st.pop());
                 try st.push(@intFromBool(v >= r.lo and v <= r.hi));
@@ -778,10 +685,15 @@ const GpuVm = struct {
                 const v = try as_int(try st.pop());
                 try st.push(@intFromBool((set_member_bit(v, m.base) & m.mask) != 0));
             },
-            .int_in_slice => |r| try self.int_in_slice(r),
-            .set_union, .set_inter, .set_diff, .set_subseteq => try eval_set_bin(st, op),
+            .int_in_slice => |r| try st.push_int_in(try slice_pool(u64, self.prog.values, r)),
+            .set_union => try ir.set_binary(st, .union_bits),
+            .set_inter => try ir.set_binary(st, .inter),
+            .set_diff => try ir.set_binary(st, .diff),
+            .set_subseteq => try ir.set_binary(st, .subseteq),
             .set_card => try st.push(@popCount(try st.pop())),
-            .set_bit_test, .set_add_int, .set_rem_int => |dom| try eval_set_elem(st, op, dom),
+            .set_bit_test => |dom| try ir.set_element(st, .test_bit, dom),
+            .set_add_int => |dom| try ir.set_element(st, .add, dom),
+            .set_rem_int => |dom| try ir.set_element(st, .remove, dom),
             .seq_len, .seq_head, .seq_index => |r| try self.sequence_read(op, r),
             .seq_tail, .seq_append => |w| try self.sequence_write(op, w),
             .fcn_index => |r| {
@@ -806,17 +718,6 @@ const GpuVm = struct {
             },
             else => return error.Bail,
         }
-    }
-
-    fn int_in_slice(self: *GpuVm, r: ir.Range) EvalErr!void {
-        const v = try as_int(try self.stack.pop());
-        const codes = try slice_pool(u64, self.prog.values, r);
-        assert(codes.len == r.len);
-        for (codes) |code| {
-            if (v == try as_int(code)) return self.stack.push(1);
-        }
-        assert(self.stack.len < self.stack.values.len);
-        try self.stack.push(0);
     }
 
     fn pop_grid(self: *GpuVm, r: ir.Range) EvalErr!void {
@@ -870,13 +771,13 @@ const GpuVm = struct {
         }
         const st = try self.read_word(src);
         assert(field.width <= 64);
-        return field_decode(field, gpu_ir.word_get_field(kind, st, field.offset, field.width));
+        return field.decode(gpu_ir.word_get_field(kind, st, field.offset, field.width));
     }
 
     fn assign_field(self: *GpuVm, field: ir.Field, v: u64, patch: bool) EvalErr!void {
         const kind = self.prog.word_kind;
         const mask = try self.field_mask(field);
-        const raw = try field_encode(field, v);
+        const raw = try field.encode(v);
         assert(field.width <= 64 and raw <= ir.mask64(field.width));
         const bits = gpu_ir.word_set_field(kind, gpu_ir.word_zero, field.offset, field.width, raw);
         try self.write_mask(bits, mask, patch);
@@ -920,7 +821,7 @@ const GpuVm = struct {
         const idx = if (op == .seq_index) try as_int(try self.stack.pop()) else 1;
         if (idx < 1 or idx > len) return error.Bail;
         assert(idx > 0);
-        const f = try seq_elem_field(seq, @intCast(idx - 1));
+        const f = try seq.element(@intCast(idx - 1));
         try self.stack.push(try self.read_field(read.source, f));
     }
 
@@ -935,9 +836,9 @@ const GpuVm = struct {
         assert(len <= dst.capacity);
         try self.assign_field(dst.len, len, write.patch);
         for (0..dst.capacity) |i| {
-            const df = try seq_elem_field(dst, @intCast(i));
+            const df = try dst.element(@intCast(i));
             if (i < len) {
-                const sf = try seq_elem_field(src, @intCast(i));
+                const sf = try src.element(@intCast(i));
                 try self.assign_field(df, try self.read_field(write.from.source, sf), write.patch);
             } else {
                 const m = try self.field_mask(df);
@@ -963,19 +864,19 @@ const GpuVm = struct {
         if (next_len > vals.len) return error.Bail;
         if (is_append) {
             for (0..len) |i| {
-                const sf = try seq_elem_field(src, @intCast(i));
+                const sf = try src.element(@intCast(i));
                 vals[i] = try self.read_field(write.from.source, sf);
             }
             vals[len] = appended;
         } else {
             for (0..next_len) |i| {
-                const sf = try seq_elem_field(src, @intCast(i + 1));
+                const sf = try src.element(@intCast(i + 1));
                 vals[i] = try self.read_field(write.from.source, sf);
             }
         }
         try self.assign_field(dst.len, next_len, write.patch);
         for (0..dst.capacity) |i| {
-            const df = try seq_elem_field(dst, @intCast(i));
+            const df = try dst.element(@intCast(i));
             if (i < next_len) {
                 try self.assign_field(df, vals[i], write.patch);
             } else {
@@ -987,21 +888,7 @@ const GpuVm = struct {
 
     fn function_field(self: *const GpuVm, layout: u32, key: u64) EvalErr!ir.Field {
         if (layout >= self.prog.functions.len) return error.Bail;
-        const fcn = &self.prog.functions[layout];
-        assert(fcn.count > 0);
-        const idx: u32 = if (fcn.keys) |r| blk: {
-            const keys = try slice_pool(u64, self.prog.values, r);
-            if (keys.len != fcn.count) return error.Bail;
-            const pos = std.mem.indexOfScalar(u64, keys, key) orelse return error.Bail;
-            break :blk @intCast(pos);
-        } else blk: {
-            const dist = @as(i64, try as_int(key)) - fcn.key_base;
-            if (dist < 0 or dist >= fcn.count) return error.Bail;
-            break :blk @intCast(dist);
-        };
-        assert(idx < fcn.count);
-        const stride = if (fcn.stride == 0) fcn.first.width else fcn.stride;
-        return indexed_field(fcn.first, idx, stride);
+        return self.prog.functions[layout].field_at(self.prog.values, key);
     }
 
     fn jump(self: *GpuVm, target: u32) EvalErr!void {
@@ -1057,7 +944,7 @@ const GpuVm = struct {
         if (loop.mode == .emit and !self.can_emit()) return error.Bail;
         assert(self.loop_count < self.loops.len);
         var pending = values;
-        const first = (try pending.next_val()) orelse {
+        const first = (try pending.next_value()) orelse {
             self.pc = loop.end;
             if (loop.mode != .emit) try self.stack.push(@intFromBool(loop.mode == .all));
             return;
@@ -1102,7 +989,7 @@ const GpuVm = struct {
         const existential = f.loop.mode == .any;
         const short = f.loop.mode != .emit and pred == existential;
         if (!short) {
-            if (try f.values.next_val()) |v| {
+            if (try f.values.next_value()) |v| {
                 self.locals[f.loop.slot] = v;
                 self.pc = f.body;
                 f.emitted_before = self.emitted;
@@ -1181,87 +1068,6 @@ const GpuVm = struct {
         self.emitted += 1;
     }
 };
-
-fn slice_pool(comptime T: type, pool: []const T, r: ir.Range) EvalErr![]const T {
-    if (r.start > pool.len or r.len > pool.len - r.start) return error.Bail;
-    assert(r.start <= pool.len);
-    const out = pool[r.start..][0..r.len];
-    assert(out.len == r.len);
-    return out;
-}
-
-fn indexed_field(first: ir.Field, idx: u32, stride: u32) EvalErr!ir.Field {
-    assert(stride <= std.math.maxInt(u16));
-    assert(first.width <= 64);
-    const off = @as(u64, first.offset) + @as(u64, idx) * stride;
-    var f = first;
-    f.offset = std.math.cast(u16, off) orelse return error.Bail;
-    return f;
-}
-
-fn seq_elem_field(seq: *const ir.Sequence, idx: u32) EvalErr!ir.Field {
-    if (idx >= seq.capacity) return error.Bail;
-    assert(idx < seq.capacity);
-    assert(seq.first.width <= 64);
-    const stride = if (seq.stride == 0) seq.first.width else seq.stride;
-    return indexed_field(seq.first, idx, stride);
-}
-
-fn set_member_bit(v: i32, base: i32) u64 {
-    const bit = @as(i64, v) - base;
-    if (bit < 0 or bit >= 64) return 0;
-    assert(bit >= 0 and bit < 64);
-    const mask = @as(u64, 1) << @intCast(bit);
-    assert(@popCount(mask) == 1);
-    return mask;
-}
-
-fn eval_arith(st: *Stack, op: GpuOp) EvalErr!void {
-    const rhs: i64 = try as_int(try st.pop());
-    const lhs: i64 = if (op == .int_neg) 0 else try as_int(try st.pop());
-    assert(rhs >= std.math.minInt(i32) and rhs <= std.math.maxInt(i32));
-    assert(lhs >= std.math.minInt(i32) and lhs <= std.math.maxInt(i32));
-    const res: i64 = switch (op) {
-        .int_add => lhs + rhs,
-        .int_sub, .int_neg => lhs - rhs,
-        .int_mul => lhs * rhs,
-        .int_div_floor => if (rhs == 0) return error.Bail else @divFloor(lhs, rhs),
-        .int_mod => if (rhs <= 0) return error.Bail else @mod(lhs, rhs),
-        else => return error.Bail,
-    };
-    try st.push(ir.int_value(std.math.cast(i32, res) orelse return error.Bail));
-}
-
-fn eval_set_bin(st: *Stack, op: GpuOp) EvalErr!void {
-    const rhs = try st.pop();
-    const lhs = try st.pop();
-    assert(st.len <= st.values.len - 2);
-    const res: u64 = switch (op) {
-        .set_union => lhs | rhs,
-        .set_inter => lhs & rhs,
-        .set_diff => lhs & ~rhs,
-        .set_subseteq => @intFromBool((lhs & ~rhs) == 0),
-        else => return error.Bail,
-    };
-    try st.push(res);
-    assert(st.len < st.values.len);
-}
-
-fn eval_set_elem(st: *Stack, op: GpuOp, dom: ir.IntRange) EvalErr!void {
-    const v = try as_int(try st.pop());
-    const set = try st.pop();
-    if (@as(i64, dom.hi) - dom.lo >= 64 or dom.lo > dom.hi) return error.Bail;
-    assert(dom.lo <= dom.hi);
-    const bit = if (v <= dom.hi) set_member_bit(v, dom.lo) else 0;
-    assert(@popCount(bit) <= 1);
-    const res: u64 = switch (op) {
-        .set_bit_test => @intFromBool((set & bit) != 0),
-        .set_add_int => if (bit == 0) return error.Bail else set | bit,
-        .set_rem_int => set & ~bit,
-        else => return error.Bail,
-    };
-    try st.push(res);
-}
 
 fn eval_pop_rule(prog: *const GpuProgram, w: WordVal, rule: GpuPopRule) EvalErr!bool {
     const kind = prog.word_kind;
@@ -1428,42 +1234,10 @@ fn eval_view(prog: *const GpuProgram, state: WordVal) EvalErr!WordVal {
             var out = gpu_ir.word_zero;
             for (parts) |part| {
                 const val = try eval_expr_value(prog, state, part.ops);
-                const raw = try field_encode(part.field, val);
+                const raw = try part.field.encode(val);
                 out = gpu_ir.word_set_field(kind, out, part.field.offset, part.field.width, raw);
             }
             if (gpu_ir.word_eql(kind, out, gpu_ir.word_empty(kind))) return error.Bail;
-            break :blk out;
-        },
-    };
-}
-
-fn remap_sym_val(
-    kind: ir.SymElemKind,
-    maps: []const u16,
-    base: u32,
-    len: u16,
-    raw: u64,
-) EvalErr!u64 {
-    assert(len <= 512);
-    assert(base <= maps.len);
-    return switch (kind) {
-        .identity => raw,
-        .enum_val => blk: {
-            if (raw >= len or base + raw >= maps.len) return error.Bail;
-            break :blk maps[base + @as(usize, @intCast(raw))];
-        },
-        .subset_val => blk: {
-            if (len > 64 or base + len > maps.len) return error.Bail;
-            var out: u64 = 0;
-            var bits = raw;
-            while (bits != 0) : (bits &= bits - 1) {
-                const bit: u6 = @intCast(@ctz(bits));
-                if (bit >= len) return error.Bail;
-                const dst = maps[base + bit];
-                if (dst >= 64) return error.Bail;
-                out |= @as(u64, 1) << @intCast(dst);
-            }
-            assert(out <= ir.mask64(64));
             break :blk out;
         },
     };
@@ -1495,13 +1269,13 @@ fn apply_sym_perm(
         .enum_field => |ef| {
             const raw = gpu_ir.word_get_field(kind, state, ef.field.offset, ef.field.width);
             const base = ef.table_start + perm_idx * ef.domain_len;
-            const mapped = try remap_sym_val(.enum_val, sym.maps, base, ef.domain_len, raw);
+            const mapped = try ir.remap_sym_val(.enum_val, sym.maps, base, ef.domain_len, raw);
             out = gpu_ir.word_set_field(kind, out, ef.field.offset, ef.field.width, mapped);
         },
         .subset_field => |sf| {
             const raw = gpu_ir.word_get_field(kind, state, sf.field.offset, sf.field.width);
             const base = sf.map_start + perm_idx * sf.len;
-            const mapped = try remap_sym_val(.subset_val, sym.maps, base, sf.len, raw);
+            const mapped = try ir.remap_sym_val(.subset_val, sym.maps, base, sf.len, raw);
             out = gpu_ir.word_set_field(kind, out, sf.field.offset, sf.field.width, mapped);
         },
         .fcn_permute => |fp| {
@@ -1511,7 +1285,8 @@ fn apply_sym_perm(
             for (0..fp.count) |k| {
                 const soff = @as(u32, fp.first.offset) + @as(u32, @intCast(k)) * stride;
                 const raw = gpu_ir.word_get_field(kind, state, soff, stride);
-                const mapped = try remap_sym_val(fp.elem_kind, sym.maps, ebase, fp.elem_len, raw);
+                const ek = fp.elem_kind;
+                const mapped = try ir.remap_sym_val(ek, sym.maps, ebase, fp.elem_len, raw);
                 const dk = sym.maps[kbase + k];
                 if (dk >= fp.count) return error.Bail;
                 const doff = @as(u32, fp.first.offset) + @as(u32, dk) * stride;
@@ -1527,7 +1302,7 @@ fn apply_sym_perm(
                 const off = @as(u32, sr.seq.first.offset) + @as(u32, @intCast(i)) * stride;
                 const raw = gpu_ir.word_get_field(kind, state, off, sr.seq.first.width);
                 const m = if (i < len)
-                    try remap_sym_val(sr.elem_kind, sym.maps, ebase, sr.elem_len, raw)
+                    try ir.remap_sym_val(sr.elem_kind, sym.maps, ebase, sr.elem_len, raw)
                 else
                     raw;
                 out = gpu_ir.word_set_field(kind, out, off, sr.seq.first.width, m);
@@ -1555,7 +1330,7 @@ fn eval_update_value(
                 if (raw > field.max_code) return error.Bail;
                 break :blk raw;
             }
-            break :blk try field_encode(field, try field_decode(src, raw));
+            break :blk try field.encode(try src.decode(raw));
         },
         .delta => |d| blk: {
             const raw = gpu_ir.word_get_field(kind, state, d.source.offset, d.source.width);
@@ -1595,22 +1370,21 @@ fn eval_delta_seq_append(
             const hs = &prog.sequences[hs_layout];
             const hlen = gpu_ir.word_get_field(kind, state, hs.len.offset, hs.len.width);
             if (hlen == 0) return error.Bail;
-            const hf = try seq_elem_field(hs, 0);
-            break :blk try field_decode(
-                hf,
+            const hf = try hs.element(0);
+            break :blk try hf.decode(
                 gpu_ir.word_get_field(kind, state, hf.offset, hf.width),
             );
         },
         .tail => unreachable,
     };
-    const elem_raw = try field_encode(dst.first, logical);
+    const elem_raw = try dst.first.encode(logical);
     assert(elem_raw <= ir.mask64(dst.first.width));
     const src_word = if (su.write.from.source == .next) next_in else state;
     var next = gpu_ir.word_set_field(kind, next_in, dst.len.offset, dst.len.width, nlen);
     for (0..dst.capacity) |i| {
-        const df = try seq_elem_field(dst, @intCast(i));
+        const df = try dst.element(@intCast(i));
         const raw = if (i < len) blk: {
-            const sf = try seq_elem_field(src, @intCast(i));
+            const sf = try src.element(@intCast(i));
             break :blk gpu_ir.word_get_field(kind, src_word, sf.offset, sf.width);
         } else if (i == len) elem_raw else 0;
         next = gpu_ir.word_set_field(kind, next, df.offset, df.width, raw);
@@ -1640,9 +1414,9 @@ fn apply_seq_update(
     const nlen = len - 1;
     var next = gpu_ir.word_set_field(kind, next_in, dst.len.offset, dst.len.width, nlen);
     for (0..dst.capacity) |i| {
-        const df = try seq_elem_field(dst, @intCast(i));
+        const df = try dst.element(@intCast(i));
         const raw = if (i < nlen) blk: {
-            const sf = try seq_elem_field(src, @intCast(i + 1));
+            const sf = try src.element(@intCast(i + 1));
             break :blk gpu_ir.word_get_field(kind, src_word, sf.offset, sf.width);
         } else 0;
         next = gpu_ir.word_set_field(kind, next, df.offset, df.width, raw);

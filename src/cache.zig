@@ -2267,79 +2267,66 @@ fn read_raw_entry(
     return raw;
 }
 
-pub fn put_stage1(
-    gpa: Allocator,
-    io_opt: ?std.Io,
-    dir_path: []const u8,
-    key: Digest,
-    entry: *const Stage1Entry,
-) Error!WriteStatus {
-    assert(dir_path.len > 0);
-    assert(key.len == 32);
-    if (comptime is_wasm) return .disabled_wasm;
-    const payload = try encode_stage1_payload(gpa, entry);
-    defer gpa.free(payload);
-    return write_atomic_framed(gpa, io_opt, dir_path, .stage1, key, payload);
-}
+/// The `put`/`get` pair of one cache stage: `Entry` encoded with `encode`, read back with `decode`.
+fn StageIo(
+    comptime kind: EntryKind,
+    comptime Entry: type,
+    comptime Lookup: type,
+    comptime encode: anytype,
+    comptime decode: anytype,
+) type {
+    return struct {
+        fn put(
+            gpa: Allocator,
+            io_opt: ?std.Io,
+            dir_path: []const u8,
+            key: Digest,
+            entry: *const Entry,
+        ) Error!WriteStatus {
+            assert(dir_path.len > 0);
+            assert(key.len == 32);
+            if (comptime is_wasm) return .disabled_wasm;
+            const payload = try encode(gpa, entry);
+            defer gpa.free(payload);
+            return write_atomic_framed(gpa, io_opt, dir_path, kind, key, payload);
+        }
 
-pub fn get_stage1(
-    gpa: Allocator,
-    io_opt: ?std.Io,
-    dir_path: []const u8,
-    key: Digest,
-) Error!Stage1Lookup {
-    assert(dir_path.len > 0);
-    assert(key.len == 32);
-    var reason: MissReason = .not_found;
-    const raw = (try read_raw_entry(gpa, io_opt, dir_path, .stage1, key, &reason)) orelse
-        return .{ .miss = reason };
-    defer gpa.free(raw);
-    const env = decode_envelope(raw, .stage1, key);
-    const payload = switch (env) {
-        .ok => |ok| ok.payload,
-        .miss => |m| return .{ .miss = m },
+        fn get(gpa: Allocator, io_opt: ?std.Io, dir_path: []const u8, key: Digest) Error!Lookup {
+            assert(dir_path.len > 0);
+            assert(key.len == 32);
+            var reason: MissReason = .not_found;
+            const raw = (try read_raw_entry(gpa, io_opt, dir_path, kind, key, &reason)) orelse
+                return .{ .miss = reason };
+            defer gpa.free(raw);
+            const payload = switch (decode_envelope(raw, kind, key)) {
+                .ok => |ok| ok.payload,
+                .miss => |m| return .{ .miss = m },
+            };
+            const decoded = (try decode(gpa, payload)) orelse return .{ .miss = .corrupt_payload };
+            return .{ .hit = decoded };
+        }
     };
-    const decoded = (try decode_stage1_payload(gpa, payload)) orelse
-        return .{ .miss = .corrupt_payload };
-    return .{ .hit = decoded };
 }
 
-pub fn put_stage2(
-    gpa: Allocator,
-    io_opt: ?std.Io,
-    dir_path: []const u8,
-    key: Digest,
-    entry: *const Stage2Entry,
-) Error!WriteStatus {
-    assert(dir_path.len > 0);
-    assert(key.len == 32);
-    if (comptime is_wasm) return .disabled_wasm;
-    const payload = try encode_stage2_payload(gpa, entry);
-    defer gpa.free(payload);
-    return write_atomic_framed(gpa, io_opt, dir_path, .stage2, key, payload);
-}
+const Stage1Io = StageIo(
+    .stage1,
+    Stage1Entry,
+    Stage1Lookup,
+    encode_stage1_payload,
+    decode_stage1_payload,
+);
+const Stage2Io = StageIo(
+    .stage2,
+    Stage2Entry,
+    Stage2Lookup,
+    encode_stage2_payload,
+    decode_stage2_payload,
+);
 
-pub fn get_stage2(
-    gpa: Allocator,
-    io_opt: ?std.Io,
-    dir_path: []const u8,
-    key: Digest,
-) Error!Stage2Lookup {
-    assert(dir_path.len > 0);
-    assert(key.len == 32);
-    var reason: MissReason = .not_found;
-    const raw = (try read_raw_entry(gpa, io_opt, dir_path, .stage2, key, &reason)) orelse
-        return .{ .miss = reason };
-    defer gpa.free(raw);
-    const env = decode_envelope(raw, .stage2, key);
-    const payload = switch (env) {
-        .ok => |ok| ok.payload,
-        .miss => |m| return .{ .miss = m },
-    };
-    const decoded = (try decode_stage2_payload(gpa, payload)) orelse
-        return .{ .miss = .corrupt_payload };
-    return .{ .hit = decoded };
-}
+pub const put_stage1 = Stage1Io.put;
+pub const get_stage1 = Stage1Io.get;
+pub const put_stage2 = Stage2Io.put;
+pub const get_stage2 = Stage2Io.get;
 
 const PruneItem = struct {
     name: []const u8,

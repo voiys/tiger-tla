@@ -1237,7 +1237,8 @@ pub fn lower_from_bitpack(
     return prog;
 }
 
-fn check_lower_env_eligible(env: *const eval.ModelEnv, diag: *LowerDiag) bool {
+/// Structural eligibility shared by `lower_env` and `gpu_lower.try_lower_extended`.
+pub fn check_base_eligible(env: *const eval.ModelEnv, diag: *LowerDiag) bool {
     assert(env.frozen);
     assert(env.root_module < env.store.modules.items.len);
     if (env.var_count() == 0) {
@@ -1279,7 +1280,7 @@ pub fn lower_env(
     assert(env.frozen);
     assert(env.root_module < env.store.modules.items.len);
     diag.* = .{};
-    if (!check_lower_env_eligible(env, diag)) return error.GpuUnsupported;
+    if (!check_base_eligible(env, diag)) return error.GpuUnsupported;
     const spec_name = env.strings.get(env.store.modules.items[env.root_module].name);
     if (try infer.try_compile_bitpack(gpa, env, opts)) |compiled_val| {
         var compiled = compiled_val;

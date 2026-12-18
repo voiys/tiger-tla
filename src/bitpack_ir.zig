@@ -246,7 +246,7 @@ pub fn int_value(value: i32) u64 {
     return raw;
 }
 
-fn as_int(value: u64) Bail!i32 {
+pub fn as_int(value: u64) Bail!i32 {
     const signed: i64 = @bitCast(value);
     const narrow = std.math.cast(i32, signed) orelse return error.Bail;
     assert(@as(i64, narrow) == signed);
@@ -254,14 +254,14 @@ fn as_int(value: u64) Bail!i32 {
     return narrow;
 }
 
-fn as_bool(value: u64) Bail!bool {
+pub fn as_bool(value: u64) Bail!bool {
     if (value > 1) return error.Bail;
     const boolean = value == 1;
     assert(@as(u64, @intFromBool(boolean)) == value);
     return boolean;
 }
 
-fn pool_slice(comptime T: type, pool: []const T, range: Range) Bail![]const T {
+pub fn pool_slice(comptime T: type, pool: []const T, range: Range) Bail![]const T {
     if (range.start > pool.len or range.len > pool.len - range.start) return error.Bail;
     assert(range.start <= pool.len);
     const suffix = pool[range.start..];
@@ -279,7 +279,7 @@ pub const Field = struct {
     /// Optional logical assignment bit, including for singleton, zero-width variables.
     assignment: ?u6 = null,
 
-    fn decode(self: Field, raw: u64) Bail!u64 {
+    pub fn decode(self: Field, raw: u64) Bail!u64 {
         assert(self.width <= 64);
         assert(raw <= mask64(self.width));
         if (raw > self.max_code) return error.Bail;
@@ -290,7 +290,7 @@ pub const Field = struct {
         return int_value(value);
     }
 
-    fn encode(self: Field, value: u64) Bail!u64 {
+    pub fn encode(self: Field, value: u64) Bail!u64 {
         assert(self.width <= 64);
         const raw = if (self.int_base) |base| code: {
             const distance = @as(i64, try as_int(value)) - base;
@@ -317,7 +317,7 @@ pub const Sequence = struct {
     /// Stride in bits between elements. Zero means the element width.
     stride: u16 = 0,
 
-    fn element(self: Sequence, index: u32) Bail!Field {
+    pub fn element(self: Sequence, index: u32) Bail!Field {
         if (index >= self.capacity) return error.Bail;
         assert(index < self.capacity);
         assert(self.first.width <= 64);
@@ -345,6 +345,25 @@ pub const Function = struct {
     key_base: i32 = 0,
     /// Stride in bits between entries. Zero means the entry width.
     stride: u16 = 0,
+
+    /// Locate the entry of `key` (by explicit key table or dense interval).
+    pub fn field_at(self: *const Function, values: []const u64, key: u64) Bail!Field {
+        assert(self.first.width <= 64);
+        const index: u32 = if (self.keys) |range| index: {
+            const keys = try pool_slice(u64, values, range);
+            if (keys.len != self.count) return error.Bail;
+            const found = std.mem.indexOfScalar(u64, keys, key) orelse return error.Bail;
+            assert(keys[found] == key);
+            break :index @intCast(found);
+        } else index: {
+            const distance = @as(i64, try as_int(key)) - self.key_base;
+            if (distance < 0 or distance >= self.count) return error.Bail;
+            break :index @intCast(distance);
+        };
+        assert(index < self.count);
+        const stride = if (self.stride == 0) self.first.width else self.stride;
+        return indexed_field(self.first, index, stride);
+    }
 };
 
 pub const FunctionRead = struct {
@@ -352,7 +371,7 @@ pub const FunctionRead = struct {
     source: StateSource = .current,
 };
 
-fn indexed_field(first: Field, index: u32, stride: u32) Bail!Field {
+pub fn indexed_field(first: Field, index: u32, stride: u32) Bail!Field {
     assert(stride <= std.math.maxInt(u16));
     assert(first.width <= 64);
     const offset = @as(u64, first.offset) + @as(u64, index) * stride;
@@ -931,12 +950,12 @@ pub fn Transition(comptime Word: type) type {
     };
 }
 
-const Stack = struct {
+pub const Stack = struct {
     values: [64]u64 = undefined,
     len: u32 = 0,
     floor: u32 = 0,
 
-    inline fn push(self: *Stack, value: u64) Bail!void {
+    pub inline fn push(self: *Stack, value: u64) Bail!void {
         assert(self.len <= self.values.len);
         if (self.len == self.values.len) return error.Bail;
         self.values[self.len] = value;
@@ -944,7 +963,18 @@ const Stack = struct {
         assert(self.len <= self.values.len);
     }
 
-    inline fn pop(self: *Stack) Bail!u64 {
+    /// Pop an integer and push 1 when it equals any of `codes`, else 0.
+    pub fn push_int_in(self: *Stack, codes: []const u64) Bail!void {
+        assert(self.len <= self.values.len);
+        const v = try as_int(try self.pop());
+        for (codes) |code| {
+            if (v == try as_int(code)) return self.push(1);
+        }
+        assert(self.len < self.values.len);
+        try self.push(0);
+    }
+
+    pub inline fn pop(self: *Stack) Bail!u64 {
         assert(self.len <= self.values.len);
         assert(self.floor <= self.len);
         if (self.len == self.floor) return error.Bail;
@@ -954,12 +984,12 @@ const Stack = struct {
     }
 };
 
-const LoopValues = union(enum) {
+pub const LoopValues = union(enum) {
     ints: struct { next: i64, last: i32 },
     indices: []const u64,
     set: struct { bits: u64, base: i32 },
 
-    fn next_value(self: *LoopValues) Bail!?u64 {
+    pub fn next_value(self: *LoopValues) Bail!?u64 {
         return switch (self.*) {
             .ints => |*ints| value: {
                 if (ints.next > ints.last) break :value null;
@@ -987,7 +1017,7 @@ const LoopValues = union(enum) {
     }
 };
 
-fn int_compare(op: IntCmp, lhs: anytype, rhs: @TypeOf(lhs)) bool {
+pub fn int_compare(op: IntCmp, lhs: anytype, rhs: @TypeOf(lhs)) bool {
     return switch (op) {
         .eq => lhs == rhs,
         .ne => lhs != rhs,
@@ -998,9 +1028,9 @@ fn int_compare(op: IntCmp, lhs: anytype, rhs: @TypeOf(lhs)) bool {
     };
 }
 
-const Arithmetic = enum { add, sub, mul, div_floor, mod, neg };
+pub const Arithmetic = enum { add, sub, mul, div_floor, mod, neg };
 
-fn arithmetic(stack: *Stack, op: Arithmetic) Bail!void {
+pub fn arithmetic(stack: *Stack, op: Arithmetic) Bail!void {
     const rhs: i64 = try as_int(try stack.pop());
     const lhs: i64 = if (op == .neg) 0 else try as_int(try stack.pop());
     assert(rhs >= std.math.minInt(i32) and rhs <= std.math.maxInt(i32));
@@ -1015,7 +1045,7 @@ fn arithmetic(stack: *Stack, op: Arithmetic) Bail!void {
     try stack.push(int_value(std.math.cast(i32, result) orelse return error.Bail));
 }
 
-fn set_member_bit(value: i32, base: i32) u64 {
+pub fn set_member_bit(value: i32, base: i32) u64 {
     const bit = @as(i64, value) - base;
     if (bit < 0 or bit >= 64) return 0;
     assert(bit >= 0);
@@ -1023,10 +1053,10 @@ fn set_member_bit(value: i32, base: i32) u64 {
     return @as(u64, 1) << @intCast(bit);
 }
 
-const SetOp = enum { union_bits, inter, diff, subseteq };
-const SetElementOp = enum { test_bit, add, remove };
+pub const SetOp = enum { union_bits, inter, diff, subseteq };
+pub const SetElementOp = enum { test_bit, add, remove };
 
-fn set_binary(stack: *Stack, op: SetOp) Bail!void {
+pub fn set_binary(stack: *Stack, op: SetOp) Bail!void {
     const rhs = try stack.pop();
     const lhs = try stack.pop();
     assert(stack.len <= stack.values.len - 2);
@@ -1040,7 +1070,7 @@ fn set_binary(stack: *Stack, op: SetOp) Bail!void {
     assert(stack.len < stack.values.len);
 }
 
-fn set_element(stack: *Stack, op: SetElementOp, domain: IntRange) Bail!void {
+pub fn set_element(stack: *Stack, op: SetElementOp, domain: IntRange) Bail!void {
     const value = try as_int(try stack.pop());
     const set = try stack.pop();
     if (@as(i64, domain.hi) - domain.lo >= 64 or domain.lo > domain.hi) return error.Bail;
@@ -1247,7 +1277,9 @@ noinline fn Vm(comptime Word: type) type {
                     const value = try as_int(try stack.pop());
                     try stack.push(@intFromBool(set_member_bit(value, spec.base) & spec.mask != 0));
                 },
-                .int_in_slice => |range| try self.int_in_slice(range),
+                .int_in_slice => |range| {
+                    try self.stack.push_int_in(try pool_slice(u64, self.model.values, range));
+                },
                 .set_union => try set_binary(stack, .union_bits),
                 .set_inter => try set_binary(stack, .inter),
                 .set_diff => try set_binary(stack, .diff),
@@ -1280,17 +1312,6 @@ noinline fn Vm(comptime Word: type) type {
                 },
                 else => unreachable,
             }
-        }
-
-        fn int_in_slice(self: *Self, range: Range) Bail!void {
-            const value = try as_int(try self.stack.pop());
-            const codes = try pool_slice(u64, self.model.values, range);
-            assert(codes.len == range.len);
-            for (codes) |code| {
-                if (value == try as_int(code)) return self.stack.push(1);
-            }
-            assert(self.stack.len < self.stack.values.len);
-            try self.stack.push(0);
         }
 
         fn pop_rule(self: *const Self, word: Word, rule: *const PopRule(Word)) Bail!bool {
@@ -1479,21 +1500,7 @@ noinline fn Vm(comptime Word: type) type {
         fn function_field(self: *const Self, layout: u32, key: u64) Bail!Field {
             if (layout >= self.model.functions.len) return error.Bail;
             assert(layout < self.model.functions.len);
-            const fcn = &self.model.functions[layout];
-            const index = if (fcn.keys) |range| index: {
-                const keys = try pool_slice(u64, self.model.values, range);
-                if (keys.len != fcn.count) return error.Bail;
-                const index = std.mem.indexOfScalar(u64, keys, key) orelse return error.Bail;
-                assert(keys[index] == key);
-                break :index @as(u32, @intCast(index));
-            } else index: {
-                const distance = @as(i64, try as_int(key)) - fcn.key_base;
-                if (distance < 0 or distance >= fcn.count) return error.Bail;
-                break :index @as(u32, @intCast(distance));
-            };
-            assert(index < fcn.count);
-            const stride = if (fcn.stride == 0) fcn.first.width else fcn.stride;
-            return indexed_field(fcn.first, index, stride);
+            return self.model.functions[layout].field_at(self.model.values, key);
         }
 
         fn jump(self: *Self, target: u32) Bail!void {
@@ -2017,7 +2024,7 @@ pub fn eval_view(
     };
 }
 
-fn remap_sym_val(kind: SymElemKind, maps: []const u16, base: u32, len: u16, raw: u64) Bail!u64 {
+pub fn remap_sym_val(kind: SymElemKind, maps: []const u16, base: u32, len: u16, raw: u64) Bail!u64 {
     assert(len <= 512);
     assert(base <= maps.len);
     return switch (kind) {
@@ -2859,22 +2866,10 @@ pub inline fn delta_successor(
     delta: *const DeltaRule(Word),
 ) Bail!?Word {
     const Ops = PackedOps(Word);
-    const rule = &delta.rule;
     assert(!Ops.eql(state, Ops.empty));
     assert(delta.updates.len > 0 or delta.guards.len > 0);
-    if (!Ops.eql(Ops.bit_and(state, rule.guard_mask), rule.guard_val)) return null;
-    for (model.rule_guards[delta.guards.start..][0..delta.guards.len]) |*guard| {
-        if (!try guard.eval(model, state)) return null;
-    }
-    var next = Ops.bit_or(Ops.bit_and(state, rule.write_keep), rule.write_set);
-    for (model.rule_updates[delta.updates.start..][0..delta.updates.len]) |*update| {
-        next = switch (update.*) {
-            .field => try update_field(Word, model, state, next, &update.field),
-            .sequence => try update_sequence(Word, model, state, next, &update.sequence),
-            .conditional => try update_conditional(Word, model, state, next, &update.conditional),
-        };
-    }
-    return next;
+    if (!Ops.eql(Ops.bit_and(state, delta.rule.guard_mask), delta.rule.guard_val)) return null;
+    return delta_body(Word, model, state, delta, true);
 }
 
 inline fn update_conditional(

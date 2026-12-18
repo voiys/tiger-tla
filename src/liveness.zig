@@ -1775,6 +1775,80 @@ const EvalFrame = struct {
     next_kid: u32,
 };
 
+/// Evaluates the boolean formula `root` (constants, atoms, `~`, `/\`, `\/`) with a growable
+/// explicit stack. Atoms go to `atom_fn(ctx, atom_index, p1, p2)`; `/\` and `\/` short-circuit.
+fn eval_bool_heap(
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    stack: *std.ArrayList(EvalFrame),
+    root: TempId,
+    ctx: anytype,
+    comptime atom_fn: anytype,
+    p1: anytype,
+    p2: anytype,
+) Error!bool {
+    assert(pool.level(root) <= level_action);
+    assert(root < pool.nodes.items.len);
+    stack.clearRetainingCapacity();
+    try stack.append(gpa, .{ .node = root, .next_kid = 0 });
+    var last: bool = false;
+    var steps: u32 = 0;
+    while (stack.items.len > 0) : (steps += 1) {
+        if (steps >= steps_max) return error.StepLimitExceeded;
+        const top = &stack.items[stack.items.len - 1];
+        const n = pool.node(top.node);
+        switch (n.kind) {
+            .bool_const => {
+                last = n.a == 1;
+                _ = stack.pop();
+            },
+            .atom => {
+                last = try atom_fn(ctx, n.a, p1, p2);
+                _ = stack.pop();
+            },
+            .not_op => if (top.next_kid == 0) {
+                top.next_kid = 1;
+                try stack.append(gpa, .{ .node = n.a, .next_kid = 0 });
+            } else {
+                last = !last;
+                _ = stack.pop();
+            },
+            .and_op, .or_op => {
+                assert(n.kids_len >= 2);
+                const is_and = n.kind == .and_op;
+                const settled = top.next_kid > 0 and last != is_and;
+                if (settled or top.next_kid == n.kids_len) {
+                    _ = stack.pop();
+                } else {
+                    const kid = pool.kids.items[n.kids_start + top.next_kid];
+                    top.next_kid += 1;
+                    try stack.append(gpa, .{ .node = kid, .next_kid = 0 });
+                }
+            },
+            .always, .eventually => unreachable,
+        }
+    }
+    return last;
+}
+
+/// Fills `todo` with the literals of `idxs` not evaluated yet and returns how many there are;
+/// null when an already evaluated one is unsatisfied (so the whole conjunction fails).
+fn gather_todo(done: []u64, sat: []u64, todo: []u64, idxs: []const u32) ?usize {
+    assert(done.len == sat.len);
+    assert(done.len == todo.len);
+    @memset(todo, 0);
+    var left: usize = 0;
+    for (idxs) |u| {
+        if (mask_test(done, u)) {
+            if (!mask_test(sat, u)) return null;
+        } else if (!mask_test(todo, u)) {
+            mask_set(todo, u);
+            left += 1;
+        }
+    }
+    return left;
+}
+
 const Checker = struct {
     gpa: std.mem.Allocator,
     pool: *const TempExprPool,
@@ -2008,46 +2082,9 @@ const Checker = struct {
     fn eval_pred_heap(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
         assert(self.pool.level(root) <= level_action);
         assert(state < self.live.state_count);
-        self.eval_stack.clearRetainingCapacity();
-        try self.eval_stack.append(self.gpa, .{ .node = root, .next_kid = 0 });
-        var last: bool = false;
-        var steps: u32 = 0;
-        while (self.eval_stack.items.len > 0) : (steps += 1) {
-            if (steps >= steps_max) return error.StepLimitExceeded;
-            const top = &self.eval_stack.items[self.eval_stack.items.len - 1];
-            const n = self.pool.node(top.node);
-            switch (n.kind) {
-                .bool_const => {
-                    last = n.a == 1;
-                    _ = self.eval_stack.pop();
-                },
-                .atom => {
-                    last = try self.eval_atom(n.a, state, edge);
-                    _ = self.eval_stack.pop();
-                },
-                .not_op => if (top.next_kid == 0) {
-                    top.next_kid = 1;
-                    try self.eval_stack.append(self.gpa, .{ .node = n.a, .next_kid = 0 });
-                } else {
-                    last = !last;
-                    _ = self.eval_stack.pop();
-                },
-                .and_op, .or_op => {
-                    assert(n.kids_len >= 2);
-                    const is_and = n.kind == .and_op;
-                    const settled = top.next_kid > 0 and last != is_and;
-                    if (settled or top.next_kid == n.kids_len) {
-                        _ = self.eval_stack.pop();
-                    } else {
-                        const kid = self.pool.kids.items[n.kids_start + top.next_kid];
-                        top.next_kid += 1;
-                        try self.eval_stack.append(self.gpa, .{ .node = kid, .next_kid = 0 });
-                    }
-                },
-                .always, .eventually => unreachable,
-            }
-        }
-        return last;
+        const atom_fn = Checker.eval_atom;
+        const stack = &self.eval_stack;
+        return eval_bool_heap(self.gpa, self.pool, stack, root, self, atom_fn, state, edge);
     }
 };
 
@@ -3118,16 +3155,7 @@ const Search = struct {
         const done = self.masks.done_s.items;
         const sat = self.masks.sat_s.items;
         const todo = self.masks.todo_s.items;
-        @memset(todo, 0);
-        var left: usize = 0;
-        for (idxs) |u| {
-            if (mask_test(done, u)) {
-                if (!mask_test(sat, u)) return false;
-            } else if (!mask_test(todo, u)) {
-                mask_set(todo, u);
-                left += 1;
-            }
-        }
+        var left = gather_todo(done, sat, todo, idxs) orelse return false;
         if (left == 0) return true;
         const lits = self.masks.class_ae_s.items;
         for (members) |m| {
@@ -3162,16 +3190,7 @@ const Search = struct {
         const done = self.masks.done_a.items;
         const sat = self.masks.sat_a.items;
         const todo = self.masks.todo_a.items;
-        @memset(todo, 0);
-        var left: usize = 0;
-        for (idxs) |u| {
-            if (mask_test(done, u)) {
-                if (!mask_test(sat, u)) return false;
-            } else if (!mask_test(todo, u)) {
-                mask_set(todo, u);
-                left += 1;
-            }
-        }
+        var left = gather_todo(done, sat, todo, idxs) orelse return false;
         if (left == 0) return true;
         const lits = self.masks.class_ae_a.items;
         for (members) |m| {
@@ -4460,46 +4479,11 @@ pub const SafetyMonitor = struct {
         ev: SafetyEval,
     ) Error!bool {
         assert(self.pool.level(root) <= level_state);
-        self.eval_stack.clearRetainingCapacity();
+        assert(self.eval_stack.items.len == 0);
         defer self.eval_stack.clearRetainingCapacity();
-        try self.eval_stack.append(self.gpa, .{ .node = root, .next_kid = 0 });
-        var last = false;
-        var steps: u32 = 0;
-        while (self.eval_stack.items.len > 0) : (steps += 1) {
-            if (steps >= steps_max) return error.StepLimitExceeded;
-            const top = &self.eval_stack.items[self.eval_stack.items.len - 1];
-            const n = self.pool.node(top.node);
-            switch (n.kind) {
-                .bool_const => {
-                    last = n.a == 1;
-                    _ = self.eval_stack.pop();
-                },
-                .atom => {
-                    last = try self.eval_state_atom(n.a, state_id, ev);
-                    _ = self.eval_stack.pop();
-                },
-                .not_op => if (top.next_kid == 0) {
-                    top.next_kid = 1;
-                    try self.eval_stack.append(self.gpa, .{ .node = n.a, .next_kid = 0 });
-                } else {
-                    last = !last;
-                    _ = self.eval_stack.pop();
-                },
-                .and_op, .or_op => {
-                    assert(n.kids_len >= 2);
-                    const is_and = n.kind == .and_op;
-                    if ((top.next_kid > 0 and last != is_and) or top.next_kid == n.kids_len) {
-                        _ = self.eval_stack.pop();
-                    } else {
-                        const kid = self.pool.kids.items[n.kids_start + top.next_kid];
-                        top.next_kid += 1;
-                        try self.eval_stack.append(self.gpa, .{ .node = kid, .next_kid = 0 });
-                    }
-                },
-                .always, .eventually => unreachable,
-            }
-        }
-        return last;
+        const atom_fn = SafetyMonitor.eval_state_atom;
+        const stack = &self.eval_stack;
+        return eval_bool_heap(self.gpa, self.pool, stack, root, self, atom_fn, state_id, ev);
     }
 
     fn eval_state_atom(

@@ -490,6 +490,54 @@ pub const PackedSchema = struct {
         }
     }
 
+    /// Moves `cur` into the child of its container node selected by `key`; false if `cur` is a
+    /// leaf/bitset or the key is outside the domain.
+    inline fn descend_key(
+        self: *const PackedSchema,
+        pool: *const ValuePool,
+        cur: *ChildStep,
+        key: ValueId,
+    ) bool {
+        assert(cur.child_node < self.nodes.len);
+        assert(cur.rel_slot <= max_flat_slots);
+        const kind = self.nodes[cur.child_node].kind;
+        if (kind == .leaf or kind == .bitset_set) return false;
+        const d = self.lookup_key(cur.child_node, pool, key) orelse return false;
+        const st = self.child_at(cur.child_node, d);
+        cur.child_node = st.child_node;
+        cur.rel_slot += st.rel_slot;
+        return true;
+    }
+
+    /// Moves `cur` into field `field` of its record node; false if it is not a record or lacks it.
+    inline fn descend_field(self: *const PackedSchema, cur: *ChildStep, field: StrId) bool {
+        assert(cur.child_node < self.nodes.len);
+        assert(cur.rel_slot <= max_flat_slots);
+        if (self.nodes[cur.child_node].kind != .fixed_record) return false;
+        const d = self.lookup_field(cur.child_node, field) orelse return false;
+        const st = self.child_at(cur.child_node, d);
+        cur.child_node = st.child_node;
+        cur.rel_slot += st.rel_slot;
+        return true;
+    }
+
+    /// The variable's root as a walk cursor (node and flat slot of the whole variable).
+    inline fn var_cursor(self: *const PackedSchema, var_idx: u16) ChildStep {
+        assert(self.active);
+        assert(var_idx < self.n_vars);
+        return .{
+            .child_node = self.var_roots[var_idx],
+            .rel_slot = self.var_slot_start[var_idx],
+        };
+    }
+
+    /// The flat slot `cur` points at when it is a leaf, else null.
+    inline fn leaf_slot_of(self: *const PackedSchema, cur: ChildStep) ?u16 {
+        assert(cur.child_node < self.nodes.len);
+        assert(cur.rel_slot <= max_flat_slots);
+        return if (self.nodes[cur.child_node].kind == .leaf) cur.rel_slot else null;
+    }
+
     /// Resolves `(var_idx, key1, key2)` to a flat leaf slot index, or `null` if non-leaf/OOB.
     pub fn resolve_leaf_slot(
         self: *const PackedSchema,
@@ -500,23 +548,12 @@ pub const PackedSchema = struct {
     ) ?u16 {
         assert(self.active);
         assert(var_idx < self.n_vars);
-        var ni = self.var_roots[var_idx];
-        var slot = self.var_slot_start[var_idx];
+        var cur = self.var_cursor(var_idx);
         if (key1 != none) {
-            if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
-            const d1 = self.lookup_key(ni, pool, key1) orelse return null;
-            const st1 = self.child_at(ni, d1);
-            ni = st1.child_node;
-            slot += st1.rel_slot;
-            if (key2 != none) {
-                if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
-                const d2 = self.lookup_key(ni, pool, key2) orelse return null;
-                const st2 = self.child_at(ni, d2);
-                ni = st2.child_node;
-                slot += st2.rel_slot;
-            }
+            if (!self.descend_key(pool, &cur, key1)) return null;
+            if (key2 != none and !self.descend_key(pool, &cur, key2)) return null;
         }
-        return if (self.nodes[ni].kind == .leaf) slot else null;
+        return self.leaf_slot_of(cur);
     }
 
     /// Resolves `(var_idx, opt_key1, field_str)` to a flat leaf slot, or `null` if non-leaf/OOB.
@@ -529,21 +566,10 @@ pub const PackedSchema = struct {
     ) ?u16 {
         assert(self.active);
         assert(var_idx < self.n_vars);
-        var ni = self.var_roots[var_idx];
-        var slot = self.var_slot_start[var_idx];
-        if (key1 != none) {
-            if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
-            const d1 = self.lookup_key(ni, pool, key1) orelse return null;
-            const st1 = self.child_at(ni, d1);
-            ni = st1.child_node;
-            slot += st1.rel_slot;
-        }
-        if (self.nodes[ni].kind != .fixed_record) return null;
-        const df = self.lookup_field(ni, field) orelse return null;
-        const stf = self.child_at(ni, df);
-        ni = stf.child_node;
-        slot += stf.rel_slot;
-        return if (self.nodes[ni].kind == .leaf) slot else null;
+        var cur = self.var_cursor(var_idx);
+        if (key1 != none and !self.descend_key(pool, &cur, key1)) return null;
+        if (!self.descend_field(&cur, field)) return null;
+        return self.leaf_slot_of(cur);
     }
 
     /// Resolves `(var_idx, key1, key2, field_str)` to a flat leaf slot, or `null` if non-leaf/OOB.
@@ -557,24 +583,11 @@ pub const PackedSchema = struct {
     ) ?u16 {
         assert(self.active);
         assert(var_idx < self.n_vars);
-        var ni = self.var_roots[var_idx];
-        var slot = self.var_slot_start[var_idx];
-        if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
-        const d1 = self.lookup_key(ni, pool, key1) orelse return null;
-        const st1 = self.child_at(ni, d1);
-        ni = st1.child_node;
-        slot += st1.rel_slot;
-        if (self.nodes[ni].kind == .leaf or self.nodes[ni].kind == .bitset_set) return null;
-        const d2 = self.lookup_key(ni, pool, key2) orelse return null;
-        const st2 = self.child_at(ni, d2);
-        ni = st2.child_node;
-        slot += st2.rel_slot;
-        if (self.nodes[ni].kind != .fixed_record) return null;
-        const df = self.lookup_field(ni, field) orelse return null;
-        const stf = self.child_at(ni, df);
-        ni = stf.child_node;
-        slot += stf.rel_slot;
-        return if (self.nodes[ni].kind == .leaf) slot else null;
+        var cur = self.var_cursor(var_idx);
+        if (!self.descend_key(pool, &cur, key1)) return null;
+        if (!self.descend_key(pool, &cur, key2)) return null;
+        if (!self.descend_field(&cur, field)) return null;
+        return self.leaf_slot_of(cur);
     }
 
     /// Returns the domain key `ValueId` for element `elem_idx` of a container node.
@@ -2138,30 +2151,55 @@ pub fn fingerprint_var(
         if (nd.uniform) {
             const cnd = schema.nodes[nd.child_node];
             if (cnd.kind == .leaf) {
-                return fp_flat_1d_g(schema, gfps, nd, row_slots[start..]);
+                return fp_flat_1d(schema, GlobalFps{ .gfps = gfps }, nd, row_slots[start..]);
             }
             if (cnd.uniform and schema.nodes[cnd.child_node].kind == .leaf) {
-                return fp_flat_2d_g(schema, gfps, nd, cnd, row_slots[start..]);
+                return fp_flat_2d(schema, GlobalFps{ .gfps = gfps }, nd, cnd, row_slots[start..]);
             }
         }
         return fp_node_general(schema, leaves, null, root_ni, row_slots[start..]);
     }
-    if (nd.kind == .leaf) return WorkerLeafBuf.fp_of(leaves, wbuf, row_slots[start]);
+    const pf: PoolFps = .{ .leaves = leaves, .wbuf = wbuf };
+    if (nd.kind == .leaf) return pf.at(row_slots[start]);
     if (nd.uniform) {
         const cnd = schema.nodes[nd.child_node];
         if (cnd.kind == .leaf) {
-            return fp_flat_1d(schema, leaves, wbuf, nd, row_slots[start..]);
+            return fp_flat_1d(schema, pf, nd, row_slots[start..]);
         }
         if (cnd.uniform and schema.nodes[cnd.child_node].kind == .leaf) {
-            return fp_flat_2d(schema, leaves, wbuf, nd, cnd, row_slots[start..]);
+            return fp_flat_2d(schema, pf, nd, cnd, row_slots[start..]);
         }
     }
     return fp_node_general(schema, leaves, wbuf, root_ni, row_slots[start..]);
 }
 
-inline fn fp_flat_1d_g(
-    schema: *const PackedSchema,
+/// Leaf fingerprints straight from the global table (no worker-local leaves possible).
+const GlobalFps = struct {
     gfps: []const Fp128,
+
+    inline fn at(self: GlobalFps, lid: LeafId) Fp128 {
+        assert((lid & local_leaf_bit) == 0);
+        assert(lid < self.gfps.len);
+        return self.gfps[lid];
+    }
+};
+
+/// Leaf fingerprints of global leaves and of the worker's staged local leaves.
+const PoolFps = struct {
+    leaves: *const PackedLeafPool,
+    wbuf: ?*const WorkerLeafBuf,
+
+    inline fn at(self: PoolFps, lid: LeafId) Fp128 {
+        assert(lid != leaf_none);
+        assert((lid & local_leaf_bit) == 0 or self.wbuf != null);
+        return WorkerLeafBuf.fp_of(self.leaves, self.wbuf, lid);
+    }
+};
+
+/// Fingerprint of a flat tuple/function of leaves; `src` is a `GlobalFps` or `PoolFps`.
+inline fn fp_flat_1d(
+    schema: *const PackedSchema,
+    src: anytype,
     nd: ShapeNode,
     slots: []const LeafId,
 ) Fp128 {
@@ -2172,14 +2210,14 @@ inline fn fp_flat_1d_g(
     var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, nd.len) << 5));
     if (nd.kind == .fixed_tuple) {
         for (slots[0..nd.len]) |lid| {
-            const vf = gfps[lid];
+            const vf = src.at(lid);
             lo = ValuePool.mix_add(lo, vf.lo);
             hi = ValuePool.mix_add2(hi, vf.hi);
         }
     } else {
         const dfps = schema.dom_fps[nd.fp_start..][0..nd.len];
         for (slots[0..nd.len], dfps) |lid, kf| {
-            const vf = gfps[lid];
+            const vf = src.at(lid);
             lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), vf.lo);
             hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), vf.hi);
         }
@@ -2187,78 +2225,10 @@ inline fn fp_flat_1d_g(
     return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
 }
 
-inline fn fp_flat_2d_g(
-    schema: *const PackedSchema,
-    gfps: []const Fp128,
-    outer: ShapeNode,
-    inner: ShapeNode,
-    slots: []const LeafId,
-) Fp128 {
-    assert(outer.kind == .fixed_tuple or outer.kind == .fixed_fcn);
-    assert(inner.kind == .fixed_tuple or inner.kind == .fixed_fcn);
-    const tag_word: u64 = if (outer.kind == .fixed_tuple) 5 else 8;
-    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, outer.len) << 4));
-    var hi = ValuePool.mix_add2(
-        ValuePool.hash_seed2,
-        (tag_word +% 17) ^ (@as(u64, outer.len) << 5),
-    );
-    const stride = inner.len;
-    if (outer.kind == .fixed_tuple) {
-        var j: u16 = 0;
-        while (j < outer.len) : (j += 1) {
-            const cf = fp_flat_1d_g(schema, gfps, inner, slots[j * stride ..]);
-            lo = ValuePool.mix_add(lo, cf.lo);
-            hi = ValuePool.mix_add2(hi, cf.hi);
-        }
-    } else {
-        const dfps = schema.dom_fps[outer.fp_start..][0..outer.len];
-        var j: u16 = 0;
-        while (j < outer.len) : (j += 1) {
-            const kf = dfps[j];
-            const cf = fp_flat_1d_g(schema, gfps, inner, slots[j * stride ..]);
-            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), cf.lo);
-            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), cf.hi);
-        }
-    }
-    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
-}
-
-inline fn fp_flat_1d(
-    schema: *const PackedSchema,
-    leaves: *const PackedLeafPool,
-    wbuf: ?*const WorkerLeafBuf,
-    nd: ShapeNode,
-    slots: []const LeafId,
-) Fp128 {
-    assert(nd.kind == .fixed_tuple or nd.kind == .fixed_fcn);
-    assert(slots.len >= nd.len);
-    const tag_word: u64 = if (nd.kind == .fixed_tuple) 5 else 8;
-    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, nd.len) << 4));
-    var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, nd.len) << 5));
-    if (nd.kind == .fixed_tuple) {
-        var j: u16 = 0;
-        while (j < nd.len) : (j += 1) {
-            const vf = WorkerLeafBuf.fp_of(leaves, wbuf, slots[j]);
-            lo = ValuePool.mix_add(lo, vf.lo);
-            hi = ValuePool.mix_add2(hi, vf.hi);
-        }
-    } else {
-        const dfps = schema.dom_fps[nd.fp_start..][0..nd.len];
-        var j: u16 = 0;
-        while (j < nd.len) : (j += 1) {
-            const kf = dfps[j];
-            const vf = WorkerLeafBuf.fp_of(leaves, wbuf, slots[j]);
-            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), vf.lo);
-            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), vf.hi);
-        }
-    }
-    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
-}
-
+/// Fingerprint of a flat 2-D tuple/function of leaves; `src` is a `GlobalFps` or `PoolFps`.
 inline fn fp_flat_2d(
     schema: *const PackedSchema,
-    leaves: *const PackedLeafPool,
-    wbuf: ?*const WorkerLeafBuf,
+    src: anytype,
     outer: ShapeNode,
     inner: ShapeNode,
     slots: []const LeafId,
@@ -2275,7 +2245,7 @@ inline fn fp_flat_2d(
     if (outer.kind == .fixed_tuple) {
         var j: u16 = 0;
         while (j < outer.len) : (j += 1) {
-            const cf = fp_flat_1d(schema, leaves, wbuf, inner, slots[j * stride ..]);
+            const cf = fp_flat_1d(schema, src, inner, slots[j * stride ..]);
             lo = ValuePool.mix_add(lo, cf.lo);
             hi = ValuePool.mix_add2(hi, cf.hi);
         }
@@ -2284,7 +2254,7 @@ inline fn fp_flat_2d(
         var j: u16 = 0;
         while (j < outer.len) : (j += 1) {
             const kf = dfps[j];
-            const cf = fp_flat_1d(schema, leaves, wbuf, inner, slots[j * stride ..]);
+            const cf = fp_flat_1d(schema, src, inner, slots[j * stride ..]);
             lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), cf.lo);
             hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), cf.hi);
         }

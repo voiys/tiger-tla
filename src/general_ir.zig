@@ -4188,6 +4188,21 @@ fn match_rec_set_extrema(
 ) ?RecSetExtrema {
     assert(body != invalid);
     assert(env.frozen);
+    const h = match_rec_set_header(env, defs_r, body) orelse return null;
+    return match_rec_set_extrema_body(env, h.fbody, h.f_name, h.var_name, h.s_node);
+}
+
+const RecSetHeader = struct { f_name: StrId, var_name: StrId, s_node: NodeId, fbody: NodeId };
+
+/// Shared frame of the recursive set LET idioms: `LET F[T \in SUBSET S] == fbody IN F[S]`
+/// with a plain `S` identifier that shadows neither `F` nor `T`.
+fn match_rec_set_header(
+    env: *const ModelEnv,
+    defs_r: ast.RangeSlice,
+    body: NodeId,
+) ?RecSetHeader {
+    assert(body != invalid and env.frozen);
+    assert(defs_r.start <= env.store.def_ids.items.len);
     if (env.any_shadowed_ops != 0 or defs_r.len != 1) return null;
     const did = AstStore.get_slice(DefId, &env.store.def_ids, defs_r)[0];
     const d = env.def_of(did);
@@ -4199,7 +4214,7 @@ fn match_rec_set_extrema(
     if (fd.rec_name != d.name or fd.bounds.len != 1) return null;
     const b = AstStore.get_slice(ast.Bound, &env.store.bounds, fd.bounds)[0];
     if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return null;
-    const t_name = env.str_ids(b.names)[0];
+    const var_name = env.str_ids(b.names)[0];
     const ps = switch (env.node(b.set_node)) {
         .op => |o| o,
         else => return null,
@@ -4216,9 +4231,9 @@ fn match_rec_set_extrema(
         .ident => |i| if (i.module_alias == invalid) i.name else return null,
         else => return null,
     };
-    if (s_id == d.name or t_name == d.name) return null;
+    if (s_id == d.name or var_name == d.name) return null;
     if (!is_plain_ident(env, bargs[0], s_id)) return null;
-    return match_rec_set_extrema_body(env, fd.body, d.name, t_name, s_node);
+    return .{ .f_name = d.name, .var_name = var_name, .s_node = s_node, .fbody = fd.body };
 }
 
 fn match_rec_set_extrema_body(
@@ -4383,37 +4398,8 @@ fn match_fcn_peel_call(
 fn match_rec_set_fold(env: *const ModelEnv, defs_r: ast.RangeSlice, body: NodeId) ?RecSetFold {
     assert(body != invalid and env.frozen);
     assert(defs_r.start <= env.store.def_ids.items.len);
-    if (env.any_shadowed_ops != 0 or defs_r.len != 1) return null;
-    const did = AstStore.get_slice(DefId, &env.store.def_ids, defs_r)[0];
-    const d = env.def_of(did);
-    if (env.def_params(did).len != 0 or d.body == invalid) return null;
-    const fd = switch (env.node(d.body)) {
-        .fcn_def => |f| f,
-        else => return null,
-    };
-    if (fd.rec_name != d.name or fd.bounds.len != 1) return null;
-    const b = AstStore.get_slice(ast.Bound, &env.store.bounds, fd.bounds)[0];
-    if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return null;
-    const s_name = env.str_ids(b.names)[0];
-    const ps = switch (env.node(b.set_node)) {
-        .op => |o| o,
-        else => return null,
-    };
-    if (ps.kind != .powerset or ps.args.len != 1) return null;
-    const s_node = env.node_ids(ps.args)[0];
-    const bfa = switch (env.node(body)) {
-        .fcn_apply => |fa| fa,
-        else => return null,
-    };
-    const bargs = env.node_ids(bfa.args);
-    if (bargs.len != 1 or !is_plain_ident(env, bfa.fcn, d.name)) return null;
-    const s_id = switch (env.node(s_node)) {
-        .ident => |i| if (i.module_alias == invalid) i.name else return null,
-        else => return null,
-    };
-    if (!is_plain_ident(env, bargs[0], s_id)) return null;
-    if (s_id == d.name or s_name == d.name) return null;
-    return match_rec_set_fold_body(env, fd.body, d.name, s_name, s_node);
+    const h = match_rec_set_header(env, defs_r, body) orelse return null;
+    return match_rec_set_fold_body(env, h.fbody, h.f_name, h.var_name, h.s_node);
 }
 
 fn match_rec_set_fold_body(
@@ -16760,49 +16746,76 @@ const Compiler = struct {
                     .bind_limit = t.bind_limit,
                 });
             },
-            1 => {
-                const vslot: u16 = @intCast(t.aux1);
-                _ = try self.emit(.{ .op = .store_local, .a = vslot }, t.node);
-                _ = try self.emit(.{ .op = .load_local, .a = vslot }, t.node);
-                self.tasks.items[ti].step = 2;
-                try self.push_task(.{
-                    .kind = .expr,
-                    .node = fl.bound.set_node,
-                    .env = fl.set_env,
-                    .primed = t.primed,
-                    .lazy = true,
-                    .bind_limit = fl.set_bind,
-                });
-            },
-            2 => {
-                _ = try self.emit(.{ .op = .in_set, .a = 2 }, t.node);
-                const jskip = try self.emit(.{ .op = .jmp_false_keep }, t.node);
-                const br = (try self.bind_single_bound(
-                    fl.bound,
-                    @intCast(t.aux1),
-                    0,
-                    fl.set_bind,
-                )) orelse return;
-                self.tasks.items[ti].aux2 = br.base;
-                self.tasks.items[ti].aux3 = jskip;
-                self.tasks.items[ti].step = 3;
-                try self.push_task(.{
-                    .kind = .expr,
-                    .node = fl.pred,
-                    .env = fl.set_env,
-                    .primed = t.primed,
-                    .bind_limit = br.head,
-                });
-            },
-            else => {
-                self.binds.shrinkRetainingCapacity(t.aux2);
-                _ = try self.emit(.{ .op = .to_bool }, t.node);
-                self.code.items[t.aux3].a = self.rel_pc();
-                if (negate) _ = try self.emit(.{ .op = .not_op, .a = 1 }, t.node);
-                self.release_locals(t.slot);
-                _ = self.tasks.pop();
-            },
+            1 => try self.in_filter_probe(ti, t, @intCast(t.aux1), fl, 2),
+            2 => try self.in_filter_test(ti, t, fl, 3),
+            else => try self.in_filter_finish(t, negate),
         }
+    }
+
+    /// Spills the element into `vslot`, reloads it, and queues the filter's domain set.
+    fn in_filter_probe(
+        self: *Compiler,
+        ti: usize,
+        t: Task,
+        vslot: u16,
+        fl: InFilter,
+        next_step: u16,
+    ) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        assert(next_step > t.step);
+        _ = try self.emit(.{ .op = .store_local, .a = vslot }, t.node);
+        _ = try self.emit(.{ .op = .load_local, .a = vslot }, t.node);
+        self.tasks.items[ti].step = next_step;
+        try self.push_task(.{
+            .kind = .expr,
+            .node = fl.bound.set_node,
+            .env = fl.set_env,
+            .primed = t.primed,
+            .lazy = true,
+            .bind_limit = fl.set_bind,
+        });
+    }
+
+    /// Emits the membership test and a short-circuit jump, binds the filter variable, and
+    /// queues the predicate.
+    fn in_filter_test(
+        self: *Compiler,
+        ti: usize,
+        t: Task,
+        fl: InFilter,
+        next_step: u16,
+    ) error{OutOfMemory}!void {
+        assert(ti < self.tasks.items.len);
+        assert(next_step > t.step);
+        _ = try self.emit(.{ .op = .in_set, .a = 2 }, t.node);
+        const jskip = try self.emit(.{ .op = .jmp_false_keep }, t.node);
+        const br = (try self.bind_single_bound(
+            fl.bound,
+            @intCast(t.aux1),
+            0,
+            fl.set_bind,
+        )) orelse return;
+        self.tasks.items[ti].aux2 = br.base;
+        self.tasks.items[ti].aux3 = jskip;
+        self.tasks.items[ti].step = next_step;
+        try self.push_task(.{
+            .kind = .expr,
+            .node = fl.pred,
+            .env = fl.set_env,
+            .primed = t.primed,
+            .bind_limit = br.head,
+        });
+    }
+
+    fn in_filter_finish(self: *Compiler, t: Task, negate: bool) error{OutOfMemory}!void {
+        assert(t.kind == .expr or t.kind == .in_filter);
+        assert(t.aux3 < self.code.items.len);
+        self.binds.shrinkRetainingCapacity(t.aux2);
+        _ = try self.emit(.{ .op = .to_bool }, t.node);
+        self.code.items[t.aux3].a = self.rel_pc();
+        if (negate) _ = try self.emit(.{ .op = .not_op, .a = 1 }, t.node);
+        self.release_locals(t.slot);
+        _ = self.tasks.pop();
     }
 
     const ApplyFilterTarget = struct {
@@ -16934,52 +16947,22 @@ const Compiler = struct {
         const t = self.tasks.items[ti];
         assert(t.kind == .in_filter and self.env.node(t.aux4) == .set_filter);
         const sf = self.env.node(t.aux4).set_filter;
+        const fl: InFilter = .{
+            .bound = sf.bound,
+            .pred = sf.pred,
+            .set_env = t.env,
+            .set_bind = t.bind_limit,
+        };
         switch (t.step) {
             0 => {
                 const saved = self.next_local;
                 const vslot = self.alloc_locals(1) orelse return;
-                _ = try self.emit(.{ .op = .store_local, .a = vslot }, t.node);
-                _ = try self.emit(.{ .op = .load_local, .a = vslot }, t.node);
                 self.tasks.items[ti].slot = saved;
                 self.tasks.items[ti].aux1 = vslot;
-                self.tasks.items[ti].step = 1;
-                try self.push_task(.{
-                    .kind = .expr,
-                    .node = sf.bound.set_node,
-                    .env = t.env,
-                    .primed = t.primed,
-                    .lazy = true,
-                    .bind_limit = t.bind_limit,
-                });
+                try self.in_filter_probe(ti, t, vslot, fl, 1);
             },
-            1 => {
-                _ = try self.emit(.{ .op = .in_set, .a = 2 }, t.node);
-                const jskip = try self.emit(.{ .op = .jmp_false_keep }, t.node);
-                const br = (try self.bind_single_bound(
-                    sf.bound,
-                    @intCast(t.aux1),
-                    0,
-                    t.bind_limit,
-                )) orelse return;
-                self.tasks.items[ti].aux2 = br.base;
-                self.tasks.items[ti].aux3 = jskip;
-                self.tasks.items[ti].step = 2;
-                try self.push_task(.{
-                    .kind = .expr,
-                    .node = sf.pred,
-                    .env = t.env,
-                    .primed = t.primed,
-                    .bind_limit = br.head,
-                });
-            },
-            else => {
-                self.binds.shrinkRetainingCapacity(t.aux2);
-                _ = try self.emit(.{ .op = .to_bool }, t.node);
-                self.code.items[t.aux3].a = self.rel_pc();
-                if (t.lazy) _ = try self.emit(.{ .op = .not_op, .a = 1 }, t.node);
-                self.release_locals(t.slot);
-                _ = self.tasks.pop();
-            },
+            1 => try self.in_filter_test(ti, t, fl, 2),
+            else => try self.in_filter_finish(t, t.lazy),
         }
     }
 
@@ -27837,7 +27820,23 @@ pub const VmExec = struct {
         st: *VmState,
     ) error{OutOfMemory}!StepStatus {
         assert(st.sp >= 2);
-        const leaf_c = self.except_leaf_depth;
+        assert(st.ep <= self.except_pos.len);
+        return self.except_step_impl(true, inst, pool, st);
+    }
+
+    /// One EXCEPT path step over a function-like value on the stack. `leaf` selects the
+    /// packed-row leaf walk, which unwinds by `except_leaf_depth` and tracks it, instead
+    /// of the generic walk, which unwinds by `inst.c`.
+    inline fn except_step_impl(
+        self: *VmExec,
+        comptime leaf: bool,
+        inst: Inst,
+        pool: *ValuePool,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp >= 2);
+        assert(st.ep <= self.except_pos.len);
+        const unwind: usize = if (leaf) self.except_leaf_depth else inst.c;
         const key = self.stack[st.sp - 1];
         const base = self.stack[st.sp - 2];
         if (pool.tag(base) == .lazy_fcn) return .fallback;
@@ -27845,9 +27844,9 @@ pub const VmExec = struct {
         if (st.ep >= self.except_pos.len) return .fallback;
         const pos = pool.fcn_find_fast(base, key) orelse
             (pool.fcn_find(base, key) catch |err| return map_err(err)) orelse {
-            st.sp -= 2 + leaf_c;
-            st.ep -= leaf_c;
-            self.except_leaf_depth = 0;
+            st.sp -= (if (leaf) 2 else 1) + unwind;
+            st.ep -= unwind;
+            if (leaf) self.except_leaf_depth = 0;
             st.pc = st.base + inst.b;
             return .ok;
         };
@@ -27855,7 +27854,7 @@ pub const VmExec = struct {
         self.except_pos[st.ep] = pos;
         st.ep += 1;
         st.sp -= 1;
-        self.except_leaf_depth = leaf_c + 1;
+        if (leaf) self.except_leaf_depth = @intCast(unwind + 1);
         if (inst.flags != 0) {
             self.locals[st.local_base + inst.a] = child;
         } else {
@@ -30757,30 +30756,7 @@ pub const VmExec = struct {
     ) error{OutOfMemory}!StepStatus {
         assert(st.sp >= 2);
         assert(st.ep <= self.except_pos.len);
-        const key = self.stack[st.sp - 1];
-        const base = self.stack[st.sp - 2];
-        if (pool.tag(base) == .lazy_fcn) return .fallback;
-        if (!pool.is_fcn_like(base)) return .eval_failed;
-        if (st.ep >= self.except_pos.len) return .fallback;
-        const pos = pool.fcn_find_fast(base, key) orelse
-            (pool.fcn_find(base, key) catch |err| return map_err(err)) orelse {
-            st.sp -= 1 + inst.c;
-            st.ep -= inst.c;
-            st.pc = st.base + inst.b;
-            return .ok;
-        };
-        const child = pool.fcn_val_at(base, pos);
-        self.except_pos[st.ep] = pos;
-        st.ep += 1;
-        st.sp -= 1;
-        if (inst.flags != 0) {
-            self.locals[st.local_base + inst.a] = child;
-        } else {
-            if (st.sp >= max_vm_stack) return .fallback;
-            self.stack[st.sp] = child;
-            st.sp += 1;
-        }
-        return .ok;
+        return self.except_step_impl(false, inst, pool, st);
     }
 
     fn exec_except_unwind(
@@ -31122,6 +31098,112 @@ fn run_vm_actions(
     }
 }
 
+/// Test fixture that owns the string pool, AST store, cfg and `ModelEnv` of one parsed
+/// model. It is pinned in place: `env` points into `strings`, `store` and `cfg`.
+const TestModel = struct {
+    strings: intern.StringPool,
+    store: AstStore,
+    loaded: module_loader.Loaded,
+    cfg: ast.CfgSpec,
+    env: ModelEnv,
+    stage: Stage,
+    has_loaded: bool,
+
+    const Stage = enum { open, cfg_parsed, ready };
+
+    /// Parses `tla_src` and `cfg_src` into a ready `env`. On error nothing is left to free.
+    fn init_in_place(
+        self: *TestModel,
+        gpa: std.mem.Allocator,
+        tla_src: []const u8,
+        cfg_src: []const u8,
+    ) !void {
+        assert(tla_src.len > 0);
+        assert(cfg_src.len > 0);
+        try self.init_stubbed_in_place(gpa, &.{}, tla_src, cfg_src);
+    }
+
+    /// Like `init_in_place`, but first parses each module in `stubs` (dependencies of
+    /// `tla_src`, in order) into the same store.
+    fn init_stubbed_in_place(
+        self: *TestModel,
+        gpa: std.mem.Allocator,
+        stubs: []const []const u8,
+        tla_src: []const u8,
+        cfg_src: []const u8,
+    ) !void {
+        assert(tla_src.len > 0);
+        assert(cfg_src.len > 0);
+        try intern.StringPool.init_in_place(&self.strings, gpa);
+        AstStore.init_in_place(&self.store);
+        self.stage = .open;
+        self.has_loaded = false;
+        errdefer self.deinit(gpa);
+        var diag: parser.Diagnostic = .{};
+        for (stubs) |stub| {
+            _ = try parser.parse_module_diagnostic(gpa, &self.strings, &self.store, stub, &diag);
+        }
+        const root = try parser.parse_module_diagnostic(
+            gpa,
+            &self.strings,
+            &self.store,
+            tla_src,
+            &diag,
+        );
+        try cfg_parser.parse(gpa, &self.strings, cfg_src, &self.cfg);
+        self.stage = .cfg_parsed;
+        try self.open_env(gpa, root);
+    }
+
+    /// Like `init_in_place`, but resolves `tla_src` and its EXTENDS through the module loader.
+    fn init_loaded_in_place(
+        self: *TestModel,
+        gpa: std.mem.Allocator,
+        tla_src: []const u8,
+        cfg_src: []const u8,
+    ) !void {
+        assert(tla_src.len > 0);
+        assert(cfg_src.len > 0);
+        try intern.StringPool.init_in_place(&self.strings, gpa);
+        AstStore.init_in_place(&self.store);
+        self.stage = .open;
+        self.has_loaded = false;
+        errdefer self.deinit(gpa);
+        var diag: parser.Diagnostic = .{};
+        try module_loader.load_source(
+            gpa,
+            testing.io,
+            &self.strings,
+            &self.store,
+            tla_src,
+            &self.loaded,
+            &diag,
+        );
+        self.has_loaded = true;
+        ast.CfgSpec.init_in_place(&self.cfg);
+        self.stage = .cfg_parsed;
+        try cfg_parser.parse(gpa, &self.strings, cfg_src, &self.cfg);
+        try self.open_env(gpa, self.loaded.root);
+    }
+
+    fn open_env(self: *TestModel, gpa: std.mem.Allocator, root: ast.ModuleId) !void {
+        assert(self.stage == .cfg_parsed);
+        assert(root < self.store.modules.items.len);
+        try ModelEnv.init_in_place(&self.env, gpa, &self.strings, &self.store, root, &self.cfg);
+        self.stage = .ready;
+    }
+
+    fn deinit(self: *TestModel, gpa: std.mem.Allocator) void {
+        assert(self.store.nodes.items.len <= std.math.maxInt(u32));
+        assert(self.stage != .ready or self.env.store == &self.store);
+        if (self.stage == .ready) self.env.deinit();
+        if (self.stage != .open) self.cfg.deinit(gpa);
+        if (self.has_loaded) self.loaded.deinit(gpa);
+        self.store.deinit(gpa);
+        self.strings.deinit(gpa);
+    }
+};
+
 fn check_oracle_model(
     gpa: std.mem.Allocator,
     tla_src: []const u8,
@@ -31130,20 +31212,10 @@ fn check_oracle_model(
 ) !void {
     assert(tla_src.len > 0);
     assert(cfg_src.len > 0);
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root_mod = try parser.parse_module_diagnostic(gpa, &strings, &store, tla_src, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root_mod, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla_src, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     if (expect_compiled_actions) {
         var any_fast = false;
         for (env.compiled.actions) |a| {
@@ -31167,7 +31239,7 @@ fn check_oracle_model(
         defer next_f.deinit(gpa);
         const fcount = @min(frontier.items.len / n, 32);
         for (0..fcount) |si| {
-            try check_oracle_step(gpa, &env, &vm, frontier.items[si * n .. (si + 1) * n], &next_f);
+            try check_oracle_step(gpa, env, &vm, frontier.items[si * n .. (si + 1) * n], &next_f);
             env.reset_scratch();
         }
         frontier.clearRetainingCapacity();
@@ -31436,23 +31508,10 @@ test "general_ir: RECURSIVE inside parameterized INSTANCE and FilterOp in_set" {
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    var loaded: module_loader.Loaded = undefined;
-    try module_loader.load_source(gpa, testing.io, &strings, &store, src, &loaded, &diag);
-    const root = loaded.root;
-    loaded.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, src, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     try testing.expect(env.compiled.rec_defs.len >= 1);
     try testing.expect(env.compiled.rec_defs[0].entry != invalid_pc);
     try testing.expect(env.compiled.rec_defs[0].is_pure);
@@ -31467,7 +31526,7 @@ test "general_ir: RECURSIVE inside parameterized INSTANCE and FilterOp in_set" {
     defer vm_rows.deinit(gpa);
     var vm_acts: std.ArrayList(u32) = .empty;
     defer vm_acts.deinit(gpa);
-    try run_vm_actions(&env, &vm, inits.items[0..1], &vm_rows, &vm_acts);
+    try run_vm_actions(env, &vm, inits.items[0..1], &vm_rows, &vm_acts);
     try testing.expectEqual(@as(usize, 1), vm_rows.items.len);
     try testing.expectEqual(@as(i64, 30), env.pool.int_of(vm_rows.items[0]));
 }
@@ -31563,22 +31622,15 @@ test "general_ir: wave14 powerset filter, filtered fold, short-circuit order, an
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, stub_fse, &diag);
-    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, stub_fn, &diag);
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_stubbed_in_place(
+        gpa,
+        &.{ stub_fse, stub_fn },
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     try testing.expect(env.compiled.ps_filters.len >= 1);
     try testing.expect(env.compiled.inv_clauses.len >= 2);
     try testing.expectEqual(ClauseKind.forall_set_grow, env.compiled.inv_clauses[0].kind);
@@ -31597,7 +31649,7 @@ test "general_ir: wave14 powerset filter, filtered fold, short-circuit order, an
     defer vm_acts.deinit(gpa);
     const cur = inits.items[0..env.var_count()];
     try env.eval_next(cur, &ast_rows, &ast_acts);
-    try run_vm_actions(&env, &vm, cur, &vm_rows, &vm_acts);
+    try run_vm_actions(env, &vm, cur, &vm_rows, &vm_acts);
     try testing.expectEqual(ast_acts.items.len, vm_acts.items.len);
     try testing.expect(vm_acts.items.len == 4);
 }
@@ -31631,20 +31683,10 @@ test "wave16: compiled Assert, beta-fcn, HO seq, rec_fcn in action, and ENABLED"
         \\  /\ Len(SelectSeq(seq, LAMBDA e : e >= 2)) = 2
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     try testing.expect(env.compiled.parallel_safe);
     for (env.compiled.actions) |a| try testing.expect(a.fast_body_entry != invalid_pc);
     for (env.compiled.invariants) |p| try testing.expect(p.entry != invalid_pc);
@@ -31666,13 +31708,13 @@ test "wave16: compiled Assert, beta-fcn, HO seq, rec_fcn in action, and ENABLED"
     var vm_acts: std.ArrayList(u32) = .empty;
     defer vm_acts.deinit(gpa);
     try env.eval_next(cur, &ast_rows, &ast_acts);
-    try run_vm_actions(&env, &vm, cur, &vm_rows, &vm_acts);
+    try run_vm_actions(env, &vm, cur, &vm_rows, &vm_acts);
     try testing.expectEqual(ast_acts.items.len, vm_acts.items.len);
     try testing.expectEqual(@as(usize, 1), vm_acts.items.len);
     const inv_res = try vm.eval_bool(
         &env.compiled,
         env.compiled.invariants[0].entry,
-        &env,
+        env,
         cur,
         null,
     );
@@ -31684,7 +31726,7 @@ test "wave16: compiled Assert, beta-fcn, HO seq, rec_fcn in action, and ENABLED"
     vm_rows.clearRetainingCapacity();
     vm_acts.clearRetainingCapacity();
     try env.eval_next(&cur_end, &ast_rows, &ast_acts);
-    try run_vm_actions(&env, &vm, &cur_end, &vm_rows, &vm_acts);
+    try run_vm_actions(env, &vm, &cur_end, &vm_rows, &vm_acts);
     try testing.expectEqual(ast_acts.items.len, vm_acts.items.len);
     try testing.expectEqual(@as(usize, 1), vm_acts.items.len);
 }
@@ -31726,25 +31768,14 @@ test "wave17: quant hoist, fast SubSeq, LET var[k] field fusion, nested @-EXCEPT
         \\  /\ SubSeq(seq, 2, 2) = <<20>>
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(
+    var tm: TestModel = undefined;
+    try tm.init_in_place(
         gpa,
-        &strings,
+        tla,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nACTION_CONSTRAINT StepGuard\n",
-        &cfg,
     );
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     // Verify LET var[k].field emitted load_cur_var_idx1_field, nested @-EXCEPT flattened,
     // and StepGuard hoisted loop-invariant guards with imp_check.
@@ -31798,7 +31829,7 @@ test "wave17: quant hoist, fast SubSeq, LET var[k] field fusion, nested @-EXCEPT
     var vm_acts: std.ArrayList(u32) = .empty;
     defer vm_acts.deinit(gpa);
     try env.eval_next(cur, &ast_rows, &ast_acts);
-    try run_vm_actions(&env, &vm, cur, &vm_rows, &vm_acts);
+    try run_vm_actions(env, &vm, cur, &vm_rows, &vm_acts);
     try testing.expectEqual(ast_acts.items.len, vm_acts.items.len);
     try testing.expectEqual(@as(usize, 2), vm_acts.items.len);
     for (0..vm_rows.items.len) |i| {
@@ -31807,7 +31838,7 @@ test "wave17: quant hoist, fast SubSeq, LET var[k] field fusion, nested @-EXCEPT
     const inv_res = try vm.eval_bool(
         &env.compiled,
         env.compiled.invariants[0].entry,
-        &env,
+        env,
         cur,
         null,
     );
@@ -31904,20 +31935,10 @@ test "wave19: in_domain preserves TLC EvalFailed on non-function and incomparabl
             "Inv == \\E k \\in DOMAIN x : TRUE\n====",
     };
     for (cases) |tla| {
-        var strings: intern.StringPool = undefined;
-        try intern.StringPool.init_in_place(&strings, gpa);
-        defer strings.deinit(gpa);
-        var store: AstStore = undefined;
-        AstStore.init_in_place(&store);
-        defer store.deinit(gpa);
-        var diag: parser.Diagnostic = .{};
-        const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-        var cfg: ast.CfgSpec = undefined;
-        try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-        defer cfg.deinit(gpa);
-        var env: ModelEnv = undefined;
-        try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-        defer env.deinit();
+        var tm: TestModel = undefined;
+        try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+        defer tm.deinit(gpa);
+        const env = &tm.env;
         var inits: std.ArrayList(ValueId) = .empty;
         defer inits.deinit(gpa);
         try env.eval_init(&inits);
@@ -31926,7 +31947,7 @@ test "wave19: in_domain preserves TLC EvalFailed on non-function and incomparabl
         const res = try vm.eval_bool(
             &env.compiled,
             env.compiled.invariants[0].entry,
-            &env,
+            env,
             inits.items[0..env.var_count()],
             null,
         );
@@ -31968,20 +31989,10 @@ test "exp2: inline ENABLED, choose_extrema, field_proj, eq_record, fcn_self_upda
         \\  /\ Max(DOMAIN <<ts["p1"].v, 20, 30>>) = 3
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     var saw_ce = false;
     var saw_eqr = false;
     var saw_fsu = false;
@@ -32008,7 +32019,7 @@ test "exp2: inline ENABLED, choose_extrema, field_proj, eq_record, fcn_self_upda
     var vm_acts: std.ArrayList(u32) = .empty;
     defer vm_acts.deinit(gpa);
     try env.eval_next(cur, &ast_rows, &ast_acts);
-    try run_vm_actions(&env, &vm, cur, &vm_rows, &vm_acts);
+    try run_vm_actions(env, &vm, cur, &vm_rows, &vm_acts);
     try testing.expectEqual(ast_acts.items.len, vm_acts.items.len);
     for (0..vm_rows.items.len) |i| {
         try testing.expect(try env.pool.value_eq(ast_rows.items[i], vm_rows.items[i]));
@@ -32016,7 +32027,7 @@ test "exp2: inline ENABLED, choose_extrema, field_proj, eq_record, fcn_self_upda
     const inv_res = try vm.eval_bool(
         &env.compiled,
         env.compiled.invariants[0].entry,
-        &env,
+        env,
         cur,
         null,
     );
@@ -32050,20 +32061,10 @@ test "exp2 r3: zero-alloc set_filter empty cmp and singleton @@ parity" {
         \\  /\ (F[1] /= {})
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     var saw_build = false;
     var saw_quant = false;
     for (env.compiled.code) |inst| {
@@ -32086,7 +32087,7 @@ test "exp2 r3: zero-alloc set_filter empty cmp and singleton @@ parity" {
     var vm_acts: std.ArrayList(u32) = .empty;
     defer vm_acts.deinit(gpa);
     try env.eval_next(cur, &ast_rows, &ast_acts);
-    try run_vm_actions(&env, &vm, cur, &vm_rows, &vm_acts);
+    try run_vm_actions(env, &vm, cur, &vm_rows, &vm_acts);
     try testing.expectEqual(ast_acts.items.len, vm_acts.items.len);
     for (0..vm_rows.items.len) |i| {
         try testing.expect(try env.pool.value_eq(ast_rows.items[i], vm_rows.items[i]));
@@ -32094,7 +32095,7 @@ test "exp2 r3: zero-alloc set_filter empty cmp and singleton @@ parity" {
     const inv_res = try vm.eval_bool(
         &env.compiled,
         env.compiled.invariants[0].entry,
-        &env,
+        env,
         cur,
         null,
     );
@@ -32173,20 +32174,10 @@ fn check_jit_vs_interp_model(
     cfg_src: []const u8,
 ) !void {
     assert(tla_src.len > 0 and cfg_src.len > 0);
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root_mod = try parser.parse_module_diagnostic(gpa, &strings, &store, tla_src, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root_mod, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla_src, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     var init_rows: std.ArrayList(ValueId) = .empty;
     defer init_rows.deinit(gpa);
     try env.eval_init(&init_rows);
@@ -32208,7 +32199,7 @@ fn check_jit_vs_interp_model(
         const fcount = @min(frontier.items.len / n, 24);
         for (0..fcount) |si| {
             const cur = frontier.items[si * n .. (si + 1) * n];
-            try check_jit_vs_interp_state(gpa, &env, &vm_jit, &vm_int, cur, &next_f);
+            try check_jit_vs_interp_state(gpa, env, &vm_jit, &vm_int, cur, &next_f);
             env.reset_scratch();
         }
         frontier.clearRetainingCapacity();
@@ -32312,20 +32303,10 @@ fn check_jit_vs_interp_packed(
     cfg_src: []const u8,
 ) !void {
     assert(tla_src.len > 0 and cfg_src.len > 0);
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root_mod = try parser.parse_module_diagnostic(gpa, &strings, &store, tla_src, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
-    defer cfg.deinit(gpa);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root_mod, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla_src, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     var init_rows: std.ArrayList(ValueId) = .empty;
     defer init_rows.deinit(gpa);
     try env.eval_init(&init_rows);
@@ -32366,7 +32347,7 @@ fn check_jit_vs_interp_packed(
         .bitset_masks = pcode.bitset_masks,
         .pcode = &pcode,
     };
-    try check_jit_vs_interp_packed_actions(gpa, &env, &pcode, &pctx);
+    try check_jit_vs_interp_packed_actions(gpa, env, &pcode, &pctx);
 }
 
 test "jit_x64 differential: arithmetic, eq/ne, quantifiers, EXCEPT, choice_disj, bitsets, rec_def" {
@@ -32603,26 +32584,10 @@ test "wave21 differential: LiveCompiled JIT vs interp (packed, nxt_slots, enable
     ;
     const cfg =
         "INIT Init\nNEXT Next\nINVARIANT StateP\nINVARIANT EnP\nACTION_CONSTRAINT ActP\n";
-    var strings: intern.StringPool = undefined;
-    try intern.StringPool.init_in_place(&strings, testing.allocator);
-    defer strings.deinit(testing.allocator);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(testing.allocator);
-    var diag: parser.Diagnostic = .{};
-    const root_mod = try parser.parse_module_diagnostic(
-        testing.allocator,
-        &strings,
-        &store,
-        tla,
-        &diag,
-    );
-    var cfg_s: ast.CfgSpec = undefined;
-    try cfg_parser.parse(testing.allocator, &strings, cfg, &cfg_s);
-    defer cfg_s.deinit(testing.allocator);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, testing.allocator, &strings, &store, root_mod, &cfg_s);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(testing.allocator, tla, cfg);
+    defer tm.deinit(testing.allocator);
+    const env = &tm.env;
     var init_rows: std.ArrayList(ValueId) = .empty;
     defer init_rows.deinit(testing.allocator);
     try env.eval_init(&init_rows);
@@ -32648,7 +32613,7 @@ test "wave21 differential: LiveCompiled JIT vs interp (packed, nxt_slots, enable
         .{ .kind = .action_pred, .node = ap_p.node, .env = ap_p.env },
         .{ .kind = .enabled, .node = ep_p.node, .env = ep_p.env },
     };
-    var lc = try LiveCompiled.build(testing.allocator, &env, &specs);
+    var lc = try LiveCompiled.build(testing.allocator, env, &specs);
     defer lc.deinit(testing.allocator);
     var schema = try packed_row.PackedSchema.infer_from_inits_with_univs(
         testing.allocator,
@@ -32686,8 +32651,8 @@ test "wave21 differential: LiveCompiled JIT vs interp (packed, nxt_slots, enable
         .live_jit = &lc.packed_jit,
     };
     for (0..2) |k| {
-        const pj = try vm_jit.eval_bool_packed(&lc.model, lc.atoms[k].entry, &env, &pctx);
-        const pi = try vm_int.eval_bool_packed(&lc.model, lc.atoms[k].entry, &env, &pctx);
+        const pj = try vm_jit.eval_bool_packed(&lc.model, lc.atoms[k].entry, env, &pctx);
+        const pi = try vm_int.eval_bool_packed(&lc.model, lc.atoms[k].entry, env, &pctx);
         try testing.expectEqual(pi, pj);
         try testing.expectEqual(EvalBoolResult{ .ok = true }, pj);
     }
@@ -32695,7 +32660,7 @@ test "wave21 differential: LiveCompiled JIT vs interp (packed, nxt_slots, enable
     const ej = try vm_jit.exec_enabled(
         &lc.model,
         p2.entry,
-        &env,
+        env,
         s0,
         n,
         p2.changed_vars[0..p2.changed_len],
@@ -32704,7 +32669,7 @@ test "wave21 differential: LiveCompiled JIT vs interp (packed, nxt_slots, enable
     const ei = try vm_int.exec_enabled(
         &lc.model,
         p2.entry,
-        &env,
+        env,
         s0,
         n,
         p2.changed_vars[0..p2.changed_len],
@@ -32844,27 +32809,17 @@ test "wave22 differential: jit_x64 packed ENABLED matches interp" {
         \\====
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT EnInc\nINVARIANT EnStutV\nINVARIANT EnStutP\n";
-    var strs: intern.StringPool = undefined;
-    try strs.init_in_place(testing.allocator);
-    defer strs.deinit(testing.allocator);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(testing.allocator);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(testing.allocator, &strs, &store, tla, &diag);
-    var cspec: ast.CfgSpec = undefined;
-    try cfg_parser.parse(testing.allocator, &strs, cfg, &cspec);
-    defer cspec.deinit(testing.allocator);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, testing.allocator, &strs, &store, root, &cspec);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(testing.allocator, tla, cfg);
+    defer tm.deinit(testing.allocator);
+    const env = &tm.env;
     const inv = env.invariants.items;
     const specs = [_]LiveAtomSpec{
         .{ .kind = .enabled, .node = inv[0].node, .env = inv[0].env },
         .{ .kind = .enabled, .node = inv[1].node, .env = inv[1].env },
         .{ .kind = .enabled, .node = inv[2].node, .env = inv[2].env },
     };
-    var lc = try LiveCompiled.build(testing.allocator, &env, &specs);
+    var lc = try LiveCompiled.build(testing.allocator, env, &specs);
     defer lc.deinit(testing.allocator);
     const n0 = try env.pool.promote(try env.pool.mk_int(0));
     const n1 = try env.pool.promote(try env.pool.mk_int(1));
@@ -32904,7 +32859,7 @@ test "wave22 differential: jit_x64 packed ENABLED matches interp" {
             const rj = try vm_jit.exec_enabled_packed(
                 &lc.model,
                 p.entry,
-                &env,
+                env,
                 &pctx,
                 2,
                 p.changed_vars[0..p.changed_len],
@@ -32913,7 +32868,7 @@ test "wave22 differential: jit_x64 packed ENABLED matches interp" {
             const ri = try vm_int.exec_enabled_packed(
                 &lc.model,
                 p.entry,
-                &env,
+                env,
                 &pctx,
                 2,
                 p.changed_vars[0..p.changed_len],
@@ -32958,23 +32913,15 @@ test "wave30: user-op and lambda FoldFunction/FoldFunctionOnSet/FoldSet match AS
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, stub_fse, &diag);
-    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, stub_fn, &diag);
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_stubbed_in_place(
+        gpa,
+        &.{ stub_fse, stub_fn },
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     try testing.expect(env.compiled.invariants[0].entry != invalid_pc);
     try testing.expect(env.compiled.invariants[0].masks_closed);
     var inits: std.ArrayList(ValueId) = .empty;
@@ -32984,7 +32931,7 @@ test "wave30: user-op and lambda FoldFunction/FoldFunctionOnSet/FoldSet match AS
     const row0 = inits.items[0..n];
     var vm: VmExec = .{};
     defer vm.deinit(gpa);
-    const vr = try vm.eval_bool(&env.compiled, env.compiled.invariants[0].entry, &env, row0, null);
+    const vr = try vm.eval_bool(&env.compiled, env.compiled.invariants[0].entry, env, row0, null);
     const ar = try env.eval_pred(env.invariants.items[0], row0, null);
     try testing.expectEqual(EvalBoolResult{ .ok = ar }, vr);
     try testing.expect(ar);
@@ -33005,26 +32952,14 @@ test "wave30: primed rec_fcn and CONSTANT operator override match AST oracle" {
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(
+    var tm: TestModel = undefined;
+    try tm.init_in_place(
         gpa,
-        &strings,
+        tla,
         "CONSTANT Send <- MCSend\nINIT Init\nNEXT Next\nPROPERTY Prop\n",
-        &cfg,
     );
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     try testing.expect(env.compiled.actions[0].fast_body_entry != invalid_pc);
     try testing.expect(env.compiled.implied_actions[0].entry != invalid_pc);
     var inits: std.ArrayList(ValueId) = .empty;
@@ -33039,12 +32974,12 @@ test "wave30: primed rec_fcn and CONSTANT operator override match AST oracle" {
     var acts: std.ArrayList(u32) = .empty;
     defer acts.deinit(gpa);
     const a_ent = env.compiled.actions[0].fast_body_entry;
-    _ = try vm.exec_action(&env.compiled, a_ent, &env, row0, n, &succs, &acts, 0);
+    _ = try vm.exec_action(&env.compiled, a_ent, env, row0, n, &succs, &acts, 0);
     try testing.expectEqual(@as(usize, n), succs.items.len);
     const vr = try vm.eval_bool(
         &env.compiled,
         env.compiled.implied_actions[0].entry,
-        &env,
+        env,
         row0,
         succs.items[0..n],
     );
@@ -33074,21 +33009,10 @@ test "wave30: UNCHANGED plain-var split, 0-arg fcn_def memo, and primed call_def
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nPROPERTY Prop\n", &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     const imp = env.compiled.implied_actions[0];
     try testing.expect(imp.entry != invalid_pc);
     try testing.expect(env.compiled.rec_defs.len >= 2);
@@ -33117,8 +33041,8 @@ test "wave30: UNCHANGED plain-var split, 0-arg fcn_def memo, and primed call_def
         while (k < succs.items.len) : (k += n) {
             const nxt = succs.items[k .. k + n];
             const ar = try env.eval_pred(env.implied_actions.items[0], row0, nxt);
-            const ir = try vm_int.eval_bool(&env.compiled, imp.entry, &env, row0, nxt);
-            const jr = try vm_jit.eval_bool(&env.compiled, imp.entry, &env, row0, nxt);
+            const ir = try vm_int.eval_bool(&env.compiled, imp.entry, env, row0, nxt);
+            const jr = try vm_jit.eval_bool(&env.compiled, imp.entry, env, row0, nxt);
             try testing.expectEqual(EvalBoolResult{ .ok = ar }, ir);
             try testing.expectEqual(EvalBoolResult{ .ok = ar }, jr);
             try testing.expect(ar);
@@ -33146,27 +33070,15 @@ test "wave30: LET INSTANCE with cfg operator override compiles parallel_safe and
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    _ = try parser.parse_module_diagnostic(gpa, &strings, &store, base_mod, &diag);
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, mc_mod, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(
+    var tm: TestModel = undefined;
+    try tm.init_stubbed_in_place(
         gpa,
-        &strings,
+        &.{base_mod},
+        mc_mod,
         "CONSTANT CanStep <- OverrideCanStep\nINIT Init\nNEXT Next\n",
-        &cfg,
     );
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     try testing.expect(env.compiled.parallel_safe);
     try testing.expect(env.compiled.actions[0].fast_body_entry != invalid_pc);
     const v2 = try env.pool.promote(try env.pool.mk_int(2));
@@ -33183,7 +33095,7 @@ test "wave30: LET INSTANCE with cfg operator override compiles parallel_safe and
     var vm_acts: std.ArrayList(u32) = .empty;
     defer vm_acts.deinit(gpa);
     const ent = env.compiled.actions[0].fast_body_entry;
-    _ = try vm.exec_action(&env.compiled, ent, &env, &cur, 1, &vm_rows, &vm_acts, 0);
+    _ = try vm.exec_action(&env.compiled, ent, env, &cur, 1, &vm_rows, &vm_acts, 0);
     try testing.expectEqual(@as(usize, 1), ast_rows.items.len);
     try testing.expectEqual(ast_rows.items.len, vm_rows.items.len);
     try testing.expect(try env.pool.value_eq(ast_rows.items[0], vm_rows.items[0]));
@@ -33208,21 +33120,10 @@ test "wave30: eq_nxt_var_except1 (direct, @+k, @-k, OOD key) matches interp and 
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nPROPERTY Prop\n", &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
     const imp = env.compiled.implied_actions[0];
     try testing.expect(imp.entry != invalid_pc);
     var n_exc: u32 = 0;
@@ -33280,11 +33181,11 @@ test "wave30: eq_nxt_var_except1 (direct, @+k, @-k, OOD key) matches interp and 
         const ar = try env.eval_pred(env.implied_actions.items[0], row0, nxt);
         try testing.expectEqual(
             EvalBoolResult{ .ok = ar },
-            try vm_int.eval_bool(&env.compiled, imp.entry, &env, row0, nxt),
+            try vm_int.eval_bool(&env.compiled, imp.entry, env, row0, nxt),
         );
         try testing.expectEqual(
             EvalBoolResult{ .ok = ar },
-            try vm_jit.eval_bool_packed(&env.compiled, pentry, &env, &pctx),
+            try vm_jit.eval_bool_packed(&env.compiled, pentry, env, &pctx),
         );
         try testing.expect(ar);
     }
@@ -33320,21 +33221,10 @@ test "track2: lazy set-membership fusion passing parity and non-set runtime erro
         \\INVARIANT ErrDynDiff
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(gpa, &strings, cfg_txt, &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, cfg_txt);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     // Verify OkInv fused all 6 binary set memberships without materializing cap/cup/diff.
     const ok_inv = env.compiled.invariants[0];
@@ -33362,11 +33252,11 @@ test "track2: lazy set-membership fusion passing parity and non-set runtime erro
         try testing.expect(oracle);
         try testing.expectEqual(
             EvalBoolResult{ .ok = true },
-            try vm_int.eval_bool(&env.compiled, ok_inv.entry, &env, row, null),
+            try vm_int.eval_bool(&env.compiled, ok_inv.entry, env, row, null),
         );
         try testing.expectEqual(
             EvalBoolResult{ .ok = true },
-            try vm_jit.eval_bool(&env.compiled, ok_inv.entry, &env, row, null),
+            try vm_jit.eval_bool(&env.compiled, ok_inv.entry, env, row, null),
         );
         // Every non-set RHS must fail even when x \notin {1} or x \in {1}!
         for (1..5) |inv_idx| {
@@ -33374,11 +33264,11 @@ test "track2: lazy set-membership fusion passing parity and non-set runtime erro
             try testing.expect(ci.entry != invalid_pc);
             try testing.expectEqual(
                 EvalBoolResult.eval_failed,
-                try vm_int.eval_bool(&env.compiled, ci.entry, &env, row, null),
+                try vm_int.eval_bool(&env.compiled, ci.entry, env, row, null),
             );
             try testing.expectEqual(
                 EvalBoolResult.eval_failed,
-                try vm_jit.eval_bool(&env.compiled, ci.entry, &env, row, null),
+                try vm_jit.eval_bool(&env.compiled, ci.entry, env, row, null),
             );
         }
     }
@@ -33407,26 +33297,10 @@ test "track2: set-emptiness cap/diff fusion, subseteq, and fcn_set membership pa
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(
-        gpa,
-        &strings,
-        "INIT Init\nNEXT Next\nINVARIANT OkInv\nINVARIANT ErrNonSet\n",
-        &cfg,
-    );
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT OkInv\nINVARIANT ErrNonSet\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     const ok_inv = env.compiled.invariants[0];
     try testing.expect(ok_inv.entry != invalid_pc);
@@ -33453,22 +33327,22 @@ test "track2: set-emptiness cap/diff fusion, subseteq, and fcn_set membership pa
         try testing.expect(try env.eval_pred(env.invariants.items[0], row, null));
         try testing.expectEqual(
             EvalBoolResult{ .ok = true },
-            try vm_int.eval_bool(&env.compiled, ok_inv.entry, &env, row, null),
+            try vm_int.eval_bool(&env.compiled, ok_inv.entry, env, row, null),
         );
         try testing.expectEqual(
             EvalBoolResult{ .ok = true },
-            try vm_jit.eval_bool(&env.compiled, ok_inv.entry, &env, row, null),
+            try vm_jit.eval_bool(&env.compiled, ok_inv.entry, env, row, null),
         );
     }
     const err_inv = env.compiled.invariants[1];
     try testing.expect(err_inv.entry != invalid_pc);
     try testing.expectEqual(
         EvalBoolResult.eval_failed,
-        try vm_int.eval_bool(&env.compiled, err_inv.entry, &env, inits.items[0..n], null),
+        try vm_int.eval_bool(&env.compiled, err_inv.entry, env, inits.items[0..n], null),
     );
     try testing.expectEqual(
         EvalBoolResult.eval_failed,
-        try vm_jit.eval_bool(&env.compiled, err_inv.entry, &env, inits.items[0..n], null),
+        try vm_jit.eval_bool(&env.compiled, err_inv.entry, env, inits.items[0..n], null),
     );
 }
 
@@ -33483,21 +33357,10 @@ test "track2: conjunct sorting preserves arithmetic overflow error order" {
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    const root = try parser.parse_module_diagnostic(gpa, &strings, &store, tla, &diag);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     var inits: std.ArrayList(ValueId) = .empty;
     defer inits.deinit(gpa);
@@ -33516,7 +33379,7 @@ test "track2: conjunct sorting preserves arithmetic overflow error order" {
     const act_res = try vm.exec_action(
         &env.compiled,
         act.fast_body_entry,
-        &env,
+        env,
         row,
         env.var_count(),
         &succs,
@@ -33529,7 +33392,7 @@ test "track2: conjunct sorting preserves arithmetic overflow error order" {
     try testing.expect(inv.entry != invalid_pc);
     try testing.expectEqual(
         EvalBoolResult.eval_failed,
-        try vm.eval_bool(&env.compiled, inv.entry, &env, row, null),
+        try vm.eval_bool(&env.compiled, inv.entry, env, row, null),
     );
 }
 
@@ -33556,23 +33419,10 @@ test "track2: pure level-0 helpers memoize in FoldFunction and strict 1-arg call
         \\====
     ;
     const gpa = testing.allocator;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var loaded: module_loader.Loaded = undefined;
-    var diag: parser.Diagnostic = .{};
-    try module_loader.load_source(gpa, testing.io, &strings, &store, tla, &loaded, &diag);
-    defer loaded.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
-    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n", &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, loaded.root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     // Both IsDyadic (strict 1-arg quant) and AddRat (inside FoldFunction) compile to rec_defs.
     try testing.expect(env.compiled.rec_defs.len >= 2);
@@ -33590,11 +33440,11 @@ test "track2: pure level-0 helpers memoize in FoldFunction and strict 1-arg call
     try testing.expect(try env.eval_pred(env.invariants.items[0], row, null));
     try testing.expectEqual(
         EvalBoolResult{ .ok = true },
-        try vm_int.eval_bool(&env.compiled, inv.entry, &env, row, null),
+        try vm_int.eval_bool(&env.compiled, inv.entry, env, row, null),
     );
     try testing.expectEqual(
         EvalBoolResult{ .ok = true },
-        try vm_jit.eval_bool(&env.compiled, inv.entry, &env, row, null),
+        try vm_jit.eval_bool(&env.compiled, inv.entry, env, row, null),
     );
 }
 
@@ -33614,19 +33464,6 @@ test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empt
         \\InvCapAsymErr == ([a : 1..6] \cap (1..2)) = {}
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var loaded: module_loader.Loaded = undefined;
-    var diag: parser.Diagnostic = .{};
-    try module_loader.load_source(gpa, testing.io, &strings, &store, tla, &loaded, &diag);
-    defer loaded.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
     const cfg_src =
         \\INIT Init
         \\NEXT Next
@@ -33636,10 +33473,10 @@ test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empt
         \\INVARIANT InvCapAsymOk
         \\INVARIANT InvCapAsymErr
     ;
-    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, loaded.root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     var inits: std.ArrayList(ValueId) = .empty;
     defer inits.deinit(gpa);
@@ -33658,22 +33495,22 @@ test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empt
             if (entry != invalid_pc) {
                 try testing.expectEqual(
                     EvalBoolResult.eval_failed,
-                    try vm_int.eval_bool(&env.compiled, entry, &env, row, null),
+                    try vm_int.eval_bool(&env.compiled, entry, env, row, null),
                 );
                 try testing.expectEqual(
                     EvalBoolResult.eval_failed,
-                    try vm_jit.eval_bool(&env.compiled, entry, &env, row, null),
+                    try vm_jit.eval_bool(&env.compiled, entry, env, row, null),
                 );
             }
         } else {
             try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
             try testing.expectEqual(
                 EvalBoolResult{ .ok = true },
-                try vm_int.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_int.eval_bool(&env.compiled, entry, env, row, null),
             );
             try testing.expectEqual(
                 EvalBoolResult{ .ok = true },
-                try vm_jit.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_jit.eval_bool(&env.compiled, entry, env, row, null),
             );
         }
     }
@@ -33727,19 +33564,6 @@ test "v014: ReduceSet, RECURSIVE set-peel fold, fast dyadics, and FoldFunction d
         \\InvErrFoldNonFcn == FoldFunction(+, 0, 42) = 0
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var loaded: module_loader.Loaded = undefined;
-    var diag: parser.Diagnostic = .{};
-    try module_loader.load_source(gpa, testing.io, &strings, &store, tla, &loaded, &diag);
-    defer loaded.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
     const cfg_src =
         \\INIT Init
         \\NEXT Next
@@ -33752,10 +33576,10 @@ test "v014: ReduceSet, RECURSIVE set-peel fold, fast dyadics, and FoldFunction d
         \\INVARIANT InvErrDyadicOv
         \\INVARIANT InvErrFoldNonFcn
     ;
-    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, loaded.root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     // InvInter must compile cleanly AND have closed mask reading ONLY variable `x`.
     const inter_inv = env.compiled.invariants[0];
@@ -33782,21 +33606,21 @@ test "v014: ReduceSet, RECURSIVE set-peel fold, fast dyadics, and FoldFunction d
             );
             try testing.expectEqual(
                 EvalBoolResult.eval_failed,
-                try vm_int.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_int.eval_bool(&env.compiled, entry, env, row, null),
             );
             try testing.expectEqual(
                 EvalBoolResult.eval_failed,
-                try vm_jit.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_jit.eval_bool(&env.compiled, entry, env, row, null),
             );
         } else {
             try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
             try testing.expectEqual(
                 EvalBoolResult{ .ok = true },
-                try vm_int.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_int.eval_bool(&env.compiled, entry, env, row, null),
             );
             try testing.expectEqual(
                 EvalBoolResult{ .ok = true },
-                try vm_jit.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_jit.eval_bool(&env.compiled, entry, env, row, null),
             );
         }
     }
@@ -33832,19 +33656,6 @@ test "v014: rec set-fold matchers reject shadowed and duplicate parameter names"
         \\   IN iter[S]) = 3 /\ OkSum(S) = 3
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var loaded: module_loader.Loaded = undefined;
-    var diag: parser.Diagnostic = .{};
-    try module_loader.load_source(gpa, testing.io, &strings, &store, tla, &loaded, &diag);
-    defer loaded.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
     const cfg_src =
         \\INIT Init
         \\NEXT Next
@@ -33852,10 +33663,10 @@ test "v014: rec set-fold matchers reject shadowed and duplicate parameter names"
         \\INVARIANT InvShadowRecDef
         \\INVARIANT InvOkFold
     ;
-    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, loaded.root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     var inits: std.ArrayList(ValueId) = .empty;
     defer inits.deinit(gpa);
@@ -33874,9 +33685,9 @@ test "v014: rec set-fold matchers reject shadowed and duplicate parameter names"
                 env.eval_pred(env.invariants.items[i], row, null),
             );
             if (entry != invalid_pc) {
-                const ri = try vm_int.eval_bool(&env.compiled, entry, &env, row, null);
+                const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
                 try testing.expect(ri == .eval_failed or ri == .fallback);
-                const rj = try vm_jit.eval_bool(&env.compiled, entry, &env, row, null);
+                const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
                 try testing.expect(rj == .eval_failed or rj == .fallback);
             }
         } else {
@@ -33884,11 +33695,11 @@ test "v014: rec set-fold matchers reject shadowed and duplicate parameter names"
             try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
             try testing.expectEqual(
                 EvalBoolResult{ .ok = true },
-                try vm_int.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_int.eval_bool(&env.compiled, entry, env, row, null),
             );
             try testing.expectEqual(
                 EvalBoolResult{ .ok = true },
-                try vm_jit.eval_bool(&env.compiled, entry, &env, row, null),
+                try vm_jit.eval_bool(&env.compiled, entry, env, row, null),
             );
         }
     }
@@ -33927,19 +33738,6 @@ test "v014: extrema and fold_bin_op matchers reject shadowed names and duplicate
         \\InvDupLambda == FoldSet(LAMBDA a, a : a + a, 1, {x, 20}) = 4
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: AstStore = undefined;
-    AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
-    var loaded: module_loader.Loaded = undefined;
-    var diag: parser.Diagnostic = .{};
-    try module_loader.load_source(gpa, testing.io, &strings, &store, tla, &loaded, &diag);
-    defer loaded.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    ast.CfgSpec.init_in_place(&cfg);
-    defer cfg.deinit(gpa);
     const cfg_src =
         \\INIT Init
         \\NEXT Next
@@ -33949,10 +33747,10 @@ test "v014: extrema and fold_bin_op matchers reject shadowed names and duplicate
         \\INVARIANT InvChooseShadow
         \\INVARIANT InvDupLambda
     ;
-    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
-    var env: ModelEnv = undefined;
-    try ModelEnv.init_in_place(&env, gpa, &strings, &store, loaded.root, &cfg);
-    defer env.deinit();
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     var inits: std.ArrayList(ValueId) = .empty;
     defer inits.deinit(gpa);
@@ -33971,17 +33769,17 @@ test "v014: extrema and fold_bin_op matchers reject shadowed names and duplicate
                 env.eval_pred(env.invariants.items[i], row, null),
             );
             if (entry != invalid_pc) {
-                const ri = try vm_int.eval_bool(&env.compiled, entry, &env, row, null);
+                const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
                 try testing.expect(ri == .eval_failed or ri == .fallback);
-                const rj = try vm_jit.eval_bool(&env.compiled, entry, &env, row, null);
+                const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
                 try testing.expect(rj == .eval_failed or rj == .fallback);
             }
         } else {
             try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
             if (entry != invalid_pc) {
-                const ri = try vm_int.eval_bool(&env.compiled, entry, &env, row, null);
+                const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
                 try testing.expect(ri == .fallback or std.meta.eql(ri, .{ .ok = true }));
-                const rj = try vm_jit.eval_bool(&env.compiled, entry, &env, row, null);
+                const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
                 try testing.expect(rj == .fallback or std.meta.eql(rj, .{ .ok = true }));
             }
         }

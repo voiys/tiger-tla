@@ -31,8 +31,6 @@ pub const server_version = build_options.version;
 const default_protocol_version = "2025-03-26";
 const allow_os_io = builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
 const max_rpc_bytes: usize = jsonrpc.max_message_bytes;
-const strip_content_length = jsonrpc.strip_content_length;
-const append_json_id = jsonrpc.append_json_id;
 const get_obj_field = jsonrpc.get_field;
 const get_str = jsonrpc.get_str;
 const get_int = jsonrpc.get_int;
@@ -77,30 +75,10 @@ pub const Server = struct {
     ) !void {
         assert(raw_input.len <= max_rpc_bytes);
         assert(out_msgs.items.len <= 1024);
-        const body = strip_content_length(raw_input);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, body, .{}) catch {
-            try self.push_error(null, -32700, "Parse error", out_msgs);
-            return;
-        };
-        defer parsed.deinit();
-        if (parsed.value != .object) {
-            try self.push_error(null, -32600, "Invalid Request", out_msgs);
-            return;
-        }
-        const obj = parsed.value.object;
-        const id = obj.get("id");
-        const method_val = obj.get("method") orelse {
-            if (id != null) try self.push_error(id, -32600, "Missing method", out_msgs);
-            return;
-        };
-        if (method_val != .string or method_val.string.len == 0) {
-            try self.push_error(id, -32600, "Invalid method", out_msgs);
-            return;
-        }
-        try self.dispatch(id, method_val.string, obj.get("params"), out_msgs);
+        return jsonrpc.handle_request(self, raw_input, out_msgs);
     }
 
-    fn dispatch(
+    pub fn dispatch(
         self: *Server,
         id: ?std.json.Value,
         method: []const u8,
@@ -117,16 +95,16 @@ pub const Server = struct {
             std.mem.eql(u8, method, "notifications/cancelled") or
             std.mem.eql(u8, method, "$/cancelRequest"))
         {
-            if (id != null) try self.push_result(id, "{}", out_msgs);
+            if (id != null) try jsonrpc.push_result(self.gpa, id, "{}", out_msgs);
         } else if (std.mem.eql(u8, method, "ping")) {
-            try self.push_result(id, "{}", out_msgs);
+            try jsonrpc.push_result(self.gpa, id, "{}", out_msgs);
         } else if (std.mem.eql(u8, method, "shutdown")) {
             self.shutdown_requested = true;
-            try self.push_result(id, "{}", out_msgs);
+            try jsonrpc.push_result(self.gpa, id, "{}", out_msgs);
         } else if (std.mem.eql(u8, method, "exit")) {
             self.exit_requested = true;
         } else if (std.mem.eql(u8, method, "tools/list")) {
-            try self.push_result(id, tools_list_json, out_msgs);
+            try jsonrpc.push_result(self.gpa, id, tools_list_json, out_msgs);
         } else if (std.mem.eql(u8, method, "tools/call")) {
             try self.on_tools_call(id, params, out_msgs);
         } else if (std.mem.eql(u8, method, "resources/list")) {
@@ -134,7 +112,7 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, method, "resources/read")) {
             try self.on_resources_read(id, params, out_msgs);
         } else if (id != null) {
-            try self.push_error(id, -32601, "Method not found", out_msgs);
+            try jsonrpc.push_error(self.gpa, id, -32601, "Method not found", out_msgs);
         }
     }
 
@@ -166,7 +144,7 @@ pub const Server = struct {
                 " symbol inspection, model checking, trace conformance, and error explanations." ++
                 " Read resource ttla://skill for the cold-start TLA+ agent skill.\"}",
         );
-        try self.push_result(id, buf.items, out_msgs);
+        try jsonrpc.push_result(self.gpa, id, buf.items, out_msgs);
     }
 
     fn on_resources_list(
@@ -196,7 +174,7 @@ pub const Server = struct {
             try buf.appendSlice(self.gpa, ",\"mimeType\":\"text/markdown\"}");
         }
         try buf.appendSlice(self.gpa, "]}");
-        try self.push_result(id, buf.items, out_msgs);
+        try jsonrpc.push_result(self.gpa, id, buf.items, out_msgs);
     }
 
     fn on_resources_read(
@@ -207,7 +185,8 @@ pub const Server = struct {
     ) !void {
         assert(out_msgs.items.len <= 1024);
         const uri = get_str(params, "uri") orelse {
-            try self.push_error(id, -32602, "Missing required parameter: uri", out_msgs);
+            const msg = "Missing required parameter: uri";
+            try jsonrpc.push_error(self.gpa, id, -32602, msg, out_msgs);
             return;
         };
         assert(uri.len <= max_rpc_bytes);
@@ -216,7 +195,7 @@ pub const Server = struct {
         else if (skill.find_guide_by_uri(uri)) |g|
             g.content
         else {
-            try self.push_error(id, -32002, "Resource not found", out_msgs);
+            try jsonrpc.push_error(self.gpa, id, -32002, "Resource not found", out_msgs);
             return;
         };
         var buf: std.ArrayList(u8) = .empty;
@@ -226,7 +205,7 @@ pub const Server = struct {
         try buf.appendSlice(self.gpa, ",\"mimeType\":\"text/markdown\",\"text\":");
         try lsp_text.append_json_string(self.gpa, &buf, text);
         try buf.appendSlice(self.gpa, "}]}");
-        try self.push_result(id, buf.items, out_msgs);
+        try jsonrpc.push_result(self.gpa, id, buf.items, out_msgs);
     }
 
     fn on_tools_call(
@@ -237,14 +216,14 @@ pub const Server = struct {
     ) !void {
         assert(out_msgs.items.len <= 1024);
         const name = get_str(params, "name") orelse {
-            try self.push_error(id, -32602, "Missing tool name", out_msgs);
+            try jsonrpc.push_error(self.gpa, id, -32602, "Missing tool name", out_msgs);
             return;
         };
         const args = get_obj_field(params, "arguments");
         assert(name.len > 0);
         const outcome = try self.dispatch_tool(name, args);
         if (outcome == null) {
-            try self.push_error(id, -32602, "Unknown tool", out_msgs);
+            try jsonrpc.push_error(self.gpa, id, -32602, "Unknown tool", out_msgs);
             return;
         }
         const res = outcome.?;
@@ -295,48 +274,7 @@ pub const Server = struct {
         try buf.appendSlice(self.gpa, "}],\"structuredContent\":");
         try buf.appendSlice(self.gpa, payload_json);
         try buf.print(self.gpa, ",\"isError\":{s}}}", .{if (is_error) "true" else "false"});
-        try self.push_result(id, buf.items, out_msgs);
-    }
-
-    fn push_result(
-        self: *Server,
-        id: ?std.json.Value,
-        result_json: []const u8,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(result_json.len > 0);
-        assert(out_msgs.items.len <= 1024);
-        const req_id = id orelse return;
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(self.gpa);
-        try buf.appendSlice(self.gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
-        try append_json_id(self.gpa, &buf, req_id);
-        try buf.appendSlice(self.gpa, ",\"result\":");
-        try buf.appendSlice(self.gpa, result_json);
-        try buf.append(self.gpa, '}');
-        try out_msgs.append(self.gpa, try buf.toOwnedSlice(self.gpa));
-    }
-
-    fn push_error(
-        self: *Server,
-        id: ?std.json.Value,
-        code: i32,
-        msg: []const u8,
-        out_msgs: *std.ArrayList([]u8),
-    ) !void {
-        assert(msg.len > 0);
-        assert(out_msgs.items.len <= 1024);
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(self.gpa);
-        try buf.appendSlice(self.gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
-        if (id) |rid| try append_json_id(self.gpa, &buf, rid) else try buf.appendSlice(
-            self.gpa,
-            "null",
-        );
-        try buf.print(self.gpa, ",\"error\":{{\"code\":{d},\"message\":", .{code});
-        try lsp_text.append_json_string(self.gpa, &buf, msg);
-        try buf.appendSlice(self.gpa, "}}");
-        try out_msgs.append(self.gpa, try buf.toOwnedSlice(self.gpa));
+        try jsonrpc.push_result(self.gpa, id, buf.items, out_msgs);
     }
 };
 

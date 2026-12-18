@@ -15,6 +15,7 @@ const emit = @import("aot_c_emit.zig");
 const a64 = @import("a64_asm.zig");
 const jrt = @import("gpu_jit_rt.zig");
 const common = @import("gpu_jit_common.zig");
+const jit_common = @import("jit_common.zig");
 
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
@@ -25,7 +26,6 @@ const Reg = a64.Reg;
 const Cc = a64.Cc;
 const ExecCtx = jrt.ExecCtx;
 const FinalOffs = common.FinalOffs;
-const FieldEqGuard = common.FieldEqGuard;
 const ValCase = common.ValCase;
 const LeadingGuard = common.LeadingGuard;
 const PredFlags = common.PredFlags;
@@ -65,10 +65,8 @@ const off_emit_cnt: i32 = @intCast(@offsetOf(ExecCtx, "emit_count"));
 const off_sh_host_ctx: i32 = @intCast(@offsetOf(aot.Shared, "host_ctx"));
 const off_sh_host_eval: i32 = @intCast(@offsetOf(aot.Shared, "host_eval"));
 
-const darwin_jit = if (builtin.target.os.tag == .macos) struct {
-    extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-    extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-} else struct {};
+const alloc_exec_mem = jit_common.alloc_exec_mem;
+const free_exec_mem = jit_common.free_a64_exec_mem;
 
 pub fn compile(gpa: Allocator, prog: *const GpuProgram) Error!jrt.JitProg {
     assert(prog.vars.len > 0);
@@ -199,95 +197,6 @@ fn tapes_decline_reason(prog: *const GpuProgram) ?[]const u8 {
     return null;
 }
 
-fn write_darwin_exec(ptr: [*]align(page_size) u8, bytes: []const u8) void {
-    assert(bytes.len > 0);
-    assert(@intFromPtr(ptr) % page_size == 0);
-    if (comptime builtin.target.os.tag == .macos) {
-        darwin_jit.pthread_jit_write_protect_np(0);
-        defer darwin_jit.pthread_jit_write_protect_np(1);
-        @memcpy(ptr[0..bytes.len], bytes);
-    }
-}
-
-fn flush_icache_linux_a64(start: usize, end: usize) void {
-    assert(start < end);
-    assert(builtin.target.cpu.arch == .aarch64);
-    if (comptime builtin.target.cpu.arch == .aarch64 and builtin.target.os.tag == .linux) {
-        const ctr = asm volatile ("mrs %[c], ctr_el0"
-            : [c] "=r" (-> u64),
-        );
-        const dline: usize = @as(usize, 4) << @intCast((ctr >> 16) & 0xF);
-        const iline: usize = @as(usize, 4) << @intCast(ctr & 0xF);
-        var addr = start & ~(dline - 1);
-        while (addr < end) : (addr += dline) {
-            asm volatile ("dc cvau, %[a]"
-                :
-                : [a] "r" (addr),
-                : .{ .memory = true });
-        }
-        asm volatile ("dsb ish" ::: .{ .memory = true });
-        addr = start & ~(iline - 1);
-        while (addr < end) : (addr += iline) {
-            asm volatile ("ic ivau, %[a]"
-                :
-                : [a] "r" (addr),
-                : .{ .memory = true });
-        }
-        asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
-    }
-}
-
-fn alloc_exec_mem(bytes: []const u8) ?struct { ptr: [*]align(page_size) u8, len: usize } {
-    assert(bytes.len > 0);
-    assert(page_size >= 4096);
-    const map_len = std.mem.alignForward(usize, bytes.len, std.heap.pageSize());
-    if (comptime builtin.target.os.tag == .macos and builtin.target.cpu.arch == .aarch64) {
-        const raw = std.c.mmap(
-            null,
-            map_len,
-            .{ .READ = true, .WRITE = true, .EXEC = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true },
-            -1,
-            0,
-        );
-        if (raw == std.c.MAP_FAILED) return null;
-        const ptr: [*]align(page_size) u8 = @ptrCast(@alignCast(raw));
-        write_darwin_exec(ptr, bytes);
-        darwin_jit.sys_icache_invalidate(@ptrCast(ptr), bytes.len);
-        return .{ .ptr = ptr, .len = map_len };
-    } else if (comptime builtin.target.os.tag == .linux and builtin.target.cpu.arch == .aarch64) {
-        const raw = std.os.linux.mmap(
-            null,
-            map_len,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            -1,
-            0,
-        );
-        if (std.os.linux.errno(raw) != .SUCCESS) return null;
-        const ptr: [*]align(page_size) u8 = @ptrFromInt(raw);
-        @memcpy(ptr[0..bytes.len], bytes);
-        const mp = std.os.linux.mprotect(ptr, map_len, .{ .READ = true, .EXEC = true });
-        if (std.os.linux.errno(mp) != .SUCCESS) {
-            _ = std.os.linux.munmap(ptr, map_len);
-            return null;
-        }
-        flush_icache_linux_a64(@intFromPtr(ptr), @intFromPtr(ptr) + bytes.len);
-        return .{ .ptr = ptr, .len = map_len };
-    }
-    return null;
-}
-
-fn free_exec_mem(ptr: [*]align(page_size) u8, len: usize) void {
-    assert(len > 0 and len % page_size == 0);
-    assert(@intFromPtr(ptr) % page_size == 0);
-    if (comptime builtin.target.os.tag == .macos) {
-        _ = std.c.munmap(@ptrCast(ptr), len);
-    } else if (comptime builtin.target.os.tag == .linux) {
-        _ = std.os.linux.munmap(ptr, len);
-    }
-}
-
 /// Driver hook for `common.compile_program`.
 pub fn finalize_code(
     gpa: Allocator,
@@ -402,7 +311,7 @@ const Compiler = struct {
         return if (idx == 0) r_tos0 else r_tos1;
     }
 
-    fn flush_cache(self: *Compiler, t: *TapeCtx, live_h: u32) Error!void {
+    pub fn flush_cache(self: *Compiler, t: *TapeCtx, live_h: u32) Error!void {
         assert(live_h <= max_stack);
         common.discard_above(t, live_h);
         for (0..2) |k| {
@@ -437,7 +346,7 @@ const Compiler = struct {
         return reg;
     }
 
-    fn load_slot(self: *Compiler, t: *const TapeCtx, dst: Reg, h: u32) Error!void {
+    pub fn load_slot(self: *Compiler, t: *const TapeCtx, dst: Reg, h: u32) Error!void {
         assert(h < max_stack);
         assert(dst != r_tos0 and dst != r_tos1 and dst != .sp_zr);
         const hi: i32 = @intCast(h);
@@ -557,7 +466,7 @@ const Compiler = struct {
         }
     }
 
-    fn emit_bail_jcc(self: *Compiler, t: *TapeCtx, cc: Cc) Error!void {
+    pub fn emit_bail_jcc(self: *Compiler, t: *TapeCtx, cc: Cc) Error!void {
         assert(t.ops.len > 0);
         const p = try self.emit_patch_jcc(t.use_far, cc);
         try t.bail_patches.append(self.gpa, p);
@@ -607,7 +516,7 @@ const Compiler = struct {
         assert(self.a.pos() > 0);
     }
 
-    fn emit_cmp_u64_imm(self: *Compiler, reg: Reg, v: u64) Error!void {
+    pub fn emit_cmp_u64_imm(self: *Compiler, reg: Reg, v: u64) Error!void {
         assert(reg != .x17 and reg != .sp_zr);
         if (v <= 4095) {
             try self.a.cmp_ri64(reg, @intCast(v));
@@ -702,7 +611,7 @@ const Compiler = struct {
 
     /// Extracts raw unsigned `width`-bit field at `off` from `[base + lane*8]` into `dst`.
     /// Uses single-instruction `ubfx` for single-lane fields and `extr` + `ubfx` for cross-lane.
-    fn emit_gf(self: *Compiler, base: Reg, off: u16, width: u8, dst: Reg, tmp: Reg) Error!void {
+    pub fn emit_gf(self: *Compiler, base: Reg, off: u16, width: u8, dst: Reg, tmp: Reg) Error!void {
         assert(dst != base and tmp != base and dst != tmp);
         assert(width <= 64);
         if (width == 0) {
@@ -722,7 +631,7 @@ const Compiler = struct {
     }
 
     /// Writes `width`-bit raw value in `val` into `ctx.os` at bit `off` (clobbers `x2`, `x3`).
-    fn emit_setf_os(self: *Compiler, off: u16, width: u8, val: Reg) Error!void {
+    pub fn emit_setf_os(self: *Compiler, off: u16, width: u8, val: Reg) Error!void {
         assert(width <= 64 and val != .x2 and val != .x3 and val != .sp_zr);
         if (width == 0) return;
         const ln: usize = off >> 6;
@@ -751,7 +660,7 @@ const Compiler = struct {
     }
 
     /// Jumps to `fails` if `(base[ln] & mask[ln]) != val[ln]` for any lane (clobbers `x0`, `x17`).
-    fn emit_mtest_fail(
+    pub fn emit_mtest_fail(
         self: *Compiler,
         base: Reg,
         mask: WordVal,
@@ -814,7 +723,7 @@ const Compiler = struct {
             const np = self.a.pos();
             for (skips.items) |p| self.a.patch_b_to(p, np);
         }
-        try self.emit_expand_actions(act_offs, act_guards, &fails, &bails);
+        try common.emit_expand_actions(Compiler, self, act_offs, act_guards, &fails, &bails);
         try self.a.movz(false, .x0, 0, 0);
         if (bails.items.len > 0) {
             const j_ok = try self.a.b_placeholder();
@@ -833,199 +742,52 @@ const Compiler = struct {
         return start;
     }
 
-    fn emit_expand_actions(
-        self: *Compiler,
-        act_offs: []const u32,
-        act_guards: []const LeadingGuard,
-        fails: *std.ArrayList(u32),
-        bails: *std.ArrayList(u32),
-    ) Error!void {
-        assert(act_offs.len == act_guards.len);
-        var i: usize = 0;
-        while (i < act_offs.len) {
-            switch (act_guards[i]) {
-                .none => {
-                    try self.emit_expand_call(act_offs[i], fails);
-                    i += 1;
-                },
-                .guard_mask => |gm| {
-                    i = try self.emit_guard_mask_run(act_offs, act_guards, i, gm.mask, fails);
-                },
-                .bit_test => |bt| {
-                    const ln: i32 = @intCast((bt.bit >> 6) * 8);
-                    const sh: u6 = @truncate(bt.bit);
-                    try self.a.ldr_u64(.x0, r_cur, ln);
-                    try self.a.ubfx64(.x0, .x0, sh, 1);
-                    const j_skip = if (bt.want == 1)
-                        try self.emit_far_cbz(false, .x0)
-                    else
-                        try self.emit_far_cbnz(false, .x0);
-                    var j_skip2: ?u32 = null;
-                    if (bt.then_fe) |fe| {
-                        try self.emit_gf(r_cur, fe.off, fe.width, .x0, .x2);
-                        if (fe.max_code < ir.mask64(fe.width)) {
-                            try self.emit_cmp_u64_imm(.x0, fe.max_code);
-                            try bails.append(self.gpa, try self.emit_far_jcc(.hi));
-                        }
-                        try self.emit_cmp_u64_imm(.x0, fe.imm);
-                        j_skip2 = try self.emit_far_jcc(.ne);
-                    }
-                    try self.emit_expand_call(act_offs[i], fails);
-                    const end_bt = self.a.pos();
-                    self.a.patch_b_to(j_skip, end_bt);
-                    if (j_skip2) |j2| self.a.patch_b_to(j2, end_bt);
-                    i += 1;
-                },
-                .field_eq => |fe| {
-                    i = try self.emit_field_eq_run(act_offs, act_guards, i, fe, fails, bails);
-                },
-            }
-        }
-        assert(i == act_offs.len);
+    // ------------------------------------------- ISA hooks for the `common` emitters
+
+    pub const isa_acc: Reg = .x0;
+    pub const isa_tmp: Reg = .x2;
+    pub const isa_cur: Reg = r_cur;
+    pub const isa_state_arg: Reg = .x1;
+    pub const isa_val_reg: Reg = r_val;
+    pub const isa_cc_ne: Cc = .ne;
+    pub const isa_cc_hi: Cc = .hi;
+    pub const isa_cc_lo: Cc = .cc;
+    pub const isa_cc_hs: Cc = .cs;
+    pub const isa_linear_cap: usize = 4;
+    pub const isa_linear_below: usize = 4;
+
+    /// Forward-jump placeholder: unconditional when `cc` is null, else far conditional.
+    pub fn isa_jump_fwd(self: *Compiler, cc: ?Cc) Error!u32 {
+        const p = if (cc) |c| try self.emit_far_jcc(c) else try self.a.b_placeholder();
+        assert((p & 3) == 0);
+        assert(p + 4 == self.a.pos());
+        return p;
     }
 
-    fn emit_field_eq_run(
-        self: *Compiler,
-        act_offs: []const u32,
-        act_guards: []const LeadingGuard,
-        start_i: usize,
-        first: FieldEqGuard,
-        fails: *std.ArrayList(u32),
-        bails: *std.ArrayList(u32),
-    ) Error!usize {
-        assert(start_i < act_offs.len and first.width > 0);
-        var cases: std.ArrayList(ValCase) = .empty;
-        defer cases.deinit(self.gpa);
-        var i = start_i;
-        while (i < act_offs.len and act_guards[i] == .field_eq) {
-            const g = act_guards[i].field_eq;
-            if (g.off != first.off or g.width != first.width or g.max_code != first.max_code) break;
-            if (common.cases_has_val(cases.items, g.imm)) break;
-            const lo = i;
-            while (i < act_offs.len and act_guards[i] == .field_eq) {
-                const g2 = act_guards[i].field_eq;
-                if (g2.off != first.off or g2.width != first.width or
-                    g2.max_code != first.max_code or g2.imm != g.imm) break;
-                i += 1;
-            }
-            try cases.append(self.gpa, .{ .val = g.imm, .lo = lo, .hi = i });
-        }
-        try self.emit_gf(r_cur, first.off, first.width, r_val, .x2);
-        if (first.max_code < ir.mask64(first.width)) {
-            try self.emit_cmp_u64_imm(r_val, first.max_code);
-            try bails.append(self.gpa, try self.emit_far_jcc(.hi));
-        }
-        try self.emit_val_dispatch(act_offs, cases.items, fails);
-        assert(i > start_i);
-        return i;
+    pub fn isa_patch_fwd(self: *Compiler, p: u32, target: u32) void {
+        assert(p < self.a.pos());
+        assert(target <= self.a.pos());
+        self.a.patch_b_to(p, target);
     }
 
-    fn emit_guard_mask_run(
-        self: *Compiler,
-        act_offs: []const u32,
-        act_guards: []const LeadingGuard,
-        start_i: usize,
-        mask: WordVal,
-        fails: *std.ArrayList(u32),
-    ) Error!usize {
-        assert(start_i < act_offs.len and self.lanes >= 1);
-        if (common.single_active_lane(self.lanes, mask)) |ln| {
-            const m = mask[ln];
-            const tz: u6 = @intCast(@ctz(m));
-            const wd: u8 = @intCast(@popCount(m));
-            const contig = (m >> tz) == ir.mask64(wd);
-            var cases: std.ArrayList(ValCase) = .empty;
-            defer cases.deinit(self.gpa);
-            const end_i = try common.collect_mask_cases(
-                self.gpa,
-                self.lanes,
-                act_guards,
-                start_i,
-                mask,
-                ln,
-                contig,
-                &cases,
-            );
-            if (cases.items.len >= 2) {
-                if (contig) {
-                    try self.emit_gf(r_cur, @intCast(ln * 64 + tz), wd, r_val, .x2);
-                } else {
-                    try self.a.ldr_u64(r_val, r_cur, @intCast(ln * 8));
-                    if (m != std.math.maxInt(u64)) try self.emit_and_u64_imm(r_val, r_val, m);
-                }
-                try self.emit_val_dispatch(act_offs, cases.items, fails);
-                assert(end_i > start_i);
-                return end_i;
-            }
-        }
-        const gm = act_guards[start_i].guard_mask;
-        var skips: std.ArrayList(u32) = .empty;
-        defer skips.deinit(self.gpa);
-        try self.emit_mtest_fail(r_cur, gm.mask, gm.val, &skips);
-        try self.emit_expand_call(act_offs[start_i], fails);
-        const np = self.a.pos();
-        for (skips.items) |p| self.a.patch_b_to(p, np);
-        return start_i + 1;
+    pub fn isa_acc_add_i64(self: *Compiler, bias: i64) Error!void {
+        assert(bias != 0);
+        try self.emit_add_i64_imm(isa_acc, isa_acc, bias);
+        assert(self.a.pos() > 0);
     }
 
-    fn emit_val_dispatch(
-        self: *Compiler,
-        act_offs: []const u32,
-        cases: []const ValCase,
-        fails: *std.ArrayList(u32),
-    ) Error!void {
-        assert(cases.len >= 1);
-        assert(act_offs.len > 0);
-        if (cases.len < 4) return self.emit_val_linear(act_offs, cases, fails);
-        var min_v = cases[0].val;
-        var max_v = cases[0].val;
-        for (cases[1..]) |cs| {
-            if (cs.val < min_v) min_v = cs.val;
-            if (cs.val > max_v) max_v = cs.val;
-        }
-        const diff = max_v - min_v;
-        if (diff < max_jtab_span and diff + 1 <= cases.len * 2) {
-            return self.emit_val_jtab(act_offs, cases, min_v, diff + 1, fails);
-        }
-        return self.emit_val_bsearch(act_offs, cases, fails);
+    pub fn isa_set_acc_bool(self: *Compiler, v: bool) Error!void {
+        try self.a.movz(false, isa_acc, @intFromBool(v), 0);
+        assert(self.a.pos() >= 4);
+        assert((self.a.pos() & 3) == 0);
     }
 
-    fn emit_val_linear(
-        self: *Compiler,
-        act_offs: []const u32,
-        cases: []const ValCase,
-        fails: *std.ArrayList(u32),
-    ) Error!void {
-        assert(cases.len >= 1 and cases.len <= 4);
-        var done_jmps: [4]u32 = undefined;
-        var nd: usize = 0;
-        for (cases, 0..) |cs, ci| {
-            try self.emit_cmp_u64_imm(r_val, cs.val);
-            const j_next = try self.emit_far_jcc(.ne);
-            for (cs.lo..cs.hi) |ai| try self.emit_expand_call(act_offs[ai], fails);
-            if (ci + 1 < cases.len) {
-                assert(nd < done_jmps.len);
-                done_jmps[nd] = try self.a.b_placeholder();
-                nd += 1;
-            }
-            self.a.patch_b(j_next);
-        }
-        const done_pos = self.a.pos();
-        for (done_jmps[0..nd]) |p| self.a.patch_b_to(p, done_pos);
-        assert(done_pos > 0);
-    }
-
-    /// Read-only W^X PC-relative jump table (`adr` + `ldrsw` + `add` + `br`).
-    fn emit_val_jtab(
-        self: *Compiler,
-        act_offs: []const u32,
-        cases: []const ValCase,
-        min_v: u64,
-        span: u64,
-        fails: *std.ArrayList(u32),
-    ) Error!void {
-        assert(cases.len >= 4 and span >= cases.len and span <= max_jtab_span);
-        assert(span <= std.math.maxInt(usize));
+    /// Emits `acc = val - min_v`, the `span` bounds check, and the PC-relative `adr` + `ldrsw`
+    /// + `add` + `br` through the table that starts at the returned `a.pos()`. Returns the
+    /// out-of-range jump patch.
+    pub fn isa_jtab_open(self: *Compiler, min_v: u64, span: u64) Error!u32 {
+        assert(span >= 4 and span <= max_jtab_span);
+        assert(min_v <= std.math.maxInt(u64) - (span - 1));
         try self.a.mov_rr64(.x0, r_val);
         if (min_v != 0) try self.emit_sub_u64_imm(.x0, .x0, min_v);
         try self.emit_cmp_u64_imm(.x0, span);
@@ -1034,73 +796,42 @@ const Compiler = struct {
         try self.a.ldrsw_reg_lsl2(.x2, .x1, .x0);
         try self.a.add_rr64(.x2, .x1, .x2);
         try self.a.br(.x2);
-        const tbl_pos = self.a.pos();
-        self.a.patch_adr_to(adr_pos, tbl_pos);
-        const span_u: usize = @intCast(span);
-        try self.a.buf.appendNTimes(self.a.gpa, 0, span_u * 4);
-        var done_jmps: std.ArrayList(u32) = .empty;
-        defer done_jmps.deinit(self.gpa);
-        var filled: [max_jtab_span]bool = @splat(false);
-        for (cases, 0..) |cs, ci| {
-            const idx: usize = @intCast(cs.val - min_v);
-            assert(idx < span_u and !filled[idx]);
-            filled[idx] = true;
-            const off: i32 = @intCast(self.a.pos() - tbl_pos);
-            const bytes: [4]u8 = @bitCast(std.mem.nativeToLittle(i32, off));
-            @memcpy(self.a.buf.items[tbl_pos + idx * 4 ..][0..4], &bytes);
-            for (cs.lo..cs.hi) |ai| try self.emit_expand_call(act_offs[ai], fails);
-            if (ci + 1 < cases.len) try done_jmps.append(self.gpa, try self.a.b_placeholder());
-        }
-        const done_pos = self.a.pos();
-        self.a.patch_b_to(j_oob, done_pos);
-        for (done_jmps.items) |p| self.a.patch_b_to(p, done_pos);
-        const done_off: i32 = @intCast(done_pos - tbl_pos);
-        const done_bytes: [4]u8 = @bitCast(std.mem.nativeToLittle(i32, done_off));
-        for (0..span_u) |idx| {
-            if (!filled[idx]) @memcpy(self.a.buf.items[tbl_pos + idx * 4 ..][0..4], &done_bytes);
-        }
+        self.a.patch_adr_to(adr_pos, self.a.pos());
+        assert(j_oob < adr_pos);
+        return j_oob;
     }
 
-    fn emit_val_bsearch(
-        self: *Compiler,
-        act_offs: []const u32,
-        cases: []const ValCase,
-        fails: *std.ArrayList(u32),
-    ) Error!void {
-        assert(cases.len >= 4);
-        const sorted = try self.gpa.dupe(ValCase, cases);
-        defer self.gpa.free(sorted);
-        std.mem.sort(ValCase, sorted, {}, common.val_case_less);
-        const Node = struct { lo: usize, hi: usize, patch: ?u32 };
-        var stack: [64]Node = undefined;
-        var sp: usize = 1;
-        stack[0] = .{ .lo = 0, .hi = sorted.len, .patch = null };
-        var done_jmps: std.ArrayList(u32) = .empty;
-        defer done_jmps.deinit(self.gpa);
-        while (sp > 0) {
-            sp -= 1;
-            const nd = stack[sp];
-            if (nd.patch) |p| self.a.patch_b(p);
-            if (nd.hi - nd.lo <= 3) {
-                try self.emit_val_linear(act_offs, sorted[nd.lo..nd.hi], fails);
-                if (sp > 0) try done_jmps.append(self.gpa, try self.a.b_placeholder());
-                continue;
-            }
-            const mid = nd.lo + (nd.hi - nd.lo) / 2;
-            try self.emit_cmp_u64_imm(r_val, sorted[mid].val);
-            const j_right = try self.emit_far_jcc(.cs);
-            assert(sp + 2 <= stack.len);
-            stack[sp] = .{ .lo = mid, .hi = nd.hi, .patch = j_right };
-            sp += 1;
-            stack[sp] = .{ .lo = nd.lo, .hi = mid, .patch = null };
-            sp += 1;
-        }
-        const done_pos = self.a.pos();
-        for (done_jmps.items) |p| self.a.patch_b_to(p, done_pos);
-        assert(done_pos > 0);
+    /// Tests bit `bt.bit` of the current state; returns the patch of the jump taken when the
+    /// bit differs from `bt.want`.
+    pub fn isa_bit_test_skip(self: *Compiler, bt: common.BitTest) Error!u32 {
+        assert(self.lanes >= 1 and (bt.bit >> 6) < self.lanes);
+        const ln: i32 = @intCast((bt.bit >> 6) * 8);
+        const sh: u6 = @truncate(bt.bit);
+        try self.a.ldr_u64(.x0, r_cur, ln);
+        try self.a.ubfx64(.x0, .x0, sh, 1);
+        const p = if (bt.want == 1)
+            try self.emit_far_cbz(false, .x0)
+        else
+            try self.emit_far_cbnz(false, .x0);
+        assert(p + 4 == self.a.pos());
+        return p;
     }
 
-    fn emit_expand_call(self: *Compiler, off: u32, fails: *std.ArrayList(u32)) Error!void {
+    /// `val = cur[ln] & m`; the mask is skipped when `m` is all ones.
+    pub fn isa_load_val_masked(self: *Compiler, ln: usize, m: u64) Error!void {
+        assert(ln < self.lanes);
+        assert(m != 0);
+        try self.a.ldr_u64(r_val, r_cur, @intCast(ln * 8));
+        if (m != std.math.maxInt(u64)) try self.emit_and_u64_imm(r_val, r_val, m);
+    }
+
+    pub fn isa_branch_eq(self: *Compiler, t: *TapeCtx, pc: usize, br: GpuOp) Error!void {
+        assert(pc < t.ops.len);
+        assert(common.is_branch_op(br));
+        try self.emit_branch_cc(t, @intCast(pc), br, .eq);
+    }
+
+    pub fn emit_expand_call(self: *Compiler, off: u32, fails: *std.ArrayList(u32)) Error!void {
         assert(off < self.a.pos() and (off & 3) == 0);
         try self.a.mov_rr64(.x0, r_ctx);
         try self.a.bl_to(off);
@@ -1346,7 +1077,7 @@ const Compiler = struct {
 
     // ---------------------------------------------------------------- instruction fusion
 
-    fn can_fuse(t: *const TapeCtx, next_i: usize) bool {
+    pub fn can_fuse(t: *const TapeCtx, next_i: usize) bool {
         assert(t.ops.len > 0);
         assert(t.in_h.len == t.ops.len + 1);
         if (next_i >= t.ops.len or t.is_target[next_i] or t.bail_at[next_i]) return false;
@@ -1362,7 +1093,9 @@ const Compiler = struct {
         const op1 = t.ops[i + 1];
         const pc1: u32 = @intCast(i + 1);
         switch (op0) {
-            .read_field => |rf| if (try self.try_fuse_read_field_eq(t, i, h, rf)) return 4,
+            .read_field => |rf| {
+                if (try common.try_fuse_read_field_eq(Compiler, self, t, i, h, rf)) return 4;
+            },
             .push => |v| return try self.try_fuse_push(t, i, h, v, op1),
             .read_bit => |bit| if (common.is_branch_op(op1)) {
                 try self.emit_fused_read_bit_br(t, pc1, bit, op1, h);
@@ -1406,36 +1139,6 @@ const Compiler = struct {
         return 0;
     }
 
-    fn try_fuse_read_field_eq(
-        self: *Compiler,
-        t: *TapeCtx,
-        i: usize,
-        h: u32,
-        rf: ir.FieldRead,
-    ) Error!bool {
-        assert(i < t.ops.len);
-        const f = rf.field;
-        if (rf.source != .current or f.int_base != null or f.width == 0 or f.width > 64) {
-            return false;
-        }
-        if (@as(u32, f.offset) + f.width > self.prog.total_bits) return false;
-        if (!can_fuse(t, i + 1) or !can_fuse(t, i + 2) or !can_fuse(t, i + 3)) return false;
-        if (t.ops[i + 1] != .push or t.ops[i + 2] != .eq or !common.is_branch_op(t.ops[i + 3])) {
-            return false;
-        }
-        try self.emit_gf(r_cur, f.offset, f.width, .x0, .x2);
-        if (f.max_code < ir.mask64(f.width)) {
-            try self.emit_cmp_u64_imm(.x0, f.max_code);
-            try self.emit_bail_jcc(t, .hi);
-        }
-        const br = t.ops[i + 3];
-        if (br != .guard_bail_if_false) try self.flush_cache(t, h);
-        try self.emit_cmp_u64_imm(.x0, t.ops[i + 1].push);
-        try self.emit_branch_cc(t, @intCast(i + 3), br, .eq);
-        assert(self.a.pos() > 0);
-        return true;
-    }
-
     fn try_fuse_push(
         self: *Compiler,
         t: *TapeCtx,
@@ -1447,7 +1150,10 @@ const Compiler = struct {
         assert(i + 1 < t.ops.len);
         assert(h <= max_stack);
         switch (op1) {
-            .seq_index => |r| return if (try self.try_emit_const_seq_index(t, r, v, h)) 2 else 0,
+            .seq_index => |r| {
+                const fused = try common.try_emit_const_seq_index(Compiler, self, t, r, v, h);
+                return if (fused) 2 else 0;
+            },
             .store_local => |slot| {
                 try self.a.mov_ri64(.x0, v);
                 try self.emit_store_local_reg(t, @intCast(i + 1), slot, .x0);
@@ -1525,36 +1231,6 @@ const Compiler = struct {
         try self.store_slot(t, h - 1, .x0);
         assert(self.a.pos() > 0);
         return 2;
-    }
-
-    fn try_emit_const_seq_index(
-        self: *Compiler,
-        t: *TapeCtx,
-        r: ir.SequenceRead,
-        idx_v: u64,
-        h: u32,
-    ) Error!bool {
-        assert(h < max_stack);
-        if (r.layout >= self.prog.sequences.len) return false;
-        const seq = self.prog.sequences[r.layout];
-        const sv: i64 = @bitCast(idx_v);
-        const iv = std.math.cast(i32, sv) orelse return false;
-        if (iv < 1 or @as(u64, @intCast(iv)) > seq.capacity) return false;
-        const idx0: u32 = @intCast(iv - 1);
-        const stride: u32 = if (seq.stride == 0) seq.first.width else seq.stride;
-        const off: u32 = @as(u32, seq.first.offset) + idx0 * stride;
-        if (off > std.math.maxInt(u16)) return false;
-        var ef = seq.first;
-        ef.offset = @intCast(off);
-        try self.emit_read_field(t, .{ .field = seq.len, .source = r.source }, h);
-        try self.load_slot(t, .x0, h);
-        try self.emit_cmp_u64_imm(.x0, seq.capacity);
-        try self.emit_bail_jcc(t, .hi);
-        try self.emit_cmp_u64_imm(.x0, @intCast(iv));
-        try self.emit_bail_jcc(t, .cc);
-        try self.emit_read_field(t, .{ .field = ef, .source = r.source }, h);
-        assert(self.a.pos() > 0);
-        return true;
     }
 
     fn emit_fused_read_bit_br(
@@ -2091,7 +1767,7 @@ const Compiler = struct {
         assert(self.a.pos() > 0);
     }
 
-    fn emit_read_field(self: *Compiler, t: *TapeCtx, r: ir.FieldRead, h: u32) Error!void {
+    pub fn emit_read_field(self: *Compiler, t: *TapeCtx, r: ir.FieldRead, h: u32) Error!void {
         const f = r.field;
         assert(h < max_stack);
         if (@as(u32, f.offset) + f.width > self.prog.total_bits or f.width > 64) {
@@ -2902,7 +2578,7 @@ const Compiler = struct {
             .constant => |c| try self.a.movz(false, .x0, @intFromBool(c), 0),
             .test_ => |pt| try self.emit_pred_test(base, pt, bails),
             .program => |r| try self.emit_fast_pred_prog(base, r, bails),
-            .reject_patterns => |r| try self.emit_fast_reject_pats(base, r),
+            .reject_patterns => |r| try common.emit_fast_reject_pats(Compiler, self, base, r),
             .reject_table => |tbl| try self.emit_fast_reject_tbl(base, tbl, bails),
         }
         assert(self.a.pos() > 0);
@@ -2954,33 +2630,6 @@ const Compiler = struct {
         };
         try self.a.cmp_ri64(.x8, 0);
         try self.a.cset32(.x0, .ne);
-        assert(self.a.pos() > 0);
-    }
-
-    fn emit_fast_reject_pats(self: *Compiler, base: Reg, r: ir.Range) Error!void {
-        const pm = self.prog.pattern_masks;
-        const pv = self.prog.pattern_values;
-        if (r.start > pm.len or r.len > pm.len - r.start or
-            r.start > pv.len or r.len > pv.len - r.start) return error.Unsupported;
-        assert(base == .x1 or base == r_cur);
-        var rej: std.ArrayList(u32) = .empty;
-        defer rej.deinit(self.gpa);
-        for (pm[r.start..][0..r.len], pv[r.start..][0..r.len]) |m, v| {
-            var next: std.ArrayList(u32) = .empty;
-            defer next.deinit(self.gpa);
-            try self.emit_mtest_fail(base, m, v, &next);
-            try rej.append(self.gpa, try self.a.b_placeholder());
-            const np = self.a.pos();
-            for (next.items) |p| self.a.patch_b_to(p, np);
-        }
-        try self.a.movz(false, .x0, 1, 0);
-        if (rej.items.len > 0) {
-            const j_end = try self.a.b_placeholder();
-            const rp = self.a.pos();
-            for (rej.items) |p| self.a.patch_b_to(p, rp);
-            try self.a.movz(false, .x0, 0, 0);
-            self.a.patch_b(j_end);
-        }
         assert(self.a.pos() > 0);
     }
 
@@ -3274,13 +2923,13 @@ const Compiler = struct {
                 if (fu.condition) |cond| {
                     try self.emit_fast_pred_inline(r_cur, cond, bails);
                     const j_no = try self.emit_far_cbz(false, .x0);
-                    try self.emit_update_val(fu.field, fu.yes, bails);
+                    try common.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
                     const j_end = try self.a.b_placeholder();
                     self.a.patch_b(j_no);
-                    try self.emit_update_val(fu.field, fu.no, bails);
+                    try common.emit_update_val(Compiler, self, fu.field, fu.no, bails);
                     self.a.patch_b(j_end);
                 } else {
-                    try self.emit_update_val(fu.field, fu.yes, bails);
+                    try common.emit_update_val(Compiler, self, fu.field, fu.yes, bails);
                 }
             },
             .conditional => |cw| try self.emit_cond_write(cw, bails),
@@ -3324,90 +2973,6 @@ const Compiler = struct {
             try self.a.str_u64(.x8, r_ctx, off_os + d);
         }
         assert(self.a.pos() > 0);
-    }
-
-    fn emit_update_val(
-        self: *Compiler,
-        f: ir.Field,
-        uv: ir.UpdateValue,
-        bails: *std.ArrayList(u32),
-    ) Error!void {
-        const kb = gpu_ir.kind_bits(self.prog.word_kind);
-        assert(kb >= 32);
-        assert(self.lanes >= 1 and self.lanes <= 8);
-        if (uv == .keep) return;
-        if (f.width > 64 or f.offset > kb or f.width > kb - f.offset) {
-            try bails.append(self.gpa, try self.a.b_placeholder());
-            return;
-        }
-        switch (uv) {
-            .keep => {},
-            .constant => |cval| {
-                if (cval > ir.mask64(f.width)) {
-                    try bails.append(self.gpa, try self.a.b_placeholder());
-                    return;
-                }
-                try self.a.mov_ri64(.x0, cval);
-                try self.emit_setf_os(f.offset, f.width, .x0);
-            },
-            .copy => |src| try self.emit_update_copy_delta(f, src, 0, true, bails),
-            .delta => |d| try self.emit_update_copy_delta(f, d.source, d.step, false, bails),
-        }
-    }
-
-    fn emit_update_copy_delta(
-        self: *Compiler,
-        f: ir.Field,
-        src: ir.Field,
-        step: i8,
-        is_copy: bool,
-        bails: *std.ArrayList(u32),
-    ) Error!void {
-        const kb = gpu_ir.kind_bits(self.prog.word_kind);
-        assert(f.width <= 64);
-        assert(kb >= 32 and self.lanes >= 1);
-        if (src.width > 64 or src.offset > kb or src.width > kb - src.offset) {
-            try bails.append(self.gpa, try self.a.b_placeholder());
-            return;
-        }
-        const limit = @min(f.max_code, ir.mask64(f.width));
-        if (is_copy) {
-            const same = if (src.int_base) |a|
-                (if (f.int_base) |b| a == b else false)
-            else
-                f.int_base == null;
-            if (same) {
-                try self.emit_gf(r_cur, src.offset, src.width, .x0, .x2);
-                if (limit < std.math.maxInt(u64)) {
-                    try self.emit_cmp_u64_imm(.x0, limit);
-                    try bails.append(self.gpa, try self.emit_far_jcc(.hi));
-                }
-                try self.emit_setf_os(f.offset, f.width, .x0);
-                return;
-            }
-        }
-        const sb = src.int_base orelse {
-            try bails.append(self.gpa, try self.a.b_placeholder());
-            return;
-        };
-        const fb = f.int_base orelse {
-            try bails.append(self.gpa, try self.a.b_placeholder());
-            return;
-        };
-        if (f.max_code > std.math.maxInt(i64) or src.width >= 63) {
-            try bails.append(self.gpa, try self.a.b_placeholder());
-            return;
-        }
-        try self.emit_gf(r_cur, src.offset, src.width, .x0, .x2);
-        if (is_copy and src.max_code < ir.mask64(src.width)) {
-            try self.emit_cmp_u64_imm(.x0, src.max_code);
-            try bails.append(self.gpa, try self.emit_far_jcc(.hi));
-        }
-        const bias: i64 = @as(i64, sb) + @as(i64, step) - @as(i64, fb);
-        if (bias != 0) try self.emit_add_i64_imm(.x0, .x0, bias);
-        try self.emit_cmp_u64_imm(.x0, limit);
-        try bails.append(self.gpa, try self.emit_far_jcc(.hi));
-        try self.emit_setf_os(f.offset, f.width, .x0);
     }
 
     // ---------------------------------------------------------------- static analysis
@@ -4754,7 +4319,7 @@ test "gpu_jit_a64: seq_copy, dynamic ops, emit_mult, nested loops, implied viol,
         .{ .val = 5, .lo = 3, .hi = 4 },
     };
     const jt_start = c.a.pos();
-    try c.emit_val_dispatch(&act_offs, &dense, &fails);
+    try common.emit_val_dispatch(Compiler, &c, &act_offs, &dense, &fails);
     const jt_words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, c.a.buf.items[jt_start..]));
     try testing.expect(std.mem.indexOfScalar(u32, jt_words, 0xD61F0040) != null); // br x2
 
@@ -4766,7 +4331,7 @@ test "gpu_jit_a64: seq_copy, dynamic ops, emit_mult, nested loops, implied viol,
         .{ .val = 4000, .lo = 4, .hi = 5 },
     };
     const bs_start = c.a.pos();
-    try c.emit_val_dispatch(&act_offs, &sparse, &fails);
+    try common.emit_val_dispatch(Compiler, &c, &act_offs, &sparse, &fails);
     const bs_words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, c.a.buf.items[bs_start..]));
     try testing.expect(std.mem.indexOfScalar(u32, bs_words, 0xD61F0040) == null);
 

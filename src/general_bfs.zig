@@ -24,6 +24,7 @@ const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
 const packed_row = @import("packed_row.zig");
 const por = @import("por.zig");
+const simulate = @import("simulate.zig");
 const spin_barrier = @import("spin_barrier.zig");
 const disk_store = @import("disk_store.zig");
 
@@ -165,7 +166,7 @@ inline fn match_tag_any_level(ctrl: [group_width]u8, tag: u8) u16 {
     return @bitCast((v & mask) == target);
 }
 
-inline fn load_ctrl_atomic(grp: *const FpGroup) [group_width]u8 {
+inline fn load_ctrl(grp: *const FpGroup, comptime order: std.builtin.AtomicOrder) [group_width]u8 {
     assert(group_width == 16);
     assert(@intFromPtr(&grp.ctrl) % 8 == 0);
     if (comptime builtin.target.cpu.arch == .wasm32 or builtin.target.os.tag == .freestanding) {
@@ -174,23 +175,8 @@ inline fn load_ctrl_atomic(grp: *const FpGroup) [group_width]u8 {
     const lo_ptr: *const u64 = @ptrCast(@alignCast(&grp.ctrl[0]));
     const hi_ptr: *const u64 = @ptrCast(@alignCast(&grp.ctrl[8]));
     const words: [2]u64 = .{
-        @atomicLoad(u64, lo_ptr, .acquire),
-        @atomicLoad(u64, hi_ptr, .acquire),
-    };
-    return @bitCast(words);
-}
-
-inline fn load_ctrl_relaxed(grp: *const FpGroup) [group_width]u8 {
-    assert(group_width == 16);
-    assert(@intFromPtr(&grp.ctrl) % 8 == 0);
-    if (comptime builtin.target.cpu.arch == .wasm32 or builtin.target.os.tag == .freestanding) {
-        return grp.ctrl;
-    }
-    const lo_ptr: *const u64 = @ptrCast(@alignCast(&grp.ctrl[0]));
-    const hi_ptr: *const u64 = @ptrCast(@alignCast(&grp.ctrl[8]));
-    const words: [2]u64 = .{
-        @atomicLoad(u64, lo_ptr, .monotonic),
-        @atomicLoad(u64, hi_ptr, .monotonic),
+        @atomicLoad(u64, lo_ptr, order),
+        @atomicLoad(u64, hi_ptr, order),
     };
     return @bitCast(words);
 }
@@ -542,10 +528,10 @@ pub const FpSet128 = struct {
         var step: usize = 0;
         while (true) {
             const grp = &self.groups[g];
-            var ctrl = load_ctrl_atomic(grp);
+            var ctrl = load_ctrl(grp, .acquire);
             while (match_byte(&ctrl, ctrl_claiming) != 0) {
                 std.atomic.spinLoopHint();
-                ctrl = load_ctrl_atomic(grp);
+                ctrl = load_ctrl(grp, .acquire);
             }
             if (self.atomic_match_in_group(grp, g, ctrl, fp, tag, sid)) |hit| return hit;
             if (match_byte(&ctrl, ctrl_empty) != 0) return .miss;
@@ -602,10 +588,10 @@ pub const FpSet128 = struct {
         assert(g <= self.group_mask);
         assert(tag >= ctrl_present_bit and (tag & ctrl_level_bit) == 0);
         while (true) {
-            var ctrl = load_ctrl_atomic(grp);
+            var ctrl = load_ctrl(grp, .acquire);
             while (match_byte(&ctrl, ctrl_claiming) != 0) {
                 std.atomic.spinLoopHint();
-                ctrl = load_ctrl_atomic(grp);
+                ctrl = load_ctrl(grp, .acquire);
             }
             if (self.atomic_match_in_group(grp, g, ctrl, fp, tag, sid)) |hit| {
                 return switch (hit) {
@@ -1184,12 +1170,14 @@ const FlatPerm = struct {
     len: u8 = 0,
 };
 
+/// Sorts `keys` (all model values of one type) by name id, permuting `vals` alongside when given.
+/// False (nothing changed) when they are not all of one model type or exceed 16 entries.
 fn try_sort_model_pairs(
     pool: *const value.ValuePool,
     keys: []ValueId,
-    vals: []ValueId,
+    vals: ?[]ValueId,
 ) bool {
-    assert(keys.len == vals.len);
+    assert(vals == null or vals.?.len == keys.len);
     assert(pool.empty_set != none);
     if (keys.len == 0 or keys.len > 16) return false;
     const first = pool.get(keys[0]);
@@ -1206,45 +1194,16 @@ fn try_sort_model_pairs(
     while (i < keys.len) : (i += 1) {
         const ks = str_ids[i];
         const kv = keys[i];
-        const vv = vals[i];
+        const vv = if (vals) |vs| vs[i] else none;
         var j = i;
         while (j > 0 and str_ids[j - 1] > ks) : (j -= 1) {
             str_ids[j] = str_ids[j - 1];
             keys[j] = keys[j - 1];
-            vals[j] = vals[j - 1];
+            if (vals) |vs| vs[j] = vs[j - 1];
         }
         str_ids[j] = ks;
         keys[j] = kv;
-        vals[j] = vv;
-    }
-    return true;
-}
-
-fn try_sort_model_set(pool: *const value.ValuePool, vals: []ValueId) bool {
-    assert(pool.empty_set != none);
-    assert(vals.len <= std.math.maxInt(u32));
-    if (vals.len == 0 or vals.len > 16) return false;
-    const first = pool.get(vals[0]);
-    if (first.tag != .model_v) return false;
-    const mt = first.b;
-    var str_ids: [16]u32 = undefined;
-    str_ids[0] = first.a;
-    for (vals[1..], 1..) |v, idx| {
-        const e = pool.get(v);
-        if (e.tag != .model_v or e.b != mt) return false;
-        str_ids[idx] = e.a;
-    }
-    var i: usize = 1;
-    while (i < vals.len) : (i += 1) {
-        const vs = str_ids[i];
-        const vv = vals[i];
-        var j = i;
-        while (j > 0 and str_ids[j - 1] > vs) : (j -= 1) {
-            str_ids[j] = str_ids[j - 1];
-            vals[j] = vals[j - 1];
-        }
-        str_ids[j] = vs;
-        vals[j] = vv;
+        if (vals) |vs| vs[j] = vv;
     }
     return true;
 }
@@ -7229,7 +7188,7 @@ const SharedEval = struct {
         if (unchanged) return src;
         return switch (e.tag) {
             .tuple => pool.mk_tuple(values),
-            .set_enum => if (e.b == 0 and try_sort_model_set(pool, values))
+            .set_enum => if (e.b == 0 and try_sort_model_pairs(pool, values, null))
                 pool.mk_set_sorted(.scratch, values)
             else
                 pool.mk_set(values),
@@ -9230,7 +9189,7 @@ const GeneralWorker = struct {
             if (item.seen_cached) continue;
             const g: usize = @intCast(item.key.fp.lo & pf_set.group_mask);
             const grp = &pf_set.groups[g];
-            const ctrl = load_ctrl_relaxed(grp);
+            const ctrl = load_ctrl(grp, .monotonic);
             const hits = match_tag_any_level(ctrl, tag_byte(item.key.fp));
             if (hits != 0) {
                 const lane: usize = @intCast(@ctz(hits));
@@ -9793,16 +9752,30 @@ const GeneralWorker = struct {
     fn record_outdeg_local(self: *GeneralWorker, fresh: u32) BfsError!void {
         assert(self.initialized);
         assert(fresh <= std.math.maxInt(u32));
-        if (fresh >= self.outdeg.items.len) {
-            const old = self.outdeg.items.len;
-            try self.outdeg.resize(self.gpa, @as(usize, fresh) + 1);
-            @memset(self.outdeg.items[old..], 0);
-        }
-        self.outdeg.items[fresh] += 1;
-        self.outdeg_count += 1;
-        self.outdeg_sum += fresh;
+        const out = &self.outdeg;
+        try tally_outdegree(self.gpa, out, &self.outdeg_count, &self.outdeg_sum, fresh);
     }
 };
+
+/// Counts one state with `fresh` new successors in the out-degree histogram `hist`.
+fn tally_outdegree(
+    gpa: std.mem.Allocator,
+    hist: *std.ArrayList(u32),
+    count: *u32,
+    sum: *u64,
+    fresh: u32,
+) BfsError!void {
+    assert(count.* < std.math.maxInt(u32));
+    assert(sum.* <= std.math.maxInt(u64) - @as(u64, fresh));
+    if (fresh >= hist.items.len) {
+        const old = hist.items.len;
+        try hist.resize(gpa, @as(usize, fresh) + 1);
+        @memset(hist.items[old..], 0);
+    }
+    hist.items[fresh] += 1;
+    count.* += 1;
+    sum.* += fresh;
+}
 
 fn materialize_row_buf(
     schema: *const packed_row.PackedSchema,
@@ -11035,6 +11008,26 @@ fn unpacked_key_val(pool: *value.ValuePool, fvid: ValueId, idx: u32) value.Error
     };
 }
 
+/// `v \in set` for an incremental check; null when it cannot be decided (callers fall back).
+fn set_mem_or_null(pool: *value.ValuePool, v: ValueId, set: ValueId) error{OutOfMemory}!?bool {
+    assert(v != none);
+    assert(set != none);
+    return packed_row.fast_set_mem(pool, v, set) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
+}
+
+/// Key `idx` of the unpacked function/record `fvid`; null when it cannot be formed.
+fn key_or_null(pool: *value.ValuePool, fvid: ValueId, idx: u32) error{OutOfMemory}!?ValueId {
+    assert(fvid != none);
+    assert(idx < pool.get(fvid).n);
+    return unpacked_key_val(pool, fvid, idx) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
+}
+
 fn eval_clause_1d_unpacked(
     vm: *general_ir.VmExec,
     env: *ModelEnv,
@@ -11058,20 +11051,11 @@ fn eval_clause_1d_unpacked(
         const tv = tk[off + i];
         if (tv == sk[off + i]) continue;
         if (cl.kind == .fcn_set1) {
-            const m = (packed_row.fast_set_mem(pool, tv, cl.range_set) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return .fallback,
-            }) orelse return .fallback;
+            const m = (try set_mem_or_null(pool, tv, cl.range_set)) orelse return .fallback;
             if (!m) return .violated;
         } else {
-            const kv = unpacked_key_val(pool, tf, i) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return .fallback,
-            };
-            const in_d = (packed_row.fast_set_mem(pool, kv, cl.dom1) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return .fallback,
-            }) orelse return .fallback;
+            const kv = (try key_or_null(pool, tf, i)) orelse return .fallback;
+            const in_d = (try set_mem_or_null(pool, kv, cl.dom1)) orelse return .fallback;
             if (!in_d) continue;
             const res = try vm.eval_bool_with_locals(
                 &env.compiled,
@@ -11135,14 +11119,8 @@ fn eval_clause_2d_inner(
     const off2 = unpacked_val_offset(ei.tag, ei.n);
     var k1: ValueId = none;
     if (cl.kind == .forall_fcn2) {
-        k1 = unpacked_key_val(pool, tf, i) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EvalFailed => return .fallback,
-        };
-        const d1 = (packed_row.fast_set_mem(pool, k1, cl.dom1) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EvalFailed => return .fallback,
-        }) orelse return .fallback;
+        k1 = (try key_or_null(pool, tf, i)) orelse return .fallback;
+        const d1 = (try set_mem_or_null(pool, k1, cl.dom1)) orelse return .fallback;
         if (!d1) return .hold;
     }
     var j: u32 = 0;
@@ -11150,20 +11128,11 @@ fn eval_clause_2d_inner(
         const tv = pool.kid(t_in, @intCast(off2 + j));
         if (tv == pool.kid(s_in, @intCast(off2 + j))) continue;
         if (cl.kind == .fcn_set2) {
-            const m = (packed_row.fast_set_mem(pool, tv, cl.range_set) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return .fallback,
-            }) orelse return .fallback;
+            const m = (try set_mem_or_null(pool, tv, cl.range_set)) orelse return .fallback;
             if (!m) return .violated;
         } else {
-            const k2 = unpacked_key_val(pool, t_in, j) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return .fallback,
-            };
-            const d2 = (packed_row.fast_set_mem(pool, k2, cl.dom2) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return .fallback,
-            }) orelse return .fallback;
+            const k2 = (try key_or_null(pool, t_in, j)) orelse return .fallback;
+            const d2 = (try set_mem_or_null(pool, k2, cl.dom2)) orelse return .fallback;
             if (!d2) continue;
             const res = try vm.eval_bool_with_locals(
                 &env.compiled,
@@ -18583,31 +18552,9 @@ const Checker = struct {
 
     fn check_postconditions(self: *Checker) BfsError!?Failure {
         assert(self.metadata_valid());
-        const env = self.env;
-        for (env.postconditions.items) |p| {
-            const ok = env.eval_pred(p, null, null) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                const status: types.CheckStatus = if (env.ctx.assert_failed)
-                    .assertion
-                else
-                    .assumption;
-                const msg = try std.fmt.allocPrint(
-                    self.gpa,
-                    "Evaluating postcondition {s} failed.\n{s}",
-                    .{ env.name_text(p.name), env.error_text() },
-                );
-                return .{ .status = status, .message = msg };
-            };
-            if (!ok) {
-                const msg = try std.fmt.allocPrint(
-                    self.gpa,
-                    "Postcondition {s} is false.",
-                    .{env.name_text(p.name)},
-                );
-                return .{ .status = .assumption, .message = msg };
-            }
-        }
-        return null;
+        assert(self.env.postconditions.items.len < std.math.maxInt(u32));
+        const r = try simulate.check_postconditions(self.gpa, self.env) orelse return null;
+        return .{ .status = r.status, .message = r.message };
     }
 
     fn check_possible(
@@ -19379,14 +19326,8 @@ const Checker = struct {
     fn record_outdegree(self: *Checker, fresh: u32) BfsError!void {
         assert(self.outdeg_count < self.head);
         assert(fresh <= self.count());
-        if (fresh >= self.outdeg.items.len) {
-            const old = self.outdeg.items.len;
-            try self.outdeg.resize(self.gpa, @as(usize, fresh) + 1);
-            @memset(self.outdeg.items[old..], 0);
-        }
-        self.outdeg.items[fresh] += 1;
-        self.outdeg_count += 1;
-        self.outdeg_sum += fresh;
+        const out = &self.outdeg;
+        try tally_outdegree(self.gpa, out, &self.outdeg_count, &self.outdeg_sum, fresh);
     }
 
     fn outdegree(self: *const Checker) types.OutdegreeStats {

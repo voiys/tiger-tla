@@ -1209,6 +1209,38 @@ pub fn write_header(rep: Reporter, workers: u32, cores: u32) std.Io.Writer.Error
     try rep.end(2187);
 }
 
+/// The banner and `Starting...` line that open a text-mode run (nothing under `--json`).
+fn write_starting(
+    env: RunEnv,
+    opts: *const CliOptions,
+    rep: Reporter,
+    ts_buf: *[19]u8,
+) std.Io.Writer.Error!void {
+    assert(opts.workers >= 1);
+    assert(env.cpu_count >= 1);
+    if (opts.json) return;
+    try write_header(rep, opts.workers, env.cpu_count);
+    const started = now_timestamp(env, ts_buf);
+    try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
+    try rep.w.flush();
+}
+
+/// The closing `Finished in <duration> at (<timestamp>)` line.
+fn write_finished(
+    rep: Reporter,
+    elapsed_ms: u64,
+    tool: bool,
+    ts: []const u8,
+) std.Io.Writer.Error!void {
+    assert(ts.len > 0);
+    assert(elapsed_ms < 1 << 50);
+    try rep.begin(2186, Reporter.cls_none);
+    try rep.w.writeAll("Finished in ");
+    try write_duration(rep.w, elapsed_ms, tool);
+    try rep.w.print(" at ({s})", .{ts});
+    try rep.end(2186);
+}
+
 fn write_counts(rep: Reporter, res: *const types.CheckResult) std.Io.Writer.Error!void {
     assert(res.distinct <= res.generated or res.generated == 0);
     assert(res.queue <= res.distinct or res.distinct == 0);
@@ -1912,47 +1944,6 @@ fn run_dump_gpu_cli(
     return 0;
 }
 
-fn check_gpu_assumptions(
-    gpa: std.mem.Allocator,
-    model_env: *tiger_tla.eval.ModelEnv,
-) error{OutOfMemory}!?types.CheckResult {
-    assert(model_env.frozen);
-    assert(model_env.frames.items.len == 0);
-    const got = model_env.check_assumptions() catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{
-            .status = .assumption,
-            .message = try std.fmt.allocPrint(
-                gpa,
-                "Evaluating the assumptions failed.\n{s}",
-                .{model_env.error_text()},
-            ),
-        };
-    };
-    const fa = got orelse return null;
-    var at: std.ArrayList(u8) = .empty;
-    defer at.deinit(gpa);
-    model_env.loc_text(fa.node, &at) catch return error.OutOfMemory;
-    if (!fa.errored) {
-        return .{
-            .status = .assumption,
-            .message = try std.fmt.allocPrint(gpa, "Assumption {s} is false.", .{at.items}),
-        };
-    }
-    const status: types.CheckStatus = if (model_env.ctx.assert_failed)
-        .assertion
-    else
-        .assumption;
-    return .{
-        .status = status,
-        .message = try std.fmt.allocPrint(
-            gpa,
-            "Evaluating assumption {s} failed.\n{s}",
-            .{ at.items, model_env.error_text() },
-        ),
-    };
-}
-
 fn gpu_fallback_opts(opts: *const CliOptions, cpu_count: u32) CliOptions {
     assert(opts.workers >= 1);
     assert(cpu_count >= 1);
@@ -2017,11 +2008,7 @@ fn emit_gpu_check_result(
     try write_header(rep, opts.workers, env.cpu_count);
     const ts = now_timestamp(env, &ts_buf);
     try write_report(rep, result, ts);
-    try rep.begin(2186, Reporter.cls_none);
-    try rep.w.writeAll("Finished in ");
-    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
-    try rep.w.print(" at ({s})", .{ts});
-    try rep.end(2186);
+    try write_finished(rep, elapsed_since(env.io, start), opts.tool, ts);
     return result.exit_code();
 }
 
@@ -2051,7 +2038,7 @@ fn run_gpu_cli(
     loaded.env.ctx.echo = !opts.json and !opts.terse;
     loaded.env.ctx.config.deadlock = opts.check_deadlock and loaded.env.check_deadlock;
     loaded.env.ctx.config.workers = opts.workers;
-    if (try check_gpu_assumptions(gpa, &loaded.env)) |af_in| {
+    if (try tiger_tla.simulate.check_assumptions_failure(gpa, &loaded.env)) |af_in| {
         var af = af_in;
         defer if (!env.skip_teardown) af.deinit(gpa);
         return emit_gpu_check_result(env, opts, std.Io.Timestamp.now(env.io, .awake), &af, w);
@@ -2174,12 +2161,7 @@ fn run_prove_cli(
     const start = std.Io.Timestamp.now(env.io, .awake);
     const rep: Reporter = .{ .w = w, .tool = opts.tool };
     var ts_buf: [19]u8 = undefined;
-    if (!opts.json) {
-        try write_header(rep, opts.workers, env.cpu_count);
-        const started = now_timestamp(env, &ts_buf);
-        try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
-        try w.flush();
-    }
+    try write_starting(env, opts, rep, &ts_buf);
     var check_opts = opts.check_options();
     check_opts.skip_teardown = env.skip_teardown;
     check_opts.library_dirs = library_dirs;
@@ -2202,11 +2184,7 @@ fn run_prove_cli(
     defer if (!env.skip_teardown) gpa.free(text);
     try w.writeAll(text);
     const ts = now_timestamp(env, &ts_buf);
-    try rep.begin(2186, Reporter.cls_none);
-    try rep.w.writeAll("Finished in ");
-    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
-    try rep.w.print(" at ({s})", .{ts});
-    try rep.end(2186);
+    try write_finished(rep, elapsed_since(env.io, start), opts.tool, ts);
     return prove_exit_code(res.triage);
 }
 
@@ -2280,12 +2258,7 @@ fn run_ic3_cli(
     const start = std.Io.Timestamp.now(env.io, .awake);
     const rep: Reporter = .{ .w = w, .tool = opts.tool };
     var ts_buf: [19]u8 = undefined;
-    if (!opts.json) {
-        try write_header(rep, opts.workers, env.cpu_count);
-        const started = now_timestamp(env, &ts_buf);
-        try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
-        try w.flush();
-    }
+    try write_starting(env, opts, rep, &ts_buf);
     var res = try tiger_tla.btor2.run_ic3_file(
         gpa,
         env.io,
@@ -2317,12 +2290,7 @@ fn run_portfolio_cli(
     const start = std.Io.Timestamp.now(env.io, .awake);
     const rep: Reporter = .{ .w = w, .tool = opts.tool };
     var ts_buf: [19]u8 = undefined;
-    if (!opts.json) {
-        try write_header(rep, opts.workers, env.cpu_count);
-        const started = now_timestamp(env, &ts_buf);
-        try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
-        try w.flush();
-    }
+    try write_starting(env, opts, rep, &ts_buf);
     var check_opts = opts.check_options();
     check_opts.skip_teardown = env.skip_teardown;
     check_opts.library_dirs = library_dirs;
@@ -2371,11 +2339,7 @@ fn emit_check_result(
     const ts = now_timestamp(env, ts_buf);
     if (result.symbolic_active and !opts.terse) try write_symbolic_notice(rep, result);
     try write_report(rep, result, ts);
-    try rep.begin(2186, Reporter.cls_none);
-    try rep.w.writeAll("Finished in ");
-    try write_duration(rep.w, elapsed_since(env.io, start), opts.tool);
-    try rep.w.print(" at ({s})", .{ts});
-    try rep.end(2186);
+    try write_finished(rep, elapsed_since(env.io, start), opts.tool, ts);
     return result.exit_code();
 }
 
@@ -3020,12 +2984,7 @@ fn run_check(
     const start = std.Io.Timestamp.now(env.io, .awake);
     const rep: Reporter = .{ .w = w, .tool = opts.tool };
     var ts_buf: [19]u8 = undefined;
-    if (!opts.json) {
-        try write_header(rep, opts.workers, env.cpu_count);
-        const started = now_timestamp(env, &ts_buf);
-        try rep.msg(2185, Reporter.cls_none, "Starting... ({s})", .{started});
-        try w.flush();
-    }
+    try write_starting(env, opts, rep, &ts_buf);
     var check_opts = opts.check_options();
     check_opts.skip_teardown = env.skip_teardown;
     check_opts.library_dirs = library_dirs;
@@ -3055,11 +3014,7 @@ fn run_check(
     if (result.symbolic_active and !opts.terse) try write_symbolic_notice(rep, &result);
     const elapsed_ms = elapsed_since(env.io, start);
     try write_report(rep, &result, ts);
-    try rep.begin(2186, Reporter.cls_none);
-    try rep.w.writeAll("Finished in ");
-    try write_duration(rep.w, elapsed_ms, opts.tool);
-    try rep.w.print(" at ({s})", .{ts});
-    try rep.end(2186);
+    try write_finished(rep, elapsed_ms, opts.tool, ts);
     if (opts.perf_report) try write_perf_report(w, opts.*, env, &result, elapsed_ms);
     return result.exit_code();
 }

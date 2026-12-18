@@ -34,7 +34,6 @@ const invalid = intern.invalid_id;
 
 const has_native_io = builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
 const max_dap_bytes: usize = jsonrpc.max_message_bytes;
-const read_framed_message = jsonrpc.read_framed_message;
 const strip_content_length = jsonrpc.strip_content_length;
 const get_field = jsonrpc.get_field;
 const get_str = jsonrpc.get_str;
@@ -742,16 +741,8 @@ pub const DapSession = struct {
             msgs.deinit(self.gpa);
         }
         try self.handle_message(raw_input, &msgs);
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(self.gpa);
-        try buf.append(self.gpa, '[');
-        for (msgs.items, 0..) |m, i| {
-            if (i > 0) try buf.append(self.gpa, ',');
-            try buf.appendSlice(self.gpa, m);
-        }
-        try buf.append(self.gpa, ']');
-        assert(buf.items.len >= 2);
-        return buf.toOwnedSlice(self.gpa);
+        assert(msgs.items.len <= 1024);
+        return jsonrpc.join_json_array(self.gpa, msgs.items);
     }
 
     fn dispatch_command(
@@ -1297,6 +1288,28 @@ pub const DapSession = struct {
         }
     }
 
+    /// Appends the DAP variable `key = cv` to `out` (comma separated after the first one) and
+    /// bumps `emitted`; `expandable` children get a handle so the client can drill into them.
+    fn emit_child(
+        self: *DapSession,
+        out: *std.ArrayList(u8),
+        emitted: *usize,
+        key: []const u8,
+        cv: ValueId,
+        expandable: bool,
+    ) !void {
+        assert(emitted.* < max_expand_elems);
+        assert(key.len > 0);
+        const p = &self.bundle.?.env.pool;
+        var vbuf: std.ArrayList(u8) = .empty;
+        defer vbuf.deinit(self.gpa);
+        p.format_value(cv, &vbuf) catch try vbuf.appendSlice(self.gpa, "?");
+        const cref = if (expandable) try self.maybe_value_handle(cv) else 0;
+        if (emitted.* > 0) try out.append(self.gpa, ',');
+        try append_dap_variable_json(self.gpa, out, key, vbuf.items, value_type_name(p, cv), cref);
+        emitted.* += 1;
+    }
+
     fn emit_record_children(
         self: *DapSession,
         out: *std.ArrayList(u8),
@@ -1306,28 +1319,11 @@ pub const DapSession = struct {
     ) !void {
         const p = &self.bundle.?.env.pool;
         assert(p.tag(vid) == .record);
-        const n = p.fcn_len(vid);
-        const lim = page_limit(n, start, count);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        var k: usize = start;
+        const lim = page_limit(p.fcn_len(vid), start, count);
         var emitted: usize = 0;
-        while (k < lim) : (k += 1) {
+        for (start..lim) |k| {
             const key = p.strings.get(p.kid(vid, @intCast(k)));
-            const cv = p.fcn_val_at(vid, @intCast(k));
-            buf.clearRetainingCapacity();
-            p.format_value(cv, &buf) catch try buf.appendSlice(self.gpa, "?");
-            const cref = try self.maybe_value_handle(cv);
-            if (emitted > 0) try out.append(self.gpa, ',');
-            try append_dap_variable_json(
-                self.gpa,
-                out,
-                key,
-                buf.items,
-                value_type_name(p, cv),
-                cref,
-            );
-            emitted += 1;
+            try self.emit_child(out, &emitted, key, p.fcn_val_at(vid, @intCast(k)), true);
         }
         assert(emitted <= max_expand_elems);
     }
@@ -1341,34 +1337,17 @@ pub const DapSession = struct {
     ) !void {
         const p = &self.bundle.?.env.pool;
         assert(p.tag(vid) == .fcn);
-        const n = p.fcn_len(vid);
-        const lim = page_limit(n, start, count);
+        const lim = page_limit(p.fcn_len(vid), start, count);
         var kbuf: std.ArrayList(u8) = .empty;
         defer kbuf.deinit(self.gpa);
-        var vbuf: std.ArrayList(u8) = .empty;
-        defer vbuf.deinit(self.gpa);
-        var k: usize = start;
         var emitted: usize = 0;
-        while (k < lim) : (k += 1) {
-            const dom = p.kid(vid, @intCast(k));
-            const cv = p.fcn_val_at(vid, @intCast(k));
+        for (start..lim) |k| {
             kbuf.clearRetainingCapacity();
             try kbuf.append(self.gpa, '[');
+            const dom = p.kid(vid, @intCast(k));
             p.format_value(dom, &kbuf) catch try kbuf.appendSlice(self.gpa, "?");
             try kbuf.append(self.gpa, ']');
-            vbuf.clearRetainingCapacity();
-            p.format_value(cv, &vbuf) catch try vbuf.appendSlice(self.gpa, "?");
-            const cref = try self.maybe_value_handle(cv);
-            if (emitted > 0) try out.append(self.gpa, ',');
-            try append_dap_variable_json(
-                self.gpa,
-                out,
-                kbuf.items,
-                vbuf.items,
-                value_type_name(p, cv),
-                cref,
-            );
-            emitted += 1;
+            try self.emit_child(out, &emitted, kbuf.items, p.fcn_val_at(vid, @intCast(k)), true);
         }
         assert(emitted <= max_expand_elems);
     }
@@ -1382,29 +1361,12 @@ pub const DapSession = struct {
     ) !void {
         const p = &self.bundle.?.env.pool;
         assert(p.tag(vid) == .tuple);
-        const n = p.fcn_len(vid);
-        const lim = page_limit(n, start, count);
-        var vbuf: std.ArrayList(u8) = .empty;
-        defer vbuf.deinit(self.gpa);
+        const lim = page_limit(p.fcn_len(vid), start, count);
         var kbuf: [24]u8 = undefined;
-        var k: usize = start;
         var emitted: usize = 0;
-        while (k < lim) : (k += 1) {
-            const cv = p.fcn_val_at(vid, @intCast(k));
+        for (start..lim) |k| {
             const key = std.fmt.bufPrint(&kbuf, "[{d}]", .{k + 1}) catch "[?]";
-            vbuf.clearRetainingCapacity();
-            p.format_value(cv, &vbuf) catch try vbuf.appendSlice(self.gpa, "?");
-            const cref = try self.maybe_value_handle(cv);
-            if (emitted > 0) try out.append(self.gpa, ',');
-            try append_dap_variable_json(
-                self.gpa,
-                out,
-                key,
-                vbuf.items,
-                value_type_name(p, cv),
-                cref,
-            );
-            emitted += 1;
+            try self.emit_child(out, &emitted, key, p.fcn_val_at(vid, @intCast(k)), true);
         }
         assert(emitted <= max_expand_elems);
     }
@@ -1420,27 +1382,11 @@ pub const DapSession = struct {
         assert(p.tag(vid) == .set_enum);
         const kids = p.kids_slice(vid);
         const lim = page_limit(@intCast(kids.len), start, count);
-        var vbuf: std.ArrayList(u8) = .empty;
-        defer vbuf.deinit(self.gpa);
         var kbuf: [24]u8 = undefined;
-        var k: usize = start;
         var emitted: usize = 0;
-        while (k < lim) : (k += 1) {
-            const cv = kids[k];
+        for (start..lim) |k| {
             const key = std.fmt.bufPrint(&kbuf, "{{{d}}}", .{k}) catch "{?}";
-            vbuf.clearRetainingCapacity();
-            p.format_value(cv, &vbuf) catch try vbuf.appendSlice(self.gpa, "?");
-            const cref = try self.maybe_value_handle(cv);
-            if (emitted > 0) try out.append(self.gpa, ',');
-            try append_dap_variable_json(
-                self.gpa,
-                out,
-                key,
-                vbuf.items,
-                value_type_name(p, cv),
-                cref,
-            );
-            emitted += 1;
+            try self.emit_child(out, &emitted, key, kids[k], true);
         }
         assert(emitted <= max_expand_elems);
     }
@@ -1492,25 +1438,11 @@ pub const DapSession = struct {
         if (p.tag(enum_id) != .set_enum) return;
         const kids = p.kids_slice(enum_id);
         const lim = page_limit(@intCast(kids.len), start, count);
-        var vbuf: std.ArrayList(u8) = .empty;
-        defer vbuf.deinit(self.gpa);
         var kbuf: [24]u8 = undefined;
-        var k: usize = start;
         var emitted: usize = 0;
-        while (k < lim) : (k += 1) {
+        for (start..lim) |k| {
             const key = std.fmt.bufPrint(&kbuf, "{{{d}}}", .{k}) catch "{?}";
-            vbuf.clearRetainingCapacity();
-            p.format_value(kids[k], &vbuf) catch try vbuf.appendSlice(self.gpa, "?");
-            if (emitted > 0) try out.append(self.gpa, ',');
-            try append_dap_variable_json(
-                self.gpa,
-                out,
-                key,
-                vbuf.items,
-                value_type_name(p, kids[k]),
-                0,
-            );
-            emitted += 1;
+            try self.emit_child(out, &emitted, key, kids[k], false);
         }
         assert(emitted <= max_expand_elems);
     }
@@ -2278,6 +2210,51 @@ pub const DapSession = struct {
         return s;
     }
 
+    const WireKind = enum { ok, failure, event };
+
+    /// Appends one DAP response or event. `payload` is raw JSON for `.ok`/`.event` (as `body`)
+    /// and plain text for `.failure` (as `message`).
+    fn push_wire(
+        self: *DapSession,
+        kind: WireKind,
+        req_seq: i64,
+        name: []const u8,
+        payload: ?[]const u8,
+        out_msgs: *std.ArrayList([]u8),
+    ) !void {
+        assert(name.len > 0);
+        assert(out_msgs.items.len <= 1024);
+        assert(kind != .failure or payload != null);
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.gpa);
+        const seq = self.next_seq();
+        switch (kind) {
+            .ok, .failure => try buf.print(
+                self.gpa,
+                "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d}," ++
+                    "\"success\":{s},\"command\":",
+                .{ seq, req_seq, if (kind == .ok) "true" else "false" },
+            ),
+            .event => try buf.print(
+                self.gpa,
+                "{{\"seq\":{d},\"type\":\"event\",\"event\":",
+                .{seq},
+            ),
+        }
+        try lsp_text.append_json_string(self.gpa, &buf, name);
+        if (payload) |p| {
+            if (kind == .failure) {
+                try buf.appendSlice(self.gpa, ",\"message\":");
+                try lsp_text.append_json_string(self.gpa, &buf, p);
+            } else {
+                try buf.appendSlice(self.gpa, ",\"body\":");
+                try buf.appendSlice(self.gpa, p);
+            }
+        }
+        try buf.append(self.gpa, '}');
+        try out_msgs.append(self.gpa, try buf.toOwnedSlice(self.gpa));
+    }
+
     fn push_ok(
         self: *DapSession,
         req_seq: i64,
@@ -2287,21 +2264,7 @@ pub const DapSession = struct {
     ) !void {
         assert(cmd.len > 0);
         assert(out_msgs.items.len <= 1024);
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(self.gpa);
-        try buf.print(
-            self.gpa,
-            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d}," ++
-                "\"success\":true,\"command\":",
-            .{ self.next_seq(), req_seq },
-        );
-        try lsp_text.append_json_string(self.gpa, &buf, cmd);
-        if (body_json) |b| {
-            try buf.appendSlice(self.gpa, ",\"body\":");
-            try buf.appendSlice(self.gpa, b);
-        }
-        try buf.append(self.gpa, '}');
-        try out_msgs.append(self.gpa, try buf.toOwnedSlice(self.gpa));
+        try self.push_wire(.ok, req_seq, cmd, body_json, out_msgs);
     }
 
     fn push_error(
@@ -2313,19 +2276,7 @@ pub const DapSession = struct {
     ) !void {
         assert(cmd.len > 0);
         assert(out_msgs.items.len <= 1024);
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(self.gpa);
-        try buf.print(
-            self.gpa,
-            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d}," ++
-                "\"success\":false,\"command\":",
-            .{ self.next_seq(), req_seq },
-        );
-        try lsp_text.append_json_string(self.gpa, &buf, cmd);
-        try buf.appendSlice(self.gpa, ",\"message\":");
-        try lsp_text.append_json_string(self.gpa, &buf, message);
-        try buf.append(self.gpa, '}');
-        try out_msgs.append(self.gpa, try buf.toOwnedSlice(self.gpa));
+        try self.push_wire(.failure, req_seq, cmd, message, out_msgs);
     }
 
     fn push_event(
@@ -2336,16 +2287,7 @@ pub const DapSession = struct {
     ) !void {
         assert(event_name.len > 0);
         assert(out_msgs.items.len <= 1024);
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(self.gpa);
-        try buf.print(self.gpa, "{{\"seq\":{d},\"type\":\"event\",\"event\":", .{self.next_seq()});
-        try lsp_text.append_json_string(self.gpa, &buf, event_name);
-        if (body_json) |b| {
-            try buf.appendSlice(self.gpa, ",\"body\":");
-            try buf.appendSlice(self.gpa, b);
-        }
-        try buf.append(self.gpa, '}');
-        try out_msgs.append(self.gpa, try buf.toOwnedSlice(self.gpa));
+        try self.push_wire(.event, 0, event_name, body_json, out_msgs);
     }
 
     fn push_stopped(
@@ -2381,28 +2323,10 @@ pub fn run_stream(
 ) !u8 {
     var session = DapSession.init(gpa, io, opts);
     defer session.deinit();
-    var out_msgs: std.ArrayList([]u8) = .empty;
-    defer out_msgs.deinit(gpa);
     assert(!session.should_exit);
     assert(session.seq_out == 1);
-
-    while (!session.should_exit) {
-        const payload = read_framed_message(gpa, reader) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        defer gpa.free(payload);
-        out_msgs.clearRetainingCapacity();
-        try session.handle_message(payload, &out_msgs);
-        defer {
-            for (out_msgs.items) |m| gpa.free(m);
-            out_msgs.clearRetainingCapacity();
-        }
-        for (out_msgs.items) |msg| {
-            try jsonrpc.write_framed_message(writer, msg);
-        }
-        try writer.flush();
-    }
+    const handle = DapSession.handle_message;
+    try jsonrpc.serve_framed(gpa, &session, handle, &session.should_exit, reader, writer);
     return 0;
 }
 

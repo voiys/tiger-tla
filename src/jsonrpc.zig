@@ -86,6 +86,125 @@ pub fn strip_content_length(raw: []const u8) []const u8 {
     return trimmed[off..];
 }
 
+/// Appends a success response for request `id` (nothing for a notification without one).
+pub fn push_result(
+    gpa: std.mem.Allocator,
+    id: ?std.json.Value,
+    result_json: []const u8,
+    out_msgs: *std.ArrayList([]u8),
+) !void {
+    assert(result_json.len > 0);
+    assert(out_msgs.items.len <= 1024);
+    const req_id = id orelse return;
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
+    try append_json_id(gpa, &buf, req_id);
+    try buf.appendSlice(gpa, ",\"result\":");
+    try buf.appendSlice(gpa, result_json);
+    try buf.append(gpa, '}');
+    try out_msgs.append(gpa, try buf.toOwnedSlice(gpa));
+}
+
+/// Appends an error response with `code` and `msg` (`id` is null when the request had none).
+pub fn push_error(
+    gpa: std.mem.Allocator,
+    id: ?std.json.Value,
+    code: i32,
+    msg: []const u8,
+    out_msgs: *std.ArrayList([]u8),
+) !void {
+    assert(msg.len > 0);
+    assert(code < 0);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
+    try append_json_id(gpa, &buf, id orelse .null);
+    try buf.print(gpa, ",\"error\":{{\"code\":{d},\"message\":", .{code});
+    try lsp_text.append_json_string(gpa, &buf, msg);
+    try buf.appendSlice(gpa, "}}");
+    try out_msgs.append(gpa, try buf.toOwnedSlice(gpa));
+}
+
+/// Parses one JSON-RPC 2.0 request from `raw_input` (bare or `Content-Length` framed) and hands
+/// it to `server.dispatch(id, method, params, out_msgs)`; protocol errors are answered with
+/// `push_error`. `server` also provides `gpa`.
+pub fn handle_request(
+    server: anytype,
+    raw_input: []const u8,
+    out_msgs: *std.ArrayList([]u8),
+) !void {
+    assert(raw_input.len <= max_message_bytes);
+    assert(out_msgs.items.len <= 1024);
+    const body = strip_content_length(raw_input);
+    var parsed = std.json.parseFromSlice(std.json.Value, server.gpa, body, .{}) catch {
+        try push_error(server.gpa, null, -32700, "Parse error", out_msgs);
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        try push_error(server.gpa, null, -32600, "Invalid Request", out_msgs);
+        return;
+    }
+    const obj = parsed.value.object;
+    const id = obj.get("id");
+    const method_val = obj.get("method") orelse {
+        if (id != null) try push_error(server.gpa, id, -32600, "Missing method", out_msgs);
+        return;
+    };
+    if (method_val != .string or method_val.string.len == 0) {
+        try push_error(server.gpa, id, -32600, "Invalid method", out_msgs);
+        return;
+    }
+    try server.dispatch(id, method_val.string, obj.get("params"), out_msgs);
+}
+
+/// Serves `Content-Length` framed messages: each payload read from `reader` goes to
+/// `handle(ctx, payload, &out_msgs)` and every message it produces is written back framed.
+/// Returns at end of input or once `exit_flag` (a field of `ctx`) is set.
+pub fn serve_framed(
+    gpa: std.mem.Allocator,
+    ctx: anytype,
+    comptime handle: anytype,
+    exit_flag: *const bool,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+) !void {
+    assert(!exit_flag.*);
+    var out_msgs: std.ArrayList([]u8) = .empty;
+    defer out_msgs.deinit(gpa);
+    while (!exit_flag.*) {
+        const payload = read_framed_message(gpa, reader) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        defer gpa.free(payload);
+        out_msgs.clearRetainingCapacity();
+        defer {
+            for (out_msgs.items) |m| gpa.free(m);
+            out_msgs.clearRetainingCapacity();
+        }
+        try handle(ctx, payload, &out_msgs);
+        for (out_msgs.items) |msg| try write_framed_message(writer, msg);
+        try writer.flush();
+    }
+}
+
+/// `msgs` joined as a JSON array `[a,b,...]` (owned by the caller).
+pub fn join_json_array(gpa: std.mem.Allocator, msgs: []const []u8) ![]u8 {
+    assert(msgs.len <= 1024);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.append(gpa, '[');
+    for (msgs, 0..) |m, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try buf.appendSlice(gpa, m);
+    }
+    try buf.append(gpa, ']');
+    assert(buf.items.len >= 2);
+    return buf.toOwnedSlice(gpa);
+}
+
 /// Appends a request id (integer, string, or `null` for anything else) as JSON.
 pub fn append_json_id(gpa: std.mem.Allocator, out: *std.ArrayList(u8), id: std.json.Value) !void {
     assert(out.items.len <= max_message_bytes);

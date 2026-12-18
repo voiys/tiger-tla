@@ -1998,6 +1998,22 @@ fn generate_sym_case(bufs: *Buffers, seed: u64) Writer.Error!SymCase {
     };
 }
 
+fn write_check_deadlock(cw: *Writer, check_dl: bool) Writer.Error!void {
+    assert(cw.end > 0);
+    assert(cw.end <= cw.buffer.len);
+    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+}
+
+/// Closes the spec text and completes the config with `cfg_head` and the deadlock switch.
+fn finish_spec(tw: *Writer, cw: *Writer, cfg_head: []const u8, check_dl: bool) Writer.Error!bool {
+    assert(tw.end > 0);
+    assert(cfg_head.len > 0);
+    try tw.writeAll("====\n");
+    try cw.writeAll(cfg_head);
+    try write_check_deadlock(cw, check_dl);
+    return check_dl;
+}
+
 fn emit_sym_counters(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
     assert(tw.end == 0 and cw.end == 0);
     const hi_x = rng.intRangeAtMost(i32, 2, 6);
@@ -2037,12 +2053,7 @@ fn emit_sym_counters(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
             .{ hi_x, hi_y },
         );
     }
-    try tw.writeAll("====\n");
-    try cw.print(
-        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK {s}\n",
-        .{if (check_dl) "TRUE" else "FALSE"},
-    );
-    return check_dl;
+    return finish_spec(tw, cw, "INIT Init\nNEXT Next\nINVARIANT Inv\n", check_dl);
 }
 
 fn emit_sym_transfer(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
@@ -2071,12 +2082,7 @@ fn emit_sym_transfer(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
     } else {
         try tw.print("Inv == a >= 0 /\\ b >= 0 /\\ a + b = {d}\n", .{total});
     }
-    try tw.writeAll("====\n");
-    try cw.print(
-        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK {s}\n",
-        .{if (check_dl) "TRUE" else "FALSE"},
-    );
-    return check_dl;
+    return finish_spec(tw, cw, "INIT Init\nNEXT Next\nINVARIANT Inv\n", check_dl);
 }
 
 fn emit_sym_record_fcn(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
@@ -2108,12 +2114,7 @@ fn emit_sym_record_fcn(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool 
             .{ cap, cap, cap },
         );
     }
-    try tw.writeAll("====\n");
-    try cw.print(
-        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK {s}\n",
-        .{if (check_dl) "TRUE" else "FALSE"},
-    );
-    return check_dl;
+    return finish_spec(tw, cw, "INIT Init\nNEXT Next\nINVARIANT Inv\n", check_dl);
 }
 
 fn emit_sym_constraint(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
@@ -2137,12 +2138,7 @@ fn emit_sym_constraint(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool 
     } else {
         try tw.print("Inv == x <= {d} /\\ m # 3\n", .{bound});
     }
-    try tw.writeAll("====\n");
-    try cw.print(
-        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\nCHECK_DEADLOCK {s}\n",
-        .{if (check_dl) "TRUE" else "FALSE"},
-    );
-    return check_dl;
+    return finish_spec(tw, cw, "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\n", check_dl);
 }
 
 fn check_sym_case(
@@ -2735,7 +2731,7 @@ fn gen_vp_rec_except(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlu
     try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
     if (use_view) try cw.writeAll("VIEW View\n");
     if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    try write_check_deadlock(cw, check_dl);
     assert(tw.end > 0 and cw.end > 0);
     return .{ .has_view = use_view, .has_action_constraint = use_act };
 }
@@ -2851,7 +2847,7 @@ fn gen_vp_seq_subset(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlu
     try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
     if (use_view) try cw.writeAll("VIEW View\n");
     if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    try write_check_deadlock(cw, check_dl);
     assert(tw.end > 0 and cw.end > 0);
     return .{ .has_view = use_view, .has_action_constraint = use_act };
 }
@@ -2922,7 +2918,7 @@ fn gen_vp_bags(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags
     try cw.writeAll("INIT Init\nNEXT Next\nINVARIANT Inv\n");
     if (use_view) try cw.writeAll("VIEW View\n");
     if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    try write_check_deadlock(cw, check_dl);
     assert(tw.end > 0 and cw.end > 0);
     return .{ .has_view = use_view, .has_action_constraint = use_act };
 }
@@ -2977,7 +2973,7 @@ fn gen_vp_sym_explicit(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprP
     try cw.writeAll("\nSYMMETRY Perms\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
     if (use_view) try cw.writeAll("VIEW View\n");
     if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    try write_check_deadlock(cw, check_dl);
     assert(tw.end > 0 and cw.end > 0);
     return .{ .has_symmetry = true, .has_view = use_view, .has_action_constraint = use_act };
 }
@@ -3023,7 +3019,7 @@ fn gen_vp_auto_sym(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusF
     try write_model_set(cw, "n", n_nodes);
     try cw.writeAll("\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
     if (use_act) try cw.writeAll("ACTION_CONSTRAINT ActCons\n");
-    try cw.print("CHECK_DEADLOCK {s}\n", .{if (check_dl) "TRUE" else "FALSE"});
+    try write_check_deadlock(cw, check_dl);
     assert(tw.end > 0 and cw.end > 0);
     return .{ .has_action_constraint = use_act };
 }

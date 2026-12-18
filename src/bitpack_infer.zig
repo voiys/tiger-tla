@@ -13,7 +13,7 @@ const cfg_parser = @import("cfg_parser.zig");
 const general_bfs = @import("general_bfs.zig");
 
 const Allocator = std.mem.Allocator;
-const Error = ir.Bail || error{OutOfMemory};
+pub const Error = ir.Bail || error{OutOfMemory};
 const Id = value.ValueId;
 const none = ast.invalid_id;
 const max_items = 512;
@@ -21,11 +21,11 @@ const max_work = 1 << 18;
 const max_const_steps: u64 = 1 << 17;
 const max_const_enum: u32 = 16_384;
 
-const Term = struct {
+pub const Term = struct {
     node: ast.NodeId,
     env: u32,
 
-    fn with(self: Term, id: ast.NodeId) Term {
+    pub fn with(self: Term, id: ast.NodeId) Term {
         assert(self.env != none);
         assert(id != none);
         return .{ .node = id, .env = self.env };
@@ -185,7 +185,7 @@ const Hint = struct {
     }
 };
 
-const Context = struct {
+pub const Context = struct {
     gpa: Allocator,
     env: *eval.ModelEnv,
     store: *const ast.AstStore,
@@ -215,7 +215,7 @@ const Context = struct {
         };
     }
 
-    fn emit_cell(
+    pub fn emit_cell(
         self: Context,
         parent: u32,
         name: ast.StrId,
@@ -238,7 +238,7 @@ const Context = struct {
         return id;
     }
 
-    fn let_scope(self: Context, scope: u32, l: @FieldType(ast.Expr, "let_in")) Error!u32 {
+    pub fn let_scope(self: Context, scope: u32, l: @FieldType(ast.Expr, "let_in")) Error!u32 {
         if (l.insts.len != 0) return error.Bail;
         assert(scope < self.env.cells.items.len);
         const first = self.env.cells.items.len;
@@ -288,7 +288,7 @@ const Context = struct {
         return null;
     }
 
-    fn resolve_override_def(
+    pub fn resolve_override_def(
         self: Context,
         def_id0: ast.DefId,
         scope0: u32,
@@ -469,7 +469,7 @@ const Context = struct {
         return self.env.pool.value_eq(a, b) catch |err| return eval_error(err);
     }
 
-    fn find(self: Context, xs: []const Id, needle: Id) Error!?u32 {
+    pub fn find(self: Context, xs: []const Id, needle: Id) Error!?u32 {
         assert(xs.len <= max_items);
         assert(needle != value.none);
         for (xs, 0..) |id, i| if (try self.same(id, needle)) return @intCast(i);
@@ -484,7 +484,7 @@ const Context = struct {
         return true;
     }
 
-    fn bind_element(self: Context, t: Term, b: ast.Bound, id: Id) Error!Term {
+    pub fn bind_element(self: Context, t: Term, b: ast.Bound, id: Id) Error!Term {
         assert(t.env < self.env.cells.items.len);
         assert(id != none);
         const names = ast.AstStore.get_slice(ast.StrId, &self.store.str_ids, b.names);
@@ -527,17 +527,129 @@ const Context = struct {
     }
 };
 
-fn eval_error(err: eval.Error) Error {
+pub fn eval_error(err: eval.Error) Error {
     return switch (err) {
         error.EvalFailed => error.Bail,
         error.OutOfMemory => error.OutOfMemory,
     };
 }
 
-fn range_int(ctx: Context, xs: []const Id) ?ir.IntRange {
+pub fn compact_membership(m: ir.FieldMembership) ?ir.CompactGuard {
+    assert(m.field.width <= 64);
+    if (m.field.width == 0 or m.field.width > 6 or m.field.max_code >= 64) return null;
+    const f = m.field;
+    const full = ir.mask64(@intCast(f.max_code + 1));
+    const allowed = if (m.negate) (~m.codes & full) else (m.codes & full);
+    return .{ .kind = .membership, .off_a = f.offset, .width_a = f.width, .imm = allowed };
+}
+
+pub fn compact_limit(l: ir.FieldLimit) ?ir.CompactGuard {
+    if (l.field.width == 0 or l.field.width > 64) return null;
+    assert(l.cutoff <= l.field.max_code);
+    const kind: ir.GuardKind = if (l.lower) .limit_lt else .limit_ge;
+    return .{ .kind = kind, .off_a = l.field.offset, .width_a = l.field.width, .imm = l.cutoff };
+}
+
+pub fn compact_relation(r: ir.FieldRelation) ?ir.CompactGuard {
+    assert(r.lhs.width <= 64 and r.rhs.width <= 64);
+    if (r.lhs.width == 0 or r.rhs.width == 0) return null;
+    if (!std.meta.eql(r.lhs.int_base, r.rhs.int_base)) return null;
+    const kind: ir.GuardKind, const swap: bool = switch (r.cmp) {
+        .eq => .{ .rel_eq, false },
+        .ne => .{ .rel_ne, false },
+        .lt => .{ .rel_lt, false },
+        .le => .{ .rel_le, false },
+        .gt => .{ .rel_lt, true },
+        .ge => .{ .rel_le, true },
+    };
+    const a = if (swap) r.rhs else r.lhs;
+    const b = if (swap) r.lhs else r.rhs;
+    return .{
+        .kind = kind,
+        .off_a = a.offset,
+        .off_b = b.offset,
+        .width_a = a.width,
+        .width_b = b.width,
+    };
+}
+
+pub const SymPair = struct { src: Id, dst: Id };
+pub const SymPerm = []const SymPair;
+pub const max_sym_perms = 256;
+
+pub fn sym_perm_lookup(ctx: Context, perm: SymPerm, id: Id) Error!?Id {
+    assert(id != none);
+    for (perm) |pair| {
+        if (try ctx.same(pair.src, id)) return pair.dst;
+    }
+    return null;
+}
+
+pub fn extract_sym_perm(ctx: Context, fid: Id) Error!SymPerm {
+    assert(fid != none);
+    const p = &ctx.env.pool;
+    if (!p.is_fcn_like(fid)) return error.Bail;
+    const n = p.fcn_len(fid);
+    if (n > max_items) return error.Bail;
+    var srcs: [max_items]Id = undefined;
+    var seen: [max_items]bool = @splat(false);
+    for (0..n) |k| {
+        const src = p.fcn_dom_at(fid, @intCast(k)) catch |err| return eval_error(err);
+        if (p.tag(src) != .model_v) return error.Bail;
+        srcs[k] = src;
+    }
+    var out: std.ArrayList(SymPair) = .empty;
+    for (0..n) |k| {
+        const dst = p.fcn_val_at(fid, @intCast(k));
+        if (p.tag(dst) != .model_v) return error.Bail;
+        const idx = (try ctx.find(srcs[0..n], dst)) orelse return error.Bail;
+        if (seen[idx]) return error.Bail;
+        seen[idx] = true;
+        if (idx != k) try out.append(ctx.gpa, .{ .src = srcs[k], .dst = dst });
+    }
+    assert(out.items.len <= n);
+    return out.items;
+}
+
+pub fn compose_sym_perm(ctx: Context, a: SymPerm, b: SymPerm) Error!SymPerm {
+    assert(a.len <= max_items and b.len <= max_items);
+    var out: std.ArrayList(SymPair) = .empty;
+    for (b) |bp| {
+        const img = (try sym_perm_lookup(ctx, a, bp.dst)) orelse bp.dst;
+        if (!try ctx.same(bp.src, img)) {
+            try out.append(ctx.gpa, .{ .src = bp.src, .dst = img });
+        }
+    }
+    for (a) |ap| {
+        if (try sym_perm_lookup(ctx, b, ap.src) != null) continue;
+        try out.append(ctx.gpa, ap);
+    }
+    return out.items;
+}
+
+pub fn has_sym_perm(ctx: Context, list: []const SymPerm, cand: SymPerm) Error!bool {
+    assert(cand.len <= max_items);
+    for (list) |p| {
+        if (p.len != cand.len) continue;
+        var match = true;
+        for (cand) |cp| {
+            const dst = (try sym_perm_lookup(ctx, p, cp.src)) orelse {
+                match = false;
+                break;
+            };
+            if (!try ctx.same(dst, cp.dst)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+pub fn range_int(pool: *const value.ValuePool, xs: []const Id) ?ir.IntRange {
     assert(xs.len <= max_items);
     if (xs.len == 0) return null;
-    const pool = &ctx.env.pool;
     if (pool.tag(xs[0]) != .int_v) return null;
     const lo = std.math.cast(i32, pool.int_of(xs[0])) orelse return null;
     for (xs, 0..) |id, i| {
@@ -566,7 +678,7 @@ fn scalar_domain(ctx: Context, id: Id) Error!Scalar {
     const xs = try ctx.elements(id, max_items);
     if (xs.len == 0) return error.Bail;
     assert(xs.len <= max_items);
-    if (range_int(ctx, xs)) |r| return .{ .integer = r };
+    if (range_int(&ctx.env.pool, xs)) |r| return .{ .integer = r };
     const tag = p.tag(xs[0]);
     for (xs) |x| if (p.tag(x) != tag) return error.Bail;
     if (tag == .bool_v and xs.len == 2) return .boolean;
@@ -1433,7 +1545,7 @@ noinline fn Compiler(comptime Word: type) type {
                     .function => |f| {
                         const first = f.elem.field(v.offset, slot);
                         v.layout = @intCast(self.functions.items.len);
-                        const key_range = range_int(self.ctx, f.keys);
+                        const key_range = range_int(&self.ctx.env.pool, f.keys);
                         try self.functions.append(self.ctx.gpa, .{
                             .first = first,
                             .count = @intCast(f.keys.len),
@@ -2407,7 +2519,8 @@ noinline fn Compiler(comptime Word: type) type {
             {
                 const key = rhs.with(self.ctx.args(n.op.args)[0]);
                 if ((try self.ctx.constant(key)) == null) {
-                    const span = range_int(self.ctx, want.subset) orelse return error.Bail;
+                    const pool = &self.ctx.env.pool;
+                    const span = range_int(pool, want.subset) orelse return error.Bail;
                     const op: Op = if (kind == .cup)
                         .{ .set_add_int = span }
                     else
@@ -2463,7 +2576,7 @@ noinline fn Compiler(comptime Word: type) type {
                 try self.push_task(.{ .emit = .{ .push = var_bit(@intCast(k)) } });
                 return self.push_expr(rhs, s);
             }
-            const span = range_int(self.ctx, s.subset) orelse return error.Bail;
+            const span = range_int(&self.ctx.env.pool, s.subset) orelse return error.Bail;
             try self.push_task(.{ .emit = .{ .set_bit_test = span } });
             try self.push_expr(lhs, int_type);
             try self.push_expr(rhs, s);
@@ -3593,51 +3706,9 @@ noinline fn Compiler(comptime Word: type) type {
             assert(pred != .program or pred.program.len > 0);
             if (pred != .test_) return null;
             return switch (pred.test_) {
-                .membership => |m| mem: {
-                    if (m.field.width == 0 or m.field.width > 6 or m.field.max_code >= 64) {
-                        break :mem null;
-                    }
-                    assert(m.field.max_code < 64);
-                    const full = ir.mask64(@intCast(m.field.max_code + 1));
-                    const allowed = if (m.negate) (~m.codes & full) else (m.codes & full);
-                    break :mem .{
-                        .kind = .membership,
-                        .off_a = m.field.offset,
-                        .width_a = m.field.width,
-                        .imm = allowed,
-                    };
-                },
-                .limit => |l| lim: {
-                    if (l.field.width == 0 or l.field.width > 64) break :lim null;
-                    assert(l.cutoff <= l.field.max_code);
-                    break :lim .{
-                        .kind = if (l.lower) .limit_lt else .limit_ge,
-                        .off_a = l.field.offset,
-                        .width_a = l.field.width,
-                        .imm = l.cutoff,
-                    };
-                },
-                .relation => |r| rel: {
-                    if (r.lhs.width == 0 or r.rhs.width == 0) break :rel null;
-                    if (!std.meta.eql(r.lhs.int_base, r.rhs.int_base)) break :rel null;
-                    const kind: ir.GuardKind, const swap: bool = switch (r.cmp) {
-                        .eq => .{ .rel_eq, false },
-                        .ne => .{ .rel_ne, false },
-                        .lt => .{ .rel_lt, false },
-                        .le => .{ .rel_le, false },
-                        .gt => .{ .rel_lt, true },
-                        .ge => .{ .rel_le, true },
-                    };
-                    const a = if (swap) r.rhs else r.lhs;
-                    const b = if (swap) r.lhs else r.rhs;
-                    break :rel .{
-                        .kind = kind,
-                        .off_a = a.offset,
-                        .off_b = b.offset,
-                        .width_a = a.width,
-                        .width_b = b.width,
-                    };
-                },
+                .membership => |m| compact_membership(m),
+                .limit => |l| compact_limit(l),
+                .relation => |r| compact_relation(r),
                 .mask => null,
             };
         }
@@ -4382,7 +4453,7 @@ noinline fn Compiler(comptime Word: type) type {
                 assert(self.ops.items.len > start);
                 return self.emit(.{ .patch_field = field });
             }
-            const span = range_int(ctx, v.domain.function.keys) orelse return error.Bail;
+            const span = range_int(&ctx.env.pool, v.domain.function.keys) orelse return error.Bail;
             if (spec.first.width == 0) try self.emit(.{ .mark_assigned = index });
             try self.compile_expr(key, int_type);
             try self.emit(.dup);
@@ -5881,12 +5952,12 @@ noinline fn Compiler(comptime Word: type) type {
         ) Error!?struct { ?ir.IntRange, ir.Range } {
             assert(fcn_keys.len > 0 and dom_elems.len > 0);
             const ctx = self.ctx;
-            const span = range_int(ctx, fcn_keys) orelse return null;
+            const span = range_int(&ctx.env.pool, fcn_keys) orelse return null;
             for (dom_elems) |id| {
                 const k = narrow_int(ctx, id) catch return null;
                 if (k < span.lo or k > span.hi) return null;
             }
-            if (range_int(ctx, dom_elems)) |kr| return .{ kr, .{} };
+            if (range_int(&ctx.env.pool, dom_elems)) |kr| return .{ kr, .{} };
             const start: u32 = @intCast(self.values.items.len);
             for (dom_elems) |id| {
                 const k = narrow_int(ctx, id) catch return null;
@@ -6025,18 +6096,6 @@ noinline fn Compiler(comptime Word: type) type {
             return .{ .parts = parts.items };
         }
 
-        const SymPair = struct { src: Id, dst: Id };
-        const SymPerm = []const SymPair;
-        const max_sym_perms = 256;
-
-        fn perm_lookup(ctx: Context, perm: SymPerm, id: Id) Error!?Id {
-            assert(id != none);
-            for (perm) |pair| {
-                if (try ctx.same(pair.src, id)) return pair.dst;
-            }
-            return null;
-        }
-
         fn rebuild_permuted(
             p: *value.ValuePool,
             id: Id,
@@ -6061,7 +6120,7 @@ noinline fn Compiler(comptime Word: type) type {
         fn permute_value(ctx: Context, perm: SymPerm, root: Id) Error!Id {
             assert(root != none);
             const p = &ctx.env.pool;
-            if (try perm_lookup(ctx, perm, root)) |mapped| return mapped;
+            if (try sym_perm_lookup(ctx, perm, root)) |mapped| return mapped;
             switch (p.get(root).tag) {
                 .bool_v, .int_v, .str_v, .model_v, .interval => return root,
                 else => {},
@@ -6079,7 +6138,7 @@ noinline fn Compiler(comptime Word: type) type {
                 const id = step.id;
                 const e = p.get(id);
                 if (!step.build) {
-                    if (try perm_lookup(ctx, perm, id)) |mapped| {
+                    if (try sym_perm_lookup(ctx, perm, id)) |mapped| {
                         try vals.append(ctx.gpa, mapped);
                         continue;
                     }
@@ -6134,68 +6193,6 @@ noinline fn Compiler(comptime Word: type) type {
                 }
             }
             return perms.items;
-        }
-
-        fn extract_sym_perm(ctx: Context, fid: Id) Error!SymPerm {
-            assert(fid != none);
-            const p = &ctx.env.pool;
-            if (!p.is_fcn_like(fid)) return error.Bail;
-            const n = p.fcn_len(fid);
-            if (n > max_items) return error.Bail;
-            var srcs: [max_items]Id = undefined;
-            var seen: [max_items]bool = @splat(false);
-            for (0..n) |k| {
-                const src = p.fcn_dom_at(fid, @intCast(k)) catch |err| return eval_error(err);
-                if (p.tag(src) != .model_v) return error.Bail;
-                srcs[k] = src;
-            }
-            var out: std.ArrayList(SymPair) = .empty;
-            for (0..n) |k| {
-                const dst = p.fcn_val_at(fid, @intCast(k));
-                if (p.tag(dst) != .model_v) return error.Bail;
-                const idx = (try ctx.find(srcs[0..n], dst)) orelse return error.Bail;
-                if (seen[idx]) return error.Bail;
-                seen[idx] = true;
-                if (idx != k) try out.append(ctx.gpa, .{ .src = srcs[k], .dst = dst });
-            }
-            assert(out.items.len <= n);
-            return out.items;
-        }
-
-        fn compose_sym_perm(ctx: Context, a: SymPerm, b: SymPerm) Error!SymPerm {
-            assert(a.len <= max_items and b.len <= max_items);
-            var out: std.ArrayList(SymPair) = .empty;
-            for (b) |bp| {
-                const img = (try perm_lookup(ctx, a, bp.dst)) orelse bp.dst;
-                if (!try ctx.same(bp.src, img)) {
-                    try out.append(ctx.gpa, .{ .src = bp.src, .dst = img });
-                }
-            }
-            for (a) |ap| {
-                if (try perm_lookup(ctx, b, ap.src) != null) continue;
-                try out.append(ctx.gpa, ap);
-            }
-            return out.items;
-        }
-
-        fn has_sym_perm(ctx: Context, list: []const SymPerm, cand: SymPerm) Error!bool {
-            assert(cand.len <= max_items);
-            for (list) |p| {
-                if (p.len != cand.len) continue;
-                var match = true;
-                for (cand) |cp| {
-                    const dst = (try perm_lookup(ctx, p, cp.src)) orelse {
-                        match = false;
-                        break;
-                    };
-                    if (!try ctx.same(dst, cp.dst)) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) return true;
-            }
-            return false;
         }
 
         fn build_elem_sym_map(
@@ -8228,7 +8225,7 @@ fn copy_scalar(
     };
 }
 
-const CompileScope = struct {
+pub const CompileScope = struct {
     cell_count: usize,
     scope_count: usize,
     scopes_frozen: u32,
@@ -8246,7 +8243,7 @@ const CompileScope = struct {
     scratch_enums: []const Id,
     scratch_fps: []const value.Fp128,
 
-    fn begin(scratch: Allocator, env: *eval.ModelEnv) Allocator.Error!CompileScope {
+    pub fn begin(scratch: Allocator, env: *eval.ModelEnv) Allocator.Error!CompileScope {
         assert(env.frozen and env.frames.items.len == 0);
         assert(env.drivers.items.len == 0);
         const pool = &env.pool.arenas[1];
@@ -8275,7 +8272,7 @@ const CompileScope = struct {
         return saved;
     }
 
-    fn restore(self: CompileScope, env: *eval.ModelEnv) void {
+    pub fn restore(self: CompileScope, env: *eval.ModelEnv) void {
         assert(self.cell_count >= env.cells_frozen);
         assert(self.scope_count >= self.scopes_frozen);
         assert(env.scopes_frozen == 0);

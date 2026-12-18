@@ -1308,20 +1308,32 @@ pub fn jit_op_except(ctx: *JitCtx, pc: u32) callconv(.c) usize {
     return target;
 }
 
-pub fn jit_op_action(ctx: *JitCtx, pc: u32) callconv(.c) usize {
+const TierBKind = enum { action, loop, call_ret };
+
+/// Shared body of the tier-B trampolines: sync JIT state into the VM, run the one instruction in
+/// the interpreter, then resume native code (or record the outcome).
+inline fn run_tier_b_op(comptime kind: TierBKind, ctx: *JitCtx, pc: u32) usize {
+    assert(ctx.vm_ptr != 0 and ctx.rc_orig_ptr != 0);
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc_orig: *const RunCtx = @ptrFromInt(ctx.rc_orig_ptr);
-    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    const rc = if (kind == .call_ret)
+        ensure_mut_rc(ctx)
+    else
+        @as(*const RunCtx, @ptrFromInt(ctx.rc_ptr));
     const st = ensure_st(ctx);
     const jit: *const CodeBuf = @ptrFromInt(ctx.jit_ptr);
     assert(pc < rc.code.len);
-    ensure_nxt_copied(ctx);
+    if (kind != .loop) ensure_nxt_copied(ctx);
     ctx.except_is_leaf = 0;
     sync_to_vm(ctx, st);
     st.pc = pc + 1;
     ctx.steps_rem -= 1;
     if (ctx.steps_rem <= 0) return record_outcome(ctx, .fallback);
-    const maybe = vm.exec_action_jit(rc, rc.code[pc], pc, st) catch {
+    const maybe = (switch (kind) {
+        .action => vm.exec_action_jit(rc, rc.code[pc], pc, st),
+        .loop => vm.exec_loop_jit(rc, rc.code[pc], pc, st),
+        .call_ret => vm.exec_call_ret_jit(rc_orig, rc, rc.code[pc], pc, st),
+    }) catch {
         ctx.outcome_tag = out_oom;
         return 0;
     };
@@ -1330,53 +1342,21 @@ pub fn jit_op_action(ctx: *JitCtx, pc: u32) callconv(.c) usize {
         return record_outcome(ctx, out);
     }
     return finish_tier_b(ctx, vm, rc_orig, rc, st, jit);
+}
+
+pub fn jit_op_action(ctx: *JitCtx, pc: u32) callconv(.c) usize {
+    assert(ctx.vm_ptr != 0 and ctx.jit_ptr != 0);
+    return run_tier_b_op(.action, ctx, pc);
 }
 
 pub fn jit_op_loop(ctx: *JitCtx, pc: u32) callconv(.c) usize {
-    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
-    const rc_orig: *const RunCtx = @ptrFromInt(ctx.rc_orig_ptr);
-    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
-    const st = ensure_st(ctx);
-    const jit: *const CodeBuf = @ptrFromInt(ctx.jit_ptr);
-    assert(pc < rc.code.len);
-    ctx.except_is_leaf = 0;
-    sync_to_vm(ctx, st);
-    st.pc = pc + 1;
-    ctx.steps_rem -= 1;
-    if (ctx.steps_rem <= 0) return record_outcome(ctx, .fallback);
-    const maybe = vm.exec_loop_jit(rc, rc.code[pc], pc, st) catch {
-        ctx.outcome_tag = out_oom;
-        return 0;
-    };
-    if (maybe) |out| {
-        sync_from_vm(ctx, vm, rc, st);
-        return record_outcome(ctx, out);
-    }
-    return finish_tier_b(ctx, vm, rc_orig, rc, st, jit);
+    assert(ctx.vm_ptr != 0 and ctx.jit_ptr != 0);
+    return run_tier_b_op(.loop, ctx, pc);
 }
 
 pub fn jit_op_call_ret(ctx: *JitCtx, pc: u32) callconv(.c) usize {
-    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
-    const rc_orig: *const RunCtx = @ptrFromInt(ctx.rc_orig_ptr);
-    const rc = ensure_mut_rc(ctx);
-    const st = ensure_st(ctx);
-    const jit: *const CodeBuf = @ptrFromInt(ctx.jit_ptr);
-    assert(pc < rc.code.len);
-    ensure_nxt_copied(ctx);
-    ctx.except_is_leaf = 0;
-    sync_to_vm(ctx, st);
-    st.pc = pc + 1;
-    ctx.steps_rem -= 1;
-    if (ctx.steps_rem <= 0) return record_outcome(ctx, .fallback);
-    const maybe = vm.exec_call_ret_jit(rc_orig, rc, rc.code[pc], pc, st) catch {
-        ctx.outcome_tag = out_oom;
-        return 0;
-    };
-    if (maybe) |out| {
-        sync_from_vm(ctx, vm, rc, st);
-        return record_outcome(ctx, out);
-    }
-    return finish_tier_b(ctx, vm, rc_orig, rc, st, jit);
+    assert(ctx.vm_ptr != 0 and ctx.jit_ptr != 0);
+    return run_tier_b_op(.call_ret, ctx, pc);
 }
 
 pub fn jit_backtrack(ctx: *JitCtx, pc: u32) callconv(.c) usize {

@@ -165,6 +165,71 @@ const Step = union(enum) {
     failed: types.CheckResult,
 };
 
+/// The result for the first false (exit 10) or failing ASSUME of the frozen `env`, or null when
+/// all of them hold. Shared by every engine front end that checks ASSUMEs up front.
+pub fn check_assumptions_failure(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+) Error!?types.CheckResult {
+    assert(env.frozen);
+    assert(env.frames.items.len == 0);
+    const got = env.check_assumptions() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "Evaluating the assumptions failed.\n{s}",
+            .{env.error_text()},
+        );
+        return .{ .status = .assumption, .message = msg };
+    };
+    const fa = got orelse return null;
+    var at: std.ArrayList(u8) = .empty;
+    defer at.deinit(gpa);
+    env.loc_text(fa.node, &at) catch return error.OutOfMemory;
+    if (!fa.errored) {
+        const msg = try std.fmt.allocPrint(gpa, "Assumption {s} is false.", .{at.items});
+        return .{ .status = .assumption, .message = msg };
+    }
+    const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .assumption;
+    const msg = try std.fmt.allocPrint(
+        gpa,
+        "Evaluating assumption {s} failed.\n{s}",
+        .{ at.items, env.error_text() },
+    );
+    return .{ .status = status, .message = msg };
+}
+
+/// Evaluates every `POSTCONDITION` of the frozen `env`; a result means one failed. Shared by the
+/// simulator and the BFS checker.
+pub fn check_postconditions(gpa: std.mem.Allocator, env: *ModelEnv) Error!?types.CheckResult {
+    assert(env.pool.consistent());
+    assert(env.postconditions.items.len < std.math.maxInt(u32));
+    for (env.postconditions.items) |p| {
+        const ok = env.eval_pred(p, null, null) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const status: types.CheckStatus = if (env.ctx.assert_failed)
+                .assertion
+            else
+                .assumption;
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "Evaluating postcondition {s} failed.\n{s}",
+                .{ env.name_text(p.name), env.error_text() },
+            );
+            return .{ .status = status, .message = msg };
+        };
+        if (!ok) {
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "Postcondition {s} is false.",
+                .{env.name_text(p.name)},
+            );
+            return .{ .status = .assumption, .message = msg };
+        }
+    }
+    return null;
+}
+
 const Sim = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -282,7 +347,8 @@ const Sim = struct {
             if (try self.behaviour(traces)) |r| return r;
         }
         assert(traces <= limit);
-        if (try self.check_postconditions()) |r| return r;
+        self.sync_sim_stats();
+        if (try check_postconditions(self.gpa, self.env)) |r| return r;
         return .{ .status = .ok };
     }
 
@@ -328,36 +394,6 @@ const Sim = struct {
         st.action_names = self.action_names.items;
         st.behavior_actions = self.behavior_actions.items;
         st.total_actions = self.total_actions.items;
-    }
-
-    fn check_postconditions(self: *Sim) Error!?types.CheckResult {
-        assert(self.env.frozen);
-        const env = self.env;
-        self.sync_sim_stats();
-        for (env.postconditions.items) |p| {
-            const ok = env.eval_pred(p, null, null) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                const status: types.CheckStatus = if (env.ctx.assert_failed)
-                    .assertion
-                else
-                    .assumption;
-                const msg = try std.fmt.allocPrint(
-                    self.gpa,
-                    "Evaluating postcondition {s} failed.\n{s}",
-                    .{ env.name_text(p.name), env.error_text() },
-                );
-                return .{ .status = status, .message = msg };
-            };
-            if (!ok) {
-                const msg = try std.fmt.allocPrint(
-                    self.gpa,
-                    "Postcondition {s} is false.",
-                    .{env.name_text(p.name)},
-                );
-                return .{ .status = .assumption, .message = msg };
-            }
-        }
-        return null;
     }
 
     /// One behaviour (number `number`, from 0); a result means it hit an error.
@@ -966,7 +1002,7 @@ fn first_false(
 pub const stutter_act: i32 = -2;
 
 /// `<Initial predicate>` (act -1), `<Stuttering>` (`stutter_act`) or `<Action(params) location>`.
-fn write_label(
+pub fn write_label(
     gpa: std.mem.Allocator,
     env: *ModelEnv,
     out: *std.ArrayList(u8),
@@ -1063,7 +1099,7 @@ pub fn write_state_diff(
     try out.append(gpa, '\n');
     if (env.alias) |al| {
         const mark = out.items.len;
-        if (alias_text(gpa, env, out, al, r, nxt)) {
+        if (write_alias(gpa, env, out, al, r, nxt)) {
             return;
         } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1073,7 +1109,8 @@ pub fn write_state_diff(
     try write_vars(gpa, env, out, r, prev);
 }
 
-fn alias_text(
+/// The fields of the ALIAS record, formatted like state variables.
+pub fn write_alias(
     gpa: std.mem.Allocator,
     env: *ModelEnv,
     out: *std.ArrayList(u8),

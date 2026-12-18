@@ -3435,6 +3435,28 @@ const Checker = struct {
         try self.vals.append(self.gpa, res);
     }
 
+    /// Phase 0 of a bound form: marks the frame, then schedules the bound domains (last first).
+    /// A bound without a domain (`\E x : P`) gets a fresh set type instead.
+    fn begin_bound_frame(self: *Checker, idx: usize, bounds: []const ast.Bound) !void {
+        assert(idx < self.frames.items.len);
+        assert(self.frames.items[idx].phase == 0);
+        self.frames.items[idx].phase = 1;
+        self.frames.items[idx].scope_mark = @intCast(self.scope.items.len);
+        self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
+        var i: usize = bounds.len;
+        while (i > 0) {
+            i -= 1;
+            if (bounds[i].set_node != ast.invalid_id) {
+                const bn = bounds[i].set_node;
+                try self.frames.append(self.gpa, .{ .kind = .expr, .node = bn });
+            } else {
+                try self.vals.append(self.gpa, try self.ts.add(self.gpa, .{
+                    .set = try self.ts.fresh_meta(self.gpa),
+                }));
+            }
+        }
+    }
+
     fn step_bound_form(
         self: *Checker,
         idx: usize,
@@ -3445,24 +3467,7 @@ const Checker = struct {
         assert(idx < self.frames.items.len);
         assert(body < self.store.nodes.items.len);
         const bounds = AstStore.get_slice(ast.Bound, &self.store.bounds, bounds_r);
-        if (self.frames.items[idx].phase == 0) {
-            self.frames.items[idx].phase = 1;
-            self.frames.items[idx].scope_mark = @intCast(self.scope.items.len);
-            self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
-            var i: usize = bounds.len;
-            while (i > 0) {
-                i -= 1;
-                if (bounds[i].set_node != ast.invalid_id) {
-                    const bn = bounds[i].set_node;
-                    try self.frames.append(self.gpa, .{ .kind = .expr, .node = bn });
-                } else {
-                    try self.vals.append(self.gpa, try self.ts.add(self.gpa, .{
-                        .set = try self.ts.fresh_meta(self.gpa),
-                    }));
-                }
-            }
-            return;
-        }
+        if (self.frames.items[idx].phase == 0) return self.begin_bound_frame(idx, bounds);
         if (self.frames.items[idx].phase == 1) {
             const loc = self.store.locs.items[self.frames.items[idx].node];
             const base = self.frames.items[idx].val_mark;
@@ -3498,17 +3503,7 @@ const Checker = struct {
         assert(idx < self.frames.items.len);
         assert(body < self.store.nodes.items.len);
         const bounds = AstStore.get_slice(ast.Bound, &self.store.bounds, bounds_r);
-        if (self.frames.items[idx].phase == 0) {
-            self.frames.items[idx].phase = 1;
-            self.frames.items[idx].scope_mark = @intCast(self.scope.items.len);
-            self.frames.items[idx].val_mark = @intCast(self.vals.items.len);
-            var i: usize = bounds.len;
-            while (i > 0) {
-                i -= 1;
-                try self.frames.append(self.gpa, .{ .kind = .expr, .node = bounds[i].set_node });
-            }
-            return;
-        }
+        if (self.frames.items[idx].phase == 0) return self.begin_bound_frame(idx, bounds);
         if (self.frames.items[idx].phase == 1) {
             const loc = self.store.locs.items[self.frames.items[idx].node];
             const base = self.frames.items[idx].val_mark;

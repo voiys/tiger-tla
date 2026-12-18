@@ -294,8 +294,8 @@ fn tab_insert_lanes(
 ) c_int {
     assert(std.math.isPowerOfTwo(sh.tab_mask + 1));
     assert((k[L - 1] & topk) == 0);
-    if (single_worker) return tab_insert_single(L, sh, k, h);
-    return tab_insert_atomic(L, sh, k, h);
+    if (single_worker) return tab_insert(L, false, false, sh, {}, k, {}, h);
+    return tab_insert(L, true, false, sh, {}, k, {}, h);
 }
 
 inline fn call_pred_safe(
@@ -334,167 +334,84 @@ fn check_miss_dom(comptime L: usize, ctx: *ExecCtx, k: *const [L]u64) c_int {
     return 1;
 }
 
-/// Inserts `k` into `sh.tab`, invoking `dom_fn` on actual state `st` ONLY on a miss.
-/// Sound whenever every entry already in `sh.tab` passed `dom_fn` and symmetry preserves domains.
-fn tab_insert_checked_single(
-    comptime L: usize,
-    ctx: *ExecCtx,
-    k: *const [L]u64,
-    st: *const [L]u64,
-    h: u64,
-) c_int {
-    const sh = ctx.sh;
-    const mask = sh.tab_mask;
-    const tag = k[L - 1] | topk;
-    var slot = h & mask;
-    assert(mask > 0 and (k[L - 1] & topk) == 0);
-    var p: u64 = 0;
-    while (p <= mask) : (p += 1) {
-        const e = sh.tab + slot * L;
-        const ctl = e[L - 1];
-        if (ctl == emptyk) {
-            const chk = check_miss_dom(L, ctx, st);
-            if (chk != 1) return chk;
-            inline for (0..L - 1) |i| e[i] = k[i];
-            e[L - 1] = tag;
-            return 1;
-        }
-        if (ctl == tag) {
-            var eq = true;
-            inline for (0..L - 1) |i| {
-                if (e[i] != k[i]) eq = false;
-            }
-            if (eq) return 0;
-        }
-        slot = (slot + 1) & mask;
+/// Control word that beat us when claiming empty slot `e` for `k`, or null when this thread
+/// published `k`: one-lane keys claim with the tag itself, wider keys park `busyk` first.
+inline fn tab_claim(comptime L: usize, e: [*]u64, k: *const [L]u64, tag: u64) ?u64 {
+    assert((k[L - 1] & topk) == 0 and tag == (k[L - 1] | topk));
+    const want = if (L == 1) tag else busyk;
+    if (@cmpxchgStrong(u64, &e[L - 1], emptyk, want, .acq_rel, .acquire)) |prev| {
+        assert(prev != emptyk);
+        return prev;
     }
-    assert(p > mask);
-    return -1;
+    if (L > 1) {
+        inline for (0..L - 1) |i| @atomicStore(u64, &e[i], k[i], .monotonic);
+        @atomicStore(u64, &e[L - 1], tag, .release);
+    }
+    return null;
 }
 
-fn tab_insert_checked_atomic(
+/// Whether slot `e`, whose settled control word `ctl` already matched, holds key `k`.
+inline fn tab_key_eq(
     comptime L: usize,
-    ctx: *ExecCtx,
+    comptime atomic: bool,
+    e: [*]u64,
     k: *const [L]u64,
-    st: *const [L]u64,
-    h: u64,
-) c_int {
-    const sh = ctx.sh;
-    const mask = sh.tab_mask;
-    const tag = k[L - 1] | topk;
-    var slot = h & mask;
-    var checked = false;
-    assert(mask > 0 and (k[L - 1] & topk) == 0);
-    var p: u64 = 0;
-    while (p <= mask) : (p += 1) {
-        const e = sh.tab + slot * L;
-        var ctl = @atomicLoad(u64, &e[L - 1], .acquire);
-        if (ctl == emptyk) {
-            if (!checked) {
-                const chk = check_miss_dom(L, ctx, st);
-                if (chk != 1) return chk;
-                checked = true;
-            }
-            const want = if (L == 1) tag else busyk;
-            if (@cmpxchgStrong(u64, &e[L - 1], emptyk, want, .acq_rel, .acquire)) |prev| {
-                assert(prev != emptyk);
-                ctl = prev;
-            } else {
-                if (L > 1) {
-                    inline for (0..L - 1) |i| @atomicStore(u64, &e[i], k[i], .monotonic);
-                    @atomicStore(u64, &e[L - 1], tag, .release);
-                }
-                return 1;
-            }
-        }
-        while (ctl == busyk) {
-            std.atomic.spinLoopHint();
-            ctl = @atomicLoad(u64, &e[L - 1], .acquire);
-        }
-        if (ctl == tag) {
-            var eq = true;
-            inline for (0..L - 1) |i| {
-                if (@atomicLoad(u64, &e[i], .monotonic) != k[i]) eq = false;
-            }
-            if (eq) return 0;
-        }
-        slot = (slot + 1) & mask;
+    ctl: u64,
+) bool {
+    assert((k[L - 1] & topk) == 0 and ctl == (k[L - 1] | topk));
+    var eq = true;
+    inline for (0..L - 1) |i| {
+        const word = if (atomic) @atomicLoad(u64, &e[i], .monotonic) else e[i];
+        if (word != k[i]) eq = false;
     }
-    assert(p > mask);
-    return -1;
+    return eq;
 }
 
-fn tab_insert_single(
+/// Inserts `k` into `sh.tab`: 1 = fresh, 0 = already present, -1 = table full.
+/// `atomic` selects the concurrent claim protocol; `checked` runs `dom_fn` on actual state
+/// `st` ONLY on a miss (sound whenever every entry already in `sh.tab` passed `dom_fn` and
+/// symmetry preserves domains; non-1 results of the domain check are returned as-is).
+/// Both flags are `comptime`, so the probe loop of each variant carries no extra branches.
+fn tab_insert(
     comptime L: usize,
+    comptime atomic: bool,
+    comptime checked: bool,
     sh: *aot.Shared,
+    ctx: if (checked) *ExecCtx else void,
     k: *const [L]u64,
+    st: if (checked) *const [L]u64 else void,
     h: u64,
 ) c_int {
     const mask = sh.tab_mask;
     const tag = k[L - 1] | topk;
     var slot = h & mask;
-    assert(mask > 0);
-    var p: u64 = 0;
-    while (p <= mask) : (p += 1) {
-        const e = sh.tab + slot * L;
-        const ctl = e[L - 1];
-        if (ctl == emptyk) {
-            inline for (0..L - 1) |i| e[i] = k[i];
-            e[L - 1] = tag;
-            return 1;
-        }
-        if (ctl == tag) {
-            var eq = true;
-            inline for (0..L - 1) |i| {
-                if (e[i] != k[i]) eq = false;
-            }
-            if (eq) return 0;
-        }
-        slot = (slot + 1) & mask;
-    }
-    assert(p > mask);
-    return -1;
-}
-
-fn tab_insert_atomic(
-    comptime L: usize,
-    sh: *aot.Shared,
-    k: *const [L]u64,
-    h: u64,
-) c_int {
-    const mask = sh.tab_mask;
-    const tag = k[L - 1] | topk;
-    var slot = h & mask;
-    assert(mask > 0);
+    var dom_ok = false;
+    assert(mask > 0 and (k[L - 1] & topk) == 0);
     assert(std.math.isPowerOfTwo(mask + 1));
     var p: u64 = 0;
     while (p <= mask) : (p += 1) {
         const e = sh.tab + slot * L;
-        var ctl = @atomicLoad(u64, &e[L - 1], .acquire);
+        var ctl = if (atomic) @atomicLoad(u64, &e[L - 1], .acquire) else e[L - 1];
         if (ctl == emptyk) {
-            const want = if (L == 1) tag else busyk;
-            if (@cmpxchgStrong(u64, &e[L - 1], emptyk, want, .acq_rel, .acquire)) |prev| {
-                assert(prev != emptyk);
-                ctl = prev;
-            } else {
-                if (L > 1) {
-                    inline for (0..L - 1) |i| @atomicStore(u64, &e[i], k[i], .monotonic);
-                    @atomicStore(u64, &e[L - 1], tag, .release);
-                }
+            if (checked and !dom_ok) {
+                const chk = check_miss_dom(L, ctx, st);
+                if (chk != 1) return chk;
+                dom_ok = true;
+            }
+            if (!atomic) {
+                inline for (0..L - 1) |i| e[i] = k[i];
+                e[L - 1] = tag;
                 return 1;
             }
+            ctl = tab_claim(L, e, k, tag) orelse return 1;
         }
-        while (ctl == busyk) {
-            std.atomic.spinLoopHint();
-            ctl = @atomicLoad(u64, &e[L - 1], .acquire);
-        }
-        if (ctl == tag) {
-            var eq = true;
-            inline for (0..L - 1) |i| {
-                if (@atomicLoad(u64, &e[i], .monotonic) != k[i]) eq = false;
+        if (atomic) {
+            while (ctl == busyk) {
+                std.atomic.spinLoopHint();
+                ctl = @atomicLoad(u64, &e[L - 1], .acquire);
             }
-            if (eq) return 0;
         }
+        if (ctl == tag and tab_key_eq(L, atomic, e, k, ctl)) return 0;
         slot = (slot + 1) & mask;
     }
     assert(p > mask);
@@ -597,9 +514,9 @@ fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
         const h = ctx.pend_h[idx];
         const r = if (defer_dom)
             (if (single)
-                tab_insert_checked_single(L, ctx, k, st, h)
+                tab_insert(L, false, true, sh, ctx, k, st, h)
             else
-                tab_insert_checked_atomic(L, ctx, k, st, h))
+                tab_insert(L, true, true, sh, ctx, k, st, h))
         else
             tab_insert_lanes(L, sh, k, h, single);
         if (r < 0) {

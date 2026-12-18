@@ -26,6 +26,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const stdlib = @import("stdlib.zig");
 const smt = @import("smt.zig");
+const simulate = @import("simulate.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
@@ -7227,22 +7228,36 @@ const Lowerer = struct {
     ) SymError!SymValId {
         assert(node != invalid and env_id < self.env.cells.items.len);
         assert(self.val_defs.items.len == self.vals.items.len);
-        self.frames.clearRetainingCapacity();
-        self.vstack.clearRetainingCapacity();
-        self.active_defs.clearRetainingCapacity();
-        self.quant_vals.clearRetainingCapacity();
-        self.quant_bits.clearRetainingCapacity();
         self.cur_state = cur;
         self.nxt_state = nxt;
         self.cur_step = step;
         self.record_skolems = record_skolems;
         self.used_skolem = false;
+        return self.run_lowering(node, env_id, invalid, pol);
+    }
+
+    /// Drives the explicit frame stack for `node` from a clean slate and pops its value.
+    /// The caller has already set the state/skolem fields of the lowerer.
+    fn run_lowering(
+        self: *Lowerer,
+        node: NodeId,
+        env_id: u32,
+        bind_id: u32,
+        pol: Polarity,
+    ) SymError!SymValId {
+        assert(node != invalid and env_id < self.env.cells.items.len);
+        assert(self.val_defs.items.len == self.vals.items.len);
+        self.frames.clearRetainingCapacity();
+        self.vstack.clearRetainingCapacity();
+        self.active_defs.clearRetainingCapacity();
+        self.quant_vals.clearRetainingCapacity();
+        self.quant_bits.clearRetainingCapacity();
         self.last_def = smt.lit_true;
         try self.push_frame(.{
             .kind = .eval_node,
             .node = node,
             .env = env_id,
-            .bind = invalid,
+            .bind = bind_id,
             .pol = pol,
             .primed = false,
         });
@@ -7512,8 +7527,24 @@ const Lowerer = struct {
 
     fn eval_let(self: *Lowerer, li: anytype, f: Frame) SymError!void {
         assert(f.env < self.env.cells.items.len);
+        const bhead = try self.push_let_binds(li, f.bind, f.env);
+        try self.push_frame(.{
+            .kind = .eval_node,
+            .node = li.body,
+            .env = f.env,
+            .bind = bhead,
+            .pol = f.pol,
+            .primed = f.primed,
+        });
+    }
+
+    /// Pushes one `let_def` binder per plain definition of the LET `li` onto the chain
+    /// `bind` scoped in `env_id`. Instances, recursive and bodiless defs are unsupported.
+    fn push_let_binds(self: *Lowerer, li: anytype, bind: u32, env_id: u32) SymError!u32 {
+        assert(env_id < self.env.cells.items.len);
+        assert(li.body != invalid);
         if (li.insts.len > 0) return error.Unsupported;
-        var bhead = f.bind;
+        var bhead = bind;
         const defs = ast.AstStore.get_slice(DefId, &self.env.store.def_ids, li.defs);
         for (defs) |did| {
             const d = self.env.def_of(did);
@@ -7525,18 +7556,11 @@ const Lowerer = struct {
                 .name = d.name,
                 .next = bhead,
                 .a = did,
-                .b = f.env,
+                .b = env_id,
                 .c = bhead,
             });
         }
-        try self.push_frame(.{
-            .kind = .eval_node,
-            .node = li.body,
-            .env = f.env,
-            .bind = bhead,
-            .pol = f.pol,
-            .primed = f.primed,
-        });
+        return bhead;
     }
 
     fn eval_call(
@@ -8181,12 +8205,7 @@ const Lowerer = struct {
     fn step_cmp(self: *Lowerer) SymError!void {
         const f = &self.frames.items[self.frames.items.len - 1];
         assert(f.step <= 1);
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         const kind: ast.OpKind = @fromBackingInt(@intCast(f.a));
         _ = self.frames.pop();
         const rhs = self.vstack.pop().?;
@@ -8231,12 +8250,7 @@ const Lowerer = struct {
     fn step_arith(self: *Lowerer) SymError!void {
         const f = &self.frames.items[self.frames.items.len - 1];
         assert(f.step <= 1);
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         const kind: ast.OpKind = @fromBackingInt(@intCast(f.a));
         _ = self.frames.pop();
         const rhs = self.vstack.pop().?;
@@ -8283,15 +8297,23 @@ const Lowerer = struct {
         return self.mk_int_const(res);
     }
 
+    /// First visit (step 0) of a two-operand frame: moves it to step 1 and queues the
+    /// frame's node for evaluation (primed if `force_primed` or the frame is). Returns
+    /// false, doing nothing, on any later visit.
+    fn begin_operand(self: *Lowerer, f: *Frame, force_primed: bool) SymError!bool {
+        assert(self.frames.items.len > 0);
+        assert(f == &self.frames.items[self.frames.items.len - 1]);
+        if (f.step != 0) return false;
+        f.step = 1;
+        const fc = f.*;
+        try self.push_eval(fc.node, fc.env, fc.bind, .both, force_primed or fc.primed);
+        return true;
+    }
+
     fn step_in(self: *Lowerer) SymError!void {
         const f = &self.frames.items[self.frames.items.len - 1];
         assert(f.step <= 1);
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         const negate = f.a != 0;
         _ = self.frames.pop();
         const set_v = self.vstack.pop().?;
@@ -8306,12 +8328,7 @@ const Lowerer = struct {
     fn step_unchanged(self: *Lowerer) SymError!void {
         const f = &self.frames.items[self.frames.items.len - 1];
         assert(f.step <= 1);
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, true);
-            return;
-        }
+        if (try self.begin_operand(f, true)) return;
         _ = self.frames.pop();
         const rhs = self.vstack.pop().?;
         const lhs = self.vstack.pop().?;
@@ -8540,12 +8557,7 @@ const Lowerer = struct {
         assert(self.frames.items.len > 0);
         const f = &self.frames.items[self.frames.items.len - 1];
         assert(f.step <= 1);
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         const sbk: SetBinKind = @fromBackingInt(@intCast(f.a));
         _ = self.frames.pop();
         const b = self.vstack.pop().?;
@@ -8559,12 +8571,7 @@ const Lowerer = struct {
         assert(self.frames.items.len > 0);
         const f = &self.frames.items[self.frames.items.len - 1];
         assert(f.step <= 1);
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         _ = self.frames.pop();
         const rng = self.vstack.pop().?;
         const dom = self.vstack.pop().?;
@@ -8577,12 +8584,7 @@ const Lowerer = struct {
         assert(self.frames.items.len > 0);
         assert(self.vstack.items.len >= 1);
         const f = &self.frames.items[self.frames.items.len - 1];
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         _ = self.frames.pop();
         const rhs = self.vstack.pop().?;
         const lhs = self.vstack.pop().?;
@@ -8864,12 +8866,7 @@ const Lowerer = struct {
         assert(self.frames.items.len > 0);
         assert(self.vstack.items.len >= 1);
         const f = &self.frames.items[self.frames.items.len - 1];
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         _ = self.frames.pop();
         const val_id = self.vstack.pop().?;
         const key_id = self.vstack.pop().?;
@@ -8883,12 +8880,7 @@ const Lowerer = struct {
         assert(self.frames.items.len > 0);
         assert(self.vstack.items.len >= 1);
         const f = &self.frames.items[self.frames.items.len - 1];
-        if (f.step == 0) {
-            f.step = 1;
-            const fc = f.*;
-            try self.push_eval(fc.node, fc.env, fc.bind, .both, fc.primed);
-            return;
-        }
+        if (try self.begin_operand(f, false)) return;
         _ = self.frames.pop();
         const rhs = self.vstack.pop().?;
         const lhs = self.vstack.pop().?;
@@ -9917,23 +9909,7 @@ const Lowerer = struct {
         work: *std.ArrayList(EnabledItem),
     ) SymError!void {
         assert(it.node != invalid and it.env < self.env.cells.items.len);
-        if (li.insts.len > 0) return error.Unsupported;
-        var bh = it.bind;
-        const defs = ast.AstStore.get_slice(DefId, &self.env.store.def_ids, li.defs);
-        for (defs) |did| {
-            const d = self.env.def_of(did);
-            if (d.is_recursive or d.inst_id != invalid or d.body == invalid) {
-                return error.Unsupported;
-            }
-            bh = try self.push_bind(.{
-                .kind = .let_def,
-                .name = d.name,
-                .next = bh,
-                .a = did,
-                .b = it.env,
-                .c = bh,
-            });
-        }
+        const bh = try self.push_let_binds(li, it.bind, it.env);
         try work.append(self.gpa, .{
             .node = li.body,
             .env = it.env,
@@ -10803,33 +10779,10 @@ const Lowerer = struct {
     ) SymError!SymValId {
         assert(node != invalid and env_id < self.env.cells.items.len);
         assert(self.val_defs.items.len == self.vals.items.len);
-        self.frames.clearRetainingCapacity();
-        self.vstack.clearRetainingCapacity();
-        self.active_defs.clearRetainingCapacity();
-        self.quant_vals.clearRetainingCapacity();
-        self.quant_bits.clearRetainingCapacity();
         self.cur_state = cur;
         self.nxt_state = null;
         self.record_skolems = false;
-        self.last_def = smt.lit_true;
-        try self.push_frame(.{
-            .kind = .eval_node,
-            .node = node,
-            .env = env_id,
-            .bind = bind_id,
-            .pol = pol,
-            .primed = false,
-        });
-        var steps: u32 = 0;
-        while (self.frames.items.len > 0) : (steps += 1) {
-            if (steps >= max_lower_steps) return error.Unsupported;
-            try self.step_frame();
-        }
-        assert(self.vstack.items.len == 1);
-        assert(self.quant_vals.items.len == self.quant_bits.items.len);
-        const out = self.vstack.pop().?;
-        self.last_def = self.get_val_def(out);
-        return out;
+        return self.run_lowering(node, env_id, bind_id, pol);
     }
 
     // ---------------------------------------------------------------- Model decoding (iterative!)
@@ -11346,8 +11299,9 @@ fn format_trace_state(
         try out.appendSlice(gpa, ">\n");
     }
     if (env.alias) |al| {
+        defer env.reset_scratch();
         const mark = out.items.len;
-        if (format_alias(gpa, env, out, al, row, nxt)) return else |err| {
+        if (simulate.write_alias(gpa, env, out, al, row, nxt)) return else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             out.shrinkRetainingCapacity(mark);
         }
@@ -11384,28 +11338,6 @@ fn format_diff_vars(
         if (changed > 1) try out.appendSlice(gpa, "/\\ ");
         try out.print(gpa, "{s} = ", .{env.name_text(v)});
         env.pool.format_value(row[k], out) catch return error.EvalFailed;
-        try out.append(gpa, '\n');
-    }
-}
-
-fn format_alias(
-    gpa: Allocator,
-    env: *ModelEnv,
-    out: *std.ArrayList(u8),
-    al: eval.Pred,
-    row: []const ValueId,
-    nxt: ?[]const ValueId,
-) value.Error!void {
-    assert(al.node != invalid and row.len == env.var_count());
-    const rec = try env.eval_value(al, row, nxt orelse row);
-    defer env.reset_scratch();
-    const p = &env.pool;
-    if (p.tag(rec) != .record) return p.fail_value("The ALIAS is not a record: ", rec, "");
-    var k: u32 = 0;
-    while (k < p.fcn_len(rec)) : (k += 1) {
-        if (p.fcn_len(rec) > 1) try out.appendSlice(gpa, "/\\ ");
-        try out.print(gpa, "{s} = ", .{env.name_text(p.kid(rec, k))});
-        try p.format_value(p.fcn_val_at(rec, k), out);
         try out.append(gpa, '\n');
     }
 }
@@ -11476,15 +11408,7 @@ const Driver = struct {
     fn encode_init_pair(self: *Driver, low: *Lowerer, st: []const SymValId) SymError!LitDef {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        var def_acc: smt.Lit = smt.lit_true;
-        for (self.env.init_preds.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .pos, 0, true);
-            def_acc = try conj_def_pair(low, def_acc, low.last_def);
-            try conj.append(self.gpa, lit);
-        }
-        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+        return conj_pred_pair(self.gpa, low, self.env.init_preds.items, st, null, true);
     }
 
     fn encode_next_pair(
@@ -11516,6 +11440,7 @@ const Driver = struct {
         preds: []const eval.Pred,
         cur: []const SymValId,
         nxt: ?[]const SymValId,
+        record_skolems: bool,
     ) SymError!LitDef {
         assert(cur.len == low.env.var_count());
         assert(nxt == null or nxt.?.len == low.env.var_count());
@@ -11524,7 +11449,7 @@ const Driver = struct {
         defer conj.deinit(gpa);
         var def_acc: smt.Lit = smt.lit_true;
         for (preds) |p| {
-            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, false);
+            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, record_skolems);
             def_acc = try conj_def_pair(low, def_acc, low.last_def);
             try conj.append(gpa, lit);
         }
@@ -11538,7 +11463,7 @@ const Driver = struct {
     ) SymError!LitDef {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
-        return conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null);
+        return conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null, false);
     }
 
     fn encode_action_constraints_pair(
@@ -11549,18 +11474,32 @@ const Driver = struct {
     ) SymError!LitDef {
         assert(cur.len == self.env.var_count() and nxt.len == self.env.var_count());
         assert(self.env.frozen);
-        return conj_pred_pair(self.gpa, low, self.env.action_constraints.items, cur, nxt);
+        const acs = self.env.action_constraints.items;
+        return conj_pred_pair(self.gpa, low, acs, cur, nxt, false);
     }
 
     fn encode_all_invs_pos(self: *Driver, low: *Lowerer, st: []const SymValId) SymError!smt.Lit {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
         if (self.env.invariants.items.len == 0) return smt.lit_true;
+        return conj_pred_lits(self.gpa, low, self.env.invariants.items, st, null);
+    }
+
+    /// Lowers each of `preds` over (`cur`, `nxt`) and conjoins every (lit and def) pair.
+    fn conj_pred_lits(
+        gpa: Allocator,
+        low: *Lowerer,
+        preds: []const eval.Pred,
+        cur: []const SymValId,
+        nxt: ?[]const SymValId,
+    ) SymError!smt.Lit {
+        assert(cur.len == low.env.var_count());
+        assert(nxt == null or nxt.?.len == low.env.var_count());
         var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        for (self.env.invariants.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .pos, 0, false);
-            try conj.append(self.gpa, try low.solver.mk_and(&.{ lit, low.last_def }));
+        defer conj.deinit(gpa);
+        for (preds) |p| {
+            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, false);
+            try conj.append(gpa, try low.solver.mk_and(&.{ lit, low.last_def }));
         }
         return low.solver.mk_and(conj.items);
     }
@@ -12067,39 +12006,9 @@ fn sym_fail(gpa: Allocator, msg: []const u8) error{OutOfMemory}!types.CheckResul
 
 fn check_assumptions_sym(gpa: Allocator, env: *ModelEnv) error{OutOfMemory}!?types.CheckResult {
     assert(env.frozen and env.frames.items.len == 0);
-    const got = env.check_assumptions() catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{
-            .status = .assumption,
-            .message = try std.fmt.allocPrint(
-                gpa,
-                "Evaluating the assumptions failed.\n{s}",
-                .{env.error_text()},
-            ),
-            .symbolic_active = true,
-        };
-    };
-    const fa = got orelse return null;
-    var at: std.ArrayList(u8) = .empty;
-    defer at.deinit(gpa);
-    env.loc_text(fa.node, &at) catch return error.OutOfMemory;
-    if (!fa.errored) {
-        return .{
-            .status = .assumption,
-            .message = try std.fmt.allocPrint(gpa, "Assumption {s} is false.", .{at.items}),
-            .symbolic_active = true,
-        };
-    }
-    const st: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .assumption;
-    return .{
-        .status = st,
-        .message = try std.fmt.allocPrint(
-            gpa,
-            "Evaluating assumption {s} failed.\n{s}",
-            .{ at.items, env.error_text() },
-        ),
-        .symbolic_active = true,
-    };
+    var res = (try simulate.check_assumptions_failure(gpa, env)) orelse return null;
+    res.symbolic_active = true;
+    return res;
 }
 
 pub fn run_symbolic(
@@ -12631,28 +12540,14 @@ const Prover = struct {
     fn encode_init_def(self: *Prover, low: *Lowerer, st: []const SymValId) SymError!Driver.LitDef {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        var def_acc: smt.Lit = smt.lit_true;
-        for (self.env.init_preds.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .pos, 0, true);
-            def_acc = try Driver.conj_def_pair(low, def_acc, low.last_def);
-            try conj.append(self.gpa, lit);
-        }
-        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+        return Driver.conj_pred_pair(self.gpa, low, self.env.init_preds.items, st, null, true);
     }
 
     fn encode_constraints(self: *Prover, low: *Lowerer, st: []const SymValId) SymError!smt.Lit {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
         if (self.env.constraints.items.len == 0) return smt.lit_true;
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        for (self.env.constraints.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .pos, 0, false);
-            try conj.append(self.gpa, try low.solver.mk_and(&.{ lit, low.last_def }));
-        }
-        return low.solver.mk_and(conj.items);
+        return Driver.conj_pred_lits(self.gpa, low, self.env.constraints.items, st, null);
     }
 
     fn encode_action_constraints(
@@ -12664,13 +12559,8 @@ const Prover = struct {
         assert(cur.len == self.env.var_count() and nxt.len == self.env.var_count());
         assert(self.env.frozen);
         if (self.env.action_constraints.items.len == 0) return smt.lit_true;
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        for (self.env.action_constraints.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, false);
-            try conj.append(self.gpa, try low.solver.mk_and(&.{ lit, low.last_def }));
-        }
-        return low.solver.mk_and(conj.items);
+        const acs = self.env.action_constraints.items;
+        return Driver.conj_pred_lits(self.gpa, low, acs, cur, nxt);
     }
 
     fn encode_constraints_pair(
@@ -12680,7 +12570,7 @@ const Prover = struct {
     ) SymError!Driver.LitDef {
         assert(st.len == self.env.var_count());
         assert(self.env.frozen);
-        return Driver.conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null);
+        return Driver.conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null, false);
     }
 
     fn encode_action_constraints_pair(
@@ -12691,19 +12581,14 @@ const Prover = struct {
     ) SymError!Driver.LitDef {
         assert(cur.len == self.env.var_count() and nxt.len == self.env.var_count());
         assert(self.env.frozen);
-        return Driver.conj_pred_pair(self.gpa, low, self.env.action_constraints.items, cur, nxt);
+        const acs = self.env.action_constraints.items;
+        return Driver.conj_pred_pair(self.gpa, low, acs, cur, nxt, false);
     }
 
     fn encode_all_invs_pos(self: *Prover, low: *Lowerer, st: []const SymValId) SymError!smt.Lit {
         assert(st.len == self.env.var_count());
         assert(self.env.invariants.items.len > 0);
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        for (self.env.invariants.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .pos, 0, false);
-            try conj.append(self.gpa, try low.solver.mk_and(&.{ lit, low.last_def }));
-        }
-        return low.solver.mk_and(conj.items);
+        return Driver.conj_pred_lits(self.gpa, low, self.env.invariants.items, st, null);
     }
 
     fn encode_state_eq_concrete(

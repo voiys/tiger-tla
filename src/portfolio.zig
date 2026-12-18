@@ -372,173 +372,150 @@ const SpecSource = union(enum) {
     },
 };
 
-const IsolatedModel = struct {
-    strings: intern.StringPool,
-    store: ast.AstStore,
-    cfg: ast.CfgSpec,
-    env: ModelEnv,
-    env_ready: bool = false,
+/// A model parsed into its own pools, so a portfolio worker can run without sharing state.
+const IsolatedModel = btor2.LoadedSpec;
 
-    fn create(gpa: Allocator) error{OutOfMemory}!*IsolatedModel {
-        const m = try gpa.create(IsolatedModel);
-        errdefer gpa.destroy(m);
-        try m.strings.init_in_place(gpa);
-        ast.AstStore.init_in_place(&m.store);
-        ast.CfgSpec.init_in_place(&m.cfg);
-        m.env_ready = false;
-        assert(!m.env_ready);
-        return m;
-    }
-
-    fn destroy(self: *IsolatedModel, gpa: Allocator) void {
-        if (self.env_ready) self.env.deinit();
-        self.cfg.deinit(gpa);
-        self.store.deinit(gpa);
-        self.strings.deinit(gpa);
-        gpa.destroy(self);
-    }
-
-    fn load(
-        self: *IsolatedModel,
-        gpa: Allocator,
-        io: std.Io,
-        src: SpecSource,
-        opts: types.CheckOptions,
-    ) error{OutOfMemory}!?types.CheckResult {
-        assert(!self.env_ready);
-        assert(opts.workers >= 1);
-        return switch (src) {
-            .file => |f| self.load_from_file(
-                gpa,
-                io,
-                f.spec_path,
-                f.cfg_path,
-                f.library_dirs,
-                opts,
-            ),
-            .buffers => |b| self.load_from_buffers(gpa, io, b.tla_src, b.cfg_src, opts),
-        };
-    }
-
-    fn load_from_file(
-        self: *IsolatedModel,
-        gpa: Allocator,
-        io: std.Io,
-        spec_path: []const u8,
-        cfg_path_opt: ?[]const u8,
-        library_dirs: []const []const u8,
-        opts: types.CheckOptions,
-    ) error{OutOfMemory}!?types.CheckResult {
-        assert(spec_path.len > 0);
-        assert(!self.env_ready);
-        var loaded: module_loader.Loaded = undefined;
-        var diag: module_loader.LoadDiagnostic = .{};
-        defer diag.deinit(gpa);
-        module_loader.load_diag_opts(
+fn load_isolated(
+    self: *IsolatedModel,
+    gpa: Allocator,
+    io: std.Io,
+    src: SpecSource,
+    opts: types.CheckOptions,
+) error{OutOfMemory}!?types.CheckResult {
+    assert(!self.env_ready);
+    assert(opts.workers >= 1);
+    return switch (src) {
+        .file => |f| load_isolated_file(
+            self,
             gpa,
             io,
-            &self.strings,
-            &self.store,
-            spec_path,
-            &loaded,
-            &diag,
-            .{ .library_dirs = library_dirs },
-        ) catch |err| {
+            f.spec_path,
+            f.cfg_path,
+            f.library_dirs,
+            opts,
+        ),
+        .buffers => |b| load_isolated_buffers(self, gpa, io, b.tla_src, b.cfg_src, opts),
+    };
+}
+
+fn load_isolated_file(
+    self: *IsolatedModel,
+    gpa: Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    cfg_path_opt: ?[]const u8,
+    library_dirs: []const []const u8,
+    opts: types.CheckOptions,
+) error{OutOfMemory}!?types.CheckResult {
+    assert(spec_path.len > 0);
+    assert(!self.env_ready);
+    var loaded: module_loader.Loaded = undefined;
+    var diag: module_loader.LoadDiagnostic = .{};
+    defer diag.deinit(gpa);
+    module_loader.load_diag_opts(
+        gpa,
+        io,
+        &self.strings,
+        &self.store,
+        spec_path,
+        &loaded,
+        &diag,
+        .{ .library_dirs = library_dirs },
+    ) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(gpa, "Failed to load {s}: {s}", .{
+            spec_path, @errorName(err),
+        });
+        return .{ .status = .parse_error, .message = msg };
+    };
+    defer loaded.deinit(gpa);
+    const derived = if (std.mem.endsWith(u8, spec_path, ".tla"))
+        try std.mem.concat(gpa, u8, &.{ spec_path[0 .. spec_path.len - 4], ".cfg" })
+    else
+        try std.mem.concat(gpa, u8, &.{ spec_path, ".cfg" });
+    defer gpa.free(derived);
+    const cp = cfg_path_opt orelse derived;
+    const lim: std.Io.Limit = .limited(1 << 20);
+    const cfg_text = std.Io.Dir.cwd().readFileAlloc(io, cp, gpa, lim) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(gpa, "Failed to read config {s}: {s}", .{
+            cp, @errorName(err),
+        });
+        return .{ .status = .config_error, .message = msg };
+    };
+    defer gpa.free(cfg_text);
+    return finish_isolated_setup(self, gpa, io, loaded.root, cfg_text, opts);
+}
+
+fn load_isolated_buffers(
+    self: *IsolatedModel,
+    gpa: Allocator,
+    io: std.Io,
+    tla_src: []const u8,
+    cfg_src: ?[]const u8,
+    opts: types.CheckOptions,
+) error{OutOfMemory}!?types.CheckResult {
+    assert(tla_src.len > 0);
+    assert(!self.env_ready);
+    var loaded: module_loader.Loaded = undefined;
+    var diag: parser.Diagnostic = .{};
+    module_loader.load_source(
+        gpa,
+        io,
+        &self.strings,
+        &self.store,
+        tla_src,
+        &loaded,
+        &diag,
+    ) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(gpa, "Parse failed: {s}", .{@errorName(err)});
+        return .{ .status = .parse_error, .message = msg };
+    };
+    defer loaded.deinit(gpa);
+    return finish_isolated_setup(self, gpa, io, loaded.root, cfg_src orelse "", opts);
+}
+
+fn finish_isolated_setup(
+    self: *IsolatedModel,
+    gpa: Allocator,
+    io: std.Io,
+    root_mod: ast.ModuleId,
+    cfg_text: []const u8,
+    opts: types.CheckOptions,
+) error{OutOfMemory}!?types.CheckResult {
+    assert(root_mod < self.store.modules.items.len);
+    assert(!self.env_ready);
+    if (cfg_text.len > 0) {
+        cfg_parser.parse(gpa, &self.strings, cfg_text, &self.cfg) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            const msg = try std.fmt.allocPrint(gpa, "Failed to load {s}: {s}", .{
-                spec_path, @errorName(err),
-            });
-            return .{ .status = .parse_error, .message = msg };
-        };
-        defer loaded.deinit(gpa);
-        const derived = if (std.mem.endsWith(u8, spec_path, ".tla"))
-            try std.mem.concat(gpa, u8, &.{ spec_path[0 .. spec_path.len - 4], ".cfg" })
-        else
-            try std.mem.concat(gpa, u8, &.{ spec_path, ".cfg" });
-        defer gpa.free(derived);
-        const cp = cfg_path_opt orelse derived;
-        const lim: std.Io.Limit = .limited(1 << 20);
-        const cfg_text = std.Io.Dir.cwd().readFileAlloc(io, cp, gpa, lim) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const msg = try std.fmt.allocPrint(gpa, "Failed to read config {s}: {s}", .{
-                cp, @errorName(err),
+            const msg = try std.fmt.allocPrint(gpa, "Config parse failed: {s}", .{
+                @errorName(err),
             });
             return .{ .status = .config_error, .message = msg };
         };
-        defer gpa.free(cfg_text);
-        return self.finish_setup(gpa, io, loaded.root, cfg_text, opts);
     }
-
-    fn load_from_buffers(
-        self: *IsolatedModel,
-        gpa: Allocator,
-        io: std.Io,
-        tla_src: []const u8,
-        cfg_src: ?[]const u8,
-        opts: types.CheckOptions,
-    ) error{OutOfMemory}!?types.CheckResult {
-        assert(tla_src.len > 0);
-        assert(!self.env_ready);
-        var loaded: module_loader.Loaded = undefined;
-        var diag: parser.Diagnostic = .{};
-        module_loader.load_source(
-            gpa,
-            io,
-            &self.strings,
-            &self.store,
-            tla_src,
-            &loaded,
-            &diag,
-        ) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const msg = try std.fmt.allocPrint(gpa, "Parse failed: {s}", .{@errorName(err)});
-            return .{ .status = .parse_error, .message = msg };
-        };
-        defer loaded.deinit(gpa);
-        return self.finish_setup(gpa, io, loaded.root, cfg_src orelse "", opts);
-    }
-
-    fn finish_setup(
-        self: *IsolatedModel,
-        gpa: Allocator,
-        io: std.Io,
-        root_mod: ast.ModuleId,
-        cfg_text: []const u8,
-        opts: types.CheckOptions,
-    ) error{OutOfMemory}!?types.CheckResult {
-        assert(root_mod < self.store.modules.items.len);
-        assert(!self.env_ready);
-        if (cfg_text.len > 0) {
-            cfg_parser.parse(gpa, &self.strings, cfg_text, &self.cfg) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                const msg = try std.fmt.allocPrint(gpa, "Config parse failed: {s}", .{
-                    @errorName(err),
-                });
-                return .{ .status = .config_error, .message = msg };
-            };
-        }
-        var err_buf: std.ArrayList(u8) = .empty;
-        defer err_buf.deinit(gpa);
-        ModelEnv.init_in_place_io(
-            &self.env,
-            gpa,
-            &self.strings,
-            &self.store,
-            root_mod,
-            &self.cfg,
-            &err_buf,
-            if (comptime builtin.target.os.tag == .freestanding) null else io,
-        ) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const detail = if (err_buf.items.len > 0) err_buf.items else @errorName(err);
-            return .{ .status = .runtime_error, .message = try gpa.dupe(u8, detail) };
-        };
-        self.env.ctx.config.deadlock = opts.check_deadlock and self.env.check_deadlock;
-        self.env.ctx.config.workers = @intCast(opts.workers);
-        self.env_ready = true;
-        return null;
-    }
-};
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(gpa);
+    ModelEnv.init_in_place_io(
+        &self.env,
+        gpa,
+        &self.strings,
+        &self.store,
+        root_mod,
+        &self.cfg,
+        &err_buf,
+        if (comptime builtin.target.os.tag == .freestanding) null else io,
+    ) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const detail = if (err_buf.items.len > 0) err_buf.items else @errorName(err);
+        return .{ .status = .runtime_error, .message = try gpa.dupe(u8, detail) };
+    };
+    self.env.ctx.config.deadlock = opts.check_deadlock and self.env.check_deadlock;
+    self.env.ctx.config.workers = @intCast(opts.workers);
+    self.env_ready = true;
+    return null;
+}
 
 // ==================================================================== Novelty & diversity scorer
 
@@ -1587,7 +1564,8 @@ fn hunter_thread_main(ctx: *WorkerCtx) void {
     assert(ctx.opts.hunter_max_depth >= 1);
     const model = IsolatedModel.create(ctx.gpa) catch return;
     defer model.destroy(ctx.gpa);
-    if (model.load(ctx.gpa, ctx.io, ctx.src, ctx.opts.check_opts) catch return) |setup_err| {
+    const loaded = load_isolated(model, ctx.gpa, ctx.io, ctx.src, ctx.opts.check_opts);
+    if (loaded catch return) |setup_err| {
         var r = setup_err;
         r.deinit(ctx.gpa);
         return;
@@ -1604,7 +1582,8 @@ fn ic3_thread_main(ctx: *WorkerCtx) void {
     assert(ctx.opts.enable_ic3);
     const model = IsolatedModel.create(ctx.gpa) catch return;
     defer model.destroy(ctx.gpa);
-    if (model.load(ctx.gpa, ctx.io, ctx.src, ctx.opts.check_opts) catch return) |setup_err| {
+    const loaded = load_isolated(model, ctx.gpa, ctx.io, ctx.src, ctx.opts.check_opts);
+    if (loaded catch return) |setup_err| {
         var r = setup_err;
         r.deinit(ctx.gpa);
         return;
@@ -1672,7 +1651,7 @@ fn run_portfolio_core(
     assert(opts.hunter_max_depth >= 1);
     const bfs_model = try IsolatedModel.create(gpa);
     defer bfs_model.destroy(gpa);
-    if (try bfs_model.load(gpa, io, src, opts.check_opts)) |setup_err| {
+    if (try load_isolated(bfs_model, gpa, io, src, opts.check_opts)) |setup_err| {
         return .{ .result = setup_err, .winner = .bfs };
     }
     if (bfs_model.cfg.spec_name == invalid and bfs_model.cfg.init_name == invalid) {
@@ -1702,7 +1681,7 @@ fn run_portfolio_single_threaded(
     probe_opts.hunter_max_states = @min(opts.hunter_max_states, wasm_hunter_states);
     const probe_model = try IsolatedModel.create(gpa);
     defer probe_model.destroy(gpa);
-    if (try probe_model.load(gpa, io, src, opts.check_opts)) |err_r| {
+    if (try load_isolated(probe_model, gpa, io, src, opts.check_opts)) |err_r| {
         var r = err_r;
         r.deinit(gpa);
     } else {

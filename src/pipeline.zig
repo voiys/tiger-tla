@@ -1480,28 +1480,9 @@ fn constant_only(gpa: Allocator, m: *Model) OomError!types.CheckResult {
         .{},
     );
     if (try assumption_failure(gpa, &m.env)) |r| return r;
-    if (try postcondition_failure(gpa, &m.env)) |r| return r;
+    if (try simulate.check_postconditions(gpa, &m.env)) |r| return r;
     assert(m.env.init_preds.items.len == 0);
     return .{ .status = .ok, .generated = 0, .distinct = 0, .depth = 0 };
-}
-
-fn postcondition_failure(gpa: Allocator, env: *eval.ModelEnv) OomError!?types.CheckResult {
-    assert(env.frozen);
-    assert(env.frames.items.len == 0);
-    for (env.postconditions.items) |p| {
-        const ok = env.eval_pred(p, null, null) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            const st: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .assumption;
-            return try failure(gpa, st, "Evaluating postcondition {s} failed.\n{s}", .{
-                env.name_text(p.name),
-                env.error_text(),
-            });
-        };
-        if (!ok) return try failure(gpa, .assumption, "Postcondition {s} is false.", .{
-            env.name_text(p.name),
-        });
-    }
-    return null;
 }
 
 /// The result for the first false (exit 10) or failing ASSUME, or null when all of them hold.
@@ -1509,22 +1490,7 @@ fn assumption_failure(gpa: Allocator, env: *eval.ModelEnv) OomError!?types.Check
     assert(env.frozen);
     assert(env.frames.items.len == 0);
     if (env.assumptions_checked) return null;
-    const got = env.check_assumptions() catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return try failure(gpa, .assumption, "Evaluating the assumptions failed.\n{s}", .{
-            env.error_text(),
-        });
-    };
-    const fa = got orelse return null;
-    var at: std.ArrayList(u8) = .empty;
-    defer at.deinit(gpa);
-    env.loc_text(fa.node, &at) catch return error.OutOfMemory;
-    if (!fa.errored) return try failure(gpa, .assumption, "Assumption {s} is false.", .{at.items});
-    const status: types.CheckStatus = if (env.ctx.assert_failed) .assertion else .assumption;
-    return try failure(gpa, status, "Evaluating assumption {s} failed.\n{s}", .{
-        at.items,
-        env.error_text(),
-    });
+    return simulate.check_assumptions_failure(gpa, env);
 }
 
 // ==================================================================== tiers
@@ -1816,7 +1782,7 @@ const Run = struct {
         assert(run.env.frozen);
         assert(run.opts.workers >= 1);
         if (r.status == .ok and run.env.live_props.items.len > 0) {
-            if (try postcondition_failure(run.gpa, run.env)) |pf_in| {
+            if (try simulate.check_postconditions(run.gpa, run.env)) |pf_in| {
                 var pf = pf_in;
                 pf.generated = r.generated;
                 pf.distinct = r.distinct;
@@ -5688,26 +5654,11 @@ fn write_lasso(
     }
     if (cx.loop_to >= 0) {
         try out.print(gpa, "\nBack to state {d}: ", .{cx.loop_to + 1});
-        try write_label(gpa, run.env, out, cx.loop_action);
+        try simulate.write_label(gpa, run.env, out, cx.loop_action);
         try out.appendSlice(gpa, "\n\n");
     } else {
         try out.print(gpa, "\nState {d}: Stuttering\n", .{len + 1});
     }
-}
-
-fn write_label(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    out: *std.ArrayList(u8),
-    act: i32,
-) eval.Error!void {
-    assert(act < 0 or @as(usize, @intCast(act)) < env.actions.items.len);
-    assert(out.items.len < std.math.maxInt(u32));
-    if (act < 0) return out.appendSlice(gpa, "<Initial predicate>");
-    const a = env.actions.items[@intCast(act)];
-    try out.print(gpa, "<{s}{s} ", .{ env.name_text(a.name), env.action_params(a) });
-    try env.loc_text(a.node, out);
-    try out.append(gpa, '>');
 }
 
 /// One trace state, formatted as `general_bfs` prints safety traces (ALIAS applied).
@@ -5725,71 +5676,7 @@ fn write_state(
     assert(r.len == env.var_count());
     if (num == 1) env.ce_clear();
     try env.ce_push(act, r);
-    if (num > 1) try out.append(gpa, '\n');
-    try out.print(gpa, "State {d}: ", .{num});
-    try write_label(gpa, env, out, act);
-    try out.append(gpa, '\n');
-    if (env.alias) |al| {
-        const mark = out.items.len;
-        if (write_alias(gpa, env, out, al, r, nxt)) {
-            return;
-        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.shrinkRetainingCapacity(mark);
-    }
-    if (prev) |pr| return write_diff_vars(gpa, env, out, r, pr);
-    for (env.vars.items, 0..) |v, k| {
-        if (r.len > 1) try out.appendSlice(gpa, "/\\ ");
-        try out.print(gpa, "{s} = ", .{env.name_text(v)});
-        try env.pool.format_value(r[k], out);
-        try out.append(gpa, '\n');
-    }
-}
-
-fn write_diff_vars(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    out: *std.ArrayList(u8),
-    r: []const ValueId,
-    pr: []const ValueId,
-) eval.Error!void {
-    assert(r.len == pr.len);
-    assert(r.len == env.var_count());
-    var changed: usize = 0;
-    for (r, pr) |rv, pv| {
-        const same = rv == pv or (env.pool.value_eq(rv, pv) catch false);
-        if (!same) changed += 1;
-    }
-    if (changed == 0) return out.appendSlice(gpa, "(unchanged)\n");
-    for (env.vars.items, 0..) |v, k| {
-        const same = r[k] == pr[k] or (env.pool.value_eq(r[k], pr[k]) catch false);
-        if (same) continue;
-        if (changed > 1) try out.appendSlice(gpa, "/\\ ");
-        try out.print(gpa, "{s} = ", .{env.name_text(v)});
-        try env.pool.format_value(r[k], out);
-        try out.append(gpa, '\n');
-    }
-}
-
-fn write_alias(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    out: *std.ArrayList(u8),
-    al: eval.Pred,
-    r: []const ValueId,
-    nxt: ?[]const ValueId,
-) eval.Error!void {
-    assert(al.node != invalid);
-    assert(r.len == env.var_count());
-    const rec = try env.eval_value(al, r, nxt orelse r);
-    const p = &env.pool;
-    if (p.tag(rec) != .record) return p.fail_value("The ALIAS is not a record: ", rec, "");
-    var k: u32 = 0;
-    while (k < p.fcn_len(rec)) : (k += 1) {
-        if (p.fcn_len(rec) > 1) try out.appendSlice(gpa, "/\\ ");
-        try out.print(gpa, "{s} = ", .{env.name_text(p.kid(rec, k))});
-        try p.format_value(p.fcn_val_at(rec, k), out);
-        try out.append(gpa, '\n');
-    }
+    try simulate.write_state_diff(gpa, env, out, num, act, r, nxt, prev);
 }
 
 // ==================================================================== tests

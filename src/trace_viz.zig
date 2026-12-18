@@ -180,7 +180,7 @@ fn parse_trace_line(gpa: Allocator, line: []const u8, parsed: *ParsedTrace) !voi
         return;
     }
     if (line[0] != ' ' and line[0] != '\t') {
-        if (find_top_level_eq(trimmed) != null) {
+        if (find_top_level(trimmed, 0, '=') != null) {
             try parse_var_assignment(gpa, trimmed, cur);
             return;
         }
@@ -257,11 +257,13 @@ fn split_action_label(raw: []const u8) ActionParts {
     return .{ .short = inner, .location = null };
 }
 
-fn find_top_level_eq(s: []const u8) ?usize {
+/// Index of the first `needle` at or after `start` that is outside brackets and string literals.
+fn find_top_level(s: []const u8, start: usize, needle: u8) ?usize {
+    assert(start <= s.len);
     assert(s.len <= max_line_scan);
     var depth: i32 = 0;
     var in_str = false;
-    var i: usize = 0;
+    var i = start;
     while (i < s.len) : (i += 1) {
         const c = s[i];
         if (in_str) {
@@ -278,8 +280,7 @@ fn find_top_level_eq(s: []const u8) ?usize {
             depth += 1;
         } else if (c == ')' or c == ']' or c == '}') {
             if (depth > 0) depth -= 1;
-        } else if (c == '=' and depth == 0) {
-            assert(i < s.len);
+        } else if (c == needle and depth == 0) {
             return i;
         }
     }
@@ -290,7 +291,7 @@ fn parse_var_assignment(gpa: Allocator, text: []const u8, step: *TraceStep) !voi
     assert(step.state_num >= 1);
     assert(step.vars.items.len <= max_vars_per_step);
     if (step.vars.items.len >= max_vars_per_step) return;
-    const eq = find_top_level_eq(text) orelse return;
+    const eq = find_top_level(text, 0, '=') orelse return;
     const name = std.mem.trim(u8, text[0..eq], " \t");
     if (name.len == 0) return;
     const val = std.mem.trim(u8, text[eq + 1 ..], " \t");
@@ -954,47 +955,18 @@ fn find_record_field(rec: []const u8, key: []const u8) ?[]const u8 {
         const fname = inner[start..i];
         while (i < inner.len and inner[i] == ' ') : (i += 1) {}
         if (!std.mem.startsWith(u8, inner[i..], "|->")) {
-            i = skip_to_next_comma(inner, i);
+            i = (find_top_level(inner, i, ',') orelse inner.len);
             continue;
         }
         i += 3;
         while (i < inner.len and inner[i] == ' ') : (i += 1) {}
         const vstart = i;
-        const vend = skip_to_next_comma(inner, i);
+        const vend = (find_top_level(inner, i, ',') orelse inner.len);
         const val = std.mem.trim(u8, inner[vstart..vend], " \t");
         if (std.mem.eql(u8, fname, key)) return val;
         i = vend;
     }
     return null;
-}
-
-fn skip_to_next_comma(s: []const u8, start: usize) usize {
-    assert(start <= s.len);
-    assert(s.len <= max_line_scan);
-    var depth: i32 = 0;
-    var in_str = false;
-    var i = start;
-    while (i < s.len) : (i += 1) {
-        const c = s[i];
-        if (in_str) {
-            if (c == '\\' and i + 1 < s.len) {
-                i += 1;
-            } else if (c == '"') {
-                in_str = false;
-            }
-            continue;
-        }
-        if (c == '"') {
-            in_str = true;
-        } else if (c == '[' or c == '(' or c == '{') {
-            depth += 1;
-        } else if (c == ']' or c == ')' or c == '}') {
-            if (depth > 0) depth -= 1;
-        } else if (c == ',' and depth == 0) {
-            return i;
-        }
-    }
-    return s.len;
 }
 
 // ==================================================================== SVG Timeline Exporter

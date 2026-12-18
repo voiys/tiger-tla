@@ -14,6 +14,7 @@ const eval = @import("eval.zig");
 const value = @import("value.zig");
 const stdlib = @import("stdlib.zig");
 const ir = @import("bitpack_ir.zig");
+const infer = @import("bitpack_infer.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const types = @import("types.zig");
 const dom_infer = @import("gpu_dom_infer.zig");
@@ -41,111 +42,12 @@ pub const max_total_ops: u32 = 131_072;
 pub const max_host_regions: u32 = 32;
 pub const max_host_root_actions: u32 = 24;
 const max_const_steps: u64 = 1 << 17;
-const max_const_enum: u32 = 16_384;
 const max_lut_prod: usize = 256;
 const max_fold_univ: usize = 10;
 
 pub const Err = error{ Bail, OutOfMemory };
 
-pub const Term = struct {
-    node: ast.NodeId,
-    env: u32,
-
-    pub fn with(self: Term, id: ast.NodeId) Term {
-        assert(self.env != none);
-        assert(id != none);
-        return .{ .node = id, .env = self.env };
-    }
-};
-
-// =========================================================================
-// Transactional Scope Guard for `eval.ModelEnv`
-// =========================================================================
-
-const CompileScope = struct {
-    cell_count: usize,
-    scope_count: usize,
-    scopes_frozen: u32,
-    lazy_count: usize,
-    epoch: u32,
-    reads_cur: u64,
-    reads_nxt: u64,
-    step_budget: ?u64,
-    enum_cap: u32,
-    err_node: ast.NodeId,
-    err_text: []const u8,
-    assert_failed: bool,
-    scratch_ids: usize,
-    scratch_entries: []const value.Entry,
-    scratch_enums: []const Id,
-    scratch_fps: []const value.Fp128,
-
-    fn begin(scratch: Allocator, env: *eval.ModelEnv) Allocator.Error!CompileScope {
-        assert(env.frozen and env.frames.items.len == 0);
-        assert(env.drivers.items.len == 0);
-        const pool = &env.pool.arenas[1];
-        const saved: CompileScope = .{
-            .cell_count = env.cells.items.len,
-            .scope_count = env.scopes.items.len,
-            .scopes_frozen = env.scopes_frozen,
-            .lazy_count = env.lazy_fns.items.len,
-            .epoch = env.epoch,
-            .reads_cur = env.reads_cur,
-            .reads_nxt = env.reads_nxt,
-            .step_budget = env.step_budget,
-            .enum_cap = env.pool.enum_cap,
-            .err_node = env.err_node,
-            .err_text = try scratch.dupe(u8, env.pool.err_msg.items),
-            .assert_failed = env.ctx.assert_failed,
-            .scratch_ids = pool.ids.items.len,
-            .scratch_entries = try scratch.dupe(value.Entry, pool.entries.items),
-            .scratch_enums = try scratch.dupe(Id, pool.enums.items),
-            .scratch_fps = try scratch.dupe(value.Fp128, pool.fps.items),
-        };
-        env.scopes_frozen = 0;
-        env.step_budget = max_const_steps;
-        env.pool.enum_cap = max_const_enum;
-        return saved;
-    }
-
-    fn restore(self: CompileScope, env: *eval.ModelEnv) void {
-        assert(self.cell_count >= env.cells_frozen);
-        assert(self.scope_count >= self.scopes_frozen);
-        env.scopes_frozen = self.scopes_frozen;
-        env.step_budget = self.step_budget;
-        env.pool.enum_cap = self.enum_cap;
-        if (self.cell_count == env.cells_frozen and self.scope_count == env.scopes_frozen and
-            self.lazy_count == env.lazy_frozen and self.scratch_entries.len == 0)
-        {
-            env.reset_scratch();
-        } else {
-            env.abort();
-            env.cells.shrinkRetainingCapacity(self.cell_count);
-            env.scopes.shrinkRetainingCapacity(self.scope_count);
-            env.lazy_fns.shrinkRetainingCapacity(self.lazy_count);
-            env.lazy_index.clear();
-            env.memo.clear();
-            env.goals.clearRetainingCapacity();
-            env.scope_tmp.clear();
-            for (env.cells.items[env.cells_frozen..]) |*cell| cell.cache = none;
-            const pool = &env.pool.arenas[1];
-            pool.ids.shrinkRetainingCapacity(self.scratch_ids);
-            pool.entries.shrinkRetainingCapacity(self.scratch_entries.len);
-            pool.enums.shrinkRetainingCapacity(self.scratch_enums.len);
-            pool.fps.shrinkRetainingCapacity(self.scratch_fps.len);
-            @memcpy(pool.entries.items, self.scratch_entries);
-            @memcpy(pool.enums.items, self.scratch_enums);
-            @memcpy(pool.fps.items, self.scratch_fps);
-        }
-        env.epoch = self.epoch;
-        env.reads_cur = self.reads_cur;
-        env.reads_nxt = self.reads_nxt;
-        env.err_node = self.err_node;
-        env.ctx.assert_failed = self.assert_failed;
-        env.pool.err_msg.items.len = self.err_text.len;
-        @memcpy(env.pool.err_msg.items, self.err_text);
-    }
-};
+pub const Term = infer.Term;
 
 // =========================================================================
 // Read-Only AST/Value Context Helper
@@ -182,44 +84,16 @@ pub const ExtCtx = struct {
         };
     }
 
-    fn emit_cell(
-        self: ExtCtx,
-        parent: u32,
-        name: ast.StrId,
-        kind: @FieldType(@TypeOf(self.env.cells.items[0]), "kind"),
-        a: u32,
-        b: u32,
-    ) Err!u32 {
-        assert(parent < self.env.cells.items.len);
-        assert(name < self.env.strings.count());
-        if (self.env.cells.items.len >= max_work) return error.Bail;
-        const id: u32 = @intCast(self.env.cells.items.len);
-        try self.env.cells.append(self.env.gpa, .{
-            .kind = kind,
-            .name = name,
-            .next = parent,
-            .scope = self.env.cells.items[parent].scope,
-            .a = a,
-            .b = b,
-        });
-        return id;
+    fn as_infer(self: ExtCtx) infer.Context {
+        assert(self.env.cells.items.len > 0);
+        assert(self.env.strings.count() > 0);
+        return .{ .gpa = self.gpa, .env = self.env, .store = self.store };
     }
 
     pub fn let_scope(self: ExtCtx, scope: u32, l: @FieldType(ast.Expr, "let_in")) Err!u32 {
-        if (l.insts.len != 0) return error.Bail;
         assert(scope < self.env.cells.items.len);
-        const first = self.env.cells.items.len;
-        var head = scope;
-        for (ast.AstStore.get_slice(ast.DefId, &self.store.def_ids, l.defs)) |id| {
-            const d = self.store.defs.items[id];
-            if (d.inst_id != none) return error.Bail;
-            const k: @FieldType(@TypeOf(self.env.cells.items[0]), "kind") =
-                if (d.params.len == 0) .let_val else .op_let;
-            head = try self.emit_cell(head, d.name, k, id, 0);
-        }
-        for (self.env.cells.items[first..]) |*cell| cell.b = head;
-        assert(head == scope or head >= first);
-        return head;
+        assert(l.defs.start <= self.store.def_ids.items.len);
+        return self.as_infer().let_scope(scope, l);
     }
 
     fn bind_def(
@@ -238,29 +112,9 @@ pub const ExtCtx = struct {
         const params = ast.AstStore.get_slice(ast.Param, &self.store.params, d.params);
         for (params, self.args(args_r)) |p, arg| {
             if (p.arity != 0) return null;
-            head = try self.emit_cell(head, p.name, .thunk, arg, t.env);
+            head = try self.as_infer().emit_cell(head, p.name, .thunk, arg, t.env);
         }
         return .{ .node = d.body, .env = head };
-    }
-
-    fn resolve_override(
-        self: ExtCtx,
-        def_id0: ast.DefId,
-        scope0: u32,
-    ) Err!?struct { def: ast.DefId, scope: u32 } {
-        assert(def_id0 < self.store.defs.items.len);
-        assert(scope0 < self.env.scopes.items.len);
-        var def_id = def_id0;
-        var scope = scope0;
-        for (0..32) |_| {
-            const ov = self.env.def_over.get(def_id) orelse
-                return .{ .def = def_id, .scope = scope };
-            if (ov.val != value.none or ov.builtin != none) return null;
-            if (ov.table_len > 0 or ov.def == none) return error.Bail;
-            def_id = ov.def;
-            scope = self.env.over_scope(ov);
-        }
-        return error.Bail;
     }
 
     fn expand_name(
@@ -293,7 +147,10 @@ pub const ExtCtx = struct {
             .expr => return if (rem.len == 0) .{ .node = r.node, .env = r.env } else error.Bail,
             .sym => switch (r.sym.kind) {
                 .def => {
-                    const td = (try self.resolve_override(r.sym.id, r.scope)) orelse return null;
+                    const td = (try self.as_infer().resolve_override_def(
+                        r.sym.id,
+                        r.scope,
+                    )) orelse return null;
                     const base = self.env.scopes.items[td.scope].root;
                     return self.bind_def(td.def, base, t, rem);
                 },
@@ -518,20 +375,9 @@ pub const ExtCtx = struct {
     }
 
     pub fn bind_bound(self: ExtCtx, t: Term, b: ast.Bound, val: Id) Err!Term {
-        const names = ast.AstStore.get_slice(ast.StrId, &self.store.str_ids, b.names);
-        assert(names.len > 0);
-        if (!b.is_tuple and names.len != 1) return error.Bail;
-        const p = &self.env.pool;
-        if (b.is_tuple and (p.tag(val) != .tuple or p.get(val).n != names.len)) {
-            return error.Bail;
-        }
-        var res = t;
-        for (names, 0..) |nm, i| {
-            const v = if (b.is_tuple) p.kid(val, @intCast(i)) else val;
-            assert(v != none);
-            res.env = try self.emit_cell(res.env, nm, .val, v, 0);
-        }
-        return res;
+        assert(val != none);
+        assert(b.names.len > 0);
+        return self.as_infer().bind_element(t, b, val);
     }
 
     fn check_union_kids_bounded(self: ExtCtx, id: Id, limit: u32) Err!void {
@@ -596,11 +442,7 @@ pub const ExtCtx = struct {
     pub fn find_val(self: ExtCtx, items: []const Id, needle: Id) Err!?u32 {
         assert(needle != none);
         assert(items.len <= max_items);
-        for (items, 0..) |it, i| {
-            const eq = self.env.pool.value_eq(it, needle) catch |err| return map_eval_err(err);
-            if (eq) return @intCast(i);
-        }
-        return null;
+        return self.as_infer().find(items, needle);
     }
 
     pub fn flatten_conj(self: ExtCtx, root: Term, out: *std.ArrayList(Term)) Err!void {
@@ -645,14 +487,7 @@ fn has_rec_fcn_let(store: *const ast.AstStore, body: ast.NodeId) bool {
     return false;
 }
 
-pub fn map_eval_err(err: eval.Error) Err {
-    assert(err == error.EvalFailed or err == error.OutOfMemory);
-    assert(@sizeOf(eval.Error) >= 1);
-    return switch (err) {
-        error.EvalFailed => error.Bail,
-        error.OutOfMemory => error.OutOfMemory,
-    };
-}
+pub const map_eval_err = infer.eval_error;
 
 fn bit_width_u64(max_code: u64) u8 {
     assert(max_code < std.math.maxInt(u64));
@@ -661,20 +496,7 @@ fn bit_width_u64(max_code: u64) u8 {
     return w;
 }
 
-pub fn range_of_ints(p: *const value.ValuePool, xs: []const Id) ?ir.IntRange {
-    assert(xs.len <= max_items);
-    if (xs.len == 0) return null;
-    if (p.tag(xs[0]) != .int_v) return null;
-    const lo = std.math.cast(i32, p.int_of(xs[0])) orelse return null;
-    for (xs, 0..) |id, i| {
-        if (p.tag(id) != .int_v or p.int_of(id) != @as(i64, lo) + @as(i64, @intCast(i))) {
-            return null;
-        }
-    }
-    const hi = std.math.cast(i32, @as(i64, lo) + @as(i64, @intCast(xs.len)) - 1) orelse return null;
-    assert(hi >= lo);
-    return .{ .lo = lo, .hi = hi };
-}
+pub const range_of_ints = infer.range_int;
 
 // =========================================================================
 // Recursive Composite Domain Tree (`DomPool`)
@@ -1136,7 +958,7 @@ fn bind_probe_bound(ctx: ExtCtx, t: Term, b: ast.Bound, val: Id) Err!Term {
     assert(val != none);
     if (b.is_tuple) return ctx.bind_bound(t, b, val);
     var res = t;
-    for (names) |nm| res.env = try ctx.emit_cell(res.env, nm, .val, val, 0);
+    for (names) |nm| res.env = try ctx.as_infer().emit_cell(res.env, nm, .val, val, 0);
     return res;
 }
 
@@ -2864,16 +2686,28 @@ const ExtCompiler = struct {
         last_kind: *ValKind,
     ) Err!void {
         assert(qs.idx <= qs.items.len);
-        try self.emit_coerce_kind(last_kind.*, .boolean);
-        const jop: GpuOp = if (qs.is_forall) .{ .jump_if_false = 0 } else .{ .jump_if_true = 0 };
-        try qs.exits.append(self.ctx.gpa, try self.emit_jump(jop));
-        if (qs.skip_jump) |sk| {
-            self.patch_jump(sk);
-            qs.skip_jump = null;
-        }
-        last_kind.* = .boolean;
+        try self.quant_body_after(qs.is_forall, &qs.exits, &qs.skip_jump, last_kind);
         try work.append(self.ctx.gpa, .{ .quant_item = qs });
         assert(qs.exits.items.len > 0);
+    }
+
+    /// Coerce a quantifier body to boolean and emit its short-circuit exit jump.
+    fn quant_body_after(
+        self: *ExtCompiler,
+        is_forall: bool,
+        exits: *std.ArrayList(u32),
+        skip_jump: *?u32,
+        last_kind: *ValKind,
+    ) Err!void {
+        try self.emit_coerce_kind(last_kind.*, .boolean);
+        const jop: GpuOp = if (is_forall) .{ .jump_if_false = 0 } else .{ .jump_if_true = 0 };
+        try exits.append(self.ctx.gpa, try self.emit_jump(jop));
+        if (skip_jump.*) |sk| {
+            self.patch_jump(sk);
+            skip_jump.* = null;
+        }
+        last_kind.* = .boolean;
+        assert(exits.items.len > 0);
     }
 
     fn step_choose_item(
@@ -3077,7 +2911,8 @@ const ExtCompiler = struct {
             }
             const set_id = self.ctx.env.pool.mk_set(buf[0..n]) catch |err|
                 return map_eval_err(err);
-            const cell = try self.ctx.emit_cell(base_env, params[0].name, .val, set_id, 0);
+            const pname = params[0].name;
+            const cell = try self.ctx.as_infer().emit_cell(base_env, pname, .val, set_id, 0);
             const val = (try self.ctx.eval_const(.{ .node = d.body, .env = cell })) orelse
                 return error.Bail;
             results[mask] = val;
@@ -4628,14 +4463,7 @@ const ExtCompiler = struct {
         last_kind: *ValKind,
     ) Err!void {
         assert(nq.idx <= nq.items.len);
-        try self.emit_coerce_kind(last_kind.*, .boolean);
-        const jop: GpuOp = if (nq.is_forall) .{ .jump_if_false = 0 } else .{ .jump_if_true = 0 };
-        try nq.exits.append(self.ctx.gpa, try self.emit_jump(jop));
-        if (nq.skip_jump) |sk| {
-            self.patch_jump(sk);
-            nq.skip_jump = null;
-        }
-        last_kind.* = .boolean;
+        try self.quant_body_after(nq.is_forall, &nq.exits, &nq.skip_jump, last_kind);
         try work.append(self.ctx.gpa, .{ .narrow_quant_step = nq });
         assert(nq.exits.items.len > 0);
     }
@@ -6715,7 +6543,7 @@ const ExtCompiler = struct {
         } else return null;
         var mask: u64 = 0;
         for (univ, 0..) |el, idx| {
-            const e2 = try self.ctx.emit_cell(base_env, param_name, .val, el, 0);
+            const e2 = try self.ctx.as_infer().emit_cell(base_env, param_name, .val, el, 0);
             const ok = (try self.eval_static_filter(.{ .node = body_node, .env = e2 })) orelse
                 return null;
             if (ok) mask |= @as(u64, 1) << @intCast(idx);
@@ -6733,7 +6561,10 @@ const ExtCompiler = struct {
         var base_env: u32 = 0;
         switch (r.kind) {
             .sym => if (r.sym.kind == .def) {
-                const td = (try self.ctx.resolve_override(r.sym.id, r.scope)) orelse return null;
+                const td = (try self.ctx.as_infer().resolve_override_def(
+                    r.sym.id,
+                    r.scope,
+                )) orelse return null;
                 did = td.def;
                 base_env = self.ctx.env.scopes.items[td.scope].root;
             } else return null,
@@ -10738,8 +10569,15 @@ const ExtCompiler = struct {
         assert(limit > 0 and limit <= max_items);
         assert(items.len <= max_items);
         const es = (try self.enumerate_or_bail(set_v, limit)) orelse return false;
-        for (items) |x| {
-            const found = self.ctx.find_val(es, x) catch |err| switch (err) {
+        return self.all_members(items, es);
+    }
+
+    /// True when every `needle` has a value-equal element in `hay`; eval bail means false.
+    fn all_members(self: *const ExtCompiler, needles: []const Id, hay: []const Id) Err!bool {
+        assert(hay.len <= max_items);
+        assert(needles.len <= max_items);
+        for (needles) |x| {
+            const found = self.ctx.find_val(hay, x) catch |err| switch (err) {
                 error.Bail => return false,
                 error.OutOfMemory => return error.OutOfMemory,
             };
@@ -10776,14 +10614,7 @@ const ExtCompiler = struct {
         assert(dom_set != none);
         const keys = (try self.enumerate_or_bail(dom_set, max_items)) orelse return false;
         if (keys.len != expected.len) return false;
-        for (expected) |kb| {
-            const found = self.ctx.find_val(keys, kb) catch |err| switch (err) {
-                error.Bail => return false,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            if (found == null) return false;
-        }
-        return true;
+        return self.all_members(expected, keys);
     }
 
     /// Proves every value representable in `root_dom` is a member of `root_set`.
@@ -11271,49 +11102,9 @@ const ExtCompiler = struct {
         assert(x != .limit or x.limit.cutoff <= x.limit.field.max_code);
         assert(x != .membership or x.membership.field.max_code < 64);
         return switch (x) {
-            .membership => |m| blk: {
-                if (m.field.width == 0 or m.field.width > 6 or m.field.max_code >= 64) {
-                    break :blk null;
-                }
-                const full = ir.mask64(@intCast(m.field.max_code + 1));
-                const allowed = if (m.negate) (~m.codes & full) else (m.codes & full);
-                break :blk .{
-                    .kind = .membership,
-                    .off_a = m.field.offset,
-                    .width_a = m.field.width,
-                    .imm = allowed,
-                };
-            },
-            .limit => |l| blk: {
-                if (l.field.width == 0 or l.field.width > 64) break :blk null;
-                break :blk .{
-                    .kind = if (l.lower) .limit_lt else .limit_ge,
-                    .off_a = l.field.offset,
-                    .width_a = l.field.width,
-                    .imm = l.cutoff,
-                };
-            },
-            .relation => |r| blk: {
-                if (r.lhs.width == 0 or r.rhs.width == 0) break :blk null;
-                if (!std.meta.eql(r.lhs.int_base, r.rhs.int_base)) break :blk null;
-                const k: ir.GuardKind, const swap: bool = switch (r.cmp) {
-                    .eq => .{ .rel_eq, false },
-                    .ne => .{ .rel_ne, false },
-                    .lt => .{ .rel_lt, false },
-                    .le => .{ .rel_le, false },
-                    .gt => .{ .rel_lt, true },
-                    .ge => .{ .rel_le, true },
-                };
-                const a = if (swap) r.rhs else r.lhs;
-                const b = if (swap) r.lhs else r.rhs;
-                break :blk .{
-                    .kind = k,
-                    .off_a = a.offset,
-                    .off_b = b.offset,
-                    .width_a = a.width,
-                    .width_b = b.width,
-                };
-            },
+            .membership => |m| infer.compact_membership(m),
+            .limit => |l| infer.compact_limit(l),
+            .relation => |r| infer.compact_relation(r),
             else => null,
         };
     }
@@ -11589,30 +11380,36 @@ const ExtCompiler = struct {
         return self.dom_mask(f.offset, f.width);
     }
 
+    fn strided_mask(
+        self: *const ExtCompiler,
+        init: WordVal,
+        first: ir.Field,
+        count: u32,
+        stride_bits: u16,
+    ) WordVal {
+        assert(first.width <= 64);
+        assert(self.total_bits <= gpu_ir.kind_bits(self.word_kind));
+        var m = init;
+        const stride: u32 = if (stride_bits == 0) first.width else stride_bits;
+        for (0..count) |i| {
+            const off: u16 = @intCast(@as(u32, first.offset) + @as(u32, @intCast(i)) * stride);
+            m = gpu_ir.word_or(self.word_kind, m, self.dom_mask(off, first.width));
+        }
+        return m;
+    }
+
     fn seq_layout_mask(self: *const ExtCompiler, layout: u32) WordVal {
         assert(layout < self.tables.sequences.items.len);
         const sq = self.tables.sequences.items[layout];
-        var m = self.field_word_mask(sq.len);
-        const stride: u32 = if (sq.stride == 0) sq.first.width else sq.stride;
-        for (0..sq.capacity) |i| {
-            const off: u16 = @intCast(@as(u32, sq.first.offset) + @as(u32, @intCast(i)) * stride);
-            m = gpu_ir.word_or(self.word_kind, m, self.dom_mask(off, sq.first.width));
-        }
         assert(sq.len.offset <= self.total_bits);
-        return m;
+        return self.strided_mask(self.field_word_mask(sq.len), sq.first, sq.capacity, sq.stride);
     }
 
     fn fcn_layout_mask(self: *const ExtCompiler, layout: u32) WordVal {
         assert(layout < self.tables.functions.items.len);
         const fc = self.tables.functions.items[layout];
-        var m = gpu_ir.word_zero;
-        const stride: u32 = if (fc.stride == 0) fc.first.width else fc.stride;
-        for (0..fc.count) |i| {
-            const off: u16 = @intCast(@as(u32, fc.first.offset) + @as(u32, @intCast(i)) * stride);
-            m = gpu_ir.word_or(self.word_kind, m, self.dom_mask(off, fc.first.width));
-        }
         assert(fc.count > 0);
-        return m;
+        return self.strided_mask(gpu_ir.word_zero, fc.first, fc.count, fc.stride);
     }
 
     fn tape_read_bits(self: *const ExtCompiler, ops: []const GpuOp) WordVal {
@@ -11853,31 +11650,9 @@ fn append_u16(gpa: Allocator, src: []const u16, extra: u16) Allocator.Error![]co
 fn check_eligible(env: *const eval.ModelEnv, allow_sym: bool, diag: *LowerDiag) bool {
     assert(env.frozen);
     assert(env.root_module < env.store.modules.items.len);
-    if (env.var_count() == 0) {
-        diag.reason = "model has no state variables";
-        return false;
-    }
-    if (env.var_count() > 64) {
-        diag.reason = "more than 64 state variables exceeds GPU bit-packed limit";
-        return false;
-    }
-    if (env.init_preds.items.len == 0 or env.actions.items.len == 0) {
-        diag.reason = "missing Init or Next predicate";
-        return false;
-    }
+    if (!gpu_ir.check_base_eligible(env, diag)) return false;
     if (env.live_props.items.len != 0) {
         diag.reason = "liveness properties require CPU evaluator";
-        return false;
-    }
-    if (env.any_shadowed_ops != 0) {
-        diag.reason = "shadowed operator requires CPU evaluator";
-        return false;
-    }
-    if (env.cfg.postconditions.items.len != 0 or env.cfg.possible.items.len != 0 or
-        env.action_constraints.items.len != 0 or env.postconditions.items.len != 0 or
-        env.possible.items.len != 0 or env.rl_reward != null)
-    {
-        diag.reason = "action constraints or postconditions require CPU evaluator";
         return false;
     }
     if (env.view != null) {
@@ -12020,7 +11795,8 @@ fn static_check_ref(
                 }
             },
             .def => {
-                const td = (ctx.resolve_override(r.sym.id, r.scope) catch |err| switch (err) {
+                const resolved = ctx.as_infer().resolve_override_def(r.sym.id, r.scope);
+                const td = (resolved catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Bail => return true,
                 }) orelse {
@@ -12038,8 +11814,7 @@ fn static_check_ref(
                     diag.reason = "specification calls impure TLC/IO operator";
                     return false;
                 }
-                const key: u64 = (@as(u64, td.def) << 32) | td.scope;
-                const gop = try seen.getOrPut(ctx.gpa, key);
+                const gop = try seen.getOrPut(ctx.gpa, (@as(u64, td.def) << 32) | td.scope);
                 if (!gop.found_existing) {
                     const d = ctx.store.defs.items[td.def];
                     if (d.body != none) {
@@ -12221,7 +11996,7 @@ fn try_lower_extended_inner(
         gpa.destroy(arena);
     };
     const scratch = arena.allocator();
-    const scope = try CompileScope.begin(scratch, env);
+    const scope = try infer.CompileScope.begin(scratch, env);
     defer scope.restore(env);
 
     const prog = compile_extended_body(gpa, scratch, env, opts, diag, out_sym) catch |err|
@@ -12559,35 +12334,24 @@ fn build_var_infos(
 // Small-Group (|G| <= 24) Composite-Domain Packed Symmetry Lowering
 // =========================================================================
 
-const SymPair = struct { src: Id, dst: Id };
-const SymPerm = []const SymPair;
-
-fn sym_perm_lookup(ctx: ExtCtx, perm: SymPerm, id: Id) Err!?Id {
-    assert(id != none);
-    assert(perm.len <= max_items);
-    for (perm) |pair| {
-        const eq = ctx.env.pool.value_eq(pair.src, id) catch |err| return map_eval_err(err);
-        if (eq) return pair.dst;
-    }
-    return null;
-}
+const SymPerm = infer.SymPerm;
+const sym_group_reason = "SYMMETRY group exceeds |G| <= 24 small-group JIT limit";
 
 fn load_sym_perms(ctx: ExtCtx, sp: eval.Pred, diag: *LowerDiag) Err![]const SymPerm {
     assert(sp.node < ctx.store.nodes.items.len);
     assert(ctx.env.frozen);
+    const base = ctx.as_infer();
     const set = ctx.env.eval_value(sp, null, null) catch |err| return map_eval_err(err);
     const gens = ctx.enumerate_set(set, jrt.max_sym_perms * 2) catch |err| {
-        if (err == error.Bail) {
-            diag.reason = "SYMMETRY group exceeds |G| <= 24 small-group JIT limit";
-        }
+        if (err == error.Bail) diag.reason = sym_group_reason;
         return err;
     };
     var perms: std.ArrayList(SymPerm) = .empty;
     for (gens) |fid| {
-        const perm = try extract_sym_perm(ctx, fid);
-        if (perm.len > 0 and !try has_sym_perm(ctx, perms.items, perm)) {
+        const perm = try infer.extract_sym_perm(base, fid);
+        if (perm.len > 0 and !try infer.has_sym_perm(base, perms.items, perm)) {
             if (perms.items.len >= jrt.max_sym_perms) {
-                diag.reason = "SYMMETRY group exceeds |G| <= 24 small-group JIT limit";
+                diag.reason = sym_group_reason;
                 return error.Bail;
             }
             try perms.append(ctx.gpa, perm);
@@ -12597,10 +12361,10 @@ fn load_sym_perms(ctx: ExtCtx, sp: eval.Pred, diag: *LowerDiag) Err![]const SymP
     var i: usize = 0;
     while (i < perms.items.len) : (i += 1) {
         for (0..gen_count) |j| {
-            const comp = try compose_sym_perm(ctx, perms.items[i], perms.items[j]);
-            if (comp.len > 0 and !try has_sym_perm(ctx, perms.items, comp)) {
+            const comp = try infer.compose_sym_perm(base, perms.items[i], perms.items[j]);
+            if (comp.len > 0 and !try infer.has_sym_perm(base, perms.items, comp)) {
                 if (perms.items.len >= jrt.max_sym_perms) {
-                    diag.reason = "SYMMETRY group exceeds |G| <= 24 small-group JIT limit";
+                    diag.reason = sym_group_reason;
                     return error.Bail;
                 }
                 try perms.append(ctx.gpa, comp);
@@ -12609,70 +12373,6 @@ fn load_sym_perms(ctx: ExtCtx, sp: eval.Pred, diag: *LowerDiag) Err![]const SymP
     }
     assert(perms.items.len <= jrt.max_sym_perms);
     return perms.items;
-}
-
-fn extract_sym_perm(ctx: ExtCtx, fid: Id) Err!SymPerm {
-    assert(fid != none);
-    const p = &ctx.env.pool;
-    if (!p.is_fcn_like(fid)) return error.Bail;
-    const n = p.fcn_len(fid);
-    if (n > max_items) return error.Bail;
-    var srcs: [max_items]Id = undefined;
-    var seen: [max_items]bool = @splat(false);
-    for (0..n) |k| {
-        const src = p.fcn_dom_at(fid, @intCast(k)) catch |err| return map_eval_err(err);
-        if (p.tag(src) != .model_v) return error.Bail;
-        srcs[k] = src;
-    }
-    var out: std.ArrayList(SymPair) = .empty;
-    for (0..n) |k| {
-        const dst = p.fcn_val_at(fid, @intCast(k));
-        if (p.tag(dst) != .model_v) return error.Bail;
-        const idx = (try ctx.find_val(srcs[0..n], dst)) orelse return error.Bail;
-        if (seen[idx]) return error.Bail;
-        seen[idx] = true;
-        if (idx != k) try out.append(ctx.gpa, .{ .src = srcs[k], .dst = dst });
-    }
-    assert(out.items.len <= n);
-    return out.items;
-}
-
-fn compose_sym_perm(ctx: ExtCtx, a: SymPerm, b: SymPerm) Err!SymPerm {
-    assert(a.len <= max_items and b.len <= max_items);
-    var out: std.ArrayList(SymPair) = .empty;
-    for (b) |bp| {
-        const img = (try sym_perm_lookup(ctx, a, bp.dst)) orelse bp.dst;
-        const eq = ctx.env.pool.value_eq(bp.src, img) catch |err| return map_eval_err(err);
-        if (!eq) try out.append(ctx.gpa, .{ .src = bp.src, .dst = img });
-    }
-    for (a) |ap| {
-        if (try sym_perm_lookup(ctx, b, ap.src) != null) continue;
-        try out.append(ctx.gpa, ap);
-    }
-    assert(out.items.len <= a.len + b.len);
-    return out.items;
-}
-
-fn has_sym_perm(ctx: ExtCtx, list: []const SymPerm, cand: SymPerm) Err!bool {
-    assert(cand.len <= max_items);
-    assert(list.len <= jrt.max_sym_perms);
-    for (list) |p| {
-        if (p.len != cand.len) continue;
-        var match = true;
-        for (cand) |cp| {
-            const dst = (try sym_perm_lookup(ctx, p, cp.src)) orelse {
-                match = false;
-                break;
-            };
-            const eq = ctx.env.pool.value_eq(dst, cp.dst) catch |err| return map_eval_err(err);
-            if (!eq) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
-    }
-    return false;
 }
 
 fn rebuild_sym_val(p: *value.ValuePool, id: Id, kids: []const Id) Err!Id {
@@ -12706,7 +12406,8 @@ fn rebuild_sym_val(p: *value.ValuePool, id: Id, kids: []const Id) Err!Id {
 fn permute_sym_value(ctx: ExtCtx, perm: SymPerm, root: Id) Err!Id {
     assert(root != none);
     const p = &ctx.env.pool;
-    if (try sym_perm_lookup(ctx, perm, root)) |mapped| return mapped;
+    const base = ctx.as_infer();
+    if (try infer.sym_perm_lookup(base, perm, root)) |mapped| return mapped;
     switch (p.get(root).tag) {
         .bool_v, .int_v, .str_v, .model_v, .interval => return root,
         else => {},
@@ -12724,7 +12425,7 @@ fn permute_sym_value(ctx: ExtCtx, perm: SymPerm, root: Id) Err!Id {
         const id = step.id;
         const e = p.get(id);
         if (!step.build) {
-            if (try sym_perm_lookup(ctx, perm, id)) |mapped| {
+            if (try infer.sym_perm_lookup(base, perm, id)) |mapped| {
                 try vals.append(ctx.gpa, mapped);
                 continue;
             }

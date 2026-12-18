@@ -1212,33 +1212,29 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 }
             }
 
+            fn advance_outdeg(self: *Emitter, upto: u32) Allocator.Error!void {
+                assert(self.mode == .atomic and upto > self.outdeg_cursor);
+                assert(self.engine.use_outdegree_acc());
+                const acc = &self.chunk.outdegree_acc;
+                const lock = &self.engine.alloc_lock;
+                try acc.record(self.engine.gpa, lock, self.outdeg_cur);
+                const zeros = upto - self.outdeg_cursor - 1;
+                if (zeros != 0) acc.add_zeros(zeros);
+                self.outdeg_cursor = upto;
+                self.outdeg_cur = 0;
+            }
+
             fn record_parallel_outdeg(self: *Emitter, source: u32) Allocator.Error!void {
                 assert(self.mode == .atomic and source >= self.outdeg_cursor);
                 assert(self.engine.use_outdegree_acc());
-                if (source > self.outdeg_cursor) {
-                    const acc = &self.chunk.outdegree_acc;
-                    const lock = &self.engine.alloc_lock;
-                    try acc.record(self.engine.gpa, lock, self.outdeg_cur);
-                    const zeros = source - self.outdeg_cursor - 1;
-                    if (zeros != 0) acc.add_zeros(zeros);
-                    self.outdeg_cursor = source;
-                    self.outdeg_cur = 0;
-                }
+                if (source > self.outdeg_cursor) try self.advance_outdeg(source);
                 self.outdeg_cur += 1;
             }
 
             fn flush_parallel_outdeg(self: *Emitter, stop: u32) Allocator.Error!void {
                 assert(self.mode == .atomic and self.outdeg_cursor <= stop);
                 assert(self.engine.use_outdegree_acc());
-                if (self.outdeg_cursor < stop) {
-                    const acc = &self.chunk.outdegree_acc;
-                    const lock = &self.engine.alloc_lock;
-                    try acc.record(self.engine.gpa, lock, self.outdeg_cur);
-                    const zeros = stop - self.outdeg_cursor - 1;
-                    if (zeros != 0) acc.add_zeros(zeros);
-                    self.outdeg_cursor = stop;
-                    self.outdeg_cur = 0;
-                }
+                if (self.outdeg_cursor < stop) try self.advance_outdeg(stop);
             }
 
             fn insert_atomic_word(
@@ -1324,25 +1320,32 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
                 }
             }
 
+            fn emit_head(
+                self: *Emitter,
+                transition: Transition,
+                comptime parallel: bool,
+                comptime has_fast_constraint: bool,
+            ) Bail!bool {
+                const engine = self.engine;
+                assert(if (parallel) self.mode == .atomic else self.mode == .serial);
+                assert(self.source != invalid_id and self.source < engine.state_count);
+                assert(!engine.dense_seed);
+                self.chunk.generated += 1;
+                if (has_fast_constraint) {
+                    const model = engine.model;
+                    const allowed = try model.constraints_fast.?.eval(model, transition.state);
+                    if (!allowed) {
+                        try engine.check_candidate(transition, false);
+                        return false;
+                    }
+                }
+                return !Ops.eql(transition.state, self.current);
+            }
+
             fn emit_bitmap(comptime parallel: bool, comptime has_fast_constraint: bool) type {
                 return struct {
                     fn emit(self: *Emitter, transition: Transition) Bail!void {
-                        const engine = self.engine;
-                        assert(if (parallel) self.mode == .atomic else self.mode == .serial);
-                        assert(self.source != invalid_id and self.source < engine.state_count);
-                        assert(!engine.dense_seed);
-                        self.chunk.generated += 1;
-                        if (has_fast_constraint) {
-                            const allowed = try engine.model.constraints_fast.?.eval(
-                                engine.model,
-                                transition.state,
-                            );
-                            if (!allowed) {
-                                try engine.check_candidate(transition, false);
-                                return;
-                            }
-                        }
-                        if (Ops.eql(transition.state, self.current)) return;
+                        if (!try self.emit_head(transition, parallel, has_fast_constraint)) return;
                         self.insert_bitmap(transition, parallel) catch |err| switch (err) {
                             error.Bail => return error.Bail,
                             error.OutOfMemory => {
@@ -1357,22 +1360,7 @@ pub noinline fn ShardedBfs(comptime Word: type) type {
             fn emit_atomic_hash(comptime parallel: bool, comptime has_fast_constraint: bool) type {
                 return struct {
                     fn emit(self: *Emitter, transition: Transition) Bail!void {
-                        const engine = self.engine;
-                        assert(if (parallel) self.mode == .atomic else self.mode == .serial);
-                        assert(self.source != invalid_id and self.source < engine.state_count);
-                        assert(!engine.dense_seed);
-                        self.chunk.generated += 1;
-                        if (has_fast_constraint) {
-                            const allowed = try engine.model.constraints_fast.?.eval(
-                                engine.model,
-                                transition.state,
-                            );
-                            if (!allowed) {
-                                try engine.check_candidate(transition, false);
-                                return;
-                            }
-                        }
-                        if (Ops.eql(transition.state, self.current)) return;
+                        if (!try self.emit_head(transition, parallel, has_fast_constraint)) return;
                         if (comptime has_atomic_word) {
                             self.enqueue_atomic(
                                 transition,

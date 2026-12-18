@@ -79,6 +79,30 @@ pub const Shift = enum(u2) {
     asr = 2,
 };
 
+/// Load/store of `1 << size_log2` bytes: unsigned scaled-imm12 form when the offset allows it,
+/// otherwise the unscaled imm9 form.
+fn MemOp(comptime is_load: bool, comptime size_log2: u2) type {
+    return struct {
+        const scale: i32 = @as(i32, 1) << size_log2;
+        const size_bits: u32 = @as(u32, size_log2) << 30;
+        const load_bit: u32 = if (is_load) 1 << 22 else 0;
+
+        pub fn emit(self: *Asm, rt: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
+            assert(!is_load or rt != .sp_zr);
+            assert(off >= -256 and off <= 4095 * scale);
+            const common: u32 = size_bits | load_bit | (base.enc() << 5) | rt.enc();
+            if (off >= 0 and @rem(off, scale) == 0 and off <= 4095 * scale) {
+                const imm12: u32 = @intCast(@divExact(off, scale));
+                try self.emit(0x39000000 | (imm12 << 10) | common);
+                return;
+            }
+            assert(off >= -256 and off <= 255);
+            const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
+            try self.emit(0x38000000 | (imm9 << 12) | common);
+        }
+    };
+}
+
 pub const Asm = struct {
     gpa: std.mem.Allocator,
     buf: std.ArrayList(u8) = .empty,
@@ -291,101 +315,14 @@ pub const Asm = struct {
 
     // ---------------------------------------------------------------- loads & stores
 
-    pub fn ldr_u64(self: *Asm, dst: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        if (off >= 0 and (off & 7) == 0 and off <= 32760) {
-            const imm12: u32 = @intCast(@divExact(off, 8));
-            try self.emit(0xF9400000 | (imm12 << 10) | (base.enc() << 5) | dst.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0xF8400000 | (imm9 << 12) | (base.enc() << 5) | dst.enc());
-    }
-
-    pub fn str_u64(self: *Asm, src: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(src.enc() <= 31 and base.enc() <= 31);
-        if (off >= 0 and (off & 7) == 0 and off <= 32760) {
-            const imm12: u32 = @intCast(@divExact(off, 8));
-            try self.emit(0xF9000000 | (imm12 << 10) | (base.enc() << 5) | src.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0xF8000000 | (imm9 << 12) | (base.enc() << 5) | src.enc());
-    }
-
-    pub fn ldr_u32(self: *Asm, dst: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        if (off >= 0 and (off & 3) == 0 and off <= 16380) {
-            const imm12: u32 = @intCast(@divExact(off, 4));
-            try self.emit(0xB9400000 | (imm12 << 10) | (base.enc() << 5) | dst.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0xB8400000 | (imm9 << 12) | (base.enc() << 5) | dst.enc());
-    }
-
-    pub fn str_u32(self: *Asm, src: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(src.enc() <= 31 and base.enc() <= 31);
-        if (off >= 0 and (off & 3) == 0 and off <= 16380) {
-            const imm12: u32 = @intCast(@divExact(off, 4));
-            try self.emit(0xB9000000 | (imm12 << 10) | (base.enc() << 5) | src.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0xB8000000 | (imm9 << 12) | (base.enc() << 5) | src.enc());
-    }
-
-    pub fn ldrh_u(self: *Asm, dst: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        if (off >= 0 and (off & 1) == 0 and off <= 8190) {
-            const imm12: u32 = @intCast(@divExact(off, 2));
-            try self.emit(0x79400000 | (imm12 << 10) | (base.enc() << 5) | dst.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0x78400000 | (imm9 << 12) | (base.enc() << 5) | dst.enc());
-    }
-
-    pub fn strh_u(self: *Asm, src: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(src.enc() <= 31 and base.enc() <= 31);
-        if (off >= 0 and (off & 1) == 0 and off <= 8190) {
-            const imm12: u32 = @intCast(@divExact(off, 2));
-            try self.emit(0x79000000 | (imm12 << 10) | (base.enc() << 5) | src.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0x78000000 | (imm9 << 12) | (base.enc() << 5) | src.enc());
-    }
-
-    pub fn ldrb_u(self: *Asm, dst: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        if (off >= 0 and off <= 4095) {
-            const imm12: u32 = @intCast(off);
-            try self.emit(0x39400000 | (imm12 << 10) | (base.enc() << 5) | dst.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0x38400000 | (imm9 << 12) | (base.enc() << 5) | dst.enc());
-    }
-
-    pub fn strb_u(self: *Asm, src: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
-        assert(src.enc() <= 31 and base.enc() <= 31);
-        if (off >= 0 and off <= 4095) {
-            const imm12: u32 = @intCast(off);
-            try self.emit(0x39000000 | (imm12 << 10) | (base.enc() << 5) | src.enc());
-            return;
-        }
-        assert(off >= -256 and off <= 255);
-        const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
-        try self.emit(0x38000000 | (imm9 << 12) | (base.enc() << 5) | src.enc());
-    }
+    pub const ldr_u64 = MemOp(true, 3).emit;
+    pub const str_u64 = MemOp(false, 3).emit;
+    pub const ldr_u32 = MemOp(true, 2).emit;
+    pub const str_u32 = MemOp(false, 2).emit;
+    pub const ldrh_u = MemOp(true, 1).emit;
+    pub const strh_u = MemOp(false, 1).emit;
+    pub const ldrb_u = MemOp(true, 0).emit;
+    pub const strb_u = MemOp(false, 0).emit;
 
     pub fn ldr_u32_pre(self: *Asm, dst: Reg, base: Reg, imm9_s: i9) error{OutOfMemory}!void {
         assert(dst != .sp_zr and dst != base);

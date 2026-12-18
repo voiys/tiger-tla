@@ -5,6 +5,7 @@
 //! backends instantiate over their own `JitCompiler`. Everything is resolved at `comptime`, so the
 //! emitted machine code is byte-identical to the per-arch originals.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const value = @import("value.zig");
 const packed_row = @import("packed_row.zig");
@@ -855,7 +856,7 @@ pub fn emit_inst(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMe
         .load_schema_dom_idx1,
         .check_packed_type,
         .check_packed_type_idx1,
-        => return self.emit_var_load_op(inst, abs_pc, rel),
+        => return emit_var_load_op(self, inst, abs_pc, rel),
         .load_def_cache => return self.emit_tier_a_load_var_inline(inst, abs_pc),
         .check_cur_fcn => return emit_check_cur_fcn(self, inst, abs_pc),
         .add, .sub, .mul, .neg, .lt, .le, .gt, .ge => {
@@ -880,5 +881,711 @@ pub fn emit_inst(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMe
         .fallback_ast,
         => return self.emit_bool_ctrl_op(inst, abs_pc, rel),
         else => return self.emit_inst_rest(inst, abs_pc, rel),
+    }
+}
+
+// ---------------------------------------------------------------- shared load emitters
+//
+// Everything below is instantiated per backend (`self` is that backend's `*JitCompiler`). The
+// ISA-specific instruction selection lives behind the `emit_*`/`reg_*` hooks of the compiler, so
+// the machine code emitted per backend stays byte-identical to the former per-arch copies.
+
+/// Drops everything emitted since `saved`/`saved_c` and falls back to the generic load stub.
+fn emit_load_rollback(
+    self: anytype,
+    inst: Inst,
+    abs_pc: u32,
+    saved: u32,
+    saved_c: usize,
+) error{OutOfMemory}!void {
+    assert(saved <= self.a.pos() and saved_c <= self.colds.items.len);
+    assert(abs_pc < self.code.len);
+    self.a.buf.items.len = saved;
+    self.colds.items.len = saved_c;
+    return self.emit_tier_a_load_var_inline(inst, abs_pc);
+}
+
+/// Common tail of the one-level `f[k]` loads: w0 = function ValueId, key on top of stack.
+fn emit_apply1_tail(
+    self: anytype,
+    inst: Inst,
+    abs_pc: u32,
+    rel: u32,
+    saved_c: usize,
+    with_field: bool,
+    j_none: ?@TypeOf(self.*).Miss,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(saved_c <= self.colds.items.len and rel < self.unit_len);
+    assert(!with_field or inst.b < self.model.field_names.len);
+    const tos_in = self.tos_depth;
+    try self.tos_load_1(C.reg_w1);
+    var m1: [5]C.Miss = undefined;
+    try self.emit_inline_apply1_w0_w1(&m1);
+    var m2: [4]C.Miss = undefined;
+    if (with_field) try self.emit_inline_rec_field_w0(self.model.field_names[inst.b], &m2);
+    try self.tos_replace_1(C.reg_w0);
+    const res_pos = self.a.pos();
+    if (j_none) |jn| try self.push_load_colds(&.{jn}, inst, abs_pc, rel, res_pos);
+    try self.push_load_colds(&m1, inst, abs_pc, rel, res_pos);
+    if (with_field) try self.push_load_colds(&m2, inst, abs_pc, rel, res_pos);
+    self.patch_load_colds(saved_c, res_pos, tos_in, self.tos_depth);
+}
+
+/// `v[k]` / `v'[k]` (optionally `.field`) without a packed schema.
+fn emit_load_idx1_unpacked(
+    self: anytype,
+    inst: Inst,
+    with_field: bool,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.schema == null);
+    const is_nxt = inst.flags != 0;
+    if (is_nxt and (with_field or inst.a >= general_ir.max_mask_vars)) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    if (is_nxt) try self.flush_tos();
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.emit_load_w0_slot(base, inst.a);
+    var j_none: ?C.Miss = null;
+    if (is_nxt) j_none = try self.emit_jump_if_w0_none();
+    try emit_apply1_tail(self, inst, abs_pc, rel, saved_c, with_field, j_none);
+}
+
+/// `v[k]` with `v` a packed leaf variable: load, resolve, apply (optionally `.field`).
+fn emit_load_idx1_packed_leaf(
+    self: anytype,
+    sc: *const PackedSchema,
+    inst: Inst,
+    with_field: bool,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    assert(abs_pc < self.code.len and inst.a < sc.n_vars);
+    assert(rel < self.unit_len);
+    const is_nxt = inst.flags != 0;
+    if (is_nxt) try self.flush_tos();
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.emit_load_w0_slot(base, sc.var_slot_start[inst.a]);
+    try self.emit_leaf_resolve_w0(abs_pc, rel);
+    try emit_apply1_tail(self, inst, abs_pc, rel, saved_c, with_field, null);
+}
+
+pub fn emit_load_idx1(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.unit_base + rel == abs_pc);
+    const sc = self.schema orelse return emit_load_idx1_unpacked(self, inst, false, abs_pc, rel);
+    const is_nxt = inst.flags != 0;
+    if (inst.a >= sc.n_vars or (is_nxt and inst.a >= 64)) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    if (is_nxt) try self.flush_tos();
+    const root = sc.var_roots[inst.a];
+    const nd = sc.nodes[root];
+    if (nd.kind == .leaf) return emit_load_idx1_packed_leaf(self, sc, inst, false, abs_pc, rel);
+    if (!nd.uniform or sc.nodes[nd.child_node].kind != .leaf) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    const tos_in = self.tos_depth;
+    const saved = self.a.pos();
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.tos_load_1(C.reg_w0);
+    if (!try self.emit_dom_idx(sc, root, C.reg_w0, C.reg_w2, abs_pc, rel)) {
+        return emit_load_rollback(self, inst, abs_pc, saved, saved_c);
+    }
+    try self.emit_load_w0_indexed(base, sc.var_slot_start[inst.a]);
+    try self.emit_leaf_resolve_w0(abs_pc, rel);
+    try self.tos_replace_1(C.reg_w0);
+    self.patch_load_colds(saved_c, self.a.pos(), tos_in, self.tos_depth);
+}
+
+pub fn emit_load_idx1_field(
+    self: anytype,
+    inst: Inst,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.code.len > 0);
+    const sc = self.schema orelse return emit_load_idx1_unpacked(self, inst, true, abs_pc, rel);
+    const is_nxt = inst.flags != 0;
+    if (inst.a >= sc.n_vars or (is_nxt and inst.a >= 64)) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    const root = sc.var_roots[inst.a];
+    const nd = sc.nodes[root];
+    if (nd.kind == .leaf) return emit_load_idx1_packed_leaf(self, sc, inst, true, abs_pc, rel);
+    if (!nd.uniform) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    const cnd = sc.nodes[nd.child_node];
+    const rel_slot = resolve_field_rel_slot(self, sc, nd.child_node, inst.b) orelse {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    };
+    if (is_nxt) try self.flush_tos();
+    const tos_in = self.tos_depth;
+    const saved = self.a.pos();
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.tos_load_1(C.reg_w0);
+    if (!try self.emit_dom_idx(sc, root, C.reg_w0, C.reg_w2, abs_pc, rel)) {
+        return emit_load_rollback(self, inst, abs_pc, saved, saved_c);
+    }
+    try self.emit_scale_reg(C.reg_w2, cnd.slot_count);
+    try self.emit_load_w0_indexed(base, @as(u32, sc.var_slot_start[inst.a]) + rel_slot);
+    try self.emit_leaf_resolve_w0(abs_pc, rel);
+    var m2: [4]C.Miss = undefined;
+    const tail_field = cnd.kind == .leaf;
+    if (tail_field) try self.emit_inline_rec_field_w0(self.model.field_names[inst.b], &m2);
+    try self.tos_replace_1(C.reg_w0);
+    const res_pos = self.a.pos();
+    if (tail_field) try self.push_load_colds(&m2, inst, abs_pc, rel, res_pos);
+    self.patch_load_colds(saved_c, res_pos, tos_in, self.tos_depth);
+}
+
+/// Relative slot of field `field_idx` below a uniform child node: 0 for a plain leaf child, the
+/// field's slot for a fixed record of leaves, null when the shape is not inlinable.
+fn resolve_field_rel_slot(
+    self: anytype,
+    sc: *const PackedSchema,
+    child_node: u16,
+    field_idx: u16,
+) ?u16 {
+    assert(child_node < sc.nodes.len);
+    assert(field_idx < self.model.field_names.len);
+    const cnd = sc.nodes[child_node];
+    if (cnd.kind == .leaf) return 0;
+    if (cnd.kind != .fixed_record) return null;
+    const d = sc.lookup_field(child_node, self.model.field_names[field_idx]) orelse return null;
+    const step = sc.child_at(child_node, d);
+    if (sc.nodes[step.child_node].kind != .leaf) return null;
+    return step.rel_slot;
+}
+
+/// Common tail of the two-level `f[a][b]` loads: w0 = first-level function ValueId.
+fn emit_idx2_apply_tail(
+    self: anytype,
+    inst: Inst,
+    with_field: bool,
+    need_k1: bool,
+    abs_pc: u32,
+    rel: u32,
+    saved_c: usize,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.code.len > 0);
+    const tos_in = self.tos_depth;
+    if (need_k1) {
+        try self.tos_load_at(C.reg_w1, 1);
+        var m1: [5]C.Miss = undefined;
+        try self.emit_inline_apply1_w0_w1(&m1);
+        try self.push_load_colds(&m1, inst, abs_pc, rel, 0);
+    }
+    try self.tos_load_at(C.reg_w1, 0);
+    var m2: [5]C.Miss = undefined;
+    try self.emit_inline_apply1_w0_w1(&m2);
+    try self.push_load_colds(&m2, inst, abs_pc, rel, 0);
+    if (with_field) {
+        var mf: [4]C.Miss = undefined;
+        try self.emit_inline_rec_field_w0(self.model.field_names[inst.b], &mf);
+        try self.push_load_colds(&mf, inst, abs_pc, rel, 0);
+    }
+    try self.tos_replace_2_with_1(C.reg_w0);
+    self.patch_load_colds(saved_c, self.a.pos(), tos_in, self.tos_depth);
+}
+
+fn emit_load_idx2_unpacked(
+    self: anytype,
+    inst: Inst,
+    with_field: bool,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    assert(abs_pc < self.code.len and self.schema == null);
+    assert(rel < self.unit_len);
+    if ((inst.flags & ~@as(u8, 1)) != 0) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    const is_nxt = (inst.flags & 1) != 0;
+    if (is_nxt and inst.a >= general_ir.max_mask_vars) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    if (is_nxt) try self.flush_tos();
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.emit_load_w0_slot(base, inst.a);
+    if (is_nxt) {
+        const jn = try self.emit_jump_if_w0_none();
+        try self.push_load_colds(&.{jn}, inst, abs_pc, rel, 0);
+    }
+    try emit_idx2_apply_tail(self, inst, with_field, true, abs_pc, rel, saved_c);
+}
+
+fn emit_load_idx2_mid_leaf(
+    self: anytype,
+    sc: *const PackedSchema,
+    inst: Inst,
+    with_field: bool,
+    is_nxt: bool,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and inst.a < sc.n_vars);
+    assert(rel < self.unit_len);
+    if (is_nxt) try self.flush_tos();
+    const root = sc.var_roots[inst.a];
+    const saved = self.a.pos();
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.tos_load_at(C.reg_w0, 1);
+    if (!try self.emit_dom_idx(sc, root, C.reg_w0, C.reg_w2, abs_pc, rel)) {
+        return emit_load_rollback(self, inst, abs_pc, saved, saved_c);
+    }
+    try self.emit_load_w0_indexed(base, sc.var_slot_start[inst.a]);
+    try self.emit_leaf_resolve_w0(abs_pc, rel);
+    try emit_idx2_apply_tail(self, inst, with_field, false, abs_pc, rel, saved_c);
+}
+
+fn emit_load_idx2_packed_2d(
+    self: anytype,
+    sc: *const PackedSchema,
+    inst: Inst,
+    is_nxt: bool,
+    rel_slot: u16,
+    tail_rec_field: bool,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and inst.a < sc.n_vars);
+    assert(rel < self.unit_len);
+    const root = sc.var_roots[inst.a];
+    const nd1 = sc.nodes[root];
+    const nd2 = sc.nodes[nd1.child_node];
+    const cnd = sc.nodes[nd2.child_node];
+    if (is_nxt) try self.flush_tos();
+    const tos_in = self.tos_depth;
+    const saved = self.a.pos();
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.tos_load_2(C.reg_w0, C.reg_w1);
+    const ok1 = try self.emit_dom_idx(sc, root, C.reg_w0, C.reg_w2, abs_pc, rel);
+    const ok2 = ok1 and
+        try self.emit_dom_idx(sc, nd1.child_node, C.reg_w1, C.reg_w3, abs_pc, rel);
+    if (!ok2) return emit_load_rollback(self, inst, abs_pc, saved, saved_c);
+    try self.emit_scale_reg(C.reg_w2, nd2.slot_count);
+    try self.emit_scale_reg(C.reg_w3, cnd.slot_count);
+    try self.emit_add_regs(C.reg_w2, C.reg_w3);
+    try self.emit_load_w0_indexed(base, @as(u32, sc.var_slot_start[inst.a]) + rel_slot);
+    try self.emit_leaf_resolve_w0(abs_pc, rel);
+    if (tail_rec_field) {
+        var mf: [4]C.Miss = undefined;
+        try self.emit_inline_rec_field_w0(self.model.field_names[inst.b], &mf);
+        try self.push_load_colds(&mf, inst, abs_pc, rel, 0);
+    }
+    try self.tos_replace_2_with_1(C.reg_w0);
+    self.patch_load_colds(saved_c, self.a.pos(), tos_in, self.tos_depth);
+}
+
+/// `v[a][b]` (with_field: `v[a][b].f`) over cur/nxt variable `v`.
+pub fn emit_load_idx2(
+    self: anytype,
+    inst: Inst,
+    with_field: bool,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    const sc = self.schema orelse {
+        return emit_load_idx2_unpacked(self, inst, with_field, abs_pc, rel);
+    };
+    if (!with_field and (inst.flags & 2) != 0) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    const is_nxt = if (with_field) inst.flags != 0 else (inst.flags & 1) != 0;
+    if (inst.a >= sc.n_vars or (is_nxt and inst.a >= 64)) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    const root = sc.var_roots[inst.a];
+    const nd1 = sc.nodes[root];
+    if (nd1.kind == .leaf) {
+        if (is_nxt) try self.flush_tos();
+        const saved_c = self.colds.items.len;
+        const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+        try self.emit_load_w0_slot(base, sc.var_slot_start[inst.a]);
+        try self.emit_leaf_resolve_w0(abs_pc, rel);
+        return emit_idx2_apply_tail(self, inst, with_field, true, abs_pc, rel, saved_c);
+    }
+    if (!nd1.uniform) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    const nd2 = sc.nodes[nd1.child_node];
+    if (nd2.kind == .leaf) {
+        return emit_load_idx2_mid_leaf(self, sc, inst, with_field, is_nxt, abs_pc, rel);
+    }
+    if (!nd2.uniform) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    const cnd = sc.nodes[nd2.child_node];
+    const rel_slot = if (with_field)
+        resolve_field_rel_slot(self, sc, nd2.child_node, inst.b)
+    else if (cnd.kind == .leaf) @as(?u16, 0) else null;
+    return emit_load_idx2_packed_2d(
+        self,
+        sc,
+        inst,
+        is_nxt,
+        rel_slot orelse return self.emit_tier_a_load_var_inline(inst, abs_pc),
+        with_field and cnd.kind == .leaf,
+        abs_pc,
+        rel,
+    );
+}
+
+pub fn emit_load_schema_dom_idx1(
+    self: anytype,
+    inst: Inst,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    const sc = self.schema orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    const pc = self.pcode orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    if (inst.a >= sc.n_vars or inst.b >= pc.extra_consts.len) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    const tos_in = self.tos_depth;
+    const saved = self.a.pos();
+    const saved_c = self.colds.items.len;
+    try self.tos_load_1(C.reg_w0);
+    if (!try self.emit_dom_idx(sc, sc.var_roots[inst.a], C.reg_w0, C.reg_w2, abs_pc, rel)) {
+        return emit_load_rollback(self, inst, abs_pc, saved, saved_c);
+    }
+    try self.tos_replace_1_imm(pc.extra_consts[inst.b]);
+    self.patch_load_colds(saved_c, self.a.pos(), tos_in, self.tos_depth);
+}
+
+pub fn emit_load_var_field(
+    self: anytype,
+    inst: Inst,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(inst.b < self.model.field_names.len);
+    const fname = self.model.field_names[inst.b];
+    const is_nxt = inst.flags != 0;
+    if (is_nxt) try self.flush_tos() else try self.flush_to_max(1);
+    const tos_in = self.tos_depth;
+    var misses: [4]C.Miss = undefined;
+    if (self.schema) |sc| {
+        if (inst.a >= sc.n_vars or (is_nxt and inst.a >= 64)) {
+            return self.emit_tier_a_load_var_inline(inst, abs_pc);
+        }
+        const root = sc.var_roots[inst.a];
+        const nd = sc.nodes[root];
+        const saved_c = self.colds.items.len;
+        var slot: u32 = sc.var_slot_start[inst.a];
+        var rec_field = false;
+        if (nd.kind == .fixed_record) {
+            const d = sc.lookup_field(root, fname) orelse {
+                return self.emit_tier_a_load_var_inline(inst, abs_pc);
+            };
+            const step = sc.child_at(root, d);
+            if (sc.nodes[step.child_node].kind != .leaf) {
+                return self.emit_tier_a_load_var_inline(inst, abs_pc);
+            }
+            slot += step.rel_slot;
+        } else if (nd.kind == .leaf) {
+            rec_field = true;
+        } else {
+            return self.emit_tier_a_load_var_inline(inst, abs_pc);
+        }
+        const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+        try self.emit_load_w0_slot(base, slot);
+        try self.emit_leaf_resolve_w0(abs_pc, rel);
+        if (rec_field) try self.emit_inline_rec_field_w0(fname, &misses);
+        try self.tos_push_reg(C.reg_w0);
+        if (rec_field) try self.push_load_colds(&misses, inst, abs_pc, rel, self.a.pos());
+        return self.patch_load_colds(saved_c, self.a.pos(), tos_in, self.tos_depth);
+    }
+    if (is_nxt and inst.a >= general_ir.max_mask_vars) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, is_nxt, inst, abs_pc, rel);
+    try self.emit_load_w0_slot(base, inst.a);
+    const j_none: ?C.Miss = if (is_nxt) try self.emit_jump_if_w0_none() else null;
+    try self.emit_inline_rec_field_w0(fname, &misses);
+    try self.tos_push_reg(C.reg_w0);
+    const res_pos = self.a.pos();
+    if (j_none) |jn| try self.push_load_colds(&.{jn}, inst, abs_pc, rel, res_pos);
+    try self.push_load_colds(&misses, inst, abs_pc, rel, res_pos);
+    self.patch_load_colds(saved_c, res_pos, tos_in, self.tos_depth);
+}
+
+pub fn emit_load_nxt_var(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.code.len > 0);
+    try self.flush_tos();
+    const sc_opt = self.schema;
+    if (sc_opt) |sc| {
+        if (inst.a >= sc.n_vars or inst.a >= 64 or
+            sc.nodes[sc.var_roots[inst.a]].kind != .leaf)
+        {
+            return self.emit_tier_a_load_var_inline(inst, abs_pc);
+        }
+    } else if (inst.a >= general_ir.max_mask_vars) {
+        return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    }
+    const saved_c = self.colds.items.len;
+    const base = try self.emit_load_base_reg(inst.a, true, inst, abs_pc, rel);
+    if (sc_opt) |sc| {
+        try self.emit_load_w0_slot(base, sc.var_slot_start[inst.a]);
+        try self.emit_leaf_resolve_w0(abs_pc, rel);
+        try self.emit_stack_push_w0();
+        return self.patch_load_colds(saved_c, self.a.pos(), 0, 0);
+    }
+    try self.emit_load_w0_slot(base, inst.a);
+    const j_none: C.Miss = try self.emit_jump_if_w0_none();
+    try self.emit_stack_push_w0();
+    try self.push_load_colds(&.{j_none}, inst, abs_pc, rel, self.a.pos());
+    self.patch_load_colds(saved_c, self.a.pos(), 0, 0);
+}
+
+/// Tier-B (action/loop/call) instruction dispatch. `unreachable` for ops the planner never routes
+/// here.
+pub fn emit_inst_tier_b(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.unit_base + rel == abs_pc);
+    switch (inst.op) {
+        .except_var_begin,
+        .except_var_slot,
+        .except_var_step,
+        .except_var_write,
+        .except_var_end,
+        => return self.emit_except_var_op(inst, abs_pc, rel),
+        .except_step, .except_unwind => {
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
+        },
+        .unchanged_var,
+        .unchanged_mask,
+        .assign_nxt,
+        .assign_nxt_set_add,
+        .choice_disj,
+        .choice_iter_init,
+        .choice_iter_bitset,
+        .emit_action,
+        => return emit_action_op(self, inst, abs_pc, rel),
+        .bitset_nxt_upd => if (C.native_bitset_nxt_upd) {
+            return emit_action_op(self, inst, abs_pc, rel);
+        } else {
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
+        },
+        .assign_nxt_in, .choice_powerset_init => {
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
+        },
+        .quant_init,
+        .quant_init_bitset,
+        .iter_push,
+        .iter_push_bitset,
+        .quant_next,
+        .iter_next,
+        .choose_next,
+        => return self.emit_loop_op(inst, abs_pc, rel),
+        .choose_init => if ((inst.flags & 0x40) != 0) {
+            const stack_misc = @intFromPtr(&rt.jit_op_stack_misc);
+            return self.emit_tier_a_inst_stack(stack_misc, inst, abs_pc);
+        } else {
+            return self.emit_loop_op(inst, abs_pc, rel);
+        },
+        .pair_quant_init, .pair_iter_push => if (C.native_pair_loop) {
+            return self.emit_pair_loop_init(inst, abs_pc, rel);
+        } else {
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
+        },
+        .seq_iter_push, .select_idx_next, .sort_begin, .sort_step => {
+            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
+        },
+        .call_def => return self.emit_call_def(inst, abs_pc, rel),
+        .eval_enabled => return self.emit_tier_a_eval_enabled(inst, abs_pc),
+        .load_or_call_thunk => return self.emit_load_or_call_thunk(inst, abs_pc, rel),
+        .ret_thunk => return self.emit_ret_thunk(),
+        .ret_def => return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc),
+        else => unreachable,
+    }
+}
+
+/// Action-op dispatch (assignment, unchanged, choice and action emission).
+pub fn emit_action_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.unit_base + rel == abs_pc);
+    if (inst.op != .assign_nxt or inst.flags != 0) try self.flush_tos();
+    switch (inst.op) {
+        .unchanged_var => try self.emit_unchanged_var(inst.a, abs_pc, rel),
+        .unchanged_mask => try self.emit_unchanged_mask(inst, abs_pc, rel),
+        .assign_nxt => if (inst.flags != 0)
+            try self.emit_assign_nxt_rec(inst, abs_pc, rel)
+        else
+            try self.emit_assign_nxt(inst.a, abs_pc, rel),
+        .assign_nxt_set_add => try self.emit_assign_set_add(inst, abs_pc, rel),
+        .bitset_nxt_upd => if (C.native_bitset_nxt_upd) {
+            try self.emit_bitset_nxt_upd(inst, abs_pc);
+        } else {
+            unreachable;
+        },
+        .choice_disj => try self.emit_choice_disj(inst.a, abs_pc),
+        .choice_iter_init => try self.emit_choice_iter_init(inst, abs_pc, rel),
+        .choice_iter_bitset => try self.emit_choice_iter_bitset(inst, abs_pc, rel),
+        .emit_action => try self.emit_emit_action(abs_pc, rel),
+        else => unreachable,
+    }
+}
+
+/// Cur/nxt variable load family (one dispatch for slot, var, bit-test, idx and packed-type ops).
+fn emit_var_load_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.unit_base + rel == abs_pc);
+    switch (inst.op) {
+        .load_cur_slot => {
+            if (self.schema == null) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+            try self.flush_to_max(1);
+            try self.emit_load_w0_slot(C.reg_cur, inst.a);
+            try self.emit_leaf_resolve_w0(abs_pc, rel);
+            try self.tos_push_reg(C.reg_w0);
+        },
+        .load_cur_var => {
+            if (self.schema) |sc| {
+                if (sc.nodes[sc.var_roots[inst.a]].kind != .leaf) {
+                    return self.emit_tier_a_load_var_inline(inst, abs_pc);
+                }
+                try self.flush_to_max(1);
+                try self.emit_load_w0_slot(C.reg_cur, sc.var_slot_start[inst.a]);
+                try self.emit_leaf_resolve_w0(abs_pc, rel);
+                return self.tos_push_reg(C.reg_w0);
+            }
+            try self.flush_to_max(1);
+            try self.emit_load_cur_tos_slot(inst.a);
+        },
+        .load_nxt_var => try emit_load_nxt_var(self, inst, abs_pc, rel),
+        .bit_test_slot => {
+            if (self.schema == null) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+            if (inst.b == invalid_u16) {
+                return self.tos_push_imm(@intFromBool(inst.flags != 0));
+            }
+            try self.flush_to_max(1);
+            try self.emit_bit_test_slot(inst);
+            try self.tos_push_reg(C.reg_w0);
+        },
+        .eq_cur_bitset_const => try self.emit_eq_cur_bitset_const(inst, abs_pc),
+        .in_cur_bitset => try self.emit_in_cur_bitset(inst, abs_pc, rel),
+        .load_cur_var_idx1 => try emit_load_idx1(self, inst, abs_pc, rel),
+        .load_cur_var_idx1_field => try emit_load_idx1_field(self, inst, abs_pc, rel),
+        .load_cur_var_idx2 => try emit_load_idx2(self, inst, false, abs_pc, rel),
+        .load_cur_var_idx2_field => try emit_load_idx2(self, inst, true, abs_pc, rel),
+        .load_cur_var_field => try emit_load_var_field(self, inst, abs_pc, rel),
+        .load_schema_dom_idx1 => try emit_load_schema_dom_idx1(self, inst, abs_pc, rel),
+        .check_packed_type => try self.emit_check_packed_type(inst, abs_pc, rel),
+        .check_packed_type_idx1 => try self.emit_check_packed_type_idx1(inst, abs_pc, rel),
+        else => unreachable,
+    }
+}
+
+// ---------------------------------------------------------------- AArch64 exec memory
+
+// macOS Apple Silicon W^X / icache APIs (always available via libSystem on darwin).
+const darwin_jit = if (builtin.target.os.tag == .macos) struct {
+    extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+    extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+} else struct {};
+
+pub fn alloc_exec_mem(bytes: []const u8) ?struct { ptr: [*]align(rt.page_size) u8, len: usize } {
+    assert(bytes.len > 0);
+    assert(rt.page_size >= 4096);
+    const map_len = std.mem.alignForward(usize, bytes.len, std.heap.pageSize());
+    if (comptime builtin.target.os.tag == .macos and builtin.target.cpu.arch == .aarch64) {
+        const raw = std.c.mmap(
+            null,
+            map_len,
+            .{ .READ = true, .WRITE = true, .EXEC = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true },
+            -1,
+            0,
+        );
+        if (raw == std.c.MAP_FAILED) return null;
+        const ptr: [*]align(rt.page_size) u8 = @ptrCast(@alignCast(raw));
+        {
+            darwin_jit.pthread_jit_write_protect_np(0);
+            defer darwin_jit.pthread_jit_write_protect_np(1);
+            @memcpy(ptr[0..bytes.len], bytes);
+        }
+        darwin_jit.sys_icache_invalidate(@ptrCast(ptr), bytes.len);
+        return .{ .ptr = ptr, .len = map_len };
+    } else if (comptime builtin.target.os.tag == .linux and builtin.target.cpu.arch == .aarch64) {
+        const raw = std.os.linux.mmap(
+            null,
+            map_len,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        if (std.os.linux.errno(raw) != .SUCCESS) return null;
+        const ptr: [*]align(rt.page_size) u8 = @ptrFromInt(raw);
+        @memcpy(ptr[0..bytes.len], bytes);
+        const mp = std.os.linux.mprotect(ptr, map_len, .{ .READ = true, .EXEC = true });
+        if (std.os.linux.errno(mp) != .SUCCESS) {
+            _ = std.os.linux.munmap(ptr, map_len);
+            return null;
+        }
+        flush_icache_linux_a64(@intFromPtr(ptr), @intFromPtr(ptr) + bytes.len);
+        return .{ .ptr = ptr, .len = map_len };
+    }
+    return null;
+}
+
+pub fn free_a64_exec_mem(ptr: [*]align(rt.page_size) u8, len: usize) void {
+    assert(len > 0 and len % rt.page_size == 0);
+    assert(@intFromPtr(ptr) % rt.page_size == 0);
+    if (comptime builtin.target.os.tag == .macos) {
+        _ = std.c.munmap(@ptrCast(ptr), len);
+    } else if (comptime builtin.target.os.tag == .linux) {
+        _ = std.os.linux.munmap(ptr, len);
+    }
+}
+
+fn flush_icache_linux_a64(start: usize, end: usize) void {
+    assert(start < end);
+    assert(builtin.target.cpu.arch == .aarch64);
+    if (comptime builtin.target.cpu.arch == .aarch64) {
+        const ctr = asm volatile ("mrs %[c], ctr_el0"
+            : [c] "=r" (-> u64),
+        );
+        const dline: usize = @as(usize, 4) << @intCast((ctr >> 16) & 0xF);
+        const iline: usize = @as(usize, 4) << @intCast(ctr & 0xF);
+        var addr = start & ~(dline - 1);
+        while (addr < end) : (addr += dline) {
+            asm volatile ("dc cvau, %[a]"
+                :
+                : [a] "r" (addr),
+                : .{ .memory = true });
+        }
+        asm volatile ("dsb ish" ::: .{ .memory = true });
+        addr = start & ~(iline - 1);
+        while (addr < end) : (addr += iline) {
+            asm volatile ("ic ivau, %[a]"
+                :
+                : [a] "r" (addr),
+                : .{ .memory = true });
+        }
+        asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
     }
 }

@@ -2347,18 +2347,7 @@ pub const ModelEnv = struct {
             lb = try self.lvl_push_bind(binds, .{ .kind = .bound, .name = rec_name, .next = lb });
         }
         for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds)) |b| {
-            if (b.set_node != invalid) {
-                try work.append(self.gpa, .{
-                    .node = b.set_node,
-                    .env = it.env,
-                    .mod = it.mod,
-                    .lbind = it.lbind,
-                    .under = it.under,
-                });
-            }
-            for (self.str_ids(b.names)) |nm| {
-                lb = try self.lvl_push_bind(binds, .{ .kind = .bound, .name = nm, .next = lb });
-            }
+            lb = try self.lvl_bind_names(it, b, lb, binds, work);
         }
         assert(work.items.len <= 1 << 24);
         try work.append(self.gpa, .{
@@ -2379,6 +2368,29 @@ pub const ModelEnv = struct {
         work: *std.ArrayList(LevelItem),
     ) Error!void {
         assert(body != invalid);
+        assert(b.names.len > 0);
+        const lb = try self.lvl_bind_names(it, b, it.lbind, binds, work);
+        try work.append(self.gpa, .{
+            .node = body,
+            .env = it.env,
+            .mod = it.mod,
+            .lbind = lb,
+            .under = it.under,
+        });
+    }
+
+    /// Queues bound `b`'s domain set (scoped outside the new binders) and pushes one binder
+    /// per bound name onto `lb_in`, returning the extended binder chain.
+    fn lvl_bind_names(
+        self: *ModelEnv,
+        it: LevelItem,
+        b: ast.Bound,
+        lb_in: u32,
+        binds: *std.ArrayList(LvlBind),
+        work: *std.ArrayList(LevelItem),
+    ) Error!u32 {
+        assert(lb_in == invalid or lb_in < binds.items.len);
+        assert(work.items.len < 1 << 24);
         if (b.set_node != invalid) {
             try work.append(self.gpa, .{
                 .node = b.set_node,
@@ -2388,18 +2400,11 @@ pub const ModelEnv = struct {
                 .under = it.under,
             });
         }
-        var lb = it.lbind;
+        var lb = lb_in;
         for (self.str_ids(b.names)) |nm| {
             lb = try self.lvl_push_bind(binds, .{ .kind = .bound, .name = nm, .next = lb });
         }
-        assert(b.names.len > 0);
-        try work.append(self.gpa, .{
-            .node = body,
-            .env = it.env,
-            .mod = it.mod,
-            .lbind = lb,
-            .under = it.under,
-        });
+        return lb;
     }
 
     fn lvl_push_args(
@@ -3453,26 +3458,7 @@ pub const ModelEnv = struct {
             lb = try self.lvl_push_bind(binds, .{ .kind = .bound, .name = rec_name, .next = lb });
         }
         for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds)) |b| {
-            if (b.set_node != invalid) {
-                try work.append(self.gpa, .{
-                    .node = b.set_node,
-                    .lbind = it.lbind,
-                    .std_mask = it.std_mask,
-                });
-            }
-            for (self.str_ids(b.names)) |nm| {
-                if (lvl_lookup(binds.items, lb, nm) != null) return self.parse_fail(
-                    "Bound variable {s} shadows an existing symbol in scope.",
-                    .{self.name_text(nm)},
-                );
-                if (self.var_in_scope_at(m, nm, loc_pos(self.store.loc_of(it.node)))) {
-                    return self.parse_fail(
-                        "Bound variable {s} shadows declared variable.",
-                        .{self.name_text(nm)},
-                    );
-                }
-                lb = try self.lvl_push_bind(binds, .{ .kind = .bound, .name = nm, .next = lb });
-            }
+            lb = try self.sem_bind_names(m, it, b, lb, binds, work);
         }
         try work.append(self.gpa, .{ .node = body, .lbind = lb, .std_mask = it.std_mask });
         assert(work.items.len > 0);
@@ -3489,6 +3475,25 @@ pub const ModelEnv = struct {
     ) SetupError!void {
         assert(body != invalid);
         assert(m < self.mod_syms.items.len);
+        const lb = try self.sem_bind_names(m, it, b, it.lbind, binds, work);
+        assert(b.names.len > 0);
+        try work.append(self.gpa, .{ .node = body, .lbind = lb, .std_mask = it.std_mask });
+    }
+
+    /// Queues bound `b`'s domain set (scoped outside the new binders), then pushes one
+    /// binder per bound name onto `lb_in`, rejecting names that shadow a binder or a
+    /// declared variable. Returns the extended binder chain.
+    fn sem_bind_names(
+        self: *ModelEnv,
+        m: ModuleId,
+        it: SemItem,
+        b: ast.Bound,
+        lb_in: u32,
+        binds: *std.ArrayList(LvlBind),
+        work: *std.ArrayList(SemItem),
+    ) SetupError!u32 {
+        assert(m < self.mod_syms.items.len);
+        assert(lb_in == invalid or lb_in < binds.items.len);
         if (b.set_node != invalid) {
             try work.append(self.gpa, .{
                 .node = b.set_node,
@@ -3496,7 +3501,7 @@ pub const ModelEnv = struct {
                 .std_mask = it.std_mask,
             });
         }
-        var lb = it.lbind;
+        var lb = lb_in;
         for (self.str_ids(b.names)) |nm| {
             if (lvl_lookup(binds.items, lb, nm) != null) return self.parse_fail(
                 "Bound variable {s} shadows an existing symbol in scope.",
@@ -3510,8 +3515,7 @@ pub const ModelEnv = struct {
             }
             lb = try self.lvl_push_bind(binds, .{ .kind = .bound, .name = nm, .next = lb });
         }
-        assert(b.names.len > 0);
-        try work.append(self.gpa, .{ .node = body, .lbind = lb, .std_mask = it.std_mask });
+        return lb;
     }
 
     fn is_module_builtin(self: *const ModelEnv, m: ModuleId, name: StrId) bool {
@@ -6780,35 +6784,24 @@ pub const ModelEnv = struct {
     fn bind_let(self: *ModelEnv, defs: RangeSlice, insts: RangeSlice, env: u32) Error!u32 {
         assert(@as(u64, defs.start) + defs.len <= std.math.maxInt(u32));
         assert(env < self.cells.items.len);
-        var head = env;
-        const first: u32 = @intCast(self.cells.items.len);
-        const def_list = AstStore.get_slice(DefId, &self.store.def_ids, defs);
-        for (def_list) |d| {
-            const def = self.def_of(d);
-            if (def.inst_id != invalid) {
-                head = try self.bind(head, .inst_def, def.name, def.inst_id, 0);
-                continue;
-            }
-            const kind: CellKind = if (self.def_params(d).len == 0) .let_val else .op_let;
-            head = try self.bind(head, kind, def.name, d, 0);
-        }
-        for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
-            const alias = self.store.insts.items[i].alias;
-            if (alias == invalid) {
-                head = try self.bind(head, .inst_open, open_name, i, 0);
-            } else if (!self.let_def_inst(def_list, i)) {
-                head = try self.bind(head, .inst_def, alias, i, 0);
-            }
-        }
-        var c = first;
-        while (c < self.cells.items.len) : (c += 1) self.cells.items[c].b = head;
-        assert(head >= env);
-        return head;
+        return self.bind_let_impl(false, defs, insts, env);
     }
 
     /// Binds only the instance cells of a LET block into scratch cells (used by general_ir).
     pub fn bind_let_insts(
         self: *ModelEnv,
+        defs: RangeSlice,
+        insts: RangeSlice,
+        env: u32,
+    ) Error!u32 {
+        assert(@as(u64, defs.start) + defs.len <= std.math.maxInt(u32));
+        assert(env < self.cells.items.len);
+        return self.bind_let_impl(true, defs, insts, env);
+    }
+
+    fn bind_let_impl(
+        self: *ModelEnv,
+        comptime insts_only: bool,
         defs: RangeSlice,
         insts: RangeSlice,
         env: u32,
@@ -6822,7 +6815,11 @@ pub const ModelEnv = struct {
             const def = self.def_of(d);
             if (def.inst_id != invalid) {
                 head = try self.bind(head, .inst_def, def.name, def.inst_id, 0);
+                continue;
             }
+            if (insts_only) continue;
+            const kind: CellKind = if (self.def_params(d).len == 0) .let_val else .op_let;
+            head = try self.bind(head, kind, def.name, d, 0);
         }
         for (AstStore.get_slice(InstId, &self.store.inst_ids, insts)) |i| {
             const alias = self.store.insts.items[i].alias;
