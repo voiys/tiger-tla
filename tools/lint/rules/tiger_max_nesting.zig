@@ -377,8 +377,6 @@ test "invalid: a pinned fn may not get deeper, other fns have no pin" {
 
 /// Functions deeper than `Config.max_depth` when the rule landed.
 pub const legacy_limits = [_]NestingLimit{
-    .{ .path = "src/bitpack_infer.zig", .fn_name = "propagate_subsets", .max_depth = 6 },
-    .{ .path = "src/bitpack_infer.zig", .fn_name = "set_shape", .max_depth = 6 },
     .{ .path = "src/eval.zig", .fn_name = "ev_def_call_no_over", .max_depth = 7 },
     .{ .path = "src/eval.zig", .fn_name = "subexpr_search_label", .max_depth = 6 },
     .{ .path = "src/general_bfs.zig", .fn_name = "run_commit_scatter_packed", .max_depth = 6 },

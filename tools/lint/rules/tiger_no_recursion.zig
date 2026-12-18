@@ -606,8 +606,6 @@ test "invalid: a pin only excuses the named fn" {
 
 /// Functions that recursed when the rule landed.
 pub const legacy_pins = [_]RecursionPin{
-    .{ .path = "src/bitpack_infer.zig", .fn_name = "total_int_bounds" },
-    .{ .path = "src/bitpack_infer.zig", .fn_name = "tuple_sibling_total" },
     .{ .path = "src/btor2.zig", .fn_name = "enum_eq_other" },
     .{ .path = "src/btor2.zig", .fn_name = "eval_bound_set" },
     .{ .path = "src/btor2.zig", .fn_name = "eval_in_bv_set" },

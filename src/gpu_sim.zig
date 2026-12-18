@@ -1410,7 +1410,7 @@ fn apply_seq_update(
     if (su.operation != .tail) {
         return eval_delta_seq_append(prog, state, src, dst, su, len, next_in);
     }
-    if (len == 0) return error.Bail;
+    if (len == 0 or len - 1 > dst.capacity) return error.Bail;
     const nlen = len - 1;
     var next = gpu_ir.word_set_field(kind, next_in, dst.len.offset, dst.len.width, nlen);
     for (0..dst.capacity) |i| {

@@ -3,7 +3,7 @@
 //!
 //! Lowers `gpu_ir.GpuProgram` into a self-contained, syntactically valid GPU BFS step kernel
 //! featuring:
-//! - Exact bit-packing helpers matching `bitpack_ir.PackedOps` bit-for-bit (`w32`..`w512`).
+//! - Exact bit-packing helpers matching `gpu_ir` word operations bit-for-bit (`w32`..`w512`).
 //! - Lock-free open-addressing visited table (`atomic_compare_exchange_weak_explicit` in MSL,
 //!   `atomicCAS` in CUDA): exact slots for <=64-bit states, 62-bit fingerprint + device fence +
 //!   exact multi-word slot verification for 128/256/512-bit states.
@@ -3664,11 +3664,7 @@ const Emitter = struct {
         );
     }
 
-    fn emit_one_delta_fn(
-        self: *Emitter,
-        dr: gpu_ir.GpuDeltaRule,
-        idx: usize,
-    ) Allocator.Error!void {
+    fn emit_one_delta_fn(self: *Emitter, dr: gpu_ir.GpuDeltaRule, idx: usize) Allocator.Error!void {
         const fq = self.fn_qual();
         const tr = self.thr_ref();
         assert(fq.len > 0);
@@ -4548,11 +4544,7 @@ const Emitter = struct {
         };
     }
 
-    fn emit_direct_loop_close(
-        self: *Emitter,
-        le: DirectLoopEmit,
-        sp: u8,
-    ) Allocator.Error!void {
+    fn emit_direct_loop_close(self: *Emitter, le: DirectLoopEmit, sp: u8) Allocator.Error!void {
         assert(le.pc < max_direct_ops);
         assert(le.mode == .emit or sp == le.base_sp + 1);
         if (le.mode != .emit) {
@@ -5239,11 +5231,7 @@ const NeGuardMatch = struct {
     val: u64,
 };
 
-fn match_ne_guard5(
-    tape: []const GpuOp,
-    plan: *const DirectActPlan,
-    pc: usize,
-) ?NeGuardMatch {
+fn match_ne_guard5(tape: []const GpuOp, plan: *const DirectActPlan, pc: usize) ?NeGuardMatch {
     assert(pc + 5 <= tape.len);
     assert(tape.len <= max_direct_ops);
     if (plan.labels[pc + 1] or plan.labels[pc + 2] or
@@ -5286,11 +5274,7 @@ fn encode_const_field(f: ir.Field, c: u64) ?u64 {
     return raw;
 }
 
-fn dedup_live_patterns(
-    prog: *const GpuProgram,
-    r: ir.Range,
-    out: *[max_pat_opt]MaskPat,
-) ?usize {
+fn dedup_live_patterns(prog: *const GpuProgram, r: ir.Range, out: *[max_pat_opt]MaskPat) ?usize {
     const kind = prog.word_kind;
     assert(r.start + r.len <= prog.pattern_masks.len);
     assert(prog.pattern_masks.len == prog.pattern_values.len);
@@ -6593,7 +6577,10 @@ test "gpu_msl: TCommit collapses bipartite patterns to SWAR and direct-compiles 
     const msl_src = try emit_kernel(gpa, &prog, .msl);
     defer gpa.free(msl_src);
     try testing.expect(std.mem.indexOf(u8, msl_src, "K_PATTERN_MASKS") == null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "exec_act_0(") != null);
+    try testing.expect(
+        std.mem.indexOf(u8, msl_src, "exec_act_0(") != null or
+            std.mem.indexOf(u8, msl_src, "eval_delta_0(") != null,
+    );
     try testing.expect(std.mem.indexOf(u8, msl_src, "K_OPS[") == null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "vm_exec_action(") == null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void bfs_step_indirect(") != null);

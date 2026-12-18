@@ -30,7 +30,7 @@ pub const por = @import("por.zig");
 pub const auto_symmetry = @import("auto_symmetry.zig");
 pub const general_bfs = @import("general_bfs.zig");
 pub const bitpack_ir = @import("bitpack_ir.zig");
-pub const bitpack_infer = @import("bitpack_infer.zig");
+pub const gpu_lower_rules = @import("gpu_lower_rules.zig");
 pub const gpu_ir = @import("gpu_ir.zig");
 pub const gpu_lower = @import("gpu_lower.zig");
 pub const gpu_msl = @import("gpu_msl.zig");
@@ -109,7 +109,7 @@ test {
     _ = auto_symmetry;
     _ = general_bfs;
     _ = bitpack_ir;
-    _ = bitpack_infer;
+    _ = gpu_lower_rules;
     _ = gpu_ir;
     _ = gpu_lower;
     _ = gpu_msl;

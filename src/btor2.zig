@@ -1,7 +1,7 @@
 //! BTOR2 hardware model-checking exporter, witness decoder, and external IC3/PDR solver bridge
 //! (`--export-btor2 FILE`, `--symbolic=ic3`, `--ic3-solver PATH`).
 //!
-//! Lowers finite-domain TLA+ specifications (leveraging `bitpack_infer.infer_state_layout` with an
+//! Lowers finite-domain TLA+ specifications (leveraging `gpu_lower.infer_btor_layout` with an
 //! iterative AST domain-inference fallback) into standard BTOR2 (Niemetz et al., CAV 2018):
 //! - `sort bitvec W`, `state` nodes with exact bit-widths and non-power-of-two domain `constraint`s
 //! - deterministic constant `init` when `Init` is a singleton, or a 1-bit `__init_done` latch +
@@ -22,7 +22,7 @@ const ast = @import("ast.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
 const types = @import("types.zig");
-const bitpack_infer = @import("bitpack_infer.zig");
+const gpu_lower = @import("gpu_lower.zig");
 const simulate = @import("simulate.zig");
 const module_loader = @import("module_loader.zig");
 const cfg_parser = @import("cfg_parser.zig");
@@ -961,29 +961,29 @@ const ModelSchema = struct {
 fn build_schema(gpa: Allocator, arena: Allocator, env: *ModelEnv) BtorError!ModelSchema {
     assert(env.frozen);
     assert(env.var_count() > 0);
-    if (bitpack_infer.infer_state_layout(gpa, env)) |retained_val| {
+    if (gpu_lower.infer_btor_layout(gpa, env)) |retained_val| {
         var retained = retained_val;
         defer retained.deinit(gpa);
-        return schema_from_bitpack(arena, env, &retained);
+        return schema_from_lower(arena, env, &retained);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => return fallback_infer_schema(arena, env),
     }
 }
 
-fn schema_from_bitpack(
+fn schema_from_lower(
     arena: Allocator,
     env: *ModelEnv,
-    retained: *const bitpack_infer.RetainedLayout,
+    retained: *const gpu_lower.RetainedBtorLayout,
 ) BtorError!ModelSchema {
     const n = env.var_count();
-    assert(retained.layout.variables.len == n);
+    assert(retained.vars.len == n);
     assert(n > 0);
     const vars = try arena.alloc(VarMeta, n);
     var max_mag: u64 = 16;
-    for (retained.layout.variables, 0..) |rv, vi| {
+    for (retained.vars, 0..) |dom, vi| {
         const vname = env.vars.items[vi];
-        vars[vi] = try convert_bp_var(arena, env, retained.decode_pool, vname, rv.domain, &max_mag);
+        vars[vi] = try convert_bp_var(arena, env, retained.decode_pool, vname, dom, &max_mag);
     }
     scan_ast_int_literals(env, &max_mag);
     const iw = pick_int_width(max_mag);
@@ -995,26 +995,16 @@ fn convert_bp_var(
     env: *ModelEnv,
     src: *const value.ValuePool,
     vname: StrId,
-    dom: bitpack_infer.Domain,
+    dom: gpu_lower.BtorVarDom,
     max_mag: *u64,
 ) BtorError!VarMeta {
     assert(vname != invalid);
     assert(src != &env.pool);
     return switch (dom) {
-        .boolean, .integer, .enumeration, .subset => blk: {
-            const sc = switch (dom) {
-                .boolean => bitpack_infer.Scalar.boolean,
-                .integer => |r| bitpack_infer.Scalar{ .integer = r },
-                .enumeration => |xs| bitpack_infer.Scalar{ .enumeration = xs },
-                .subset => |xs| bitpack_infer.Scalar{ .subset = xs },
-                else => unreachable,
-            };
-            break :blk .{
-                .kind = .scalar,
-                .name = vname,
-                .scalar = try convert_bp_scalar(arena, env, src, sc, max_mag),
-            };
-        },
+        .boolean => scalar_var(arena, env, src, vname, .boolean, max_mag),
+        .integer => |r| scalar_var(arena, env, src, vname, .{ .integer = r }, max_mag),
+        .enumeration => |xs| scalar_var(arena, env, src, vname, .{ .enumeration = xs }, max_mag),
+        .subset => |xs| scalar_var(arena, env, src, vname, .{ .subset = xs }, max_mag),
         .function => |f| blk: {
             const keys = try import_value_slice(arena, src, &env.pool, f.keys);
             const elem = try convert_bp_scalar(arena, env, src, f.elem, max_mag);
@@ -1042,11 +1032,28 @@ fn convert_bp_var(
     };
 }
 
+fn scalar_var(
+    arena: Allocator,
+    env: *ModelEnv,
+    src: *const value.ValuePool,
+    vname: StrId,
+    sc: gpu_lower.BtorScalar,
+    max_mag: *u64,
+) BtorError!VarMeta {
+    assert(vname != invalid);
+    assert(src != &env.pool);
+    return .{
+        .kind = .scalar,
+        .name = vname,
+        .scalar = try convert_bp_scalar(arena, env, src, sc, max_mag),
+    };
+}
+
 fn convert_bp_scalar(
     arena: Allocator,
     env: *ModelEnv,
     src: *const value.ValuePool,
-    sc: bitpack_infer.Scalar,
+    sc: gpu_lower.BtorScalar,
     max_mag: *u64,
 ) BtorError!ScalarDomain {
     assert(src != &env.pool);
@@ -2378,11 +2385,7 @@ const ExprLowerer = struct {
         return self.b.cmp_op(.eq, s.bv_set.nid, mask_nid);
     }
 
-    fn const_set_as_mask(
-        self: *ExprLowerer,
-        sv: SymVal,
-        universe: []const ValueId,
-    ) BtorError!?u32 {
+    fn const_set_as_mask(self: *ExprLowerer, sv: SymVal, universe: []const ValueId) BtorError!?u32 {
         assert(universe.len <= max_bv_bits);
         const w: u32 = @max(@as(u32, 1), @as(u32, @intCast(universe.len)));
         if (sv == .bv_set) {
@@ -2649,11 +2652,7 @@ const ExprLowerer = struct {
         return .{ .const_val = pv };
     }
 
-    fn sym_set_to_mask(
-        self: *ExprLowerer,
-        sv: SymVal,
-        universe: []const ValueId,
-    ) BtorError!u32 {
+    fn sym_set_to_mask(self: *ExprLowerer, sv: SymVal, universe: []const ValueId) BtorError!u32 {
         assert(universe.len <= max_bv_bits);
         assert(self.b.bv1 == 1);
         const w: u32 = @max(@as(u32, 1), @as(u32, @intCast(universe.len)));
@@ -3590,12 +3589,7 @@ const ExprLowerer = struct {
         try self.push_expr(.expr, ch.body, fr.env);
     }
 
-    fn start_set_filter(
-        self: *ExprLowerer,
-        nid: NodeId,
-        sf: anytype,
-        cur_env: u32,
-    ) BtorError!void {
+    fn start_set_filter(self: *ExprLowerer, nid: NodeId, sf: anytype, cur_env: u32) BtorError!void {
         assert(nid != invalid);
         assert(cur_env < self.env.cells.items.len);
         const names = self.env.str_ids(sf.bound.names);
@@ -3671,12 +3665,7 @@ const ExprLowerer = struct {
         try self.push_expr(.expr, sf.pred, fr.env);
     }
 
-    fn start_set_map(
-        self: *ExprLowerer,
-        nid: NodeId,
-        sm: anytype,
-        cur_env: u32,
-    ) BtorError!void {
+    fn start_set_map(self: *ExprLowerer, nid: NodeId, sm: anytype, cur_env: u32) BtorError!void {
         assert(nid != invalid);
         assert(sm.bounds.len > 0);
         if (sm.bounds.len != 1) return self.lower_const_fallback(nid, cur_env);
@@ -5639,11 +5628,7 @@ fn decode_frame_row(
     }
 }
 
-fn decode_var_val(
-    env: *ModelEnv,
-    vm: VarMeta,
-    state_vals: []const Bv256,
-) BtorError!ValueId {
+fn decode_var_val(env: *ModelEnv, vm: VarMeta, state_vals: []const Bv256) BtorError!ValueId {
     assert(vm.first_state < state_vals.len);
     assert(env.pool.consistent());
     return switch (vm.kind) {

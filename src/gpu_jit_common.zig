@@ -1349,7 +1349,6 @@ pub fn test_prog(
         .state_domain = null,
         .view = null,
         .symmetry = null,
-        .lowered_from_bitpack = true,
         .arena = undefined,
     };
 }

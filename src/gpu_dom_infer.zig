@@ -3,7 +3,8 @@
 //! Runs only when static `v \in CONST_SET` / `v \subseteq CONST_SET` scanning leaves one or
 //! more state variables unresolved. Combines three general, spec-agnostic stages:
 //! 1. Elementwise constraint and bound scanning (`\A k \in D : v[k] \in S`, `v[k] <= C`,
-//!    `v.f <= C`, `Nat` lower bounds).
+//!    `v.f <= C`, `Nat` lower bounds), including an unconfigured root `TypeOK` whose
+//!    bounds are always marked speculative (never trusted without a configured invariant).
 //! 2. Static Init + Next set-union and literal collection (handles union-arm tuples such as
 //!    `{<<>>} \cup (N \times R)` and filtered compound bitsets such as DAG edges).
 //! 3. Bounded interpreter pre-run observation with headroom (exiting early without compiling on
@@ -46,7 +47,7 @@ const FieldBound = struct {
     exact: bool = false,
 };
 
-const ExtraBounds = struct {
+pub const ExtraBounds = struct {
     fields: std.ArrayList(FieldBound) = .empty,
     seq_elem: [64]Id = @splat(none),
 
@@ -149,7 +150,9 @@ fn known_static_bits(pool: *const DomPool, vars: []const VarLayoutInfo) u32 {
 // Stage A: Elementwise Function Domains & Integer Bounds
 // =========================================================================
 
-fn scan_extra_constraints(
+/// Static-only scan of invariants, constraints, then (while variables stay unbounded) the
+/// unconfigured root `TypeOK`. Variables bounded only by `TypeOK` are marked speculative.
+pub fn scan_extra_constraints(
     ctx: ExtCtx,
     pool: *DomPool,
     vars: []VarLayoutInfo,
@@ -162,7 +165,25 @@ fn scan_extra_constraints(
     for (ctx.env.constraints.items) |c| {
         try scan_extra_term(ctx, pool, vars, extra, .{ .node = c.node, .env = c.env });
     }
+    if (has_unresolved(pool, vars)) try scan_extra_type_ok(ctx, pool, vars, extra);
     assert(extra.fields.items.len <= 1024);
+}
+
+fn scan_extra_type_ok(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+    extra: *ExtraBounds,
+) Err!void {
+    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len == ctx.env.var_count());
+    const root = (try lower.unconfigured_type_ok(ctx)) orelse return;
+    var before: [64]DomId = undefined;
+    for (vars, 0..) |v, i| before[i] = v.dom;
+    try scan_extra_term(ctx, pool, vars, extra, root);
+    for (vars, 0..) |*v, i| {
+        if (v.dom != before[i]) v.speculative = true;
+    }
 }
 
 const ExtraWork = struct {
@@ -645,11 +666,7 @@ fn is_pure_union_builtin(nm: []const u8) bool {
         std.mem.eql(u8, nm, "Append") or std.mem.eql(u8, nm, "SubSeq");
 }
 
-fn mark_primed_target(
-    col: *UnionCollector,
-    cur: Term,
-    pxs: []const ast.NodeId,
-) Err!bool {
+fn mark_primed_target(col: *UnionCollector, cur: Term, pxs: []const ast.NodeId) Err!bool {
     assert(col.vars.len <= 64);
     assert(cur.node < col.ctx.store.nodes.items.len);
     if (pxs.len != 1) return false;
@@ -746,11 +763,7 @@ fn walk_action_unions(col: *UnionCollector, root: Term) Err!void {
             .op => |o| try step_union_op(col, &work, task, t, o),
             .if_expr => |ie| try step_union_if(col, &work, task, t, ie),
             .case_expr => |ce| {
-                const arms = ast.AstStore.get_slice(
-                    ast.CaseArm,
-                    &col.ctx.store.case_arms,
-                    ce.arms,
-                );
+                const arms = ast.AstStore.get_slice(ast.CaseArm, &col.ctx.store.case_arms, ce.arms);
                 for (arms) |arm| {
                     try work.append(col.ctx.gpa, .{
                         .term = t.with(arm.body),
@@ -1090,13 +1103,7 @@ fn observe_val(ctx: ExtCtx, root_shape: *ObsShape, root_val: Id) Err!bool {
     return grew;
 }
 
-fn promote_int_to_enum(
-    ctx: ExtCtx,
-    shape: *ObsShape,
-    lo: i32,
-    hi: i32,
-    extra_val: Id,
-) Err!void {
+fn promote_int_to_enum(ctx: ExtCtx, shape: *ObsShape, lo: i32, hi: i32, extra_val: Id) Err!void {
     assert(lo <= hi);
     assert(extra_val != none);
     const span: i64 = @as(i64, hi) - lo + 1;
@@ -1111,12 +1118,7 @@ fn promote_int_to_enum(
     shape.* = .{ .enumeration = list };
 }
 
-fn observe_one(
-    ctx: ExtCtx,
-    work: *std.ArrayList(ObsTask),
-    shape: *ObsShape,
-    val: Id,
-) Err!bool {
+fn observe_one(ctx: ExtCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val: Id) Err!bool {
     assert(val != none);
     const p = &ctx.env.pool;
     const tag = p.tag(val);
@@ -1235,12 +1237,7 @@ fn init_obs_shape(
     assert(shape.* != .empty);
 }
 
-fn init_obs_tuple(
-    ctx: ExtCtx,
-    work: *std.ArrayList(ObsTask),
-    shape: *ObsShape,
-    val: Id,
-) Err!void {
+fn init_obs_tuple(ctx: ExtCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val: Id) Err!void {
     const p = &ctx.env.pool;
     assert(shape.* == .empty);
     assert(p.tag(val) == .tuple);
@@ -2050,7 +2047,7 @@ test "gpu_dom_infer: early abort on non-scalar seq elem and static Cardinality b
     var prog2 = try lower.try_lower_extended(gpa, &env2.env, .{}, &d2);
     defer prog2.deinit(gpa);
     try testing.expect(prog2.init_states.len == 1);
-    try testing.expect(prog2.actions.len > 0);
+    try testing.expect(prog2.action_count() > 0);
     // CardInv bound is speculative (`trusted_domains == false`) so bugs bail cleanly.
     try testing.expect(!prog2.trusted_domains);
 }

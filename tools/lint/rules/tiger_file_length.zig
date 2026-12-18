@@ -230,8 +230,6 @@ test "invalid: a pin does not cover a differently named file" {
 /// Files over `Config.max_lines` when the rule landed, at their size then.
 pub const legacy_limits = [_]FileLimit{
     .{ .path = "src/auto_symmetry.zig", .max_lines = 2322 },
-    .{ .path = "src/bitpack_infer.zig", .max_lines = 8178 },
-    .{ .path = "src/bitpack_ir.zig", .max_lines = 2022 },
     .{ .path = "src/btor2.zig", .max_lines = 6875 },
     .{ .path = "src/cache.zig", .max_lines = 3194 },
     .{ .path = "src/community.zig", .max_lines = 3201 },
