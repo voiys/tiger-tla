@@ -1,5 +1,9 @@
 .zig-cache/
 zig-out/
+.zwanzig-cache/
+tools/lint/.zig-cache/
+tools/lint/zig-out/
+tools/lint/zig-pkg/
 
 __pycache__/
 *.pyc

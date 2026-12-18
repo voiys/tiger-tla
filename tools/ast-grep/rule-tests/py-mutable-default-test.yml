@@ -1,0 +1,21 @@
+id: py-mutable-default
+valid:
+  - |
+    def f(items=None):
+        items = items or []
+  - |
+    def f(n=0, name="x", flags=()):
+        pass
+invalid:
+  - |
+    def f(items=[]):
+        pass
+  - |
+    def f(table={}):
+        pass
+  - |
+    def f(items: list = []):
+        pass
+  - |
+    def f(seen={1, 2}):
+        pass

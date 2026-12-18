@@ -1,0 +1,23 @@
+id: zig-assert-compound-and-unbraced
+valid:
+  - |
+    fn f(a: bool, b: bool) void {
+        assert(a and b);
+    }
+  - |
+    fn f(c: bool, a: bool) void {
+        if (c) assert(a);
+    }
+  - |
+    test "t" {
+        if (c) assert(a and b);
+    }
+invalid:
+  - |
+    fn f(c: bool, a: bool, b: bool) void {
+        if (c) assert(a and b);
+    }
+  - |
+    fn f(c: bool, a: bool, b: bool) void {
+        for (xs) |_| assert(a and b);
+    }

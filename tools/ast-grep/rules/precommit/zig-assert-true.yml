@@ -1,0 +1,23 @@
+id: zig-assert-true
+language: zig
+severity: error
+message: "assert(true) checks nothing."
+note: "Delete it, or assert the real invariant this call site depends on."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - pattern:
+        context: "fn f() void { assert(true); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(true); }"
+        selector: call_expression

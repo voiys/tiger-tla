@@ -1,0 +1,30 @@
+id: zig-assert-sizeof-positive
+language: zig
+severity: error
+message: "assert(@sizeOf(T) > 0) is a comptime fact, not a runtime invariant."
+note: "Move it to a `comptime { assert(...) }` block, or assert the exact expected size with == instead of > 0."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - any:
+        - pattern:
+            context: "fn f() void { assert(@sizeOf($T) > 0); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { std.debug.assert(@sizeOf($T) > 0); }"
+            selector: call_expression
+    - not:
+        inside:
+          any:
+            - kind: comptime_declaration
+            - kind: comptime_statement
+          stopBy: end

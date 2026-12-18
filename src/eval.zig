@@ -29,6 +29,8 @@ const value = @import("value.zig");
 const stdlib = @import("stdlib.zig");
 const community = @import("community.zig");
 const general_ir = @import("general_ir.zig");
+const parser = @import("parser.zig");
+const cfg_parser = @import("cfg_parser.zig");
 
 pub const ValueId = value.ValueId;
 pub const ValuePool = value.ValuePool;
@@ -14698,9 +14700,9 @@ test "wave30: constant-op memoization and quantifier scratch rewind bound scratc
     var store: ast.AstStore = undefined;
     ast.AstStore.init_in_place(&store);
     defer store.deinit(gpa);
-    const mod = try @import("parser.zig").parse_module(gpa, &strings, &store, src);
+    const mod = try parser.parse_module(gpa, &strings, &store, src);
     var cfg: ast.CfgSpec = undefined;
-    try @import("cfg_parser.zig").parse(gpa, &strings, "", &cfg);
+    try cfg_parser.parse(gpa, &strings, "", &cfg);
     defer cfg.deinit(gpa);
     var env: ModelEnv = undefined;
     try ModelEnv.init_in_place(&env, gpa, &strings, &store, mod, &cfg);
@@ -14739,9 +14741,9 @@ test "a recursive LET set referenced twice per level is evaluated once per level
     var store: ast.AstStore = undefined;
     ast.AstStore.init_in_place(&store);
     defer store.deinit(gpa);
-    const mod = try @import("parser.zig").parse_module(gpa, &strings, &store, src);
+    const mod = try parser.parse_module(gpa, &strings, &store, src);
     var cfg: ast.CfgSpec = undefined;
-    try @import("cfg_parser.zig").parse(gpa, &strings, "", &cfg);
+    try cfg_parser.parse(gpa, &strings, "", &cfg);
     defer cfg.deinit(gpa);
     var env: ModelEnv = undefined;
     try ModelEnv.init_in_place(&env, gpa, &strings, &store, mod, &cfg);

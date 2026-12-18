@@ -1,0 +1,23 @@
+id: zig-catch-empty
+valid:
+  - |
+    fn f() void {
+        write() catch |err| log(err);
+    }
+  - |
+    fn f() void {
+        write() catch |_| {};
+    }
+  - |
+    test "t" {
+        write() catch {};
+    }
+invalid:
+  - |
+    fn f() void {
+        write() catch {};
+    }
+  - |
+    fn f() void {
+        w.print("x", .{}) catch {};
+    }

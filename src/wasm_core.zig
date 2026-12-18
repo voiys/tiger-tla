@@ -98,7 +98,6 @@ export fn wasm_alloc(len: usize) ?[*]u8 {
 export fn wasm_free(ptr: ?[*]u8, len: usize) void {
     const bytes = ptr orelse return;
     if (len == 0) return;
-    assert(@intFromPtr(bytes) != 0);
     assert(len <= std.math.maxInt(isize));
     allocator.free(bytes[0..len]);
 }
@@ -394,7 +393,6 @@ export fn wasm_session_create_v1(
 }
 
 fn session_push_json(sess: *api.TraceSession, obs_json: []const u8) api.Error![]u8 {
-    assert(@intFromPtr(sess) != 0);
     var res = try sess.push(obs_json);
     defer res.deinit();
     const bytes = try api.formatStepJson(allocator, &res);
@@ -403,7 +401,6 @@ fn session_push_json(sess: *api.TraceSession, obs_json: []const u8) api.Error![]
 }
 
 fn session_finish_json(sess: *api.TraceSession) api.Error![]u8 {
-    assert(@intFromPtr(sess) != 0);
     var res = try sess.finish();
     defer res.deinit();
     const bytes = try api.formatTraceJson(allocator, &res);

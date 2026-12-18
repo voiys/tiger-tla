@@ -1,0 +1,15 @@
+id: py-subprocess-no-timeout
+valid:
+  - |
+    subprocess.run(["ls"], check=True, timeout=30)
+  - |
+    subprocess.check_output(cmd, timeout=5)
+  - |
+    other.run(["ls"])
+invalid:
+  - |
+    subprocess.run(["ls"], check=True)
+  - |
+    subprocess.check_output(cmd)
+  - |
+    subprocess.call(cmd, cwd=root)

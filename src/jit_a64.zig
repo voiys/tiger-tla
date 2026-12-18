@@ -18,7 +18,6 @@ const Inst = general_ir.Inst;
 const Op = general_ir.Op;
 const CompiledModel = general_ir.CompiledModel;
 const PackedCode = general_ir.PackedCode;
-const JitCtx = rt.JitCtx;
 const UnitSpan = jc.UnitSpan;
 
 pub const supported: bool = builtin.target.cpu.arch == .aarch64 and
@@ -895,21 +894,6 @@ const JitCompiler = struct {
             },
             1 => try self.a.mov_rr32(r_tos0, src),
             2 => try self.a.mov_rr32(r_tos1, src),
-            else => unreachable,
-        }
-    }
-
-    fn tos_replace_1_imm(self: *JitCompiler, imm: u32) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2 and self.code.len > 0);
-        assert(self.a.pos() > 0);
-        switch (self.tos_depth) {
-            0 => {
-                try self.a.sub_ri64(r_sp, r_sp, 4);
-                try self.a.mov_ri32(r_tos0, imm);
-                self.tos_depth = 1;
-            },
-            1 => try self.a.mov_ri32(r_tos0, imm),
-            2 => try self.a.mov_ri32(r_tos1, imm),
             else => unreachable,
         }
     }

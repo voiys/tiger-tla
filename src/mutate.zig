@@ -347,7 +347,6 @@ pub fn rewrite_cfg_for_probe(
 
 pub fn write_json_string(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     assert(s.len < std.math.maxInt(u32));
-    assert(@sizeOf(@TypeOf(s)) > 0);
     try w.writeByte('"');
     for (s) |c| {
         switch (c) {

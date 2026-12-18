@@ -1,0 +1,29 @@
+id: py-except-pass
+valid:
+  - |
+    try:
+        run()
+    except ValueError as err:
+        log(err)
+  - |
+    try:
+        run()
+    except ValueError:
+        recover()
+        pass
+invalid:
+  - |
+    try:
+        run()
+    except ValueError:
+        pass
+  - |
+    try:
+        run()
+    except:
+        pass
+  - |
+    try:
+        run()
+    except Exception as err:
+        pass

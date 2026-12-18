@@ -158,7 +158,6 @@ const BatchTrampFn = *const fn (ctx: *JitCtx) callconv(.c) void;
 noinline fn init_static_ctx(vm: *VmExec, ctx: *JitCtx) void {
     const sbase = @intFromPtr(&vm.stack[0]);
     assert(sbase != 0);
-    assert(@intFromPtr(vm) != 0);
     ctx.stack_base = sbase;
     ctx.stack_end = sbase + general_ir.max_vm_stack * @sizeOf(ValueId);
     ctx.nxt_packed = @intFromPtr(&vm.nxt_packed[0]);

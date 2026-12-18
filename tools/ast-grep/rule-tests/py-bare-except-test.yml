@@ -1,0 +1,23 @@
+id: py-bare-except
+valid:
+  - |
+    try:
+        run()
+    except ValueError:
+        recover()
+  - |
+    try:
+        run()
+    except Exception as err:
+        log(err)
+invalid:
+  - |
+    try:
+        run()
+    except:
+        recover()
+  - |
+    try:
+        run()
+    except:
+        pass

@@ -1230,13 +1230,6 @@ const TypeParser = struct {
         return self.toks[self.idx];
     }
 
-    fn peek_at(self: *const TypeParser, off: usize) TypeTok {
-        assert(self.toks.len > 0);
-        const pos = @min(self.idx + off, self.toks.len - 1);
-        assert(pos < self.toks.len);
-        return self.toks[pos];
-    }
-
     fn bump(self: *TypeParser) TypeTok {
         const t = self.peek();
         if (self.idx + 1 < self.toks.len) self.idx += 1;

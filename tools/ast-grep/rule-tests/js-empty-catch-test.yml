@@ -1,0 +1,17 @@
+id: js-empty-catch
+valid:
+  - |
+    try {
+      run();
+    } catch (err) {
+      throw err;
+    }
+invalid:
+  - |
+    try {
+      run();
+    } catch (err) {}
+  - |
+    try {
+      run();
+    } catch {}

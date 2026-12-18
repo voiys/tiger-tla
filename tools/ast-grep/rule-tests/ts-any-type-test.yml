@@ -1,0 +1,17 @@
+id: ts-any-type
+valid:
+  - |
+    function f(x: unknown): string {
+      return String(x);
+    }
+  - |
+    const xs: number[] = [];
+invalid:
+  - |
+    function f(x: any): string {
+      return String(x);
+    }
+  - |
+    const xs: any[] = [];
+  - |
+    const v = JSON.parse(s) as any;

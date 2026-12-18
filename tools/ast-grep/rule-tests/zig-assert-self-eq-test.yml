@@ -1,0 +1,27 @@
+id: zig-assert-self-eq
+valid:
+  - |
+    fn f(a: u32, b: u32) void {
+        assert(a == b);
+    }
+  - |
+    fn f(a: *S) void {
+        assert(a.x == a.y);
+    }
+  - |
+    fn f(s: *S) void {
+        std.debug.assert(s.next() == s.next());
+    }
+invalid:
+  - |
+    fn f(a: u32) void {
+        assert(a == a);
+    }
+  - |
+    fn f(s: *S) void {
+        assert(s.count == s.count);
+    }
+  - |
+    fn f(s: *S) void {
+        std.debug.assert(s.len == s.len);
+    }

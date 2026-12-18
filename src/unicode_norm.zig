@@ -6,7 +6,6 @@ const error_codes = @import("error_codes.zig");
 const lsp_an = @import("lsp_analyze.zig");
 const lsp_cat = @import("lsp_catalog.zig");
 const lsp_lex = @import("lsp_lex.zig");
-const lsp_text = @import("lsp_text.zig");
 
 pub const max_source_bytes: usize = 16 * 1024 * 1024;
 const max_diags: usize = 256;

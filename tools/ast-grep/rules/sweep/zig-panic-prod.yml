@@ -1,0 +1,20 @@
+id: zig-panic-prod
+language: zig
+severity: warning
+message: "@panic in library code crashes the host process."
+note: "Return an error the caller can handle. Keep @panic only for corrupted-invariant cases, with a message naming the invariant."
+files:
+  - "src/**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - kind: builtin_function
+    - has:
+        kind: builtin_identifier
+        regex: '^@panic$'
+    - not:
+        matches: in-zig-test

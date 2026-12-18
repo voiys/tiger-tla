@@ -19,6 +19,8 @@ const types = @import("types.zig");
 const dom_infer = @import("gpu_dom_infer.zig");
 const host_lower = @import("gpu_host_lower.zig");
 const jrt = @import("gpu_jit_rt.zig");
+const gpu_sim = @import("gpu_sim.zig");
+const pipeline = @import("pipeline.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
@@ -6138,7 +6140,6 @@ const ExtCompiler = struct {
             },
             else => return null,
         }
-        assert(false);
     }
 
     fn compile_fold_fcn_on_set(
@@ -13401,7 +13402,6 @@ test "gpu_lower: general constructs (IMPLIED_ACTION, dyn EXCEPT, CASE/no-OTHER, 
 
 test "gpu_lower: ValKind coercion for mixed Int union NULL, distinct enums, seq index, IF/CASE" {
     const testing = std.testing;
-    const gpu_sim = @import("gpu_sim.zig");
     const gpa = testing.allocator;
     const io = testing.io;
     var diag: LowerDiag = .{};
@@ -13532,7 +13532,6 @@ test "gpu_lower: ValKind coercion for mixed Int union NULL, distinct enums, seq 
 
 test "gpu_lower: CASE without OTHER emits immediate bail, seq cap >64 bails, has_at in CASE/LET" {
     const testing = std.testing;
-    const gpu_sim = @import("gpu_sim.zig");
     const gpa = testing.allocator;
     const io = testing.io;
     var diag: LowerDiag = .{};
@@ -13669,7 +13668,6 @@ test "gpu_lower: exact witness count through LET, nested filter, forall, and sho
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const gpu_sim = @import("gpu_sim.zig");
     const tla =
         \\---- MODULE WitnessExact ----
         \\EXTENDS Integers
@@ -13710,7 +13708,6 @@ test "gpu_lower: ReadersWriters sequence SelectSeq/ToSet/Head-tuple/bitset-union
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const gpu_sim = @import("gpu_sim.zig");
     const tla =
         \\---- MODULE RWSmall ----
         \\EXTENDS FiniteSets, Naturals, Sequences
@@ -13917,8 +13914,6 @@ test "gpu_lower: forall guard short-circuits without multiplying inner disjuncts
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const gpu_sim = @import("gpu_sim.zig");
-    const pipeline = @import("pipeline.zig");
     const tla =
         \\---- MODULE ForallShortCircuit ----
         \\EXTENDS Integers
@@ -13955,8 +13950,6 @@ test "gpu_lower: non-int in DOMAIN seq bails on non-empty and returns FALSE on e
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const gpu_sim = @import("gpu_sim.zig");
-    const pipeline = @import("pipeline.zig");
     const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
 
     const tla_nonempty =
@@ -14025,8 +14018,6 @@ test "gpu_lower: seq EXCEPT guards value evaluation with 1 <= idx <= Len(seq)" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const gpu_sim = @import("gpu_sim.zig");
-    const pipeline = @import("pipeline.zig");
     const tla =
         \\---- MODULE SeqExceptOob ----
         \\EXTENDS Integers, Sequences

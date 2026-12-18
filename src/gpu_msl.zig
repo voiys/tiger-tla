@@ -5611,7 +5611,6 @@ fn op_stack_io(op: GpuOp) ?[2]u8 {
 
 fn is_direct_write_op(op: GpuOp) bool {
     assert(@backingInt(op) <= @backingInt(GpuOp.bail));
-    assert(@sizeOf(GpuOp) > 0);
     return switch (op) {
         .assign_field,
         .patch_field,

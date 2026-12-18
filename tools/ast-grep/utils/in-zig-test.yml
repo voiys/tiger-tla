@@ -1,0 +1,6 @@
+id: in-zig-test
+language: zig
+rule:
+  inside:
+    kind: test_declaration
+    stopBy: end

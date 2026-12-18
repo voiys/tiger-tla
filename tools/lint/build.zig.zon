@@ -1,0 +1,13 @@
+.{
+    .name = .tiger_lint,
+    .version = "0.0.0",
+    .dependencies = .{
+        .zlinter = .{
+            .url = "git+https://github.com/KurtWagner/zlinter?ref=0.17.x#13c9aa94ce82d060af66f72dc9b69cc3afc0ea3d",
+            .hash = "zlinter-0.0.1-OjQ08b1sFgBvVWCbfIWjwfgKw7zQ9FjKOWOeuZIj6X0z",
+        },
+    },
+    .fingerprint = 0x89010f43618bb6ef,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "rules" },
+}

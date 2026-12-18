@@ -46,22 +46,17 @@ pub const Control = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
 
     pub fn cancel(self: *Control) void {
-        assert(@intFromPtr(self) != 0);
         self.cancelled.store(true, .release);
         assert(self.cancelled.load(.acquire));
     }
 
     pub fn reset(self: *Control) void {
-        assert(@intFromPtr(self) != 0);
         self.cancelled.store(false, .release);
         assert(!self.cancelled.load(.acquire));
     }
 
     pub fn isCancelled(self: *const Control) bool {
-        assert(@intFromPtr(self) != 0);
-        const v = self.cancelled.load(.acquire);
-        assert(v == true or v == false);
-        return v;
+        return self.cancelled.load(.acquire);
     }
 };
 
@@ -278,13 +273,11 @@ const BudgetAllocator = struct {
     exceeded: std.atomic.Value(bool) = .init(false),
 
     fn allocator(self: *BudgetAllocator) Allocator {
-        assert(@intFromPtr(self) != 0);
-        assert(@intFromPtr(&vtable) != 0);
+        assert(self.child.vtable != &vtable);
         return .{ .ptr = self, .vtable = &vtable };
     }
 
     fn begin_cap(self: *BudgetAllocator, max_bytes: ?u64) void {
-        assert(@intFromPtr(self) != 0);
         self.exceeded.store(false, .release);
         if (max_bytes) |cap_u64| {
             assert(cap_u64 >= 1);
@@ -297,27 +290,21 @@ const BudgetAllocator = struct {
     }
 
     fn set_abs_limit(self: *BudgetAllocator, abs_limit: usize) void {
-        assert(@intFromPtr(self) != 0);
         self.exceeded.store(false, .release);
         self.limit.store(abs_limit, .release);
         assert(self.limit.load(.acquire) == abs_limit);
     }
 
     fn end_cap(self: *BudgetAllocator) void {
-        assert(@intFromPtr(self) != 0);
         self.limit.store(std.math.maxInt(usize), .release);
         assert(self.limit.load(.acquire) == std.math.maxInt(usize));
     }
 
     fn was_exceeded(self: *const BudgetAllocator) bool {
-        assert(@intFromPtr(self) != 0);
-        const v = self.exceeded.load(.acquire);
-        assert(v == true or v == false);
-        return v;
+        return self.exceeded.load(.acquire);
     }
 
     fn try_reserve(self: *BudgetAllocator, delta: usize) bool {
-        assert(@intFromPtr(self) != 0);
         if (delta == 0) return true;
         const lim = self.limit.load(.acquire);
         var cur = self.live.load(.monotonic);
@@ -340,7 +327,6 @@ const BudgetAllocator = struct {
     }
 
     fn release_bytes(self: *BudgetAllocator, delta: usize) void {
-        assert(@intFromPtr(self) != 0);
         if (delta == 0) return;
         const prev = self.live.fetchSub(delta, .acq_rel);
         assert(prev >= delta);
@@ -360,13 +346,12 @@ const BudgetAllocator = struct {
         ret_addr: usize,
     ) ?[*]u8 {
         const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        assert(@intFromPtr(self) != 0);
         if (!self.try_reserve(len)) return null;
         const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse {
             self.release_bytes(len);
             return null;
         };
-        assert(@intFromPtr(ptr) != 0);
+        assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
         return ptr;
     }
 
@@ -378,7 +363,6 @@ const BudgetAllocator = struct {
         ret_addr: usize,
     ) bool {
         const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        assert(@intFromPtr(self) != 0);
         if (new_len > memory.len) {
             const grow = new_len - memory.len;
             if (!self.try_reserve(grow)) return false;
@@ -403,7 +387,6 @@ const BudgetAllocator = struct {
         ret_addr: usize,
     ) ?[*]u8 {
         const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        assert(@intFromPtr(self) != 0);
         if (new_len > memory.len) {
             const grow = new_len - memory.len;
             if (!self.try_reserve(grow)) return null;
@@ -411,12 +394,12 @@ const BudgetAllocator = struct {
                 self.release_bytes(grow);
                 return null;
             };
-            assert(@intFromPtr(ptr) != 0);
+            assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
             return ptr;
         }
         const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
         self.release_bytes(memory.len - new_len);
-        assert(@intFromPtr(ptr) != 0);
+        assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
         return ptr;
     }
 
@@ -427,10 +410,9 @@ const BudgetAllocator = struct {
         ret_addr: usize,
     ) void {
         const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        assert(@intFromPtr(self) != 0);
+        assert(self.live.load(.acquire) >= memory.len);
         self.child.rawFree(memory, alignment, ret_addr);
         self.release_bytes(memory.len);
-        assert(@intFromPtr(self) != 0);
     }
 };
 
@@ -471,9 +453,8 @@ fn raw_trace_options(opts: TraceOptions) trace_mod.TraceOptions {
 /// `reset()` to validate the next execution without re-preparing the spec.
 pub const TraceSession = opaque {
     fn impl(self: *TraceSession) *SessionHandle {
-        assert(@intFromPtr(self) != 0);
         const sh: *SessionHandle = @ptrCast(@alignCast(self));
-        assert(@intFromPtr(sh.session) != 0);
+        assert(sh.model.active.load(.acquire));
         return sh;
     }
 
@@ -566,9 +547,8 @@ pub const TraceSession = opaque {
 /// own isolated state and may run concurrently.
 pub const Model = opaque {
     fn impl(self: *Model) *ModelHandle {
-        assert(@intFromPtr(self) != 0);
         const h: *ModelHandle = @ptrCast(@alignCast(self));
-        assert(@intFromPtr(h.prepared) != 0);
+        assert(h.budget.limit.load(.acquire) >= 1);
         return h;
     }
 
@@ -645,7 +625,7 @@ pub const Model = opaque {
         } else std.math.maxInt(usize);
         sh.* = .{ .gpa = h.gpa, .model = h, .session = sess, .abs_limit = abs_lim };
         h.budget.set_abs_limit(abs_lim);
-        assert(@intFromPtr(sh) != 0);
+        assert(h.active.load(.acquire));
         return @ptrCast(sh);
     }
 
@@ -696,7 +676,7 @@ pub fn prepare(gpa: Allocator, ws: Workspace) Error!PrepareResult {
         return .{ .rejected = diag };
     };
     handle.prepared = prepared;
-    assert(@intFromPtr(handle) != 0);
+    assert(!handle.active.load(.acquire));
     return .{ .ready = @ptrCast(handle) };
 }
 

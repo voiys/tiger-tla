@@ -1,0 +1,22 @@
+id: c-abi-nonfixed-int
+language: c
+severity: error
+message: "Struct field uses a platform-sized integer type (int/long/short/unsigned) in a public C ABI header."
+note: "Use a fixed-width type from <stdint.h> (uint32_t, int64_t, uint8_t, ...) so the layout is identical on every target."
+files:
+  - "include/**/*.h"
+ignores:
+  - "**/.zig-cache/**"
+  - "**/zig-out/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: field_declaration
+  has:
+    field: type
+    any:
+      - kind: primitive_type
+        regex: '^int$'
+      - kind: sized_type_specifier
+        regex: '\b(short|long|int|unsigned|signed)\b'
+        not:
+          regex: '^(unsigned|signed)\s+char$'

@@ -1,0 +1,31 @@
+id: zig-while-true-prod
+valid:
+  - |
+    fn f() void {
+        while (i < n) : (i += 1) {}
+    }
+  - |
+    fn f() void {
+        while (it.next()) |x| {
+            use(x);
+        }
+    }
+  - |
+    test "t" {
+        while (true) {
+            break;
+        }
+    }
+invalid:
+  - |
+    fn f() void {
+        while (true) {
+            break;
+        }
+    }
+  - |
+    fn f() void {
+        while (true) {
+            if (done()) break;
+        }
+    }

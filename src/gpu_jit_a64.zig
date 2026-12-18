@@ -29,8 +29,6 @@ const FieldEqGuard = common.FieldEqGuard;
 const ValCase = common.ValCase;
 const LeadingGuard = common.LeadingGuard;
 const PredFlags = common.PredFlags;
-const StackEff = common.StackEff;
-const LoopKind = common.LoopKind;
 const LoopInfo = common.LoopInfo;
 const max_jtab_span = common.max_jtab_span;
 
@@ -39,7 +37,6 @@ pub const supported: bool = builtin.target.cpu.arch == .aarch64 and
 pub const Error = common.Error;
 
 const max_stack = common.max_stack;
-const max_loops = common.max_loops;
 const page_size: usize = jrt.page_size;
 const far_tape_threshold: usize = 1024;
 

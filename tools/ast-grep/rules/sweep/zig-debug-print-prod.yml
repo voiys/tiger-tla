@@ -1,0 +1,20 @@
+id: zig-debug-print-prod
+language: zig
+severity: warning
+message: "std.debug.print in library code writes to stderr unconditionally."
+note: "Remove it, or return the data to the caller / write through an injected writer. Only src/main.zig may print directly."
+files:
+  - "src/**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "src/main.zig"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - pattern:
+        context: "fn f() void { std.debug.print($$$ARGS); }"
+        selector: call_expression
+    - not:
+        matches: in-zig-test

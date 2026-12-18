@@ -1,0 +1,19 @@
+id: zig-assert-false
+valid:
+  - |
+    fn f(ok: bool) void {
+        assert(ok);
+    }
+  - |
+    test "t" {
+        assert(false);
+    }
+invalid:
+  - |
+    fn f() void {
+        assert(false);
+    }
+  - |
+    fn f() void {
+        std.debug.assert(false);
+    }

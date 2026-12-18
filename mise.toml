@@ -13,9 +13,25 @@ run = "zig build test --summary all"
 description = "Run TigerStyle formatting, line-length, function-length, and assertion checks"
 run = "zig build style-check"
 
+[tasks.lint]
+description = "Run fast pre-commit guardrails (ast-grep, zlinter, zwanzig, jscpd)"
+run = "python3 tools/hygiene/lint_runner.py --mode precommit --staged"
+
+[tasks.lint-sweep]
+description = "Run full-repo wide lint & consolidation sweep across all 4 tools"
+run = "python3 tools/hygiene/lint_runner.py --mode sweep"
+
+[tasks.lint-test]
+description = "Run positive/negative canary tests for all guardrail suites"
+run = "python3 tools/hygiene/lint_runner.py --mode self-test"
+
+[tasks.hooks-install]
+description = "Enable versioned .githooks pre-commit guardrails"
+run = "bash tools/hygiene/install_hooks.sh"
+
 [tasks.fmt]
 description = "Format all Zig sources"
-run = "zig fmt src/ tools/ build.zig"
+run = "zig fmt --exclude tools/lint/zig-pkg src/ tools/ build.zig"
 
 [tasks.check]
 description = "Run full local verification (style-check + tests + build)"

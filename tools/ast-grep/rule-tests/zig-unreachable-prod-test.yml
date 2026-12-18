@@ -1,0 +1,26 @@
+id: zig-unreachable-prod
+valid:
+  - |
+    fn f() !void {
+        return error.Invalid;
+    }
+  - |
+    test "t" {
+        unreachable;
+    }
+  - |
+    fn f() void {
+        write() catch unreachable;
+    }
+invalid:
+  - |
+    fn f(x: u8) u8 {
+        switch (x) {
+            0 => return 1,
+            else => unreachable,
+        }
+    }
+  - |
+    fn f() void {
+        unreachable;
+    }

@@ -223,7 +223,6 @@ const PagedBitSet = struct {
     }
 
     fn slab_bytes(comptime T: type, head: anytype) u64 {
-        assert(@sizeOf(T) > 0);
         var total: u64 = 0;
         var cur = head;
         while (cur) |node| {

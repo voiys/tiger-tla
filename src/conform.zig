@@ -32,7 +32,6 @@
 //! stack with a memo; no function in this file recurses.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
@@ -42,7 +41,6 @@ const json_doc = @import("json_doc.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const ModelEnv = eval.ModelEnv;
-const Pred = eval.Pred;
 const invalid = intern.invalid_id;
 const none_u32: u32 = std.math.maxInt(u32);
 

@@ -1,0 +1,19 @@
+id: zig-catch-discard
+language: zig
+severity: error
+message: "`catch |_| {}` silently swallows an error."
+note: "Propagate with `try`, handle the specific error, or `@panic`/log with context. Never discard it with an empty block."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  pattern:
+    context: "fn f() void { $X catch |_| {}; }"
+    selector: catch_expression

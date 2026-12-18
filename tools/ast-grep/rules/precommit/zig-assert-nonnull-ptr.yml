@@ -1,0 +1,23 @@
+id: zig-assert-nonnull-ptr
+language: zig
+severity: error
+message: "assert(@intFromPtr(p) != 0) is tautological: non-optional Zig pointers are never null."
+note: "Drop it. For an optional pointer use `if (p != null)` or unwrap it with `orelse`/`.?` instead."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - pattern:
+        context: "fn f() void { assert(@intFromPtr($X) != 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(@intFromPtr($X) != 0); }"
+        selector: call_expression

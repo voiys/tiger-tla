@@ -1,0 +1,20 @@
+id: py-except-pass
+language: python
+severity: warning
+message: "`except ...: pass` silently swallows an error."
+note: "Log or re-raise the exception, or narrow the handler to the one error you expect and comment why it is safe to ignore."
+files:
+  - "tools/**/*.py"
+  - "bench/**/*.py"
+  - "packaging/**/*.py"
+ignores:
+  - "**/__pycache__/**"
+  - "**/.venv/**"
+  - "**/venv/**"
+  - "**/node_modules/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: except_clause
+  has:
+    kind: block
+    regex: '^pass\s*$'

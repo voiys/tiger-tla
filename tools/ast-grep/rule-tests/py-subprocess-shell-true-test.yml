@@ -1,0 +1,13 @@
+id: py-subprocess-shell-true
+valid:
+  - |
+    subprocess.run(["ls", "-l"], check=True, timeout=5)
+  - |
+    subprocess.run(cmd, shell=False, timeout=5)
+invalid:
+  - |
+    subprocess.run("ls -l", shell=True)
+  - |
+    subprocess.check_output(cmd, shell=True, timeout=5)
+  - |
+    subprocess.Popen(cmd, stdout=PIPE, shell=True)

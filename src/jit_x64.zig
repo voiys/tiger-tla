@@ -921,18 +921,6 @@ const JitCompiler = struct {
         self.tos_depth = 1;
     }
 
-    fn tos_replace_2_with_imm(self: *JitCompiler, imm: u32) error{OutOfMemory}!void {
-        assert(self.tos_depth <= 2);
-        assert(self.code.len > 0);
-        if (self.tos_depth == 0) {
-            try self.a.alu_ri64(.sub, .r13, 8);
-        } else if (self.tos_depth == 1) {
-            try self.a.alu_ri64(.sub, .r13, 4);
-        }
-        try self.a.mov_ri32(.r10, imm);
-        self.tos_depth = 1;
-    }
-
     fn tos_pop_1_commit(self: *JitCompiler) error{OutOfMemory}!void {
         assert(self.tos_depth <= 2);
         assert(self.code.len > 0);

@@ -1,0 +1,15 @@
+{
+  "enabled_rules": [
+    "dupe-import",
+    "todo",
+    "file-as-struct",
+    "empty-defer",
+    "empty-errdefer",
+    "shadowed-variable",
+    "unreachable-code",
+    "return-local-ptr",
+    "deinit-lifecycle",
+    "unused-decl"
+  ],
+  "use_widening": true
+}

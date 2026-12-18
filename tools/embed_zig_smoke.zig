@@ -27,6 +27,70 @@ const main_src =
 const ok_cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\n";
 const viol_cfg = "INIT Init\nNEXT Next\nINVARIANT Strict\n";
 
+fn check_online_session(gpa: std.mem.Allocator, model: *ttla.Model) !void {
+    assert(ttla.abi_version == 1);
+    const sess = try model.startTraceSession(.{});
+    defer sess.deinit();
+    if (model.check(.{})) |_| return error.ExpectedBusy else |err| {
+        if (err != error.Busy) return error.ExpectedBusy;
+    }
+    var p1 = try sess.push("{\"holder\":0,\"step\":0}");
+    if (p1.status != .ok or p1.step != 1) return error.UnexpectedStep;
+    p1.deinit();
+    var p2 = try sess.push("{\"holder\":1,\"step\":1}");
+    if (p2.status != .ok or p2.step != 2) return error.UnexpectedStep;
+    p2.deinit();
+    var fin = try sess.finish();
+    if (fin.status != .ok or fin.states_matched != 2) return error.UnexpectedFinish;
+    fin.deinit();
+
+    try sess.reset();
+    var b1 = try sess.push("{\"holder\":0,\"step\":0}");
+    b1.deinit();
+    var b2 = try sess.push("{\"holder\":2,\"step\":1}");
+    if (b2.status != .diverged or b2.step != 2 or b2.failure == null) {
+        return error.UnexpectedStepDivergence;
+    }
+    const step_json = try ttla.formatStepJson(gpa, &b2);
+    defer gpa.free(step_json);
+    if (std.mem.indexOf(u8, step_json, "\"kind\":\"step\"") == null) return error.BadJson;
+    if (std.mem.indexOf(u8, step_json, "\"diffs\":[{") == null) return error.BadJson;
+    b2.deinit();
+}
+
+fn check_limits_and_violation(gpa: std.mem.Allocator, ws: ttla.Workspace) !void {
+    assert(ws.root.bytes.len > 0);
+    assert(ws.config != null);
+    const viol_ws: ttla.Workspace = .{
+        .root = ws.root,
+        .modules = ws.modules,
+        .config = viol_cfg,
+    };
+    var viol = try ttla.check(gpa, viol_ws, .{});
+    defer viol.deinit();
+    if (viol.status != .invariant or viol.trace_text == null) return error.ExpectedViolation;
+    const chk_json = try ttla.formatCheckJson(gpa, &viol);
+    defer gpa.free(chk_json);
+    if (std.mem.indexOf(u8, chk_json, "\"violated_name\":\"Strict\"") == null) {
+        return error.BadJson;
+    }
+
+    var mem_lim = try ttla.check(gpa, ws, .{ .limits = .{ .max_bytes = 64 } });
+    defer mem_lim.deinit();
+    if (mem_lim.status != .memory_limit or mem_lim.exit_code == 0) {
+        return error.ExpectedMemoryLimit;
+    }
+    var lim = try ttla.check(gpa, ws, .{ .limits = .{ .max_states = 2 } });
+    defer lim.deinit();
+    if (lim.status != .state_limit or lim.exit_code == 0) return error.ExpectedStateLimit;
+
+    var ctrl: ttla.Control = .{};
+    ctrl.cancel();
+    var c_res = try ttla.check(gpa, ws, .{ .control = &ctrl });
+    defer c_res.deinit();
+    if (c_res.status != .cancelled or c_res.exit_code == 0) return error.ExpectedCancelled;
+}
+
 fn run_checks(gpa: std.mem.Allocator) !void {
     assert(ttla.abi_version == 1);
     assert(ttla.json_schema_version == 1);
@@ -36,7 +100,6 @@ fn run_checks(gpa: std.mem.Allocator) !void {
         .config = ok_cfg,
     };
 
-    // Prepared model repeated reuse (50 alternating valid + diverging traces) + lifetime check.
     const model = switch (try ttla.prepare(gpa, ws)) {
         .ready => |m| m,
         .rejected => |d| {
@@ -68,35 +131,7 @@ fn run_checks(gpa: std.mem.Allocator) !void {
         }
         kept_chk = try model.check(.{});
         if (kept_chk.status != .ok or kept_chk.distinct != 6) return error.UnexpectedCheckCount;
-
-        // Online TraceSession: exclusive lease, push, reset, diverge, release.
-        const sess = try model.startTraceSession(.{});
-        if (model.check(.{})) |_| return error.ExpectedBusy else |err| {
-            if (err != error.Busy) return error.ExpectedBusy;
-        }
-        var p1 = try sess.push("{\"holder\":0,\"step\":0}");
-        if (p1.status != .ok or p1.step != 1) return error.UnexpectedStep;
-        p1.deinit();
-        var p2 = try sess.push("{\"holder\":1,\"step\":1}");
-        if (p2.status != .ok or p2.step != 2) return error.UnexpectedStep;
-        p2.deinit();
-        var fin = try sess.finish();
-        if (fin.status != .ok or fin.states_matched != 2) return error.UnexpectedFinish;
-        fin.deinit();
-
-        try sess.reset();
-        var b1 = try sess.push("{\"holder\":0,\"step\":0}");
-        b1.deinit();
-        var b2 = try sess.push("{\"holder\":2,\"step\":1}");
-        if (b2.status != .diverged or b2.step != 2 or b2.failure == null) {
-            return error.UnexpectedStepDivergence;
-        }
-        const step_json = try ttla.formatStepJson(gpa, &b2);
-        defer gpa.free(step_json);
-        if (std.mem.indexOf(u8, step_json, "\"kind\":\"step\"") == null) return error.BadJson;
-        if (std.mem.indexOf(u8, step_json, "\"diffs\":[{") == null) return error.BadJson;
-        b2.deinit();
-        sess.deinit();
+        try check_online_session(gpa, model);
     }
     defer kept_ok.deinit();
     defer kept_div.deinit();
@@ -106,37 +141,7 @@ fn run_checks(gpa: std.mem.Allocator) !void {
     defer gpa.free(tr_json);
     if (std.mem.indexOf(u8, tr_json, "\"schema_version\":1") == null) return error.BadJson;
     if (std.mem.indexOf(u8, tr_json, "\"diffs\":[{") == null) return error.BadJson;
-
-    // One-shot invariant violation exposes full trace in JSON v1.
-    const viol_ws: ttla.Workspace = .{
-        .root = ws.root,
-        .modules = ws.modules,
-        .config = viol_cfg,
-    };
-    var viol = try ttla.check(gpa, viol_ws, .{});
-    defer viol.deinit();
-    if (viol.status != .invariant or viol.trace_text == null) return error.ExpectedViolation;
-    const chk_json = try ttla.formatCheckJson(gpa, &viol);
-    defer gpa.free(chk_json);
-    if (std.mem.indexOf(u8, chk_json, "\"violated_name\":\"Strict\"") == null) {
-        return error.BadJson;
-    }
-
-    // Fail-closed limits (max_bytes, max_states) and cancellation.
-    var mem_lim = try ttla.check(gpa, ws, .{ .limits = .{ .max_bytes = 64 } });
-    defer mem_lim.deinit();
-    if (mem_lim.status != .memory_limit or mem_lim.exit_code == 0) {
-        return error.ExpectedMemoryLimit;
-    }
-    var lim = try ttla.check(gpa, ws, .{ .limits = .{ .max_states = 2 } });
-    defer lim.deinit();
-    if (lim.status != .state_limit or lim.exit_code == 0) return error.ExpectedStateLimit;
-
-    var ctrl: ttla.Control = .{};
-    ctrl.cancel();
-    var c_res = try ttla.check(gpa, ws, .{ .control = &ctrl });
-    defer c_res.deinit();
-    if (c_res.status != .cancelled or c_res.exit_code == 0) return error.ExpectedCancelled;
+    try check_limits_and_violation(gpa, ws);
 }
 
 pub fn main() !void {

@@ -1,0 +1,32 @@
+id: zig-assert-compound-and
+valid:
+  - |
+    fn f(a: bool, b: bool) void {
+        assert(a);
+        assert(b);
+    }
+  - |
+    fn f(a: bool, b: bool) void {
+        assert(a or b);
+    }
+  - |
+    test "t" {
+        assert(a and b);
+    }
+  - |
+    fn f(c: bool, a: bool, b: bool) void {
+        if (c) assert(a and b);
+    }
+invalid:
+  - |
+    fn f(a: bool, b: bool) void {
+        assert(a and b);
+    }
+  - |
+    fn f(a: u32, b: u32) void {
+        assert(a > 0 and b > 0);
+    }
+  - |
+    fn f(a: bool, b: bool, c: bool) void {
+        assert(a and b and c);
+    }

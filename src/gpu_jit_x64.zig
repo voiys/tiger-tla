@@ -25,11 +25,8 @@ const Asm = x64.Asm;
 const Reg = x64.Reg;
 const ExecCtx = jrt.ExecCtx;
 const FinalOffs = common.FinalOffs;
-const FieldEqGuard = common.FieldEqGuard;
 const ValCase = common.ValCase;
 const LeadingGuard = common.LeadingGuard;
-const PredFlags = common.PredFlags;
-const StackEff = common.StackEff;
 const max_jtab_span = common.max_jtab_span;
 
 pub const supported: bool = jrt.supported;

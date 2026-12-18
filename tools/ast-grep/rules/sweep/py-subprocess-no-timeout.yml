@@ -1,0 +1,27 @@
+id: py-subprocess-no-timeout
+language: python
+severity: warning
+message: "subprocess call without timeout= can hang forever."
+note: "Add timeout=<seconds> and handle subprocess.TimeoutExpired."
+files:
+  - "tools/**/*.py"
+  - "bench/**/*.py"
+  - "packaging/**/*.py"
+ignores:
+  - "**/__pycache__/**"
+  - "**/.venv/**"
+  - "**/venv/**"
+  - "**/node_modules/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: call
+  has:
+    field: function
+    regex: '^subprocess\.(run|call|check_call|check_output)$'
+  not:
+    has:
+      field: arguments
+      kind: argument_list
+      has:
+        kind: keyword_argument
+        regex: '^timeout\s*='

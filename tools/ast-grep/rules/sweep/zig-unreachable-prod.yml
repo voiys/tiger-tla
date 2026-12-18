@@ -1,0 +1,26 @@
+id: zig-unreachable-prod
+language: zig
+severity: info
+message: "`unreachable` outside a test is undefined behavior in release builds if the claim is wrong."
+note: "Prove it with an assert just above, or return an error. Keep `unreachable` only for genuinely impossible branches."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    # `unreachable` is an anonymous keyword token in tree-sitter-zig, so it
+    # cannot be selected with `kind:`; a bare pattern matches it.
+    - pattern: unreachable
+    - not:
+        matches: in-zig-test
+    # `catch unreachable` is reported by zig-catch-unreachable-prod.
+    - not:
+        inside:
+          kind: catch_expression

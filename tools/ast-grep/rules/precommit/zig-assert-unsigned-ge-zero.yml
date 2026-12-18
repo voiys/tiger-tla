@@ -1,0 +1,41 @@
+id: zig-assert-unsigned-ge-zero
+language: zig
+severity: error
+message: "assert(X >= 0) on an unsigned quantity (.len, .count(), @intFromPtr, @intFromEnum) is always true."
+note: "Assert an upper bound or a relation to another value (e.g. len <= capacity) instead of >= 0."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - pattern:
+        context: "fn f() void { assert($X.len >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert($X.count() >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert(@intFromPtr($X) >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert(@intFromEnum($X) >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert($X.len >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert($X.count() >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(@intFromPtr($X) >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(@intFromEnum($X) >= 0); }"
+        selector: call_expression

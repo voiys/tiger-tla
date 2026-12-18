@@ -1,0 +1,13 @@
+id: ts-console-log-prod
+valid:
+  - |
+    console.error("boom", err);
+  - |
+    logger.log("hello");
+invalid:
+  - |
+    console.log("debug", value);
+  - |
+    function f() {
+      console.log(1);
+    }

@@ -5743,7 +5743,6 @@ const Lowerer = struct {
 
     fn is_set_sym(v: SymVal) bool {
         comptime assert(@typeInfo(SymVal).@"union".field_names.len >= 13);
-        assert(@sizeOf(SymVal) > 0);
         return switch (v) {
             .set_const,
             .set_interval,
@@ -12274,14 +12273,12 @@ pub const CtiResult = struct {
 
 fn free_bindings(gpa: Allocator, list: []VarBinding) void {
     assert(list.len < invalid);
-    assert(@sizeOf(VarBinding) > 0);
     for (list) |*b| b.deinit(gpa);
     if (list.len > 0) gpa.free(list);
 }
 
 fn free_diffs(gpa: Allocator, list: []VarDiff) void {
     assert(list.len < invalid);
-    assert(@sizeOf(VarDiff) > 0);
     for (list) |*d| d.deinit(gpa);
     if (list.len > 0) gpa.free(list);
 }
@@ -13837,7 +13834,6 @@ const TestHarness = struct {
         const parser_mod = @import("parser.zig");
         const cfg_mod = @import("cfg_parser.zig");
         assert(tla_src.len > 0 and cfg_src.len > 0);
-        assert(@sizeOf(TestHarness) > 0);
         try intern.StringPool.init_in_place(&self.strings, gpa);
         errdefer self.strings.deinit(gpa);
         ast.AstStore.init_in_place(&self.store);
@@ -14376,7 +14372,6 @@ test "prove: solver budget exhaustion and unsupported constructs return unknown 
 }
 
 fn gen_fuzz_int_spec(gpa: Allocator, rng: std.Random) ![]u8 {
-    assert(@sizeOf(std.Random) > 0);
     const x0 = rng.intRangeAtMost(i32, 0, 3);
     const y0 = rng.intRangeAtMost(i32, 0, 3);
     const lim = rng.intRangeAtMost(i32, 2, 5);
@@ -14410,7 +14405,6 @@ fn gen_fuzz_int_spec(gpa: Allocator, rng: std.Random) ![]u8 {
 }
 
 fn gen_fuzz_fcn_set_spec(gpa: Allocator, rng: std.Random) ![]u8 {
-    assert(@sizeOf(std.Random) > 0);
     const init_a: []const u8 = if (rng.boolean()) "\"idle\"" else "\"busy\"";
     const init_s: []const u8 = if (rng.boolean()) "{}" else "{CHOOSE q \\in Procs : TRUE}";
     const guard_card = rng.intRangeAtMost(u8, 1, 2);
@@ -14446,7 +14440,6 @@ fn check_fuzz_instance(
     counts: *[5]u32,
 ) !void {
     assert(tla.len > 0 and cfg.len > 0);
-    assert(@sizeOf(ExplicitOracle) > 0);
     var h: TestHarness = undefined;
     try h.init_in_place(gpa, tla, cfg);
     defer h.deinit(gpa);
@@ -14535,7 +14528,6 @@ test "prove: differential randomized fuzz test vs explicit BFS (0 false proofs, 
 }
 
 fn gen_fuzz_rec_spec(gpa: Allocator, rng: std.Random) ![]u8 {
-    assert(@sizeOf(std.Random) > 0);
     const a0 = rng.intRangeAtMost(i32, 0, 2);
     const b0 = rng.intRangeAtMost(i32, 0, 2);
     const lim = rng.intRangeAtMost(i32, 2, 4);

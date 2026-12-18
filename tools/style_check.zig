@@ -3,7 +3,6 @@ const assert = std.debug.assert;
 
 const line_len_max: u32 = 100;
 const fn_len_max: u32 = 70;
-const fn_body_cap: u32 = 2048;
 
 const FileStats = struct {
     fn_count: u32 = 0,
@@ -15,7 +14,7 @@ const FileStats = struct {
 pub fn main(init: std.process.Init.Minimal) !void {
     var io_threaded: std.Io.Threaded = .init_single_threaded;
     const io = io_threaded.io();
-    const gpa = std.heap.page_allocator;
+    const gpa = std.heap.smp_allocator;
     _ = init;
 
     const dirs = [_][]const u8{ "src", "src/pcal" };
@@ -104,7 +103,7 @@ fn analyze_file(name: []const u8, src: []const u8, _: std.Io) FileStats {
         if (std.mem.indexOf(u8, trimmed, "assert(") != null) {
             stats.assert_count += 1;
         }
-        if (!in_fn and is_fn_decl(trimmed)) {
+        if (!in_fn and is_fn_decl(trimmed) and !is_type_factory(trimmed)) {
             in_fn = true;
             fn_start_line = line_no;
             brace_depth = 0;
@@ -115,7 +114,7 @@ fn analyze_file(name: []const u8, src: []const u8, _: std.Io) FileStats {
             scan_braces(trimmed, &brace_depth, &fn_brace_seen);
             if (fn_brace_seen and brace_depth <= 0) {
                 const len = line_no - fn_start_line + 1;
-                if (len > fn_len_max and len < fn_body_cap) {
+                if (len > fn_len_max) {
                     stats.long_fn_count += 1;
                     std.debug.print(
                         "STYLE FAIL {s}:{d}: function length {d} > {d}\n",
@@ -163,5 +162,20 @@ fn is_fn_decl(trimmed: []const u8) bool {
         std.mem.startsWith(u8, trimmed, "fn ") or
         std.mem.startsWith(u8, trimmed, "pub inline fn ") or
         std.mem.startsWith(u8, trimmed, "inline fn ") or
+        std.mem.startsWith(u8, trimmed, "noinline fn ") or
+        std.mem.startsWith(u8, trimmed, "pub noinline fn ") or
         std.mem.startsWith(u8, trimmed, "export fn ");
+}
+
+/// Comptime type factories (`fn Foo(comptime T: type) type {`) wrap whole structs, so their
+/// own length is meaningless. They are skipped here, which leaves every method declared
+/// inside the returned struct to be checked as an ordinary function.
+fn is_type_factory(trimmed: []const u8) bool {
+    assert(trimmed.len > 0);
+    assert(is_fn_decl(trimmed));
+    const code = if (std.mem.indexOf(u8, trimmed, "//")) |c| trimmed[0..c] else trimmed;
+    const marker = ") type";
+    const idx = std.mem.indexOf(u8, code, marker) orelse return false;
+    const rest = code[idx + marker.len ..];
+    return rest.len == 0 or rest[0] == ' ' or rest[0] == '{';
 }

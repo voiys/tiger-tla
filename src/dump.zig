@@ -8,6 +8,7 @@
 //!
 //! Nothing here recurses; every loop is bounded by the graph's sizes.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -450,7 +451,7 @@ fn format_trace_tlcaction(
 fn write_bytes_path(io: std.Io, path: []const u8, bytes: []const u8) TraceIoError!void {
     assert(path.len > 0);
     assert(bytes.len <= std.math.maxInt(u32));
-    if (comptime @import("builtin").os.tag == .freestanding) return error.IoFailed;
+    if (comptime builtin.os.tag == .freestanding) return error.IoFailed;
     const base = std.fs.path.basename(path);
     if (base.len == 0) return error.IoFailed;
     const dir_path = std.fs.path.dirname(path) orelse ".";
@@ -513,7 +514,7 @@ pub fn write_trace_dump(
 fn read_bytes_path(io: std.Io, gpa: std.mem.Allocator, path: []const u8) TraceIoError![]u8 {
     assert(path.len > 0);
     assert(path.len <= std.math.maxInt(u32));
-    if (comptime @import("builtin").os.tag == .freestanding) return error.IoFailed;
+    if (comptime builtin.os.tag == .freestanding) return error.IoFailed;
     const base = std.fs.path.basename(path);
     if (base.len == 0) return error.IoFailed;
     const dir_path = std.fs.path.dirname(path) orelse ".";

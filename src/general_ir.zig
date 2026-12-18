@@ -23602,6 +23602,20 @@ pub const VmExec = struct {
                 &st.sp,
             )),
             .powerset, .big_union, .domain => try self.exec_unary_val_jit(inst.op, rc.pool, &st.sp),
+            else => try self.step_one_interp_val_rest(rc, inst, st),
+        };
+        return if (r != .ok) self.fail_outcome(r, rc.spans[cur_pc]) else null;
+    }
+
+    inline fn step_one_interp_val_rest(
+        self: *VmExec,
+        rc: *const RunCtx,
+        inst: Inst,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(st.sp <= max_vm_stack);
+        assert(rc.pool.empty_set != none);
+        return switch (inst.op) {
             .mk_tuple,
             .mk_record,
             .mk_rec_set,
@@ -23639,7 +23653,6 @@ pub const VmExec = struct {
             => self.step_bool_stack_interp(rc, inst, st),
             else => try self.step_arith_eq_interp(rc, inst, st),
         };
-        return if (r != .ok) self.fail_outcome(r, rc.spans[cur_pc]) else null;
     }
 
     pub noinline fn step_one_interp(
@@ -24890,28 +24903,37 @@ pub const VmExec = struct {
         const arity: usize = def.arity;
         assert(st.sp >= arity and def.num_locals >= arity);
         const primed_swap = inst.flags != 0;
-        const prev_cur = rc.cur;
-        const prev_cur_slots = if (rc.packed_ctx) |pc| pc.cur_slots else &.{};
+        var frame: CallFrame = .{
+            .ret_pc = st.pc,
+            .prev_base = st.base,
+            .prev_local_base = st.local_base,
+            .def_id = inst.a,
+            .lp_base = st.lp,
+            .ep_base = st.ep,
+            .bp_base = st.bp,
+            .cp_base = st.cp,
+            .tp_base = st.tp,
+            .primed_swap = primed_swap,
+            .prev_cur = rc.cur,
+            .prev_cur_slots = if (rc.packed_ctx) |pc| pc.cur_slots else &.{},
+        };
         if (primed_swap) {
             if (arity != 0 or !self.apply_primed_swap(rc, def, st)) return .fallback;
         }
         const args = self.stack[st.sp - arity .. st.sp];
-        var memo_active = false;
-        var memo_slot: u16 = 0;
-        var memo_key = value.Fp128.zero;
         if (def.is_pure and !(self.skip_top_rec_memo and st.call_depth == 0)) {
             if (try self.probe_rec_memo(
                 rc,
                 inst.a,
                 def.read_cur_mask,
                 args,
-                &memo_slot,
-                &memo_key,
-                &memo_active,
+                &frame.memo_slot,
+                &frame.memo_key,
+                &frame.memo_active,
             )) |hit| {
                 if (primed_swap) {
-                    rc.cur = prev_cur;
-                    if (rc.packed_ctx) |pc| pc.cur_slots = prev_cur_slots;
+                    rc.cur = frame.prev_cur;
+                    if (rc.packed_ctx) |pc| pc.cur_slots = frame.prev_cur_slots;
                 }
                 self.store_call0(rc, inst.a, primed_swap, hit, st);
                 st.sp -= arity;
@@ -24920,6 +24942,22 @@ pub const VmExec = struct {
                 return null;
             }
         }
+        return self.exec_call_enter(rc_orig, rc, inst, st, frame);
+    }
+
+    inline fn exec_call_enter(
+        self: *VmExec,
+        rc_orig: *const RunCtx,
+        rc: *RunCtx,
+        inst: Inst,
+        st: *VmState,
+        frame: CallFrame,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(frame.def_id == inst.a and frame.ret_pc == st.pc);
+        const def = rc.model.rec_defs[inst.a];
+        const arity: usize = def.arity;
+        assert(st.sp >= arity and def.num_locals >= arity);
+        const args = self.stack[st.sp - arity .. st.sp];
         const use_packed_rec = if (rc.packed_ctx) |pctx|
             pctx.code != null and rc.code.ptr == pctx.code.?.ptr and
                 inst.a < pctx.rec_entries.len and pctx.rec_entries[inst.a] != invalid_pc
@@ -24948,23 +24986,7 @@ pub const VmExec = struct {
         {
             return .fallback;
         }
-        self.calls[st.call_depth] = .{
-            .ret_pc = st.pc,
-            .prev_base = st.base,
-            .prev_local_base = st.local_base,
-            .def_id = inst.a,
-            .lp_base = st.lp,
-            .ep_base = st.ep,
-            .bp_base = st.bp,
-            .cp_base = st.cp,
-            .tp_base = st.tp,
-            .memo_active = memo_active,
-            .memo_slot = memo_slot,
-            .memo_key = memo_key,
-            .primed_swap = primed_swap,
-            .prev_cur = prev_cur,
-            .prev_cur_slots = prev_cur_slots,
-        };
+        self.calls[st.call_depth] = frame;
         if (arity > 0) @memcpy(self.locals[new_local_base..][0..arity], args);
         st.sp -= arity;
         if (def.num_locals > arity) {
@@ -24974,7 +24996,7 @@ pub const VmExec = struct {
             rc.code = rc_orig.model.code;
             rc.spans = rc_orig.model.spans;
         }
-        if (primed_swap) st.primed_swap_depth += 1;
+        if (frame.primed_swap) st.primed_swap_depth += 1;
         st.call_depth += 1;
         st.local_base = new_local_base;
         st.base = target_entry;
@@ -26326,41 +26348,9 @@ pub const VmExec = struct {
     ) error{OutOfMemory}!?RunOutcome {
         assert(st.cp <= max_vm_cps);
         assert(st.n_assigned <= max_mask_vars);
-        if (st.cp == 0) {
-            if (rc.packed_ctx == null) {
-                while (st.n_assigned > 0) {
-                    st.n_assigned -= 1;
-                    self.nxt_buf[self.trail[st.n_assigned]] = none;
-                }
-            } else {
-                st.n_assigned = 0;
-                st.nxt_packed_mask = 0;
-            }
-            return if (rc.enabled_vars != null or rc.enabled_plain)
-                .{ .bool_v = false }
-            else
-                .action_done;
-        }
+        if (st.cp == 0) return self.backtrack_exhausted(rc, st);
         const c = &self.cps[st.cp - 1];
-        while (st.n_assigned > c.trail_len) {
-            st.n_assigned -= 1;
-            const vi = self.trail[st.n_assigned];
-            if (rc.packed_ctx) |pctx| {
-                const start = pctx.schema.var_slot_start[vi];
-                const cnt = pctx.schema.var_slot_count[vi];
-                @memcpy(self.nxt_packed[start..][0..cnt], pctx.cur_slots[start..][0..cnt]);
-                st.nxt_packed_mask &= ~(@as(u64, 1) << @intCast(vi));
-            } else {
-                self.nxt_buf[vi] = none;
-            }
-        }
-        st.sp = c.sp;
-        st.lp = c.lp;
-        st.ep = c.ep;
-        st.bp = c.bp;
-        st.tp = c.tp;
-        value.truncate_list(&self.build_buf, 0);
-        value.truncate_list(&self.build_keys, 0);
+        self.backtrack_restore(rc, c, st);
         if (c.kind == .disj) {
             st.pc = c.alt_pc;
             st.cp -= 1;
@@ -26400,6 +26390,66 @@ pub const VmExec = struct {
             .disj => unreachable,
         };
         st.pc = c.alt_pc;
+        return self.backtrack_rebind(rc, c, v, span, st);
+    }
+
+    inline fn backtrack_exhausted(self: *VmExec, rc: *const RunCtx, st: *VmState) RunOutcome {
+        assert(st.cp == 0);
+        assert(st.n_assigned <= max_mask_vars);
+        if (rc.packed_ctx == null) {
+            while (st.n_assigned > 0) {
+                st.n_assigned -= 1;
+                self.nxt_buf[self.trail[st.n_assigned]] = none;
+            }
+        } else {
+            st.n_assigned = 0;
+            st.nxt_packed_mask = 0;
+        }
+        return if (rc.enabled_vars != null or rc.enabled_plain)
+            .{ .bool_v = false }
+        else
+            .action_done;
+    }
+
+    inline fn backtrack_restore(
+        self: *VmExec,
+        rc: *const RunCtx,
+        c: *const ChoicePoint,
+        st: *VmState,
+    ) void {
+        assert(st.cp > 0 and st.cp <= max_vm_cps);
+        assert(c == &self.cps[st.cp - 1]);
+        while (st.n_assigned > c.trail_len) {
+            st.n_assigned -= 1;
+            const vi = self.trail[st.n_assigned];
+            if (rc.packed_ctx) |pctx| {
+                const start = pctx.schema.var_slot_start[vi];
+                const cnt = pctx.schema.var_slot_count[vi];
+                @memcpy(self.nxt_packed[start..][0..cnt], pctx.cur_slots[start..][0..cnt]);
+                st.nxt_packed_mask &= ~(@as(u64, 1) << @intCast(vi));
+            } else {
+                self.nxt_buf[vi] = none;
+            }
+        }
+        st.sp = c.sp;
+        st.lp = c.lp;
+        st.ep = c.ep;
+        st.bp = c.bp;
+        st.tp = c.tp;
+        value.truncate_list(&self.build_buf, 0);
+        value.truncate_list(&self.build_keys, 0);
+    }
+
+    inline fn backtrack_rebind(
+        self: *VmExec,
+        rc: *const RunCtx,
+        c: *const ChoicePoint,
+        v: ValueId,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(c.kind != .disj);
+        assert(st.pc == c.alt_pc);
         if (c.kind == .iter_intv or c.kind == .iter_set or c.kind == .iter_fcn_dom or
             c.kind == .iter_rec_dom or c.kind == .iter_bitset or c.kind == .iter_powerset)
         {
@@ -26968,6 +27018,28 @@ pub const VmExec = struct {
         return null;
     }
 
+    inline fn choice_point_at(
+        st: *const VmState,
+        kind: CpKind,
+        slot: u16,
+        arity: u8,
+    ) ChoicePoint {
+        assert(st.cp < max_vm_cps);
+        assert(st.pc <= std.math.maxInt(u32));
+        return .{
+            .kind = kind,
+            .alt_pc = @intCast(st.pc),
+            .trail_len = st.n_assigned,
+            .sp = @intCast(st.sp),
+            .lp = @intCast(st.lp),
+            .ep = @intCast(st.ep),
+            .bp = @intCast(st.bp),
+            .tp = @intCast(st.tp),
+            .slot_or_var = slot,
+            .arity = arity,
+        };
+    }
+
     noinline fn exec_choice_domain_init(
         self: *VmExec,
         rc: *const RunCtx,
@@ -26990,20 +27062,10 @@ pub const VmExec = struct {
             if (bs != .ok) return self.fail_outcome(bs, span);
             if (eo.n > 1) {
                 if (st.cp >= max_vm_cps) return .fallback;
-                self.cps[st.cp] = .{
-                    .kind = .iter_intv,
-                    .alt_pc = @intCast(st.pc),
-                    .trail_len = st.n_assigned,
-                    .sp = @intCast(st.sp),
-                    .lp = @intCast(st.lp),
-                    .ep = @intCast(st.ep),
-                    .bp = @intCast(st.bp),
-                    .tp = @intCast(st.tp),
-                    .slot_or_var = slot,
-                    .arity = arity,
-                    .cur_i = 2,
-                    .hi_i = @intCast(eo.n),
-                };
+                var cp = choice_point_at(st, .iter_intv, slot, arity);
+                cp.cur_i = 2;
+                cp.hi_i = @intCast(eo.n);
+                self.cps[st.cp] = cp;
                 st.cp += 1;
             }
             return null;
@@ -27020,21 +27082,12 @@ pub const VmExec = struct {
             if (bs != .ok) return self.fail_outcome(bs, span);
             if (eo.n > 1) {
                 if (st.cp >= max_vm_cps) return .fallback;
-                self.cps[st.cp] = .{
-                    .kind = if (eo.tag == .fcn) .iter_fcn_dom else .iter_rec_dom,
-                    .alt_pc = @intCast(st.pc),
-                    .trail_len = st.n_assigned,
-                    .sp = @intCast(st.sp),
-                    .lp = @intCast(st.lp),
-                    .ep = @intCast(st.ep),
-                    .bp = @intCast(st.bp),
-                    .tp = @intCast(st.tp),
-                    .slot_or_var = slot,
-                    .arity = arity,
-                    .set_c = obj,
-                    .idx = 1,
-                    .len = eo.n,
-                };
+                const kind: CpKind = if (eo.tag == .fcn) .iter_fcn_dom else .iter_rec_dom;
+                var cp = choice_point_at(st, kind, slot, arity);
+                cp.set_c = obj;
+                cp.idx = 1;
+                cp.len = eo.n;
+                self.cps[st.cp] = cp;
                 st.cp += 1;
             }
             return null;
@@ -27081,20 +27134,10 @@ pub const VmExec = struct {
             if (bs != .ok) return self.fail_outcome(bs, span);
             if (lo < hi) {
                 if (st.cp >= max_vm_cps) return .fallback;
-                self.cps[st.cp] = .{
-                    .kind = .iter_intv,
-                    .alt_pc = @intCast(st.pc),
-                    .trail_len = st.n_assigned,
-                    .sp = @intCast(st.sp),
-                    .lp = @intCast(st.lp),
-                    .ep = @intCast(st.ep),
-                    .bp = @intCast(st.bp),
-                    .tp = @intCast(st.tp),
-                    .slot_or_var = inst.a,
-                    .arity = arity,
-                    .cur_i = lo + 1,
-                    .hi_i = hi,
-                };
+                var cp = choice_point_at(st, .iter_intv, inst.a, arity);
+                cp.cur_i = lo + 1;
+                cp.hi_i = hi;
+                self.cps[st.cp] = cp;
                 st.cp += 1;
             }
             return null;
@@ -27107,21 +27150,11 @@ pub const VmExec = struct {
         if (bs != .ok) return self.fail_outcome(bs, span);
         if (n > 1) {
             if (st.cp >= max_vm_cps) return .fallback;
-            self.cps[st.cp] = .{
-                .kind = .iter_set,
-                .alt_pc = @intCast(st.pc),
-                .trail_len = st.n_assigned,
-                .sp = @intCast(st.sp),
-                .lp = @intCast(st.lp),
-                .ep = @intCast(st.ep),
-                .bp = @intCast(st.bp),
-                .tp = @intCast(st.tp),
-                .slot_or_var = inst.a,
-                .arity = arity,
-                .set_c = c,
-                .idx = 1,
-                .len = n,
-            };
+            var cp = choice_point_at(st, .iter_set, inst.a, arity);
+            cp.set_c = c;
+            cp.idx = 1;
+            cp.len = n;
+            self.cps[st.cp] = cp;
             st.cp += 1;
         }
         return null;
@@ -29014,7 +29047,6 @@ pub const VmExec = struct {
             .call_builtin => return self.exec_builtin_fast(rc, inst, sp),
             else => return self.exec_val_other(op, rc, inst, st),
         }
-        return .ok;
     }
 
     inline fn exec_eqv_op(self: *VmExec, sp: *usize) StepStatus {
@@ -29374,13 +29406,7 @@ pub const VmExec = struct {
         const arity: usize = inst.b;
         assert(arity == def.arity and st.sp >= arity);
         if (st.sp - arity >= max_vm_stack) return .fallback;
-        const nvm = self.nested_vm orelse blk: {
-            const ptr = try rc.pool.gpa.create(VmExec);
-            ptr.* = .{};
-            self.nested_vm = ptr;
-            self.nested_vm_gpa = rc.pool.gpa;
-            break :blk ptr;
-        };
+        const nvm = try self.nested_vm_acquire(rc);
         nvm.disable_jit = self.disable_jit;
         const n_vars: u32 = if (rc.packed_ctx) |p| p.schema.n_vars else @intCast(rc.cur.len);
         var sub_pctx: PackedExecCtx = undefined;
@@ -29419,7 +29445,7 @@ pub const VmExec = struct {
         if (arity > 0) @memcpy(nvm.locals[0..arity], args_slice);
         if (def.num_locals > arity) @memset(nvm.locals[arity..def.num_locals], none);
         st.sp -= arity;
-        var out = try nvm.run(&.{
+        const out = try nvm.run(&.{
             .model = rc.model,
             .code = sub_code,
             .spans = sub_spans,
@@ -29432,24 +29458,66 @@ pub const VmExec = struct {
             .packed_ctx = sub_pctx_ptr,
         }, sub_entry);
         if (out == .fallback and sub_pctx_ptr != null and sub_pctx.shape_mismatch) {
-            if (try materialize_enabled_cur(nvm, rc.packed_ctx.?, rc.pool, n_vars)) |fail_st| {
-                return self.fail_outcome(fail_st, rc.spans[cur_pc]);
-            }
-            if (arity > 0) @memcpy(nvm.locals[0..arity], args_slice);
-            if (def.num_locals > arity) @memset(nvm.locals[arity..def.num_locals], none);
-            out = try nvm.run(&.{
-                .model = rc.model,
-                .code = rc.model.code,
-                .spans = rc.model.spans,
-                .pool = rc.pool,
-                .ctx = rc.ctx,
-                .def_cache = rc.def_cache,
-                .cur = nvm.mat_cur[0..n_vars],
-                .n_vars = n_vars,
-                .enabled_plain = true,
-                .packed_ctx = null,
-            }, def.entry);
+            return self.exec_eval_enabled_rerun(nvm, rc, cur_pc, def, args_slice, n_vars, st);
         }
+        return self.exec_eval_enabled_finish(rc, cur_pc, out, st);
+    }
+
+    inline fn nested_vm_acquire(self: *VmExec, rc: *const RunCtx) error{OutOfMemory}!*VmExec {
+        assert(self.nested_vm == null or self.nested_vm_gpa != null);
+        const nvm = self.nested_vm orelse blk: {
+            const ptr = try rc.pool.gpa.create(VmExec);
+            ptr.* = .{};
+            self.nested_vm = ptr;
+            self.nested_vm_gpa = rc.pool.gpa;
+            break :blk ptr;
+        };
+        assert(nvm != self);
+        return nvm;
+    }
+
+    inline fn exec_eval_enabled_rerun(
+        self: *VmExec,
+        nvm: *VmExec,
+        rc: *const RunCtx,
+        cur_pc: usize,
+        def: CompiledDef,
+        args_slice: []const ValueId,
+        n_vars: u32,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(rc.packed_ctx != null and cur_pc < rc.spans.len);
+        assert(def.arity == args_slice.len);
+        const arity = args_slice.len;
+        if (try materialize_enabled_cur(nvm, rc.packed_ctx.?, rc.pool, n_vars)) |fail_st| {
+            return self.fail_outcome(fail_st, rc.spans[cur_pc]);
+        }
+        if (arity > 0) @memcpy(nvm.locals[0..arity], args_slice);
+        if (def.num_locals > arity) @memset(nvm.locals[arity..def.num_locals], none);
+        const out = try nvm.run(&.{
+            .model = rc.model,
+            .code = rc.model.code,
+            .spans = rc.model.spans,
+            .pool = rc.pool,
+            .ctx = rc.ctx,
+            .def_cache = rc.def_cache,
+            .cur = nvm.mat_cur[0..n_vars],
+            .n_vars = n_vars,
+            .enabled_plain = true,
+            .packed_ctx = null,
+        }, def.entry);
+        return self.exec_eval_enabled_finish(rc, cur_pc, out, st);
+    }
+
+    inline fn exec_eval_enabled_finish(
+        self: *VmExec,
+        rc: *const RunCtx,
+        cur_pc: usize,
+        out: RunOutcome,
+        st: *VmState,
+    ) ?RunOutcome {
+        assert(cur_pc < rc.spans.len and st.sp < max_vm_stack);
+        assert(out != .val);
         return switch (out) {
             .bool_v => |b| blk: {
                 self.stack[st.sp] = rc.pool.mk_bool(b);

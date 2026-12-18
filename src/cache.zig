@@ -32,7 +32,6 @@ const disk_store = @import("disk_store.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
-const ValuePool = value.ValuePool;
 const ModelEnv = eval.ModelEnv;
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;

@@ -3995,7 +3995,6 @@ pub const SafetyEval = struct {
 
     pub fn eval_atom(self: SafetyEval, state_id: u32, atom_id: u32) EvalError!bool {
         assert(atom_id < invalid_id);
-        assert(@intFromPtr(self.ctx) != 0);
         return self.eval_atom_fn(self.ctx, state_id, atom_id);
     }
 };

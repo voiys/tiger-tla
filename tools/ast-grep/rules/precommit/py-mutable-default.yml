@@ -1,0 +1,28 @@
+id: py-mutable-default
+language: python
+severity: error
+message: "Mutable default argument is shared across calls."
+note: "Default to None and create the list/dict/set inside the function body."
+files:
+  - "tools/**/*.py"
+  - "bench/**/*.py"
+  - "packaging/**/*.py"
+ignores:
+  - "**/__pycache__/**"
+  - "**/.venv/**"
+  - "**/venv/**"
+  - "**/node_modules/**"
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - kind: default_parameter
+    - kind: typed_default_parameter
+  has:
+    field: value
+    any:
+      - kind: list
+      - kind: dictionary
+      - kind: set
+      - kind: list_comprehension
+      - kind: dictionary_comprehension
+      - kind: set_comprehension

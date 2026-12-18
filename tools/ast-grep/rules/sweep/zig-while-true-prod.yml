@@ -1,0 +1,23 @@
+id: zig-while-true-prod
+language: zig
+severity: warning
+message: "Unbounded `while (true)` in production code."
+note: "Give the loop an explicit bound (for over a range, or a counted while with a max-iterations assert) so it cannot spin forever."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - kind: while_statement
+    - has:
+        field: condition
+        regex: '^true$'
+    - not:
+        matches: in-zig-test

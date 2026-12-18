@@ -1,0 +1,26 @@
+id: zig-hardcoded-spec-name
+language: zig
+severity: error
+message: "Engine code must not branch on a hardcoded spec/module name."
+note: "Drive the behavior from the spec's parsed structure or an explicit option, not from the module name string."
+files:
+  - "src/**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - pattern:
+        context: "fn f() void { std.mem.eql(u8, $A, $B); }"
+        selector: call_expression
+    # Either argument may be the spec-name literal. (A `constraints:` block is
+    # not used because it is checked after `any` picks its first alternative.)
+    - has:
+        kind: string
+        regex: '^"(DieHard|PaxosCommit|TwoPhase|MCLamportMutex|MCCheckpointCoordination|SlushMedium|EWD998PCal|MCBoulanger)"$'
+    - not:
+        matches: in-zig-test

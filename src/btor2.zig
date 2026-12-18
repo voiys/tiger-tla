@@ -6452,7 +6452,6 @@ const LoadedSpec = struct {
     }
 
     fn destroy(self: *LoadedSpec, gpa: Allocator) void {
-        assert(@intFromPtr(self) != 0);
         assert(self.strings.count() < invalid);
         if (self.env_ready) self.env.deinit();
         self.cfg.deinit(gpa);

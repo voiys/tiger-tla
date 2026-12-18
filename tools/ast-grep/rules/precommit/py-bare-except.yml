@@ -1,0 +1,18 @@
+id: py-bare-except
+language: python
+severity: error
+message: "Bare `except:` also catches KeyboardInterrupt and SystemExit."
+note: "Catch the specific exception type(s) you expect, or `except Exception:` at an explicit boundary, and handle or re-raise."
+files:
+  - "tools/**/*.py"
+  - "bench/**/*.py"
+  - "packaging/**/*.py"
+ignores:
+  - "**/__pycache__/**"
+  - "**/.venv/**"
+  - "**/venv/**"
+  - "**/node_modules/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: except_clause
+  regex: '^except\s*:'

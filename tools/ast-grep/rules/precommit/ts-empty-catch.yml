@@ -1,0 +1,47 @@
+id: ts-empty-catch
+language: typescript
+severity: error
+message: "Empty catch block swallows an error."
+note: "Handle the error, rethrow it, or report it explicitly. If ignoring is truly intended, put a comment in the block saying why."
+files:
+  - "sdk/js/**"
+  - "site/src/**"
+ignores:
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "**/*.test.ts"
+  - "**/*.build.ts"
+  - "**/gen*.ts"
+  - "**/smoke_test.mjs"
+  - "tools/ast-grep/**"
+rule:
+  kind: catch_clause
+  has:
+    field: body
+    kind: statement_block
+    regex: '^\{\s*\}$'
+---
+id: js-empty-catch
+language: javascript
+severity: error
+message: "Empty catch block swallows an error."
+note: "Handle the error, rethrow it, or report it explicitly. If ignoring is truly intended, put a comment in the block saying why."
+files:
+  - "sdk/js/**"
+  - "site/src/**"
+ignores:
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "**/*.test.ts"
+  - "**/*.build.ts"
+  - "**/gen*.ts"
+  - "**/smoke_test.mjs"
+  - "tools/ast-grep/**"
+rule:
+  kind: catch_clause
+  has:
+    field: body
+    kind: statement_block
+    regex: '^\{\s*\}$'

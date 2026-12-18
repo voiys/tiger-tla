@@ -1,0 +1,22 @@
+id: zig-catch-empty
+language: zig
+severity: warning
+message: "`catch {}` silently swallows an error."
+note: "Replace with `try`, a specific error handler, or `@panic` with context. If ignoring is intended, comment why inside the block."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - pattern:
+        context: "fn f() void { $X catch {}; }"
+        selector: catch_expression
+    - not:
+        matches: in-zig-test

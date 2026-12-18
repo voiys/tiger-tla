@@ -1,0 +1,30 @@
+id: zig-assert-sizeof-positive
+valid:
+  - |
+    fn f() void {
+        assert(@sizeOf(Header) == 64);
+    }
+  - |
+    comptime {
+        assert(@sizeOf(Header) <= 64);
+    }
+  - |
+    fn f(comptime T: type) void {
+        comptime {
+            assert(@sizeOf(T) > 0);
+        }
+        comptime assert(@sizeOf(T) > 0);
+    }
+  - |
+    comptime {
+        assert(@sizeOf(u32) > 0);
+    }
+invalid:
+  - |
+    fn f() void {
+        assert(@sizeOf(Header) > 0);
+    }
+  - |
+    fn f() void {
+        std.debug.assert(@sizeOf(u64) > 0);
+    }

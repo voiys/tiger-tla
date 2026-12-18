@@ -444,7 +444,6 @@ comptime {
 fn c_allocator() std.mem.Allocator {
     comptime assert(api.abi_version == 1);
     const alloc = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
-    assert(@sizeOf(@TypeOf(alloc)) > 0);
     return alloc;
 }
 
@@ -639,7 +638,6 @@ fn control_ref(control: ?*const TigerTlaControlV1) ?*const api.Control {
     comptime assert(@alignOf(ControlHandleV1) >= 1);
     const c = control orelse return null;
     const handle: *const ControlHandleV1 = @ptrCast(@alignCast(c));
-    assert(@intFromPtr(handle) != 0);
     return &handle.ctrl;
 }
 
@@ -660,7 +658,7 @@ export fn tiger_tla_prepare_v1(
     const prep = api.prepare(gpa, parsed.ws) catch |err| return map_api_error_v1(err);
     switch (prep) {
         .ready => |model| {
-            assert(@intFromPtr(model) != 0);
+            assert(out_model.* == null);
             out_model.* = @ptrCast(model);
             return v1_ok;
         },
@@ -736,10 +734,8 @@ export fn tiger_tla_model_validate_trace_v1(
 
 export fn tiger_tla_model_free_v1(model_ptr: ?*TigerTlaModelV1) void {
     const raw = model_ptr orelse return;
-    assert(@intFromPtr(raw) != 0);
     const model: *api.Model = @ptrCast(raw);
     model.deinit();
-    assert(@intFromPtr(raw) != 0);
 }
 
 export fn tiger_tla_control_create_v1(out_ptr: ?*?*TigerTlaControlV1) i32 {
@@ -756,7 +752,6 @@ export fn tiger_tla_control_create_v1(out_ptr: ?*?*TigerTlaControlV1) i32 {
 export fn tiger_tla_control_cancel_v1(control: ?*TigerTlaControlV1) void {
     const c = control orelse return;
     const handle: *ControlHandleV1 = @ptrCast(@alignCast(c));
-    assert(@intFromPtr(handle) != 0);
     handle.ctrl.cancel();
     assert(handle.ctrl.isCancelled());
 }
@@ -764,7 +759,6 @@ export fn tiger_tla_control_cancel_v1(control: ?*TigerTlaControlV1) void {
 export fn tiger_tla_control_reset_v1(control: ?*TigerTlaControlV1) void {
     const c = control orelse return;
     const handle: *ControlHandleV1 = @ptrCast(@alignCast(c));
-    assert(@intFromPtr(handle) != 0);
     handle.ctrl.reset();
     assert(!handle.ctrl.isCancelled());
 }
@@ -786,10 +780,8 @@ fn trace_options_v1(opt: TigerTlaOptionsV1, control: ?*const TigerTlaControlV1) 
 export fn tiger_tla_control_free_v1(control: ?*TigerTlaControlV1) void {
     const c = control orelse return;
     const handle: *ControlHandleV1 = @ptrCast(@alignCast(c));
-    assert(@intFromPtr(handle) != 0);
     const gpa = handle.gpa;
     gpa.destroy(handle);
-    assert(@sizeOf(ControlHandleV1) > 0);
 }
 
 export fn tiger_tla_session_create_v1(
@@ -810,7 +802,7 @@ export fn tiger_tla_session_create_v1(
     const sess = model.startTraceSession(trace_options_v1(opt, control)) catch |err| {
         return map_api_error_v1(err);
     };
-    assert(@intFromPtr(sess) != 0);
+    assert(out_session.* == null);
     out_session.* = @ptrCast(sess);
     assert(out_session.* != null);
     return v1_ok;
@@ -855,7 +847,6 @@ export fn tiger_tla_session_finish_v1(
 export fn tiger_tla_session_reset_v1(session_ptr: ?*TigerTlaSessionV1) i32 {
     comptime assert(v1_ok == 0 and v1_busy < 0);
     const raw_sess = session_ptr orelse return v1_invalid;
-    assert(@intFromPtr(raw_sess) != 0);
     const sess: *api.TraceSession = @ptrCast(raw_sess);
     sess.reset() catch |err| return map_api_error_v1(err);
     return v1_ok;
@@ -863,10 +854,8 @@ export fn tiger_tla_session_reset_v1(session_ptr: ?*TigerTlaSessionV1) i32 {
 
 export fn tiger_tla_session_free_v1(session_ptr: ?*TigerTlaSessionV1) void {
     const raw = session_ptr orelse return;
-    assert(@intFromPtr(raw) != 0);
     const sess: *api.TraceSession = @ptrCast(raw);
     sess.deinit();
-    assert(@intFromPtr(raw) != 0);
 }
 
 // ---- tests ----

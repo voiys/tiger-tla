@@ -1,10 +1,11 @@
 //! Live Deterministic Simulation Testing (DST) demo & online oracle benchmark.
 //!
 //! Imports ONLY the public `tiger_tla` facade:
-//!   1. Prepares a 2-module distributed leader-lease TLA+ spec once (`LeaseTypes` + `LeaseProto`).
-//!   2. Opens one `TraceSession` and drives a deterministic PRNG simulator across N seeds x S steps,
-//!      pushing every state transition online via `session.push()` and calling `session.reset()`
-//!      between seeds to reuse session buffers with zero sustained RSS growth.
+//!   1. Prepares a 2-module distributed leader-lease TLA+ spec once
+//!      (`LeaseTypes` + `LeaseProto`).
+//!   2. Opens one `TraceSession` and drives a deterministic PRNG simulator across N seeds
+//!      x S steps, pushing every state transition online via `session.push()` and calling
+//!      `session.reset()` between seeds to reuse session buffers with zero sustained RSS growth.
 //!   3. Injects a minority-quorum leader promotion bug on a known step and verifies the online
 //!      oracle halts on that exact step with structured variable diffs.
 
@@ -232,8 +233,74 @@ fn verify_bug_detection(sess: *ttla.TraceSession) !void {
     const fail = r3.failure orelse return error.MissingFailureDetails;
     if (fail.diffs.len == 0) return error.MissingDiffs;
     std.debug.print(
-        "  fault-inject: caught minority-quorum leader bug at exact step {d} (diff: {s} expected={s} observed={s})\n",
+        "  fault-inject: caught minority-quorum leader bug at exact step {d} " ++
+            "(diff: {s} expected={s} observed={s})\n",
         .{ r3.step, fail.diffs[0].variable, fail.diffs[0].expected, fail.diffs[0].observed },
+    );
+}
+
+const Args = struct {
+    seeds: u32,
+    steps: u32,
+};
+
+fn parse_args(gpa: std.mem.Allocator, init: std.process.Init.Minimal) !Args {
+    var out: Args = .{ .seeds = 1000, .steps = 10 };
+    var args = try init.args.iterateAllocator(gpa);
+    defer args.deinit();
+    _ = args.next();
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--seeds")) {
+            const v = args.next() orelse return error.MissingArg;
+            out.seeds = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, arg, "--steps")) {
+            const v = args.next() orelse return error.MissingArg;
+            out.steps = try std.fmt.parseInt(u32, v, 10);
+        }
+    }
+    assert(out.seeds >= 1);
+    assert(out.steps >= 1);
+    return out;
+}
+
+const RunReport = struct {
+    prep_us: i64,
+    seeds: u32,
+    steps: u32,
+    total_pushes: u64,
+    elapsed_ns: u64,
+    rss_before: RssStats,
+    rss_after: RssStats,
+};
+
+fn print_report(r: RunReport) void {
+    assert(r.total_pushes >= 1);
+    assert(r.elapsed_ns >= 1);
+    const elapsed_f = @as(f64, @floatFromInt(r.elapsed_ns));
+    const pushes_f = @as(f64, @floatFromInt(r.total_pushes));
+    const ms = elapsed_f / 1_000_000.0;
+    const us_per_push = elapsed_f / pushes_f / 1000.0;
+    const pushes_per_sec = pushes_f / (elapsed_f / 1_000_000_000.0);
+    const rss_delta: i64 = @as(i64, @intCast(r.rss_after.vm_rss_kib)) -
+        @as(i64, @intCast(r.rss_before.vm_rss_kib));
+
+    std.debug.print(
+        "dst_sim_demo: prepare={d} us | {d} seeds x {d} steps ({d} pushes) in {d:.2} ms " ++
+            "({d:.2} us/push, {d:.0} pushes/s) | " ++
+            "RSS {d}->{d} KiB (delta {d} KiB, HWM {d} KiB)\n",
+        .{
+            r.prep_us,
+            r.seeds,
+            r.steps,
+            r.total_pushes,
+            ms,
+            us_per_push,
+            pushes_per_sec,
+            r.rss_before.vm_rss_kib,
+            r.rss_after.vm_rss_kib,
+            rss_delta,
+            r.rss_after.vm_hwm_kib,
+        },
     );
 }
 
@@ -248,22 +315,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     const gpa = if (use_debug) debug_alloc.allocator() else std.heap.smp_allocator;
 
-    var seeds: u32 = 1000;
-    var steps: u32 = 10;
-    var args = try init.args.iterateAllocator(gpa);
-    defer args.deinit();
-    _ = args.next();
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--seeds")) {
-            const v = args.next() orelse return error.MissingArg;
-            seeds = try std.fmt.parseInt(u32, v, 10);
-        } else if (std.mem.eql(u8, arg, "--steps")) {
-            const v = args.next() orelse return error.MissingArg;
-            steps = try std.fmt.parseInt(u32, v, 10);
-        }
-    }
+    const cli = try parse_args(gpa, init);
+    const seeds = cli.seeds;
+    const steps = cli.steps;
     assert(seeds >= 1 and steps >= 1);
-
     var io_threaded: std.Io.Threaded = .init(gpa, .{});
     defer io_threaded.deinit();
     const io = io_threaded.io();
@@ -285,8 +340,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
     };
     defer model.deinit();
-    const prep_us = @divTrunc(t_prep0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, 1000);
-
+    const prep_ns = t_prep0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+    const prep_us = @divTrunc(prep_ns, 1000);
     const sess = try model.startTraceSession(.{});
     defer sess.deinit();
 
@@ -301,30 +356,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
     while (seed < seeds) : (seed += 1) {
         total_pushes += try run_seed(sess, 1 + seed, steps);
     }
-    const elapsed_ns: u64 = @intCast(@max(1, t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
+    assert(total_pushes == @as(u64, seeds) * (@as(u64, steps) + 1));
+    const t_end = t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+    const elapsed_ns: u64 = @intCast(@max(1, t_end));
     const rss_after = read_linux_rss(io);
 
-    const ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
-    const us_per_push = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(total_pushes)) / 1000.0;
-    const pushes_per_sec = @as(f64, @floatFromInt(total_pushes)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0);
-    const rss_delta: i64 = @as(i64, @intCast(rss_after.vm_rss_kib)) - @as(i64, @intCast(rss_before.vm_rss_kib));
-
-    std.debug.print(
-        "dst_sim_demo: prepare={d} us | {d} seeds x {d} steps ({d} pushes) in {d:.2} ms ({d:.2} us/push, {d:.0} pushes/s) | RSS {d}->{d} KiB (delta {d} KiB, HWM {d} KiB)\n",
-        .{
-            prep_us,
-            seeds,
-            steps,
-            total_pushes,
-            ms,
-            us_per_push,
-            pushes_per_sec,
-            rss_before.vm_rss_kib,
-            rss_after.vm_rss_kib,
-            rss_delta,
-            rss_after.vm_hwm_kib,
-        },
-    );
+    print_report(.{
+        .prep_us = @intCast(prep_us),
+        .seeds = seeds,
+        .steps = steps,
+        .total_pushes = total_pushes,
+        .elapsed_ns = elapsed_ns,
+        .rss_before = rss_before,
+        .rss_after = rss_after,
+    });
     try verify_bug_detection(sess);
     std.debug.print("dst_sim_demo PASS\n", .{});
 }

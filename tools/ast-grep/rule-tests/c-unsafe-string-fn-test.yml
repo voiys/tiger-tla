@@ -1,0 +1,27 @@
+id: c-unsafe-string-fn
+valid:
+  - |
+    void f(char *dst, const char *src, size_t n) {
+        snprintf(dst, n, "%s", src);
+    }
+  - |
+    void f(char *dst, const char *src, size_t n) {
+        memcpy(dst, src, n);
+    }
+invalid:
+  - |
+    void f(char *dst, const char *src) {
+        strcpy(dst, src);
+    }
+  - |
+    void f(char *dst, const char *src) {
+        strcat(dst, src);
+    }
+  - |
+    void f(char *dst, int v) {
+        sprintf(dst, "%d", v);
+    }
+  - |
+    void f(char *dst) {
+        gets(dst);
+    }

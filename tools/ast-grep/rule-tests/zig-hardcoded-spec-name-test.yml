@@ -1,0 +1,28 @@
+id: zig-hardcoded-spec-name
+valid:
+  - |
+    fn f(name: []const u8) bool {
+        return std.mem.eql(u8, name, "main");
+    }
+  - |
+    fn f(name: []const u8) bool {
+        return std.mem.eql(u8, name, other);
+    }
+  - |
+    test "fixture" {
+        try expect(std.mem.eql(u8, name, "DieHard"));
+    }
+invalid:
+  - |
+    fn f(name: []const u8) bool {
+        return std.mem.eql(u8, name, "DieHard");
+    }
+  - |
+    fn f(name: []const u8) bool {
+        return std.mem.eql(u8, "PaxosCommit", name);
+    }
+  - |
+    fn f(name: []const u8) bool {
+        if (std.mem.eql(u8, name, "MCBoulanger")) return true;
+        return false;
+    }

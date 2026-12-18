@@ -13,10 +13,8 @@
 //!
 //! Zero runtime recursion: all AST walks use explicit bounded stacks.
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const lexer = @import("lexer.zig");
 const mutate = @import("mutate.zig");
 const pipeline = @import("pipeline.zig");
 const types = @import("types.zig");
@@ -1218,7 +1216,7 @@ fn write_text_invariants(
     invs: []const InvariantReport,
 ) std.Io.Writer.Error!void {
     assert(invs.len < std.math.maxInt(u32));
-    assert(@sizeOf(InvariantReport) > 0);
+    assert(invs.len == 0 or invs[0].name.len > 0);
     if (invs.len == 0) return;
     try w.writeAll("Invariants:\n");
     for (invs) |*inv| {
@@ -1233,7 +1231,7 @@ fn write_text_invariants(
 
 fn write_text_actions(w: *std.Io.Writer, acts: []const ActionReport) std.Io.Writer.Error!void {
     assert(acts.len < std.math.maxInt(u32));
-    assert(@sizeOf(ActionReport) > 0);
+    assert(acts.len == 0 or acts[0].snippet.len > 0);
     if (acts.len == 0) return;
     try w.writeAll("Next actions:\n");
     for (acts) |*act| {
@@ -1251,7 +1249,7 @@ fn write_text_observations(
     obs_list: []const ObservationReport,
 ) std.Io.Writer.Error!void {
     assert(obs_list.len <= observations_cap);
-    assert(@sizeOf(ObservationReport) > 0);
+    assert(obs_list.len == 0 or obs_list[0].predicate.len > 0);
     if (obs_list.len == 0) return;
     try w.writeAll("Observations:\n");
     for (obs_list) |*obs| {
@@ -1301,7 +1299,7 @@ fn write_json_invariants(
     invs: []const InvariantReport,
 ) std.Io.Writer.Error!void {
     assert(invs.len < std.math.maxInt(u32));
-    assert(@sizeOf(InvariantReport) > 0);
+    assert(invs.len == 0 or invs[0].name.len > 0);
     try w.writeAll(",\"invariants\":[");
     for (invs, 0..) |*inv, i| {
         if (i > 0) try w.writeByte(',');
@@ -1322,7 +1320,7 @@ fn write_json_invariants(
 
 fn write_json_actions(w: *std.Io.Writer, acts: []const ActionReport) std.Io.Writer.Error!void {
     assert(acts.len < std.math.maxInt(u32));
-    assert(@sizeOf(ActionReport) > 0);
+    assert(acts.len == 0 or acts[0].snippet.len > 0);
     try w.writeAll(",\"actions\":[");
     for (acts, 0..) |*act, i| {
         if (i > 0) try w.writeByte(',');
@@ -1348,7 +1346,7 @@ fn write_json_observations(
     obs_list: []const ObservationReport,
 ) std.Io.Writer.Error!void {
     assert(obs_list.len <= observations_cap);
-    assert(@sizeOf(ObservationReport) > 0);
+    assert(obs_list.len == 0 or obs_list[0].predicate.len > 0);
     try w.writeAll(",\"observations\":[");
     for (obs_list, 0..) |*obs, i| {
         if (i > 0) try w.writeByte(',');

@@ -8,6 +8,9 @@ const stdlib = @import("stdlib.zig");
 const ir = @import("bitpack_ir.zig");
 const bfs = @import("bitpack_bfs.zig");
 const types = @import("types.zig");
+const parser = @import("parser.zig");
+const cfg_parser = @import("cfg_parser.zig");
+const general_bfs = @import("general_bfs.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = ir.Bail || error{OutOfMemory};
@@ -8949,7 +8952,7 @@ const Fixture = struct {
             .limited(1 << 20),
         );
         defer gpa.free(config_text);
-        try @import("cfg_parser.zig").parse(gpa, &self.strings, config_text, &self.cfg);
+        try cfg_parser.parse(gpa, &self.strings, config_text, &self.cfg);
         errdefer self.cfg.deinit(gpa);
         try eval.ModelEnv.init_in_place(
             &self.env,
@@ -9232,8 +9235,7 @@ test "Store declines and the general evaluator finds NoLostUpdates" {
     defer result.deinit(gpa);
     try testing.expect(!try try_run_bitpack(gpa, &fixture.env, .{}, &result, null));
     try testing.expectEqual(@as(u64, 7), result.generated);
-    const general = @import("general_bfs.zig");
-    var fallback = try general.run_general_bfs(gpa, &fixture.env, .{}, null);
+    var fallback = try general_bfs.run_general_bfs(gpa, &fixture.env, .{}, null);
     defer fallback.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.invariant, fallback.status);
     try testing.expectEqualStrings("NoLostUpdates", fallback.violated_name.?);
@@ -9340,14 +9342,15 @@ fn check_plan(
     try testing.expectEqual(grid_cells, plan.pop_grid_cells.len);
     if (mixed) {
         try testing.expect(plan.bit_rules.len > 0 and plan.delta_rules.len > 0);
-        const Folded = enum { Pick, Hunger };
-        var seen: std.EnumSet(Folded) = .empty;
+        var seen_pick = false;
+        var seen_hunger = false;
         for (plan.bit_rules.action_ids[0..plan.bit_rules.len]) |aid| {
             const name = ctx.env.name_text(ctx.env.actions.items[aid].name);
-            if (std.meta.stringToEnum(Folded, name)) |folded| seen.insert(folded);
+            if (std.mem.eql(u8, name, "Pick")) seen_pick = true;
+            if (std.mem.eql(u8, name, "Hunger")) seen_hunger = true;
         }
-        try testing.expect(seen.contains(.Pick));
-        try testing.expect(seen.contains(.Hunger));
+        try testing.expect(seen_pick);
+        try testing.expect(seen_hunger);
     }
     if (comptime std.mem.eql(u8, model_name, "Commit")) {
         try testing.expect(plan.bit_rules.len > 0 and plan.det_actions.len == 0);
@@ -9377,9 +9380,9 @@ fn run_source(comptime source: []const u8, expect_: ?[3]u64) !void {
     var store: ast.AstStore = undefined;
     ast.AstStore.init_in_place(&store);
     defer store.deinit(gpa);
-    const module = try @import("parser.zig").parse_module(gpa, &strings, &store, source);
+    const module = try parser.parse_module(gpa, &strings, &store, source);
     var cfg: ast.CfgSpec = undefined;
-    try @import("cfg_parser.zig").parse(gpa, &strings, "INIT Init\nNEXT Next\n", &cfg);
+    try cfg_parser.parse(gpa, &strings, "INIT Init\nNEXT Next\n", &cfg);
     defer cfg.deinit(gpa);
     var env: eval.ModelEnv = undefined;
     try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
@@ -9468,16 +9471,15 @@ fn run_compare_cfg(
     expect_packed: bool,
 ) !void {
     const gpa = testing.allocator;
-    const general_bfs = @import("general_bfs.zig");
     var strings: intern.StringPool = undefined;
     try intern.StringPool.init_in_place(&strings, gpa);
     defer strings.deinit(gpa);
     var store: ast.AstStore = undefined;
     ast.AstStore.init_in_place(&store);
     defer store.deinit(gpa);
-    const module = try @import("parser.zig").parse_module(gpa, &strings, &store, source);
+    const module = try parser.parse_module(gpa, &strings, &store, source);
     var cfg: ast.CfgSpec = undefined;
-    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
     defer cfg.deinit(gpa);
     var env: eval.ModelEnv = undefined;
     try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
@@ -9733,9 +9735,8 @@ const RecheckEnv = struct {
         assert(cfg_src.len > 0);
         try intern.StringPool.init_in_place(&self.strings, gpa);
         ast.AstStore.init_in_place(&self.store);
-        const parser = @import("parser.zig");
         const module = try parser.parse_module(gpa, &self.strings, &self.store, source);
-        try @import("cfg_parser.zig").parse(gpa, &self.strings, cfg_src, &self.cfg);
+        try cfg_parser.parse(gpa, &self.strings, cfg_src, &self.cfg);
         try eval.ModelEnv.init_in_place(
             &self.env,
             gpa,
@@ -9860,9 +9861,9 @@ fn count_except_actions(comptime source: []const u8, comptime cfg_src: []const u
     var store: ast.AstStore = undefined;
     ast.AstStore.init_in_place(&store);
     defer store.deinit(gpa);
-    const module = try @import("parser.zig").parse_module(gpa, &strings, &store, source);
+    const module = try parser.parse_module(gpa, &strings, &store, source);
     var cfg: ast.CfgSpec = undefined;
-    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
     defer cfg.deinit(gpa);
     var env: eval.ModelEnv = undefined;
     try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
@@ -10038,9 +10039,9 @@ test "FastGuards compiles inline delta and det scalar preconditions without slow
     var store: ast.AstStore = undefined;
     ast.AstStore.init_in_place(&store);
     defer store.deinit(gpa);
-    const module = try @import("parser.zig").parse_module(gpa, &strings, &store, src);
+    const module = try parser.parse_module(gpa, &strings, &store, src);
     var cfg: ast.CfgSpec = undefined;
-    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
     defer cfg.deinit(gpa);
     var env: eval.ModelEnv = undefined;
     try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);

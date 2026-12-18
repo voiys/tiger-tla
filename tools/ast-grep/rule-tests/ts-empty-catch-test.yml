@@ -1,0 +1,24 @@
+id: ts-empty-catch
+valid:
+  - |
+    try {
+      run();
+    } catch (err) {
+      report(err);
+    }
+  - |
+    try {
+      run();
+    } catch (err) {
+      // intentionally ignored: best-effort cache write
+    }
+invalid:
+  - |
+    try {
+      run();
+    } catch (err) {}
+  - |
+    try {
+      run();
+    } catch {
+    }

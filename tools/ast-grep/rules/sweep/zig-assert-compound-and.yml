@@ -1,0 +1,59 @@
+id: zig-assert-compound-and
+language: zig
+severity: warning
+message: "assert(A and B) hides which half failed."
+note: "Split into `assert(A); assert(B);` so a failure names the broken condition."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - pattern:
+        context: "fn f() void { assert($A and $B); }"
+        selector: call_expression
+    - not:
+        matches: in-zig-test
+    # Only auto-fix a plain statement inside a `{ ... }` block. An unbraced
+    # `if (c) assert(a and b);` would change meaning if split, so it is reported
+    # by the sibling rule below with no fix.
+    - inside:
+        kind: expression_statement
+        inside:
+          kind: block
+fix: |-
+  assert($A);
+  assert($B)
+---
+id: zig-assert-compound-and-unbraced
+language: zig
+severity: warning
+message: "assert(A and B) hides which half failed."
+note: "Wrap the statement in braces, then split into `assert(A); assert(B);`."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - pattern:
+        context: "fn f() void { assert($A and $B); }"
+        selector: call_expression
+    - not:
+        matches: in-zig-test
+    - not:
+        inside:
+          kind: expression_statement
+          inside:
+            kind: block

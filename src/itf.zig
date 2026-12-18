@@ -15,7 +15,6 @@ const value = @import("value.zig");
 const json_doc = @import("json_doc.zig");
 
 const Allocator = std.mem.Allocator;
-const JsonKind = json_doc.JsonKind;
 const JsonNode = json_doc.JsonNode;
 const JsonDoc = json_doc.JsonDoc;
 const ValuePool = value.ValuePool;

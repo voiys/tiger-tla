@@ -12,7 +12,6 @@ const ast = @import("ast.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
 const ir = @import("bitpack_ir.zig");
 const infer = @import("bitpack_infer.zig");
 const gpu_lower = @import("gpu_lower.zig");

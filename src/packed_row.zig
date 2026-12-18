@@ -1884,7 +1884,7 @@ pub const LeafInterner = struct {
         vid: ValueId,
     ) PackError!LeafId {
         assert(vid != none);
-        assert(@intFromPtr(self.ctx) != 0);
+        assert(self.leaves.val_ids.items.len == self.leaves.val_fps.items.len);
         if (self.leaves.fast_perm_leaf(vid)) |lid| return lid;
         return self.intern_fn(self.ctx, pool, vid);
     }

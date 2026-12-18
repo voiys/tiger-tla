@@ -1,0 +1,11 @@
+{
+  "disabled_rules": [
+    "identifier-style",
+    "unused-parameter",
+    "optional-unwrap",
+    "swallowed-error",
+    "stack-escape-engine",
+    "divide-by-zero-engine"
+  ],
+  "use_widening": true
+}

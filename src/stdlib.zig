@@ -9,7 +9,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 const community = @import("community.zig");

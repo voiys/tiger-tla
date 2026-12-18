@@ -1,0 +1,23 @@
+id: zig-catch-discard
+valid:
+  - |
+    fn f() void {
+        write() catch |err| @panic(@errorName(err));
+    }
+  - |
+    fn f() !void {
+        try write();
+    }
+  - |
+    fn f() void {
+        write() catch {};
+    }
+invalid:
+  - |
+    fn f() void {
+        write() catch |_| {};
+    }
+  - |
+    fn f() void {
+        w.print("x", .{}) catch |_| {};
+    }

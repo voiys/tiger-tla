@@ -1,0 +1,19 @@
+id: ts-any-type
+language: typescript
+severity: warning
+message: "`any` disables type checking."
+note: "Use a concrete type, a generic, or `unknown` plus a narrowing check."
+files:
+  - "sdk/js/**"
+  - "site/src/**"
+ignores:
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "**/*.test.ts"
+  - "**/*.build.ts"
+  - "**/gen*.ts"
+  - "tools/ast-grep/**"
+rule:
+  kind: predefined_type
+  regex: '^any$'

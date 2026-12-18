@@ -1,0 +1,19 @@
+id: zig-panic-prod
+valid:
+  - |
+    fn f() !void {
+        return error.Invalid;
+    }
+  - |
+    test "t" {
+        @panic("boom");
+    }
+invalid:
+  - |
+    fn f() void {
+        @panic("boom");
+    }
+  - |
+    fn f(e: anyerror) void {
+        @panic(@errorName(e));
+    }

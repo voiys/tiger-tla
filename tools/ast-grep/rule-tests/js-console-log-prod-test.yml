@@ -1,0 +1,7 @@
+id: js-console-log-prod
+valid:
+  - |
+    console.warn("careful");
+invalid:
+  - |
+    console.log("debug", value);

@@ -1,0 +1,26 @@
+id: zig-assert-false
+language: zig
+severity: warning
+message: "assert(false) outside a test is an unconditional crash with no message."
+note: "Use `unreachable` for impossible paths, or `@panic(\"reason\")` / a returned error when it is reachable."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - any:
+        - pattern:
+            context: "fn f() void { assert(false); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { std.debug.assert(false); }"
+            selector: call_expression
+    - not:
+        matches: in-zig-test

@@ -1,0 +1,19 @@
+id: zig-debug-print-prod
+valid:
+  - |
+    fn f(w: anytype) !void {
+        try w.print("x {d}", .{1});
+    }
+  - |
+    test "t" {
+        std.debug.print("x", .{});
+    }
+invalid:
+  - |
+    fn f() void {
+        std.debug.print("x {d}\n", .{1});
+    }
+  - |
+    fn f() void {
+        std.debug.print("hi\n", .{});
+    }

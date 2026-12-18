@@ -18,7 +18,6 @@ const eval = @import("eval.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
-const StrId = intern.StrId;
 const invalid = intern.invalid_id;
 
 const max_trace_steps: u32 = 16_384;

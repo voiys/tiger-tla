@@ -3149,7 +3149,6 @@ const AotRunner = struct {
     owned_dir: ?[]u8 = null,
 
     fn deinit(self: *AotRunner, gpa: std.mem.Allocator) void {
-        assert(@intFromPtr(self.inner.run_fn) != 0);
         assert(self.owned_dir == null or self.owned_dir.?.len > 0);
         if (self.owned_dir) |d| gpa.free(d);
         self.owned_dir = null;
@@ -3456,7 +3455,6 @@ fn collect_env_libraries(
     arena: std.mem.Allocator,
     environ: std.process.Environ,
 ) ![]const []const u8 {
-    assert(@sizeOf(RunEnv) > 0);
     assert(library_dirs_cap == 16);
     const raw = environ.getAlloc(arena, "TLA_LIBRARY") catch |err| switch (err) {
         error.EnvironmentVariableMissing => return &.{},

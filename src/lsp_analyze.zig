@@ -125,7 +125,6 @@ pub const DocAnalysis = struct {
     sibling_modules: std.ArrayList([]const u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) DocAnalysis {
-        assert(@sizeOf(DocAnalysis) > 0);
         assert(invalid_idx == std.math.maxInt(u32));
         return .{
             .arena = std.heap.ArenaAllocator.init(gpa),

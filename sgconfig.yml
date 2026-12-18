@@ -1,0 +1,14 @@
+# ast-grep guardrails. Run from the repo root:
+#   ast-grep scan --min-severity error     # precommit gate (must stay at 0)
+#   ast-grep scan                          # full sweep (warnings + info = debt list)
+#   ast-grep test --skip-snapshot-tests    # rule canaries
+#
+# NOTE: a top-level `ignores:` key is not applied by ast-grep 0.51.x, so each
+# rule carries its own `ignores:` list instead.
+ruleDirs:
+  - tools/ast-grep/rules/precommit
+  - tools/ast-grep/rules/sweep
+testConfigs:
+  - testDir: tools/ast-grep/rule-tests
+utilDirs:
+  - tools/ast-grep/utils

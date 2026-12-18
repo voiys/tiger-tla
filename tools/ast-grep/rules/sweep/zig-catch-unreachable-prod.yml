@@ -1,0 +1,22 @@
+id: zig-catch-unreachable-prod
+language: zig
+severity: info
+message: "`catch unreachable` turns a possible runtime error into undefined behavior (or a bare crash in safe builds)."
+note: "Propagate with `try`, or handle the error. Keep `catch unreachable` only when the error set is provably empty, with a comment saying why."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - pattern:
+        context: "fn f() void { $X catch unreachable; }"
+        selector: catch_expression
+    - not:
+        matches: in-zig-test

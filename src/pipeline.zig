@@ -4125,11 +4125,11 @@ const Lowered = struct {
 
     fn push_live_item(stk: *[128]LiveScanItem, sp: *usize, n: NodeId, neg: bool) void {
         assert(sp.* <= stk.len);
-        assert(n != invalid or true);
         if (sp.* < stk.len) {
             stk[sp.*] = .{ .n = n, .neg = neg };
             sp.* += 1;
         }
+        assert(sp.* <= stk.len);
     }
 
     fn push_live_op_kids(
@@ -5008,7 +5008,7 @@ fn intern_leaf_live_cb(
 ) packed_row.PackError!packed_row.LeafId {
     const ctx: *LiveInternCtx = @ptrCast(@alignCast(ctx_ptr));
     assert(vid != value.none);
-    assert(@intFromPtr(ctx.wbuf) != 0);
+    assert(ctx.leaves.val_ids.items.len == ctx.leaves.val_fps.items.len);
     if (try ctx.leaves.lookup_frozen(pool, vid)) |lid| return lid;
     const ev = pool.get(vid);
     if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {

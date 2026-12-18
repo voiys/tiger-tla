@@ -104,7 +104,8 @@ fn bench_prepared(gpa: std.mem.Allocator, io: std.Io, ws: ttla.Workspace) !void 
         },
     };
     defer model.deinit();
-    const prep_us = @divTrunc(t_prep0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, 1000);
+    const prep_ns = t_prep0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+    const prep_us = @divTrunc(prep_ns, 1000);
 
     // Warm 10 runs to stabilize allocator slabs before measuring retained RSS delta.
     var w: u32 = 0;
@@ -140,7 +141,8 @@ fn bench_prepared(gpa: std.mem.Allocator, io: std.Io, ws: ttla.Workspace) !void 
         @as(i64, @intCast(rss_before.vm_rss_kib));
     std.debug.print(
         "PREPARED_MODEL: prep={d}us | {d} traces in {d:.2}ms ({d:.2} us/trace) | " ++
-            "ok={d} div={d} diffs={d} | rss_before={d}KiB rss_after={d}KiB delta={d}KiB peak={d}KiB\n",
+            "ok={d} div={d} diffs={d} | " ++
+            "rss_before={d}KiB rss_after={d}KiB delta={d}KiB peak={d}KiB\n",
         .{
             prep_us,
             total_traces,

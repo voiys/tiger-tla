@@ -1,0 +1,20 @@
+id: zig-catch-unreachable-prod
+valid:
+  - |
+    fn f() !void {
+        try write();
+    }
+  - |
+    test "t" {
+        write() catch unreachable;
+    }
+invalid:
+  - |
+    fn f() void {
+        write() catch unreachable;
+    }
+  - |
+    fn f() void {
+        const x = list.append(1) catch unreachable;
+        use(x);
+    }

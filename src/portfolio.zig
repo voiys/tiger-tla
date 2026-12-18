@@ -32,7 +32,6 @@ const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
 const invalid = intern.invalid_id;
-const none_val = value.none;
 
 pub const max_hunters: u32 = 16;
 const default_hunter_depth: u32 = 128;
@@ -347,7 +346,6 @@ const RaceCoord = struct {
 };
 
 fn spin_lock(m: *std.atomic.Mutex) void {
-    assert(@intFromPtr(m) != 0);
     var spins: u64 = 0;
     while (!m.tryLock()) : (spins += 1) {
         std.atomic.spinLoopHint();
@@ -356,9 +354,8 @@ fn spin_lock(m: *std.atomic.Mutex) void {
 }
 
 fn spin_unlock(m: *std.atomic.Mutex) void {
-    assert(@intFromPtr(m) != 0);
+    assert(@atomicLoad(std.atomic.Mutex, m, .unordered) == .locked);
     m.unlock();
-    assert(@intFromPtr(m) != 0);
 }
 
 // ==================================================================== Isolated spec loader
@@ -394,7 +391,6 @@ const IsolatedModel = struct {
     }
 
     fn destroy(self: *IsolatedModel, gpa: Allocator) void {
-        assert(@intFromPtr(self) != 0);
         if (self.env_ready) self.env.deinit();
         self.cfg.deinit(gpa);
         self.store.deinit(gpa);
@@ -1606,7 +1602,6 @@ fn hunter_thread_main(ctx: *WorkerCtx) void {
 
 fn ic3_thread_main(ctx: *WorkerCtx) void {
     assert(ctx.opts.enable_ic3);
-    assert(@intFromPtr(ctx.coord) != 0);
     const model = IsolatedModel.create(ctx.gpa) catch return;
     defer model.destroy(ctx.gpa);
     if (model.load(ctx.gpa, ctx.io, ctx.src, ctx.opts.check_opts) catch return) |setup_err| {

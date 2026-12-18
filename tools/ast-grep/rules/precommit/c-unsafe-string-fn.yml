@@ -1,0 +1,19 @@
+id: c-unsafe-string-fn
+language: c
+severity: error
+message: "Unbounded C string function (strcpy/strcat/sprintf/vsprintf/gets) is banned."
+note: "Use a bounded call: snprintf/vsnprintf, memcpy with an explicit length, or fgets with a size."
+files:
+  - "include/**/*.h"
+  - "tools/**/*.c"
+ignores:
+  - "**/.zig-cache/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: identifier
+    regex: '^(strcpy|strcat|sprintf|vsprintf|gets)$'

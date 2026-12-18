@@ -1,0 +1,35 @@
+id: zig-assert-unsigned-ge-zero
+valid:
+  - |
+    fn f(xs: []u8) void {
+        assert(xs.len >= 1);
+    }
+  - |
+    fn f(xs: []u8) void {
+        assert(xs.len <= capacity);
+    }
+  - |
+    fn f(delta: i32) void {
+        assert(delta >= 0);
+    }
+invalid:
+  - |
+    fn f(xs: []u8) void {
+        assert(xs.len >= 0);
+    }
+  - |
+    fn f(m: *Map) void {
+        assert(m.count() >= 0);
+    }
+  - |
+    fn f(p: *u8) void {
+        assert(@intFromPtr(p) >= 0);
+    }
+  - |
+    fn f(e: Kind) void {
+        assert(@intFromEnum(e) >= 0);
+    }
+  - |
+    fn f(xs: []u8) void {
+        std.debug.assert(xs.len >= 0);
+    }

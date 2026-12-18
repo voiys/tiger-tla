@@ -1,0 +1,11 @@
+id: c-abi-empty-params
+valid:
+  - |
+    int ttla_version(void);
+  - |
+    int ttla_check(const char *spec, uint32_t flags);
+invalid:
+  - |
+    int ttla_version();
+  - |
+    typedef void (*ttla_cb)();

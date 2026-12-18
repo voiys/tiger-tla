@@ -38,7 +38,6 @@ export fn wasm_alloc(len: usize) ?[*]u8 {
 export fn wasm_free(ptr: ?[*]u8, len: usize) void {
     const bytes = ptr orelse return;
     if (len == 0) return;
-    assert(@intFromPtr(bytes) != 0);
     assert(len <= std.math.maxInt(isize));
     allocator.free(bytes[0..len]);
 }

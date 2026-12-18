@@ -1,0 +1,31 @@
+id: c-abi-nonfixed-int
+valid:
+  - |
+    typedef struct ttla_result {
+        uint32_t states;
+        int64_t depth;
+        uint8_t ok;
+        unsigned char flag;
+        const char *message;
+    } ttla_result;
+invalid:
+  - |
+    typedef struct ttla_result {
+        int states;
+    } ttla_result;
+  - |
+    typedef struct ttla_result {
+        unsigned depth;
+    } ttla_result;
+  - |
+    typedef struct ttla_result {
+        long ticks;
+    } ttla_result;
+  - |
+    typedef struct ttla_result {
+        unsigned int flags;
+    } ttla_result;
+  - |
+    typedef struct ttla_result {
+        short level;
+    } ttla_result;

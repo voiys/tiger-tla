@@ -143,7 +143,6 @@ const ModelBundle = struct {
     env_ready: bool = false,
 
     fn create(gpa: Allocator) !*ModelBundle {
-        assert(@sizeOf(ModelBundle) > 0);
         const b = try gpa.create(ModelBundle);
         errdefer gpa.destroy(b);
         try b.strings.init_in_place(gpa);
@@ -525,8 +524,8 @@ pub const DapSession = struct {
 
         var init_rows: std.ArrayList(ValueId) = .empty;
         defer init_rows.deinit(self.gpa);
-        b.env.eval_init(&init_rows) catch {};
         defer b.env.reset_scratch();
+        b.env.eval_init(&init_rows) catch |err| if (err == error.OutOfMemory) return err;
 
         if (find_matching_row_idx(self.gpa, &b.env, init_rows.items, step0, null, null)) |idx| {
             return try promote_row(self.gpa, &b.env, init_rows.items[idx * n .. (idx + 1) * n]);
@@ -552,7 +551,10 @@ pub const DapSession = struct {
         var matched_row: ?[]ValueId = null;
         var matched_act: i32 = -1;
         if (n > 0) {
-            b.env.eval_next(prev_vals, &succ_rows, &succ_acts) catch {};
+            defer b.env.reset_scratch();
+            b.env.eval_next(prev_vals, &succ_rows, &succ_acts) catch |err| {
+                if (err == error.OutOfMemory) return err;
+            };
             if (find_matching_row_idx(
                 self.gpa,
                 &b.env,
@@ -568,7 +570,6 @@ pub const DapSession = struct {
                 );
                 matched_act = @intCast(succ_acts.items[idx]);
             }
-            b.env.reset_scratch();
         }
         const vals = matched_row orelse try self.hydrate_step_by_eval(st, n);
         errdefer self.gpa.free(vals);
@@ -651,8 +652,8 @@ pub const DapSession = struct {
         const n = b.env.var_count();
         var init_rows: std.ArrayList(ValueId) = .empty;
         defer init_rows.deinit(self.gpa);
-        if (n > 0) b.env.eval_init(&init_rows) catch {};
         defer b.env.reset_scratch();
+        if (n > 0) b.env.eval_init(&init_rows) catch |err| if (err == error.OutOfMemory) return err;
 
         const row = if (n > 0 and init_rows.items.len >= n)
             try promote_row(self.gpa, &b.env, init_rows.items[0..n])

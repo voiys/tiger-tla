@@ -1,0 +1,39 @@
+id: ts-console-log-prod
+language: typescript
+severity: error
+message: "console.log left in production code."
+note: "Remove it, or route through the module's real error/reporting path. Use console.error/warn only for genuine failures."
+files:
+  - "sdk/js/**"
+  - "site/src/**"
+ignores:
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "**/*.test.ts"
+  - "**/*.build.ts"
+  - "**/gen*.ts"
+  - "**/smoke_test.mjs"
+  - "tools/ast-grep/**"
+rule:
+  pattern: console.log($$$ARGS)
+---
+id: js-console-log-prod
+language: javascript
+severity: error
+message: "console.log left in production code."
+note: "Remove it, or route through the module's real error/reporting path. Use console.error/warn only for genuine failures."
+files:
+  - "sdk/js/**"
+  - "site/src/**"
+ignores:
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "**/*.test.ts"
+  - "**/*.build.ts"
+  - "**/gen*.ts"
+  - "**/smoke_test.mjs"
+  - "tools/ast-grep/**"
+rule:
+  pattern: console.log($$$ARGS)

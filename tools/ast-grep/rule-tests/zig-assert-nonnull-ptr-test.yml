@@ -1,0 +1,19 @@
+id: zig-assert-nonnull-ptr
+valid:
+  - |
+    fn f(p: ?*u8) void {
+        if (p != null) {}
+    }
+  - |
+    fn f(p: *u8) void {
+        assert(@intFromPtr(p) % @alignOf(u64) == 0);
+    }
+invalid:
+  - |
+    fn f(p: *u8) void {
+        assert(@intFromPtr(p) != 0);
+    }
+  - |
+    fn f(p: *u8) void {
+        std.debug.assert(@intFromPtr(p) != 0);
+    }

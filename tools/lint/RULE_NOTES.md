@@ -1,0 +1,140 @@
+# Static Analysis & TigerStyle Rule Notes
+
+Empirical calibration log from deploying `ast-grep`, `zlinter`, `zwanzig`, and `jscpd` across
+~294k LOC of Zig `0.17.1` (+ C11, Python, TypeScript). Keep this updated as rules graduate from
+wide-sweep warnings to pre-commit errors and as lessons carry forward into future custom AST
+linting.
+
+---
+
+## 1. Two-Speed Architecture (Zero-Dep Core)
+
+Root `build.zig.zon` stays strictly zero-dependency (`.dependencies = .{}`). All linter
+dependencies live in `tools/lint/build.zig.zon` (isolated `zlinter`), pinned release binaries
+cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
+
+| Lane | Pre-commit (`< 1s` staged) | Wide sweep (`~10s` full repo) | Why separated |
+|---|---|---|---|
+| **`ast-grep` (`0.51.4`)** | Hard `error` structural bans across Zig, C11, Python, TS/JS + `ast-grep test` canaries | `warning`/`info` debt (`assert(a and b)`, `while (true)`, `catch {}`, `@panic`, `debug.print`, Py/TS debt) + guarded auto-codemods | Multi-language, `< 80 ms` staged, zero Zig recompile |
+| **`zlinter` (`0.17.x`)** | Compiler-exact Zig `0.17.1` built-ins + 7 custom `tiger_*` AST rules + inline suppression audit | Legacy backlog built-ins (`no_panic`, `require_braces`, `import_ordering`, `no_redundant_comptime`, `require_labeled_continue`, `no_inferred_error_unions`, `require_exhaustive_enum_switch`, `max_positional_args(8)`, `no_deprecated`) | Exact `std.zig.Ast` parser; replaces regex/line-splitting loopholes |
+| **`zwanzig` (`v0.18.0`)** | 10-rule fast AST/hygiene set (`~30 ms` staged; drops `unused-decl` on `> 1` partial files) | Adds ZIR/CFG engines (`store-violations-engine`, `slice-bounds-engine`, `unreachable-code-engine`, `empty-catch-engine`) + full-repo cross-file `unused-decl` | Intra-procedural ZIR/CFG dataflow + cross-file dead-decl detection |
+| **`jscpd` (`5.4.3`)** | Refactor-safe Type-1 clone ratchet (`-l 10 -k 100 --max-size 10mb`, `~260 ms`) | Prod-only (test-stripped, 1:1 line numbers) Type-1 + Type-2 (`--ignore-identifiers=consistent`, filtered) + consolidation ROI clusters + Zig bloat metrics | Token/rolling-hash clone detection across modules |
+
+---
+
+## 2. Empirical Traps & False-Positive Lessons (Do Not Re-Learn)
+
+### `ast-grep` (`tree-sitter-zig`)
+- **Bare statement patterns silently match 0 times in Zig:** `tree-sitter-zig`'s root grammar expects
+  declarations, so `while (true) $BODY` parses as a `container_field`. Always wrap statement
+  patterns in `pattern: { context: "fn f() void { ... }", selector: <node_kind> }` or use
+  structural `kind:` / `field:` rules.
+- **Top-level `ignores:` in `sgconfig.yml` is ignored:** put `ignores:` inside each rule YAML.
+- **Inline `asm` clobber structs:** Zig 0.17 `::: .{ .memory = true }` produces localized `ERROR`
+  nodes inside the `asm` expression; recovery is clean immediately after.
+- **Type-blind bounds rules have ~90–100% FP:** never ship generic `assert($X >= 0)` (catches
+  signed `i32`/`i64`) or `assert($X <= std.math.maxInt($T))` (291/331 hits are valid `usize` ->
+  `u32`/`u16` downcast guards). Restrict syntactic unsigned checks to `.len`, `.count()`,
+  `@intFromPtr`, `@intFromEnum`; leave same-width type checks to a type-aware analyzer.
+- **Auto-fix guard on compound assertions:** `assert($A and $B)` rewrite must ONLY fire on a
+  direct statement inside a `{}` block — rewriting unbraced `if (cond) assert(a and b);` would
+  silently pull `assert(b)` outside the `if`.
+- **No built-in ObjC grammar:** `src/metal_host.m` stays checked by `clang -Wall -Wextra -Werror`.
+
+### `zlinter` (`0.17.x`)
+- **Rules that fight TigerStyle or have AST classifier FPs (keep off):**
+  - `declaration_naming`: `10,215` hits from `min_len < 3`; even with length checks off, flags
+    `const Ops = ir.PackedOps(Word)` as a `snake_case` namespace and fn-pointer vars as `TitleCase`
+    type factories.
+  - `function_naming`: flags `comptime L: usize` uppercase comptime integer params (only exempts
+    `: type`).
+  - `require_errdefer_dealloc`: high FP rate on arena-backed `ArrayList`s.
+  - `field_naming`: disable `*_min_len` (register names `x0`, `r0` in asm modules), keep
+    `struct_field_that_is_fn = .snake_case`.
+  - `no_swallow_error`: disable `detect_catch_unreachable` (69 bounded `bufPrint`/`ceilPowerOfTwo`
+    hits); keep empty `catch` / empty `else`.
+- **Nesting depth MUST flatten `else if` chains:** without treating `.@"if"` directly in a parent's
+  `else_expr` as same-level, flat CLI flag dispatch chains report false depth 29.
+- **Guarding against inline `// zlinter-disable*` gaming:** `zlinter` has no CLI flag to ignore
+  disable comments, so enforce TWO layers: (1) `tiger_disable_guard` requires explicit rule ID +
+  `- <rationale>`, and (2) `lint_runner.py` parses `--format json` `suppressedMessages` and fails
+  loud if any non-suppressible rule (`tiger_*`, `no_unused`, `no_empty_block`,
+  `no_hidden_allocations`, `require_fmt`) was suppressed inline.
+- **Loopholes closed vs legacy `style_check.zig`:** `noinline fn` was previously invisible (hid 6
+  80–106 line functions in `src/general_ir.zig`), `fn_body_cap = 2048` silently ignored giant
+  functions, and `tools/` + `build.zig` were unscanned.
+- **Zig `0.17.1` compiler quirk:** avoid `"x" ** N` in custom rule sources (path-length-sensitive
+  parse rejection observed on `0.17.1`).
+- **Stateless `Allocator.ptr` is `undefined` (LLVM UB trap):** Zig's `std.heap.smp_allocator`,
+  `page_allocator`, and `c_allocator` set `.ptr = undefined`. NEVER inspect `alloc.ptr` in an
+  assertion (`assert(child.ptr != self)` triggers LLVM `poison` UB in `ReleaseSafe` while passing
+  under `SafeAllocator` in Debug). Compare `.vtable` (`assert(child.vtable != &vtable)`) instead.
+- **Inline suppression loopholes closed:** `zlinter` honors `zlinter-disable*` inside `///` and
+  `//!` doc comments and treats `(` as a catch-all delimiter (`rule_ids == null`). Always inspect
+  `zlinter`'s parsed `comment.kind` directly AND audit `ast-grep-ignore` + `zwanzig-disable*`
+  (including trailing-comma cheats like `zwanzig-disable: dupe-import, - ok`) across all languages.
+- **Staged index vs working tree:** pre-commit hooks MUST lint staged index blobs (materialized via
+  `git checkout-index` whenever the working tree differs from the index), otherwise reverting a
+  bad staged file in the working tree bypasses pre-commit and unstaged WIP false-fails `jscpd`.
+- **Version-manager shim drift under temp `cwd`:** resolve the concrete `.zig_exe` and `.lib_dir`
+  from `zig env` inside the repo before `cd`ing to a temp `ZLINTER_CWD`; passing a `mise` shim
+  path into `zlinter` causes it to resolve the global default Zig version in `/tmp`!
+- **`zig fmt` bonus:** Zig `0.17.1` ships `zig fmt --exclude <dir>` and `zig fmt --complexity`
+  natively.
+
+### `zwanzig` (`v0.18.0`, Zig `0.17.1` frontend)
+- **Partial multi-file `unused-decl` FP & `--config`/`--skip` trap:** passing `1` file skips `pub`
+  decls, passing `> 1` partial staged files turns on cross-file `pub` analysis and false-positives
+  on exports used by unstaged files. Also, mixing `--config <file>` with `--skip <rule>` in
+  `zwanzig v0.18.0` overrides `enabled_rules` and re-enables all other rules! For `> 1` staged
+  files, `lint_runner.py` reads `enabled_rules` from `.zwanzig.precommit.json` and passes explicit
+  `--do` flags minus `unused-decl`; `zlinter` `no_unused` covers single-file dead code and
+  full-repo `sweep` runs cross-file `unused-decl`.
+- **Silent `--do` typo trap:** `--do unknown-rule` exits `0` with no error. Always lock rule lists
+  in `.zwanzig*.json` and guard with `lint_runner.py --mode self-test` negative canaries.
+- **6 noisy rules to keep disabled (`8,894` FPs on TigerStyle / Zig `0.17.1`):**
+  `identifier-style` (expects `camelCase` fns), `unused-parameter` (misses uses in labeled
+  `switch` arms / `comptime Word: type` / `inline for`), `optional-unwrap` (flags `ArrayList.pop().?`
+  after `assert(len > 0)`), `swallowed-error` (flags `catch null` / `catch continue`),
+  `stack-escape-engine` (taints scalar returns from bounded stack worklists), and
+  `divide-by-zero-engine` (doesn't model `testing.expect(x > 0)`).
+- **Custom `resource_models` opportunity:** `store-violations-engine` currently models stdlib
+  alloc/free/open/close; adding our internal pools/arenas unlocks real leak/double-free coverage in
+  wide sweeps.
+
+### `jscpd` (`5.4.3`)
+- **`--max-size 10mb` is mandatory:** default `1mb` silently skips `src/general_ir.zig` (`1.28 MB`).
+- **Threshold sweet spots:**
+  - Pre-commit exact ratchet: `-l 10 -k 100` (`0.21s`, eliminates 1,819 5–9L Zig boilerplate hits).
+  - Wide consolidation sweep: `-l 10 -k 100 --ignore-identifiers=consistent` on prod-only
+    test-stripped copy (`0.33s`), filtering out self-overlapping spans (`f1 == f2`) and sparse
+    enum/import lists (`tokens / lines < 4.5`).
+- **Refactor-safe pre-commit ratchet:** naive `--fail-on-new-clones` false-fails when a refactor
+  shrinks/splits a legacy clone (changing its fingerprint). Pass automatically when net dup lines
+  `<=` baseline AND no staged file increased its unique duplicated lines.
+- **Why `jscpd --health` complexity is misleading on Zig:** it computes `CX` as whole-file branch
+  count (`>= 50` flags 78/96 files even when every function is `<= 70` lines). Track per-module
+  prod LOC, per-function nesting depth `>= 5`, and prod Type-2 clone density instead.
+
+---
+
+## 3. High-ROI Next Rules & Burn-Down Flywheel
+
+1. **Compound assertions (`2,264` hits in `sweep/`):** safe guarded `ast-grep` rewrite on touched
+   files, then promote `zig-assert-compound-and` to pre-commit `error`.
+2. **OOM-preserving `catch` enforcement:** extend AST checks to flag `catch {}` on error sets that
+   include `OutOfMemory` (real bug class caught in `src/dap.zig`).
+3. **Legacy recursion ratchet burn-down (`137` pinned intra-file cycles):** convert recursive AST /
+   inference walkers to explicit bounded stack worklists and tighten `tiger_no_recursion.zig`
+   ratchet entries as each cycle is eliminated.
+4. **Legacy monolith & clone burn-down (`~6.7k–9.0k` LOC immediate ROI):**
+   - `jit_a64.zig` <-> `jit_x64.zig` (`~2.2k` Type-2 prod dup lines)
+   - `gpu_jit_a64.zig` <-> `gpu_jit_x64.zig` (`~1.9k` Type-2 prod dup lines)
+   - `general_ir.zig` & `symbolic.zig` intra-file clones (`~3.0k` combined)
+   - `bitpack_infer.zig` <-> `gpu_lower.zig` (`CompileScope` & symmetry helpers, `~700` lines)
+   Tighten `tiger_file_length.zig` and `tools/hygiene/jscpd-baseline.json` after every reduction
+   wave so LOC and clone count can only move monotonically downward.
+5. **Custom `oxlint`-style single-pass Zig AST linter (future):** combine `zlinter`'s `std.zig.Ast`
+   rules + `ast-grep`'s Zig patterns + `jscpd`'s prod-only metrics into one zero-dep `< 100 ms`
+   binary with built-in ratchet files, `else if`-flattened nesting, type-aware assert quality, and
+   non-suppressible rule enforcement baked into the runner.

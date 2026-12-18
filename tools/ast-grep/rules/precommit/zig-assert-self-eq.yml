@@ -1,0 +1,27 @@
+id: zig-assert-self-eq
+language: zig
+severity: error
+message: "assert(X == X) compares an expression with itself and is always true."
+note: "Compare against the independent value the invariant is about (a recomputed or stored copy), not X itself."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - pattern:
+        context: "fn f() void { assert($X == $X); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert($X == $X); }"
+        selector: call_expression
+constraints:
+  X:
+    not:
+      regex: "\\("

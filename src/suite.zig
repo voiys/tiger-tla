@@ -7,7 +7,6 @@
 //!
 //! Emits a crisp pass/fail table or structured `-json` report for CI. Zero runtime recursion.
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const conform = @import("conform.zig");
 const mutate = @import("mutate.zig");

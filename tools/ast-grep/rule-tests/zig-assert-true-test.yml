@@ -1,0 +1,23 @@
+id: zig-assert-true
+valid:
+  - |
+    fn f(x: u32) void {
+        assert(x > 0);
+    }
+  - |
+    fn f() void {
+        assert(is_true);
+    }
+invalid:
+  - |
+    fn f() void {
+        assert(true);
+    }
+  - |
+    fn f() void {
+        std.debug.assert(true);
+    }
+  - |
+    test "t" {
+        assert(true);
+    }

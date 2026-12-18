@@ -20,6 +20,8 @@ const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
 const general_ir = @import("general_ir.zig");
+const parser = @import("parser.zig");
+const cfg_parser = @import("cfg_parser.zig");
 const packed_row = @import("packed_row.zig");
 const por = @import("por.zig");
 const spin_barrier = @import("spin_barrier.zig");
@@ -9848,15 +9850,13 @@ const PackedDispatchTable = struct {
     synced_leaves: u32 = 0,
     use_masks: bool = false,
 
-    const empty: PackedDispatchTable = .{};
-
     fn deinit(self: *PackedDispatchTable, gpa: std.mem.Allocator) void {
         assert(self.entries.len <= std.math.maxInt(u32));
         for (self.entries) |*e| e.allow.deinit(gpa);
         if (self.entries.len > 0) gpa.free(self.entries);
         self.watched_slots.deinit(gpa);
         self.skip_masks.deinit(gpa);
-        self.* = .empty;
+        self.* = .{};
         assert(self.entries.len == 0);
     }
 
@@ -10074,7 +10074,6 @@ const LeafPredCache = struct {
     entries: []LeafPredEntry = &.{},
     clause_to_row: []u16 = &.{},
 
-    const empty: LeafPredCache = .{};
     const unknown: u8 = 0;
     const violated: u8 = 1;
     const hold: u8 = 2;
@@ -10085,7 +10084,7 @@ const LeafPredCache = struct {
         for (self.entries) |*e| e.allow.deinit(gpa);
         if (self.entries.len > 0) gpa.free(self.entries);
         if (self.clause_to_row.len > 0) gpa.free(self.clause_to_row);
-        self.* = .empty;
+        self.* = .{};
         assert(self.entries.len == 0);
     }
 
@@ -12065,10 +12064,10 @@ const Checker = struct {
     packed_op_cache: packed_row.WorkerOpCache = .{},
     leaf_range_cache: packed_row.LeafRangeCache = .empty,
     packed_type_cache: packed_row.LeafRangeCache = .empty,
-    packed_dispatch: PackedDispatchTable = .empty,
+    packed_dispatch: PackedDispatchTable = .{},
     packed_code: general_ir.PackedCode = .empty,
     packed_sym: PackedSymPlan = .{},
-    leaf_pred_cache: LeafPredCache = .empty,
+    leaf_pred_cache: LeafPredCache = .{},
     leaf_range_synced: u32 = 0,
     inits: std.ArrayList(u32),
     fps: FpSet128,
@@ -20701,8 +20700,8 @@ fn parse_test_model(model: *Model, source: []const u8, cfg: []const u8) !void {
     assert(!model.started);
     assert(model.store.nodes.items.len == 0);
     const gpa = testing.allocator;
-    const root = try @import("parser.zig").parse_module(gpa, &model.strings, &model.store, source);
-    try @import("cfg_parser.zig").parse(gpa, &model.strings, cfg, &model.cfg);
+    const root = try parser.parse_module(gpa, &model.strings, &model.store, source);
+    try cfg_parser.parse(gpa, &model.strings, cfg, &model.cfg);
     try model.start(root);
 }
 
@@ -22007,7 +22006,7 @@ fn load_ckpt_id_model(
         &diag,
         .{},
     );
-    try @import("cfg_parser.zig").parse(gpa, &m.strings, files[2], &m.cfg);
+    try cfg_parser.parse(gpa, &m.strings, files[2], &m.cfg);
     try m.start(loaded.root);
     m.env.ctx.io = io;
 }
@@ -22554,11 +22553,10 @@ test "waveG: FoldFunctionOnSet and FoldSet bare-operator lambda compile parallel
     var m: Model = undefined;
     _ = try m.init();
     defer m.deinit();
-    const pmod = @import("parser.zig");
-    _ = try pmod.parse_module(testing.allocator, &m.strings, &m.store, stub_fse);
-    _ = try pmod.parse_module(testing.allocator, &m.strings, &m.store, stub_fn);
-    const root = try pmod.parse_module(testing.allocator, &m.strings, &m.store, spec);
-    try @import("cfg_parser.zig").parse(testing.allocator, &m.strings, cfg, &m.cfg);
+    _ = try parser.parse_module(testing.allocator, &m.strings, &m.store, stub_fse);
+    _ = try parser.parse_module(testing.allocator, &m.strings, &m.store, stub_fn);
+    const root = try parser.parse_module(testing.allocator, &m.strings, &m.store, spec);
+    try cfg_parser.parse(testing.allocator, &m.strings, cfg, &m.cfg);
     try m.start(root);
     try testing.expect(m.env.compiled.parallel_safe);
     var ref = try run_packed_check(&m, 1, true, false, false);
@@ -23336,8 +23334,8 @@ fn expect_setup_parse_failed(tla: []const u8, cfg_src: []const u8) !void {
     var cfg: ast.CfgSpec = undefined;
     ast.CfgSpec.init_in_place(&cfg);
     defer cfg.deinit(gpa);
-    const root = try @import("parser.zig").parse_module(gpa, &strings, &store, tla);
-    try @import("cfg_parser.zig").parse(gpa, &strings, cfg_src, &cfg);
+    const root = try parser.parse_module(gpa, &strings, &store, tla);
+    try cfg_parser.parse(gpa, &strings, cfg_src, &cfg);
     var env: eval.ModelEnv = undefined;
     const res = eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, root, &cfg);
     if (res) |_| {

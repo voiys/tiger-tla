@@ -1,0 +1,27 @@
+id: py-subprocess-shell-true
+language: python
+severity: error
+message: "subprocess call with shell=True invites shell injection and quoting bugs."
+note: "Pass an argv list and drop shell=True (use shlex.split for a fixed string)."
+files:
+  - "tools/**/*.py"
+  - "bench/**/*.py"
+  - "packaging/**/*.py"
+ignores:
+  - "**/__pycache__/**"
+  - "**/.venv/**"
+  - "**/venv/**"
+  - "**/node_modules/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: call
+  has:
+    field: function
+    regex: '^subprocess\.(run|call|check_call|check_output|Popen)$'
+  all:
+    - has:
+        field: arguments
+        kind: argument_list
+        has:
+          kind: keyword_argument
+          regex: '^shell\s*=\s*True$'

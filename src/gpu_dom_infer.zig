@@ -15,7 +15,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
 const value = @import("value.zig");
-const ir = @import("bitpack_ir.zig");
+const gpu_ir = @import("gpu_ir.zig");
 const lower = @import("gpu_lower.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1066,7 +1066,6 @@ fn new_obs(gpa: Allocator) Allocator.Error!*ObsShape {
     const p = try gpa.create(ObsShape);
     p.* = .empty;
     assert(p.* == .empty);
-    assert(@intFromPtr(p) != 0);
     return p;
 }
 
@@ -1390,7 +1389,6 @@ fn bit_width_lb(max_code: u64) u32 {
 /// Returns strict lower bound on packed bits for `root`, or `null` if shape is not GPU-lowerable
 /// (e.g. a sequence whose element is composite or a wide subset > 64 elements).
 fn obs_min_bits(root: *const ObsShape) ?u32 {
-    assert(@intFromPtr(root) != 0);
     const Item = struct { shape: *const ObsShape, mult: u32 };
     var stack: [64]Item = undefined;
     var sp: usize = 1;
@@ -2009,7 +2007,6 @@ fn materialize_empty_seq(ctx: ExtCtx, pool: *DomPool, hint_val: Id, cap: u16) Er
 
 test "gpu_dom_infer: early abort on non-scalar seq elem and static Cardinality bound" {
     const testing = std.testing;
-    const gpu_ir = @import("gpu_ir.zig");
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -2060,7 +2057,6 @@ test "gpu_dom_infer: early abort on non-scalar seq elem and static Cardinality b
 
 test "gpu_dom_infer: mixed Int union sentinel observation and bounded UNION Seq domain" {
     const testing = std.testing;
-    const gpu_ir = @import("gpu_ir.zig");
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -2112,7 +2108,6 @@ test "gpu_dom_infer: mixed Int union sentinel observation and bounded UNION Seq 
 
 test "gpu_dom_infer: infer_static_unions sets speculative=true, seq cap clamps <=64, tuple obs" {
     const testing = std.testing;
-    const gpu_ir = @import("gpu_ir.zig");
     const gpu_sim = @import("gpu_sim.zig");
     const gpa = testing.allocator;
     const io = testing.io;

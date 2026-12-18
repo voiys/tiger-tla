@@ -1,0 +1,14 @@
+id: c-abi-empty-params
+language: c
+severity: error
+message: "`foo()` in a C header declares an unspecified parameter list, not an empty one."
+note: "Write `foo(void)` for functions and function-pointer types that take no arguments."
+files:
+  - "include/**/*.h"
+ignores:
+  - "**/.zig-cache/**"
+  - "**/zig-out/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: parameter_list
+  regex: '^\(\s*\)$'

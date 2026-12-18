@@ -291,7 +291,6 @@ fn open_search_dirs(
 
 fn close_search_dirs(io: std.Io, dirs: []SearchDir) void {
     assert(dirs.len <= 257);
-    assert(@sizeOf(SearchDir) > 0);
     for (dirs) |*sd| sd.dir.close(io);
 }
 

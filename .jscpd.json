@@ -1,0 +1,13 @@
+{
+  "minLines": 10,
+  "minTokens": 100,
+  "maxSize": "10mb",
+  "maxLines": 100000,
+  "format": ["zig"],
+  "ignore": [
+    "**/.zig-cache/**",
+    "**/zig-out/**",
+    "**/tools/lint/**",
+    "**/node_modules/**"
+  ]
+}
