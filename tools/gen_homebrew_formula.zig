@@ -309,7 +309,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var err_buf: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writer(io, &out_buf);
     var err_w = std.Io.File.stderr().writer(io, &err_buf);
-    var args = std.process.Args.Iterator.init(init.args);
+    var args = try init.args.iterateAllocator(arena_state.allocator());
     _ = args.next();
     const tag = args.next() orelse {
         const usage = "usage: gen_homebrew_formula <version-tag, e.g. v0.5.0> <SHA256SUMS.txt>\n";

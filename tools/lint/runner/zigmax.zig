@@ -54,9 +54,7 @@ const allowed_exact = [_][]const u8{
 /// Shrink-only legacy scripts slated to be ported to Zig 0.17.1 or deleted.
 /// Strictly sorted. Remove an entry the moment its file is deleted.
 pub const legacy_burndown = [_][]const u8{
-    "bench/sync_release_assets.py",
     "tools/fuzztla/run_upstream_check.sh",
-    "tools/perf_gate.py",
 };
 
 fn hasGovernedExt(rel: []const u8) bool {
@@ -222,8 +220,8 @@ fn classifyCanary(job: *Job) !void {
             return job.fail("zigmax wrongly blocked {s}", .{p});
         }
     }
-    if (classify("tools/perf_gate.py") != .legacy) {
-        return job.fail("zigmax failed to mark tools/perf_gate.py as legacy", .{});
+    if (classify("tools/fuzztla/run_upstream_check.sh") != .legacy) {
+        return job.fail("zigmax failed to mark tools/fuzztla/run_upstream_check.sh as legacy", .{});
     }
 }
 
@@ -285,7 +283,9 @@ test "classify separates zig, justified boundaries, legacy burndown, and forbidd
     try std.testing.expectEqual(Verdict.allowed, classify("src/metal_host.m"));
     try std.testing.expectEqual(Verdict.allowed, classify("include/tiger_tla.h"));
     try std.testing.expectEqual(Verdict.allowed, classify("site/src/pages/index.ts"));
-    try std.testing.expectEqual(Verdict.legacy, classify("tools/perf_gate.py"));
+    try std.testing.expectEqual(Verdict.legacy, classify("tools/fuzztla/run_upstream_check.sh"));
+    try std.testing.expectEqual(Verdict.forbidden, classify("tools/perf_gate.py"));
+    try std.testing.expectEqual(Verdict.forbidden, classify("bench/sync_release_assets.py"));
     try std.testing.expectEqual(Verdict.forbidden, classify("tools/hygiene/lint_runner.py"));
     try std.testing.expectEqual(Verdict.forbidden, classify("packaging/check_version_sync.py"));
     try std.testing.expectEqual(Verdict.forbidden, classify("tools/new_script.sh"));
@@ -296,7 +296,7 @@ test "extension matching is case-insensitive" {
     try std.testing.expectEqual(Verdict.forbidden, classify("tools/HACK.Sh"));
     try std.testing.expectEqual(Verdict.forbidden, classify("src/x.JS"));
     try std.testing.expectEqual(Verdict.allowed, classify("sdk/js/Core.MJS"));
-    try std.testing.expectEqual(Verdict.legacy, classify("tools/perf_gate.py"));
+    try std.testing.expectEqual(Verdict.legacy, classify("tools/fuzztla/run_upstream_check.sh"));
     try std.testing.expectEqual(Verdict.zig_or_data, classify("tools/readme.PYX"));
 }
 

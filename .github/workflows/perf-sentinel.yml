@@ -29,7 +29,7 @@ jobs:
       - name: Run 0%-jitter structural anti-regression canary & WASM byte budget
         run: |
           ./zig-out/bin/ttla suite bench/holdout/holdout.json
-          python3 tools/perf_gate.py \
+          zig build perf-gate -- \
             --tier canary \
             --holdout-only \
             --structural-only \
@@ -37,28 +37,7 @@ jobs:
 
       - name: Run DST online oracle benchmark (3 trials) and enforce throughput floor
         id: bench
-        run: |
-          python3 - <<'PY'
-          import re, subprocess, statistics, os
-
-          rates = []
-          for i in range(3):
-              out = subprocess.check_output(
-                  ["zig", "build", "dst-demo", "-Doptimize=safe"],
-                  text=True,
-              )
-              m = re.search(r"(\d+)\s+pushes/s", out)
-              assert m, f"Missing pushes/s in output:\n{out}"
-              rates.append(int(m.group(1)))
-
-          med = int(statistics.median(rates))
-          floor = 50_000
-          print(f"DST online oracle pushes/s trials={rates} median={med} floor={floor}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-              fh.write(f"median={med}\n")
-              fh.write(f"trials={rates}\n")
-              fh.write(f"regressed={'true' if med < floor else 'false'}\n")
-          PY
+        run: zig build perf-gate -- --tier dst-sentinel
 
       - name: Verify zero network symbols/imports in libtiger_tla SDK and WASM
         run: |

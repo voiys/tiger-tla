@@ -31,6 +31,8 @@ jobs:
           sh tools/lint/run.sh lint --mode ensure-zwanzig -- --config .zwanzig.precommit.json src
           zig test tools/check_version_sync.zig
           zig test tools/gen_homebrew_formula.zig
+          zig test tools/sync_release_assets.zig
+          zig test tools/perf_gate/main.zig
       - name: Check TigerStyle rules
         run: zig build style-check
       - name: Build ReleaseSafe
@@ -39,7 +41,7 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: |
           ./zig-out/bin/ttla suite bench/holdout/holdout.json
-          python3 tools/perf_gate.py --tier canary --holdout-only --structural-only
+          zig build perf-gate -- --tier canary --holdout-only --structural-only
       - name: Run unit tests
         run: zig build test --summary all
       - name: Run embedding SDK smoke tests (Zig, C11 static/shared, C++17, host safety)

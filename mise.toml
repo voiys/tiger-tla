@@ -79,24 +79,24 @@ depends = ["style", "test", "build"]
 
 [tasks.perf-canary]
 description = "Run Ring 2 fast anti-regression canary (holdout + structural locks)"
-run = "python3 tools/perf_gate.py --tier canary --holdout-only --structural-only"
+run = "zig build perf-gate -- --tier canary --holdout-only --structural-only"
 
 [tasks.perf-canary-full]
 description = "Run Ring 2 full canary (12 holdouts + 11 Arena span models)"
-run = "python3 tools/perf_gate.py --tier canary --allow-fetch"
+run = "zig build perf-gate -- --tier canary --allow-fetch"
 
 [tasks.perf-arena]
 description = "Run Ring 1 full 158-model Arena gate"
-run = "python3 tools/perf_gate.py --tier arena --allow-fetch"
+run = "zig build perf-gate -- --tier arena --allow-fetch"
 
 [tasks.perf-wild]
 description = "Run Ring 3 pinned external wild-spec holdout gate"
-run = "python3 tools/perf_gate.py --tier wild --allow-fetch"
+run = "zig build perf-gate -- --tier wild --allow-fetch"
 
 [tasks.perf-gpu]
 description = "Run Metal GPU anti-regression gate (macOS Apple Silicon)"
-run = "python3 tools/perf_gate.py --tier gpu"
+run = "zig build perf-gate -- --tier gpu"
 
 [tasks.perf-scale]
 description = "Run multicore scaling invariance check (1/4/8 workers)"
-run = "python3 tools/perf_gate.py --tier scale"
+run = "zig build perf-gate -- --tier scale"

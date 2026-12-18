@@ -753,6 +753,29 @@ fn add_style_check(b: *std.Build) void {
     style_step.dependOn(&run_style.step);
 }
 
+fn add_host_tool_step(
+    b: *std.Build,
+    exe_name: []const u8,
+    src_path: []const u8,
+    step_name: []const u8,
+    desc: []const u8,
+    optimize: std.lang.Optimize,
+) void {
+    std.debug.assert(exe_name.len > 0);
+    std.debug.assert(src_path.len > 0);
+    const exe = b.addExecutable(.{
+        .name = exe_name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(src_path),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    b.step(step_name, desc).dependOn(&run.step);
+}
+
 fn add_lint_steps(b: *std.Build) void {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
     const run_pre = b.addSystemCommand(&.{
@@ -788,29 +811,38 @@ fn add_lint_steps(b: *std.Build) void {
     b.step("lint-test", "Run negative/positive canary tests for all lint rules")
         .dependOn(&run_self.step);
 
-    const ver_exe = b.addExecutable(.{
-        .name = "check_version_sync",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/check_version_sync.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-    b.step("check-versions", "Verify all manifests, skills, server.json, and action.yml match")
-        .dependOn(&b.addRunArtifact(ver_exe).step);
-
-    const form_exe = b.addExecutable(.{
-        .name = "gen_homebrew_formula",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/gen_homebrew_formula.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-    const run_form = b.addRunArtifact(form_exe);
-    run_form.addPassthruArgs();
-    b.step("gen-formula", "Generate Homebrew formula, flake.nix, and release checksum manifests")
-        .dependOn(&run_form.step);
+    add_host_tool_step(
+        b,
+        "check_version_sync",
+        "tools/check_version_sync.zig",
+        "check-versions",
+        "Verify all manifests, skills, server.json, and action.yml match",
+        .debug,
+    );
+    add_host_tool_step(
+        b,
+        "gen_homebrew_formula",
+        "tools/gen_homebrew_formula.zig",
+        "gen-formula",
+        "Generate Homebrew formula, flake.nix, and release checksum manifests",
+        .debug,
+    );
+    add_host_tool_step(
+        b,
+        "sync_release_assets",
+        "tools/sync_release_assets.zig",
+        "sync-release-assets",
+        "Sync docs/stats.json from BENCHMARKS.md",
+        .debug,
+    );
+    add_host_tool_step(
+        b,
+        "perf_gate",
+        "tools/perf_gate/main.zig",
+        "perf-gate",
+        "Run anti-regression perf gates (-- --tier canary|gpu|scale|arena|wild|dst-sentinel)",
+        .safe,
+    );
     std.debug.assert(pkg_version.len > 0);
 }
 
