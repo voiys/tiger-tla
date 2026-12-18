@@ -1102,11 +1102,23 @@ pub const ModelEnv = struct {
         return !s.local and s.kind != .variable and s.kind != .constant;
     }
 
-    fn scope_sym(self: *const ModelEnv, scope: u32, name: StrId) ?Sym {
+    /// The symbol `name` resolves to in `scope`'s module table, if any.
+    pub fn scope_sym(self: *const ModelEnv, scope: u32, name: StrId) ?Sym {
         assert(scope < self.scopes.items.len);
         const m = self.scopes.items[scope].module;
         assert(m < self.mod_syms.items.len);
         return self.mod_syms.items[m].get(name);
+    }
+
+    /// The plain module-level def `name` in `scope_id`'s module when no `def_over` override
+    /// (CONSTANT substitution) replaces it; null if absent, instance-imported, or overridden.
+    pub fn lookup_unoverridden_def(self: *const ModelEnv, scope_id: u32, name: StrId) ?DefId {
+        const sym = self.scope_sym(scope_id, name) orelse return null;
+        if (sym.kind != .def or sym.scope != invalid) return null;
+        if (self.def_over.contains(sym.id)) return null;
+        assert(sym.id < self.store.defs.items.len);
+        assert(self.store.defs.items[sym.id].name == name);
+        return sym.id;
     }
 
     // ================================================================ setup
@@ -3587,9 +3599,7 @@ pub const ModelEnv = struct {
     ) SetupError!void {
         assert(name != invalid);
         assert(m < self.mod_syms.items.len);
-        if (alias != invalid) {
-            return self.validate_alias_use(name, alias, it, m, binds);
-        }
+        if (alias != invalid) return self.validate_alias_use(name, alias, it, m, binds);
         if (lvl_lookup(binds.items, it.lbind, name) != null) return;
         if (self.lookup_sym_with_parent(m, name)) |s| {
             const is_inst_sym = s.kind == .inst or
@@ -4561,9 +4571,7 @@ pub const ModelEnv = struct {
         work: *std.ArrayList(u32),
     ) SetupError!bool {
         assert(@as(u64, bounds.start) + bounds.len <= std.math.maxInt(u32));
-        if (self.symbolic_setup and try self.symbolic_skip_exists_split(bounds, env)) {
-            return false;
-        }
+        if (self.symbolic_setup and try self.symbolic_skip_exists_split(bounds, env)) return false;
         var envs: std.ArrayList(u32) = .empty;
         defer envs.deinit(self.gpa);
         self.all_bindings(bounds, env, &envs) catch |err| switch (err) {
@@ -5992,9 +6000,7 @@ pub const ModelEnv = struct {
                 if (ov.def != invalid) {
                     return self.bind(env, .op_def, name, ov.def, self.over_env(ov));
                 }
-                if (ov.builtin != invalid) {
-                    return self.bind(env, .op_builtin, name, ov.builtin, 0);
-                }
+                if (ov.builtin != invalid) return self.bind(env, .op_builtin, name, ov.builtin, 0);
             } else if (res.sym.kind == .def and self.def_of(res.sym.id).inst_id == invalid) {
                 return self.bind(env, .op_def, name, res.sym.id, self.scopes.items[res.scope].root);
             },
@@ -8063,9 +8069,7 @@ pub const ModelEnv = struct {
             }
             return;
         }
-        if (p.def_id < self.def_strict_mask.items.len) {
-            self.def_strict_mask.items[p.def_id] |= 0x20;
-        }
+        if (p.def_id < self.def_strict_mask.items.len) self.def_strict_mask.items[p.def_id] |= 0x20;
         if (self.op_memo.len == 0 or self.pool.has_lazy(v)) return;
         const e = self.pool.get(v);
         const is_scalar = e.tag == .bool_v or e.tag == .int_v or e.tag == .str_v or
@@ -8232,9 +8236,7 @@ pub const ModelEnv = struct {
         assert(!st.disabled);
         st.probes += 1;
         if (is_hit) st.hits += 1;
-        if (st.probes >= 1024 and st.hits * 8 < st.probes) {
-            st.disabled = true;
-        }
+        if (st.probes >= 1024 and st.hits * 8 < st.probes) st.disabled = true;
     }
 
     fn memo_args_hash(
@@ -8324,9 +8326,7 @@ pub const ModelEnv = struct {
             return self.finish(res);
         }
         const have: u32 = @intCast(self.vstack.items.len - f.vbase);
-        if (have < f.d) {
-            return self.push_eval(self.aux.items[f.abase + have], f.env, true);
-        }
+        if (have < f.d) return self.push_eval(self.aux.items[f.abase + have], f.env, true);
         const xs = self.vstack.items[f.vbase .. f.vbase + f.d];
         const h_opt = try self.memo_args_hash(f.a, f.b, f.lazy, xs);
         if (h_opt) |h| {

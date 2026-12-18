@@ -9,7 +9,6 @@ const assert = std.debug.assert;
 const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const types = @import("types.zig");
-const pipeline = @import("pipeline.zig");
 
 const Allocator = std.mem.Allocator;
 const WordKind = gpu_ir.WordKind;
@@ -1799,61 +1798,6 @@ fn finish_result(result: *GpuRunResult, visited: *const GpuVisitedTable) GpuRunR
     return result.*;
 }
 
-// =========================================================================
-// Differential Parity Tests (`gpu_sim` vs `pipeline.check_file` / `check_buffers`)
-// =========================================================================
-
-fn expect_file_parity(spec_path: []const u8, exact_generated: bool) !void {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    std.Io.Dir.cwd().access(io, spec_path, .{}) catch return error.SkipZigTest;
-
-    var ref = pipeline.check_file(gpa, io, spec_path, null, .{ .tier_mode = .force_general });
-    defer ref.deinit(gpa);
-
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_file(gpa, io, spec_path, null, &.{});
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-
-    // Dense bitmap (when eligible) and forced hash table must both match the CPU oracle.
-    for ([_]VisitedPref{ .auto, .hash }) |pref| {
-        const sim = try run_sim(gpa, &prog, .{ .visited_mode = pref });
-        try testing.expectEqual(ref.status, sim.status);
-        try testing.expectEqual(ref.distinct, sim.distinct);
-        if (exact_generated) {
-            try testing.expectEqual(ref.generated, sim.generated);
-        } else {
-            try testing.expect(sim.generated >= sim.distinct and sim.generated <= ref.generated);
-        }
-        try testing.expectEqual(ref.depth, sim.depth);
-        try testing.expectEqual(ref.init_distinct, sim.init_distinct);
-        try testing.expectEqual(ref.init_generated, sim.init_generated);
-    }
-}
-
-test "gpu_sim: 100% parity with pipeline on TCommit, TwoPhase, Pipeline36, Queue, GameOfLife" {
-    try expect_file_parity("examples/tlaplus-examples/transaction_commit/TCommit.tla", true);
-    try expect_file_parity("examples/tlaplus-examples/transaction_commit/TwoPhase.tla", true);
-    try expect_file_parity("examples/fast-suite/Pipeline36/Pipeline36.tla", true);
-    try expect_file_parity("examples/fast-suite/Queue/Queue.tla", true);
-    try expect_file_parity("examples/fast-suite/GameOfLife/GameOfLife.tla", true);
-}
-
-test "gpu_sim: 100% parity with pipeline on MCVoting, Philosophers, Commit" {
-    // MCVoting has a pure-guard existential (`\E Q \in Quorum : ShowsSafeAt(...)`) which the GPU
-    // kernel short-circuits (same 6,752 distinct states & depth, fewer duplicate transitions).
-    try expect_file_parity(
-        "examples/tlaplus-examples/PaxosHowToWinATuringAward/MCVoting.tla",
-        false,
-    );
-    try expect_file_parity("examples/fast-suite/Philosophers/Philosophers.tla", true);
-    try expect_file_parity("examples/fast-suite/Commit/Commit.tla", true);
-}
-
 test "gpu_sim: PaxosCommit and MCLamportMutex full state-space parity" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -1892,89 +1836,6 @@ test "gpu_sim: PaxosCommit and MCLamportMutex full state-space parity" {
             try testing.expectEqual(GpuViolationKind.state_limit, sim.violation);
             try testing.expect(sim.distinct >= 4096);
         }
-    }
-}
-
-test "gpu_sim: DieHard invariant violation and deadlock parity with pipeline" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const diehard_tla =
-        \\---- MODULE DieHard ----
-        \\EXTENDS Naturals
-        \\VARIABLES small, big
-        \\TypeOK == small \in 0..3 /\ big \in 0..5
-        \\Init == small = 0 /\ big = 0
-        \\FillSmall == small' = 3 /\ big' = big
-        \\FillBig == big' = 5 /\ small' = small
-        \\EmptySmall == small' = 0 /\ big' = big
-        \\EmptyBig == big' = 0 /\ small' = small
-        \\SmallToBig ==
-        \\    IF big + small <= 5
-        \\    THEN /\ big' = big + small /\ small' = 0
-        \\    ELSE /\ big' = 5 /\ small' = small - (5 - big)
-        \\BigToSmall ==
-        \\    IF small + big <= 3
-        \\    THEN /\ small' = small + big /\ big' = 0
-        \\    ELSE /\ small' = 3 /\ big' = big - (3 - small)
-        \\Next == FillSmall \/ FillBig \/ EmptySmall \/ EmptyBig \/ SmallToBig \/ BigToSmall
-        \\NotSolved == big /= 4
-        \\====
-    ;
-    const diehard_cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK NotSolved\n";
-    var ref_dh = pipeline.check_buffers(gpa, io, diehard_tla, diehard_cfg, .{});
-    defer ref_dh.deinit(gpa);
-    var loaded_dh: gpu_ir.LoadedEnv = undefined;
-    try loaded_dh.load_buffers(gpa, io, diehard_tla, diehard_cfg);
-    defer loaded_dh.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog_dh = try gpu_ir.lower_env(gpa, &loaded_dh.env, .{}, &diag);
-    defer prog_dh.deinit(gpa);
-    const dh_mode = gpu_ir.select_visited_mode(&prog_dh, false);
-    try testing.expectEqual(gpu_ir.VisitedMode.dense_bitmap, dh_mode);
-    const kind_dh = prog_dh.word_kind;
-    const sim_dense = try run_sim(gpa, &prog_dh, .{});
-    for ([_]VisitedPref{ .auto, .hash }) |pref| {
-        const sim_dh = try run_sim(gpa, &prog_dh, .{ .visited_mode = pref });
-        try testing.expectEqual(types.CheckStatus.invariant, ref_dh.status);
-        try testing.expectEqual(ref_dh.status, sim_dh.status);
-        try testing.expectEqual(GpuViolationKind.invariant, sim_dh.violation);
-        try testing.expect(sim_dh.violation_state != null);
-        try testing.expect(sim_dh.violation_parent != null);
-        try testing.expectEqualStrings("NotSolved", sim_dh.violated_name.?);
-        // Same deterministic BFS order => bit-identical counterexample in both modes.
-        const st_a = sim_dense.violation_state.?;
-        const par_a = sim_dense.violation_parent.?;
-        try testing.expect(gpu_ir.word_eql(kind_dh, st_a, sim_dh.violation_state.?));
-        try testing.expect(gpu_ir.word_eql(kind_dh, par_a, sim_dh.violation_parent.?));
-        try testing.expectEqual(sim_dense.distinct, sim_dh.distinct);
-        try testing.expectEqual(sim_dense.depth, sim_dh.depth);
-    }
-
-    const dl_tla =
-        \\---- MODULE DeadlockSpec ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\TypeOK == x \in 0..3
-        \\Init == x = 0
-        \\Next == x < 3 /\ x' = x + 1
-        \\====
-    ;
-    const dl_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
-    var ref_dl = pipeline.check_buffers(gpa, io, dl_tla, dl_cfg, .{});
-    defer ref_dl.deinit(gpa);
-    var loaded_dl: gpu_ir.LoadedEnv = undefined;
-    try loaded_dl.load_buffers(gpa, io, dl_tla, dl_cfg);
-    defer loaded_dl.deinit(gpa);
-    var prog_dl = try gpu_ir.lower_env(gpa, &loaded_dl.env, .{}, &diag);
-    defer prog_dl.deinit(gpa);
-    for ([_]VisitedPref{ .auto, .hash }) |pref| {
-        const sim_dl = try run_sim(gpa, &prog_dl, .{ .visited_mode = pref });
-        try testing.expectEqual(types.CheckStatus.deadlock, ref_dl.status);
-        try testing.expectEqual(ref_dl.status, sim_dl.status);
-        try testing.expectEqual(GpuViolationKind.deadlock, sim_dl.violation);
-        try testing.expectEqual(@as(u64, 4), sim_dl.distinct);
     }
 }
 

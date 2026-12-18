@@ -3696,9 +3696,10 @@ const Lowered = struct {
         assert(sp.* <= stk.len);
         assert(env.frozen);
         if (i.module_alias != invalid) return;
-        const s = env.mod_syms.items[env.root_module].get(i.name) orelse return;
+        const s = env.scope_sym(env.root_scope, i.name) orelse return;
         if (s.kind != .def) return;
-        const b = env.store.defs.items[s.id].body;
+        const d = if (env.def_over.get(s.id)) |ov| ov.def else s.id;
+        const b = if (d == invalid) invalid else env.store.defs.items[d].body;
         if (b != invalid) push_live_item(stk, sp, b, neg);
     }
 
@@ -5002,9 +5003,7 @@ fn check_rows(
     rows: []const ValueId,
     r: *types.CheckResult,
 ) OomError!void {
-    if (graph.state_count >= 512) {
-        try low.live_ir.ensure_jit(run.gpa, &run.env.pool, null);
-    }
+    if (graph.state_count >= 512) try low.live_ir.ensure_jit(run.gpa, &run.env.pool, null);
     var atom_bits = try build_live_atom_bits(run, low, graph, rows, null);
     defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
     try check_rows_with_bits(run, low, graph, rows, null, atom_bits.slices, r);

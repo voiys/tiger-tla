@@ -1,0 +1,28 @@
+id: zig-raw-mod-syms
+valid:
+  - |
+    fn f(env: *ModelEnv) void {
+        const s = env.scope_sym(scope, name);
+        _ = s;
+    }
+  - |
+    fn f(env: *ModelEnv) void {
+        const d = env.lookup_unoverridden_def(scope, name);
+        _ = d;
+    }
+  - |
+    fn f(env: *ModelEnv) void {
+        var it = env.mod_syms.items[m].iterator();
+        _ = it.next();
+    }
+invalid:
+  - |
+    fn f(env: *ModelEnv) void {
+        const s = env.mod_syms.items[env.root_module].get(name);
+        _ = s;
+    }
+  - |
+    fn f(ctx: Ctx) void {
+        const sym = ctx.env.mod_syms.items[scope.module].get(call.op_name) orelse return;
+        _ = sym;
+    }

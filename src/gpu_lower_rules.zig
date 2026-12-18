@@ -140,12 +140,10 @@ fn sum_definition(ctx: ExtCtx, t: Term) bool {
     assert(t.env < ctx.env.cells.items.len);
     if (call.module_alias != none or call.args.len != 2) return false;
     if (ctx.lookup_local(t, call.op_name) != null) return false;
-    const scope = ctx.env.scopes.items[ctx.env.cells.items[t.env].scope];
-    const sym = ctx.env.mod_syms.items[scope.module].get(call.op_name) orelse return false;
-    if (sym.kind != .def or sym.scope != none) return false;
-    if (ctx.env.def_over.get(sym.id) != null) return false;
-    assert(sym.id < ctx.store.defs.items.len);
-    const def = ctx.store.defs.items[sym.id];
+    const scope_id = ctx.env.cells.items[t.env].scope;
+    const did = ctx.env.lookup_unoverridden_def(scope_id, call.op_name) orelse return false;
+    assert(did < ctx.store.defs.items.len);
+    const def = ctx.store.defs.items[did];
     assert(def.name == call.op_name);
     return is_recursive_sum(ctx, def);
 }

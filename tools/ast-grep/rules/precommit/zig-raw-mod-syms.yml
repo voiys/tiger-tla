@@ -1,0 +1,19 @@
+id: zig-raw-mod-syms
+language: zig
+severity: error
+message: "do not index env.mod_syms.items[...].get(...) directly outside eval.zig (easy to bypass def_over): use ModelEnv.lookup_unoverridden_def() or ModelEnv.scope_sym()"
+note: "A raw module symbol-table lookup ignores `def_over` (CONSTANT overrides). Go through ModelEnv.lookup_unoverridden_def() for plain defs or ModelEnv.scope_sym() for any symbol."
+files:
+  - "src/**/*.zig"
+ignores:
+  - "src/eval.zig"
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "tools/ast-grep/**"
+rule:
+  pattern:
+    context: "fn f() void { $X.mod_syms.items[$M].get($K); }"
+    selector: call_expression

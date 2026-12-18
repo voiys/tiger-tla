@@ -658,6 +658,17 @@ fn mark_all_opaque(col: *UnionCollector) void {
     @memset(col.opaque_assign, true);
 }
 
+fn expand_or_opaque(col: *UnionCollector, t: Term) Err!?Term {
+    assert(t.node < col.ctx.store.nodes.items.len);
+    return col.ctx.expand(t) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => {
+            mark_all_opaque(col);
+            return null;
+        },
+    };
+}
+
 fn is_pure_union_builtin(nm: []const u8) bool {
     assert(nm.len > 0);
     assert(nm.len < 256);
@@ -691,10 +702,7 @@ fn union_mark_primed_set_vars(col: *UnionCollector, root: Term) Err!void {
     while (work.pop()) |raw| {
         steps += 1;
         if (steps > 512 or work.items.len >= 512) return mark_all_opaque(col);
-        const cur = col.ctx.expand(raw) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Bail => return mark_all_opaque(col),
-        };
+        const cur = try expand_or_opaque(col, raw) orelse return;
         const n = col.ctx.expr(cur);
         switch (n) {
             .op => |o| {
@@ -751,13 +759,7 @@ fn walk_action_unions(col: *UnionCollector, root: Term) Err!void {
             mark_all_opaque(col);
             return;
         }
-        const t = col.ctx.expand(task.term) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Bail => {
-                mark_all_opaque(col);
-                return;
-            },
-        };
+        const t = try expand_or_opaque(col, task.term) orelse return;
         const n = col.ctx.expr(t);
         switch (n) {
             .op => |o| try step_union_op(col, &work, task, t, o),
@@ -815,13 +817,7 @@ fn step_union_op(
         return;
     }
     if (xs.len != 2) return;
-    const lhs = col.ctx.expand(t.with(xs[0])) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => {
-            mark_all_opaque(col);
-            return;
-        },
-    };
+    const lhs = try expand_or_opaque(col, t.with(xs[0])) orelse return;
     const ln = col.ctx.expr(lhs);
     if (ln != .op or ln.op.kind != .prime) {
         try union_mark_primed_set_vars(col, t);
@@ -829,13 +825,7 @@ fn step_union_op(
     }
     const px = col.ctx.args(ln.op.args);
     if (px.len != 1) return;
-    const vn = col.ctx.expand(lhs.with(px[0])) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => {
-            mark_all_opaque(col);
-            return;
-        },
-    };
+    const vn = try expand_or_opaque(col, lhs.with(px[0])) orelse return;
     const vi = col.ctx.variable_of(vn) orelse {
         mark_all_opaque(col);
         return;
@@ -1692,7 +1682,10 @@ fn collect_static_except_literals(
     while (work.pop()) |raw| {
         steps += 1;
         if (steps > lower.max_work) break;
-        const t = ctx.expand(raw) catch continue;
+        const t = ctx.expand(raw) catch |e| {
+            try oom_only(e);
+            continue;
+        };
         const n = ctx.expr(t);
         switch (n) {
             .op => |o| {
@@ -1717,13 +1710,18 @@ fn collect_static_except_literals(
                 const le = ctx.let_scope(t.env, li) catch continue;
                 try work.append(ctx.gpa, .{ .node = li.body, .env = le });
             },
-            .quant => |q| {
-                if (!q.is_forall) try work.append(ctx.gpa, t.with(q.body));
-            },
+            .quant => |q| if (!q.is_forall) try work.append(ctx.gpa, t.with(q.body)),
             else => {},
         }
     }
     assert(vars.len <= 64);
+}
+
+fn oom_only(err: Err) error{OutOfMemory}!void {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Bail => {},
+    };
 }
 
 fn record_except_rhs_consts(
@@ -1735,15 +1733,15 @@ fn record_except_rhs_consts(
 ) Err!void {
     assert(vars.len == obs.len);
     if (xs.len != 2) return;
-    const lhs = ctx.expand(t.with(xs[0])) catch return;
+    const lhs = ctx.expand(t.with(xs[0])) catch |e| return oom_only(e);
     const ln = ctx.expr(lhs);
     if (ln != .op or ln.op.kind != .prime) return;
     const px = ctx.args(ln.op.args);
     if (px.len != 1) return;
-    const vn = ctx.expand(lhs.with(px[0])) catch return;
+    const vn = ctx.expand(lhs.with(px[0])) catch |e| return oom_only(e);
     const vi = ctx.variable_of(vn) orelse return;
     if (vars[vi].dom != none) return;
-    const rhs = ctx.expand(t.with(xs[1])) catch return;
+    const rhs = ctx.expand(t.with(xs[1])) catch |e| return oom_only(e);
     const rn = ctx.expr(rhs);
     if (rn == .except and obs[vi].* == .function) {
         const upds = ast.AstStore.get_slice(
@@ -1754,14 +1752,16 @@ fn record_except_rhs_consts(
         for (upds) |u| {
             const pe = ast.AstStore.get_slice(ast.ExceptPathElem, &ctx.store.except_paths, u.path);
             if (pe.len != 1 or pe[0].is_field) continue;
-            if (ctx.eval_const(rhs.with(u.value)) catch null) |cv| {
-                _ = observe_val(ctx, obs[vi].function.elem, cv) catch {};
-            }
+            const maybe = ctx.eval_const(rhs.with(u.value)) catch |e| {
+                try oom_only(e);
+                continue;
+            };
+            const cv = maybe orelse continue;
+            if (observe_val(ctx, obs[vi].function.elem, cv)) |_| {} else |e| try oom_only(e);
         }
     } else if (obs[vi].* == .enumeration) {
-        if (ctx.eval_const(rhs) catch null) |cv| {
-            _ = observe_val(ctx, obs[vi], cv) catch {};
-        }
+        const cv = (ctx.eval_const(rhs) catch |e| return oom_only(e)) orelse return;
+        _ = observe_val(ctx, obs[vi], cv) catch |e| return oom_only(e);
     }
     assert(vi < vars.len);
 }

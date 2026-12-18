@@ -1572,9 +1572,9 @@ fn hunter_thread_main(ctx: *WorkerCtx) void {
     }
     if (ctx.coord.is_done()) return;
     if ((ctx.hunter_id & 1) == 0) {
-        WalkHunter.run(ctx.gpa, &model.env, ctx.coord, ctx.opts, ctx.hunter_id) catch {};
+        WalkHunter.run(ctx.gpa, &model.env, ctx.coord, ctx.opts, ctx.hunter_id) catch return;
     } else {
-        BeamHunter.run(ctx.gpa, &model.env, ctx.coord, ctx.opts, ctx.hunter_id) catch {};
+        BeamHunter.run(ctx.gpa, &model.env, ctx.coord, ctx.opts, ctx.hunter_id) catch return;
     }
 }
 

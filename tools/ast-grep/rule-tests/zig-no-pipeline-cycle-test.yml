@@ -1,0 +1,14 @@
+id: zig-no-pipeline-cycle
+valid:
+  - |
+    const types = @import("types.zig");
+  - |
+    const eval = @import("eval.zig");
+invalid:
+  - |
+    const pipeline = @import("pipeline.zig");
+  - |
+    test "t" {
+        const p = @import("pipeline.zig");
+        _ = p;
+    }

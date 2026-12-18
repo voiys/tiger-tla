@@ -1,0 +1,21 @@
+id: zig-no-pipeline-cycle
+language: zig
+severity: error
+message: "lower/mid engine modules must not @import(\"pipeline.zig\") (breaks fast layered builds & tests)."
+note: "Move end-to-end pipeline integration tests into `src/pipeline_*_tests.zig` instead of importing `pipeline.zig` from parser/eval/bfs/gpu/jit modules."
+files:
+  - "src/**/*.zig"
+ignores:
+  - "src/internal.zig"
+  - "src/main.zig"
+  - "src/pipeline.zig"
+  - "src/pipeline_*_tests.zig"
+  - "src/api.zig"
+  - "src/dap.zig"
+  - "src/mutate.zig"
+  - "src/portfolio.zig"
+  - "src/suite.zig"
+  - "src/vacuity.zig"
+  - "tools/ast-grep/**"
+rule:
+  pattern: '@import("pipeline.zig")'

@@ -327,9 +327,7 @@ pub const DapSession = struct {
             defer res.deinit(self.gpa);
             try self.populate_from_check_result(&res);
         }
-        if (self.history.items.len == 0) {
-            try self.populate_explorer_init();
-        }
+        if (self.history.items.len == 0) try self.populate_explorer_init();
         self.launched = true;
         assert(self.launched);
     }
@@ -397,9 +395,7 @@ pub const DapSession = struct {
             defer res.deinit(self.gpa);
             try self.populate_from_check_result(&res);
         }
-        if (self.history.items.len == 0) {
-            try self.populate_explorer_init();
-        }
+        if (self.history.items.len == 0) try self.populate_explorer_init();
         self.launched = true;
         assert(self.launched);
     }
@@ -469,9 +465,7 @@ pub const DapSession = struct {
         self.mode = .counterexample;
         try self.hydrate_parsed_trace(&parsed);
         if (parsed.loop_to) |lt| {
-            if (lt >= 1 and lt <= self.history.items.len) {
-                self.loop_to = lt - 1;
-            }
+            if (lt >= 1 and lt <= self.history.items.len) self.loop_to = lt - 1;
         }
         if (parsed.loop_action) |la| {
             self.loop_action = try self.gpa.dupe(u8, la);
@@ -1175,10 +1169,10 @@ pub const DapSession = struct {
                 if (same) continue;
             }
             fmt_buf.clearRetainingCapacity();
-            b.env.pool.format_value(cur_v, &fmt_buf) catch try fmt_buf.appendSlice(self.gpa, "?");
+            try format_or_q(self.gpa, &b.env.pool, cur_v, &fmt_buf);
             if (only_changed and prev != null and k < prev.?.vals.len) {
                 try fmt_buf.appendSlice(self.gpa, "  (was: ");
-                b.env.pool.format_value(prev.?.vals[k], &fmt_buf) catch {};
+                try format_or_q(self.gpa, &b.env.pool, prev.?.vals[k], &fmt_buf);
                 try fmt_buf.append(self.gpa, ')');
             }
             const child_ref = try self.maybe_value_handle(cur_v);
@@ -1207,7 +1201,7 @@ pub const DapSession = struct {
             const ov = entry.value_ptr.*;
             if (ov.val == value.none) continue;
             fmt_buf.clearRetainingCapacity();
-            b.env.pool.format_value(ov.val, &fmt_buf) catch try fmt_buf.appendSlice(self.gpa, "?");
+            try format_or_q(self.gpa, &b.env.pool, ov.val, &fmt_buf);
             const child_ref = try self.maybe_value_handle(ov.val);
             if (emitted > 0) try out.append(self.gpa, ',');
             try append_dap_variable_json(
@@ -1303,7 +1297,7 @@ pub const DapSession = struct {
         const p = &self.bundle.?.env.pool;
         var vbuf: std.ArrayList(u8) = .empty;
         defer vbuf.deinit(self.gpa);
-        p.format_value(cv, &vbuf) catch try vbuf.appendSlice(self.gpa, "?");
+        try format_or_q(self.gpa, p, cv, &vbuf);
         const cref = if (expandable) try self.maybe_value_handle(cv) else 0;
         if (emitted.* > 0) try out.append(self.gpa, ',');
         try append_dap_variable_json(self.gpa, out, key, vbuf.items, value_type_name(p, cv), cref);
@@ -1345,7 +1339,7 @@ pub const DapSession = struct {
             kbuf.clearRetainingCapacity();
             try kbuf.append(self.gpa, '[');
             const dom = p.kid(vid, @intCast(k));
-            p.format_value(dom, &kbuf) catch try kbuf.appendSlice(self.gpa, "?");
+            try format_or_q(self.gpa, p, dom, &kbuf);
             try kbuf.append(self.gpa, ']');
             try self.emit_child(out, &emitted, kbuf.items, p.fcn_val_at(vid, @intCast(k)), true);
         }
@@ -1902,15 +1896,11 @@ pub const DapSession = struct {
         if (expr.len == 0) {
             return try self.push_error(req_seq, "evaluate", "Empty expression", out_msgs);
         }
-        if (expr[0] == ':') {
-            return try self.handle_meta_repl_command(req_seq, expr, out_msgs);
-        }
+        if (expr[0] == ':') return try self.handle_meta_repl_command(req_seq, expr, out_msgs);
         const step_idx = self.step_idx_from_frame(get_int(args, "frameId"));
         var outcome = try self.evaluate_tla_expression(expr, step_idx);
         defer outcome.deinit(self.gpa);
-        if (!outcome.ok) {
-            return try self.push_error(req_seq, "evaluate", outcome.text, out_msgs);
-        }
+        if (!outcome.ok) return try self.push_error(req_seq, "evaluate", outcome.text, out_msgs);
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.gpa);
         try body.appendSlice(self.gpa, "{\"result\":");
@@ -2067,7 +2057,7 @@ pub const DapSession = struct {
         assert(val != value.none);
         var fmt_buf: std.ArrayList(u8) = .empty;
         errdefer fmt_buf.deinit(self.gpa);
-        b.env.pool.format_value(val, &fmt_buf) catch try fmt_buf.appendSlice(self.gpa, "?");
+        try format_or_q(self.gpa, &b.env.pool, val, &fmt_buf);
         const tname = value_type_name(&b.env.pool, val);
         var vref: u32 = 0;
         const can_promote = self.eval_promoted_count < max_eval_promoted;
@@ -2139,13 +2129,11 @@ pub const DapSession = struct {
             for (b.env.vars.items, 0..) |vn, k| {
                 if (k > 0) try out.appendSlice(self.gpa, ", ");
                 try out.print(self.gpa, "{s}=", .{b.env.name_text(vn)});
-                b.env.pool.format_value(rows.items[idx * n + k], out) catch {};
+                try format_or_q(self.gpa, &b.env.pool, rows.items[idx * n + k], out);
             }
             try out.append(self.gpa, ')');
         }
-        if (acts.items.len > lim) {
-            try out.print(self.gpa, " (+{d} more)", .{acts.items.len - lim});
-        }
+        if (acts.items.len > lim) try out.print(self.gpa, " (+{d} more)", .{acts.items.len - lim});
     }
 
     fn format_action_label(self: *const DapSession, act_idx: i32) ![]u8 {
@@ -2373,6 +2361,17 @@ pub fn run_tcp(
 }
 
 // ==================================================================== Value & Utility Helpers
+
+/// Formats `v` into `out`; an unformattable value renders as `?`, OOM propagates.
+fn format_or_q(gpa: Allocator, pool: *value.ValuePool, v: ValueId, out: *std.ArrayList(u8)) !void {
+    assert(v != value.none);
+    const start = out.items.len;
+    pool.format_value(v, out) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.EvalFailed => try out.appendSlice(gpa, "?"),
+    };
+    assert(out.items.len > start);
+}
 
 fn append_dap_variable_json(
     gpa: Allocator,

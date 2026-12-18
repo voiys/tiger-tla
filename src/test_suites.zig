@@ -72,7 +72,7 @@ const jit_mods = [_][]const u8{
 };
 
 const core_mods = parser_mods ++ eval_mods ++ bfs_mods ++ gpu_mods ++ jit_mods ++
-    [_][]const u8{"pipeline"};
+    [_][]const u8{ "pipeline", "pipeline_gpu_tests", "pipeline_por_tests", "pipeline_jit_tests" };
 
 const tools_mods = [_][]const u8{
     "smt",
