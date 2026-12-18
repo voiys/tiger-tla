@@ -1999,7 +1999,7 @@ fn write_atomic_framed(
     if (comptime is_wasm) return .disabled_wasm;
     const io = io_opt orelse return .disabled_wasm;
     const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, dir_path) catch return .io_error;
+    @import("mem_util.zig").ensure_dir_path(io, dir_path) catch return .io_error;
 
     var name_buf: [80]u8 = undefined;
     const fname = entry_filename(&name_buf, kind, key);

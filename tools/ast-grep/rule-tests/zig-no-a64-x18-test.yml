@@ -1,0 +1,23 @@
+id: zig-no-a64-x18
+valid:
+  - |
+    fn f() void {
+        const r = Reg.x17;
+        emit_mov(.x16, r);
+    }
+  - |
+    // Never touch .x18 on Apple Silicon.
+    fn f() void {
+        const x18_note = "reserved";
+        _ = x18_note;
+    }
+invalid:
+  - |
+    fn f() void {
+        emit_mov(.x18, .x0);
+    }
+  - |
+    fn f() void {
+        const r = Reg.x18;
+        _ = r;
+    }

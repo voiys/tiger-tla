@@ -16,6 +16,7 @@ const apalache_ops = @import("apalache_ops.zig");
 const value = @import("value.zig");
 const cbor = @import("cbor.zig");
 const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
 
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
@@ -1689,7 +1690,7 @@ fn json_serialize(ctx: *Ctx, id: Fn, path_v: ValueId, v: ValueId) Error!ValueId 
             try text.append(p.gpa, '\n');
         }
     }
-    if (std.fs.path.dirname(path)) |parent| std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    if (std.fs.path.dirname(path)) |parent| mem_util.ensure_dir_path(io, parent) catch {};
     write_file(io, path, text.items, .truncate) catch |err| {
         return p.fail("{s} failed on {s}: {s}", .{ op, path, @errorName(err) });
     };
@@ -1795,9 +1796,7 @@ fn cbor_serialize(ctx: *Ctx, path_v: ValueId, v: ValueId) Error!ValueId {
     defer bytes.deinit(p.gpa);
     // Encode the entire value before touching the filesystem so refused values leave files intact.
     try cbor.encode_bytes(p, v, "CBORSerialize", &bytes);
-    if (std.fs.path.dirname(path)) |parent| {
-        std.Io.Dir.cwd().createDirPath(io, parent) catch {};
-    }
+    if (std.fs.path.dirname(path)) |parent| mem_util.ensure_dir_path(io, parent) catch {};
     write_file(io, path, bytes.items, .truncate) catch |err| {
         return p.fail("CBORSerialize could not write {s}: {s}.", .{ path, @errorName(err) });
     };

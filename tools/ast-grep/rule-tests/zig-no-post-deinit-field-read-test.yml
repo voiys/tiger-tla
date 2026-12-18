@@ -1,0 +1,64 @@
+id: zig-no-post-deinit-field-read
+valid:
+  - |
+    fn f(gpa: Allocator, list: *std.ArrayList(u32)) void {
+        list.deinit(gpa);
+        list.* = .empty;
+        assert(list.items.len == 0);
+    }
+  - |
+    fn f(self: *Server) void {
+        self.docs.deinit(self.gpa);
+        self.docs = .empty;
+        self.catalog.deinit();
+        assert(self.docs.count() == 0);
+    }
+  - |
+    fn f(gpa: Allocator, a: *std.ArrayList(u32), b: *std.ArrayList(u32)) void {
+        a.deinit(gpa);
+        assert(b.items.len == 0);
+    }
+  - |
+    fn f(gpa: Allocator, list: *std.ArrayList(u32)) void {
+        list.deinit(gpa);
+        list.* = std.ArrayList(u32).empty;
+        assert(list.capacity == 0);
+    }
+  - |
+    fn f(gpa: Allocator, list: *std.ArrayList(u32)) void {
+        list.deinit(gpa);
+        list.* = .initCapacity(gpa, 4) catch return;
+        assert(list.items.len == 0);
+    }
+invalid:
+  - |
+    fn f(gpa: Allocator, list: *std.ArrayList(u32)) void {
+        list.deinit(gpa);
+        assert(list.items.len == 0);
+    }
+  - |
+    fn f(gpa: Allocator, list: *std.ArrayList(u32)) void {
+        list.deinit(gpa);
+        assert(list.capacity == 0);
+    }
+  - |
+    fn f(self: *Server) void {
+        self.docs.deinit(self.gpa);
+        std.debug.assert(self.docs.count() == 0);
+    }
+  - |
+    fn f(gpa: Allocator, a: *std.ArrayList(u32), b: *std.ArrayList(u32)) void {
+        a.deinit(gpa);
+        b.deinit(gpa);
+        assert(a.capacity == 0);
+    }
+  - |
+    fn f(gpa: Allocator, list: *std.ArrayList(u32)) void {
+        list.deinit(gpa);
+        assert(0 == list.capacity);
+    }
+  - |
+    fn f(gpa: Allocator, list: *std.ArrayList(u32), ok: bool) void {
+        list.deinit(gpa);
+        assert(list.capacity == 0 and ok);
+    }

@@ -17,16 +17,7 @@ pub const Category = enum(u8) {
     usage,
 
     pub fn label(self: Category) []const u8 {
-        assert(@backingInt(self) <= @backingInt(Category.usage));
-        const name: []const u8 = switch (self) {
-            .parse => "parse",
-            .config => "config",
-            .runtime => "runtime",
-            .semantic => "semantic",
-            .verdict => "verdict",
-            .conform => "conform",
-            .usage => "usage",
-        };
+        const name = @tagName(self);
         assert(name.len > 0);
         return name;
     }
@@ -46,724 +37,389 @@ pub const ErrorInfo = struct {
     hints: []const []const u8,
 };
 
-pub const catalog = [_]ErrorInfo{
+const fields_per_entry = 6;
+const catalog_rows = [_][]const u8{
     // ---- E1xxx: Lexer, syntax, module framing, and PlusCal parse errors ----
-    .{
-        .code = "E1001",
-        .slug = "syntax-error",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "TLA+ syntax error",
-        .summary = "The parser encountered an unexpected token or malformed TLA+ construct.",
-        .cause = "Invalid token order, misaligned /\\ or \\/ bullets, or missing delimiter.",
-        .fix = "Align /\\ and \\/ junction columns, close delimiters, and check operators.",
-        .example_bad = "Init == /\\ x = 0\n       /\\ y = 0",
-        .example_good = "Init == /\\ x = 0\n        /\\ y = 0",
-        .hints = &.{
-            "Align every /\\ or \\/ bullet in a junction list at the exact same column.",
-            "Run `ttla fix Spec.tla` to detect common syntax and Unicode issues.",
-        },
-    },
-    .{
-        .code = "E1002",
-        .slug = "unterminated-comment",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Unterminated block comment",
-        .summary = "A `(* ... *)` block comment reached EOF without a matching `*)`.",
-        .cause = "Missing closing `*)` or unmatched nested `(*` inside a block comment.",
-        .fix = "Close every `(*` with a matching `*)` (TLA+ block comments nest).",
-        .example_bad = "(* Draft note\nInit == x = 0",
-        .example_good = "(* Draft note *)\nInit == x = 0",
-        .hints = &.{
-            "TLA+ block comments nest; ensure every `(*` has a matching `*)`.",
-        },
-    },
-    .{
-        .code = "E1003",
-        .slug = "unterminated-string",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Unterminated string literal",
-        .summary = "A double-quoted string literal reached end-of-line or EOF without `\"`.",
-        .cause = "Missing closing quote or unescaped backslash inside a string literal.",
-        .fix = "Add the closing `\"` on the same line and escape quotes as `\\\"`.",
-        .example_bad = "Init == state = \"ready",
-        .example_good = "Init == state = \"ready\"",
-        .hints = &.{
-            "TLA+ string literals cannot span raw newlines; close `\"` on the same line.",
-        },
-    },
-    .{
-        .code = "E1004",
-        .slug = "unicode-or-unexpected-char",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Unexpected or Unicode operator character",
-        .summary = "Source contains a non-ASCII operator or unexpected character outside comments.",
-        .cause = "Unicode math operators or smart quotes pasted into ASCII TLA+ source.",
-        .fix = "Run with `--unicode` to normalize in memory, or rewrite via `ttla fix --write`.",
-        .example_bad = "Init ≜ x ∈ {0, 1} ∧ x′ = 1",
-        .example_good = "Init == x \\in {0, 1} /\\ x' = 1",
-        .hints = &.{
-            "Pass `--unicode` to normalize RFC-5 Unicode TLA+ operators on the fly.",
-            "Run `ttla fix --write Spec.tla` to convert Unicode operators to portable ASCII TLA+.",
-        },
-    },
-    .{
-        .code = "E1005",
-        .slug = "missing-module-framing",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Missing module header or closing `====` footer",
-        .summary = "Module is missing `---- MODULE Name ----`, `====`, or has ``` fences.",
-        .cause = "Truncated file, omitted `====` footer, or stray Markdown ``` fences.",
-        .fix = "Wrap the module in `---- MODULE Name ----` and `====`, and remove ``` fences.",
-        .example_bad = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0",
-        .example_good = "---- MODULE Spec ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n====",
-        .hints = &.{
-            "Every TLA+ module must begin with `---- MODULE Name ----` and end with `====`.",
-            "Run `ttla fix --write Spec.tla` to repair missing module framing.",
-        },
-    },
-    .{
-        .code = "E1006",
-        .slug = "duplicate-module-header",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Duplicate `---- MODULE` header",
-        .summary = "Two `---- MODULE` headers appeared without an intervening `====` footer.",
-        .cause = "Duplicated module preamble from copy-paste or LLM regeneration.",
-        .fix = "Remove the duplicate `---- MODULE ... ----` line or close the first module.",
-        .example_bad = "---- MODULE Foo ----\n---- MODULE Foo ----\nVARIABLE x\n====",
-        .example_good = "---- MODULE Foo ----\nVARIABLE x\n====",
-        .hints = &.{
-            "Run `ttla fix --write Spec.tla` to strip duplicate module headers.",
-        },
-    },
-    .{
-        .code = "E1007",
-        .slug = "cross-lang-operator",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Non-TLA+ operator from another programming language",
-        .summary = "Expression uses C/Python-style `&&`, `||`, `!=`, `:=`, or `==` equality.",
-        .cause = "Cross-language syntax leakage in a TLA+ expression outside PlusCal.",
-        .fix = "Use `/\\` (and), `\\/` (or), `/=` (not equal), and `=` (equality) in TLA+.",
-        .example_bad = "Step == x != 0 && y == 1",
-        .example_good = "Step == x /= 0 /\\ y = 1",
-        .hints = &.{
-            "In TLA+: `/\\` is AND, `\\/` is OR, `/=` is NOT EQUAL, `=` compares, `==` defines.",
-            "Run `ttla fix Spec.tla` to preview automated repairs.",
-        },
-    },
-    .{
-        .code = "E1008",
-        .slug = "pluscal-error",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "PlusCal syntax or translation error",
-        .summary = "The embedded PlusCal algorithm failed to parse or translate to TLA+.",
-        .cause = "Invalid PlusCal syntax, missing `end algorithm;`, or missing label after jump.",
-        .fix = "Fix the PlusCal block and translate with `ttla pcal -stdout Spec.tla`.",
-        .example_bad = "(* --algorithm A variable x = 0; begin x := 1; *)",
-        .example_good = "(* --algorithm A variable x = 0; begin L1: x := 1; end algorithm; *)",
-        .hints = &.{
-            "Run `ttla pcal -stdout Spec.tla` to check PlusCal translation diagnostics.",
-        },
-    },
-    .{
-        .code = "E1009",
-        .slug = "module-not-found",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Referenced TLA+ module file not found",
-        .summary = "An `EXTENDS` or `INSTANCE` module could not be located on disk or in stdlib.",
-        .cause = "Missing module file, filename/module-name mismatch, or missing `-DTLA-Library`.",
-        .fix = "Ensure `<Name>.tla` exists beside the spec or add `-DTLA-Library=DIR`.",
-        .example_bad = "EXTENDS MyHelpers  \\* MyHelpers.tla not in search path",
-        .example_good = "ttla -DTLA-Library=./lib Spec.tla",
-        .hints = &.{
-            "Pass `-DTLA-Library=dirA:dirB` (or set `TLA_LIBRARY`) for external modules.",
-            "Verify the file stem matches the `MODULE Name` header exactly (case-sensitive).",
-        },
-    },
-    .{
-        .code = "E1010",
-        .slug = "source-too-large",
-        .category = .parse,
-        .exit_code = 150,
-        .title = "Source file exceeds maximum size",
-        .summary = "Input `.tla` or `.cfg` file exceeds the bounded 16 MiB parser limit.",
-        .cause = "Oversized generated input or binary file passed as a TLA+ spec.",
-        .fix = "Split large specifications into modules and pass a valid UTF-8 `.tla` file.",
-        .example_bad = "ttla huge_dump.bin",
-        .example_good = "ttla Spec.tla",
-        .hints = &.{
-            "Confirm the input path points to a UTF-8 `.tla` source file.",
-        },
-    },
-
+    "E1001|syntax-error|parse|150|TLA+ syntax error",
+    "The parser encountered an unexpected token or malformed TLA+ construct.",
+    "Invalid token order, misaligned /\\ or \\/ bullets, or missing delimiter.",
+    "Align /\\ and \\/ junction columns, close delimiters, and check operators.",
+    "Init == /\\ x = 0\n       /\\ y = 0\tInit == /\\ x = 0\n        /\\ y = 0",
+    "Align every /\\ or \\/ bullet in a junction list at the exact same column.\n" ++
+        "Run `ttla fix Spec.tla` to detect common syntax and Unicode issues.",
+    "E1002|unterminated-comment|parse|150|Unterminated block comment",
+    "A `(* ... *)` block comment reached EOF without a matching `*)`.",
+    "Missing closing `*)` or unmatched nested `(*` inside a block comment.",
+    "Close every `(*` with a matching `*)` (TLA+ block comments nest).",
+    "(* Draft note\nInit == x = 0\t(* Draft note *)\nInit == x = 0",
+    "TLA+ block comments nest; ensure every `(*` has a matching `*)`.",
+    "E1003|unterminated-string|parse|150|Unterminated string literal",
+    "A double-quoted string literal reached end-of-line or EOF without `\"`.",
+    "Missing closing quote or unescaped backslash inside a string literal.",
+    "Add the closing `\"` on the same line and escape quotes as `\\\"`.",
+    "Init == state = \"ready\tInit == state = \"ready\"",
+    "TLA+ string literals cannot span raw newlines; close `\"` on the same line.",
+    "E1004|unicode-or-unexpected-char|parse|150|Unexpected or Unicode operator character",
+    "Source contains a non-ASCII operator or unexpected character outside comments.",
+    "Unicode math operators or smart quotes pasted into ASCII TLA+ source.",
+    "Run with `--unicode` to normalize in memory, or rewrite via `ttla fix --write`.",
+    "Init ≜ x ∈ {0, 1} ∧ x′ = 1\tInit == x \\in {0, 1} /\\ x' = 1",
+    "Pass `--unicode` to normalize RFC-5 Unicode TLA+ operators on the fly.\n" ++
+        "Run `ttla fix --write Spec.tla` to convert Unicode operators to portable ASCII TLA+.",
+    "E1005|missing-module-framing|parse|150|Missing module header or closing `====` footer",
+    "Module is missing `---- MODULE Name ----`, `====`, or has ``` fences.",
+    "Truncated file, omitted `====` footer, or stray Markdown ``` fences.",
+    "Wrap the module in `---- MODULE Name ----` and `====`, and remove ``` fences.",
+    "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\t" ++
+        "---- MODULE Spec ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n====",
+    "Every TLA+ module must begin with `---- MODULE Name ----` and end with `====`.\n" ++
+        "Run `ttla fix --write Spec.tla` to repair missing module framing.",
+    "E1006|duplicate-module-header|parse|150|Duplicate `---- MODULE` header",
+    "Two `---- MODULE` headers appeared without an intervening `====` footer.",
+    "Duplicated module preamble from copy-paste or LLM regeneration.",
+    "Remove the duplicate `---- MODULE ... ----` line or close the first module.",
+    "---- MODULE Foo ----\n---- MODULE Foo ----\nVARIABLE x\n====\t" ++
+        "---- MODULE Foo ----\nVARIABLE x\n====",
+    "Run `ttla fix --write Spec.tla` to strip duplicate module headers.",
+    "E1007|cross-lang-operator|parse|150|Non-TLA+ operator from another programming language",
+    "Expression uses C/Python-style `&&`, `||`, `!=`, `:=`, or `==` equality.",
+    "Cross-language syntax leakage in a TLA+ expression outside PlusCal.",
+    "Use `/\\` (and), `\\/` (or), `/=` (not equal), and `=` (equality) in TLA+.",
+    "Step == x != 0 && y == 1\tStep == x /= 0 /\\ y = 1",
+    "In TLA+: `/\\` is AND, `\\/` is OR, `/=` is NOT EQUAL, `=` compares, `==` defines.\n" ++
+        "Run `ttla fix Spec.tla` to preview automated repairs.",
+    "E1008|pluscal-error|parse|150|PlusCal syntax or translation error",
+    "The embedded PlusCal algorithm failed to parse or translate to TLA+.",
+    "Invalid PlusCal syntax, missing `end algorithm;`, or missing label after jump.",
+    "Fix the PlusCal block and translate with `ttla pcal -stdout Spec.tla`.",
+    "(* --algorithm A variable x = 0; begin x := 1; *)\t" ++
+        "(* --algorithm A variable x = 0; begin L1: x := 1; end algorithm; *)",
+    "Run `ttla pcal -stdout Spec.tla` to check PlusCal translation diagnostics.",
+    "E1009|module-not-found|parse|150|Referenced TLA+ module file not found",
+    "An `EXTENDS` or `INSTANCE` module could not be located on disk or in stdlib.",
+    "Missing module file, filename/module-name mismatch, or missing `-DTLA-Library`.",
+    "Ensure `<Name>.tla` exists beside the spec or add `-DTLA-Library=DIR`.",
+    "EXTENDS MyHelpers  \\* MyHelpers.tla not in search path\tttla -DTLA-Library=./lib Spec.tla",
+    "Pass `-DTLA-Library=dirA:dirB` (or set `TLA_LIBRARY`) for external modules.\n" ++
+        "Verify the file stem matches the `MODULE Name` header exactly (case-sensitive).",
+    "E1010|source-too-large|parse|150|Source file exceeds maximum size",
+    "Input `.tla` or `.cfg` file exceeds the bounded 16 MiB parser limit.",
+    "Oversized generated input or binary file passed as a TLA+ spec.",
+    "Split large specifications into modules and pass a valid UTF-8 `.tla` file.",
+    "ttla huge_dump.bin\tttla Spec.tla",
+    "Confirm the input path points to a UTF-8 `.tla` source file.",
     // ---- E2xxx: Configuration (.cfg) errors ----
-    .{
-        .code = "E2001",
-        .slug = "cfg-missing",
-        .category = .config,
-        .exit_code = 151,
-        .title = "Missing `.cfg` configuration file",
-        .summary = "No `.cfg` file was found for the spec and no `-config` path was provided.",
-        .cause = "`<Spec>.cfg` does not exist next to `<Spec>.tla`.",
-        .fix = "Create `<Spec>.cfg`, pass `-config Other.cfg`, or pass `--auto-cfg`.",
-        .example_bad = "ttla Spec.tla  \\* without Spec.cfg",
-        .example_good = "ttla --auto-cfg Spec.tla",
-        .hints = &.{
-            "Create `<Spec>.cfg` with `SPECIFICATION Spec` or `INIT Init` / `NEXT Next`.",
-            "Pass `--auto-cfg` (or `ttla fix --auto-cfg --write Spec.tla`) to infer a `.cfg`.",
-        },
-    },
-    .{
-        .code = "E2002",
-        .slug = "cfg-syntax-error",
-        .category = .config,
-        .exit_code = 151,
-        .title = "Configuration file syntax error",
-        .summary = "Malformed directive, constant assignment, or token in the `.cfg` file.",
-        .cause = "Unknown `.cfg` keyword, missing `=` in CONSTANT, or invalid constant value.",
-        .fix = "Use valid TLC `.cfg` syntax (`SPECIFICATION`, `INIT`, `NEXT`, `CONSTANT`, etc.).",
-        .example_bad = "CONST Max 3",
-        .example_good = "CONSTANT Max = 3",
-        .hints = &.{
-            "Check `.cfg` keywords: CONSTANT, INIT, NEXT, SPECIFICATION, INVARIANT, PROPERTY.",
-        },
-    },
-    .{
-        .code = "E2003",
-        .slug = "cfg-missing-spec",
-        .category = .config,
-        .exit_code = 151,
-        .title = "Configuration missing SPECIFICATION or INIT/NEXT",
-        .summary = "The `.cfg` specifies neither `SPECIFICATION` nor an `INIT` + `NEXT` pair.",
-        .cause = "Empty `.cfg` or `INIT` without `NEXT` (or conflicting `SPECIFICATION` + `INIT`).",
-        .fix = "Declare either `SPECIFICATION Spec` or both `INIT Init` and `NEXT Next`.",
-        .example_bad = "INVARIANT TypeOK",
-        .example_good = "INIT Init\nNEXT Next\nINVARIANT TypeOK",
-        .hints = &.{
-            "Do not mix `SPECIFICATION` with `INIT`/`NEXT` in the same `.cfg`.",
-        },
-    },
-    .{
-        .code = "E2004",
-        .slug = "unassigned-constant",
-        .category = .config,
-        .exit_code = 151,
-        .title = "Unassigned `CONSTANT`",
-        .summary = "A `CONSTANT` declared in the `.tla` module has no value in the `.cfg` file.",
-        .cause = "Every declared constant must be assigned a finite value or model-value set.",
-        .fix = "Add `CONSTANT Name = value` (or `CONSTANT Procs = {p1, p2}`) to `.cfg`.",
-        .example_bad = "\\* Spec has CONSTANT N, but Spec.cfg omits N",
-        .example_good = "CONSTANT N = 3",
-        .hints = &.{
-            "Keep constant bounds small first (2-3 nodes or integers) to avoid state explosion.",
-        },
-    },
-    .{
-        .code = "E2005",
-        .slug = "cfg-undeclared-constant",
-        .category = .config,
-        .exit_code = 151,
-        .title = "Undeclared `CONSTANT` in `.cfg`",
-        .summary = "The `.cfg` assigns a `CONSTANT` name not declared in the `.tla` module.",
-        .cause = "Typo in constant name or stale `.cfg` entry after editing the spec.",
-        .fix = "Declare `CONSTANT Name` in the `.tla` module or fix the name in `.cfg`.",
-        .example_bad = "CONSTANT MaxNodes = 3  \\* spec declares CONSTANT Nodes",
-        .example_good = "CONSTANT Nodes = {n1, n2, n3}",
-        .hints = &.{
-            "Verify constant names match `CONSTANT`/`CONSTANTS` in the `.tla` header.",
-        },
-    },
-    .{
-        .code = "E2006",
-        .slug = "cfg-undefined-ref",
-        .category = .config,
-        .exit_code = 151,
-        .title = "Undefined operator referenced in `.cfg`",
-        .summary = "An `INIT`, `NEXT`, `SPECIFICATION`, `INVARIANT`, or `PROPERTY` is undefined.",
-        .cause = "Misspelled operator name in `.cfg` or operator not defined in the root module.",
-        .fix = "Define the operator in the `.tla` module or correct the reference in `.cfg`.",
-        .example_bad = "INVARIANT TypeOk  \\* spec defines TypeOK",
-        .example_good = "INVARIANT TypeOK",
-        .hints = &.{
-            "Operator names in TLA+ and `.cfg` files are case-sensitive.",
-        },
-    },
-    .{
-        .code = "E2007",
-        .slug = "cfg-invalid-symmetry",
-        .category = .config,
-        .exit_code = 151,
-        .title = "Invalid `SYMMETRY` configuration",
-        .summary = "The `SYMMETRY` definition does not evaluate to a valid permutation set.",
-        .cause = "`SYMMETRY` used with non-model-value set or malformed `Permutations(...)`.",
-        .fix = "Define `Sym == Permutations(Procs)` for model values, or use `--auto-symmetry`.",
-        .example_bad = "SYMMETRY Procs",
-        .example_good = "SYMMETRY Permutations(Procs)  \\* or pass --auto-symmetry",
-        .hints = &.{
-            "Try `--auto-symmetry` for automatic certified symmetry detection.",
-        },
-    },
-
+    "E2001|cfg-missing|config|151|Missing `.cfg` configuration file",
+    "No `.cfg` file was found for the spec and no `-config` path was provided.",
+    "`<Spec>.cfg` does not exist next to `<Spec>.tla`.",
+    "Create `<Spec>.cfg`, pass `-config Other.cfg`, or pass `--auto-cfg`.",
+    "ttla Spec.tla  \\* without Spec.cfg\tttla --auto-cfg Spec.tla",
+    "Create `<Spec>.cfg` with `SPECIFICATION Spec` or `INIT Init` / `NEXT Next`.\n" ++
+        "Pass `--auto-cfg` (or `ttla fix --auto-cfg --write Spec.tla`) to infer a `.cfg`.",
+    "E2002|cfg-syntax-error|config|151|Configuration file syntax error",
+    "Malformed directive, constant assignment, or token in the `.cfg` file.",
+    "Unknown `.cfg` keyword, missing `=` in CONSTANT, or invalid constant value.",
+    "Use valid TLC `.cfg` syntax (`SPECIFICATION`, `INIT`, `NEXT`, `CONSTANT`, etc.).",
+    "CONST Max 3\tCONSTANT Max = 3",
+    "Check `.cfg` keywords: CONSTANT, INIT, NEXT, SPECIFICATION, INVARIANT, PROPERTY.",
+    "E2003|cfg-missing-spec|config|151|Configuration missing SPECIFICATION or INIT/NEXT",
+    "The `.cfg` specifies neither `SPECIFICATION` nor an `INIT` + `NEXT` pair.",
+    "Empty `.cfg` or `INIT` without `NEXT` (or conflicting `SPECIFICATION` + `INIT`).",
+    "Declare either `SPECIFICATION Spec` or both `INIT Init` and `NEXT Next`.",
+    "INVARIANT TypeOK\tINIT Init\nNEXT Next\nINVARIANT TypeOK",
+    "Do not mix `SPECIFICATION` with `INIT`/`NEXT` in the same `.cfg`.",
+    "E2004|unassigned-constant|config|151|Unassigned `CONSTANT`",
+    "A `CONSTANT` declared in the `.tla` module has no value in the `.cfg` file.",
+    "Every declared constant must be assigned a finite value or model-value set.",
+    "Add `CONSTANT Name = value` (or `CONSTANT Procs = {p1, p2}`) to `.cfg`.",
+    "\\* Spec has CONSTANT N, but Spec.cfg omits N\tCONSTANT N = 3",
+    "Keep constant bounds small first (2-3 nodes or integers) to avoid state explosion.",
+    "E2005|cfg-undeclared-constant|config|151|Undeclared `CONSTANT` in `.cfg`",
+    "The `.cfg` assigns a `CONSTANT` name not declared in the `.tla` module.",
+    "Typo in constant name or stale `.cfg` entry after editing the spec.",
+    "Declare `CONSTANT Name` in the `.tla` module or fix the name in `.cfg`.",
+    "CONSTANT MaxNodes = 3  \\* spec declares CONSTANT Nodes\tCONSTANT Nodes = {n1, n2, n3}",
+    "Verify constant names match `CONSTANT`/`CONSTANTS` in the `.tla` header.",
+    "E2006|cfg-undefined-ref|config|151|Undefined operator referenced in `.cfg`",
+    "An `INIT`, `NEXT`, `SPECIFICATION`, `INVARIANT`, or `PROPERTY` is undefined.",
+    "Misspelled operator name in `.cfg` or operator not defined in the root module.",
+    "Define the operator in the `.tla` module or correct the reference in `.cfg`.",
+    "INVARIANT TypeOk  \\* spec defines TypeOK\tINVARIANT TypeOK",
+    "Operator names in TLA+ and `.cfg` files are case-sensitive.",
+    "E2007|cfg-invalid-symmetry|config|151|Invalid `SYMMETRY` configuration",
+    "The `SYMMETRY` definition does not evaluate to a valid permutation set.",
+    "`SYMMETRY` used with non-model-value set or malformed `Permutations(...)`.",
+    "Define `Sym == Permutations(Procs)` for model values, or use `--auto-symmetry`.",
+    "SYMMETRY Procs\tSYMMETRY Permutations(Procs)  \\* or pass --auto-symmetry",
+    "Try `--auto-symmetry` for automatic certified symmetry detection.",
     // ---- E3xxx: Runtime & evaluation errors ----
-    .{
-        .code = "E3001",
-        .slug = "eval-spec-error",
-        .category = .runtime,
-        .exit_code = 75,
-        .title = "Evaluation error in spec/action/nested expression (TLC EC 2100)",
-        .summary = "Evaluating `Init`, `Next`, a constraint, or a nested expression failed.",
-        .cause = "Type error, domain error, unprimed variable, or failed `CHOOSE` during search.",
-        .fix = "Inspect the nested expression stack in the message and guard preconditions.",
-        .example_bad = "Next == x' = Head(q) /\\ Len(q) > 0",
-        .example_good = "Next == Len(q) > 0 /\\ x' = Head(q)",
-        .hints = &.{
-            "Place domain/emptiness guards BEFORE indexing or calling `Head`/`Tail`.",
-            "Re-run without `-json` to read the full evaluation message.",
-        },
-    },
-    .{
-        .code = "E3002",
-        .slug = "eval-invariant-error",
-        .category = .runtime,
-        .exit_code = 76,
-        .title = "Evaluation error while checking an invariant (TLC EC 2111)",
-        .summary = "An `INVARIANT` raised an evaluation error instead of returning a boolean.",
-        .cause = "Invariant returned a non-boolean, accessed missing record key, or bad domain.",
-        .fix = "Ensure every `INVARIANT` returns BOOLEAN and guards key/index lookups.",
-        .example_bad = "Inv == f[k] > 0  \\* k not always in DOMAIN f",
-        .example_good = "Inv == k \\in DOMAIN f => f[k] > 0",
-        .hints = &.{
-            "Guard record/function lookups with `k \\in DOMAIN f => ...`.",
-        },
-    },
-    .{
-        .code = "E3003",
-        .slug = "unprimed-next-var",
-        .category = .runtime,
-        .exit_code = 75,
-        .title = "Next-state variable not assigned",
-        .summary = "An action produced a successor state without assigning every `VARIABLE`.",
-        .cause = "A state variable was neither primed (`v' = ...`) nor listed in `UNCHANGED`.",
-        .fix = "Add `UNCHANGED <<...>>` for every variable not updated by the action.",
-        .example_bad = "Inc == x' = x + 1  \\* variable y omitted",
-        .example_good = "Inc == x' = x + 1 /\\ UNCHANGED y",
-        .hints = &.{
-            "Every action disjunct must prime OR `UNCHANGED` every declared `VARIABLE`.",
-        },
-    },
-    .{
-        .code = "E3004",
-        .slug = "domain-error",
-        .category = .runtime,
-        .exit_code = 75,
-        .title = "Function application or sequence index out of domain",
-        .summary = "Applied a function/sequence to a key not in its `DOMAIN` (or `Head(<<>>)`).",
-        .cause = "Out-of-bounds sequence index (TLA+ sequences are 1-indexed) or missing key.",
-        .fix = "Remember TLA+ sequences are 1-indexed (`1..Len(s)`) and guard with `\\in DOMAIN`.",
-        .example_bad = "first == seq[0]",
-        .example_good = "first == IF Len(seq) > 0 THEN seq[1] ELSE 0",
-        .hints = &.{
-            "TLA+ sequences are 1-indexed (`1..Len(s)`), not 0-indexed.",
-        },
-    },
-    .{
-        .code = "E3005",
-        .slug = "type-mismatch",
-        .category = .runtime,
-        .exit_code = 75,
-        .title = "Runtime value type mismatch",
-        .summary = "An operator received a value of an incompatible TLA+ type.",
-        .cause = "Comparing incompatible values (e.g. Int and String) or non-boolean in `/\\`.",
-        .fix = "Check `TypeOK` and ensure both operands have compatible types.",
-        .example_bad = "Bad == \"a\" + 1",
-        .example_good = "Good == x \\in Int /\\ x + 1 > 0",
-        .hints = &.{
-            "Add a `TypeOK` invariant first to catch type bugs on the initial state.",
-        },
-    },
-    .{
-        .code = "E3006",
-        .slug = "unbounded-quantifier",
-        .category = .runtime,
-        .exit_code = 75,
-        .title = "Attempted to enumerate an infinite or unbounded set",
-        .summary = "Model checking tried to enumerate `Nat`, `Int`, `STRING`, or huge set.",
-        .cause = "Quantifying over `Nat`/`Int` or unbounded state variable without a `CONSTRAINT`.",
-        .fix = "Bound domains with a finite `CONSTANT` (0..Max), `CONSTRAINT`, or `--symbolic`.",
-        .example_bad = "Init == x \\in Nat",
-        .example_good = "Init == x \\in 0..Max",
-        .hints = &.{
-            "Replace `Nat`/`Int` with a bounded range `0..Max`, or check with `--symbolic`.",
-        },
-    },
-    .{
-        .code = "E3007",
-        .slug = "choose-failed",
-        .category = .runtime,
-        .exit_code = 75,
-        .title = "`CHOOSE` found no matching element",
-        .summary = "`CHOOSE x \\in S : P(x)` evaluated where no element of `S` satisfied `P`.",
-        .cause = "Empty domain `S` or predicate `P` false for every element of `S`.",
-        .fix = "Guard `CHOOSE` with `IF \\E x \\in S : P(x) THEN CHOOSE ... ELSE ...`.",
-        .example_bad = "pick == CHOOSE x \\in S : x > 0",
-        .example_good = "pick == IF \\E x \\in S : x > 0 THEN CHOOSE x \\in S : x > 0 ELSE 0",
-        .hints = &.{
-            "Always check `\\E x \\in S : P(x)` before `CHOOSE x \\in S : P(x)`.",
-        },
-    },
-    .{
-        .code = "E3008",
-        .slug = "division-by-zero",
-        .category = .runtime,
-        .exit_code = 75,
-        .title = "Integer division or modulus by zero",
-        .summary = "Evaluated `a \\div 0` or `a % 0` (or `%` with non-positive divisor).",
-        .cause = "Zero divisor in `\\div` or non-positive right operand to `%`.",
-        .fix = "Guard the divisor with `d > 0` before computing `\\div` or `%`.",
-        .example_bad = "q == x \\div y",
-        .example_good = "q == IF y > 0 THEN x \\div y ELSE 0",
-        .hints = &.{
-            "In TLA+ `Naturals`/`Integers`, `%` requires a strictly positive right operand.",
-        },
-    },
-    .{
-        .code = "E3009",
-        .slug = "eval-limit-exceeded",
-        .category = .runtime,
-        .exit_code = 255,
-        .title = "Evaluation limit or unsupported temporal form",
-        .summary = "Exceeded `-maxSetSize`, expression depth limit, or unsupported temporal form.",
-        .cause = "Combinatorial blowup in `SUBSET S` / `[A -> B]` or complex temporal nesting.",
-        .fix = "Shrink model constants, raise `-maxSetSize`, or rewrite temporal properties.",
-        .example_bad = "big == SUBSET (1..30)",
-        .example_good = "small == SUBSET (1..4)",
-        .hints = &.{
-            "Avoid materializing `SUBSET S` or `[A -> B]` for large sets; check membership.",
-        },
-    },
-    .{
-        .code = "E3099",
-        .slug = "runtime-error",
-        .category = .runtime,
-        .exit_code = 255,
-        .title = "General runtime or engine error",
-        .summary = "An unexpected runtime error or inconclusive `--prove` result occurred.",
-        .cause = "I/O failure, invalid checkpoint/dump path, or runtime engine exception.",
-        .fix = "Inspect the `message` field for details and verify file permissions and flags.",
-        .example_bad = "ttla -dump /nonexistent/dir/g.dot Spec.tla",
-        .example_good = "ttla -dump /tmp/g.dot Spec.tla",
-        .hints = &.{
-            "Inspect the `message` field and run `ttla explain 75` for evaluation errors.",
-        },
-    },
-
+    "E3001|eval-spec-error|runtime|75|Evaluation error in spec/action/nested expression " ++
+        "(TLC EC 2100)",
+    "Evaluating `Init`, `Next`, a constraint, or a nested expression failed.",
+    "Type error, domain error, unprimed variable, or failed `CHOOSE` during search.",
+    "Inspect the nested expression stack in the message and guard preconditions.",
+    "Next == x' = Head(q) /\\ Len(q) > 0\tNext == Len(q) > 0 /\\ x' = Head(q)",
+    "Place domain/emptiness guards BEFORE indexing or calling `Head`/`Tail`.\n" ++
+        "Re-run without `-json` to read the full evaluation message.",
+    "E3002|eval-invariant-error|runtime|76|Evaluation error while checking an invariant " ++
+        "(TLC EC 2111)",
+    "An `INVARIANT` raised an evaluation error instead of returning a boolean.",
+    "Invariant returned a non-boolean, accessed missing record key, or bad domain.",
+    "Ensure every `INVARIANT` returns BOOLEAN and guards key/index lookups.",
+    "Inv == f[k] > 0  \\* k not always in DOMAIN f\tInv == k \\in DOMAIN f => f[k] > 0",
+    "Guard record/function lookups with `k \\in DOMAIN f => ...`.",
+    "E3003|unprimed-next-var|runtime|75|Next-state variable not assigned",
+    "An action produced a successor state without assigning every `VARIABLE`.",
+    "A state variable was neither primed (`v' = ...`) nor listed in `UNCHANGED`.",
+    "Add `UNCHANGED <<...>>` for every variable not updated by the action.",
+    "Inc == x' = x + 1  \\* variable y omitted\tInc == x' = x + 1 /\\ UNCHANGED y",
+    "Every action disjunct must prime OR `UNCHANGED` every declared `VARIABLE`.",
+    "E3004|domain-error|runtime|75|Function application or sequence index out of domain",
+    "Applied a function/sequence to a key not in its `DOMAIN` (or `Head(<<>>)`).",
+    "Out-of-bounds sequence index (TLA+ sequences are 1-indexed) or missing key.",
+    "Remember TLA+ sequences are 1-indexed (`1..Len(s)`) and guard with `\\in DOMAIN`.",
+    "first == seq[0]\tfirst == IF Len(seq) > 0 THEN seq[1] ELSE 0",
+    "TLA+ sequences are 1-indexed (`1..Len(s)`), not 0-indexed.",
+    "E3005|type-mismatch|runtime|75|Runtime value type mismatch",
+    "An operator received a value of an incompatible TLA+ type.",
+    "Comparing incompatible values (e.g. Int and String) or non-boolean in `/\\`.",
+    "Check `TypeOK` and ensure both operands have compatible types.",
+    "Bad == \"a\" + 1\tGood == x \\in Int /\\ x + 1 > 0",
+    "Add a `TypeOK` invariant first to catch type bugs on the initial state.",
+    "E3006|unbounded-quantifier|runtime|75|Attempted to enumerate an infinite or unbounded set",
+    "Model checking tried to enumerate `Nat`, `Int`, `STRING`, or huge set.",
+    "Quantifying over `Nat`/`Int` or unbounded state variable without a `CONSTRAINT`.",
+    "Bound domains with a finite `CONSTANT` (0..Max), `CONSTRAINT`, or `--symbolic`.",
+    "Init == x \\in Nat\tInit == x \\in 0..Max",
+    "Replace `Nat`/`Int` with a bounded range `0..Max`, or check with `--symbolic`.",
+    "E3007|choose-failed|runtime|75|`CHOOSE` found no matching element",
+    "`CHOOSE x \\in S : P(x)` evaluated where no element of `S` satisfied `P`.",
+    "Empty domain `S` or predicate `P` false for every element of `S`.",
+    "Guard `CHOOSE` with `IF \\E x \\in S : P(x) THEN CHOOSE ... ELSE ...`.",
+    "pick == CHOOSE x \\in S : x > 0\t" ++
+        "pick == IF \\E x \\in S : x > 0 THEN CHOOSE x \\in S : x > 0 ELSE 0",
+    "Always check `\\E x \\in S : P(x)` before `CHOOSE x \\in S : P(x)`.",
+    "E3008|division-by-zero|runtime|75|Integer division or modulus by zero",
+    "Evaluated `a \\div 0` or `a % 0` (or `%` with non-positive divisor).",
+    "Zero divisor in `\\div` or non-positive right operand to `%`.",
+    "Guard the divisor with `d > 0` before computing `\\div` or `%`.",
+    "q == x \\div y\tq == IF y > 0 THEN x \\div y ELSE 0",
+    "In TLA+ `Naturals`/`Integers`, `%` requires a strictly positive right operand.",
+    "E3009|eval-limit-exceeded|runtime|255|Evaluation limit or unsupported temporal form",
+    "Exceeded `-maxSetSize`, expression depth limit, or unsupported temporal form.",
+    "Combinatorial blowup in `SUBSET S` / `[A -> B]` or complex temporal nesting.",
+    "Shrink model constants, raise `-maxSetSize`, or rewrite temporal properties.",
+    "big == SUBSET (1..30)\tsmall == SUBSET (1..4)",
+    "Avoid materializing `SUBSET S` or `[A -> B]` for large sets; check membership.",
+    "E3099|runtime-error|runtime|255|General runtime or engine error",
+    "An unexpected runtime error or inconclusive `--prove` result occurred.",
+    "I/O failure, invalid checkpoint/dump path, or runtime engine exception.",
+    "Inspect the `message` field for details and verify file permissions and flags.",
+    "ttla -dump /nonexistent/dir/g.dot Spec.tla\tttla -dump /tmp/g.dot Spec.tla",
+    "Inspect the `message` field and run `ttla explain 75` for evaluation errors.",
     // ---- E4xxx: RFC #15 / SANY semantic & level-checking errors ----
-    .{
-        .code = "E4200",
-        .slug = "undefined-symbol",
-        .category = .semantic,
-        .exit_code = 150,
-        .title = "Undefined symbol (SANY name resolution)",
-        .summary = "An identifier was referenced before declaration or without `EXTENDS`.",
-        .cause = "Typo, missing `EXTENDS Naturals`/`Sequences`/`FiniteSets`, or forward reference.",
-        .fix = "Declare the symbol before use (TLA+ requires definition order) or add `EXTENDS`.",
-        .example_bad = "Init == Len(s) = 0  \\* without EXTENDS Sequences",
-        .example_good = "EXTENDS Sequences\nInit == Len(s) = 0",
-        .hints = &.{
-            "TLA+ resolves names strictly top-to-bottom: define helpers before callers.",
-            "Standard ops need `EXTENDS`: `Naturals`, `Sequences`, `FiniteSets`, `TLC`.",
-        },
-    },
-    .{
-        .code = "E4201",
-        .slug = "arity-mismatch",
-        .category = .semantic,
-        .exit_code = 150,
-        .title = "Operator arity mismatch",
-        .summary = "An operator was called with the wrong number of arguments.",
-        .cause = "Too few or too many arguments passed to a user or standard library operator.",
-        .fix = "Match the exact parameter count of the operator declaration.",
-        .example_bad = "bad == Len(s, 1)",
-        .example_good = "good == Len(s)",
-        .hints = &.{
-            "Check the operator definition or `sany_symbol` output for expected arity.",
-        },
-    },
-    .{
-        .code = "E4202",
-        .slug = "level-error",
-        .category = .semantic,
-        .exit_code = 150,
-        .title = "TLA+ level-checking error",
-        .summary = "Expression violates TLA+ constant/state/action/temporal level rules.",
-        .cause = "Primed var in an `INVARIANT`, double prime `x''`, or `f[k]' = v` assignment.",
-        .fix = "Use `PROPERTY [][Act]_vars` for action checks and `f' = [f EXCEPT ![k] = v]`.",
-        .example_bad = "Step == f[k]' = 1",
-        .example_good = "Step == f' = [f EXCEPT ![k] = 1]",
-        .hints = &.{
-            "`INVARIANT` takes state predicates (no primes); use `PROPERTY [][A]_v` for steps.",
-            "Never write `f[k]' = v`; write `f' = [f EXCEPT ![k] = v]`.",
-        },
-    },
-    .{
-        .code = "E4203",
-        .slug = "missing-unchanged",
-        .category = .semantic,
-        .exit_code = 150,
-        .title = "Action omits `UNCHANGED` for state variable(s)",
-        .summary = "An action updates some variables without priming or `UNCHANGED`-ing the rest.",
-        .cause = "One or more `VARIABLES` are neither primed nor in `UNCHANGED` in an action.",
-        .fix = "Add `UNCHANGED <<...>>` listing every unmodified state variable.",
-        .example_bad = "VARIABLES x, y\nStep == x' = x + 1",
-        .example_good = "VARIABLES x, y\nStep == x' = x + 1 /\\ UNCHANGED y",
-        .hints = &.{
-            "Every action disjunct in `Next` must constrain the primed value of every variable.",
-        },
-    },
-    .{
-        .code = "E4204",
-        .slug = "duplicate-definition",
-        .category = .semantic,
-        .exit_code = 150,
-        .title = "Duplicate symbol definition",
-        .summary = "The same operator, variable, or constant name is defined more than once.",
-        .cause = "Two top-level definitions share a name, or a `LET` binding shadows illegally.",
-        .fix = "Rename one of the conflicting definitions or remove the duplicate declaration.",
-        .example_bad = "Init == x = 0\nInit == x = 1",
-        .example_good = "Init == x = 0",
-        .hints = &.{
-            "Ensure every top-level `VARIABLE`, `CONSTANT`, and operator name is unique.",
-        },
-    },
-    .{
-        .code = "E4205",
-        .slug = "unknown-module",
-        .category = .semantic,
-        .exit_code = 150,
-        .title = "Unknown extended or instanced module",
-        .summary = "`EXTENDS` or `INSTANCE` names a module not in stdlib or the workspace.",
-        .cause = "Misspelled standard module name (e.g. `Natural` vs `Naturals`) or missing file.",
-        .fix = "Use standard names (`Naturals`, `Integers`, `Sequences`, `FiniteSets`, `TLC`).",
-        .example_bad = "EXTENDS Natural, Sequence",
-        .example_good = "EXTENDS Naturals, Sequences",
-        .hints = &.{
-            "Standard TLA+ modules are plural: `Naturals`, `Integers`, `Sequences`, `FiniteSets`.",
-        },
-    },
-
+    "E4200|undefined-symbol|semantic|150|Undefined symbol (SANY name resolution)",
+    "An identifier was referenced before declaration or without `EXTENDS`.",
+    "Typo, missing `EXTENDS Naturals`/`Sequences`/`FiniteSets`, or forward reference.",
+    "Declare the symbol before use (TLA+ requires definition order) or add `EXTENDS`.",
+    "Init == Len(s) = 0  \\* without EXTENDS Sequences\tEXTENDS Sequences\nInit == Len(s) = 0",
+    "TLA+ resolves names strictly top-to-bottom: define helpers before callers.\n" ++
+        "Standard ops need `EXTENDS`: `Naturals`, `Sequences`, `FiniteSets`, `TLC`.",
+    "E4201|arity-mismatch|semantic|150|Operator arity mismatch",
+    "An operator was called with the wrong number of arguments.",
+    "Too few or too many arguments passed to a user or standard library operator.",
+    "Match the exact parameter count of the operator declaration.",
+    "bad == Len(s, 1)\tgood == Len(s)",
+    "Check the operator definition or `sany_symbol` output for expected arity.",
+    "E4202|level-error|semantic|150|TLA+ level-checking error",
+    "Expression violates TLA+ constant/state/action/temporal level rules.",
+    "Primed var in an `INVARIANT`, double prime `x''`, or `f[k]' = v` assignment.",
+    "Use `PROPERTY [][Act]_vars` for action checks and `f' = [f EXCEPT ![k] = v]`.",
+    "Step == f[k]' = 1\tStep == f' = [f EXCEPT ![k] = 1]",
+    "`INVARIANT` takes state predicates (no primes); use `PROPERTY [][A]_v` for steps.\n" ++
+        "Never write `f[k]' = v`; write `f' = [f EXCEPT ![k] = v]`.",
+    "E4203|missing-unchanged|semantic|150|Action omits `UNCHANGED` for state variable(s)",
+    "An action updates some variables without priming or `UNCHANGED`-ing the rest.",
+    "One or more `VARIABLES` are neither primed nor in `UNCHANGED` in an action.",
+    "Add `UNCHANGED <<...>>` listing every unmodified state variable.",
+    "VARIABLES x, y\nStep == x' = x + 1\tVARIABLES x, y\nStep == x' = x + 1 /\\ UNCHANGED y",
+    "Every action disjunct in `Next` must constrain the primed value of every variable.",
+    "E4204|duplicate-definition|semantic|150|Duplicate symbol definition",
+    "The same operator, variable, or constant name is defined more than once.",
+    "Two top-level definitions share a name, or a `LET` binding shadows illegally.",
+    "Rename one of the conflicting definitions or remove the duplicate declaration.",
+    "Init == x = 0\nInit == x = 1\tInit == x = 0",
+    "Ensure every top-level `VARIABLE`, `CONSTANT`, and operator name is unique.",
+    "E4205|unknown-module|semantic|150|Unknown extended or instanced module",
+    "`EXTENDS` or `INSTANCE` names a module not in stdlib or the workspace.",
+    "Misspelled standard module name (e.g. `Natural` vs `Naturals`) or missing file.",
+    "Use standard names (`Naturals`, `Integers`, `Sequences`, `FiniteSets`, `TLC`).",
+    "EXTENDS Natural, Sequence\tEXTENDS Naturals, Sequences",
+    "Standard TLA+ modules are plural: `Naturals`, `Integers`, `Sequences`, `FiniteSets`.",
     // ---- E5xxx: Model checking verdicts, conformance, and CLI usage ----
-    .{
-        .code = "E5001",
-        .slug = "assumption-failed",
-        .category = .verdict,
-        .exit_code = 10,
-        .title = "`ASSUME` failed",
-        .summary = "A module `ASSUME` or `ASSUMPTION` evaluated to `FALSE` under `.cfg` constants.",
-        .cause = "Assigned `CONSTANT` values in `.cfg` violate the module's stated assumptions.",
-        .fix = "Adjust `.cfg` constant assignments so every `ASSUME` evaluates to `TRUE`.",
-        .example_bad = "ASSUME N > 0  \\* with CONSTANT N = 0 in .cfg",
-        .example_good = "CONSTANT N = 2",
-        .hints = &.{
-            "Check `ASSUME` clauses against your `.cfg` `CONSTANT` assignments.",
-        },
-    },
-    .{
-        .code = "E5002",
-        .slug = "deadlock",
-        .category = .verdict,
-        .exit_code = 11,
-        .title = "Deadlock reached",
-        .summary = "Reached a state from which no `Next` action is enabled.",
-        .cause = "Genuine protocol deadlock, OR a terminating system checked with deadlock on.",
-        .fix = "Fix the missing transition/guard, or add `-deadlock` / `CHECK_DEADLOCK FALSE`.",
-        .example_bad = "ttla TerminatingSpec.tla  \\* deadlock check on by default",
-        .example_good = "ttla -deadlock TerminatingSpec.tla",
-        .hints = &.{
-            "For terminating specs, pass `-deadlock` or add `CHECK_DEADLOCK FALSE` to `.cfg`.",
-            "Re-run with `--diff-trace` to see the exact state where all actions are disabled.",
-        },
-    },
-    .{
-        .code = "E5003",
-        .slug = "invariant-violated",
-        .category = .verdict,
-        .exit_code = 12,
-        .title = "Safety invariant violated",
-        .summary = "A reachable state falsified a `.cfg` `INVARIANT` (or `--prove` found a CTI).",
-        .cause = "Missing guard, race condition, or overly strong/buggy invariant predicate.",
-        .fix = "Inspect the counterexample with `--diff-trace` and tighten guards or fix the bug.",
-        .example_bad = "Step == x <= Max /\\ x' = x + 1  \\* allows x = Max + 1",
-        .example_good = "Step == x < Max /\\ x' = x + 1",
-        .hints = &.{
-            "Re-run without `-json` using `--diff-trace` to inspect the shortest counterexample.",
-            "For `--prove`, check whether the CTI is reachable (real bug) or needs strengthening.",
-        },
-    },
-    .{
-        .code = "E5004",
-        .slug = "property-violated",
-        .category = .verdict,
-        .exit_code = 13,
-        .title = "Temporal property (liveness) violated",
-        .summary = "Found an infinite (lasso) or stuttering behavior violating a `PROPERTY`.",
-        .cause = "Missing fairness (`WF_vars`/`SF_vars`) in `Spec`, livelock cycle, or starvation.",
-        .fix = "Add `WF_vars(Act)` / `SF_vars(Act)` to `Spec` or eliminate the livelock cycle.",
-        .example_bad = "Spec == Init /\\ [][Next]_vars  \\* no fairness -> stuttering fails <>Done",
-        .example_good = "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)",
-        .hints = &.{
-            "Without `WF_vars`/`SF_vars`, infinite stuttering violates every `<>P` property.",
-            "Inspect `loop_to` and re-run with `--diff-trace` to inspect the lasso cycle.",
-        },
-    },
-    .{
-        .code = "E5005",
-        .slug = "action-property-violated",
-        .category = .verdict,
-        .exit_code = 13,
-        .title = "Action property violated",
-        .summary = "A reachable transition falsified a `[][A]_v` action property.",
-        .cause = "Some step changed variables in a way forbidden by the action property.",
-        .fix = "Inspect the two-state counterexample with `--diff-trace` and fix the action.",
-        .example_bad = "Monotonic == [][x' >= x]_x  \\* violated by Reset == x' = 0",
-        .example_good = "Monotonic == [][x' >= x \\/ x' = 0]_x",
-        .hints = &.{
-            "Re-run with `--diff-trace` to see the exact pre-state and post-state of the step.",
-        },
-    },
-    .{
-        .code = "E5006",
-        .slug = "assertion-failed",
-        .category = .verdict,
-        .exit_code = 14,
-        .title = "`Assert(...)` failed",
-        .summary = "An explicit `TLC!Assert(cond, msg)` evaluated to `FALSE`.",
-        .cause = "The asserted condition did not hold during state exploration.",
-        .fix = "Inspect the assertion message and counterexample trace.",
-        .example_bad = "Assert(x >= 0, \"x went negative\")",
-        .example_good = "Guard x > 0 before decrementing x",
-        .hints = &.{
-            "Inspect `message` and re-run with `--diff-trace` to see the counterexample.",
-        },
-    },
-    .{
-        .code = "E5007",
-        .slug = "tautology",
-        .category = .verdict,
-        .exit_code = 77,
-        .title = "Temporal property is a tautology",
-        .summary = "A `PROPERTY` simplifies to `TRUE` unconditionally and can never fail.",
-        .cause = "Vacuous implication or redundant temporal formula in `.cfg` `PROPERTY`.",
-        .fix = "Verify the temporal property actually constrains the behaviors of interest.",
-        .example_bad = "Prop == [](P => P)",
-        .example_good = "Prop == [](Requested => <>Granted)",
-        .hints = &.{
-            "Check for vacuous implications (`FALSE => ...`) or tautological temporal formulas.",
-        },
-    },
-    .{
-        .code = "E5010",
-        .slug = "trace-diverged",
-        .category = .conform,
-        .exit_code = 20,
-        .title = "Execution trace diverges from specification",
-        .summary = "An observed log state or action has no matching initial state or `Next` step.",
-        .cause = "Implementation bug, missing spec transition, or unlogged intermediate steps.",
-        .fix = "Check `diffs`/`diverged_line`; use `--max-hidden-steps N` for unlogged steps.",
-        .example_bad = "ttla --trace run.ndjson Spec.tla  \\* diverges at line 4",
-        .example_good = "ttla --trace run.ndjson --max-hidden-steps 2 Spec.tla",
-        .hints = &.{
-            "Check `diverged_line` and `diffs` to compare observed vs expected variable values.",
-            "If implementation skips logging internal steps, pass `--max-hidden-steps N`.",
-        },
-    },
-    .{
-        .code = "E5011",
-        .slug = "trace-parse-error",
-        .category = .conform,
-        .exit_code = 21,
-        .title = "Trace file unreadable or malformed JSON/NDJSON",
-        .summary = "Could not open or parse the execution trace input.",
-        .cause = "Missing trace file, invalid JSON syntax, or non-object trace record.",
-        .fix = "Provide valid NDJSON (one JSON object per line) or a JSON array of objects.",
-        .example_bad = "{x: 1}",
-        .example_good = "{\"x\": 1}",
-        .hints = &.{
-            "Each NDJSON line must be a valid JSON object with quoted keys.",
-        },
-    },
-    .{
-        .code = "E5012",
-        .slug = "conform-limit",
-        .category = .conform,
-        .exit_code = 22,
-        .title = "Trace conformance candidate state limit exceeded",
-        .summary = "Too many spec states remained consistent with partial trace observations.",
-        .cause = "Under-constrained partial observations causing exponential candidate fan-out.",
-        .fix = "Log more state variables/action names per line or raise `-limit N`.",
-        .example_bad = "ttla conform Spec.tla sparse.ndjson",
-        .example_good = "ttla conform -limit 500000 Spec.tla trace.ndjson",
-        .hints = &.{
-            "Include `\"action\"` labels or more observed variables to narrow candidate states.",
-        },
-    },
-    .{
-        .code = "E5013",
-        .slug = "trace-coverage-failed",
-        .category = .conform,
-        .exit_code = 23,
-        .title = "Trace coverage gate failed",
-        .summary = "Trace matched the spec but failed an explicit coverage or stutter gate.",
-        .cause = "Uncovered `Next` action, missing observed field, or excess stuttering steps.",
-        .fix = "Inspect `missing_actions`/`missing_fields`/`stutter_count` and expand test trace.",
-        .example_bad = "ttla --trace short.ndjson --require-all-actions Spec.tla",
-        .example_good = "Exercise every spec action in the trace or adjust coverage flags.",
-        .hints = &.{
-            "Check `missing_actions` and `missing_fields` in the JSON output.",
-        },
-    },
-    .{
-        .code = "E5014",
-        .slug = "quality-gate-failed",
-        .category = .verdict,
-        .exit_code = 24,
-        .title = "Quality, vacuity, mutation, or suite gate failed",
-        .summary = "A `quality`, `mutate`, `--vacuity`, `--observation`, or `suite` " ++
-            "verification gate failed.",
-        .cause = "Vacuous invariant, dead `Init`/`Next` action, unreachable observation, " ++
-            "low mutation score, or suite case mismatch.",
-        .fix = "Inspect `-json` output to find the failed invariant, dead action, " ++
-            "surviving mutant, or mismatched suite case.",
-        .example_bad = "ttla quality Spec.tla  \\* vacuous invariant or dead action",
-        .example_good = "ttla quality --observation Done -json Spec.tla",
-        .hints = &.{
-            "Run `ttla quality -json Spec.tla` or `ttla mutate -json Spec.tla` for gate details.",
-            "Run `ttla suite -json suite.json` to inspect failing suite cases and expectations.",
-        },
-    },
-    .{
-        .code = "E5020",
-        .slug = "cli-usage-error",
-        .category = .usage,
-        .exit_code = 1,
-        .title = "Command-line usage error",
-        .summary = "Invalid CLI option, missing argument value, or wrong argument count.",
-        .cause = "Unknown flag, non-numeric argument, or missing input `.tla` path.",
-        .fix = "Run `ttla --help` or `ttla skill` to review valid flags and subcommands.",
-        .example_bad = "ttla -workers 0 Spec.tla",
-        .example_good = "ttla -workers auto Spec.tla",
-        .hints = &.{
-            "Run `ttla --help` for CLI flags or `ttla skill` for the complete agent guide.",
-        },
-    },
+    "E5001|assumption-failed|verdict|10|`ASSUME` failed",
+    "A module `ASSUME` or `ASSUMPTION` evaluated to `FALSE` under `.cfg` constants.",
+    "Assigned `CONSTANT` values in `.cfg` violate the module's stated assumptions.",
+    "Adjust `.cfg` constant assignments so every `ASSUME` evaluates to `TRUE`.",
+    "ASSUME N > 0  \\* with CONSTANT N = 0 in .cfg\tCONSTANT N = 2",
+    "Check `ASSUME` clauses against your `.cfg` `CONSTANT` assignments.",
+    "E5002|deadlock|verdict|11|Deadlock reached",
+    "Reached a state from which no `Next` action is enabled.",
+    "Genuine protocol deadlock, OR a terminating system checked with deadlock on.",
+    "Fix the missing transition/guard, or add `-deadlock` / `CHECK_DEADLOCK FALSE`.",
+    "ttla TerminatingSpec.tla  \\* deadlock check on by default\t" ++
+        "ttla -deadlock TerminatingSpec.tla",
+    "For terminating specs, pass `-deadlock` or add `CHECK_DEADLOCK FALSE` to `.cfg`.\n" ++
+        "Re-run with `--diff-trace` to see the exact state where all actions are disabled.",
+    "E5003|invariant-violated|verdict|12|Safety invariant violated",
+    "A reachable state falsified a `.cfg` `INVARIANT` (or `--prove` found a CTI).",
+    "Missing guard, race condition, or overly strong/buggy invariant predicate.",
+    "Inspect the counterexample with `--diff-trace` and tighten guards or fix the bug.",
+    "Step == x <= Max /\\ x' = x + 1  \\* allows x = Max + 1\tStep == x < Max /\\ x' = x + 1",
+    "Re-run without `-json` using `--diff-trace` to inspect the shortest counterexample.\n" ++
+        "For `--prove`, check whether the CTI is reachable (real bug) or needs strengthening.",
+    "E5004|property-violated|verdict|13|Temporal property (liveness) violated",
+    "Found an infinite (lasso) or stuttering behavior violating a `PROPERTY`.",
+    "Missing fairness (`WF_vars`/`SF_vars`) in `Spec`, livelock cycle, or starvation.",
+    "Add `WF_vars(Act)` / `SF_vars(Act)` to `Spec` or eliminate the livelock cycle.",
+    "Spec == Init /\\ [][Next]_vars  \\* no fairness -> stuttering fails <>Done\t" ++
+        "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)",
+    "Without `WF_vars`/`SF_vars`, infinite stuttering violates every `<>P` property.\n" ++
+        "Inspect `loop_to` and re-run with `--diff-trace` to inspect the lasso cycle.",
+    "E5005|action-property-violated|verdict|13|Action property violated",
+    "A reachable transition falsified a `[][A]_v` action property.",
+    "Some step changed variables in a way forbidden by the action property.",
+    "Inspect the two-state counterexample with `--diff-trace` and fix the action.",
+    "Monotonic == [][x' >= x]_x  \\* violated by Reset == x' = 0\t" ++
+        "Monotonic == [][x' >= x \\/ x' = 0]_x",
+    "Re-run with `--diff-trace` to see the exact pre-state and post-state of the step.",
+    "E5006|assertion-failed|verdict|14|`Assert(...)` failed",
+    "An explicit `TLC!Assert(cond, msg)` evaluated to `FALSE`.",
+    "The asserted condition did not hold during state exploration.",
+    "Inspect the assertion message and counterexample trace.",
+    "Assert(x >= 0, \"x went negative\")\tGuard x > 0 before decrementing x",
+    "Inspect `message` and re-run with `--diff-trace` to see the counterexample.",
+    "E5007|tautology|verdict|77|Temporal property is a tautology",
+    "A `PROPERTY` simplifies to `TRUE` unconditionally and can never fail.",
+    "Vacuous implication or redundant temporal formula in `.cfg` `PROPERTY`.",
+    "Verify the temporal property actually constrains the behaviors of interest.",
+    "Prop == [](P => P)\tProp == [](Requested => <>Granted)",
+    "Check for vacuous implications (`FALSE => ...`) or tautological temporal formulas.",
+    "E5010|trace-diverged|conform|20|Execution trace diverges from specification",
+    "An observed log state or action has no matching initial state or `Next` step.",
+    "Implementation bug, missing spec transition, or unlogged intermediate steps.",
+    "Check `diffs`/`diverged_line`; use `--max-hidden-steps N` for unlogged steps.",
+    "ttla --trace run.ndjson Spec.tla  \\* diverges at line 4\t" ++
+        "ttla --trace run.ndjson --max-hidden-steps 2 Spec.tla",
+    "Check `diverged_line` and `diffs` to compare observed vs expected variable values.\n" ++
+        "If implementation skips logging internal steps, pass `--max-hidden-steps N`.",
+    "E5011|trace-parse-error|conform|21|Trace file unreadable or malformed JSON/NDJSON",
+    "Could not open or parse the execution trace input.",
+    "Missing trace file, invalid JSON syntax, or non-object trace record.",
+    "Provide valid NDJSON (one JSON object per line) or a JSON array of objects.",
+    "{x: 1}\t{\"x\": 1}",
+    "Each NDJSON line must be a valid JSON object with quoted keys.",
+    "E5012|conform-limit|conform|22|Trace conformance candidate state limit exceeded",
+    "Too many spec states remained consistent with partial trace observations.",
+    "Under-constrained partial observations causing exponential candidate fan-out.",
+    "Log more state variables/action names per line or raise `-limit N`.",
+    "ttla conform Spec.tla sparse.ndjson\tttla conform -limit 500000 Spec.tla trace.ndjson",
+    "Include `\"action\"` labels or more observed variables to narrow candidate states.",
+    "E5013|trace-coverage-failed|conform|23|Trace coverage gate failed",
+    "Trace matched the spec but failed an explicit coverage or stutter gate.",
+    "Uncovered `Next` action, missing observed field, or excess stuttering steps.",
+    "Inspect `missing_actions`/`missing_fields`/`stutter_count` and expand test trace.",
+    "ttla --trace short.ndjson --require-all-actions Spec.tla\t" ++
+        "Exercise every spec action in the trace or adjust coverage flags.",
+    "Check `missing_actions` and `missing_fields` in the JSON output.",
+    "E5014|quality-gate-failed|verdict|24|Quality, vacuity, mutation, or suite gate failed",
+    "A `quality`, `mutate`, `--vacuity`, `--observation`, or `suite` " ++
+        "verification gate failed.",
+    "Vacuous invariant, dead `Init`/`Next` action, unreachable observation, " ++
+        "low mutation score, or suite case mismatch.",
+    "Inspect `-json` output to find the failed invariant, dead action, " ++
+        "surviving mutant, or mismatched suite case.",
+    "ttla quality Spec.tla  \\* vacuous invariant or dead action\t" ++
+        "ttla quality --observation Done -json Spec.tla",
+    "Run `ttla quality -json Spec.tla` or `ttla mutate -json Spec.tla` for gate details.\n" ++
+        "Run `ttla suite -json suite.json` to inspect failing suite cases and expectations.",
+    "E5020|cli-usage-error|usage|1|Command-line usage error",
+    "Invalid CLI option, missing argument value, or wrong argument count.",
+    "Unknown flag, non-numeric argument, or missing input `.tla` path.",
+    "Run `ttla --help` or `ttla skill` to review valid flags and subcommands.",
+    "ttla -workers 0 Spec.tla\tttla -workers auto Spec.tla",
+    "Run `ttla --help` for CLI flags or `ttla skill` for the complete agent guide.",
 };
+
+const catalog_count = catalog_rows.len / fields_per_entry;
+comptime {
+    assert(catalog_rows.len % fields_per_entry == 0);
+}
+
+const hints_pool: [count_hints()][]const u8 = build_hints_pool();
+
+fn count_hints() usize {
+    @setEvalBranchQuota(200_000);
+    var total: usize = 0;
+    var i: usize = 0;
+    while (i < catalog_count) : (i += 1) {
+        total += std.mem.count(u8, catalog_rows[i * fields_per_entry + 5], "\n") + 1;
+    }
+    return total;
+}
+
+fn build_hints_pool() [count_hints()][]const u8 {
+    @setEvalBranchQuota(200_000);
+    var out: [count_hints()][]const u8 = undefined;
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < catalog_count) : (i += 1) {
+        var it = std.mem.splitScalar(u8, catalog_rows[i * fields_per_entry + 5], '\n');
+        while (it.next()) |h| : (pos += 1) out[pos] = h;
+    }
+    assert(pos == out.len);
+    return out;
+}
+
+fn build_catalog() [catalog_count]ErrorInfo {
+    @setEvalBranchQuota(200_000);
+    var out: [catalog_count]ErrorInfo = undefined;
+    var hpos: usize = 0;
+    var i: usize = 0;
+    while (i < catalog_count) : (i += 1) {
+        const base = i * fields_per_entry;
+        var it = std.mem.splitScalar(u8, catalog_rows[base], '|');
+        const code = it.next().?;
+        const slug = it.next().?;
+        const cat = std.meta.stringToEnum(Category, it.next().?).?;
+        const exit_code = std.fmt.parseUnsigned(u8, it.next().?, 10) catch unreachable;
+        const title = it.next().?;
+        assert(it.next() == null);
+        var ex_it = std.mem.splitScalar(u8, catalog_rows[base + 4], '\t');
+        const ex_bad = ex_it.next().?;
+        const ex_good = ex_it.next().?;
+        assert(ex_it.next() == null);
+        const hlen = std.mem.count(u8, catalog_rows[base + 5], "\n") + 1;
+        out[i] = .{
+            .code = code,
+            .slug = slug,
+            .category = cat,
+            .exit_code = exit_code,
+            .title = title,
+            .summary = catalog_rows[base + 1],
+            .cause = catalog_rows[base + 2],
+            .fix = catalog_rows[base + 3],
+            .example_bad = ex_bad,
+            .example_good = ex_good,
+            .hints = hints_pool[hpos..][0..hlen],
+        };
+        hpos += hlen;
+    }
+    assert(hpos == hints_pool.len);
+    return out;
+}
+
+pub const catalog: [catalog_count]ErrorInfo = build_catalog();
 
 comptime {
     @setEvalBranchQuota(20_000);
@@ -806,34 +462,31 @@ pub fn lookup_code(code: []const u8) ?*const ErrorInfo {
     return null;
 }
 
+const ExitCodeRule = struct { exit_code: u8, code: []const u8 };
+const exit_code_rules = [_]ExitCodeRule{
+    .{ .exit_code = 1, .code = "E5020" },   .{ .exit_code = 10, .code = "E5001" },
+    .{ .exit_code = 11, .code = "E5002" },  .{ .exit_code = 12, .code = "E5003" },
+    .{ .exit_code = 13, .code = "E5004" },  .{ .exit_code = 14, .code = "E5006" },
+    .{ .exit_code = 20, .code = "E5010" },  .{ .exit_code = 21, .code = "E5011" },
+    .{ .exit_code = 22, .code = "E5012" },  .{ .exit_code = 23, .code = "E5013" },
+    .{ .exit_code = 24, .code = "E5014" },  .{ .exit_code = 75, .code = "E3001" },
+    .{ .exit_code = 76, .code = "E3002" },  .{ .exit_code = 77, .code = "E5007" },
+    .{ .exit_code = 150, .code = "E1001" }, .{ .exit_code = 151, .code = "E2002" },
+    .{ .exit_code = 255, .code = "E3099" },
+};
+
 /// Looks up the primary error entry associated with a process exit code.
 pub fn lookup_exit_code(exit_code: u8) ?*const ErrorInfo {
     assert(catalog.len > 0);
     if (exit_code == 0) return null;
-    const primary_code: ?[]const u8 = switch (exit_code) {
-        1 => "E5020",
-        10 => "E5001",
-        11 => "E5002",
-        12 => "E5003",
-        13 => "E5004",
-        14 => "E5006",
-        20 => "E5010",
-        21 => "E5011",
-        22 => "E5012",
-        23 => "E5013",
-        24 => "E5014",
-        75 => "E3001",
-        76 => "E3002",
-        77 => "E5007",
-        150 => "E1001",
-        151 => "E2002",
-        255 => "E3099",
-        else => null,
-    };
-    const code = primary_code orelse return null;
-    const found = lookup_code(code);
-    assert(found != null);
-    return found;
+    for (exit_code_rules) |rule| {
+        if (rule.exit_code == exit_code) {
+            const found = lookup_code(rule.code);
+            assert(found != null);
+            return found;
+        }
+    }
+    return null;
 }
 
 /// Unified lookup accepting `E####`, slug, or numeric exit code string.
@@ -865,26 +518,80 @@ fn has_icase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+const MsgRule = struct { needles: []const []const u8, code: []const u8 };
+const ExactRule = struct { key: []const u8, code: []const u8 };
+
+const lsp_exact_rules = [_]ExactRule{
+    .{ .key = "unterminated-comment", .code = "E1002" },
+    .{ .key = "unterminated-string", .code = "E1003" },
+    .{ .key = "unexpected-char", .code = "E1004" },
+    .{ .key = "pluscal-error", .code = "E1008" },
+    .{ .key = "unknown-module", .code = "E4205" },
+    .{ .key = "arity-mismatch", .code = "E4201" },
+    .{ .key = "missing-unchanged", .code = "E4203" },
+    .{ .key = "cfg-syntax-error", .code = "E2002" },
+    .{ .key = "cfg-undeclared-constant", .code = "E2005" },
+    .{ .key = "cfg-undefined-ref", .code = "E2006" },
+    .{ .key = "unassigned-constant", .code = "E2004" },
+};
+
+const lsp_msg_rules = [_]MsgRule{
+    .{ .needles = &.{"undefined"}, .code = "E4200" },
+    .{ .needles = &.{ "level", "prime" }, .code = "E4202" },
+    .{ .needles = &.{"duplicate"}, .code = "E4204" },
+};
+
+const parse_msg_rules = [_]MsgRule{
+    .{ .needles = &.{ "cannot find", "FileNotFound", "not found" }, .code = "E1009" },
+    .{ .needles = &.{"arity"}, .code = "E4201" },
+    .{ .needles = &.{ "undefined", "unknown identifier", "unknown operator" }, .code = "E4200" },
+    .{ .needles = &.{ "level", "primed" }, .code = "E4202" },
+    .{ .needles = &.{"duplicate"}, .code = "E4204" },
+    .{ .needles = &.{"pluscal"}, .code = "E1008" },
+    .{ .needles = &.{"SourceTooLarge"}, .code = "E1010" },
+    .{ .needles = &.{"unterminated comment"}, .code = "E1002" },
+    .{ .needles = &.{"unterminated string"}, .code = "E1003" },
+    .{ .needles = &.{ "unicode", "unexpected char" }, .code = "E1004" },
+};
+
+const config_msg_rules = [_]MsgRule{
+    .{ .needles = &.{ "no configuration", "cannot open", "FileNotFound" }, .code = "E2001" },
+    .{ .needles = &.{ "unassigned", "no value", "missing constant" }, .code = "E2004" },
+    .{ .needles = &.{"undeclared"}, .code = "E2005" },
+    .{ .needles = &.{ "undefined", "unknown operator", "not defined" }, .code = "E2006" },
+    .{ .needles = &.{"symmetry"}, .code = "E2007" },
+    .{ .needles = &.{ "SPECIFICATION", "INIT" }, .code = "E2003" },
+};
+
+const runtime_msg_rules = [_]MsgRule{
+    .{ .needles = &.{ "unchanged", "not assigned", "unassigned variable" }, .code = "E3003" },
+    .{ .needles = &.{ "domain", "out of bounds", "empty sequence" }, .code = "E3004" },
+    .{ .needles = &.{ "type", "boolean", "not a function" }, .code = "E3005" },
+    .{ .needles = &.{ "infinite", "unbounded", "cannot enumerate" }, .code = "E3006" },
+    .{ .needles = &.{"choose"}, .code = "E3007" },
+    .{ .needles = &.{ "division by zero", "divide by zero", "modulo" }, .code = "E3008" },
+    .{ .needles = &.{ "maxSetSize", "temporal formula", "limit" }, .code = "E3009" },
+};
+
+fn match_msg_rules(rules: []const MsgRule, msg: []const u8) ?*const ErrorInfo {
+    assert(msg.len <= 16 * 1024 * 1024);
+    for (rules) |rule| {
+        for (rule.needles) |needle| {
+            if (has_icase(msg, needle)) return lookup_code(rule.code) orelse unreachable;
+        }
+    }
+    return null;
+}
+
 /// Maps an LSP or fixer diagnostic code string to a stable RFC #15 `ErrorInfo`.
 pub fn classify_lsp_code(lsp_code: []const u8, message: []const u8) *const ErrorInfo {
     assert(catalog.len > 0);
     assert(lsp_code.len <= 1024);
     if (lookup_code(lsp_code)) |direct| return direct;
-    if (std.mem.eql(u8, lsp_code, "unterminated-comment")) return by_code_must("E1002");
-    if (std.mem.eql(u8, lsp_code, "unterminated-string")) return by_code_must("E1003");
-    if (std.mem.eql(u8, lsp_code, "unexpected-char")) return by_code_must("E1004");
-    if (std.mem.eql(u8, lsp_code, "pluscal-error")) return by_code_must("E1008");
-    if (std.mem.eql(u8, lsp_code, "unknown-module")) return by_code_must("E4205");
-    if (std.mem.eql(u8, lsp_code, "arity-mismatch")) return by_code_must("E4201");
-    if (std.mem.eql(u8, lsp_code, "missing-unchanged")) return by_code_must("E4203");
-    if (std.mem.eql(u8, lsp_code, "cfg-syntax-error")) return by_code_must("E2002");
-    if (std.mem.eql(u8, lsp_code, "cfg-undeclared-constant")) return by_code_must("E2005");
-    if (std.mem.eql(u8, lsp_code, "cfg-undefined-ref")) return by_code_must("E2006");
-    if (std.mem.eql(u8, lsp_code, "unassigned-constant")) return by_code_must("E2004");
-    if (has_icase(message, "undefined")) return by_code_must("E4200");
-    if (has_icase(message, "level") or has_icase(message, "prime")) return by_code_must("E4202");
-    if (has_icase(message, "duplicate")) return by_code_must("E4204");
-    return by_code_must("E1001");
+    for (lsp_exact_rules) |rule| {
+        if (std.mem.eql(u8, lsp_code, rule.key)) return lookup_code(rule.code) orelse unreachable;
+    }
+    return match_msg_rules(&lsp_msg_rules, message) orelse by_code_must("E1001");
 }
 
 /// Classifies a `CheckResult` into a stable RFC #15 `ErrorInfo` (`null` when `status == .ok`).
@@ -901,45 +608,10 @@ pub fn classify_check_result(res: *const types.CheckResult) ?*const ErrorInfo {
         .action_property => by_code_must("E5005"),
         .assertion => by_code_must("E5006"),
         .tautology => by_code_must("E5007"),
-        .parse_error => classify_parse_message(msg),
-        .config_error => classify_config_message(msg),
+        .parse_error => match_msg_rules(&parse_msg_rules, msg) orelse by_code_must("E1001"),
+        .config_error => match_msg_rules(&config_msg_rules, msg) orelse by_code_must("E2002"),
         .runtime_error => classify_runtime_message(res, msg),
     };
-}
-
-fn classify_parse_message(msg: []const u8) *const ErrorInfo {
-    assert(catalog.len > 0);
-    assert(msg.len <= 16 * 1024 * 1024);
-    if (has_icase(msg, "cannot find") or has_icase(msg, "FileNotFound") or
-        has_icase(msg, "not found")) return by_code_must("E1009");
-    if (has_icase(msg, "arity")) return by_code_must("E4201");
-    if (has_icase(msg, "undefined") or has_icase(msg, "unknown identifier") or
-        has_icase(msg, "unknown operator")) return by_code_must("E4200");
-    if (has_icase(msg, "level") or has_icase(msg, "primed")) return by_code_must("E4202");
-    if (has_icase(msg, "duplicate")) return by_code_must("E4204");
-    if (has_icase(msg, "pluscal")) return by_code_must("E1008");
-    if (has_icase(msg, "SourceTooLarge")) return by_code_must("E1010");
-    if (has_icase(msg, "unterminated comment")) return by_code_must("E1002");
-    if (has_icase(msg, "unterminated string")) return by_code_must("E1003");
-    if (has_icase(msg, "unicode") or has_icase(msg, "unexpected char")) {
-        return by_code_must("E1004");
-    }
-    return by_code_must("E1001");
-}
-
-fn classify_config_message(msg: []const u8) *const ErrorInfo {
-    assert(catalog.len > 0);
-    assert(msg.len <= 16 * 1024 * 1024);
-    if (has_icase(msg, "no configuration") or has_icase(msg, "cannot open") or
-        has_icase(msg, "FileNotFound")) return by_code_must("E2001");
-    if (has_icase(msg, "unassigned") or has_icase(msg, "no value") or
-        has_icase(msg, "missing constant")) return by_code_must("E2004");
-    if (has_icase(msg, "undeclared")) return by_code_must("E2005");
-    if (has_icase(msg, "undefined") or has_icase(msg, "unknown operator") or
-        has_icase(msg, "not defined")) return by_code_must("E2006");
-    if (has_icase(msg, "symmetry")) return by_code_must("E2007");
-    if (has_icase(msg, "SPECIFICATION") or has_icase(msg, "INIT")) return by_code_must("E2003");
-    return by_code_must("E2002");
 }
 
 fn classify_runtime_message(res: *const types.CheckResult, msg: []const u8) *const ErrorInfo {
@@ -948,19 +620,7 @@ fn classify_runtime_message(res: *const types.CheckResult, msg: []const u8) *con
     if (res.eval_code == types.eval_code_invariant and !res.eval_nested) {
         return by_code_must("E3002");
     }
-    if (has_icase(msg, "unchanged") or has_icase(msg, "not assigned") or
-        has_icase(msg, "unassigned variable")) return by_code_must("E3003");
-    if (has_icase(msg, "domain") or has_icase(msg, "out of bounds") or
-        has_icase(msg, "empty sequence")) return by_code_must("E3004");
-    if (has_icase(msg, "type") or has_icase(msg, "boolean") or
-        has_icase(msg, "not a function")) return by_code_must("E3005");
-    if (has_icase(msg, "infinite") or has_icase(msg, "unbounded") or
-        has_icase(msg, "cannot enumerate")) return by_code_must("E3006");
-    if (has_icase(msg, "choose")) return by_code_must("E3007");
-    if (has_icase(msg, "division by zero") or has_icase(msg, "divide by zero") or
-        has_icase(msg, "modulo")) return by_code_must("E3008");
-    if (has_icase(msg, "maxSetSize") or has_icase(msg, "temporal formula") or
-        has_icase(msg, "limit")) return by_code_must("E3009");
+    if (match_msg_rules(&runtime_msg_rules, msg)) |info| return info;
     if (res.eval_code == types.eval_code_spec or res.eval_nested) return by_code_must("E3001");
     return by_code_must("E3099");
 }
@@ -1003,6 +663,32 @@ pub fn classify_trace_status(status: trace.TraceStatus, exit_code: u8) ?*const E
 /// The canonical JSON string writer (`json_doc`), re-exported for `mcp` and `unicode_norm`.
 pub const write_json_string = json_doc.write_json_string;
 
+fn write_json_kv(
+    w: *std.Io.Writer,
+    prefix: []const u8,
+    val: []const u8,
+) std.Io.Writer.Error!void {
+    try w.writeAll(prefix);
+    try write_json_string(w, val);
+}
+
+fn write_json_entry_head(w: *std.Io.Writer, info: *const ErrorInfo) std.Io.Writer.Error!void {
+    try write_json_kv(w, "{\"code\":", info.code);
+    try write_json_kv(w, ",\"slug\":", info.slug);
+    try write_json_kv(w, ",\"category\":", info.category.label());
+    try w.print(",\"exit_code\":{d}", .{info.exit_code});
+    try write_json_kv(w, ",\"title\":", info.title);
+}
+
+fn write_json_hints(w: *std.Io.Writer, hints: []const []const u8) std.Io.Writer.Error!void {
+    try w.writeAll(",\"hints\":[");
+    for (hints, 0..) |h, i| {
+        if (i > 0) try w.writeByte(',');
+        try write_json_string(w, h);
+    }
+    try w.writeByte(']');
+}
+
 /// Appends additive `"error_code"` and `"hints"` fields to an open JSON result object.
 pub fn write_check_json_fields(
     w: *std.Io.Writer,
@@ -1011,14 +697,8 @@ pub fn write_check_json_fields(
     assert(res.distinct <= res.generated or res.generated == 0);
     const info = classify_check_result(res) orelse return;
     assert(info.code.len == 5);
-    try w.writeAll(",\"error_code\":");
-    try write_json_string(w, info.code);
-    try w.writeAll(",\"hints\":[");
-    for (info.hints, 0..) |h, i| {
-        if (i > 0) try w.writeByte(',');
-        try write_json_string(w, h);
-    }
-    try w.writeByte(']');
+    try write_json_kv(w, ",\"error_code\":", info.code);
+    try write_json_hints(w, info.hints);
 }
 
 pub fn write_explain_text(w: *std.Io.Writer, info: *const ErrorInfo) std.Io.Writer.Error!void {
@@ -1049,30 +729,14 @@ pub fn write_explain_text(w: *std.Io.Writer, info: *const ErrorInfo) std.Io.Writ
 pub fn write_explain_json(w: *std.Io.Writer, info: *const ErrorInfo) std.Io.Writer.Error!void {
     assert(info.code.len == 5);
     assert(info.hints.len >= 1);
-    try w.writeAll("{\"code\":");
-    try write_json_string(w, info.code);
-    try w.writeAll(",\"slug\":");
-    try write_json_string(w, info.slug);
-    try w.writeAll(",\"category\":");
-    try write_json_string(w, info.category.label());
-    try w.print(",\"exit_code\":{d},\"title\":", .{info.exit_code});
-    try write_json_string(w, info.title);
-    try w.writeAll(",\"summary\":");
-    try write_json_string(w, info.summary);
-    try w.writeAll(",\"cause\":");
-    try write_json_string(w, info.cause);
-    try w.writeAll(",\"fix\":");
-    try write_json_string(w, info.fix);
-    try w.writeAll(",\"example_bad\":");
-    try write_json_string(w, info.example_bad);
-    try w.writeAll(",\"example_good\":");
-    try write_json_string(w, info.example_good);
-    try w.writeAll(",\"hints\":[");
-    for (info.hints, 0..) |h, i| {
-        if (i > 0) try w.writeByte(',');
-        try write_json_string(w, h);
-    }
-    try w.writeAll("],\"related_codes\":[");
+    try write_json_entry_head(w, info);
+    try write_json_kv(w, ",\"summary\":", info.summary);
+    try write_json_kv(w, ",\"cause\":", info.cause);
+    try write_json_kv(w, ",\"fix\":", info.fix);
+    try write_json_kv(w, ",\"example_bad\":", info.example_bad);
+    try write_json_kv(w, ",\"example_good\":", info.example_good);
+    try write_json_hints(w, info.hints);
+    try w.writeAll(",\"related_codes\":[");
     var first = true;
     for (&catalog) |*other| {
         if (other.exit_code == info.exit_code and !std.mem.eql(u8, other.code, info.code)) {
@@ -1128,14 +792,7 @@ pub fn write_list_json(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll("{\"codes\":[");
     for (&catalog, 0..) |*entry, i| {
         if (i > 0) try w.writeByte(',');
-        try w.writeAll("{\"code\":");
-        try write_json_string(w, entry.code);
-        try w.writeAll(",\"slug\":");
-        try write_json_string(w, entry.slug);
-        try w.writeAll(",\"category\":");
-        try write_json_string(w, entry.category.label());
-        try w.print(",\"exit_code\":{d},\"title\":", .{entry.exit_code});
-        try write_json_string(w, entry.title);
+        try write_json_entry_head(w, entry);
         try w.writeByte('}');
     }
     try w.writeAll("]}\n");

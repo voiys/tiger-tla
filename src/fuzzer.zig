@@ -1131,7 +1131,7 @@ fn run_tlc_raw(
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, seed });
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, dir_path);
+    try tiger_tla.mem_util.ensure_dir_path(io, dir_path);
     {
         var dir = try cwd.openDir(io, dir_path, .{});
         defer dir.close(io);

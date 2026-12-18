@@ -116,6 +116,24 @@ const Encoder = struct {
         }
     }
 
+    fn push_frame(self: *Encoder, kind: EncKind, vbase: usize, vlen: usize) Error!void {
+        assert(vbase + vlen <= self.vals.items.len);
+        try self.frames.append(self.p.gpa, .{
+            .kind = kind,
+            .buf_base = self.buf.items.len,
+            .item_base = self.items.items.len,
+            .val_base = vbase,
+            .val_len = vlen,
+        });
+    }
+
+    fn pop_frame(self: *Encoder, top: EncFrame, has_items: bool) void {
+        assert(self.frames.items.len > 0);
+        if (has_items) self.items.shrinkRetainingCapacity(top.item_base);
+        self.vals.shrinkRetainingCapacity(top.val_base);
+        _ = self.frames.pop();
+    }
+
     fn step_seq(self: *Encoder) Error!void {
         assert(self.frames.items.len > 0);
         const top = &self.frames.items[self.frames.items.len - 1];
@@ -126,8 +144,7 @@ const Encoder = struct {
             try self.emit_or_push(v);
             return;
         }
-        self.vals.shrinkRetainingCapacity(top.val_base);
-        _ = self.frames.pop();
+        self.pop_frame(top.*, false);
     }
 
     fn step_set(self: *Encoder) Error!void {
@@ -164,9 +181,7 @@ const Encoder = struct {
         for (sl[0..unique]) |it| {
             try self.buf.appendSlice(gpa, raw[it.start..][0..it.len]);
         }
-        self.items.shrinkRetainingCapacity(top.item_base);
-        self.vals.shrinkRetainingCapacity(top.val_base);
-        _ = self.frames.pop();
+        self.pop_frame(top.*, true);
     }
 
     fn step_keys(self: *Encoder) Error!void {
@@ -218,9 +233,7 @@ const Encoder = struct {
         }
         if (top.key_blob) |kb| self.p.gpa.free(kb);
         top.key_blob = null;
-        self.items.shrinkRetainingCapacity(top.item_base);
-        self.vals.shrinkRetainingCapacity(top.val_base);
-        _ = self.frames.pop();
+        self.pop_frame(top.*, true);
     }
 
     fn emit_or_push(self: *Encoder, v: ValueId) Error!void {
@@ -290,13 +303,7 @@ const Encoder = struct {
         if (n == 0) return;
         const vbase = self.vals.items.len;
         try self.vals.appendSlice(self.p.gpa, self.p.kids_slice(v)[0..n]);
-        try self.frames.append(self.p.gpa, .{
-            .kind = .seq,
-            .buf_base = self.buf.items.len,
-            .item_base = self.items.items.len,
-            .val_base = vbase,
-            .val_len = n,
-        });
+        try self.push_frame(.seq, vbase, n);
     }
 
     fn push_record(self: *Encoder, v: ValueId, n: u32) Error!void {
@@ -313,13 +320,7 @@ const Encoder = struct {
             const nm = try self.p.mk_str(self.p.kid(v, @intCast(k)));
             self.vals.appendAssumeCapacity(nm);
         }
-        try self.frames.append(self.p.gpa, .{
-            .kind = .map_keys,
-            .buf_base = self.buf.items.len,
-            .item_base = self.items.items.len,
-            .val_base = vbase,
-            .val_len = @as(usize, n) * 2,
-        });
+        try self.push_frame(.map_keys, vbase, @as(usize, n) * 2);
     }
 
     fn push_fcn(self: *Encoder, v: ValueId, n: u32) Error!void {
@@ -332,24 +333,12 @@ const Encoder = struct {
         const dom = self.p.kids_slice(v)[0..n];
         const rng = self.p.kids_slice(v)[n .. 2 * n];
         if (try self.try_push_seq_fcn(dom, rng, n)) return;
-        var all_str = true;
-        for (dom) |dk| {
-            if (self.p.tag(dk) != .str_v) {
-                all_str = false;
-                break;
-            }
-        }
+        const all_str = all_str_keys(self.p, dom);
         const vbase = self.vals.items.len;
         try self.vals.ensureUnusedCapacity(self.p.gpa, @as(usize, n) * 2);
         self.vals.appendSliceAssumeCapacity(rng);
         self.vals.appendSliceAssumeCapacity(dom);
-        try self.frames.append(self.p.gpa, .{
-            .kind = if (all_str) .map_keys else .fcn_keys,
-            .buf_base = self.buf.items.len,
-            .item_base = self.items.items.len,
-            .val_base = vbase,
-            .val_len = @as(usize, n) * 2,
-        });
+        try self.push_frame(if (all_str) .map_keys else .fcn_keys, vbase, @as(usize, n) * 2);
     }
 
     fn try_push_seq_fcn(
@@ -382,13 +371,7 @@ const Encoder = struct {
             return false;
         }
         try write_head(self.p.gpa, self.buf, major_array, n);
-        try self.frames.append(self.p.gpa, .{
-            .kind = .seq,
-            .buf_base = self.buf.items.len,
-            .item_base = self.items.items.len,
-            .val_base = vbase,
-            .val_len = n,
-        });
+        try self.push_frame(.seq, vbase, n);
         return true;
     }
 
@@ -409,13 +392,7 @@ const Encoder = struct {
         }
         const vbase = self.vals.items.len;
         try self.vals.appendSlice(p.gpa, p.kids_slice(src)[0..n]);
-        try self.frames.append(p.gpa, .{
-            .kind = .set,
-            .buf_base = self.buf.items.len,
-            .item_base = self.items.items.len,
-            .val_base = vbase,
-            .val_len = n,
-        });
+        try self.push_frame(.set, vbase, n);
     }
 
     fn cannot_encode(self: *Encoder, kind: []const u8, v: ValueId) Error {
@@ -627,18 +604,12 @@ const Decoder = struct {
         assert(start < self.in.len);
         assert(self.prefix.len > 0);
         if (arg > @as(u64, @intCast(value.tlc_int_max))) {
-            if (negative) {
-                const mag: u128 = @as(u128, arg) + 1;
-                return self.p.fail(
-                    "{s}: the integer -{d} is outside TLC's range " ++
-                        "-2147483648..2147483647 at byte {d}.",
-                    .{ self.prefix, mag, start },
-                );
-            }
+            const sign: []const u8 = if (negative) "-" else "";
+            const mag: u128 = if (negative) @as(u128, arg) + 1 else arg;
             return self.p.fail(
-                "{s}: the integer {d} is outside TLC's range " ++
+                "{s}: the integer {s}{d} is outside TLC's range " ++
                     "-2147483648..2147483647 at byte {d}.",
-                .{ self.prefix, arg, start },
+                .{ self.prefix, sign, mag, start },
             );
         }
         const v: i64 = if (negative) -1 - @as(i64, @intCast(arg)) else @intCast(arg);
@@ -910,6 +881,14 @@ const Decoder = struct {
     }
 };
 
+fn all_str_keys(p: *const ValuePool, keys: []const ValueId) bool {
+    assert(keys.len > 0);
+    for (keys) |k| {
+        if (p.tag(k) != .str_v) return false;
+    }
+    return true;
+}
+
 fn canonical_fcn_value(
     p: *ValuePool,
     keys: []const ValueId,
@@ -926,14 +905,7 @@ fn canonical_fcn_value(
         }
     }
     if (is_seq) return p.mk_tuple(vals);
-    var all_str = true;
-    for (keys) |k| {
-        if (p.tag(k) != .str_v) {
-            all_str = false;
-            break;
-        }
-    }
-    if (all_str) {
+    if (all_str_keys(p, keys)) {
         const names = try p.gpa.alloc(intern.StrId, keys.len);
         defer p.gpa.free(names);
         for (keys, 0..) |k, i| names[i] = p.str_of(k);

@@ -25,7 +25,7 @@ const SpinBarrier = @import("spin_barrier.zig").SpinBarrier;
 
 const Allocator = std.mem.Allocator;
 
-const workers_max: u32 = 256;
+pub const workers_max: u32 = 256;
 
 /// Upper bound of fresh successors per expanded state (a larger fan-out bails to the default).
 pub const max_fresh: u32 = 4096;
@@ -164,7 +164,7 @@ fn jit_pre_decline(env: *const eval.ModelEnv, opts: types.CheckOptions) ?[]const
 }
 
 /// Options whose semantics the AOT tier does not reproduce.
-fn options_decline(opts: types.CheckOptions) ?[]const u8 {
+pub fn options_decline(opts: types.CheckOptions) ?[]const u8 {
     assert(opts.workers >= 1);
     assert(opts.dump_traces.len <= 64);
     if (opts.simulate) return "-simulate is not compiled ahead of time";
@@ -355,7 +355,7 @@ const rehash_dontneed_min_bytes: u64 = 8 * 1024 * 1024;
 const out_double_max_bytes: u64 = 4 * 1024 * 1024;
 const dense_load_min_bytes: u64 = 128 * 1024 * 1024;
 
-const Engine = struct {
+pub const Engine = struct {
     gpa: Allocator,
     lib: *const Library,
     lanes: usize,
@@ -375,7 +375,7 @@ const Engine = struct {
     rehash_failed: std.atomic.Value(u32) = .init(0),
     grows: u32 = 0,
 
-    fn init(
+    pub fn init(
         self: *Engine,
         gpa: Allocator,
         lib: *const Library,
@@ -423,7 +423,7 @@ const Engine = struct {
         try self.pool.init(self, workers);
     }
 
-    fn deinit(self: *Engine) void {
+    pub fn deinit(self: *Engine) void {
         assert(self.ws.len == self.outs.len);
         assert(self.tab.len > 0);
         self.pool.deinit();
@@ -435,7 +435,7 @@ const Engine = struct {
         self.* = undefined;
     }
 
-    fn slots(self: *const Engine) u64 {
+    pub fn slots(self: *const Engine) u64 {
         assert(self.tab.len % self.lanes == 0);
         assert(std.math.isPowerOfTwo(self.tab.len / self.lanes));
         return self.tab.len / self.lanes;
@@ -479,7 +479,7 @@ const Engine = struct {
         return status_end(r, w);
     }
 
-    fn reserve_out(self: *Engine, id: usize, states: u64) Error!void {
+    pub fn reserve_out(self: *Engine, id: usize, states: u64) Error!void {
         const o = &self.outs[id];
         const w = &self.ws[id];
         assert(w.out_len * self.lanes <= o.len);
@@ -498,7 +498,7 @@ const Engine = struct {
 
     /// Moves every worker's fresh states into the next frontier. In 1-worker mode this swaps
     /// `outs[0]` and `front_buf` zero-copy with no extra frontier allocation.
-    fn gather(self: *Engine) Error![]const u64 {
+    pub fn gather(self: *Engine) Error![]const u64 {
         assert(self.ws.len >= 1);
         self.shared.front = self.tab.ptr;
         self.shared.front_len = 0;
@@ -549,7 +549,7 @@ const Engine = struct {
         return total;
     }
 
-    fn active_workers(self: *const Engine, n_rest: u64) usize {
+    pub fn active_workers(self: *const Engine, n_rest: u64) usize {
         assert(self.ws.len >= 1);
         assert(n_rest > 0);
         if (self.ws.len == 1 or n_rest < @max(@as(u64, 256), self.ws.len * 64)) return 1;
@@ -598,7 +598,7 @@ const Engine = struct {
         return .ok;
     }
 
-    fn prepare_round(self: *Engine, rest: []const u64, active: usize) Error!void {
+    pub fn prepare_round(self: *Engine, rest: []const u64, active: usize) Error!void {
         const n: u64 = rest.len / self.lanes;
         assert(n > 0);
         assert(active >= 1 and active <= self.ws.len);
@@ -612,10 +612,8 @@ const Engine = struct {
             if (w.out_cap - w.out_len < 2 * max_fresh) {
                 try self.reserve_out(id, w.out_len + 2 * max_fresh);
             }
-            w.budget = 0;
-            w.status = status_done;
         }
-        for (self.ws[active..]) |*w| {
+        for (self.ws) |*w| {
             w.budget = 0;
             w.status = status_done;
         }
@@ -666,7 +664,7 @@ const Engine = struct {
 
     /// Grows the visited set (4x below 16 MiB, 2x at/above 16 MiB) and stream-rehashes entries,
     /// releasing finished 2 MiB chunks of `old_tab` on Linux when `old_tab >= 8 MiB`.
-    fn grow(self: *Engine) Error!void {
+    pub fn grow(self: *Engine) Error!void {
         const old = self.tab;
         const old_bytes: u64 = @as(u64, old.len) * @sizeOf(u64);
         const factor = grow_factor(old_bytes);
@@ -780,7 +778,7 @@ fn status_reason(r: c_int, w: *const Worker) []const u8 {
 
 /// `general_bfs.Checker.outdegree`: histogram over the fresh-successor count of every
 /// expanded state.
-fn outdegree_stats(
+pub fn outdegree_stats(
     hist: *const [deg_cap]u64,
     expanded: u64,
     deg_sum: u64,
@@ -837,20 +835,20 @@ fn table_free(tab: []u64) void {
     std.posix.munmap(bytes);
 }
 
-fn grow_limit(n_slots: u64, lanes: usize) u64 {
+pub fn grow_limit(n_slots: u64, lanes: usize) u64 {
     assert(n_slots >= 8 and lanes >= 1 and lanes <= 8);
     assert(std.math.isPowerOfTwo(n_slots));
     const bytes = n_slots * lanes * @sizeOf(u64);
     return if (bytes >= dense_load_min_bytes) (n_slots >> 3) * 5 else n_slots >> 1;
 }
 
-fn grow_factor(table_bytes: u64) u64 {
+pub fn grow_factor(table_bytes: u64) u64 {
     assert(table_bytes > 0);
     assert(table_bytes % @sizeOf(u64) == 0);
     return if (table_bytes < grow_quad_max_bytes) 4 else 2;
 }
 
-fn next_out_cap(cur_cap: u64, min_states: u64, lanes: usize) u64 {
+pub fn next_out_cap(cur_cap: u64, min_states: u64, lanes: usize) u64 {
     assert(lanes >= 1 and lanes <= 8);
     assert(min_states > 0);
     if (cur_cap == 0) return min_states;
@@ -875,7 +873,7 @@ fn release_old_chunk(old_tab: []u64, chunk_idx: u64) void {
     }
 }
 
-fn table_slots(workers: u32, n_init: usize) u64 {
+pub fn table_slots(workers: u32, n_init: usize) u64 {
     assert(workers >= 1);
     assert(n_init <= gpu_ir.max_init_states);
     const per_worker: u64 = @as(u64, workers) * 5 * reserve_block;
@@ -965,212 +963,6 @@ const Pool = struct {
     }
 };
 
-// ====================================================================== tests
-
-const testing = std.testing;
-
-test "aot outdegree statistics follow the general-tier histogram rule" {
-    var hist: [deg_cap]u64 = @splat(0);
-    hist[0] = 10;
-    hist[1] = 80;
-    hist[3] = 9;
-    hist[7] = 1;
-    const s = outdegree_stats(&hist, 100, 80 + 27 + 7);
-    try testing.expectEqual(@as(u32, 0), s.min);
-    try testing.expectEqual(@as(u32, 7), s.max);
-    try testing.expectEqual(@as(u32, 3), s.p95);
-    try testing.expectEqual(@as(u32, 1), s.avg);
-    const empty = outdegree_stats(&hist, 0, 0);
-    try testing.expectEqual(@as(u32, 0), empty.max);
-}
-
-test "aot table sizing, 62.5% load factor, byte-capped growth, and lazy out cap" {
-    const s1 = table_slots(1, 0);
-    const s4 = table_slots(4, 1000);
-    try testing.expect(std.math.isPowerOfTwo(s1) and s1 >= 1 << 16);
-    try testing.expect(s4 >= 4 * 5 * reserve_block);
-    try testing.expect(table_slots(1, 1 << 20) >= 4 << 20);
-    try testing.expectEqual(@as(u64, 32768), grow_limit(1 << 16, 1));
-    try testing.expectEqual(@as(u64, 10485760), grow_limit(1 << 24, 1));
-    try testing.expectEqual(@as(u64, 10485760), grow_limit(1 << 24, 2));
-    try testing.expectEqual(@as(u64, 4), grow_factor(8 * 1024 * 1024));
-    try testing.expectEqual(@as(u64, 2), grow_factor(16 * 1024 * 1024));
-    try testing.expectEqual(@as(u64, 2), grow_factor(256 * 1024 * 1024));
-    try testing.expectEqual(@as(u64, 8192), next_out_cap(0, 8192, 4));
-    try testing.expectEqual(@as(u64, 16384), next_out_cap(8192, 9000, 4));
-    try testing.expectEqual(@as(u64, 196608), next_out_cap(131072, 132000, 4));
-}
-
-test "aot 1-worker gather swaps pointers zero-copy without allocating a third buffer" {
-    const Dummy = struct {
-        fn work(sh: *Shared, w: *Worker) callconv(.c) c_int {
-            assert(sh.tab_mask > 0);
-            assert(w.worker_id < workers_max);
-            return status_done;
-        }
-        fn seed(sh: *Shared, w: *Worker, _: [*]const u64, _: u64) callconv(.c) c_int {
-            assert(sh.tab_mask > 0);
-            assert(w.worker_id == 0);
-            return status_done;
-        }
-        fn rehash(sh: *Shared, _: [*]const u64, lo: u64, hi: u64) callconv(.c) c_int {
-            assert(sh.tab_mask > 0);
-            assert(lo <= hi);
-            return 0;
-        }
-    };
-    const lib: Library = .{
-        .work = Dummy.work,
-        .seed = Dummy.seed,
-        .rehash = Dummy.rehash,
-        .lanes = 2,
-    };
-    var eng: Engine = undefined;
-    try eng.init(testing.allocator, &lib, 1, false, 2);
-    defer eng.deinit();
-    try eng.reserve_out(0, 4);
-    const out0_ptr = eng.outs[0].ptr;
-    eng.outs[0][0] = 11;
-    eng.outs[0][1] = 22;
-    eng.outs[0][2] = 33;
-    eng.outs[0][3] = 44;
-    eng.ws[0].out_len = 2;
-    const f1 = try eng.gather();
-    try testing.expectEqual(out0_ptr, f1.ptr);
-    try testing.expectEqual(@as(usize, 4), f1.len);
-    try testing.expectEqual(@as(u64, 0), eng.ws[0].out_len);
-    try testing.expectEqual(@as(u64, 0), eng.ws[0].out_cap);
-    try eng.reserve_out(0, 4);
-    const out1_ptr = eng.outs[0].ptr;
-    try testing.expect(out1_ptr != out0_ptr);
-    eng.outs[0][0] = 55;
-    eng.outs[0][1] = 66;
-    eng.ws[0].out_len = 1;
-    const f2 = try eng.gather();
-    try testing.expectEqual(out1_ptr, f2.ptr);
-    try testing.expectEqual(out0_ptr, eng.outs[0].ptr);
-    try testing.expectEqual(@as(u64, 4), eng.ws[0].out_cap);
-}
-
-test "aot lazy worker out reservation and streaming 8 MiB chunked rehash" {
-    const Mock = struct {
-        var rehash_slots: std.atomic.Value(u64) = .init(0);
-        fn work(sh: *Shared, w: *Worker) callconv(.c) c_int {
-            assert(sh.tab_mask > 0);
-            assert(w.worker_id < workers_max);
-            return status_done;
-        }
-        fn seed(sh: *Shared, w: *Worker, _: [*]const u64, _: u64) callconv(.c) c_int {
-            assert(sh.tab_mask > 0);
-            assert(w.worker_id == 0);
-            return status_done;
-        }
-        fn rehash(sh: *Shared, _: [*]const u64, lo: u64, hi: u64) callconv(.c) c_int {
-            assert(sh.tab_mask > 0);
-            assert(lo <= hi);
-            _ = rehash_slots.fetchAdd(hi - lo, .monotonic);
-            return 0;
-        }
-    };
-    const lib: Library = .{
-        .work = Mock.work,
-        .seed = Mock.seed,
-        .rehash = Mock.rehash,
-        .lanes = 4,
-    };
-    var eng: Engine = undefined;
-    try eng.init(testing.allocator, &lib, 4, false, 1);
-    defer eng.deinit();
-    const tiny_front = [_]u64{ 1, 0, 0, 0 };
-    const active = eng.active_workers(1);
-    try testing.expectEqual(@as(usize, 1), active);
-    try eng.prepare_round(&tiny_front, active);
-    try testing.expect(eng.outs[0].len > 0);
-    for (eng.outs[1..]) |o| try testing.expectEqual(@as(usize, 0), o.len);
-    // Grow from 4 MiB -> 16 MiB (4x), then 16 MiB -> 32 MiB (2x) via streaming 2 MiB chunks.
-    Mock.rehash_slots.store(0, .monotonic);
-    const s0 = eng.slots();
-    try eng.grow();
-    try testing.expectEqual(s0, Mock.rehash_slots.load(.monotonic));
-    try testing.expectEqual(s0 * 4, eng.slots());
-    try testing.expectEqual(grow_limit(eng.slots(), eng.lanes), eng.shared.grow_at);
-    Mock.rehash_slots.store(0, .monotonic);
-    const s1 = eng.slots();
-    try eng.grow();
-    try testing.expectEqual(s1, Mock.rehash_slots.load(.monotonic));
-    try testing.expectEqual(s1 * 2, eng.slots());
-}
-
-test "aot declines options it does not reproduce" {
-    try testing.expect(options_decline(.{}) == null);
-    try testing.expect(options_decline(.{ .simulate = true }) != null);
-    try testing.expect(options_decline(.{ .tier_mode = .force_general }) != null);
-    try testing.expect(options_decline(.{ .por = true }) != null);
-}
-
-fn expect_jit_decline(io: std.Io, tla: []const u8, cfg_text: []const u8, needle: []const u8) !void {
-    assert(needle.len > 0);
-    assert(tla.len > 0 and cfg_text.len > 0);
-    const gpa = testing.allocator;
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla, cfg_text);
-    defer loaded.deinit(gpa);
-    const out = try try_run_jit(gpa, &loaded.env, .{ .workers = 2 });
-    try testing.expect(out == .declined);
-    if (std.mem.indexOf(u8, out.declined, needle) == null) {
-        std.debug.print("decline reason '{s}' lacks '{s}'\n", .{ out.declined, needle });
-        return error.TestUnexpectedResult;
-    }
-}
-
-const test_diehard_tla =
-    \\---- MODULE S ----
-    \\EXTENDS Naturals
-    \\VARIABLES small, big
-    \\TypeOK == small \in 0..3 /\ big \in 0..5
-    \\Init == small = 0 /\ big = 0
-    \\FillSmall == small' = 3 /\ big' = big
-    \\FillBig == big' = 5 /\ small' = small
-    \\EmptySmall == small' = 0 /\ big' = big
-    \\EmptyBig == big' = 0 /\ small' = small
-    \\SmallToBig == IF big + small <= 5 THEN /\ big' = big + small /\ small' = 0
-    \\              ELSE /\ big' = 5 /\ small' = small - (5 - big)
-    \\BigToSmall == IF small + big <= 3 THEN /\ small' = small + big /\ big' = 0
-    \\              ELSE /\ small' = 3 /\ big' = big - (3 - small)
-    \\Next == FillSmall \/ FillBig \/ EmptySmall \/ EmptyBig \/ SmallToBig \/ BigToSmall
-    \\NotSolved == big /= 4
-    \\====
-;
-const test_diehard_cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK NotSolved\n";
-
-const test_deadlock_tla =
-    \\---- MODULE S ----
-    \\EXTENDS Naturals
-    \\VARIABLE x
-    \\TypeOK == x \in 0..3
-    \\Init == x = 0
-    \\Next == x < 3 /\ x' = x + 1
-    \\====
-;
-const test_deadlock_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
-
-const test_live_tla =
-    \\---- MODULE S ----
-    \\EXTENDS Naturals
-    \\VARIABLE x
-    \\TypeOK == x \in 0..2
-    \\Init == x = 0
-    \\Next == x' = (x + 1) % 3
-    \\Spec == Init /\ [][Next]_x
-    \\Never == <>(x = 7)
-    \\====
-;
-const test_live_cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY Never\n";
-
-test "jit: violations and liveness decline to the default engine" {
-    if (comptime !(gpu_jit_a64.supported or gpu_jit_x64.supported)) return error.SkipZigTest;
-    const io = testing.io;
-    try expect_jit_decline(io, test_diehard_tla, test_diehard_cfg, "invariant violation");
-    try expect_jit_decline(io, test_deadlock_tla, test_deadlock_cfg, "deadlock");
-    try expect_jit_decline(io, test_live_tla, test_live_cfg, "temporal");
+test {
+    _ = @import("aot_tests.zig");
 }

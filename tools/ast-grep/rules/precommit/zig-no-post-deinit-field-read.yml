@@ -1,0 +1,58 @@
+id: zig-no-post-deinit-field-read
+language: zig
+severity: error
+message: "Do not assert $X.capacity / $X.count() / $X.items.len == 0 after $X.deinit(...) without re-initializing $X."
+note: "Zig 0.17.1 Debug sets self.* = undefined inside deinit; reset to .empty/.{} before asserting emptiness, or drop the post-deinit assert."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: expression_statement
+  all:
+    - any:
+        - pattern:
+            context: "fn f() void { assert($$$); }"
+            selector: expression_statement
+        - pattern:
+            context: "fn f() void { std.debug.assert($$$); }"
+            selector: expression_statement
+    - has:
+        stopBy: end
+        any:
+          - pattern:
+              context: "fn f() void { _ = $X.capacity == 0; }"
+              selector: binary_expression
+          - pattern:
+              context: "fn f() void { _ = 0 == $X.capacity; }"
+              selector: binary_expression
+          - pattern:
+              context: "fn f() void { _ = $X.count() == 0; }"
+              selector: binary_expression
+          - pattern:
+              context: "fn f() void { _ = 0 == $X.count(); }"
+              selector: binary_expression
+          - pattern:
+              context: "fn f() void { _ = $X.items.len == 0; }"
+              selector: binary_expression
+          - pattern:
+              context: "fn f() void { _ = 0 == $X.items.len; }"
+              selector: binary_expression
+    - follows:
+        stopBy:
+          any:
+            - pattern:
+                context: "fn f() void { $X.* = $VAL; }"
+                selector: variable_declaration
+            - pattern:
+                context: "fn f() void { $X = $VAL; }"
+                selector: variable_declaration
+        pattern:
+          context: "fn f() void { $X.deinit($$$); }"
+          selector: expression_statement

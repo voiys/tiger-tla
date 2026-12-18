@@ -90,10 +90,7 @@ pub fn word_eql(kind: WordKind, a: WordVal, b: WordVal) bool {
         assert((a[0] >> 32) == 0 and (b[0] >> 32) == 0);
         return @as(u32, @truncate(a[0])) == @as(u32, @truncate(b[0]));
     }
-    for (0..lanes) |i| {
-        if (a[i] != b[i]) return false;
-    }
-    return true;
+    return std.mem.eql(u64, a[0..lanes], b[0..lanes]);
 }
 
 pub fn word_less_than(kind: WordKind, a: WordVal, b: WordVal) bool {
@@ -111,34 +108,31 @@ pub fn word_less_than(kind: WordKind, a: WordVal, b: WordVal) bool {
     return false;
 }
 
-pub fn word_and(kind: WordKind, a: WordVal, b: WordVal) WordVal {
+fn word_bin_op(kind: WordKind, a: WordVal, b: WordVal, comptime op: u8) WordVal {
     const lanes = kind_lanes(kind);
     assert(lanes >= 1 and lanes <= 8);
     var out = word_zero;
-    for (0..lanes) |i| out[i] = a[i] & b[i];
+    for (0..lanes) |i| out[i] = switch (op) {
+        '&' => a[i] & b[i],
+        '|' => a[i] | b[i],
+        '~' => ~a[i],
+        else => comptime unreachable,
+    };
     if (kind == .w32) out[0] &= std.math.maxInt(u32);
     assert(kind != .w32 or (out[0] >> 32) == 0);
     return out;
+}
+
+pub fn word_and(kind: WordKind, a: WordVal, b: WordVal) WordVal {
+    return word_bin_op(kind, a, b, '&');
 }
 
 pub fn word_or(kind: WordKind, a: WordVal, b: WordVal) WordVal {
-    const lanes = kind_lanes(kind);
-    assert(lanes >= 1 and lanes <= 8);
-    var out = word_zero;
-    for (0..lanes) |i| out[i] = a[i] | b[i];
-    if (kind == .w32) out[0] &= std.math.maxInt(u32);
-    assert(kind != .w32 or (out[0] >> 32) == 0);
-    return out;
+    return word_bin_op(kind, a, b, '|');
 }
 
 pub fn word_not(kind: WordKind, a: WordVal) WordVal {
-    const lanes = kind_lanes(kind);
-    assert(lanes >= 1 and lanes <= 8);
-    var out = word_zero;
-    for (0..lanes) |i| out[i] = ~a[i];
-    if (kind == .w32) out[0] &= std.math.maxInt(u32);
-    assert(kind != .w32 or (out[0] >> 32) == 0);
-    return out;
+    return word_bin_op(kind, a, word_zero, '~');
 }
 
 pub fn word_get_field(kind: WordKind, value_: WordVal, offset: u32, width: u32) u64 {
@@ -251,41 +245,20 @@ pub const HashLayout = struct {
 
     pub fn for_word_kind(kind: WordKind) HashLayout {
         assert(@backingInt(kind) <= @backingInt(WordKind.w512));
-        const layout: HashLayout = switch (kind) {
-            .w32 => .{
-                .strategy = .exact_u32,
-                .word_kind = .w32,
-                .slot_bytes = 4,
-                .tag_bytes = 0,
-                .empty_sentinel = std.math.maxInt(u32),
-            },
-            .w64 => .{
-                .strategy = .exact_u64,
-                .word_kind = .w64,
-                .slot_bytes = 8,
-                .tag_bytes = 0,
-                .empty_sentinel = std.math.maxInt(u64),
-            },
-            .w128 => .{
-                .strategy = .fp64_verify_slot,
-                .word_kind = .w128,
-                .slot_bytes = 16,
-                .tag_bytes = 8,
-                .empty_sentinel = 0,
-            },
-            .w256 => .{
-                .strategy = .fp64_verify_slot,
-                .word_kind = .w256,
-                .slot_bytes = 32,
-                .tag_bytes = 8,
-                .empty_sentinel = 0,
-            },
-            .w512 => .{
-                .strategy = .fp64_verify_slot,
-                .word_kind = .w512,
-                .slot_bytes = 64,
-                .tag_bytes = 8,
-                .empty_sentinel = 0,
+        const strategy: HashStrategy = switch (kind) {
+            .w32 => .exact_u32,
+            .w64 => .exact_u64,
+            .w128, .w256, .w512 => .fp64_verify_slot,
+        };
+        const layout: HashLayout = .{
+            .strategy = strategy,
+            .word_kind = kind,
+            .slot_bytes = kind_bits(kind) / 8,
+            .tag_bytes = if (strategy == .fp64_verify_slot) 8 else 0,
+            .empty_sentinel = switch (kind) {
+                .w32 => std.math.maxInt(u32),
+                .w64 => std.math.maxInt(u64),
+                .w128, .w256, .w512 => 0,
             },
         };
         assert(layout.slot_bytes == kind_bits(kind) / 8);
@@ -721,36 +694,55 @@ pub const LoadedEnv = struct {
     cfg: ast.CfgSpec,
     env: eval.ModelEnv,
 
-    pub fn load_file(
+    fn load_into(
         self: *LoadedEnv,
         gpa: Allocator,
         io: std.Io,
-        spec_path: []const u8,
+        spec_path: ?[]const u8,
         cfg_path_opt: ?[]const u8,
         library_dirs: []const []const u8,
+        tla_src: []const u8,
+        cfg_src: []const u8,
     ) !void {
-        assert(spec_path.len > 0);
-        assert(library_dirs.len <= 64);
         try intern.StringPool.init_in_place(&self.strings, gpa);
         errdefer self.strings.deinit(gpa);
         ast.AstStore.init_in_place(&self.store);
         errdefer self.store.deinit(gpa);
         var loaded: module_loader.Loaded = undefined;
-        var diag: module_loader.LoadDiagnostic = .{};
-        try module_loader.load_diag_opts(
-            gpa,
-            io,
-            &self.strings,
-            &self.store,
-            spec_path,
-            &loaded,
-            &diag,
-            .{ .library_dirs = library_dirs },
-        );
+        const diag_ok = if (spec_path) |path| blk: {
+            var diag: module_loader.LoadDiagnostic = .{};
+            try module_loader.load_diag_opts(
+                gpa,
+                io,
+                &self.strings,
+                &self.store,
+                path,
+                &loaded,
+                &diag,
+                .{ .library_dirs = library_dirs },
+            );
+            break :blk true;
+        } else blk: {
+            var diag: parser.Diagnostic = .{};
+            try module_loader.load_source(
+                gpa,
+                io,
+                &self.strings,
+                &self.store,
+                tla_src,
+                &loaded,
+                &diag,
+            );
+            break :blk false;
+        };
         defer loaded.deinit(gpa);
         ast.CfgSpec.init_in_place(&self.cfg);
         errdefer self.cfg.deinit(gpa);
-        try parse_cfg_for_file(gpa, io, spec_path, cfg_path_opt, &self.strings, &self.cfg);
+        if (diag_ok) {
+            try parse_cfg_for_file(gpa, io, spec_path.?, cfg_path_opt, &self.strings, &self.cfg);
+        } else {
+            try cfg_parser.parse(gpa, &self.strings, cfg_src, &self.cfg);
+        }
         try eval.ModelEnv.init_in_place(
             &self.env,
             gpa,
@@ -761,6 +753,18 @@ pub const LoadedEnv = struct {
         );
     }
 
+    pub fn load_file(
+        self: *LoadedEnv,
+        gpa: Allocator,
+        io: std.Io,
+        spec_path: []const u8,
+        cfg_path_opt: ?[]const u8,
+        library_dirs: []const []const u8,
+    ) !void {
+        assert(spec_path.len > 0 and library_dirs.len <= 64);
+        return self.load_into(gpa, io, spec_path, cfg_path_opt, library_dirs, "", "");
+    }
+
     pub fn load_buffers(
         self: *LoadedEnv,
         gpa: Allocator,
@@ -768,35 +772,8 @@ pub const LoadedEnv = struct {
         tla_src: []const u8,
         cfg_src: []const u8,
     ) !void {
-        assert(tla_src.len > 0);
-        assert(cfg_src.len > 0);
-        try intern.StringPool.init_in_place(&self.strings, gpa);
-        errdefer self.strings.deinit(gpa);
-        ast.AstStore.init_in_place(&self.store);
-        errdefer self.store.deinit(gpa);
-        var loaded: module_loader.Loaded = undefined;
-        var diag: parser.Diagnostic = .{};
-        try module_loader.load_source(
-            gpa,
-            io,
-            &self.strings,
-            &self.store,
-            tla_src,
-            &loaded,
-            &diag,
-        );
-        defer loaded.deinit(gpa);
-        ast.CfgSpec.init_in_place(&self.cfg);
-        errdefer self.cfg.deinit(gpa);
-        try cfg_parser.parse(gpa, &self.strings, cfg_src, &self.cfg);
-        try eval.ModelEnv.init_in_place(
-            &self.env,
-            gpa,
-            &self.strings,
-            &self.store,
-            loaded.root,
-            &self.cfg,
-        );
+        assert(tla_src.len > 0 and cfg_src.len > 0);
+        return self.load_into(gpa, io, null, null, &.{}, tla_src, cfg_src);
     }
 
     pub fn deinit(self: *LoadedEnv, gpa: Allocator) void {
@@ -848,13 +825,7 @@ fn parse_cfg_for_file(
 
 test "WordVal field, bit, popcount and hash invariants hold across all widths" {
     const testing = std.testing;
-    inline for (.{
-        WordKind.w32,
-        WordKind.w64,
-        WordKind.w128,
-        WordKind.w256,
-        WordKind.w512,
-    }) |kind| {
+    inline for (.{ .w32, .w64, .w128, .w256, .w512 }) |kind| {
         const offset: u32 = if (kind == .w32) 11 else if (kind == .w64) 29 else 58;
         const width: u32 = if (kind == .w32 or kind == .w64) 17 else 61;
         const raw: u64 = ir.mask64(width) ^ 0x5A5;
@@ -981,11 +952,18 @@ test "lower_env lowers DieHard and bitpack example specs cleanly" {
     } else |_| {}
 }
 
-test "gpu_ir: O(1) pre-decline on ACTION_CONSTRAINT, missing Next, extended VIEW/liveness" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
+fn expect_unsupported(tla: []const u8, cfg: []const u8, needle: ?[]const u8) !void {
+    const gpa = std.testing.allocator;
+    var env: LoadedEnv = undefined;
+    try env.load_buffers(gpa, std.testing.io, tla, cfg);
+    defer env.deinit(gpa);
+    var diag: LowerDiag = .{};
+    try std.testing.expectError(error.GpuUnsupported, lower_env(gpa, &env.env, .{}, &diag));
+    try std.testing.expect(diag.reason.len > 0);
+    if (needle) |s| try std.testing.expect(std.mem.indexOf(u8, diag.reason, s) != null);
+}
 
+test "gpu_ir: O(1) pre-decline on ACTION_CONSTRAINT, missing Next, extended VIEW/liveness" {
     const act_c_tla =
         \\---- MODULE ActConstr ----
         \\EXTENDS Naturals
@@ -995,27 +973,9 @@ test "gpu_ir: O(1) pre-decline on ACTION_CONSTRAINT, missing Next, extended VIEW
         \\AC == x' /= x
         \\====
     ;
-    const act_c_cfg = "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n";
-    var env1: LoadedEnv = undefined;
-    try env1.load_buffers(gpa, io, act_c_tla, act_c_cfg);
-    defer env1.deinit(gpa);
-    var d1: LowerDiag = .{};
-    try testing.expectError(error.GpuUnsupported, lower_env(gpa, &env1.env, .{}, &d1));
-    try testing.expect(d1.reason.len > 0);
-
-    const no_next_tla =
-        \\---- MODULE NoNext ----
-        \\VARIABLE x
-        \\Init == x = 0
-        \\====
-    ;
-    var env2: LoadedEnv = undefined;
-    try env2.load_buffers(gpa, io, no_next_tla, "INIT Init\n");
-    defer env2.deinit(gpa);
-    var d2: LowerDiag = .{};
-    try testing.expectError(error.GpuUnsupported, lower_env(gpa, &env2.env, .{}, &d2));
-    try testing.expect(d2.reason.len > 0);
-
+    try expect_unsupported(act_c_tla, "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n", null);
+    const no_next_tla = "---- MODULE NoNext ----\nVARIABLE x\nInit == x = 0\n====";
+    try expect_unsupported(no_next_tla, "INIT Init\n", null);
     // Composite nested function with VIEW declines before invoking gpu_dom_infer.
     const view_tla =
         \\---- MODULE CompView ----
@@ -1027,11 +987,9 @@ test "gpu_ir: O(1) pre-decline on ACTION_CONSTRAINT, missing Next, extended VIEW
         \\V == f[1][1]
         \\====
     ;
-    const view_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nVIEW V\n";
-    var env3: LoadedEnv = undefined;
-    try env3.load_buffers(gpa, io, view_tla, view_cfg);
-    defer env3.deinit(gpa);
-    var d3: LowerDiag = .{};
-    try testing.expectError(error.GpuUnsupported, lower_env(gpa, &env3.env, .{}, &d3));
-    try testing.expect(std.mem.indexOf(u8, d3.reason, "symmetry/view") != null);
+    try expect_unsupported(
+        view_tla,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nVIEW V\n",
+        "symmetry/view",
+    );
 }

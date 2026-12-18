@@ -1,0 +1,47 @@
+id: zig-assert-intfrombool-bound
+valid:
+  - |
+    fn f(b: bool, val: u64) void {
+        assert(@as(u64, @intFromBool(b)) == val);
+    }
+  - |
+    fn f(n: usize, extra: ?u32) void {
+        assert(n + @intFromBool(extra != null) >= 1);
+    }
+invalid:
+  - |
+    fn f(b: bool) void {
+        assert(@intFromBool(b) <= 1);
+    }
+  - |
+    fn f(b: bool) void {
+        assert(@intFromBool(b) < 2);
+    }
+  - |
+    fn f(b: bool) void {
+        assert(@intFromBool(b) >= 0);
+    }
+  - |
+    fn f(b: bool) void {
+        std.debug.assert(@intFromBool(b) <= 1);
+    }
+  - |
+    fn f(b: bool) void {
+        std.debug.assert(@intFromBool(b) < 2);
+    }
+  - |
+    fn f(b: bool) void {
+        std.debug.assert(@intFromBool(b) >= 0);
+    }
+  - |
+    fn f(b: bool) void {
+        assert(1 >= @intFromBool(b));
+    }
+  - |
+    fn f(b: bool) void {
+        std.debug.assert(2 > @intFromBool(b));
+    }
+  - |
+    fn f(b: bool) void {
+        assert(0 <= @intFromBool(b));
+    }

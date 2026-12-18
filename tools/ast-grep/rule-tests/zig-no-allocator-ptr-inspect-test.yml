@@ -1,0 +1,32 @@
+id: zig-no-allocator-ptr-inspect
+valid:
+  - |
+    fn f(child: Allocator, vtable: *const Allocator.VTable) void {
+        assert(child.vtable != vtable);
+    }
+  - |
+    fn f(gpa: Allocator, buf: *Buf) void {
+        assert(buf.ptr != null);
+        _ = gpa;
+    }
+invalid:
+  - |
+    fn f(child: Allocator, self: *anyopaque) void {
+        assert(child.ptr != self);
+    }
+  - |
+    fn f(gpa: Allocator) void {
+        assert(@intFromPtr(gpa.ptr) != 0);
+    }
+  - |
+    fn f(alloc: Allocator) void {
+        std.debug.assert(alloc.ptr != undefined);
+    }
+  - |
+    fn f(allocator: Allocator) void {
+        assert(allocator.ptr == allocator.ptr);
+    }
+  - |
+    fn f(self: *Ctx) void {
+        assert(self.gpa.ptr != null);
+    }

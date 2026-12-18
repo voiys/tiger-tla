@@ -1,0 +1,36 @@
+id: zig-no-cwd-create-dir-path
+valid:
+  - |
+    fn f(io: std.Io, dir: []const u8) !void {
+        try mem_util.ensure_dir_path(io, dir);
+    }
+  - |
+    fn f(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void {
+        try dir.createDirPath(io, sub);
+    }
+  - |
+    test "t" {
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, "x");
+    }
+invalid:
+  - |
+    fn f(io: std.Io, dir: []const u8) !void {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+  - |
+    fn f(io: std.Io, dir: []const u8) !void {
+        try Dir.cwd().createDirPath(io, dir);
+    }
+  - |
+    fn f(io: std.Io, dir: []const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDirPath(io, dir);
+    }
+  - |
+    fn f(io: std.Io, dir: []const u8) !void {
+        _ = try Io.Dir.cwd().createDirPath(io, dir);
+    }
+  - |
+    fn f(io: std.Io, dir: []const u8) !void {
+        _ = try Dir.cwd().createDirPathStatus(io, dir);
+    }

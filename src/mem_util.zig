@@ -110,7 +110,8 @@ const Fixture = struct {
         try f.order.put(gpa, 4, 5);
         f.bits = try std.DynamicBitSetUnmanaged.initEmpty(gpa, 130);
         assert(f.list.items.len == 3);
-        assert(f.map.count() == 1 and f.bits.bit_length == 130);
+        assert(f.map.count() == 1);
+        assert(f.bits.bit_length == 130);
     }
 };
 
@@ -148,4 +149,52 @@ test "deinit_fields_except skips listed fields" {
     try std.testing.expectEqual(@as(usize, 3), f.list.items.len);
     f.list.deinit(gpa);
     f.bits.deinit(gpa);
+}
+
+/// Make `dir_path` exist. Empty, `.` and `/` are no-ops. An existing directory (reached
+/// through symlinks such as `/tmp -> /private/tmp`, which `createDirPath` rejects with
+/// `NotDir`) is left alone; only `FileNotFound` creates it, concurrent `PathAlreadyExists`
+/// is ignored, and any other error is returned loudly.
+pub fn ensure_dir_path(io: std.Io, dir_path: []const u8) !void {
+    if (dir_path.len == 0 or std.mem.eql(u8, dir_path, ".")) return;
+    if (std.mem.eql(u8, dir_path, "/")) return;
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openDir(io, dir_path, .{})) |opened| {
+        opened.close(io);
+        return;
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    cwd.createDirPath(io, dir_path) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+}
+
+test "ensure_dir_path handles symlinks, nested subdirs, and rejects regular files" {
+    if (@import("builtin").target.os.tag == .freestanding) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "real", .default_dir);
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(base);
+    const link_dir = try std.fs.path.join(gpa, &.{ base, "link" });
+    defer gpa.free(link_dir);
+    const nested = try std.fs.path.join(gpa, &.{ base, "link", "sub", "deep" });
+    defer gpa.free(nested);
+    const file_path = try std.fs.path.join(gpa, &.{ base, "regular.txt" });
+    defer gpa.free(file_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "regular.txt", .data = "x" });
+    try ensure_dir_path(io, "");
+    try ensure_dir_path(io, ".");
+    try ensure_dir_path(io, "/");
+    try ensure_dir_path(io, link_dir);
+    try ensure_dir_path(io, nested);
+    var d = try tmp.dir.openDir(io, "real/sub/deep", .{});
+    d.close(io);
+    try std.testing.expectError(error.NotDir, ensure_dir_path(io, file_path));
 }

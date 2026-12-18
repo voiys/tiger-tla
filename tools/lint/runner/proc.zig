@@ -196,7 +196,18 @@ pub fn writeFile(job: *Job, path: []const u8, data: []const u8) !void {
 
 pub fn makePath(job: *Job, path: []const u8) !void {
     assert(path.len > 0);
-    try Dir.cwd().createDirPath(job.ctx.io, path);
+    if (std.mem.eql(u8, path, ".") or std.mem.eql(u8, path, "/")) return;
+    if (Dir.cwd().openDir(job.ctx.io, path, .{})) |opened| {
+        opened.close(job.ctx.io);
+        return;
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    Dir.cwd().createDirPath(job.ctx.io, path) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
 }
 
 /// Create the parent directory of `path` (and its ancestors).
@@ -498,4 +509,36 @@ test "shortCmd truncates past six arguments" {
     const argv = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g" };
     try std.testing.expectEqualStrings("a b c d e f ...", try shortCmd(arena.allocator(), &argv));
     try std.testing.expectEqualStrings("a b", try shortCmd(arena.allocator(), argv[0..2]));
+}
+
+test "makeParent accepts a symlinked parent dir and creates nested subdirs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const ctx: Ctx = .{
+        .gpa = arena.allocator(),
+        .io = std.testing.io,
+        .environ = &env,
+        .root = "/",
+    };
+    var job = Job.init(&ctx);
+    defer job.deinit();
+    const a = job.alloc();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(ctx.io, "real", .default_dir);
+    try tmp.dir.symLink(ctx.io, "real", "link", .{ .is_directory = true });
+    const base = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const direct = try std.fs.path.join(a, &.{ base, "link", "out.json" });
+    const nested = try std.fs.path.join(a, &.{ base, "link", "sub", "out.json" });
+    try makeParent(&job, direct);
+    try makeParent(&job, nested);
+    var d = try tmp.dir.openDir(ctx.io, "real/sub", .{});
+    d.close(ctx.io);
+    const file_path = try std.fs.path.join(a, &.{ base, "reg.txt" });
+    try tmp.dir.writeFile(ctx.io, .{ .sub_path = "reg.txt", .data = "x" });
+    const under_file = try std.fs.path.join(a, &.{ base, "reg.txt", "out.json" });
+    try std.testing.expectError(error.NotDir, makeParent(&job, under_file));
+    try std.testing.expectError(error.NotDir, makePath(&job, file_path));
 }

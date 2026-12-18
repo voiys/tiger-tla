@@ -1,0 +1,28 @@
+id: zig-no-retired-tiers
+valid:
+  - |
+    // Previously handled by bitpack_bfs, bitpack_infer, and aot_c_emit.
+    const general_bfs = @import("general_bfs.zig");
+  - |
+    /// Replaces legacy bitpack_bfs.zig with the unified engine.
+    fn f() []const u8 {
+        return "retired bitpack_infer";
+    }
+invalid:
+  - |
+    const old = @import("bitpack_bfs.zig");
+  - |
+    const old = @import("bitpack_infer.zig");
+  - |
+    const old = @import("aot_c_emit.zig");
+  - |
+    fn f() void {
+        bitpack_bfs.run();
+    }
+  - |
+    fn f() void {
+        const x = aot_c_emit;
+        _ = x;
+    }
+  - |
+    const old = @import( "bitpack_bfs.zig" );

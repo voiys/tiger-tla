@@ -1,0 +1,53 @@
+id: zig-assert-intfrombool-bound
+language: zig
+severity: error
+message: "assert(@intFromBool(...) <= 1 / < 2 / >= 0) is a tautology (u1 is always in 0..1)."
+note: "Assert the meaningful invariant directly instead of bounding the result of @intFromBool."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - pattern:
+        context: "fn f() void { assert(@intFromBool($X) <= 1); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert(@intFromBool($X) < 2); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert(@intFromBool($X) >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert(1 >= @intFromBool($X)); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert(2 > @intFromBool($X)); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { assert(0 <= @intFromBool($X)); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(@intFromBool($X) <= 1); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(@intFromBool($X) < 2); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(@intFromBool($X) >= 0); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(1 >= @intFromBool($X)); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(2 > @intFromBool($X)); }"
+        selector: call_expression
+    - pattern:
+        context: "fn f() void { std.debug.assert(0 <= @intFromBool($X)); }"
+        selector: call_expression

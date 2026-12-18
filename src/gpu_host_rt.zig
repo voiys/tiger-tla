@@ -23,7 +23,7 @@ const WordVal = gpu_ir.WordVal;
 const HostDom = gpu_ir.HostDom;
 const HostRegion = gpu_ir.HostRegion;
 
-const memo_init_slots: usize = 256;
+pub const memo_init_slots: usize = 256;
 const memo_max_slots: usize = 1 << 17;
 const memo_probe: usize = 16;
 const scratch_reset_cap: u32 = 65536;
@@ -69,6 +69,31 @@ const HostWorker = struct {
     inited: bool = false,
 };
 
+fn deinit_workers(gpa: Allocator, ws: []HostWorker) void {
+    for (ws) |*w| {
+        if (w.memo.len > 0) gpa.free(w.memo);
+        w.vm.deinit(gpa);
+        if (w.inited) w.env.deinit_worker();
+    }
+}
+
+fn append_region_bindings(env: *eval.ModelEnv, reg: HostRegion) Allocator.Error!u32 {
+    var bind_env = reg.base_env;
+    for (reg.bindings) |b| {
+        const cid: u32 = @intCast(env.cells.items.len);
+        try env.cells.append(env.gpa, .{
+            .kind = .val,
+            .name = b.name,
+            .next = bind_env,
+            .scope = env.cells.items[bind_env].scope,
+            .a = b.val,
+            .b = 0,
+        });
+        bind_env = cid;
+    }
+    return bind_env;
+}
+
 pub const HostRuntime = struct {
     gpa: Allocator,
     prog: *const gpu_ir.GpuProgram,
@@ -97,13 +122,7 @@ pub const HostRuntime = struct {
         const ws = try gpa.alignedAlloc(HostWorker, .@"64", n_workers);
         errdefer gpa.free(ws);
         for (ws) |*w| w.* = .{};
-        errdefer {
-            for (ws) |*w| {
-                if (w.memo.len > 0) gpa.free(w.memo);
-                w.vm.deinit(gpa);
-                if (w.inited) w.env.deinit_worker();
-            }
-        }
+        errdefer deinit_workers(gpa, ws);
         for (ws) |*w| {
             try eval.ModelEnv.init_worker(&w.env, gpa, master);
             w.inited = true;
@@ -122,11 +141,7 @@ pub const HostRuntime = struct {
     pub fn deinit(self: *HostRuntime) void {
         assert(self.workers.len >= 1);
         assert(self.lanes >= 1 and self.lanes <= 8);
-        for (self.workers) |*w| {
-            if (w.memo.len > 0) self.gpa.free(w.memo);
-            w.vm.deinit(self.gpa);
-            if (w.inited) w.env.deinit_worker();
-        }
+        deinit_workers(self.gpa, self.workers);
         self.gpa.free(self.workers);
         free_subset_meta(self.gpa, self.subset_meta);
         if (self.group_entries.len > 0) self.gpa.free(self.group_entries);
@@ -166,19 +181,7 @@ pub const HostRuntime = struct {
             const g: usize = reg.memo_group;
             if (seen[g]) continue;
             seen[g] = true;
-            var bind_env = reg.base_env;
-            for (reg.bindings) |b| {
-                const cid: u32 = @intCast(master.cells.items.len);
-                try master.cells.append(master.gpa, .{
-                    .kind = .val,
-                    .name = b.name,
-                    .next = bind_env,
-                    .scope = master.cells.items[bind_env].scope,
-                    .a = b.val,
-                    .b = 0,
-                });
-                bind_env = cid;
-            }
+            const bind_env = try append_region_bindings(master, reg);
             preds[g] = .{ .name = none, .node = reg.node, .env = bind_env };
             allow_nxt[g] = reg.reads_primed;
         }
@@ -204,14 +207,8 @@ pub const HostRuntime = struct {
         const self: *HostRuntime = @ptrCast(@alignCast(ctx));
         assert(worker_id < self.workers.len);
         assert(region_id < self.prog.host_regions.len);
-        const ok = self.eval_region(
-            worker_id,
-            region_id,
-            cur_ptr,
-            os_ptr,
-            oa_ptr,
-            out_val,
-        ) catch return 1;
+        const ok = self.eval_region(worker_id, region_id, cur_ptr, os_ptr, oa_ptr, out_val) catch
+            return 1;
         return if (ok) 0 else 1;
     }
 
@@ -223,7 +220,7 @@ pub const HostRuntime = struct {
         return cap;
     }
 
-    fn ensure_worker_memo(self: *const HostRuntime, hw: *HostWorker) Allocator.Error!void {
+    pub fn ensure_worker_memo(self: *const HostRuntime, hw: *HostWorker) Allocator.Error!void {
         assert(self.lanes >= 1 and self.lanes <= 8);
         const cap = self.worker_memo_cap();
         if (hw.memo.len == 0) {
@@ -307,9 +304,10 @@ pub const HostRuntime = struct {
         const os = os_ptr orelse return false;
         const oa = oa_ptr orelse return false;
         assert(reg.target_bits <= 511);
+        const mask = self.prog.state_mask;
         return write_packed_bits(
             self.lanes,
-            self.prog.state_mask,
+            mask,
             os,
             oa,
             res,
@@ -336,36 +334,25 @@ pub const HostRuntime = struct {
             m &= m - 1;
             const vd = self.prog.host_var_doms[vi];
             const bits = self.prog.host_doms[vd.dom].bits;
+            var cache_slot: ?*VarCacheEntry = null;
+            var cache_raw: u64 = 0;
             if (bits <= 64) {
-                const raw = gpu_ir.word_get_field(kind, word, vd.offset, bits);
-                const slot: usize = @intCast(ir.mix64(raw ^ @as(u64, vi)) & var_cache_mask);
+                cache_raw = gpu_ir.word_get_field(kind, word, vd.offset, bits);
+                const slot: usize = @intCast(ir.mix64(cache_raw ^ @as(u64, vi)) & var_cache_mask);
                 const ce = &hw.var_cache[slot];
-                if (ce.epoch == hw.var_cache_epoch and ce.vi == vi and ce.bits == raw) {
+                if (ce.epoch == hw.var_cache_epoch and ce.vi == vi and ce.bits == cache_raw) {
                     out[vi] = ce.val;
                     continue;
                 }
-                const dec = decode_dom(
-                    pool,
-                    self.prog.host_doms,
-                    self.subset_meta,
-                    kind,
-                    word,
-                    vd.dom,
-                    vd.offset,
-                ) catch return false;
-                ce.* = .{ .epoch = hw.var_cache_epoch, .vi = vi, .bits = raw, .val = dec };
-                out[vi] = dec;
-                continue;
+                cache_slot = ce;
             }
-            out[vi] = decode_dom(
-                pool,
-                self.prog.host_doms,
-                self.subset_meta,
-                kind,
-                word,
-                vd.dom,
-                vd.offset,
-            ) catch return false;
+            const d = self.prog.host_doms;
+            const dec = decode_dom(pool, d, self.subset_meta, kind, word, vd.dom, vd.offset) catch
+                return false;
+            if (cache_slot) |ce| {
+                ce.* = .{ .epoch = hw.var_cache_epoch, .vi = vi, .bits = cache_raw, .val = dec };
+            }
+            out[vi] = dec;
         }
         return true;
     }
@@ -422,20 +409,13 @@ pub const HostRuntime = struct {
             val = (try eval_ast_fallback(env, reg, cur_vals[0..nvars], nxt_slice)) orelse
                 return false;
         }
+        const d = self.prog.host_doms;
         if (reg.kind == .eval_scalar) {
-            res_out[0] = encode_scalar(&env.pool, self.prog.host_doms, reg.target_dom, val) catch
-                return false;
+            res_out[0] = encode_scalar(&env.pool, d, reg.target_dom, val) catch return false;
             return true;
         }
-        encode_dom(
-            &env.pool,
-            self.prog.host_doms,
-            self.prog.word_kind,
-            reg.target_dom,
-            0,
-            val,
-            res_out,
-        ) catch return false;
+        encode_dom(&env.pool, d, self.prog.word_kind, reg.target_dom, 0, val, res_out) catch
+            return false;
         return true;
     }
 
@@ -447,25 +427,13 @@ pub const HostRuntime = struct {
     ) Allocator.Error!?Id {
         assert(reg.base_env < env.cells.items.len);
         assert(cur_vals.len == env.var_count());
-        var bind_env = reg.base_env;
-        for (reg.bindings) |b| {
-            const id: u32 = @intCast(env.cells.items.len);
-            try env.cells.append(env.gpa, .{
-                .kind = .val,
-                .name = b.name,
-                .next = bind_env,
-                .scope = env.cells.items[bind_env].scope,
-                .a = b.val,
-                .b = 0,
-            });
-            bind_env = id;
-        }
+        const bind_env = try append_region_bindings(env, reg);
         const pred: eval.Pred = .{ .name = none, .node = reg.node, .env = bind_env };
         return env.eval_value(pred, cur_vals, nxt_slice) catch null;
     }
 };
 
-fn hash_key(group: u16, key: *const WordVal, lanes: usize) u64 {
+pub fn hash_key(group: u16, key: *const WordVal, lanes: usize) u64 {
     assert(lanes >= 1 and lanes <= 8);
     var h: u64 = ir.mix64(@as(u64, group) ^ 0x9e3779b97f4a7c15);
     for (0..lanes) |i| h = ir.mix64(h ^ key[i]);
@@ -473,7 +441,32 @@ fn hash_key(group: u16, key: *const WordVal, lanes: usize) u64 {
     return h;
 }
 
-fn memo_lookup(
+fn memo_probe_slot(
+    memo: []const MemoEntry,
+    group: u16,
+    key: *const WordVal,
+    lanes: usize,
+    h: u64,
+    tag: u64,
+) struct { idx: usize, hit: bool, empty: bool } {
+    assert(memo.len > 0 and std.math.isPowerOfTwo(memo.len));
+    assert(tag >= 2);
+    const mask = memo.len - 1;
+    const base: usize = @intCast(h & mask);
+    for (0..memo_probe) |p| {
+        const idx = (base + p) & mask;
+        const e = &memo[idx];
+        if (e.tag == 0) return .{ .idx = idx, .hit = false, .empty = true };
+        if (e.tag == tag and e.group == group and
+            std.mem.eql(u64, e.key[0..lanes], key[0..lanes]))
+        {
+            return .{ .idx = idx, .hit = true, .empty = false };
+        }
+    }
+    return .{ .idx = base, .hit = false, .empty = false };
+}
+
+pub fn memo_lookup(
     memo: []const MemoEntry,
     group: u16,
     key: *const WordVal,
@@ -482,24 +475,13 @@ fn memo_lookup(
     tag: u64,
     out_val: *WordVal,
 ) bool {
-    assert(memo.len > 0 and std.math.isPowerOfTwo(memo.len));
-    assert(tag >= 2);
-    const mask = memo.len - 1;
-    const base: usize = @intCast(h & mask);
-    for (0..memo_probe) |p| {
-        const e = &memo[(base + p) & mask];
-        if (e.tag == 0) return false;
-        if (e.tag == tag and e.group == group and
-            std.mem.eql(u64, e.key[0..lanes], key[0..lanes]))
-        {
-            @memcpy(out_val[0..lanes], e.val[0..lanes]);
-            return true;
-        }
-    }
-    return false;
+    const slot = memo_probe_slot(memo, group, key, lanes, h, tag);
+    if (!slot.hit) return false;
+    @memcpy(out_val[0..lanes], memo[slot.idx].val[0..lanes]);
+    return true;
 }
 
-fn memo_store(
+pub fn memo_store(
     memo: []MemoEntry,
     used: *usize,
     group: u16,
@@ -509,30 +491,12 @@ fn memo_store(
     h: u64,
     tag: u64,
 ) void {
-    assert(memo.len > 0 and std.math.isPowerOfTwo(memo.len));
-    assert(tag >= 2);
-    const mask = memo.len - 1;
-    const base: usize = @intCast(h & mask);
-    var target: usize = base;
-    for (0..memo_probe) |p| {
-        const idx = (base + p) & mask;
-        const e = &memo[idx];
-        if (e.tag == 0) {
-            target = idx;
-            used.* += 1;
-            break;
-        }
-        if (e.tag == tag and e.group == group and
-            std.mem.eql(u64, e.key[0..lanes], key[0..lanes]))
-        {
-            target = idx;
-            break;
-        }
-    }
-    memo[target].tag = tag;
-    memo[target].group = group;
-    @memcpy(memo[target].key[0..lanes], key[0..lanes]);
-    @memcpy(memo[target].val[0..lanes], val[0..lanes]);
+    const slot = memo_probe_slot(memo, group, key, lanes, h, tag);
+    if (slot.empty) used.* += 1;
+    memo[slot.idx].tag = tag;
+    memo[slot.idx].group = group;
+    @memcpy(memo[slot.idx].key[0..lanes], key[0..lanes]);
+    @memcpy(memo[slot.idx].val[0..lanes], val[0..lanes]);
 }
 
 fn build_subset_meta(
@@ -773,6 +737,19 @@ fn decode_subset_leaf(
     return try p.mk_set(elems[0..n]);
 }
 
+fn push_decode(stk: anytype, sp: *usize, dom: u32, off: u16) CodecErr!void {
+    if (sp.* >= stk.len) return error.Bail;
+    stk[sp.*] = .{ .dom = dom, .off = off };
+    sp.* += 1;
+}
+
+fn finish_decode(vals: *[512]Id, vp: *usize, sp: *usize, base: usize, val: Id) void {
+    vp.* = base + 1;
+    vals[base] = val;
+    sp.* -= 1;
+    assert(vp.* <= vals.len);
+}
+
 fn step_decode_rec(
     p: *value.ValuePool,
     stk: anytype,
@@ -787,18 +764,17 @@ fn step_decode_rec(
     if (f.phase < fields.len) {
         const rf = fields[f.phase];
         f.phase += 1;
-        if (sp.* >= stk.len) return error.Bail;
-        stk[sp.*] = .{ .dom = rf.dom, .off = f.off + rf.rel_off };
-        sp.* += 1;
-        return;
+        return push_decode(stk, sp, rf.dom, f.off + rf.rel_off);
     }
     var names: [64]ast.StrId = undefined;
     for (fields, 0..) |rf, i| names[i] = rf.name;
-    const rec = try p.mk_record(names[0..fields.len], vals[f.base..][0..fields.len]);
-    vp.* = f.base + 1;
-    vals[f.base] = rec;
-    sp.* -= 1;
-    assert(vp.* <= vals.len);
+    finish_decode(
+        vals,
+        vp,
+        sp,
+        f.base,
+        try p.mk_record(names[0..fields.len], vals[f.base..][0..fields.len]),
+    );
 }
 
 fn step_decode_fcn(
@@ -815,16 +791,15 @@ fn step_decode_fcn(
     if (f.phase < fn_d.keys.len) {
         const ki = f.phase;
         f.phase += 1;
-        if (sp.* >= stk.len) return error.Bail;
-        stk[sp.*] = .{ .dom = fn_d.elem, .off = f.off + ki * fn_d.elem_bits };
-        sp.* += 1;
-        return;
+        return push_decode(stk, sp, fn_d.elem, f.off + ki * fn_d.elem_bits);
     }
-    const fcn = try p.mk_fcn_pairs(fn_d.keys, vals[f.base..][0..fn_d.keys.len]);
-    vp.* = f.base + 1;
-    vals[f.base] = fcn;
-    sp.* -= 1;
-    assert(vp.* <= vals.len);
+    finish_decode(
+        vals,
+        vp,
+        sp,
+        f.base,
+        try p.mk_fcn_pairs(fn_d.keys, vals[f.base..][0..fn_d.keys.len]),
+    );
 }
 
 fn step_decode_seq(
@@ -846,19 +821,9 @@ fn step_decode_seq(
     if (f.phase < len) {
         const ei = f.phase;
         f.phase += 1;
-        if (sp.* >= stk.len) return error.Bail;
-        stk[sp.*] = .{
-            .dom = sd.elem,
-            .off = f.off + sd.len_bits + ei * sd.elem_bits,
-        };
-        sp.* += 1;
-        return;
+        return push_decode(stk, sp, sd.elem, f.off + sd.len_bits + ei * sd.elem_bits);
     }
-    const tup = try p.mk_tuple(vals[f.base..][0..len]);
-    vp.* = f.base + 1;
-    vals[f.base] = tup;
-    sp.* -= 1;
-    assert(vp.* <= vals.len);
+    finish_decode(vals, vp, sp, f.base, try p.mk_tuple(vals[f.base..][0..len]));
 }
 
 fn encode_scalar(p: *value.ValuePool, doms: []const HostDom, dom: u32, val: Id) CodecErr!u64 {
@@ -901,6 +866,12 @@ fn find_val_idx(p: *value.ValuePool, xs: []const Id, needle: Id) CodecErr!u64 {
     return error.Bail;
 }
 
+fn push_encode(stk: anytype, sp: *usize, dom: u32, off: u16, val: Id) CodecErr!void {
+    if (sp.* >= stk.len) return error.Bail;
+    stk[sp.*] = .{ .dom = dom, .off = off, .val = val };
+    sp.* += 1;
+}
+
 fn push_encode_rec(
     p: *value.ValuePool,
     stk: anytype,
@@ -915,13 +886,7 @@ fn push_encode_rec(
     if (re.n != fields.len) return error.Bail;
     for (fields, 0..) |rf, i| {
         if (p.kid(val, @intCast(i)) != rf.name) return error.Bail;
-        if (sp.* >= stk.len) return error.Bail;
-        stk[sp.*] = .{
-            .dom = rf.dom,
-            .off = off + rf.rel_off,
-            .val = p.kid(val, @intCast(re.n + i)),
-        };
-        sp.* += 1;
+        try push_encode(stk, sp, rf.dom, off + rf.rel_off, p.kid(val, @intCast(re.n + i)));
     }
     assert(sp.* <= stk.len);
 }
@@ -947,13 +912,7 @@ fn push_encode_fcn(
             }
         }
         const fv = found orelse return error.Bail;
-        if (sp.* >= stk.len) return error.Bail;
-        stk[sp.*] = .{
-            .dom = fd.elem,
-            .off = off + @as(u16, @intCast(ki)) * fd.elem_bits,
-            .val = fv,
-        };
-        sp.* += 1;
+        try push_encode(stk, sp, fd.elem, off + @as(u16, @intCast(ki)) * fd.elem_bits, fv);
     }
     assert(sp.* <= stk.len);
 }
@@ -1010,13 +969,8 @@ fn encode_dom(
                 if (te.n > sd.capacity) return error.Bail;
                 word.* = gpu_ir.word_set_field(kind, word.*, t.off, sd.len_bits, te.n);
                 for (0..te.n) |ei| {
-                    if (sp >= stk.len) return error.Bail;
-                    stk[sp] = .{
-                        .dom = sd.elem,
-                        .off = t.off + sd.len_bits + @as(u16, @intCast(ei)) * sd.elem_bits,
-                        .val = p.kid(t.val, @intCast(ei)),
-                    };
-                    sp += 1;
+                    const el_off = t.off + sd.len_bits + @as(u16, @intCast(ei)) * sd.elem_bits;
+                    try push_encode(&stk, &sp, sd.elem, el_off, p.kid(t.val, @intCast(ei)));
                 }
             },
             .record => |fields| try push_encode_rec(p, &stk, &sp, fields, t.off, t.val),
@@ -1025,66 +979,6 @@ fn encode_dom(
     }
 }
 
-test "gpu_host_rt: lazy small memo starts at 0 bytes and grows cleanly without leaks" {
-    const gpu_lower = @import("gpu_lower.zig");
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const tla_src =
-        \\---- MODULE HostMemoLazy ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\RECURSIVE SumTo(_)
-        \\SumTo(n) == IF n = 0 THEN 0 ELSE n + SumTo(n - 1)
-        \\TypeOK == x \in 0..6
-        \\Init == x = 0
-        \\Next == x' = SumTo(x)
-        \\====
-    ;
-    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_lower.try_lower_extended(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-    try testing.expect(prog.host_regions.len > 0);
-
-    var rt = try HostRuntime.init(gpa, &loaded.env, &prog, 1);
-    defer rt.deinit();
-    try testing.expectEqual(@as(usize, 0), rt.workers[0].memo.len);
-
-    var cur: [8]u64 = .{ 2, 0, 0, 0, 0, 0, 0, 0 };
-    var out_v: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), HostRuntime.eval_c(&rt, 0, 0, &cur, null, null, &out_v));
-    try testing.expectEqual(@as(u64, 3), out_v);
-    try testing.expectEqual(memo_init_slots, rt.workers[0].memo.len);
-    try testing.expectEqual(@as(c_int, 0), HostRuntime.eval_c(&rt, 0, 0, &cur, null, null, &out_v));
-    try testing.expectEqual(@as(u64, 1), rt.workers[0].hits);
-
-    for (0..600) |i| {
-        try rt.ensure_worker_memo(&rt.workers[0]);
-        var k: WordVal = gpu_ir.word_zero;
-        k[0] = @intCast(i + 100);
-        var v: WordVal = gpu_ir.word_zero;
-        v[0] = @intCast(i * 3 + 7);
-        const h = hash_key(1, &k, rt.lanes);
-        const tag = (h | 2) & ~@as(u64, 1);
-        memo_store(rt.workers[0].memo, &rt.workers[0].memo_used, 1, &k, &v, rt.lanes, h, tag);
-    }
-    try testing.expectEqual(@as(usize, 4096), rt.workers[0].memo.len);
-    var hits: usize = 0;
-    for (0..600) |i| {
-        var k: WordVal = gpu_ir.word_zero;
-        k[0] = @intCast(i + 100);
-        var out_hit: WordVal = gpu_ir.word_zero;
-        const h = hash_key(1, &k, rt.lanes);
-        const tag = (h | 2) & ~@as(u64, 1);
-        if (memo_lookup(rt.workers[0].memo, 1, &k, rt.lanes, h, tag, &out_hit)) {
-            try testing.expectEqual(@as(u64, i * 3 + 7), out_hit[0]);
-            hits += 1;
-        }
-    }
-    try testing.expect(hits >= 550);
+test {
+    _ = @import("gpu_host_rt_tests.zig");
 }

@@ -1,0 +1,471 @@
+//! Extracted `general_ir` unit tests (part 4 of 4).
+
+const std = @import("std");
+const testing = std.testing;
+const value = @import("value.zig");
+const test_support = @import("test_support.zig");
+const general_ir = @import("general_ir.zig");
+const th = @import("general_ir_tests_common.zig");
+
+const ValueId = value.ValueId;
+const TestModel = test_support.TestModel;
+const EvalBoolResult = general_ir.EvalBoolResult;
+const ActionResult = general_ir.ActionResult;
+const VmExec = general_ir.VmExec;
+const invalid_pc = general_ir.invalid_pc;
+const expect_bool = th.expect_bool;
+const load_init_rows = th.load_init_rows;
+
+test "track2: set-emptiness cap/diff fusion, subseteq, and fcn_set membership parity" {
+    const tla =
+        \\---- MODULE SetEmptyCapDiff ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, f, g
+        \\Init ==
+        \\  /\ a \in SUBSET {1, 2, 3}
+        \\  /\ b \in SUBSET {2, 3, 4}
+        \\  /\ f = [k \in {1, 2} |-> IF k = 1 THEN 0 ELSE 2]
+        \\  /\ g = [t \in {1} |-> f]
+        \\Next == UNCHANGED <<a, b, f, g>>
+        \\OkInv ==
+        \\  /\ ((a \cap b) = {}) <=> (\A x \in a : x \notin b)
+        \\  /\ ((a \cap b) # {}) <=> (\E x \in a : x \in b)
+        \\  /\ ((a \ b) = {}) <=> (a \subseteq b)
+        \\  /\ ((a \ b) # {}) <=> ~(a \subseteq b)
+        \\  /\ ((Nat \cap a) = {}) <=> (a = {})
+        \\  /\ f \in [{1, 2} -> ({0} \cup {1, 2})]
+        \\  /\ g \in [{1} -> [{1, 2} -> ({0} \cup {1, 2})]]
+        \\ErrNonSet == ({} \cap 5) = {}
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT OkInv\nINVARIANT ErrNonSet\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    const ok_inv = env.compiled.invariants[0];
+    try testing.expect(ok_inv.entry != invalid_pc);
+    var saw_cap_eq: u32 = 0;
+    var saw_cap_ne: u32 = 0;
+    for (env.compiled.code[ok_inv.entry..][0..ok_inv.code_len]) |inst| {
+        if (inst.op == .set_cap and inst.flags == 1) saw_cap_eq += 1;
+        if (inst.op == .set_cap and inst.flags == 2) saw_cap_ne += 1;
+    }
+    try testing.expect(saw_cap_eq >= 2 and saw_cap_ne >= 1);
+
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const n = env.var_count();
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+
+    var k: usize = 0;
+    while (k < inits.items.len) : (k += n) {
+        const row = inits.items[k .. k + n];
+        try testing.expect(try env.eval_pred(env.invariants.items[0], row, null));
+        try expect_bool(&vm_int, env, ok_inv.entry, row, EvalBoolResult{ .ok = true });
+        try expect_bool(&vm_jit, env, ok_inv.entry, row, EvalBoolResult{ .ok = true });
+    }
+    const err_inv = env.compiled.invariants[1];
+    try testing.expect(err_inv.entry != invalid_pc);
+    try expect_bool(&vm_int, env, err_inv.entry, inits.items[0..n], EvalBoolResult.eval_failed);
+    try expect_bool(&vm_jit, env, err_inv.entry, inits.items[0..n], EvalBoolResult.eval_failed);
+}
+
+test "track2: conjunct sorting preserves arithmetic overflow error order" {
+    const tla =
+        \\---- MODULE ArithOrder ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 2147483647
+        \\Next == x' = x + 1 /\ x = 1
+        \\Inv == (x + 1 = 2) /\ (x = 1)
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const row = inits.items[0..env.var_count()];
+    var vm: VmExec = .{ .disable_jit = true };
+    defer vm.deinit(gpa);
+
+    const act = env.compiled.actions[0];
+    try testing.expect(act.fast_body_entry != invalid_pc);
+    try testing.expectEqual(invalid_pc, act.guard_entry);
+    var succs: std.ArrayList(ValueId) = .empty;
+    defer succs.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+    const act_res = try vm.exec_action(
+        &env.compiled,
+        act.fast_body_entry,
+        env,
+        row,
+        env.var_count(),
+        &succs,
+        &acts,
+        0,
+    );
+    try testing.expectEqual(ActionResult.eval_failed, act_res);
+
+    const inv = env.compiled.invariants[0];
+    try testing.expect(inv.entry != invalid_pc);
+    try expect_bool(&vm, env, inv.entry, row, EvalBoolResult.eval_failed);
+}
+
+test "track2: pure level-0 helpers memoize in FoldFunction and strict 1-arg calls" {
+    const tla =
+        \\---- MODULE MemoFoldStrict ----
+        \\EXTENDS Integers, Sequences, Functions
+        \\VARIABLES weight, msgs
+        \\Zero == [num |-> 0, den |-> 1]
+        \\IsDyadic(r) == \E i \in 0..r.den : 2^i = r.den
+        \\AddRat(p, q) ==
+        \\  IF p = Zero THEN q
+        \\  ELSE LET m == IF p.den >= q.den THEN p.den ELSE q.den
+        \\           d == {x \in 1..m : \E k \in 1..m : m = x * k}
+        \\       IN [num |-> p.num + q.num, den |-> IF 1 \in d THEN m ELSE m]
+        \\Init ==
+        \\  /\ weight = [p \in {1, 2} |-> [num |-> 1, den |-> 2]]
+        \\  /\ msgs = [p \in {1, 2} |-> <<[num |-> 1, den |-> 4]>>]
+        \\Next == UNCHANGED <<weight, msgs>>
+        \\TypeOK ==
+        \\  /\ \A p \in {1, 2} : IsDyadic(weight[p])
+        \\  /\ \A p \in {1, 2} : \A i \in 1..Len(msgs[p]) : IsDyadic(msgs[p][i])
+        \\  /\ FoldFunction(AddRat, Zero, weight) = [num |-> 2, den |-> 2]
+        \\====
+    ;
+    const gpa = testing.allocator;
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    // Both IsDyadic (strict 1-arg quant) and AddRat (inside FoldFunction) compile to rec_defs.
+    try testing.expect(env.compiled.rec_defs.len >= 2);
+    for (env.compiled.rec_defs) |rd| try testing.expect(rd.entry != invalid_pc);
+    const inv = env.compiled.invariants[0];
+    try testing.expect(inv.entry != invalid_pc);
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const row = inits.items[0..env.var_count()];
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+    try testing.expect(try env.eval_pred(env.invariants.items[0], row, null));
+    try expect_bool(&vm_int, env, inv.entry, row, EvalBoolResult{ .ok = true });
+    try expect_bool(&vm_jit, env, inv.entry, row, EvalBoolResult{ .ok = true });
+}
+
+test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empty match TLC" {
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE Wave2aSoundness ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Op(a) == (\E k \in {1, 2} : a = k) /\ (x = 1)
+        \\Init == x = 2147483647
+        \\Next == UNCHANGED x
+        \\InvNonFcnIn == 1 \in [1..2 -> {1, 2}]
+        \\InvNonFcnNotIn == 1 \notin [1..2 -> {1, 2}]
+        \\InvThunkOverflow == Op(x + 1)
+        \\InvCapAsymOk == ((1..5) \cap [a : {1}]) = {}
+        \\InvCapAsymErr == ([a : 1..6] \cap (1..2)) = {}
+        \\====
+    ;
+    const cfg_src =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvNonFcnIn
+        \\INVARIANT InvNonFcnNotIn
+        \\INVARIANT InvThunkOverflow
+        \\INVARIANT InvCapAsymOk
+        \\INVARIANT InvCapAsymErr
+    ;
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const row = inits.items[0..env.var_count()];
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+    const expect_err = [_]bool{ true, true, true, false, true };
+    for (expect_err, 0..) |want_err, i| {
+        const entry = env.compiled.invariants[i].entry;
+        if (want_err) {
+            const pred = env.invariants.items[i];
+            try testing.expectError(error.EvalFailed, env.eval_pred(pred, row, null));
+            if (entry != invalid_pc) {
+                try expect_bool(&vm_int, env, entry, row, EvalBoolResult.eval_failed);
+                try expect_bool(&vm_jit, env, entry, row, EvalBoolResult.eval_failed);
+            }
+        } else {
+            try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
+            try expect_bool(&vm_int, env, entry, row, EvalBoolResult{ .ok = true });
+            try expect_bool(&vm_jit, env, entry, row, EvalBoolResult{ .ok = true });
+        }
+    }
+}
+
+test "v014: ReduceSet, RECURSIVE set-peel fold, fast dyadics, and FoldFunction domain loop" {
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE V014HotPaths ----
+        \\EXTENDS Integers, Sequences, Functions, DyadicRationals
+        \\VARIABLES x, y
+        \\ReduceSet(op(_, _), set, base) ==
+        \\  LET iter[s \in SUBSET set] ==
+        \\        IF s = {} THEN base
+        \\        ELSE LET e == CHOOSE e \in s : TRUE
+        \\             IN op(e, iter[s \ {e}])
+        \\  IN iter[set]
+        \\INTERSECTION(setOfSets) == ReduceSet(\intersect, setOfSets, UNION setOfSets)
+        \\RECURSIVE SubFold(_, _)
+        \\SubFold(f, s) ==
+        \\  IF s = {} THEN 0
+        \\  ELSE LET p == CHOOSE p \in s : TRUE
+        \\       IN f[p] - SubFold(f, s \ {p})
+        \\RECURSIVE DSum(_, _)
+        \\DSum(f, s) ==
+        \\  IF s = {} THEN Zero
+        \\  ELSE LET p == CHOOSE p \in s : TRUE
+        \\       IN Add(FoldFunction(Add, Zero, f[p]), DSum(f, s \ {p}))
+        \\Init ==
+        \\  /\ x = {{1, 2, 3}, {2, 3, 4}}
+        \\  /\ y = [i \in {1, 2} |->
+        \\          IF i = 1 THEN <<Half(One), Half(Half(One))>> ELSE <<Half(Half(One))>>]
+        \\Next == UNCHANGED <<x, y>>
+        \\InvInter == INTERSECTION(x) = {2, 3}
+        \\InvSubOrder == ReduceSet(-, {1, 2, 3}, 0) = 2 /\ ReduceSet(-, {}, 7) = 7
+        \\InvRecOrder ==
+        \\  SubFold([i \in 1..3 |-> i * 10], {1, 2, 3}) = 20 /\ SubFold(1 \div 0, {}) = 0
+        \\InvDyadic ==
+        \\  /\ DSum(y, {1, 2}) = One
+        \\  /\ Add(Zero, [num |-> 2, den |-> 4]) = [num |-> 2, den |-> 4]
+        \\  /\ Add([num |-> 2, den |-> 4], Zero) = Half(One)
+        \\  /\ Add([num |-> -1, den |-> 2], [num |-> 1, den |-> 4]) = [num |-> -1, den |-> 4]
+        \\  /\ Add([num |-> -1, den |-> 2], Half(One)) = Zero
+        \\  /\ Half([num |-> 0, den |-> 4]) = Zero
+        \\  /\ IsDyadicRational(Half(One)) /\ ~IsDyadicRational([num |-> 1, den |-> 3])
+        \\  /\ FoldFunction(+, 0, [a |-> 2, b |-> 5]) = 7
+        \\  /\ FoldFunction(+, 0, <<3, 4>>) = 7
+        \\InvErrNonSet == ReduceSet(+, 42, 1 \div 0) = 0
+        \\InvErrBase == ReduceSet(+, {1, 2}, 1 \div 0) = 0
+        \\InvErrDyadicOv == IsDyadicRational([num |-> 1, den |-> 31])
+        \\InvErrFoldNonFcn == FoldFunction(+, 0, 42) = 0
+        \\====
+    ;
+    const cfg_src =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvInter
+        \\INVARIANT InvSubOrder
+        \\INVARIANT InvRecOrder
+        \\INVARIANT InvDyadic
+        \\INVARIANT InvErrNonSet
+        \\INVARIANT InvErrBase
+        \\INVARIANT InvErrDyadicOv
+        \\INVARIANT InvErrFoldNonFcn
+    ;
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    // InvInter must compile cleanly AND have closed mask reading ONLY variable `x`.
+    const inter_inv = env.compiled.invariants[0];
+    try testing.expect(inter_inv.entry != invalid_pc);
+    try testing.expect(inter_inv.masks_closed and inter_inv.is_pure_total);
+    try testing.expectEqual(@as(u64, 1), inter_inv.read_cur_mask);
+
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const row = inits.items[0..env.var_count()];
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+    const expect_err = [_]bool{ false, false, false, false, true, true, true, true };
+    for (expect_err, 0..) |want_err, i| {
+        const entry = env.compiled.invariants[i].entry;
+        try testing.expect(entry != invalid_pc);
+        if (want_err) {
+            try testing.expectError(
+                error.EvalFailed,
+                env.eval_pred(env.invariants.items[i], row, null),
+            );
+            try expect_bool(&vm_int, env, entry, row, EvalBoolResult.eval_failed);
+            try expect_bool(&vm_jit, env, entry, row, EvalBoolResult.eval_failed);
+        } else {
+            try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
+            try expect_bool(&vm_int, env, entry, row, EvalBoolResult{ .ok = true });
+            try expect_bool(&vm_jit, env, entry, row, EvalBoolResult{ .ok = true });
+        }
+    }
+}
+
+test "v014: rec set-fold matchers reject shadowed and duplicate parameter names" {
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE RecFoldShadow ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\S == {1, 2}
+        \\RECURSIVE F(_)
+        \\F(F) ==
+        \\  IF F = {} THEN 0
+        \\  ELSE LET e == CHOOSE e \in F : TRUE IN e + F(F \ {e})
+        \\RECURSIVE OkSum(_)
+        \\OkSum(s) ==
+        \\  IF s = {} THEN 0
+        \\  ELSE LET e == CHOOSE e \in s : TRUE IN e + OkSum(s \ {e})
+        \\Init == x = 0
+        \\Next == x' = x
+        \\InvShadowLet ==
+        \\  (LET S[s \in SUBSET S] ==
+        \\         IF s = {} THEN 0
+        \\         ELSE LET e == CHOOSE e \in s : TRUE IN e + S[s \ {e}]
+        \\   IN S[S]) = 3
+        \\InvShadowRecDef == F(S) = 3
+        \\InvOkFold ==
+        \\  (LET iter[s \in SUBSET S] ==
+        \\         IF s = {} THEN 0
+        \\         ELSE LET e == CHOOSE e \in s : TRUE IN e + iter[s \ {e}]
+        \\   IN iter[S]) = 3 /\ OkSum(S) = 3
+        \\====
+    ;
+    const cfg_src =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvShadowLet
+        \\INVARIANT InvShadowRecDef
+        \\INVARIANT InvOkFold
+    ;
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const row = inits.items[0..env.var_count()];
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+    const expect_err = [_]bool{ true, true, false };
+    for (expect_err, 0..) |want_err, i| {
+        const entry = env.compiled.invariants[i].entry;
+        if (want_err) {
+            try testing.expectError(
+                error.EvalFailed,
+                env.eval_pred(env.invariants.items[i], row, null),
+            );
+            if (entry != invalid_pc) {
+                const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
+                try testing.expect(ri == .eval_failed or ri == .fallback);
+                const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
+                try testing.expect(rj == .eval_failed or rj == .fallback);
+            }
+        } else {
+            try testing.expect(entry != invalid_pc);
+            try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
+            try expect_bool(&vm_int, env, entry, row, EvalBoolResult{ .ok = true });
+            try expect_bool(&vm_jit, env, entry, row, EvalBoolResult{ .ok = true });
+        }
+    }
+}
+
+test "v014: extrema and fold_bin_op matchers reject shadowed names and duplicate lambda params" {
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE ExtremaFoldShadow ----
+        \\EXTENDS Integers, FiniteSetsExt
+        \\VARIABLE x
+        \\T == 99
+        \\S == {1, 2}
+        \\A == {x, 2}
+        \\Init == x = 1
+        \\Next == x' = x
+        \\InvExtremaSelf ==
+        \\  (LET S[U \in SUBSET S] == IF U = {} THEN 0
+        \\       ELSE LET n == CHOOSE e \in U : TRUE
+        \\                r == S[U \ {n}]
+        \\            IN IF n >= r THEN n ELSE r
+        \\   IN S[S]) = 2
+        \\InvExtremaBase ==
+        \\  (LET F[T \in SUBSET S] == IF T = {} THEN T
+        \\       ELSE LET n == CHOOSE e \in T : TRUE
+        \\                r == F[T \ {n}]
+        \\            IN IF n >= r THEN n ELSE r
+        \\   IN F[S]) = 2
+        \\InvExtremaInnerLet ==
+        \\  (LET F[U \in SUBSET S] == IF U = {} THEN 0
+        \\       ELSE LET F == CHOOSE e \in U : TRUE
+        \\                r == F[U \ {F}]
+        \\            IN IF F >= r THEN F ELSE r
+        \\   IN F[S]) = 2
+        \\InvChooseShadow == (CHOOSE A \in A : \A z \in A : A >= z) = 2
+        \\InvDupLambda == FoldSet(LAMBDA a, a : a + a, 1, {x, 20}) = 4
+        \\====
+    ;
+    const cfg_src =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvExtremaSelf
+        \\INVARIANT InvExtremaBase
+        \\INVARIANT InvExtremaInnerLet
+        \\INVARIANT InvChooseShadow
+        \\INVARIANT InvDupLambda
+    ;
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg_src);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const row = inits.items[0..env.var_count()];
+    var vm_int: VmExec = .{ .disable_jit = true };
+    defer vm_int.deinit(gpa);
+    var vm_jit: VmExec = .{};
+    defer vm_jit.deinit(gpa);
+    const expect_err = [_]bool{ true, true, true, true, false };
+    for (expect_err, 0..) |want_err, i| {
+        const entry = env.compiled.invariants[i].entry;
+        if (want_err) {
+            try testing.expectError(
+                error.EvalFailed,
+                env.eval_pred(env.invariants.items[i], row, null),
+            );
+            if (entry != invalid_pc) {
+                const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
+                try testing.expect(ri == .eval_failed or ri == .fallback);
+                const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
+                try testing.expect(rj == .eval_failed or rj == .fallback);
+            }
+        } else {
+            try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
+            if (entry != invalid_pc) {
+                const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
+                try testing.expect(ri == .fallback or std.meta.eql(ri, .{ .ok = true }));
+                const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
+                try testing.expect(rj == .fallback or std.meta.eql(rj, .{ .ok = true }));
+            }
+        }
+    }
+}

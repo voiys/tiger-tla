@@ -99,6 +99,20 @@ pub fn load_diag(
     return load_diag_opts(gpa, io, pool, store, root_path, target, diag, .{});
 }
 
+fn capture_load_diag(
+    gpa: std.mem.Allocator,
+    pool: *const intern.StringPool,
+    loader: *const Loader,
+    diag: *LoadDiagnostic,
+) void {
+    diag.line = loader.diagnostic.line;
+    diag.column = loader.diagnostic.column;
+    // Resolve the name only now: the pool's bytes move as parsing interns more strings.
+    if (loader.failed_name != none) {
+        diag.module_name = gpa.dupe(u8, pool.get(loader.failed_name)) catch null;
+    }
+}
+
 /// Like `load_diag`, also searching `opts.library_dirs` and optionally recording module sources.
 pub fn load_diag_opts(
     gpa: std.mem.Allocator,
@@ -139,14 +153,7 @@ pub fn load_diag_opts(
         target,
         opts.record_sources,
     );
-    errdefer {
-        diag.line = loader.diagnostic.line;
-        diag.column = loader.diagnostic.column;
-        // Resolve the name only now: the pool's bytes move as parsing interns more strings.
-        if (loader.failed_name != none) {
-            diag.module_name = gpa.dupe(u8, pool.get(loader.failed_name)) catch null;
-        }
-    }
+    errdefer capture_load_diag(gpa, pool, &loader, diag);
     const root_name = try pool.intern(gpa, name);
     const root = try loader.read_module_in(dirs[0].dir, file, root_name);
     try loader.walk(root);
@@ -220,13 +227,7 @@ pub fn load_workspace(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var loader = Loader.init(gpa, arena.allocator(), null, &.{}, pool, store, target, null);
-    errdefer {
-        diag.line = loader.diagnostic.line;
-        diag.column = loader.diagnostic.column;
-        if (loader.failed_name != none) {
-            diag.module_name = gpa.dupe(u8, pool.get(loader.failed_name)) catch null;
-        }
-    }
+    errdefer capture_load_diag(gpa, pool, &loader, diag);
     try register_virtual_sources(&loader, root_name, virtual_modules);
     const root_sid: ast.StrId = if (root_name.len > 0) blk: {
         const sid = try pool.intern(gpa, root_name);
@@ -295,21 +296,23 @@ fn close_search_dirs(io: std.Io, dirs: []SearchDir) void {
     for (dirs) |*sd| sd.dir.close(io);
 }
 
+fn open_dir_raw(io: std.Io, dir_path: []const u8, opts: std.Io.Dir.OpenOptions) !std.Io.Dir {
+    assert(dir_path.len > 0);
+    return if (std.fs.path.isAbsolute(dir_path))
+        std.Io.Dir.openDirAbsolute(io, dir_path, opts)
+    else
+        std.Io.Dir.cwd().openDir(io, dir_path, opts);
+}
+
 fn open_search_dir(io: std.Io, dir_path: []const u8) !SearchDir {
     assert(dir_path.len > 0);
     assert(dir_path.len <= std.fs.max_path_bytes);
-    const is_abs = std.fs.path.isAbsolute(dir_path);
-    const iter_dir = if (is_abs)
-        std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true })
-    else
-        std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
-    if (iter_dir) |d| return .{ .dir = d, .can_iterate = true } else |err| switch (err) {
-        error.AccessDenied => {
-            const d = if (is_abs)
-                try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
-            else
-                try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-            return .{ .dir = d, .can_iterate = false };
+    if (open_dir_raw(io, dir_path, .{ .iterate = true })) |d| {
+        return .{ .dir = d, .can_iterate = true };
+    } else |err| switch (err) {
+        error.AccessDenied => return .{
+            .dir = try open_dir_raw(io, dir_path, .{}),
+            .can_iterate = false,
         },
         else => return err,
     }
@@ -624,18 +627,31 @@ const Loader = struct {
         return sd.tla_modules.contains(lowered);
     }
 
-    /// A module with no file next to the spec: a sibling module of the root file, else the
-    /// embedded CommunityModules/TLAPS source (as TLC finds them on its classpath).
+    /// A module with no file next to the spec: the embedded CommunityModules/TLAPS source
+    /// (as TLC finds them on its classpath). Siblings are already checked by `resolve`.
     fn resolve_missing(self: *Loader, name: ast.StrId) !ast.ModuleId {
         assert(name < self.pool.count());
         assert(self.scopes.get(.{ .scope = none, .name = name }) == null);
+        assert(self.siblings.get(name) == null);
         self.failed_name = name;
-        if (self.siblings.get(name)) |sibling| {
-            try self.register_name(none, name, sibling);
-            return sibling;
-        }
         const source = bundled.get(self.pool.get(name)) orelse return error.FileNotFound;
         return self.parse_source(source, name);
+    }
+};
+
+const TestEnv = struct {
+    pool: intern.StringPool = undefined,
+    store: ast.AstStore = undefined,
+
+    fn init(self: *TestEnv, gpa: std.mem.Allocator) !void {
+        try self.pool.init_in_place(gpa);
+        errdefer self.pool.deinit(gpa);
+        ast.AstStore.init_in_place(&self.store);
+    }
+
+    fn deinit(self: *TestEnv, gpa: std.mem.Allocator) void {
+        self.store.deinit(gpa);
+        self.pool.deinit(gpa);
     }
 };
 
@@ -644,21 +660,18 @@ test "load all official and adversarial module graphs" {
     const probe = lexer.fixtures[0] ++ ".tla";
     std.Io.Dir.cwd().access(std.testing.io, probe, .{}) catch return error.SkipZigTest;
     inline for (lexer.fixtures) |base| {
-        var pool: intern.StringPool = undefined;
-        try pool.init_in_place(gpa);
-        defer pool.deinit(gpa);
-        var store: ast.AstStore = undefined;
-        ast.AstStore.init_in_place(&store);
-        defer store.deinit(gpa);
+        var te: TestEnv = .{};
+        try te.init(gpa);
+        defer te.deinit(gpa);
         var loaded: Loaded = undefined;
-        load(gpa, std.testing.io, &pool, &store, base ++ ".tla", &loaded) catch |err| {
+        load(gpa, std.testing.io, &te.pool, &te.store, base ++ ".tla", &loaded) catch |err| {
             std.debug.print("{s}: {s}\n", .{ base, @errorName(err) });
             return err;
         };
         defer loaded.deinit(gpa);
         try std.testing.expectEqualStrings(
             std.fs.path.basename(base),
-            pool.get(store.modules.items[loaded.root].name),
+            te.pool.get(te.store.modules.items[loaded.root].name),
         );
         const last = loaded.modules.items[loaded.modules.items.len - 1];
         try std.testing.expectEqual(loaded.root, last);
@@ -668,7 +681,7 @@ test "load all official and adversarial module graphs" {
 test "load nested instances and disk dependencies in order" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tio = test_support.TmpIo.init(std.testing.allocator);
+    var tio = test_support.TmpIo.init(gpa);
     defer tio.deinit();
     try tio.write_file("Root.tla",
         \\---- MODULE Root ----
@@ -700,55 +713,48 @@ test "load nested instances and disk dependencies in order" {
     );
     const path = try tio.join(gpa, "Root.tla");
     defer gpa.free(path);
-
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     var loaded: Loaded = undefined;
-    try load(gpa, io, &pool, &store, path, &loaded);
+    try load(gpa, io, &te.pool, &te.store, path, &loaded);
     defer loaded.deinit(gpa);
     const expected = [_][]const u8{ "Base", "Sibling", "Local", "Other", "Root" };
     try std.testing.expectEqual(expected.len, loaded.modules.items.len);
     for (loaded.modules.items, expected) |id, name| {
-        try std.testing.expectEqualStrings(name, pool.get(store.modules.items[id].name));
+        try std.testing.expectEqualStrings(name, te.pool.get(te.store.modules.items[id].name));
     }
     try std.testing.expectEqual(@as(u32, 2), loaded.builtins.items.len);
-    try std.testing.expectEqualStrings("Naturals", pool.get(loaded.builtins.items[0]));
-    try std.testing.expectEqualStrings("TLC", pool.get(loaded.builtins.items[1]));
+    try std.testing.expectEqualStrings("Naturals", te.pool.get(loaded.builtins.items[0]));
+    try std.testing.expectEqualStrings("TLC", te.pool.get(loaded.builtins.items[1]));
 }
 
 test "failed graphs roll back the AST" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tio = test_support.TmpIo.init(std.testing.allocator);
+    var tio = test_support.TmpIo.init(gpa);
     defer tio.deinit();
     try tio.write_file("A.tla", "---- MODULE A ----\nEXTENDS B\nAop == 0\n====");
     try tio.write_file("B.tla", "---- MODULE B ----\nINSTANCE A\nBop == 0\n====");
     const path = try tio.join(gpa, "A.tla");
     defer gpa.free(path);
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     var loaded: Loaded = undefined;
     try std.testing.expectError(
         error.CircularModuleDependency,
-        load(gpa, io, &pool, &store, path, &loaded),
+        load(gpa, io, &te.pool, &te.store, path, &loaded),
     );
     defer loaded.deinit(gpa);
-    try std.testing.expectEqual(@as(u32, 0), store.modules.items.len);
-    try std.testing.expectEqual(@as(u32, 0), store.nodes.items.len);
+    try std.testing.expectEqual(@as(u32, 0), te.store.modules.items.len);
+    try std.testing.expectEqual(@as(u32, 0), te.store.nodes.items.len);
 }
 
 test "w29 F3: a parse error names its module after the pool grows (>= 45 definitions)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tio = test_support.TmpIo.init(std.testing.allocator);
+    var tio = test_support.TmpIo.init(gpa);
     defer tio.deinit();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
@@ -759,25 +765,22 @@ test "w29 F3: a parse error names its module after the pool grows (>= 45 definit
     try tio.write_file("BigDefs.tla", text.items);
     const path = try tio.join(gpa, "BigDefs.tla");
     defer gpa.free(path);
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     var loaded: Loaded = undefined;
     var diag: LoadDiagnostic = .{};
     defer diag.deinit(gpa);
     try std.testing.expectError(
         error.ExpectedExpression,
-        load_diag(gpa, io, &pool, &store, path, &loaded, &diag),
+        load_diag(gpa, io, &te.pool, &te.store, path, &loaded, &diag),
     );
     defer loaded.deinit(gpa);
-    try std.testing.expect(pool.count() > 64);
+    try std.testing.expect(te.pool.count() > 64);
     try std.testing.expectEqualStrings("BigDefs", diag.module_name.?);
     // The error is at the token after `|->`, `====` on line 65.
     try std.testing.expectEqual(@as(u32, 65), diag.line);
-    try std.testing.expectEqual(@as(u32, 0), store.modules.items.len);
+    try std.testing.expectEqual(@as(u32, 0), te.store.modules.items.len);
 }
 
 test {
@@ -786,12 +789,9 @@ test {
 
 test "load_source resolves bundled CommunityModules and their dependencies" {
     const gpa = std.testing.allocator;
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     var loaded: Loaded = undefined;
     var diagnostic: parser.Diagnostic = .{};
     const text =
@@ -802,11 +802,13 @@ test "load_source resolves bundled CommunityModules and their dependencies" {
         \\EXTENDS TLAPS
         \\====
     ;
-    try load_source(gpa, std.testing.io, &pool, &store, text, &loaded, &diagnostic);
+    try load_source(gpa, std.testing.io, &te.pool, &te.store, text, &loaded, &diagnostic);
     defer loaded.deinit(gpa);
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(gpa);
-    for (loaded.modules.items) |id| try names.append(gpa, pool.get(store.modules.items[id].name));
+    for (loaded.modules.items) |id| {
+        try names.append(gpa, te.pool.get(te.store.modules.items[id].name));
+    }
     const want = [_][]const u8{ "SequencesExt", "IOUtils", "SVG", "TLAPS", "Sib", "Root" };
     for (want) |w| {
         var found = false;
@@ -814,17 +816,17 @@ test "load_source resolves bundled CommunityModules and their dependencies" {
         try std.testing.expect(found);
     }
     try std.testing.expectEqualStrings("Root", names.items[names.items.len - 1]);
-    try std.testing.expectEqualStrings("Naturals", pool.get(loaded.builtins.items[0]));
+    try std.testing.expectEqualStrings("Naturals", te.pool.get(loaded.builtins.items[0]));
     var bad: Loaded = undefined;
     const missing = "---- MODULE R ----\nEXTENDS NotBundled\n====\n";
-    const err = load_source(gpa, std.testing.io, &pool, &store, missing, &bad, &diagnostic);
+    const err = load_source(gpa, std.testing.io, &te.pool, &te.store, missing, &bad, &diagnostic);
     try std.testing.expectError(error.FileNotFound, err);
 }
 
 test "local files still override stdlib and bundled modules when directory cache is active" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tio = test_support.TmpIo.init(std.testing.allocator);
+    var tio = test_support.TmpIo.init(gpa);
     defer tio.deinit();
     try tio.write_file("Root.tla",
         \\---- MODULE Root ----
@@ -832,87 +834,63 @@ test "local files still override stdlib and bundled modules when directory cache
         \\Op == LocalNat + LocalSvg
         \\====
     );
-    try tio.write_file("Naturals.tla",
-        \\---- MODULE Naturals ----
-        \\LocalNat == 42
-        \\====
-    );
-    try tio.write_file("SVG.tla",
-        \\---- MODULE SVG ----
-        \\LocalSvg == 7
-        \\====
-    );
+    try tio.write_file("Naturals.tla", "---- MODULE Naturals ----\nLocalNat == 42\n====");
+    try tio.write_file("SVG.tla", "---- MODULE SVG ----\nLocalSvg == 7\n====");
     const path = try tio.join(gpa, "Root.tla");
     defer gpa.free(path);
-
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     var loaded: Loaded = undefined;
-    try load(gpa, io, &pool, &store, path, &loaded);
+    try load(gpa, io, &te.pool, &te.store, path, &loaded);
     defer loaded.deinit(gpa);
 
     const expected = [_][]const u8{ "Naturals", "SVG", "TLAPS", "Root" };
     try std.testing.expectEqual(expected.len, loaded.modules.items.len);
     for (loaded.modules.items, expected) |id, name| {
-        try std.testing.expectEqualStrings(name, pool.get(store.modules.items[id].name));
+        try std.testing.expectEqualStrings(name, te.pool.get(te.store.modules.items[id].name));
     }
-    const nat_mod = store.modules.items[loaded.modules.items[0]];
-    const nat_defs = ast.AstStore.get_slice(ast.DefId, &store.def_ids, nat_mod.defs);
-    try std.testing.expectEqual(@as(usize, 1), nat_defs.len);
-    try std.testing.expectEqualStrings("LocalNat", pool.get(store.defs.items[nat_defs[0]].name));
-    const svg_mod = store.modules.items[loaded.modules.items[1]];
-    const svg_defs = ast.AstStore.get_slice(ast.DefId, &store.def_ids, svg_mod.defs);
-    try std.testing.expectEqual(@as(usize, 1), svg_defs.len);
-    try std.testing.expectEqualStrings("LocalSvg", pool.get(store.defs.items[svg_defs[0]].name));
-
+    const check_def = struct {
+        fn check(t: *const TestEnv, id: ast.ModuleId, want: []const u8) !void {
+            const mod = t.store.modules.items[id];
+            const defs = ast.AstStore.get_slice(ast.DefId, &t.store.def_ids, mod.defs);
+            try std.testing.expectEqual(@as(usize, 1), defs.len);
+            try std.testing.expectEqualStrings(want, t.pool.get(t.store.defs.items[defs[0]].name));
+        }
+    }.check;
+    try check_def(&te, loaded.modules.items[0], "LocalNat");
+    try check_def(&te, loaded.modules.items[1], "LocalSvg");
     try std.testing.expectEqual(@as(usize, 1), loaded.builtins.items.len);
-    try std.testing.expectEqualStrings("Sequences", pool.get(loaded.builtins.items[0]));
+    try std.testing.expectEqualStrings("Sequences", te.pool.get(loaded.builtins.items[0]));
 }
 
 test "load_diag_opts resolves library_dirs subfolders and records raw sources" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tio = test_support.TmpIo.init(std.testing.allocator);
+    var tio = test_support.TmpIo.init(gpa);
     defer tio.deinit();
     try tio.tmp.dir.createDirPath(io, "lib/sub");
-    try tio.write_file("Main.tla",
-        \\---- MODULE Main ----
-        \\EXTENDS Helper
-        \\Op == HVal
-        \\====
-    );
-    try tio.write_file("lib/sub/Helper.tla",
-        \\---- MODULE Helper ----
-        \\HVal == 99
-        \\====
-    );
+    try tio.write_file("Main.tla", "---- MODULE Main ----\nEXTENDS Helper\nOp == HVal\n====");
+    try tio.write_file("lib/sub/Helper.tla", "---- MODULE Helper ----\nHVal == 99\n====");
     const path = try tio.join(gpa, "Main.tla");
     defer gpa.free(path);
     const lib_path = try tio.join(gpa, "lib/sub");
     defer gpa.free(lib_path);
-
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     var loaded: Loaded = undefined;
     var diag: LoadDiagnostic = .{};
     defer diag.deinit(gpa);
     var sources: std.ArrayList(SourceSlice) = .empty;
     defer free_sources(gpa, &sources);
-    try load_diag_opts(gpa, io, &pool, &store, path, &loaded, &diag, .{
+    try load_diag_opts(gpa, io, &te.pool, &te.store, path, &loaded, &diag, .{
         .library_dirs = &.{ "/nonexistent_tla_lib_dir", lib_path },
         .record_sources = &sources,
     });
     defer loaded.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 2), loaded.modules.items.len);
-    const mod0_name = pool.get(store.modules.items[loaded.modules.items[0]].name);
+    const mod0_name = te.pool.get(te.store.modules.items[loaded.modules.items[0]].name);
     try std.testing.expectEqualStrings("Helper", mod0_name);
     try std.testing.expectEqual(@as(usize, 2), sources.items.len);
 }
@@ -920,7 +898,7 @@ test "load_diag_opts resolves library_dirs subfolders and records raw sources" {
 test "wave25: multi-module file resolves root anywhere with sibling modules" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tio = test_support.TmpIo.init(std.testing.allocator);
+    var tio = test_support.TmpIo.init(gpa);
     defer tio.deinit();
     try tio.write_file("Root.tla",
         \\---- MODULE Before ----
@@ -937,28 +915,22 @@ test "wave25: multi-module file resolves root anywhere with sibling modules" {
     );
     const path = try tio.join(gpa, "Root.tla");
     defer gpa.free(path);
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     var loaded: Loaded = undefined;
-    try load(gpa, io, &pool, &store, path, &loaded);
+    try load(gpa, io, &te.pool, &te.store, path, &loaded);
     defer loaded.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 3), loaded.modules.items.len);
-    const root_name = pool.get(store.modules.items[loaded.root].name);
+    const root_name = te.pool.get(te.store.modules.items[loaded.root].name);
     try std.testing.expectEqualStrings("Root", root_name);
 }
 
 test "load_workspace resolves virtual modules, stdlib, and rejects duplicates or mismatches" {
     const gpa = std.testing.allocator;
-    var pool: intern.StringPool = undefined;
-    try pool.init_in_place(gpa);
-    defer pool.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    ast.AstStore.init_in_place(&store);
-    defer store.deinit(gpa);
+    var te: TestEnv = .{};
+    try te.init(gpa);
+    defer te.deinit(gpa);
     const main_src =
         \\---- MODULE Main ----
         \\EXTENDS Naturals, Helper
@@ -966,54 +938,29 @@ test "load_workspace resolves virtual modules, stdlib, and rejects duplicates or
         \\Op == HVal + I!LVal
         \\====
     ;
-    const helper_src =
-        \\---- MODULE Helper ----
-        \\HVal == 1
-        \\====
-    ;
-    const leaf_src =
-        \\---- MODULE Leaf ----
-        \\LVal == 2
-        \\====
-    ;
+    const helper_src = "---- MODULE Helper ----\nHVal == 1\n====";
+    const leaf_src = "---- MODULE Leaf ----\nLVal == 2\n====";
     var loaded: Loaded = undefined;
     var diag: LoadDiagnostic = .{};
     defer diag.deinit(gpa);
-    try load_workspace(
-        gpa,
-        &pool,
-        &store,
-        "Main",
-        main_src,
-        &.{
-            .{ .name = "Helper", .bytes = helper_src },
-            .{ .name = "Leaf", .bytes = leaf_src },
-        },
-        &loaded,
-        &diag,
-    );
+    try load_workspace(gpa, &te.pool, &te.store, "Main", main_src, &.{
+        .{ .name = "Helper", .bytes = helper_src },
+        .{ .name = "Leaf", .bytes = leaf_src },
+    }, &loaded, &diag);
     defer loaded.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 3), loaded.modules.items.len);
-    try std.testing.expectEqualStrings("Main", pool.get(store.modules.items[loaded.root].name));
+    const root_name = te.pool.get(te.store.modules.items[loaded.root].name);
+    try std.testing.expectEqualStrings("Main", root_name);
 
     var dup_loaded: Loaded = undefined;
     var dup_diag: LoadDiagnostic = .{};
     defer dup_diag.deinit(gpa);
     try std.testing.expectError(
         error.DuplicateModuleName,
-        load_workspace(
-            gpa,
-            &pool,
-            &store,
-            "Main",
-            main_src,
-            &.{
-                .{ .name = "Helper", .bytes = helper_src },
-                .{ .name = "Helper", .bytes = helper_src },
-            },
-            &dup_loaded,
-            &dup_diag,
-        ),
+        load_workspace(gpa, &te.pool, &te.store, "Main", main_src, &.{
+            .{ .name = "Helper", .bytes = helper_src },
+            .{ .name = "Helper", .bytes = helper_src },
+        }, &dup_loaded, &dup_diag),
     );
     try std.testing.expectEqualStrings("Helper", dup_diag.module_name.?);
 
@@ -1022,19 +969,10 @@ test "load_workspace resolves virtual modules, stdlib, and rejects duplicates or
     defer mis_diag.deinit(gpa);
     try std.testing.expectError(
         error.ModuleNameMismatch,
-        load_workspace(
-            gpa,
-            &pool,
-            &store,
-            "Main",
-            main_src,
-            &.{
-                .{ .name = "Helper", .bytes = "---- MODULE Wrong ----\nHVal == 1\n====" },
-                .{ .name = "Leaf", .bytes = leaf_src },
-            },
-            &mis_loaded,
-            &mis_diag,
-        ),
+        load_workspace(gpa, &te.pool, &te.store, "Main", main_src, &.{
+            .{ .name = "Helper", .bytes = "---- MODULE Wrong ----\nHVal == 1\n====" },
+            .{ .name = "Leaf", .bytes = leaf_src },
+        }, &mis_loaded, &mis_diag),
     );
     try std.testing.expectEqualStrings("Helper", mis_diag.module_name.?);
 }

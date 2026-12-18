@@ -1,0 +1,45 @@
+id: zig-no-cwd-create-dir-path
+language: zig
+severity: error
+message: "Do not call cwd.createDirPath / Dir.cwd().createDirPath directly (macOS symlink NotDir bug)."
+note: "Use mem_util.ensure_dir_path(io, dir_path) (or the local openDir-first helper in standalone tools)."
+files:
+  - "src/**/*.zig"
+  - "tools/**/*.zig"
+ignores:
+  - "src/mem_util.zig"
+  - "tools/perf_gate/proc.zig"
+  - "tools/lint/runner/proc.zig"
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - any:
+        - pattern:
+            context: "fn f() void { std.Io.Dir.cwd().createDirPath($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { Io.Dir.cwd().createDirPath($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { Dir.cwd().createDirPath($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { cwd.createDirPath($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { std.Io.Dir.cwd().createDirPathStatus($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { Io.Dir.cwd().createDirPathStatus($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { Dir.cwd().createDirPathStatus($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { cwd.createDirPathStatus($$$); }"
+            selector: call_expression
+    - not:
+        matches: in-zig-test

@@ -150,7 +150,23 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
    - `general_bfs.zig` intra-file clones + vertical splits (`~1.3k` T2 dup)
    Tighten `tiger_file_length.zig` and `tools/hygiene/jscpd-baseline.json` after every reduction
    wave so LOC and clone count can only move monotonically downward.
-6. **Custom `oxlint`-style single-pass Zig AST linter (future):** combine `zlinter`'s `std.zig.Ast`
+   - Wave 4 JIT completed; shared lowering/arch modules (`jit_arch.zig`, `jit_common.zig`,
+     `jit_lower_*.zig`, `gpu_jit_arch.zig`, `gpu_jit_common.zig`, `gpu_jit_lower_*.zig`) factored
+     out of the arch backends.
+6. **Bug-class pre-commit `ast-grep` rules (6 new zero-FP `error` gates):**
+   - `zig-no-cwd-create-dir-path`: bans direct `std.Io.Dir.cwd().createDirPath` /
+     `Dir.cwd().createDirPath` / `cwd.createDirPath` outside `src/mem_util.zig`,
+     `tools/perf_gate/proc.zig`, and `tools/lint/runner/proc.zig` (macOS symlink `NotDir` bug).
+   - `zig-no-a64-x18`: bans `.x18` in `src/*jit*.zig` (reserved macOS Apple Silicon register).
+   - `zig-no-retired-tiers`: bans referencing/importing removed `bitpack_bfs`, `bitpack_infer`,
+     or `aot_c_emit` in `src/**/*.zig` (identifiers and `@import(...)` only, comments ignored).
+   - `zig-no-allocator-ptr-inspect`: bans inspecting `(gpa|alloc|allocator|child).ptr` inside
+     `assert(...)` (stateless allocators set `.ptr = undefined`, causing ReleaseSafe poison UB).
+   - `zig-assert-intfrombool-bound`: bans tautological
+     `assert(@intFromBool(...) <= 1 / < 2 / >= 0)`.
+   - `zig-no-post-deinit-field-read`: bans asserting `$X.capacity` / `$X.count()` / `$X.items.len`
+     `== 0` after `$X.deinit(...)` without re-initializing `$X` to `.empty` / `.{}`.
+7. **Custom `oxlint`-style single-pass Zig AST linter (future):** combine `zlinter`'s `std.zig.Ast`
    rules + `ast-grep`'s Zig patterns + `jscpd`'s prod-only metrics into one zero-dep `< 100 ms`
    binary with built-in ratchet files, `else if`-flattened nesting, type-aware assert quality, and
    non-suppressible rule enforcement baked into the runner.

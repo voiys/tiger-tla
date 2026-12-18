@@ -185,10 +185,27 @@ fn bench_oneshot(gpa: std.mem.Allocator, io: std.Io, ws: ttla.Workspace) !void {
     );
 }
 
+/// Ensure `dir_path` exists, probing `openDir` first so symlinked parents/targets do not
+/// trigger Zig's `createDirPath` `NotDir` check on macOS.
+fn ensure_dir(io: std.Io, dir_path: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openDir(io, dir_path, .{})) |opened| {
+        opened.close(io);
+        return;
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    cwd.createDir(io, dir_path, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+}
+
 fn bench_subprocess(io: std.Io, ttla_path: []const u8) !void {
     assert(ttla_path.len > 0);
     const tmp_dir = "/tmp/ttla-embed-bench";
-    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    try ensure_dir(io, tmp_dir);
     var dir = try std.Io.Dir.cwd().openDir(io, tmp_dir, .{});
     defer dir.close(io);
     try dir.writeFile(io, .{ .sub_path = "RingBase.tla", .data = base_mod });

@@ -1,0 +1,28 @@
+id: zig-no-allocator-ptr-inspect
+language: zig
+severity: error
+message: "Do not inspect stateless Allocator.ptr inside assert(...) (LLVM poison UB in ReleaseSafe)."
+note: "Stateless allocators (smp_allocator, page_allocator, c_allocator) set .ptr = undefined; compare .vtable instead."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  all:
+    - any:
+        - pattern:
+            context: "fn f() void { assert($$$); }"
+            selector: call_expression
+        - pattern:
+            context: "fn f() void { std.debug.assert($$$); }"
+            selector: call_expression
+    - has:
+        stopBy: end
+        kind: field_expression
+        regex: "(?:^|\\.)(gpa|alloc|allocator|child)\\.ptr$"

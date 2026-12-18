@@ -1,0 +1,17 @@
+id: zig-no-a64-x18
+language: zig
+severity: error
+message: "Do not use ARM64 register .x18 in JIT code (reserved platform register on macOS Apple Silicon)."
+note: "Use another caller-saved scratch register instead of x18; Apple Silicon reserves x18 for the OS."
+files:
+  - "src/*jit*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: field_expression
+  has:
+    field: member
+    regex: "^x18$"

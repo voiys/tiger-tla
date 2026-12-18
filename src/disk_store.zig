@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const value = @import("value.zig");
 const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
 
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
@@ -706,7 +707,7 @@ pub fn write_atomic_file(
     if (comptime is_wasm) return error.Unsupported;
     const io = io_opt orelse return error.Unsupported;
     const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, dir_path) catch return error.IoError;
+    mem_util.ensure_dir_path(io, dir_path) catch return error.IoError;
     const final_path = try join_path(gpa, dir_path, file_name);
     defer gpa.free(final_path);
     const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{final_path});
@@ -808,7 +809,7 @@ pub const DiskLevelWriter = struct {
         if (comptime is_wasm) return error.Unsupported;
         const io = io_opt orelse return error.Unsupported;
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(io, dir_path) catch return error.IoError;
+        mem_util.ensure_dir_path(io, dir_path) catch return error.IoError;
         var nb: [32]u8 = undefined;
         const full = try join_path(gpa, dir_path, level_filename(&nb, lvl));
         defer gpa.free(full);
@@ -819,12 +820,7 @@ pub const DiskLevelWriter = struct {
             return error.IoError;
         };
         assert(hdr.len == file_header_len);
-        return .{
-            .io = io,
-            .file = file,
-            .file_off = file_header_len,
-            .open = true,
-        };
+        return .{ .io = io, .file = file, .file_off = file_header_len, .open = true };
     }
 
     pub fn deinit(self: *DiskLevelWriter, gpa: std.mem.Allocator) void {
@@ -1267,7 +1263,7 @@ fn stream_copy_atomic(
     assert(src_dir.len > 0 and dst_dir.len > 0);
     assert(buf.len >= 4096);
     const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, dst_dir) catch return error.IoError;
+    mem_util.ensure_dir_path(io, dst_dir) catch return error.IoError;
     const src_path = try join_path(gpa, src_dir, file_name);
     defer gpa.free(src_path);
     const dst_path = try join_path(gpa, dst_dir, file_name);
@@ -1338,7 +1334,7 @@ const FpRunWriter = struct {
         assert(dir_path.len > 0);
         assert(part < fp_num_partitions and gen > 0);
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(io, dir_path) catch return error.IoError;
+        mem_util.ensure_dir_path(io, dir_path) catch return error.IoError;
         var nb: [32]u8 = undefined;
         const final_path = try join_path(gpa, dir_path, fp_run_filename(&nb, part, gen));
         errdefer gpa.free(final_path);
@@ -1619,7 +1615,7 @@ pub const DiskFpStore = struct {
         assert(std.math.isPowerOfTwo(budget.bloom_words_per_part));
         if (comptime is_wasm) return error.Unsupported;
         const io = io_opt orelse return error.Unsupported;
-        std.Io.Dir.cwd().createDirPath(io, dir_path) catch return error.IoError;
+        mem_util.ensure_dir_path(io, dir_path) catch return error.IoError;
         const owned_dir = try gpa.dupe(u8, dir_path);
         errdefer gpa.free(owned_dir);
         const cache = try gpa.alloc(FpCacheSlot, budget.cache_slots);
@@ -2338,7 +2334,7 @@ pub const DiskTraceLog = struct {
         assert(self.dir_path.len > 0);
         if (self.file_open) return;
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(self.io, self.dir_path) catch return error.IoError;
+        mem_util.ensure_dir_path(self.io, self.dir_path) catch return error.IoError;
         const full = try join_path(gpa, self.dir_path, self.file_name);
         defer gpa.free(full);
         var file = cwd.createFile(self.io, full, .{ .read = true, .truncate = true }) catch
@@ -2418,7 +2414,7 @@ pub const DiskTraceLog = struct {
         assert(ckpt_dir.len > 0 and ckpt_name.len > 0);
         if (comptime is_wasm) return error.Unsupported;
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(self.io, ckpt_dir) catch return error.IoError;
+        mem_util.ensure_dir_path(self.io, ckpt_dir) catch return error.IoError;
         const final_path = try join_path(gpa, ckpt_dir, ckpt_name);
         defer gpa.free(final_path);
         const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{final_path});

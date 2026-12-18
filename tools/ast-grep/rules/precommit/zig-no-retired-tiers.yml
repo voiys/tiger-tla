@@ -1,0 +1,21 @@
+id: zig-no-retired-tiers
+language: zig
+severity: error
+message: "Do not reference or import retired tiers (bitpack_bfs, bitpack_infer, aot_c_emit)."
+note: "These legacy tiers were removed; use the unified general/packed JIT engines instead."
+files:
+  - "src/**/*.zig"
+  - "tools/**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - all:
+        - kind: identifier
+        - regex: "^(bitpack_bfs|bitpack_infer|aot_c_emit)$"
+    - all:
+        - kind: builtin_function
+        - regex: "^@import\\s*\\(\\s*\"[^\"]*(bitpack_bfs|bitpack_infer|aot_c_emit)[^\"]*\"\\s*\\)$"
