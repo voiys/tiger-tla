@@ -26,6 +26,7 @@ const packed_row = @import("packed_row.zig");
 const por = @import("por.zig");
 const simulate = @import("simulate.zig");
 const spin_barrier = @import("spin_barrier.zig");
+const mem_util = @import("mem_util.zig");
 const disk_store = @import("disk_store.zig");
 
 const ValueId = value.ValueId;
@@ -1417,10 +1418,7 @@ const PackedSymPlan = struct {
         if (self.slot_orb_idx.len > 0) gpa.free(self.slot_orb_idx);
         if (self.bit_perm_lo.len > 0) gpa.free(self.bit_perm_lo);
         if (self.bit_perm_hi.len > 0) gpa.free(self.bit_perm_hi);
-        self.leaf_orbs.deinit(gpa);
-        self.leaf_sym_fps.deinit(gpa);
-        self.leaf_pm_lo.deinit(gpa);
-        self.leaf_pm_hi.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.* = .{};
     }
 
@@ -2053,14 +2051,7 @@ const WorkerLocalSym = struct {
     fn deinit(self: *WorkerLocalSym, gpa: std.mem.Allocator) void {
         assert(self.orbs.items.len <= packed_row.max_local_leaves);
         assert(self.pm_lo.items.len == self.pm_hi.items.len);
-        self.orbs.deinit(gpa);
-        self.sym_fps.deinit(gpa);
-        self.pm_lo.deinit(gpa);
-        self.pm_hi.deinit(gpa);
-        self.ephem_orbs.deinit(gpa);
-        self.ephem_sym_fps.deinit(gpa);
-        self.ephem_pm_lo.deinit(gpa);
-        self.ephem_pm_hi.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.* = .{};
     }
 
@@ -2303,36 +2294,13 @@ const DirectSym = struct {
     fn deinit(self: *DirectSym, gpa: std.mem.Allocator) void {
         assert(self.block_count <= max_sym_blocks);
         assert(self.elem_count <= max_sym_elems);
-        self.model_lut.deinit(gpa);
-        self.undo.deinit(gpa);
-        self.frames.deinit(gpa);
         self.memo.deinit(gpa);
-        self.scan_work.deinit(gpa);
-        self.flat_nodes.deinit(gpa);
-        self.flat_children.deinit(gpa);
-        self.flat_meta.deinit(gpa);
-        self.flat_roots.deinit(gpa);
-        self.build_stack.deinit(gpa);
-        self.build_out.deinit(gpa);
-        self.build_has_sym.deinit(gpa);
-        self.node_h.deinit(gpa);
-        self.node_ctx.deinit(gpa);
-        self.fp_buf.deinit(gpa);
-        self.moving_flags.deinit(gpa);
-        self.moving_idx.deinit(gpa);
-        self.moving_roots.deinit(gpa);
-        self.orbit_parent_vars.deinit(gpa);
-        self.orbit_parent_vids.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         if (self.orbit_slots.len > 0) gpa.free(self.orbit_slots);
         if (self.orbit_fps.len > 0) gpa.free(self.orbit_fps);
         if (self.term_cache_keys.len > 0) gpa.free(self.term_cache_keys);
         if (self.term_cache_lo.len > 0) gpa.free(self.term_cache_lo);
         if (self.term_cache_hi.len > 0) gpa.free(self.term_cache_hi);
-        self.orb_stack.deinit(gpa);
-        self.orb_res.deinit(gpa);
-        self.orb_fp_stk.deinit(gpa);
-        self.packed_orb_res.deinit(gpa);
-        self.packed_orb_fps.deinit(gpa);
         self.* = .{};
     }
 
@@ -6196,11 +6164,9 @@ const Frontier = struct {
         assert(env.pool.consistent());
         if (self.curr_entries != 0) release_arena(&env.pool.arenas[1], env.gpa);
         release_arena(&self.next_level_arena, env.gpa);
-        inline for (.{
-            &self.curr_rows,  &self.next_rows, &self.curr_packed, &self.next_packed,
-            &self.curr_accs,  &self.next_accs, &self.shallow,     &self.curr_remap,
-            &self.temp_remap, &self.work,      &self.kids,        &self.index,
-        }) |list| list.deinit(gpa);
+        self.curr_remap.deinit(gpa);
+        self.temp_remap.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     fn advance_packed(self: *Frontier, gpa: std.mem.Allocator, end: u32) void {
@@ -7471,17 +7437,11 @@ const GeneralWorker = struct {
         self.local_sym.deinit(gpa);
         self.direct_sym.deinit(gpa);
         self.vm.deinit(gpa);
-        self.outdeg.deinit(gpa);
         if (self.seen_fp_cache.len > 0) gpa.free(self.seen_fp_cache);
         self.seen_fp_cache = &.{};
-        inline for (.{
-            &self.rows,        &self.acts,             &self.por_ords,       &self.por_keys,
-            &self.perm_memo,   &self.perm_work,        &self.perm_keys,      &self.perm_values,
-            &self.perm_order,  &self.perm_best,        &self.perm_candidate, &self.staged_rows,
-            &self.packed_rows, &self.staged_packed,    &self.packed_succs,   &self.packed_old_edges,
-            &self.parents,     &self.succs,            &self.stage_work,     &self.temp_stage,
-            &self.curr_stage,  &self.curr_stage_remap,
-        }) |list| list.deinit(gpa);
+        self.perm_memo.deinit(gpa);
+        self.curr_stage_remap.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.env_storage.deinit_worker();
         self.initialized = false;
     }
@@ -8461,43 +8421,44 @@ const GeneralWorker = struct {
         if (lh.hit) {
             if (!try self.check_succ_preds(s, t, ai, false)) return false;
             if (!lh.need_stage) {
-                if (!ck.record) return true;
-                if (!ck.opts.wants_exact_graph() and
-                    self.parent_has_staged(succ_start, no_parent, key.fp)) return true;
-                try self.succs.append(self.gpa, .{
-                    .ordinal = ordinal,
-                    .ai = ai,
-                    .old_id = no_parent,
-                    .fp = key.fp,
-                    .acc = key.acc,
-                    .best_perm = key.best_perm,
-                    .row_start = invalid,
-                    .view_val = none,
-                    .canon_start = 0,
-                });
+                try self.note_seen_succ(ck, key, ai, ordinal, succ_start);
                 return true;
             }
             return self.stage_pending_succ(ck, t, ai, ordinal, no_parent, no_parent, key);
         }
         if (!try self.check_succ_preds(s, t, ai, true)) return false;
         if (!ls.insert_ok(key.fp, sid)) {
-            if (!ck.record) return true;
-            if (!ck.opts.wants_exact_graph() and
-                self.parent_has_staged(succ_start, no_parent, key.fp)) return true;
-            try self.succs.append(self.gpa, .{
-                .ordinal = ordinal,
-                .ai = ai,
-                .old_id = no_parent,
-                .fp = key.fp,
-                .acc = key.acc,
-                .best_perm = key.best_perm,
-                .row_start = invalid,
-                .view_val = none,
-                .canon_start = 0,
-            });
+            try self.note_seen_succ(ck, key, ai, ordinal, succ_start);
             return true;
         }
         return self.stage_pending_succ(ck, t, ai, ordinal, no_parent, no_parent, key);
+    }
+
+    /// A successor already in the level set: record its graph edge once per parent, if kept.
+    inline fn note_seen_succ(
+        self: *GeneralWorker,
+        ck: *const Checker,
+        key: Checker.StateKey,
+        ai: i32,
+        ordinal: u32,
+        succ_start: u32,
+    ) value.Error!void {
+        assert(succ_start <= self.succs.items.len);
+        assert(self.succs.items.len < no_parent);
+        if (!ck.record) return;
+        if (!ck.opts.wants_exact_graph() and
+            self.parent_has_staged(succ_start, no_parent, key.fp)) return;
+        try self.succs.append(self.gpa, .{
+            .ordinal = ordinal,
+            .ai = ai,
+            .old_id = no_parent,
+            .fp = key.fp,
+            .acc = key.acc,
+            .best_perm = key.best_perm,
+            .row_start = invalid,
+            .view_val = none,
+            .canon_start = 0,
+        });
     }
 
     fn check_succ_preds(
@@ -8778,23 +8739,10 @@ const GeneralWorker = struct {
             .leaves = &ck.packed_leaves,
             .intern_fn = intern_leaf_worker_cb,
         };
-        var pctx: general_ir.PackedExecCtx = .{
-            .schema = &ck.packed_schema,
-            .leaves = &ck.packed_leaves,
-            .wbuf = &self.leaf_buf,
-            .interner = interner,
-            .op_cache = &self.op_cache,
-            .cur_slots = cur_slots,
-            .out_packed_rows = &self.packed_rows,
-            .out_packed_gpa = self.gpa,
-            .code = if (ck.packed_code.code.len > 0) ck.packed_code.code else null,
-            .spans = if (ck.packed_code.spans.len > 0) ck.packed_code.spans else null,
-            .rec_entries = ck.packed_code.rec_entries,
-            .bitset_descs = ck.packed_code.bitset_descs,
-            .bitset_masks = ck.packed_code.bitset_masks,
-            .pcode = if (ck.packed_code.code.len > 0) &ck.packed_code else null,
-            .type_cache = if (ck.packed_code.type_sets.len > 0) &ck.packed_type_cache else null,
-        };
+        var pctx = ck.make_pred_pctx(cur_slots, null, &self.leaf_buf, &self.op_cache);
+        pctx.interner = interner;
+        pctx.out_packed_rows = &self.packed_rows;
+        pctx.out_packed_gpa = self.gpa;
         return self.expand_actions_packed_dispatch(ck, cm, cur_slots, interner, &pctx);
     }
 
@@ -12347,22 +12295,13 @@ const Checker = struct {
         if (self.frontier) |*front| front.deinit(self.env, gpa);
         self.por_plan.deinit(gpa);
         self.vm.deinit(gpa);
-        inline for (.{
-            &self.states,        &self.parent,         &self.level,       &self.act,
-            &self.inits,         &self.outdeg,         &self.edge_deg,    &self.edge_to,
-            &self.edge_act,      &self.edge_raw_rows,  &self.expand_row,  &self.perm_memo,
-            &self.perm_work,     &self.perm_keys,      &self.perm_values, &self.perm_order,
-            &self.perm_best,     &self.perm_candidate, &self.step,        &self.step_act,
-            &self.possible_hits, &self.state_perm,     &self.state_accs,  &self.view_keys,
-            &self.canon_keys,    &self.por_ords,       &self.por_keys,    &self.dedup_queries,
-            &self.dedup_refs,    &self.dedup_hits,     &self.spill_buf,
-        }) |list| list.deinit(gpa);
+        self.perm_memo.deinit(gpa);
+        mem_util.deinit_fields_except(self, gpa, &.{ "rows", "acts", "perms" });
         self.direct_sym.deinit(gpa);
         self.rows.deinit(self.env.gpa);
         self.acts.deinit(self.env.gpa);
         for (self.perms.items) |*m| m.deinit(gpa);
         self.perms.deinit(gpa);
-        self.flat_perms.deinit(gpa);
         self.leaf_pred_cache.deinit(gpa);
         if (self.fast_con_slots.len > 0) gpa.free(self.fast_con_slots);
         self.packed_sym.deinit(gpa);
@@ -12373,15 +12312,12 @@ const Checker = struct {
         self.packed_schema.deinit(gpa);
         self.packed_leaves.deinit(gpa);
         self.packed_all.deinit(gpa);
-        self.record_curr_accs.deinit(gpa);
-        self.record_next_accs.deinit(gpa);
         if (self.recent_fps.len > 0) gpa.free(self.recent_fps);
         self.fast_fps.deinit(gpa);
         if (self.dense_bits.len > 0) gpa.free(self.dense_bits);
         if (self.dense_flat_table.len > 0) gpa.free(self.dense_flat_table);
         for (&self.dense_rc_elems) |*sl| if (sl.len > 0) gpa.free(sl.*);
         for (&self.dense_ord_rows) |*r| r.deinit(gpa);
-        self.packed_rows.deinit(gpa);
         self.fps.deinit(gpa);
     }
 
@@ -15476,26 +15412,11 @@ const Checker = struct {
         assert(cur_slots.len == self.packed_schema.total_slots);
         const env = self.env;
         const cm = &env.compiled;
-        var pctx: general_ir.PackedExecCtx = .{
-            .schema = &self.packed_schema,
-            .leaves = &self.packed_leaves,
-            .interner = interner,
-            .op_cache = &self.packed_op_cache,
-            .cur_slots = cur_slots,
-            .out_packed_rows = &self.packed_rows,
-            .out_packed_gpa = self.gpa,
-            .code = if (self.packed_code.code.len > 0) self.packed_code.code else null,
-            .spans = if (self.packed_code.spans.len > 0) self.packed_code.spans else null,
-            .rec_entries = self.packed_code.rec_entries,
-            .bitset_descs = self.packed_code.bitset_descs,
-            .bitset_masks = self.packed_code.bitset_masks,
-            .pcode = if (self.packed_code.code.len > 0) &self.packed_code else null,
-            .type_cache = if (self.packed_code.type_sets.len > 0) &self.packed_type_cache else null,
-            .dense_bits_ptr = if (self.dense_active and self.dense_flat_table.len > 0 and
-                self.can_fast_stutter()) @intFromPtr(self.dense_bits.ptr) else 0,
-            .dense_table_ptr = if (self.dense_active and self.dense_flat_table.len > 0 and
-                self.can_fast_stutter()) @intFromPtr(self.dense_flat_table.ptr) else 0,
-        };
+        var pctx = self.init_batch_pctx(cur_slots, interner);
+        const dense_ok = self.dense_active and self.dense_flat_table.len > 0 and
+            self.can_fast_stutter();
+        pctx.dense_bits_ptr = if (dense_ok) @intFromPtr(self.dense_bits.ptr) else 0;
+        pctx.dense_table_ptr = if (dense_ok) @intFromPtr(self.dense_flat_table.ptr) else 0;
         return self.expand_actions_packed_master_dispatch(
             cm,
             sid,
@@ -16165,22 +16086,11 @@ const Checker = struct {
     ) general_ir.PackedExecCtx {
         assert(self.packed_active);
         assert(cur_slots.len == self.packed_schema.total_slots);
-        return .{
-            .schema = &self.packed_schema,
-            .leaves = &self.packed_leaves,
-            .interner = interner,
-            .op_cache = &self.packed_op_cache,
-            .cur_slots = cur_slots,
-            .out_packed_rows = &self.packed_rows,
-            .out_packed_gpa = self.gpa,
-            .code = if (self.packed_code.code.len > 0) self.packed_code.code else null,
-            .spans = if (self.packed_code.spans.len > 0) self.packed_code.spans else null,
-            .rec_entries = self.packed_code.rec_entries,
-            .bitset_descs = self.packed_code.bitset_descs,
-            .bitset_masks = self.packed_code.bitset_masks,
-            .pcode = if (self.packed_code.code.len > 0) &self.packed_code else null,
-            .type_cache = if (self.packed_code.type_sets.len > 0) &self.packed_type_cache else null,
-        };
+        var pctx = self.make_pred_pctx(cur_slots, null, null, &self.packed_op_cache);
+        pctx.interner = interner;
+        pctx.out_packed_rows = &self.packed_rows;
+        pctx.out_packed_gpa = self.gpa;
+        return pctx;
     }
 
     inline fn expand_one_in_batch(
@@ -19889,32 +19799,40 @@ const Checker = struct {
     fn build_graph(self: *Checker, g: *types.CsrGraph) BfsError!void {
         assert(self.record);
         assert(self.frontier == null);
-        const n = self.count();
+        try self.emit_graph(self.count(), g, false);
+    }
+
+    /// Fills `g` from the recorded lists: copies them, or moves them out when `take`.
+    fn emit_graph(self: *Checker, n: u32, g: *types.CsrGraph, comptime take: bool) BfsError!void {
+        assert(n == self.total_distinct);
         if (n == 0) {
             g.* = types.CsrGraph.init_empty();
             return;
         }
+        assert(self.parent.items.len == n);
+        assert(self.level.items.len == n and self.act.items.len == n);
         const e: u32 = @intCast(self.edge_to.items.len);
-        const init_indices = try self.gpa.dupe(u32, self.inits.items);
-        errdefer self.gpa.free(init_indices);
         const offsets = try self.gpa.alloc(u32, n + 1);
         errdefer self.gpa.free(offsets);
-        const edges = try self.gpa.dupe(u32, self.edge_to.items);
+        self.fill_offsets(n, e, offsets);
+        if (take) self.edge_deg.clearAndFree(self.gpa);
+        const init_indices = try self.graph_slice(u32, &self.inits, take);
+        errdefer self.gpa.free(init_indices);
+        const edges = try self.graph_slice(u32, &self.edge_to, take);
         errdefer self.gpa.free(edges);
-        const edge_acts = try self.gpa.dupe(i32, self.edge_act.items);
+        const edge_acts = try self.graph_slice(i32, &self.edge_act, take);
         errdefer self.gpa.free(edge_acts);
-        const parent = try self.gpa.dupe(u32, self.parent.items);
+        const parent = try self.graph_slice(u32, &self.parent, take);
         errdefer self.gpa.free(parent);
-        const level = try self.gpa.dupe(u32, self.level.items);
+        const level = try self.graph_slice(u32, &self.level, take);
         errdefer self.gpa.free(level);
-        const in_act = try self.gpa.dupe(i32, self.act.items);
+        const in_act = try self.graph_slice(i32, &self.act, take);
         errdefer self.gpa.free(in_act);
         const empty_u32: []u32 = &.{};
         const sym_rows = if (self.edge_raw_rows.items.len > 0)
-            try self.gpa.dupe(u32, self.edge_raw_rows.items)
+            try self.graph_slice(u32, &self.edge_raw_rows, take)
         else
             empty_u32;
-        self.fill_offsets(n, e, offsets);
         const graph: types.CsrGraph = .{
             .state_count = n,
             .init_indices = init_indices,
@@ -19928,6 +19846,17 @@ const Checker = struct {
         };
         graph.validate();
         g.* = graph;
+    }
+
+    inline fn graph_slice(
+        self: *Checker,
+        comptime T: type,
+        list: *std.ArrayList(T),
+        comptime take: bool,
+    ) std.mem.Allocator.Error![]T {
+        assert(list.items.len <= list.capacity);
+        assert(list.items.len < no_parent);
+        return if (take) list.toOwnedSlice(self.gpa) else self.gpa.dupe(T, list.items);
     }
 
     fn release_search_scratch(self: *Checker) void {
@@ -19975,47 +19904,7 @@ const Checker = struct {
     fn take_graph(self: *Checker, n: u32, g: *types.CsrGraph) BfsError!void {
         assert(self.record);
         assert(self.frontier == null);
-        if (n == 0) {
-            g.* = types.CsrGraph.init_empty();
-            return;
-        }
-        assert(self.parent.items.len == n);
-        assert(self.level.items.len == n and self.act.items.len == n);
-        const e: u32 = @intCast(self.edge_to.items.len);
-        const offsets = try self.gpa.alloc(u32, n + 1);
-        errdefer self.gpa.free(offsets);
-        self.fill_offsets(n, e, offsets);
-        self.edge_deg.clearAndFree(self.gpa);
-        const init_indices = try self.inits.toOwnedSlice(self.gpa);
-        errdefer self.gpa.free(init_indices);
-        const edges = try self.edge_to.toOwnedSlice(self.gpa);
-        errdefer self.gpa.free(edges);
-        const edge_acts = try self.edge_act.toOwnedSlice(self.gpa);
-        errdefer self.gpa.free(edge_acts);
-        const parent = try self.parent.toOwnedSlice(self.gpa);
-        errdefer self.gpa.free(parent);
-        const level = try self.level.toOwnedSlice(self.gpa);
-        errdefer self.gpa.free(level);
-        const in_act = try self.act.toOwnedSlice(self.gpa);
-        errdefer self.gpa.free(in_act);
-        const empty_u32: []u32 = &.{};
-        const sym_rows = if (self.edge_raw_rows.items.len > 0)
-            try self.edge_raw_rows.toOwnedSlice(self.gpa)
-        else
-            empty_u32;
-        const graph: types.CsrGraph = .{
-            .state_count = n,
-            .init_indices = init_indices,
-            .offsets = offsets,
-            .edges = edges,
-            .edge_acts = edge_acts,
-            .parent = parent,
-            .level = level,
-            .in_act = in_act,
-            .sym_succ_rows = sym_rows,
-        };
-        graph.validate();
-        g.* = graph;
+        try self.emit_graph(n, g, true);
     }
 };
 
@@ -20174,6 +20063,7 @@ fn run_general_bfs_impl(
 // ==================================================================== tests
 
 const testing = std.testing;
+const test_support = @import("test_support.zig");
 const TestBuilder = eval.TestBuilder;
 const invalid = intern.invalid_id;
 
@@ -20646,6 +20536,32 @@ fn parse_test_model(model: *Model, source: []const u8, cfg: []const u8) !void {
     try model.start(root);
 }
 
+fn open_model(model: *Model, source: []const u8, cfg: []const u8) !void {
+    assert(source.len > 0);
+    _ = try model.init();
+    errdefer model.deinit();
+    try parse_test_model(model, source, cfg);
+    assert(model.started);
+    assert(model.store.nodes.items.len > 0);
+}
+
+/// A fresh `Checker` over `m` with the test allocator, no graph recording and no hooks.
+fn init_checker(m: *Model, opts: types.CheckOptions) !Checker {
+    assert(m.started);
+    assert(opts.workers >= 1);
+    return Checker.init(testing.allocator, &m.env, opts, false, false, null);
+}
+
+/// One fresh `Checker` run over `m`; `min_frontier` overrides the parallel frontier threshold.
+fn run_checker(m: *Model, opts: types.CheckOptions, min_frontier: ?u32) !types.CheckResult {
+    assert(m.started);
+    assert(opts.workers >= 1);
+    var ck = try Checker.init(testing.allocator, &m.env, opts, false, false, null);
+    defer ck.deinit();
+    if (min_frontier) |f| ck.parallel_min_frontier = f;
+    return ck.result(try ck.run());
+}
+
 fn expect_replayed_trace(
     model: *Model,
     status: types.CheckStatus,
@@ -20742,9 +20658,8 @@ test "frontier releases expanded values without promoting them" {
     const cfg = "INIT Init\nNEXT Next\nCONSTANT Limit = 40\nCHECK_DEADLOCK FALSE\n";
     try parse_test_model(&model, replay_model, cfg);
 
-    const gpa = testing.allocator;
     const permanent_count = model.env.pool.perm_count();
-    var checker = try Checker.init(gpa, &model.env, .{}, false, false, null);
+    var checker = try init_checker(&model, .{});
     defer checker.deinit();
     const result = try checker.run();
     try testing.expectEqual(types.CheckStatus.ok, result.status);
@@ -20768,9 +20683,8 @@ fn replay_with_allocator(
     assert(config.len > 0);
     assert(distinct > 0);
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, source, config);
     defer model.deinit();
-    try parse_test_model(&model, source, config);
     var result = try run_general_bfs(gpa, &model.env, .{}, null);
     defer result.deinit(gpa);
     assert(result.status == .invariant);
@@ -20797,9 +20711,8 @@ test "function set membership keeps singleton unions symbolic" {
         \\====
     ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, source, "INIT Init\nNEXT Next\nINVARIANT TypeOk\n");
     defer model.deinit();
-    try parse_test_model(&model, source, "INIT Init\nNEXT Next\nINVARIANT TypeOk\n");
     var result = try model.check(.{});
     defer result.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, result.status);
@@ -20820,9 +20733,8 @@ test "SYMMETRY replay preserves the concrete first-discovered representative" {
     ;
     const cfg = "INIT Init\nNEXT Next\nCONSTANT Nodes = {a, b, c}\nSYMMETRY Sym\nINVARIANT Inv\n";
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, source, cfg);
     defer model.deinit();
-    try parse_test_model(&model, source, cfg);
     try expect_replayed_trace(&model, .invariant, 3);
     try testing.checkAllAllocationFailures(
         testing.allocator,
@@ -20842,12 +20754,11 @@ test "effectful transitions retain states for tracing and execute once per expan
         \\====
     ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, source, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     defer model.deinit();
-    try parse_test_model(&model, source, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
 
     const gpa = testing.allocator;
-    var checker = try Checker.init(gpa, &model.env, .{}, false, false, null);
+    var checker = try init_checker(&model, .{});
     defer checker.deinit();
     try testing.expect(checker.frontier == null);
     var result = try checker.result(try checker.run());
@@ -20869,9 +20780,8 @@ test "replay preserves lazy bindings of a failing successor for ALIAS" {
         \\====
     ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, source, "INIT Init\nNEXT Next\nALIAS Alias\n");
     defer model.deinit();
-    try parse_test_model(&model, source, "INIT Init\nNEXT Next\nALIAS Alias\n");
     try expect_replayed_trace(&model, .runtime_error, 3);
 
     var result = try model.check(.{});
@@ -20895,9 +20805,8 @@ test "action-position lazy function applications enumerate branches and primed a
         \\====
     ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, source, "INIT Init\nNEXT Next\n");
     defer model.deinit();
-    try parse_test_model(&model, source, "INIT Init\nNEXT Next\n");
     var result = try model.check(.{});
     defer result.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, result.status);
@@ -20920,9 +20829,8 @@ test "zero-arity constant def caching: TLCGet is not cached, RandomElement is ca
         \\====
     ;
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, tlc_get_spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     defer m1.deinit();
-    try parse_test_model(&m1, tlc_get_spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     var r1 = try m1.check(.{});
     defer r1.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.invariant, r1.status);
@@ -20940,9 +20848,8 @@ test "zero-arity constant def caching: TLCGet is not cached, RandomElement is ca
         \\====
     ;
     var m2: Model = undefined;
-    _ = try m2.init();
+    try open_model(&m2, rand_spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     defer m2.deinit();
-    try parse_test_model(&m2, rand_spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     var r2 = try m2.check(.{});
     defer r2.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r2.status);
@@ -21061,51 +20968,61 @@ fn make_rand_sym_state(
     out[5] = try pool.mk_fcn_pairs(&b_mvs, &v5);
 }
 
+const direct_sym_src =
+    \\---- MODULE DirectSymSym43 ----
+    \\EXTENDS TLC
+    \\CONSTANTS A, B, Fix
+    \\VARIABLES v0, v1, v2, v3, v4, v5
+    \\Sym == Permutations(A) \cup Permutations(B)
+    \\Init == v0 = 0 /\ v1 = {} /\ v2 = [x \in A |-> 0] /\ v3 = [x \in B |-> Fix]
+    \\        /\ v4 = [ka |-> 0, kb |-> 0, kn |-> 0] /\ v5 = 0
+    \\Next == UNCHANGED <<v0, v1, v2, v3, v4, v5>>
+    \\====
+;
+const direct_sym_cfg =
+    \\CONSTANTS
+    \\  A = {a1, a2, a3, a4}
+    \\  B = {b1, b2, b3}
+    \\  Fix = fix0
+    \\INIT Init
+    \\NEXT Next
+    \\SYMMETRY Sym
+    \\
+;
+
+/// Model values for the `direct_sym_src` constants: A = a1..a4, B = b1..b3, Fix, record keys.
+fn sym_atoms(env: *ModelEnv) !struct { [4]ValueId, [3]ValueId, ValueId, [3]intern.StrId } {
+    assert(env.frozen);
+    const pool = &env.pool;
+    var a_mvs: [4]ValueId = undefined;
+    var b_mvs: [3]ValueId = undefined;
+    for ([_][]const u8{ "a1", "a2", "a3", "a4" }, 0..) |nm, i| {
+        a_mvs[i] = try pool.mk_model(env.strings.lookup(nm).?);
+    }
+    for ([_][]const u8{ "b1", "b2", "b3" }, 0..) |nm, i| {
+        b_mvs[i] = try pool.mk_model(env.strings.lookup(nm).?);
+    }
+    const fixed_mv = try pool.mk_model(env.strings.lookup("fix0").?);
+    const keys = [3]intern.StrId{
+        env.strings.lookup("ka").?,
+        env.strings.lookup("kb").?,
+        env.strings.lookup("kn").?,
+    };
+    assert(a_mvs[0] != a_mvs[1] and a_mvs[0] != b_mvs[0]);
+    return .{ a_mvs, b_mvs, fixed_mv, keys };
+}
+
 test "DirectSym exactness oracle matches brute-force over all 144 perms of Sym(4) x Sym(3)" {
-    const src =
-        \\---- MODULE DirectSymOracle ----
-        \\EXTENDS TLC
-        \\CONSTANTS A, B, Fix
-        \\VARIABLES v0, v1, v2, v3, v4, v5
-        \\Sym == Permutations(A) \cup Permutations(B)
-        \\Init == v0 = 0 /\ v1 = {} /\ v2 = [x \in A |-> 0] /\ v3 = [x \in B |-> Fix]
-        \\        /\ v4 = [ka |-> 0, kb |-> 0, kn |-> 0] /\ v5 = 0
-        \\Next == UNCHANGED <<v0, v1, v2, v3, v4, v5>>
-        \\====
-    ;
-    const cfg =
-        \\CONSTANTS
-        \\  A = {a1, a2, a3, a4}
-        \\  B = {b1, b2, b3}
-        \\  Fix = fix0
-        \\INIT Init
-        \\NEXT Next
-        \\SYMMETRY Sym
-        \\
-    ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, direct_sym_src, direct_sym_cfg);
     defer model.deinit();
-    try parse_test_model(&model, src, cfg);
-    const gpa = testing.allocator;
-    var checker = try Checker.init(gpa, &model.env, .{}, false, false, null);
+    var checker = try init_checker(&model, .{});
     defer checker.deinit();
     try checker.load_symmetry();
     try testing.expect(checker.direct_sym.active());
     try testing.expectEqual(@as(usize, 0), checker.perms.items.len);
     const pool = &model.env.pool;
-    const a_names = [4][]const u8{ "a1", "a2", "a3", "a4" };
-    const b_names = [3][]const u8{ "b1", "b2", "b3" };
-    var a_mvs: [4]ValueId = undefined;
-    var b_mvs: [3]ValueId = undefined;
-    for (a_names, 0..) |nm, i| a_mvs[i] = try pool.mk_model(model.env.strings.lookup(nm).?);
-    for (b_names, 0..) |nm, i| b_mvs[i] = try pool.mk_model(model.env.strings.lookup(nm).?);
-    const fixed_mv = try pool.mk_model(model.env.strings.lookup("fix0").?);
-    const f_names = [3]intern.StrId{
-        model.env.strings.lookup("ka").?,
-        model.env.strings.lookup("kb").?,
-        model.env.strings.lookup("kn").?,
-    };
+    const a_mvs, const b_mvs, const fixed_mv, const f_names = try sym_atoms(&model.env);
     var prng = std.Random.DefaultPrng.init(0x51AA_04AC1E);
     const rnd = prng.random();
     var trial: u32 = 0;
@@ -21148,9 +21065,8 @@ test "DirectSym handles Sym(9) (362,880 > sym_group_max) without truncation" {
         \\
     ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, src, cfg);
     defer model.deinit();
-    try parse_test_model(&model, src, cfg);
     var res = try model.check(.{ .check_deadlock = false });
     defer res.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, res.status);
@@ -21164,49 +21080,15 @@ test "DirectSym handles Sym(9) (362,880 > sym_group_max) without truncation" {
 }
 
 test "DirectSym.canonical_fp full 144-perm orbit invariance and ties (Sym(4) x Sym(3))" {
-    const src =
-        \\---- MODULE DirectSymCanonFpOrbit ----
-        \\EXTENDS TLC
-        \\CONSTANTS A, B, Fix
-        \\VARIABLES v0, v1, v2, v3, v4, v5
-        \\Sym == Permutations(A) \cup Permutations(B)
-        \\Init == v0 = 0 /\ v1 = {} /\ v2 = [x \in A |-> 0] /\ v3 = [x \in B |-> Fix]
-        \\        /\ v4 = [ka |-> 0, kb |-> 0, kn |-> 0] /\ v5 = 0
-        \\Next == UNCHANGED <<v0, v1, v2, v3, v4, v5>>
-        \\====
-    ;
-    const cfg =
-        \\CONSTANTS
-        \\  A = {a1, a2, a3, a4}
-        \\  B = {b1, b2, b3}
-        \\  Fix = fix0
-        \\INIT Init
-        \\NEXT Next
-        \\SYMMETRY Sym
-        \\
-    ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, direct_sym_src, direct_sym_cfg);
     defer model.deinit();
-    try parse_test_model(&model, src, cfg);
-    const gpa = testing.allocator;
-    var checker = try Checker.init(gpa, &model.env, .{}, false, false, null);
+    var checker = try init_checker(&model, .{});
     defer checker.deinit();
     try checker.load_symmetry();
     try testing.expect(checker.direct_sym.active());
     const pool = &model.env.pool;
-    const a_names = [4][]const u8{ "a1", "a2", "a3", "a4" };
-    const b_names = [3][]const u8{ "b1", "b2", "b3" };
-    var a_mvs: [4]ValueId = undefined;
-    var b_mvs: [3]ValueId = undefined;
-    for (a_names, 0..) |nm, i| a_mvs[i] = try pool.mk_model(model.env.strings.lookup(nm).?);
-    for (b_names, 0..) |nm, i| b_mvs[i] = try pool.mk_model(model.env.strings.lookup(nm).?);
-    const fixed_mv = try pool.mk_model(model.env.strings.lookup("fix0").?);
-    const f_names = [3]intern.StrId{
-        model.env.strings.lookup("ka").?,
-        model.env.strings.lookup("kb").?,
-        model.env.strings.lookup("kn").?,
-    };
+    const a_mvs, const b_mvs, const fixed_mv, const f_names = try sym_atoms(&model.env);
     const r0 = try pool.mk_record(&f_names, &.{ a_mvs[0], b_mvs[0], try pool.mk_int(1) });
     const r1 = try pool.mk_record(&f_names, &.{ a_mvs[1], b_mvs[0], try pool.mk_int(1) });
     const tied_st = [6]ValueId{
@@ -21301,16 +21183,15 @@ test "DirectSym.canonical_fp {1,2} vs 1..2 parity and multi-block state count pa
         \\
     ;
     var model: Model = undefined;
-    _ = try model.init();
+    try open_model(&model, src, cfg);
     defer model.deinit();
-    try parse_test_model(&model, src, cfg);
     const gpa = testing.allocator;
     var res_fast = try model.check(.{ .check_deadlock = false });
     defer res_fast.deinit(gpa);
     var res_exact = try model.check(.{ .check_deadlock = false, .exact_keys = true });
     defer res_exact.deinit(gpa);
     try expect_results_exact(&res_fast, &res_exact);
-    var ck = try Checker.init(gpa, &model.env, .{}, false, false, null);
+    var ck = try init_checker(&model, .{});
     defer ck.deinit();
     try ck.load_symmetry();
     const pool = &model.env.pool;
@@ -21415,39 +21296,29 @@ const parallel_wide_spec =
     \\====
 ;
 
+const parallel_wide_cases = [_]struct { cfg: []const u8, want: types.CheckStatus }{
+    .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n", .want = .ok },
+    .{
+        .cfg = "INIT Init\nNEXT Next\nINVARIANT InvBad\nCHECK_DEADLOCK FALSE\n",
+        .want = .invariant,
+    },
+    .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\n", .want = .deadlock },
+    .{
+        .cfg = "INIT Init\nNEXT Next\nPROPERTY ActBad\nCHECK_DEADLOCK FALSE\n",
+        .want = .action_property,
+    },
+};
+
 test "ordered parallel general BFS matches w=1 across w=2,4,8 (ok, inv, deadlock, act)" {
-    const cases = [_]struct { cfg: []const u8, want: types.CheckStatus }{
-        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n", .want = .ok },
-        .{
-            .cfg = "INIT Init\nNEXT Next\nINVARIANT InvBad\nCHECK_DEADLOCK FALSE\n",
-            .want = .invariant,
-        },
-        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\n", .want = .deadlock },
-        .{
-            .cfg = "INIT Init\nNEXT Next\nPROPERTY ActBad\nCHECK_DEADLOCK FALSE\n",
-            .want = .action_property,
-        },
-    };
-    for (cases) |tc| {
+    for (parallel_wide_cases) |tc| {
         var m: Model = undefined;
-        _ = try m.init();
+        try open_model(&m, parallel_wide_spec, tc.cfg);
         defer m.deinit();
-        try parse_test_model(&m, parallel_wide_spec, tc.cfg);
         var r1 = try m.check(.{ .workers = 1 });
         defer r1.deinit(testing.allocator);
         try testing.expectEqual(tc.want, r1.status);
         for ([_]u32{ 2, 4, 8 }) |w| {
-            var ck = try Checker.init(
-                testing.allocator,
-                &m.env,
-                .{ .workers = w },
-                false,
-                false,
-                null,
-            );
-            defer ck.deinit();
-            ck.parallel_min_frontier = 4;
-            var rw = try ck.result(try ck.run());
+            var rw = try run_checker(&m, .{ .workers = w }, 4);
             defer rw.deinit(testing.allocator);
             try expect_results_exact(&r1, &rw);
         }
@@ -21498,15 +21369,11 @@ test "ordered parallel BFS matches w=1 with graph, exact_keys, force_zero_fp, SY
             "CONSTANT N = {n1, n2, n3, n4, n5}\n" ++
             "INIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
         var m: Model = undefined;
-        _ = try m.init();
+        try open_model(&m, sym_src, cfg);
         defer m.deinit();
-        try parse_test_model(&m, sym_src, cfg);
         var r1 = try m.check(.{ .workers = 1 });
         defer r1.deinit(testing.allocator);
-        var ck = try Checker.init(testing.allocator, &m.env, .{ .workers = 4 }, false, false, null);
-        defer ck.deinit();
-        ck.parallel_min_frontier = 2;
-        var r4 = try ck.result(try ck.run());
+        var r4 = try run_checker(&m, .{ .workers = 4 }, 2);
         defer r4.deinit(testing.allocator);
         try expect_results_exact(&r1, &r4);
         try testing.expectEqual(@as(u64, 24), r4.distinct);
@@ -21554,24 +21421,13 @@ test "parallel BFS safely materializes permanent lazy sets without mutating shar
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, src, cfg);
     defer m.deinit();
-    try parse_test_model(&m, src, cfg);
     var r1 = try m.check(.{ .workers = 1 });
     defer r1.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r1.status);
     for ([_]bool{ false, true }) |exact| {
-        var ck = try Checker.init(
-            testing.allocator,
-            &m.env,
-            .{ .workers = 4, .exact_keys = exact },
-            false,
-            false,
-            null,
-        );
-        defer ck.deinit();
-        ck.parallel_min_frontier = 2;
-        var r4 = try ck.result(try ck.run());
+        var r4 = try run_checker(&m, .{ .workers = 4, .exact_keys = exact }, 2);
         defer r4.deinit(testing.allocator);
         try expect_results_exact(&r1, &r4);
     }
@@ -21599,9 +21455,8 @@ test "symmetry canonical_order is invariant across set representations" {
     };
     for (cfgs) |cfg| {
         var m: Model = undefined;
-        _ = try m.init();
+        try open_model(&m, src, cfg);
         defer m.deinit();
-        try parse_test_model(&m, src, cfg);
         var r1 = try m.check(.{ .workers = 1 });
         defer r1.deinit(testing.allocator);
         try testing.expectEqual(types.CheckStatus.ok, r1.status);
@@ -21635,18 +21490,14 @@ test "parallel bulk arena merge, AtomicLevelSet, and compiled box_act match w=1"
         \\
     ;
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, src, cfg);
     defer m.deinit();
-    try parse_test_model(&m, src, cfg);
     try testing.expectEqual(@as(usize, 1), m.env.compiled.implied_actions.len);
     try testing.expect(m.env.compiled.implied_actions[0].entry != general_ir.invalid_pc);
     var r1 = try m.check(.{ .workers = 1 });
     defer r1.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r1.status);
-    var ck = try Checker.init(testing.allocator, &m.env, .{ .workers = 4 }, false, false, null);
-    defer ck.deinit();
-    ck.parallel_min_frontier = 2;
-    var r4 = try ck.result(try ck.run());
+    var r4 = try run_checker(&m, .{ .workers = 4 }, 2);
     defer r4.deinit(testing.allocator);
     try expect_results_exact(&r1, &r4);
 }
@@ -21686,50 +21537,28 @@ test "VIEW + SYMMETRY with multi-tier sym_order_weight matches w=1 and w=4" {
         \\
     ;
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, src, cfg);
     defer m.deinit();
-    try parse_test_model(&m, src, cfg);
     var r1 = try m.check(.{ .workers = 1 });
     defer r1.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r1.status);
-    var ck = try Checker.init(testing.allocator, &m.env, .{ .workers = 4 }, false, false, null);
-    defer ck.deinit();
-    ck.parallel_min_frontier = 2;
-    var r4 = try ck.result(try ck.run());
+    var r4 = try run_checker(&m, .{ .workers = 4 }, 2);
     defer r4.deinit(testing.allocator);
     try expect_results_exact(&r1, &r4);
 }
 
 test "issues #3/#4: parallel -store & forced-spill FpSet128 match in-memory w=1 exactly" {
     if (comptime disk_store.is_wasm) return;
-    const cases = [_]struct { cfg: []const u8, want: types.CheckStatus }{
-        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n", .want = .ok },
-        .{
-            .cfg = "INIT Init\nNEXT Next\nINVARIANT InvBad\nCHECK_DEADLOCK FALSE\n",
-            .want = .invariant,
-        },
-        .{ .cfg = "INIT Init\nNEXT Next\nINVARIANT InvOk\n", .want = .deadlock },
-        .{
-            .cfg = "INIT Init\nNEXT Next\nPROPERTY ActBad\nCHECK_DEADLOCK FALSE\n",
-            .want = .action_property,
-        },
-    };
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_dir = try std.fs.path.join(
-        testing.allocator,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path },
-    );
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    const root_dir = try tio.dir_path(testing.allocator);
     defer testing.allocator.free(root_dir);
-    var threaded = std.Io.Threaded.init(testing.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = tio.io();
 
-    for (cases, 0..) |tc, ci| {
+    for (parallel_wide_cases, 0..) |tc, ci| {
         var m: Model = undefined;
-        _ = try m.init();
+        try open_model(&m, parallel_wide_spec, tc.cfg);
         defer m.deinit();
-        try parse_test_model(&m, parallel_wide_spec, tc.cfg);
         m.env.ctx.io = io;
         var ref = try m.check(.{ .workers = 1 });
         defer ref.deinit(testing.allocator);
@@ -21749,18 +21578,11 @@ test "issues #3/#4: parallel -store & forced-spill FpSet128 match in-memory w=1 
                 .{ root_dir, ci, ri },
             );
             defer testing.allocator.free(sdir);
-            var ck = try Checker.init(
-                testing.allocator,
-                &m.env,
-                .{
-                    .workers = cfg_run.workers,
-                    .store_dir = sdir,
-                    .fp_spill_threshold = cfg_run.spill,
-                },
-                false,
-                false,
-                null,
-            );
+            var ck = try init_checker(&m, .{
+                .workers = cfg_run.workers,
+                .store_dir = sdir,
+                .fp_spill_threshold = cfg_run.spill,
+            });
             defer ck.deinit();
             ck.parallel_min_frontier = 4;
             var res = try ck.result(try ck.run());
@@ -21775,16 +21597,11 @@ test "issues #3/#4: parallel -store & forced-spill FpSet128 match in-memory w=1 
 
 test "issue #3/#4: forced fp=0 spill and parallel checkpoint/recover with spilled FpSet128" {
     if (comptime disk_store.is_wasm) return;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_dir = try std.fs.path.join(
-        testing.allocator,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path },
-    );
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    const root_dir = try tio.dir_path(testing.allocator);
     defer testing.allocator.free(root_dir);
-    var threaded = std.Io.Threaded.init(testing.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = tio.io();
 
     // 1. Single-state fp==0 spill does not lose or confuse Fp128.zero.
     {
@@ -21796,19 +21613,12 @@ test "issue #3/#4: forced fp=0 spill and parallel checkpoint/recover with spille
         m.env.ctx.io = io;
         const sdir = try std.fmt.allocPrint(testing.allocator, "{s}/zero_fp", .{root_dir});
         defer testing.allocator.free(sdir);
-        var ck = try Checker.init(
-            testing.allocator,
-            &m.env,
-            .{
-                .workers = 1,
-                .store_dir = sdir,
-                .fp_spill_threshold = 1,
-                .force_zero_fp = true,
-            },
-            false,
-            false,
-            null,
-        );
+        var ck = try init_checker(&m, .{
+            .workers = 1,
+            .store_dir = sdir,
+            .fp_spill_threshold = 1,
+            .force_zero_fp = true,
+        });
         defer ck.deinit();
         var res = try ck.result(try ck.run());
         defer res.deinit(testing.allocator);
@@ -21846,21 +21656,14 @@ test "issue #3/#4: forced fp=0 spill and parallel checkpoint/recover with spille
         const ckpt_dir = try std.fmt.allocPrint(testing.allocator, "{s}/ckpt_spill", .{root_dir});
         defer testing.allocator.free(ckpt_dir);
         {
-            var ck = try Checker.init(
-                testing.allocator,
-                &m.env,
-                .{
-                    .workers = 4,
-                    .store_dir = ckpt_dir,
-                    .checkpoint_dir = ckpt_dir,
-                    .checkpoint_levels = 1,
-                    .dfid_depth = 3,
-                    .fp_spill_threshold = 16,
-                },
-                false,
-                false,
-                null,
-            );
+            var ck = try init_checker(&m, .{
+                .workers = 4,
+                .store_dir = ckpt_dir,
+                .checkpoint_dir = ckpt_dir,
+                .checkpoint_levels = 1,
+                .dfid_depth = 3,
+                .fp_spill_threshold = 16,
+            });
             defer ck.deinit();
             ck.parallel_min_frontier = 4;
             var part = try ck.result(try ck.run());
@@ -21876,22 +21679,12 @@ test "issue #3/#4: forced fp=0 spill and parallel checkpoint/recover with spille
                 .{ root_dir, w },
             );
             defer testing.allocator.free(wdir);
-            var ck = try Checker.init(
-                testing.allocator,
-                &m.env,
-                .{
-                    .workers = w,
-                    .store_dir = wdir,
-                    .recover_dir = ckpt_dir,
-                    .fp_spill_threshold = 16,
-                },
-                false,
-                false,
-                null,
-            );
-            defer ck.deinit();
-            ck.parallel_min_frontier = 4;
-            var res = try ck.result(try ck.run());
+            var res = try run_checker(&m, .{
+                .workers = w,
+                .store_dir = wdir,
+                .recover_dir = ckpt_dir,
+                .fp_spill_threshold = 16,
+            }, 4);
             defer res.deinit(testing.allocator);
             try expect_results_exact(&ref, &res);
         }
@@ -21962,14 +21755,12 @@ fn run_ckpt_id_checker(m: *Model, opts: types.CheckOptions) !types.CheckResult {
 
 test "checkpoint identity: edited invariant, constant, or imported operator rejects recovery" {
     if (comptime disk_store.is_wasm) return;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
     const gpa = testing.allocator;
-    const root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const root = try tio.dir_path(gpa);
     defer gpa.free(root);
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = tio.io();
     const base_files = [3][]const u8{ ckpt_id_main, ckpt_id_lib, ckpt_id_cfg };
     const ckpt_dir = try std.fs.path.join(gpa, &.{ root, "ckpt" });
     defer gpa.free(ckpt_dir);
@@ -22118,38 +21909,39 @@ fn run_packed_check(
     return r;
 }
 
+/// Packed w=1 and w=4 runs must match the unpacked exact-key reference; returns the w=4 result.
+fn expect_packed_parity(m: *Model, expect_masks: bool) !types.CheckResult {
+    assert(m.started and m.env.frozen);
+    assert(m.env.compiled.actions.len == m.env.actions.items.len);
+    var ref = try run_packed_check(m, 1, true, false, false);
+    defer ref.deinit(testing.allocator);
+    var p1 = try run_packed_check(m, 1, false, true, expect_masks);
+    defer p1.deinit(testing.allocator);
+    var p4 = try run_packed_check(m, 4, false, true, expect_masks);
+    errdefer p4.deinit(testing.allocator);
+    try expect_results_exact(&ref, &p1);
+    try expect_results_exact(&ref, &p4);
+    return p4;
+}
+
 test "waveE: packed BFS w=1 vs w=4 parity, lock-free FpSet128, and fail_sid rollback" {
     const ok_cfg =
         "INIT Init\nNEXT Next\nCONSTRAINT Cap\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
     var m_ok: Model = undefined;
-    _ = try m_ok.init();
+    try open_model(&m_ok, wave_e_packed_spec, ok_cfg);
     defer m_ok.deinit();
-    try parse_test_model(&m_ok, wave_e_packed_spec, ok_cfg);
-    var ref_ok = try run_packed_check(&m_ok, 1, true, false, false);
-    defer ref_ok.deinit(testing.allocator);
-    var p1_ok = try run_packed_check(&m_ok, 1, false, true, true);
-    defer p1_ok.deinit(testing.allocator);
-    var p4_ok = try run_packed_check(&m_ok, 4, false, true, true);
+    var p4_ok = try expect_packed_parity(&m_ok, true);
     defer p4_ok.deinit(testing.allocator);
-    try expect_results_exact(&ref_ok, &p1_ok);
-    try expect_results_exact(&ref_ok, &p4_ok);
     try testing.expectEqual(types.CheckStatus.ok, p4_ok.status);
 
     const bad_cfg =
         "INIT Init\nNEXT Next\nCONSTRAINT Cap\nINVARIANT TypeOK\n" ++
         "INVARIANT BadInv\nCHECK_DEADLOCK FALSE\n";
     var m_bad: Model = undefined;
-    _ = try m_bad.init();
+    try open_model(&m_bad, wave_e_packed_spec, bad_cfg);
     defer m_bad.deinit();
-    try parse_test_model(&m_bad, wave_e_packed_spec, bad_cfg);
-    var ref_bad = try run_packed_check(&m_bad, 1, true, false, false);
-    defer ref_bad.deinit(testing.allocator);
-    var p1_bad = try run_packed_check(&m_bad, 1, false, true, true);
-    defer p1_bad.deinit(testing.allocator);
-    var p4_bad = try run_packed_check(&m_bad, 4, false, true, true);
+    var p4_bad = try expect_packed_parity(&m_bad, true);
     defer p4_bad.deinit(testing.allocator);
-    try expect_results_exact(&ref_bad, &p1_bad);
-    try expect_results_exact(&ref_bad, &p4_bad);
     try testing.expectEqual(types.CheckStatus.invariant, p4_bad.status);
 }
 
@@ -22175,20 +21967,12 @@ test "waveE: packed dynamic shape change restarts unpacked cleanly (w=1 vs w=4)"
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, dyn_spec, cfg);
     defer m.deinit();
-    try parse_test_model(&m, dyn_spec, cfg);
     var ref = try run_packed_check(&m, 1, true, false, false);
     defer ref.deinit(testing.allocator);
     for ([_]u32{ 1, 4 }) |w| {
-        var ck = try Checker.init(
-            testing.allocator,
-            &m.env,
-            .{ .workers = w },
-            false,
-            false,
-            null,
-        );
+        var ck = try init_checker(&m, .{ .workers = w });
         defer ck.deinit();
         ck.parallel_min_frontier = 2;
         const f = try ck.run();
@@ -22226,17 +22010,10 @@ test "waveE: incremental EXCEPT invariants, constraints, aliasing and fallback p
         "INIT Init\nNEXT Next\nCONSTRAINT Keep\n" ++
         "INVARIANT InvAlias\nINVARIANT InvMix\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, inc_spec, cfg);
     defer m.deinit();
-    try parse_test_model(&m, inc_spec, cfg);
-    var ref = try run_packed_check(&m, 1, true, false, false);
-    defer ref.deinit(testing.allocator);
-    var p1 = try run_packed_check(&m, 1, false, true, false);
-    defer p1.deinit(testing.allocator);
-    var p4 = try run_packed_check(&m, 4, false, true, false);
+    var p4 = try expect_packed_parity(&m, false);
     defer p4.deinit(testing.allocator);
-    try expect_results_exact(&ref, &p1);
-    try expect_results_exact(&ref, &p4);
     try testing.expectEqual(types.CheckStatus.invariant, p4.status);
 }
 
@@ -22246,10 +22023,7 @@ test "waveE: FpSet128 atomic_insert_level, strip_uncommitted, and mid-commit gro
     defer fps.deinit(gpa);
     var i: u64 = 1;
     while (i <= 20) : (i += 1) {
-        const fp: value.Fp128 = .{
-            .lo = i *% 0x9e3779b97f4a7c15,
-            .hi = i *% 0xbf58476d1ce4e5b9,
-        };
+        const fp: value.Fp128 = .{ .lo = i *% 0x9e3779b97f4a7c15, .hi = i *% 0xbf58476d1ce4e5b9 };
         try testing.expect(try fps.put(gpa, fp, @intCast(i - 1)) == null);
     }
     try fps.prepare_atomic(gpa, 16);
@@ -22283,19 +22057,12 @@ test "waveG: rehash_inits_packed handles non-power-of-two n_inits > 512" {
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, spec, cfg);
     defer m.deinit();
-    try parse_test_model(&m, spec, cfg);
-    var ref = try run_packed_check(&m, 1, true, false, false);
-    defer ref.deinit(testing.allocator);
-    var p1 = try run_packed_check(&m, 1, false, true, false);
-    defer p1.deinit(testing.allocator);
-    var p4 = try run_packed_check(&m, 4, false, true, false);
+    var p4 = try expect_packed_parity(&m, false);
     defer p4.deinit(testing.allocator);
-    try expect_results_exact(&ref, &p1);
-    try expect_results_exact(&ref, &p4);
-    try testing.expectEqual(@as(u64, 1199), p1.distinct);
-    try testing.expectEqual(types.CheckStatus.ok, p1.status);
+    try testing.expectEqual(@as(u64, 1199), p4.distinct);
+    try testing.expectEqual(types.CheckStatus.ok, p4.status);
 }
 
 test "waveG: bitset_set packed BFS parity (bit-15, masked loops, idx2_field, Maximum, fallback)" {
@@ -22329,19 +22096,12 @@ test "waveG: bitset_set packed BFS parity (bit-15, masked loops, idx2_field, Max
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, spec, cfg);
     defer m.deinit();
-    try parse_test_model(&m, spec, cfg);
-    var ref = try run_packed_check(&m, 1, true, false, false);
-    defer ref.deinit(testing.allocator);
-    var p1 = try run_packed_check(&m, 1, false, true, false);
-    defer p1.deinit(testing.allocator);
-    var p4 = try run_packed_check(&m, 4, false, true, false);
+    var p4 = try expect_packed_parity(&m, false);
     defer p4.deinit(testing.allocator);
-    try expect_results_exact(&ref, &p1);
-    try expect_results_exact(&ref, &p4);
-    try testing.expectEqual(types.CheckStatus.ok, p1.status);
-    try testing.expect(p1.distinct >= 6);
+    try testing.expectEqual(types.CheckStatus.ok, p4.status);
+    try testing.expect(p4.distinct >= 6);
 
     const spec_bad =
         \\---- MODULE BitsetBad ----
@@ -22354,9 +22114,8 @@ test "waveG: bitset_set packed BFS parity (bit-15, masked loops, idx2_field, Max
         \\====
     ;
     var mb: Model = undefined;
-    _ = try mb.init();
+    try open_model(&mb, spec_bad, cfg);
     defer mb.deinit();
-    try parse_test_model(&mb, spec_bad, cfg);
     var b_ref = try run_packed_check(&mb, 1, true, false, false);
     defer b_ref.deinit(testing.allocator);
     var b_p1 = try run_packed_check(&mb, 1, false, false, false);
@@ -22378,9 +22137,8 @@ test "waveG: action composition (cdot), lazy filter_set, and UNION monotonic pru
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, spec_cdot, cfg);
     defer m1.deinit();
-    try parse_test_model(&m1, spec_cdot, cfg);
     var r1 = try run_packed_check(&m1, 1, false, false, false);
     defer r1.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r1.status);
@@ -22397,9 +22155,8 @@ test "waveG: action composition (cdot), lazy filter_set, and UNION monotonic pru
         \\====
     ;
     var m2: Model = undefined;
-    _ = try m2.init();
+    try open_model(&m2, spec_filter, cfg);
     defer m2.deinit();
-    try parse_test_model(&m2, spec_filter, cfg);
     var r2 = try run_packed_check(&m2, 1, false, false, false);
     defer r2.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r2.status);
@@ -22417,9 +22174,8 @@ test "waveG: action composition (cdot), lazy filter_set, and UNION monotonic pru
         \\====
     ;
     var m3: Model = undefined;
-    _ = try m3.init();
+    try open_model(&m3, spec_union, cfg);
     defer m3.deinit();
-    try parse_test_model(&m3, spec_union, cfg);
     var r3 = try run_packed_check(&m3, 1, false, false, false);
     defer r3.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r3.status);
@@ -22439,9 +22195,8 @@ test "waveG: repeated ENABLED releases driver goals and unenumerable set still f
     ;
     const cfg_en = "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, spec_en, cfg_en);
     defer m1.deinit();
-    try parse_test_model(&m1, spec_en, cfg_en);
     var r1 = try run_packed_check(&m1, 1, false, false, false);
     defer r1.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r1.status);
@@ -22458,9 +22213,8 @@ test "waveG: repeated ENABLED releases driver goals and unenumerable set still f
     ;
     const cfg_unenum = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     var m2: Model = undefined;
-    _ = try m2.init();
+    try open_model(&m2, spec_unenum, cfg_unenum);
     defer m2.deinit();
-    try parse_test_model(&m2, spec_unenum, cfg_unenum);
     var r2 = try run_packed_check(&m2, 1, false, false, false);
     defer r2.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.runtime_error, r2.status);
@@ -22500,16 +22254,10 @@ test "waveG: FoldFunctionOnSet and FoldSet bare-operator lambda compile parallel
     try cfg_parser.parse(testing.allocator, &m.strings, cfg, &m.cfg);
     try m.start(root);
     try testing.expect(m.env.compiled.parallel_safe);
-    var ref = try run_packed_check(&m, 1, true, false, false);
-    defer ref.deinit(testing.allocator);
-    var p1 = try run_packed_check(&m, 1, false, true, false);
-    defer p1.deinit(testing.allocator);
-    var p4 = try run_packed_check(&m, 4, false, true, false);
+    var p4 = try expect_packed_parity(&m, false);
     defer p4.deinit(testing.allocator);
-    try expect_results_exact(&ref, &p1);
-    try expect_results_exact(&ref, &p4);
-    try testing.expectEqual(types.CheckStatus.ok, p1.status);
-    try testing.expect(p1.distinct > 20);
+    try testing.expectEqual(types.CheckStatus.ok, p4.status);
+    try testing.expect(p4.distinct > 20);
 }
 
 test "wave14: forall_set_grow packed, DirectSym moving nodes, and worker self-loop dedup" {
@@ -22527,9 +22275,8 @@ test "wave14: forall_set_grow packed, DirectSym moving nodes, and worker self-lo
     ;
     const cfg_grow = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var mg: Model = undefined;
-    _ = try mg.init();
+    try open_model(&mg, spec_grow, cfg_grow);
     defer mg.deinit();
-    try parse_test_model(&mg, spec_grow, cfg_grow);
     var rg_ref = try run_packed_check(&mg, 1, true, false, false);
     defer rg_ref.deinit(testing.allocator);
     var rg_p4 = try run_packed_check(&mg, 4, false, true, false);
@@ -22555,9 +22302,8 @@ test "wave14: forall_set_grow packed, DirectSym moving nodes, and worker self-lo
     const cfg_sym =
         "CONSTANTS A = {a1, a2, a3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     var ms: Model = undefined;
-    _ = try ms.init();
+    try open_model(&ms, spec_sym, cfg_sym);
     defer ms.deinit();
-    try parse_test_model(&ms, spec_sym, cfg_sym);
     var rs1 = try run_packed_check(&ms, 1, false, false, false);
     defer rs1.deinit(testing.allocator);
     var rs4 = try run_packed_check(&ms, 4, false, false, false);
@@ -22578,9 +22324,8 @@ test "wave14: forall_set_grow packed, DirectSym moving nodes, and worker self-lo
     ;
     const cfg_rec = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     var mr: Model = undefined;
-    _ = try mr.init();
+    try open_model(&mr, spec_rec, cfg_rec);
     defer mr.deinit();
-    try parse_test_model(&mr, spec_rec, cfg_rec);
     var g1 = types.CsrGraph.init_empty();
     defer g1.deinit(testing.allocator);
     var rr1 = try run_general_bfs(
@@ -22630,19 +22375,29 @@ test "wave15: const record folding, bitset quant unrolling, and field-in-set mas
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, spec, cfg);
     defer m.deinit();
-    try parse_test_model(&m, spec, cfg);
-    var ref = try run_packed_check(&m, 1, true, false, false);
-    defer ref.deinit(testing.allocator);
-    var p1 = try run_packed_check(&m, 1, false, true, false);
-    defer p1.deinit(testing.allocator);
-    var p4 = try run_packed_check(&m, 4, false, true, false);
+    var p4 = try expect_packed_parity(&m, false);
     defer p4.deinit(testing.allocator);
-    try expect_results_exact(&ref, &p1);
-    try expect_results_exact(&ref, &p4);
-    try testing.expectEqual(types.CheckStatus.ok, p1.status);
-    try testing.expect(p1.distinct >= 30);
+    try testing.expectEqual(types.CheckStatus.ok, p4.status);
+    try testing.expect(p4.distinct >= 30);
+}
+
+/// Exact-key w=1, fingerprint w=1 and fingerprint w=4 agree on an ok run; returns `distinct`.
+fn expect_fp_parity(m: *Model, min_distinct: u64) !u64 {
+    assert(m.started);
+    assert(min_distinct > 0);
+    var r_ex = try m.check(.{ .check_deadlock = false, .workers = 1, .exact_keys = true });
+    defer r_ex.deinit(testing.allocator);
+    var r_fp1 = try m.check(.{ .check_deadlock = false, .workers = 1, .exact_keys = false });
+    defer r_fp1.deinit(testing.allocator);
+    var r_fp4 = try m.check(.{ .check_deadlock = false, .workers = 4, .exact_keys = false });
+    defer r_fp4.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r_ex.status);
+    try testing.expectEqual(r_ex.distinct, r_fp1.distinct);
+    try testing.expectEqual(r_ex.distinct, r_fp4.distinct);
+    try testing.expect(r_ex.distinct >= min_distinct);
+    return r_ex.distinct;
 }
 
 test "wave16: DirectSym fp_flat_unordered distinguishes singletons and small groups" {
@@ -22666,32 +22421,10 @@ test "wave16: DirectSym fp_flat_unordered distinguishes singletons and small gro
     const cfg =
         "CONSTANT Nodes = {n1, n2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, spec, cfg);
     defer m.deinit();
-    try parse_test_model(&m, spec, cfg);
 
-    var r_ex = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-        .exact_keys = true,
-    }, null);
-    defer r_ex.deinit(testing.allocator);
-    var r_fp1 = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-        .exact_keys = false,
-    }, null);
-    defer r_fp1.deinit(testing.allocator);
-    var r_fp4 = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 4,
-        .exact_keys = false,
-    }, null);
-    defer r_fp4.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r_ex.status);
-    try testing.expectEqual(r_ex.distinct, r_fp1.distinct);
-    try testing.expectEqual(r_ex.distinct, r_fp4.distinct);
-    try testing.expect(r_ex.distinct >= 40);
+    _ = try expect_fp_parity(&m, 40);
 }
 
 test "wave16: Assert and pure LAMBDA stay parallel-safe; failing Assert reports rc=14" {
@@ -22708,23 +22441,12 @@ test "wave16: Assert and pure LAMBDA stay parallel-safe; failing Assert reports 
         \\====
     ;
     var m_ok: Model = undefined;
-    _ = try m_ok.init();
+    try open_model(&m_ok, ok_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     defer m_ok.deinit();
-    try parse_test_model(&m_ok, ok_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     try testing.expect(m_ok.env.compiled.parallel_safe);
-    var r1 = try run_general_bfs(
-        testing.allocator,
-        &m_ok.env,
-        .{ .check_deadlock = false, .workers = 1 },
-        null,
-    );
+    var r1 = try m_ok.check(.{ .check_deadlock = false, .workers = 1 });
     defer r1.deinit(testing.allocator);
-    var r4 = try run_general_bfs(
-        testing.allocator,
-        &m_ok.env,
-        .{ .check_deadlock = false, .workers = 4 },
-        null,
-    );
+    var r4 = try m_ok.check(.{ .check_deadlock = false, .workers = 4 });
     defer r4.deinit(testing.allocator);
     try expect_results_exact(&r1, &r4);
     try testing.expectEqual(types.CheckStatus.ok, r4.status);
@@ -22738,16 +22460,10 @@ test "wave16: Assert and pure LAMBDA stay parallel-safe; failing Assert reports 
         \\====
     ;
     var m_fail: Model = undefined;
-    _ = try m_fail.init();
+    try open_model(&m_fail, fail_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     defer m_fail.deinit();
-    try parse_test_model(&m_fail, fail_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     try testing.expect(m_fail.env.compiled.parallel_safe);
-    var rf4 = try run_general_bfs(
-        testing.allocator,
-        &m_fail.env,
-        .{ .check_deadlock = false, .workers = 4 },
-        null,
-    );
+    var rf4 = try m_fail.check(.{ .check_deadlock = false, .workers = 4 });
     defer rf4.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.assertion, rf4.status);
     try testing.expect(rf4.trace_text != null and rf4.trace_text.?.len > 0);
@@ -22761,9 +22477,8 @@ test "wave16: Assert and pure LAMBDA stay parallel-safe; failing Assert reports 
         \\====
     ;
     var m_imp: Model = undefined;
-    _ = try m_imp.init();
+    try open_model(&m_imp, impure_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     defer m_imp.deinit();
-    try parse_test_model(&m_imp, impure_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     try testing.expect(!m_imp.env.compiled.parallel_safe);
 }
 
@@ -22803,60 +22518,23 @@ test "wave17: Orbit-Delta DirectSym parity (S2xS3, exact_keys, atomic FP, sym+re
         \\
     ;
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, spec, cfg);
     defer m.deinit();
-    try parse_test_model(&m, spec, cfg);
 
-    var r_ex = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-        .exact_keys = true,
-    }, null);
-    defer r_ex.deinit(testing.allocator);
-    var r_fp1 = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-        .exact_keys = false,
-    }, null);
-    defer r_fp1.deinit(testing.allocator);
-    var r_fp4 = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 4,
-        .exact_keys = false,
-    }, null);
-    defer r_fp4.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r_ex.status);
-    try testing.expectEqual(r_ex.distinct, r_fp1.distinct);
-    try testing.expectEqual(r_ex.distinct, r_fp4.distinct);
-    try testing.expect(r_ex.distinct >= 20);
+    const exact_distinct = try expect_fp_parity(&m, 20);
 
     // Also exercise record_graph=true under DirectSym (regression for Ex_BRAF w=8).
-    var r_rec1 = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-        .record_graph = true,
-    }, null);
+    var r_rec1 = try m.check(.{ .check_deadlock = false, .workers = 1, .record_graph = true });
     defer r_rec1.deinit(testing.allocator);
-    var r_rec4 = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 4,
-        .record_graph = true,
-    }, null);
+    var r_rec4 = try m.check(.{ .check_deadlock = false, .workers = 4, .record_graph = true });
     defer r_rec4.deinit(testing.allocator);
-    try testing.expectEqual(r_ex.distinct, r_rec1.distinct);
-    try testing.expectEqual(r_ex.distinct, r_rec4.distinct);
+    try testing.expectEqual(exact_distinct, r_rec1.distinct);
+    try testing.expectEqual(exact_distinct, r_rec4.distinct);
 
     // Direct bit-for-bit parity check:
     // 1) canonical_fp_small_delta == canonical_fp_small on every successor
     // 2) canonical_fp_small is bit-for-bit invariant under every permutation in S2 x S3.
-    var ck = try Checker.init(
-        testing.allocator,
-        &m.env,
-        .{ .check_deadlock = false, .workers = 1 },
-        false,
-        false,
-        null,
-    );
+    var ck = try init_checker(&m, .{ .check_deadlock = false, .workers = 1 });
     defer ck.deinit();
     try ck.load_symmetry();
     try testing.expectEqual(@as(u8, 12), ck.direct_sym.small_m);
@@ -22920,30 +22598,15 @@ test "wave19: FlatSlotSym SIMD parent delta parity and parallel batch prefetch" 
     ;
     const cfg = "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla, cfg);
     defer m.deinit();
-    try parse_test_model(&m, tla, cfg);
-    var r_exact = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-        .exact_keys = true,
-    }, null);
+    var r_exact = try m.check(.{ .check_deadlock = false, .workers = 1, .exact_keys = true });
     defer r_exact.deinit(testing.allocator);
-    var r_1w = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-    }, null);
+    var r_1w = try m.check(.{ .check_deadlock = false, .workers = 1 });
     defer r_1w.deinit(testing.allocator);
-    var r_4w = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 4,
-    }, null);
+    var r_4w = try m.check(.{ .check_deadlock = false, .workers = 4 });
     defer r_4w.deinit(testing.allocator);
-    var r_rec4 = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 4,
-        .record_graph = true,
-    }, null);
+    var r_rec4 = try m.check(.{ .check_deadlock = false, .workers = 4, .record_graph = true });
     defer r_rec4.deinit(testing.allocator);
     try testing.expect(r_exact.distinct > 50);
     try testing.expectEqual(r_exact.distinct, r_1w.distinct);
@@ -22981,25 +22644,16 @@ test "wave21 r3 unpacked parallel shared_curr jit" {
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, tla, cfg);
     defer m1.deinit();
-    try parse_test_model(&m1, tla, cfg);
-    var r1 = try run_general_bfs(testing.allocator, &m1.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-        .exact_keys = true,
-    }, null);
+    var r1 = try m1.check(.{ .check_deadlock = false, .workers = 1, .exact_keys = true });
     defer r1.deinit(testing.allocator);
 
     var m4: Model = undefined;
-    _ = try m4.init();
+    try open_model(&m4, tla, cfg);
     defer m4.deinit();
-    try parse_test_model(&m4, tla, cfg);
     try m4.env.compiled.ensure_jit(testing.allocator, &m4.env.pool);
-    var r4 = try run_general_bfs(testing.allocator, &m4.env, .{
-        .check_deadlock = false,
-        .workers = 4,
-    }, null);
+    var r4 = try m4.check(.{ .check_deadlock = false, .workers = 4 });
     defer r4.deinit(testing.allocator);
     try testing.expect(r1.distinct > 50);
     try testing.expectEqual(r1.distinct, r4.distinct);
@@ -23027,15 +22681,10 @@ test "wave22: higher-order action op_def/op_lambda purity does not panic" {
         \\Inv == \A i \in DOMAIN q : Doubled[i] = 2 * q[i] /\ Bumped[i] = q[i] + 1
         \\====
     ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla, test_support.cfg_init_next_inv);
     defer m.deinit();
-    try parse_test_model(&m, tla, cfg);
-    var r = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-    }, null);
+    var r = try m.check(.{ .check_deadlock = false, .workers = 1 });
     defer r.deinit(testing.allocator);
     try testing.expect(r.status == .ok);
     try testing.expectEqual(@as(u64, 4), r.distinct);
@@ -23052,15 +22701,10 @@ test "wave22: DyadicRationals Reduce(0, 0) fails cleanly without gcd panic" {
         \\Inv == x > 0 \/ Half([num |-> 0, den |-> x]) = Zero
         \\====
     ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla, test_support.cfg_init_next_inv);
     defer m.deinit();
-    try parse_test_model(&m, tla, cfg);
-    var r = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-    }, null);
+    var r = try m.check(.{ .check_deadlock = false, .workers = 1 });
     defer r.deinit(testing.allocator);
     try testing.expect(r.status == .runtime_error);
     try testing.expectEqual(@as(u64, 3), r.distinct);
@@ -23090,15 +22734,10 @@ test "wave22: nested parameterized INSTANCE ENABLED guards scratch env cells" {
         \\Inv == I(1)!J(2)!CanStep2
         \\====
     ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla, test_support.cfg_init_next_inv);
     defer m.deinit();
-    try parse_test_model(&m, tla, cfg);
-    var r = try run_general_bfs(testing.allocator, &m.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-    }, null);
+    var r = try m.check(.{ .check_deadlock = false, .workers = 1 });
     defer r.deinit(testing.allocator);
     try testing.expect(r.status == .ok);
     try testing.expectEqual(@as(u64, 4), r.distinct);
@@ -23128,26 +22767,18 @@ test "wave22: trace replay matches compiled streaming SUBSET successor order" {
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, tla, cfg);
     defer m1.deinit();
-    try parse_test_model(&m1, tla, cfg);
-    var r1 = try run_general_bfs(testing.allocator, &m1.env, .{
-        .check_deadlock = false,
-        .workers = 1,
-    }, null);
+    var r1 = try m1.check(.{ .check_deadlock = false, .workers = 1 });
     defer r1.deinit(testing.allocator);
     try testing.expect(r1.status == .invariant);
     try testing.expect(r1.trace_text != null);
     try testing.expect(r1.trace_text.?.len > 0);
 
     var m4: Model = undefined;
-    _ = try m4.init();
+    try open_model(&m4, tla, cfg);
     defer m4.deinit();
-    try parse_test_model(&m4, tla, cfg);
-    var r4 = try run_general_bfs(testing.allocator, &m4.env, .{
-        .check_deadlock = false,
-        .workers = 4,
-    }, null);
+    var r4 = try m4.check(.{ .check_deadlock = false, .workers = 4 });
     defer r4.deinit(testing.allocator);
     try testing.expect(r4.status == .invariant);
     try testing.expect(r4.trace_text != null);
@@ -23188,9 +22819,8 @@ test "wave22: parallel packed record commit matches 1w exact states, edges, and 
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, tla, cfg);
     defer m1.deinit();
-    try parse_test_model(&m1, tla, cfg);
     var c1 = try Checker.init(
         gpa,
         &m1.env,
@@ -23206,9 +22836,8 @@ test "wave22: parallel packed record commit matches 1w exact states, edges, and 
     try testing.expect(c1.packed_active);
 
     var m4: Model = undefined;
-    _ = try m4.init();
+    try open_model(&m4, tla, cfg);
     defer m4.deinit();
-    try parse_test_model(&m4, tla, cfg);
     var c4 = try Checker.init(
         gpa,
         &m4.env,
@@ -23244,17 +22873,9 @@ test "wave22: PackedCode remaps SortSeq and SelectSeq jump targets" {
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla, cfg);
     defer m.deinit();
-    try parse_test_model(&m, tla, cfg);
-    var c = try Checker.init(
-        testing.allocator,
-        &m.env,
-        .{ .check_deadlock = false, .workers = 2 },
-        false,
-        false,
-        null,
-    );
+    var c = try init_checker(&m, .{ .check_deadlock = false, .workers = 2 });
     defer c.deinit();
     const f = try c.run();
     try testing.expect(f.status == .ok);
@@ -23308,17 +22929,9 @@ test "wave30: x86_64 JIT batch resets st_inited between Tier A load_var and Tier
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla, cfg);
     defer m.deinit();
-    try parse_test_model(&m, tla, cfg);
-    var c = try Checker.init(
-        testing.allocator,
-        &m.env,
-        .{ .check_deadlock = false, .workers = 1 },
-        false,
-        false,
-        null,
-    );
+    var c = try init_checker(&m, .{ .check_deadlock = false, .workers = 1 });
     defer c.deinit();
     c.vm.interp_steps = 300_000;
     const f = try c.run();
@@ -23342,17 +22955,9 @@ test "wave30: bound variable or param before VARIABLE decl is allowed, after is 
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, ok_tla, cfg);
     defer m.deinit();
-    try parse_test_model(&m, ok_tla, cfg);
-    var c = try Checker.init(
-        testing.allocator,
-        &m.env,
-        .{ .check_deadlock = false, .workers = 1 },
-        false,
-        false,
-        null,
-    );
+    var c = try init_checker(&m, .{ .check_deadlock = false, .workers = 1 });
     defer c.deinit();
     const f = try c.run();
     try testing.expect(f.status == .ok);
@@ -23392,9 +22997,8 @@ test "wave30: eval_const_node with RECURSIVE op preserves active eval frames and
         \\====
     ;
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla, "");
     defer m.deinit();
-    try parse_test_model(&m, tla, "");
     const fail = try m.env.check_assumptions();
     try testing.expect(fail == null);
 }
@@ -23453,13 +23057,11 @@ test "FastFpSet128 tracks (0, 0) via has_zero without aliasing (1, 0) across gro
 test "checkpoint rejects liveness/graph runs with config_error" {
     if (comptime disk_store.is_wasm) return;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const ckpt_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ckpt" });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const ckpt_dir = try tio.join(gpa, "ckpt");
     defer gpa.free(ckpt_dir);
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = tio.io();
 
     const live_spec =
         \\---- MODULE LiveCkpt ----
@@ -23471,9 +23073,8 @@ test "checkpoint rejects liveness/graph runs with config_error" {
         \\====
     ;
     var lm: Model = undefined;
-    _ = try lm.init();
+    try open_model(&lm, live_spec, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
     defer lm.deinit();
-    try parse_test_model(&lm, live_spec, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
     lm.env.ctx.io = io;
 
     var rec_res = try lm.check(.{ .recover_dir = ckpt_dir });
@@ -23512,13 +23113,11 @@ test "checkpoint rejects liveness/graph runs with config_error" {
 test "checkpoint signature enforces continue_on_error, options, and valid header counts" {
     if (comptime disk_store.is_wasm) return;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const ckpt_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ckpt" });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const ckpt_dir = try tio.join(gpa, "ckpt");
     defer gpa.free(ckpt_dir);
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = tio.io();
 
     const spec =
         \\---- MODULE CkptContinue ----
@@ -23529,11 +23128,9 @@ test "checkpoint signature enforces continue_on_error, options, and valid header
         \\Inv == x <= 2
         \\====
     ;
-    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, spec, test_support.cfg_init_next_inv);
     defer m.deinit();
-    try parse_test_model(&m, spec, cfg);
     m.env.ctx.io = io;
 
     // A deadlock exists on x = 2 when not running with -continue.
@@ -23578,10 +23175,7 @@ test "checkpoint signature enforces continue_on_error, options, and valid header
     try testing.expect(std.mem.indexOf(u8, bad_seed.message.?, "SignatureMismatch") != null);
 
     // Matching options succeed, whereas corrupt header counts (head > total) fail cleanly.
-    var good = try run_ckpt_id_checker(&m, .{
-        .recover_dir = ckpt_dir,
-        .continue_on_error = true,
-    });
+    var good = try run_ckpt_id_checker(&m, .{ .recover_dir = ckpt_dir, .continue_on_error = true });
     defer good.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, good.status);
 
@@ -23720,21 +23314,19 @@ test "DirectSym: cached and factored packed orbit delta matches brute-force cano
         \\
     ;
     var m_ref: Model = undefined;
-    _ = try m_ref.init();
+    try open_model(&m_ref, src, cfg);
     defer m_ref.deinit();
-    try parse_test_model(&m_ref, src, cfg);
     var res_exact = try m_ref.check(.{ .check_deadlock = false, .exact_keys = true });
     defer res_exact.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, res_exact.status);
     try testing.expect(res_exact.distinct > 5);
 
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, src, cfg);
     defer m1.deinit();
-    try parse_test_model(&m1, src, cfg);
     const opts1: types.CheckOptions = .{ .check_deadlock = false, .workers = 1 };
     const opts4: types.CheckOptions = .{ .check_deadlock = false, .workers = 4 };
-    var c1 = try Checker.init(gpa, &m1.env, opts1, false, false, null);
+    var c1 = try init_checker(&m1, opts1);
     defer c1.deinit();
     const f1 = try c1.run();
     try testing.expectEqual(types.CheckStatus.ok, f1.status);
@@ -23746,17 +23338,9 @@ test "DirectSym: cached and factored packed orbit delta matches brute-force cano
     // and adjacent-parent stepping using live depth-1 packed rows.
     {
         var md: Model = undefined;
-        _ = try md.init();
+        try open_model(&md, src, cfg);
         defer md.deinit();
-        try parse_test_model(&md, src, cfg);
-        var cd = try Checker.init(
-            gpa,
-            &md.env,
-            .{ .check_deadlock = false, .workers = 1, .dfid_depth = 2 },
-            false,
-            false,
-            null,
-        );
+        var cd = try init_checker(&md, .{ .check_deadlock = false, .workers = 1, .dfid_depth = 2 });
         defer cd.deinit();
         const fd = try cd.run();
         try testing.expectEqual(types.CheckStatus.ok, fd.status);
@@ -23813,10 +23397,9 @@ test "DirectSym: cached and factored packed orbit delta matches brute-force cano
     }
 
     var m4: Model = undefined;
-    _ = try m4.init();
+    try open_model(&m4, src, cfg);
     defer m4.deinit();
-    try parse_test_model(&m4, src, cfg);
-    var c4 = try Checker.init(gpa, &m4.env, opts4, false, false, null);
+    var c4 = try init_checker(&m4, opts4);
     defer c4.deinit();
     c4.parallel_min_frontier = 4;
     const f4 = try c4.run();
@@ -23848,10 +23431,9 @@ test "GeneralWorkerPool: lazy thread spawn and work-aware parallel frontier thre
     // 1. GeneralWorkerPool.create does not eagerly spawn OS threads; ensure_threads spawns once.
     {
         var m: Model = undefined;
-        _ = try m.init();
+        try open_model(&m, src, cfg);
         defer m.deinit();
-        try parse_test_model(&m, src, cfg);
-        var ck = try Checker.init(gpa, &m.env, opts4, false, false, null);
+        var ck = try init_checker(&m, opts4);
         defer ck.deinit();
         const pool = try GeneralWorkerPool.create(gpa, &ck, 4);
         defer pool.deinit();
@@ -23868,20 +23450,18 @@ test "GeneralWorkerPool: lazy thread spawn and work-aware parallel frontier thre
 
     // 2. Small/medium packed spec with workers=4 stays serial (no pool spawn) and matches 1w.
     var m1: Model = undefined;
-    _ = try m1.init();
+    try open_model(&m1, src, cfg);
     defer m1.deinit();
-    try parse_test_model(&m1, src, cfg);
-    var c1 = try Checker.init(gpa, &m1.env, opts1, false, false, null);
+    var c1 = try init_checker(&m1, opts1);
     defer c1.deinit();
     const f1 = try c1.run();
     try testing.expectEqual(types.CheckStatus.ok, f1.status);
     try testing.expectEqual(@as(u32, 216), c1.count());
 
     var m4d: Model = undefined;
-    _ = try m4d.init();
+    try open_model(&m4d, src, cfg);
     defer m4d.deinit();
-    try parse_test_model(&m4d, src, cfg);
-    var c4d = try Checker.init(gpa, &m4d.env, opts4, false, false, null);
+    var c4d = try init_checker(&m4d, opts4);
     defer c4d.deinit();
     const f4d = try c4d.run();
     try testing.expectEqual(types.CheckStatus.ok, f4d.status);
@@ -23891,10 +23471,9 @@ test "GeneralWorkerPool: lazy thread spawn and work-aware parallel frontier thre
 
     // 3. Explicit low parallel_min_frontier activates pool + threads and matches 1w identically.
     var m4p: Model = undefined;
-    _ = try m4p.init();
+    try open_model(&m4p, src, cfg);
     defer m4p.deinit();
-    try parse_test_model(&m4p, src, cfg);
-    var c4p = try Checker.init(gpa, &m4p.env, opts4, false, false, null);
+    var c4p = try init_checker(&m4p, opts4);
     defer c4p.deinit();
     c4p.parallel_min_frontier = 4;
     const f4p = try c4p.run();
@@ -23909,10 +23488,9 @@ test "GeneralWorkerPool: lazy thread spawn and work-aware parallel frontier thre
     // 4. migrate_fast_fps_to_fps preserves zero and non-zero fingerprints and blocks re-entry.
     {
         var mf: Model = undefined;
-        _ = try mf.init();
+        try open_model(&mf, src, cfg);
         defer mf.deinit();
-        try parse_test_model(&mf, src, cfg);
-        var ck = try Checker.init(gpa, &mf.env, opts4, false, false, null);
+        var ck = try init_checker(&mf, opts4);
         defer ck.deinit();
         ck.fps.deinit(gpa);
         ck.fast_fps = try FastFpSet128.init(gpa, 16);
@@ -23962,17 +23540,9 @@ test "v014: 64-ternary-var GF(2) XOR collision pair gets distinct u128 fps and e
     try tla_buf.appendSlice(gpa, "\n====\n");
 
     var m: Model = undefined;
-    _ = try m.init();
+    try open_model(&m, tla_buf.items, "INIT Init\nNEXT Next\n");
     defer m.deinit();
-    try parse_test_model(&m, tla_buf.items, "INIT Init\nNEXT Next\n");
-    var ck = try Checker.init(
-        gpa,
-        &m.env,
-        .{ .check_deadlock = false, .workers = 1 },
-        false,
-        false,
-        null,
-    );
+    var ck = try init_checker(&m, .{ .check_deadlock = false, .workers = 1 });
     defer ck.deinit();
     const pool = &m.env.pool;
 
@@ -24040,12 +23610,8 @@ test "v014: 64-ternary-var GF(2) XOR collision pair gets distinct u128 fps and e
             s1[i] = v2;
         }
         if (s0[i] != s1[i]) diffs += 1;
-        xor0 ^= fp128_to_u128(
-            var_term128(@intCast(i), try Checker.fingerprint_value(pool, s0[i])),
-        );
-        xor1 ^= fp128_to_u128(
-            var_term128(@intCast(i), try Checker.fingerprint_value(pool, s1[i])),
-        );
+        xor0 ^= fp128_to_u128(var_term128(@intCast(i), try Checker.fingerprint_value(pool, s0[i])));
+        xor1 ^= fp128_to_u128(var_term128(@intCast(i), try Checker.fingerprint_value(pool, s1[i])));
     }
     // Confirm the pair is a genuine 128-bit GF(2) XOR collision, yet distinct under u128 +%!
     try testing.expect(diffs > 0);

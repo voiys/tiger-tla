@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
 const value = @import("value.zig");
 const community = @import("community.zig");
 const apalache_ops = @import("apalache_ops.zig");
@@ -726,9 +727,7 @@ pub const Ctx = struct {
     pub fn deinit(self: *Ctx) void {
         assert(self.pool.consistent());
         assert(self.reg_keys.items.len == self.reg_vals.items.len);
-        self.print_log.deinit(self.gpa);
-        self.reg_keys.deinit(self.gpa);
-        self.reg_vals.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     /// Resets per-run impure context state in place (zero allocations) for prepared-model reuse.
@@ -3356,8 +3355,7 @@ pub const HoState = struct {
     pub fn deinit(self: *HoState, gpa: std.mem.Allocator) void {
         assert(self.picked.items.len <= std.math.maxInt(u32));
         assert(self.results.items.len <= std.math.maxInt(u32));
-        self.results.deinit(gpa);
-        self.picked.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 };
 

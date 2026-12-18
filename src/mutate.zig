@@ -10,10 +10,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const ast_kids = @import("ast_kids.zig");
 const bundled = @import("bundled.zig");
 const cfg_parser = @import("cfg_parser.zig");
 const intern = @import("intern.zig");
+const json_doc = @import("json_doc.zig");
 const lexer = @import("lexer.zig");
+const mem_util = @import("mem_util.zig");
 const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
 const pipeline = @import("pipeline.zig");
@@ -33,6 +36,8 @@ pub const default_max_mutants: u32 = 128;
 pub const cfg_size_max: u32 = 1 << 20;
 const snippet_max: usize = 72;
 pub const workers_max: u32 = 1024;
+/// Expression walks pop a LIFO stack in source order; `Subst` expressions are never mutated.
+const walk_opts: ast_kids.VisitOpts = .{ .include_let_insts = false, .reverse = true };
 
 comptime {
     assert(exit_gate_failed >= 10);
@@ -345,24 +350,6 @@ pub fn rewrite_cfg_for_probe(
     return out.toOwnedSlice(gpa);
 }
 
-pub fn write_json_string(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    assert(s.len < std.math.maxInt(u32));
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            else => if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
-        }
-    }
-    try w.writeByte('"');
-}
-
 pub fn compact_snippet(gpa: Allocator, raw: []const u8) ![]u8 {
     assert(raw.len <= lexer.source_size_max);
     var out: std.ArrayList(u8) = .empty;
@@ -585,13 +572,7 @@ pub const SpecRoles = struct {
     pub fn deinit(self: *SpecRoles, gpa: Allocator) void {
         assert(self.action_defs.items.len <= walk_steps_max);
         assert(self.next_disjuncts.items.len <= walk_steps_max);
-        self.oracle_defs.deinit(gpa);
-        self.init_defs.deinit(gpa);
-        self.mod_vars.deinit(gpa);
-        self.action_ops.deinit(gpa);
-        self.action_defs.deinit(gpa);
-        self.next_disjuncts.deinit(gpa);
-        self.fairness_nodes.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.* = .{};
     }
 
@@ -685,7 +666,7 @@ pub fn expr_is_action(
             .apply => |ap| if (action_ops.contains(ap.op_name)) return true,
             else => {},
         }
-        try push_expr_children(gpa, store, nid, work);
+        try ast_kids.push_children_list(store, gpa, work, nid, walk_opts);
     }
     return false;
 }
@@ -854,144 +835,7 @@ fn collect_reachable_action_defs(
                 }
             }
         }
-        try push_expr_children(gpa, &spec.store, nid, &work);
-    }
-}
-
-pub fn push_expr_children(
-    gpa: Allocator,
-    store: *const ast.AstStore,
-    nid: NodeId,
-    work: *std.ArrayList(NodeId),
-) !void {
-    assert(nid < store.nodes.items.len);
-    assert(store.nodes.items.len == store.locs.items.len);
-    switch (store.node(nid)) {
-        .bool_lit, .int_lit, .str_lit, .ident, .at_val => {},
-        .op => |op| try push_range(gpa, store, op.args, work),
-        .apply => |ap| try push_range(gpa, store, ap.args, work),
-        .apply_expr => |ae| {
-            try work.append(gpa, ae.callee);
-            try push_range(gpa, store, ae.args, work);
-        },
-        .fcn_apply => |fa| {
-            try work.append(gpa, fa.fcn);
-            try push_range(gpa, store, fa.args, work);
-        },
-        .field_access => |fa| try work.append(gpa, fa.rec),
-        .if_expr => |ie| {
-            try work.append(gpa, ie.else_br);
-            try work.append(gpa, ie.then_br);
-            try work.append(gpa, ie.cond);
-        },
-        .case_expr => |ce| {
-            if (ce.other != invalid_id) try work.append(gpa, ce.other);
-            const arms = ast.AstStore.get_slice(ast.CaseArm, &store.case_arms, ce.arms);
-            for (arms) |arm| {
-                try work.append(gpa, arm.body);
-                try work.append(gpa, arm.guard);
-            }
-        },
-        .let_in => |li| {
-            try work.append(gpa, li.body);
-            const defs = ast.AstStore.get_slice(DefId, &store.def_ids, li.defs);
-            for (defs) |did| {
-                const d = store.defs.items[did];
-                if (d.body != invalid_id) try work.append(gpa, d.body);
-            }
-        },
-        else => try push_expr_children_ext(gpa, store, nid, work),
-    }
-}
-
-fn push_expr_children_ext(
-    gpa: Allocator,
-    store: *const ast.AstStore,
-    nid: NodeId,
-    work: *std.ArrayList(NodeId),
-) !void {
-    assert(nid < store.nodes.items.len);
-    assert(store.nodes.items.len == store.locs.items.len);
-    switch (store.node(nid)) {
-        .quant => |q| {
-            try work.append(gpa, q.body);
-            try push_bounds(gpa, store, q.bounds, work);
-        },
-        .choose => |ch| {
-            try work.append(gpa, ch.body);
-            if (ch.bound.set_node != invalid_id) try work.append(gpa, ch.bound.set_node);
-        },
-        .set_filter => |sf| {
-            try work.append(gpa, sf.pred);
-            if (sf.bound.set_node != invalid_id) try work.append(gpa, sf.bound.set_node);
-        },
-        .set_map => |sm| {
-            try work.append(gpa, sm.elem);
-            try push_bounds(gpa, store, sm.bounds, work);
-        },
-        .fcn_def => |fd| {
-            try work.append(gpa, fd.body);
-            try push_bounds(gpa, store, fd.bounds, work);
-        },
-        .record, .record_set => |r| {
-            const fields = ast.AstStore.get_slice(ast.FieldNode, &store.field_nodes, r);
-            for (fields) |f| try work.append(gpa, f.node);
-        },
-        .except => |ex| {
-            try work.append(gpa, ex.base);
-            const ups = ast.AstStore.get_slice(ast.ExceptUpdate, &store.except_updates, ex.updates);
-            for (ups) |u| {
-                try work.append(gpa, u.value);
-                const elems = ast.AstStore.get_slice(
-                    ast.ExceptPathElem,
-                    &store.except_paths,
-                    u.path,
-                );
-                for (elems) |el| {
-                    if (!el.is_field and el.key_node != invalid_id) {
-                        try work.append(gpa, el.key_node);
-                    }
-                }
-            }
-        },
-        .lambda => |l| try work.append(gpa, l.body),
-        .temporal_quant => |tq| try work.append(gpa, tq.body),
-        .label => |lb| try work.append(gpa, lb.body),
-        .subexpr => |se| {
-            try work.append(gpa, se.base);
-            if (se.part == .bind_args) try push_range(gpa, store, se.part.bind_args, work);
-        },
-        else => {},
-    }
-}
-
-fn push_range(
-    gpa: Allocator,
-    store: *const ast.AstStore,
-    range: ast.RangeSlice,
-    work: *std.ArrayList(NodeId),
-) !void {
-    assert(range.start + range.len <= store.node_ids.items.len);
-    assert(store.nodes.items.len == store.locs.items.len);
-    const items = ast.AstStore.get_slice(NodeId, &store.node_ids, range);
-    var i: usize = items.len;
-    while (i > 0) {
-        i -= 1;
-        try work.append(gpa, items[i]);
-    }
-}
-
-fn push_bounds(
-    gpa: Allocator,
-    store: *const ast.AstStore,
-    range: ast.RangeSlice,
-    work: *std.ArrayList(NodeId),
-) !void {
-    assert(range.start + range.len <= store.bounds.items.len);
-    assert(store.nodes.items.len == store.locs.items.len);
-    const items = ast.AstStore.get_slice(ast.Bound, &store.bounds, range);
-    for (items) |b| {
-        if (b.set_node != invalid_id) try work.append(gpa, b.set_node);
+        try ast_kids.push_children_list(&spec.store, gpa, &work, nid, walk_opts);
     }
 }
 
@@ -1196,8 +1040,33 @@ const GenCtx = struct {
         assert(self.seen.count() <= mutants_hard_cap);
         var it = self.seen.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
-        self.seen.deinit(self.gpa);
-        self.scratch_work.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
+    }
+
+    /// Whether the expression at `nid` mentions an action operator or primed variable.
+    fn is_action(self: *GenCtx, nid: NodeId) !bool {
+        assert(nid < self.spec.store.nodes.items.len);
+        assert(self.scratch_work.items.len <= walk_steps_max);
+        const store = &self.spec.store;
+        return expr_is_action(self.gpa, store, nid, &self.roles.action_ops, &self.scratch_work);
+    }
+
+    /// Adds a site that replaces all of node `nid`'s source with `repl` (also the mutated text).
+    fn add_node_site(
+        self: *GenCtx,
+        kind: MutationKind,
+        nid: NodeId,
+        mod_idx: u32,
+        def_name: []const u8,
+        repl: []const u8,
+    ) !void {
+        assert(nid < self.spec.store.nodes.items.len);
+        assert(mod_idx < self.spec.sources.items.len);
+        const loc = self.spec.store.loc_of(nid);
+        const span = self.spec.indices.items[mod_idx].span_of(loc) orelse return;
+        const raw = self.spec.sources.items[mod_idx].bytes[span.start..span.end];
+        const col = loc.col_start;
+        try self.add_site(kind, mod_idx, def_name, loc.line_start, col, span, repl, raw, repl);
     }
 
     fn add_site(
@@ -1336,21 +1205,8 @@ fn emit_disjunct_drops(ctx: *GenCtx, disjuncts: []const NodeId) !void {
         const expr = ctx.spec.store.node(nid);
         if (expr == .bool_lit) continue;
         if (expr == .op and expr.op.kind == .unchanged) continue;
-        const loc = ctx.spec.store.loc_of(nid);
-        const mod_idx = ctx.spec.module_index_for_loc(loc) orelse continue;
-        const span = ctx.spec.indices.items[mod_idx].span_of(loc) orelse continue;
-        const raw = ctx.spec.sources.items[mod_idx].bytes[span.start..span.end];
-        try ctx.add_site(
-            .action_drop,
-            mod_idx,
-            "Next",
-            loc.line_start,
-            loc.col_start,
-            span,
-            "FALSE",
-            raw,
-            "FALSE",
-        );
+        const mod_idx = ctx.spec.module_index_for_loc(ctx.spec.store.loc_of(nid)) orelse continue;
+        try ctx.add_node_site(.action_drop, nid, mod_idx, "Next", "FALSE");
     }
 }
 
@@ -1381,17 +1237,7 @@ fn emit_fairness_mutants(ctx: *GenCtx, fairness_nodes: []const NodeId) !void {
                 after,
             );
         } else if (expr.op.kind == .wf) {
-            try ctx.add_site(
-                .fairness_weaken,
-                mod_idx,
-                "Spec",
-                loc.line_start,
-                loc.col_start,
-                span,
-                "TRUE",
-                raw,
-                "TRUE",
-            );
+            try ctx.add_node_site(.fairness_weaken, nid, mod_idx, "Spec", "TRUE");
         }
     }
 }
@@ -1414,7 +1260,7 @@ fn walk_action_expr(
         if (visited.contains(nid)) continue;
         try visited.put(ctx.gpa, nid, {});
         try emit_node_mutants(ctx, nid, def_name);
-        try push_expr_children(ctx.gpa, &ctx.spec.store, nid, &stack);
+        try ast_kids.push_children_list(&ctx.spec.store, ctx.gpa, &stack, nid, walk_opts);
     }
 }
 
@@ -1484,20 +1330,8 @@ fn emit_rel_or_update(
             return;
         }
     }
-    const lhs_act = try expr_is_action(
-        ctx.gpa,
-        &ctx.spec.store,
-        args[0],
-        &ctx.roles.action_ops,
-        &ctx.scratch_work,
-    );
-    const rhs_act = try expr_is_action(
-        ctx.gpa,
-        &ctx.spec.store,
-        args[1],
-        &ctx.roles.action_ops,
-        &ctx.scratch_work,
-    );
+    const lhs_act = try ctx.is_action(args[0]);
+    const rhs_act = try ctx.is_action(args[1]);
     if ((op.kind == .eq or op.kind == .ne) and (lhs_act or rhs_act)) return;
     const pair: [2][]const u8 = switch (op.kind) {
         .lt => .{ "<", "<=" },
@@ -1535,22 +1369,9 @@ fn emit_unchanged_repl(
 ) !void {
     assert(var_name.len > 0);
     assert(mod_idx < ctx.spec.sources.items.len);
-    const loc = ctx.spec.store.loc_of(nid);
-    const span = ctx.spec.indices.items[mod_idx].span_of(loc) orelse return;
-    const raw = ctx.spec.sources.items[mod_idx].bytes[span.start..span.end];
     const repl = try std.mem.concat(ctx.gpa, u8, &.{ "(UNCHANGED ", var_name, ")" });
     defer ctx.gpa.free(repl);
-    try ctx.add_site(
-        .update_omit,
-        mod_idx,
-        def_name,
-        loc.line_start,
-        loc.col_start,
-        span,
-        repl,
-        raw,
-        repl,
-    );
+    try ctx.add_node_site(.update_omit, nid, mod_idx, def_name, repl);
 }
 
 fn emit_binary_op_swap(
@@ -1602,20 +1423,8 @@ fn emit_bool_binary(ctx: *GenCtx, op: anytype, mod_idx: u32, def_name: []const u
     assert(op.kind == .and_op or op.kind == .or_op);
     const args = ast.AstStore.get_slice(NodeId, &ctx.spec.store.node_ids, op.args);
     if (args.len != 2) return;
-    const l_act = try expr_is_action(
-        ctx.gpa,
-        &ctx.spec.store,
-        args[0],
-        &ctx.roles.action_ops,
-        &ctx.scratch_work,
-    );
-    const r_act = try expr_is_action(
-        ctx.gpa,
-        &ctx.spec.store,
-        args[1],
-        &ctx.roles.action_ops,
-        &ctx.scratch_work,
-    );
+    const l_act = try ctx.is_action(args[0]);
+    const r_act = try ctx.is_action(args[1]);
     if (!l_act and !r_act) {
         const pair: [2][]const u8 = if (op.kind == .and_op)
             .{ "/\\", "\\/" }
@@ -1660,13 +1469,7 @@ fn emit_conj_list_guards(
     assert(def_name.len > 0);
     const args = ast.AstStore.get_slice(NodeId, &ctx.spec.store.node_ids, args_range);
     for (args) |arg| {
-        const act = try expr_is_action(
-            ctx.gpa,
-            &ctx.spec.store,
-            arg,
-            &ctx.roles.action_ops,
-            &ctx.scratch_work,
-        );
+        const act = try ctx.is_action(arg);
         if (!act) try emit_guard_drop_and_neg(ctx, arg, mod_idx, def_name);
     }
 }
@@ -1676,20 +1479,7 @@ fn emit_guard_drop_and_neg(ctx: *GenCtx, nid: NodeId, mod_idx: u32, def_name: []
     assert(mod_idx < ctx.spec.sources.items.len);
     const expr = ctx.spec.store.node(nid);
     if (expr == .bool_lit) return;
-    const loc = ctx.spec.store.loc_of(nid);
-    const span = ctx.spec.indices.items[mod_idx].span_of(loc) orelse return;
-    const raw = ctx.spec.sources.items[mod_idx].bytes[span.start..span.end];
-    try ctx.add_site(
-        .guard_drop,
-        mod_idx,
-        def_name,
-        loc.line_start,
-        loc.col_start,
-        span,
-        "TRUE",
-        raw,
-        "TRUE",
-    );
+    try ctx.add_node_site(.guard_drop, nid, mod_idx, def_name, "TRUE");
     try emit_guard_negation(ctx, nid, mod_idx, def_name);
 }
 
@@ -1698,13 +1488,7 @@ fn emit_guard_negation(ctx: *GenCtx, nid: NodeId, mod_idx: u32, def_name: []cons
     assert(mod_idx < ctx.spec.sources.items.len);
     const expr = ctx.spec.store.node(nid);
     if (expr == .bool_lit) return;
-    if (try expr_is_action(
-        ctx.gpa,
-        &ctx.spec.store,
-        nid,
-        &ctx.roles.action_ops,
-        &ctx.scratch_work,
-    )) return;
+    if (try ctx.is_action(nid)) return;
     const loc = ctx.spec.store.loc_of(nid);
     const span = ctx.spec.indices.items[mod_idx].span_of(loc) orelse return;
     const raw = ctx.spec.sources.items[mod_idx].bytes[span.start..span.end];
@@ -2185,10 +1969,10 @@ pub fn write_json(w: *std.Io.Writer, res: *const MutateResult) std.Io.Writer.Err
     assert(res.killed + res.survived <= res.reports.items.len);
     assert(res.elapsed_ms < 1 << 50);
     try w.writeAll("{\"status\":");
-    try write_json_string(w, res.status.label());
+    try json_doc.write_json_string(w, res.status.label());
     if (res.message) |m| {
         try w.writeAll(",\"message\":");
-        try write_json_string(w, m);
+        try json_doc.write_json_string(w, m);
     }
     try w.print(
         ",\"baseline\":{{\"status\":\"{s}\",\"distinct\":{d}," ++
@@ -2240,20 +2024,20 @@ fn write_mutant_json(w: *std.Io.Writer, r: *const MutantReport) std.Io.Writer.Er
         "{{\"id\":{d},\"kind\":\"{s}\",\"outcome\":\"{s}\",\"kill_kind\":\"{s}\",\"file\":",
         .{ r.site.id, r.site.kind.label(), r.outcome.label(), r.kill_kind.label() },
     );
-    try write_json_string(w, r.site.file_name);
+    try json_doc.write_json_string(w, r.site.file_name);
     try w.writeAll(",\"def\":");
-    try write_json_string(w, r.site.def_name);
+    try json_doc.write_json_string(w, r.site.def_name);
     try w.print(",\"line\":{d},\"col\":{d},\"before\":", .{ r.site.line, r.site.col });
-    try write_json_string(w, r.site.before_snippet);
+    try json_doc.write_json_string(w, r.site.before_snippet);
     try w.writeAll(",\"after\":");
-    try write_json_string(w, r.site.after_snippet);
+    try json_doc.write_json_string(w, r.site.after_snippet);
     if (r.killed_by) |kb| {
         try w.writeAll(",\"killed_by\":");
-        try write_json_string(w, kb);
+        try json_doc.write_json_string(w, kb);
     }
     if (r.detail) |d| {
         try w.writeAll(",\"detail\":");
-        try write_json_string(w, d);
+        try json_doc.write_json_string(w, d);
     }
     try w.print(",\"elapsed_ms\":{d}}}", .{r.elapsed_ms});
 }
@@ -2549,6 +2333,7 @@ pub fn run_cli(
 // ==================================================================== tests
 
 const testing = std.testing;
+const test_support = @import("test_support.zig");
 
 test "LineIndex handles ASCII, tabs, and multi-byte UTF-8 spans" {
     const gpa = testing.allocator;
@@ -2678,9 +2463,9 @@ test "mutate kills SF->WF weakening and supports multi-module EXTENDS" {
     }
     try testing.expect(saw_sf_kill);
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("Helper.tla",
         \\---- MODULE Helper ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -2689,18 +2474,15 @@ test "mutate kills SF->WF weakening and supports multi-module EXTENDS" {
         \\Reset == x = 2 /\ x' = 0
         \\Next == Step \/ Reset
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Root.tla", .data =
+    );
+    try tmp.write_file("Root.tla",
         \\---- MODULE Root ----
         \\EXTENDS Helper
         \\Safe == x \in 0..2
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "Root.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n",
-    });
-    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "Root.tla" });
+    );
+    try tmp.write_file("Root.cfg", "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n");
+    const path = try tmp.join(gpa, "Root.tla");
     defer gpa.free(path);
     var mm_res = try run_file(gpa, io, path, null, .{ .max_mutants = 24 });
     defer mm_res.deinit(gpa);
@@ -2710,10 +2492,10 @@ test "mutate kills SF->WF weakening and supports multi-module EXTENDS" {
 
 test "mutate CLI runs end-to-end on temp files without leaks" {
     const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "M.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    const io = tmp.io();
+    try tmp.write_file("M.tla",
         \\---- MODULE M ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -2721,12 +2503,9 @@ test "mutate CLI runs end-to-end on temp files without leaks" {
         \\Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 0)
         \\Inv == x \in 0..2
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "M.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-    });
-    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "M.tla" });
+    );
+    try tmp.write_file("M.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+    const path = try tmp.join(gpa, "M.tla");
     defer gpa.free(path);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

@@ -10,14 +10,9 @@ const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
 const gpu_jit_a64 = @import("gpu_jit_a64.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
+const test_support = @import("test_support.zig");
 
 const testing = std.testing;
-
-fn tmp_join(gpa: std.mem.Allocator, tmp: *const testing.TmpDir, name: []const u8) ![]u8 {
-    assert(tmp.sub_path.len > 0);
-    assert(name.len > 0);
-    return std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
-}
 
 test "jit and bitpack: 65+ invariants with EXCEPT still catch violation at index 65" {
     const gpa = testing.allocator;
@@ -45,13 +40,13 @@ test "jit and bitpack: 65+ invariants with EXCEPT still catch violation at index
     }
     try tw.writeAll("InvBad65 == f[1] < 2\n====\n");
     try cw.writeAll(" InvBad65\n");
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "ManyInvExcept.tla", .data = tla.written() });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ManyInvExcept.cfg", .data = cfg_buf.written() });
-    const spec = try tmp_join(gpa, &tmp, "ManyInvExcept.tla");
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("ManyInvExcept.tla", tla.written());
+    try tio.write_file("ManyInvExcept.cfg", cfg_buf.written());
+    const spec = try tio.join(gpa, "ManyInvExcept.tla");
     defer gpa.free(spec);
-    const cfg_path = try tmp_join(gpa, &tmp, "ManyInvExcept.cfg");
+    const cfg_path = try tio.join(gpa, "ManyInvExcept.cfg");
     defer gpa.free(cfg_path);
     // Default bitpack tier must catch InvBad65.
     var bp = pipeline.check_file(gpa, io, spec, cfg_path, .{ .workers = 1 });
@@ -75,13 +70,13 @@ fn expect_jit_parity_buf(io: std.Io, tla: []const u8, cfg_text: []const u8, work
     assert(tla.len > 0 and cfg_text.len > 0);
     assert(workers >= 1 and workers <= 8);
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "J.tla", .data = tla });
-    try tmp.dir.writeFile(io, .{ .sub_path = "J.cfg", .data = cfg_text });
-    const spec = try tmp_join(gpa, &tmp, "J.tla");
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("J.tla", tla);
+    try tio.write_file("J.cfg", cfg_text);
+    const spec = try tio.join(gpa, "J.tla");
     defer gpa.free(spec);
-    const cfg = try tmp_join(gpa, &tmp, "J.cfg");
+    const cfg = try tio.join(gpa, "J.cfg");
     defer gpa.free(cfg);
     var loaded: gpu_ir.LoadedEnv = undefined;
     try loaded.load_file(gpa, io, spec, cfg, &.{});

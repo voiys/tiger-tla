@@ -3,6 +3,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const ast_kids = @import("ast_kids.zig");
 const intern = @import("intern.zig");
 const lsp_catalog = @import("lsp_catalog.zig");
 const lsp_text = @import("lsp_text.zig");
@@ -11,6 +12,8 @@ const none = ast.invalid_id;
 const ByteSpan = lsp_text.ByteSpan;
 const max_stack: usize = 4096;
 const max_vars_tracked: usize = 64;
+/// LET instance substitutions are not walked.
+const walk_opts: ast_kids.VisitOpts = .{ .include_let_insts = false };
 
 pub const AstDiagKind = enum(u8) {
     arity_mismatch,
@@ -180,18 +183,40 @@ fn walk_def_exprs(
         if (nid == none or nid >= input.store.nodes.items.len) continue;
         steps += 1;
         if (steps > max_stack * 4) break;
-        const expr = input.store.node(nid);
-        switch (expr) {
-            .apply => |ap| {
-                try check_apply_arity(a, input, d, meta_idx, nid, ap, let_names.items, diags);
-                try push_slice_nodes(a, work, input.store, ap.args);
-            },
-            .let_in => |li| try push_let_children(a, input, li, work, let_names),
-            .quant, .choose, .set_filter, .set_map, .fcn_def => {
-                try walk_bound_expr(a, input, nid, meta_idx, expr, work, bounds);
-            },
-            else => try push_other_children(a, input.store, expr, work),
-        }
+        try note_node(a, input, d, meta_idx, nid, let_names, diags, bounds);
+        try ast_kids.push_children_list(input.store, a, work, nid, walk_opts);
+    }
+}
+
+/// Per-node semantics: apply arity check, LET operator names, bound-variable spans.
+fn note_node(
+    a: std.mem.Allocator,
+    input: *const CheckInput,
+    d: ast.DefNode,
+    meta_idx: u32,
+    nid: ast.NodeId,
+    let_names: *std.ArrayList([]const u8),
+    diags: *std.ArrayList(AstDiag),
+    bounds: *std.ArrayList(BoundSpan),
+) !void {
+    assert(nid < input.store.nodes.items.len);
+    assert(meta_idx < input.def_metas.len or input.def_metas.len == 0);
+    switch (input.store.node(nid)) {
+        .apply => |ap| {
+            try check_apply_arity(a, input, d, meta_idx, nid, ap, let_names.items, diags);
+        },
+        .let_in => |li| {
+            const ldefs = ast.AstStore.get_slice(ast.DefId, &input.store.def_ids, li.defs);
+            for (ldefs) |ldid| {
+                try let_names.append(a, input.pool.get(input.store.defs.items[ldid].name));
+            }
+        },
+        .quant => |q| try record_bounds(a, input, nid, meta_idx, q.bounds, bounds),
+        .set_map => |m| try record_bounds(a, input, nid, meta_idx, m.bounds, bounds),
+        .fcn_def => |f| try record_bounds(a, input, nid, meta_idx, f.bounds, bounds),
+        .choose => |c| try record_bound(a, input, nid, meta_idx, c.bound, bounds),
+        .set_filter => |sf| try record_bound(a, input, nid, meta_idx, sf.bound, bounds),
+        else => {},
     }
 }
 
@@ -231,37 +256,6 @@ fn check_apply_arity(
     });
 }
 
-fn push_slice_nodes(
-    a: std.mem.Allocator,
-    work: *std.ArrayList(ast.NodeId),
-    store: *const ast.AstStore,
-    range: ast.RangeSlice,
-) !void {
-    assert(work.items.len <= max_stack * 4);
-    assert(range.start <= store.node_ids.items.len);
-    const ids = ast.AstStore.get_slice(ast.NodeId, &store.node_ids, range);
-    if (work.items.len + ids.len > max_stack) return;
-    try work.appendSlice(a, ids);
-}
-
-fn push_let_children(
-    a: std.mem.Allocator,
-    input: *const CheckInput,
-    li: anytype,
-    work: *std.ArrayList(ast.NodeId),
-    let_names: *std.ArrayList([]const u8),
-) !void {
-    assert(work.items.len <= max_stack * 4);
-    assert(li.defs.start <= input.store.def_ids.items.len);
-    const ldefs = ast.AstStore.get_slice(ast.DefId, &input.store.def_ids, li.defs);
-    for (ldefs) |ldid| {
-        const ld = input.store.defs.items[ldid];
-        try let_names.append(a, input.pool.get(ld.name));
-        if (ld.body != none and work.items.len < max_stack) try work.append(a, ld.body);
-    }
-    if (li.body != none and work.items.len < max_stack) try work.append(a, li.body);
-}
-
 fn record_bound(
     a: std.mem.Allocator,
     input: *const CheckInput,
@@ -280,166 +274,18 @@ fn record_bound(
     }
 }
 
-fn walk_bound_expr(
-    a: std.mem.Allocator,
-    input: *const CheckInput,
-    nid: ast.NodeId,
-    meta_idx: u32,
-    expr: ast.Expr,
-    work: *std.ArrayList(ast.NodeId),
-    bounds: *std.ArrayList(BoundSpan),
-) !void {
-    assert(nid < input.store.nodes.items.len);
-    assert(work.items.len <= max_stack * 4);
-    switch (expr) {
-        .quant => |q| try push_bound_expr(a, input, nid, meta_idx, q.bounds, q.body, work, bounds),
-        .choose => |c| try push_single_bound(
-            a,
-            input,
-            nid,
-            meta_idx,
-            c.bound,
-            c.body,
-            work,
-            bounds,
-        ),
-        .set_filter => |s| try push_single_bound(
-            a,
-            input,
-            nid,
-            meta_idx,
-            s.bound,
-            s.pred,
-            work,
-            bounds,
-        ),
-        .set_map => |m| try push_bound_expr(
-            a,
-            input,
-            nid,
-            meta_idx,
-            m.bounds,
-            m.elem,
-            work,
-            bounds,
-        ),
-        .fcn_def => |f| try push_bound_expr(
-            a,
-            input,
-            nid,
-            meta_idx,
-            f.bounds,
-            f.body,
-            work,
-            bounds,
-        ),
-        else => {},
-    }
-}
-
-fn push_single_bound(
-    a: std.mem.Allocator,
-    input: *const CheckInput,
-    nid: ast.NodeId,
-    meta_idx: u32,
-    b: ast.Bound,
-    body: ast.NodeId,
-    work: *std.ArrayList(ast.NodeId),
-    bounds: *std.ArrayList(BoundSpan),
-) !void {
-    assert(nid < input.store.nodes.items.len);
-    assert(work.items.len <= max_stack * 4);
-    try record_bound(a, input, nid, meta_idx, b, bounds);
-    if (b.set_node != none and work.items.len < max_stack) try work.append(a, b.set_node);
-    if (body != none and work.items.len < max_stack) try work.append(a, body);
-}
-
-fn push_bound_expr(
+fn record_bounds(
     a: std.mem.Allocator,
     input: *const CheckInput,
     nid: ast.NodeId,
     meta_idx: u32,
     brange: ast.RangeSlice,
-    body: ast.NodeId,
-    work: *std.ArrayList(ast.NodeId),
     bounds: *std.ArrayList(BoundSpan),
 ) !void {
     assert(nid < input.store.nodes.items.len);
     assert(brange.start <= input.store.bounds.items.len);
     const bs = ast.AstStore.get_slice(ast.Bound, &input.store.bounds, brange);
-    for (bs) |b| {
-        try record_bound(a, input, nid, meta_idx, b, bounds);
-        if (b.set_node != none and work.items.len < max_stack) try work.append(a, b.set_node);
-    }
-    if (body != none and work.items.len < max_stack) try work.append(a, body);
-}
-
-fn push_other_children(
-    a: std.mem.Allocator,
-    store: *const ast.AstStore,
-    expr: ast.Expr,
-    work: *std.ArrayList(ast.NodeId),
-) !void {
-    assert(work.items.len <= max_stack * 4);
-    assert(store.nodes.items.len == store.locs.items.len);
-    switch (expr) {
-        .op => |o| try push_slice_nodes(a, work, store, o.args),
-        .apply_expr => |ae| {
-            if (work.items.len < max_stack) try work.append(a, ae.callee);
-            try push_slice_nodes(a, work, store, ae.args);
-        },
-        .fcn_apply => |fa| {
-            if (work.items.len < max_stack) try work.append(a, fa.fcn);
-            try push_slice_nodes(a, work, store, fa.args);
-        },
-        .field_access => |fa| if (work.items.len < max_stack) try work.append(a, fa.rec),
-        .if_expr => |ie| {
-            if (work.items.len + 3 <= max_stack) {
-                try work.appendSlice(a, &.{ ie.cond, ie.then_br, ie.else_br });
-            }
-        },
-        .case_expr => |ce| {
-            const arms = ast.AstStore.get_slice(ast.CaseArm, &store.case_arms, ce.arms);
-            for (arms) |arm| {
-                if (work.items.len + 2 <= max_stack) {
-                    try work.appendSlice(a, &.{ arm.guard, arm.body });
-                }
-            }
-            if (ce.other != none and work.items.len < max_stack) try work.append(a, ce.other);
-        },
-        .record, .record_set => |r| {
-            const fields = ast.AstStore.get_slice(ast.FieldNode, &store.field_nodes, r);
-            for (fields) |f| {
-                if (work.items.len < max_stack) try work.append(a, f.node);
-            }
-        },
-        .except => |ex| {
-            if (work.items.len < max_stack) try work.append(a, ex.base);
-            const ups = ast.AstStore.get_slice(
-                ast.ExceptUpdate,
-                &store.except_updates,
-                ex.updates,
-            );
-            for (ups) |u| {
-                if (work.items.len < max_stack) try work.append(a, u.value);
-                const elems = ast.AstStore.get_slice(
-                    ast.ExceptPathElem,
-                    &store.except_paths,
-                    u.path,
-                );
-                for (elems) |el| {
-                    if (!el.is_field and el.key_node != none and work.items.len < max_stack) {
-                        try work.append(a, el.key_node);
-                    }
-                }
-            }
-        },
-        .lambda => |l| if (work.items.len < max_stack) try work.append(a, l.body),
-        .temporal_quant => |tq| if (work.items.len < max_stack) try work.append(a, tq.body),
-        .label => |lb| if (work.items.len < max_stack) try work.append(a, lb.body),
-        .subexpr => |se| if (work.items.len < max_stack) try work.append(a, se.base),
-        else => {},
-    }
+    for (bs) |b| try record_bound(a, input, nid, meta_idx, b, bounds);
 }
 
 // ---- Action missing primed / UNCHANGED analysis (iterative fixpoint) ----

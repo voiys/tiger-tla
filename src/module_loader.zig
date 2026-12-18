@@ -6,6 +6,8 @@ const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 const bundled = @import("bundled.zig");
 const stdlib = @import("stdlib.zig");
+const mem_util = @import("mem_util.zig");
+const test_support = @import("test_support.zig");
 
 const none = ast.invalid_id;
 const dir_entries_max: u32 = 65536;
@@ -21,8 +23,7 @@ pub const Loaded = struct {
             assert(self.modules.items.len > 0);
             assert(self.modules.items[self.modules.items.len - 1] == self.root);
         }
-        self.modules.deinit(gpa);
-        self.builtins.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.* = .{};
     }
 };
@@ -667,9 +668,9 @@ test "load all official and adversarial module graphs" {
 test "load nested instances and disk dependencies in order" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "Root.tla", .data =
+    var tio = test_support.TmpIo.init(std.testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("Root.tla",
         \\---- MODULE Root ----
         \\EXTENDS Base, Naturals, Sibling
         \\---- MODULE Local ----
@@ -684,20 +685,20 @@ test "load nested instances and disk dependencies in order" {
         \\EXTENDS Base
         \\SiblingOp == 1
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Base.tla", .data =
+    );
+    try tio.write_file("Base.tla",
         \\---- MODULE Base ----
         \\EXTENDS Naturals
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Other.tla", .data =
+    );
+    try tio.write_file("Other.tla",
         \\---- MODULE Other ----
         \\EXTENDS Base, TLC
         \\CONSTANT A
         \\B == A
         \\====
-    });
-    const path = try tmp_path(gpa, &tmp, "Root.tla");
+    );
+    const path = try tio.join(gpa, "Root.tla");
     defer gpa.free(path);
 
     var pool: intern.StringPool = undefined;
@@ -719,26 +720,14 @@ test "load nested instances and disk dependencies in order" {
     try std.testing.expectEqualStrings("TLC", pool.get(loaded.builtins.items[1]));
 }
 
-fn tmp_path(gpa: std.mem.Allocator, tmp: *const std.testing.TmpDir, name: []const u8) ![]u8 {
-    assert(name.len > 0);
-    assert(tmp.sub_path.len > 0);
-    return std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
-}
-
 test "failed graphs roll back the AST" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "A.tla",
-        .data = "---- MODULE A ----\nEXTENDS B\nAop == 0\n====",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "B.tla",
-        .data = "---- MODULE B ----\nINSTANCE A\nBop == 0\n====",
-    });
-    const path = try tmp_path(gpa, &tmp, "A.tla");
+    var tio = test_support.TmpIo.init(std.testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("A.tla", "---- MODULE A ----\nEXTENDS B\nAop == 0\n====");
+    try tio.write_file("B.tla", "---- MODULE B ----\nINSTANCE A\nBop == 0\n====");
+    const path = try tio.join(gpa, "A.tla");
     defer gpa.free(path);
     var pool: intern.StringPool = undefined;
     try pool.init_in_place(gpa);
@@ -759,16 +748,16 @@ test "failed graphs roll back the AST" {
 test "w29 F3: a parse error names its module after the pool grows (>= 45 definitions)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = test_support.TmpIo.init(std.testing.allocator);
+    defer tio.deinit();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
     try text.appendSlice(gpa, "---- MODULE BigDefs ----\nEXTENDS Integers\nVARIABLE x\n");
     var k: u32 = 1;
     while (k <= 60) : (k += 1) try text.print(gpa, "Definition{d} == {d}\n", .{ k, k });
     try text.appendSlice(gpa, "Inv == [a \\in {1} |-> ]\n====\n");
-    try tmp.dir.writeFile(io, .{ .sub_path = "BigDefs.tla", .data = text.items });
-    const path = try tmp_path(gpa, &tmp, "BigDefs.tla");
+    try tio.write_file("BigDefs.tla", text.items);
+    const path = try tio.join(gpa, "BigDefs.tla");
     defer gpa.free(path);
     var pool: intern.StringPool = undefined;
     try pool.init_in_place(gpa);
@@ -835,25 +824,25 @@ test "load_source resolves bundled CommunityModules and their dependencies" {
 test "local files still override stdlib and bundled modules when directory cache is active" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "Root.tla", .data =
+    var tio = test_support.TmpIo.init(std.testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("Root.tla",
         \\---- MODULE Root ----
         \\EXTENDS Naturals, Sequences, SVG, TLAPS
         \\Op == LocalNat + LocalSvg
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Naturals.tla", .data =
+    );
+    try tio.write_file("Naturals.tla",
         \\---- MODULE Naturals ----
         \\LocalNat == 42
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "SVG.tla", .data =
+    );
+    try tio.write_file("SVG.tla",
         \\---- MODULE SVG ----
         \\LocalSvg == 7
         \\====
-    });
-    const path = try tmp_path(gpa, &tmp, "Root.tla");
+    );
+    const path = try tio.join(gpa, "Root.tla");
     defer gpa.free(path);
 
     var pool: intern.StringPool = undefined;
@@ -887,23 +876,23 @@ test "local files still override stdlib and bundled modules when directory cache
 test "load_diag_opts resolves library_dirs subfolders and records raw sources" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "lib/sub");
-    try tmp.dir.writeFile(io, .{ .sub_path = "Main.tla", .data =
+    var tio = test_support.TmpIo.init(std.testing.allocator);
+    defer tio.deinit();
+    try tio.tmp.dir.createDirPath(io, "lib/sub");
+    try tio.write_file("Main.tla",
         \\---- MODULE Main ----
         \\EXTENDS Helper
         \\Op == HVal
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/sub/Helper.tla", .data =
+    );
+    try tio.write_file("lib/sub/Helper.tla",
         \\---- MODULE Helper ----
         \\HVal == 99
         \\====
-    });
-    const path = try tmp_path(gpa, &tmp, "Main.tla");
+    );
+    const path = try tio.join(gpa, "Main.tla");
     defer gpa.free(path);
-    const lib_path = try tmp_path(gpa, &tmp, "lib/sub");
+    const lib_path = try tio.join(gpa, "lib/sub");
     defer gpa.free(lib_path);
 
     var pool: intern.StringPool = undefined;
@@ -931,9 +920,9 @@ test "load_diag_opts resolves library_dirs subfolders and records raw sources" {
 test "wave25: multi-module file resolves root anywhere with sibling modules" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "Root.tla", .data =
+    var tio = test_support.TmpIo.init(std.testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("Root.tla",
         \\---- MODULE Before ----
         \\BVal == 1
         \\====
@@ -945,8 +934,8 @@ test "wave25: multi-module file resolves root anywhere with sibling modules" {
         \\---- MODULE After ----
         \\AVal == 2
         \\====
-    });
-    const path = try tmp_path(gpa, &tmp, "Root.tla");
+    );
+    const path = try tio.join(gpa, "Root.tla");
     defer gpa.free(path);
     var pool: intern.StringPool = undefined;
     try pool.init_in_place(gpa);

@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
 
 pub const invalid_id: u32 = intern.invalid_id;
 pub const StrId = intern.StrId;
@@ -309,25 +310,7 @@ pub const AstStore = struct {
     pub fn deinit(self: *AstStore, gpa: std.mem.Allocator) void {
         assert(self.nodes.items.len == self.locs.items.len);
         assert(self.nodes.items.len < invalid_id);
-        self.nodes.deinit(gpa);
-        self.locs.deinit(gpa);
-        self.node_ids.deinit(gpa);
-        self.str_ids.deinit(gpa);
-        self.bounds.deinit(gpa);
-        self.params.deinit(gpa);
-        self.field_nodes.deinit(gpa);
-        self.case_arms.deinit(gpa);
-        self.except_paths.deinit(gpa);
-        self.except_updates.deinit(gpa);
-        self.substs.deinit(gpa);
-        self.defs.deinit(gpa);
-        self.def_ids.deinit(gpa);
-        self.insts.deinit(gpa);
-        self.inst_ids.deinit(gpa);
-        self.assumes.deinit(gpa);
-        self.modules.deinit(gpa);
-        self.module_ids.deinit(gpa);
-        self.var_pos.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     pub fn add_node(self: *AstStore, gpa: std.mem.Allocator, expr: Expr, loc: SrcLoc) !NodeId {
@@ -471,14 +454,7 @@ pub const CfgSpec = struct {
     pub fn deinit(self: *CfgSpec, gpa: std.mem.Allocator) void {
         assert(self.constants.items.len < invalid_id);
         assert(self.const_items.items.len == 0 or self.constants.items.len > 0);
-        self.constants.deinit(gpa);
-        self.const_items.deinit(gpa);
-        self.invariants.deinit(gpa);
-        self.properties.deinit(gpa);
-        self.constraints.deinit(gpa);
-        self.action_constraints.deinit(gpa);
-        self.postconditions.deinit(gpa);
-        self.possible.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 };
 

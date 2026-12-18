@@ -109,7 +109,8 @@ const Fixture = struct {
         try f.names.put(gpa, "k", 9);
         try f.order.put(gpa, 4, 5);
         f.bits = try std.DynamicBitSetUnmanaged.initEmpty(gpa, 130);
-        assert(f.list.items.len == 3 and f.map.count() == 1 and f.bits.bit_length == 130);
+        assert(f.list.items.len == 3);
+        assert(f.map.count() == 1 and f.bits.bit_length == 130);
     }
 };
 

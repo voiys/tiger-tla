@@ -15,6 +15,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const ast_kids = @import("ast_kids.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 const stdlib = @import("stdlib.zig");
@@ -1437,19 +1438,14 @@ const Analyzer = struct {
         var steps: u32 = 0;
         while (sp > 0 and steps < 64) : (steps += 1) {
             sp -= 1;
-            const e = self.env.node(stack[sp]);
-            switch (e) {
+            const cur = stack[sp];
+            switch (self.env.node(cur)) {
                 .bool_lit, .int_lit, .str_lit => {},
                 .ident => |id| if (id.module_alias == invalid and self.is_bound(id.name)) {
                     return true;
                 },
-                .op => |o| {
-                    const args = self.env.node_ids(o.args);
-                    if (sp + args.len > stack.len) return true;
-                    for (args) |arg| {
-                        stack[sp] = arg;
-                        sp += 1;
-                    }
+                .op => ast_kids.push_children_slice(self.env.store, cur, .{}, &stack, &sp) catch {
+                    return true;
                 },
                 else => return true,
             }
@@ -1468,20 +1464,16 @@ fn node_mentions_any_name(env: *const ModelEnv, root: NodeId, names: []const Str
     var steps: u32 = 0;
     while (sp > 0 and steps < 64) : (steps += 1) {
         sp -= 1;
-        switch (env.node(stack[sp])) {
+        const cur = stack[sp];
+        switch (env.node(cur)) {
             .bool_lit, .int_lit, .str_lit => {},
             .ident => |id| {
                 if (id.module_alias == invalid) {
                     for (names) |nm| if (id.name == nm) return true;
                 }
             },
-            .op => |o| {
-                const args = env.node_ids(o.args);
-                if (sp + args.len > stack.len) return true;
-                for (args) |arg| {
-                    stack[sp] = arg;
-                    sp += 1;
-                }
+            .op => ast_kids.push_children_slice(env.store, cur, .{}, &stack, &sp) catch {
+                return true;
             },
             else => return true,
         }
@@ -2346,16 +2338,6 @@ fn sort_ample_order(order: []u16, comps: []const Component) void {
 
 const ValueArena = @typeInfo(@FieldType(value.ValuePool, "arenas")).array.child;
 
-fn release_arena(arena: *ValueArena, alloc: std.mem.Allocator) void {
-    assert(arena.entries.items.len == arena.fps.items.len);
-    assert(arena.entries.items.len == arena.enums.items.len);
-    arena.entries.deinit(alloc);
-    arena.ids.deinit(alloc);
-    arena.fps.deinit(alloc);
-    arena.enums.deinit(alloc);
-    arena.* = .{};
-}
-
 fn rows_equal(pool: *value.ValuePool, a: []const ValueId, b: []const ValueId) value.Error!bool {
     assert(a.len == b.len);
     assert(pool.consistent());
@@ -2403,7 +2385,7 @@ pub fn verify_counterexample_trace(
     defer {
         env.reset_scratch();
         std.mem.swap(ValueArena, &saved_arena, &env.pool.arenas[1]);
-        release_arena(&saved_arena, env.gpa);
+        saved_arena.deinit(env.gpa);
     }
     var tmp_rows: std.ArrayList(ValueId) = .empty;
     var tmp_acts: std.ArrayList(u32) = .empty;

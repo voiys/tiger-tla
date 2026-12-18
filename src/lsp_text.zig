@@ -2,6 +2,7 @@
 //! for the tiger-tla LSP 3.17 engine.
 const std = @import("std");
 const assert = std.debug.assert;
+const json_doc = @import("json_doc.zig");
 const lexer = @import("lexer.zig");
 
 pub const max_doc_bytes: u32 = lexer.source_size_max;
@@ -222,29 +223,8 @@ pub fn apply_change(
     try index.build(gpa, buf.items);
 }
 
-/// Appends `s` as a quoted JSON string to `out`.
-pub fn append_json_string(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    assert(s.len <= max_doc_bytes);
-    assert(out.items.len <= max_doc_bytes * 4);
-    try out.append(gpa, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(gpa, "\\\""),
-            '\\' => try out.appendSlice(gpa, "\\\\"),
-            '\n' => try out.appendSlice(gpa, "\\n"),
-            '\r' => try out.appendSlice(gpa, "\\r"),
-            '\t' => try out.appendSlice(gpa, "\\t"),
-            0x08 => try out.appendSlice(gpa, "\\b"),
-            0x0c => try out.appendSlice(gpa, "\\f"),
-            else => if (c < 0x20) {
-                try out.print(gpa, "\\u{x:0>4}", .{c});
-            } else {
-                try out.append(gpa, c);
-            },
-        }
-    }
-    try out.append(gpa, '"');
-}
+/// The canonical JSON string appender (`json_doc`), re-exported for `mcp`.
+pub const append_json_string = json_doc.append_json_string;
 
 pub fn append_range_json(gpa: std.mem.Allocator, out: *std.ArrayList(u8), r: Range) !void {
     assert(r.start.line <= r.end.line);

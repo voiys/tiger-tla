@@ -15,6 +15,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("types.zig");
+const mem_util = @import("mem_util.zig");
 
 pub const TempId = u32;
 pub const invalid_id: u32 = types.invalid_id;
@@ -130,11 +131,7 @@ pub const TempExprPool = struct {
     pub fn deinit(self: *TempExprPool, gpa: std.mem.Allocator) void {
         assert(self.buckets.items.len == @as(usize, self.mask) + 1);
         assert(self.nodes.items.len < invalid_id);
-        self.nodes.deinit(gpa);
-        self.kids.deinit(gpa);
-        self.atoms.deinit(gpa);
-        self.buckets.deinit(gpa);
-        self.scratch.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.* = undefined;
     }
 
@@ -535,9 +532,7 @@ const Rewriter = struct {
     fn deinit(self: *Rewriter) void {
         assert(self.pool.nodes.items.len < invalid_id);
         assert(self.pool.buckets.items.len == @as(usize, self.pool.mask) + 1);
-        self.memo.deinit(self.gpa);
-        self.stack.deinit(self.gpa);
-        self.items.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     fn key(self: *const Rewriter, op: RewriteOp, node: TempId) u64 {
@@ -696,10 +691,7 @@ const Dnf = struct {
     fn deinit(self: *Dnf, gpa: std.mem.Allocator) void {
         assert(self.clauses.items.len <= dnf_clauses_max);
         assert(self.arena.items.len <= arena_max);
-        self.arena.deinit(gpa);
-        self.work.deinit(gpa);
-        self.clause_lits.deinit(gpa);
-        self.clauses.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     fn clause(self: *const Dnf, index: u32) []const TempId {
@@ -868,17 +860,7 @@ pub const Tableau = struct {
     pub fn deinit(self: *Tableau, gpa: std.mem.Allocator) void {
         assert(self.form_ids.items.len == self.form_kinds.items.len);
         assert(self.particles.items.len <= particles_max + 1);
-        self.form_ids.deinit(gpa);
-        self.form_kinds.deinit(gpa);
-        self.form_kid_ranges.deinit(gpa);
-        self.form_kids.deinit(gpa);
-        self.promises.deinit(gpa);
-        self.init.deinit(gpa);
-        self.particles.deinit(gpa);
-        self.pred_ids.deinit(gpa);
-        self.next_forms.deinit(gpa);
-        self.succ_ids.deinit(gpa);
-        self.bits.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     pub fn particle_count(self: *const Tableau) u32 {
@@ -934,10 +916,7 @@ pub const Normalized = struct {
         assert(self.lits.items.len < invalid_id);
         assert(self.pems.items.len >= self.groups.items.len);
         for (self.groups.items) |*g| g.tableau.deinit(gpa);
-        self.lits.deinit(gpa);
-        self.streett.deinit(gpa);
-        self.pems.deinit(gpa);
-        self.groups.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     /// Number of tableau branches (0 = nothing to check).
@@ -1249,12 +1228,7 @@ const TableauBuilder = struct {
     fn deinit(self: *TableauBuilder) void {
         assert(self.chain.items.len <= self.tab.particles.items.len);
         assert(self.tab.particles.items.len <= particles_max + 1);
-        self.work.deinit(self.gpa);
-        self.items.deinit(self.gpa);
-        self.out.deinit(self.gpa);
-        self.key.deinit(self.gpa);
-        self.heads.deinit(self.gpa);
-        self.chain.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     fn slice(self: *const TableauBuilder, r: Range) []const u32 {
@@ -1831,6 +1805,63 @@ fn eval_bool_heap(
     return last;
 }
 
+/// Like `eval_bool_heap` on a 64-frame stack; null when the formula nests deeper than that.
+fn eval_bool_fixed(
+    pool: *const TempExprPool,
+    root: TempId,
+    ctx: anytype,
+    comptime atom_fn: anytype,
+    p1: anytype,
+    p2: anytype,
+) Error!?bool {
+    assert(pool.level(root) <= level_action);
+    assert(root < pool.nodes.items.len);
+    var stack: [64]EvalFrame = undefined;
+    var sp: usize = 1;
+    stack[0] = .{ .node = root, .next_kid = 0 };
+    var last: bool = false;
+    var steps: u32 = 0;
+    while (sp > 0) : (steps += 1) {
+        if (steps >= steps_max) return error.StepLimitExceeded;
+        const top = &stack[sp - 1];
+        const n = pool.node(top.node);
+        switch (n.kind) {
+            .bool_const => {
+                last = n.a == 1;
+                sp -= 1;
+            },
+            .atom => {
+                last = try atom_fn(ctx, n.a, p1, p2);
+                sp -= 1;
+            },
+            .not_op => if (top.next_kid == 0) {
+                if (sp == stack.len) return null;
+                top.next_kid = 1;
+                stack[sp] = .{ .node = n.a, .next_kid = 0 };
+                sp += 1;
+            } else {
+                last = !last;
+                sp -= 1;
+            },
+            .and_op, .or_op => {
+                assert(n.kids_len >= 2);
+                const is_and = n.kind == .and_op;
+                if ((top.next_kid > 0 and last != is_and) or top.next_kid == n.kids_len) {
+                    sp -= 1;
+                } else {
+                    if (sp == stack.len) return null;
+                    const kid = pool.kids.items[n.kids_start + top.next_kid];
+                    top.next_kid += 1;
+                    stack[sp] = .{ .node = kid, .next_kid = 0 };
+                    sp += 1;
+                }
+            },
+            .always, .eventually => unreachable,
+        }
+    }
+    return last;
+}
+
 /// Fills `todo` with the literals of `idxs` not evaluated yet and returns how many there are;
 /// null when an already evaluated one is unsatisfied (so the whole conjunction fails).
 fn gather_todo(done: []u64, sat: []u64, todo: []u64, idxs: []const u32) ?usize {
@@ -2029,54 +2060,22 @@ const Checker = struct {
         return self.eval_pred_fast(root, state, edge);
     }
 
+    /// Whether every formula of the non-empty `preds` holds at `state` (and along `edge`).
+    fn eval_all(self: *Checker, preds: []const TempId, state: u32, edge: ?u32) Error!bool {
+        assert(preds.len > 0);
+        assert(state < self.live.state_count);
+        for (preds) |x| {
+            if (!try self.eval_pred(x, state, edge)) return false;
+        }
+        return true;
+    }
+
     fn eval_pred_fast(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
         assert(self.pool.level(root) <= level_action);
         assert(state < self.live.state_count);
-        var stack: [64]EvalFrame = undefined;
-        var sp: usize = 1;
-        stack[0] = .{ .node = root, .next_kid = 0 };
-        var last: bool = false;
-        var steps: u32 = 0;
-        while (sp > 0) : (steps += 1) {
-            if (steps >= steps_max) return error.StepLimitExceeded;
-            const top = &stack[sp - 1];
-            const n = self.pool.node(top.node);
-            switch (n.kind) {
-                .bool_const => {
-                    last = n.a == 1;
-                    sp -= 1;
-                },
-                .atom => {
-                    last = try self.eval_atom(n.a, state, edge);
-                    sp -= 1;
-                },
-                .not_op => if (top.next_kid == 0) {
-                    if (sp == stack.len) return self.eval_pred_heap(root, state, edge);
-                    top.next_kid = 1;
-                    stack[sp] = .{ .node = n.a, .next_kid = 0 };
-                    sp += 1;
-                } else {
-                    last = !last;
-                    sp -= 1;
-                },
-                .and_op, .or_op => {
-                    assert(n.kids_len >= 2);
-                    const is_and = n.kind == .and_op;
-                    const settled = top.next_kid > 0 and last != is_and;
-                    if (settled or top.next_kid == n.kids_len) {
-                        sp -= 1;
-                    } else {
-                        if (sp == stack.len) return self.eval_pred_heap(root, state, edge);
-                        const kid = self.pool.kids.items[n.kids_start + top.next_kid];
-                        top.next_kid += 1;
-                        stack[sp] = .{ .node = kid, .next_kid = 0 };
-                        sp += 1;
-                    }
-                },
-                .always, .eventually => unreachable,
-            }
-        }
-        return last;
+        const atom_fn = Checker.eval_atom;
+        if (try eval_bool_fixed(self.pool, root, self, atom_fn, state, edge)) |v| return v;
+        return self.eval_pred_heap(root, state, edge);
     }
 
     fn eval_pred_heap(self: *Checker, root: TempId, state: u32, edge: ?u32) Error!bool {
@@ -2113,12 +2112,7 @@ const Product = struct {
         assert(self.adj_to.items.len == self.adj_edge.items.len);
         assert(!self.live_view or self.live != null);
         if (self.active_2bit.len > 0) gpa.free(self.active_2bit);
-        self.n_state.deinit(gpa);
-        self.n_part.deinit(gpa);
-        self.adj_start.deinit(gpa);
-        self.adj_to.deinit(gpa);
-        self.adj_edge.deinit(gpa);
-        self.init_nodes.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     inline fn node_count(self: *const Product) u32 {
@@ -2347,8 +2341,7 @@ const ProductIndex = struct {
         assert(!self.trivial or self.cons_bits.len == 0);
         if (self.node_of.len > 0) gpa.free(self.node_of);
         if (self.cons_bits.len > 0) gpa.free(self.cons_bits);
-        self.node_map.deinit(gpa);
-        self.cons_map.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     fn key(s: u32, p: u32) u64 {
@@ -2579,18 +2572,7 @@ const SubTarjan = struct {
             gpa.free(self.on_stack);
             gpa.free(self.member_gen);
         }
-        self.stack.deinit(gpa);
-        self.call_n.deinit(gpa);
-        self.call_j.deinit(gpa);
-        self.work_nodes.deinit(gpa);
-        self.work_ea_a.deinit(gpa);
-        self.cur_ea_a.deinit(gpa);
-        self.frames.deinit(gpa);
-        self.scc_nodes.deinit(gpa);
-        self.scc_ranges.deinit(gpa);
-        self.scc_cids.deinit(gpa);
-        self.viol_s.deinit(gpa);
-        self.viol_a.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 };
 
@@ -2621,6 +2603,32 @@ inline fn mask_test(words: []const u64, idx: usize) bool {
     assert((idx & 63) < 64);
     return (words[wi] & (@as(u64, 1) << @intCast(idx & 63))) != 0;
 }
+
+/// Ascending bit indices of a `u64` mask; each word is read when reached, so clearing bits of
+/// words already passed (or of the current one) while iterating does not disturb the walk.
+const MaskIter = struct {
+    words: []const u64,
+    wi: usize,
+    w: u64,
+
+    fn init(words: []const u64) MaskIter {
+        assert(words.len < invalid_id);
+        return .{ .words = words, .wi = 0, .w = 0 };
+    }
+
+    fn next(self: *MaskIter) ?usize {
+        assert(self.wi <= self.words.len);
+        while (self.w == 0) {
+            if (self.wi == self.words.len) return null;
+            self.w = self.words[self.wi];
+            self.wi += 1;
+        }
+        const bit: usize = @ctz(self.w);
+        self.w &= self.w - 1;
+        assert(self.wi > 0 and bit < 64);
+        return ((self.wi - 1) << 6) + bit;
+    }
+};
 
 fn fill_mask_bits(words: []u64, count: usize) void {
     assert(words.len == mask_words_len(count));
@@ -2659,28 +2667,7 @@ const SccMasks = struct {
     fn deinit(self: *SccMasks, gpa: std.mem.Allocator) void {
         assert(self.pem_ae_s_range.items.len == self.pem_ae_a_range.items.len);
         assert(self.done_s.items.len == self.sat_s.items.len);
-        self.prom_rem.deinit(gpa);
-        self.prom_wit.deinit(gpa);
-        self.class_ae_s.deinit(gpa);
-        self.class_ae_a.deinit(gpa);
-        self.pem_ae_s_idx.deinit(gpa);
-        self.pem_ae_s_range.deinit(gpa);
-        self.pem_ae_a_idx.deinit(gpa);
-        self.pem_ae_a_range.deinit(gpa);
-        self.done_s.deinit(gpa);
-        self.sat_s.deinit(gpa);
-        self.todo_s.deinit(gpa);
-        self.wit_s.deinit(gpa);
-        self.done_a.deinit(gpa);
-        self.sat_a.deinit(gpa);
-        self.todo_a.deinit(gpa);
-        self.wit_a.deinit(gpa);
-        self.sp_ea_s.deinit(gpa);
-        self.sp_ae_s.deinit(gpa);
-        self.sp_ea_a.deinit(gpa);
-        self.sp_ae_a.deinit(gpa);
-        self.sp_has_wit.deinit(gpa);
-        self.sp_wit.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     fn intern_lit(gpa: std.mem.Allocator, list: *std.ArrayList(TempId), id: TempId) Error!u32 {
@@ -2890,21 +2877,9 @@ const Search = struct {
         gpa.free(self.on_stack);
         if (self.prev.len > 0) gpa.free(self.prev);
         if (self.prev_e.len > 0) gpa.free(self.prev_e);
-        self.ea_state.deinit(gpa);
-        self.ea_action.deinit(gpa);
         self.sub.deinit(gpa);
         self.masks.deinit(gpa);
-        self.stack.deinit(gpa);
-        self.call_n.deinit(gpa);
-        self.call_j.deinit(gpa);
-        self.queue.deinit(gpa);
-        self.targets.deinit(gpa);
-        self.path_nodes.deinit(gpa);
-        self.path_edges.deinit(gpa);
-        self.pre_nodes.deinit(gpa);
-        self.pre_edges.deinit(gpa);
-        self.cyc_nodes.deinit(gpa);
-        self.cyc_edges.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     /// Whether product node `n` satisfies every state-level `<>[]` constraint (cached).
@@ -2914,14 +2889,7 @@ const Search = struct {
         if (self.ea_state.items.len == 0) return true;
         const cached = Checker.get_2bit(self.node_ok_cache, n);
         if (cached != 0) return cached == 2;
-        var ok = true;
-        const s = self.prod.state_of(n);
-        for (self.ea_state.items) |x| {
-            if (!try self.chk.eval_pred(x, s, null)) {
-                ok = false;
-                break;
-            }
-        }
+        const ok = try self.chk.eval_all(self.ea_state.items, self.prod.state_of(n), null);
         Checker.set_2bit(self.node_ok_cache, n, if (ok) 2 else 1);
         return ok;
     }
@@ -2934,15 +2902,8 @@ const Search = struct {
         if (self.ea_action.items.len == 0) return true;
         const cached = Checker.get_2bit(self.ok_cache, j);
         if (cached != 0) return cached == 2;
-        var ok = true;
         const s = self.prod.state_of(n);
-        const e = self.prod.adj_edge_of(j);
-        for (self.ea_action.items) |x| {
-            if (!try self.chk.eval_pred(x, s, e)) {
-                ok = false;
-                break;
-            }
-        }
+        const ok = try self.chk.eval_all(self.ea_action.items, s, self.prod.adj_edge_of(j));
         Checker.set_2bit(self.ok_cache, j, if (ok) 2 else 1);
         return ok;
     }
@@ -2952,14 +2913,9 @@ const Search = struct {
         assert(j < self.prod.edge_count());
         if (self.active_comp[self.prod.adj_to_of(j)] != cid) return false;
         if (!try self.edge_ok(n, j)) return false;
-        if (self.active_ea_a.len > 0) {
-            const s = self.prod.state_of(n);
-            const e = self.prod.adj_edge_of(j);
-            for (self.active_ea_a) |x| {
-                if (!try self.chk.eval_pred(x, s, e)) return false;
-            }
-        }
-        return true;
+        if (self.active_ea_a.len == 0) return true;
+        const s = self.prod.state_of(n);
+        return self.chk.eval_all(self.active_ea_a, s, self.prod.adj_edge_of(j));
     }
 
     fn run(self: *Search) Error!?Counterexample {
@@ -3102,18 +3058,13 @@ const Search = struct {
         var left = promises.len;
         for (members) |m| {
             const p = self.prod.part_of(m);
-            for (rem, 0..) |*word_ptr, wi| {
-                var w = word_ptr.*;
-                while (w != 0) {
-                    const bit: usize = @ctz(w);
-                    w &= w - 1;
-                    const k = (wi << 6) + bit;
-                    const pr = promises[k];
-                    if (!self.tab.has_form(p, pr[0]) or self.tab.has_form(p, pr[1])) {
-                        self.masks.prom_wit.items[k] = m;
-                        mask_clear(rem, k);
-                        left -= 1;
-                    }
+            var it_rem = MaskIter.init(rem);
+            while (it_rem.next()) |k| {
+                const pr = promises[k];
+                if (!self.tab.has_form(p, pr[0]) or self.tab.has_form(p, pr[1])) {
+                    self.masks.prom_wit.items[k] = m;
+                    mask_clear(rem, k);
+                    left -= 1;
                 }
             }
             if (left == 0) break;
@@ -3160,19 +3111,14 @@ const Search = struct {
         const lits = self.masks.class_ae_s.items;
         for (members) |m| {
             const s = self.prod.state_of(m);
-            for (todo, 0..) |*word_ptr, wi| {
-                var w = word_ptr.*;
-                while (w != 0) {
-                    const bit: usize = @ctz(w);
-                    w &= w - 1;
-                    const u = (wi << 6) + bit;
-                    if (try self.chk.eval_pred(lits[u], s, null)) {
-                        self.masks.wit_s.items[u] = m;
-                        mask_set(sat, u);
-                        mask_set(done, u);
-                        mask_clear(todo, u);
-                        left -= 1;
-                    }
+            var it_todo = MaskIter.init(todo);
+            while (it_todo.next()) |u| {
+                if (try self.chk.eval_pred(lits[u], s, null)) {
+                    self.masks.wit_s.items[u] = m;
+                    mask_set(sat, u);
+                    mask_set(done, u);
+                    mask_clear(todo, u);
+                    left -= 1;
                 }
             }
             if (left == 0) return true;
@@ -3200,19 +3146,14 @@ const Search = struct {
             while (j < end) : (j += 1) {
                 if (!try self.internal(m, j, cid)) continue;
                 const e = self.prod.adj_edge_of(j);
-                for (todo, 0..) |*word_ptr, wi| {
-                    var w = word_ptr.*;
-                    while (w != 0) {
-                        const bit: usize = @ctz(w);
-                        w &= w - 1;
-                        const u = (wi << 6) + bit;
-                        if (try self.chk.eval_pred(lits[u], s, e)) {
-                            self.masks.wit_a.items[u] = .{ .node = m, .adj = j };
-                            mask_set(sat, u);
-                            mask_set(done, u);
-                            mask_clear(todo, u);
-                            left -= 1;
-                        }
+                var it_todo = MaskIter.init(todo);
+                while (it_todo.next()) |u| {
+                    if (try self.chk.eval_pred(lits[u], s, e)) {
+                        self.masks.wit_a.items[u] = .{ .node = m, .adj = j };
+                        mask_set(sat, u);
+                        mask_set(done, u);
+                        mask_clear(todo, u);
+                        left -= 1;
                     }
                 }
                 if (left == 0) return true;
@@ -3259,30 +3200,20 @@ const Search = struct {
         for (members) |m| {
             if (ea_s_left.* == 0 and ae_s_left.* == 0) break;
             const s = self.prod.state_of(m);
-            for (ea_s, 0..) |*word_ptr, wi| {
-                var w = word_ptr.*;
-                while (w != 0) {
-                    const bit: usize = @ctz(w);
-                    w &= w - 1;
-                    const k = (wi << 6) + bit;
-                    if (!try self.chk.eval_pred(pairs[k].ea_body, s, null)) {
-                        mask_clear(ea_s, k);
-                        ea_s_left.* -= 1;
-                    }
+            var it_ea_s = MaskIter.init(ea_s);
+            while (it_ea_s.next()) |k| {
+                if (!try self.chk.eval_pred(pairs[k].ea_body, s, null)) {
+                    mask_clear(ea_s, k);
+                    ea_s_left.* -= 1;
                 }
             }
-            for (ae_s, 0..) |*word_ptr, wi| {
-                var w = word_ptr.*;
-                while (w != 0) {
-                    const bit: usize = @ctz(w);
-                    w &= w - 1;
-                    const k = (wi << 6) + bit;
-                    if (try self.chk.eval_pred(pairs[k].ae_body, s, null)) {
-                        self.masks.sp_wit.items[k] = .{ .node = m, .adj = invalid_id };
-                        mask_set(has_wit, k);
-                        mask_clear(ae_s, k);
-                        ae_s_left.* -= 1;
-                    }
+            var it_ae_s = MaskIter.init(ae_s);
+            while (it_ae_s.next()) |k| {
+                if (try self.chk.eval_pred(pairs[k].ae_body, s, null)) {
+                    self.masks.sp_wit.items[k] = .{ .node = m, .adj = invalid_id };
+                    mask_set(has_wit, k);
+                    mask_clear(ae_s, k);
+                    ae_s_left.* -= 1;
                 }
             }
         }
@@ -3309,34 +3240,24 @@ const Search = struct {
             while (j < end) : (j += 1) {
                 if (!try self.internal(m, j, cid)) continue;
                 const e = self.prod.adj_edge_of(j);
-                for (ae_a, 0..) |*word_ptr, wi| {
-                    var w = word_ptr.*;
-                    while (w != 0) {
-                        const bit: usize = @ctz(w);
-                        w &= w - 1;
-                        const k = (wi << 6) + bit;
-                        if (try self.chk.eval_pred(pairs[k].ae_body, s, e)) {
-                            self.masks.sp_wit.items[k] = .{ .node = m, .adj = j };
-                            mask_set(has_wit, k);
-                            mask_clear(ae_a, k);
-                            ae_a_left.* -= 1;
-                            if (mask_test(ea_a, k)) {
-                                mask_clear(ea_a, k);
-                                ea_a_left.* -= 1;
-                            }
-                        }
-                    }
-                }
-                for (ea_a, 0..) |*word_ptr, wi| {
-                    var w = word_ptr.*;
-                    while (w != 0) {
-                        const bit: usize = @ctz(w);
-                        w &= w - 1;
-                        const k = (wi << 6) + bit;
-                        if (!try self.chk.eval_pred(pairs[k].ea_body, s, e)) {
+                var it_ae_a = MaskIter.init(ae_a);
+                while (it_ae_a.next()) |k| {
+                    if (try self.chk.eval_pred(pairs[k].ae_body, s, e)) {
+                        self.masks.sp_wit.items[k] = .{ .node = m, .adj = j };
+                        mask_set(has_wit, k);
+                        mask_clear(ae_a, k);
+                        ae_a_left.* -= 1;
+                        if (mask_test(ea_a, k)) {
                             mask_clear(ea_a, k);
                             ea_a_left.* -= 1;
                         }
+                    }
+                }
+                var it_ea_a = MaskIter.init(ea_a);
+                while (it_ea_a.next()) |k| {
+                    if (!try self.chk.eval_pred(pairs[k].ea_body, s, e)) {
+                        mask_clear(ea_a, k);
+                        ea_a_left.* -= 1;
                     }
                 }
                 if (ae_a_left.* == 0 and ea_a_left.* == 0) break;
@@ -3552,15 +3473,7 @@ const Search = struct {
             if (!try self.edge_ok(n, j)) continue;
             if (self.active_ea_a.len > 0) {
                 const s = self.prod.state_of(n);
-                const e = self.prod.adj_edge_of(j);
-                var ok = true;
-                for (self.active_ea_a) |x| {
-                    if (!try self.chk.eval_pred(x, s, e)) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (!ok) continue;
+                if (!try self.chk.eval_all(self.active_ea_a, s, self.prod.adj_edge_of(j))) continue;
             }
             if (sub.index[w] == invalid_id) {
                 sub.call_j.items[frame] = j + 1;
@@ -3633,17 +3546,12 @@ const Search = struct {
         assert(rem.len == mask_words_len(lits.len));
         assert(self.masks.sp_wit.items.len >= lits.len);
         var hit: usize = 0;
-        for (rem, 0..) |*word_ptr, wi| {
-            var w = word_ptr.*;
-            while (w != 0) {
-                const bit: usize = @ctz(w);
-                w &= w - 1;
-                const k = (wi << 6) + bit;
-                if (try self.chk.eval_pred(lits[k], s, e)) {
-                    self.masks.sp_wit.items[k] = wit;
-                    mask_clear(rem, k);
-                    hit += 1;
-                }
+        var it_rem = MaskIter.init(rem);
+        while (it_rem.next()) |k| {
+            if (try self.chk.eval_pred(lits[k], s, e)) {
+                self.masks.sp_wit.items[k] = wit;
+                mask_clear(rem, k);
+                hit += 1;
             }
         }
         return hit;
@@ -4028,52 +3936,20 @@ pub fn eval_state_temp(
 ) Error!bool {
     assert(root < pool.nodes.items.len);
     assert(pool.level(root) <= level_state);
-    var stack: [64]EvalFrame = undefined;
-    var sp: usize = 1;
-    stack[0] = .{ .node = root, .next_kid = 0 };
-    var last = false;
-    var steps: u32 = 0;
-    while (sp > 0) : (steps += 1) {
-        if (steps >= steps_max) return error.StepLimitExceeded;
-        const top = &stack[sp - 1];
-        const n = pool.node(top.node);
-        switch (n.kind) {
-            .bool_const => {
-                last = n.a == 1;
-                sp -= 1;
-            },
-            .atom => {
-                const info = pool.atoms.items[n.a];
-                if (info.kind == .action_pred) return error.ActionInStatePosition;
-                last = try ev.eval_atom(state_id, info.ext_id);
-                sp -= 1;
-            },
-            .not_op => if (top.next_kid == 0) {
-                if (sp == stack.len) return error.StepLimitExceeded;
-                top.next_kid = 1;
-                stack[sp] = .{ .node = n.a, .next_kid = 0 };
-                sp += 1;
-            } else {
-                last = !last;
-                sp -= 1;
-            },
-            .and_op, .or_op => {
-                assert(n.kids_len >= 2);
-                const is_and = n.kind == .and_op;
-                if ((top.next_kid > 0 and last != is_and) or top.next_kid == n.kids_len) {
-                    sp -= 1;
-                } else {
-                    if (sp == stack.len) return error.StepLimitExceeded;
-                    const kid = pool.kids.items[n.kids_start + top.next_kid];
-                    top.next_kid += 1;
-                    stack[sp] = .{ .node = kid, .next_kid = 0 };
-                    sp += 1;
-                }
-            },
-            .always, .eventually => unreachable,
-        }
-    }
-    return last;
+    const v = try eval_bool_fixed(pool, root, pool, state_temp_atom, state_id, ev);
+    return v orelse error.StepLimitExceeded;
+}
+
+fn state_temp_atom(
+    pool: *const TempExprPool,
+    atom_index: u32,
+    state_id: u32,
+    ev: SafetyEval,
+) Error!bool {
+    assert(atom_index < pool.atoms.items.len);
+    const info = pool.atoms.items[atom_index];
+    if (info.kind == .action_pred) return error.ActionInStatePosition;
+    return ev.eval_atom(state_id, info.ext_id);
 }
 
 /// Returns true iff at least one initial particle of `tab` is consistent with `state_id`.
@@ -4148,10 +4024,7 @@ pub const SafetyTracker = struct {
         assert(self.part_nodes.items.len >= self.state_parts.count());
         assert(self.parents.count() <= self.part_nodes.items.len);
         self.tab.deinit(gpa);
-        self.state_parts.deinit(gpa);
-        self.part_nodes.deinit(gpa);
-        self.parents.deinit(gpa);
-        self.work.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     pub fn reset(self: *SafetyTracker) void {
@@ -4247,11 +4120,7 @@ pub const SafetyMonitor = struct {
         assert(self.edge_nodes.items.len >= self.edge_head.count());
         assert(self.eval_stack.items.len == 0);
         for (self.trackers.items) |*tr| tr.deinit(self.gpa);
-        self.trackers.deinit(self.gpa);
-        self.edge_head.deinit(self.gpa);
-        self.edge_nodes.deinit(self.gpa);
-        self.atom_cache.deinit(self.gpa);
-        self.eval_stack.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     pub fn reset(self: *SafetyMonitor) void {

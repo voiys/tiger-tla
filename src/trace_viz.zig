@@ -10,7 +10,6 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
 const module_loader = @import("module_loader.zig");
 const value = @import("value.zig");
@@ -1930,7 +1929,14 @@ fn hydrate_trace_states(
     var init_rows: std.ArrayList(ValueId) = .empty;
     defer init_rows.deinit(gpa);
     env.eval_init(&init_rows) catch return;
-    const first_idx = find_matching_row(gpa, env, init_rows.items, &parsed.steps.items[0]) orelse {
+    const first_idx = find_matching_row(
+        gpa,
+        env,
+        init_rows.items,
+        &parsed.steps.items[0],
+        null,
+        null,
+    ) orelse {
         env.reset_scratch();
         return;
     };
@@ -1949,7 +1955,14 @@ fn hydrate_trace_states(
         succ_rows.clearRetainingCapacity();
         succ_acts.clearRetainingCapacity();
         env.eval_next(states.items[i - 1], &succ_rows, &succ_acts) catch break;
-        const m = find_matching_row(gpa, env, succ_rows.items, &parsed.steps.items[i]) orelse {
+        const m = find_matching_row(
+            gpa,
+            env,
+            succ_rows.items,
+            &parsed.steps.items[i],
+            null,
+            null,
+        ) orelse {
             env.reset_scratch();
             break;
         };
@@ -1960,7 +1973,10 @@ fn hydrate_trace_states(
     }
 }
 
-fn promote_row(gpa: Allocator, env: *eval.ModelEnv, raw: []const ValueId) ![]ValueId {
+/// Promotes every value of one raw state row (`env.var_count()` of them) into the long-lived
+/// pool; the result is owned by `gpa`.
+pub fn promote_row(gpa: Allocator, env: *eval.ModelEnv, raw: []const ValueId) ![]ValueId {
+    assert(env.frozen);
     assert(raw.len == env.var_count());
     assert(raw.len > 0);
     const out = try gpa.alloc(ValueId, raw.len);
@@ -1969,18 +1985,27 @@ fn promote_row(gpa: Allocator, env: *eval.ModelEnv, raw: []const ValueId) ![]Val
     return out;
 }
 
-fn find_matching_row(
+/// Index of the first row of `rows` (row-major, `env.var_count()` values each) whose rendered
+/// values equal every variable the `step` records. With `acts_opt` (one action index per row)
+/// and `want_action`, a row whose action name prefixes `want_action` wins over earlier plain
+/// matches; otherwise the first plain match is returned.
+pub fn find_matching_row(
     gpa: Allocator,
     env: *eval.ModelEnv,
     rows: []const ValueId,
     step: *const TraceStep,
+    acts_opt: ?[]const u32,
+    want_action: ?[]const u8,
 ) ?usize {
     const n = env.var_count();
+    assert(env.frozen);
     assert(n > 0);
     assert(rows.len % n == 0);
     const count = rows.len / n;
+    assert(acts_opt == null or acts_opt.?.len >= count);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
+    var first_match: ?usize = null;
     var r: usize = 0;
     while (r < count) : (r += 1) {
         var all_ok = true;
@@ -1996,9 +2021,16 @@ fn find_matching_row(
                 break;
             }
         }
-        if (all_ok) return r;
+        if (!all_ok) continue;
+        if (first_match == null) first_match = r;
+        if (acts_opt != null and want_action != null) {
+            const a = env.actions.items[acts_opt.?[r]];
+            if (std.mem.startsWith(u8, want_action.?, env.name_text(a.name))) return r;
+        } else {
+            return r;
+        }
     }
-    return null;
+    return first_match;
 }
 
 fn read_file_native(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -2006,6 +2038,7 @@ fn read_file_native(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
     assert(has_native_io);
     const dir_path = std.fs.path.dirname(path) orelse ".";
     const base = std.fs.path.basename(path);
+    assert(base.len > 0);
     var dir = if (std.fs.path.isAbsolute(dir_path))
         try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
     else
@@ -2057,11 +2090,8 @@ fn append_mermaid_id(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) !vo
     const start = out.items.len;
     if (!std.ascii.isAlphabetic(s[0])) try out.append(gpa, 'P');
     for (s) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '_') {
-            try out.append(gpa, c);
-        } else {
-            try out.append(gpa, '_');
-        }
+        const ch: u8 = if (std.ascii.isAlphanumeric(c) or c == '_') c else '_';
+        try out.append(gpa, ch);
     }
     assert(out.items.len > start);
 }
@@ -2130,11 +2160,8 @@ test "trace_viz: parses safety trace, computes diffs, and emits Mermaid stateDia
         \\/\ x = 2
         \\/\ y = "boom"
     ;
-    var parsed = try parse_trace(gpa, raw, .{
-        .status = .invariant,
-        .violated_name = "Inv",
-        .title = "Counter",
-    });
+    const m = TraceMeta{ .status = .invariant, .violated_name = "Inv", .title = "Counter" };
+    var parsed = try parse_trace(gpa, raw, m);
     defer parsed.deinit(gpa);
     try testing.expectEqual(@as(usize, 3), parsed.steps.items.len);
     try testing.expectEqualStrings("Inc", parsed.steps.items[1].action_short);
@@ -2164,11 +2191,7 @@ test "trace_viz: liveness lasso counterexample emits Mermaid back-edge and SVG l
         \\
         \\Back to state 2: <Loop line 7, col 1 to line 7, col 10 of module Live>
     ;
-    const meta: TraceMeta = .{
-        .status = .property,
-        .violated_name = "EventuallyDone",
-        .loop_to = 1,
-    };
+    const meta = TraceMeta{ .status = .property, .violated_name = "EventuallyDone", .loop_to = 1 };
     const mmd = try format_mermaid_from_text(gpa, raw, meta, .{ .style = .state });
     defer gpa.free(mmd);
     try testing.expect(std.mem.indexOf(u8, mmd, "S3 --> S2: Back to State 2 (Loop)") != null);
@@ -2202,12 +2225,8 @@ test "trace_viz: sequenceDiagram detects message records and process interaction
         \\           [type |-> "Ack", src |-> "n2", dst |-> "n1"]}
         \\/\ state = (n1 :> "sent" @@ n2 :> "acked")
     ;
-    const seq = try format_mermaid_from_text(
-        gpa,
-        raw,
-        .{ .status = .invariant, .violated_name = "Safety" },
-        .{ .style = .sequence },
-    );
+    const m: TraceMeta = .{ .status = .invariant, .violated_name = "Safety" };
+    const seq = try format_mermaid_from_text(gpa, raw, m, .{ .style = .sequence });
     defer gpa.free(seq);
     try testing.expect(std.mem.indexOf(u8, seq, "sequenceDiagram") != null);
     try testing.expect(std.mem.indexOf(u8, seq, "participant n1 as n1") != null);
@@ -2257,33 +2276,11 @@ test "trace_viz: renders SVG.tla element trees and AnimView frames directly to S
         \\  0, 0, 200, 100, <<>>)
         \\====
     ;
-    var strings: intern.StringPool = undefined;
-    try strings.init_in_place(gpa);
-    defer strings.deinit(gpa);
-    var store: ast.AstStore = undefined;
-    store.init_in_place();
-    defer store.deinit(gpa);
-    var cfg: ast.CfgSpec = undefined;
-    cfg.init_in_place();
-    defer cfg.deinit(gpa);
-    var loaded: module_loader.Loaded = undefined;
-    var pdiag: parser.Diagnostic = .{};
-    try module_loader.load_source(gpa, testing.io, &strings, &store, tla, &loaded, &pdiag);
-    defer loaded.deinit(gpa);
-    var cdiag: cfg_parser.Diagnostic = .{};
-    try cfg_parser.parse_diagnostic(gpa, &strings, "INIT Init\nNEXT Next\n", &cfg, &cdiag);
-    var env: eval.ModelEnv = undefined;
-    try eval.ModelEnv.init_in_place_io(
-        &env,
-        gpa,
-        &strings,
-        &store,
-        loaded.root,
-        &cfg,
-        null,
-        testing.io,
-    );
-    defer env.deinit();
+    const test_support = @import("test_support.zig");
+    var tm: test_support.TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, test_support.cfg_init_next);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
 
     var s0 = [_]ValueId{try env.pool.promote(try env.pool.mk_int(0))};
     var s1 = [_]ValueId{try env.pool.promote(try env.pool.mk_int(1))};
@@ -2292,7 +2289,7 @@ test "trace_viz: renders SVG.tla element trees and AnimView frames directly to S
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const ok = try try_render_anim_view(gpa, &env, &states, &labels, null, &out);
+    const ok = try try_render_anim_view(gpa, env, &states, &labels, null, &out);
     try testing.expect(ok);
     try testing.expect(std.mem.indexOf(u8, out.items, "AnimView Storyboard (2 frames)") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "stroke-width=\"2\"") != null);
@@ -2301,7 +2298,7 @@ test "trace_viz: renders SVG.tla element trees and AnimView frames directly to S
 
     var single: std.ArrayList(u8) = .empty;
     defer single.deinit(gpa);
-    const ok1 = try try_render_anim_view(gpa, &env, states[0..1], labels[0..1], null, &single);
+    const ok1 = try try_render_anim_view(gpa, env, states[0..1], labels[0..1], null, &single);
     try testing.expect(ok1);
     try testing.expect(std.mem.startsWith(u8, single.items, "<svg "));
     try testing.expect(std.mem.indexOf(u8, single.items, "cx=\"20\"") != null);

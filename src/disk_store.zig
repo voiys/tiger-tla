@@ -2671,13 +2671,15 @@ test "disk_store: iterative value codec round-trips nested TLA+ values without l
     try testing.expect(try pool.value_eq(fcn, dec));
 }
 
+const test_support = @import("test_support.zig");
+
 test "disk_store: streaming DiskLevelWriter and DiskLevelReader cross 64 KiB boundary" {
     if (comptime is_wasm) return;
     const testing = std.testing;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    const io = tmp.io();
 
     var strings: intern.StringPool = undefined;
     try strings.init_in_place(gpa);
@@ -2686,9 +2688,7 @@ test "disk_store: streaming DiskLevelWriter and DiskLevelReader cross 64 KiB bou
     try pool.init_in_place(gpa, &strings);
     defer pool.deinit();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const dir = try tmp.dir_path(gpa);
     defer gpa.free(dir);
     var writer = try DiskLevelWriter.init(gpa, io, dir, 3);
     errdefer writer.deinit(gpa);
@@ -2722,13 +2722,11 @@ test "disk_store: DiskFpStore spill, LSM merge-compaction, fp == 0, and batch lo
     if (comptime is_wasm) return;
     const testing = std.testing;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    const io = tmp.io();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const dir = try tmp.dir_path(gpa);
     defer gpa.free(dir);
 
     const budget = compute_fp_budget(0, 64);
@@ -2799,13 +2797,11 @@ test "disk_store: DiskFpStore detects single-bit flip & truncation on partition 
     if (comptime is_wasm) return;
     const testing = std.testing;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    const io = tmp.io();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const dir = try tmp.dir_path(gpa);
     defer gpa.free(dir);
 
     const budget = compute_fp_budget(0, 32);
@@ -2902,13 +2898,11 @@ test "disk_store: 4 KiB FP chunk geometry and streaming write_atomic_file across
     const gpa = testing.allocator;
     try testing.expectEqual(@as(usize, 4096), fp_chunk_size);
     try testing.expectEqual(@as(usize, 255), fp_per_chunk);
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    const io = tmp.io();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const dir = try tmp.dir_path(gpa);
     defer gpa.free(dir);
 
     const payload = try gpa.alloc(u8, chunk_payload_max * 2 + 12345);
@@ -2924,13 +2918,11 @@ test "disk_store: DiskTraceLog spans 64 KiB chunks, round-trips checkpoints, det
     if (comptime is_wasm) return;
     const testing = std.testing;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    const io = tmp.io();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const dir = try tmp.dir_path(gpa);
     defer gpa.free(dir);
 
     var log = try DiskTraceLog.init(gpa, io, dir, "trace.tgrd");

@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
 const ast = @import("ast.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
@@ -725,6 +726,33 @@ const HitKind = struct {
     msg: []u8,
 };
 
+/// The first of `preds` that is false at (`cur`, `nxt`) as a hit of `status`; null when all
+/// hold (or one cannot be evaluated). `label` heads the message.
+fn first_violated(
+    gpa: Allocator,
+    env: *ModelEnv,
+    preds: []const eval.Pred,
+    status: types.CheckStatus,
+    label: []const u8,
+    cur: []const ValueId,
+    nxt: ?[]const ValueId,
+) error{OutOfMemory}!?HitKind {
+    assert(cur.len == env.var_count());
+    assert(status == .invariant or status == .property or status == .action_property);
+    for (preds, 0..) |p, i| {
+        const ok = env.eval_pred(p, cur, nxt) catch return null;
+        if (ok) continue;
+        const pname = env.name_text(p.name);
+        return .{
+            .status = status,
+            .pred_idx = @intCast(i),
+            .name = pname,
+            .msg = try std.fmt.allocPrint(gpa, "{s} {s} is violated.", .{ label, pname }),
+        };
+    }
+    return null;
+}
+
 fn check_init_preds(
     gpa: Allocator,
     env: *ModelEnv,
@@ -732,31 +760,10 @@ fn check_init_preds(
 ) error{OutOfMemory}!?HitKind {
     assert(row.len == env.var_count());
     assert(env.frozen);
-    for (env.invariants.items, 0..) |inv, i| {
-        const ok = env.eval_pred(inv, row, null) catch return null;
-        if (!ok) {
-            const pname = env.name_text(inv.name);
-            return .{
-                .status = .invariant,
-                .pred_idx = @intCast(i),
-                .name = pname,
-                .msg = try std.fmt.allocPrint(gpa, "Invariant {s} is violated.", .{pname}),
-            };
-        }
-    }
-    for (env.implied_inits.items, 0..) |imp, i| {
-        const ok = env.eval_pred(imp, row, null) catch return null;
-        if (!ok) {
-            const pname = env.name_text(imp.name);
-            return .{
-                .status = .property,
-                .pred_idx = @intCast(i),
-                .name = pname,
-                .msg = try std.fmt.allocPrint(gpa, "Property {s} is violated.", .{pname}),
-            };
-        }
-    }
-    return null;
+    const inv = env.invariants.items;
+    if (try first_violated(gpa, env, inv, .invariant, "Invariant", row, null)) |hit| return hit;
+    const imp = env.implied_inits.items;
+    return try first_violated(gpa, env, imp, .property, "Property", row, null);
 }
 
 fn check_step_preds(
@@ -767,31 +774,10 @@ fn check_step_preds(
 ) error{OutOfMemory}!?HitKind {
     assert(s.len == env.var_count() and t.len == s.len);
     assert(env.frozen);
-    for (env.invariants.items, 0..) |inv, i| {
-        const ok = env.eval_pred(inv, t, null) catch return null;
-        if (!ok) {
-            const pname = env.name_text(inv.name);
-            return .{
-                .status = .invariant,
-                .pred_idx = @intCast(i),
-                .name = pname,
-                .msg = try std.fmt.allocPrint(gpa, "Invariant {s} is violated.", .{pname}),
-            };
-        }
-    }
-    for (env.implied_actions.items, 0..) |ap, i| {
-        const ok = env.eval_pred(ap, s, t) catch return null;
-        if (!ok) {
-            const pname = env.name_text(ap.name);
-            return .{
-                .status = .action_property,
-                .pred_idx = @intCast(i),
-                .name = pname,
-                .msg = try std.fmt.allocPrint(gpa, "Action property {s} is violated.", .{pname}),
-            };
-        }
-    }
-    return null;
+    const inv = env.invariants.items;
+    if (try first_violated(gpa, env, inv, .invariant, "Invariant", t, null)) |hit| return hit;
+    const act = env.implied_actions.items;
+    return try first_violated(gpa, env, act, .action_property, "Action property", s, t);
 }
 
 fn state_admissible(env: *ModelEnv, s: ?[]const ValueId, t: []const ValueId) bool {
@@ -1046,11 +1032,7 @@ const WalkHunter = struct {
                 slot.* = null;
             }
         }
-        self.starts.deinit(self.gpa);
-        self.trace.deinit(self.gpa);
-        self.trace_act.deinit(self.gpa);
-        self.rows.deinit(self.gpa);
-        self.acts.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
         self.scorer.deinit(self.gpa);
     }
 
@@ -1300,15 +1282,7 @@ const BeamHunter = struct {
     fn deinit(self: *BeamHunter) void {
         assert(self.env.frozen);
         assert(self.scorer.action_visits.len >= 1);
-        self.starts.deinit(self.gpa);
-        self.slab_rows.deinit(self.gpa);
-        self.slab_nodes.deinit(self.gpa);
-        self.frontier.deinit(self.gpa);
-        self.next_frontier.deinit(self.gpa);
-        self.cand_rows.deinit(self.gpa);
-        self.cands.deinit(self.gpa);
-        self.rows.deinit(self.gpa);
-        self.acts.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
         self.scorer.deinit(self.gpa);
     }
 

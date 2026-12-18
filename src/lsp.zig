@@ -147,14 +147,7 @@ pub const Server = struct {
     /// Handles one JSON-RPC 2.0 message and returns a JSON array of outgoing messages `[...]`.
     pub fn handle_batch_json(self: *Server, raw_input: []const u8) ![]u8 {
         assert(raw_input.len <= max_rpc_bytes);
-        var msgs: std.ArrayList([]u8) = .empty;
-        defer {
-            for (msgs.items) |m| self.gpa.free(m);
-            msgs.deinit(self.gpa);
-        }
-        try self.handle_json(raw_input, &msgs);
-        assert(msgs.items.len <= 1024);
-        return jsonrpc.join_json_array(self.gpa, msgs.items);
+        return jsonrpc.handle_batch(self, Server.handle_json, raw_input);
     }
 
     pub fn dispatch(

@@ -9,6 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const conform = @import("conform.zig");
+const json_doc = @import("json_doc.zig");
 const mutate = @import("mutate.zig");
 const pipeline = @import("pipeline.zig");
 const types = @import("types.zig");
@@ -162,6 +163,21 @@ pub const CaseResult = struct {
     oracle_mutation_score: ?f64 = null,
     failure_reason: ?[]u8 = null,
     elapsed_ms: u64 = 0,
+
+    /// Marks the case not passed with `outcome` and a formatted reason (set once per case).
+    pub fn fail(
+        self: *CaseResult,
+        gpa: Allocator,
+        outcome: CaseOutcome,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) !void {
+        assert(outcome == .failed or outcome == .inconclusive);
+        assert(self.failure_reason == null);
+        self.failure_reason = try std.fmt.allocPrint(gpa, fmt, args);
+        self.passed = false;
+        self.outcome = outcome;
+    }
 
     pub fn deinit(self: *CaseResult, gpa: Allocator) void {
         assert(self.name.len > 0);
@@ -1035,24 +1051,18 @@ fn finish_conform_case(
     if (c.expect_violated) |want| {
         const got = conf.violated_name orelse "";
         if (!std.mem.eql(u8, want, got)) {
-            cr.passed = false;
-            cr.outcome = .failed;
-            cr.failure_reason = try std.fmt.allocPrint(
-                gpa,
-                "Expected violated '{s}', got '{s}'",
-                .{ want, got },
-            );
+            try cr.fail(gpa, .failed, "Expected violated '{s}', got '{s}'", .{ want, got });
             return;
         }
     }
     if (!has_model_quality_gates(c)) return;
     const workers: u32 = if (c.workers > 0) c.workers else default_workers;
     if (c.expect != .conform_ok and c.expect != .conform_divergence) {
-        cr.passed = false;
-        cr.outcome = .inconclusive;
-        cr.failure_reason = try gpa.dupe(
-            u8,
+        try cr.fail(
+            gpa,
+            .inconclusive,
             "Model quality gates on trace case require expect=conform_ok or conform_divergence.",
+            .{},
         );
         return;
     }
@@ -1082,10 +1092,9 @@ fn run_trace_model_gates(
         cr.distinct = chk.distinct;
         cr.generated = chk.generated;
         if (chk.status != .ok) {
-            cr.passed = false;
-            cr.outcome = .inconclusive;
-            cr.failure_reason = try std.fmt.allocPrint(
+            try cr.fail(
                 gpa,
+                .inconclusive,
                 "Model check failed before distinct gate ({s}): {s}",
                 .{ chk.status.label(), chk.message orelse "check failed" },
             );
@@ -1107,20 +1116,18 @@ fn check_distinct_bounds(gpa: Allocator, c: *const SuiteCase, cr: *CaseResult) !
     assert(cr.passed);
     assert(c.spec.len > 0);
     if (c.min_distinct) |min_d| if (cr.distinct < min_d) {
-        cr.passed = false;
-        cr.outcome = .failed;
-        cr.failure_reason = try std.fmt.allocPrint(
+        try cr.fail(
             gpa,
+            .failed,
             "Distinct states {d} < min_distinct {d}",
             .{ cr.distinct, min_d },
         );
         return;
     };
     if (c.max_distinct) |max_d| if (cr.distinct > max_d) {
-        cr.passed = false;
-        cr.outcome = .failed;
-        cr.failure_reason = try std.fmt.allocPrint(
+        try cr.fail(
             gpa,
+            .failed,
             "Distinct states {d} > max_distinct {d}",
             .{ cr.distinct, max_d },
         );
@@ -1211,13 +1218,7 @@ fn check_case_extra_assertions(
     if (c.expect_violated) |want| {
         const got = cr.violated_name orelse "";
         if (!std.mem.eql(u8, want, got)) {
-            cr.passed = false;
-            cr.outcome = .failed;
-            cr.failure_reason = try std.fmt.allocPrint(
-                gpa,
-                "Expected violated '{s}', got '{s}'",
-                .{ want, got },
-            );
+            try cr.fail(gpa, .failed, "Expected violated '{s}', got '{s}'", .{ want, got });
             return;
         }
     }
@@ -1225,11 +1226,11 @@ fn check_case_extra_assertions(
     if (!cr.passed) return;
     if (c.expect != .ok) {
         if (c.vacuity_gate or c.observations.items.len > 0 or c.min_mutation_score != null) {
-            cr.passed = false;
-            cr.outcome = .inconclusive;
-            cr.failure_reason = try gpa.dupe(
-                u8,
+            try cr.fail(
+                gpa,
+                .inconclusive,
                 "Quality gates (vacuity/observations/min_mutation_score) require expect=ok.",
+                .{},
             );
         }
         return;
@@ -1427,14 +1428,14 @@ pub fn write_json(w: *std.Io.Writer, res: *const SuiteResult) std.Io.Writer.Erro
     assert(res.elapsed_ms < 1 << 50);
     assert(res.results.items.len <= cases_max);
     try w.writeAll("{\"status\":");
-    try mutate.write_json_string(w, res.status.label());
+    try json_doc.write_json_string(w, res.status.label());
     if (res.suite_name.len > 0) {
         try w.writeAll(",\"suite\":");
-        try mutate.write_json_string(w, res.suite_name);
+        try json_doc.write_json_string(w, res.suite_name);
     }
     if (res.message) |m| {
         try w.writeAll(",\"message\":");
-        try mutate.write_json_string(w, m);
+        try json_doc.write_json_string(w, m);
     }
     try w.print(
         ",\"total\":{d},\"passed\":{d},\"failed\":{d},\"inconclusive\":{d}," ++
@@ -1459,15 +1460,15 @@ fn write_case_json(w: *std.Io.Writer, cr: *const CaseResult) std.Io.Writer.Error
     assert(cr.name.len > 0);
     assert(cr.actual.len > 0);
     try w.writeAll("{\"name\":");
-    try mutate.write_json_string(w, cr.name);
+    try json_doc.write_json_string(w, cr.name);
     try w.writeAll(",\"spec\":");
-    try mutate.write_json_string(w, cr.spec);
+    try json_doc.write_json_string(w, cr.spec);
     try w.print(",\"passed\":{s},\"outcome\":\"{s}\",\"expected\":\"{s}\",\"actual\":", .{
         if (cr.passed) "true" else "false",
         cr.outcome.label(),
         cr.expected.label(),
     });
-    try mutate.write_json_string(w, cr.actual);
+    try json_doc.write_json_string(w, cr.actual);
     try w.print(",\"distinct\":{d},\"generated\":{d},\"vacuity_issues\":{d}", .{
         cr.distinct, cr.generated, cr.vacuity_issues,
     });
@@ -1477,11 +1478,11 @@ fn write_case_json(w: *std.Io.Writer, cr: *const CaseResult) std.Io.Writer.Error
     }
     if (cr.violated_name) |v| {
         try w.writeAll(",\"violated_name\":");
-        try mutate.write_json_string(w, v);
+        try json_doc.write_json_string(w, v);
     }
     if (cr.failure_reason) |r| {
         try w.writeAll(",\"failure_reason\":");
-        try mutate.write_json_string(w, r);
+        try json_doc.write_json_string(w, r);
     }
     try w.print(",\"elapsed_ms\":{d}}}", .{cr.elapsed_ms});
 }
@@ -1576,13 +1577,14 @@ pub fn run_cli(
 // ==================================================================== tests
 
 const testing = std.testing;
+const test_support = @import("test_support.zig");
 
 test "suite runs JSON manifest with ok, invariant, conform, vacuity, obs, mutation" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "Counter.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("Counter.tla",
         \\---- MODULE Counter ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -1594,18 +1596,12 @@ test "suite runs JSON manifest with ok, invariant, conform, vacuity, obs, mutati
         \\Broken == x < 2
         \\AtMax == x = 3
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "Good.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "Bad.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Broken\nCHECK_DEADLOCK FALSE\n",
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "good.ndjson", .data = "{\"x\":0}\n{\"x\":1}\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "bad.ndjson", .data = "{\"x\":0}\n{\"x\":3}\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "suite.json", .data =
+    );
+    try tmp.write_file("Good.cfg", "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n");
+    try tmp.write_file("Bad.cfg", "INIT Init\nNEXT Next\nINVARIANT Broken\nCHECK_DEADLOCK FALSE\n");
+    try tmp.write_file("good.ndjson", "{\"x\":0}\n{\"x\":1}\n");
+    try tmp.write_file("bad.ndjson", "{\"x\":0}\n{\"x\":3}\n");
+    try tmp.write_file("suite.json",
         \\{
         \\  "name": "Counter Verification Suite",
         \\  "cases": [
@@ -1642,11 +1638,8 @@ test "suite runs JSON manifest with ok, invariant, conform, vacuity, obs, mutati
         \\    }
         \\  ]
         \\}
-    });
-    const suite_p = try std.fs.path.join(
-        gpa,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path, "suite.json" },
     );
+    const suite_p = try tmp.join(gpa, "suite.json");
     defer gpa.free(suite_p);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -1663,21 +1656,18 @@ test "suite runs JSON manifest with ok, invariant, conform, vacuity, obs, mutati
 test "suite supports TOML manifest and fails with exit 24 on verdict mismatch" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "S.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("S.tla",
         \\---- MODULE S ----
         \\VARIABLE x
         \\Init == x = 0
         \\Next == x' = 0
         \\Inv == x = 0
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "S.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "suite.toml", .data =
+    );
+    try tmp.write_file("S.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+    try tmp.write_file("suite.toml",
         \\name = "TOML Suite"
         \\
         \\[[cases]]
@@ -1689,11 +1679,8 @@ test "suite supports TOML manifest and fails with exit 24 on verdict mismatch" {
         \\name = "wrong-expect"
         \\spec = "S.tla"
         \\expect = "deadlock"
-    });
-    const suite_p = try std.fs.path.join(
-        gpa,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path, "suite.toml" },
     );
+    const suite_p = try tmp.join(gpa, "suite.toml");
     defer gpa.free(suite_p);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -1705,37 +1692,34 @@ test "suite supports TOML manifest and fails with exit 24 on verdict mismatch" {
 test "suite verifies deadlock, assumption, parse_error, config_error, filter and fail-fast" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "DL.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("DL.tla",
         \\---- MODULE DL ----
         \\VARIABLE x
         \\Init == x = 0
         \\Next == FALSE
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "DL.cfg", .data = "INIT Init\nNEXT Next\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Asm.tla", .data =
+    );
+    try tmp.write_file("DL.cfg", "INIT Init\nNEXT Next\n");
+    try tmp.write_file("Asm.tla",
         \\---- MODULE Asm ----
         \\ASSUME FALSE
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Asm.cfg", .data = "\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Bad.tla", .data = "not a tla module" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Bad.cfg", .data = "INIT Init\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "BadCfg.cfg", .data = "BOGUS_DIRECTIVE X\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "all.json", .data =
+    );
+    try tmp.write_file("Asm.cfg", "\n");
+    try tmp.write_file("Bad.tla", "not a tla module");
+    try tmp.write_file("Bad.cfg", "INIT Init\n");
+    try tmp.write_file("BadCfg.cfg", "BOGUS_DIRECTIVE X\n");
+    try tmp.write_file("all.json",
         \\[
         \\  {"name":"dl","spec":"DL.tla","expect":"deadlock"},
         \\  {"name":"asm","spec":"Asm.tla","expect":"assumption"},
         \\  {"name":"parse","spec":"Bad.tla","expect":"parse_error"},
         \\  {"name":"cfg","spec":"DL.tla","config":"BadCfg.cfg","expect":"config_error"}
         \\]
-    });
-    const suite_p = try std.fs.path.join(
-        gpa,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path, "all.json" },
     );
+    const suite_p = try tmp.join(gpa, "all.json");
     defer gpa.free(suite_p);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -1752,9 +1736,9 @@ test "suite verifies deadlock, assumption, parse_error, config_error, filter and
 test "suite fails closed on empty-match filter, malformed observations, and trace quality gates" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "T.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("T.tla",
         \\---- MODULE T ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -1762,13 +1746,10 @@ test "suite fails closed on empty-match filter, malformed observations, and trac
         \\Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 0)
         \\Safe == x >= 0 => x \in 0..2
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "T.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n",
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ok.ndjson", .data = "{\"x\":0}\n{\"x\":1}\n" });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    );
+    try tmp.write_file("T.cfg", "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n");
+    try tmp.write_file("ok.ndjson", "{\"x\":0}\n{\"x\":1}\n");
+    const base = try tmp.dir_path(gpa);
     defer gpa.free(base);
 
     // 1. Empty-match --filter must fail closed (never ok / 0).
@@ -1820,18 +1801,18 @@ test "suite fails closed on empty-match filter, malformed observations, and trac
     try testing.expect(!tg.results.items[0].passed);
 
     // 4. oracle_only rejects deadlock-only kills under min_mutation_score.
-    try tmp.dir.writeFile(io, .{ .sub_path = "Taut.tla", .data =
+    try tmp.write_file("Taut.tla",
         \\---- MODULE Taut ----
         \\VARIABLE x
         \\Init == x = 0
         \\Next == (x = 0 /\ x' = 1) \/ (x = 1 /\ x' = 0)
         \\TrueInv == x = x
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "Taut.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT TrueInv\nCHECK_DEADLOCK TRUE\n",
-    });
+    );
+    try tmp.write_file(
+        "Taut.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT TrueInv\nCHECK_DEADLOCK TRUE\n",
+    );
     const oo_manifest =
         \\{
         \\  "cases": [{

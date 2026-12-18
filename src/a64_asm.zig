@@ -90,17 +90,254 @@ fn MemOp(comptime is_load: bool, comptime size_log2: u2) type {
         pub fn emit(self: *Asm, rt: Reg, base: Reg, off: i32) error{OutOfMemory}!void {
             assert(!is_load or rt != .sp_zr);
             assert(off >= -256 and off <= 4095 * scale);
+            const at = self.pos();
             const common: u32 = size_bits | load_bit | (base.enc() << 5) | rt.enc();
             if (off >= 0 and @rem(off, scale) == 0 and off <= 4095 * scale) {
                 const imm12: u32 = @intCast(@divExact(off, scale));
                 try self.emit(0x39000000 | (imm12 << 10) | common);
+                assert(self.pos() == at + 4);
                 return;
             }
             assert(off >= -256 and off <= 255);
             const imm9: u32 = @as(u9, @bitCast(@as(i9, @intCast(off))));
             try self.emit(0x38000000 | (imm9 << 12) | common);
+            assert(self.pos() == at + 4);
         }
     };
+}
+
+/// Three-register data-processing word `opc | Rm << 16 | Rn << 5 | Rd` (logical, shifts, mul, div).
+fn Rrr(comptime opc: u32) type {
+    return struct {
+        pub fn emit(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
+            assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
+            const at = self.pos();
+            try self.emit(opc | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// Two-register data-processing word `opc | Rn << 5 | Rd` (sxtw, rbit, clz).
+fn Rr(comptime opc: u32) type {
+    return struct {
+        pub fn emit(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
+            assert(dst != .sp_zr and src != .sp_zr);
+            const at = self.pos();
+            try self.emit(opc | (src.enc() << 5) | dst.enc());
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// Conditional select word `opc | Rm << 16 | cond << 12 | Rn << 5 | Rd`.
+fn Csel(comptime opc: u32) type {
+    return struct {
+        pub fn emit(self: *Asm, dst: Reg, rn: Reg, rm: Reg, cc: Cc) error{OutOfMemory}!void {
+            assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
+            const at = self.pos();
+            const cond: u32 = @backingInt(cc);
+            try self.emit(opc | (rm.enc() << 16) | (cond << 12) | (rn.enc() << 5) | dst.enc());
+            assert(self.pos() == at + 4 and cond <= 0xD);
+        }
+    };
+}
+
+/// Register-offset load/store word (`[Xn, Xm{, LSL #n}]`): `opc | Rm << 16 | Rn << 5 | Rt`.
+fn RegOff(comptime opc: u32, comptime is_load: bool) type {
+    return struct {
+        pub fn emit(self: *Asm, rt: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
+            assert(idx != .sp_zr and (!is_load or rt != .sp_zr));
+            const at = self.pos();
+            try self.emit(opc | (idx.enc() << 16) | (base.enc() << 5) | rt.enc());
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// Load/store pair with a signed 7-bit immediate scaled by 8.
+fn Pair(comptime opc: u32) type {
+    return struct {
+        pub fn emit(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
+            assert(rt1 != .sp_zr and rt2 != .sp_zr);
+            assert(@mod(imm, 8) == 0 and imm >= -512 and imm <= 504);
+            const at = self.pos();
+            const imm7: u32 = @as(u7, @bitCast(@as(i7, @intCast(@divExact(imm, 8)))));
+            try self.emit(opc | (imm7 << 15) | (rt2.enc() << 10) | (base.enc() << 5) | rt1.enc());
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// `MOVZ`/`MOVK`/`MOVN` with a 16-bit chunk at `hw * 16`.
+fn MoveWide(comptime opc: u32) type {
+    return struct {
+        pub fn emit(self: *Asm, is64: bool, dst: Reg, imm16: u16, hw: u2) error{OutOfMemory}!void {
+            assert(dst != .sp_zr);
+            assert(is64 or hw < 2);
+            const at = self.pos();
+            const sf: u32 = if (is64) 1 else 0;
+            const chunk = (@as(u32, hw) << 21) | (@as(u32, imm16) << 5);
+            try self.emit((sf << 31) | opc | chunk | dst.enc());
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+fn flag(comptime on: bool, comptime shift: u5) u32 {
+    return if (on) @as(u32, 1) << shift else 0;
+}
+
+/// `ADD`/`SUB`(`S`) immediate; `imm` is either `<= 4095` or a 4096-multiple up to `0xFFF000`.
+fn AddSubImm(comptime is64: bool, comptime is_sub: bool, comptime set_flags: bool) type {
+    return struct {
+        const hdr: u32 = flag(is64, 31) | flag(is_sub, 30) | flag(set_flags, 29) | 0x11000000;
+
+        fn word(dst: Reg, src: Reg, imm: u32) u32 {
+            assert(imm <= 0xFFF000);
+            const shifted = imm > 4095;
+            assert(!shifted or (imm & 0xFFF) == 0);
+            const imm12 = if (shifted) imm >> 12 else imm;
+            const sh: u32 = if (shifted) 1 << 22 else 0;
+            return hdr | sh | (imm12 << 10) | (src.enc() << 5) | dst.enc();
+        }
+
+        pub fn emit(self: *Asm, dst: Reg, src: Reg, imm: u32) error{OutOfMemory}!void {
+            assert(imm <= 0xFFF000);
+            const at = self.pos();
+            try self.emit(word(dst, src, imm));
+            assert(self.pos() == at + 4);
+        }
+
+        /// `CMP`/`CMN` form: result discarded into `xzr`.
+        pub fn emit_cmp(self: *Asm, src: Reg, imm: u32) error{OutOfMemory}!void {
+            assert(imm <= 0xFFF000);
+            const at = self.pos();
+            try emit(self, xzr, src, imm);
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// `ADD`/`SUB`(`S`) shifted-register.
+fn AddSubReg(comptime is64: bool, comptime is_sub: bool, comptime set_flags: bool) type {
+    return struct {
+        const hdr: u32 = flag(is64, 31) | flag(is_sub, 30) | flag(set_flags, 29) | 0x0B000000;
+
+        fn word(dst: Reg, rn: Reg, rm: Reg, sh: Shift, amt: u6) u32 {
+            assert(is64 or amt < 32);
+            assert(rn != .sp_zr and rm != .sp_zr);
+            const shift = (@as(u32, @backingInt(sh)) << 22) | (@as(u32, amt) << 10);
+            return hdr | shift | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc();
+        }
+
+        pub fn emit(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
+            assert(dst != .sp_zr);
+            const at = self.pos();
+            try self.emit(word(dst, rn, rm, .lsl, 0));
+            assert(self.pos() == at + 4);
+        }
+
+        pub fn emit_sh(
+            self: *Asm,
+            dst: Reg,
+            rn: Reg,
+            rm: Reg,
+            sh: Shift,
+            amt: u6,
+        ) error{OutOfMemory}!void {
+            assert(dst != .sp_zr);
+            const at = self.pos();
+            try self.emit(word(dst, rn, rm, sh, amt));
+            assert(self.pos() == at + 4);
+        }
+
+        /// `CMP`/`CMN` form: result discarded into `xzr`.
+        pub fn emit_cmp(self: *Asm, rn: Reg, rm: Reg) error{OutOfMemory}!void {
+            assert(rn != .sp_zr and rm != .sp_zr);
+            const at = self.pos();
+            try self.emit(word(xzr, rn, rm, .lsl, 0));
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// Immediate shifts as `UBFM`; `amt == 0` degenerates to a register move.
+fn ShiftImm(comptime is64: bool, comptime is_lsl: bool) type {
+    return struct {
+        const Amt = if (is64) u6 else u5;
+        const bits: u32 = if (is64) 64 else 32;
+        const base: u32 = if (is64) 0xD3400000 else 0x53000000;
+
+        pub fn emit(self: *Asm, dst: Reg, src: Reg, amt: Amt) error{OutOfMemory}!void {
+            assert(dst != .sp_zr and src != .sp_zr);
+            if (amt == 0) return if (is64) self.mov_rr64(dst, src) else self.mov_rr32(dst, src);
+            const a: u32 = amt;
+            const immr: u32 = if (is_lsl) bits - a else a;
+            const imms: u32 = if (is_lsl) bits - 1 - a else bits - 1;
+            assert(immr < bits and imms < bits);
+            try self.emit(base | (immr << 16) | (imms << 10) | (src.enc() << 5) | dst.enc());
+        }
+    };
+}
+
+/// `CBZ`/`CBNZ`: `opc` is the opcode without `sf`.
+fn Cb(comptime opc: u32) type {
+    return struct {
+        pub fn placeholder(self: *Asm, is64: bool, reg: Reg) error{OutOfMemory}!u32 {
+            assert(reg != .sp_zr);
+            const at = self.pos();
+            const sf: u32 = if (is64) 1 else 0;
+            try self.emit((sf << 31) | opc | reg.enc());
+            assert(self.pos() == at + 4);
+            return at;
+        }
+
+        pub fn to(self: *Asm, is64: bool, reg: Reg, target: u32) error{OutOfMemory}!void {
+            assert(reg != .sp_zr);
+            const at = self.pos();
+            const sf: u32 = if (is64) 1 else 0;
+            try self.emit((sf << 31) | opc | (enc_imm(19, at, target) << 5) | reg.enc());
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// `TBZ`/`TBNZ` placeholder (patched later with `patch_tb`/`patch_tb_to`).
+fn Tb(comptime opc: u32) type {
+    return struct {
+        pub fn placeholder(self: *Asm, reg: Reg, bit: u6) error{OutOfMemory}!u32 {
+            assert(reg != .sp_zr);
+            const at = self.pos();
+            const b5: u32 = bit >> 5;
+            try self.emit((b5 << 31) | opc | (@as(u32, bit & 0x1F) << 19) | reg.enc());
+            assert(self.pos() == at + 4);
+            return at;
+        }
+    };
+}
+
+/// `B`/`BL` to an already-known target.
+fn BrTo(comptime opc: u32) type {
+    return struct {
+        pub fn emit(self: *Asm, target: u32) error{OutOfMemory}!void {
+            const at = self.pos();
+            assert((target & 3) == 0);
+            try self.emit(opc | enc_imm(26, at, target));
+            assert(self.pos() == at + 4);
+        }
+    };
+}
+
+/// Branch displacement in words, truncated to `bits` (14, 19 or 26) two's-complement bits.
+fn enc_imm(comptime bits: u5, from_off: u32, to_off: u32) u32 {
+    comptime assert(bits == 14 or bits == 19 or bits == 26);
+    assert((from_off & 3) == 0 and (to_off & 3) == 0);
+    const words = @divExact(@as(i64, to_off) - @as(i64, from_off), 4);
+    const lim: i64 = @as(i64, 1) << (bits - 1);
+    assert(words >= -lim and words < lim);
+    const mask: u32 = (@as(u32, 1) << bits) - 1;
+    return @as(u32, @truncate(@as(u64, @bitCast(words)))) & mask;
 }
 
 pub const Asm = struct {
@@ -179,52 +416,11 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 8);
     }
 
-    fn enc_pair_imm7(imm_bytes: i32) u32 {
-        assert(@mod(imm_bytes, 8) == 0);
-        const scaled = @divExact(imm_bytes, 8);
-        assert(scaled >= -64 and scaled <= 63);
-        return @as(u32, @as(u7, @bitCast(@as(i7, @intCast(scaled)))));
-    }
-
-    pub fn stp_pre(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
-        assert(rt1 != .sp_zr and rt2 != .sp_zr);
-        const imm7 = enc_pair_imm7(imm);
-        const w = 0xA9800000 | (imm7 << 15) | (rt2.enc() << 10) | (base.enc() << 5) | rt1.enc();
-        try self.emit(w);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn stp_post(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
-        assert(rt1 != .sp_zr and rt2 != .sp_zr);
-        const imm7 = enc_pair_imm7(imm);
-        const w = 0xA8800000 | (imm7 << 15) | (rt2.enc() << 10) | (base.enc() << 5) | rt1.enc();
-        try self.emit(w);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn ldp_post(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
-        assert(rt1 != .sp_zr and rt2 != .sp_zr);
-        const imm7 = enc_pair_imm7(imm);
-        const w = 0xA8C00000 | (imm7 << 15) | (rt2.enc() << 10) | (base.enc() << 5) | rt1.enc();
-        try self.emit(w);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn stp_off(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
-        assert(rt1 != .sp_zr and rt2 != .sp_zr);
-        const imm7 = enc_pair_imm7(imm);
-        const w = 0xA9000000 | (imm7 << 15) | (rt2.enc() << 10) | (base.enc() << 5) | rt1.enc();
-        try self.emit(w);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn ldp_off(self: *Asm, rt1: Reg, rt2: Reg, base: Reg, imm: i32) error{OutOfMemory}!void {
-        assert(rt1 != .sp_zr and rt2 != .sp_zr);
-        const imm7 = enc_pair_imm7(imm);
-        const w = 0xA9400000 | (imm7 << 15) | (rt2.enc() << 10) | (base.enc() << 5) | rt1.enc();
-        try self.emit(w);
-        assert(self.buf.items.len >= 4);
-    }
+    pub const stp_pre = Pair(0xA9800000).emit;
+    pub const stp_post = Pair(0xA8800000).emit;
+    pub const ldp_post = Pair(0xA8C00000).emit;
+    pub const stp_off = Pair(0xA9000000).emit;
+    pub const ldp_off = Pair(0xA9400000).emit;
 
     // ---------------------------------------------------------------- moves & immediates
 
@@ -245,32 +441,9 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
-    pub fn movz(self: *Asm, is64: bool, dst: Reg, imm16: u16, hw: u2) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        assert(is64 or hw < 2);
-        const sf: u32 = if (is64) 1 else 0;
-        const w = (sf << 31) | 0x52800000 | (@as(u32, hw) << 21) |
-            (@as(u32, imm16) << 5) | dst.enc();
-        try self.emit(w);
-    }
-
-    pub fn movk(self: *Asm, is64: bool, dst: Reg, imm16: u16, hw: u2) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        assert(is64 or hw < 2);
-        const sf: u32 = if (is64) 1 else 0;
-        const w = (sf << 31) | 0x72800000 | (@as(u32, hw) << 21) |
-            (@as(u32, imm16) << 5) | dst.enc();
-        try self.emit(w);
-    }
-
-    pub fn movn(self: *Asm, is64: bool, dst: Reg, imm16: u16, hw: u2) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        assert(is64 or hw < 2);
-        const sf: u32 = if (is64) 1 else 0;
-        const w = (sf << 31) | 0x12800000 | (@as(u32, hw) << 21) |
-            (@as(u32, imm16) << 5) | dst.enc();
-        try self.emit(w);
-    }
+    pub const movz = MoveWide(0x52800000).emit;
+    pub const movk = MoveWide(0x72800000).emit;
+    pub const movn = MoveWide(0x12800000).emit;
 
     pub fn mov_ri32(self: *Asm, dst: Reg, imm: u32) error{OutOfMemory}!void {
         assert(dst != .sp_zr);
@@ -339,216 +512,41 @@ pub const Asm = struct {
     }
 
     /// `LDRH Wt, [Xn, Xm, LSL #1]`
-    pub fn ldrh_reg_lsl1(self: *Asm, dst: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and idx != .sp_zr);
-        try self.emit(0x78607800 | (idx.enc() << 16) | (base.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
+    pub const ldrh_reg_lsl1 = RegOff(0x78607800, true).emit;
     /// `LDR Wt, [Xn, Xm, LSL #2]`
-    pub fn ldr_reg32_lsl2(self: *Asm, dst: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and idx != .sp_zr);
-        try self.emit(0xB8607800 | (idx.enc() << 16) | (base.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
+    pub const ldr_reg32_lsl2 = RegOff(0xB8607800, true).emit;
     /// `LDRSW Xt, [Xn, Xm, LSL #2]`
-    pub fn ldrsw_reg_lsl2(self: *Asm, dst: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and idx != .sp_zr);
-        try self.emit(0xB8A07800 | (idx.enc() << 16) | (base.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
+    pub const ldrsw_reg_lsl2 = RegOff(0xB8A07800, true).emit;
     /// `STR Wt, [Xn, Xm, LSL #2]`
-    pub fn str_reg32_lsl2(self: *Asm, src: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(idx != .sp_zr);
-        try self.emit(0xB8207800 | (idx.enc() << 16) | (base.enc() << 5) | src.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
+    pub const str_reg32_lsl2 = RegOff(0xB8207800, false).emit;
     /// `LDR Xt, [Xn, Xm, LSL #3]`
-    pub fn ldr_reg64_lsl3(self: *Asm, dst: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and idx != .sp_zr);
-        try self.emit(0xF8607800 | (idx.enc() << 16) | (base.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
+    pub const ldr_reg64_lsl3 = RegOff(0xF8607800, true).emit;
     /// `LDRB Wt, [Xn, Xm]`
-    pub fn ldrb_reg(self: *Asm, dst: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and idx != .sp_zr);
-        try self.emit(0x38606800 | (idx.enc() << 16) | (base.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
+    pub const ldrb_reg = RegOff(0x38606800, true).emit;
     /// `STRB Wt, [Xn, Xm]`
-    pub fn strb_reg(self: *Asm, src: Reg, base: Reg, idx: Reg) error{OutOfMemory}!void {
-        assert(idx != .sp_zr);
-        try self.emit(0x38206800 | (idx.enc() << 16) | (base.enc() << 5) | src.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const strb_reg = RegOff(0x38206800, false).emit;
 
     // ---------------------------------------------------------------- ALU (imm & reg)
 
-    fn emit_addsub_imm(
-        self: *Asm,
-        is64: bool,
-        is_sub: bool,
-        set_flags: bool,
-        dst: Reg,
-        src: Reg,
-        imm: u32,
-    ) error{OutOfMemory}!void {
-        const sf: u32 = if (is64) 1 else 0;
-        const op: u32 = if (is_sub) 1 else 0;
-        const s: u32 = if (set_flags) 1 else 0;
-        var sh: u32 = 0;
-        var imm12: u32 = imm;
-        if (imm > 4095) {
-            assert((imm & 0xFFF) == 0 and (imm >> 12) <= 4095);
-            sh = 1;
-            imm12 = imm >> 12;
-        }
-        assert(imm12 <= 4095);
-        try self.emit((sf << 31) | (op << 30) | (s << 29) | 0x11000000 |
-            (sh << 22) | (imm12 << 10) | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const add_ri64 = AddSubImm(true, false, false).emit;
+    pub const sub_ri64 = AddSubImm(true, true, false).emit;
+    pub const add_ri32 = AddSubImm(false, false, false).emit;
+    pub const sub_ri32 = AddSubImm(false, true, false).emit;
+    pub const subs_ri64 = AddSubImm(true, true, true).emit;
+    pub const cmp_ri32 = AddSubImm(false, true, true).emit_cmp;
+    pub const cmp_ri64 = AddSubImm(true, true, true).emit_cmp;
+    pub const cmn_ri32 = AddSubImm(false, false, true).emit_cmp;
+    pub const cmn_ri64 = AddSubImm(true, false, true).emit_cmp;
 
-    pub fn add_ri64(self: *Asm, dst: Reg, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(true, false, false, dst, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn sub_ri64(self: *Asm, dst: Reg, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(true, true, false, dst, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn add_ri32(self: *Asm, dst: Reg, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(false, false, false, dst, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn sub_ri32(self: *Asm, dst: Reg, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(false, true, false, dst, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn subs_ri64(self: *Asm, dst: Reg, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(true, true, true, dst, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn cmp_ri32(self: *Asm, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(false, true, true, xzr, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn cmp_ri64(self: *Asm, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(true, true, true, xzr, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn cmn_ri32(self: *Asm, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(false, false, true, xzr, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn cmn_ri64(self: *Asm, src: Reg, imm: u32) error{OutOfMemory}!void {
-        assert(imm <= 0xFFF000);
-        try self.emit_addsub_imm(true, false, true, xzr, src, imm);
-        assert(self.buf.items.len >= 4);
-    }
-
-    fn emit_addsub_reg(
-        self: *Asm,
-        is64: bool,
-        is_sub: bool,
-        set_flags: bool,
-        dst: Reg,
-        rn: Reg,
-        rm: Reg,
-        sh: Shift,
-        amt: u6,
-    ) error{OutOfMemory}!void {
-        assert(is64 or amt < 32);
-        assert(rn != .sp_zr and rm != .sp_zr);
-        const sf: u32 = if (is64) 1 else 0;
-        const op: u32 = if (is_sub) 1 else 0;
-        const s: u32 = if (set_flags) 1 else 0;
-        try self.emit((sf << 31) | (op << 30) | (s << 29) | 0x0B000000 |
-            (@as(u32, @backingInt(sh)) << 22) | (rm.enc() << 16) |
-            (@as(u32, amt) << 10) | (rn.enc() << 5) | dst.enc());
-    }
-
-    pub fn add_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(true, false, false, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn add_rr64_sh(
-        self: *Asm,
-        dst: Reg,
-        rn: Reg,
-        rm: Reg,
-        sh: Shift,
-        amt: u6,
-    ) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(true, false, false, dst, rn, rm, sh, amt);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn sub_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(true, true, false, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn add_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(false, false, false, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn sub_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(false, true, false, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn adds_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(false, false, true, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn subs_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr);
-        try self.emit_addsub_reg(false, true, true, dst, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn cmp_rr32(self: *Asm, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(rn != .sp_zr and rm != .sp_zr);
-        try self.emit_addsub_reg(false, true, true, xzr, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn cmp_rr64(self: *Asm, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(rn != .sp_zr and rm != .sp_zr);
-        try self.emit_addsub_reg(true, true, true, xzr, rn, rm, .lsl, 0);
-        assert(self.buf.items.len >= 4);
-    }
+    pub const add_rr64 = AddSubReg(true, false, false).emit;
+    pub const add_rr64_sh = AddSubReg(true, false, false).emit_sh;
+    pub const sub_rr64 = AddSubReg(true, true, false).emit;
+    pub const add_rr32 = AddSubReg(false, false, false).emit;
+    pub const sub_rr32 = AddSubReg(false, true, false).emit;
+    pub const adds_rr32 = AddSubReg(false, false, true).emit;
+    pub const subs_rr32 = AddSubReg(false, true, true).emit;
+    pub const cmp_rr32 = AddSubReg(false, true, true).emit_cmp;
+    pub const cmp_rr64 = AddSubReg(true, true, true).emit_cmp;
 
     pub fn negs32(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
         assert(dst != .sp_zr and src != .sp_zr);
@@ -558,53 +556,14 @@ pub const Asm = struct {
 
     // ---------------------------------------------------------------- logical, shifts, bit ops
 
-    pub fn and_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x8A000000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn and_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x0A000000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn orr_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0xAA000000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn orr_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x2A000000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn eor_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0xCA000000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn eor_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x4A000000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn bic_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x8A200000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn bic_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x0A200000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const and_rr64 = Rrr(0x8A000000).emit;
+    pub const and_rr32 = Rrr(0x0A000000).emit;
+    pub const orr_rr64 = Rrr(0xAA000000).emit;
+    pub const orr_rr32 = Rrr(0x2A000000).emit;
+    pub const eor_rr64 = Rrr(0xCA000000).emit;
+    pub const eor_rr32 = Rrr(0x4A000000).emit;
+    pub const bic_rr64 = Rrr(0x8A200000).emit;
+    pub const bic_rr32 = Rrr(0x0A200000).emit;
 
     pub fn tst_rr64(self: *Asm, rn: Reg, rm: Reg) error{OutOfMemory}!void {
         assert(rn != .sp_zr and rm != .sp_zr);
@@ -612,91 +571,21 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
-    pub fn lsl_ri64(self: *Asm, dst: Reg, src: Reg, amt: u6) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        if (amt == 0) return self.mov_rr64(dst, src);
-        const immr: u32 = @as(u32, 64) - @as(u32, amt);
-        const imms: u32 = @as(u32, 63) - @as(u32, amt);
-        try self.emit(0xD3400000 | (immr << 16) | (imms << 10) | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const lsl_ri64 = ShiftImm(true, true).emit;
+    pub const lsr_ri64 = ShiftImm(true, false).emit;
+    pub const lsl_ri32 = ShiftImm(false, true).emit;
+    pub const lsr_ri32 = ShiftImm(false, false).emit;
 
-    pub fn lsr_ri64(self: *Asm, dst: Reg, src: Reg, amt: u6) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        if (amt == 0) return self.mov_rr64(dst, src);
-        try self.emit(0xD340FC00 | (@as(u32, amt) << 16) | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const lsl_rr64 = Rrr(0x9AC02000).emit;
+    pub const lsr_rr64 = Rrr(0x9AC02400).emit;
+    pub const lsl_rr32 = Rrr(0x1AC02000).emit;
+    pub const lsr_rr32 = Rrr(0x1AC02400).emit;
 
-    pub fn lsl_ri32(self: *Asm, dst: Reg, src: Reg, amt: u5) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        if (amt == 0) return self.mov_rr32(dst, src);
-        const immr: u32 = @as(u32, 32) - @as(u32, amt);
-        const imms: u32 = @as(u32, 31) - @as(u32, amt);
-        try self.emit(0x53000000 | (immr << 16) | (imms << 10) | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn lsr_ri32(self: *Asm, dst: Reg, src: Reg, amt: u5) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        if (amt == 0) return self.mov_rr32(dst, src);
-        try self.emit(0x53007C00 | (@as(u32, amt) << 16) | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn lsl_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x9AC02000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn lsr_rr64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x9AC02400 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn lsl_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x1AC02000 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn lsr_rr32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x1AC02400 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn sxtw(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        try self.emit(0x93407C00 | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn mul32(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x1B007C00 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn mul64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x9B007C00 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn smull(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x9B207C00 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn sdiv64(self: *Asm, dst: Reg, rn: Reg, rm: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x9AC00C00 | (rm.enc() << 16) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const sxtw = Rr(0x93407C00).emit;
+    pub const mul32 = Rrr(0x1B007C00).emit;
+    pub const mul64 = Rrr(0x9B007C00).emit;
+    pub const smull = Rrr(0x9B207C00).emit;
+    pub const sdiv64 = Rrr(0x9AC00C00).emit;
 
     /// `MSUB Xd, Xn, Xm, Xa` (`Xd = Xa - Xn * Xm`).
     pub fn msub64(self: *Asm, dst: Reg, rn: Reg, rm: Reg, ra: Reg) error{OutOfMemory}!void {
@@ -743,17 +632,8 @@ pub const Asm = struct {
         assert(self.pos() == before + 16);
     }
 
-    pub fn rbit64(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        try self.emit(0xDAC00000 | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn clz64(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
-        try self.emit(0xDAC01000 | (src.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const rbit64 = Rr(0xDAC00000).emit;
+    pub const clz64 = Rr(0xDAC01000).emit;
 
     pub fn cset32(self: *Asm, dst: Reg, cc: Cc) error{OutOfMemory}!void {
         assert(dst != .sp_zr);
@@ -762,45 +642,10 @@ pub const Asm = struct {
         assert(self.buf.items.len >= 4);
     }
 
-    pub fn csel32(self: *Asm, dst: Reg, rn: Reg, rm: Reg, cc: Cc) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x1A800000 | (rm.enc() << 16) |
-            (@as(u32, @backingInt(cc)) << 12) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
-
-    pub fn csel64(self: *Asm, dst: Reg, rn: Reg, rm: Reg, cc: Cc) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and rn != .sp_zr and rm != .sp_zr);
-        try self.emit(0x9A800000 | (rm.enc() << 16) |
-            (@as(u32, @backingInt(cc)) << 12) | (rn.enc() << 5) | dst.enc());
-        assert(self.buf.items.len >= 4);
-    }
+    pub const csel32 = Csel(0x1A800000).emit;
+    pub const csel64 = Csel(0x9A800000).emit;
 
     // ---------------------------------------------------------------- branches & patching
-
-    fn enc_imm26(from_off: u32, to_off: u32) u32 {
-        assert((from_off & 3) == 0 and (to_off & 3) == 0);
-        const diff: i64 = @as(i64, to_off) - @as(i64, from_off);
-        const words = @divExact(diff, 4);
-        assert(words >= -(1 << 25) and words < (1 << 25));
-        return @as(u32, @as(u26, @bitCast(@as(i26, @intCast(words)))));
-    }
-
-    fn enc_imm19(from_off: u32, to_off: u32) u32 {
-        assert((from_off & 3) == 0 and (to_off & 3) == 0);
-        const diff: i64 = @as(i64, to_off) - @as(i64, from_off);
-        const words = @divExact(diff, 4);
-        assert(words >= -(1 << 18) and words < (1 << 18));
-        return @as(u32, @as(u19, @bitCast(@as(i19, @intCast(words)))));
-    }
-
-    fn enc_imm14(from_off: u32, to_off: u32) u32 {
-        assert((from_off & 3) == 0 and (to_off & 3) == 0);
-        const diff: i64 = @as(i64, to_off) - @as(i64, from_off);
-        const words = @divExact(diff, 4);
-        assert(words >= -(1 << 13) and words < (1 << 13));
-        return @as(u32, @as(u14, @bitCast(@as(i14, @intCast(words)))));
-    }
 
     pub fn b_placeholder(self: *Asm) error{OutOfMemory}!u32 {
         const at = self.pos();
@@ -810,19 +655,8 @@ pub const Asm = struct {
         return at;
     }
 
-    pub fn b_to(self: *Asm, target: u32) error{OutOfMemory}!void {
-        const at = self.pos();
-        assert((target & 3) == 0);
-        try self.emit(0x14000000 | enc_imm26(at, target));
-        assert(self.pos() == at + 4);
-    }
-
-    pub fn bl_to(self: *Asm, target: u32) error{OutOfMemory}!void {
-        const at = self.pos();
-        assert((target & 3) == 0);
-        try self.emit(0x94000000 | enc_imm26(at, target));
-        assert(self.pos() == at + 4);
-    }
+    pub const b_to = BrTo(0x14000000).emit;
+    pub const bl_to = BrTo(0x94000000).emit;
 
     pub fn patch_b(self: *Asm, at: u32) void {
         assert((at & 3) == 0);
@@ -834,7 +668,7 @@ pub const Asm = struct {
         const w = self.read_word(at);
         assert((w & 0x7C000000) == 0x14000000);
         assert((target & 3) == 0);
-        self.write_word(at, (w & 0xFC000000) | enc_imm26(at, target));
+        self.write_word(at, (w & 0xFC000000) | enc_imm(26, at, target));
     }
 
     pub fn b_cond_placeholder(self: *Asm, cc: Cc) error{OutOfMemory}!u32 {
@@ -848,43 +682,14 @@ pub const Asm = struct {
     pub fn b_cond_to(self: *Asm, cc: Cc, target: u32) error{OutOfMemory}!void {
         const at = self.pos();
         assert(@backingInt(cc) <= 0xD);
-        try self.emit(0x54000000 | (enc_imm19(at, target) << 5) | @as(u32, @backingInt(cc)));
+        try self.emit(0x54000000 | (enc_imm(19, at, target) << 5) | @as(u32, @backingInt(cc)));
         assert(self.pos() == at + 4);
     }
 
-    pub fn cbz_placeholder(self: *Asm, is64: bool, reg: Reg) error{OutOfMemory}!u32 {
-        assert(reg != .sp_zr);
-        const at = self.pos();
-        const sf: u32 = if (is64) 1 else 0;
-        try self.emit((sf << 31) | 0x34000000 | reg.enc());
-        assert(self.pos() == at + 4);
-        return at;
-    }
-
-    pub fn cbnz_placeholder(self: *Asm, is64: bool, reg: Reg) error{OutOfMemory}!u32 {
-        assert(reg != .sp_zr);
-        const at = self.pos();
-        const sf: u32 = if (is64) 1 else 0;
-        try self.emit((sf << 31) | 0x35000000 | reg.enc());
-        assert(self.pos() == at + 4);
-        return at;
-    }
-
-    pub fn cbz_to(self: *Asm, is64: bool, reg: Reg, target: u32) error{OutOfMemory}!void {
-        assert(reg != .sp_zr);
-        const at = self.pos();
-        const sf: u32 = if (is64) 1 else 0;
-        try self.emit((sf << 31) | 0x34000000 | (enc_imm19(at, target) << 5) | reg.enc());
-        assert(self.pos() == at + 4);
-    }
-
-    pub fn cbnz_to(self: *Asm, is64: bool, reg: Reg, target: u32) error{OutOfMemory}!void {
-        assert(reg != .sp_zr);
-        const at = self.pos();
-        const sf: u32 = if (is64) 1 else 0;
-        try self.emit((sf << 31) | 0x35000000 | (enc_imm19(at, target) << 5) | reg.enc());
-        assert(self.pos() == at + 4);
-    }
+    pub const cbz_placeholder = Cb(0x34000000).placeholder;
+    pub const cbnz_placeholder = Cb(0x35000000).placeholder;
+    pub const cbz_to = Cb(0x34000000).to;
+    pub const cbnz_to = Cb(0x35000000).to;
 
     pub fn patch_cond(self: *Asm, at: u32) void {
         assert((at & 3) == 0);
@@ -898,28 +703,11 @@ pub const Asm = struct {
         const is_cb = (w & 0x7E000000) == 0x34000000;
         assert(is_bcond or is_cb);
         assert((target & 3) == 0);
-        self.write_word(at, (w & 0xFF00001F) | (enc_imm19(at, target) << 5));
+        self.write_word(at, (w & 0xFF00001F) | (enc_imm(19, at, target) << 5));
     }
 
-    pub fn tbz_placeholder(self: *Asm, reg: Reg, bit: u6) error{OutOfMemory}!u32 {
-        assert(reg != .sp_zr);
-        const at = self.pos();
-        const b5: u32 = @as(u32, bit >> 5);
-        const b40: u32 = @as(u32, bit & 0x1F);
-        try self.emit((b5 << 31) | 0x36000000 | (b40 << 19) | reg.enc());
-        assert(self.pos() == at + 4);
-        return at;
-    }
-
-    pub fn tbnz_placeholder(self: *Asm, reg: Reg, bit: u6) error{OutOfMemory}!u32 {
-        assert(reg != .sp_zr);
-        const at = self.pos();
-        const b5: u32 = @as(u32, bit >> 5);
-        const b40: u32 = @as(u32, bit & 0x1F);
-        try self.emit((b5 << 31) | 0x37000000 | (b40 << 19) | reg.enc());
-        assert(self.buf.items.len >= 4);
-        return at;
-    }
+    pub const tbz_placeholder = Tb(0x36000000).placeholder;
+    pub const tbnz_placeholder = Tb(0x37000000).placeholder;
 
     pub fn patch_tb(self: *Asm, at: u32) void {
         assert((at & 3) == 0);
@@ -931,7 +719,7 @@ pub const Asm = struct {
         const w = self.read_word(at);
         assert((w & 0x7E000000) == 0x36000000);
         assert((target & 3) == 0);
-        self.write_word(at, (w & 0xFFF8001F) | (enc_imm14(at, target) << 5));
+        self.write_word(at, (w & 0xFFF8001F) | (enc_imm(14, at, target) << 5));
     }
 
     pub fn adr_placeholder(self: *Asm, dst: Reg) error{OutOfMemory}!u32 {
@@ -953,6 +741,13 @@ pub const Asm = struct {
         self.write_word(at, (w & 0x9F00001F) | (immlo << 29) | (immhi << 5));
     }
 };
+
+/// Unwraps one emit result and checks that the word it appended last is `want`.
+fn ck(a: *Asm, emitted: error{OutOfMemory}!void, want: u32) !void {
+    try emitted;
+    const words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, a.buf.items));
+    try std.testing.expectEqual(want, words[words.len - 1]);
+}
 
 test "a64_asm: core instruction encodings match ARMv8-A" {
     const testing = std.testing;
@@ -1051,4 +846,109 @@ test "a64_asm: popcnt neon, div/msub, bitfields, overflow flags, and adr jump-ta
     try testing.expectEqual(@as(u32, 0x10000089), words[13]); // adr x9, .+16
     try testing.expectEqual(@as(u32, 0xB8A17920), words[14]); // ldrsw x0, [x9, x1, lsl #2]
     try testing.expectEqual(@as(u32, 0xB100145F), words[15]); // cmn x2, #5
+}
+
+test "a64_asm: logical, shift, mul, and csel families are byte-exact" {
+    var a = Asm.init(std.testing.allocator);
+    defer a.deinit();
+    try ck(&a, a.and_rr64(.x1, .x2, .x3), 0x8A030041); // and x1, x2, x3
+    try ck(&a, a.and_rr32(.x1, .x2, .x3), 0x0A030041); // and w1, w2, w3
+    try ck(&a, a.orr_rr64(.x4, .x5, .x6), 0xAA0600A4); // orr x4, x5, x6
+    try ck(&a, a.orr_rr32(.x4, .x5, .x6), 0x2A0600A4); // orr w4, w5, w6
+    try ck(&a, a.eor_rr64(.x7, .x8, .x9), 0xCA090107); // eor x7, x8, x9
+    try ck(&a, a.eor_rr32(.x7, .x8, .x9), 0x4A090107); // eor w7, w8, w9
+    try ck(&a, a.bic_rr64(.x1, .x2, .x3), 0x8A230041); // bic x1, x2, x3
+    try ck(&a, a.bic_rr32(.x1, .x2, .x3), 0x0A230041); // bic w1, w2, w3
+    try ck(&a, a.lsl_rr64(.x1, .x2, .x3), 0x9AC32041); // lsl x1, x2, x3
+    try ck(&a, a.lsr_rr64(.x1, .x2, .x3), 0x9AC32441); // lsr x1, x2, x3
+    try ck(&a, a.lsl_rr32(.x1, .x2, .x3), 0x1AC32041); // lsl w1, w2, w3
+    try ck(&a, a.lsr_rr32(.x1, .x2, .x3), 0x1AC32441); // lsr w1, w2, w3
+    try ck(&a, a.mul32(.x1, .x2, .x3), 0x1B037C41); // mul w1, w2, w3
+    try ck(&a, a.mul64(.x1, .x2, .x3), 0x9B037C41); // mul x1, x2, x3
+    try ck(&a, a.smull(.x1, .x2, .x3), 0x9B237C41); // smull x1, w2, w3
+    try ck(&a, a.sdiv64(.x1, .x2, .x3), 0x9AC30C41); // sdiv x1, x2, x3
+    try ck(&a, a.sxtw(.x1, .x2), 0x93407C41); // sxtw x1, w2
+    try ck(&a, a.rbit64(.x1, .x2), 0xDAC00041); // rbit x1, x2
+    try ck(&a, a.clz64(.x1, .x2), 0xDAC01041); // clz x1, x2
+    try ck(&a, a.lsl_ri64(.x1, .x2, 5), 0xD37BE841); // lsl x1, x2, #5
+    try ck(&a, a.lsr_ri64(.x1, .x2, 63), 0xD37FFC41); // lsr x1, x2, #63
+    try ck(&a, a.lsl_ri32(.x1, .x2, 31), 0x53010041); // lsl w1, w2, #31
+    try ck(&a, a.lsr_ri32(.x1, .x2, 7), 0x53077C41); // lsr w1, w2, #7
+    try ck(&a, a.lsl_ri64(.x3, .x4, 0), 0xAA0403E3); // mov x3, x4
+    try ck(&a, a.csel32(.x1, .x2, .x3, .lt), 0x1A83B041); // csel w1, w2, w3, lt
+    try ck(&a, a.csel64(.x1, .x2, .x3, .hi), 0x9A838041); // csel x1, x2, x3, hi
+}
+
+test "a64_asm: add/sub/cmp, pair, wide-move, and register-offset ld/st families are byte-exact" {
+    var a = Asm.init(std.testing.allocator);
+    defer a.deinit();
+    try ck(&a, a.add_ri64(.x1, .x2, 12), 0x91003041); // add x1, x2, #12
+    try ck(&a, a.sub_ri64(.x1, .x2, 4095), 0xD13FFC41); // sub x1, x2, #4095
+    try ck(&a, a.add_ri32(.x1, .x2, 0x5000), 0x11401441); // add w1, w2, #5, lsl #12
+    try ck(&a, a.sub_ri32(sp, sp, 0xFFF000), 0x517FFFFF); // sub wsp, wsp, #4095, lsl #12
+    try ck(&a, a.subs_ri64(.x1, .x2, 9), 0xF1002441); // subs x1, x2, #9
+    try ck(&a, a.cmp_ri32(.x1, 5), 0x7100143F); // cmp w1, #5
+    try ck(&a, a.cmp_ri64(.x1, 0x3000), 0xF1400C3F); // cmp x1, #3, lsl #12
+    try ck(&a, a.cmn_ri32(.x1, 5), 0x3100143F); // cmn w1, #5
+    try ck(&a, a.cmn_ri64(.x1, 6), 0xB100183F); // cmn x1, #6
+    try ck(&a, a.add_rr64(.x1, .x2, .x3), 0x8B030041); // add x1, x2, x3
+    try ck(&a, a.add_rr64_sh(.x1, .x2, .x3, .lsl, 3), 0x8B030C41); // add x1, x2, x3, lsl #3
+    try ck(&a, a.add_rr64_sh(.x1, .x2, .x3, .asr, 9), 0x8B832441); // add x1, x2, x3, asr #9
+    try ck(&a, a.sub_rr64(.x1, .x2, .x3), 0xCB030041); // sub x1, x2, x3
+    try ck(&a, a.add_rr32(.x1, .x2, .x3), 0x0B030041); // add w1, w2, w3
+    try ck(&a, a.sub_rr32(.x1, .x2, .x3), 0x4B030041); // sub w1, w2, w3
+    try ck(&a, a.adds_rr32(.x1, .x2, .x3), 0x2B030041); // adds w1, w2, w3
+    try ck(&a, a.subs_rr32(.x1, .x2, .x3), 0x6B030041); // subs w1, w2, w3
+    try ck(&a, a.cmp_rr32(.x1, .x2), 0x6B02003F); // cmp w1, w2
+    try ck(&a, a.cmp_rr64(.x1, .x2), 0xEB02003F); // cmp x1, x2
+    try ck(&a, a.stp_post(.x1, .x2, .x3, 504), 0xA89F8861); // stp x1, x2, [x3], #504
+    try ck(&a, a.ldp_post(.x1, .x2, .x3, -512), 0xA8E00861); // ldp x1, x2, [x3], #-512
+    try ck(&a, a.stp_off(.x1, .x2, .x3, 24), 0xA9018861); // stp x1, x2, [x3, #24]
+    try ck(&a, a.ldp_off(.x1, .x2, .x3, -8), 0xA97F8861); // ldp x1, x2, [x3, #-8]
+    try ck(&a, a.movz(true, .x1, 0xBEEF, 3), 0xD2F7DDE1); // movz x1, #0xbeef, lsl #48
+    try ck(&a, a.movz(false, .x1, 0x1234, 1), 0x52A24681); // movz w1, #0x1234, lsl #16
+    try ck(&a, a.movk(true, .x1, 0xBEEF, 2), 0xF2D7DDE1); // movk x1, #0xbeef, lsl #32
+    try ck(&a, a.movk(false, .x1, 0x1234, 1), 0x72A24681); // movk w1, #0x1234, lsl #16
+    try ck(&a, a.movn(true, .x1, 0x00FF, 1), 0x92A01FE1); // movn x1, #0xff, lsl #16
+    try ck(&a, a.movn(false, .x1, 0x00FF, 0), 0x12801FE1); // movn w1, #0xff
+    try ck(&a, a.ldrh_reg_lsl1(.x1, .x2, .x3), 0x78637841); // ldrh w1, [x2, x3, lsl #1]
+    try ck(&a, a.ldr_reg32_lsl2(.x1, .x2, .x3), 0xB8637841); // ldr w1, [x2, x3, lsl #2]
+    try ck(&a, a.ldrsw_reg_lsl2(.x1, .x2, .x3), 0xB8A37841); // ldrsw x1, [x2, x3, lsl #2]
+    try ck(&a, a.str_reg32_lsl2(.x1, .x2, .x3), 0xB8237841); // str w1, [x2, x3, lsl #2]
+    try ck(&a, a.ldr_reg64_lsl3(.x1, .x2, .x3), 0xF8637841); // ldr x1, [x2, x3, lsl #3]
+    try ck(&a, a.ldrb_reg(.x1, .x2, .x3), 0x38636841); // ldrb w1, [x2, x3]
+    try ck(&a, a.strb_reg(.x1, .x2, .x3), 0x38236841); // strb w1, [x2, x3]
+}
+
+test "a64_asm: cb/tb/b/bl/b.cond placeholders and targets are byte-exact" {
+    var a = Asm.init(std.testing.allocator);
+    defer a.deinit();
+
+    try a.cbz_to(true, .x1, 16);
+    try a.cbnz_to(false, .x2, 16);
+    try a.b_to(16);
+    try a.bl_to(0);
+    const tbz = try a.tbz_placeholder(.x3, 40);
+    const tbnz = try a.tbnz_placeholder(.x3, 5);
+    const cbz = try a.cbz_placeholder(false, .x4);
+    const cbnz = try a.cbnz_placeholder(true, .x5);
+    try a.b_cond_to(.ge, 4);
+    a.patch_tb_to(tbz, 0);
+    a.patch_tb_to(tbnz, 0);
+    a.patch_cond_to(cbz, 0);
+    a.patch_cond_to(cbnz, 8);
+
+    const want = [_]u32{
+        0xB4000081, // cbz x1, +16
+        0x35000062, // cbnz w2, +12
+        0x14000002, // b +8
+        0x97FFFFFD, // bl -12
+        0xB647FF83, // tbz x3, #40, -16
+        0x372FFF63, // tbnz w3, #5, -20
+        0x34FFFF44, // cbz w4, -24
+        0xB5FFFF65, // cbnz x5, -20
+        0x54FFFF2A, // b.ge -28
+    };
+    const words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, a.buf.items));
+    try std.testing.expectEqualSlices(u32, &want, words);
 }

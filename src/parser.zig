@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const lexer = @import("lexer.zig");
+const mem_util = @import("mem_util.zig");
 
 const none = ast.invalid_id;
 const NodeId = ast.NodeId;
@@ -38,8 +39,7 @@ pub const Imports = struct {
             assert(r.start <= self.names.items.len);
             assert(r.len <= self.names.items.len - r.start);
         }
-        self.modules.deinit(self.allocator);
-        self.names.deinit(self.allocator);
+        mem_util.deinit_fields(self, self.allocator);
     }
 };
 

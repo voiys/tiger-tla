@@ -15,6 +15,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const json_doc = @import("json_doc.zig");
 const mutate = @import("mutate.zig");
 const pipeline = @import("pipeline.zig");
 const types = @import("types.zig");
@@ -1270,10 +1271,10 @@ pub fn write_json(w: *std.Io.Writer, res: *const VacuityResult) std.Io.Writer.Er
     assert(res.elapsed_ms < 1 << 50);
     assert(res.observations.items.len <= observations_cap);
     try w.writeAll("{\"status\":");
-    try mutate.write_json_string(w, res.status.label());
+    try json_doc.write_json_string(w, res.status.label());
     if (res.message) |m| {
         try w.writeAll(",\"message\":");
-        try mutate.write_json_string(w, m);
+        try json_doc.write_json_string(w, m);
     }
     try w.print(
         ",\"baseline\":{{\"status\":\"{s}\",\"distinct\":{d},\"generated\":{d}," ++
@@ -1304,14 +1305,14 @@ fn write_json_invariants(
     for (invs, 0..) |*inv, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try mutate.write_json_string(w, inv.name);
+        try json_doc.write_json_string(w, inv.name);
         try w.print(",\"status\":\"{s}\",\"file\":", .{inv.status.label()});
-        try mutate.write_json_string(w, inv.file);
+        try json_doc.write_json_string(w, inv.file);
         try w.print(",\"line\":{d},\"col\":{d},\"clause\":", .{ inv.line, inv.col });
-        try mutate.write_json_string(w, inv.clause);
+        try json_doc.write_json_string(w, inv.clause);
         if (inv.detail) |d| {
             try w.writeAll(",\"detail\":");
-            try mutate.write_json_string(w, d);
+            try json_doc.write_json_string(w, d);
         }
         try w.print(",\"witness_depth\":{d}}}", .{inv.witness_depth});
     }
@@ -1325,16 +1326,16 @@ fn write_json_actions(w: *std.Io.Writer, acts: []const ActionReport) std.Io.Writ
     for (acts, 0..) |*act, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"snippet\":");
-        try mutate.write_json_string(w, act.snippet);
+        try json_doc.write_json_string(w, act.snippet);
         try w.print(",\"status\":\"{s}\",\"file\":", .{act.status.label()});
-        try mutate.write_json_string(w, act.file);
+        try json_doc.write_json_string(w, act.file);
         try w.print(
             ",\"line\":{d},\"col\":{d},\"disabled_distinct\":{d},\"disabled_generated\":{d}",
             .{ act.line, act.col, act.disabled_distinct, act.disabled_generated },
         );
         if (act.detail) |d| {
             try w.writeAll(",\"detail\":");
-            try mutate.write_json_string(w, d);
+            try json_doc.write_json_string(w, d);
         }
         try w.writeByte('}');
     }
@@ -1351,17 +1352,17 @@ fn write_json_observations(
     for (obs_list, 0..) |*obs, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"predicate\":");
-        try mutate.write_json_string(w, obs.predicate);
+        try json_doc.write_json_string(w, obs.predicate);
         try w.print(",\"status\":\"{s}\",\"witness_depth\":{d},\"states_explored\":{d}", .{
             obs.status.label(), obs.witness_depth, obs.states_explored,
         });
         if (obs.detail) |d| {
             try w.writeAll(",\"detail\":");
-            try mutate.write_json_string(w, d);
+            try json_doc.write_json_string(w, d);
         }
         if (obs.witness_trace) |t| {
             try w.writeAll(",\"witness_trace\":");
-            try mutate.write_json_string(w, t);
+            try json_doc.write_json_string(w, t);
         }
         try w.writeByte('}');
     }
@@ -1494,6 +1495,7 @@ pub fn run_quality_cli(
 // ==================================================================== tests
 
 const testing = std.testing;
+const test_support = @import("test_support.zig");
 
 test "vacuity detects dead Init (0 initial states)" {
     const gpa = testing.allocator;
@@ -1631,9 +1633,9 @@ test "vacuity flags empty universal quantifier domain and quality CLI works on f
     try testing.expectEqual(VacuityStatus.issues_found, res.status);
     try testing.expectEqual(InvCheckStatus.vacuous_quantifier, res.invariants.items[0].status);
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "E.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("E.tla",
         \\---- MODULE E ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -1642,12 +1644,9 @@ test "vacuity flags empty universal quantifier domain and quality CLI works on f
         \\Inv == x >= 0 => x \in 0..1
         \\HitOne == x = 1
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "E.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-    });
-    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "E.tla" });
+    );
+    try tmp.write_file("E.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+    const path = try tmp.join(gpa, "E.tla");
     defer gpa.free(path);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

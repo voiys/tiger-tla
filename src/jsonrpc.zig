@@ -190,6 +190,21 @@ pub fn serve_framed(
     }
 }
 
+/// Runs `handle(server, raw_input, &msgs)` and returns every message it produced as one JSON
+/// array `[...]` (owned by the caller). `server` provides `gpa`; used by the WASM and test
+/// entry points of the LSP and DAP servers.
+pub fn handle_batch(server: anytype, comptime handle: anytype, raw_input: []const u8) ![]u8 {
+    assert(raw_input.len <= max_message_bytes);
+    var msgs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (msgs.items) |m| server.gpa.free(m);
+        msgs.deinit(server.gpa);
+    }
+    try handle(server, raw_input, &msgs);
+    assert(msgs.items.len <= 1024);
+    return join_json_array(server.gpa, msgs.items);
+}
+
 /// `msgs` joined as a JSON array `[a,b,...]` (owned by the caller).
 pub fn join_json_array(gpa: std.mem.Allocator, msgs: []const []u8) ![]u8 {
     assert(msgs.len <= 1024);

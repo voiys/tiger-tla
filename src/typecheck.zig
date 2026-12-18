@@ -16,6 +16,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
+const json_doc = @import("json_doc.zig");
+const mem_util = @import("mem_util.zig");
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const module_loader = @import("module_loader.zig");
@@ -135,17 +137,13 @@ pub const Result = struct {
         assert(self.diagnostics.items.len <= 1 << 20);
         assert(self.var_types.items.len <= 1 << 16);
         for (self.diagnostics.items) |d| gpa.free(d.message);
-        self.diagnostics.deinit(gpa);
-        for (self.var_types.items) |v| {
-            gpa.free(v.name);
-            gpa.free(v.type_str);
+        for ([_][]const NamedType{ self.var_types.items, self.op_types.items }) |named| {
+            for (named) |v| {
+                gpa.free(v.name);
+                gpa.free(v.type_str);
+            }
         }
-        self.var_types.deinit(gpa);
-        for (self.op_types.items) |o| {
-            gpa.free(o.name);
-            gpa.free(o.type_str);
-        }
-        self.op_types.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.* = .{};
     }
 };
@@ -185,10 +183,7 @@ pub const TypeStore = struct {
     pub fn deinit(self: *TypeStore, gpa: Allocator) void {
         assert(self.nodes.items.len == self.uf.items.len);
         assert(self.nodes.items.len <= 1 << 22);
-        self.nodes.deinit(gpa);
-        self.uf.deinit(gpa);
-        self.type_ids.deinit(gpa);
-        self.fields.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     pub fn add(self: *TypeStore, gpa: Allocator, n: TypeNode) Allocator.Error!TypeId {
@@ -2419,10 +2414,7 @@ const Checker = struct {
     fn deinit(self: *Checker) void {
         assert(self.frames.items.len <= steps_max);
         assert(self.scope.items.len <= steps_max);
-        self.globals.deinit(self.gpa);
-        self.scope.deinit(self.gpa);
-        self.frames.deinit(self.gpa);
-        self.vals.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     fn lookup_var(self: *Checker, name: StrId) !?TypeId {
@@ -3792,6 +3784,22 @@ const Checker = struct {
 
 // ============================================================ Public Entry Points
 
+/// Records that parsing or loading failed with `err`; 0 (unknown) positions clamp to 1.
+fn add_failure_diag(
+    gpa: Allocator,
+    res: *Result,
+    line: u32,
+    col: u32,
+    comptime what: []const u8,
+    err: anyerror,
+) !void {
+    assert(what.len > 0);
+    assert(res.diagnostics.items.len <= 1 << 18);
+    const diags = &res.diagnostics;
+    const msg_args = .{@errorName(err)};
+    try add_diag(gpa, diags, .parse_error, @max(line, 1), @max(col, 1), what ++ ": {s}.", msg_args);
+}
+
 /// Typechecks a single TLA+ module source buffer (WASM & LSP ready, zero host I/O).
 pub fn check_source(gpa: Allocator, source: []const u8) !Result {
     assert(source.len <= 1 << 28);
@@ -3813,15 +3821,7 @@ pub fn check_source(gpa: Allocator, source: []const u8) !Result {
         source,
         &pdiag,
     ) catch |e| {
-        try add_diag(
-            gpa,
-            &res.diagnostics,
-            .parse_error,
-            if (pdiag.line > 0) pdiag.line else 1,
-            if (pdiag.column > 0) pdiag.column else 1,
-            "Parse error: {s}.",
-            .{@errorName(e)},
-        );
+        try add_failure_diag(gpa, &res, pdiag.line, pdiag.column, "Parse error", e);
         return res;
     };
 
@@ -3864,15 +3864,7 @@ pub fn check_file(
         &ldiag,
         .{ .library_dirs = library_dirs },
     ) catch |e| {
-        try add_diag(
-            gpa,
-            &res.diagnostics,
-            .parse_error,
-            if (ldiag.line > 0) ldiag.line else 1,
-            if (ldiag.column > 0) ldiag.column else 1,
-            "Module load error: {s}.",
-            .{@errorName(e)},
-        );
+        try add_failure_diag(gpa, &res, ldiag.line, ldiag.column, "Module load error", e);
         return res;
     };
     defer loaded.deinit(gpa);
@@ -4114,7 +4106,7 @@ pub fn format_json(gpa: Allocator, file_label: []const u8, res: *const Result) !
     try out.appendSlice(gpa, "{\"ok\":");
     try out.appendSlice(gpa, if (res.has_errors()) "false" else "true");
     try out.appendSlice(gpa, ",\"file\":");
-    try append_json_str(gpa, &out, file_label);
+    try json_doc.append_json_string(gpa, &out, file_label);
     const counts = try std.fmt.allocPrint(
         gpa,
         ",\"checked_defs\":{d},\"aliases\":{d},\"errors\":{d},\"var_types\":{{",
@@ -4124,9 +4116,9 @@ pub fn format_json(gpa: Allocator, file_label: []const u8, res: *const Result) !
     try out.appendSlice(gpa, counts);
     for (res.var_types.items, 0..) |vt, k| {
         if (k > 0) try out.append(gpa, ',');
-        try append_json_str(gpa, &out, vt.name);
+        try json_doc.append_json_string(gpa, &out, vt.name);
         try out.append(gpa, ':');
-        try append_json_str(gpa, &out, vt.type_str);
+        try json_doc.append_json_string(gpa, &out, vt.type_str);
     }
     try out.appendSlice(gpa, "},\"diagnostics\":[");
     for (res.diagnostics.items, 0..) |d, k| {
@@ -4138,28 +4130,11 @@ pub fn format_json(gpa: Allocator, file_label: []const u8, res: *const Result) !
         );
         defer gpa.free(head);
         try out.appendSlice(gpa, head);
-        try append_json_str(gpa, &out, d.message);
+        try json_doc.append_json_string(gpa, &out, d.message);
         try out.append(gpa, '}');
     }
     try out.appendSlice(gpa, "]}\n");
     return out.toOwnedSlice(gpa);
-}
-
-fn append_json_str(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    assert(s.len <= 1 << 24);
-    assert(out.items.len <= 1 << 28);
-    try out.append(gpa, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(gpa, "\\\""),
-            '\\' => try out.appendSlice(gpa, "\\\\"),
-            '\n' => try out.appendSlice(gpa, "\\n"),
-            '\r' => try out.appendSlice(gpa, "\\r"),
-            '\t' => try out.appendSlice(gpa, "\\t"),
-            else => try out.append(gpa, c),
-        }
-    }
-    try out.append(gpa, '"');
 }
 
 // ============================================================ Unit tests

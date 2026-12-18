@@ -1498,23 +1498,7 @@ pub fn write_report(
 
 // ---- JSON output ----
 
-pub fn write_json_string(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    assert(s.len < std.math.maxInt(u32));
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            else => if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
-        }
-    }
-    try w.writeByte('"');
-}
+const write_json_string = tiger_tla.json_doc.write_json_string;
 
 /// The single `-json` result line. `loop_to` is also emitted as `loopTo`, the key the fuzz
 /// harness (`tlc-runner.mjs`) reads.
@@ -4022,15 +4006,12 @@ test "CLI v0.4.0 flags: -DTLA-Library, --prove, --trace, and --cache" {
     try testing.expectEqualStrings("/tmp/c", c_opts.cache_dir);
     try testing.expectError(error.MissingValue, parse_args(&.{ "--cache-dir", "", "S" }, 4, &diag));
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
     const io = testing.io;
-    try tmp.dir.createDirPath(io, "lib");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "lib/C.tla",
-        .data = "---- MODULE C ----\nK == 3\n====\n",
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "P.tla", .data =
+    try tio.tmp.dir.createDirPath(io, "lib");
+    try tio.write_file("lib/C.tla", "---- MODULE C ----\nK == 3\n====\n");
+    try tio.write_file("P.tla",
         \\---- MODULE P ----
         \\EXTENDS Naturals, C
         \\VARIABLE x
@@ -4038,20 +4019,15 @@ test "CLI v0.4.0 flags: -DTLA-Library, --prove, --trace, and --cache" {
         \\Next == x < K /\ x' = x + 1
         \\Inv == x \in 0..K
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "P.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "tr.ndjson", .data = "{\"x\":0}\n{\"x\":1}\n" });
+    );
+    try tio.write_file("P.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    try tio.write_file("tr.ndjson", "{\"x\":0}\n{\"x\":1}\n");
 
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "P.tla" });
+    const spec_p = try tio.join(gpa, "P.tla");
     defer gpa.free(spec_p);
-    const lib_p = try std.fs.path.join(gpa, &.{ base, "lib" });
+    const lib_p = try tio.join(gpa, "lib");
     defer gpa.free(lib_p);
-    const tr_p = try std.fs.path.join(gpa, &.{ base, "tr.ndjson" });
+    const tr_p = try tio.join(gpa, "tr.ndjson");
     defer gpa.free(tr_p);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -4100,10 +4076,10 @@ test "wave25: -difftrace, -dumpTrace formats, and -loadTrace CLI round-trip" {
     _ = try parse_fails(&.{ "-dumpTrace", "xml", "x.xml", "S" }, error.BadTraceFormat);
     _ = try parse_fails(&.{ "-loadTrace", "dot", "x.dot", "S" }, error.BadTraceFormat);
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
     const io = testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "C.tla", .data =
+    try tio.write_file("C.tla",
         \\---- MODULE C ----
         \\EXTENDS Naturals
         \\VARIABLES x, y
@@ -4111,18 +4087,13 @@ test "wave25: -difftrace, -dumpTrace formats, and -loadTrace CLI round-trip" {
         \\Next == (x' = x + 1 /\ y' = y) \/ (x' = x + 2 /\ y' = y + 1)
         \\Inv == x < 3
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "C.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "C.tla" });
+    );
+    try tio.write_file("C.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    const spec_p = try tio.join(gpa, "C.tla");
     defer gpa.free(spec_p);
-    const json_p = try std.fs.path.join(gpa, &.{ base, "tr.json" });
+    const json_p = try tio.join(gpa, "tr.json");
     defer gpa.free(json_p);
-    const dot_p = try std.fs.path.join(gpa, &.{ base, "tr.dot" });
+    const dot_p = try tio.join(gpa, "tr.dot");
     defer gpa.free(dot_p);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -4133,7 +4104,7 @@ test "wave25: -difftrace, -dumpTrace formats, and -loadTrace CLI round-trip" {
     };
     const c1 = try run_cli(gpa, env, dump_argv, pipeline_runner, &aw.writer);
     try testing.expectEqual(@as(u8, 12), c1);
-    const json_txt = try tmp.dir.readFileAlloc(io, "tr.json", gpa, .limited(1 << 16));
+    const json_txt = try tio.tmp.dir.readFileAlloc(io, "tr.json", gpa, .limited(1 << 16));
     defer gpa.free(json_txt);
     try testing.expect(has(json_txt, "\"counterexample\""));
 
@@ -4166,16 +4137,14 @@ test "cli: Wave 26A agent shell (skill, explain, fix, mcp --help, --unicode, --a
     try testing.expectEqual(@as(u8, 0), mcp_rc);
     try testing.expect(has(aw.written(), "Usage: ttla mcp"));
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.tmp.dir.writeFile(io, .{
         .sub_path = "Uni.tla",
         .data = "---- MODULE Uni ----\nEXTENDS Naturals\nVARIABLE x\n" ++
             "Init ≜ x = 0\nNext ≜ x < 2 ∧ x′ = x + 1\nTypeOK ≜ x ∈ 0..2\n====\n",
     });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const uni_p = try std.fs.path.join(gpa, &.{ base, "Uni.tla" });
+    const uni_p = try tio.join(gpa, "Uni.tla");
     defer gpa.free(uni_p);
 
     aw.clearRetainingCapacity();
@@ -4213,10 +4182,10 @@ test "CLI Wave 26B: mutate, quality, suite, --vacuity, and repeatable --observat
     try testing.expectEqualStrings("A", obs_opts.observations()[0]);
     try testing.expectEqualStrings("B", obs_opts.observations()[1]);
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
     const io = testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "Q.tla", .data =
+    try tio.write_file("Q.tla",
         \\---- MODULE Q ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -4227,19 +4196,14 @@ test "CLI Wave 26B: mutate, quality, suite, --vacuity, and repeatable --observat
         \\Safe == x >= 0 => x \in 0..2
         \\AtTwo == x = 2
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "Q.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n",
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "q_suite.json", .data =
+    );
+    try tio.write_file("Q.cfg", "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n");
+    try tio.write_file("q_suite.json",
         \\{"name":"QSuite","cases":[{"name":"q","spec":"Q.tla","expect":"ok","vacuity":true}]}
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "Q.tla" });
+    );
+    const spec_p = try tio.join(gpa, "Q.tla");
     defer gpa.free(spec_p);
-    const suite_p = try std.fs.path.join(gpa, &.{ base, "q_suite.json" });
+    const suite_p = try tio.join(gpa, "q_suite.json");
     defer gpa.free(suite_p);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -4337,10 +4301,10 @@ test "CLI GPU flags: --gpu, --gpu-sim, --dump-gpu-kernel parsing and execution" 
         parse_args(&.{ "S.tla", "--dump-gpu-kernel" }, 4, &diag),
     );
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
     const io = testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "G.tla", .data =
+    try tio.write_file("G.tla",
         \\---- MODULE G ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -4348,16 +4312,11 @@ test "CLI GPU flags: --gpu, --gpu-sim, --dump-gpu-kernel parsing and execution" 
         \\Init == x = 0
         \\Next == x' = (x + 1) % 4
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "G.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "G.tla" });
+    );
+    try tio.write_file("G.cfg", "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    const spec_p = try tio.join(gpa, "G.tla");
     defer gpa.free(spec_p);
-    const out_p = try std.fs.path.join(gpa, &.{ base, "g.metal" });
+    const out_p = try tio.join(gpa, "g.metal");
     defer gpa.free(out_p);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -4413,12 +4372,10 @@ test "CLI GPU flags: --gpu, --gpu-sim, --dump-gpu-kernel parsing and execution" 
 test "CLI Wave 28A: typecheck, --dump-itf, --trace-format itf, and Apalache/Option specs" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
 
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "ApaCounter.tla",
-        .data =
+    try tio.write_file("ApaCounter.tla",
         \\---- MODULE ApaCounter ----
         \\EXTENDS Integers, Apalache, Option
         \\VARIABLES
@@ -4430,18 +4387,12 @@ test "CLI Wave 28A: typecheck, --dump-itf, --trace-format itf, and Apalache/Opti
         \\Next == x < 3 /\ x' := x + 1 /\ opt' := Some(x + 1)
         \\Inv == x < 2
         \\====
-        ,
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "ApaCounter.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-    });
+    );
+    try tio.write_file("ApaCounter.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
 
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "ApaCounter.tla" });
+    const spec_p = try tio.join(gpa, "ApaCounter.tla");
     defer gpa.free(spec_p);
-    const itf_p = try std.fs.path.join(gpa, &.{ base, "cex.itf.json" });
+    const itf_p = try tio.join(gpa, "cex.itf.json");
     defer gpa.free(itf_p);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -4470,11 +4421,8 @@ test "CLI Wave 28A: typecheck, --dump-itf, --trace-format itf, and Apalache/Opti
     try testing.expect(has(itf_data, "\"#bigint\": \"2\"") or has(itf_data, "\"#bigint\":\"2\""));
 
     // 3. ttla --trace --trace-format itf validates dumped ITF trace (no invariant failure check)
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "ApaOk.cfg",
-        .data = "INIT Init\nNEXT Next\n",
-    });
-    const ok_cfg = try std.fs.path.join(gpa, &.{ base, "ApaOk.cfg" });
+    try tio.write_file("ApaOk.cfg", "INIT Init\nNEXT Next\n");
+    const ok_cfg = try tio.join(gpa, "ApaOk.cfg");
     defer gpa.free(ok_cfg);
     aw.clearRetainingCapacity();
     const tr_code = try run_cli(
@@ -4622,10 +4570,10 @@ test "cli P0: --gpu and --gpu-sim enforce ASSUME FALSE (exit 10) and CPU livenes
     const gpa = testing.allocator;
     const io = testing.io;
     const env = test_env(io);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "AssumeBad.tla", .data =
+    try tio.write_file("AssumeBad.tla",
         \\---- MODULE AssumeBad ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -4634,12 +4582,9 @@ test "cli P0: --gpu and --gpu-sim enforce ASSUME FALSE (exit 10) and CPU livenes
         \\Next == x < 2 /\ x' = x + 1
         \\Inv == x \in 0..2
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "AssumeBad.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "LiveBad.tla", .data =
+    );
+    try tio.write_file("AssumeBad.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    try tio.write_file("LiveBad.tla",
         \\---- MODULE LiveBad ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -4648,17 +4593,15 @@ test "cli P0: --gpu and --gpu-sim enforce ASSUME FALSE (exit 10) and CPU livenes
         \\Next == x < 2 /\ x' = x + 1
         \\Live == <>(x = 5)
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "LiveBad.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
-    });
+    );
+    try tio.write_file(
+        "LiveBad.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+    );
 
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const assume_p = try std.fs.path.join(gpa, &.{ base, "AssumeBad.tla" });
+    const assume_p = try tio.join(gpa, "AssumeBad.tla");
     defer gpa.free(assume_p);
-    const live_p = try std.fs.path.join(gpa, &.{ base, "LiveBad.tla" });
+    const live_p = try tio.join(gpa, "LiveBad.tla");
     defer gpa.free(live_p);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -4719,20 +4662,18 @@ test "cli P0: conform JSON exposes ignored, ambiguous, and notes; fix propagates
         p_amb.value.object.get("notes").?.string,
     );
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "FixCfg.tla", .data =
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("FixCfg.tla",
         \\---- MODULE FixCfg ----
         \\VARIABLE x
         \\Init == x = 0
         \\Next == x' = x
         \\====
-    });
+    );
     // Create a directory at FixCfg.cfg so read_file_path fails with error.IsDir (not FileNotFound).
-    try tmp.dir.createDirPath(io, "FixCfg.cfg");
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "FixCfg.tla" });
+    try tio.tmp.dir.createDirPath(io, "FixCfg.cfg");
+    const spec_p = try tio.join(gpa, "FixCfg.tla");
     defer gpa.free(spec_p);
     aw.clearRetainingCapacity();
     const fix_argv: []const []const u8 = &.{ "fix", "--write", "--auto-cfg", spec_p };
@@ -4743,9 +4684,9 @@ test "cli --perf-json emits additive perf block without breaking plain -json" {
     const gpa = testing.allocator;
     const io = testing.io;
     const env = test_env(io);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "PerfMini.tla", .data =
+    var tio = tiger_tla.test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("PerfMini.tla",
         \\---- MODULE PerfMini ----
         \\EXTENDS Naturals
         \\VARIABLE x
@@ -4753,15 +4694,13 @@ test "cli --perf-json emits additive perf block without breaking plain -json" {
         \\Next == x' = (x + 1) % 4
         \\Inv == x < 4
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "PerfMini.cfg", .data =
+    );
+    try tio.write_file("PerfMini.cfg",
         \\INIT Init
         \\NEXT Next
         \\INVARIANT Inv
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "PerfMini.tla" });
+    );
+    const spec_p = try tio.join(gpa, "PerfMini.tla");
     defer gpa.free(spec_p);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

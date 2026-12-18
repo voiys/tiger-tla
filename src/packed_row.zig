@@ -1,12 +1,13 @@
 //! Tier-2 static shape inference, sub-slot flattening, leaf interning, and packed-ID state rows.
 //! Infers fixed variable shapes (scalars, fixed-domain functions, records, fixed tuples) after
-//! Init, flattens them into compact `LeafId` (`u32`) rows, computes exact bit-for-bit `ValuePool`
-//! 128-bit fingerprints directly over the flat row, and triggers sound fallback on shape changes.
+//! Init, flattens them into compact `LeafId` (`u32`) rows, computes slot-level 128-bit row
+//! fingerprints directly over the flat row, and triggers sound fallback on shape changes.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
 const value = @import("value.zig");
+const mem_util = @import("mem_util.zig");
 
 const StrId = intern.StrId;
 const ValueId = value.ValueId;
@@ -852,12 +853,8 @@ const SchemaBuilder = struct {
     fn deinit(self: *SchemaBuilder) void {
         assert(self.nodes.items.len <= max_shape_nodes);
         assert(self.dom_keys.items.len <= 2048);
-        self.nodes.deinit(self.gpa);
-        self.dom_keys.deinit(self.gpa);
-        self.dom_fps.deinit(self.gpa);
-        self.field_names.deinit(self.gpa);
         for (self.bitset_univs.items) |*bu| bu.deinit(self.gpa);
-        self.bitset_univs.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     fn try_infer_bitset_var(
@@ -1367,10 +1364,7 @@ pub const PackedLeafPool = struct {
         assert(self.val_ids.items.len == self.val_fps.items.len);
         assert(self.val_ids.items.len == self.var_masks.items.len);
         assert(self.fp_buckets.len == 0 or std.math.isPowerOfTwo(self.fp_buckets.len));
-        self.val_ids.deinit(gpa);
-        self.val_fps.deinit(gpa);
-        self.var_masks.deinit(gpa);
-        self.perm_to_leaf.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
         self.* = .empty;
     }
@@ -1595,15 +1589,7 @@ pub const WorkerLeafBuf = struct {
     pub fn deinit(self: *WorkerLeafBuf, gpa: std.mem.Allocator) void {
         assert(self.vals.items.len == self.fps.items.len);
         assert(self.vals.items.len == self.live_vals.items.len);
-        self.vals.deinit(gpa);
-        self.live_vals.deinit(gpa);
-        self.live_epochs.deinit(gpa);
-        self.fps.deinit(gpa);
-        self.remap.deinit(gpa);
-        self.var_masks.deinit(gpa);
-        self.ephem_live_vals.deinit(gpa);
-        self.ephem_fps.deinit(gpa);
-        self.ephem_promoted.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         if (self.fp_buckets.len > 0) gpa.free(self.fp_buckets);
         self.* = .empty;
     }
@@ -2103,165 +2089,6 @@ pub fn materialize_bitset_words(
     return pool.mk_set_filtered(items[0..n]);
 }
 
-pub fn fp_bitset_words(univ: *const BitsetUniv, words: []const LeafId) Fp128 {
-    assert(words.len == (univ.elems.len + 31) / 32);
-    assert(univ.elems.len == univ.elem_fps.len);
-    var cnt: u32 = 0;
-    for (words) |w| cnt += @popCount(w);
-    const tag_word: u64 = 7;
-    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, cnt) << 4));
-    var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, cnt) << 5));
-    for (words, 0..) |w0, wi| {
-        var w = w0;
-        const base: usize = wi * 32;
-        while (w != 0) {
-            const bit: usize = base + @as(usize, @ctz(w));
-            const ef = univ.elem_fps[bit];
-            lo = ValuePool.mix_add(lo, ef.lo);
-            hi = ValuePool.mix_add2(hi, ef.hi);
-            w &= w - 1;
-        }
-    }
-    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
-}
-
-// ==================================================================== exact fingerprinting
-
-/// Computes the exact bit-for-bit `ValuePool` 128-bit fingerprint of variable `var_idx` directly
-/// from the flat packed `LeafId` row with zero `ValueArena` allocations.
-pub fn fingerprint_var(
-    schema: *const PackedSchema,
-    leaves: *const PackedLeafPool,
-    wbuf: ?*const WorkerLeafBuf,
-    var_idx: u16,
-    row_slots: []const LeafId,
-) Fp128 {
-    assert(var_idx < schema.n_vars);
-    assert(row_slots.len >= schema.total_slots);
-    const root_ni = schema.var_roots[var_idx];
-    const start = schema.var_slot_start[var_idx];
-    const nd = schema.nodes[root_ni];
-    if (nd.kind == .bitset_set) {
-        const bu = &schema.bitset_univs[nd.key_start];
-        return fp_bitset_words(bu, row_slots[start..][0..nd.slot_count]);
-    }
-    if (wbuf == null) {
-        const gfps = leaves.val_fps.items;
-        if (nd.kind == .leaf) return gfps[row_slots[start]];
-        if (nd.uniform) {
-            const cnd = schema.nodes[nd.child_node];
-            if (cnd.kind == .leaf) {
-                return fp_flat_1d(schema, GlobalFps{ .gfps = gfps }, nd, row_slots[start..]);
-            }
-            if (cnd.uniform and schema.nodes[cnd.child_node].kind == .leaf) {
-                return fp_flat_2d(schema, GlobalFps{ .gfps = gfps }, nd, cnd, row_slots[start..]);
-            }
-        }
-        return fp_node_general(schema, leaves, null, root_ni, row_slots[start..]);
-    }
-    const pf: PoolFps = .{ .leaves = leaves, .wbuf = wbuf };
-    if (nd.kind == .leaf) return pf.at(row_slots[start]);
-    if (nd.uniform) {
-        const cnd = schema.nodes[nd.child_node];
-        if (cnd.kind == .leaf) {
-            return fp_flat_1d(schema, pf, nd, row_slots[start..]);
-        }
-        if (cnd.uniform and schema.nodes[cnd.child_node].kind == .leaf) {
-            return fp_flat_2d(schema, pf, nd, cnd, row_slots[start..]);
-        }
-    }
-    return fp_node_general(schema, leaves, wbuf, root_ni, row_slots[start..]);
-}
-
-/// Leaf fingerprints straight from the global table (no worker-local leaves possible).
-const GlobalFps = struct {
-    gfps: []const Fp128,
-
-    inline fn at(self: GlobalFps, lid: LeafId) Fp128 {
-        assert((lid & local_leaf_bit) == 0);
-        assert(lid < self.gfps.len);
-        return self.gfps[lid];
-    }
-};
-
-/// Leaf fingerprints of global leaves and of the worker's staged local leaves.
-const PoolFps = struct {
-    leaves: *const PackedLeafPool,
-    wbuf: ?*const WorkerLeafBuf,
-
-    inline fn at(self: PoolFps, lid: LeafId) Fp128 {
-        assert(lid != leaf_none);
-        assert((lid & local_leaf_bit) == 0 or self.wbuf != null);
-        return WorkerLeafBuf.fp_of(self.leaves, self.wbuf, lid);
-    }
-};
-
-/// Fingerprint of a flat tuple/function of leaves; `src` is a `GlobalFps` or `PoolFps`.
-inline fn fp_flat_1d(
-    schema: *const PackedSchema,
-    src: anytype,
-    nd: ShapeNode,
-    slots: []const LeafId,
-) Fp128 {
-    assert(nd.kind == .fixed_tuple or nd.kind == .fixed_fcn);
-    assert(slots.len >= nd.len);
-    const tag_word: u64 = if (nd.kind == .fixed_tuple) 5 else 8;
-    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, nd.len) << 4));
-    var hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, nd.len) << 5));
-    if (nd.kind == .fixed_tuple) {
-        for (slots[0..nd.len]) |lid| {
-            const vf = src.at(lid);
-            lo = ValuePool.mix_add(lo, vf.lo);
-            hi = ValuePool.mix_add2(hi, vf.hi);
-        }
-    } else {
-        const dfps = schema.dom_fps[nd.fp_start..][0..nd.len];
-        for (slots[0..nd.len], dfps) |lid, kf| {
-            const vf = src.at(lid);
-            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), vf.lo);
-            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), vf.hi);
-        }
-    }
-    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
-}
-
-/// Fingerprint of a flat 2-D tuple/function of leaves; `src` is a `GlobalFps` or `PoolFps`.
-inline fn fp_flat_2d(
-    schema: *const PackedSchema,
-    src: anytype,
-    outer: ShapeNode,
-    inner: ShapeNode,
-    slots: []const LeafId,
-) Fp128 {
-    assert(outer.kind == .fixed_tuple or outer.kind == .fixed_fcn);
-    assert(inner.kind == .fixed_tuple or inner.kind == .fixed_fcn);
-    const tag_word: u64 = if (outer.kind == .fixed_tuple) 5 else 8;
-    var lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, outer.len) << 4));
-    var hi = ValuePool.mix_add2(
-        ValuePool.hash_seed2,
-        (tag_word +% 17) ^ (@as(u64, outer.len) << 5),
-    );
-    const stride = inner.len;
-    if (outer.kind == .fixed_tuple) {
-        var j: u16 = 0;
-        while (j < outer.len) : (j += 1) {
-            const cf = fp_flat_1d(schema, src, inner, slots[j * stride ..]);
-            lo = ValuePool.mix_add(lo, cf.lo);
-            hi = ValuePool.mix_add2(hi, cf.hi);
-        }
-    } else {
-        const dfps = schema.dom_fps[outer.fp_start..][0..outer.len];
-        var j: u16 = 0;
-        while (j < outer.len) : (j += 1) {
-            const kf = dfps[j];
-            const cf = fp_flat_1d(schema, src, inner, slots[j * stride ..]);
-            lo = ValuePool.mix_add(ValuePool.mix_add(lo, kf.lo), cf.lo);
-            hi = ValuePool.mix_add2(ValuePool.mix_add2(hi, kf.hi), cf.hi);
-        }
-    }
-    return .{ .lo = ValuePool.mix_finish(lo) | 1, .hi = ValuePool.mix_finish2(hi) | 1 };
-}
-
 pub inline fn slot_term_lo(slot: usize, fp_lo: u64) u64 {
     assert(slot < max_flat_slots);
     assert(fp_lo != 0);
@@ -2473,98 +2300,6 @@ inline fn slot_fp_delta_body(
     };
 }
 
-const FpFrame = struct {
-    ni: u16,
-    base: u16,
-    k: u16,
-    lo: u64,
-    hi: u64,
-};
-
-fn fp_node_general(
-    schema: *const PackedSchema,
-    leaves: *const PackedLeafPool,
-    wbuf: ?*const WorkerLeafBuf,
-    root_ni: u16,
-    slots: []const LeafId,
-) Fp128 {
-    assert(root_ni < schema.nodes.len);
-    assert(slots.len >= schema.nodes[root_ni].slot_count);
-    var stack: [max_shape_depth + 2]FpFrame = undefined;
-    const rnd = schema.nodes[root_ni];
-    var sp: usize = 1;
-    stack[0] = init_fp_frame(root_ni, rnd, 0);
-    var res: Fp128 = .zero;
-    while (sp > 0) {
-        const fr = &stack[sp - 1];
-        const nd = schema.nodes[fr.ni];
-        if (fr.k < nd.len) {
-            const idx = fr.k;
-            const step = schema.child_at(fr.ni, idx);
-            const cnd = schema.nodes[step.child_node];
-            fr.k += 1;
-            if (cnd.kind == .leaf) {
-                const vf = WorkerLeafBuf.fp_of(leaves, wbuf, slots[fr.base + step.rel_slot]);
-                mix_child_fp(schema, nd, idx, vf, &fr.lo, &fr.hi);
-            } else {
-                stack[sp] = init_fp_frame(step.child_node, cnd, fr.base + step.rel_slot);
-                sp += 1;
-            }
-            continue;
-        }
-        res = .{
-            .lo = ValuePool.mix_finish(fr.lo) | 1,
-            .hi = ValuePool.mix_finish2(fr.hi) | 1,
-        };
-        sp -= 1;
-        if (sp > 0) {
-            const p = &stack[sp - 1];
-            const pnd = schema.nodes[p.ni];
-            mix_child_fp(schema, pnd, p.k - 1, res, &p.lo, &p.hi);
-        }
-    }
-    assert(!res.is_zero());
-    return res;
-}
-
-inline fn init_fp_frame(ni: u16, nd: ShapeNode, base: u16) FpFrame {
-    assert(nd.kind != .leaf);
-    assert(nd.len > 0);
-    const tag_word: u64 = switch (nd.kind) {
-        .fixed_tuple => 5,
-        .fixed_record => 6,
-        .fixed_fcn => 8,
-        .leaf, .bitset_set => unreachable,
-    };
-    return .{
-        .ni = ni,
-        .base = base,
-        .k = 0,
-        .lo = ValuePool.mix_add(ValuePool.hash_seed, tag_word ^ (@as(u64, nd.len) << 4)),
-        .hi = ValuePool.mix_add2(ValuePool.hash_seed2, (tag_word +% 17) ^ (@as(u64, nd.len) << 5)),
-    };
-}
-
-inline fn mix_child_fp(
-    schema: *const PackedSchema,
-    nd: ShapeNode,
-    idx: u16,
-    vf: Fp128,
-    lo: *u64,
-    hi: *u64,
-) void {
-    assert(idx < nd.len);
-    assert(!vf.is_zero());
-    if (nd.kind == .fixed_tuple) {
-        lo.* = ValuePool.mix_add(lo.*, vf.lo);
-        hi.* = ValuePool.mix_add2(hi.*, vf.hi);
-        return;
-    }
-    const kf = schema.dom_fps[nd.fp_start + idx];
-    lo.* = ValuePool.mix_add(ValuePool.mix_add(lo.*, kf.lo), vf.lo);
-    hi.* = ValuePool.mix_add2(ValuePool.mix_add2(hi.*, kf.hi), vf.hi);
-}
-
 // ==================================================================== worker op cache
 
 /// Tiny per-worker L1-resident direct-mapped memo cache for pure permanent-ID leaf operations
@@ -2751,9 +2486,7 @@ pub const PackedRowStore = struct {
 
     pub fn deinit(self: *PackedRowStore, gpa: std.mem.Allocator) void {
         assert(self.count == 0 or self.stride > 0);
-        self.b8.deinit(gpa);
-        self.b16.deinit(gpa);
-        self.b32.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
         self.* = .empty;
         assert(self.count == 0);
     }
@@ -2919,7 +2652,7 @@ pub const PackedRowStore = struct {
 
 const testing = std.testing;
 
-test "packed_row: schema inference, pack/materialize, and exact Fp128 match across shapes" {
+test "packed_row: schema inference and pack/materialize round trip across shapes" {
     var strs: intern.StringPool = undefined;
     try strs.init_in_place(testing.allocator);
     defer strs.deinit(testing.allocator);
@@ -2983,10 +2716,6 @@ test "packed_row: schema inference, pack/materialize, and exact Fp128 match acro
     }
 
     for (init_row, 0..) |val, vi| {
-        const expected_fp = try pool.value_fp(val);
-        const packed_fp = fingerprint_var(&schema, &leaves, null, @intCast(vi), slots[0..21]);
-        try testing.expect(expected_fp.eql(packed_fp));
-
         const st = schema.var_slot_start[vi];
         const cnt = schema.var_slot_count[vi];
         const mat = try materialize_node(
@@ -3126,8 +2855,6 @@ test "packed_row: bitset_set pack, materialize, fp, masked scan, and bit-31 delt
 
     const fp0 = slot_fp_full(&schema, &leaves, &r0);
     const fp1 = slot_fp_full(&schema, &leaves, &r1);
-    try testing.expect(fingerprint_var(&schema, &leaves, null, 0, &r0).eql(try pool.value_fp(s0)));
-    try testing.expect(fingerprint_var(&schema, &leaves, null, 0, &r1).eql(try pool.value_fp(s1)));
     const delta = slot_fp_delta(&schema, &leaves, null, &r0, &r1, fp0);
     try testing.expect(delta.acc.eql(fp1));
     try testing.expectEqual(@as(u64, 1), delta.changed_mask);

@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("types.zig");
 const conform = @import("conform.zig");
+const json_doc = @import("json_doc.zig");
 const trace = @import("trace.zig");
 
 pub const Category = enum(u8) {
@@ -999,26 +1000,8 @@ pub fn classify_trace_status(status: trace.TraceStatus, exit_code: u8) ?*const E
 
 // ---- JSON & text rendering ----
 
-pub fn write_json_string(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    assert(s.len < std.math.maxInt(u32));
-    try w.writeByte('"');
-    var visited: usize = 0;
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            else => if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
-        }
-        visited += 1;
-    }
-    assert(visited == s.len);
-    try w.writeByte('"');
-}
+/// The canonical JSON string writer (`json_doc`), re-exported for `mcp` and `unicode_norm`.
+pub const write_json_string = json_doc.write_json_string;
 
 /// Appends additive `"error_code"` and `"hints"` fields to an open JSON result object.
 pub fn write_check_json_fields(

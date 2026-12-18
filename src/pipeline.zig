@@ -37,6 +37,7 @@ const dump = @import("dump.zig");
 const symbolic = @import("symbolic.zig");
 const cache = @import("cache.zig");
 const trace_mod = @import("trace.zig");
+const mem_util = @import("mem_util.zig");
 
 const cache_build_version = build_options.version;
 /// Stage 2 caches row-encoded reachable states for invariant re-checks (bounded by row cap
@@ -2436,14 +2437,7 @@ const Lowerer = struct {
     fn deinit(self: *Lowerer) void {
         assert(self.atoms.items.len < invalid);
         assert(self.env.frozen);
-        self.atoms.deinit(self.gpa);
-        self.stack.deinit(self.gpa);
-        self.results.deinit(self.gpa);
-        self.walk.deinit(self.gpa);
-        self.envs.deinit(self.gpa);
-        self.envs_next.deinit(self.gpa);
-        self.elems.deinit(self.gpa);
-        self.err_text.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     fn node(self: *const Lowerer, n: NodeId) ast.Expr {
@@ -5253,6 +5247,8 @@ fn write_state(
 // ==================================================================== tests
 
 const testing = std.testing;
+const test_support = @import("test_support.zig");
+const check_tests = @import("pipeline_check_tests.zig");
 const models = "../formal-verification/models/";
 const adversarial = "../formal-verification/bench/adversarial/";
 
@@ -5349,13 +5345,40 @@ fn check_text(tla: []const u8, cfg: ?[]const u8, opts: types.CheckOptions) types
     return check_buffers(testing.allocator, testing.io, tla, cfg, opts);
 }
 
+/// Checks `tla` + `cfg` through `check_text`'s path and compares the result with `want`.
+fn expect_text(
+    tla: []const u8,
+    cfg: []const u8,
+    opts: types.CheckOptions,
+    want: check_tests.Expect,
+) !void {
+    assert(tla.len > 0);
+    assert(opts.workers >= 1);
+    return check_tests.expect_check_opts(testing.allocator, tla, cfg, opts, want);
+}
+
+/// Like `expect_text`, for results whose process exit code matters: `status` is compared when
+/// non-null, and `CheckResult.exit_code()` must equal `exit` (TLC's code for the failure).
+fn expect_text_exit(
+    tla: []const u8,
+    cfg: []const u8,
+    opts: types.CheckOptions,
+    status: ?types.CheckStatus,
+    exit: u8,
+) !void {
+    assert(tla.len > 0);
+    assert(opts.workers >= 1);
+    var r = check_text(tla, cfg, opts);
+    defer r.deinit(testing.allocator);
+    errdefer if (r.message) |m| std.debug.print("message: {s}\n", .{m});
+    if (status) |want| try testing.expectEqual(want, r.status);
+    try testing.expectEqual(exit, r.exit_code());
+}
+
 test "pipeline: SfIntermittentPass (diff-fuzz) passes under SF_vars(Win)" {
     const tla = fairness_spec_head ++
         "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Toggle) /\\ SF_vars(Win)\n====\n";
-    var r = check_text(tla, fairness_cfg, .{});
-    defer r.deinit(testing.allocator);
-    try expect_counts(&r, 5, 3, 3);
-    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try expect_text(tla, fairness_cfg, .{}, .{ .generated = 5, .distinct = 3, .depth = 3 });
 }
 
 test "pipeline: WfIntermittentLasso (diff-fuzz) fails with a lasso back to state 1" {
@@ -5389,10 +5412,11 @@ test "pipeline: setup failures map to TLC exit codes 150 and 151" {
     var bad_tla = check_text("---- MODULE M ----\nInit == (\n====\n", "INIT Init\n", .{});
     defer bad_tla.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.parse_error, bad_tla.status);
-    var ok = check_text(tla, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general });
-    defer ok.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
-    try expect_counts(&ok, 2, 1, 1);
+    try expect_text(tla, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general }, .{
+        .generated = 2,
+        .distinct = 1,
+        .depth = 1,
+    });
 }
 
 test "pipeline: tier modes agree on Store (compare) and force_bitpack fails loudly or matches" {
@@ -5472,10 +5496,11 @@ test "pipeline: ENABLED of an action is a state-level invariant (EnabledActionPr
     const cfg = "SPECIFICATION Spec\nINVARIANT EnabledSound\nPROPERTY MonotonicX\n" ++
         "PROPERTY EventuallyStableLocked\nPROPERTY AlwaysEventuallyTickOne\n";
     inline for (.{ types.TierMode.auto, types.TierMode.force_general }) |mode| {
-        var r = check_text(tla, cfg, .{ .tier_mode = mode });
-        defer r.deinit(testing.allocator);
-        try testing.expectEqual(types.CheckStatus.ok, r.status);
-        try expect_counts(&r, 7, 6, 6);
+        try expect_text(tla, cfg, .{ .tier_mode = mode }, .{
+            .generated = 7,
+            .distinct = 6,
+            .depth = 6,
+        });
     }
 }
 
@@ -5492,9 +5517,7 @@ test "pipeline: redefining an operator imported by EXTENDS is a semantic error (
     // Without Bags the name is free (SetToBag is still a builtin here).
     const own = "EmptyBag == [e \\in {} |-> 1]\nVARIABLE x\nInit == x = EmptyBag\n" ++
         "Next == UNCHANGED x\n====\n";
-    var ok = check_text(head ++ "EXTENDS Naturals\n" ++ own, cfg, .{});
-    defer ok.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try expect_text(head ++ "EXTENDS Naturals\n" ++ own, cfg, .{}, .{});
 }
 
 test "pipeline: Json's ToJson, ToJsonArray and ToJsonObject match TLC's output" {
@@ -5559,10 +5582,11 @@ test "pipeline: a function over lo..hi (lo /= 1) is in [lo..hi -> S] on the gene
         \\====
     ;
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    var r = check_text(tla, cfg, .{ .tier_mode = .force_general });
-    defer r.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r.status);
-    try expect_counts(&r, 2, 1, 1);
+    try expect_text(tla, cfg, .{ .tier_mode = .force_general }, .{
+        .generated = 2,
+        .distinct = 1,
+        .depth = 1,
+    });
 }
 
 test "pipeline: depth is 1 when CONSTRAINT drops all initial states and 0 when Init is empty" {
@@ -5591,13 +5615,10 @@ test "pipeline: depth is 1 when CONSTRAINT drops all initial states and 0 when I
     defer bad.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.invariant, bad.status);
     try expect_counts(&bad, 1, 0, 1);
-    var empty = check_text(tla, "INIT EmptyInit\nNEXT Next\n", .{
+    try expect_text(tla, "INIT EmptyInit\nNEXT Next\n", .{
         .check_deadlock = false,
         .tier_mode = .compare_tiers,
-    });
-    defer empty.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, empty.status);
-    try expect_counts(&empty, 0, 0, 0);
+    }, .{ .generated = 0, .distinct = 0, .depth = 0 });
 }
 
 test "pipeline: a model without variables only checks its assumptions (TLC: 0 states)" {
@@ -5623,9 +5644,7 @@ test "pipeline: a model without variables only checks its assumptions (TLC: 0 st
     try testing.expectEqual(@as(u8, 151), vars.exit_code());
     const want = "The configuration file did not specify the initial state predicate.";
     try testing.expectEqualStrings(want, vars.message.?);
-    var inv = check_text(head ++ "Inv == TRUE\n====\n", "INVARIANT Inv\n", .{});
-    defer inv.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 151), inv.exit_code());
+    try expect_text_exit(head ++ "Inv == TRUE\n====\n", "INVARIANT Inv\n", .{}, null, 151);
 }
 
 test "pipeline: TLCGet(\"config\").deadlock follows CHECK_DEADLOCK (invariant and ASSUME)" {
@@ -5644,18 +5663,14 @@ test "pipeline: TLCGet(\"config\").deadlock follows CHECK_DEADLOCK (invariant an
         defer off.deinit(testing.allocator);
         try testing.expectEqual(types.CheckStatus.ok, off.status);
         try expect_counts(&off, 2, 1, 1);
-        var on = check_text(tla, cfg, .{ .tier_mode = mode });
-        defer on.deinit(testing.allocator);
-        try testing.expectEqual(types.CheckStatus.invariant, on.status);
+        try expect_text(tla, cfg, .{ .tier_mode = mode }, .{ .status = .invariant });
     }
     const assume = "---- MODULE M ----\nEXTENDS TLC\n" ++
         "ASSUME TLCGet(\"config\").deadlock = FALSE /\\ TLCGet(\"config\").worker = 1\n====\n";
     var a_off = check_text(assume, "CHECK_DEADLOCK FALSE\n", .{});
     defer a_off.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, a_off.status);
-    var a_on = check_text(assume, "\n", .{});
-    defer a_on.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 10), a_on.exit_code());
+    try expect_text_exit(assume, "\n", .{}, null, 10);
 }
 
 const quant_spec =
@@ -5770,9 +5785,9 @@ test "pipeline: action property violation exits 13 (matching Java TLC EC 2112)" 
 
 test "pipeline: ENABLED and WF under INSTANCE expression substitutions (c \\div 2, vrootBar)" {
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "AbsExpr.tla", .data =
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("AbsExpr.tla",
         \\---- MODULE AbsExpr ----
         \\EXTENDS Naturals
         \\VARIABLE n, vroot
@@ -5785,8 +5800,8 @@ test "pipeline: ENABLED and WF under INSTANCE expression substitutions (c \\div 
         \\EnSwap == ENABLED <<Swap>>_<<n, vroot>>
         \\EnSelf == ENABLED SelfRead
         \\====
-    });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ImplExpr.tla", .data =
+    );
+    try tio.write_file("ImplExpr.tla",
         \\---- MODULE ImplExpr ----
         \\EXTENDS Naturals
         \\VARIABLE c, d
@@ -5803,11 +5818,8 @@ test "pipeline: ENABLED and WF under INSTANCE expression substitutions (c \\div 
         \\       /\ M!EnSelf <=> (c \div 2 < 2)
         \\BadOut == ENABLED M!Inc
         \\====
-    });
-    const path = try std.fs.path.join(
-        gpa,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path, "ImplExpr.tla" },
     );
+    const path = try tio.join(gpa, "ImplExpr.tla");
     defer gpa.free(path);
     const cases = [_]struct { cfg: []const u8, status: types.CheckStatus }{
         .{ .cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Refinement\n", .status = .ok },
@@ -5815,7 +5827,7 @@ test "pipeline: ENABLED and WF under INSTANCE expression substitutions (c \\div 
         .{ .cfg = "SPECIFICATION Spec\nINVARIANT BadOut\n", .status = .runtime_error },
     };
     for (cases) |tc| {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "ImplExpr.cfg", .data = tc.cfg });
+        try tio.write_file("ImplExpr.cfg", tc.cfg);
         for ([_]types.TierMode{ .auto, .force_general }) |mode| {
             var r = check_path(path, .{ .tier_mode = mode });
             defer r.deinit(gpa);
@@ -5827,9 +5839,9 @@ test "pipeline: ENABLED and WF under INSTANCE expression substitutions (c \\div 
 
 test "pipeline: a named INSTANCE refinement property (Refinement == M!Spec)" {
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Abs.tla", .data =
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("Abs.tla",
         \\---- MODULE Abs ----
         \\EXTENDS Naturals
         \\VARIABLE n
@@ -5837,8 +5849,8 @@ test "pipeline: a named INSTANCE refinement property (Refinement == M!Spec)" {
         \\Next == n < 3 /\ n' = n + 1
         \\Spec == Init /\ [][Next]_n /\ WF_n(Next)
         \\====
-    });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Impl.tla", .data =
+    );
+    try tio.write_file("Impl.tla",
         \\---- MODULE Impl ----
         \\EXTENDS Naturals
         \\VARIABLE c
@@ -5850,15 +5862,15 @@ test "pipeline: a named INSTANCE refinement property (Refinement == M!Spec)" {
         \\M == INSTANCE Abs WITH n <- c
         \\Refinement == M!Spec
         \\====
-    });
-    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "Impl.tla" });
+    );
+    const path = try tio.join(gpa, "Impl.tla");
     defer gpa.free(path);
     const specs = [_][]const u8{ "Spec", "Lazy" };
     const want = [_]types.CheckStatus{ .ok, .property };
     for (specs, want) |spec, status| {
         var buf: [64]u8 = undefined;
         const cfg = try std.fmt.bufPrint(&buf, "SPECIFICATION {s}\nPROPERTY Refinement\n", .{spec});
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "Impl.cfg", .data = cfg });
+        try tio.write_file("Impl.cfg", cfg);
         for ([_]types.TierMode{ .auto, .force_general }) |mode| {
             var r = check_path(path, .{ .tier_mode = mode });
             defer r.deinit(gpa);
@@ -5906,10 +5918,7 @@ test "pipeline: nested lazy set_filter membership and SequencesExt!BoundedSeq" {
     try expect_counts(&ok, 0, 0, 0);
     const bad = "---- MODULE BadDom ----\nEXTENDS Naturals\n" ++
         "F == [x \\in {n \\in Nat : n > 0} |-> x + 1]\nASSUME F[0] = 1\n====\n";
-    var err = check_text(bad, "\n", .{});
-    defer err.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.assumption, err.status);
-    try testing.expectEqual(@as(u8, 10), err.exit_code());
+    try expect_text_exit(bad, "\n", .{}, .assumption, 10);
 }
 
 test "pipeline: bundled CommunityModules and their native overrides agree with TLC" {
@@ -5959,18 +5968,18 @@ test "pipeline: bundled CommunityModules and their native overrides agree with T
     var b = check_text(undirected, "CHECK_DEADLOCK FALSE\n", .{});
     defer b.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, b.status);
-    var missing = check_text("---- MODULE M ----\nEXTENDS NoSuchModule\n====\n", "\n", .{});
-    defer missing.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.parse_error, missing.status);
+    try expect_text("---- MODULE M ----\nEXTENDS NoSuchModule\n====\n", "\n", .{}, .{
+        .status = .parse_error,
+    });
 }
 
 test "pipeline: IOUtils, CSV and Json read and write files as TLC does" {
     if (!@import("builtin").os.tag.isDarwin() and @import("builtin").os.tag != .linux) {
         return error.SkipZigTest;
     }
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    const dir = try tio.dir_path(testing.allocator);
     defer testing.allocator.free(dir);
     const spec = try std.fmt.allocPrint(testing.allocator,
         \\---- MODULE IO7 ----
@@ -6031,16 +6040,16 @@ test "pipeline: liveness under VIEW checks actions on the successor TLC keeps" {
         "SPECIFICATION Spec\nVIEW View\nPROPERTY Back\n",
     };
     for (cfgs) |cfg| {
-        var r = check_text(tla, cfg, .{});
-        defer r.deinit(testing.allocator);
-        try testing.expectEqual(types.CheckStatus.ok, r.status);
-        try expect_counts(&r, 4, 3, 3);
+        try expect_text(tla, cfg, .{}, .{ .generated = 4, .distinct = 3, .depth = 3 });
     }
     // TLC: "Temporal property Stuck was violated." (exit 13).
-    var bad = check_text(tla, "SPECIFICATION Spec\nVIEW View\nPROPERTY Stuck\n", .{});
-    defer bad.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.property, bad.status);
-    try testing.expectEqual(@as(u8, 13), bad.exit_code());
+    try expect_text_exit(
+        tla,
+        "SPECIFICATION Spec\nVIEW View\nPROPERTY Stuck\n",
+        .{},
+        .property,
+        13,
+    );
 }
 
 test "pipeline: Wave 11A K1/K2/K3/K4/K12 overrides, op tables, TLCCache and TLCGet" {
@@ -6067,10 +6076,7 @@ test "pipeline: Wave 11A K1/K2/K3/K4/K12 overrides, op tables, TLCCache and TLCG
         \\POSTCONDITIONS P1 P2
         \\CHECK_DEADLOCK FALSE
     ;
-    var r = check_text(tla, cfg, .{});
-    defer r.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r.status);
-    try expect_counts(&r, 3, 3, 3);
+    try expect_text(tla, cfg, .{}, .{ .generated = 3, .distinct = 3, .depth = 3 });
 }
 
 test "pipeline: Wave 11A K7/K8/K9 typed model values, JSON 1..n, tautology and exit codes" {
@@ -6101,10 +6107,8 @@ test "pipeline: Wave 11A K7/K8/K9 typed model values, JSON 1..n, tautology and e
         "PROPERTY TautDirect\nCHECK_DEADLOCK FALSE\n", .{});
     defer taut.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 77), taut.exit_code());
-    var tmv = check_text(tla, "INIT Init\nNEXT Next\nCONSTANT A_1=A_1 B_1=B_1\n" ++
-        "INVARIANT InvType\nCHECK_DEADLOCK FALSE\n", .{});
-    defer tmv.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 75), tmv.exit_code());
+    try expect_text_exit(tla, "INIT Init\nNEXT Next\nCONSTANT A_1=A_1 B_1=B_1\n" ++
+        "INVARIANT InvType\nCHECK_DEADLOCK FALSE\n", .{}, null, 75);
 }
 
 test "pipeline: Wave 11A K10/K13 lexer, subexpr selectors, safety temporal and symmetry liveness" {
@@ -6155,10 +6159,7 @@ test "pipeline: Wave 11A K14 raw sets, lazy kSubset, VIEW lazy values and IODese
         \\====
     ;
     const cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var r = check_text(tla, cfg, .{});
-    defer r.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r.status);
-    try expect_counts(&r, 3, 3, 3);
+    try expect_text(tla, cfg, .{}, .{ .generated = 3, .distinct = 3, .depth = 3 });
 }
 
 test "pipeline: Wave 12 compiled liveness atoms (WF/SF/ENABLED) and unsorted record sets" {
@@ -6184,9 +6185,7 @@ test "pipeline: Wave 12 compiled liveness atoms (WF/SF/ENABLED) and unsorted rec
     try testing.expectEqual(types.CheckStatus.ok, ok.status);
     try expect_counts(&ok, 6, 4, 4);
     const cfg_bad = "SPECIFICATION SpecNoFair\nINVARIANT TypeOK\nPROPERTY ReachesThree\n";
-    var bad = check_text(tla, cfg_bad, .{ .tier_mode = .force_general });
-    defer bad.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 13), bad.exit_code());
+    try expect_text_exit(tla, cfg_bad, .{ .tier_mode = .force_general }, null, 13);
 }
 
 test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corruption check" {
@@ -6207,12 +6206,9 @@ test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corrupti
     defer base.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, base.status);
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_dir = try std.fs.path.join(
-        testing.allocator,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path },
-    );
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    const root_dir = try tio.dir_path(testing.allocator);
     defer testing.allocator.free(root_dir);
     const store_dir = try std.fs.path.join(testing.allocator, &.{ root_dir, "store" });
     defer testing.allocator.free(store_dir);
@@ -6258,14 +6254,12 @@ test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corrupti
 
     const ckpt_bad = try std.fs.path.join(testing.allocator, &.{ root_dir, "ckpt_bad" });
     defer testing.allocator.free(ckpt_bad);
-    var part_bad = check_text(tla, cfg_bad, .{
+    try expect_text(tla, cfg_bad, .{
         .tier_mode = .force_general,
         .checkpoint_dir = ckpt_bad,
         .checkpoint_levels = 1,
         .dfid_depth = 3,
-    });
-    defer part_bad.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, part_bad.status);
+    }, .{});
 
     var res_bad = check_text(tla, cfg_bad, .{
         .tier_mode = .force_general,
@@ -6276,9 +6270,7 @@ test "pipeline: Wave 12 disk frontier (-store), checkpoint/recover, and corrupti
     try testing.expectEqualStrings(bad_base.trace_text.?, res_bad.trace_text.?);
 
     // Flip 1 byte in checkpoint.tgrd and verify corruption is caught cleanly.
-    var threaded = std.Io.Threaded.init(testing.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = tio.io();
     const ckpt_path = try std.fs.path.join(testing.allocator, &.{ ckpt_bad, "checkpoint.tgrd" });
     defer testing.allocator.free(ckpt_path);
     const raw = try std.Io.Dir.cwd().readFileAlloc(
@@ -6341,9 +6333,7 @@ test "pipeline: issue #1 CommunityModules DotDiGraph FP64, IsCausalOrder, SVG or
         \\  "-5002151522364771816->-2714544764469681861[label=\"e\"];}"
         \\====
     ;
-    var r_gv = check_text(gv_tla, "", .{ .fp_index = 1 });
-    defer r_gv.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r_gv.status);
+    try expect_text(gv_tla, "", .{ .fp_index = 1 }, .{});
 
     const vc_tla =
         \\---- MODULE VcTest ----
@@ -6361,9 +6351,7 @@ test "pipeline: issue #1 CommunityModules DotDiGraph FP64, IsCausalOrder, SVG or
         \\ASSUME ~IsFiniteSet([n1 : 1, n2 : {}]) \/ IsFiniteSet([n1 : 1, n2 : {}])
         \\====
     ;
-    var r_vc = check_text(vc_tla, "", .{});
-    defer r_vc.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r_vc.status);
+    try expect_text(vc_tla, "", .{}, .{});
 
     // Two-phase string interning: module identifier `id` precedes string literal "xmlns:xlink".
     const svg_tla =
@@ -6374,9 +6362,7 @@ test "pipeline: issue #1 CommunityModules DotDiGraph FP64, IsCausalOrder, SVG or
         \\ASSUME SetToSeq(DOMAIN A) = <<"id", "xmlns:xlink">>
         \\====
     ;
-    var r_svg = check_text(svg_tla, "", .{});
-    defer r_svg.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r_svg.status);
+    try expect_text(svg_tla, "", .{}, .{});
 }
 
 test "pipeline: issue #1 temporal recursion overflow, init stack overflow, liveness init error" {
@@ -6389,14 +6375,13 @@ test "pipeline: issue #1 temporal recursion overflow, init stack overflow, liven
         \\Prop == bad(FALSE)
         \\====
     ;
-    var r_loop = check_text(
+    try expect_text_exit(
         loop_tla,
         "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
         .{},
+        .runtime_error,
+        255,
     );
-    defer r_loop.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r_loop.status);
-    try testing.expectEqual(@as(u8, 255), r_loop.exit_code());
 
     const sg_tla =
         \\---- MODULE StateGuardProp ----
@@ -6408,10 +6393,13 @@ test "pipeline: issue #1 temporal recursion overflow, init stack overflow, liven
         \\Prop == R(0)
         \\====
     ;
-    var r_sg = check_text(sg_tla, "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n", .{});
-    defer r_sg.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r_sg.status);
-    try testing.expectEqual(@as(u8, 255), r_sg.exit_code());
+    try expect_text_exit(
+        sg_tla,
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        .{},
+        .runtime_error,
+        255,
+    );
 
     const cyc_tla =
         \\---- MODULE CycInit ----
@@ -6437,14 +6425,13 @@ test "pipeline: issue #1 temporal recursion overflow, init stack overflow, liven
         \\Spec == Init /\ [][Next]_vars
         \\====
     ;
-    var r_cv = check_text(
+    try expect_text_exit(
         cyc_vars_tla,
         "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\nCHECK_DEADLOCK FALSE\n",
         .{},
+        .runtime_error,
+        255,
     );
-    defer r_cv.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r_cv.status);
-    try testing.expectEqual(@as(u8, 255), r_cv.exit_code());
 
     const il_tla =
         \\---- MODULE InitLiveErr ----
@@ -6484,9 +6471,7 @@ test "pipeline: issue #1 lazy fcn OOB format, frozen LET cache, const interval f
         \\         f[-11])
         \\====
     ;
-    var r_oob = check_text(oob_tla, "", .{});
-    defer r_oob.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r_oob.status);
+    try expect_text(oob_tla, "", .{}, .{});
 
     // Pure frozen LET caches across states; impure frozen LET (TLCGet) must NOT cache stale values.
     const cache_tla =
@@ -6506,15 +6491,8 @@ test "pipeline: issue #1 lazy fcn OOB format, frozen LET cache, const interval f
         \\                          IN [F EXCEPT ![<<1, 0>>] = 1][<<1, 0>>] = 1 /\ F = F)
         \\====
     ;
-    var r_cache = check_text(
-        cache_tla,
-        "SPECIFICATION Spec\nPROPERTY PureProp\nPROPERTY ImpureProp\n" ++
-            "PROPERTY ExceptProp\nCHECK_DEADLOCK FALSE\n",
-        .{},
-    );
-    defer r_cache.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, r_cache.status);
-    try testing.expectEqual(@as(u64, 8), r_cache.distinct);
+    try expect_text(cache_tla, "SPECIFICATION Spec\nPROPERTY PureProp\nPROPERTY ImpureProp\n" ++
+        "PROPERTY ExceptProp\nCHECK_DEADLOCK FALSE\n", .{}, .{ .distinct = 8 });
 
     // Simulate Assert(FALSE, ...) exits 255 (matching TLC SimulationWorker EC.GENERAL).
     const sim_tla =
@@ -6525,10 +6503,13 @@ test "pipeline: issue #1 lazy fcn OOB format, frozen LET cache, const interval f
         \\Next == Assert(FALSE, "boom") /\ x' = 1
         \\====
     ;
-    var r_sim = check_text(sim_tla, "INIT Init\nNEXT Next\n", .{ .simulate = true, .sim_num = 2 });
-    defer r_sim.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r_sim.status);
-    try testing.expectEqual(@as(u8, 255), r_sim.exit_code());
+    try expect_text_exit(
+        sim_tla,
+        "INIT Init\nNEXT Next\n",
+        .{ .simulate = true, .sim_num = 2 },
+        .runtime_error,
+        255,
+    );
 
     // Postcondition failure with liveness preserves state counts.
     const post_tla =
@@ -6542,15 +6523,12 @@ test "pipeline: issue #1 lazy fcn OOB format, frozen LET cache, const interval f
         \\Post == FALSE
         \\====
     ;
-    var r_post = check_text(
+    try expect_text(
         post_tla,
         "SPECIFICATION Spec\nPROPERTY Live\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
         .{},
+        .{ .status = .assumption, .generated = 3, .distinct = 2 },
     );
-    defer r_post.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.assumption, r_post.status);
-    try testing.expectEqual(@as(u64, 2), r_post.distinct);
-    try testing.expectEqual(@as(u64, 3), r_post.generated);
 }
 
 test "pipeline issues #3/#4: parallel -store, forced fp spill traces, and checkpoint/recover" {
@@ -6570,12 +6548,9 @@ test "pipeline issues #3/#4: parallel -store, forced fp spill traces, and checkp
         \\InvBad == a + b + c + d < 12
         \\====
     ;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_dir = try std.fs.path.join(
-        testing.allocator,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path },
-    );
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    const root_dir = try tio.dir_path(testing.allocator);
     defer testing.allocator.free(root_dir);
 
     // 1. Parity across in-memory w=1, -store w=1, -store w=4, forced-spill -store w=4 (ok).
@@ -6695,9 +6670,7 @@ test "pipeline issues #3/#4: parallel -store, forced fp spill traces, and checkp
     try testing.expectEqual(base_ok.generated, rec_nostore.generated);
 
     // Flip 1 bit in ckpt_fp_manifest.tgrd and verify clean CorruptChunk error (0 leaks).
-    var threaded = std.Io.Threaded.init(testing.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = tio.io();
     const mf_path = try std.fs.path.join(
         testing.allocator,
         &.{ ckpt_dir, "ckpt_fp_manifest.tgrd" },
@@ -6982,13 +6955,9 @@ test "symbolic: non-linear, temporal, recursive, and non-eliminable deadlock fai
         \\Prop == <>(x = 1)
         \\====
     ;
-    var r2 = check_text(
-        live_tla,
-        "SPECIFICATION Spec\nPROPERTY Prop\n",
-        .{ .symbolic = true },
-    );
-    defer r2.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r2.status);
+    try expect_text(live_tla, "SPECIFICATION Spec\nPROPERTY Prop\n", .{ .symbolic = true }, .{
+        .status = .runtime_error,
+    });
 
     const rec_tla =
         \\---- MODULE RecSym ----
@@ -7001,13 +6970,12 @@ test "symbolic: non-linear, temporal, recursive, and non-eliminable deadlock fai
         \\Inv == x >= 0
         \\====
     ;
-    var r3 = check_text(
+    try expect_text(
         rec_tla,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         .{ .symbolic = true },
+        .{ .status = .runtime_error },
     );
-    defer r3.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r3.status);
 
     const dl_unsup =
         \\---- MODULE NonElimDeadlock ----
@@ -7018,9 +6986,9 @@ test "symbolic: non-linear, temporal, recursive, and non-eliminable deadlock fai
         \\Inv == x >= 0
         \\====
     ;
-    var r4 = check_text(dl_unsup, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{ .symbolic = true });
-    defer r4.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r4.status);
+    try expect_text(dl_unsup, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{ .symbolic = true }, .{
+        .status = .runtime_error,
+    });
 
     var r5 = check_text(
         dl_unsup,
@@ -7041,10 +7009,7 @@ test "pipeline: Wave F test-model parity (ASSUME, safety deadlock, alias, inv76)
         \\Spec == x = 0 /\ [][UNCHANGED x]_x
         \\====
     ;
-    var r_ass = check_text(assume_tla, "SPECIFICATION Spec\n", .{});
-    defer r_ass.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.assumption, r_ass.status);
-    try testing.expectEqual(@as(u8, 10), r_ass.exit_code());
+    try expect_text_exit(assume_tla, "SPECIFICATION Spec\n", .{}, .assumption, 10);
 
     // 2. Safety temporal property on deadlocking spec reports deadlock (11) first (Github710d).
     const dl_safe_tla =
@@ -7090,10 +7055,7 @@ test "pipeline: Wave F test-model parity (ASSUME, safety deadlock, alias, inv76)
         \\====
     ;
     const al_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS MissingAlias\n";
-    var r_al = check_text(alias_tla, al_cfg, .{});
-    defer r_al.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.invariant, r_al.status);
-    try testing.expectEqual(@as(u8, 12), r_al.exit_code());
+    try expect_text_exit(alias_tla, al_cfg, .{}, .invariant, 12);
 
     // 5. In-model single-successor invariant eval error exits 76 (PrintTraceRace/MC),
     //    while multi-successor failing replay exits 75 (MCBadInvNonInitState).
@@ -7106,10 +7068,13 @@ test "pipeline: Wave F test-model parity (ASSUME, safety deadlock, alias, inv76)
         \\Inv == s \in Seq({1..2})
         \\====
     ;
-    var r_76 = check_text(single_inv_tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
-    defer r_76.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r_76.status);
-    try testing.expectEqual(@as(u8, 76), r_76.exit_code());
+    try expect_text_exit(
+        single_inv_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{},
+        .runtime_error,
+        76,
+    );
 
     const multi_inv_tla =
         \\---- MODULE MultiInvErr ----
@@ -7120,10 +7085,13 @@ test "pipeline: Wave F test-model parity (ASSUME, safety deadlock, alias, inv76)
         \\Inv == IF b = 0 THEN TRUE ELSE (0 = "a")
         \\====
     ;
-    var r_75 = check_text(multi_inv_tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
-    defer r_75.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.runtime_error, r_75.status);
-    try testing.expectEqual(@as(u8, 75), r_75.exit_code());
+    try expect_text_exit(
+        multi_inv_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{},
+        .runtime_error,
+        75,
+    );
 }
 
 test "pipeline: opt-in --auto-symmetry collapses symmetric states and replays counterexamples" {
@@ -7165,17 +7133,17 @@ test "pipeline: opt-in --auto-symmetry collapses symmetric states and replays co
 test "pipeline: prove_file, validate_trace_file, library_dirs, and two-stage cache" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "libs");
-    try tmp.dir.createDirPath(io, "cache_dir");
-    try tmp.dir.writeFile(io, .{ .sub_path = "libs/Defs.tla", .data =
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.tmp.dir.createDirPath(io, "libs");
+    try tio.tmp.dir.createDirPath(io, "cache_dir");
+    try tio.write_file("libs/Defs.tla",
         \\---- MODULE Defs ----
         \\EXTENDS Naturals
         \\MaxN == 2
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.tla", .data =
+    );
+    try tio.write_file("Spec.tla",
         \\---- MODULE Spec ----
         \\EXTENDS Naturals, Defs
         \\VARIABLE x
@@ -7185,20 +7153,18 @@ test "pipeline: prove_file, validate_trace_file, library_dirs, and two-stage cac
         \\InvOk == x \in 0..MaxN
         \\InvFail == x < 1
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.cfg", .data =
+    );
+    try tio.write_file("Spec.cfg",
         \\INIT Init
         \\NEXT Next
         \\INVARIANT InvOk
         \\
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_path = try std.fs.path.join(gpa, &.{ base, "Spec.tla" });
+    );
+    const spec_path = try tio.join(gpa, "Spec.tla");
     defer gpa.free(spec_path);
-    const lib_path = try std.fs.path.join(gpa, &.{ base, "libs" });
+    const lib_path = try tio.join(gpa, "libs");
     defer gpa.free(lib_path);
-    const cache_path = try std.fs.path.join(gpa, &.{ base, "cache_dir" });
+    const cache_path = try tio.join(gpa, "cache_dir");
     defer gpa.free(cache_path);
 
     // 1. library_dirs + Stage 1/2 cache cold run -> Stage 1 hit -> edit INVARIANT -> Stage 2 hit.
@@ -7217,12 +7183,12 @@ test "pipeline: prove_file, validate_trace_file, library_dirs, and two-stage cac
     try testing.expectEqual(types.CheckStatus.ok, r2.status);
     try testing.expectEqual(@as(u64, 3), r2.distinct);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.cfg", .data =
+    try tio.write_file("Spec.cfg",
         \\INIT Init
         \\NEXT Next
         \\INVARIANT InvFail
         \\
-    });
+    );
     var r3 = check_file(gpa, io, spec_path, null, opts1);
     defer r3.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.invariant, r3.status);
@@ -7231,12 +7197,12 @@ test "pipeline: prove_file, validate_trace_file, library_dirs, and two-stage cac
     try testing.expect(std.mem.indexOf(u8, r3.message.?, "Stage 2 state-space cache") == null);
     try testing.expect(std.mem.indexOf(u8, r3.trace_text.?, "State 2:") != null);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "Spec.cfg", .data =
+    try tio.write_file("Spec.cfg",
         \\INIT Init
         \\NEXT Next
         \\INVARIANT InvOk
         \\
-    });
+    );
 
     // 2. prove_file verifies InvOk inductively.
     var pr = try prove_file(gpa, io, spec_path, null, .{
@@ -7267,9 +7233,9 @@ fn cache_dir_has_stage2(io: std.Io, dir: std.Io.Dir) !bool {
 test "pipeline: --cache invariant edits, violations and transition edits stay exact" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "cache_dir");
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.tmp.dir.createDirPath(io, "cache_dir");
     const spec =
         \\---- MODULE Two ----
         \\EXTENDS Naturals
@@ -7284,11 +7250,9 @@ test "pipeline: --cache invariant edits, violations and transition edits stay ex
         \\====
     ;
     const head = "CONSTANT N = 20\nINIT Init\nNEXT Next\n";
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_path = try std.fs.path.join(gpa, &.{ base, "Two.tla" });
+    const spec_path = try tio.join(gpa, "Two.tla");
     defer gpa.free(spec_path);
-    const cache_path = try std.fs.path.join(gpa, &.{ base, "cache_dir" });
+    const cache_path = try tio.join(gpa, "cache_dir");
     defer gpa.free(cache_path);
     const cached: types.CheckOptions = .{ .use_cache = true, .cache_dir = cache_path };
     const Step = struct {
@@ -7313,10 +7277,10 @@ test "pipeline: --cache invariant edits, violations and transition edits stay ex
     for (steps, 0..) |st, i| {
         const tla = try std.mem.replaceOwned(u8, gpa, spec, "STEP", st.step);
         defer gpa.free(tla);
-        try tmp.dir.writeFile(io, .{ .sub_path = "Two.tla", .data = tla });
+        try tio.write_file("Two.tla", tla);
         const cfg = try std.mem.concat(gpa, u8, &.{ head, st.cfg });
         defer gpa.free(cfg);
-        try tmp.dir.writeFile(io, .{ .sub_path = "Two.cfg", .data = cfg });
+        try tio.write_file("Two.cfg", cfg);
         var plain = check_file(gpa, io, spec_path, null, .{});
         defer plain.deinit(gpa);
         var hit = check_file(gpa, io, spec_path, null, cached);
@@ -7326,7 +7290,7 @@ test "pipeline: --cache invariant edits, violations and transition edits stay ex
         try testing.expectEqual(plain.distinct, hit.distinct);
         try testing.expectEqual(plain.depth, hit.depth);
         if (st.distinct > 0) try testing.expectEqual(st.distinct, hit.distinct);
-        if (i == 0) try testing.expect(try cache_dir_has_stage2(io, tmp.dir));
+        if (i == 0) try testing.expect(try cache_dir_has_stage2(io, tio.tmp.dir));
         if (st.status == .invariant) {
             try testing.expectEqualStrings("InvBad", hit.violated_name.?);
             try testing.expectEqualStrings(plain.trace_text.?, hit.trace_text.?);
@@ -7432,15 +7396,10 @@ test "pipeline: --por with deadlock checking on matches unreduced verdicts and s
 test "pipeline: named INSTANCE stdlib lookup and lazy set BagIn lookup do not panic or fail" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "InstStd.tla",
-        .data = "---- MODULE InstStd ----\nEXTENDS FiniteSets\n====\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "RootInst.tla",
-        .data =
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("InstStd.tla", "---- MODULE InstStd ----\nEXTENDS FiniteSets\n====\n");
+    try tio.write_file("RootInst.tla",
         \\---- MODULE RootInst ----
         \\VARIABLES x, y
         \\x1 == INSTANCE InstStd
@@ -7448,15 +7407,12 @@ test "pipeline: named INSTANCE stdlib lookup and lazy set BagIn lookup do not pa
         \\Next == x' = ~x /\ y' = x1!IsFiniteSet({"S"})
         \\Inv == x => y
         \\====
-        ,
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "RootInst.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const inst_path = try std.fs.path.join(gpa, &.{ base, "RootInst.tla" });
+    );
+    try tio.write_file(
+        "RootInst.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    const inst_path = try tio.join(gpa, "RootInst.tla");
     defer gpa.free(inst_path);
 
     for ([_]types.TierMode{ .auto, .force_general }) |tm| {
@@ -7482,7 +7438,6 @@ test "pipeline: named INSTANCE stdlib lookup and lazy set BagIn lookup do not pa
 }
 
 test "parameterized INSTANCE guards/invariants and nested lazy fcn_set filter across states" {
-    const gpa = testing.allocator;
     const param_src =
         \\---- MODULE ParamInstRegression ----
         \\EXTENDS Naturals
@@ -7502,10 +7457,7 @@ test "parameterized INSTANCE guards/invariants and nested lazy fcn_set filter ac
         \\====
     ;
     const cfg_src = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var rp = check_text(param_src, cfg_src, .{});
-    defer rp.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, rp.status);
-    try testing.expectEqual(@as(u64, 9), rp.distinct);
+    try expect_text(param_src, cfg_src, .{}, .{ .distinct = 9 });
 
     const filter_src =
         \\---- MODULE NestedLazyFilter ----
@@ -7517,10 +7469,7 @@ test "parameterized INSTANCE guards/invariants and nested lazy fcn_set filter ac
         \\Inv == [i \in {1, 2} |-> x + i] \in Caps
         \\====
     ;
-    var rf = check_text(filter_src, cfg_src, .{});
-    defer rf.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, rf.status);
-    try testing.expectEqual(@as(u64, 3), rf.distinct);
+    try expect_text(filter_src, cfg_src, .{}, .{ .distinct = 3 });
 }
 
 test "wave15: packed-row record-mode liveness and CSR SafetyMonitor parity" {
@@ -7608,14 +7557,12 @@ test "wave15: packed-row record-mode liveness and CSR SafetyMonitor parity" {
         \\LiveBad == <>(step = 9)
         \\====
     ;
-    var fb_ok = check_text(
+    try expect_text(
         fb_spec,
         "SPECIFICATION Spec\nPROPERTY LiveOk\nCHECK_DEADLOCK FALSE\n",
         .{ .tier_mode = .force_general, .workers = 4 },
+        .{ .distinct = 3 },
     );
-    defer fb_ok.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, fb_ok.status);
-    try testing.expectEqual(@as(u64, 3), fb_ok.distinct);
 
     var fb_bad = check_text(
         fb_spec,
@@ -7648,14 +7595,12 @@ test "wave16: packed liveness ENABLED fallback safety and plain ENABLED A" {
         \\====
     ;
     for ([_]u32{ 1, 4 }) |w| {
-        var ok = check_text(
+        try expect_text(
             spec,
             "SPECIFICATION Spec\nPROPERTY LiveOk\nCHECK_DEADLOCK FALSE\n",
             .{ .tier_mode = .force_general, .workers = w },
+            .{ .distinct = 4 },
         );
-        defer ok.deinit(gpa);
-        try testing.expectEqual(types.CheckStatus.ok, ok.status);
-        try testing.expectEqual(@as(u64, 4), ok.distinct);
 
         var bad = check_text(
             spec,
@@ -7759,9 +7704,9 @@ test "wave18: packed symmetry FlatSlotSym, depth demotion, and 1-field record 2D
 
     const cfg_bad = "CONSTANTS N = {n1, n2}\n V = {v1, v2}\nSYMMETRY Sym\n" ++
         "INIT Init\nNEXT Next\nINVARIANT BadInv\n";
-    var rb = check_text(spec, cfg_bad, .{ .tier_mode = .force_general, .workers = 4 });
-    defer rb.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.invariant, rb.status);
+    try expect_text(spec, cfg_bad, .{ .tier_mode = .force_general, .workers = 4 }, .{
+        .status = .invariant,
+    });
 }
 
 test "wave18: 18-variable WF liveness and multi-SF Streett pruning pass and fail parity" {
@@ -7791,13 +7736,12 @@ test "wave18: 18-variable WF liveness and multi-SF Streett pruning pass and fail
         defer ok.deinit(gpa);
         try testing.expectEqual(types.CheckStatus.ok, ok.status);
         try testing.expectEqual(@as(u64, 4), ok.distinct);
-        var bad = check_text(
+        try expect_text(
             spec18,
             "SPECIFICATION Spec\nPROPERTY LiveBad\n",
             .{ .tier_mode = .force_general, .workers = w },
+            .{ .status = .property },
         );
-        defer bad.deinit(gpa);
-        try testing.expectEqual(types.CheckStatus.property, bad.status);
     }
 
     const spec_sf =
@@ -7855,23 +7799,19 @@ test "wave23: initial-state tableau pruning and P => []Q decomposition parity" {
         \\====
     ;
     for ([_]u32{ 1, 4 }) |w| {
-        var ok = check_text(
+        try expect_text(
             spec,
             "SPECIFICATION Spec\nPROPERTIES SafeOk DeadLive\n",
             .{ .tier_mode = .force_general, .workers = w },
+            .{ .distinct = 18 },
         );
-        defer ok.deinit(gpa);
-        try testing.expectEqual(types.CheckStatus.ok, ok.status);
-        try testing.expectEqual(@as(u64, 18), ok.distinct);
 
-        var bad_safe = check_text(
+        try expect_text(
             spec,
             "SPECIFICATION Spec\nPROPERTIES SafeBad DeadLive\n",
             .{ .tier_mode = .force_general, .workers = w },
+            .{ .status = .property, .distinct = 18 },
         );
-        defer bad_safe.deinit(gpa);
-        try testing.expectEqual(types.CheckStatus.property, bad_safe.status);
-        try testing.expectEqual(@as(u64, 18), bad_safe.distinct);
 
         var bad_live = check_text(
             spec,
@@ -7885,7 +7825,6 @@ test "wave23: initial-state tableau pruning and P => []Q decomposition parity" {
 }
 
 test "wave25: FuzzTLA action subscripts, ENABLED in Init/UNCHANGED, temporal" {
-    const gpa = testing.allocator;
     const spec =
         \\---- MODULE Wave25FuzzTemporal ----
         \\EXTENDS Naturals
@@ -7901,26 +7840,22 @@ test "wave25: FuzzTLA action subscripts, ENABLED in Init/UNCHANGED, temporal" {
         \\====
     ;
     // Constant action subscripts TRUE/FALSE make WF/SF vacuous (tlx-001 parity).
-    var bad = check_text(
+    try expect_text(
         spec,
         "SPECIFICATION SpecConst\nPROPERTIES DoubleNeg AngleSC BoxConj\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .property },
     );
-    defer bad.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.property, bad.status);
 
-    var ok = check_text(
+    try expect_text(
         spec,
         "SPECIFICATION SpecFair\nPROPERTIES DoubleNeg AngleSC BoxConj\n",
         .{ .tier_mode = .force_general },
+        .{ .distinct = 3 },
     );
-    defer ok.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
-    try testing.expectEqual(@as(u64, 3), ok.distinct);
 }
 
 test "wave25: FuzzTLA lazy EXCEPT, DOMAIN, empty fcn-set, CASE, AntiFunction" {
-    const gpa = testing.allocator;
     const spec =
         \\---- MODULE Wave25FuzzValues ----
         \\EXTENDS Integers, Sequences, Functions
@@ -7937,47 +7872,40 @@ test "wave25: FuzzTLA lazy EXCEPT, DOMAIN, empty fcn-set, CASE, AntiFunction" {
         \\Next == x' = x
         \\====
     ;
-    var ok = check_text(spec, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general });
-    defer ok.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try expect_text(spec, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general }, .{});
 
-    var zero_pow = check_text(
+    try expect_text(
         "---- MODULE ZP ----\nEXTENDS Naturals\nVARIABLE x\n" ++
             "Init == x = 0 ^ 0\nNext == x' = x\n====\n",
         "INIT Init\nNEXT Next\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .runtime_error },
     );
-    defer zero_pow.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.runtime_error, zero_pow.status);
 
-    var no_arm = check_text(
+    try expect_text(
         "---- MODULE NoArm ----\nVARIABLE x\nInit == x = (CASE FALSE -> 1)\nNext == x' = x\n====\n",
         "INIT Init\nNEXT Next\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .runtime_error },
     );
-    defer no_arm.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.runtime_error, no_arm.status);
 
-    var big_int = check_text(
+    try expect_text(
         "---- MODULE BigInt ----\nVARIABLE x\nInit == x = 2147483648\nNext == x' = x\n====\n",
         "INIT Init\nNEXT Next\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .runtime_error },
     );
-    defer big_int.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.runtime_error, big_int.status);
 
-    var lbl_exc = check_text(
+    try expect_text(
         "---- MODULE LblExc ----\nVARIABLE x\n" ++
             "Init == x = [[i \\in {1} |-> 0] EXCEPT ![1] = L:: 1]\nNext == x' = x\n====\n",
         "INIT Init\nNEXT Next\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .parse_error },
     );
-    defer lbl_exc.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.parse_error, lbl_exc.status);
 }
 
 test "wave25: E4200-E4203 duplicate, shadowing, and unknown operator errors" {
-    const gpa = testing.allocator;
     const cases = [_][]const u8{
         "---- MODULE DupDef ----\nVARIABLE x\nA == 1\nA == 2\n" ++
             "Init == x = A\nNext == x' = x\n====\n",
@@ -7990,14 +7918,13 @@ test "wave25: E4200-E4203 duplicate, shadowing, and unknown operator errors" {
             "S == INSTANCE Sub\nInit == x = S!NoSuchOp\nNext == x' = x\n====\n",
     };
     for (cases) |src| {
-        var r = check_text(src, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general });
-        defer r.deinit(gpa);
-        try testing.expectEqual(types.CheckStatus.parse_error, r.status);
+        try expect_text(src, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general }, .{
+            .status = .parse_error,
+        });
     }
 }
 
 test "wave25: TLC 1.8 named THEOREM/LEMMA/PROPOSITION/COROLLARY in cfg" {
-    const gpa = testing.allocator;
     const spec =
         \\---- MODULE Wave25Theorems ----
         \\EXTENDS Naturals
@@ -8013,33 +7940,29 @@ test "wave25: TLC 1.8 named THEOREM/LEMMA/PROPOSITION/COROLLARY in cfg" {
         \\THEOREM SeqThm == ASSUME TRUE PROVE x >= 0
         \\====
     ;
-    var ok = check_text(
+    try expect_text(
         spec,
         "SPECIFICATION Spec\nINVARIANT SafeInv\nPROPERTIES SafeProp LiveProp PlainProp\n",
         .{ .tier_mode = .force_general },
+        .{},
     );
-    defer ok.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
 
-    var bad_inv = check_text(
+    try expect_text(
         spec,
         "SPECIFICATION Spec\nINVARIANT BadInv\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .invariant },
     );
-    defer bad_inv.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.invariant, bad_inv.status);
 
-    var bad_seq = check_text(
+    try expect_text(
         spec,
         "SPECIFICATION Spec\nPROPERTY SeqThm\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .config_error },
     );
-    defer bad_seq.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.config_error, bad_seq.status);
 }
 
 test "wave25: TLC 1.8 primed subseteq in Init, Next, and ENABLED" {
-    const gpa = testing.allocator;
     const spec =
         \\---- MODULE Wave25PrimedSub ----
         \\EXTENDS FiniteSets
@@ -8050,14 +7973,10 @@ test "wave25: TLC 1.8 primed subseteq in Init, Next, and ENABLED" {
         \\Inv == s \subseteq {1, 2} /\ empty_ok
         \\====
     ;
-    var ok = check_text(spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{});
-    defer ok.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
-    try testing.expectEqual(@as(u64, 4), ok.distinct);
+    try expect_text(spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{}, .{ .distinct = 4 });
 }
 
 test "wave25: TLC 1.8 RECURSIVE operators in liveness properties" {
-    const gpa = testing.allocator;
     const spec =
         \\---- MODULE Wave25RecLive ----
         \\EXTENDS Naturals
@@ -8073,21 +7992,19 @@ test "wave25: TLC 1.8 RECURSIVE operators in liveness properties" {
         \\BadProp == AllHit(3)
         \\====
     ;
-    var ok = check_text(
+    try expect_text(
         spec,
         "SPECIFICATION Spec\nPROPERTY OkProp\n",
         .{ .tier_mode = .force_general },
+        .{},
     );
-    defer ok.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
 
-    var bad = check_text(
+    try expect_text(
         spec,
         "SPECIFICATION Spec\nPROPERTY BadProp\n",
         .{ .tier_mode = .force_general },
+        .{ .status = .property },
     );
-    defer bad.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.property, bad.status);
 }
 
 test "wave25: TLC 1.8 TLCSet exit, TLCGet generated, and BFS/simulate stats" {
@@ -8126,17 +8043,15 @@ test "wave25: TLC 1.8 TLCSet exit, TLCGet generated, and BFS/simulate stats" {
         \\       /\ IF st.traces >= 2 THEN TLCSet("exit", TRUE) ELSE TRUE
         \\====
     ;
-    var sim = check_text(
+    try expect_text(
         sim_spec,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         .{ .simulate = true, .sim_num = 50, .sim_depth = 5, .sim_seed = 7 },
+        .{},
     );
-    defer sim.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, sim.status);
 }
 
 test "wave25: empty-graph temporal safety and nested raw singleton set membership" {
-    const gpa = testing.allocator;
     const empty_spec =
         \\---- MODULE Wave25EmptyLive ----
         \\VARIABLE x
@@ -8146,14 +8061,12 @@ test "wave25: empty-graph temporal safety and nested raw singleton set membershi
         \\Prop == [](x = 0)
         \\====
     ;
-    var ok1 = check_text(
+    try expect_text(
         empty_spec,
         "SPECIFICATION Spec\nPROPERTY Prop\n",
         .{ .tier_mode = .force_general },
+        .{ .distinct = 0 },
     );
-    defer ok1.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok1.status);
-    try testing.expectEqual(@as(u64, 0), ok1.distinct);
 
     const raw_spec =
         \\---- MODULE Wave25RawSingleton ----
@@ -8163,14 +8076,12 @@ test "wave25: empty-graph temporal safety and nested raw singleton set membershi
         \\Inv == s \in {{<<TRUE>>, <<FALSE>>}}
         \\====
     ;
-    var ok2 = check_text(
+    try expect_text(
         raw_spec,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         .{ .tier_mode = .force_general },
+        .{ .distinct = 1 },
     );
-    defer ok2.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok2.status);
-    try testing.expectEqual(@as(u64, 1), ok2.distinct);
 }
 
 /// The FuzzTLA probe module of the w29 findings, with `defs` before `Init`.
@@ -8272,18 +8183,17 @@ test "w29 F5: ApaFoldSet and ApaFoldSeqLeft never force an ignored accumulator" 
 
 test "w29 F3: the parse error of a module with 45+ definitions names the module" {
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
     try text.appendSlice(gpa, "---- MODULE FuzzInput ----\nEXTENDS Integers\nVARIABLE x\n");
     var k: u32 = 1;
     while (k <= 45) : (k += 1) try text.print(gpa, "D{d} == {d}\n", .{ k, k });
     try text.appendSlice(gpa, "Init == x = 0\nNext == x' = x\nInv == [a \\in {1} |-> ]\n====\n");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "FuzzInput.tla", .data = text.items });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "FuzzInput.cfg", .data = "INIT Init\n" });
-    const parts = [_][]const u8{ ".zig-cache", "tmp", &tmp.sub_path, "FuzzInput.tla" };
-    const path = try std.fs.path.join(gpa, &parts);
+    try tio.write_file("FuzzInput.tla", text.items);
+    try tio.write_file("FuzzInput.cfg", "INIT Init\n");
+    const path = try tio.join(gpa, "FuzzInput.tla");
     defer gpa.free(path);
     var r = check_path(path, .{});
     defer r.deinit(gpa);
@@ -8293,7 +8203,6 @@ test "w29 F3: the parse error of a module with 45+ definitions names the module"
 }
 
 test "w29 lazy Apalache/Variants/Option defs never force unused defaults" {
-    const gpa = testing.allocator;
     const lazy_ok =
         \\---- MODULE LazyVar ----
         \\EXTENDS Integers, FiniteSets, Apalache, Variants, Option
@@ -8311,9 +8220,7 @@ test "w29 lazy Apalache/Variants/Option defs never force unused defaults" {
         \\  /\ Repeat(L, 2, 1 \div 0)
         \\====
     ;
-    var ok = check_text(lazy_ok, "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", .{});
-    defer ok.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.ok, ok.status);
+    try expect_text(lazy_ok, "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", .{}, .{});
 
     // Regression for FuzzTLA 1f66f018: constant-FALSE PROPERTY under VariantGetOrElse must
     // reject at setup (151) instead of swallowing an eager default error and hitting Inv (12).
@@ -8330,14 +8237,13 @@ test "w29 lazy Apalache/Variants/Option defs never force unused defaults" {
         \\Liveness == Fairness => Prop
         \\====
     ;
-    var prop_fail = check_text(
+    try expect_text_exit(
         lazy_prop,
         "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Liveness\nCHECK_DEADLOCK FALSE\n",
         .{},
+        .config_error,
+        151,
     );
-    defer prop_fail.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.config_error, prop_fail.status);
-    try testing.expectEqual(@as(u8, 151), prop_fail.exit_code());
 }
 
 fn w30_check(defs: []const u8, cfg_extra: []const u8) types.CheckResult {
@@ -8643,12 +8549,10 @@ test "pipeline: -continue does not contaminate Stage 2 verified markers" {
     if (comptime cache.is_wasm) return;
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "cache_dir");
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const cache_path = try std.fs.path.join(gpa, &.{ base, "cache_dir" });
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.tmp.dir.createDirPath(io, "cache_dir");
+    const cache_path = try tio.join(gpa, "cache_dir");
     defer gpa.free(cache_path);
 
     const tla =
@@ -8675,11 +8579,11 @@ test "pipeline: -continue does not contaminate Stage 2 verified markers" {
     try testing.expectEqual(types.CheckStatus.ok, r1.status);
     try testing.expectEqual(
         @as(u32, 0),
-        try count_cache_entries_with_prefix(io, tmp.dir, "cache_dir", "s2_"),
+        try count_cache_entries_with_prefix(io, tio.tmp.dir, "cache_dir", "s2_"),
     );
     try testing.expectEqual(
         @as(u32, 0),
-        try count_cache_entries_with_prefix(io, tmp.dir, "cache_dir", "vf_"),
+        try count_cache_entries_with_prefix(io, tio.tmp.dir, "cache_dir", "vf_"),
     );
     const mods = [_]cache.ModuleSlice{.{ .name = "ToggleContinue", .bytes = tla }};
     const keys_tight = try cache.compute_keys(gpa, &.{
@@ -8706,7 +8610,7 @@ test "pipeline: -continue does not contaminate Stage 2 verified markers" {
     defer r2.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, r2.status);
     try testing.expectEqual(@as(u64, 2), r2.distinct);
-    try testing.expect(try cache_dir_has_stage2(io, tmp.dir));
+    try testing.expect(try cache_dir_has_stage2(io, tio.tmp.dir));
 
     // 3. Normal run with Wide + Tight must detect Tight violation (not skip via Run 1).
     var r3 = check_buffers(gpa, io, tla, cfg_both, .{
@@ -8722,38 +8626,36 @@ test "pipeline: --cache bypasses loadTrace, recover, checkpoint, and dumps" {
     if (comptime cache.is_wasm) return;
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "c_main");
-    try tmp.dir.createDirPath(io, "c_tf");
-    try tmp.dir.createDirPath(io, "c_ft");
-    try tmp.dir.createDirPath(io, "c_inv");
-    try tmp.dir.createDirPath(io, "ckpt");
-    try tmp.dir.writeFile(io, .{ .sub_path = "trace.json", .data = "{\"state\":[{\"x\":0}]}" });
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.tmp.dir.createDirPath(io, "c_main");
+    try tio.tmp.dir.createDirPath(io, "c_tf");
+    try tio.tmp.dir.createDirPath(io, "c_ft");
+    try tio.tmp.dir.createDirPath(io, "c_inv");
+    try tio.tmp.dir.createDirPath(io, "ckpt");
+    try tio.write_file("trace.json", "{\"state\":[{\"x\":0}]}");
 
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const c_main = try std.fs.path.join(gpa, &.{ base, "c_main" });
+    const c_main = try tio.join(gpa, "c_main");
     defer gpa.free(c_main);
-    const c_tf = try std.fs.path.join(gpa, &.{ base, "c_tf" });
+    const c_tf = try tio.join(gpa, "c_tf");
     defer gpa.free(c_tf);
-    const c_ft = try std.fs.path.join(gpa, &.{ base, "c_ft" });
+    const c_ft = try tio.join(gpa, "c_ft");
     defer gpa.free(c_ft);
-    const c_inv = try std.fs.path.join(gpa, &.{ base, "c_inv" });
+    const c_inv = try tio.join(gpa, "c_inv");
     defer gpa.free(c_inv);
-    const ckpt_dir = try std.fs.path.join(gpa, &.{ base, "ckpt" });
+    const ckpt_dir = try tio.join(gpa, "ckpt");
     defer gpa.free(ckpt_dir);
-    const trace_path = try std.fs.path.join(gpa, &.{ base, "trace.json" });
+    const trace_path = try tio.join(gpa, "trace.json");
     defer gpa.free(trace_path);
-    const missing_trace = try std.fs.path.join(gpa, &.{ base, "nope.json" });
+    const missing_trace = try tio.join(gpa, "nope.json");
     defer gpa.free(missing_trace);
-    const missing_rec = try std.fs.path.join(gpa, &.{ base, "nope_ckpt" });
+    const missing_rec = try tio.join(gpa, "nope_ckpt");
     defer gpa.free(missing_rec);
-    const dump_txt = try std.fs.path.join(gpa, &.{ base, "states.dump" });
+    const dump_txt = try tio.join(gpa, "states.dump");
     defer gpa.free(dump_txt);
-    const dump_dot = try std.fs.path.join(gpa, &.{ base, "states.dot" });
+    const dump_dot = try tio.join(gpa, "states.dot");
     defer gpa.free(dump_dot);
-    const trace_out = try std.fs.path.join(gpa, &.{ base, "ce.json" });
+    const trace_out = try tio.join(gpa, "ce.json");
     defer gpa.free(trace_out);
 
     const tla =
@@ -8830,7 +8732,7 @@ test "pipeline: --cache bypasses loadTrace, recover, checkpoint, and dumps" {
     });
     defer ckpt_ok.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, ckpt_ok.status);
-    const ckpt_bytes = try tmp.dir.readFileAlloc(
+    const ckpt_bytes = try tio.tmp.dir.readFileAlloc(
         io,
         "ckpt/checkpoint.tgrd",
         gpa,
@@ -8846,7 +8748,7 @@ test "pipeline: --cache bypasses loadTrace, recover, checkpoint, and dumps" {
     });
     defer dtxt_ok.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, dtxt_ok.status);
-    const dtxt = try tmp.dir.readFileAlloc(io, "states.dump", gpa, .limited(65536));
+    const dtxt = try tio.tmp.dir.readFileAlloc(io, "states.dump", gpa, .limited(65536));
     defer gpa.free(dtxt);
     try testing.expect(std.mem.indexOf(u8, dtxt, "State 1:") != null);
 
@@ -8858,7 +8760,7 @@ test "pipeline: --cache bypasses loadTrace, recover, checkpoint, and dumps" {
     });
     defer ddot_ok.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, ddot_ok.status);
-    const ddot = try tmp.dir.readFileAlloc(io, "states.dot", gpa, .limited(65536));
+    const ddot = try tio.tmp.dir.readFileAlloc(io, "states.dot", gpa, .limited(65536));
     defer gpa.free(ddot);
     try testing.expect(std.mem.indexOf(u8, ddot, "digraph StateGraph") != null);
 
@@ -8877,7 +8779,7 @@ test "pipeline: --cache bypasses loadTrace, recover, checkpoint, and dumps" {
     });
     defer inv_dump.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.invariant, inv_dump.status);
-    const ce_bytes = try tmp.dir.readFileAlloc(io, "ce.json", gpa, .limited(65536));
+    const ce_bytes = try tio.tmp.dir.readFileAlloc(io, "ce.json", gpa, .limited(65536));
     defer gpa.free(ce_bytes);
     try testing.expect(std.mem.indexOf(u8, ce_bytes, "counterexample") != null);
 }
@@ -8886,13 +8788,10 @@ test "pipeline: check_buffers hashes actual source and cfg bytes across cache ru
     if (comptime cache.is_wasm) return;
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "cache_dir");
-    const cache_path = try std.fs.path.join(
-        gpa,
-        &.{ ".zig-cache", "tmp", &tmp.sub_path, "cache_dir" },
-    );
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.tmp.dir.createDirPath(io, "cache_dir");
+    const cache_path = try tio.join(gpa, "cache_dir");
     defer gpa.free(cache_path);
     const opts: types.CheckOptions = .{ .use_cache = true, .cache_dir = cache_path };
 
@@ -8936,18 +8835,16 @@ test "pipeline: cache distinguishes workers, seed, fp_index, aril, and preserves
     if (comptime cache.is_wasm) return;
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    for ([_][]const u8{ "cw", "cs", "ca", "cl" }) |sub| try tmp.dir.createDirPath(io, sub);
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const cw = try std.fs.path.join(gpa, &.{ base, "cw" });
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    for ([_][]const u8{ "cw", "cs", "ca", "cl" }) |sub| try tio.tmp.dir.createDirPath(io, sub);
+    const cw = try tio.join(gpa, "cw");
     defer gpa.free(cw);
-    const cs = try std.fs.path.join(gpa, &.{ base, "cs" });
+    const cs = try tio.join(gpa, "cs");
     defer gpa.free(cs);
-    const ca = try std.fs.path.join(gpa, &.{ base, "ca" });
+    const ca = try tio.join(gpa, "ca");
     defer gpa.free(ca);
-    const cl = try std.fs.path.join(gpa, &.{ base, "cl" });
+    const cl = try tio.join(gpa, "cl");
     defer gpa.free(cl);
 
     // 1. workers = 1 vs 2 observable via TLCGet("config").worker.
@@ -9039,7 +8936,7 @@ test "pipeline: cache distinguishes workers, seed, fp_index, aril, and preserves
     try testing.expectEqual(types.CheckStatus.ok, ar1.status);
     try testing.expectEqual(
         @as(u32, 1),
-        try count_cache_entries_with_prefix(io, tmp.dir, "ca", "s1_"),
+        try count_cache_entries_with_prefix(io, tio.tmp.dir, "ca", "s1_"),
     );
     var ar2 = check_buffers(gpa, io, aril_tla, aril_cfg, .{
         .use_cache = true,
@@ -9052,7 +8949,7 @@ test "pipeline: cache distinguishes workers, seed, fp_index, aril, and preserves
     try testing.expectEqual(types.CheckStatus.ok, ar2.status);
     try testing.expectEqual(
         @as(u32, 2),
-        try count_cache_entries_with_prefix(io, tmp.dir, "ca", "s1_"),
+        try count_cache_entries_with_prefix(io, tio.tmp.dir, "ca", "s1_"),
     );
 
     // 4. Cached liveness counterexample preserves loop_to and structured metadata.
@@ -9092,17 +8989,17 @@ test "corpus105: ttla-002, ttla-003, ttla-004, ttla-005 regressions" {
     const gpa = testing.allocator;
     const io = testing.io;
     // ttla-002: R == INSTANCE RecursionTLC with LET x shadowing VARIABLE x exits 12 / 13.
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "RecursionTLC.tla", .data =
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("RecursionTLC.tla",
         \\---- MODULE RecursionTLC ----
         \\EXTENDS Integers
         \\Any(S) == CHOOSE x \in S : TRUE
         \\RECURSIVE SetSum(_)
         \\SetSum(S) == IF S = {} THEN 0 ELSE LET x == Any(S) IN x + SetSum(S \ {x})
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "FoldInst.tla", .data =
+    );
+    try tio.write_file("FoldInst.tla",
         \\---- MODULE FoldInst ----
         \\EXTENDS Integers
         \\VARIABLE x
@@ -9111,16 +9008,14 @@ test "corpus105: ttla-002, ttla-003, ttla-004, ttla-005 regressions" {
         \\Next == UNCHANGED x
         \\Inv == R!SetSum({1}) = 5
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "FoldInst.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const sp = try std.fs.path.join(gpa, &.{ base, "FoldInst.tla" });
+    );
+    try tio.write_file(
+        "FoldInst.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    const sp = try tio.join(gpa, "FoldInst.tla");
     defer gpa.free(sp);
-    const cp = try std.fs.path.join(gpa, &.{ base, "FoldInst.cfg" });
+    const cp = try tio.join(gpa, "FoldInst.cfg");
     defer gpa.free(cp);
     var r002 = check_file(gpa, io, sp, cp, .{ .workers = 1, .check_deadlock = false });
     defer r002.deinit(gpa);
@@ -9592,10 +9487,11 @@ test "pipeline: TLC 1.8.0 evaluates F'[1] and an action-level argument in the su
         \\Next == (F[1] /\ x' = 1) \/ UNCHANGED x
         \\====
     ;
-    var rd = check_text(lazy_disj, "INIT Init\nNEXT Next\n", .{});
-    defer rd.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.ok, rd.status);
-    try expect_counts(&rd, 4, 2, 2);
+    try expect_text(lazy_disj, "INIT Init\nNEXT Next\n", .{}, .{
+        .generated = 4,
+        .distinct = 2,
+        .depth = 2,
+    });
 }
 
 test "tlc 1.8.0: infinite lazy function state variable closure" {
@@ -9621,9 +9517,7 @@ test "tlc 1.8.0: infinite lazy function state variable closure" {
     defer r_lsv.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.invariant, r_lsv.status);
     const lsv_en_cfg = "INIT Init\nNEXT NextEn\nINVARIANT Inv\nVIEW View\n";
-    var r_lsve = check_text(lazy_state_var, lsv_en_cfg, .{});
-    defer r_lsve.deinit(testing.allocator);
-    try testing.expectEqual(types.CheckStatus.invariant, r_lsve.status);
+    try expect_text(lazy_state_var, lsv_en_cfg, .{}, .{ .status = .invariant });
 }
 
 fn expect_inv_tiers(
@@ -9831,10 +9725,12 @@ test "v0122: temporal init atom evaluation and tableau pruning parity" {
         \\Prop == <>((<>FALSE ~> (([](CASE step > 1 -> FALSE) => FALSE) => FALSE)) ~> FALSE)
         \\====
     ;
-    var r = check_text(dead_atom, cfg, .{ .workers = 1, .check_deadlock = false });
-    defer r.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.property, r.status);
-    try expect_counts(&r, 12, 6, 6);
+    try expect_text(dead_atom, cfg, .{ .workers = 1, .check_deadlock = false }, .{
+        .status = .property,
+        .generated = 12,
+        .distinct = 6,
+        .depth = 6,
+    });
 }
 
 test "v0123: corpus109 ttla-013..016, QuantHoist, SymFault, grammar, and E0 telemetry" {
@@ -9877,9 +9773,7 @@ test "v0123: corpus109 ttla-013..016, QuantHoist, SymFault, grammar, and E0 tele
         \\====
     ;
     for ([_]u32{ 1, 4 }) |w| {
-        var r = check_text(t014, t013_cfg, .{ .workers = w, .check_deadlock = false });
-        defer r.deinit(gpa);
-        try testing.expectEqual(@as(u8, 12), r.exit_code());
+        try expect_text_exit(t014, t013_cfg, .{ .workers = w, .check_deadlock = false }, null, 12);
     }
     // corpus109 (0dc0252e, ede71204): when Next(state 0) itself errors before completing, TLC
     // exits 75 in getNextStates before doNextCheckLiveness runs (do not override with [][]P).
@@ -9894,9 +9788,13 @@ test "v0123: corpus109 ttla-013..016, QuantHoist, SymFault, grammar, and E0 tele
         \\====
     ;
     for ([_]u32{ 1, 4 }) |w| {
-        var r = check_text(t014_err0, t013_cfg, .{ .workers = w, .check_deadlock = false });
-        defer r.deinit(gpa);
-        try testing.expectEqual(@as(u8, 75), r.exit_code());
+        try expect_text_exit(
+            t014_err0,
+            t013_cfg,
+            .{ .workers = w, .check_deadlock = false },
+            null,
+            75,
+        );
     }
     // corpus109 (127acb09, ecc117cb): when Inv fails on a successor of state 0, expand(0) has
     // not completed (`completed_expands == 0`), so error 76 must not be overridden by [][]P.
@@ -9913,12 +9811,10 @@ test "v0123: corpus109 ttla-013..016, QuantHoist, SymFault, grammar, and E0 tele
     ;
     const t014_succ_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
     for ([_]u32{ 1, 4 }) |w| {
-        var r = check_text(t014_succ_err, t014_succ_cfg, .{
+        try expect_text_exit(t014_succ_err, t014_succ_cfg, .{
             .workers = w,
             .check_deadlock = false,
-        });
-        defer r.deinit(gpa);
-        try testing.expectEqual(@as(u8, 76), r.exit_code());
+        }, null, 76);
     }
 
     // ttla-015: lazy fcn_def inside primed record/tuple under ENABLED and Next.
@@ -9970,9 +9866,7 @@ test "v0123: corpus109 ttla-013..016, QuantHoist, SymFault, grammar, and E0 tele
         \\Prop == <>[]FALSE \/ <<TRUE>>[1]
         \\====
     ;
-    var r16b = check_text(t016_b, t013_cfg, .{ .workers = 1, .check_deadlock = false });
-    defer r16b.deinit(gpa);
-    try testing.expectEqual(@as(u8, 77), r16b.exit_code());
+    try expect_text_exit(t016_b, t013_cfg, .{ .workers = 1, .check_deadlock = false }, null, 77);
 
     // QuantHoist soundness: do not hoist x = 1 across partial i \div x = 1.
     const qh =
@@ -9984,12 +9878,10 @@ test "v0123: corpus109 ttla-013..016, QuantHoist, SymFault, grammar, and E0 tele
         \\Inv == ~(\E i \in {1, 2} : (i \div x = 1) /\ x = 1)
         \\====
     ;
-    var rqh = check_text(qh, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{
+    try expect_text_exit(qh, "INIT Init\nNEXT Next\nINVARIANT Inv\n", .{
         .workers = 1,
         .check_deadlock = false,
-    });
-    defer rqh.deinit(gpa);
-    try testing.expectEqual(@as(u8, 75), rqh.exit_code());
+    }, null, 75);
 
     // SymFault soundness: --symbolic must not falsely prove safety when Next faults at x = 1.
     const sf =
@@ -10082,9 +9974,9 @@ test "v014: WF non-var subscript short-circuits false action and empty init live
         \\====
     ;
     const wf_cfg = "SPECIFICATION Spec\nPROPERTY Liveness\n";
-    var wf_res = check_text(wf_tla, wf_cfg, .{ .workers = 1, .check_deadlock = false });
-    defer wf_res.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.property, wf_res.status);
+    try expect_text(wf_tla, wf_cfg, .{ .workers = 1, .check_deadlock = false }, .{
+        .status = .property,
+    });
 
     // 10k FuzzTLA crash (aec3d3dd0bf6): 0 initial states + PROPERTY Liveness must return ok
     // (0 distinct states) rather than panicking in liveness.check_liveness. The packed-graph

@@ -24,7 +24,10 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const pipeline = @import("pipeline.zig");
 const trace_viz = @import("trace_viz.zig");
+const promote_row = trace_viz.promote_row;
+const find_matching_row = trace_viz.find_matching_row;
 const jsonrpc = @import("jsonrpc.zig");
+const mem_util = @import("mem_util.zig");
 const lsp_text = @import("lsp_text.zig");
 
 const Allocator = std.mem.Allocator;
@@ -241,9 +244,7 @@ pub const DapSession = struct {
         assert(self.history.items.len <= max_history_steps);
         self.clear_session_model();
         for (self.breakpoints.items) |*bp| bp.deinit(self.gpa);
-        self.breakpoints.deinit(self.gpa);
-        self.var_handles.deinit(self.gpa);
-        self.history.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
         assert(self.bundle == null);
     }
 
@@ -520,7 +521,7 @@ pub const DapSession = struct {
         defer b.env.reset_scratch();
         b.env.eval_init(&init_rows) catch |err| if (err == error.OutOfMemory) return err;
 
-        if (find_matching_row_idx(self.gpa, &b.env, init_rows.items, step0, null, null)) |idx| {
+        if (find_matching_row(self.gpa, &b.env, init_rows.items, step0, null, null)) |idx| {
             return try promote_row(self.gpa, &b.env, init_rows.items[idx * n .. (idx + 1) * n]);
         }
         return try self.hydrate_step_by_eval(step0, n);
@@ -548,7 +549,7 @@ pub const DapSession = struct {
             b.env.eval_next(prev_vals, &succ_rows, &succ_acts) catch |err| {
                 if (err == error.OutOfMemory) return err;
             };
-            if (find_matching_row_idx(
+            if (find_matching_row(
                 self.gpa,
                 &b.env,
                 succ_rows.items,
@@ -729,14 +730,7 @@ pub const DapSession = struct {
     /// `[...]` of all outgoing responses and events.
     pub fn handle_message_batch(self: *DapSession, raw_input: []const u8) ![]u8 {
         assert(raw_input.len <= max_dap_bytes);
-        var msgs: std.ArrayList([]u8) = .empty;
-        defer {
-            for (msgs.items) |m| self.gpa.free(m);
-            msgs.deinit(self.gpa);
-        }
-        try self.handle_message(raw_input, &msgs);
-        assert(msgs.items.len <= 1024);
-        return jsonrpc.join_json_array(self.gpa, msgs.items);
+        return jsonrpc.handle_batch(self, DapSession.handle_message, raw_input);
     }
 
     fn dispatch_command(
@@ -2435,15 +2429,6 @@ fn page_limit(total: u32, start: usize, count: usize) usize {
     return lim;
 }
 
-fn promote_row(gpa: Allocator, env: *eval.ModelEnv, raw: []const ValueId) ![]ValueId {
-    assert(raw.len == env.var_count());
-    assert(raw.len > 0);
-    const out = try gpa.alloc(ValueId, raw.len);
-    errdefer gpa.free(out);
-    for (raw, 0..) |v, k| out[k] = try env.pool.promote(v);
-    return out;
-}
-
 fn rows_equal(p: *value.ValuePool, a: []const ValueId, b: []const ValueId) bool {
     assert(a.len == b.len);
     assert(a.len <= 4096);
@@ -2464,48 +2449,6 @@ fn hash_row(p: *value.ValuePool, row: []const ValueId) u64 {
     const out = value.ValuePool.mix_finish(h);
     assert(row.len == 0 or out != 0 or h == 0);
     return out;
-}
-
-fn find_matching_row_idx(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    rows: []const ValueId,
-    step: *const trace_viz.TraceStep,
-    acts_opt: ?[]const u32,
-    want_action: ?[]const u8,
-) ?usize {
-    const n = env.var_count();
-    assert(n > 0);
-    assert(rows.len % n == 0);
-    const count = rows.len / n;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    var first_match: ?usize = null;
-    var r: usize = 0;
-    while (r < count) : (r += 1) {
-        var all_ok = true;
-        for (env.vars.items, 0..) |vname, k| {
-            const want = step.find_var(env.name_text(vname)) orelse continue;
-            buf.clearRetainingCapacity();
-            env.pool.format_value(rows[r * n + k], &buf) catch {
-                all_ok = false;
-                break;
-            };
-            if (!std.mem.eql(u8, buf.items, want.value)) {
-                all_ok = false;
-                break;
-            }
-        }
-        if (!all_ok) continue;
-        if (first_match == null) first_match = r;
-        if (acts_opt != null and want_action != null) {
-            const a = env.actions.items[acts_opt.?[r]];
-            if (std.mem.startsWith(u8, want_action.?, env.name_text(a.name))) return r;
-        } else {
-            return r;
-        }
-    }
-    return first_match;
 }
 
 const ParsedHit = struct { op: HitOp = .none, target: u32 = 0 };

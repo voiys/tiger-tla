@@ -24,6 +24,7 @@ const Blake3 = std.crypto.hash.Blake3;
 const types = @import("types.zig");
 const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const ast_kids = @import("ast_kids.zig");
 const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
 const value = @import("value.zig");
@@ -1244,11 +1245,12 @@ const ParsedBundle = struct {
     ) Error!void {
         assert(stack.items.len == 0);
         if (root == invalid) return;
+        assert(root < self.store.nodes.items.len);
         try stack.append(gpa, root);
         var guard: usize = 0;
         while (stack.pop()) |nid| : (guard += 1) {
             assert(guard < ast_walk_cap);
-            if (nid == invalid) continue;
+            assert(nid < self.store.nodes.items.len);
             const e = self.store.nodes.items[nid];
             switch (e) {
                 .ident => |id| {
@@ -1261,7 +1263,7 @@ const ParsedBundle = struct {
                 },
                 else => {},
             }
-            try self.push_expr_children(gpa, e, stack);
+            try ast_kids.push_children_list(&self.store, gpa, stack, nid, .{ .reverse = true });
         }
         assert(stack.items.len == 0);
     }
@@ -1278,18 +1280,16 @@ const ParsedBundle = struct {
             hash_u8(h, 0xff);
             return;
         }
+        assert(root < self.store.nodes.items.len);
         try stack.append(gpa, root);
         var guard: usize = 0;
         while (stack.pop()) |nid| : (guard += 1) {
             assert(guard < ast_walk_cap);
-            if (nid == invalid) {
-                hash_u8(h, 0xff);
-                continue;
-            }
+            assert(nid < self.store.nodes.items.len);
             const e = self.store.nodes.items[nid];
             hash_u8(h, @backingInt(e));
             self.hash_expr_meta(h, e);
-            try self.push_expr_children(gpa, e, stack);
+            try ast_kids.push_children_list(&self.store, gpa, stack, nid, .{ .reverse = true });
         }
         assert(stack.items.len == 0);
     }
@@ -1317,6 +1317,7 @@ const ParsedBundle = struct {
         assert(self.usable);
         assert(@as(u64, b.names.start) + b.names.len <= self.store.str_ids.items.len);
         hash_u8(h, @intFromBool(b.is_tuple));
+        hash_u8(h, @intFromBool(b.set_node != invalid));
         self.hash_str_ids(h, b.names);
     }
 
@@ -1360,10 +1361,13 @@ const ParsedBundle = struct {
         hash_u32(h, @intCast(ds.len));
         for (ds) |did| {
             const d = self.store.defs.items[did];
+            assert(d.body == invalid or d.body < self.store.nodes.items.len);
             hash_bytes(h, self.text_of(d.name));
             self.hash_params(h, d.params);
             hash_u8(h, @intFromBool(d.is_local));
             hash_u8(h, @intFromBool(d.is_recursive));
+            hash_u8(h, @intFromBool(d.body != invalid));
+            hash_u8(h, @intFromBool(d.inst_id != invalid));
         }
         const is = ast.AstStore.get_slice(ast.InstId, &self.store.inst_ids, insts_r);
         hash_u32(h, @intCast(is.len));
@@ -1448,185 +1452,6 @@ const ParsedBundle = struct {
             .at_val, .if_expr => {},
         }
         assert(self.has_cfg);
-    }
-
-    fn push_expr_children(
-        self: *const ParsedBundle,
-        gpa: Allocator,
-        e: ast.Expr,
-        stack: *std.ArrayList(NodeId),
-    ) Error!void {
-        assert(stack.items.len < ast_walk_cap);
-        switch (e) {
-            .bool_lit, .int_lit, .str_lit, .ident, .at_val => {},
-            .op => |o| try self.push_node_range(gpa, o.args, stack),
-            .apply => |ap| try self.push_node_range(gpa, ap.args, stack),
-            .apply_expr => |ae| {
-                try self.push_node_range(gpa, ae.args, stack);
-                try stack.append(gpa, ae.callee);
-            },
-            .fcn_apply => |fa| {
-                try self.push_node_range(gpa, fa.args, stack);
-                try stack.append(gpa, fa.fcn);
-            },
-            .field_access => |fa| try stack.append(gpa, fa.rec),
-            .if_expr => |ie| {
-                try stack.append(gpa, ie.else_br);
-                try stack.append(gpa, ie.then_br);
-                try stack.append(gpa, ie.cond);
-            },
-            .case_expr => |ce| try self.push_case_children(gpa, ce.arms, ce.other, stack),
-            .let_in => |li| try self.push_let_children(gpa, li.defs, li.insts, li.body, stack),
-            .quant => |q| {
-                try stack.append(gpa, q.body);
-                try self.push_bounds(gpa, q.bounds, stack);
-            },
-            .choose => |ch| {
-                try stack.append(gpa, ch.body);
-                try stack.append(gpa, ch.bound.set_node);
-            },
-            .set_filter => |sf| {
-                try stack.append(gpa, sf.pred);
-                try stack.append(gpa, sf.bound.set_node);
-            },
-            .set_map => |sm| {
-                try stack.append(gpa, sm.elem);
-                try self.push_bounds(gpa, sm.bounds, stack);
-            },
-            .fcn_def => |fd| {
-                try stack.append(gpa, fd.body);
-                try self.push_bounds(gpa, fd.bounds, stack);
-            },
-            .record, .record_set => |r| try self.push_field_nodes(gpa, r, stack),
-            .except => |ex| try self.push_except_children(gpa, ex.base, ex.updates, stack),
-            .lambda => |lm| try stack.append(gpa, lm.body),
-            .temporal_quant => |tq| try stack.append(gpa, tq.body),
-            .label => |lb| try stack.append(gpa, lb.body),
-            .subexpr => |se| {
-                if (se.part == .bind_args) try self.push_node_range(gpa, se.part.bind_args, stack);
-                try stack.append(gpa, se.base);
-            },
-        }
-        assert(stack.items.len <= ast_walk_cap);
-    }
-
-    fn push_case_children(
-        self: *const ParsedBundle,
-        gpa: Allocator,
-        arms_r: ast.RangeSlice,
-        other: NodeId,
-        stack: *std.ArrayList(NodeId),
-    ) Error!void {
-        assert(@as(u64, arms_r.start) + arms_r.len <= self.store.case_arms.items.len);
-        try stack.append(gpa, other);
-        const arms = ast.AstStore.get_slice(ast.CaseArm, &self.store.case_arms, arms_r);
-        var k = arms.len;
-        while (k > 0) {
-            k -= 1;
-            try stack.append(gpa, arms[k].body);
-            try stack.append(gpa, arms[k].guard);
-        }
-        assert(stack.items.len <= ast_walk_cap);
-    }
-
-    fn push_field_nodes(
-        self: *const ParsedBundle,
-        gpa: Allocator,
-        r: ast.RangeSlice,
-        stack: *std.ArrayList(NodeId),
-    ) Error!void {
-        assert(@as(u64, r.start) + r.len <= self.store.field_nodes.items.len);
-        const fs = ast.AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, r);
-        var k = fs.len;
-        while (k > 0) {
-            k -= 1;
-            try stack.append(gpa, fs[k].node);
-        }
-        assert(stack.items.len <= ast_walk_cap);
-    }
-
-    fn push_let_children(
-        self: *const ParsedBundle,
-        gpa: Allocator,
-        defs_r: ast.RangeSlice,
-        insts_r: ast.RangeSlice,
-        body: NodeId,
-        stack: *std.ArrayList(NodeId),
-    ) Error!void {
-        assert(stack.items.len < ast_walk_cap);
-        try stack.append(gpa, body);
-        const ds = ast.AstStore.get_slice(ast.DefId, &self.store.def_ids, defs_r);
-        for (ds) |did| try stack.append(gpa, self.store.defs.items[did].body);
-        const is = ast.AstStore.get_slice(ast.InstId, &self.store.inst_ids, insts_r);
-        for (is) |iid| {
-            const subs = ast.AstStore.get_slice(
-                ast.Subst,
-                &self.store.substs,
-                self.store.insts.items[iid].substs,
-            );
-            for (subs) |sub| try stack.append(gpa, sub.expr);
-        }
-        assert(stack.items.len <= ast_walk_cap);
-    }
-
-    fn push_except_children(
-        self: *const ParsedBundle,
-        gpa: Allocator,
-        base: NodeId,
-        updates_r: ast.RangeSlice,
-        stack: *std.ArrayList(NodeId),
-    ) Error!void {
-        assert(stack.items.len < ast_walk_cap);
-        const ups = ast.AstStore.get_slice(ast.ExceptUpdate, &self.store.except_updates, updates_r);
-        var k = ups.len;
-        while (k > 0) {
-            k -= 1;
-            try stack.append(gpa, ups[k].value);
-            const ps = ast.AstStore.get_slice(
-                ast.ExceptPathElem,
-                &self.store.except_paths,
-                ups[k].path,
-            );
-            var j = ps.len;
-            while (j > 0) {
-                j -= 1;
-                if (!ps[j].is_field) try stack.append(gpa, ps[j].key_node);
-            }
-        }
-        try stack.append(gpa, base);
-        assert(stack.items.len <= ast_walk_cap);
-    }
-
-    fn push_node_range(
-        self: *const ParsedBundle,
-        gpa: Allocator,
-        r: ast.RangeSlice,
-        stack: *std.ArrayList(NodeId),
-    ) Error!void {
-        assert(@as(u64, r.start) + r.len <= self.store.node_ids.items.len);
-        const xs = ast.AstStore.get_slice(NodeId, &self.store.node_ids, r);
-        var k = xs.len;
-        while (k > 0) {
-            k -= 1;
-            try stack.append(gpa, xs[k]);
-        }
-        assert(stack.items.len <= ast_walk_cap);
-    }
-
-    fn push_bounds(
-        self: *const ParsedBundle,
-        gpa: Allocator,
-        r: ast.RangeSlice,
-        stack: *std.ArrayList(NodeId),
-    ) Error!void {
-        assert(@as(u64, r.start) + r.len <= self.store.bounds.items.len);
-        const bs = ast.AstStore.get_slice(ast.Bound, &self.store.bounds, r);
-        var k = bs.len;
-        while (k > 0) {
-            k -= 1;
-            try stack.append(gpa, bs[k].set_node);
-        }
-        assert(stack.items.len <= ast_walk_cap);
     }
 };
 
@@ -2388,8 +2213,8 @@ pub fn prune_cache(
 // ==================================================================== Unit Tests
 
 const testing = std.testing;
-const module_loader = @import("module_loader.zig");
 const general_bfs = @import("general_bfs.zig");
+const test_support = @import("test_support.zig");
 
 const spec_base =
     \\---- MODULE CacheCounter ----
@@ -2442,33 +2267,6 @@ const cfg_safe_alt =
     \\NEXT Next
     \\INVARIANT SafeAlt
 ;
-
-fn test_build_env(
-    gpa: Allocator,
-    io: std.Io,
-    strings: *intern.StringPool,
-    store: *ast.AstStore,
-    cfg: *ast.CfgSpec,
-    env: *ModelEnv,
-    tla_src: []const u8,
-    cfg_src: []const u8,
-) !void {
-    try strings.init_in_place(gpa);
-    errdefer strings.deinit(gpa);
-    ast.AstStore.init_in_place(store);
-    errdefer store.deinit(gpa);
-    ast.CfgSpec.init_in_place(cfg);
-    errdefer cfg.deinit(gpa);
-    var diag: parser.Diagnostic = .{};
-    var loaded: module_loader.Loaded = undefined;
-    try module_loader.load_source(gpa, io, strings, store, tla_src, &loaded, &diag);
-    const root = loaded.root;
-    loaded.deinit(gpa);
-    try cfg_parser.parse(gpa, strings, cfg_src, cfg);
-    var err_txt: std.ArrayList(u8) = .empty;
-    defer err_txt.deinit(gpa);
-    try eval.ModelEnv.init_in_place_seeded(env, gpa, strings, store, root, cfg, &err_txt, io, null);
-}
 
 test "cache: BLAKE3 key canonicalization, Stage 1 invalidation, and Stage 2 invariance" {
     const gpa = testing.allocator;
@@ -2565,13 +2363,10 @@ test "cache: per-invariant closure digests and Stage 2 deadlock keying" {
 test "cache: Stage 1 put/get hit/miss and .tla/.cfg invalidation" {
     if (comptime is_wasm) return;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const io = tio.io();
+    const dir = try tio.dir_path(gpa);
     defer gpa.free(dir);
 
     const mod_base = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
@@ -2619,32 +2414,21 @@ test "cache: Stage 1 put/get hit/miss and .tla/.cfg invalidation" {
 test "cache: Stage 2 invariant-only edit re-checks cached states without re-running BFS" {
     if (comptime is_wasm) return;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const io = tio.io();
+    const dir = try tio.dir_path(gpa);
     defer gpa.free(dir);
 
     // 1. First run: BFS explores Counter with Safe invariant and populates Stage 2 cache.
-    var s1: intern.StringPool = undefined;
-    var ast1: ast.AstStore = undefined;
-    var cfg1: ast.CfgSpec = undefined;
-    var env1: ModelEnv = undefined;
-    try test_build_env(gpa, io, &s1, &ast1, &cfg1, &env1, spec_base, cfg_safe);
-    defer {
-        env1.deinit();
-        cfg1.deinit(gpa);
-        ast1.deinit(gpa);
-        s1.deinit(gpa);
-    }
+    var m1: test_support.TestModel = undefined;
+    try m1.init_loaded_in_place(gpa, spec_base, cfg_safe);
+    defer m1.deinit(gpa);
     var bfs_rows: std.ArrayList(ValueId) = .empty;
     defer bfs_rows.deinit(gpa);
     var bfs_res = try general_bfs.run_general_bfs_with_rows(
         gpa,
-        &env1,
+        &m1.env,
         .{ .check_deadlock = false },
         null,
         &bfs_rows,
@@ -2655,7 +2439,7 @@ test "cache: Stage 2 invariant-only edit re-checks cached states without re-runn
 
     const mod_base = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
     const keys_safe = try compute_keys(gpa, &.{ .modules = &mod_base, .cfg_bytes = cfg_safe });
-    var st2 = (try Stage2Entry.from_rows(gpa, &env1, .{
+    var st2 = (try Stage2Entry.from_rows(gpa, &m1.env, .{
         .generated = bfs_res.generated,
         .distinct = bfs_res.distinct,
         .depth = bfs_res.depth,
@@ -2673,24 +2457,16 @@ test "cache: Stage 2 invariant-only edit re-checks cached states without re-runn
     try testing.expect(!digest_eql(keys_safe.stage1, keys_tight.stage1));
     try testing.expect(digest_eql(keys_safe.stage2, keys_tight.stage2));
 
-    var s2: intern.StringPool = undefined;
-    var ast2: ast.AstStore = undefined;
-    var cfg2: ast.CfgSpec = undefined;
-    var env2: ModelEnv = undefined;
-    try test_build_env(gpa, io, &s2, &ast2, &cfg2, &env2, spec_base, cfg_tight);
-    defer {
-        env2.deinit();
-        cfg2.deinit(gpa);
-        ast2.deinit(gpa);
-        s2.deinit(gpa);
-    }
+    var m2: test_support.TestModel = undefined;
+    try m2.init_loaded_in_place(gpa, spec_base, cfg_tight);
+    defer m2.deinit(gpa);
     var hit2 = switch (try get_stage2(gpa, io, dir, keys_tight.stage2)) {
         .hit => |e| e,
         .miss => return error.UnexpectedMiss,
     };
     defer hit2.deinit(gpa);
 
-    var recheck_bad = (try recheck_invariants_from_stage2(gpa, &env2, &hit2)) orelse
+    var recheck_bad = (try recheck_invariants_from_stage2(gpa, &m2.env, &hit2)) orelse
         return error.UnexpectedNull;
     defer recheck_bad.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.invariant, recheck_bad.status);
@@ -2698,18 +2474,10 @@ test "cache: Stage 2 invariant-only edit re-checks cached states without re-runn
     try testing.expectEqual(@as(u64, 12), recheck_bad.distinct);
 
     // 3. Edit cfg to INVARIANT SafeAlt -> Stage 2 HITS and passes directly!
-    var s3: intern.StringPool = undefined;
-    var ast3: ast.AstStore = undefined;
-    var cfg3: ast.CfgSpec = undefined;
-    var env3: ModelEnv = undefined;
-    try test_build_env(gpa, io, &s3, &ast3, &cfg3, &env3, spec_base, cfg_safe_alt);
-    defer {
-        env3.deinit();
-        cfg3.deinit(gpa);
-        ast3.deinit(gpa);
-        s3.deinit(gpa);
-    }
-    var recheck_ok = (try recheck_invariants_from_stage2(gpa, &env3, &hit2)) orelse
+    var m3: test_support.TestModel = undefined;
+    try m3.init_loaded_in_place(gpa, spec_base, cfg_safe_alt);
+    defer m3.deinit(gpa);
+    var recheck_ok = (try recheck_invariants_from_stage2(gpa, &m3.env, &hit2)) orelse
         return error.UnexpectedNull;
     defer recheck_ok.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.ok, recheck_ok.status);
@@ -2719,13 +2487,10 @@ test "cache: Stage 2 invariant-only edit re-checks cached states without re-runn
 test "cache: corrupt checksum, truncated, and tampered files recover as clean miss" {
     if (comptime is_wasm) return;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const io = tio.io();
+    const dir = try tio.dir_path(gpa);
     defer gpa.free(dir);
 
     const mod_base = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
@@ -2777,13 +2542,10 @@ test "cache: corrupt checksum, truncated, and tampered files recover as clean mi
 test "cache: bounded pruning evicts oldest entries by entry count and byte budget" {
     if (comptime is_wasm) return;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const io = tio.io();
+    const dir = try tio.dir_path(gpa);
     defer gpa.free(dir);
 
     var keys: [5]Digest = undefined;
@@ -2825,31 +2587,20 @@ test "cache: bounded pruning evicts oldest entries by entry count and byte budge
 test "cache: Stage 2 hits when invariant body is edited inside .tla and catches violation" {
     if (comptime is_wasm) return;
     const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const io = tio.io();
+    const dir = try tio.dir_path(gpa);
     defer gpa.free(dir);
 
-    var s1: intern.StringPool = undefined;
-    var ast1: ast.AstStore = undefined;
-    var cfg1: ast.CfgSpec = undefined;
-    var env1: ModelEnv = undefined;
-    try test_build_env(gpa, io, &s1, &ast1, &cfg1, &env1, spec_base, cfg_safe);
-    defer {
-        env1.deinit();
-        cfg1.deinit(gpa);
-        ast1.deinit(gpa);
-        s1.deinit(gpa);
-    }
+    var m1: test_support.TestModel = undefined;
+    try m1.init_loaded_in_place(gpa, spec_base, cfg_safe);
+    defer m1.deinit(gpa);
     var rows: std.ArrayList(ValueId) = .empty;
     defer rows.deinit(gpa);
     var bfs_res = try general_bfs.run_general_bfs_with_rows(
         gpa,
-        &env1,
+        &m1.env,
         .{ .check_deadlock = false },
         null,
         &rows,
@@ -2857,7 +2608,7 @@ test "cache: Stage 2 hits when invariant body is edited inside .tla and catches 
     defer bfs_res.deinit(gpa);
     const m_base = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
     const k_base = try compute_keys(gpa, &.{ .modules = &m_base, .cfg_bytes = cfg_safe });
-    var st2 = (try Stage2Entry.from_rows(gpa, &env1, .{
+    var st2 = (try Stage2Entry.from_rows(gpa, &m1.env, .{
         .generated = bfs_res.generated,
         .distinct = bfs_res.distinct,
         .depth = bfs_res.depth,
@@ -2879,18 +2630,10 @@ test "cache: Stage 2 hits when invariant body is edited inside .tla and catches 
     var hit = (try get_stage2(gpa, io, dir, k_edit.stage2)).hit;
     defer hit.deinit(gpa);
 
-    var s2: intern.StringPool = undefined;
-    var ast2: ast.AstStore = undefined;
-    var cfg2: ast.CfgSpec = undefined;
-    var env2: ModelEnv = undefined;
-    try test_build_env(gpa, io, &s2, &ast2, &cfg2, &env2, spec_edited_inv, cfg_safe);
-    defer {
-        env2.deinit();
-        cfg2.deinit(gpa);
-        ast2.deinit(gpa);
-        s2.deinit(gpa);
-    }
-    var recheck = (try recheck_invariants_from_stage2(gpa, &env2, &hit)) orelse
+    var m2: test_support.TestModel = undefined;
+    try m2.init_loaded_in_place(gpa, spec_edited_inv, cfg_safe);
+    defer m2.deinit(gpa);
+    var recheck = (try recheck_invariants_from_stage2(gpa, &m2.env, &hit)) orelse
         return error.UnexpectedNull;
     defer recheck.deinit(gpa);
     try testing.expectEqual(types.CheckStatus.invariant, recheck.status);

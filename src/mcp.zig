@@ -23,6 +23,7 @@ const parser = eng.parser;
 const pipeline = eng.pipeline;
 const skill = @import("skill.zig");
 const symbolic = eng.symbolic;
+const test_support = eng.test_support;
 const trace_mod = eng.trace;
 const types = eng.types;
 const unicode_norm = eng.unicode_norm;
@@ -1983,19 +1984,17 @@ test "mcp P0: conform JSON exposes ignored, ambiguous, notes; unreadable cfg ret
     );
 
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "McpCfg.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("McpCfg.tla",
         \\---- MODULE McpCfg ----
         \\VARIABLE x
         \\Init == x = 0
         \\Next == x' = x
         \\====
-    });
-    try tmp.dir.createDirPath(io, "McpCfg.cfg");
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "McpCfg.tla" });
+    );
+    try tmp.tmp.dir.createDirPath(io, "McpCfg.cfg");
+    const spec_p = try tmp.join(gpa, "McpCfg.tla");
     defer gpa.free(spec_p);
 
     var srv = Server.init(gpa, io);
@@ -2016,14 +2015,14 @@ test "mcp P0: conform JSON exposes ignored, ambiguous, notes; unreadable cfg ret
 test "mcp P1: sibling cfg keeps file pipeline for local EXTENDS and prove reports inferred_cfg" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.tla", .data =
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    try tmp.write_file("Helper.tla",
         \\---- MODULE Helper ----
         \\HelperZero == 0
         \\====
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "MainSib.tla", .data =
+    );
+    try tmp.write_file("MainSib.tla",
         \\---- MODULE MainSib ----
         \\EXTENDS Helper
         \\VARIABLE x
@@ -2031,14 +2030,12 @@ test "mcp P1: sibling cfg keeps file pipeline for local EXTENDS and prove report
         \\Next == x' = x
         \\Inv == x = 0
         \\====
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "MainSib.cfg",
-        .data = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-    });
-    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer gpa.free(base);
-    const spec_p = try std.fs.path.join(gpa, &.{ base, "MainSib.tla" });
+    );
+    try tmp.write_file(
+        "MainSib.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    const spec_p = try tmp.join(gpa, "MainSib.tla");
     defer gpa.free(spec_p);
 
     var srv = Server.init(gpa, io);
