@@ -317,7 +317,7 @@ pub const Stage2Meta = struct {
             .init_generated = self.init_generated,
             .init_distinct = self.init_distinct,
             .outdegree = self.outdegree,
-            .used_bitpack = true,
+            .used_bitpack = false,
         };
     }
 };
@@ -335,47 +335,13 @@ pub const Stage2Entry = struct {
     packed_kind: u8 = 0,
     layout_digest: Digest = @splat(0),
 
-    /// Takes ownership of `words` (raw packed state bytes).
-    pub fn from_packed(
-        gpa: Allocator,
-        env: *const ModelEnv,
-        meta: Stage2Meta,
-        packed_kind: u8,
-        layout_digest: Digest,
-        words: []u8,
-        count: u32,
-    ) Error!Stage2Entry {
-        assert(packed_kind >= 1);
-        assert(count == 0 or words.len % count == 0);
-        const n = env.var_count();
-        var names = try gpa.alloc([]const u8, n);
-        var filled: usize = 0;
-        errdefer {
-            for (names[0..filled]) |nm| gpa.free(nm);
-            gpa.free(names);
-        }
-        for (env.vars.items, 0..) |sid, idx| {
-            names[idx] = try gpa.dupe(u8, env.name_text(sid));
-            filled = idx + 1;
-        }
-        return .{
-            .meta = meta,
-            .var_count = n,
-            .state_count = count,
-            .var_names = names,
-            .encoded_rows = words,
-            .packed_kind = packed_kind,
-            .layout_digest = layout_digest,
-        };
-    }
-
     pub fn from_rows(
         gpa: Allocator,
         env: *const ModelEnv,
         meta: Stage2Meta,
         rows: []const ValueId,
         state_depths: []const u32,
-    ) Error!Stage2Entry {
+    ) Error!?Stage2Entry {
         const n = env.var_count();
         assert(n <= max_var_count);
         assert(if (n == 0) rows.len == 0 else rows.len % n == 0);
@@ -383,36 +349,41 @@ pub const Stage2Entry = struct {
         assert(state_depths.len == 0 or state_depths.len == count);
         var names = try gpa.alloc([]const u8, n);
         var filled: usize = 0;
-        errdefer {
+        var depths: []u32 = &.{};
+        var buf: std.ArrayList(u8) = .empty;
+        var ok = false;
+        defer if (!ok) {
+            buf.deinit(gpa);
+            if (depths.len > 0) gpa.free(depths);
             for (names[0..filled]) |s| gpa.free(s);
-            gpa.free(names);
-        }
+            if (names.len > 0) gpa.free(names);
+        };
         for (env.vars.items, 0..) |sid, idx| {
             names[idx] = try gpa.dupe(u8, env.name_text(sid));
             filled = idx + 1;
         }
-        const depths = if (state_depths.len > 0)
+        depths = if (state_depths.len > 0)
             try gpa.dupe(u32, state_depths)
         else
             try gpa.alloc(u32, 0);
-        errdefer if (depths.len > 0) gpa.free(depths);
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(gpa);
         var s: usize = 0;
         while (s < count) : (s += 1) {
             const row = rows[s * n ..][0..n];
             disk_store.encode_row(gpa, &env.pool, row, &buf) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => unreachable,
+                else => return null,
             };
+            if (buf.items.len > 256 * 1024 * 1024) return null;
         }
+        const encoded = try buf.toOwnedSlice(gpa);
+        ok = true;
         return .{
             .meta = meta,
             .var_count = n,
             .state_count = count,
             .var_names = names,
             .state_depths = depths,
-            .encoded_rows = try buf.toOwnedSlice(gpa),
+            .encoded_rows = encoded,
         };
     }
 
@@ -2684,13 +2655,13 @@ test "cache: Stage 2 invariant-only edit re-checks cached states without re-runn
 
     const mod_base = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
     const keys_safe = try compute_keys(gpa, &.{ .modules = &mod_base, .cfg_bytes = cfg_safe });
-    var st2 = try Stage2Entry.from_rows(gpa, &env1, .{
+    var st2 = (try Stage2Entry.from_rows(gpa, &env1, .{
         .generated = bfs_res.generated,
         .distinct = bfs_res.distinct,
         .depth = bfs_res.depth,
         .init_generated = bfs_res.init_generated,
         .init_distinct = bfs_res.init_distinct,
-    }, bfs_rows.items, &.{});
+    }, bfs_rows.items, &.{})).?;
     defer st2.deinit(gpa);
     try testing.expectEqual(
         WriteStatus.written,
@@ -2886,13 +2857,13 @@ test "cache: Stage 2 hits when invariant body is edited inside .tla and catches 
     defer bfs_res.deinit(gpa);
     const m_base = [_]ModuleSlice{.{ .name = "CacheCounter", .bytes = spec_base }};
     const k_base = try compute_keys(gpa, &.{ .modules = &m_base, .cfg_bytes = cfg_safe });
-    var st2 = try Stage2Entry.from_rows(gpa, &env1, .{
+    var st2 = (try Stage2Entry.from_rows(gpa, &env1, .{
         .generated = bfs_res.generated,
         .distinct = bfs_res.distinct,
         .depth = bfs_res.depth,
         .init_generated = bfs_res.init_generated,
         .init_distinct = bfs_res.init_distinct,
-    }, rows.items, &.{});
+    }, rows.items, &.{})).?;
     defer st2.deinit(gpa);
     try testing.expectEqual(
         WriteStatus.written,

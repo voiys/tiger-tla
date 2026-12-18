@@ -1,4 +1,4 @@
-//! Shared generation-based spin/futex barrier for parallel BFS engines (`aot`, `bitpack_bfs`,
+//! Shared generation-based spin/futex barrier for parallel BFS engines (`aot` and
 //! `general_bfs`).
 
 const std = @import("std");

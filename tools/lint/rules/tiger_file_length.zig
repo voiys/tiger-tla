@@ -230,11 +230,10 @@ test "invalid: a pin does not cover a differently named file" {
 /// Files over `Config.max_lines` when the rule landed, at their size then.
 pub const legacy_limits = [_]FileLimit{
     .{ .path = "src/auto_symmetry.zig", .max_lines = 2322 },
-    .{ .path = "src/bitpack_bfs.zig", .max_lines = 3666 },
-    .{ .path = "src/bitpack_infer.zig", .max_lines = 10089 },
-    .{ .path = "src/bitpack_ir.zig", .max_lines = 3614 },
+    .{ .path = "src/bitpack_infer.zig", .max_lines = 8178 },
+    .{ .path = "src/bitpack_ir.zig", .max_lines = 2022 },
     .{ .path = "src/btor2.zig", .max_lines = 6875 },
-    .{ .path = "src/cache.zig", .max_lines = 3223 },
+    .{ .path = "src/cache.zig", .max_lines = 3194 },
     .{ .path = "src/community.zig", .max_lines = 3201 },
     .{ .path = "src/conform.zig", .max_lines = 2450 },
     .{ .path = "src/dap.zig", .max_lines = 2824 },
@@ -260,7 +259,7 @@ pub const legacy_limits = [_]FileLimit{
     .{ .path = "src/mutate.zig", .max_lines = 2874 },
     .{ .path = "src/packed_row.zig", .max_lines = 3320 },
     .{ .path = "src/parser.zig", .max_lines = 2733 },
-    .{ .path = "src/pipeline.zig", .max_lines = 10558 },
+    .{ .path = "src/pipeline.zig", .max_lines = 10120 },
     .{ .path = "src/por.zig", .max_lines = 2818 },
     .{ .path = "src/portfolio.zig", .max_lines = 2044 },
     .{ .path = "src/smt.zig", .max_lines = 3370 },

@@ -6,10 +6,10 @@
 //! known verdict (reachable invariant violations, certain deadlocks, CONSTRAINT traps and
 //! out-of-domain EXCEPT no-ops).
 //!
-//! Every case runs with `tier_mode = .compare_tiers` at 1 and 4 workers (the general and bitpack
-//! tiers must agree exactly) and with `.auto` at 1 worker (the bitpack tier with packed liveness
-//! when it accepts the model), each under a leak-checking allocator. With `--tlc`, sampled cases
-//! also run on Java TLC and must match its exit code, generated and distinct counts and depth.
+//! Every case runs with `tier_mode = .compare_tiers` at 1 and 4 workers (general vs the native
+//! packed JIT tier, `aot.try_run_jit`, must agree; a JIT decline falls back to general) and with
+//! `.auto` at 1 worker (packed JIT; temporal uses general), each under a leak-checking allocator.
+//! With `--tlc`, sampled cases also run on Java TLC and must match its exit code, counts, depth.
 //!
 //! Case `i` of a run with `--seed S` uses the case seed `S + i`, so `--seed <case seed> --iters 1`
 //! replays one case. Nothing here recurses: generation and checking are straight-line loops.
@@ -1078,7 +1078,7 @@ fn engine_failure(case: *const Case, v: *const Verdict) ?[]const u8 {
     const c = &v.auto_w1;
     assert(case.tla.len > 0);
     assert(a.message_len <= message_capacity);
-    if (a.tier_mismatch or b.tier_mismatch) return "the bitpack and general tiers disagree";
+    if (a.tier_mismatch or b.tier_mismatch) return "the packed JIT and general tiers disagree";
     switch (a.status) {
         .ok, .invariant, .deadlock, .property => {},
         else => return "the engine failed on a valid generated spec",

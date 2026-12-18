@@ -6,12 +6,9 @@ const value = @import("value.zig");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
 const ir = @import("bitpack_ir.zig");
-const bfs = @import("bitpack_bfs.zig");
 const types = @import("types.zig");
 const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
-const general_bfs = @import("general_bfs.zig");
-
 const Allocator = std.mem.Allocator;
 pub const Error = ir.Bail || error{OutOfMemory};
 const Id = value.ValueId;
@@ -1526,9 +1523,6 @@ noinline fn Compiler(comptime Word: type) type {
         at_type: ?Scalar = null,
         sym_ops: std.ArrayList(ir.SymOp) = .empty,
         sym_maps: std.ArrayList(u16) = .empty,
-        /// CPU BFS only: try the sort-based `ir.ColumnSym` canonicalizer before enumerating the
-        /// group. Other consumers (GPU lowering) need the enumerated `perm_count > 0` form.
-        column_symmetry: bool = false,
         work: std.ArrayList(ExprTask) = .empty,
         expr_steps: u32 = 0,
         goals: std.ArrayList(Goal) = .empty,
@@ -6341,497 +6335,12 @@ noinline fn Compiler(comptime Word: type) type {
             } });
         }
 
-        // ------------------------------------------------ column-decomposable symmetry
-
-        const SymNode = struct { node: ast.NodeId, env: u32 };
-
-        /// Symmetric blocks of model values from `Permutations(S1) \cup ...`. `gens[e]` is the
-        /// star transposition swapping element `e` with its block's first element.
-        const ColBlocks = struct {
-            elems: [ir.max_col_elems]Id = undefined,
-            elem_block: [ir.max_col_elems]u8 = undefined,
-            count: u8 = 0,
-            block_count: u8 = 0,
-            block_start: [ir.max_col_blocks]u8 = @splat(0),
-            block_len: [ir.max_col_blocks]u8 = @splat(0),
-            gens: [ir.max_col_elems]SymPerm = undefined,
-            group_order: u64 = 1,
-
-            fn start_of(self: *const ColBlocks, e: u16) u16 {
-                assert(e < self.count);
-                assert(self.elem_block[e] < self.block_count);
-                return self.block_start[self.elem_block[e]];
-            }
-
-            fn is_start(self: *const ColBlocks, e: u16) bool {
-                assert(e < self.count);
-                assert(self.block_count > 0);
-                return self.start_of(e) == e;
-            }
-
-            /// Image of element `o` under the star transposition of non-start element `e`.
-            fn swap(self: *const ColBlocks, e: u16, o: u16) u16 {
-                assert(e < self.count and o < self.count);
-                assert(!self.is_start(e));
-                const s = self.start_of(e);
-                return if (o == e) s else if (o == s) e else o;
-            }
-        };
-
-        const ColBuild = struct {
-            blocks: ColBlocks,
-            ops: std.ArrayList(ir.ColOp) = .empty,
-            doms: std.ArrayList(ir.ColDomain) = .empty,
-            owner: std.ArrayList(u16) = .empty,
-            class: std.ArrayList(u16) = .empty,
-            inv: std.ArrayList(u16) = .empty,
-        };
-
-        const ColAttempt = struct {
-            no_ops: bool = false,
-            group_order: u64 = 0,
-        };
-
-        fn col_push(
-            stack: *[32]SymNode,
-            sp: *usize,
-            nodes: []const ast.NodeId,
-            e: u32,
-        ) Error!void {
-            assert(sp.* <= stack.len);
-            assert(nodes.len <= std.math.maxInt(u32));
-            if (sp.* + nodes.len > stack.len) return error.Bail;
-            var idx = nodes.len;
-            while (idx > 0) {
-                idx -= 1;
-                stack[sp.*] = .{ .node = nodes[idx], .env = e };
-                sp.* += 1;
-            }
-        }
-
-        fn col_permutations_arg(ctx: Context, cur: SymNode) Error!?ast.NodeId {
-            assert(cur.env < ctx.env.cells.items.len);
-            const e = ctx.env.node(cur.node);
-            if (e != .apply) return null;
-            const args = ctx.env.node_ids(e.apply.args);
-            assert(args.len <= std.math.maxInt(u32));
-            const ap = e.apply;
-            const res = ctx.env.resolve_ref(ap.op_name, ap.module_alias, cur.env, args) catch |err|
-                return eval_error(err);
-            if (res.kind != .builtin) return null;
-            if (stdlib.table[res.builtin].info.id != .permutations) return null;
-            if (args.len != 1) return error.Bail;
-            return args[0];
-        }
-
-        /// Walks `SYMMETRY` without evaluating it: only `Permutations(S)`, `\cup`, labels, and
-        /// definitions expanding to them are accepted.
-        fn col_perm_sets(
-            ctx: Context,
-            root: eval.Pred,
-            out: *[ir.max_col_blocks]SymNode,
-        ) Error!usize {
-            assert(root.node != none);
-            assert(root.env < ctx.env.cells.items.len);
-            var stack: [32]SymNode = undefined;
-            stack[0] = .{ .node = root.node, .env = root.env };
-            var sp: usize = 1;
-            var count: usize = 0;
-            var hops: u32 = 0;
-            while (sp > 0) : (hops += 1) {
-                if (hops >= 64) return error.Bail;
-                sp -= 1;
-                const cur = stack[sp];
-                switch (ctx.env.node(cur.node)) {
-                    .label => |l| try col_push(&stack, &sp, &.{l.body}, cur.env),
-                    .op => |o| {
-                        if (o.kind != .cup) return error.Bail;
-                        try col_push(&stack, &sp, ctx.env.node_ids(o.args), cur.env);
-                    },
-                    .ident, .apply => {
-                        if (try col_permutations_arg(ctx, cur)) |arg| {
-                            if (count >= out.len) return error.Bail;
-                            out[count] = .{ .node = arg, .env = cur.env };
-                            count += 1;
-                            continue;
-                        }
-                        const exp = (ctx.env.expand_goal(cur.node, cur.env) catch |err|
-                            return eval_error(err)) orelse return error.Bail;
-                        try col_push(&stack, &sp, &.{exp.node}, exp.env);
-                    },
-                    else => return error.Bail,
-                }
-            }
-            if (count == 0) return error.Bail;
-            return count;
-        }
-
-        fn col_load_blocks(ctx: Context, sp: eval.Pred) Error!ColBlocks {
-            assert(sp.node != none);
-            var sets: [ir.max_col_blocks]SymNode = undefined;
-            const n_sets = try col_perm_sets(ctx, sp, &sets);
-            assert(n_sets >= 1 and n_sets <= ir.max_col_blocks);
-            var out: ColBlocks = .{};
-            for (sets[0..n_sets]) |sn| {
-                const pred: eval.Pred = .{ .name = sp.name, .node = sn.node, .env = sn.env };
-                const sv = ctx.env.eval_value(pred, null, null) catch |err| return eval_error(err);
-                const items = try ctx.elements(sv, ir.max_col_elems);
-                if (items.len <= 1) continue;
-                if (out.count + items.len > ir.max_col_elems) return error.Bail;
-                const b = out.block_count;
-                out.block_start[b] = out.count;
-                out.block_len[b] = @intCast(items.len);
-                for (items, 1..) |id, k| {
-                    if (ctx.env.pool.tag(id) != .model_v) return error.Bail;
-                    if (try ctx.find(out.elems[0..out.count], id) != null) return error.Bail;
-                    out.elems[out.count] = id;
-                    out.elem_block[out.count] = b;
-                    out.count += 1;
-                    out.group_order = out.group_order *| k;
-                }
-                out.block_count += 1;
-            }
-            if (out.block_count == 0) return error.Bail;
-            try col_star_gens(ctx, &out);
-            return out;
-        }
-
-        fn col_star_gens(ctx: Context, blocks: *ColBlocks) Error!void {
-            assert(blocks.block_count >= 1);
-            assert(blocks.count <= ir.max_col_elems);
-            for (0..blocks.count) |e| {
-                if (blocks.is_start(@intCast(e))) continue;
-                const s = blocks.start_of(@intCast(e));
-                const pairs = try ctx.gpa.alloc(SymPair, 2);
-                pairs[0] = .{ .src = blocks.elems[s], .dst = blocks.elems[e] };
-                pairs[1] = .{ .src = blocks.elems[e], .dst = blocks.elems[s] };
-                blocks.gens[e] = pairs;
-            }
-        }
-
-        /// `img[e * n + i]` = index of the image of `items[i]` under generator `e`.
-        fn col_images(self: *Self, blocks: *const ColBlocks, items: []const Id) Error![]u16 {
-            assert(items.len > 0 and items.len <= max_items);
-            assert(blocks.count >= 2);
-            const n = items.len;
-            const img = try self.ctx.gpa.alloc(u16, @as(usize, blocks.count) * n);
-            for (0..blocks.count) |e| {
-                for (0..n) |i| {
-                    if (blocks.is_start(@intCast(e))) {
-                        img[e * n + i] = @intCast(i);
-                        continue;
-                    }
-                    const v = try permute_value(self.ctx, blocks.gens[e], items[i]);
-                    const dst = (try self.ctx.find(items, v)) orelse return error.Bail;
-                    img[e * n + i] = @intCast(dst);
-                }
-            }
-            return img;
-        }
-
-        /// Assigns each item the unique element it moves with (or `col_none` when fixed).
-        fn col_owners(blocks: *const ColBlocks, img: []const u16, owner: []u16) Error!void {
-            const n = owner.len;
-            assert(img.len == @as(usize, blocks.count) * n);
-            for (0..n) |i| {
-                var moved: u16 = 0;
-                var moved_block: ?u8 = null;
-                var last: u16 = 0;
-                for (0..blocks.count) |e| {
-                    if (img[e * n + i] == i) continue;
-                    const b = blocks.elem_block[e];
-                    if (moved_block != null and moved_block.? != b) return error.Bail;
-                    moved_block = b;
-                    moved += 1;
-                    last = @intCast(e);
-                }
-                const b = moved_block orelse {
-                    owner[i] = ir.col_none;
-                    continue;
-                };
-                const start = blocks.block_start[b];
-                const len = blocks.block_len[b];
-                assert(moved >= 1 and moved < len);
-                if (len == 2) {
-                    owner[i] = if (i < img[@as(usize, start + 1) * n + i]) start else start + 1;
-                } else if (moved == len - 1) {
-                    owner[i] = start;
-                } else if (moved == 1) {
-                    owner[i] = last;
-                } else return error.Bail;
-            }
-        }
-
-        fn col_classes(
-            blocks: *const ColBlocks,
-            img: []const u16,
-            owner: []const u16,
-            class: []u16,
-        ) Error!u16 {
-            const n = owner.len;
-            assert(class.len == n);
-            assert(img.len == @as(usize, blocks.count) * n);
-            var classes: u16 = 0;
-            for (owner, class) |o, *c| {
-                if (o == ir.col_none or !blocks.is_start(o)) continue;
-                c.* = classes;
-                classes += 1;
-            }
-            for (owner, class, 0..) |o, *c, i| {
-                if (o == ir.col_none or blocks.is_start(o)) continue;
-                const partner = img[@as(usize, o) * n + i];
-                if (owner[partner] != blocks.start_of(o)) return error.Bail;
-                c.* = class[partner];
-            }
-            return classes;
-        }
-
-        /// Builds the (element, class) -> item table and checks it is total and injective.
-        fn col_inverse(
-            self: *Self,
-            blocks: *const ColBlocks,
-            owner: []const u16,
-            class: []const u16,
-            classes: u16,
-        ) Error![]u16 {
-            assert(owner.len == class.len);
-            assert(classes >= 1);
-            const inv = try self.ctx.gpa.alloc(u16, @as(usize, blocks.count) * classes);
-            @memset(inv, ir.col_none);
-            for (owner, class, 0..) |o, c, i| {
-                if (o == ir.col_none) continue;
-                const slot = @as(usize, o) * classes + c;
-                if (inv[slot] != ir.col_none) return error.Bail;
-                inv[slot] = @intCast(i);
-            }
-            for (owner, class) |o, c| {
-                if (o == ir.col_none or !blocks.is_start(o)) continue;
-                const b = blocks.elem_block[o];
-                const s = blocks.block_start[b];
-                for (s..s + blocks.block_len[b]) |e| {
-                    if (inv[e * classes + c] == ir.col_none) return error.Bail;
-                }
-            }
-            return inv;
-        }
-
-        /// The relabeling action agrees with the true action on every generator, so (both being
-        /// group actions) it agrees on the whole generated group.
-        fn col_verify(
-            blocks: *const ColBlocks,
-            img: []const u16,
-            owner: []const u16,
-            class: []const u16,
-            inv: []const u16,
-            classes: u16,
-        ) Error!void {
-            const n = owner.len;
-            assert(img.len == @as(usize, blocks.count) * n);
-            assert(classes == 0 or inv.len == @as(usize, blocks.count) * classes);
-            for (0..blocks.count) |e| {
-                if (blocks.is_start(@intCast(e))) continue;
-                for (0..n) |i| {
-                    const want: u16 = if (owner[i] == ir.col_none) @intCast(i) else want: {
-                        const o = blocks.swap(@intCast(e), owner[i]);
-                        break :want inv[@as(usize, o) * classes + class[i]];
-                    };
-                    if (want != img[e * n + i]) return error.Bail;
-                }
-            }
-        }
-
-        /// Registers `items` as a column domain, `null` when the group fixes every item, or
-        /// `error.Bail` when some item relates two symmetric elements.
-        fn col_domain(self: *Self, cb: *ColBuild, items: []const Id) Error!?u16 {
-            assert(items.len <= max_items);
-            assert(cb.blocks.count >= 2);
-            if (items.len == 0) return null;
-            const n = items.len;
-            const img = try self.col_images(&cb.blocks, items);
-            const owner = try self.ctx.gpa.alloc(u16, n);
-            const class = try self.ctx.gpa.alloc(u16, n);
-            @memset(class, 0);
-            try col_owners(&cb.blocks, img, owner);
-            const classes = try col_classes(&cb.blocks, img, owner, class);
-            if (classes == 0) {
-                for (owner) |o| assert(o == ir.col_none);
-                return null;
-            }
-            const inv = try self.col_inverse(&cb.blocks, owner, class, classes);
-            try col_verify(&cb.blocks, img, owner, class, inv, classes);
-            if (cb.doms.items.len >= std.math.maxInt(u16)) return error.Bail;
-            const gpa = self.ctx.gpa;
-            try cb.doms.append(gpa, .{
-                .start = @intCast(cb.owner.items.len),
-                .len = @intCast(n),
-                .classes = classes,
-                .inv_start = @intCast(cb.inv.items.len),
-            });
-            try cb.owner.appendSlice(gpa, owner);
-            try cb.class.appendSlice(gpa, class);
-            try cb.inv.appendSlice(gpa, inv);
-            return @intCast(cb.doms.items.len - 1);
-        }
-
-        fn col_add_scalar(
-            self: *Self,
-            cb: *ColBuild,
-            scalar: Scalar,
-            field: ir.Field,
-            invariant: *Word,
-        ) Error!void {
-            assert(cb.blocks.count >= 2);
-            assert(field.width <= 64);
-            const items: []const Id = switch (scalar) {
-                .boolean, .integer => return,
-                .enumeration => |xs| xs,
-                .subset => |xs| xs,
-            };
-            const dom = (try self.col_domain(cb, items)) orelse return;
-            const fbits = ir.mask64(field.width);
-            const fmask = Ops.set_field(Ops.zero, field.offset, field.width, fbits);
-            invariant.* = Ops.bit_and(invariant.*, Ops.bit_not(fmask));
-            try cb.ops.append(self.ctx.gpa, if (scalar == .enumeration)
-                .{ .scalar_enum = .{ .field = field, .dom = dom } }
-            else
-                .{ .scalar_subset = .{ .field = field, .dom = dom } });
-        }
-
-        fn col_add_fcn(
-            self: *Self,
-            cb: *ColBuild,
-            v: Variable,
-            keys: []const Id,
-            elem: Scalar,
-            invariant: *Word,
-        ) Error!void {
-            assert(v.domain == .function);
-            assert(cb.blocks.count >= 2);
-            const kdom = try self.col_domain(cb, keys);
-            const elem_items: []const Id = switch (elem) {
-                .boolean, .integer => &.{},
-                .enumeration => |xs| xs,
-                .subset => |xs| xs,
-            };
-            const edom = try self.col_domain(cb, elem_items);
-            if (kdom == null and edom == null) return;
-            // A function between two symmetric sets relates two elements: not a column.
-            if (kdom != null and edom != null) return error.Bail;
-            const fl = self.functions.items[v.layout];
-            if (fl.stride != 0 and fl.stride != fl.first.width) return error.Bail;
-            if (fl.count != keys.len or keys.len > std.math.maxInt(u16)) return error.Bail;
-            invariant.* = Ops.bit_and(invariant.*, Ops.bit_not(self.var_mask(v)));
-            const count: u16 = @intCast(keys.len);
-            try cb.ops.append(self.ctx.gpa, if (kdom) |d|
-                .{ .fcn_keys = .{ .first = fl.first, .count = count, .dom = d } }
-            else if (elem == .enumeration)
-                .{ .fcn_enum = .{ .first = fl.first, .count = count, .dom = edom.? } }
-            else
-                .{ .fcn_subset = .{ .first = fl.first, .count = count, .dom = edom.? } });
-        }
-
-        fn col_add_var(
-            self: *Self,
-            cb: *ColBuild,
-            v: Variable,
-            slot: u6,
-            invariant: *Word,
-        ) Error!void {
-            assert(cb.blocks.count >= 2);
-            assert(v.offset < 512);
-            switch (v.domain) {
-                .boolean, .integer => {},
-                .enumeration, .subset => {
-                    const s = try Scalar.from(v.domain);
-                    try self.col_add_scalar(cb, s, s.field(v.offset, slot), invariant);
-                },
-                .record => |fields| for (fields) |rf| {
-                    const fld = rf.scalar.field(rf.offset, slot);
-                    try self.col_add_scalar(cb, rf.scalar, fld, invariant);
-                },
-                .function => |f| try self.col_add_fcn(cb, v, f.keys, f.elem, invariant),
-                .sequence => |s| {
-                    const elem_items: []const Id = switch (s.elem) {
-                        .boolean, .integer => return,
-                        .enumeration => |xs| xs,
-                        .subset => |xs| xs,
-                    };
-                    // Sequence slots are ordered positions: leave them to the enumerated path.
-                    if (try self.col_domain(cb, elem_items) != null) return error.Bail;
-                },
-            }
-        }
-
-        /// `null` (with `col` filled in) when the model is not column-decomposable or has no
-        /// symmetric data; `error.OutOfMemory` only on allocation failure.
-        fn compile_column_symmetry(
-            self: *Self,
-            sp: eval.Pred,
-            view: ?ir.ViewSpec(Word),
-            col: *ColAttempt,
-        ) error{OutOfMemory}!?ir.SymmetrySpec(Word) {
-            assert(self.column_symmetry);
-            assert(!self.initial and !self.action_pred);
-            return self.compile_column_symmetry_inner(sp, view, col) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            };
-        }
-
-        fn compile_column_symmetry_inner(
-            self: *Self,
-            sp: eval.Pred,
-            view: ?ir.ViewSpec(Word),
-            col: *ColAttempt,
-        ) Error!?ir.SymmetrySpec(Word) {
-            assert(col.group_order == 0);
-            assert(self.layout.total_bits < Ops.bits);
-            var cb: ColBuild = .{ .blocks = try col_load_blocks(self.ctx, sp) };
-            col.group_order = cb.blocks.group_order;
-            if (cb.blocks.count < 2) return error.Bail;
-            var invariant = Ops.low_mask(self.layout.total_bits);
-            for (self.layout.variables, 0..) |v, i| {
-                try self.col_add_var(&cb, v, @intCast(i), &invariant);
-            }
-            if (cb.ops.items.len == 0) {
-                col.no_ops = true;
-                return null;
-            }
-            if (view) |vw| switch (vw) {
-                .mask => |m| if (!Ops.eql(Ops.bit_and(m, invariant), m)) return error.Bail,
-                .parts => return error.Bail,
-            };
-            return .{
-                .invariant_mask = invariant,
-                .perm_count = 0,
-                .columns = .{
-                    .elem_count = cb.blocks.count,
-                    .block_count = cb.blocks.block_count,
-                    .block_start = cb.blocks.block_start,
-                    .block_len = cb.blocks.block_len,
-                    .ops = cb.ops.items,
-                    .doms = cb.doms.items,
-                    .owner = cb.owner.items,
-                    .class = cb.class.items,
-                    .inv = cb.inv.items,
-                },
-            };
-        }
-
         fn compile_symmetry(
             self: *Self,
             view: ?ir.ViewSpec(Word),
         ) Error!?ir.SymmetrySpec(Word) {
             const sp = self.ctx.env.symmetry orelse return null;
             assert(!self.initial and !self.action_pred);
-            if (self.column_symmetry) {
-                var col: ColAttempt = .{};
-                if (try self.compile_column_symmetry(sp, view, &col)) |spec| return spec;
-                if (col.no_ops) return null;
-                // Enumerating a group this large cannot fit `max_sym_perms`; decline before
-                // materializing it (the general tier's canonicalizer takes over).
-                if (col.group_order > max_sym_perms) return error.Bail;
-            }
             const perms = try load_sym_perms(self.ctx, sp);
             if (perms.len == 0) return null;
             var invariant = Ops.low_mask(self.layout.total_bits);
@@ -7368,555 +6877,6 @@ fn field_code(f: ir.Field, code: u64) ?u64 {
     return raw;
 }
 
-pub const PackedWords = union(ir.WordKind) {
-    w32: []u32,
-    w64: []u64,
-    w128: []u128,
-    w256: [][4]u64,
-    w512: [][8]u64,
-};
-
-fn AtomPlan(comptime kind: ir.WordKind) type {
-    return struct {
-        model: ir.CompiledModel(kind.word()),
-        predicate: ?ir.Range = null,
-        fast_predicate: ?ir.FastPred(kind.word()) = null,
-        changed: ?kind.word() = null,
-    };
-}
-
-const AtomWords = union(ir.WordKind) {
-    w32: AtomPlan(.w32),
-    w64: AtomPlan(.w64),
-    w128: AtomPlan(.w128),
-    w256: AtomPlan(.w256),
-    w512: AtomPlan(.w512),
-};
-
-pub const PackedAtom = struct {
-    plan: AtomWords,
-    arena: *std.heap.ArenaAllocator,
-
-    pub fn deinit(self: *PackedAtom, gpa: Allocator) void {
-        switch (self.plan) {
-            inline else => |p| assert(p.model.total_bits < 512),
-        }
-        assert(self.arena.child_allocator.ptr == gpa.ptr);
-        self.arena.deinit();
-        gpa.destroy(self.arena);
-        self.* = undefined;
-    }
-};
-
-pub const PackedActionAtom = struct {
-    atom: PackedAtom,
-
-    pub fn deinit(self: *PackedActionAtom, gpa: Allocator) void {
-        switch (self.atom.plan) {
-            inline else => |p| assert(p.predicate == null),
-        }
-        assert(self.atom.arena.child_allocator.ptr == gpa.ptr);
-        self.atom.deinit(gpa);
-        self.* = undefined;
-    }
-};
-
-const AtomRequest = struct {
-    term: Term,
-    generate: bool = false,
-    vars: ast.NodeId = none,
-};
-
-/// Owns the graph, packed rows, and domain metadata used to reconstruct evaluator values.
-pub const PackedGraphData = struct {
-    graph: types.CsrGraph,
-    words: PackedWords,
-    layout: StateLayout,
-    decode_pool: *const value.ValuePool,
-    arena: *std.heap.ArenaAllocator,
-
-    pub fn deinit(self: *PackedGraphData, gpa: Allocator) void {
-        assert(self.layout.variables.len <= 64);
-        switch (self.words) {
-            inline else => |words| {
-                assert(words.len == self.graph.state_count);
-                gpa.free(words);
-            },
-        }
-        self.graph.deinit(gpa);
-        self.arena.deinit();
-        gpa.destroy(self.arena);
-        self.* = undefined;
-    }
-
-    pub fn try_compile_state_atom(
-        self: *const PackedGraphData,
-        gpa: Allocator,
-        env: *eval.ModelEnv,
-        node: ast.NodeId,
-        env_id: u32,
-    ) !?PackedAtom {
-        assert(self.graph.state_count == 0 or self.layout.variables.len > 0);
-        assert(env.var_count() == self.layout.variables.len);
-        return self.compile_atom(gpa, env, .{ .term = .{ .node = node, .env = env_id } });
-    }
-
-    pub fn eval_state_atom(self: *const PackedGraphData, s: u32, atom: *const PackedAtom) !bool {
-        if (s >= self.graph.state_count or
-            std.meta.activeTag(atom.plan) != std.meta.activeTag(self.words))
-        {
-            return error.Bail;
-        }
-        assert(s < self.graph.state_count);
-        switch (self.words) {
-            inline else => |words, kind| {
-                assert(words.len == self.graph.state_count);
-                const plan = &@field(atom.plan, @tagName(kind));
-                const range = plan.predicate orelse return error.Bail;
-                if (plan.fast_predicate) |*fast| return fast.eval(&plan.model, words[s]);
-                return ir.eval_predicate(kind.word(), &plan.model, words[s], range);
-            },
-        }
-    }
-
-    pub fn try_compile_action_atom(
-        self: *const PackedGraphData,
-        gpa: Allocator,
-        env: *eval.ModelEnv,
-        action_node: ast.NodeId,
-        var_node: ast.NodeId,
-        env_id: u32,
-    ) !?PackedActionAtom {
-        assert(self.layout.variables.len == env.var_count());
-        assert(var_node == none or var_node < env.store.nodes.items.len);
-        const atom = try self.compile_atom(gpa, env, .{
-            .term = .{ .node = action_node, .env = env_id },
-            .generate = true,
-            .vars = var_node,
-        });
-        return .{ .atom = atom orelse return null };
-    }
-
-    pub fn eval_action_atom(
-        self: *const PackedGraphData,
-        src: u32,
-        dst: u32,
-        act_id: i32,
-        atom: *const PackedActionAtom,
-    ) !bool {
-        assert(act_id >= 0 or src == dst);
-        assert(self.layout.total_bits < 512);
-        if (dst >= self.graph.state_count) return error.Bail;
-        return self.match_action(src, dst, atom);
-    }
-
-    pub fn eval_enabled_atom(
-        self: *const PackedGraphData,
-        s: u32,
-        atom: *const PackedActionAtom,
-    ) !bool {
-        assert(self.layout.variables.len > 0);
-        assert(self.layout.total_bits < 512);
-        return self.match_action(s, null, atom);
-    }
-
-    pub fn unchanged_mask(
-        self: *const PackedGraphData,
-        env: *eval.ModelEnv,
-        var_node: ast.NodeId,
-        env_id: u32,
-    ) !?[8]u64 {
-        assert(self.layout.variables.len == env.var_count());
-        assert(self.layout.total_bits < 512);
-        if (var_node >= env.store.nodes.items.len or env_id >= env.cells.items.len) return null;
-        var arena_ = std.heap.ArenaAllocator.init(env.gpa);
-        defer arena_.deinit();
-        const scratch = arena_.allocator();
-        const scope = try CompileScope.begin(scratch, env);
-        defer scope.restore(env);
-        const ctx = compile_context(scratch, env);
-        return atom_variable_mask([8]u64, ctx, self.layout, .{
-            .node = var_node,
-            .env = env_id,
-        }) catch |err| switch (err) {
-            error.Bail => null,
-            error.OutOfMemory => return err,
-        };
-    }
-
-    fn match_action(
-        self: *const PackedGraphData,
-        src: u32,
-        dst: ?u32,
-        atom: *const PackedActionAtom,
-    ) !bool {
-        assert(dst == null or dst.? < self.graph.state_count);
-        if (src >= self.graph.state_count or
-            std.meta.activeTag(atom.atom.plan) != std.meta.activeTag(self.words))
-        {
-            return error.Bail;
-        }
-        switch (self.words) {
-            inline else => |words, kind| {
-                assert(words.len == self.graph.state_count);
-                const Word = kind.word();
-                const plan = &@field(atom.atom.plan, @tagName(kind));
-                if (plan.predicate != null) return error.Bail;
-                const source = words[src];
-                const target = if (dst) |id| words[id] else null;
-                if (target) |next| {
-                    if (!atom_changes(Word, source, next, plan.changed)) return false;
-                }
-                if (plan.model.det_actions.len == 0) {
-                    return match_rules(Word, &plan.model, source, target, plan.changed);
-                }
-                var matcher: ActionMatch(Word) = .{
-                    .current = source,
-                    .target = target,
-                    .changed = plan.changed,
-                };
-                ir.successors(
-                    Word,
-                    &plan.model,
-                    source,
-                    &matcher,
-                    ActionMatch(Word).emit,
-                ) catch |err| if (!matcher.matched) return err;
-                return matcher.matched;
-            },
-        }
-    }
-
-    fn compile_atom(
-        self: *const PackedGraphData,
-        gpa: Allocator,
-        env: *eval.ModelEnv,
-        request: AtomRequest,
-    ) !?PackedAtom {
-        assert(self.layout.variables.len == env.var_count());
-        assert(env.frozen);
-        if (request.term.node >= env.store.nodes.items.len or
-            request.term.env >= env.cells.items.len) return null;
-        const arena_ = try gpa.create(std.heap.ArenaAllocator);
-        var retained = false;
-        defer if (!retained) gpa.destroy(arena_);
-        arena_.* = std.heap.ArenaAllocator.init(gpa);
-        defer if (!retained) arena_.deinit();
-        const scratch = arena_.allocator();
-        const scope = try CompileScope.begin(scratch, env);
-        defer scope.restore(env);
-        const ctx = compile_context(scratch, env);
-        const plan = self.atom_plan(ctx, request) catch |err| switch (err) {
-            error.Bail => return null,
-            error.OutOfMemory => return err,
-        };
-        retained = true;
-        return .{ .plan = plan, .arena = arena_ };
-    }
-
-    fn atom_plan(self: *const PackedGraphData, ctx: Context, request: AtomRequest) Error!AtomWords {
-        assert(self.layout.variables.len == ctx.env.var_count());
-        assert(self.layout.total_bits < 512);
-        const layout = try copy_layout(ctx.gpa, self.layout, self.decode_pool, &ctx.env.pool);
-        return switch (std.meta.activeTag(self.words)) {
-            inline else => |kind| @unionInit(
-                AtomWords,
-                @tagName(kind),
-                try compile_atom_plan(kind, ctx, layout, request),
-            ),
-        };
-    }
-
-    /// The decoded values belong to the destination evaluator's current scratch epoch.
-    pub fn decode(
-        self: *const PackedGraphData,
-        env: *eval.ModelEnv,
-        index: u32,
-        out: []Id,
-    ) (eval.Error || ir.Bail)!void {
-        if (index >= self.graph.state_count or out.len != self.layout.variables.len or
-            out.len != env.var_count()) return error.Bail;
-        switch (self.words) {
-            inline else => |words| {
-                assert(words.len == self.graph.state_count);
-                assert(index < words.len);
-                const word = words[index];
-                const Word = @TypeOf(word);
-                for (self.layout.variables, out, 0..) |v, *target, slot| {
-                    target.* = try decode_var(
-                        Word,
-                        word,
-                        v,
-                        @intCast(slot),
-                        self.decode_pool,
-                        &env.pool,
-                    );
-                }
-            },
-        }
-    }
-};
-
-fn match_rules(
-    comptime Word: type,
-    model: *const ir.CompiledModel(Word),
-    source: Word,
-    target: ?Word,
-    changed: ?Word,
-) ir.Bail!bool {
-    const Ops = ir.PackedOps(Word);
-    const rules = &model.bit_rules;
-    assert(model.det_actions.len == 0);
-    assert(rules.len <= rules.guard_masks.len);
-    for (0..rules.len) |i| {
-        if (!Ops.eql(Ops.bit_and(source, rules.guard_masks[i]), rules.guard_vals[i])) continue;
-        const next = Ops.bit_or(Ops.bit_and(source, rules.write_keeps[i]), rules.write_sets[i]);
-        if (target) |word| {
-            if (!Ops.eql(word, next)) continue;
-        }
-        if (atom_changes(Word, source, next, changed)) return true;
-    }
-    const dg = &model.delta_guards;
-    if (dg.len != 0) {
-        for (0..dg.len) |i| {
-            if (!Ops.eql(Ops.bit_and(source, dg.guard_masks[i]), dg.guard_vals[i])) continue;
-            if (!ir.compact_guards_match(Word, dg, i, source)) continue;
-            const delta = &model.delta_rules[i];
-            if (target == null and !dg.ranges[i].has_slow and delta.updates.len == 0) {
-                const next = Ops.bit_or(
-                    Ops.bit_and(source, delta.rule.write_keep),
-                    delta.rule.write_set,
-                );
-                if (atom_changes(Word, source, next, changed)) return true;
-                continue;
-            }
-            const next = (try ir.delta_body(
-                Word,
-                model,
-                source,
-                delta,
-                dg.ranges[i].has_slow,
-            )) orelse continue;
-            if (target) |word| if (!Ops.eql(word, next)) continue;
-            if (atom_changes(Word, source, next, changed)) return true;
-        }
-        return false;
-    }
-    for (model.delta_rules) |*delta| {
-        const next = (try ir.delta_successor(Word, model, source, delta)) orelse continue;
-        if (target) |word| if (!Ops.eql(word, next)) continue;
-        if (atom_changes(Word, source, next, changed)) return true;
-    }
-    return false;
-}
-
-inline fn atom_changes(comptime Word: type, source: Word, target: Word, changed: ?Word) bool {
-    const Ops = ir.PackedOps(Word);
-    assert(!Ops.eql(source, Ops.empty));
-    assert(!Ops.eql(target, Ops.empty));
-    const mask = changed orelse return true;
-    return !Ops.eql(Ops.bit_and(source, mask), Ops.bit_and(target, mask));
-}
-
-fn ActionMatch(comptime Word: type) type {
-    return struct {
-        const Ops = ir.PackedOps(Word);
-        current: Word,
-        target: ?Word,
-        changed: ?Word,
-        matched: bool = false,
-
-        fn emit(self: *@This(), transition: ir.Transition(Word)) ir.Bail!void {
-            assert(!self.matched);
-            assert(!Ops.eql(transition.state, Ops.empty));
-            if (self.target) |target| if (!Ops.eql(target, transition.state)) return;
-            if (!atom_changes(Word, self.current, transition.state, self.changed)) return;
-            self.matched = true;
-            return error.Bail; // Stop after the first matching successor.
-        }
-    };
-}
-
-fn atom_variable_mask(
-    comptime Word: type,
-    ctx: Context,
-    layout: StateLayout,
-    root: Term,
-) Error!Word {
-    const Ops = ir.PackedOps(Word);
-    assert(root.node != none);
-    assert(layout.total_bits < Ops.bits);
-    var work: std.ArrayList(Term) = .empty;
-    defer work.deinit(ctx.gpa);
-    try work.append(ctx.gpa, root);
-    var mask = Ops.zero;
-    var steps: u32 = 0;
-    while (work.pop()) |task| {
-        steps += 1;
-        if (steps > max_work) return error.Bail;
-        const t = try ctx.expand(task);
-        const n = ctx.expr(t);
-        if (n == .op and n.op.kind == .tuple) {
-            for (ctx.args(n.op.args)) |child| try work.append(ctx.gpa, t.with(child));
-            continue;
-        }
-        const index = ctx.variable(t) orelse return error.Bail;
-        const v = layout.variables[index];
-        const high = Ops.low_mask(@as(u32, v.offset) + v.width);
-        mask = Ops.bit_or(mask, Ops.bit_and(high, Ops.bit_not(Ops.low_mask(v.offset))));
-    }
-    return mask;
-}
-
-fn compile_atom_plan(
-    comptime kind: ir.WordKind,
-    ctx: Context,
-    layout: StateLayout,
-    request: AtomRequest,
-) Error!AtomPlan(kind) {
-    const Word = kind.word();
-    assert(layout.total_bits < ir.PackedOps(Word).bits);
-    assert(request.generate or request.vars == none);
-    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout };
-    try compiler.setup();
-    const changed = if (request.vars == none)
-        null
-    else
-        try atom_variable_mask(Word, ctx, layout, request.term.with(request.vars));
-    const predicate = if (request.generate) predicate: {
-        _ = try compiler.action_branches(request.term, 0);
-        break :predicate null;
-    } else predicate: {
-        compiler.begin_tape();
-        try compiler.compile_expr(request.term, .boolean);
-        break :predicate compiler.range();
-    };
-    const fast_predicate = if (predicate != null)
-        try compiler.optimize_predicate(&.{request.term})
-    else
-        null;
-    const bit_rules = try compiler.pack_rules();
-    const delta_guards = try compiler.pack_delta_guards();
-    const det_guards = try compiler.pack_det_guards();
-    return .{
-        .predicate = predicate,
-        .fast_predicate = fast_predicate,
-        .changed = changed,
-        .model = .{
-            .total_bits = layout.total_bits,
-            .ops = compiler.ops.items,
-            .pattern_masks = compiler.pattern_masks.items,
-            .pattern_values = compiler.pattern_values.items,
-            .values = compiler.values.items,
-            .pop_grid_cells = compiler.grids.items,
-            .pop_grid_blocks = compiler.grid_blocks.items,
-            .sequences = compiler.sequences.items,
-            .functions = compiler.functions.items,
-            .bit_rules = bit_rules,
-            .delta_guards = delta_guards,
-            .delta_rules = compiler.delta_rules.items,
-            .rule_updates = compiler.rule_updates.items,
-            .rule_guards = compiler.rule_guards.items,
-            .det_guards = det_guards,
-            .det_actions = compiler.det.items,
-            .trusted_domains = true,
-            .action_masks = compiler.action_masks.items,
-            .action_values = compiler.action_values.items,
-            .required_assignments = layout.required(),
-        },
-    };
-}
-
-pub const PackedRunOutcome = struct {
-    result: types.CheckResult,
-    graph: ?PackedGraphData,
-};
-
-fn decoded_scalar(
-    scalar: Scalar,
-    raw: u64,
-    src: *const value.ValuePool,
-    dst: *value.ValuePool,
-) (eval.Error || ir.Bail)!Id {
-    if (raw > scalar.max_code()) return error.Bail;
-    assert(src != dst);
-    switch (scalar) {
-        .boolean => return dst.mk_bool(raw != 0),
-        .integer => |r| return dst.mk_int(@as(i64, r.lo) + @as(i64, @intCast(raw))),
-        .enumeration => |ids| {
-            assert(raw < ids.len);
-            return copy_value(src, dst, ids[@intCast(raw)]);
-        },
-        .subset => |ids| {
-            var items: [64]Id = undefined;
-            var count: u32 = 0;
-            var mask = raw;
-            while (mask != 0) {
-                const bit = @ctz(mask);
-                assert(bit < ids.len);
-                items[count] = try copy_value(src, dst, ids[bit]);
-                count += 1;
-                mask &= mask - 1;
-            }
-            return dst.mk_set(items[0..count]);
-        },
-    }
-}
-
-fn decode_var(
-    comptime Word: type,
-    word: Word,
-    v: Variable,
-    slot: u6,
-    src: *const value.ValuePool,
-    dst: *value.ValuePool,
-) (eval.Error || ir.Bail)!Id {
-    const Ops = ir.PackedOps(Word);
-    assert(@as(u32, v.offset) + v.width < Ops.bits);
-    assert(src != dst);
-    var items: [max_items]Id = undefined;
-    switch (v.domain) {
-        .function => |f| {
-            const field = f.elem.field(v.offset, slot);
-            var keys: [max_items]Id = undefined;
-            for (f.keys, 0..) |key, k| {
-                keys[k] = try copy_value(src, dst, key);
-                const offset = @as(u32, field.offset) + @as(u32, @intCast(k)) * field.width;
-                const raw = Ops.get_field(word, offset, field.width);
-                items[k] = try decoded_scalar(f.elem, raw, src, dst);
-            }
-            return dst.mk_fcn_pairs(keys[0..f.keys.len], items[0..f.keys.len]);
-        },
-        .sequence => |s| {
-            const width: u8 = @intCast(16 - @clz(s.capacity));
-            const len = Ops.get_field(word, v.offset, width);
-            if (len > s.capacity) return error.Bail;
-            const elem = s.elem.field(v.offset + width, slot);
-            for (items[0..@intCast(len)], 0..) |*item, k| {
-                const offset = @as(u32, elem.offset) + @as(u32, @intCast(k)) * elem.width;
-                const raw = Ops.get_field(word, offset, elem.width);
-                item.* = try decoded_scalar(s.elem, raw, src, dst);
-            }
-            return dst.mk_tuple(items[0..@intCast(len)]);
-        },
-        .record => |fields| {
-            var names: [max_items]ast.StrId = undefined;
-            for (fields, 0..) |rf, k| {
-                names[k] = try translate_name(src, dst, rf.name);
-                const raw = Ops.get_field(word, rf.offset, rf.width);
-                items[k] = try decoded_scalar(rf.scalar, raw, src, dst);
-            }
-            return dst.mk_record(names[0..fields.len], items[0..fields.len]);
-        },
-        else => return decoded_scalar(
-            try Scalar.from(v.domain),
-            Ops.get_field(word, v.offset, v.width),
-            src,
-            dst,
-        ),
-    }
-}
-
 fn translate_name(
     src: *const value.ValuePool,
     dst: *value.ValuePool,
@@ -8085,78 +7045,6 @@ fn has_impure_calls(env: *const eval.ModelEnv) bool {
     return false;
 }
 
-fn compile_run(
-    comptime kind: ir.WordKind,
-    gpa: Allocator,
-    ctx: Context,
-    layout: StateLayout,
-    opts: types.CheckOptions,
-    states_out: ?*?PackedStates,
-) !PackedRunOutcome {
-    const Word = kind.word();
-    assert(layout.total_bits < @bitSizeOf(Word));
-    assert(layout.variables.len == ctx.env.var_count());
-    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout, .column_symmetry = true };
-    const model = try compiler.compile();
-    const keep = states_out != null and !opts.record_graph;
-    var result = try bfs.run(Word, gpa, &model, .{ .check = opts, .keep_states = keep });
-    errdefer result.deinit(gpa);
-    if (result.stats.status != .ok) return error.Bail;
-    const graph = result.graph orelse {
-        defer gpa.free(result.all_states);
-        if (keep and result.all_states.len == result.stats.distinct) {
-            // No snapshot (rather than a declined run) when the layout cannot be digested.
-            const digest = layout_digest(ctx.env, layout) catch |err| switch (err) {
-                error.Bail => return .{ .result = result.stats, .graph = null },
-                else => |e| return e,
-            };
-            states_out.?.* = .{
-                .kind = kind,
-                .bytes = try gpa.dupe(u8, std.mem.sliceAsBytes(result.all_states)),
-                .count = @intCast(result.all_states.len),
-                .digest = digest,
-            };
-        }
-        return .{ .result = result.stats, .graph = null };
-    };
-    assert(opts.record_graph);
-    assert(graph.state_count == result.all_states.len);
-    const words = @unionInit(PackedWords, @tagName(kind), result.all_states);
-    return .{
-        .result = result.stats,
-        .graph = try retain_graph(gpa, layout, &ctx.env.pool, graph, words),
-    };
-}
-
-fn retain_graph(
-    gpa: Allocator,
-    layout: StateLayout,
-    src: *const value.ValuePool,
-    graph: types.CsrGraph,
-    words: PackedWords,
-) !PackedGraphData {
-    assert(layout.variables.len > 0);
-    assert(layout.total_bits < 512);
-    const arena = try gpa.create(std.heap.ArenaAllocator);
-    errdefer gpa.destroy(arena);
-    arena.* = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const scratch = arena.allocator();
-    const strings = try scratch.create(intern.StringPool);
-    try intern.StringPool.init_in_place(strings, scratch);
-    const pool = try scratch.create(value.ValuePool);
-    try value.ValuePool.init_in_place(pool, scratch, strings);
-    const retained_layout = try copy_layout(scratch, layout, src, pool);
-    strings.freeze();
-    return .{
-        .graph = graph,
-        .words = words,
-        .layout = retained_layout,
-        .decode_pool = pool,
-        .arena = arena,
-    };
-}
-
 fn copy_layout(
     scratch: Allocator,
     layout: StateLayout,
@@ -8323,434 +7211,6 @@ fn compile_context(scratch: Allocator, env: *eval.ModelEnv) Context {
     assert(env.frozen);
     assert(env.root_module < env.store.modules.items.len);
     return .{ .gpa = scratch, .env = env, .store = env.store };
-}
-
-fn attempt(
-    gpa: Allocator,
-    original: *eval.ModelEnv,
-    opts: types.CheckOptions,
-    states_out: ?*?PackedStates,
-) !PackedRunOutcome {
-    assert(original.frozen and original.var_count() > 0);
-    assert(opts.tier_mode != .force_general);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    const scope = try CompileScope.begin(scratch, original);
-    defer scope.restore(original);
-    const ctx = compile_context(scratch, original);
-    const layout = try infer_layout(ctx);
-    const word_bits = if (original.view != null) @max(layout.total_bits, 63) else layout.total_bits;
-    const kind = try ir.WordKind.from_bits(word_bits);
-    assert(layout.total_bits < 512);
-    return switch (kind) {
-        inline else => |k| try compile_run(k, gpa, ctx, layout, opts, states_out),
-    };
-}
-
-/// Declines transactionally. Callers can pass uninitialized output storage.
-pub fn try_run_bitpack(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    opts: types.CheckOptions,
-    out_result: *types.CheckResult,
-    out_graph: ?*PackedGraphData,
-) !bool {
-    if (!eligible(env, opts)) return false;
-    assert(env.var_count() > 0);
-    var check = opts;
-    check.record_graph = opts.record_graph and out_graph != null;
-    check.check_deadlock = opts.check_deadlock and env.check_deadlock;
-    const result = attempt(gpa, env, check, null) catch |err| switch (err) {
-        error.Bail => return false,
-        else => |e| return e,
-    };
-    assert(result.result.used_bitpack);
-    assert(result.result.status == .ok);
-    out_result.* = result.result;
-    if (result.graph) |graph| out_graph.?.* = graph;
-    return true;
-}
-
-/// Reachable packed states of a passing bitpack run, plus a digest of the layout encoding them
-/// (the `--cache` Stage 2 snapshot). `bytes` holds `count` native-endian words of `kind`.
-pub const PackedStates = struct {
-    kind: ir.WordKind,
-    bytes: []u8,
-    count: u32,
-    digest: [32]u8,
-
-    pub fn deinit(self: *PackedStates, gpa: Allocator) void {
-        assert(self.bytes.len == @as(usize, self.count) * word_size(self.kind));
-        assert(self.count > 0 or self.bytes.len == 0);
-        gpa.free(self.bytes);
-        self.* = undefined;
-    }
-};
-
-/// Nonzero on-disk tag of `kind` (zero marks a non-packed cache entry).
-pub fn packed_tag(kind: ir.WordKind) u8 {
-    const tag: u8 = @as(u8, @backingInt(kind)) + 1;
-    assert(tag >= 1);
-    assert(tag - 1 <= @backingInt(ir.WordKind.w512));
-    return tag;
-}
-
-/// Borrowed view of cached packed states, or null when `tag`/sizes are inconsistent.
-pub fn packed_view(tag: u8, bytes: []u8, count: u32, digest: [32]u8) ?PackedStates {
-    assert(bytes.len <= std.math.maxInt(u32) * @as(usize, 64));
-    assert(digest.len == 32);
-    if (tag == 0) return null;
-    if (tag - 1 > @backingInt(ir.WordKind.w512)) return null;
-    const kind: ir.WordKind = @fromBackingInt(@intCast(tag - 1));
-    if (bytes.len != @as(usize, count) * word_size(kind)) return null;
-    return .{ .kind = kind, .bytes = bytes, .count = count, .digest = digest };
-}
-
-pub fn word_size(kind: ir.WordKind) usize {
-    const size: usize = switch (kind) {
-        inline else => |k| @sizeOf(k.word()),
-    };
-    assert(size >= 4 and size <= 64);
-    assert(std.math.isPowerOfTwo(size));
-    return size;
-}
-
-/// Like `try_run_bitpack`, but also returns every reachable packed state (no graph).
-/// `out_states` stays null when the run declines.
-pub fn try_run_bitpack_states(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    opts: types.CheckOptions,
-    out_result: *types.CheckResult,
-    out_states: *?PackedStates,
-) !bool {
-    assert(out_states.* == null);
-    if (!eligible(env, opts)) return false;
-    assert(env.var_count() > 0);
-    var check = opts;
-    check.record_graph = false;
-    check.check_deadlock = opts.check_deadlock and env.check_deadlock;
-    const result = attempt(gpa, env, check, out_states) catch |err| switch (err) {
-        error.Bail => {
-            if (out_states.*) |*st| st.deinit(gpa);
-            out_states.* = null;
-            return false;
-        },
-        else => |e| return e,
-    };
-    assert(result.result.used_bitpack and result.graph == null);
-    out_result.* = result.result;
-    return true;
-}
-
-fn digest_int(h: *std.crypto.hash.Blake3, v: i64) void {
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(i64, &buf, v, .little);
-    h.update(&buf);
-}
-
-fn digest_items(h: *std.crypto.hash.Blake3, pool: *value.ValuePool, ids: []const Id) Error!void {
-    assert(ids.len <= max_items);
-    assert(pool.consistent());
-    digest_int(h, @intCast(ids.len));
-    for (ids) |id| {
-        const fp = pool.value_fp(id) catch |err| return eval_error(err);
-        digest_int(h, @bitCast(fp.lo));
-        digest_int(h, @bitCast(fp.hi));
-    }
-}
-
-fn digest_scalar(h: *std.crypto.hash.Blake3, pool: *value.ValuePool, sc: Scalar) Error!void {
-    assert(pool.consistent());
-    digest_int(h, @backingInt(std.meta.activeTag(sc)));
-    switch (sc) {
-        .boolean => {},
-        .integer => |r| {
-            assert(r.lo <= r.hi);
-            digest_int(h, r.lo);
-            digest_int(h, r.hi);
-        },
-        .enumeration, .subset => |ids| try digest_items(h, pool, ids),
-    }
-}
-
-/// Identifies the packed encoding: equal digests mean equal words decode to equal states.
-fn layout_digest(env: *eval.ModelEnv, layout: StateLayout) Error![32]u8 {
-    assert(layout.variables.len == env.var_count());
-    assert(layout.total_bits < 512);
-    const pool = &env.pool;
-    var h = std.crypto.hash.Blake3.init(.{});
-    h.update("tiger-tla:bitpack-layout:v1");
-    digest_int(&h, layout.total_bits);
-    for (layout.variables, 0..) |v, idx| {
-        h.update(env.name_text(env.vars.items[idx]));
-        digest_int(&h, v.offset);
-        digest_int(&h, v.width);
-        digest_int(&h, @backingInt(std.meta.activeTag(v.domain)));
-        switch (v.domain) {
-            .boolean => {},
-            .integer => |r| {
-                digest_int(&h, r.lo);
-                digest_int(&h, r.hi);
-            },
-            .enumeration, .subset => |ids| try digest_items(&h, pool, ids),
-            .function => |f| {
-                try digest_items(&h, pool, f.keys);
-                try digest_scalar(&h, pool, f.elem);
-            },
-            .sequence => |sq| {
-                digest_int(&h, sq.capacity);
-                try digest_scalar(&h, pool, sq.elem);
-            },
-            .record => |fields| for (fields) |rf| {
-                h.update(env.name_text(rf.name));
-                digest_int(&h, rf.offset);
-                digest_int(&h, rf.width);
-                try digest_scalar(&h, pool, rf.scalar);
-            },
-        }
-    }
-    var out: [32]u8 = undefined;
-    h.final(&out);
-    return out;
-}
-
-pub const PackedRecheck = enum { miss, ok, violated };
-
-/// Re-evaluates `env`'s invariants over cached packed states without re-running BFS. `.miss`
-/// when the layout (and so the encoding) differs, a predicate does not compile, or evaluation
-/// fails; `.violated` when some cached state breaks an invariant.
-pub fn recheck_packed_invariants(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    opts: types.CheckOptions,
-    cached: *const PackedStates,
-    skip: []const []const u8,
-) !PackedRecheck {
-    assert(env.frozen);
-    assert(cached.bytes.len == @as(usize, cached.count) * word_size(cached.kind));
-    if (!eligible(env, opts) or env.view != null or env.symmetry != null) return .miss;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    const scope = try CompileScope.begin(scratch, env);
-    defer scope.restore(env);
-    const ctx = compile_context(scratch, env);
-    const layout = infer_layout(ctx) catch |err| switch (err) {
-        error.Bail => return .miss,
-        else => |e| return e,
-    };
-    const kind = ir.WordKind.from_bits(layout.total_bits) catch return .miss;
-    if (kind != cached.kind) return .miss;
-    const digest = layout_digest(env, layout) catch |err| switch (err) {
-        error.Bail => return .miss,
-        else => |e| return e,
-    };
-    if (!std.mem.eql(u8, &digest, &cached.digest)) return .miss;
-    return switch (kind) {
-        inline else => |k| {
-            return recheck_kind(k, ctx, layout, opts, cached, skip) catch |err| switch (err) {
-                error.Bail => return .miss,
-                else => |e| return e,
-            };
-        },
-    };
-}
-
-fn recheck_kind(
-    comptime kind: ir.WordKind,
-    ctx: Context,
-    layout: StateLayout,
-    opts: types.CheckOptions,
-    cached: *const PackedStates,
-    skip: []const []const u8,
-) Error!PackedRecheck {
-    const Word = kind.word();
-    assert(layout.total_bits < @bitSizeOf(Word));
-    assert(cached.kind == kind);
-    var compiler: Compiler(Word) = .{ .ctx = ctx, .layout = layout };
-    // `model.invariants` holds every non-trivial conjunct of every invariant (conjuncts that
-    // compile to TRUE are dropped), so checking them all is the full invariant check.
-    const model = try compiler.compile();
-    if (model.invariants.len == 0) return .ok;
-    assert(compiler.inv_reads.items.len == model.invariants.len);
-    assert(compiler.inv_names.items.len == model.invariants.len);
-    // Conjuncts of invariants already verified on this state space (and unchanged) are skipped.
-    const active = try ctx.gpa.alloc(u32, model.invariants.len);
-    var active_len: usize = 0;
-    for (compiler.inv_names.items, 0..) |sid, j| {
-        const name = if (sid == none) "" else ctx.env.name_text(sid);
-        var verified = false;
-        for (skip) |sk| verified = verified or std.mem.eql(u8, sk, name);
-        if (verified) continue;
-        active[active_len] = @intCast(j);
-        active_len += 1;
-    }
-    if (active_len == 0) return .ok;
-    const masks = try recheck_masks(Word, &compiler, model.invariants.len);
-    const want = bfs.worker_count(opts) catch 1;
-    const by_size: u32 = @intCast(@min(cached.count / recheck_chunk_min + 1, bfs.workers_max));
-    const workers: u32 = @max(1, @min(want, by_size));
-    return run_recheck_tasks(Word, ctx.gpa, &model, cached, active[0..active_len], masks, workers);
-}
-
-fn run_recheck_tasks(
-    comptime Word: type,
-    gpa: Allocator,
-    model: *const ir.CompiledModel(Word),
-    cached: *const PackedStates,
-    active: []const u32,
-    masks: []const Word,
-    workers: u32,
-) Error!PackedRecheck {
-    const Task = RecheckTask(Word);
-    assert(workers >= 1 and workers <= bfs.workers_max);
-    assert(active.len > 0 and active.len <= model.invariants.len);
-    var verdict: std.atomic.Value(u8) = .init(Task.verdict_ok);
-    var tasks: [bfs.workers_max]Task = undefined;
-    var threads: [bfs.workers_max]?std.Thread = @splat(null);
-    const per = (cached.count + workers - 1) / workers;
-    const memo_len = masks.len * recheck_memo_slots;
-    // Allocate every worker's memo table before spawning any thread so an OOM can never
-    // unwind the stack while sibling worker threads still hold pointers to `tasks`/`model`.
-    for (0..workers) |w| {
-        const lo = @min(cached.count, w * per);
-        const hi = @min(cached.count, lo + per);
-        tasks[w] = .{
-            .model = model,
-            .bytes = cached.bytes,
-            .lo = lo,
-            .hi = hi,
-            .verdict = &verdict,
-            .active = active,
-            .masks = masks,
-            .memo_keys = try gpa.alloc(Word, memo_len),
-            .memo_used = try gpa.alloc(bool, memo_len),
-        };
-        @memset(tasks[w].memo_used, false);
-    }
-    defer {
-        verdict.store(Task.verdict_bail, .release);
-        for (threads[0..workers]) |t| if (t) |thread| thread.join();
-    }
-    for (1..workers) |w| {
-        threads[w] = std.Thread.spawn(.{}, Task.run, .{&tasks[w]}) catch null;
-        if (threads[w] == null) tasks[w].run();
-    }
-    tasks[0].run();
-    for (threads[0..workers]) |*slot| {
-        if (slot.*) |thread| {
-            thread.join();
-            slot.* = null;
-        }
-    }
-    return switch (verdict.load(.acquire)) {
-        Task.verdict_ok => .ok,
-        Task.verdict_violated => .violated,
-        else => error.Bail,
-    };
-}
-
-const recheck_chunk_min: u32 = 1 << 16;
-const recheck_memo_slots: usize = 1024;
-const recheck_memo_max: usize = 16;
-
-/// Variable bits each compiled invariant conjunct reads (its `inv_reads`, which the engine
-/// already trusts to skip re-checking conjuncts an action cannot affect). Only conjuncts that
-/// read part of the state get a memo; `masks.len` is the number of leading memoized conjuncts.
-fn recheck_masks(comptime Word: type, compiler: anytype, conjuncts: usize) Error![]Word {
-    const Ops = ir.PackedOps(Word);
-    assert(compiler.inv_reads.items.len == conjuncts);
-    assert(compiler.layout.variables.len <= 64);
-    const full = Ops.low_mask(compiler.layout.total_bits);
-    const n = @min(conjuncts, recheck_memo_max);
-    const masks = try compiler.ctx.gpa.alloc(Word, n);
-    for (masks, compiler.inv_reads.items[0..n]) |*m, reads| {
-        m.* = Ops.zero;
-        for (compiler.layout.variables, 0..) |v, vi| {
-            if (reads & var_bit(@intCast(vi)) != 0) m.* = Ops.bit_or(m.*, compiler.var_mask(v));
-        }
-        // A conjunct reading the whole state never repeats a projection: skip its memo.
-        if (Ops.eql(m.*, full)) m.* = Ops.zero;
-    }
-    return masks;
-}
-
-fn memo_slot(comptime Word: type, key: Word) usize {
-    const bytes = std.mem.asBytes(&key);
-    assert(bytes.len >= 4);
-    var acc: u64 = 0;
-    var i: usize = 0;
-    while (i < bytes.len) : (i += 4) {
-        const lane: u64 = std.mem.readInt(u32, bytes[i..][0..4], .little);
-        acc = (acc ^ lane) *% 0x9E37_79B9_7F4A_7C15;
-    }
-    const slot: usize = @intCast(acc >> (64 - 10));
-    assert(slot < recheck_memo_slots);
-    return slot;
-}
-
-/// Evaluates every compiled invariant conjunct over cached states `[lo, hi)`; any worker that
-/// sees a violation or an evaluation bail publishes it and the others stop early.
-fn RecheckTask(comptime Word: type) type {
-    return struct {
-        const verdict_ok: u8 = 0;
-        const verdict_violated: u8 = 1;
-        const verdict_bail: u8 = 2;
-
-        model: *const ir.CompiledModel(Word),
-        bytes: []const u8,
-        lo: usize,
-        hi: usize,
-        verdict: *std.atomic.Value(u8),
-        /// Indices of the compiled conjuncts to evaluate.
-        active: []const u32,
-        masks: []const Word,
-        /// Per memoized conjunct, a direct-mapped set of read-projections already proven TRUE.
-        memo_keys: []Word,
-        memo_used: []bool,
-
-        fn run(task: *const @This()) void {
-            const size = @sizeOf(Word);
-            assert(task.lo <= task.hi);
-            assert(task.hi * size <= task.bytes.len);
-            var i = task.lo;
-            while (i < task.hi) : (i += 1) {
-                if (i % 4096 == 0 and task.verdict.load(.monotonic) != verdict_ok) return;
-                var state: Word = undefined;
-                @memcpy(std.mem.asBytes(&state), task.bytes[i * size ..][0..size]);
-                for (task.active) |index| {
-                    const verdict = task.check(state, index);
-                    if (verdict == verdict_ok) continue;
-                    task.verdict.store(verdict, .release);
-                    return;
-                }
-            }
-        }
-
-        fn check(task: *const @This(), state: Word, index: usize) u8 {
-            const Ops = ir.PackedOps(Word);
-            assert(index < task.model.invariants.len);
-            assert(task.memo_keys.len == task.masks.len * recheck_memo_slots);
-            const memo = index < task.masks.len and !Ops.eql(task.masks[index], Ops.zero);
-            var at: usize = 0;
-            var key: Word = Ops.zero;
-            if (memo) {
-                key = Ops.bit_and(state, task.masks[index]);
-                at = index * recheck_memo_slots + memo_slot(Word, key);
-                if (task.memo_used[at] and Ops.eql(task.memo_keys[at], key)) return verdict_ok;
-            }
-            const holds = ir.eval_invariant(Word, task.model, state, @intCast(index)) catch
-                return verdict_bail;
-            if (!holds) return verdict_violated;
-            if (memo) {
-                task.memo_keys[at] = key;
-                task.memo_used[at] = true;
-            }
-            return verdict_ok;
-        }
-    };
 }
 
 /// Read-only inferred finite-domain layout and its self-contained decoding value pool.
@@ -8976,284 +7436,61 @@ const Fixture = struct {
 const models = "../formal-verification/models/";
 const adversarial = "../formal-verification/bench/adversarial";
 
-fn fixture_run(
-    comptime dir: []const u8,
-    comptime model: []const u8,
-    expect_: ?[3]u64,
-    graph_record: bool,
-) !void {
+fn fixture_compile(comptime dir: []const u8, comptime model: []const u8, accept: bool) !void {
     var fixture: Fixture = undefined;
     try fixture.load(dir, model);
     defer fixture.deinit();
     const env = &fixture.env;
     const gpa = testing.allocator;
-    var result: types.CheckResult = .{ .generated = 7 };
-    defer result.deinit(gpa);
-    var graph: PackedGraphData = undefined;
     const original_epoch = env.epoch;
-    const opts: types.CheckOptions = .{ .record_graph = graph_record };
-    const accepted = try try_run_bitpack(gpa, env, opts, &result, &graph);
-    defer if (accepted and graph_record) graph.deinit(gpa);
+    var compiled = try try_compile_bitpack(gpa, env, .{});
+    defer if (compiled) |*c| c.deinit(gpa);
     try testing.expectEqual(original_epoch, env.epoch);
-    try testing.expectEqual(expect_ != null, accepted);
-    if (expect_) |counts| {
-        try testing.expect(result.status == .ok);
-        try testing.expectEqual(counts[0], result.generated);
-        try testing.expectEqual(counts[1], result.distinct);
-        try testing.expectEqual(counts[2], result.depth);
-    } else try testing.expectEqual(@as(u64, 7), result.generated);
-    if (graph_record and accepted) {
-        graph.graph.validate();
-        try testing.expectEqual(result.distinct, graph.graph.state_count);
-        try testing.expectEqual(result.generated - result.init_generated, graph.graph.edges.len);
-        var state: [64]Id = undefined;
-        for (graph.graph.init_indices) |index| {
-            try graph.decode(env, index, state[0..env.var_count()]);
-            for (env.invariants.items) |inv| {
-                try testing.expect(try env.eval_pred(inv, state[0..env.var_count()], null));
-            }
-            env.reset_scratch();
-        }
-        try verify_graph_initial_edges(gpa, &graph, env);
+    try testing.expectEqual(accept, compiled != null);
+    if (compiled) |c| {
+        try testing.expectEqual(env.var_count(), c.vars.len);
+        const inv_len = switch (c.model) {
+            inline else => |m| m.invariants.len,
+        };
+        try testing.expectEqual(inv_len, c.inv_names.len);
     }
-}
-
-fn verify_graph_initial_edges(
-    gpa: Allocator,
-    data: *const PackedGraphData,
-    env: *eval.ModelEnv,
-) !void {
-    const graph = &data.graph;
-    const n = env.var_count();
-    assert(n > 0 and n <= 64);
-    assert(graph.init_indices.len > 0);
-    const start = graph.init_indices[0];
-    var source: [64]Id = undefined;
-    try data.decode(env, start, source[0..n]);
-    var rows: std.ArrayList(Id) = .empty;
-    defer rows.deinit(gpa);
-    var actions: std.ArrayList(u32) = .empty;
-    defer actions.deinit(gpa);
-    try env.eval_next(source[0..n], &rows, &actions);
-    const from = graph.offsets[start];
-    const to = graph.offsets[start + 1];
-    try testing.expectEqual(actions.items.len, to - from);
-    const matched = try gpa.alloc(bool, actions.items.len);
-    defer gpa.free(matched);
-    @memset(matched, false);
-    assert(rows.items.len == actions.items.len * n);
-    for (graph.edges[from..to], graph.edge_acts[from..to]) |dst, aid| {
-        var target: [64]Id = undefined;
-        try data.decode(env, dst, target[0..n]);
-        try testing.expect(try match_transition(
-            env,
-            target[0..n],
-            rows.items,
-            actions.items,
-            aid,
-            matched,
-        ));
-    }
-    env.reset_scratch();
-}
-
-fn match_transition(
-    env: *eval.ModelEnv,
-    target: []const Id,
-    rows: []const Id,
-    actions: []const u32,
-    aid: i32,
-    matched: []bool,
-) !bool {
-    assert(target.len == env.var_count());
-    assert(rows.len == target.len * actions.len and matched.len == actions.len);
-    for (actions, matched, 0..) |act, *seen, row| {
-        if (aid != act or seen.*) continue;
-        var equal = true;
-        const values = rows[row * target.len ..][0..target.len];
-        for (target, values) |actual, expected| {
-            if (!try env.pool.value_eq(actual, expected)) {
-                equal = false;
-                break;
-            }
-        }
-        if (equal) {
-            seen.* = true;
-            return true;
-        }
-    }
-    return false;
 }
 
 test "packed Commit" {
-    try fixture_run(models ++ "Commit", "Commit", .{ 2_304_538, 282_251, 23 }, false);
+    try fixture_compile(models ++ "Commit", "Commit", true);
 }
 
 test "packed Philosophers" {
-    try fixture_run(models ++ "Philosophers", "Philosophers", .{ 524_551, 128_889, 51 }, false);
+    try fixture_compile(models ++ "Philosophers", "Philosophers", true);
 }
 
 test "packed Queue" {
-    try fixture_run(models ++ "Queue", "Queue", .{ 87_361, 44_044, 15 }, false);
+    try fixture_compile(models ++ "Queue", "Queue", true);
 }
 
 test "packed GameOfLife" {
-    try fixture_run(models ++ "GameOfLife", "GameOfLife", .{ 131_072, 65_536, 1 }, false);
+    try fixture_compile(models ++ "GameOfLife", "GameOfLife", true);
 }
 
-test "packed Pipeline36 and graph decoding" {
-    try fixture_run(models ++ "Pipeline36", "Pipeline36", .{ 18_605, 4_209, 28 }, true);
+test "packed Pipeline36" {
+    try fixture_compile(models ++ "Pipeline36", "Pipeline36", true);
 }
 
-test "Pipeline36 packed state, action and enabled atoms agree with the evaluator" {
-    const dir = models ++ "Pipeline36";
-    const gpa = testing.allocator;
-    var fixture: Fixture = undefined;
-    try fixture.load(dir, "Pipeline36");
-    defer fixture.deinit();
-    const env = &fixture.env;
-    const fair = env.fairness.items[0];
-    const fairness = fixture.store.nodes.items[fair.node].op;
-    const args = ast.AstStore.get_slice(ast.NodeId, &fixture.store.node_ids, fairness.args);
-    const angle_args = try ast.AstStore.add_slice(
-        ast.NodeId,
-        &fixture.store.node_ids,
-        gpa,
-        &.{ args[1], args[0] },
-    );
-    const angle_node = try fixture.store.add_node(
-        gpa,
-        .{ .op = .{ .kind = .angle_act, .args = angle_args } },
-        fixture.store.loc_of(fair.node),
-    );
-    const en_args = try ast.AstStore.add_slice(
-        ast.NodeId,
-        &fixture.store.node_ids,
-        gpa,
-        &.{angle_node},
-    );
-    const en_node = try fixture.store.add_node(
-        gpa,
-        .{ .op = .{ .kind = .enabled, .args = en_args } },
-        fixture.store.loc_of(fair.node),
-    );
-    var data: PackedGraphData = undefined;
-    var result: types.CheckResult = undefined;
-    try testing.expect(try try_run_bitpack(gpa, env, .{ .record_graph = true }, &result, &data));
-    defer result.deinit(gpa);
-    defer data.deinit(gpa);
-    try verify_packed_atoms(&data, env, .{
-        .plain = .{
-            .node = angle_args_node(env, angle_args, 0),
-            .env = fair.env,
-            .name = env.vars.items[0],
-        },
-        .angle = .{ .node = angle_node, .env = fair.env, .name = env.vars.items[0] },
-        .enabled = .{ .node = en_node, .env = fair.env, .name = env.vars.items[0] },
-        .var_node = angle_args_node(env, angle_args, 1),
-    });
-}
-
-fn angle_args_node(env: *eval.ModelEnv, args: ast.RangeSlice, i: u32) ast.NodeId {
-    assert(args.len == 2);
-    assert(i < args.len);
-    return env.store.node_ids.items[args.start + i];
-}
-
-const AtomFixture = struct {
-    plain: eval.Pred,
-    angle: eval.Pred,
-    enabled: eval.Pred,
-    var_node: ast.NodeId,
-};
-
-fn verify_packed_atoms(data: *const PackedGraphData, env: *eval.ModelEnv, ps: AtomFixture) !void {
-    const gpa = testing.allocator;
-    var pred = env.invariants.items[1];
-    const implication = env.store.node(pred.node);
-    try testing.expect(implication == .op and implication.op.kind == .imp);
-    pred.node = angle_args_node(env, implication.op.args, 0);
-    const plain_node = ps.plain.node;
-    const env_id = ps.plain.env;
-    var state_atom = (try data.try_compile_state_atom(gpa, env, pred.node, pred.env)) orelse
-        return error.MissingStateAtom;
-    defer state_atom.deinit(gpa);
-    var action_atom = (try data.try_compile_action_atom(gpa, env, plain_node, none, env_id)) orelse
-        return error.MissingActionAtom;
-    defer action_atom.deinit(gpa);
-    const angle = try data.try_compile_action_atom(gpa, env, plain_node, ps.var_node, env_id);
-    var angle_atom = angle orelse return error.MissingAngleAtom;
-    defer angle_atom.deinit(gpa);
-    const mask = (try data.unchanged_mask(env, ps.var_node, env_id)) orelse
-        return error.MissingUnchangedMask;
-    try testing.expectEqual(ir.mask64(data.layout.total_bits), mask[0]);
-    try testing.expectEqualSlices(u64, &@as([7]u64, @splat(0)), mask[1..]);
-    var cur: [64]Id = undefined;
-    var nxt: [64]Id = undefined;
-    const n = env.var_count();
-    assert(n <= cur.len and data.graph.state_count > 0);
-    assert(data.layout.variables.len == n);
-    for (0..data.graph.state_count) |raw| {
-        const src: u32 = @intCast(raw);
-        env.reset_scratch();
-        try data.decode(env, src, cur[0..n]);
-        try testing.expectEqual(
-            try env.eval_pred(pred, cur[0..n], null),
-            try data.eval_state_atom(src, &state_atom),
-        );
-        try testing.expectEqual(
-            try env.eval_pred(ps.enabled, cur[0..n], null),
-            try data.eval_enabled_atom(src, &angle_atom),
-        );
-        for (data.graph.offsets[src]..data.graph.offsets[src + 1]) |edge| {
-            const dst = data.graph.edges[edge];
-            const act = data.graph.edge_acts[edge];
-            env.reset_scratch();
-            try data.decode(env, src, cur[0..n]);
-            try data.decode(env, dst, nxt[0..n]);
-            try testing.expectEqual(
-                try env.eval_pred(ps.plain, cur[0..n], nxt[0..n]),
-                try data.eval_action_atom(src, dst, act, &action_atom),
-            );
-            try testing.expectEqual(
-                try env.eval_pred(ps.angle, cur[0..n], nxt[0..n]),
-                try data.eval_action_atom(src, dst, act, &angle_atom),
-            );
-        }
-    }
-}
-
-test "Store declines and the general evaluator finds NoLostUpdates" {
-    const gpa = testing.allocator;
-    var fixture: Fixture = undefined;
-    try fixture.load(models ++ "Store", "Store");
-    defer fixture.deinit();
-    var result: types.CheckResult = .{ .generated = 7 };
-    defer result.deinit(gpa);
-    try testing.expect(!try try_run_bitpack(gpa, &fixture.env, .{}, &result, null));
-    try testing.expectEqual(@as(u64, 7), result.generated);
-    var fallback = try general_bfs.run_general_bfs(gpa, &fixture.env, .{}, null);
-    defer fallback.deinit(gpa);
-    try testing.expectEqual(types.CheckStatus.invariant, fallback.status);
-    try testing.expectEqualStrings("NoLostUpdates", fallback.violated_name.?);
-}
-
-test "AdvWideDomain and dynamic type and invalid indexing decline" {
-    try fixture_run(adversarial, "AdvWideDomain", null, false);
-    try fixture_run(adversarial, "AdvDynTypeChange", null, false);
-    try fixture_run(adversarial, "AdvExceptOutOfDomain", null, false);
+test "AdvWideDomain compiles and dynamic type declines" {
+    try fixture_compile(adversarial, "AdvWideDomain", true);
+    try fixture_compile(adversarial, "AdvDynTypeChange", false);
 }
 
 test "AdvSignedDomain" {
-    try fixture_run(adversarial, "AdvSignedDomain", .{ 36, 35, 35 }, false);
+    try fixture_compile(adversarial, "AdvSignedDomain", true);
 }
 
 test "AdvBitpackPopGrid" {
-    try fixture_run(adversarial, "AdvBitpackPopGrid", .{ 4, 3, 3 }, false);
+    try fixture_compile(adversarial, "AdvBitpackPopGrid", true);
 }
 
 test "AdvQuantLicmShortCircuit" {
-    try fixture_run(adversarial, "AdvQuantLicmShortCircuit", .{ 4, 3, 3 }, false);
+    try fixture_compile(adversarial, "AdvQuantLicmShortCircuit", true);
 }
 
 fn scalar_contains(ctx: Context, outer: Scalar, inner: Scalar) Error!bool {
@@ -9369,7 +7606,7 @@ test "packed plans use SIMD rules, delta rules, pop grids, and wide words" {
     try check_plan(adversarial, "AdvWideDomain", .w512, 0, false);
 }
 
-fn run_source(comptime source: []const u8, expect_: ?[3]u64) !void {
+fn compile_source(comptime source: []const u8, accept: bool) !void {
     const gpa = testing.allocator;
     var strings: intern.StringPool = undefined;
     try intern.StringPool.init_in_place(&strings, gpa);
@@ -9384,15 +7621,9 @@ fn run_source(comptime source: []const u8, expect_: ?[3]u64) !void {
     var env: eval.ModelEnv = undefined;
     try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
     defer env.deinit();
-    var result: types.CheckResult = .{ .generated = 7 };
-    defer result.deinit(gpa);
-    const accepted = try try_run_bitpack(gpa, &env, .{}, &result, null);
-    try testing.expectEqual(expect_ != null, accepted);
-    if (expect_) |counts| {
-        try testing.expectEqual(counts[0], result.generated);
-        try testing.expectEqual(counts[1], result.distinct);
-        try testing.expectEqual(counts[2], result.depth);
-    } else try testing.expectEqual(@as(u64, 7), result.generated);
+    var compiled = try try_compile_bitpack(gpa, &env, .{});
+    defer if (compiled) |*c| c.deinit(gpa);
+    try testing.expectEqual(accept, compiled != null);
     assert(env.init_preds.items.len == 1);
     assert(env.actions.items.len > 0);
 }
@@ -9403,13 +7634,12 @@ test "initial guards require a prior logical assignment, including zero-width va
         "EXTENDS Naturals\n" ++
         "VARIABLE x\n";
     const tail = "Next == UNCHANGED x\n====\n";
-    try run_source(base ++ "Init == x = 1 /\\ x > 0\n" ++ tail, .{ 2, 1, 1 });
-    try run_source(base ++ "Init == x > 0 /\\ x = 1\n" ++ tail, null);
+    try compile_source(base ++ "Init == x = 1 /\\ x > 0\n" ++ tail, true);
+    try compile_source(base ++ "Init == x > 0 /\\ x = 1\n" ++ tail, false);
 }
 
-test "constraint-rejected successor still triggers invariant fallback" {
+test "constraint-rejected successor model compiles a plan" {
     try check_plan(adversarial, "AdvConstraintInv", .w32, 0, false);
-    try fixture_run(adversarial, "AdvConstraintInv", null, false);
 }
 
 test "disjunctive and existential goals enumerate every solution before assignment completes" {
@@ -9425,7 +7655,7 @@ test "disjunctive and existential goals enumerate every solution before assignme
         \\        /\ (x = 0 \/ y = 0)
         \\====
     ;
-    try run_source(source, .{ 5, 1, 1 });
+    try compile_source(source, true);
 }
 
 test "initial disjunctions can supply the finite domain as well as the states" {
@@ -9437,7 +7667,7 @@ test "initial disjunctions can supply the finite domain as well as the states" {
         \\Next == UNCHANGED x
         \\====
     ;
-    try run_source(source, .{ 4, 2, 1 });
+    try compile_source(source, true);
 }
 
 test "folded intersection guards preserve disjoint successors and subset updates" {
@@ -9455,17 +7685,17 @@ test "folded intersection guards preserve disjoint successors and subset updates
         \\Next == Hit \/ Miss
         \\====
     ;
-    try run_source(source, .{ 20, 12, 2 });
+    try compile_source(source, true);
 }
 
-test "impure invariant declines before executing packed evaluation" {
-    try fixture_run(adversarial, "AdvImpureInv", null, false);
+test "impure invariant declines" {
+    try fixture_compile(adversarial, "AdvImpureInv", false);
 }
 
-fn run_compare_cfg(
+fn compile_cfg(
     comptime source: []const u8,
     comptime cfg_src: []const u8,
-    expect_packed: bool,
+    accept: bool,
 ) !void {
     const gpa = testing.allocator;
     var strings: intern.StringPool = undefined;
@@ -9481,24 +7711,14 @@ fn run_compare_cfg(
     var env: eval.ModelEnv = undefined;
     try eval.ModelEnv.init_in_place(&env, gpa, &strings, &store, module, &cfg);
     defer env.deinit();
-    var bp: types.CheckResult = .{};
-    defer bp.deinit(gpa);
-    const accepted = try try_run_bitpack(gpa, &env, .{}, &bp, null);
-    try testing.expectEqual(expect_packed, accepted);
-    var gen = try general_bfs.run_general_bfs(gpa, &env, .{}, null);
-    defer gen.deinit(gpa);
-    if (accepted) {
-        try testing.expect(bp.used_bitpack);
-        try testing.expectEqual(gen.status, bp.status);
-        try testing.expectEqual(gen.generated, bp.generated);
-        try testing.expectEqual(gen.distinct, bp.distinct);
-        try testing.expectEqual(gen.depth, bp.depth);
-    }
+    var compiled = try try_compile_bitpack(gpa, &env, .{});
+    defer if (compiled) |*c| c.deinit(gpa);
+    try testing.expectEqual(accept, compiled != null);
     assert(env.var_count() > 0);
     assert(env.actions.items.len > 0);
 }
 
-test "widened bitpack: override_op, def_over and set-update SUBSET inference match general BFS" {
+test "widened bitpack: override_op, def_over and set-update SUBSET inference" {
     const src =
         \\---- MODULE SetFlow ----
         \\EXTENDS FiniteSets
@@ -9532,10 +7752,10 @@ test "widened bitpack: override_op, def_over and set-update SUBSET inference mat
         \\NEXT Next
         \\INVARIANT Inv
     ;
-    try run_compare_cfg(src, cfg, true);
+    try compile_cfg(src, cfg, true);
 }
 
-test "widened bitpack: implied_actions pass in bitpack and bail cleanly on violation" {
+test "widened bitpack: implied_actions compile" {
     const ok_src =
         \\---- MODULE ImpActOk ----
         \\EXTENDS Naturals
@@ -9545,20 +7765,10 @@ test "widened bitpack: implied_actions pass in bitpack and bail cleanly on viola
         \\Monotone == [][x' >= x]_x
         \\====
     ;
-    try run_compare_cfg(ok_src, "INIT Init\nNEXT Next\nPROPERTY Monotone\n", true);
-    const bad_src =
-        \\---- MODULE ImpActBad ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 0)
-        \\Monotone == [][x' >= x]_x
-        \\====
-    ;
-    try run_compare_cfg(bad_src, "INIT Init\nNEXT Next\nPROPERTY Monotone\n", false);
+    try compile_cfg(ok_src, "INIT Init\nNEXT Next\nPROPERTY Monotone\n", true);
 }
 
-test "widened bitpack: VIEW, SYMMETRY and SYMMETRY+invariant VIEW match general BFS" {
+test "widened bitpack: VIEW, SYMMETRY and SYMMETRY+invariant VIEW compile" {
     const view_src =
         \\---- MODULE ViewTest ----
         \\EXTENDS Naturals
@@ -9570,8 +7780,8 @@ test "widened bitpack: VIEW, SYMMETRY and SYMMETRY+invariant VIEW match general 
         \\VExpr == <<x, x + 1>>
         \\====
     ;
-    try run_compare_cfg(view_src, "INIT Init\nNEXT Next\nVIEW V\n", true);
-    try run_compare_cfg(view_src, "INIT Init\nNEXT Next\nVIEW VExpr\n", true);
+    try compile_cfg(view_src, "INIT Init\nNEXT Next\nVIEW V\n", true);
+    try compile_cfg(view_src, "INIT Init\nNEXT Next\nVIEW VExpr\n", true);
 
     const sym_src =
         \\---- MODULE SymTest ----
@@ -9590,19 +7800,19 @@ test "widened bitpack: VIEW, SYMMETRY and SYMMETRY+invariant VIEW match general 
         \\Next == Step \/ UNCHANGED <<state, sent, ticks>>
         \\====
     ;
-    try run_compare_cfg(
+    try compile_cfg(
         sym_src,
         "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
         true,
     );
-    try run_compare_cfg(
+    try compile_cfg(
         sym_src,
         "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\n",
         true,
     );
 }
 
-test "widened bitpack: function of SUBSET, flat records and nondet IF branches match general BFS" {
+test "widened bitpack: function of SUBSET, flat records and nondet IF branches" {
     const src =
         \\---- MODULE WideShapes ----
         \\EXTENDS Naturals, FiniteSets
@@ -9634,7 +7844,7 @@ test "widened bitpack: function of SUBSET, flat records and nondet IF branches m
         \\Inv == \A p \in Proc : rcvd[p] \subseteq sent
         \\====
     ;
-    try run_compare_cfg(src, "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n", true);
+    try compile_cfg(src, "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n", true);
 }
 
 test "bitpack inference bails fast on huge filtered powerset in unused TypeOK" {
@@ -9649,12 +7859,11 @@ test "bitpack inference bails fast on huge filtered powerset in unused TypeOK" {
         \\Next == UNCHANGED partition
         \\====
     ;
-    try run_compare_cfg(src, "INIT Init\nNEXT Next\n", false);
+    try compile_cfg(src, "INIT Init\nNEXT Next\n", false);
 }
 
-test "column symmetry: large groups canonicalize exactly by sorting, relations fall back" {
-    // |P| = 6 has 720 permutations, above the enumerated path's `max_sym_perms = 256`: an accepted
-    // run with counts equal to the general tier can only come from the column canonicalizer.
+test "enumerated symmetry accepts small groups and declines above max_sym_perms" {
+    // |P| = 6 has 720 permutations, above `max_sym_perms = 256`: declines cleanly.
     const commit_src =
         \\---- MODULE ColCommit ----
         \\EXTENDS TLC
@@ -9672,10 +7881,10 @@ test "column symmetry: large groups canonicalize exactly by sorting, relations f
         \\Next == \E p \in P : Prepare(p) \/ Recv(p)
         \\====
     ;
-    try run_compare_cfg(
+    try compile_cfg(
         commit_src,
         "CONSTANT P = {p1, p2, p3, p4, p5, p6}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
-        true,
+        false,
     );
     const two_blocks_src =
         \\---- MODULE ColTwo ----
@@ -9689,14 +7898,13 @@ test "column symmetry: large groups canonicalize exactly by sorting, relations f
         \\        \/ UNCHANGED <<a, b>>
         \\====
     ;
-    try run_compare_cfg(
+    try compile_cfg(
         two_blocks_src,
         "CONSTANTS P = {p1, p2, p3, p4}\nQ = {q1, q2, q3, q4}\nINIT Init\nNEXT Next\n" ++
             "SYMMETRY Sym\n",
-        true,
+        false,
     );
-    // A function P -> P relates two elements: no column form. Six elements exceed the enumerated
-    // cap so the tier declines; three elements still use the enumerated canonicalizer.
+    // Six elements exceed the enumerated cap so the tier declines; three elements compile.
     const rel_src =
         \\---- MODULE ColRel ----
         \\EXTENDS TLC
@@ -9708,105 +7916,16 @@ test "column symmetry: large groups canonicalize exactly by sorting, relations f
         \\Next == Step \/ UNCHANGED f
         \\====
     ;
-    try run_compare_cfg(
+    try compile_cfg(
         rel_src,
         "CONSTANT P = {p1, p2, p3, p4, p5, p6}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
         false,
     );
-    try run_compare_cfg(
+    try compile_cfg(
         rel_src,
         "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
         true,
     );
-}
-
-const RecheckEnv = struct {
-    strings: intern.StringPool,
-    store: ast.AstStore,
-    cfg: ast.CfgSpec,
-    env: eval.ModelEnv,
-
-    fn init(self: *RecheckEnv, source: []const u8, cfg_src: []const u8) !void {
-        const gpa = testing.allocator;
-        assert(source.len > 0);
-        assert(cfg_src.len > 0);
-        try intern.StringPool.init_in_place(&self.strings, gpa);
-        ast.AstStore.init_in_place(&self.store);
-        const module = try parser.parse_module(gpa, &self.strings, &self.store, source);
-        try cfg_parser.parse(gpa, &self.strings, cfg_src, &self.cfg);
-        try eval.ModelEnv.init_in_place(
-            &self.env,
-            gpa,
-            &self.strings,
-            &self.store,
-            module,
-            &self.cfg,
-        );
-    }
-
-    fn deinit(self: *RecheckEnv) void {
-        const gpa = testing.allocator;
-        assert(self.env.frozen);
-        self.env.deinit();
-        self.cfg.deinit(gpa);
-        self.store.deinit(gpa);
-        self.strings.deinit(gpa);
-        assert(gpa.ptr == testing.allocator.ptr);
-    }
-};
-
-test "packed Stage 2 recheck: edited invariants pass or violate, layout changes miss" {
-    const gpa = testing.allocator;
-    const src =
-        \\---- MODULE TwoCounters ----
-        \\EXTENDS Naturals
-        \\CONSTANT N
-        \\VARIABLES x, y
-        \\Init == x = 0 /\ y = 0
-        \\Next == \/ x < N /\ x' = x + 1 /\ UNCHANGED y
-        \\        \/ y < N /\ y' = y + 1 /\ UNCHANGED x
-        \\InvA == x + y <= 2 * N
-        \\InvB == x <= N /\ y <= N
-        \\InvBad == x + y < 2 * N
-        \\====
-    ;
-    const head = "CONSTANT N = 20\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    var base: RecheckEnv = undefined;
-    try base.init(src, head ++ "INVARIANT InvA\n");
-    defer base.deinit();
-    var res: types.CheckResult = .{};
-    defer res.deinit(gpa);
-    var states: ?PackedStates = null;
-    defer if (states) |*st| st.deinit(gpa);
-    try testing.expect(try try_run_bitpack_states(gpa, &base.env, .{}, &res, &states));
-    try testing.expectEqual(@as(u64, 441), res.distinct);
-    try testing.expectEqual(@as(u32, 441), states.?.count);
-
-    const cases = [_]struct { cfg: []const u8, want: PackedRecheck }{
-        .{ .cfg = head ++ "INVARIANT InvB\n", .want = .ok },
-        .{ .cfg = head ++ "INVARIANT InvA InvBad\n", .want = .violated },
-        // N = 21 widens the inferred x/y domains: a different encoding is a clean miss.
-        .{ .cfg = "CONSTANT N = 21\nINIT Init\nNEXT Next\nINVARIANT InvB\n", .want = .miss },
-    };
-    for (cases) |c| {
-        var edited: RecheckEnv = undefined;
-        try edited.init(src, c.cfg);
-        defer edited.deinit();
-        const got = try recheck_packed_invariants(gpa, &edited.env, .{}, &states.?, &.{});
-        try testing.expectEqual(c.want, got);
-    }
-    // An invariant already verified on this state space is skipped: only edited ones run.
-    var bad: RecheckEnv = undefined;
-    try bad.init(src, head ++ "INVARIANT InvA InvBad\n");
-    defer bad.deinit();
-    const skip_bad: []const []const u8 = &.{"InvBad"};
-    const skipped = try recheck_packed_invariants(gpa, &bad.env, .{}, &states.?, skip_bad);
-    try testing.expectEqual(PackedRecheck.ok, skipped);
-    // The snapshot round-trips through its on-disk tag.
-    const tag = packed_tag(states.?.kind);
-    const view = packed_view(tag, states.?.bytes, states.?.count, states.?.digest).?;
-    try testing.expectEqual(states.?.kind, view.kind);
-    try testing.expect(packed_view(tag, states.?.bytes, states.?.count + 1, view.digest) == null);
 }
 
 test "bitpack symmetry bails cleanly on integer, string, and non-bijective symmetries" {
@@ -9820,7 +7939,7 @@ test "bitpack symmetry bails cleanly on integer, string, and non-bijective symme
         \\Next == x' = 3 - x
         \\====
     ;
-    try run_compare_cfg(int_sym, "INIT Init\nNEXT Next\nSYMMETRY Sym\n", false);
+    try compile_cfg(int_sym, "INIT Init\nNEXT Next\nSYMMETRY Sym\n", false);
 
     const str_rec_sym =
         \\---- MODULE StrRecSym ----
@@ -9832,7 +7951,7 @@ test "bitpack symmetry bails cleanly on integer, string, and non-bijective symme
         \\Next == UNCHANGED r
         \\====
     ;
-    try run_compare_cfg(str_rec_sym, "INIT Init\nNEXT Next\nSYMMETRY Sym\n", false);
+    try compile_cfg(str_rec_sym, "INIT Init\nNEXT Next\nSYMMETRY Sym\n", false);
 
     const non_bij =
         \\---- MODULE NonBijSym ----
@@ -9843,7 +7962,7 @@ test "bitpack symmetry bails cleanly on integer, string, and non-bijective symme
         \\Next == UNCHANGED x
         \\====
     ;
-    try run_compare_cfg(
+    try compile_cfg(
         non_bij,
         "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
         false,
@@ -9882,7 +8001,7 @@ fn count_except_actions(comptime source: []const u8, comptime cfg_src: []const u
     return .{ plan.except_invs.len, attached };
 }
 
-test "incremental EXCEPT invariant compiles, passes, catches violations, and falls back soundly" {
+test "incremental EXCEPT invariant compiles and attaches only provable actions" {
     const pass_src =
         \\---- MODULE ExceptPass ----
         \\EXTENDS Naturals
@@ -9901,7 +8020,7 @@ test "incremental EXCEPT invariant compiles, passes, catches violations, and fal
     const pass_counts = try count_except_actions(pass_src, cfg_inv);
     try testing.expect(pass_counts[0] > 0);
     try testing.expect(pass_counts[1] > 0);
-    try run_compare_cfg(pass_src, cfg_inv, true);
+    try compile_cfg(pass_src, cfg_inv, true);
 
     const viol_src =
         \\---- MODULE ExceptViol ----
@@ -9918,19 +8037,6 @@ test "incremental EXCEPT invariant compiles, passes, catches violations, and fal
     ;
     const viol_counts = try count_except_actions(viol_src, cfg_inv);
     try testing.expect(viol_counts[0] > 0 and viol_counts[1] > 0);
-    try run_compare_cfg(viol_src, cfg_inv, false);
-
-    const init_viol =
-        \\---- MODULE ExceptInitViol ----
-        \\EXTENDS Naturals
-        \\VARIABLES f, idx
-        \\TypeOK == f \in [1..5 -> 0..5] /\ idx \in 1..5
-        \\Init == f = [q \in 1..5 |-> IF q = 3 THEN 5 ELSE 0] /\ idx = 1
-        \\Next == UNCHANGED <<f, idx>>
-        \\Inv == \A q \in 1..5 : f[q] < 4
-        \\====
-    ;
-    try run_compare_cfg(init_viol, cfg_inv, false);
 
     const sub_dom =
         \\---- MODULE ExceptSubDom ----
@@ -9946,7 +8052,7 @@ test "incremental EXCEPT invariant compiles, passes, catches violations, and fal
     ;
     const sub_counts = try count_except_actions(sub_dom, cfg_inv);
     try testing.expect(sub_counts[0] > 0 and sub_counts[1] > 0);
-    try run_compare_cfg(sub_dom, cfg_inv, true);
+    try compile_cfg(sub_dom, cfg_inv, true);
 
     const alias_src =
         \\---- MODULE ExceptAlias ----
@@ -9962,7 +8068,6 @@ test "incremental EXCEPT invariant compiles, passes, catches violations, and fal
     ;
     const alias_counts = try count_except_actions(alias_src, cfg_inv);
     try testing.expectEqual(@as(usize, 0), alias_counts[1]);
-    try run_compare_cfg(alias_src, cfg_inv, false);
 
     const other_src =
         \\---- MODULE ExceptOther ----
@@ -9980,22 +8085,6 @@ test "incremental EXCEPT invariant compiles, passes, catches violations, and fal
     ;
     const other_counts = try count_except_actions(other_src, cfg_inv);
     try testing.expectEqual(@as(usize, 0), other_counts[1]);
-    try run_compare_cfg(other_src, cfg_inv, false);
-
-    const dyn_src =
-        \\---- MODULE ExceptDynDom ----
-        \\EXTENDS Naturals
-        \\VARIABLES f, S, idx
-        \\TypeOK == f \in [1..4 -> 0..5] /\ S \subseteq 1..4 /\ idx \in 1..4
-        \\Init == f = [q \in 1..4 |-> IF q = 4 THEN 5 ELSE 0] /\ S = {1, 2} /\ idx = 1
-        \\Next ==
-        \\    /\ f' = [f EXCEPT ![idx] = 1]
-        \\    /\ S' = S \cup {4}
-        \\    /\ idx' = idx
-        \\Inv == \A q \in S : f[q] < 4
-        \\====
-    ;
-    try run_compare_cfg(dyn_src, cfg_inv, false);
 }
 
 test "FastGuards compiles compact scalar preconditions on Pipeline36" {
@@ -10054,7 +8143,7 @@ test "FastGuards compiles inline delta and det scalar preconditions without slow
     try testing.expect(plan.delta_guards.len == plan.delta_rules.len);
     try testing.expect(plan.delta_guards.compact.len > 0);
     for (plan.delta_guards.ranges) |r| try testing.expect(!r.has_slow);
-    try run_compare_cfg(src, cfg_src, true);
+    try compile_cfg(src, cfg_src, true);
 }
 
 test "wave30: tuple indexing, set_filter init, compound prime, and guarded_inv flatten" {
@@ -10085,5 +8174,5 @@ test "wave30: tuple indexing, set_filter init, compound prime, and guarded_inv f
         \\====
     ;
     const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
-    try run_compare_cfg(src, cfg_src, true);
+    try compile_cfg(src, cfg_src, true);
 }
