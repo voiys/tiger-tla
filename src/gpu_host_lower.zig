@@ -8,6 +8,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const ast_kids = @import("ast_kids.zig");
 const value = @import("value.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const lower = @import("gpu_lower.zig");
@@ -222,97 +223,17 @@ fn push_node_names_and_kids(
     stk: *std.ArrayList(ast.NodeId),
 ) Err!void {
     assert(nid < ctx.store.nodes.items.len);
-    const n = ctx.store.node(nid);
-    switch (n) {
-        .ident => |id| if (id.module_alias == none) try out.put(ctx.gpa, id.name, {}),
-        .apply => |a| {
-            if (a.module_alias == none) try out.put(ctx.gpa, a.op_name, {});
-            try stk.appendSlice(ctx.gpa, ctx.args(a.args));
+    switch (ctx.store.node(nid)) {
+        .ident => |id| {
+            if (id.module_alias == none) try out.put(ctx.gpa, id.name, {});
+            return;
         },
-        .op => |o| try stk.appendSlice(ctx.gpa, ctx.args(o.args)),
-        .fcn_apply => |fa| {
-            try stk.append(ctx.gpa, fa.fcn);
-            try stk.appendSlice(ctx.gpa, ctx.args(fa.args));
-        },
-        .field_access => |fa| try stk.append(ctx.gpa, fa.rec),
-        .if_expr => |ie| try stk.appendSlice(ctx.gpa, &.{ ie.cond, ie.then_br, ie.else_br }),
-        .let_in => |li| {
-            for (ast.AstStore.get_slice(ast.DefId, &ctx.store.def_ids, li.defs)) |did| {
-                const d = ctx.store.defs.items[did];
-                if (d.body != none) try stk.append(ctx.gpa, d.body);
-            }
-            try stk.append(ctx.gpa, li.body);
-        },
-        .quant => |q| {
-            for (ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, q.bounds)) |b| {
-                if (b.set_node != none) try stk.append(ctx.gpa, b.set_node);
-            }
-            try stk.append(ctx.gpa, q.body);
-        },
-        .set_filter => |sf| {
-            if (sf.bound.set_node != none) try stk.append(ctx.gpa, sf.bound.set_node);
-            try stk.append(ctx.gpa, sf.pred);
-        },
-        .set_map => |sm| {
-            for (ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, sm.bounds)) |b| {
-                if (b.set_node != none) try stk.append(ctx.gpa, b.set_node);
-            }
-            try stk.append(ctx.gpa, sm.elem);
-        },
-        .choose => |ch| {
-            if (ch.bound.set_node != none) try stk.append(ctx.gpa, ch.bound.set_node);
-            try stk.append(ctx.gpa, ch.body);
-        },
-        else => try push_node_kids_extra(ctx, n, stk),
-    }
-    assert(stk.items.len <= max_walk_steps);
-}
-
-fn push_node_kids_extra(
-    ctx: ExtCtx,
-    n: ast.Expr,
-    stk: *std.ArrayList(ast.NodeId),
-) Err!void {
-    assert(stk.items.len <= max_walk_steps);
-    switch (n) {
-        .record, .record_set => |r| {
-            for (ast.AstStore.get_slice(ast.FieldNode, &ctx.store.field_nodes, r)) |f| {
-                try stk.append(ctx.gpa, f.node);
-            }
-        },
-        .except => |ex| {
-            try stk.append(ctx.gpa, ex.base);
-            const upds = ast.AstStore.get_slice(
-                ast.ExceptUpdate,
-                &ctx.store.except_updates,
-                ex.updates,
-            );
-            for (upds) |u| {
-                const path = ast.AstStore.get_slice(
-                    ast.ExceptPathElem,
-                    &ctx.store.except_paths,
-                    u.path,
-                );
-                for (path) |pe| if (!pe.is_field) try stk.append(ctx.gpa, pe.key_node);
-                try stk.append(ctx.gpa, u.value);
-            }
-        },
-        .case_expr => |ce| {
-            for (ast.AstStore.get_slice(ast.CaseArm, &ctx.store.case_arms, ce.arms)) |arm| {
-                try stk.append(ctx.gpa, arm.guard);
-                try stk.append(ctx.gpa, arm.body);
-            }
-            if (ce.other != none) try stk.append(ctx.gpa, ce.other);
-        },
-        .fcn_def => |fd| {
-            for (ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, fd.bounds)) |b| {
-                if (b.set_node != none) try stk.append(ctx.gpa, b.set_node);
-            }
-            try stk.append(ctx.gpa, fd.body);
-        },
-        .label => |lb| try stk.append(ctx.gpa, lb.body),
+        .apply => |a| if (a.module_alias == none) try out.put(ctx.gpa, a.op_name, {}),
+        // Legacy walk shape: these never contributed children.
+        .apply_expr, .lambda, .temporal_quant, .subexpr => return,
         else => {},
     }
+    try ast_kids.push_children_list(ctx.store, ctx.gpa, stk, nid, .{ .include_let_insts = false });
     assert(stk.items.len <= max_walk_steps);
 }
 
@@ -344,27 +265,16 @@ fn step_analyze(
     stk: *std.ArrayList(Term),
 ) Err!void {
     assert(t.node < ctx.store.nodes.items.len);
-    const n = ctx.expr(t);
-    switch (n) {
+    switch (ctx.expr(t)) {
         .ident => |id| try analyze_ref(ctx, t, id.name, id.module_alias, .{}, res, seen_defs, stk),
         .apply => |a| {
-            for (ctx.args(a.args)) |arg| try stk.append(ctx.gpa, t.with(arg));
+            try lower.push_term_kids(ctx, t.node, t.env, stk);
             try analyze_ref(ctx, t, a.op_name, a.module_alias, a.args, res, seen_defs, stk);
         },
         .op => |o| {
             if (o.kind == .prime or o.kind == .unchanged) res.reads_primed = true;
             if (o.kind == .enabled) res.impure = true;
-            for (ctx.args(o.args)) |a| try stk.append(ctx.gpa, t.with(a));
-        },
-        .fcn_apply => |fa| {
-            try stk.append(ctx.gpa, t.with(fa.fcn));
-            for (ctx.args(fa.args)) |a| try stk.append(ctx.gpa, t.with(a));
-        },
-        .field_access => |fa| try stk.append(ctx.gpa, t.with(fa.rec)),
-        .if_expr => |ie| {
-            try stk.append(ctx.gpa, t.with(ie.cond));
-            try stk.append(ctx.gpa, t.with(ie.then_br));
-            try stk.append(ctx.gpa, t.with(ie.else_br));
+            try lower.push_term_kids(ctx, t.node, t.env, stk);
         },
         .let_in => |li| {
             const le = ctx.let_scope(t.env, li) catch {
@@ -373,78 +283,11 @@ fn step_analyze(
             };
             try stk.append(ctx.gpa, .{ .node = li.body, .env = le });
         },
-        .quant => |q| try push_quant_terms(ctx, t, q.bounds, q.body, stk),
-        .set_map => |sm| try push_quant_terms(ctx, t, sm.bounds, sm.elem, stk),
-        .fcn_def => |fd| try push_quant_terms(ctx, t, fd.bounds, fd.body, stk),
-        .set_filter => |sf| {
-            if (sf.bound.set_node != none) try stk.append(ctx.gpa, t.with(sf.bound.set_node));
-            try stk.append(ctx.gpa, t.with(sf.pred));
-        },
-        .choose => |ch| {
-            if (ch.bound.set_node != none) try stk.append(ctx.gpa, t.with(ch.bound.set_node));
-            try stk.append(ctx.gpa, t.with(ch.body));
-        },
-        else => try step_analyze_extra(ctx, t, n, stk),
+        // Legacy walk shape: these never contributed children.
+        .apply_expr, .lambda, .temporal_quant, .subexpr => {},
+        else => try lower.push_term_kids(ctx, t.node, t.env, stk),
     }
     assert(stk.items.len <= max_walk_steps);
-}
-
-fn step_analyze_extra(
-    ctx: ExtCtx,
-    t: Term,
-    n: ast.Expr,
-    stk: *std.ArrayList(Term),
-) Err!void {
-    assert(t.node < ctx.store.nodes.items.len);
-    switch (n) {
-        .record, .record_set => |r| {
-            for (ast.AstStore.get_slice(ast.FieldNode, &ctx.store.field_nodes, r)) |f| {
-                try stk.append(ctx.gpa, t.with(f.node));
-            }
-        },
-        .except => |ex| {
-            try stk.append(ctx.gpa, t.with(ex.base));
-            const upds = ast.AstStore.get_slice(
-                ast.ExceptUpdate,
-                &ctx.store.except_updates,
-                ex.updates,
-            );
-            for (upds) |u| {
-                const path = ast.AstStore.get_slice(
-                    ast.ExceptPathElem,
-                    &ctx.store.except_paths,
-                    u.path,
-                );
-                for (path) |pe| if (!pe.is_field) try stk.append(ctx.gpa, t.with(pe.key_node));
-                try stk.append(ctx.gpa, t.with(u.value));
-            }
-        },
-        .case_expr => |ce| {
-            for (ast.AstStore.get_slice(ast.CaseArm, &ctx.store.case_arms, ce.arms)) |arm| {
-                try stk.append(ctx.gpa, t.with(arm.guard));
-                try stk.append(ctx.gpa, t.with(arm.body));
-            }
-            if (ce.other != none) try stk.append(ctx.gpa, t.with(ce.other));
-        },
-        .label => |lb| try stk.append(ctx.gpa, t.with(lb.body)),
-        else => {},
-    }
-    assert(stk.items.len <= max_walk_steps);
-}
-
-fn push_quant_terms(
-    ctx: ExtCtx,
-    t: Term,
-    bounds_r: ast.RangeSlice,
-    body: ast.NodeId,
-    stk: *std.ArrayList(Term),
-) Err!void {
-    assert(body < ctx.store.nodes.items.len);
-    for (ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, bounds_r)) |b| {
-        if (b.set_node != none) try stk.append(ctx.gpa, t.with(b.set_node));
-    }
-    try stk.append(ctx.gpa, t.with(body));
-    assert(stk.items.len > 0);
 }
 
 fn analyze_ref(

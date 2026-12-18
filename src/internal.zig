@@ -1,9 +1,11 @@
 //! Internal engine & tooling barrel imported only by `ttla`, `fuzzer`, tests, and adapters.
 //! External Zig consumers import `src/root.zig` (`@import("tiger_tla")`) instead.
 
+pub const mem_util = @import("mem_util.zig");
 pub const intern = @import("intern.zig");
 pub const types = @import("types.zig");
 pub const ast = @import("ast.zig");
+pub const ast_kids = @import("ast_kids.zig");
 pub const lexer = @import("lexer.zig");
 pub const parser = @import("parser.zig");
 pub const cfg_parser = @import("cfg_parser.zig");
@@ -16,8 +18,10 @@ pub const community = @import("community.zig");
 pub const apalache_ops = @import("apalache_ops.zig");
 pub const stdlib = @import("stdlib.zig");
 pub const eval = @import("eval.zig");
+pub const test_support = @import("test_support.zig");
 pub const spin_barrier = @import("spin_barrier.zig");
 pub const json_doc = @import("json_doc.zig");
+pub const json_parse = @import("json_parse.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const x64_asm = @import("x64_asm.zig");
 pub const a64_asm = @import("a64_asm.zig");
@@ -61,6 +65,7 @@ pub const pipeline = @import("pipeline.zig");
 pub const pipeline_gpu_tests = @import("pipeline_gpu_tests.zig");
 pub const pipeline_por_tests = @import("pipeline_por_tests.zig");
 pub const pipeline_jit_tests = @import("pipeline_jit_tests.zig");
+pub const pipeline_check_tests = @import("pipeline_check_tests.zig");
 pub const api = @import("api.zig");
 pub const json_v1 = @import("json_v1.zig");
 pub const lsp_text = @import("lsp_text.zig");

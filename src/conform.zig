@@ -28,7 +28,7 @@
 //! several behaviours, so a violation is a verdict only when every match has one; otherwise the
 //! trace conforms with a note. Unobserved (hidden) steps are not supported.
 //!
-//! JSON is parsed by an iterative parser into a flat node array, and matching runs on an explicit
+//! JSON is parsed by `json_parse.zig` into a flat node array, and matching runs on an explicit
 //! stack with a memo; no function in this file recurses.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -37,6 +37,8 @@ const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const simulate = @import("simulate.zig");
 const json_doc = @import("json_doc.zig");
+const json_parse = @import("json_parse.zig");
+const mem_util = @import("mem_util.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -72,269 +74,18 @@ pub const JsonDiag = struct {
 
 pub const JsonError = error{ OutOfMemory, InvalidJson };
 
-const Open = struct {
-    node: u32,
-    pending_base: u32,
-    is_obj: bool,
-    want_key: bool,
-};
-
-const Parser = struct {
-    gpa: std.mem.Allocator,
-    doc: *JsonDoc,
-    diag: *JsonDiag,
-    src: []const u8,
-    pos: u32,
-    end: u32,
-    line: u32,
-    open: std.ArrayList(Open) = .empty,
-    pending: std.ArrayList(u32) = .empty,
-
-    fn deinit(p: *Parser) void {
-        assert(p.pos <= p.end);
-        assert(p.end <= p.src.len);
-        p.open.deinit(p.gpa);
-        p.pending.deinit(p.gpa);
-    }
-
-    fn fail(p: *Parser, message: []const u8) JsonError {
-        assert(message.len > 0);
-        assert(p.line >= 1);
-        p.diag.* = .{ .message = message, .line = p.line };
-        return error.InvalidJson;
-    }
-
-    fn peek(p: *const Parser) ?u8 {
-        assert(p.pos <= p.end);
-        assert(p.end <= p.src.len);
-        return if (p.pos < p.end) p.src[p.pos] else null;
-    }
-
-    fn ws(p: *Parser) void {
-        assert(p.pos <= p.end);
-        const before = p.pos;
-        while (p.pos < p.end) : (p.pos += 1) {
-            switch (p.src[p.pos]) {
-                '\n' => p.line += 1,
-                ' ', '\t', '\r' => {},
-                else => break,
-            }
-        }
-        assert(p.pos >= before);
-    }
-
-    fn add_node(p: *Parser, kind: JsonKind) Error!u32 {
-        assert(p.pos <= p.end);
-        assert(p.doc.nodes.items.len < none_u32);
-        const id: u32 = @intCast(p.doc.nodes.items.len);
-        try p.doc.nodes.append(p.gpa, .{ .kind = kind, .line = p.line, .start = p.pos });
-        return id;
-    }
-
-    /// One complete JSON value starting at `pos` (an explicit stack holds the open containers).
-    fn value(p: *Parser) JsonError!u32 {
-        assert(p.open.items.len == 0);
-        assert(p.pending.items.len == 0);
-        var guard: u64 = 0;
-        while (true) : (guard += 1) {
-            assert(guard <= 4 * @as(u64, p.src.len) + 8);
-            if (p.open.items.len > 0 and p.open.items[p.open.items.len - 1].want_key) {
-                try p.key();
-            }
-            p.ws();
-            const c = p.peek() orelse return p.fail("unexpected end of JSON");
-            var done: u32 = undefined;
-            if (c == '[' or c == '{') {
-                if (p.open.items.len >= json_depth_max) return p.fail("JSON is nested too deeply");
-                done = try p.open_container(c == '{') orelse continue;
-            } else {
-                done = try p.scalar(c);
-            }
-            if (try p.climb(done)) |root| return root;
-        }
-    }
-
-    /// Starts an array or object; returns its node when it is empty (already closed).
-    fn open_container(p: *Parser, is_obj: bool) JsonError!?u32 {
-        assert(p.peek() == @as(u8, if (is_obj) '{' else '['));
-        const id = try p.add_node(if (is_obj) .obj else .arr);
-        p.pos += 1;
-        const base: u32 = @intCast(p.pending.items.len);
-        try p.open.append(p.gpa, .{
-            .node = id,
-            .pending_base = base,
-            .is_obj = is_obj,
-            .want_key = is_obj,
-        });
-        p.ws();
-        if (p.peek() == @as(u8, if (is_obj) '}' else ']')) {
-            p.pos += 1;
-            return try p.close_top();
-        }
-        assert(p.open.items.len >= 1);
-        return null;
-    }
-
-    fn close_top(p: *Parser) Error!u32 {
-        assert(p.open.items.len > 0);
-        const top = p.open.pop().?;
-        const kids = p.pending.items[top.pending_base..];
-        assert(!top.is_obj or kids.len % 2 == 0);
-        const n = &p.doc.nodes.items[top.node];
-        n.a = @intCast(p.doc.kids.items.len);
-        n.b = @intCast(if (top.is_obj) kids.len / 2 else kids.len);
-        n.end = p.pos;
-        try p.doc.kids.appendSlice(p.gpa, kids);
-        p.pending.shrinkRetainingCapacity(top.pending_base);
-        return top.node;
-    }
-
-    /// Hands a finished value to the enclosing containers; returns it when it is the root.
-    fn climb(p: *Parser, done: u32) JsonError!?u32 {
-        assert(done < p.doc.nodes.items.len);
-        assert(p.open.items.len <= json_depth_max);
-        var v = done;
-        var guard: u32 = 0;
-        while (guard <= json_depth_max) : (guard += 1) {
-            if (p.open.items.len == 0) return v;
-            const top = &p.open.items[p.open.items.len - 1];
-            try p.pending.append(p.gpa, v);
-            p.ws();
-            const close: u8 = if (top.is_obj) '}' else ']';
-            const c = p.peek();
-            if (c == ',') {
-                p.pos += 1;
-                top.want_key = top.is_obj;
-                return null;
-            }
-            if (c != close) return p.fail(if (top.is_obj)
-                "expected ',' or '}' in a JSON object"
-            else
-                "expected ',' or ']' in a JSON array");
-            p.pos += 1;
-            v = try p.close_top();
-        }
-        unreachable;
-    }
-
-    fn key(p: *Parser) JsonError!void {
-        assert(p.open.items.len > 0);
-        assert(p.open.items[p.open.items.len - 1].is_obj);
-        p.ws();
-        if (p.peek() != '"') return p.fail("expected a string key in a JSON object");
-        const k = try p.string_node();
-        try p.pending.append(p.gpa, k);
-        p.ws();
-        if (p.peek() != ':') return p.fail("expected ':' after a key in a JSON object");
-        p.pos += 1;
-        p.open.items[p.open.items.len - 1].want_key = false;
-    }
-
-    fn scalar(p: *Parser, c: u8) JsonError!u32 {
-        assert(p.peek() == c);
-        assert(c != '[' and c != '{');
-        return switch (c) {
-            '"' => p.string_node(),
-            't' => p.literal("true", .bool, 1),
-            'f' => p.literal("false", .bool, 0),
-            'n' => p.literal("null", .null, 0),
-            '-', '0'...'9' => p.number(),
-            else => p.fail("invalid JSON value"),
-        };
-    }
-
-    fn literal(p: *Parser, word: []const u8, kind: JsonKind, int: i64) JsonError!u32 {
-        assert(word.len >= 4);
-        assert(kind == .bool or kind == .null);
-        if (!std.mem.startsWith(u8, p.src[p.pos..p.end], word)) return p.fail("invalid JSON value");
-        const id = try p.add_node(kind);
-        p.pos += @intCast(word.len);
-        p.doc.nodes.items[id].int = int;
-        p.doc.nodes.items[id].end = p.pos;
-        return id;
-    }
-
-    fn digits(p: *Parser) u32 {
-        assert(p.pos <= p.end);
-        const start = p.pos;
-        while (p.pos < p.end and std.ascii.isDigit(p.src[p.pos])) p.pos += 1;
-        assert(p.pos >= start);
-        return p.pos - start;
-    }
-
-    fn number(p: *Parser) JsonError!u32 {
-        assert(p.peek() == '-' or std.ascii.isDigit(p.peek().?));
-        const id = try p.add_node(.int);
-        const start = p.pos;
-        if (p.peek() == '-') p.pos += 1;
-        if (p.digits() == 0) return p.fail("invalid JSON number");
-        var integral = true;
-        if (p.peek() == '.') {
-            p.pos += 1;
-            integral = false;
-            if (p.digits() == 0) return p.fail("invalid JSON number");
-        }
-        if (p.peek() == 'e' or p.peek() == 'E') {
-            p.pos += 1;
-            integral = false;
-            if (p.peek() == '+' or p.peek() == '-') p.pos += 1;
-            if (p.digits() == 0) return p.fail("invalid JSON number");
-        }
-        const text = p.src[start..p.pos];
-        const n = &p.doc.nodes.items[id];
-        n.end = p.pos;
-        if (integral) {
-            if (std.fmt.parseInt(i64, text, 10)) |i| {
-                n.int = i;
-                return id;
-            } else |_| {}
-        }
-        const f = std.fmt.parseFloat(f64, text) catch return p.fail("invalid JSON number");
-        const fits = @floor(f) == f and f >= -9.2e18 and f <= 9.2e18;
-        if (fits) n.int = @intFromFloat(f) else n.kind = .num;
-        assert(n.end > n.start);
-        return id;
-    }
-
-    fn string_node(p: *Parser) JsonError!u32 {
-        assert(p.peek() == '"');
-        const id = try p.add_node(.str);
-        p.pos += 1;
-        const a: u32 = @intCast(p.doc.text.items.len);
-        var closed = false;
-        while (p.pos < p.end) {
-            const c = p.src[p.pos];
-            p.pos += 1;
-            switch (c) {
-                '"' => {
-                    closed = true;
-                    break;
-                },
-                '\\' => try p.escape(),
-                0...0x1f => return p.fail("control character in a JSON string"),
-                else => try p.doc.text.append(p.gpa, c),
-            }
-        }
-        if (!closed) return p.fail("unterminated JSON string");
-        const n = &p.doc.nodes.items[id];
-        n.a = a;
-        n.b = @intCast(p.doc.text.items.len - a);
-        n.end = p.pos;
-        assert(n.end > n.start);
-        return id;
-    }
-
-    fn escape(p: *Parser) JsonError!void {
-        assert(p.pos > 0);
-        assert(p.src[p.pos - 1] == '\\');
-        var at: usize = p.pos;
-        json_doc.decode_escape(p.gpa, &p.doc.text, p.src, &at, p.end) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return p.fail(escape_message(err));
-        };
-        p.pos = @intCast(at);
-    }
-};
+/// The parse policy of a trace: whole-number floats up to 9.2e18 become integers, integers beyond
+/// i64 are inexact numbers, and `line` is the 1-based line of the span's first byte.
+fn parse_opts(line: u32) json_parse.ParseOpts {
+    assert(line >= 1);
+    return .{
+        .float_ints = .wide,
+        .int_overflow = .num,
+        .max_depth = json_depth_max,
+        .max_nodes = std.math.maxInt(u32) - 1,
+        .start_line = line,
+    };
+}
 
 fn escape_message(err: json_doc.EscapeError) []const u8 {
     const msg_hex = "invalid \\u escape in a JSON string";
@@ -350,31 +101,45 @@ fn escape_message(err: json_doc.EscapeError) []const u8 {
     };
 }
 
-/// Parses `src[start..end]` as one JSON value (only whitespace may follow it).
+/// The diagnostic text of a parse failure (`in_obj` picks the closer a container wanted).
+fn failure_message(f: json_parse.Failure) []const u8 {
+    const sep_obj = "expected ',' or '}' in a JSON object";
+    const sep_arr = "expected ',' or ']' in a JSON array";
+    assert(f.kind != .none);
+    return switch (f.kind) {
+        .none => unreachable,
+        .unexpected_end => "unexpected end of JSON",
+        .bad_value, .bad_literal => "invalid JSON value",
+        .unterminated_container, .bad_separator => if (f.in_obj) sep_obj else sep_arr,
+        .expected_key => "expected a string key in a JSON object",
+        .expected_colon => "expected ':' after a key in a JSON object",
+        .unterminated_string => "unterminated JSON string",
+        .control_char => "control character in a JSON string",
+        .bad_escape => escape_message(f.escape.?),
+        .bad_number, .bad_fraction, .bad_exponent, .int_overflow => "invalid JSON number",
+        .trailing => "unexpected text after the JSON value",
+        .depth => "JSON is nested too deeply",
+        .node_limit, .too_large => "JSON is too large",
+    };
+}
+
+/// Parses `doc.src[start..end]` as one JSON value (only whitespace may follow it) into `doc`;
+/// a syntax error fills `diag`.
 fn parse_span(
-    gpa: std.mem.Allocator,
+    p: *json_parse.Parser,
     doc: *JsonDoc,
     diag: *JsonDiag,
-    start: u32,
-    end: u32,
+    start: usize,
+    end: usize,
     line: u32,
 ) JsonError!u32 {
     assert(start <= end);
     assert(end <= doc.src.len);
-    var p: Parser = .{
-        .gpa = gpa,
-        .doc = doc,
-        .diag = diag,
-        .src = doc.src,
-        .pos = start,
-        .end = end,
-        .line = line,
+    var f: json_parse.Failure = .{};
+    return p.parse_span(doc, start, end, parse_opts(line), &f) catch |err| {
+        if (err == error.InvalidJson) diag.* = .{ .message = failure_message(f), .line = f.line };
+        return err;
     };
-    defer p.deinit();
-    const root = try p.value();
-    p.ws();
-    if (p.pos < p.end) return p.fail("unexpected text after the JSON value");
-    return root;
 }
 
 /// Parses one complete JSON document into `doc` (which keeps a reference to `src`).
@@ -384,10 +149,11 @@ pub fn parse_json(
     doc: *JsonDoc,
     diag: *JsonDiag,
 ) JsonError!u32 {
-    assert(src.len < none_u32);
     assert(doc.nodes.items.len == 0);
     doc.src = src;
-    return parse_span(gpa, doc, diag, 0, @intCast(src.len), 1);
+    var p = json_parse.Parser.init(gpa);
+    defer p.deinit();
+    return parse_span(&p, doc, diag, 0, src.len, 1);
 }
 
 /// Splits a trace into its entries (node ids, in order): a document whose first non-blank
@@ -399,24 +165,24 @@ pub fn parse_trace(
     entries: *std.ArrayList(u32),
     diag: *JsonDiag,
 ) JsonError!void {
-    assert(src0.len < none_u32);
     assert(entries.items.len == 0);
     const bom = "\xEF\xBB\xBF";
     const src = if (std.mem.startsWith(u8, src0, bom)) src0[bom.len..] else src0;
     doc.src = src;
+    var p = json_parse.Parser.init(gpa);
+    defer p.deinit();
     const trimmed = std.mem.trimStart(u8, src, " \t\r\n");
     if (std.mem.startsWith(u8, trimmed, "[")) {
-        const root = try parse_span(gpa, doc, diag, 0, @intCast(src.len), 1);
+        const root = try parse_span(&p, doc, diag, 0, src.len, 1);
         try entries.appendSlice(gpa, doc.items(root));
         return;
     }
-    var start: u32 = 0;
+    var start: usize = 0;
     var line: u32 = 1;
     while (start < src.len) : (line += 1) {
-        const nl = std.mem.indexOfScalarPos(u8, src, start, '\n');
-        const end: u32 = @intCast(nl orelse src.len);
+        const end = std.mem.indexOfScalarPos(u8, src, start, '\n') orelse src.len;
         const blank = std.mem.trim(u8, src[start..end], " \t\r").len == 0;
-        if (!blank) try entries.append(gpa, try parse_span(gpa, doc, diag, start, end, line));
+        if (!blank) try entries.append(gpa, try parse_span(&p, doc, diag, start, end, line));
         start = end + 1;
     }
     assert(start >= src.len);
@@ -450,11 +216,7 @@ pub const Matcher = struct {
     pub fn deinit(m: *Matcher) void {
         assert(m.stack.items.len == 0);
         assert(m.walk.items.len == 0);
-        m.memo.deinit(m.gpa);
-        inline for (.{ &m.stack, &m.adj, &m.used, &m.owner, &m.mate, &m.via, &m.seen }) |l| {
-            l.deinit(m.gpa);
-        }
-        m.walk.deinit(m.gpa);
+        mem_util.deinit_fields(m, m.gpa);
     }
 
     fn pair(j: u32, v: ValueId) u64 {
@@ -1057,18 +819,7 @@ const Engine = struct {
     fn deinit(e: *Engine) void {
         assert(e.rows.items.len == e.nodes.items.len * e.n);
         assert(e.obs_vals.items.len == e.obs.items.len * e.n);
-        const gpa = e.gpa;
-        inline for (.{
-            &e.entries, &e.obs_vals, &e.frontier, &e.next, &e.succ_acts,
-            &e.counts,
-        }) |l| l.deinit(gpa);
-        inline for (.{ &e.rows, &e.succ_rows, &e.cur }) |l| l.deinit(gpa);
-        inline for (.{ &e.noted_inv, &e.noted_prop }) |l| l.deinit(gpa);
-        e.obs.deinit(gpa);
-        e.nodes.deinit(gpa);
-        e.bad.deinit(gpa);
-        e.notes.deinit(gpa);
-        e.matched.deinit(gpa);
+        mem_util.deinit_fields(e, e.gpa);
         e.matcher.deinit();
     }
 

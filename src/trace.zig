@@ -27,13 +27,13 @@ const module_loader = @import("module_loader.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
 const json_doc = @import("json_doc.zig");
+const json_parse = @import("json_parse.zig");
+const mem_util = @import("mem_util.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const ModelEnv = eval.ModelEnv;
-const JsonKind = json_doc.JsonKind;
-const JsonNode = json_doc.JsonNode;
 const JsonDoc = json_doc.JsonDoc;
 const StrId = intern.StrId;
 const invalid = intern.invalid_id;
@@ -363,18 +363,9 @@ pub const Session = struct {
     fn ingest_single_obs(self: *Session, obs_json: []const u8, step_no: u32) Error!?TraceResult {
         assert(step_no == self.eng.obs.items.len + 1);
         assert(obs_json.len > 0);
-        self.doc.clear_retaining_capacity();
-        self.doc.src = obs_json;
-        var jp: JsonParser = .{
-            .gpa = self.gpa,
-            .doc = &self.doc,
-            .src = obs_json,
-            .pos = 0,
-            .end = obs_json.len,
-            .line = step_no,
-        };
-        defer jp.deinit();
-        const root = jp.parse_line_value(0, obs_json.len, step_no) catch |err| {
+        var f: json_parse.Failure = .{};
+        const opts = parse_opts(step_no);
+        const root = json_parse.parse(self.gpa, &self.doc, obs_json, opts, &f) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             var r = try make_error(
                 self.gpa,
@@ -382,7 +373,7 @@ pub const Session = struct {
                 exit_parse_error,
                 step_no,
                 "NDJSON parse error at step {d}: {s}",
-                .{ step_no, jp.err_msg },
+                .{ step_no, failure_message(f) },
             );
             r.lines_processed = @intCast(self.eng.obs.items.len);
             return r;
@@ -705,349 +696,20 @@ fn init_trace_env(gpa: Allocator, io: std.Io, m: *TraceModel) Error!?TraceResult
     return null;
 }
 
-// ==================================================================== Iterative NDJSON Parser
+// ==================================================================== NDJSON Parse Policy
 
-const JsonParseError = error{ OutOfMemory, InvalidJson };
-
-const JsonFrame = struct {
-    node_id: u32,
-    is_obj: bool,
-    scratch_base: u32,
-};
-
-const JsonParser = struct {
-    gpa: Allocator,
-    doc: *JsonDoc,
-    src: []const u8,
-    pos: usize,
-    end: usize,
-    line: u32,
-    frames: std.ArrayList(JsonFrame) = .empty,
-    scratch: std.ArrayList(u32) = .empty,
-    err_msg: []const u8 = "invalid JSON syntax",
-
-    fn deinit(self: *JsonParser) void {
-        assert(self.pos <= self.end);
-        assert(self.end <= self.src.len);
-        self.frames.deinit(self.gpa);
-        self.scratch.deinit(self.gpa);
-    }
-
-    fn fail(self: *JsonParser, msg: []const u8) JsonParseError {
-        assert(msg.len > 0);
-        assert(self.line >= 1);
-        self.err_msg = msg;
-        return error.InvalidJson;
-    }
-
-    fn skip_ws(self: *JsonParser) void {
-        assert(self.pos <= self.end);
-        while (self.pos < self.end) : (self.pos += 1) {
-            switch (self.src[self.pos]) {
-                ' ', '\t', '\r', '\n' => {},
-                else => break,
-            }
-        }
-        assert(self.pos <= self.end);
-    }
-
-    fn add_node(self: *JsonParser, nd: JsonNode) JsonParseError!u32 {
-        assert(nd.start <= self.src.len);
-        if (self.doc.nodes.items.len >= json_nodes_max) {
-            return self.fail("JSON input exceeds node limit");
-        }
-        const id: u32 = @intCast(self.doc.nodes.items.len);
-        try self.doc.nodes.append(self.gpa, nd);
-        assert(id < self.doc.nodes.items.len);
-        return id;
-    }
-
-    fn parse_line_value(
-        self: *JsonParser,
-        start: usize,
-        end: usize,
-        line: u32,
-    ) JsonParseError!u32 {
-        assert(start <= end and end <= self.src.len);
-        assert(line >= 1);
-        self.pos = start;
-        self.end = end;
-        self.line = line;
-        self.frames.clearRetainingCapacity();
-        self.scratch.clearRetainingCapacity();
-        self.skip_ws();
-        const root = try self.parse_value();
-        self.skip_ws();
-        if (self.pos != self.end) {
-            return self.fail("unexpected trailing characters on NDJSON line");
-        }
-        return root;
-    }
-
-    fn parse_value(self: *JsonParser) JsonParseError!u32 {
-        assert(self.frames.items.len == 0);
-        assert(self.pos <= self.end);
-        var root: u32 = none_u32;
-        var expect_val = true;
-        var guard: u64 = 0;
-        while (true) : (guard += 1) {
-            assert(guard < 1 << 32);
-            self.skip_ws();
-            if (expect_val) {
-                const v = try self.start_value(&expect_val);
-                if (v != none_u32) {
-                    try self.attach_value(v, &root);
-                    expect_val = false;
-                }
-            } else {
-                if (self.frames.items.len == 0) break;
-                try self.step_container(&expect_val, &root);
-            }
-        }
-        assert(root != none_u32);
-        return root;
-    }
-
-    fn attach_value(self: *JsonParser, v: u32, root: *u32) JsonParseError!void {
-        assert(v < self.doc.nodes.items.len);
-        assert(self.frames.items.len <= json_depth_max);
-        if (self.frames.items.len == 0) {
-            root.* = v;
-        } else {
-            try self.scratch.append(self.gpa, v);
-        }
-    }
-
-    fn start_value(self: *JsonParser, expect_val: *bool) JsonParseError!u32 {
-        assert(self.pos <= self.end);
-        assert(self.line >= 1);
-        if (self.pos >= self.end) return self.fail("unexpected end of JSON value");
-        const ch = self.src[self.pos];
-        if (ch == '[' or ch == '{') {
-            return try self.open_container(ch == '{', expect_val);
-        }
-        if (ch == '"') return try self.parse_string();
-        if (ch == 't') return try self.parse_lit("true", .bool, 1);
-        if (ch == 'f') return try self.parse_lit("false", .bool, 0);
-        if (ch == 'n') return try self.parse_lit("null", .null, 0);
-        if (ch == '-' or (ch >= '0' and ch <= '9')) return try self.parse_number();
-        return self.fail("unexpected token in JSON value");
-    }
-
-    fn open_container(self: *JsonParser, is_obj: bool, expect_val: *bool) JsonParseError!u32 {
-        assert(self.pos < self.end);
-        assert(self.line >= 1);
-        if (self.frames.items.len >= json_depth_max) {
-            return self.fail("JSON nesting depth exceeds limit");
-        }
-        const start: u32 = @intCast(self.pos);
-        self.pos += 1;
-        const id = try self.add_node(.{
-            .kind = if (is_obj) .obj else .arr,
-            .line = self.line,
-            .start = start,
-        });
-        const base: u32 = @intCast(self.scratch.items.len);
-        self.skip_ws();
-        const close_ch: u8 = if (is_obj) '}' else ']';
-        if (self.pos < self.end and self.src[self.pos] == close_ch) {
-            self.pos += 1;
-            self.doc.nodes.items[id].end = @intCast(self.pos);
-            return id;
-        }
-        try self.frames.append(self.gpa, .{
-            .node_id = id,
-            .is_obj = is_obj,
-            .scratch_base = base,
-        });
-        if (is_obj) try self.parse_obj_key();
-        expect_val.* = true;
-        return none_u32;
-    }
-
-    fn step_container(self: *JsonParser, expect_val: *bool, root: *u32) JsonParseError!void {
-        assert(self.frames.items.len > 0);
-        if (self.pos >= self.end) return self.fail("unterminated JSON array or object");
-        const top = self.frames.items[self.frames.items.len - 1];
-        const ch = self.src[self.pos];
-        const close_ch: u8 = if (top.is_obj) '}' else ']';
-        if (ch == ',') {
-            self.pos += 1;
-            self.skip_ws();
-            if (top.is_obj) try self.parse_obj_key();
-            expect_val.* = true;
-            return;
-        }
-        if (ch != close_ch) return self.fail("expected ',' or closing delimiter");
-        self.pos += 1;
-        const items_slice = self.scratch.items[top.scratch_base..];
-        const kids_start: u32 = @intCast(self.doc.kids.items.len);
-        try self.doc.kids.appendSlice(self.gpa, items_slice);
-        self.scratch.shrinkRetainingCapacity(top.scratch_base);
-        const nd = &self.doc.nodes.items[top.node_id];
-        nd.a = kids_start;
-        nd.b = @intCast(if (top.is_obj) items_slice.len / 2 else items_slice.len);
-        nd.end = @intCast(self.pos);
-        _ = self.frames.pop();
-        try self.attach_value(top.node_id, root);
-        expect_val.* = false;
-        assert(nd.end <= self.src.len);
-    }
-
-    fn parse_obj_key(self: *JsonParser) JsonParseError!void {
-        assert(self.frames.items.len > 0);
-        self.skip_ws();
-        if (self.pos >= self.end or self.src[self.pos] != '"') {
-            return self.fail("expected string key in JSON object");
-        }
-        const key_id = try self.parse_string();
-        self.skip_ws();
-        if (self.pos >= self.end or self.src[self.pos] != ':') {
-            return self.fail("expected ':' after JSON object key");
-        }
-        self.pos += 1;
-        try self.scratch.append(self.gpa, key_id);
-        assert(self.doc.node(key_id).kind == .str);
-    }
-
-    fn parse_lit(
-        self: *JsonParser,
-        lit: []const u8,
-        kind: JsonKind,
-        int_val: i64,
-    ) JsonParseError!u32 {
-        assert(lit.len >= 4);
-        const start = self.pos;
-        if (self.end - start < lit.len or
-            !std.mem.eql(u8, self.src[start .. start + lit.len], lit))
-        {
-            return self.fail("invalid JSON literal");
-        }
-        self.pos += lit.len;
-        const id = try self.add_node(.{
-            .kind = kind,
-            .line = self.line,
-            .start = @intCast(start),
-            .end = @intCast(self.pos),
-            .int = int_val,
-        });
-        assert(self.pos == start + lit.len);
-        return id;
-    }
-
-    fn parse_string(self: *JsonParser) JsonParseError!u32 {
-        assert(self.pos < self.end and self.src[self.pos] == '"');
-        const start = self.pos;
-        self.pos += 1;
-        const text_start: u32 = @intCast(self.doc.text.items.len);
-        while (self.pos < self.end) {
-            const ch = self.src[self.pos];
-            if (ch == '"') {
-                self.pos += 1;
-                const text_len: u32 = @intCast(self.doc.text.items.len - text_start);
-                assert(self.pos > start);
-                return self.add_node(.{
-                    .kind = .str,
-                    .line = self.line,
-                    .start = @intCast(start),
-                    .end = @intCast(self.pos),
-                    .a = text_start,
-                    .b = text_len,
-                });
-            }
-            if (ch < 0x20) return self.fail("unescaped control character in JSON string");
-            if (ch == '\\') {
-                try self.parse_escape();
-            } else {
-                try self.doc.text.append(self.gpa, ch);
-                self.pos += 1;
-            }
-        }
-        return self.fail("unterminated JSON string");
-    }
-
-    fn parse_escape(self: *JsonParser) JsonParseError!void {
-        assert(self.pos < self.end and self.src[self.pos] == '\\');
-        self.pos += 1;
-        json_doc.decode_escape(
-            self.gpa,
-            &self.doc.text,
-            self.src,
-            &self.pos,
-            self.end,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return self.fail(escape_message(err)),
-        };
-        assert(self.pos <= self.end);
-    }
-
-    fn parse_number(self: *JsonParser) JsonParseError!u32 {
-        assert(self.pos < self.end);
-        const start = self.pos;
-        if (self.src[self.pos] == '-') self.pos += 1;
-        if (self.pos >= self.end) return self.fail("invalid JSON number");
-        if (self.src[self.pos] == '0') {
-            self.pos += 1;
-        } else if (self.src[self.pos] >= '1' and self.src[self.pos] <= '9') {
-            while (self.pos < self.end and is_digit(self.src[self.pos])) : (self.pos += 1) {}
-        } else {
-            return self.fail("invalid JSON number");
-        }
-        var is_float = false;
-        if (self.pos < self.end and self.src[self.pos] == '.') {
-            is_float = true;
-            self.pos += 1;
-            const frac_start = self.pos;
-            while (self.pos < self.end and is_digit(self.src[self.pos])) : (self.pos += 1) {}
-            if (self.pos == frac_start) return self.fail("invalid fraction in JSON number");
-        }
-        if (self.pos < self.end and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
-            is_float = true;
-            self.pos += 1;
-            if (self.pos < self.end and
-                (self.src[self.pos] == '+' or self.src[self.pos] == '-'))
-            {
-                self.pos += 1;
-            }
-            const exp_start = self.pos;
-            while (self.pos < self.end and is_digit(self.src[self.pos])) : (self.pos += 1) {}
-            if (self.pos == exp_start) return self.fail("invalid exponent in JSON number");
-        }
-        return self.finish_number(start, is_float);
-    }
-
-    fn finish_number(self: *JsonParser, start: usize, is_float: bool) JsonParseError!u32 {
-        assert(start < self.pos);
-        const tok = self.src[start..self.pos];
-        assert(tok.len > 0);
-        if (!is_float) {
-            if (std.fmt.parseInt(i64, tok, 10)) |iv| {
-                return self.add_node(.{
-                    .kind = .int,
-                    .line = self.line,
-                    .start = @intCast(start),
-                    .end = @intCast(self.pos),
-                    .int = iv,
-                });
-            } else |_| {}
-        } else if (parse_exact_float_int(tok)) |iv| {
-            return self.add_node(.{
-                .kind = .int,
-                .line = self.line,
-                .start = @intCast(start),
-                .end = @intCast(self.pos),
-                .int = iv,
-            });
-        }
-        return self.add_node(.{
-            .kind = .num,
-            .line = self.line,
-            .start = @intCast(start),
-            .end = @intCast(self.pos),
-        });
-    }
-};
+/// The parse policy of a trace line: whole-number floats up to 2^53 become integers, integers
+/// beyond i64 are inexact numbers, and `line` is the 1-based line of the span's first byte.
+fn parse_opts(line: u32) json_parse.ParseOpts {
+    assert(line >= 1);
+    return .{
+        .float_ints = .exact,
+        .int_overflow = .num,
+        .max_depth = json_depth_max,
+        .max_nodes = json_nodes_max,
+        .start_line = line,
+    };
+}
 
 fn escape_message(err: json_doc.EscapeError) []const u8 {
     const msg_pair = "invalid UTF-16 surrogate pair in JSON string";
@@ -1065,24 +727,29 @@ fn escape_message(err: json_doc.EscapeError) []const u8 {
     };
 }
 
-fn is_digit(ch: u8) bool {
-    const ok = ch >= '0' and ch <= '9';
-    assert(ch <= 255);
-    assert(!ok or (ch >= '0' and ch <= '9'));
-    return ok;
-}
-
-fn parse_exact_float_int(tok: []const u8) ?i64 {
-    assert(tok.len > 0);
-    const f = std.fmt.parseFloat(f64, tok) catch return null;
-    if (!std.math.isFinite(f)) return null;
-    if (@trunc(f) != f) return null;
-    const min_f: f64 = -9007199254740992.0;
-    const max_f: f64 = 9007199254740992.0;
-    if (f < min_f or f > max_f) return null;
-    const iv: i64 = @intFromFloat(f);
-    assert(@as(f64, @floatFromInt(iv)) == f);
-    return iv;
+/// The diagnostic text of a parse failure, as shown after `NDJSON parse error ...: `.
+fn failure_message(f: json_parse.Failure) []const u8 {
+    assert(f.kind != .none);
+    return switch (f.kind) {
+        .none, .int_overflow => unreachable,
+        .unexpected_end => "unexpected end of JSON value",
+        .bad_value => "unexpected token in JSON value",
+        .bad_literal => "invalid JSON literal",
+        .unterminated_container => "unterminated JSON array or object",
+        .bad_separator => "expected ',' or closing delimiter",
+        .expected_key => "expected string key in JSON object",
+        .expected_colon => "expected ':' after JSON object key",
+        .unterminated_string => "unterminated JSON string",
+        .control_char => "unescaped control character in JSON string",
+        .bad_escape => escape_message(f.escape.?),
+        .bad_number => "invalid JSON number",
+        .bad_fraction => "invalid fraction in JSON number",
+        .bad_exponent => "invalid exponent in JSON number",
+        .trailing => "unexpected trailing characters on NDJSON line",
+        .depth => "JSON nesting depth exceeds limit",
+        .node_limit => "JSON input exceeds node limit",
+        .too_large => "JSON input is too large",
+    };
 }
 
 // ==================================================================== Typed JSON Matcher
@@ -1110,14 +777,7 @@ const Matcher = struct {
     fn deinit(self: *Matcher) void {
         assert(self.stack.items.len == 0);
         assert(self.pool.consistent());
-        self.memo.deinit(self.gpa);
-        self.stack.deinit(self.gpa);
-        self.adj.deinit(self.gpa);
-        self.match_r.deinit(self.gpa);
-        self.visited.deinit(self.gpa);
-        self.bfs_q.deinit(self.gpa);
-        self.parent_l.deinit(self.gpa);
-        self.parent_r.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
     }
 
     fn pair(j: u32, v: ValueId) u64 {
@@ -1583,22 +1243,7 @@ const Engine = struct {
     fn deinit(self: *Engine) void {
         assert(self.rows.items.len == self.nodes.items.len * self.n);
         assert(self.obs_vals.items.len == self.obs.items.len * self.n);
-        self.obs.deinit(self.gpa);
-        self.obs_vals.deinit(self.gpa);
-        self.field_seen.deinit(self.gpa);
-        self.field_omitted.deinit(self.gpa);
-        self.rows.deinit(self.gpa);
-        self.nodes.deinit(self.gpa);
-        self.frontier.deinit(self.gpa);
-        self.next.deinit(self.gpa);
-        self.matched.deinit(self.gpa);
-        self.layer_a.deinit(self.gpa);
-        self.layer_b.deinit(self.gpa);
-        self.visited.deinit(self.gpa);
-        self.cur.deinit(self.gpa);
-        self.succ_rows.deinit(self.gpa);
-        self.succ_acts.deinit(self.gpa);
-        self.params_buf.deinit(self.gpa);
+        mem_util.deinit_fields(self, self.gpa);
         self.matcher.deinit();
     }
 
@@ -1713,15 +1358,9 @@ const Engine = struct {
     fn parse_all_lines(self: *Engine, src: []const u8) Error!?TraceResult {
         assert(self.doc.nodes.items.len == 0);
         self.doc.src = src;
-        var jp: JsonParser = .{
-            .gpa = self.gpa,
-            .doc = self.doc,
-            .src = src,
-            .pos = 0,
-            .end = src.len,
-            .line = 1,
-        };
+        var jp = json_parse.Parser.init(self.gpa);
         defer jp.deinit();
+        var f: json_parse.Failure = .{};
         var line_no: u32 = 1;
         var pos: usize = 0;
         while (pos < src.len) : (line_no += 1) {
@@ -1731,7 +1370,8 @@ const Engine = struct {
             if (pos < src.len and src[pos] == '\n') pos += 1;
             const trimmed = std.mem.trim(u8, src[line_start..line_end], " \t\r");
             if (trimmed.len == 0) continue;
-            const root = jp.parse_line_value(line_start, line_end, line_no) catch |err| {
+            const opts = parse_opts(line_no);
+            const root = jp.parse_span(self.doc, line_start, line_end, opts, &f) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 var r = try make_error(
                     self.gpa,
@@ -1739,7 +1379,7 @@ const Engine = struct {
                     exit_parse_error,
                     line_no,
                     "NDJSON parse error on line {d}: {s}",
-                    .{ line_no, jp.err_msg },
+                    .{ line_no, failure_message(f) },
                 );
                 r.lines_processed = @intCast(self.obs.items.len);
                 return r;
@@ -3449,6 +3089,32 @@ test "trace: malformed JSON and spec errors return clean diagnostics" {
     defer spec_res.deinit(gpa);
     try testing.expectEqual(TraceStatus.spec_error, spec_res.status);
     try testing.expectEqual(exit_spec_error, spec_res.exit_code);
+}
+
+test "trace: JSON failures keep their line-numbered NDJSON diagnostics" {
+    const gpa = testing.allocator;
+    const deep: [129]u8 = @splat('[');
+    const cases = [_]struct { []const u8, u32, []const u8 }{
+        .{ "{\"x\": 0}\n{\"x\": 1, BAD}", 2, "expected string key in JSON object" },
+        .{ "{\"x\": 0} {}", 1, "unexpected trailing characters on NDJSON line" },
+        .{ "{\"x\": \"\\ud800\"}", 1, "invalid UTF-16 surrogate pair in JSON string" },
+        .{ "{\"x\": 01}", 1, "expected ',' or closing delimiter" },
+        .{ "{\"x\": [1,", 1, "unexpected end of JSON value" },
+        .{ "{\"x\": 1", 1, "unterminated JSON array or object" },
+        .{ "\n{\"x\" 1}", 2, "expected ':' after JSON object key" },
+        .{ "{\"x\": 1.}", 1, "invalid fraction in JSON number" },
+        .{ &deep, 1, "JSON nesting depth exceeds limit" },
+    };
+    for (cases) |c| {
+        var res = validate_ndjson(gpa, .failing, counter_tla, counter_cfg, c[0], .{});
+        defer res.deinit(gpa);
+        const fmt = "NDJSON parse error on line {d}: {s}";
+        const want = try std.fmt.allocPrint(gpa, fmt, .{ c[1], c[2] });
+        defer gpa.free(want);
+        try testing.expectEqual(TraceStatus.parse_error, res.status);
+        try testing.expectEqual(c[1], res.diverged_line);
+        try testing.expectEqualStrings(want, res.message.?);
+    }
 }
 
 test "trace: hidden-step invariant violation is caught" {

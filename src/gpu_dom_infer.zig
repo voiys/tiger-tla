@@ -712,7 +712,7 @@ fn union_mark_primed_set_vars(col: *UnionCollector, root: Term) Err!void {
                     }
                     continue;
                 }
-                for (col.ctx.args(o.args)) |a| try work.append(col.ctx.gpa, cur.with(a));
+                try lower.push_term_kids(col.ctx, cur.node, cur.env, &work);
             },
             .apply => |ap| {
                 if (ap.module_alias != none or
@@ -720,21 +720,14 @@ fn union_mark_primed_set_vars(col: *UnionCollector, root: Term) Err!void {
                 {
                     return mark_all_opaque(col);
                 }
-                for (col.ctx.args(ap.args)) |a| try work.append(col.ctx.gpa, cur.with(a));
+                try lower.push_term_kids(col.ctx, cur.node, cur.env, &work);
             },
-            .let_in => |li| {
-                const le = col.ctx.let_scope(cur.env, li) catch |err| switch (err) {
+            .let_in => {
+                const le = lower.walk_scope(col.ctx, cur) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Bail => return mark_all_opaque(col),
                 };
-                const defs = ast.AstStore.get_slice(ast.DefId, &col.ctx.store.def_ids, li.defs);
-                for (defs) |did| {
-                    const d = col.ctx.store.defs.items[did];
-                    if (d.body != none) {
-                        try work.append(col.ctx.gpa, .{ .node = d.body, .env = le });
-                    }
-                }
-                try work.append(col.ctx.gpa, .{ .node = li.body, .env = le });
+                try lower.push_term_kids(col.ctx, cur.node, le, &work);
             },
             else => try lower.push_ast_children(col.ctx, cur, n, &work),
         }

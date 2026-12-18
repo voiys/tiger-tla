@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
 
 /// Truncates `list` to `new_len` without ReleaseSafe dead-tail `0xAA` poison memsets.
 pub inline fn truncate_list(list: anytype, new_len: usize) void {
@@ -150,10 +151,7 @@ pub const Arena = struct {
     pub fn deinit(self: *Arena, gpa: std.mem.Allocator) void {
         assert(self.entries.items.len == self.fps.items.len);
         assert(self.entries.items.len == self.enums.items.len);
-        self.entries.deinit(gpa);
-        self.ids.deinit(gpa);
-        self.fps.deinit(gpa);
-        self.enums.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
     }
 
     pub fn reset(self: *Arena) void {
@@ -179,6 +177,15 @@ pub const Arena = struct {
             n <= self.enums.capacity and
             k <= self.ids.capacity) return;
         return self.reserve_one_slow(gpa, kids_len);
+    }
+
+    /// Appends `e` with a zero fingerprint and no enum cache; `reserve_one` must have run.
+    pub inline fn push_entry(self: *Arena, e: Entry) void {
+        assert(self.entries.items.len < self.entries.capacity);
+        assert(self.entries.items.len == self.fps.items.len);
+        self.entries.appendAssumeCapacity(e);
+        self.fps.appendAssumeCapacity(.zero);
+        self.enums.appendAssumeCapacity(none);
     }
 
     fn grow_arena_cap(cur: usize, need: usize) usize {
@@ -1143,41 +1150,20 @@ pub const ValuePool = struct {
         assert(self.buckets.items.len == 0 or std.math.isPowerOfTwo(self.buckets.items.len));
         const gpa = self.gpa;
         self.arenas[0].deinit(gpa);
-        self.buckets.deinit(gpa);
-        self.small_ints.deinit(gpa);
         self.deinit_local();
     }
 
-    /// Frees everything a pool owns besides the permanent arena, buckets and small ints
-    /// (the only state a worker pool owns).
+    /// Frees everything a pool owns besides the permanent arena (a worker pool's buckets and
+    /// small ints are empty, so freeing them here is a no-op for it).
     fn deinit_local(self: *ValuePool) void {
         const gpa = self.gpa;
         assert(self.arenas[1].entries.items.len <= arena_entries_max);
         assert(self.small_ints_ro.len == 0 or self.shared_perm != null);
         self.arenas[1].deinit(gpa);
-        self.str_vals.deinit(gpa);
-        self.model_vals.deinit(gpa);
-        self.str_hashes.deinit(gpa);
-        self.err_msg.deinit(gpa);
-        self.cmp_stack.deinit(gpa);
-        self.eq_stack.deinit(gpa);
-        self.mem_stack.deinit(gpa);
-        self.ens_stack.deinit(gpa);
-        self.fp_stack.deinit(gpa);
-        self.fmt_stack.deinit(gpa);
-        self.pro_stack.deinit(gpa);
-        self.pro_map.deinit(gpa);
-        self.sort_tmp.deinit(gpa);
-        self.sort_buf.deinit(gpa);
-        self.gen_idx.deinit(gpa);
-        self.gen_kids.deinit(gpa);
-        self.mat_out.deinit(gpa);
-        self.kid_buf.deinit(gpa);
-        self.set_scratch.deinit(gpa);
-        self.worker_enums.deinit(gpa);
-        self.worker_fps.deinit(gpa);
-        self.worker_flags.deinit(gpa);
-        self.scratch_enum_dirty.deinit(gpa);
+        mem_util.deinit_fields(self, gpa);
+        inline for (.{
+            &self.pro_map, &self.worker_enums, &self.worker_fps, &self.worker_flags,
+        }) |map| map.deinit(gpa);
     }
 
     /// Initializes a thread-local worker `ValuePool` sharing `master`'s permanent arena read-only.
@@ -1623,6 +1609,17 @@ pub const ValuePool = struct {
         return if (where == .scratch) self.scratch_entries_max else arena_entries_max;
     }
 
+    /// Entries already in arena `where` (scratch counts the frozen level too); fails when full.
+    inline fn entries_used(self: *ValuePool, where: Where) Error!usize {
+        assert(self.shared_perm == null or where == .scratch);
+        const base: usize = if (where == .scratch) self.curr_entries else 0;
+        const used = base + self.arenas[@backingInt(where)].entries.items.len;
+        if (used >= self.entries_cap(where)) {
+            return self.fail("The value arena is full ({d} values).", .{used});
+        }
+        return used;
+    }
+
     fn alloc(self: *ValuePool, where: Where, e: Entry, kids: []const u32) Error!ValueId {
         assert(self.shared_perm == null or where == .scratch);
         const ar = &self.arenas[@backingInt(where)];
@@ -1630,11 +1627,7 @@ pub const ValuePool = struct {
             assert(!self.aliases_pool(kids));
         }
         assert(ar.entries.items.len == ar.fps.items.len);
-        const base: usize = if (where == .scratch) self.curr_entries else 0;
-        const total_entries = base + ar.entries.items.len;
-        if (total_entries >= self.entries_cap(where)) {
-            return self.fail("The value arena is full ({d} values).", .{total_entries});
-        }
+        const total_entries = try self.entries_used(where);
         var entry = e;
         // reserve everything first: the parallel arrays never disagree, even on OutOfMemory
         try ar.reserve_one(self.gpa, kids.len);
@@ -1646,10 +1639,8 @@ pub const ValuePool = struct {
         } else {
             assert(kids.len == 0);
         }
-        const s: u32 = @intCast(base + ar.entries.items.len);
-        ar.entries.appendAssumeCapacity(entry);
-        ar.fps.appendAssumeCapacity(.zero);
-        ar.enums.appendAssumeCapacity(none);
+        const s: u32 = @intCast(total_entries);
+        ar.push_entry(entry);
         const id: ValueId = if (where == .scratch) s | scratch_bit else s;
         if (where == .perm) self.assert_perm_kids(id);
         return id;
@@ -1934,10 +1925,7 @@ pub const ValuePool = struct {
         const n = es.n;
         const total = @as(usize, n) + 1;
         const ar = &self.arenas[1];
-        const total_entries = @as(usize, self.curr_entries) + ar.entries.items.len;
-        if (total_entries >= self.scratch_entries_max) {
-            return self.fail("The value arena is full ({d} values).", .{total_entries});
-        }
+        const total_entries = try self.entries_used(.scratch);
         try ar.reserve_one(self.gpa, total);
         assert(ar.ids.items.len + total < std.math.maxInt(u32));
         const dst_start: u32 = @intCast(ar.ids.items.len);
@@ -1948,7 +1936,7 @@ pub const ValuePool = struct {
         const deep = if (es.deep and self.get(x).deep) true else self.all_deep(dst);
         const slot_idx: u32 = @intCast(total_entries);
         const hl: i64 = @intFromBool(es.i != 0 or self.has_lazy_one(x));
-        ar.entries.appendAssumeCapacity(.{
+        ar.push_entry(.{
             .tag = .tuple,
             .n = @intCast(total),
             .a = dst_start,
@@ -1956,8 +1944,6 @@ pub const ValuePool = struct {
             .deep = deep,
             .prep = true,
         });
-        ar.fps.appendAssumeCapacity(.zero);
-        ar.enums.appendAssumeCapacity(none);
         return slot_idx | scratch_bit;
     }
 
@@ -1975,10 +1961,7 @@ pub const ValuePool = struct {
         if (lo == 0 and hi == es.n) return s;
         const rem: usize = hi - lo;
         const ar = &self.arenas[1];
-        const total_entries = @as(usize, self.curr_entries) + ar.entries.items.len;
-        if (total_entries >= self.scratch_entries_max) {
-            return self.fail("The value arena is full ({d} values).", .{total_entries});
-        }
+        const total_entries = try self.entries_used(.scratch);
         try ar.reserve_one(self.gpa, rem);
         assert(ar.ids.items.len + rem < std.math.maxInt(u32));
         const dst_start: u32 = @intCast(ar.ids.items.len);
@@ -1988,7 +1971,7 @@ pub const ValuePool = struct {
         const deep = if (es.deep) true else self.all_deep(dst);
         const slot_idx: u32 = @intCast(total_entries);
         const hl: i64 = @intFromBool(es.i != 0 and self.any_has_lazy(dst));
-        ar.entries.appendAssumeCapacity(.{
+        ar.push_entry(.{
             .tag = .tuple,
             .n = @intCast(rem),
             .a = dst_start,
@@ -1996,8 +1979,6 @@ pub const ValuePool = struct {
             .deep = deep,
             .prep = true,
         });
-        ar.fps.appendAssumeCapacity(.zero);
-        ar.enums.appendAssumeCapacity(none);
         return slot_idx | scratch_bit;
     }
 
@@ -2012,10 +1993,7 @@ pub const ValuePool = struct {
         assert(b != none);
         const ar = &self.arenas[1];
         assert(ar.entries.items.len == ar.fps.items.len);
-        const total = self.curr_entries + ar.entries.items.len;
-        if (total >= self.scratch_entries_max) {
-            return self.fail("The value arena is full ({d} values).", .{total});
-        }
+        const total = try self.entries_used(.scratch);
         try ar.reserve_one(self.gpa, 2);
         const off: u32 = @intCast(ar.ids.items.len);
         ar.ids.appendAssumeCapacity(a);
@@ -2023,7 +2001,7 @@ pub const ValuePool = struct {
         const deep = self.get(a).deep and self.get(b).deep;
         const s: u32 = @intCast(total);
         const hl: i64 = @intFromBool(self.has_lazy_one(a) or self.has_lazy_one(b));
-        ar.entries.appendAssumeCapacity(.{
+        ar.push_entry(.{
             .tag = .tuple,
             .n = 2,
             .a = off,
@@ -2031,8 +2009,6 @@ pub const ValuePool = struct {
             .deep = deep,
             .prep = true,
         });
-        ar.fps.appendAssumeCapacity(.zero);
-        ar.enums.appendAssumeCapacity(none);
         return s | scratch_bit;
     }
 
@@ -2081,21 +2057,15 @@ pub const ValuePool = struct {
             assert(!self.aliases_pool(a_slice));
             assert(!self.aliases_pool(b_slice));
         }
-        const base: usize = if (where == .scratch) self.curr_entries else 0;
-        const total_entries = base + ar.entries.items.len;
-        if (total_entries >= self.entries_cap(where)) {
-            return self.fail("The value arena is full ({d} values).", .{total_entries});
-        }
+        const total_entries = try self.entries_used(where);
         try ar.reserve_one(self.gpa, total);
         assert(ar.ids.items.len + total < std.math.maxInt(u32));
         var entry = e;
         entry.a = @intCast(ar.ids.items.len);
         ar.ids.appendSliceAssumeCapacity(a_slice);
         ar.ids.appendSliceAssumeCapacity(b_slice);
-        const s: u32 = @intCast(base + ar.entries.items.len);
-        ar.entries.appendAssumeCapacity(entry);
-        ar.fps.appendAssumeCapacity(.zero);
-        ar.enums.appendAssumeCapacity(none);
+        const s: u32 = @intCast(total_entries);
+        ar.push_entry(entry);
         const id: ValueId = if (where == .scratch) s | scratch_bit else s;
         if (where == .perm) self.assert_perm_kids(id);
         return id;
@@ -2966,20 +2936,7 @@ pub const ValuePool = struct {
                 const ea = self.get(arg);
                 if (ea.tag != .str_v) return null;
                 const names = rf.ar.ids.items[ef.a .. ef.a + ef.n];
-                if (ef.n <= 8) {
-                    for (names, 0..) |nm, k| {
-                        if (nm == ea.a) return @intCast(k);
-                    }
-                    return null;
-                }
-                var lo: usize = 0;
-                var hi: usize = names.len;
-                while (lo < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    if (names[mid] == ea.a) return @intCast(mid);
-                    if (names[mid] < ea.a) lo = mid + 1 else hi = mid;
-                }
-                return null;
+                return find_name_pos(names, ea.a);
             },
             .fcn => return self.fcn_find_fcn_fast(rf.ar, ef, arg),
             else => return null,
@@ -2995,23 +2952,60 @@ pub const ValuePool = struct {
         assert(ef.tag == .fcn);
         assert(arg != none);
         const dom = ar.ids.items[ef.a .. ef.a + ef.n];
-        if (ef.n <= 8) {
+        return switch (self.probe_scalar_keys(dom, arg)) {
+            .hit => |k| k,
+            .miss, .unknown => null,
+        };
+    }
+
+    const KeyProbe = union(enum) { hit: u32, miss, unknown };
+
+    /// Position of `arg` among the sorted domain `dom`: linear scan for tiny domains, then a
+    /// binary search by scalar order; `.unknown` when a key pair needs the full comparison.
+    inline fn probe_scalar_keys(
+        self: *const ValuePool,
+        dom: []const ValueId,
+        arg: ValueId,
+    ) KeyProbe {
+        assert(arg != none);
+        assert(dom.len <= std.math.maxInt(u32));
+        if (dom.len <= 8) {
             for (dom, 0..) |kv, k| {
-                if (kv == arg) return @intCast(k);
+                if (kv == arg) return .{ .hit = @intCast(k) };
             }
         }
         var lo: usize = 0;
-        var hi: usize = ef.n;
+        var hi: usize = dom.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const kv = dom[mid];
-            if (kv == arg) return @intCast(mid);
-            const c = self.try_cmp_scalar_tuple(kv, arg) orelse return null;
+            if (kv == arg) return .{ .hit = @intCast(mid) };
+            const c = self.try_cmp_scalar_tuple(kv, arg) orelse return .unknown;
             switch (c) {
-                .eq => return @intCast(mid),
+                .eq => return .{ .hit = @intCast(mid) },
                 .lt => lo = mid + 1,
                 .gt => hi = mid,
             }
+        }
+        return .miss;
+    }
+
+    /// Position of `field` in the sorted record name list `names` (linear when tiny).
+    inline fn find_name_pos(names: []const ValueId, field: StrId) ?u32 {
+        assert(field != intern.invalid_id);
+        assert(names.len <= std.math.maxInt(u32));
+        if (names.len <= 8) {
+            for (names, 0..) |nm, k| {
+                if (nm == field) return @intCast(k);
+            }
+            return null;
+        }
+        var lo: usize = 0;
+        var hi: usize = names.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (names[mid] == field) return @intCast(mid);
+            if (names[mid] < field) lo = mid + 1 else hi = mid;
         }
         return null;
     }
@@ -3030,25 +3024,11 @@ pub const ValuePool = struct {
         assert(ef.tag == .fcn and ef.deep);
         if (ef.n == 0) return if (self.get(arg).deep) false else null;
         const dom = ro.ar.ids.items[ef.a .. ef.a + ef.n];
-        if (ef.n <= 8) {
-            for (dom) |kv| {
-                if (kv == arg) return true;
-            }
-        }
-        var lo: usize = 0;
-        var hi: usize = dom.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const kv = dom[mid];
-            if (kv == arg) return true;
-            const c = self.try_cmp_scalar_tuple(kv, arg) orelse return null;
-            switch (c) {
-                .eq => return true,
-                .lt => lo = mid + 1,
-                .gt => hi = mid,
-            }
-        }
-        return false;
+        return switch (self.probe_scalar_keys(dom, arg)) {
+            .hit => true,
+            .miss => false,
+            .unknown => null,
+        };
     }
 
     /// The position of `arg` in the domain of `f`, or null.
@@ -3066,21 +3046,7 @@ pub const ValuePool = struct {
             },
             .record => {
                 if (ea.tag != .str_v) return null;
-                const names = self.kids_slice(f)[0..e.n];
-                if (names.len <= 8) {
-                    for (names, 0..) |nm, k| {
-                        if (nm == ea.a) return @intCast(k);
-                    }
-                    return null;
-                }
-                var lo: usize = 0;
-                var hi: usize = names.len;
-                while (lo < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    if (names[mid] == ea.a) return @intCast(mid);
-                    if (names[mid] < ea.a) lo = mid + 1 else hi = mid;
-                }
-                return null;
+                return find_name_pos(self.kids_slice(f)[0..e.n], ea.a);
             },
             .fcn => return self.bsearch_kids(f, 0, e.n, arg),
             else => unreachable,
@@ -3110,21 +3076,8 @@ pub const ValuePool = struct {
     inline fn record_field_in_kids(kids: []const ValueId, n: u32, field: StrId) ?ValueId {
         assert(kids.len == n * 2);
         assert(field != intern.invalid_id);
-        const names = kids[0..n];
-        if (n <= 8) {
-            for (names, 0..) |nm, k| {
-                if (nm == field) return kids[n + k];
-            }
-            return null;
-        }
-        var lo: usize = 0;
-        var hi: usize = names.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (names[mid] == field) return kids[n + mid];
-            if (names[mid] < field) lo = mid + 1 else hi = mid;
-        }
-        return null;
+        const k = find_name_pos(kids[0..n], field) orelse return null;
+        return kids[n + k];
     }
 
     /// Fast record field lookup by `StrId` (single arena read; null on non-record or missing).
@@ -3135,21 +3088,7 @@ pub const ValuePool = struct {
         const e = r.ar.entries.items[r.idx];
         if (e.tag != .record) return null;
         const kids = r.ar.ids.items[e.a .. e.a + e.n * 2];
-        const names = kids[0..e.n];
-        if (e.n <= 8) {
-            for (names, 0..) |nm, k| {
-                if (nm == field) return kids[e.n + k];
-            }
-            return null;
-        }
-        var lo: usize = 0;
-        var hi: usize = names.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (names[mid] == field) return kids[e.n + mid];
-            if (names[mid] < field) lo = mid + 1 else hi = mid;
-        }
-        return null;
+        return record_field_in_kids(kids, e.n, field);
     }
 
     /// Fast function application for tuples, records, and scalar-keyed functions; returns null
@@ -3189,26 +3128,10 @@ pub const ValuePool = struct {
         assert(ef.tag == .fcn);
         assert(arg != none);
         const kids = ar.ids.items[ef.a .. ef.a + ef.n * 2];
-        const dom = kids[0..ef.n];
-        if (ef.n <= 8) {
-            for (dom, 0..) |kv, k| {
-                if (kv == arg) return kids[ef.n + k];
-            }
-        }
-        var lo: usize = 0;
-        var hi: usize = ef.n;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const kv = dom[mid];
-            if (kv == arg) return kids[ef.n + mid];
-            const c = self.try_cmp_scalar_tuple(kv, arg) orelse return null;
-            switch (c) {
-                .eq => return kids[ef.n + mid],
-                .lt => lo = mid + 1,
-                .gt => hi = mid,
-            }
-        }
-        return null;
+        return switch (self.probe_scalar_keys(kids[0..ef.n], arg)) {
+            .hit => |k| kids[ef.n + k],
+            .miss, .unknown => null,
+        };
     }
 
     /// Zero-allocation 2-arg function application `f[k1, k2]` for `.fcn` with 2-tuple keys.
@@ -3286,10 +3209,7 @@ pub const ValuePool = struct {
         const total = kid_slots(e);
         const at: u32 = if (e.tag == .tuple) k else e.n + k;
         const ar = &self.arenas[1];
-        const total_entries = @as(usize, self.curr_entries) + ar.entries.items.len;
-        if (total_entries >= self.scratch_entries_max) {
-            return self.fail("The value arena is full ({d} values).", .{total_entries});
-        }
+        const total_entries = try self.entries_used(.scratch);
         try ar.reserve_one(self.gpa, total);
         assert(ar.ids.items.len + total < std.math.maxInt(u32));
         const dst_start: u32 = @intCast(ar.ids.items.len);
@@ -3306,9 +3226,7 @@ pub const ValuePool = struct {
         const kids_deep = if (e.deep and self.get(v).deep) true else self.all_deep(dst[r[0]..r[1]]);
         copy.deep = !hl and kids_deep;
         const slot_idx: u32 = @intCast(total_entries);
-        ar.entries.appendAssumeCapacity(copy);
-        ar.fps.appendAssumeCapacity(.zero);
-        ar.enums.appendAssumeCapacity(none);
+        ar.push_entry(copy);
         const id: ValueId = slot_idx | scratch_bit;
         assert(self.fcn_val_at(id, k) == v);
         return id;
@@ -3445,38 +3363,10 @@ pub const ValuePool = struct {
         const ea = self.get(a);
         assert(ea.tag != .undef and eb.tag != .undef);
         if (ea.tag != eb.tag) return null;
-        return switch (ea.tag) {
-            .int_v, .bool_v => std.math.order(ea.i, eb.i),
-            .str_v => std.math.order(ea.a, eb.a),
-            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
-            .tuple => blk: {
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 4) break :blk null;
-                const ak = self.kids_slice(a)[0..ea.n];
-                for (ak, bk) |va, vb| {
-                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
-                    if (o != .eq) break :blk o;
-                }
-                break :blk .eq;
-            },
-            .record => blk: {
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 8) break :blk null;
-                break :blk self.try_cmp_record_inline(a, b, ea.n);
-            },
-            .set_enum => blk: {
-                if (ea.b != 0 or eb.b != 0) break :blk null;
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 8) break :blk null;
-                const ak = self.kids_slice(a)[0..ea.n];
-                for (ak, bk) |va, vb| {
-                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
-                    if (o != .eq) break :blk o;
-                }
-                break :blk .eq;
-            },
-            else => null,
-        };
+        if (is_scalar_tag(ea.tag)) return cmp_scalar_entries(ea, eb);
+        if (!is_shallow_compound(ea.tag)) return null;
+        const rec_bk = if (ea.tag == .record) self.kids_slice(b) else bk;
+        return self.cmp_shallow_kids(ea, eb, self.kids_slice(a), rec_bk);
     }
 
     const PairScalarKey = struct {
@@ -5263,13 +5153,8 @@ pub const ValuePool = struct {
         const ea = self.get(a0);
         const eb = self.get(b0);
         if (ea.tag == eb.tag) {
+            if (try self.same_tag_leaf_order(ea, eb)) |o| return o;
             switch (ea.tag) {
-                .int_v, .bool_v => return std.math.order(ea.i, eb.i),
-                .str_v => return std.math.order(ea.a, eb.a),
-                .model_v => {
-                    if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
-                    return std.math.order(ea.a, eb.a);
-                },
                 .record => {
                     if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
                     if (self.try_cmp_record_inline(a0, b0, ea.n)) |ord| return ord;
@@ -5310,6 +5195,21 @@ pub const ValuePool = struct {
         return .eq;
     }
 
+    /// Order of two same-tag scalar entries (model values must be type-compatible).
+    inline fn same_tag_leaf_order(self: *ValuePool, ea: Entry, eb: Entry) Error!?std.math.Order {
+        assert(ea.tag == eb.tag);
+        assert(ea.tag != .undef);
+        switch (ea.tag) {
+            .int_v, .bool_v => return std.math.order(ea.i, eb.i),
+            .str_v => return std.math.order(ea.a, eb.a),
+            .model_v => {
+                if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
+                return std.math.order(ea.a, eb.a);
+            },
+            else => return null,
+        }
+    }
+
     fn model_type(self: *const ValuePool, s: StrId) ?u8 {
         assert(s != intern.invalid_id);
         assert(s < self.strings.count());
@@ -5335,19 +5235,7 @@ pub const ValuePool = struct {
         if ((is_small_int(a) and is_small_int(b)) or (is_bool(a) and is_bool(b))) {
             return std.math.order(a, b);
         }
-        const ea = self.get(a);
-        const eb = self.get(b);
-        if (ea.tag != eb.tag) {
-            if (ea.tag == .model_v and ea.b == 0) return .lt;
-            if (eb.tag == .model_v and eb.b == 0) return .gt;
-            return null;
-        }
-        return switch (ea.tag) {
-            .int_v, .bool_v => std.math.order(ea.i, eb.i),
-            .str_v => std.math.order(ea.a, eb.a),
-            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
-            else => null,
-        };
+        return cmp_scalar_entries(self.get(a), self.get(b));
     }
 
     inline fn try_cmp_scalar_tuple(
@@ -5365,35 +5253,70 @@ pub const ValuePool = struct {
         const ea = ra.ar.entries.items[ra.idx];
         const eb = rb.ar.entries.items[rb.idx];
         assert(ea.tag != .undef and eb.tag != .undef);
-        if (ea.tag != eb.tag) {
-            if (ea.tag == .model_v and ea.b == 0) return .lt;
-            if (eb.tag == .model_v and eb.b == 0) return .gt;
-            return null;
+        if (ea.tag != eb.tag or is_scalar_tag(ea.tag)) return cmp_scalar_entries(ea, eb);
+        if (ea.tag != .tuple and ea.tag != .record) return null;
+        const ak = ra.ar.ids.items[ea.a..];
+        const bk = rb.ar.ids.items[eb.a..];
+        return self.cmp_scalar_tuple_kids(ea, eb, ak, bk);
+    }
+
+    inline fn is_shallow_compound(t: Tag) bool {
+        return t == .tuple or t == .record or t == .set_enum;
+    }
+
+    /// Order of two same-tag tuple/record entries whose kids are scalars; `null` when any kid
+    /// is compound or arity exceeds 4. Kept separate from `cmp_shallow_kids` so the call graph
+    /// is strictly acyclic (no `tiger_no_recursion` cycle).
+    inline fn cmp_scalar_tuple_kids(
+        self: *const ValuePool,
+        ea: Entry,
+        eb: Entry,
+        ak: []const ValueId,
+        bk: []const ValueId,
+    ) ?std.math.Order {
+        assert(ea.tag == eb.tag);
+        assert(ea.tag == .tuple or ea.tag == .record);
+        if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
+        if (ea.n > 4) return null;
+        if (ea.tag == .record) {
+            return self.cmp_record_slices(ak[0 .. ea.n * 2], bk[0 .. ea.n * 2], ea.n);
         }
-        return switch (ea.tag) {
-            .int_v, .bool_v => std.math.order(ea.i, eb.i),
-            .str_v => std.math.order(ea.a, eb.a),
-            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
-            .tuple => blk: {
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 4) break :blk null;
-                const ak = ra.ar.ids.items[ea.a..][0..ea.n];
-                const bk = rb.ar.ids.items[eb.a..][0..eb.n];
-                for (ak, bk) |va, vb| {
-                    const o = self.try_cmp_scalar(va, vb) orelse break :blk null;
-                    if (o != .eq) break :blk o;
+        for (ak[0..ea.n], bk[0..ea.n]) |va, vb| {
+            const o = self.try_cmp_scalar(va, vb) orelse return null;
+            if (o != .eq) return o;
+        }
+        return .eq;
+    }
+
+    /// Order of two same-tag shallow compound entries whose kids start at `ak`/`bk`; `null` when
+    /// a kid pair is not cheaply decidable or arity exceeds the inline limit.
+    inline fn cmp_shallow_kids(
+        self: *const ValuePool,
+        ea: Entry,
+        eb: Entry,
+        ak: []const ValueId,
+        bk: []const ValueId,
+    ) ?std.math.Order {
+        assert(ea.tag == eb.tag);
+        assert(self.empty_set != none);
+        switch (ea.tag) {
+            .tuple, .set_enum => {
+                if (ea.tag == .set_enum and (ea.b != 0 or eb.b != 0)) return null;
+                if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
+                if (ea.n > (if (ea.tag == .tuple) @as(u32, 4) else 8)) return null;
+                for (ak[0..ea.n], bk[0..ea.n]) |va, vb| {
+                    const o = self.try_cmp_scalar_tuple(va, vb) orelse return null;
+                    if (o != .eq) return o;
                 }
-                break :blk .eq;
+                return .eq;
             },
-            .record => blk: {
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 4) break :blk null;
-                const ak = ra.ar.ids.items[ea.a..][0 .. ea.n * 2];
-                const bk = rb.ar.ids.items[eb.a..][0 .. eb.n * 2];
-                break :blk self.cmp_record_slices(ak, bk, ea.n);
+            .record => {
+                if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
+                if (ea.n > 8) return null;
+                return self.try_cmp_record_slices(ak[0 .. ea.n * 2], bk[0 .. ea.n * 2], ea.n);
             },
-            else => null,
-        };
+            else => return null,
+        }
     }
 
     inline fn try_cmp_slice_inline(
@@ -5460,47 +5383,11 @@ pub const ValuePool = struct {
         const ea = ra.ar.entries.items[ra.idx];
         const eb = rb.ar.entries.items[rb.idx];
         assert(ea.tag != .undef and eb.tag != .undef);
-        if (ea.tag != eb.tag) {
-            if (ea.tag == .model_v and ea.b == 0) return .lt;
-            if (eb.tag == .model_v and eb.b == 0) return .gt;
-            return null;
-        }
-        return switch (ea.tag) {
-            .int_v, .bool_v => std.math.order(ea.i, eb.i),
-            .str_v => std.math.order(ea.a, eb.a),
-            .model_v => if (ea.b == eb.b) std.math.order(ea.a, eb.a) else null,
-            .tuple => blk: {
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 4) break :blk null;
-                const ak = ra.ar.ids.items[ea.a..][0..ea.n];
-                const bk = rb.ar.ids.items[eb.a..][0..eb.n];
-                for (ak, bk) |va, vb| {
-                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
-                    if (o != .eq) break :blk o;
-                }
-                break :blk .eq;
-            },
-            .record => blk: {
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 8) break :blk null;
-                const ak = ra.ar.ids.items[ea.a..][0 .. ea.n * 2];
-                const bk = rb.ar.ids.items[eb.a..][0 .. eb.n * 2];
-                break :blk self.try_cmp_record_slices(ak, bk, ea.n);
-            },
-            .set_enum => blk: {
-                if (ea.b != 0 or eb.b != 0) break :blk null;
-                if (ea.n != eb.n) break :blk std.math.order(ea.n, eb.n);
-                if (ea.n > 8) break :blk null;
-                const ak = ra.ar.ids.items[ea.a..][0..ea.n];
-                const bk = rb.ar.ids.items[eb.a..][0..eb.n];
-                for (ak, bk) |va, vb| {
-                    const o = self.try_cmp_scalar_tuple(va, vb) orelse break :blk null;
-                    if (o != .eq) break :blk o;
-                }
-                break :blk .eq;
-            },
-            else => null,
-        };
+        if (ea.tag != eb.tag or is_scalar_tag(ea.tag)) return cmp_scalar_entries(ea, eb);
+        if (!is_shallow_compound(ea.tag)) return null;
+        const ak = ra.ar.ids.items[ea.a..];
+        const bk = rb.ar.ids.items[eb.a..];
+        return self.cmp_shallow_kids(ea, eb, ak, bk);
     }
 
     inline fn cmp_slice_fast(
@@ -5562,15 +5449,7 @@ pub const ValuePool = struct {
         const ea = self.get(a);
         const eb = self.get(b);
         if (ea.tag == eb.tag) {
-            switch (ea.tag) {
-                .int_v, .bool_v => return std.math.order(ea.i, eb.i),
-                .str_v => return std.math.order(ea.a, eb.a),
-                .model_v => {
-                    if (ea.b != eb.b) try self.check_model_compat(ea.a, eb.a);
-                    return std.math.order(ea.a, eb.a);
-                },
-                else => {},
-            }
+            if (try self.same_tag_leaf_order(ea, eb)) |o| return o;
         }
         if (ea.tag == .model_v) {
             if (ea.b != 0) return self.cmp_fail(a, b);
@@ -7188,6 +7067,31 @@ pub const ValuePool = struct {
         return h;
     }
 
+    /// Running two-lane fingerprint: `init` seeds with the node tag and arity, `add` folds one
+    /// child fingerprint into both lanes, `finish` yields a nonzero `Fp128`.
+    const FpAcc = struct {
+        lo: u64,
+        hi: u64,
+
+        inline fn init(tag_word: u64, n: u64) FpAcc {
+            comptime assert(hash_seed != hash_seed2);
+            assert(tag_word != 0);
+            return .{
+                .lo = mix_add(hash_seed, tag_word ^ (n << 4)),
+                .hi = mix_add2(hash_seed2, (tag_word +% 17) ^ (n << 5)),
+            };
+        }
+
+        inline fn add(self: *FpAcc, f: Fp128) void {
+            self.lo = mix_add(self.lo, f.lo);
+            self.hi = mix_add2(self.hi, f.hi);
+        }
+
+        inline fn finish(self: FpAcc) Fp128 {
+            return .{ .lo = mix_finish(self.lo) | 1, .hi = mix_finish2(self.hi) | 1 };
+        }
+    };
+
     fn int_fp(v: i64) Fp128 {
         comptime {
             assert(hash_seed != hash_seed2);
@@ -7264,15 +7168,13 @@ pub const ValuePool = struct {
             return w;
         }
         if (e.tag != .tuple or e.n > 4) return null;
-        var lo = mix_add(hash_seed, 5 ^ (@as(u64, e.n) << 4));
-        var hi = mix_add2(hash_seed2, (5 +% 17) ^ (@as(u64, e.n) << 5));
+        var acc = FpAcc.init(5, e.n);
         for (r.ar.ids.items[e.a .. e.a + e.n]) |k| {
             const kf = self.fp_cached(k);
             if (kf.is_zero()) return null;
-            lo = mix_add(lo, kf.lo);
-            hi = mix_add2(hi, kf.hi);
+            acc.add(kf);
         }
-        const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        const w = acc.finish();
         try self.cache_fp(c, w);
         return w;
     }
@@ -7289,14 +7191,11 @@ pub const ValuePool = struct {
             return w;
         }
         if (e.tag != .tuple or e.n > 4) return null;
-        var lo = mix_add(hash_seed, 5 ^ (@as(u64, e.n) << 4));
-        var hi = mix_add2(hash_seed2, (5 +% 17) ^ (@as(u64, e.n) << 5));
+        var acc = FpAcc.init(5, e.n);
         for (r.ar.ids.items[e.a .. e.a + e.n]) |k| {
-            const kf = (try self.try_fp_tuple_leaf(k)) orelse return null;
-            lo = mix_add(lo, kf.lo);
-            hi = mix_add2(hi, kf.hi);
+            acc.add((try self.try_fp_tuple_leaf(k)) orelse return null);
         }
-        const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        const w = acc.finish();
         try self.cache_fp(c, w);
         return w;
     }
@@ -7316,8 +7215,7 @@ pub const ValuePool = struct {
             .tuple, .set_enum => {
                 if (e.tag == .set_enum and e.b != 0) return .fallback;
                 const tag_word: u64 = if (e.tag == .tuple) 5 else 7;
-                var lo = mix_add(hash_seed, tag_word ^ (@as(u64, e.n) << 4));
-                var hi = mix_add2(hash_seed2, (tag_word +% 17) ^ (@as(u64, e.n) << 5));
+                var acc = FpAcc.init(tag_word, e.n);
                 const perm_fps = (self.shared_perm orelse &self.arenas[0]).fps.items;
                 for (r.ar.ids.items[e.a .. e.a + e.n]) |c| {
                     var kf = if ((c & scratch_bit) == 0) perm_fps[c] else self.fp_cached(c);
@@ -7327,41 +7225,37 @@ pub const ValuePool = struct {
                             kf = (try self.try_fp_elem_inline(c)) orelse return .{ .need = c };
                         }
                     }
-                    lo = mix_add(lo, kf.lo);
-                    hi = mix_add2(hi, kf.hi);
+                    acc.add(kf);
                 }
-                const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+                const w = acc.finish();
                 try self.cache_fp(v, w);
                 return .{ .ok = w };
             },
             .fcn => {
-                var lo = mix_add(hash_seed, 8 ^ (@as(u64, e.n) << 4));
-                var hi = mix_add2(hash_seed2, (8 +% 17) ^ (@as(u64, e.n) << 5));
+                var acc = FpAcc.init(8, e.n);
                 const kids = r.ar.ids.items[e.a .. e.a + e.n * 2];
                 for (kids[0..e.n], kids[e.n..]) |kc, vc| {
                     const kf = self.fp_cached(kc);
                     if (kf.is_zero()) return .{ .need = kc };
                     const vf = self.fp_cached(vc);
                     if (vf.is_zero()) return .{ .need = vc };
-                    lo = mix_add(mix_add(lo, kf.lo), vf.lo);
-                    hi = mix_add2(mix_add2(hi, kf.hi), vf.hi);
+                    acc.add(kf);
+                    acc.add(vf);
                 }
-                const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+                const w = acc.finish();
                 try self.cache_fp(v, w);
                 return .{ .ok = w };
             },
             .record => {
-                var lo = mix_add(hash_seed, 6 ^ (@as(u64, e.n) << 4));
-                var hi = mix_add2(hash_seed2, (6 +% 17) ^ (@as(u64, e.n) << 5));
+                var acc = FpAcc.init(6, e.n);
                 const kids = r.ar.ids.items[e.a .. e.a + e.n * 2];
                 for (kids[0..e.n], kids[e.n..]) |nm, vc| {
                     const vf = self.fp_cached(vc);
                     if (vf.is_zero()) return .{ .need = vc };
-                    const sh = try self.str_hash(nm);
-                    lo = mix_add(mix_add(lo, sh.lo), vf.lo);
-                    hi = mix_add2(mix_add2(hi, sh.hi), vf.hi);
+                    acc.add(try self.str_hash(nm));
+                    acc.add(vf);
                 }
-                const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+                const w = acc.finish();
                 try self.cache_fp(v, w);
                 return .{ .ok = w };
             },
@@ -7390,18 +7284,16 @@ pub const ValuePool = struct {
             .tuple, .set_enum => {
                 if (e.tag == .set_enum and e.b != 0) return .fallback;
                 const tag_word: u64 = if (e.tag == .tuple) 5 else 7;
-                var lo = mix_add(hash_seed, tag_word ^ (@as(u64, e.n) << 4));
-                var hi = mix_add2(hash_seed2, (tag_word +% 17) ^ (@as(u64, e.n) << 5));
+                var acc = FpAcc.init(tag_word, e.n);
                 const kids = r.ar.ids.items[e.a .. e.a + e.n];
                 for (kids, 0..) |c, idx| {
                     const kf = self.fp_cached(c);
                     if (kf.is_zero()) {
                         return self.push_uncached_kids(kids[idx..], stack, sp);
                     }
-                    lo = mix_add(lo, kf.lo);
-                    hi = mix_add2(hi, kf.hi);
+                    acc.add(kf);
                 }
-                const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+                const w = acc.finish();
                 try self.cache_fp(v, w);
                 return .computed;
             },
@@ -7439,8 +7331,7 @@ pub const ValuePool = struct {
     ) Error!NestedFpRes {
         assert(e.tag == .fcn);
         assert(sp.* <= stack.len);
-        var lo = mix_add(hash_seed, 8 ^ (@as(u64, e.n) << 4));
-        var hi = mix_add2(hash_seed2, (8 +% 17) ^ (@as(u64, e.n) << 5));
+        var acc = FpAcc.init(8, e.n);
         const kids = ar.ids.items[e.a .. e.a + e.n * 2];
         for (kids[0..e.n], kids[e.n..], 0..) |kc, vc, idx| {
             const kf = self.fp_cached(kc);
@@ -7451,10 +7342,10 @@ pub const ValuePool = struct {
                 }
                 return self.push_uncached_kids(kids[e.n + idx ..], stack, sp);
             }
-            lo = mix_add(mix_add(lo, kf.lo), vf.lo);
-            hi = mix_add2(mix_add2(hi, kf.hi), vf.hi);
+            acc.add(kf);
+            acc.add(vf);
         }
-        const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        const w = acc.finish();
         try self.cache_fp(v, w);
         return .computed;
     }
@@ -7469,19 +7360,17 @@ pub const ValuePool = struct {
     ) Error!NestedFpRes {
         assert(e.tag == .record);
         assert(sp.* <= stack.len);
-        var lo = mix_add(hash_seed, 6 ^ (@as(u64, e.n) << 4));
-        var hi = mix_add2(hash_seed2, (6 +% 17) ^ (@as(u64, e.n) << 5));
+        var acc = FpAcc.init(6, e.n);
         const kids = ar.ids.items[e.a .. e.a + e.n * 2];
         for (kids[0..e.n], kids[e.n..], 0..) |nm, vc, idx| {
             const vf = self.fp_cached(vc);
             if (vf.is_zero()) {
                 return self.push_uncached_kids(kids[e.n + idx ..], stack, sp);
             }
-            const sh = try self.str_hash(nm);
-            lo = mix_add(mix_add(lo, sh.lo), vf.lo);
-            hi = mix_add2(mix_add2(hi, sh.hi), vf.hi);
+            acc.add(try self.str_hash(nm));
+            acc.add(vf);
         }
-        const w: Fp128 = .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        const w = acc.finish();
         try self.cache_fp(v, w);
         return .computed;
     }
@@ -7638,40 +7527,30 @@ pub const ValuePool = struct {
         assert(x != none);
         const e = self.get(x);
         assert(start + count <= kid_slots(e));
-        var lo = mix_add(hash_seed, tag_word ^ (@as(u64, e.n) << 4));
-        var hi = mix_add2(hash_seed2, (tag_word +% 17) ^ (@as(u64, e.n) << 5));
+        var acc = FpAcc.init(tag_word, e.n);
         const kids = self.kids_slice(x);
         if (e.tag == .fcn) {
             for (kids[0..e.n], kids[e.n .. e.n * 2]) |kc, vc| {
-                const kf = self.fp_cached(kc);
-                const vf = self.fp_cached(vc);
-                lo = mix_add(mix_add(lo, kf.lo), vf.lo);
-                hi = mix_add2(mix_add2(hi, kf.hi), vf.hi);
+                acc.add(self.fp_cached(kc));
+                acc.add(self.fp_cached(vc));
             }
         } else {
-            for (kids[start .. start + count]) |c| {
-                const kf = self.fp_cached(c);
-                lo = mix_add(lo, kf.lo);
-                hi = mix_add2(hi, kf.hi);
-            }
+            for (kids[start .. start + count]) |c| acc.add(self.fp_cached(c));
         }
-        return .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        return acc.finish();
     }
 
     fn fp_record(self: *ValuePool, x: ValueId) Error!Fp128 {
         assert(x != none);
         const e = self.get(x);
         assert(e.tag == .record);
-        var lo = mix_add(hash_seed, 6 ^ (@as(u64, e.n) << 4));
-        var hi = mix_add2(hash_seed2, (6 +% 17) ^ (@as(u64, e.n) << 5));
+        var acc = FpAcc.init(6, e.n);
         const kids = self.kids_slice(x);
         for (kids[0..e.n], kids[e.n .. e.n * 2]) |nm, vc| {
-            const sh = try self.str_hash(nm);
-            const vf = self.fp_cached(vc);
-            lo = mix_add(mix_add(lo, sh.lo), vf.lo);
-            hi = mix_add2(mix_add2(hi, sh.hi), vf.hi);
+            acc.add(try self.str_hash(nm));
+            acc.add(self.fp_cached(vc));
         }
-        return .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        return acc.finish();
     }
 
     fn fp_interval(self: *ValuePool, x: ValueId) Error!Fp128 {
@@ -7686,15 +7565,10 @@ pub const ValuePool = struct {
                 .{ lo_v, hi_v },
             );
         }
-        var lo = mix_add(hash_seed, 7 ^ (@as(u64, @intCast(n)) << 4));
-        var hi = mix_add2(hash_seed2, (7 +% 17) ^ (@as(u64, @intCast(n)) << 5));
+        var acc = FpAcc.init(7, @intCast(n));
         var v = lo_v;
-        while (v <= hi_v) : (v += 1) {
-            const ef = int_fp(v);
-            lo = mix_add(lo, ef.lo);
-            hi = mix_add2(hi, ef.hi);
-        }
-        return .{ .lo = mix_finish(lo) | 1, .hi = mix_finish2(hi) | 1 };
+        while (v <= hi_v) : (v += 1) acc.add(int_fp(v));
+        return acc.finish();
     }
 
     // ---------------------------------------------------------------- printing

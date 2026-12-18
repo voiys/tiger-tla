@@ -121,6 +121,202 @@ const k_op_enum =
     \\
 ;
 
+/// Opcode cases whose C text is identical in `vm_eval_value` and `vm_exec_action`; the
+/// caller defines `VM_FAIL()` (plain `return false` or the violation-recording bail) first.
+const k_vm_cases_common =
+    \\            case OP_PUSH: if (sp >= 64u) VM_FAIL(); stk[sp++] = op.imm0; break;
+    \\            case OP_DROP: if (sp <= floor) VM_FAIL(); sp--; break;
+    \\            case OP_DUP:
+    \\                if (sp <= floor || sp >= 64u) VM_FAIL();
+    \\                stk[sp] = stk[sp - 1u]; sp++; break;
+    \\            case OP_LOAD_LOC:
+    \\                if (!(loc_mask & (1u << op.flags)) || sp >= 64u) VM_FAIL();
+    \\                stk[sp++] = locs[op.flags]; break;
+    \\            case OP_STORE_LOC:
+    \\                if (sp <= floor) VM_FAIL();
+    \\                locs[op.flags] = stk[--sp]; loc_mask |= (1u << op.flags); break;
+    \\            case OP_READ_BIT:
+    \\                if (sp >= 64u || op.u16_a >= K_TOTAL_BITS) VM_FAIL();
+    \\                stk[sp++] = test_bit(cur, op.u16_a) ? 1ULL : 0ULL; break;
+    \\            case OP_EQ:
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                stk[sp - 2u] = (stk[sp - 2u] == stk[sp - 1u]) ? 1ULL : 0ULL; sp--; break;
+    \\            case OP_NOT:
+    \\                if (sp <= floor || stk[sp - 1u] > 1ULL) VM_FAIL();
+    \\                stk[sp - 1u] = (stk[sp - 1u] == 0ULL) ? 1ULL : 0ULL; break;
+    \\            case OP_INT_CMP: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 r = 0, l = 0;
+    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) VM_FAIL();
+    \\                stk[sp++] = vm_int_cmp(op.flags, l, r) ? 1ULL : 0ULL;
+    \\            } break;
+    \\            case OP_INT_ADD: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 r = 0, l = 0; u64 res = 0ULL;
+    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) VM_FAIL();
+    \\                if (!vm_fit_i32((i64)l + (i64)r, res)) VM_FAIL();
+    \\                stk[sp++] = res;
+    \\            } break;
+    \\            case OP_INT_SUB: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 r = 0, l = 0; u64 res = 0ULL;
+    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) VM_FAIL();
+    \\                if (!vm_fit_i32((i64)l - (i64)r, res)) VM_FAIL();
+    \\                stk[sp++] = res;
+    \\            } break;
+    \\            case OP_INT_MUL: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 r = 0, l = 0; u64 res = 0ULL;
+    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) VM_FAIL();
+    \\                if (!vm_fit_i32((i64)l * (i64)r, res)) VM_FAIL();
+    \\                stk[sp++] = res;
+    \\            } break;
+    \\            case OP_INT_DIV: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 r = 0, l = 0; u64 res = 0ULL;
+    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) VM_FAIL();
+    \\                if (r == 0 || !vm_fit_i32(vm_div_floor((i64)l, (i64)r), res))
+    \\                    VM_FAIL();
+    \\                stk[sp++] = res;
+    \\            } break;
+    \\            case OP_INT_MOD: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 r = 0, l = 0; u64 res = 0ULL;
+    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) VM_FAIL();
+    \\                if (r <= 0 || !vm_fit_i32(vm_mod_euclid((i64)l, (i64)r), res))
+    \\                    VM_FAIL();
+    \\                stk[sp++] = res;
+    \\            } break;
+    \\            case OP_INT_NEG: {
+    \\                if (sp <= floor) VM_FAIL();
+    \\                i32 v = 0; u64 res = 0ULL;
+    \\                if (!vm_as_i32(stk[sp - 1u], v) || !vm_fit_i32(-(i64)v, res))
+    \\                    VM_FAIL();
+    \\                stk[sp - 1u] = res;
+    \\            } break;
+    \\            case OP_INT_RANGE: {
+    \\                if (sp <= floor) VM_FAIL();
+    \\                i32 v = 0;
+    \\                if (!vm_as_i32(stk[sp - 1u], v)) VM_FAIL();
+    \\                stk[sp - 1u] = (v >= op.i32_a && v <= (i32)(i64)op.imm0) ? 1ULL : 0ULL;
+    \\            } break;
+    \\            case OP_INT_MASK: {
+    \\                if (sp <= floor) VM_FAIL();
+    \\                i32 v = 0;
+    \\                if (!vm_as_i32(stk[sp - 1u], v)) VM_FAIL();
+    \\                i64 d = (i64)v - (i64)op.i32_a;
+    \\                bool hit = d >= 0LL && d < 64LL && ((op.imm0 >> (u32)d) & 1ULL) != 0ULL;
+    \\                stk[sp - 1u] = hit ? 1ULL : 0ULL;
+    \\            } break;
+    \\            case OP_SET_UNION:
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                stk[sp - 2u] |= stk[sp - 1u]; sp--; break;
+    \\            case OP_SET_INTER:
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                stk[sp - 2u] &= stk[sp - 1u]; sp--; break;
+    \\            case OP_SET_DIFF:
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                stk[sp - 2u] &= ~stk[sp - 1u]; sp--; break;
+    \\            case OP_SET_SUBEQ: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                u64 r = stk[--sp]; u64 l = stk[--sp];
+    \\                stk[sp++] = ((l & ~r) == 0ULL) ? 1ULL : 0ULL;
+    \\            } break;
+    \\            case OP_SET_CARD:
+    \\                if (sp <= floor) VM_FAIL();
+    \\                stk[sp - 1u] = (u64)popcnt64(stk[sp - 1u]); break;
+    \\            case OP_SET_TEST: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 v = 0;
+    \\                if (!vm_as_i32(stk[--sp], v)) VM_FAIL();
+    \\                u64 s = stk[--sp];
+    \\                i64 d = (i64)v - (i64)op.i32_a;
+    \\                bool hit = v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL &&
+    \\                    ((s >> (u32)d) & 1ULL) != 0ULL;
+    \\                stk[sp++] = hit ? 1ULL : 0ULL;
+    \\            } break;
+    \\            case OP_SET_ADD: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 v = 0;
+    \\                if (!vm_as_i32(stk[--sp], v)) VM_FAIL();
+    \\                u64 s = stk[--sp];
+    \\                i64 d = (i64)v - (i64)op.i32_a;
+    \\                if (v > (i32)(i64)op.imm0 || d < 0LL || d >= 64LL) VM_FAIL();
+    \\                stk[sp++] = s | (1ULL << (u32)d);
+    \\            } break;
+    \\            case OP_SET_REM: {
+    \\                if (sp < floor + 2u) VM_FAIL();
+    \\                i32 v = 0;
+    \\                if (!vm_as_i32(stk[--sp], v)) VM_FAIL();
+    \\                u64 s = stk[--sp];
+    \\                i64 d = (i64)v - (i64)op.i32_a;
+    \\                u64 b = (v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL)
+    \\                    ? (1ULL << (u32)d) : 0ULL;
+    \\                stk[sp++] = s & ~b;
+    \\            } break;
+    \\            case OP_MASK_ANY:
+    \\                if (sp >= 64u) VM_FAIL();
+    \\                stk[sp++] = !word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
+    \\                break;
+    \\            case OP_MASK_ALL:
+    \\                if (sp >= 64u) VM_FAIL();
+    \\                stk[sp++] = word_eql(word_and(cur, op.mask), op.mask) ? 1ULL : 0ULL; break;
+    \\            case OP_MASK_NONE:
+    \\                if (sp >= 64u) VM_FAIL();
+    \\                stk[sp++] = word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
+    \\                break;
+    \\            case OP_POP_COUNT:
+    \\                if (sp >= 64u) VM_FAIL();
+    \\                stk[sp++] = (u64)word_popcount(cur, op.mask); break;
+    \\            case OP_POP_RULE: {
+    \\                if (sp >= 64u) VM_FAIL();
+    \\                u32 n = word_popcount(cur, op.mask);
+    \\                if (n >= 64u) VM_FAIL();
+    \\                u64 lut = test_bit(cur, op.u16_a) ? op.imm0 : op.imm1;
+    \\                stk[sp++] = (lut >> n) & 1ULL;
+    \\            } break;
+    \\            case OP_JUMP: pc = op.u32_a; break;
+    \\            case OP_JFALSE: {
+    \\                if (sp <= floor) VM_FAIL();
+    \\                u64 cond = stk[--sp];
+    \\                if (cond > 1ULL) VM_FAIL();
+    \\                if (cond == 0ULL) pc = op.u32_a;
+    \\            } break;
+    \\            case OP_JTRUE: {
+    \\                if (sp <= floor) VM_FAIL();
+    \\                u64 cond = stk[--sp];
+    \\                if (cond > 1ULL) VM_FAIL();
+    \\                if (cond != 0ULL) pc = op.u32_a;
+    \\            } break;
+    \\            case OP_BAIL: VM_FAIL();
+    \\
+;
+
+/// Sequence-read opcode cases shared by both interpreters; `VM_SEQ_CTX` supplies the trailing
+/// `cur, next, assigned, has_next, strict` arguments of `vm_seq_read`.
+const k_vm_cases_seqs =
+    \\            case OP_SEQ_LEN: {
+    \\                if (sp >= 64u) VM_FAIL();
+    \\                u64 out = 0ULL;
+    \\                if (!vm_seq_read(0u, op.flags, op.u32_a, 0, VM_SEQ_CTX, out)) VM_FAIL();
+    \\                stk[sp++] = out;
+    \\            } break;
+    \\            case OP_SEQ_HEAD: {
+    \\                if (sp >= 64u) VM_FAIL();
+    \\                u64 out = 0ULL;
+    \\                if (!vm_seq_read(1u, op.flags, op.u32_a, 0, VM_SEQ_CTX, out)) VM_FAIL();
+    \\                stk[sp++] = out;
+    \\            } break;
+    \\            case OP_SEQ_INDEX: {
+    \\                if (sp <= floor) VM_FAIL();
+    \\                i32 idx = 0; u64 out = 0ULL;
+    \\                if (!vm_as_i32(stk[--sp], idx)) VM_FAIL();
+    \\                if (!vm_seq_read(2u, op.flags, op.u32_a, idx, VM_SEQ_CTX, out)) VM_FAIL();
+    \\                stk[sp++] = out;
+    \\            } break;
+    \\
+;
+
 const k_vm_eval_body_a =
     \\    u64 stk[64]; u32 sp = 0u; u32 floor = 0u;
     \\    u64 locs[16]; u16 loc_mask = 0u;
@@ -130,24 +326,6 @@ const k_vm_eval_body_a =
     \\        steps += 1u;
     \\        GpuOpRec op = K_OPS[op_start + pc]; pc += 1u;
     \\        switch (op.tag) {
-    \\            case OP_PUSH:
-    \\                if (sp >= 64u) return false;
-    \\                stk[sp++] = op.imm0; break;
-    \\            case OP_DROP:
-    \\                if (sp <= floor) return false;
-    \\                sp--; break;
-    \\            case OP_DUP:
-    \\                if (sp <= floor || sp >= 64u) return false;
-    \\                stk[sp] = stk[sp - 1u]; sp++; break;
-    \\            case OP_LOAD_LOC:
-    \\                if (!(loc_mask & (1u << op.flags)) || sp >= 64u) return false;
-    \\                stk[sp++] = locs[op.flags]; break;
-    \\            case OP_STORE_LOC:
-    \\                if (sp <= floor) return false;
-    \\                locs[op.flags] = stk[--sp]; loc_mask |= (1u << op.flags); break;
-    \\            case OP_READ_BIT:
-    \\                if (sp >= 64u || op.u16_a >= K_TOTAL_BITS) return false;
-    \\                stk[sp++] = test_bit(cur, op.u16_a) ? 1ULL : 0ULL; break;
     \\            case OP_RNEXT_BIT:
     \\                if (!has_nxt || sp >= 64u || op.u16_a >= K_TOTAL_BITS) return false;
     \\                stk[sp++] = test_bit(nxt, op.u16_a) ? 1ULL : 0ULL; break;
@@ -162,175 +340,10 @@ const k_vm_eval_body_a =
     \\                if (sp >= 64u) return false;
     \\                stk[sp++] = dec;
     \\            } break;
-    \\            case OP_EQ: {
-    \\                if (sp < floor + 2u) return false;
-    \\                u64 r = stk[--sp]; u64 l = stk[--sp];
-    \\                stk[sp++] = (l == r) ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_NOT:
-    \\                if (sp <= floor || stk[sp - 1u] > 1ULL) return false;
-    \\                stk[sp - 1u] = (stk[sp - 1u] == 0ULL) ? 1ULL : 0ULL; break;
-    \\            case OP_INT_CMP: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 r = 0, l = 0;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) return false;
-    \\                stk[sp++] = vm_int_cmp(op.flags, l, r) ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_INT_ADD: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) return false;
-    \\                if (!vm_fit_i32((i64)l + (i64)r, res)) return false;
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_SUB: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) return false;
-    \\                if (!vm_fit_i32((i64)l - (i64)r, res)) return false;
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_MUL: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) return false;
-    \\                if (!vm_fit_i32((i64)l * (i64)r, res)) return false;
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_DIV: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) return false;
-    \\                if (r == 0 || !vm_fit_i32(vm_div_floor((i64)l, (i64)r), res)) return false;
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_MOD: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) return false;
-    \\                if (r <= 0 || !vm_fit_i32(vm_mod_euclid((i64)l, (i64)r), res)) return false;
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_NEG: {
-    \\                if (sp <= floor) return false;
-    \\                i32 v = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[sp - 1u], v) || !vm_fit_i32(-(i64)v, res)) return false;
-    \\                stk[sp - 1u] = res;
-    \\            } break;
-    \\            case OP_INT_RANGE: {
-    \\                if (sp <= floor) return false;
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[sp - 1u], v)) return false;
-    \\                stk[sp - 1u] = (v >= op.i32_a && v <= (i32)(i64)op.imm0) ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_INT_MASK: {
-    \\                if (sp <= floor) return false;
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[sp - 1u], v)) return false;
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                bool hit = d >= 0LL && d < 64LL && ((op.imm0 >> (u32)d) & 1ULL) != 0ULL;
-    \\                stk[sp - 1u] = hit ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_SET_UNION:
-    \\                if (sp < floor + 2u) return false;
-    \\                stk[sp - 2u] |= stk[sp - 1u]; sp--; break;
-    \\            case OP_SET_INTER:
-    \\                if (sp < floor + 2u) return false;
-    \\                stk[sp - 2u] &= stk[sp - 1u]; sp--; break;
-    \\            case OP_SET_DIFF:
-    \\                if (sp < floor + 2u) return false;
-    \\                stk[sp - 2u] &= ~stk[sp - 1u]; sp--; break;
-    \\            case OP_SET_SUBEQ: {
-    \\                if (sp < floor + 2u) return false;
-    \\                u64 r = stk[--sp]; u64 l = stk[--sp];
-    \\                stk[sp++] = ((l & ~r) == 0ULL) ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_SET_CARD:
-    \\                if (sp <= floor) return false;
-    \\                stk[sp - 1u] = (u64)popcnt64(stk[sp - 1u]); break;
-    \\            case OP_SET_TEST: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[--sp], v)) return false;
-    \\                u64 s = stk[--sp];
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                bool hit = v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL &&
-    \\                    ((s >> (u32)d) & 1ULL) != 0ULL;
-    \\                stk[sp++] = hit ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_SET_ADD: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[--sp], v)) return false;
-    \\                u64 s = stk[--sp];
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                if (v > (i32)(i64)op.imm0 || d < 0LL || d >= 64LL) return false;
-    \\                stk[sp++] = s | (1ULL << (u32)d);
-    \\            } break;
-    \\            case OP_SET_REM: {
-    \\                if (sp < floor + 2u) return false;
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[--sp], v)) return false;
-    \\                u64 s = stk[--sp];
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                u64 b = (v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL)
-    \\                    ? (1ULL << (u32)d) : 0ULL;
-    \\                stk[sp++] = s & ~b;
-    \\            } break;
-    \\            case OP_MASK_ANY:
-    \\                if (sp >= 64u) return false;
-    \\                stk[sp++] = !word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
-    \\                break;
-    \\            case OP_MASK_ALL:
-    \\                if (sp >= 64u) return false;
-    \\                stk[sp++] = word_eql(word_and(cur, op.mask), op.mask) ? 1ULL : 0ULL; break;
-    \\            case OP_MASK_NONE:
-    \\                if (sp >= 64u) return false;
-    \\                stk[sp++] = word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
-    \\                break;
-    \\            case OP_POP_COUNT:
-    \\                if (sp >= 64u) return false;
-    \\                stk[sp++] = (u64)word_popcount(cur, op.mask); break;
-    \\            case OP_POP_RULE: {
-    \\                if (sp >= 64u) return false;
-    \\                u32 n = word_popcount(cur, op.mask);
-    \\                if (n >= 64u) return false;
-    \\                u64 lut = test_bit(cur, op.u16_a) ? op.imm0 : op.imm1;
-    \\                stk[sp++] = (lut >> n) & 1ULL;
-    \\            } break;
-    \\            case OP_BAIL: return false;
-    \\            case OP_JUMP: pc = op.u32_a; break;
-    \\            case OP_JFALSE: {
-    \\                if (sp <= floor) return false;
-    \\                u64 cond = stk[--sp];
-    \\                if (cond > 1ULL) return false;
-    \\                if (cond == 0ULL) pc = op.u32_a;
-    \\            } break;
-    \\            case OP_JTRUE: {
-    \\                if (sp <= floor) return false;
-    \\                u64 cond = stk[--sp];
-    \\                if (cond > 1ULL) return false;
-    \\                if (cond != 0ULL) pc = op.u32_a;
-    \\            } break;
     \\
 ;
 
 const k_vm_eval_vals =
-    \\            case OP_LUT: {
-    \\                if (sp <= floor) return false;
-    \\                u64 idx = stk[--sp];
-    \\                if (idx >= op.u32_b) return false;
-    \\                stk[sp++] = K_VALUES[op.u32_a + (u32)idx];
-    \\            } break;
-    \\            case OP_INT_SLICE: {
-    \\                if (sp <= floor) return false;
-    \\                i32 v = 0; u64 hit = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], v)) return false;
-    \\                for (u32 i = 0u; i < op.u32_b; ++i) {
-    \\                    if (v == (i32)(i64)K_VALUES[op.u32_a + i]) { hit = 1ULL; break; }
-    \\                }
-    \\                stk[sp++] = hit;
-    \\            } break;
     \\            case OP_LOOP_IDX: {
     \\                if (lc >= 8u) return false;
     \\                if (op.imm0 == 0ULL) {
@@ -346,32 +359,6 @@ const k_vm_eval_vals =
     \\                loops[lc].prev_local = locs[op.u16_a];
     \\                locs[op.u16_a] = K_VALUES[op.u32_b]; loc_mask |= (1u << op.u16_a);
     \\                floor = sp; lc++;
-    \\            } break;
-    \\
-;
-
-const k_vm_eval_seqs =
-    \\            case OP_SEQ_LEN: {
-    \\                if (sp >= 64u) return false;
-    \\                u64 out = 0ULL;
-    \\                if (!vm_seq_read(0u, op.flags, op.u32_a, 0, cur, nxt, word_zero(),
-    \\                        has_nxt, false, out)) return false;
-    \\                stk[sp++] = out;
-    \\            } break;
-    \\            case OP_SEQ_HEAD: {
-    \\                if (sp >= 64u) return false;
-    \\                u64 out = 0ULL;
-    \\                if (!vm_seq_read(1u, op.flags, op.u32_a, 0, cur, nxt, word_zero(),
-    \\                        has_nxt, false, out)) return false;
-    \\                stk[sp++] = out;
-    \\            } break;
-    \\            case OP_SEQ_INDEX: {
-    \\                if (sp <= floor) return false;
-    \\                i32 idx = 0; u64 out = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], idx)) return false;
-    \\                if (!vm_seq_read(2u, op.flags, op.u32_a, idx, cur, nxt, word_zero(),
-    \\                        has_nxt, false, out)) return false;
-    \\                stk[sp++] = out;
     \\            } break;
     \\
 ;
@@ -515,20 +502,6 @@ const k_vm_act_body_a =
     \\    while (pc < op_len && steps < 65536u) {
     \\        steps += 1u; GpuOpRec op = K_OPS[op_start + pc]; pc += 1u;
     \\        switch (op.tag) {
-    \\            case OP_PUSH: if (sp >= 64u) TTLA_VM_BAIL(); stk[sp++] = op.imm0; break;
-    \\            case OP_DROP: if (sp <= floor) TTLA_VM_BAIL(); sp--; break;
-    \\            case OP_DUP:
-    \\                if (sp <= floor || sp >= 64u) TTLA_VM_BAIL();
-    \\                stk[sp] = stk[sp - 1u]; sp++; break;
-    \\            case OP_LOAD_LOC:
-    \\                if (!(loc_mask & (1u << op.flags)) || sp >= 64u) TTLA_VM_BAIL();
-    \\                stk[sp++] = locs[op.flags]; break;
-    \\            case OP_STORE_LOC:
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                locs[op.flags] = stk[--sp]; loc_mask |= (1u << op.flags); break;
-    \\            case OP_READ_BIT:
-    \\                if (sp >= 64u || op.u16_a >= K_TOTAL_BITS) TTLA_VM_BAIL();
-    \\                stk[sp++] = test_bit(cur, op.u16_a) ? 1ULL : 0ULL; break;
     \\            case OP_RNEXT_BIT:
     \\                if (sp >= 64u || op.u16_a >= K_TOTAL_BITS ||
     \\                    !test_bit(asgn, op.u16_a)) TTLA_VM_BAIL();
@@ -552,162 +525,12 @@ const k_vm_act_body_a =
     \\                if (sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = dec;
     \\            } break;
-    \\            case OP_EQ:
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                stk[sp - 2u] = (stk[sp - 2u] == stk[sp - 1u]) ? 1ULL : 0ULL; sp--; break;
-    \\            case OP_NOT:
-    \\                if (sp <= floor || stk[sp - 1u] > 1ULL) TTLA_VM_BAIL();
-    \\                stk[sp - 1u] = (stk[sp - 1u] == 0ULL) ? 1ULL : 0ULL; break;
-    \\            case OP_INT_CMP: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 r = 0, l = 0;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) TTLA_VM_BAIL();
-    \\                stk[sp++] = vm_int_cmp(op.flags, l, r) ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_INT_ADD: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) TTLA_VM_BAIL();
-    \\                if (!vm_fit_i32((i64)l + (i64)r, res)) TTLA_VM_BAIL();
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_SUB: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) TTLA_VM_BAIL();
-    \\                if (!vm_fit_i32((i64)l - (i64)r, res)) TTLA_VM_BAIL();
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_MUL: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) TTLA_VM_BAIL();
-    \\                if (!vm_fit_i32((i64)l * (i64)r, res)) TTLA_VM_BAIL();
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_DIV: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) TTLA_VM_BAIL();
-    \\                if (r == 0 || !vm_fit_i32(vm_div_floor((i64)l, (i64)r), res))
-    \\                    TTLA_VM_BAIL();
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_MOD: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 r = 0, l = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], r) || !vm_as_i32(stk[--sp], l)) TTLA_VM_BAIL();
-    \\                if (r <= 0 || !vm_fit_i32(vm_mod_euclid((i64)l, (i64)r), res))
-    \\                    TTLA_VM_BAIL();
-    \\                stk[sp++] = res;
-    \\            } break;
-    \\            case OP_INT_NEG: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                i32 v = 0; u64 res = 0ULL;
-    \\                if (!vm_as_i32(stk[sp - 1u], v) || !vm_fit_i32(-(i64)v, res))
-    \\                    TTLA_VM_BAIL();
-    \\                stk[sp - 1u] = res;
-    \\            } break;
-    \\            case OP_INT_RANGE: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[sp - 1u], v)) TTLA_VM_BAIL();
-    \\                stk[sp - 1u] = (v >= op.i32_a && v <= (i32)(i64)op.imm0) ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_INT_MASK: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[sp - 1u], v)) TTLA_VM_BAIL();
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                bool hit = d >= 0LL && d < 64LL && ((op.imm0 >> (u32)d) & 1ULL) != 0ULL;
-    \\                stk[sp - 1u] = hit ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_SET_UNION:
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                stk[sp - 2u] |= stk[sp - 1u]; sp--; break;
-    \\            case OP_SET_INTER:
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                stk[sp - 2u] &= stk[sp - 1u]; sp--; break;
-    \\            case OP_SET_DIFF:
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                stk[sp - 2u] &= ~stk[sp - 1u]; sp--; break;
-    \\            case OP_SET_SUBEQ: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                u64 r = stk[--sp]; u64 l = stk[--sp];
-    \\                stk[sp++] = ((l & ~r) == 0ULL) ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_SET_CARD:
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                stk[sp - 1u] = (u64)popcnt64(stk[sp - 1u]); break;
-    \\            case OP_SET_TEST: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[--sp], v)) TTLA_VM_BAIL();
-    \\                u64 s = stk[--sp];
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                bool hit = v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL &&
-    \\                    ((s >> (u32)d) & 1ULL) != 0ULL;
-    \\                stk[sp++] = hit ? 1ULL : 0ULL;
-    \\            } break;
-    \\            case OP_SET_ADD: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[--sp], v)) TTLA_VM_BAIL();
-    \\                u64 s = stk[--sp];
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                if (v > (i32)(i64)op.imm0 || d < 0LL || d >= 64LL) TTLA_VM_BAIL();
-    \\                stk[sp++] = s | (1ULL << (u32)d);
-    \\            } break;
-    \\            case OP_SET_REM: {
-    \\                if (sp < floor + 2u) TTLA_VM_BAIL();
-    \\                i32 v = 0;
-    \\                if (!vm_as_i32(stk[--sp], v)) TTLA_VM_BAIL();
-    \\                u64 s = stk[--sp];
-    \\                i64 d = (i64)v - (i64)op.i32_a;
-    \\                u64 b = (v <= (i32)(i64)op.imm0 && d >= 0LL && d < 64LL)
-    \\                    ? (1ULL << (u32)d) : 0ULL;
-    \\                stk[sp++] = s & ~b;
-    \\            } break;
-    \\            case OP_POP_COUNT:
-    \\                if (sp >= 64u) TTLA_VM_BAIL();
-    \\                stk[sp++] = (u64)word_popcount(cur, op.mask); break;
-    \\            case OP_POP_RULE: {
-    \\                if (sp >= 64u) TTLA_VM_BAIL();
-    \\                u32 n = word_popcount(cur, op.mask);
-    \\                if (n >= 64u) TTLA_VM_BAIL();
-    \\                u64 lut = test_bit(cur, op.u16_a) ? op.imm0 : op.imm1;
-    \\                stk[sp++] = (lut >> n) & 1ULL;
-    \\            } break;
-    \\            case OP_MASK_ANY:
-    \\                if (sp >= 64u) TTLA_VM_BAIL();
-    \\                stk[sp++] = !word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
-    \\                break;
-    \\            case OP_MASK_ALL:
-    \\                if (sp >= 64u) TTLA_VM_BAIL();
-    \\                stk[sp++] = word_eql(word_and(cur, op.mask), op.mask) ? 1ULL : 0ULL; break;
-    \\            case OP_MASK_NONE:
-    \\                if (sp >= 64u) TTLA_VM_BAIL();
-    \\                stk[sp++] = word_eql(word_and(cur, op.mask), word_zero()) ? 1ULL : 0ULL;
-    \\                break;
     \\            case OP_AT:
     \\                if (!has_at || sp >= 64u) TTLA_VM_BAIL();
     \\                stk[sp++] = at_val; break;
     \\            case OP_SAVE_AT:
     \\                if (sp <= floor) TTLA_VM_BAIL();
     \\                at_val = stk[--sp]; has_at = true; break;
-    \\            case OP_JUMP: pc = op.u32_a; break;
-    \\            case OP_JFALSE: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                u64 cond = stk[--sp];
-    \\                if (cond > 1ULL) TTLA_VM_BAIL();
-    \\                if (cond == 0ULL) pc = op.u32_a;
-    \\            } break;
-    \\            case OP_JTRUE: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                u64 cond = stk[--sp];
-    \\                if (cond > 1ULL) TTLA_VM_BAIL();
-    \\                if (cond != 0ULL) pc = op.u32_a;
-    \\            } break;
     \\            case OP_ASSIGN_F: case OP_PATCH_F: {
     \\                if (!can_emit || sp <= floor) TTLA_VM_BAIL();
     \\                u64 enc = 0ULL;
@@ -745,21 +568,20 @@ const k_vm_act_body_a =
     \\                if (!can_emit || !vm_write_mask(st, asgn, word_zero(), op.mask))
     \\                    TTLA_VM_BAIL();
     \\                break;
-    \\            case OP_BAIL: TTLA_VM_BAIL();
     \\
 ;
 
-const k_vm_act_vals =
+const k_vm_cases_values =
     \\            case OP_LUT: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
+    \\                if (sp <= floor) VM_FAIL();
     \\                u64 idx = stk[--sp];
-    \\                if (idx >= op.u32_b) TTLA_VM_BAIL();
+    \\                if (idx >= op.u32_b) VM_FAIL();
     \\                stk[sp++] = K_VALUES[op.u32_a + (u32)idx];
     \\            } break;
     \\            case OP_INT_SLICE: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
+    \\                if (sp <= floor) VM_FAIL();
     \\                i32 v = 0; u64 hit = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], v)) TTLA_VM_BAIL();
+    \\                if (!vm_as_i32(stk[--sp], v)) VM_FAIL();
     \\                for (u32 i = 0u; i < op.u32_b; ++i) {
     \\                    if (v == (i32)(i64)K_VALUES[op.u32_a + i]) { hit = 1ULL; break; }
     \\                }
@@ -769,28 +591,6 @@ const k_vm_act_vals =
 ;
 
 const k_vm_act_seqs =
-    \\            case OP_SEQ_LEN: {
-    \\                if (sp >= 64u) TTLA_VM_BAIL();
-    \\                u64 out = 0ULL;
-    \\                if (!vm_seq_read(0u, op.flags, op.u32_a, 0, cur, st, asgn,
-    \\                        true, true, out)) TTLA_VM_BAIL();
-    \\                stk[sp++] = out;
-    \\            } break;
-    \\            case OP_SEQ_HEAD: {
-    \\                if (sp >= 64u) TTLA_VM_BAIL();
-    \\                u64 out = 0ULL;
-    \\                if (!vm_seq_read(1u, op.flags, op.u32_a, 0, cur, st, asgn,
-    \\                        true, true, out)) TTLA_VM_BAIL();
-    \\                stk[sp++] = out;
-    \\            } break;
-    \\            case OP_SEQ_INDEX: {
-    \\                if (sp <= floor) TTLA_VM_BAIL();
-    \\                i32 idx = 0; u64 out = 0ULL;
-    \\                if (!vm_as_i32(stk[--sp], idx)) TTLA_VM_BAIL();
-    \\                if (!vm_seq_read(2u, op.flags, op.u32_a, idx, cur, st, asgn,
-    \\                        true, true, out)) TTLA_VM_BAIL();
-    \\                stk[sp++] = out;
-    \\            } break;
     \\            case OP_SEQ_TAIL:
     \\                if (!can_emit || !vm_seq_write(0u, op.flags, op.u32_a, op.u32_b, 0ULL,
     \\                        cur, st, asgn, logical)) TTLA_VM_BAIL();
@@ -2551,6 +2351,51 @@ const Emitter = struct {
         try self.str("};\n\n");
     }
 
+    /// One `GpuOpRec` row of the bytecode table; unset fields stay zero.
+    const OpRec = struct {
+        tag: []const u8,
+        flags: u8 = 0,
+        u16_a: u16 = 0,
+        u32_a: u32 = 0,
+        u32_b: u32 = 0,
+        i32_a: i32 = 0,
+        imm0: u64 = 0,
+        imm1: u64 = 0,
+        mask: WordVal = gpu_ir.word_zero,
+    };
+
+    fn emit_op_rec(self: *Emitter, r: OpRec) Allocator.Error!void {
+        assert(r.tag.len > 0);
+        assert(self.prog.ops.len > 0);
+        try self.fmt(
+            "    {{{s}, {d}u, {d}u, {d}u, {d}u, {d}, 0x{x}ULL, 0x{x}ULL, ",
+            .{ r.tag, r.flags, r.u16_a, r.u32_a, r.u32_b, r.i32_a, r.imm0, r.imm1 },
+        );
+        try self.emit_word_lit(r.mask);
+        try self.str("}");
+    }
+
+    fn emit_zop(self: *Emitter, tag: []const u8) Allocator.Error!void {
+        assert(tag.len > 0);
+        try self.emit_op_rec(.{ .tag = tag });
+    }
+
+    fn emit_rop(self: *Emitter, tag: []const u8, r: ir.Range) Allocator.Error!void {
+        assert(tag.len > 0);
+        try self.emit_op_rec(.{ .tag = tag, .u32_a = r.start, .u32_b = r.len });
+    }
+
+    /// Row for an op that reads sequence/function layout `layout` from the current or next state.
+    fn emit_layout_op(
+        self: *Emitter,
+        tag: []const u8,
+        next: bool,
+        layout: u32,
+    ) Allocator.Error!void {
+        assert(tag.len > 0);
+        try self.emit_op_rec(.{ .tag = tag, .flags = @intFromBool(next), .u32_a = layout });
+    }
+
     fn emit_field_op(
         self: *Emitter,
         tag_name: []const u8,
@@ -2559,69 +2404,17 @@ const Emitter = struct {
     ) Allocator.Error!void {
         assert(tag_name.len > 0);
         assert(f.width <= 64);
-        const f2: u8 = flags |
-            (@as(u8, @intFromBool(f.int_base != null)) << 1) |
-            (@as(u8, @intFromBool(f.assignment != null)) << 2);
-        try self.fmt(
-            "    {{{s}, {d}u, {d}u, {d}u, {d}u, {d}, 0x{x}ULL, 0ULL, ",
-            .{
-                tag_name,
-                f2,
-                f.offset,
-                @as(u32, f.width),
-                @as(u32, f.assignment orelse 0),
-                f.int_base orelse 0,
-                f.max_code,
-            },
-        );
-        try self.emit_word_lit(gpu_ir.word_zero);
-        try self.str("}");
-    }
-
-    fn emit_simple_op(
-        self: *Emitter,
-        tag_name: []const u8,
-        flags: u8,
-        u16_a: u16,
-        u32_a: u32,
-        u32_b: u32,
-        i32_a: i32,
-        imm0: u64,
-        imm1: u64,
-        mask: WordVal,
-    ) Allocator.Error!void {
-        assert(tag_name.len > 0);
-        assert(self.buf.items.len <= self.buf.capacity);
-        try self.fmt(
-            "    {{{s}, {d}u, {d}u, {d}u, {d}u, {d}, 0x{x}ULL, 0x{x}ULL, ",
-            .{ tag_name, flags, u16_a, u32_a, u32_b, i32_a, imm0, imm1 },
-        );
-        try self.emit_word_lit(mask);
-        try self.str("}");
-    }
-
-    fn emit_zop(self: *Emitter, tag: []const u8) Allocator.Error!void {
-        assert(tag.len > 0);
-        assert(self.buf.items.len <= self.buf.capacity);
-        try self.emit_simple_op(tag, 0, 0, 0, 0, 0, 0, 0, gpu_ir.word_zero);
-    }
-
-    fn emit_fop(self: *Emitter, tag: []const u8, fl: u8) Allocator.Error!void {
-        assert(tag.len > 0);
-        assert(self.buf.items.len <= self.buf.capacity);
-        try self.emit_simple_op(tag, fl, 0, 0, 0, 0, 0, 0, gpu_ir.word_zero);
-    }
-
-    fn emit_mop(self: *Emitter, tag: []const u8, m: WordVal) Allocator.Error!void {
-        assert(tag.len > 0);
-        assert(self.buf.items.len <= self.buf.capacity);
-        try self.emit_simple_op(tag, 0, 0, 0, 0, 0, 0, 0, m);
-    }
-
-    fn emit_rop(self: *Emitter, tag: []const u8, r: ir.Range) Allocator.Error!void {
-        assert(tag.len > 0);
-        assert(self.buf.items.len <= self.buf.capacity);
-        try self.emit_simple_op(tag, 0, 0, r.start, r.len, 0, 0, 0, gpu_ir.word_zero);
+        try self.emit_op_rec(.{
+            .tag = tag_name,
+            .flags = flags |
+                (@as(u8, @intFromBool(f.int_base != null)) << 1) |
+                (@as(u8, @intFromBool(f.assignment != null)) << 2),
+            .u16_a = f.offset,
+            .u32_a = f.width,
+            .u32_b = f.assignment orelse 0,
+            .i32_a = f.int_base orelse 0,
+            .imm0 = f.max_code,
+        });
     }
 
     fn emit_loop_op(
@@ -2633,60 +2426,52 @@ const Emitter = struct {
         imm0: u64,
     ) Allocator.Error!void {
         assert(tag.len > 0);
-        assert(self.buf.items.len <= self.buf.capacity);
-        try self.emit_simple_op(
-            tag,
-            @backingInt(l.mode),
-            l.slot,
-            l.end,
-            u32_b,
-            i32_a,
-            imm0,
-            0,
-            gpu_ir.word_zero,
-        );
+        try self.emit_op_rec(.{
+            .tag = tag,
+            .flags = @backingInt(l.mode),
+            .u16_a = l.slot,
+            .u32_a = l.end,
+            .u32_b = u32_b,
+            .i32_a = i32_a,
+            .imm0 = imm0,
+        });
     }
 
     fn emit_range_op(self: *Emitter, tag: []const u8, r: ir.IntRange) Allocator.Error!void {
         assert(tag.len > 0);
         assert(r.lo <= r.hi);
         const hi_u: u64 = @bitCast(@as(i64, r.hi));
-        try self.emit_simple_op(tag, 0, 0, 0, 0, r.lo, hi_u, 0, gpu_ir.word_zero);
+        try self.emit_op_rec(.{ .tag = tag, .i32_a = r.lo, .imm0 = hi_u });
     }
 
     fn emit_one_op_rec(self: *Emitter, op: GpuOp) Allocator.Error!void {
-        const z = gpu_ir.word_zero;
         assert(self.prog.total_bits < gpu_ir.kind_bits(self.prog.word_kind));
         assert(self.buf.items.len <= self.buf.capacity);
         switch (op) {
-            .push => |v| try self.emit_simple_op("OP_PUSH", 0, 0, 0, 0, 0, v, 0, z),
+            .push => |v| try self.emit_op_rec(.{ .tag = "OP_PUSH", .imm0 = v }),
             .drop => try self.emit_zop("OP_DROP"),
             .dup => try self.emit_zop("OP_DUP"),
-            .load_local => |l| try self.emit_fop("OP_LOAD_LOC", l),
-            .store_local => |l| try self.emit_fop("OP_STORE_LOC", l),
-            .read_bit => |b| try self.emit_simple_op("OP_READ_BIT", 0, b, 0, 0, 0, 0, 0, z),
-            .read_next_bit => |b| try self.emit_simple_op("OP_RNEXT_BIT", 0, b, 0, 0, 0, 0, 0, z),
+            .load_local => |l| try self.emit_op_rec(.{ .tag = "OP_LOAD_LOC", .flags = l }),
+            .store_local => |l| try self.emit_op_rec(.{ .tag = "OP_STORE_LOC", .flags = l }),
+            .read_bit => |b| try self.emit_op_rec(.{ .tag = "OP_READ_BIT", .u16_a = b }),
+            .read_next_bit => |b| try self.emit_op_rec(.{ .tag = "OP_RNEXT_BIT", .u16_a = b }),
             .read_field => |r| try self.emit_field_op(
                 "OP_READ_FIELD",
                 @intFromBool(r.source == .next),
                 r.field,
             ),
-            .pop_count => |m| try self.emit_mop("OP_POP_COUNT", m),
-            .pop_rule => |r| try self.emit_simple_op(
-                "OP_POP_RULE",
-                0,
-                r.self_bit,
-                0,
-                0,
-                0,
-                r.alive_lut,
-                r.dead_lut,
-                r.nbr_mask,
-            ),
+            .pop_count => |m| try self.emit_op_rec(.{ .tag = "OP_POP_COUNT", .mask = m }),
+            .pop_rule => |r| try self.emit_op_rec(.{
+                .tag = "OP_POP_RULE",
+                .u16_a = r.self_bit,
+                .imm0 = r.alive_lut,
+                .imm1 = r.dead_lut,
+                .mask = r.nbr_mask,
+            }),
             .bool_pop_grid => |r| try self.emit_rop("OP_POP_GRID", r),
             .eq => try self.emit_zop("OP_EQ"),
             .bool_not => try self.emit_zop("OP_NOT"),
-            .int_cmp => |c| try self.emit_fop("OP_INT_CMP", @backingInt(c)),
+            .int_cmp => |c| try self.emit_op_rec(.{ .tag = "OP_INT_CMP", .flags = @backingInt(c) }),
             .int_add => try self.emit_zop("OP_INT_ADD"),
             .int_sub => try self.emit_zop("OP_INT_SUB"),
             .int_mul => try self.emit_zop("OP_INT_MUL"),
@@ -2694,24 +2479,17 @@ const Emitter = struct {
             .int_mod => try self.emit_zop("OP_INT_MOD"),
             .int_neg => try self.emit_zop("OP_INT_NEG"),
             .int_in_range => |r| try self.emit_range_op("OP_INT_RANGE", r),
-            .int_in_bit_mask => |m| try self.emit_simple_op(
-                "OP_INT_MASK",
-                0,
-                0,
-                0,
-                0,
-                m.base,
-                m.mask,
-                0,
-                z,
-            ),
+            .int_in_bit_mask => |m| try self.emit_op_rec(.{
+                .tag = "OP_INT_MASK",
+                .i32_a = m.base,
+                .imm0 = m.mask,
+            }),
             .int_in_slice => |r| try self.emit_rop("OP_INT_SLICE", r),
             else => try self.emit_one_op_rec_mid(op),
         }
     }
 
     fn emit_one_op_rec_mid(self: *Emitter, op: GpuOp) Allocator.Error!void {
-        const z = gpu_ir.word_zero;
         assert(self.prog.total_bits < gpu_ir.kind_bits(self.prog.word_kind));
         assert(self.buf.items.len <= self.buf.capacity);
         switch (op) {
@@ -2723,54 +2501,14 @@ const Emitter = struct {
             .set_bit_test => |r| try self.emit_range_op("OP_SET_TEST", r),
             .set_add_int => |r| try self.emit_range_op("OP_SET_ADD", r),
             .set_rem_int => |r| try self.emit_range_op("OP_SET_REM", r),
-            .seq_len => |r| try self.emit_simple_op(
-                "OP_SEQ_LEN",
-                @intFromBool(r.source == .next),
-                0,
-                r.layout,
-                0,
-                0,
-                0,
-                0,
-                z,
-            ),
-            .seq_head => |r| try self.emit_simple_op(
-                "OP_SEQ_HEAD",
-                @intFromBool(r.source == .next),
-                0,
-                r.layout,
-                0,
-                0,
-                0,
-                0,
-                z,
-            ),
-            .seq_index => |r| try self.emit_simple_op(
-                "OP_SEQ_INDEX",
-                @intFromBool(r.source == .next),
-                0,
-                r.layout,
-                0,
-                0,
-                0,
-                0,
-                z,
-            ),
+            .seq_len => |r| try self.emit_layout_op("OP_SEQ_LEN", r.source == .next, r.layout),
+            .seq_head => |r| try self.emit_layout_op("OP_SEQ_HEAD", r.source == .next, r.layout),
+            .seq_index => |r| try self.emit_layout_op("OP_SEQ_INDEX", r.source == .next, r.layout),
             .seq_tail => |w| try self.emit_seq_write_op("OP_SEQ_TAIL", w),
             .seq_append => |w| try self.emit_seq_write_op("OP_SEQ_APPEND", w),
             .seq_copy => |w| try self.emit_seq_write_op("OP_SEQ_COPY", w),
-            .fcn_index => |r| try self.emit_simple_op(
-                "OP_FCN_INDEX",
-                @intFromBool(r.source == .next),
-                0,
-                r.layout,
-                0,
-                0,
-                0,
-                0,
-                z,
-            ),
-            .except_update => |l| try self.emit_simple_op("OP_EXCEPT_UPD", 0, 0, l, 0, 0, 0, 0, z),
+            .fcn_index => |r| try self.emit_layout_op("OP_FCN_INDEX", r.source == .next, r.layout),
+            .except_update => |l| try self.emit_op_rec(.{ .tag = "OP_EXCEPT_UPD", .u32_a = l }),
             .at => try self.emit_zop("OP_AT"),
             .save_at => try self.emit_zop("OP_SAVE_AT"),
             else => try self.emit_one_op_rec_hi(op),
@@ -2786,17 +2524,16 @@ const Emitter = struct {
         assert(w.to <= std.math.maxInt(u32));
         const fl: u8 = @as(u8, @intFromBool(w.from.source == .next)) |
             (@as(u8, @intFromBool(w.patch)) << 1);
-        try self.emit_simple_op(tag, fl, 0, w.from.layout, w.to, 0, 0, 0, gpu_ir.word_zero);
+        try self.emit_op_rec(.{ .tag = tag, .flags = fl, .u32_a = w.from.layout, .u32_b = w.to });
     }
 
     fn emit_one_op_rec_hi(self: *Emitter, op: GpuOp) Allocator.Error!void {
-        const z = gpu_ir.word_zero;
         assert(self.prog.total_bits < gpu_ir.kind_bits(self.prog.word_kind));
         assert(self.buf.items.len <= self.buf.capacity);
         switch (op) {
-            .jump => |t| try self.emit_simple_op("OP_JUMP", 0, 0, t, 0, 0, 0, 0, z),
-            .jump_if_false => |t| try self.emit_simple_op("OP_JFALSE", 0, 0, t, 0, 0, 0, 0, z),
-            .jump_if_true => |t| try self.emit_simple_op("OP_JTRUE", 0, 0, t, 0, 0, 0, 0, z),
+            .jump => |t| try self.emit_op_rec(.{ .tag = "OP_JUMP", .u32_a = t }),
+            .jump_if_false => |t| try self.emit_op_rec(.{ .tag = "OP_JFALSE", .u32_a = t }),
+            .jump_if_true => |t| try self.emit_op_rec(.{ .tag = "OP_JTRUE", .u32_a = t }),
             .loop_int => |l| try self.emit_loop_op("OP_LOOP_INT", l, 0, 0, 0),
             .loop_idx => |l| try self.emit_loop_op(
                 "OP_LOOP_IDX",
@@ -2810,29 +2547,23 @@ const Emitter = struct {
             .guard_bail_if_false => try self.emit_zop("OP_GUARD_BAIL"),
             .assign_field => |f| try self.emit_field_op("OP_ASSIGN_F", 0, f),
             .patch_field => |f| try self.emit_field_op("OP_PATCH_F", 1, f),
-            .or_bit => |b| try self.emit_simple_op("OP_OR_BIT", 0, b, 0, 0, 0, 0, 0, z),
-            .clear_bit => |b| try self.emit_simple_op("OP_CLR_BIT", 0, b, 0, 0, 0, 0, 0, z),
-            .patch_bit_set => |b| try self.emit_simple_op("OP_PBIT_SET", 0, b, 0, 0, 0, 0, 0, z),
-            .patch_bit_clear => |b| try self.emit_simple_op("OP_PBIT_CLR", 0, b, 0, 0, 0, 0, 0, z),
+            .or_bit => |b| try self.emit_op_rec(.{ .tag = "OP_OR_BIT", .u16_a = b }),
+            .clear_bit => |b| try self.emit_op_rec(.{ .tag = "OP_CLR_BIT", .u16_a = b }),
+            .patch_bit_set => |b| try self.emit_op_rec(.{ .tag = "OP_PBIT_SET", .u16_a = b }),
+            .patch_bit_clear => |b| try self.emit_op_rec(.{ .tag = "OP_PBIT_CLR", .u16_a = b }),
             .patch_bit_set_dyn => try self.emit_zop("OP_PBIT_DYN"),
-            .unchanged => |m| try self.emit_mop("OP_UNCHANGED", m),
-            .copy_unchanged => |c| try self.emit_simple_op(
-                "OP_COPY_UNCH",
-                0,
-                0,
-                0,
-                0,
-                0,
-                c.logical,
-                0,
-                c.mask,
-            ),
-            .mark_assigned => |l| try self.emit_fop("OP_MARK_ASN", l),
+            .unchanged => |m| try self.emit_op_rec(.{ .tag = "OP_UNCHANGED", .mask = m }),
+            .copy_unchanged => |c| try self.emit_op_rec(.{
+                .tag = "OP_COPY_UNCH",
+                .imm0 = c.logical,
+                .mask = c.mask,
+            }),
+            .mark_assigned => |l| try self.emit_op_rec(.{ .tag = "OP_MARK_ASN", .flags = l }),
             .lut_lookup => |r| try self.emit_rop("OP_LUT", r),
-            .test_mask_any => |m| try self.emit_mop("OP_MASK_ANY", m),
-            .test_mask_all => |m| try self.emit_mop("OP_MASK_ALL", m),
-            .test_mask_none => |m| try self.emit_mop("OP_MASK_NONE", m),
-            .write_zero_mask => |m| try self.emit_mop("OP_WZERO", m),
+            .test_mask_any => |m| try self.emit_op_rec(.{ .tag = "OP_MASK_ANY", .mask = m }),
+            .test_mask_all => |m| try self.emit_op_rec(.{ .tag = "OP_MASK_ALL", .mask = m }),
+            .test_mask_none => |m| try self.emit_op_rec(.{ .tag = "OP_MASK_NONE", .mask = m }),
+            .write_zero_mask => |m| try self.emit_op_rec(.{ .tag = "OP_WZERO", .mask = m }),
             .emit_state => try self.emit_zop("OP_EMIT"),
             .emit_state_mult, .host_eval_scalar, .host_write_place => try self.emit_zop("OP_BAIL"),
             .bail => try self.emit_zop("OP_BAIL"),
@@ -3153,6 +2884,23 @@ const Emitter = struct {
         );
     }
 
+    /// Emits the opcode cases shared by `vm_eval_value` and `vm_exec_action`, with `VM_FAIL()`
+    /// bound to the interpreter's own bail statement and `VM_SEQ_CTX` to its `vm_seq_read`
+    /// state arguments.
+    fn emit_vm_shared_cases(
+        self: *Emitter,
+        comptime fail: []const u8,
+        comptime seq_ctx: []const u8,
+    ) Allocator.Error!void {
+        assert(fail.len > 0 and seq_ctx.len > 0);
+        assert(self.buf.items.len > 0);
+        try self.str("#define VM_FAIL() " ++ fail ++ "\n#define VM_SEQ_CTX " ++ seq_ctx ++ "\n");
+        try self.str(k_vm_cases_common);
+        if (self.usage.needs_k_values) try self.str(k_vm_cases_values);
+        if (self.usage.needs_k_seqs) try self.str(k_vm_cases_seqs);
+        try self.str("#undef VM_FAIL\n#undef VM_SEQ_CTX\n");
+    }
+
     fn emit_vm_eval_fn(self: *Emitter) Allocator.Error!void {
         const fq = self.noinline_qual();
         const tr = self.thr_ref();
@@ -3172,8 +2920,8 @@ const Emitter = struct {
             .{ fq, tr },
         );
         try self.str(k_vm_eval_body_a);
+        try self.emit_vm_shared_cases("return false", "cur, nxt, word_zero(), has_nxt, false");
         if (self.usage.needs_k_values) try self.str(k_vm_eval_vals);
-        if (self.usage.needs_k_seqs) try self.str(k_vm_eval_seqs);
         if (self.usage.needs_k_fcns) {
             try self.str(
                 if (self.usage.needs_k_values) k_vm_eval_fcns_keys else k_vm_eval_fcns_nokeys,
@@ -3255,7 +3003,7 @@ const Emitter = struct {
         try self.emit_vm_action_sig(has_loops);
         if (has_loops) try self.str(k_vm_act_loops_decl);
         try self.str(k_vm_act_body_a);
-        if (self.usage.needs_k_values) try self.str(k_vm_act_vals);
+        try self.emit_vm_shared_cases("TTLA_VM_BAIL()", "cur, st, asgn, true, true");
         if (self.usage.needs_k_seqs) try self.str(k_vm_act_seqs);
         if (self.usage.needs_k_fcns) {
             try self.str(
@@ -4695,37 +4443,18 @@ const Emitter = struct {
                     "      s{d} = (l {s} r) ? 1ULL : 0ULL; }}\n",
                 .{ sp - 1, sp - 2, sp - 2, cmp_str(c) },
             ),
-            .int_add => try self.fmt(
-                "    {{ i32 r = 0, l = 0;\n" ++
-                    "      if (!vm_as_i32(s{d}, r) || !vm_as_i32(s{d}, l)) TTLA_VM_BAIL();\n" ++
-                    "      if (!vm_fit_i32((i64)l + (i64)r, s{d})) TTLA_VM_BAIL(); }}\n",
-                .{ sp - 1, sp - 2, sp - 2 },
+            .int_add => try self.emit_direct_int_bin(sp, "", "(i64)l + (i64)r"),
+            .int_sub => try self.emit_direct_int_bin(sp, "", "(i64)l - (i64)r"),
+            .int_mul => try self.emit_direct_int_bin(sp, "", "(i64)l * (i64)r"),
+            .int_div_floor => try self.emit_direct_int_bin(
+                sp,
+                "r == 0 || ",
+                "vm_div_floor((i64)l, (i64)r)",
             ),
-            .int_sub => try self.fmt(
-                "    {{ i32 r = 0, l = 0;\n" ++
-                    "      if (!vm_as_i32(s{d}, r) || !vm_as_i32(s{d}, l)) TTLA_VM_BAIL();\n" ++
-                    "      if (!vm_fit_i32((i64)l - (i64)r, s{d})) TTLA_VM_BAIL(); }}\n",
-                .{ sp - 1, sp - 2, sp - 2 },
-            ),
-            .int_mul => try self.fmt(
-                "    {{ i32 r = 0, l = 0;\n" ++
-                    "      if (!vm_as_i32(s{d}, r) || !vm_as_i32(s{d}, l)) TTLA_VM_BAIL();\n" ++
-                    "      if (!vm_fit_i32((i64)l * (i64)r, s{d})) TTLA_VM_BAIL(); }}\n",
-                .{ sp - 1, sp - 2, sp - 2 },
-            ),
-            .int_div_floor => try self.fmt(
-                "    {{ i32 r = 0, l = 0;\n" ++
-                    "      if (!vm_as_i32(s{d}, r) || !vm_as_i32(s{d}, l)) TTLA_VM_BAIL();\n" ++
-                    "      if (r == 0 || !vm_fit_i32(vm_div_floor((i64)l, (i64)r), s{d}))\n" ++
-                    "          TTLA_VM_BAIL(); }}\n",
-                .{ sp - 1, sp - 2, sp - 2 },
-            ),
-            .int_mod => try self.fmt(
-                "    {{ i32 r = 0, l = 0;\n" ++
-                    "      if (!vm_as_i32(s{d}, r) || !vm_as_i32(s{d}, l)) TTLA_VM_BAIL();\n" ++
-                    "      if (r <= 0 || !vm_fit_i32(vm_mod_euclid((i64)l, (i64)r), s{d}))\n" ++
-                    "          TTLA_VM_BAIL(); }}\n",
-                .{ sp - 1, sp - 2, sp - 2 },
+            .int_mod => try self.emit_direct_int_bin(
+                sp,
+                "r <= 0 || ",
+                "vm_mod_euclid((i64)l, (i64)r)",
             ),
             .int_neg => try self.fmt(
                 "    {{ i32 v = 0;\n" ++
@@ -4735,6 +4464,25 @@ const Emitter = struct {
             ),
             else => try self.emit_direct_op_mid(op, sp, in_loop, fast),
         }
+    }
+
+    /// Checked `i32` binary op on the top two direct-stack slots; `bad` is an extra operand
+    /// guard (e.g. divisor checks) and `expr` the `i64` result expression over `l` and `r`.
+    fn emit_direct_int_bin(
+        self: *Emitter,
+        sp: u8,
+        comptime bad: []const u8,
+        comptime expr: []const u8,
+    ) Allocator.Error!void {
+        assert(sp >= 2 and sp <= 64);
+        assert(self.buf.items.len <= self.buf.capacity);
+        try self.fmt(
+            "    {{ i32 r = 0, l = 0;\n" ++
+                "      if (!vm_as_i32(s{d}, r) || !vm_as_i32(s{d}, l)) TTLA_VM_BAIL();\n" ++
+                "      if (" ++ bad ++ "!vm_fit_i32(" ++ expr ++ ", s{d}))\n" ++
+                "          TTLA_VM_BAIL(); }}\n",
+            .{ sp - 1, sp - 2, sp - 2 },
+        );
     }
 
     fn emit_direct_op_mid(
@@ -5627,17 +5375,23 @@ fn direct_field_mask(prog: *const GpuProgram, f: ir.Field) ?WordVal {
     return gpu_ir.word_set_field(kind, gpu_ir.word_zero, f.offset, f.width, ir.mask64(f.width));
 }
 
-fn direct_fcn_write_mask(prog: *const GpuProgram, layout: u32) WordVal {
+/// `acc` OR the field masks of `count` copies of `first` spaced `stride` bits apart (a zero
+/// stride means packed back to back). The whole state mask when any copy leaves the word.
+fn direct_strided_mask(
+    prog: *const GpuProgram,
+    acc: WordVal,
+    first: ir.Field,
+    stride: u32,
+    count: usize,
+) WordVal {
     const kind = prog.word_kind;
-    assert(layout < prog.functions.len);
     assert(prog.total_bits < gpu_ir.kind_bits(kind));
-    const fc = prog.functions[layout];
-    const stride: u32 = if (fc.stride == 0) fc.first.width else fc.stride;
-    var mask = gpu_ir.word_zero;
-    for (0..fc.count) |i| {
-        const off: u64 = @as(u64, fc.first.offset) + @as(u64, @intCast(i)) * stride;
-        if (off > prog.total_bits or fc.first.width > prog.total_bits - off) return prog.state_mask;
-        var f = fc.first;
+    const step: u32 = if (stride == 0) first.width else stride;
+    var mask = acc;
+    for (0..count) |i| {
+        const off: u64 = @as(u64, first.offset) + @as(u64, @intCast(i)) * step;
+        if (off > prog.total_bits or first.width > prog.total_bits - off) return prog.state_mask;
+        var f = first;
         f.offset = @intCast(off);
         const fm = direct_field_mask(prog, f) orelse return prog.state_mask;
         mask = gpu_ir.word_or(kind, mask, fm);
@@ -5645,22 +5399,19 @@ fn direct_fcn_write_mask(prog: *const GpuProgram, layout: u32) WordVal {
     return mask;
 }
 
+fn direct_fcn_write_mask(prog: *const GpuProgram, layout: u32) WordVal {
+    assert(layout < prog.functions.len);
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    const fc = prog.functions[layout];
+    return direct_strided_mask(prog, gpu_ir.word_zero, fc.first, fc.stride, fc.count);
+}
+
 fn direct_seq_write_mask(prog: *const GpuProgram, layout: u32) WordVal {
-    const kind = prog.word_kind;
     assert(layout < prog.sequences.len);
-    assert(prog.total_bits < gpu_ir.kind_bits(kind));
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     const sq = prog.sequences[layout];
-    var mask = direct_field_mask(prog, sq.len) orelse return prog.state_mask;
-    const stride: u32 = if (sq.stride == 0) sq.first.width else sq.stride;
-    for (0..sq.capacity) |i| {
-        const off: u64 = @as(u64, sq.first.offset) + @as(u64, @intCast(i)) * stride;
-        if (off > prog.total_bits or sq.first.width > prog.total_bits - off) return prog.state_mask;
-        var f = sq.first;
-        f.offset = @intCast(off);
-        const fm = direct_field_mask(prog, f) orelse return prog.state_mask;
-        mask = gpu_ir.word_or(kind, mask, fm);
-    }
-    return mask;
+    const len_mask = direct_field_mask(prog, sq.len) orelse return prog.state_mask;
+    return direct_strided_mask(prog, len_mask, sq.first, sq.stride, sq.capacity);
 }
 
 fn step_direct_asgn_write(

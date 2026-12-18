@@ -13,9 +13,9 @@ const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const value = @import("value.zig");
 const json_doc = @import("json_doc.zig");
+const json_parse = @import("json_parse.zig");
 
 const Allocator = std.mem.Allocator;
-const JsonNode = json_doc.JsonNode;
 const JsonDoc = json_doc.JsonDoc;
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
@@ -86,66 +86,7 @@ pub const DecodeError = error{
     EvalFailed,
 };
 
-pub const DecodedState = struct {
-    index: u32,
-    action: ?[]u8 = null,
-    bindings: []VarBinding = &.{},
-};
-
-pub const DecodedTrace = struct {
-    strings: intern.StringPool,
-    pool: ValuePool,
-    vars: [][]u8 = &.{},
-    states: []DecodedState = &.{},
-    loop_to: ?u32 = null,
-    source: ?[]u8 = null,
-
-    pub fn deinit(self: *DecodedTrace, gpa: Allocator) void {
-        assert(self.vars.len <= json_nodes_max);
-        assert(self.states.len <= json_nodes_max);
-        for (self.vars) |v| gpa.free(v);
-        if (self.vars.len > 0) gpa.free(self.vars);
-        for (self.states) |st| {
-            if (st.action) |a| gpa.free(a);
-            for (st.bindings) |b| gpa.free(b.name);
-            if (st.bindings.len > 0) gpa.free(st.bindings);
-        }
-        if (self.states.len > 0) gpa.free(self.states);
-        if (self.source) |s| gpa.free(s);
-        self.pool.deinit();
-        self.strings.deinit(gpa);
-        self.* = undefined;
-    }
-};
-
 // ============================================================ JSON Writer Helpers
-
-fn write_json_str(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    assert(s.len <= 1 << 28);
-    assert(out.items.len <= 1 << 30);
-    try out.append(gpa, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(gpa, "\\\""),
-            '\\' => try out.appendSlice(gpa, "\\\\"),
-            '\n' => try out.appendSlice(gpa, "\\n"),
-            '\r' => try out.appendSlice(gpa, "\\r"),
-            '\t' => try out.appendSlice(gpa, "\\t"),
-            0x08 => try out.appendSlice(gpa, "\\b"),
-            0x0c => try out.appendSlice(gpa, "\\f"),
-            else => {
-                if (c < 0x20) {
-                    var buf: [6]u8 = undefined;
-                    const esc = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
-                    try out.appendSlice(gpa, esc);
-                } else {
-                    try out.append(gpa, c);
-                }
-            },
-        }
-    }
-    try out.append(gpa, '"');
-}
 
 fn write_indent(gpa: Allocator, out: *std.ArrayList(u8), pretty: bool, depth: u32) !void {
     assert(depth <= json_depth_max + 8);
@@ -212,7 +153,7 @@ pub fn encode_value(
         const frame = stack.pop().?;
         switch (frame) {
             .text => |t| try out.appendSlice(gpa, t),
-            .str_lit => |s| try write_json_str(gpa, out, s),
+            .str_lit => |s| try json_doc.append_json_string(gpa, out, s),
             .val => |v| try encode_one_value(gpa, out, pool, v, opts, &stack),
         }
     }
@@ -238,7 +179,7 @@ fn encode_one_value(
             try out.appendSlice(gpa, num);
             try out.appendSlice(gpa, "\"}");
         },
-        .str_v, .model_v => try write_json_str(gpa, out, pool.text_of(v)),
+        .str_v, .model_v => try json_doc.append_json_string(gpa, out, pool.text_of(v)),
         .tuple => try push_tuple_frames(gpa, pool, v, opts, stack),
         .record => {
             if (try record_has_hash_key(pool, v)) {
@@ -351,7 +292,7 @@ fn encode_set_or_unserializable(
         else => "Unserializable",
     };
     try out.appendSlice(gpa, "{\"#unserializable\":");
-    try write_json_str(gpa, out, label);
+    try json_doc.append_json_string(gpa, out, label);
     try out.append(gpa, '}');
 }
 
@@ -420,9 +361,9 @@ fn write_trace_meta(
         try out.append(gpa, '{');
         for (meta.var_types, 0..) |vt, k| {
             if (k > 0) try out.append(gpa, ',');
-            try write_json_str(gpa, out, vt.name);
+            try json_doc.append_json_string(gpa, out, vt.name);
             try out.appendSlice(gpa, sep);
-            try write_json_str(gpa, out, vt.type_str);
+            try json_doc.append_json_string(gpa, out, vt.type_str);
         }
         try out.append(gpa, '}');
     }
@@ -442,9 +383,9 @@ fn write_meta_kv(
     assert(out.items.len > 0);
     if (!first) try out.append(gpa, ',');
     try write_indent(gpa, out, pretty, 2);
-    try write_json_str(gpa, out, key);
+    try json_doc.append_json_string(gpa, out, key);
     try out.appendSlice(gpa, if (pretty) ": " else ":");
-    try write_json_str(gpa, out, val);
+    try json_doc.append_json_string(gpa, out, val);
 }
 
 fn write_trace_vars(
@@ -459,7 +400,7 @@ fn write_trace_vars(
     try out.appendSlice(gpa, if (pretty) "\"vars\": [" else "\"vars\":[");
     for (vars, 0..) |v, i| {
         if (i > 0) try out.appendSlice(gpa, if (pretty) ", " else ",");
-        try write_json_str(gpa, out, v);
+        try json_doc.append_json_string(gpa, out, v);
     }
     try out.append(gpa, ']');
 }
@@ -487,7 +428,7 @@ fn write_trace_states(
         for (st.vars) |b| {
             try out.append(gpa, ',');
             try write_indent(gpa, out, opts.pretty, 3);
-            try write_json_str(gpa, out, b.name);
+            try json_doc.append_json_string(gpa, out, b.name);
             try out.appendSlice(gpa, sep);
             try encode_value(gpa, out, pool, b.value, opts);
         }
@@ -515,7 +456,7 @@ fn write_state_meta(
     try out.appendSlice(gpa, head);
     if (st.action) |act| {
         try out.appendSlice(gpa, if (pretty) ", \"action\": " else ",\"action\":");
-        try write_json_str(gpa, out, act);
+        try json_doc.append_json_string(gpa, out, act);
     }
     try out.append(gpa, '}');
 }
@@ -1015,675 +956,44 @@ fn combine_fcns(gpa: Allocator, pool: *ValuePool, a: ValueId, b: ValueId) Decode
     return pool.mk_fcn_pairs(keys.items, vals.items);
 }
 
-// ============================================================ Iterative JSON Parser
+// ============================================================ JSON Parsing
 
-const JsonFrame = struct {
-    is_obj: bool,
-    node_id: u32,
-    kids_start: u32,
-};
-
+/// Parses `src` as one JSON value into `doc`. ITF policy: no line tracking, floats stay inexact
+/// numbers, an integer beyond i64 is `InvalidBigInt`, and nesting beyond the limit is
+/// `DepthExceeded`; every other syntax error is `InvalidJson`.
 fn parse_json_doc(gpa: Allocator, src: []const u8, doc: *JsonDoc) DecodeError!u32 {
     assert(doc.nodes.items.len == 0);
-    assert(src.len <= 1 << 28);
-    var pos: usize = skip_ws(src, 0);
-    if (pos >= src.len) return error.InvalidJson;
-
-    var stack: std.ArrayList(JsonFrame) = .empty;
-    defer stack.deinit(gpa);
-    var child_buf: std.ArrayList(u32) = .empty;
-    defer child_buf.deinit(gpa);
-
-    const root_id = try parse_json_value(gpa, src, &pos, doc, &stack, &child_buf);
-    pos = skip_ws(src, pos);
-    if (pos != src.len) return error.InvalidJson;
-    return root_id;
-}
-
-fn parse_json_value(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    doc: *JsonDoc,
-    stack: *std.ArrayList(JsonFrame),
-    child_buf: *std.ArrayList(u32),
-) DecodeError!u32 {
-    assert(pos.* < src.len);
-    assert(stack.items.len == 0);
-    var expect_val = true;
-    var guard: u32 = 0;
-
-    while (guard < json_nodes_max * 2) : (guard += 1) {
-        pos.* = skip_ws(src, pos.*);
-        if (expect_val) {
-            if (try parse_json_val_step(gpa, src, pos, doc, stack, child_buf, &expect_val)) |id| {
-                return id;
-            }
-        } else {
-            if (try parse_json_delim_step(gpa, src, pos, doc, stack, child_buf, &expect_val)) |id| {
-                return id;
-            }
-        }
-    }
-    return error.InvalidJson;
-}
-
-fn parse_json_val_step(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    doc: *JsonDoc,
-    stack: *std.ArrayList(JsonFrame),
-    child_buf: *std.ArrayList(u32),
-    expect_val: *bool,
-) DecodeError!?u32 {
-    assert(expect_val.*);
-    if (pos.* >= src.len) return error.InvalidJson;
-    const ch = src[pos.*];
-    if (ch != '[' and ch != '{') {
-        const nid = try parse_json_scalar(gpa, src, pos, doc);
-        if (stack.items.len == 0) return nid;
-        try child_buf.append(gpa, nid);
-        expect_val.* = false;
-        return null;
-    }
-    if (stack.items.len >= json_depth_max) return error.DepthExceeded;
-    const is_obj = (ch == '{');
-    const nid = try add_json_node(gpa, doc, .{
-        .kind = if (is_obj) .obj else .arr,
-        .start = @intCast(pos.*),
-        .end = @intCast(pos.*),
-    });
-    pos.* = skip_ws(src, pos.* + 1);
-    const close: u8 = if (is_obj) '}' else ']';
-    if (pos.* < src.len and src[pos.*] == close) {
-        pos.* += 1;
-        doc.nodes.items[nid].end = @intCast(pos.*);
-        if (stack.items.len == 0) return nid;
-        try child_buf.append(gpa, nid);
-        expect_val.* = false;
-        return null;
-    }
-    try stack.append(gpa, .{
-        .is_obj = is_obj,
-        .node_id = nid,
-        .kids_start = @intCast(child_buf.items.len),
-    });
-    if (is_obj) {
-        const kid = try parse_json_key_colon(gpa, src, pos, doc);
-        try child_buf.append(gpa, kid);
-    }
-    return null;
-}
-
-fn parse_json_delim_step(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    doc: *JsonDoc,
-    stack: *std.ArrayList(JsonFrame),
-    child_buf: *std.ArrayList(u32),
-    expect_val: *bool,
-) DecodeError!?u32 {
-    assert(!expect_val.*);
-    assert(stack.items.len > 0);
-    const top = stack.items[stack.items.len - 1];
-    if (pos.* >= src.len) return error.InvalidJson;
-    const ch = src[pos.*];
-    const close: u8 = if (top.is_obj) '}' else ']';
-    if (ch == ',') {
-        pos.* = skip_ws(src, pos.* + 1);
-        if (top.is_obj) {
-            const kid = try parse_json_key_colon(gpa, src, pos, doc);
-            try child_buf.append(gpa, kid);
-        }
-        expect_val.* = true;
-        return null;
-    }
-    if (ch != close) return error.InvalidJson;
-    pos.* += 1;
-    _ = stack.pop();
-    const kids = child_buf.items[top.kids_start..];
-    const a: u32 = @intCast(doc.kids.items.len);
-    try doc.kids.appendSlice(gpa, kids);
-    child_buf.shrinkRetainingCapacity(top.kids_start);
-    doc.nodes.items[top.node_id].a = a;
-    doc.nodes.items[top.node_id].b = @intCast(if (top.is_obj) kids.len / 2 else kids.len);
-    doc.nodes.items[top.node_id].end = @intCast(pos.*);
-    if (stack.items.len == 0) return top.node_id;
-    try child_buf.append(gpa, top.node_id);
-    return null;
-}
-
-fn parse_json_key_colon(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    doc: *JsonDoc,
-) DecodeError!u32 {
-    assert(pos.* <= src.len);
-    pos.* = skip_ws(src, pos.*);
-    if (pos.* >= src.len or src[pos.*] != '"') return error.InvalidJson;
-    const kid = try parse_json_string(gpa, src, pos, doc);
-    pos.* = skip_ws(src, pos.*);
-    if (pos.* >= src.len or src[pos.*] != ':') return error.InvalidJson;
-    pos.* += 1;
-    assert(doc.node(kid).kind == .str);
-    return kid;
-}
-
-fn parse_json_scalar(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    doc: *JsonDoc,
-) DecodeError!u32 {
-    assert(pos.* < src.len);
-    const start = pos.*;
-    const ch = src[start];
-    if (ch == '"') return parse_json_string(gpa, src, pos, doc);
-    if (std.mem.startsWith(u8, src[start..], "true")) {
-        pos.* += 4;
-        return add_json_node(gpa, doc, .{
-            .kind = .bool,
-            .int = 1,
-            .start = @intCast(start),
-            .end = @intCast(pos.*),
-        });
-    }
-    if (std.mem.startsWith(u8, src[start..], "false")) {
-        pos.* += 5;
-        return add_json_node(gpa, doc, .{
-            .kind = .bool,
-            .int = 0,
-            .start = @intCast(start),
-            .end = @intCast(pos.*),
-        });
-    }
-    if (std.mem.startsWith(u8, src[start..], "null")) {
-        pos.* += 4;
-        return add_json_node(gpa, doc, .{
-            .kind = .null,
-            .start = @intCast(start),
-            .end = @intCast(pos.*),
-        });
-    }
-    return parse_json_number(gpa, src, pos, doc);
-}
-
-fn parse_json_string(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    doc: *JsonDoc,
-) DecodeError!u32 {
-    assert(pos.* < src.len and src[pos.*] == '"');
-    const start = pos.*;
-    pos.* += 1;
-    const text_start: u32 = @intCast(doc.text.items.len);
-    while (pos.* < src.len) {
-        const c = src[pos.*];
-        if (c == '"') {
-            pos.* += 1;
-            const len: u32 = @intCast(doc.text.items.len - text_start);
-            return add_json_node(gpa, doc, .{
-                .kind = .str,
-                .start = @intCast(start),
-                .end = @intCast(pos.*),
-                .a = text_start,
-                .b = len,
-            });
-        }
-        if (c == '\\') {
-            pos.* += 1;
-            if (pos.* >= src.len) return error.InvalidJson;
-            try decode_json_escape(gpa, src, pos, &doc.text);
-        } else if (c < 0x20) {
-            return error.InvalidJson;
-        } else {
-            try doc.text.append(gpa, c);
-            pos.* += 1;
-        }
-    }
-    return error.InvalidJson;
-}
-
-fn decode_json_escape(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    out: *std.ArrayList(u8),
-) DecodeError!void {
-    assert(pos.* < src.len);
-    const esc = src[pos.*];
-    pos.* += 1;
-    switch (esc) {
-        '"', '\\', '/' => try out.append(gpa, esc),
-        'n' => try out.append(gpa, '\n'),
-        'r' => try out.append(gpa, '\r'),
-        't' => try out.append(gpa, '\t'),
-        'b' => try out.append(gpa, 0x08),
-        'f' => try out.append(gpa, 0x0c),
-        'u' => {
-            if (pos.* + 4 > src.len) return error.InvalidJson;
-            const cp = std.fmt.parseUnsigned(u21, src[pos.* .. pos.* + 4], 16) catch
-                return error.InvalidJson;
-            pos.* += 4;
-            var ubuf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(cp, &ubuf) catch return error.InvalidJson;
-            try out.appendSlice(gpa, ubuf[0..n]);
+    const opts: json_parse.ParseOpts = .{
+        .float_ints = .never,
+        .int_overflow = .fail,
+        .start_line = 0,
+        .max_depth = json_depth_max,
+        .max_nodes = json_nodes_max,
+    };
+    var f: json_parse.Failure = .{};
+    return json_parse.parse(gpa, doc, src, opts, &f) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidJson => switch (f.kind) {
+            .depth => error.DepthExceeded,
+            .int_overflow => error.InvalidBigInt,
+            else => error.InvalidJson,
         },
-        else => return error.InvalidJson,
-    }
-    assert(pos.* <= src.len);
+    };
 }
 
-fn parse_json_number(
-    gpa: Allocator,
-    src: []const u8,
-    pos: *usize,
-    doc: *JsonDoc,
-) DecodeError!u32 {
-    assert(pos.* < src.len);
-    const start = pos.*;
-    if (src[pos.*] == '-') pos.* += 1;
-    const digits_start = pos.*;
-    while (pos.* < src.len and src[pos.*] >= '0' and src[pos.*] <= '9') : (pos.* += 1) {}
-    if (pos.* == digits_start) return error.InvalidJson;
-    var is_float = false;
-    if (pos.* < src.len and src[pos.*] == '.') {
-        is_float = true;
-        pos.* += 1;
-        const frac = pos.*;
-        while (pos.* < src.len and src[pos.*] >= '0' and src[pos.*] <= '9') : (pos.* += 1) {}
-        if (pos.* == frac) return error.InvalidJson;
-    }
-    if (pos.* < src.len and (src[pos.*] == 'e' or src[pos.*] == 'E')) {
-        is_float = true;
-        pos.* += 1;
-        if (pos.* < src.len and (src[pos.*] == '+' or src[pos.*] == '-')) pos.* += 1;
-        const exp = pos.*;
-        while (pos.* < src.len and src[pos.*] >= '0' and src[pos.*] <= '9') : (pos.* += 1) {}
-        if (pos.* == exp) return error.InvalidJson;
-    }
-    const raw = src[start..pos.*];
-    assert(raw.len > 0);
-    if (!is_float) {
-        const iv = std.fmt.parseInt(i64, raw, 10) catch return error.InvalidBigInt;
-        return add_json_node(gpa, doc, .{
-            .kind = .int,
-            .int = iv,
-            .start = @intCast(start),
-            .end = @intCast(pos.*),
-        });
-    }
-    return add_json_node(gpa, doc, .{
-        .kind = .num,
-        .start = @intCast(start),
-        .end = @intCast(pos.*),
-    });
-}
-
-fn add_json_node(gpa: Allocator, doc: *JsonDoc, n: JsonNode) DecodeError!u32 {
-    assert(n.end >= n.start);
-    if (doc.nodes.items.len >= json_nodes_max) return error.InvalidJson;
-    const id: u32 = @intCast(doc.nodes.items.len);
-    try doc.nodes.append(gpa, n);
-    assert(doc.nodes.items.len == id + 1);
-    return id;
-}
-
-fn skip_ws(src: []const u8, start: usize) usize {
-    assert(start <= src.len);
-    var p = start;
-    while (p < src.len) : (p += 1) {
-        switch (src[p]) {
-            ' ', '\t', '\r', '\n' => {},
-            else => break,
-        }
-    }
-    assert(p <= src.len);
-    return p;
-}
-
-// ============================================================ ITF Detection & Decoding
+// ============================================================ ITF Detection
 
 /// Fast check for `--trace-format auto`: true when `src` looks like an ADR-015 ITF JSON document.
 pub fn is_itf_json(src: []const u8) bool {
     assert(src.len <= 1 << 28);
-    const p = skip_ws(src, 0);
-    if (p >= src.len or src[p] != '{') return false;
+    const p = std.mem.indexOfNone(u8, src, " \t\r\n") orelse return false;
+    if (src[p] != '{') return false;
     const has_states = std.mem.indexOf(u8, src, "\"states\"") != null;
     if (!has_states) return false;
     const has_itf = std.mem.indexOf(u8, src, "\"#meta\"") != null or
         std.mem.indexOf(u8, src, "\"vars\"") != null;
     assert(!has_itf or has_states);
     return has_itf;
-}
-
-/// Decodes an ADR-015 ITF JSON trace into structured `DecodedTrace` backed by `ValuePool`.
-pub fn decode_trace(gpa: Allocator, itf_src: []const u8) DecodeError!DecodedTrace {
-    assert(itf_src.len <= 1 << 28);
-    var doc: JsonDoc = .{ .src = itf_src };
-    defer doc.deinit(gpa);
-    const root_id = try parse_json_doc(gpa, itf_src, &doc);
-    if (doc.node(root_id).kind != .obj) return error.InvalidItf;
-
-    const states_id = doc.get(root_id, "states") orelse return error.InvalidItf;
-    if (doc.node(states_id).kind != .arr) return error.InvalidItf;
-
-    var res: DecodedTrace = undefined;
-    try res.strings.init_in_place(gpa);
-    errdefer res.strings.deinit(gpa);
-    try res.pool.init_in_place(gpa, &res.strings);
-    errdefer res.pool.deinit();
-    res.vars = &.{};
-    res.states = &.{};
-    res.loop_to = null;
-    res.source = null;
-    errdefer {
-        for (res.vars) |v| gpa.free(v);
-        if (res.vars.len > 0) gpa.free(res.vars);
-        for (res.states) |st| {
-            if (st.action) |a| gpa.free(a);
-            for (st.bindings) |b| gpa.free(b.name);
-            if (st.bindings.len > 0) gpa.free(st.bindings);
-        }
-        if (res.states.len > 0) gpa.free(res.states);
-        if (res.source) |s| gpa.free(s);
-    }
-
-    try decode_trace_header(gpa, &doc, root_id, &res);
-    try decode_trace_states(gpa, &doc, states_id, &res);
-    assert(res.pool.consistent());
-    return res;
-}
-
-fn decode_trace_header(
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    root_id: u32,
-    res: *DecodedTrace,
-) DecodeError!void {
-    assert(doc.node(root_id).kind == .obj);
-    if (doc.get(root_id, "vars")) |vars_id| {
-        if (doc.node(vars_id).kind != .arr) return error.InvalidItf;
-        const v_items = doc.items(vars_id);
-        const vars_out = try gpa.alloc([]u8, v_items.len);
-        var filled: usize = 0;
-        errdefer {
-            for (vars_out[0..filled]) |s| gpa.free(s);
-            gpa.free(vars_out);
-        }
-        for (v_items) |vid| {
-            if (doc.node(vid).kind != .str) return error.InvalidItf;
-            vars_out[filled] = try gpa.dupe(u8, doc.str(vid));
-            filled += 1;
-        }
-        res.vars = vars_out;
-    }
-    if (doc.get(root_id, "loop")) |loop_id| {
-        if (doc.node(loop_id).kind != .int or doc.node(loop_id).int < 0) {
-            return error.InvalidItf;
-        }
-        res.loop_to = @intCast(doc.node(loop_id).int);
-    }
-    if (doc.get(root_id, "#meta")) |meta_id| {
-        if (doc.node(meta_id).kind == .obj) {
-            if (doc.get(meta_id, "source")) |src_id| {
-                if (doc.node(src_id).kind == .str) {
-                    res.source = try gpa.dupe(u8, doc.str(src_id));
-                }
-            }
-        }
-    }
-    assert(res.vars.len <= json_nodes_max);
-}
-
-fn decode_trace_states(
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    states_id: u32,
-    res: *DecodedTrace,
-) DecodeError!void {
-    assert(doc.node(states_id).kind == .arr);
-    const st_items = doc.items(states_id);
-    const states_out = try gpa.alloc(DecodedState, st_items.len);
-    @memset(states_out, .{ .index = 0 });
-    res.states = states_out;
-
-    for (st_items, 0..) |sid, si| {
-        if (doc.node(sid).kind != .obj) return error.InvalidItf;
-        var st_idx: u32 = @intCast(si);
-        var action: ?[]u8 = null;
-        if (doc.get(sid, "#meta")) |sm_id| {
-            if (doc.node(sm_id).kind == .obj) {
-                if (doc.get(sm_id, "index")) |idx_id| {
-                    if (doc.node(idx_id).kind == .int and doc.node(idx_id).int >= 0) {
-                        st_idx = @intCast(doc.node(idx_id).int);
-                    }
-                }
-                if (doc.get(sm_id, "action")) |act_id| {
-                    if (doc.node(act_id).kind == .str) {
-                        action = try gpa.dupe(u8, doc.str(act_id));
-                    }
-                }
-            }
-        }
-        const count = doc.entry_count(sid);
-        var bindings: std.ArrayList(VarBinding) = .empty;
-        errdefer {
-            for (bindings.items) |b| gpa.free(b.name);
-            bindings.deinit(gpa);
-        }
-        var k: u32 = 0;
-        while (k < count) : (k += 1) {
-            const key = doc.entry_key(sid, k);
-            if (std.mem.eql(u8, key, "#meta")) continue;
-            const val = try decode_itf_value(gpa, doc, doc.entry_val(sid, k), &res.pool);
-            const owned_key = try gpa.dupe(u8, key);
-            try bindings.append(gpa, .{ .name = owned_key, .value = val });
-        }
-        states_out[si] = .{
-            .index = st_idx,
-            .action = action,
-            .bindings = try bindings.toOwnedSlice(gpa),
-        };
-    }
-    assert(res.states.len == st_items.len);
-}
-
-/// Decodes one ITF JSON expression node into a `ValueId` in `pool` (iterative, zero recursion).
-fn decode_itf_value(
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    root: u32,
-    pool: *ValuePool,
-) DecodeError!ValueId {
-    assert(root < doc.nodes.items.len);
-    assert(pool.consistent());
-    const out = try gpa.alloc(ValueId, doc.nodes.items.len);
-    defer gpa.free(out);
-    @memset(out, none);
-
-    var stack: std.ArrayList(u32) = .empty;
-    defer stack.deinit(gpa);
-    try stack.append(gpa, root);
-
-    var guard: u32 = 0;
-    while (stack.items.len > 0) : (guard += 1) {
-        assert(guard < doc.nodes.items.len * 4 + 4);
-        const j = stack.items[stack.items.len - 1];
-        if (out[j] != none) {
-            _ = stack.pop();
-            continue;
-        }
-        const before = stack.items.len;
-        try push_itf_children(gpa, doc, j, out, &stack);
-        if (stack.items.len > before) continue;
-        out[j] = try build_itf_value(gpa, doc, j, out, pool);
-        _ = stack.pop();
-    }
-    assert(out[root] != none);
-    return out[root];
-}
-
-fn push_itf_children(
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    j: u32,
-    out: []const ValueId,
-    stack: *std.ArrayList(u32),
-) DecodeError!void {
-    const n = doc.node(j);
-    assert(out.len == doc.nodes.items.len);
-    switch (n.kind) {
-        .arr => {
-            for (doc.items(j)) |kid| {
-                if (out[kid] == none) try stack.append(gpa, kid);
-            }
-        },
-        .obj => {
-            if (n.b == 1) {
-                const key = doc.entry_key(j, 0);
-                const val = doc.entry_val(j, 0);
-                if (std.mem.eql(u8, key, "#bigint") or
-                    std.mem.eql(u8, key, "#unserializable")) return;
-                if (std.mem.eql(u8, key, "#set") or std.mem.eql(u8, key, "#tup")) {
-                    if (doc.node(val).kind != .arr) return error.InvalidItf;
-                    for (doc.items(val)) |kid| {
-                        if (out[kid] == none) try stack.append(gpa, kid);
-                    }
-                    return;
-                }
-                if (std.mem.eql(u8, key, "#map")) {
-                    if (doc.node(val).kind != .arr) return error.InvalidItf;
-                    for (doc.items(val)) |pair_id| {
-                        if (doc.node(pair_id).kind != .arr) return error.InvalidItf;
-                        const pair = doc.items(pair_id);
-                        if (pair.len != 2) return error.InvalidItf;
-                        if (out[pair[0]] == none) try stack.append(gpa, pair[0]);
-                        if (out[pair[1]] == none) try stack.append(gpa, pair[1]);
-                    }
-                    return;
-                }
-            }
-            var k: u32 = 0;
-            while (k < n.b) : (k += 1) {
-                const vid = doc.entry_val(j, k);
-                if (out[vid] == none) try stack.append(gpa, vid);
-            }
-        },
-        else => {},
-    }
-}
-
-fn build_itf_value(
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    j: u32,
-    out: []const ValueId,
-    pool: *ValuePool,
-) DecodeError!ValueId {
-    const n = doc.node(j);
-    assert(pool.consistent());
-    assert(out[j] == none);
-    return switch (n.kind) {
-        .bool => pool.mk_bool(n.int != 0),
-        .int => pool.mk_int(n.int),
-        .str => pool.mk_str_text(doc.str(j)),
-        .null, .num => error.InvalidItf,
-        .arr => blk: {
-            const kids = doc.items(j);
-            var elems: std.ArrayList(ValueId) = .empty;
-            defer elems.deinit(gpa);
-            try elems.ensureTotalCapacity(gpa, kids.len);
-            for (kids) |kid| elems.appendAssumeCapacity(out[kid]);
-            break :blk pool.mk_tuple(elems.items);
-        },
-        .obj => build_itf_obj(gpa, doc, j, out, pool),
-    };
-}
-
-fn build_itf_obj(
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    j: u32,
-    out: []const ValueId,
-    pool: *ValuePool,
-) DecodeError!ValueId {
-    const count = doc.entry_count(j);
-    assert(pool.consistent());
-    if (count == 0) return pool.empty_tuple;
-    if (count == 1) {
-        const key = doc.entry_key(j, 0);
-        const val = doc.entry_val(j, 0);
-        if (std.mem.eql(u8, key, "#bigint")) {
-            if (doc.node(val).kind != .str) return error.InvalidBigInt;
-            const iv = std.fmt.parseInt(i64, doc.str(val), 10) catch return error.InvalidBigInt;
-            return pool.mk_int(iv);
-        }
-        if (std.mem.eql(u8, key, "#set")) {
-            const kids = doc.items(val);
-            var elems: std.ArrayList(ValueId) = .empty;
-            defer elems.deinit(gpa);
-            try elems.ensureTotalCapacity(gpa, kids.len);
-            for (kids) |kid| elems.appendAssumeCapacity(out[kid]);
-            return pool.mk_set(elems.items);
-        }
-        if (std.mem.eql(u8, key, "#tup")) {
-            const kids = doc.items(val);
-            var elems: std.ArrayList(ValueId) = .empty;
-            defer elems.deinit(gpa);
-            try elems.ensureTotalCapacity(gpa, kids.len);
-            for (kids) |kid| elems.appendAssumeCapacity(out[kid]);
-            return pool.mk_tuple(elems.items);
-        }
-        if (std.mem.eql(u8, key, "#map")) return build_itf_map(gpa, doc, val, out, pool);
-        if (std.mem.eql(u8, key, "#unserializable")) {
-            if (doc.node(val).kind != .str) return error.InvalidItf;
-            return pool.mk_str_text(doc.str(val));
-        }
-    }
-    var names: std.ArrayList(StrId) = .empty;
-    defer names.deinit(gpa);
-    var vals: std.ArrayList(ValueId) = .empty;
-    defer vals.deinit(gpa);
-    try names.ensureTotalCapacity(gpa, count);
-    try vals.ensureTotalCapacity(gpa, count);
-    var k: u32 = 0;
-    while (k < count) : (k += 1) {
-        const sid = pool.strings.intern(gpa, doc.entry_key(j, k)) catch return error.OutOfMemory;
-        names.appendAssumeCapacity(sid);
-        vals.appendAssumeCapacity(out[doc.entry_val(j, k)]);
-    }
-    return pool.mk_record(names.items, vals.items);
-}
-
-fn build_itf_map(
-    gpa: Allocator,
-    doc: *const JsonDoc,
-    arr_id: u32,
-    out: []const ValueId,
-    pool: *ValuePool,
-) DecodeError!ValueId {
-    assert(doc.node(arr_id).kind == .arr);
-    assert(pool.consistent());
-    const pairs = doc.items(arr_id);
-    if (pairs.len == 0) return pool.empty_tuple;
-    var keys: std.ArrayList(ValueId) = .empty;
-    defer keys.deinit(gpa);
-    var vals: std.ArrayList(ValueId) = .empty;
-    defer vals.deinit(gpa);
-    try keys.ensureTotalCapacity(gpa, pairs.len);
-    try vals.ensureTotalCapacity(gpa, pairs.len);
-    for (pairs) |pair_id| {
-        const pair = doc.items(pair_id);
-        assert(pair.len == 2);
-        keys.appendAssumeCapacity(out[pair[0]]);
-        vals.appendAssumeCapacity(out[pair[1]]);
-    }
-    return pool.mk_fcn_pairs(keys.items, vals.items);
 }
 
 // ============================================================ ITF -> NDJSON Converter
@@ -1744,7 +1054,7 @@ fn emit_state_ndjson(
     const use_envelope = action != null and !std.mem.eql(u8, action.?, "Init");
     if (use_envelope) {
         try out.appendSlice(gpa, "{\"action\":");
-        try write_json_str(gpa, out, action.?);
+        try json_doc.append_json_string(gpa, out, action.?);
         try out.appendSlice(gpa, ",\"state\":");
     }
     try out.append(gpa, '{');
@@ -1756,7 +1066,7 @@ fn emit_state_ndjson(
         if (std.mem.eql(u8, key, "#meta")) continue;
         if (!first) try out.append(gpa, ',');
         first = false;
-        try write_json_str(gpa, out, key);
+        try json_doc.append_json_string(gpa, out, key);
         try out.append(gpa, ':');
         try emit_itf_node_as_ndjson(gpa, doc, doc.entry_val(sid, k), style, out, stack);
     }
@@ -1781,7 +1091,7 @@ fn emit_itf_node_as_ndjson(
         const frame = stack.pop().?;
         switch (frame) {
             .text => |t| try out.appendSlice(gpa, t),
-            .str_lit => |s| try write_json_str(gpa, out, s),
+            .str_lit => |s| try json_doc.append_json_string(gpa, out, s),
             .node => |j| try emit_one_ndjson_node(gpa, doc, j, style, out, stack),
         }
     }
@@ -1804,7 +1114,7 @@ fn emit_one_ndjson_node(
             const s = std.fmt.bufPrint(&buf, "{d}", .{n.int}) catch unreachable;
             try out.appendSlice(gpa, s);
         },
-        .str => try write_json_str(gpa, out, doc.str(j)),
+        .str => try json_doc.append_json_string(gpa, out, doc.str(j)),
         .null, .num => return error.InvalidItf,
         .arr => try push_arr_ndjson(gpa, doc.items(j), "[", "]", stack),
         .obj => try emit_obj_ndjson(gpa, doc, j, style, out, stack),
@@ -1869,7 +1179,7 @@ fn emit_obj_ndjson(
         }
         if (std.mem.eql(u8, key, "#unserializable")) {
             if (doc.node(val).kind != .str) return error.InvalidItf;
-            try write_json_str(gpa, out, doc.str(val));
+            try json_doc.append_json_string(gpa, out, doc.str(val));
             return;
         }
     }
@@ -1945,7 +1255,7 @@ fn map_key_as_text(doc: *const JsonDoc, key_id: u32) DecodeError![]const u8 {
 
 const testing = std.testing;
 
-test "itf: encode and decode full ADR-015 trace with bigint, set, tup, map, record, loop" {
+test "itf: encode full ADR-015 trace with bigint, set, tup, map, record, loop; convert it" {
     const gpa = testing.allocator;
     var strings: intern.StringPool = undefined;
     try strings.init_in_place(gpa);
@@ -1989,14 +1299,20 @@ test "itf: encode and decode full ADR-015 trace with bigint, set, tup, map, reco
     try testing.expect(std.mem.indexOf(u8, encoded, tup_pat) != null);
     try testing.expect(std.mem.indexOf(u8, encoded, "\"#map\":[[{\"#bigint\":\"0\"}") != null);
     try testing.expect(std.mem.indexOf(u8, encoded, "\"loop\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, encoded, "\"source\":\"Demo.tla\"") != null);
+    const vars_pat = "\"vars\":[\"s\",\"t\",\"q\",\"m\",\"r\"]";
+    try testing.expect(std.mem.indexOf(u8, encoded, vars_pat) != null);
 
-    var dec = try decode_trace(gpa, encoded);
-    defer dec.deinit(gpa);
-    try testing.expectEqual(@as(usize, 5), dec.vars.len);
-    try testing.expectEqual(@as(usize, 1), dec.states.len);
-    try testing.expectEqual(@as(?u32, 0), dec.loop_to);
-    try testing.expectEqualStrings("Demo.tla", dec.source.?);
-    try testing.expectEqual(@as(usize, 5), dec.states[0].bindings.len);
+    const nd = try decode_to_ndjson(gpa, encoded, .trace);
+    defer gpa.free(nd);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, nd, "\n"));
+    const head = "{\"s\":{\"$set\":[1,2]},\"t\":[7,\"ok\"],\"q\":[10,20],";
+    try testing.expect(std.mem.startsWith(u8, nd, head));
+    const map_pat = "\"m\":{\"$fcn\":[[0,\"zero\"],[1,\"one\"]]}";
+    try testing.expect(std.mem.indexOf(u8, nd, map_pat) != null);
+    try testing.expect(std.mem.indexOf(u8, nd, "\"a\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, nd, "\"b\":-3") != null);
+    try testing.expect(std.mem.indexOf(u8, nd, "action") == null);
 }
 
 test "itf: encode_from_trace_text handles TLC diff-trace, functions, records, and lasso" {
@@ -2018,13 +1334,21 @@ test "itf: encode_from_trace_text handles TLC diff-trace, functions, records, an
     defer gpa.free(itf_json);
 
     try testing.expect(is_itf_json(itf_json));
-    var dec = try decode_trace(gpa, itf_json);
-    defer dec.deinit(gpa);
-    try testing.expectEqual(@as(usize, 2), dec.states.len);
-    try testing.expectEqual(@as(?u32, 0), dec.loop_to);
-    try testing.expectEqual(@as(usize, 3), dec.states[1].bindings.len);
-    // Unchanged `s` from State 1 is preserved in State 2.
-    try testing.expectEqualStrings("s", dec.states[1].bindings[2].name);
+    try testing.expect(std.mem.indexOf(u8, itf_json, "\"loop\": 0") != null);
+    const nd = try decode_to_ndjson(gpa, itf_json, .trace);
+    defer gpa.free(nd);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, nd, "\n"), '\n');
+    const l1 = lines.next().?;
+    const l2 = lines.next().?;
+    try testing.expect(lines.next() == null);
+    try testing.expect(std.mem.indexOf(u8, l1, "\"x\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, l2, "\"x\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, l2, "\"$fcn\":[[0,\"zero\"],[1,\"one\"]]") != null);
+    // Unchanged `s` from State 1 is preserved in State 2, after `x` and `m`.
+    const ix = std.mem.indexOf(u8, l2, "\"x\":").?;
+    const im = std.mem.indexOf(u8, l2, "\"m\":").?;
+    const is = std.mem.indexOf(u8, l2, "\"s\":{\"$set\":[1,2]}").?;
+    try testing.expect(ix < im and im < is);
 }
 
 test "itf: decode real Quint 0.35.0 ITF JSON into ValuePool and NDJSON" {
@@ -2048,13 +1372,14 @@ test "itf: decode real Quint 0.35.0 ITF JSON into ValuePool and NDJSON" {
         \\]}
     ;
     try testing.expect(is_itf_json(quint_itf));
-    var dec = try decode_trace(gpa, quint_itf);
-    defer dec.deinit(gpa);
-    try testing.expectEqual(@as(usize, 2), dec.states.len);
-    try testing.expectEqualStrings("Step", dec.states[1].action.?);
 
     const nd_trace = try decode_to_ndjson(gpa, quint_itf, .trace);
     defer gpa.free(nd_trace);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, nd_trace, "\n"));
+    try testing.expect(std.mem.startsWith(u8, nd_trace, "{\"history\":[0],"));
+    const st_pat = "\"st\":{\"tag\":\"Idle\",\"value\":[]}";
+    try testing.expect(std.mem.indexOf(u8, nd_trace, st_pat) != null);
+    try testing.expect(std.mem.indexOf(u8, nd_trace, "\n{\"action\":\"Step\",\"state\":{") != null);
     try testing.expect(std.mem.indexOf(u8, nd_trace, "\"$set\":[0,1]") != null);
     try testing.expect(std.mem.indexOf(u8, nd_trace, "\"$fcn\":[[0,\"zero\"],[1,\"ok\"]]") != null);
     try testing.expect(std.mem.indexOf(u8, nd_trace, "\"action\":\"Step\"") != null);
@@ -2063,4 +1388,26 @@ test "itf: decode real Quint 0.35.0 ITF JSON into ValuePool and NDJSON" {
     defer gpa.free(nd_conf);
     try testing.expect(std.mem.indexOf(u8, nd_conf, "\"seen\":[0,1]") != null);
     try testing.expect(std.mem.indexOf(u8, nd_conf, "\"m\":{\"0\":\"zero\",\"1\":\"ok\"}") != null);
+}
+
+test "itf: JSON failures map to decode errors; escapes and surrogate pairs decode" {
+    const gpa = testing.allocator;
+    const deep: [129]u8 = @splat('[');
+    const bad = [_]struct { []const u8, DecodeError }{
+        .{ "", error.InvalidJson },
+        .{ "{\"states\":[]", error.InvalidJson },
+        .{ "{\"states\":[]} x", error.InvalidJson },
+        .{ "{\"states\":[{\"x\":01}]}", error.InvalidJson },
+        .{ "{\"states\":[{\"x\":\"\\ud800\"}]}", error.InvalidJson },
+        .{ "{\"states\":[{\"x\":9223372036854775808}]}", error.InvalidBigInt },
+        .{ "{\"states\":[{\"x\":1.0}]}", error.InvalidItf },
+        .{ &deep, error.DepthExceeded },
+    };
+    for (bad) |c| {
+        try testing.expectError(c[1], decode_to_ndjson(gpa, c[0], .trace));
+    }
+    const pair = "{\"states\":[{\"x\":\"a\\u00e9\\ud83d\\ude00\"}]}";
+    const nd = try decode_to_ndjson(gpa, pair, .trace);
+    defer gpa.free(nd);
+    try testing.expectEqualStrings("{\"x\":\"a\xc3\xa9\xf0\x9f\x98\x80\"}\n", nd);
 }

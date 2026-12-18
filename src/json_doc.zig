@@ -1,6 +1,6 @@
 //! Shared flat JSON document: nodes, child ids and decoded string bytes in three arrays, plus
-//! the string-escape decoder every parser here uses. The parsers themselves live next to their
-//! callers (trace NDJSON, conform traces, ITF) because their error reporting and limits differ.
+//! the string-escape decoder and the canonical string-escape writers. The one parser over this
+//! document is `json_parse.zig`; callers map its `Failure` to their own diagnostics.
 const std = @import("std");
 const assert = std.debug.assert;
 
@@ -184,10 +184,74 @@ fn read_hex4(src: []const u8, pos: *usize, end: usize) EscapeError!u16 {
     assert(pos.* <= end);
     assert(end <= src.len);
     if (end - pos.* < 4) return error.ShortHex;
-    const h = std.fmt.parseInt(u16, src[pos.* .. pos.* + 4], 16) catch return error.BadHex;
+    const digits = src[pos.* .. pos.* + 4];
+    // `parseInt` alone would accept a leading sign (`\u+041`); JSON allows only hex digits.
+    for (digits) |d| {
+        if (!std.ascii.isHex(d)) return error.BadHex;
+    }
+    const h = std.fmt.parseInt(u16, digits, 16) catch unreachable;
     pos.* += 4;
     assert(pos.* <= end);
     return h;
+}
+
+/// How byte `c` is written inside a JSON string, or null when it is written as is. This is the
+/// only escape table: `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, and `\u00xx` (lowercase hex) for
+/// every other byte below 0x20. Bytes 0x20 and up (0x7f, `/`, UTF-8) pass through unescaped.
+fn escape_byte(c: u8, buf: *[6]u8) ?[]const u8 {
+    const short: ?[]const u8 = switch (c) {
+        '"' => "\\\"",
+        '\\' => "\\\\",
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        0x08 => "\\b",
+        0x0c => "\\f",
+        else => null,
+    };
+    if (short != null) return short;
+    if (c >= 0x20) return null;
+    const hex = "0123456789abcdef";
+    buf.* = .{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf] };
+    return buf;
+}
+
+/// Writes `s` as a quoted JSON string to `w` (any writer with `writeAll`, e.g. `*std.Io.Writer`).
+pub fn write_json_string(w: anytype, s: []const u8) !void {
+    var buf: [6]u8 = undefined;
+    var run: usize = 0;
+    try w.writeAll("\"");
+    for (s, 0..) |c, i| {
+        const esc = escape_byte(c, &buf) orelse continue;
+        assert(esc.len == 2 or esc.len == 6);
+        try w.writeAll(s[run..i]);
+        try w.writeAll(esc);
+        run = i + 1;
+    }
+    assert(run <= s.len);
+    try w.writeAll(s[run..]);
+    try w.writeAll("\"");
+}
+
+/// Appends `s` as a quoted JSON string to `out`; same bytes as `write_json_string`.
+pub fn append_json_string(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    s: []const u8,
+) error{OutOfMemory}!void {
+    var buf: [6]u8 = undefined;
+    var run: usize = 0;
+    try out.append(gpa, '"');
+    for (s, 0..) |c, i| {
+        const esc = escape_byte(c, &buf) orelse continue;
+        assert(esc.len == 2 or esc.len == 6);
+        try out.appendSlice(gpa, s[run..i]);
+        try out.appendSlice(gpa, esc);
+        run = i + 1;
+    }
+    assert(run <= s.len);
+    try out.appendSlice(gpa, s[run..]);
+    try out.append(gpa, '"');
 }
 
 test "decode_escape: simple, unicode and surrogate pairs" {
@@ -226,4 +290,55 @@ test "decode_escape: errors" {
         var pos: usize = 0;
         try std.testing.expectError(c.err, decode_escape(gpa, &text, c.src, &pos, c.src.len));
     }
+}
+
+test "json string escaping: canonical bytes" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = "", .want = "\"\"" },
+        .{ .src = "plain", .want = "\"plain\"" },
+        .{ .src = "a\"b\\c", .want = "\"a\\\"b\\\\c\"" },
+        .{ .src = "\n\r\t\x08\x0c", .want = "\"\\n\\r\\t\\b\\f\"" },
+        .{ .src = "\x00\x01\x0b\x1f", .want = "\"\\u0000\\u0001\\u000b\\u001f\"" },
+        .{ .src = "\x7f/\xc3\xa9", .want = "\"\x7f/\xc3\xa9\"" },
+        .{ .src = "ab\ncd\"ef", .want = "\"ab\\ncd\\\"ef\"" },
+    };
+    for (cases) |c| {
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try write_json_string(&w, c.src);
+        try std.testing.expectEqualStrings(c.want, w.buffered());
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try append_json_string(gpa, &out, c.src);
+        try std.testing.expectEqualStrings(c.want, out.items);
+    }
+}
+
+test "json string escaping: writer and appender agree on every byte" {
+    const gpa = std.testing.allocator;
+    var byte: u16 = 0;
+    while (byte < 256) : (byte += 1) {
+        const s = [_]u8{ 'x', @intCast(byte), 'y' };
+        var buf: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try write_json_string(&w, &s);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try append_json_string(gpa, &out, &s);
+        try std.testing.expectEqualStrings(w.buffered(), out.items);
+        try std.testing.expect(out.items.len >= s.len + 2);
+    }
+}
+
+test "decode_escape: rejects a signed hex quad" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const bad = [_][]const u8{ "u+041", "u-041", "u 041", "u0x41" };
+    for (bad) |src| {
+        var pos: usize = 0;
+        try std.testing.expectError(error.BadHex, decode_escape(gpa, &text, src, &pos, src.len));
+    }
+    try std.testing.expectEqual(@as(usize, 0), text.items.len);
 }

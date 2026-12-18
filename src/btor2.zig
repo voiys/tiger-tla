@@ -1087,14 +1087,7 @@ fn convert_bp_scalar(
         .subset => |ids| blk: {
             if (ids.len > max_bv_bits) return error.Unsupported;
             const vals = try import_value_slice(arena, src, &env.pool, ids);
-            const w: u32 = @max(@as(u32, 1), @as(u32, @intCast(vals.len)));
-            const mc: u64 = if (vals.len == 0)
-                0
-            else if (vals.len <= 64)
-                mask_bits64(@intCast(vals.len))
-            else
-                std.math.maxInt(u64);
-            break :blk .{ .kind = .subset, .vals = vals, .width = w, .max_code = mc };
+            break :blk subset_domain(vals);
         },
     };
 }
@@ -1450,6 +1443,12 @@ fn apply_subset_hint(
     };
     if (elems.items.len > max_bv_bits) return;
     const vals = try arena.dupe(ValueId, elems.items);
+    h.exact = .{ .kind = .scalar, .name = vname, .scalar = subset_domain(vals) };
+}
+
+/// Bitset domain over `vals`: one bit per element (`max_code` saturates beyond 64 elements).
+fn subset_domain(vals: []const ValueId) ScalarDomain {
+    assert(vals.len <= max_bv_bits);
     const w: u32 = @max(@as(u32, 1), @as(u32, @intCast(vals.len)));
     const mc: u64 = if (vals.len == 0)
         0
@@ -1457,11 +1456,7 @@ fn apply_subset_hint(
         mask_bits64(@intCast(vals.len))
     else
         std.math.maxInt(u64);
-    h.exact = .{
-        .kind = .scalar,
-        .name = vname,
-        .scalar = .{ .kind = .subset, .vals = vals, .width = w, .max_code = mc },
-    };
+    return .{ .kind = .subset, .vals = vals, .width = w, .max_code = mc };
 }
 
 fn apply_set_hint(
@@ -3082,23 +3077,52 @@ const ExprLowerer = struct {
         if (names.len != 1 or bnd.is_tuple) return error.Unsupported;
         const elems = try self.eval_bound_set(bnd.set_node, cur_env);
         if (elems.len == 0 or elems.len > 64) return error.Unsupported;
-        const lmark: u32 = @intCast(self.locals.items.len);
-        try self.frames.append(self.arena, .{
+        try self.begin_elem_iter(.{
             .kind = .fcn_def_step,
             .node = nid,
             .env = cur_env,
-            .idx = 0,
             .total = @intCast(elems.len),
-            .extra_a = lmark,
             .extra_b = names[0],
             .vals_ptr = elems,
-        });
+        }, 0, fd.body);
+    }
+
+    /// Opens an element loop: marks the locals stack (`extra_a`) and runs `step_elem_iter` for
+    /// element `idx` of `proto.vals_ptr`; `proto.extra_b` is the loop variable's name.
+    fn begin_elem_iter(
+        self: *ExprLowerer,
+        proto: LowerFrame,
+        idx: u32,
+        body: NodeId,
+    ) BtorError!void {
+        assert(idx < proto.vals_ptr.len);
+        assert(proto.extra_b != invalid);
+        var fr = proto;
+        fr.extra_a = @intCast(self.locals.items.len);
+        try self.step_elem_iter(fr, idx, fr.sym_acc, body);
+    }
+
+    /// Pushes `fr` re-aimed at element `idx` (with accumulator `acc`), binds the loop variable
+    /// to that element and lowers `body`; the next `step_*` pops the locals back to `extra_a`.
+    fn step_elem_iter(
+        self: *ExprLowerer,
+        fr: LowerFrame,
+        idx: u32,
+        acc: ?SymVal,
+        body: NodeId,
+    ) BtorError!void {
+        assert(idx < fr.vals_ptr.len);
+        assert(fr.extra_a <= self.locals.items.len);
+        var next = fr;
+        next.idx = idx;
+        next.sym_acc = acc;
+        try self.frames.append(self.arena, next);
         try self.locals.append(self.arena, .{
-            .name = names[0],
-            .val = try self.sym_from_const(elems[0]),
-            .env = cur_env,
+            .name = fr.extra_b,
+            .val = try self.sym_from_const(fr.vals_ptr[idx]),
+            .env = fr.env,
         });
-        try self.push_expr(.expr, fd.body, cur_env);
+        try self.push_expr(.expr, body, fr.env);
     }
 
     fn step_fcn_def(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -3108,23 +3132,7 @@ const ExprLowerer = struct {
         const next_idx = fr.idx + 1;
         if (next_idx < fr.total) {
             const fd = self.env.node(fr.node).fcn_def;
-            try self.frames.append(self.arena, .{
-                .kind = .fcn_def_step,
-                .node = fr.node,
-                .env = fr.env,
-                .idx = next_idx,
-                .total = fr.total,
-                .extra_a = fr.extra_a,
-                .extra_b = fr.extra_b,
-                .vals_ptr = fr.vals_ptr,
-            });
-            try self.locals.append(self.arena, .{
-                .name = fr.extra_b,
-                .val = try self.sym_from_const(fr.vals_ptr[next_idx]),
-                .env = fr.env,
-            });
-            try self.push_expr(.expr, fd.body, fr.env);
-            return;
+            return self.step_elem_iter(fr, next_idx, null, fd.body);
         }
         assert(self.vstack.items.len >= fr.total);
         const base = self.vstack.items.len - fr.total;
@@ -3534,28 +3542,19 @@ const ExprLowerer = struct {
         if (elems.len == 0) return error.Unsupported;
         assert(elems.len <= self.max_quant);
         const last = elems.len - 1;
-        const lmark: u32 = @intCast(self.locals.items.len);
         const acc = try self.sym_from_const(elems[last]);
         if (last == 0) {
             try self.vstack.append(self.arena, acc);
             return;
         }
-        try self.frames.append(self.arena, .{
+        try self.begin_elem_iter(.{
             .kind = .choose_step,
             .node = nid,
             .env = cur_env,
-            .idx = @intCast(last - 1),
-            .extra_a = lmark,
             .extra_b = names[0],
             .vals_ptr = elems,
             .sym_acc = acc,
-        });
-        try self.locals.append(self.arena, .{
-            .name = names[0],
-            .val = try self.sym_from_const(elems[last - 1]),
-            .env = cur_env,
-        });
-        try self.push_expr(.expr, ch.body, cur_env);
+        }, @intCast(last - 1), ch.body);
     }
 
     fn step_choose(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -3570,23 +3569,7 @@ const ExprLowerer = struct {
             return;
         }
         const ch = self.env.node(fr.node).choose;
-        const next_idx = fr.idx - 1;
-        try self.frames.append(self.arena, .{
-            .kind = .choose_step,
-            .node = fr.node,
-            .env = fr.env,
-            .idx = next_idx,
-            .extra_a = fr.extra_a,
-            .extra_b = fr.extra_b,
-            .vals_ptr = fr.vals_ptr,
-            .sym_acc = acc,
-        });
-        try self.locals.append(self.arena, .{
-            .name = fr.extra_b,
-            .val = try self.sym_from_const(fr.vals_ptr[next_idx]),
-            .env = fr.env,
-        });
-        try self.push_expr(.expr, ch.body, fr.env);
+        try self.step_elem_iter(fr, fr.idx - 1, acc, ch.body);
     }
 
     fn start_set_filter(self: *ExprLowerer, nid: NodeId, sf: anytype, cur_env: u32) BtorError!void {
@@ -3603,24 +3586,15 @@ const ExprLowerer = struct {
             });
             return;
         }
-        const lmark: u32 = @intCast(self.locals.items.len);
-        try self.frames.append(self.arena, .{
+        try self.begin_elem_iter(.{
             .kind = .set_filter_step,
             .node = nid,
             .env = cur_env,
-            .idx = 0,
             .total = @intCast(elems.len),
-            .extra_a = lmark,
             .extra_b = names[0],
             .vals_ptr = elems,
             .sym_acc = .{ .bv_set = .{ .nid = try self.b.zero(w), .vals = elems } },
-        });
-        try self.locals.append(self.arena, .{
-            .name = names[0],
-            .val = try self.sym_from_const(elems[0]),
-            .env = cur_env,
-        });
-        try self.push_expr(.expr, sf.pred, cur_env);
+        }, 0, sf.pred);
     }
 
     fn step_set_filter(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -3646,23 +3620,8 @@ const ExprLowerer = struct {
             return;
         }
         const sf = self.env.node(fr.node).set_filter;
-        try self.frames.append(self.arena, .{
-            .kind = .set_filter_step,
-            .node = fr.node,
-            .env = fr.env,
-            .idx = next_idx,
-            .total = fr.total,
-            .extra_a = fr.extra_a,
-            .extra_b = fr.extra_b,
-            .vals_ptr = fr.vals_ptr,
-            .sym_acc = .{ .bv_set = .{ .nid = next_mask, .vals = fr.vals_ptr } },
-        });
-        try self.locals.append(self.arena, .{
-            .name = fr.extra_b,
-            .val = try self.sym_from_const(fr.vals_ptr[next_idx]),
-            .env = fr.env,
-        });
-        try self.push_expr(.expr, sf.pred, fr.env);
+        const acc: SymVal = .{ .bv_set = .{ .nid = next_mask, .vals = fr.vals_ptr } };
+        try self.step_elem_iter(fr, next_idx, acc, sf.pred);
     }
 
     fn start_set_map(self: *ExprLowerer, nid: NodeId, sm: anytype, cur_env: u32) BtorError!void {
@@ -3674,23 +3633,14 @@ const ExprLowerer = struct {
         if (names.len != 1 or bnd.is_tuple) return self.lower_const_fallback(nid, cur_env);
         const elems = try self.eval_bound_set(bnd.set_node, cur_env);
         if (elems.len == 0 or elems.len > 64) return self.lower_const_fallback(nid, cur_env);
-        const lmark: u32 = @intCast(self.locals.items.len);
-        try self.frames.append(self.arena, .{
+        try self.begin_elem_iter(.{
             .kind = .set_map_step,
             .node = nid,
             .env = cur_env,
-            .idx = 0,
             .total = @intCast(elems.len),
-            .extra_a = lmark,
             .extra_b = names[0],
             .vals_ptr = elems,
-        });
-        try self.locals.append(self.arena, .{
-            .name = names[0],
-            .val = try self.sym_from_const(elems[0]),
-            .env = cur_env,
-        });
-        try self.push_expr(.expr, sm.elem, cur_env);
+        }, 0, sm.elem);
     }
 
     fn step_set_map(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -3700,23 +3650,7 @@ const ExprLowerer = struct {
         const next_idx = fr.idx + 1;
         if (next_idx < fr.total) {
             const sm = self.env.node(fr.node).set_map;
-            try self.frames.append(self.arena, .{
-                .kind = .set_map_step,
-                .node = fr.node,
-                .env = fr.env,
-                .idx = next_idx,
-                .total = fr.total,
-                .extra_a = fr.extra_a,
-                .extra_b = fr.extra_b,
-                .vals_ptr = fr.vals_ptr,
-            });
-            try self.locals.append(self.arena, .{
-                .name = fr.extra_b,
-                .val = try self.sym_from_const(fr.vals_ptr[next_idx]),
-                .env = fr.env,
-            });
-            try self.push_expr(.expr, sm.elem, fr.env);
-            return;
+            return self.step_elem_iter(fr, next_idx, null, sm.elem);
         }
         const base = self.vstack.items.len - fr.total;
         const res = try self.eval_set_enum(self.vstack.items[base..], fr.node, fr.env);
@@ -3962,6 +3896,24 @@ const ModelCompiler = struct {
         try self.emit_bad_properties();
     }
 
+    /// An `ExprLowerer` over this compiler's builder with the given current/next-state vars.
+    fn new_lowerer(
+        self: *ModelCompiler,
+        cur_vars: []const SymVal,
+        nxt_vars: ?[]const SymVal,
+    ) ExprLowerer {
+        assert(self.schema.int_width >= 16);
+        return .{
+            .arena = self.arena,
+            .env = self.env,
+            .b = &self.b,
+            .int_width = self.schema.int_width,
+            .max_quant = self.opts.max_quant_expand,
+            .cur_vars = cur_vars,
+            .nxt_vars = nxt_vars,
+        };
+    }
+
     /// Builds `expand_nid` = CONSTRAINT(current) /\ `__ac_ok`. TLC checks invariants on every
     /// generated successor and only refuses to *explore* states outside CONSTRAINT or reached
     /// through a step violating ACTION_CONSTRAINT, so constraints gate the source of a step,
@@ -3969,14 +3921,7 @@ const ModelCompiler = struct {
     fn emit_expand_gate(self: *ModelCompiler) BtorError!void {
         assert(self.cur_vars.len == self.schema.vars.len);
         assert(self.branches.items.len > 0);
-        var lowerer: ExprLowerer = .{
-            .arena = self.arena,
-            .env = self.env,
-            .b = &self.b,
-            .int_width = self.schema.int_width,
-            .max_quant = self.opts.max_quant_expand,
-            .cur_vars = self.cur_vars,
-        };
+        var lowerer = self.new_lowerer(self.cur_vars, null);
         var gate = self.b.one1;
         for (self.env.constraints.items) |c| {
             const ok = try lowerer.lower_bool(c.node, c.env);
@@ -4279,14 +4224,7 @@ const ModelCompiler = struct {
     fn emit_symbolic_init(self: *ModelCompiler) BtorError!void {
         assert(self.use_init_done);
         assert(self.init_done_nid != 0);
-        var lowerer: ExprLowerer = .{
-            .arena = self.arena,
-            .env = self.env,
-            .b = &self.b,
-            .int_width = self.schema.int_width,
-            .max_quant = self.opts.max_quant_expand,
-            .cur_vars = self.init_vars,
-        };
+        var lowerer = self.new_lowerer(self.init_vars, null);
         var init_cond = self.b.one1;
         for (self.env.init_preds.items) |p| {
             const c = try lowerer.lower_bool(p.node, p.env);
@@ -4360,15 +4298,7 @@ const ModelCompiler = struct {
         assert(n == self.schema.vars.len);
         assert(bw.next_vals.len == n);
         var guard = bw.guard;
-        var lowerer: ExprLowerer = .{
-            .arena = self.arena,
-            .env = self.env,
-            .b = &self.b,
-            .int_width = self.schema.int_width,
-            .max_quant = self.opts.max_quant_expand,
-            .cur_vars = self.cur_vars,
-            .nxt_vars = bw.next_vals,
-        };
+        var lowerer = self.new_lowerer(self.cur_vars, bw.next_vals);
         try lowerer.locals.appendSlice(self.arena, bw.locals);
         for (bw.deferred_primed) |g| {
             const c = try lowerer.lower_bool(g.node, g.env);
@@ -4858,14 +4788,7 @@ const ModelCompiler = struct {
     fn branch_lowerer(self: *ModelCompiler, bw: BranchWork) BtorError!ExprLowerer {
         assert(self.cur_vars.len == self.schema.vars.len);
         assert(bw.next_vals.len == self.schema.vars.len);
-        var low: ExprLowerer = .{
-            .arena = self.arena,
-            .env = self.env,
-            .b = &self.b,
-            .int_width = self.schema.int_width,
-            .max_quant = self.opts.max_quant_expand,
-            .cur_vars = self.cur_vars,
-        };
+        var low = self.new_lowerer(self.cur_vars, null);
         try low.locals.appendSlice(self.arena, bw.locals);
         return low;
     }
@@ -5014,14 +4937,7 @@ const ModelCompiler = struct {
     fn emit_bad_properties(self: *ModelCompiler) BtorError!void {
         assert(self.cur_vars.len == self.schema.vars.len);
         assert(self.branches.items.len > 0);
-        var lowerer: ExprLowerer = .{
-            .arena = self.arena,
-            .env = self.env,
-            .b = &self.b,
-            .int_width = self.schema.int_width,
-            .max_quant = self.opts.max_quant_expand,
-            .cur_vars = self.cur_vars,
-        };
+        var lowerer = self.new_lowerer(self.cur_vars, null);
         for (self.env.invariants.items, 0..) |inv, i| {
             const ok = try lowerer.lower_bool(inv.node, inv.env);
             var bad_c = try self.b.un_op(.not_op, ok);

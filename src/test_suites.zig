@@ -11,9 +11,11 @@ const internal = @import("internal.zig");
 const Suite = enum { parser, eval, bfs, gpu, jit, core, tools, all };
 
 const parser_mods = [_][]const u8{
+    "mem_util",
     "intern",
     "types",
     "ast",
+    "ast_kids",
     "lexer",
     "parser",
     "cfg_parser",
@@ -29,6 +31,7 @@ const eval_mods = [_][]const u8{
     "apalache_ops",
     "stdlib",
     "eval",
+    "test_support",
 };
 
 const bfs_mods = [_][]const u8{
@@ -72,7 +75,13 @@ const jit_mods = [_][]const u8{
 };
 
 const core_mods = parser_mods ++ eval_mods ++ bfs_mods ++ gpu_mods ++ jit_mods ++
-    [_][]const u8{ "pipeline", "pipeline_gpu_tests", "pipeline_por_tests", "pipeline_jit_tests" };
+    [_][]const u8{
+        "pipeline",
+        "pipeline_gpu_tests",
+        "pipeline_por_tests",
+        "pipeline_jit_tests",
+        "pipeline_check_tests",
+    };
 
 const tools_mods = [_][]const u8{
     "smt",
@@ -86,6 +95,7 @@ const tools_mods = [_][]const u8{
     "api",
     "json_v1",
     "json_doc",
+    "json_parse",
     "jsonrpc",
     "lsp_text",
     "lsp_lex",

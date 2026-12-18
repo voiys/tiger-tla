@@ -10,6 +10,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const ast_kids = @import("ast_kids.zig");
 const eval = @import("eval.zig");
 const value = @import("value.zig");
 const stdlib = @import("stdlib.zig");
@@ -6840,6 +6841,31 @@ pub const ExtCompiler = struct {
         assert(last_kind.* == .narrow_set);
     }
 
+    /// Binds a plain (non-parametric, non-recursive) `LET` def as a filtered bit-set or an
+    /// inline alias when it can be; returns its term only when it still needs a local slot.
+    fn bind_let_def(self: *ExtCompiler, did: ast.DefId, let_env: u32) Err!?Term {
+        assert(did < self.ctx.store.defs.items.len);
+        assert(let_env < self.ctx.env.cells.items.len);
+        const d = self.ctx.store.defs.items[did];
+        if (d.params.len != 0 or d.is_recursive) return null;
+        const dt: Term = .{ .node = d.body, .env = let_env };
+        if (try self.resolve_bit_set(dt)) |bitems| {
+            try self.binds.append(self.ctx.gpa, .{
+                .name = d.name,
+                .kind = .{ .filtered_set = bitems },
+            });
+            return null;
+        }
+        if (try self.let_def_should_inline(dt)) {
+            try self.binds.append(self.ctx.gpa, .{
+                .name = d.name,
+                .kind = .{ .term_alias = dt },
+            });
+            return null;
+        }
+        return dt;
+    }
+
     fn compile_let_expr(
         self: *ExtCompiler,
         work: *std.ArrayList(ExprTask),
@@ -6862,23 +6888,8 @@ pub const ExtCompiler = struct {
         var pending: [16]Pending = undefined;
         var plen: usize = 0;
         for (defs) |did| {
+            const dt = (try self.bind_let_def(did, let_env)) orelse continue;
             const d = self.ctx.store.defs.items[did];
-            if (d.params.len != 0 or d.is_recursive) continue;
-            const dt: Term = .{ .node = d.body, .env = let_env };
-            if (try self.resolve_bit_set(dt)) |bitems| {
-                try self.binds.append(self.ctx.gpa, .{
-                    .name = d.name,
-                    .kind = .{ .filtered_set = bitems },
-                });
-                continue;
-            }
-            if (try self.let_def_should_inline(dt)) {
-                try self.binds.append(self.ctx.gpa, .{
-                    .name = d.name,
-                    .kind = .{ .term_alias = dt },
-                });
-                continue;
-            }
             if (self.next_local >= 15 or plen >= pending.len) return error.Bail;
             const slot = self.next_local;
             self.next_local += 1;
@@ -8246,73 +8257,22 @@ pub const ExtCompiler = struct {
 
     fn has_prime_in_term(self: *ExtCompiler, root: Term) Err!bool {
         assert(root.node < self.ctx.store.nodes.items.len);
-        var work: std.ArrayList(Term) = .empty;
-        defer work.deinit(self.ctx.gpa);
-        try work.append(self.ctx.gpa, root);
-        var steps: u32 = 0;
-        while (work.pop()) |raw| {
-            steps += 1;
-            if (steps > 4096) return true;
-            const t = self.ctx.expand(raw) catch continue;
-            const n = self.ctx.expr(t);
-            switch (n) {
-                .op => |o| {
-                    if (o.kind == .prime or o.kind == .unchanged) return true;
-                    for (self.ctx.args(o.args)) |a| try work.append(self.ctx.gpa, t.with(a));
-                },
-                .let_in => |li| {
-                    const le = self.ctx.let_scope(t.env, li) catch return true;
-                    const ds = ast.AstStore.get_slice(ast.DefId, &self.ctx.store.def_ids, li.defs);
-                    for (ds) |did| {
-                        const d = self.ctx.store.defs.items[did];
-                        if (d.body != none) {
-                            try work.append(self.ctx.gpa, .{ .node = d.body, .env = le });
-                        }
-                    }
-                    try work.append(self.ctx.gpa, .{ .node = li.body, .env = le });
-                },
-                .apply => |ap| {
-                    for (self.ctx.args(ap.args)) |a| try work.append(self.ctx.gpa, t.with(a));
-                },
-                else => try push_ast_children(self.ctx, t, n, &work),
-            }
-        }
-        assert(steps > 0);
-        return false;
+        assert(root.env < self.ctx.env.cells.items.len);
+        var scan: PrimeScan = .{};
+        return term_any(
+            self.ctx,
+            root,
+            .{ .max_steps = 4096, .skip_unexpandable = true },
+            PrimeScan,
+            &scan,
+        );
     }
 
     fn has_bare_case(self: *ExtCompiler, root: Term) Err!bool {
         assert(root.node < self.ctx.store.nodes.items.len);
-        var work: std.ArrayList(Term) = .empty;
-        defer work.deinit(self.ctx.gpa);
-        try work.append(self.ctx.gpa, root);
-        var steps: u32 = 0;
-        while (work.pop()) |raw| {
-            steps += 1;
-            if (steps > 4096) return true;
-            const t = self.ctx.expand(raw) catch return true;
-            const n = self.ctx.expr(t);
-            switch (n) {
-                .case_expr => |ce| {
-                    if (ce.other == none) return true;
-                    try push_ast_children(self.ctx, t, n, &work);
-                },
-                .let_in => |li| {
-                    const le = self.ctx.let_scope(t.env, li) catch return true;
-                    const ds = ast.AstStore.get_slice(ast.DefId, &self.ctx.store.def_ids, li.defs);
-                    for (ds) |did| {
-                        const d = self.ctx.store.defs.items[did];
-                        if (d.body != none) {
-                            try work.append(self.ctx.gpa, .{ .node = d.body, .env = le });
-                        }
-                    }
-                    try work.append(self.ctx.gpa, .{ .node = li.body, .env = le });
-                },
-                else => try push_ast_children(self.ctx, t, n, &work),
-            }
-        }
-        assert(steps > 0);
-        return false;
+        assert(root.env < self.ctx.env.cells.items.len);
+        var scan: BareCaseScan = .{};
+        return term_any(self.ctx, root, .{ .max_steps = 4096 }, BareCaseScan, &scan);
     }
 
     fn tape_has_bail(self: *const ExtCompiler) bool {
@@ -8483,54 +8443,14 @@ pub const ExtCompiler = struct {
     fn has_positive_exists(self: *ExtCompiler, root: Term) Err!bool {
         assert(root.node < self.ctx.store.nodes.items.len);
         assert(root.env < self.ctx.env.cells.items.len);
-        var work: std.ArrayList(Term) = .empty;
-        defer work.deinit(self.ctx.gpa);
-        try work.append(self.ctx.gpa, root);
-        var steps: u32 = 0;
-        while (work.pop()) |raw| {
-            steps += 1;
-            if (steps > 2048) return true;
-            const t = self.ctx.expand(raw) catch continue;
-            const n = self.ctx.expr(t);
-            switch (n) {
-                .quant => |q| {
-                    if (!q.is_forall) return true;
-                },
-                .op => |o| {
-                    if (o.kind == .or_op or o.kind == .disj_list) {
-                        const xs = self.ctx.args(o.args);
-                        if (xs.len > 1) return true;
-                        for (xs) |a| try work.append(self.ctx.gpa, t.with(a));
-                    } else if (o.kind == .and_op or o.kind == .conj_list) {
-                        for (self.ctx.args(o.args)) |a| try work.append(self.ctx.gpa, t.with(a));
-                    } else if (o.kind == .imp) {
-                        const xs = self.ctx.args(o.args);
-                        if (xs.len == 2) try work.append(self.ctx.gpa, t.with(xs[1]));
-                    }
-                },
-                .if_expr => |ie| {
-                    try work.append(self.ctx.gpa, t.with(ie.then_br));
-                    try work.append(self.ctx.gpa, t.with(ie.else_br));
-                },
-                .case_expr => |ce| {
-                    const arms = ast.AstStore.get_slice(
-                        ast.CaseArm,
-                        &self.ctx.store.case_arms,
-                        ce.arms,
-                    );
-                    for (arms) |arm| try work.append(self.ctx.gpa, t.with(arm.body));
-                    if (ce.other != none) try work.append(self.ctx.gpa, t.with(ce.other));
-                },
-                .let_in => |li| {
-                    const le = self.ctx.let_scope(t.env, li) catch continue;
-                    try work.append(self.ctx.gpa, .{ .node = li.body, .env = le });
-                },
-                .label => |lb| try work.append(self.ctx.gpa, t.with(lb.body)),
-                else => {},
-            }
-        }
-        assert(steps > 0);
-        return false;
+        var scan: PositiveExistsScan = .{};
+        return term_any(
+            self.ctx,
+            root,
+            .{ .max_steps = 2048, .skip_unexpandable = true },
+            PositiveExistsScan,
+            &scan,
+        );
     }
 
     const WAndState = struct {
@@ -8769,23 +8689,8 @@ pub const ExtCompiler = struct {
         const let_env = try self.ctx.let_scope(t.env, li);
         const defs = ast.AstStore.get_slice(ast.DefId, &self.ctx.store.def_ids, li.defs);
         for (defs) |did| {
+            const dt = (try self.bind_let_def(did, let_env)) orelse continue;
             const d = self.ctx.store.defs.items[did];
-            if (d.params.len != 0 or d.is_recursive) continue;
-            const dt: Term = .{ .node = d.body, .env = let_env };
-            if (try self.resolve_bit_set(dt)) |bitems| {
-                try self.binds.append(self.ctx.gpa, .{
-                    .name = d.name,
-                    .kind = .{ .filtered_set = bitems },
-                });
-                continue;
-            }
-            if (try self.let_def_should_inline(dt)) {
-                try self.binds.append(self.ctx.gpa, .{
-                    .name = d.name,
-                    .kind = .{ .term_alias = dt },
-                });
-                continue;
-            }
             if (self.next_local >= 15) return error.Bail;
             const slot = self.next_local;
             self.next_local += 1;
@@ -9596,52 +9501,8 @@ pub const ExtCompiler = struct {
     fn has_at_in_term(self: *const ExtCompiler, root: Term) Err!bool {
         assert(root.node < self.ctx.store.nodes.items.len);
         assert(root.env < self.ctx.env.cells.items.len);
-        var work: std.ArrayList(Term) = .empty;
-        defer work.deinit(self.ctx.gpa);
-        try work.append(self.ctx.gpa, root);
-        var steps: u32 = 0;
-        while (work.pop()) |raw| {
-            steps += 1;
-            if (steps > 512 or work.items.len >= 512) return true;
-            const cur = self.ctx.expand(raw) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Bail => return true,
-            };
-            const n = self.ctx.expr(cur);
-            if (n == .at_val) return true;
-            switch (n) {
-                .ident => |id| if (id.module_alias == none) {
-                    if (self.lookup_sym(id.name)) |sb| {
-                        if (sb.kind == .term_alias) {
-                            try work.append(self.ctx.gpa, sb.kind.term_alias);
-                        }
-                    }
-                },
-                .op => |o| for (self.ctx.args(o.args)) |a| {
-                    try work.append(self.ctx.gpa, cur.with(a));
-                },
-                .apply => |ap| for (self.ctx.args(ap.args)) |a| {
-                    try work.append(self.ctx.gpa, cur.with(a));
-                },
-                .let_in => |li| {
-                    const le = self.ctx.let_scope(cur.env, li) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.Bail => return true,
-                    };
-                    const ds = ast.AstStore.get_slice(ast.DefId, &self.ctx.store.def_ids, li.defs);
-                    for (ds) |did| {
-                        const d = self.ctx.store.defs.items[did];
-                        if (d.body != none) {
-                            try work.append(self.ctx.gpa, .{ .node = d.body, .env = le });
-                        }
-                    }
-                    try work.append(self.ctx.gpa, .{ .node = li.body, .env = le });
-                },
-                else => try push_ast_children(self.ctx, cur, n, &work),
-            }
-        }
-        assert(steps > 0);
-        return false;
+        var scan: AtScan = .{ .c = self };
+        return term_any(self.ctx, root, .{ .max_steps = 512, .max_work = 512 }, AtScan, &scan);
     }
 
     fn step_except_static_elem(
@@ -11833,104 +11694,226 @@ fn static_check_ref(
     return true;
 }
 
+/// Adapts `ast_kids` to a `Term` worklist: every child is pushed in `env`, source order.
+const TermSink = struct {
+    gpa: Allocator,
+    work: *std.ArrayList(Term),
+    env: u32,
+
+    pub const Error = Err;
+
+    pub fn emit(self: *TermSink, id: ast.NodeId) Err!void {
+        assert(id != none);
+        const before = self.work.items.len;
+        try self.work.append(self.gpa, .{ .node = id, .env = self.env });
+        assert(self.work.items.len == before + 1);
+    }
+};
+
+/// Worklist traversal shape: `let_in` instance substitutions are never walked.
+const term_kid_opts: ast_kids.VisitOpts = .{ .include_let_insts = false };
+
+/// Pushes every child of `node` as a `Term` in `env`. A `subexpr` contributes only its base.
+pub fn push_term_kids(
+    ctx: ExtCtx,
+    node: ast.NodeId,
+    env: u32,
+    work: *std.ArrayList(Term),
+) Err!void {
+    assert(node < ctx.store.nodes.items.len);
+    assert(env < ctx.env.cells.items.len);
+    var sink: TermSink = .{ .gpa = ctx.gpa, .work = work, .env = env };
+    switch (ctx.store.node(node)) {
+        .subexpr => |se| try sink.emit(se.base),
+        else => try ast_kids.visit_children(ctx.store, node, term_kid_opts, TermSink, &sink),
+    }
+}
+
+/// `let_in` body/def scope for a walker: `Bail` when the scope cannot be built.
+pub fn walk_scope(ctx: ExtCtx, t: Term) Err!u32 {
+    assert(t.env < ctx.env.cells.items.len);
+    const n = ctx.expr(t);
+    if (n != .let_in) return t.env;
+    return ctx.let_scope(t.env, n.let_in);
+}
+
+/// Pushes the children of `n` for callers that handle `op`/`apply` themselves (those add
+/// nothing here). A `let_in` that cannot build a scope falls back to the parent env.
 pub fn push_ast_children(ctx: ExtCtx, cur: Term, n: ast.Expr, work: *std.ArrayList(Term)) Err!void {
     assert(cur.node < ctx.store.nodes.items.len);
     assert(cur.env < ctx.env.cells.items.len);
     switch (n) {
-        .apply_expr => |ae| {
-            try work.append(ctx.gpa, cur.with(ae.callee));
-            for (ctx.args(ae.args)) |a| try work.append(ctx.gpa, cur.with(a));
+        .op, .apply => {},
+        else => {
+            const env = walk_scope(ctx, cur) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bail => cur.env,
+            };
+            try push_term_kids(ctx, cur.node, env, work);
         },
-        .fcn_apply => |fa| {
-            try work.append(ctx.gpa, cur.with(fa.fcn));
-            for (ctx.args(fa.args)) |a| try work.append(ctx.gpa, cur.with(a));
-        },
-        .field_access => |fa| try work.append(ctx.gpa, cur.with(fa.rec)),
-        .if_expr => |ie| {
-            try work.append(ctx.gpa, cur.with(ie.cond));
-            try work.append(ctx.gpa, cur.with(ie.then_br));
-            try work.append(ctx.gpa, cur.with(ie.else_br));
-        },
-        .case_expr => |ce| {
-            for (ast.AstStore.get_slice(ast.CaseArm, &ctx.store.case_arms, ce.arms)) |arm| {
-                try work.append(ctx.gpa, cur.with(arm.guard));
-                try work.append(ctx.gpa, cur.with(arm.body));
-            }
-            if (ce.other != none) try work.append(ctx.gpa, cur.with(ce.other));
-        },
-        .let_in => |li| {
-            const le = ctx.let_scope(cur.env, li) catch cur.env;
-            for (ast.AstStore.get_slice(ast.DefId, &ctx.store.def_ids, li.defs)) |did| {
-                const d = ctx.store.defs.items[did];
-                if (d.body != none) try work.append(ctx.gpa, .{ .node = d.body, .env = le });
-            }
-            try work.append(ctx.gpa, .{ .node = li.body, .env = le });
-        },
-        else => try push_ast_children_ext(ctx, cur, n, work),
     }
 }
 
-fn push_ast_children_ext(ctx: ExtCtx, cur: Term, n: ast.Expr, work: *std.ArrayList(Term)) Err!void {
-    assert(cur.node < ctx.store.nodes.items.len);
-    assert(cur.env < ctx.env.cells.items.len);
-    switch (n) {
-        .quant => |q| {
-            for (ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, q.bounds)) |b| {
-                if (b.set_node != none) try work.append(ctx.gpa, cur.with(b.set_node));
-            }
-            try work.append(ctx.gpa, cur.with(q.body));
-        },
-        .choose => |ch| {
-            if (ch.bound.set_node != none) try work.append(ctx.gpa, cur.with(ch.bound.set_node));
-            try work.append(ctx.gpa, cur.with(ch.body));
-        },
-        .set_filter => |sf| {
-            if (sf.bound.set_node != none) try work.append(ctx.gpa, cur.with(sf.bound.set_node));
-            try work.append(ctx.gpa, cur.with(sf.pred));
-        },
-        .set_map => |sm| {
-            for (ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, sm.bounds)) |b| {
-                if (b.set_node != none) try work.append(ctx.gpa, cur.with(b.set_node));
-            }
-            try work.append(ctx.gpa, cur.with(sm.elem));
-        },
-        .fcn_def => |fd| {
-            for (ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, fd.bounds)) |b| {
-                if (b.set_node != none) try work.append(ctx.gpa, cur.with(b.set_node));
-            }
-            try work.append(ctx.gpa, cur.with(fd.body));
-        },
-        .record, .record_set => |fs| {
-            for (ast.AstStore.get_slice(ast.FieldNode, &ctx.store.field_nodes, fs)) |fn_n| {
-                try work.append(ctx.gpa, cur.with(fn_n.node));
-            }
-        },
-        .except => |ex| {
-            try work.append(ctx.gpa, cur.with(ex.base));
-            for (ast.AstStore.get_slice(
-                ast.ExceptUpdate,
-                &ctx.store.except_updates,
-                ex.updates,
-            )) |u| {
-                for (ast.AstStore.get_slice(
-                    ast.ExceptPathElem,
-                    &ctx.store.except_paths,
-                    u.path,
-                )) |pe| {
-                    if (!pe.is_field and pe.key_node != none) {
-                        try work.append(ctx.gpa, cur.with(pe.key_node));
-                    }
-                }
-                try work.append(ctx.gpa, cur.with(u.value));
-            }
-        },
-        .lambda => |lm| try work.append(ctx.gpa, cur.with(lm.body)),
-        .temporal_quant => |tq| try work.append(ctx.gpa, cur.with(tq.body)),
-        .label => |lb| try work.append(ctx.gpa, cur.with(lb.body)),
-        .subexpr => |se| try work.append(ctx.gpa, cur.with(se.base)),
-        else => {},
+/// Verdict a `term_any` predicate returns for one expanded node.
+const WalkVerdict = enum { hit, descend, stop };
+
+const TermWalkOpts = struct {
+    max_steps: u32,
+    max_work: usize = std.math.maxInt(usize),
+    skip_unexpandable: bool = false,
+};
+
+/// Early-exit worklist walk over `root`'s expanded terms (zero recursion). Budget exhaustion,
+/// an unbuildable `let_in` scope and (unless skipped) an unexpandable term all count as a hit,
+/// so callers stay conservative.
+fn term_any(
+    ctx: ExtCtx,
+    root: Term,
+    comptime opts: TermWalkOpts,
+    comptime P: type,
+    p: *P,
+) Err!bool {
+    assert(root.node < ctx.store.nodes.items.len);
+    assert(root.env < ctx.env.cells.items.len);
+    var work: std.ArrayList(Term) = .empty;
+    defer work.deinit(ctx.gpa);
+    try work.append(ctx.gpa, root);
+    var steps: u32 = 0;
+    while (work.pop()) |raw| {
+        steps += 1;
+        if (steps > opts.max_steps or work.items.len >= opts.max_work) return true;
+        const t = ctx.expand(raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => if (opts.skip_unexpandable) continue else return true,
+        };
+        switch (try p.visit(ctx, t, ctx.expr(t), &work)) {
+            .hit => return true,
+            .stop => {},
+            .descend => {
+                const env = walk_scope(ctx, t) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Bail => return true,
+                };
+                try push_term_kids(ctx, t.node, env, &work);
+            },
+        }
     }
+    assert(steps > 0);
+    return false;
 }
+
+/// True when the term mentions `'` or `UNCHANGED`; unexpandable terms are skipped.
+const PrimeScan = struct {
+    fn visit(
+        _: *PrimeScan,
+        ctx: ExtCtx,
+        t: Term,
+        n: ast.Expr,
+        _: *std.ArrayList(Term),
+    ) Err!WalkVerdict {
+        assert(t.node < ctx.store.nodes.items.len);
+        assert(t.env < ctx.env.cells.items.len);
+        const prime = n == .op and (n.op.kind == .prime or n.op.kind == .unchanged);
+        return if (prime) .hit else .descend;
+    }
+};
+
+/// True when the term holds a `CASE` without `OTHER`. Legacy shape: `op`/`apply` operands are
+/// not scanned.
+const BareCaseScan = struct {
+    fn visit(
+        _: *BareCaseScan,
+        ctx: ExtCtx,
+        t: Term,
+        n: ast.Expr,
+        _: *std.ArrayList(Term),
+    ) Err!WalkVerdict {
+        assert(t.node < ctx.store.nodes.items.len);
+        assert(t.env < ctx.env.cells.items.len);
+        return switch (n) {
+            .case_expr => |ce| if (ce.other == none) .hit else .descend,
+            .op, .apply => .stop,
+            else => .descend,
+        };
+    }
+};
+
+/// True when the term uses `@` (directly or through a `term_alias` binding of the compiler).
+const AtScan = struct {
+    c: *const ExtCompiler,
+
+    fn visit(
+        s: *AtScan,
+        ctx: ExtCtx,
+        t: Term,
+        n: ast.Expr,
+        work: *std.ArrayList(Term),
+    ) Err!WalkVerdict {
+        assert(t.node < ctx.store.nodes.items.len);
+        assert(t.env < ctx.env.cells.items.len);
+        switch (n) {
+            .at_val => return .hit,
+            .ident => |id| {
+                if (id.module_alias != none) return .stop;
+                const sb = s.c.lookup_sym(id.name) orelse return .stop;
+                if (sb.kind == .term_alias) try work.append(ctx.gpa, sb.kind.term_alias);
+                return .stop;
+            },
+            else => return .descend,
+        }
+    }
+};
+
+/// True when the term can take a positive (non-`\A`) existential or a real disjunction on a
+/// branch-selecting path (`/\`, `\/`, `=>` consequent, `IF`/`CASE` arms, `LET` body).
+const PositiveExistsScan = struct {
+    fn visit(
+        _: *PositiveExistsScan,
+        ctx: ExtCtx,
+        t: Term,
+        n: ast.Expr,
+        work: *std.ArrayList(Term),
+    ) Err!WalkVerdict {
+        assert(t.node < ctx.store.nodes.items.len);
+        assert(t.env < ctx.env.cells.items.len);
+        switch (n) {
+            .quant => |q| return if (q.is_forall) .stop else .hit,
+            .op => |o| {
+                const xs = ctx.args(o.args);
+                switch (o.kind) {
+                    .or_op, .disj_list => if (xs.len > 1) return .hit,
+                    .and_op, .conj_list => {},
+                    .imp => {
+                        if (xs.len == 2) try work.append(ctx.gpa, t.with(xs[1]));
+                        return .stop;
+                    },
+                    else => return .stop,
+                }
+                for (xs) |a| try work.append(ctx.gpa, t.with(a));
+            },
+            .if_expr => |ie| {
+                try work.append(ctx.gpa, t.with(ie.then_br));
+                try work.append(ctx.gpa, t.with(ie.else_br));
+            },
+            .case_expr => |ce| {
+                for (ast.AstStore.get_slice(ast.CaseArm, &ctx.store.case_arms, ce.arms)) |arm| {
+                    try work.append(ctx.gpa, t.with(arm.body));
+                }
+                if (ce.other != none) try work.append(ctx.gpa, t.with(ce.other));
+            },
+            .let_in => |li| {
+                const le = ctx.let_scope(t.env, li) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Bail => return .stop,
+                };
+                try work.append(ctx.gpa, .{ .node = li.body, .env = le });
+            },
+            .label => |lb| try work.append(ctx.gpa, t.with(lb.body)),
+            else => {},
+        }
+        return .stop;
+    }
+};
 
 /// Lowers `env` directly into an arena-owned `GpuProgram` using recursive composite-domain
 /// bit-packing (supporting nested functions, records, wide bitsets up to 448 bits, and
