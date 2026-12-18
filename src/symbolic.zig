@@ -30,6 +30,7 @@ const mem_util = @import("mem_util.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const replay_mod = @import("symbolic_replay.zig");
 const prover_types = @import("symbolic_prover_types.zig");
+const const_scan = @import("symbolic_const_scan.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
@@ -205,11 +206,11 @@ const SchemaInfer = struct {
         return bh;
     }
 
-    fn push_bind(self: *SchemaInfer, b: InferBind) SymError!u32 {
+    pub fn push_bind(self: *SchemaInfer, b: InferBind) SymError!u32 {
         return push_bind_entry(InferBind, self.gpa, &self.binds, b);
     }
 
-    fn lookup_bind(self: *const SchemaInfer, head: u32, name: StrId) ?InferBind {
+    pub fn lookup_bind(self: *const SchemaInfer, head: u32, name: StrId) ?InferBind {
         return lookup_bind_entry(InferBind, self.binds.items, head, name);
     }
 
@@ -297,7 +298,7 @@ const SchemaInfer = struct {
     }
 
     /// Iterative walk over a `ValueId` tree to intern every string/model constant into `enums`.
-    fn collect_value_enums(self: *SchemaInfer, root: ValueId) SymError!void {
+    pub fn collect_value_enums(self: *SchemaInfer, root: ValueId) SymError!void {
         assert(root != none_val);
         assert(self.env.frozen);
         var stack: std.ArrayList(ValueId) = .empty;
@@ -356,10 +357,10 @@ const SchemaInfer = struct {
             self.changed = true;
             return;
         }
-        if (self.schemas.eql(self.env, cur, sid)) return;
+        if (try self.schemas.eql(self.env, cur, sid)) return;
         const merged = try self.schemas.merge_schemas(self.gpa, self.env, cur, sid);
         if (merged) |ms| {
-            if (!self.schemas.eql(self.env, cur, ms)) {
+            if (!try self.schemas.eql(self.env, cur, ms)) {
                 self.var_schemas[vi] = ms;
                 self.changed = true;
             }
@@ -368,7 +369,7 @@ const SchemaInfer = struct {
         if (allow_conflict and !self.in_invariant) self.hint_conflict = true;
     }
 
-    fn state_var_of(
+    pub fn state_var_of(
         self: *SchemaInfer,
         n: NodeId,
         env_id: u32,
@@ -418,7 +419,7 @@ const SchemaInfer = struct {
         return null;
     }
 
-    fn intern_str_id(self: *SchemaInfer, sid: StrId) SymError!void {
+    pub fn intern_str_id(self: *SchemaInfer, sid: StrId) SymError!void {
         assert(sid != invalid);
         assert(self.var_schemas.len == self.env.var_count());
         const sv = self.env.pool.mk_str(sid) catch return error.EvalFailed;
@@ -820,7 +821,7 @@ const SchemaInfer = struct {
         }
     }
 
-    fn unwrap_zero_arg_def(
+    pub fn unwrap_zero_arg_def(
         self: *SchemaInfer,
         name: StrId,
         alias: StrId,
@@ -866,7 +867,7 @@ const SchemaInfer = struct {
         };
     }
 
-    fn eval_const_if_level0_bound(
+    pub fn eval_const_if_level0_bound(
         self: *SchemaInfer,
         root: NodeId,
         env_id: u32,
@@ -931,7 +932,7 @@ const SchemaInfer = struct {
         return e.i;
     }
 
-    fn append_schema_fin_keys(
+    pub fn append_schema_fin_keys(
         self: *SchemaInfer,
         sid: u32,
         out: *std.ArrayList(ValueId),
@@ -945,347 +946,13 @@ const SchemaInfer = struct {
         return true;
     }
 
-    const ConstValMode = enum(u8) { val_expr, set_elems, domain_of };
-
-    const ConstValItem = struct {
-        node: NodeId,
-        env: u32,
-        bind: u32,
-        mode: ConstValMode,
-        depth: u16 = 0,
-
-        /// A sibling item at `node` sharing this item's env, bind and depth.
-        fn sub(it: ConstValItem, node: NodeId, mode: ConstValMode) ConstValItem {
-            assert(node != invalid);
-            assert(it.depth <= max_call_depth);
-            return .{
-                .node = node,
-                .env = it.env,
-                .bind = it.bind,
-                .mode = mode,
-                .depth = it.depth,
-            };
-        }
-    };
-
-    const ConstValCkpt = struct {
-        sp: usize,
-        out_len: usize,
-        alt: ConstValItem,
-    };
-
-    /// Explicit walk state of `collect_possible_const_values`: item stack, `cap` checkpoints
-    /// and the output list.
-    const ConstValWalk = struct {
-        stack: [64]ConstValItem = undefined,
-        sp: usize = 0,
-        ckpts: [8]ConstValCkpt = undefined,
-        csp: usize = 0,
-        out: *std.ArrayList(ValueId),
-
-        fn push(w: *ConstValWalk, it: ConstValItem) bool {
-            assert(it.node != invalid);
-            assert(it.depth <= max_call_depth);
-            assert(w.sp <= w.stack.len);
-            if (w.sp >= w.stack.len) return false;
-            w.stack[w.sp] = it;
-            w.sp += 1;
-            return true;
-        }
-
-        fn push_sub(w: *ConstValWalk, it: ConstValItem, node: NodeId, mode: ConstValMode) bool {
-            return w.push(it.sub(node, mode));
-        }
-
-        /// Pushes `node` in `env`/`bind` as a call of `it`: same mode, `depth_add` deeper.
-        fn push_scoped(
-            w: *ConstValWalk,
-            it: ConstValItem,
-            node: NodeId,
-            env: u32,
-            bind: u32,
-            depth_add: u16,
-        ) bool {
-            assert(node != invalid);
-            assert(it.depth + depth_add <= max_call_depth);
-            var next = it.sub(node, it.mode);
-            next.env = env;
-            next.bind = bind;
-            next.depth = it.depth + depth_add;
-            return w.push(next);
-        }
-
-        /// Checkpoints the `rhs` alternative of a `cap`, then pushes `lhs`.
-        fn push_cap(w: *ConstValWalk, it: ConstValItem, rhs: NodeId, lhs: NodeId) bool {
-            assert(lhs != invalid);
-            assert(rhs != invalid);
-            assert(w.csp <= w.ckpts.len);
-            assert(w.sp < w.stack.len);
-            if (w.csp >= w.ckpts.len) return false;
-            w.ckpts[w.csp] = .{
-                .sp = w.sp,
-                .out_len = w.out.items.len,
-                .alt = it.sub(rhs, .set_elems),
-            };
-            w.csp += 1;
-            return w.push_sub(it, lhs, .set_elems);
-        }
-
-        /// Restores the newest checkpoint, retrying its alternative; false if none is left.
-        fn backtrack(w: *ConstValWalk) bool {
-            assert(w.csp <= w.ckpts.len);
-            if (w.csp == 0) return false;
-            w.csp -= 1;
-            assert(w.ckpts[w.csp].sp < w.stack.len);
-            assert(w.ckpts[w.csp].out_len <= w.out.items.len);
-            w.sp = w.ckpts[w.csp].sp;
-            w.out.items.len = w.ckpts[w.csp].out_len;
-            w.stack[w.sp] = w.ckpts[w.csp].alt;
-            w.sp += 1;
-            return true;
-        }
-    };
-
     fn infer_possible_values_set(
         self: *SchemaInfer,
         set_node: NodeId,
         env_id: u32,
         bind_id: u32,
     ) SymError!u32 {
-        assert(set_node != invalid);
-        assert(env_id < self.env.cells.items.len);
-        assert(self.env.frozen);
-        var raw: std.ArrayList(ValueId) = .empty;
-        defer raw.deinit(self.gpa);
-        const ok = try self.collect_possible_const_values(
-            set_node,
-            env_id,
-            bind_id,
-            .set_elems,
-            &raw,
-        );
-        if (!ok) return invalid;
-        if (raw.items.len == 0) return try self.schemas.add_fin_set(self.gpa, &.{});
-        const sv = self.env.pool.mk_set(raw.items) catch return error.EvalFailed;
-        var dedup: std.ArrayList(ValueId) = .empty;
-        defer dedup.deinit(self.gpa);
-        if (!try collect_small_set(self.gpa, self.env, sv, max_fcn_dom, &dedup)) return invalid;
-        for (dedup.items) |dv| try self.collect_value_enums(dv);
-        return try self.schemas.add_fin_set(self.gpa, dedup.items);
-    }
-
-    fn collect_possible_const_values(
-        self: *SchemaInfer,
-        root: NodeId,
-        env0: u32,
-        bind0: u32,
-        mode0: ConstValMode,
-        out: *std.ArrayList(ValueId),
-    ) SymError!bool {
-        assert(root != invalid);
-        assert(env0 < self.env.cells.items.len);
-        assert(self.env.frozen);
-        var w: ConstValWalk = .{ .out = out };
-        w.stack[0] = .{ .node = root, .env = env0, .bind = bind0, .mode = mode0 };
-        w.sp = 1;
-        var steps: u32 = 0;
-        while (w.sp > 0) : (steps += 1) {
-            if (steps >= 512) return false;
-            w.sp -= 1;
-            const ok = try self.step_const_val_item(w.stack[w.sp], &w);
-            if (!ok and !w.backtrack()) return false;
-            if (out.items.len > max_fcn_dom * 4) return false;
-        }
-        return true;
-    }
-
-    fn step_const_val_item(self: *SchemaInfer, it: ConstValItem, w: *ConstValWalk) SymError!bool {
-        assert(it.node != invalid);
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        if (it.mode != .domain_of) {
-            if (try self.eval_const_if_level0_bound(it.node, it.env, it.bind)) |cv| {
-                if (it.mode == .val_expr) {
-                    try w.out.append(self.gpa, cv);
-                    return true;
-                }
-                return collect_small_set(self.gpa, self.env, cv, max_fcn_dom, w.out);
-            }
-        }
-        switch (self.env.node(it.node)) {
-            .label => |lb| return w.push_sub(it, lb.body, it.mode),
-            .if_expr => |ie| return w.push_sub(it, ie.then_br, it.mode) and
-                w.push_sub(it, ie.else_br, it.mode),
-            .case_expr => |ce| return self.push_const_case(ce, it, w),
-            .let_in => |li| return self.push_const_let(li, it, w),
-            .ident => |id| return self.step_const_val_ident(id, it, w),
-            .apply => |ap| return self.step_const_val_apply(ap, it, w),
-            .op => |o| return self.step_const_val_op(o, it, w),
-            .record => |rs| return self.step_const_val_record(rs, it.mode, w.out),
-            .fcn_def => |fd| return self.step_const_val_fcn_def(fd, it, w),
-            .set_filter => |sf| return it.mode == .set_elems and sf.bound.set_node != invalid and
-                w.push_sub(it, sf.bound.set_node, .set_elems),
-            else => return false,
-        }
-    }
-
-    fn push_const_case(self: *SchemaInfer, ce: anytype, it: ConstValItem, w: *ConstValWalk) bool {
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, ce.arms);
-        if (arms.len == 0) return false;
-        for (arms) |a| {
-            if (!w.push_sub(it, a.body, it.mode)) return false;
-        }
-        return ce.other == invalid or w.push_sub(it, ce.other, it.mode);
-    }
-
-    fn push_const_let(
-        self: *SchemaInfer,
-        li: anytype,
-        it: ConstValItem,
-        w: *ConstValWalk,
-    ) SymError!bool {
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        const ds = ast.AstStore.get_slice(DefId, &self.env.store.def_ids, li.defs);
-        if (ds.len > 16) return false;
-        var bh = it.bind;
-        for (ds) |d| {
-            const def = self.env.def_of(d);
-            if (def.is_recursive or def.body == invalid) return false;
-            bh = try self.push_bind(.{
-                .kind = .let_def,
-                .name = def.name,
-                .next = bh,
-                .a = d,
-                .b = it.env,
-                .c = bh,
-            });
-        }
-        return w.push_scoped(it, li.body, it.env, bh, 0);
-    }
-
-    fn step_const_val_record(
-        self: *SchemaInfer,
-        rs: ast.RangeSlice,
-        mode: ConstValMode,
-        out: *std.ArrayList(ValueId),
-    ) SymError!bool {
-        assert(self.env.frozen);
-        if (mode != .domain_of) return false;
-        const fs = ast.AstStore.get_slice(ast.FieldNode, &self.env.store.field_nodes, rs);
-        assert(fs.len < invalid);
-        for (fs) |f| {
-            try self.intern_str_id(f.name);
-            const sv = self.env.pool.mk_str(f.name) catch return error.EvalFailed;
-            try out.append(self.gpa, sv);
-        }
-        return true;
-    }
-
-    fn step_const_val_fcn_def(
-        self: *SchemaInfer,
-        fd: anytype,
-        it: ConstValItem,
-        w: *ConstValWalk,
-    ) bool {
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        if (it.mode != .domain_of or fd.rec_name != invalid) return false;
-        const bs = ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, fd.bounds);
-        if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1) return false;
-        return bs[0].set_node != invalid and w.push_sub(it, bs[0].set_node, .set_elems);
-    }
-
-    fn append_int_range(
-        self: *SchemaInfer,
-        len: usize,
-        out: *std.ArrayList(ValueId),
-    ) SymError!void {
-        for (1..len + 1) |idx| {
-            const iv = self.env.pool.mk_int(@intCast(idx)) catch return error.EvalFailed;
-            try out.append(self.gpa, iv);
-        }
-    }
-
-    fn append_schema_domain(
-        self: *SchemaInfer,
-        sid: u32,
-        out: *std.ArrayList(ValueId),
-    ) SymError!bool {
-        assert(sid < self.schemas.nodes.items.len);
-        assert(self.env.frozen);
-        const nd = self.schemas.nodes.items[sid];
-        switch (nd.kind) {
-            .record => {
-                for (self.schemas.fields.items[nd.start..][0..nd.len]) |f| {
-                    try self.intern_str_id(f.name);
-                    const sv = self.env.pool.mk_str(f.name) catch return error.EvalFailed;
-                    try out.append(self.gpa, sv);
-                }
-                return true;
-            },
-            .fcn => {
-                try out.appendSlice(self.gpa, self.schemas.keys.items[nd.start..][0..nd.len]);
-                return true;
-            },
-            .tuple => {
-                try self.append_int_range(nd.len, out);
-                return true;
-            },
-            else => return false,
-        }
-    }
-
-    fn step_const_val_ident(
-        self: *SchemaInfer,
-        id: anytype,
-        it: ConstValItem,
-        w: *ConstValWalk,
-    ) SymError!bool {
-        assert(id.name != invalid);
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        if (id.module_alias == invalid and it.bind != invalid) {
-            if (self.lookup_bind(it.bind, id.name)) |lb| {
-                if (lb.kind == .val) {
-                    const sid = if (it.mode == .val_expr) lb.b else lb.a;
-                    if (sid == invalid) return false;
-                    return self.append_schema_keys_for(sid, it.mode, w.out);
-                }
-                if (it.depth >= max_call_depth) return false;
-                if (lb.kind == .thunk) return w.push_scoped(it, lb.a, lb.b, lb.c, 1);
-                const d = self.env.def_of(lb.a);
-                if (d.is_recursive or d.body == invalid or self.env.def_params(lb.a).len != 0) {
-                    return false;
-                }
-                return w.push_scoped(it, d.body, lb.b, lb.c, 1);
-            }
-        }
-        if (it.mode != .val_expr) {
-            if (self.state_var_of(it.node, it.env, it.bind)) |sr| {
-                const sid = self.var_schemas[sr.vi];
-                if (sid == invalid) return false;
-                return self.append_schema_keys_for(sid, it.mode, w.out);
-            }
-        }
-        const nxt = self.unwrap_zero_arg_def(id.name, id.module_alias, it.env) orelse return false;
-        if (it.depth >= max_call_depth) return false;
-        return w.push_scoped(it, nxt.node, nxt.env, invalid, 1);
-    }
-
-    /// Appends the domain (`domain_of`) or the finite keys of schema `sid` to `out`.
-    fn append_schema_keys_for(
-        self: *SchemaInfer,
-        sid: u32,
-        mode: ConstValMode,
-        out: *std.ArrayList(ValueId),
-    ) SymError!bool {
-        assert(sid < self.schemas.nodes.items.len);
-        assert(self.env.frozen);
-        if (mode == .domain_of) return self.append_schema_domain(sid, out);
-        return self.append_schema_fin_keys(sid, out);
+        return const_scan.infer_possible_values_set(self, set_node, env_id, bind_id);
     }
 
     const ApplyTarget = union(enum) {
@@ -1294,7 +961,7 @@ const SchemaInfer = struct {
         unsupported,
     };
 
-    fn resolve_apply_target(
+    pub fn resolve_apply_target(
         self: *SchemaInfer,
         ap: anytype,
         env_id: u32,
@@ -1340,74 +1007,6 @@ const SchemaInfer = struct {
         const bh = (try self.push_thunk_binds(params, args, dbind, env_id, bind_id)) orelse
             return .unsupported;
         return .{ .ok = .{ .body = d.body, .env = denv, .bind = bh } };
-    }
-
-    fn step_const_val_apply(
-        self: *SchemaInfer,
-        ap: anytype,
-        it: ConstValItem,
-        w: *ConstValWalk,
-    ) SymError!bool {
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        return switch (try self.resolve_apply_target(ap, it.env, it.bind, it.depth)) {
-            .ok => |t| w.push_scoped(it, t.body, t.env, t.bind, 1),
-            .skip, .unsupported => false,
-        };
-    }
-
-    fn step_const_val_domain_op(
-        self: *SchemaInfer,
-        kind: ast.OpKind,
-        args: []const NodeId,
-        it: ConstValItem,
-        w: *ConstValWalk,
-    ) SymError!bool {
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        if (kind == .prime and args.len == 1) return w.push_sub(it, args[0], .domain_of);
-        if (kind == .fcn_single and args.len == 2) return w.push_sub(it, args[0], .val_expr);
-        if (kind == .tuple and args.len > 0 and args.len <= max_fcn_dom) {
-            try self.append_int_range(args.len, w.out);
-            return true;
-        }
-        return false;
-    }
-
-    fn push_const_set_list(
-        nodes: []const NodeId,
-        mode: ConstValMode,
-        it: ConstValItem,
-        w: *ConstValWalk,
-    ) bool {
-        assert(nodes.len <= max_fcn_dom);
-        assert(w.sp <= w.stack.len);
-        for (nodes) |n| {
-            if (!w.push_sub(it, n, mode)) return false;
-        }
-        return true;
-    }
-
-    fn step_const_val_op(
-        self: *SchemaInfer,
-        o: anytype,
-        it: ConstValItem,
-        w: *ConstValWalk,
-    ) SymError!bool {
-        assert(it.env < self.env.cells.items.len);
-        assert(w.sp <= w.stack.len);
-        const args = self.env.node_ids(o.args);
-        if (it.mode == .domain_of) return self.step_const_val_domain_op(o.kind, args, it, w);
-        if (it.mode == .val_expr) return false;
-        return switch (o.kind) {
-            .set_enum => args.len <= max_fcn_dom and
-                push_const_set_list(args, .val_expr, it, w),
-            .cup => args.len == 2 and push_const_set_list(args, .set_elems, it, w),
-            .set_diff => args.len == 2 and push_const_set_list(args[0..1], .set_elems, it, w),
-            .cap => args.len == 2 and w.push_cap(it, args[1], args[0]),
-            .domain => args.len == 1 and push_const_set_list(args[0..1], .domain_of, it, w),
-            else => false,
-        };
     }
 
     const InferTaskKind = enum(u8) { expr, set_elem };
@@ -1567,6 +1166,21 @@ const SchemaInfer = struct {
         return true;
     }
 
+    fn finish_walk_step(
+        self: *SchemaInfer,
+        comptime Task: type,
+        w: *TaskWalk(Task),
+        top: Task,
+        built: u32,
+    ) SymError!void {
+        assert(w.sp > 0);
+        assert(top.base <= w.res.items.len);
+        w.res.items.len = top.base;
+        try w.res.append(self.gpa, built);
+        if (top.dom_len > 0) w.dom_buf.items.len = top.dom_start;
+        w.sp -= 1;
+    }
+
     fn run_infer_stack(self: *SchemaInfer, first: InferTask) SymError!?u32 {
         assert(first.node != invalid);
         assert(first.env < self.env.cells.items.len);
@@ -1596,10 +1210,7 @@ const SchemaInfer = struct {
                 if (!self.unwind_cap_fail(&w)) return null;
                 continue;
             };
-            w.res.items.len = top.base;
-            try w.res.append(self.gpa, built);
-            if (top.dom_len > 0) w.dom_buf.items.len = top.dom_start;
-            w.sp -= 1;
+            try self.finish_walk_step(InferTask, &w, top.*, built);
         }
         assert(w.res.items.len == 1);
         return w.res.items[0];
@@ -1721,7 +1332,7 @@ const SchemaInfer = struct {
         }
     }
 
-    fn push_infer_let_binds(
+    pub fn push_infer_let_binds(
         self: *SchemaInfer,
         li: anytype,
         env_id: u32,
@@ -2952,10 +2563,7 @@ const SchemaInfer = struct {
             }
             const kids = w.res.items[top.base..];
             const built = (try self.close_val_schema(top.*, kids, &w.dom_buf)) orelse return null;
-            w.res.items.len = top.base;
-            try w.res.append(self.gpa, built);
-            if (top.dom_len > 0) w.dom_buf.items.len = top.dom_start;
-            w.sp -= 1;
+            try self.finish_walk_step(ValSchemaTask, &w, top.*, built);
         }
         assert(w.res.items.len == 1);
         return w.res.items[0];
@@ -3133,7 +2741,7 @@ const SchemaInfer = struct {
             .fcn => {
                 if (kids.len != top.dom_len or kids.len == 0) return null;
                 for (kids[1..]) |ks| {
-                    if (!self.schemas.eql(self.env, kids[0], ks)) return null;
+                    if (!try self.schemas.eql(self.env, kids[0], ks)) return null;
                 }
                 const dom = dom_buf.items[top.dom_start..][0..top.dom_len];
                 return try self.schemas.add_fcn_canon(self.gpa, self.env, dom, kids[0]);
@@ -3513,7 +3121,7 @@ const SchemaInfer = struct {
                     const e_opt = try self.infer_set_elem_schema_bound(args[1], fr.env, fr.bind);
                     const esid = e_opt orelse return error.Unsupported;
                     const v_sid = self.var_schemas[sr.vi];
-                    if (!self.schemas.schema_contained_in(self.env, esid, v_sid)) {
+                    if (!try self.schemas.schema_contained_in(self.env, esid, v_sid)) {
                         return error.Unsupported;
                     }
                     mask_set(&m, sr.vi);
@@ -3527,7 +3135,11 @@ const SchemaInfer = struct {
                     const rsid = (try self.infer_expr_schema_bound(args[1], fr.env, fr.bind)) orelse
                         return error.Unsupported;
                     if (self.schemas.nodes.items[rsid].kind != .fin_set or
-                        !self.schemas.schema_contained_in(self.env, rsid, self.var_schemas[sr.vi]))
+                        !try self.schemas.schema_contained_in(
+                            self.env,
+                            rsid,
+                            self.var_schemas[sr.vi],
+                        ))
                     {
                         return error.Unsupported;
                     }
@@ -3557,7 +3169,7 @@ const SchemaInfer = struct {
         if (sr.primed != is_next) return;
         const rsid = (try self.infer_expr_schema_bound(rhs, fr.env, fr.bind)) orelse
             return error.Unsupported;
-        if (!self.schemas.schema_contained_in(self.env, rsid, self.var_schemas[sr.vi])) {
+        if (!try self.schemas.schema_contained_in(self.env, rsid, self.var_schemas[sr.vi])) {
             return error.Unsupported;
         }
         mask_set(m, sr.vi);
@@ -3981,29 +3593,57 @@ const Lowerer = struct {
         return self.lin_terms.items[e.start..][0..e.len];
     }
 
-    const AllocItem = struct { sid: u32, stage: u8 = 0, base: u32 = 0 };
-    const AllocWalk = Walk(AllocItem, 128, SymValId);
-
-    /// Allocates one fresh symbolic value for schema `sid` (iterative over composite schemas).
-    fn alloc_for_schema(self: *Lowerer, sid: u32) SymError!SymValId {
-        assert(sid < self.schemas.nodes.items.len);
-        var w: AllocWalk = .{ .gpa = self.gpa };
+    fn run_sym_walk(
+        self: *Lowerer,
+        comptime Item: type,
+        init_item: Item,
+        comptime open_fn: fn (*Lowerer, *Item, *Walk(Item, 128, SymValId)) SymError!bool,
+        comptime close_fn: fn (*Lowerer, Item, []const SymValId) SymError!SymValId,
+    ) SymError!SymValId {
+        assert(self.vals.items.len < invalid);
+        assert(self.env.frozen);
+        var w: Walk(Item, 128, SymValId) = .{ .gpa = self.gpa };
         defer w.deinit();
-        w.push(.{ .sid = sid });
+        w.push(init_item);
         var steps: u32 = 0;
         while (w.sp > 0) : (steps += 1) {
             assert(steps < 4096);
             const top = &w.stack[w.sp - 1];
-            const sn = self.schemas.nodes.items[top.sid];
             if (top.stage == 0) {
-                if (try self.alloc_schema_open(sn, top, &w)) w.sp -= 1;
+                if (try open_fn(self, top, &w)) w.sp -= 1;
                 continue;
             }
-            const built = try self.alloc_schema_close(sn, w.res.items[top.base..]);
+            const built = try close_fn(self, top.*, w.res.items[top.base..]);
             try w.close_with(top.base, built);
         }
         assert(w.res.items.len == 1);
         return w.res.items[0];
+    }
+
+    const AllocItem = struct { sid: u32, stage: u8 = 0, base: u32 = 0 };
+    const AllocWalk = Walk(AllocItem, 128, SymValId);
+
+    fn open_schema_item(self: *Lowerer, top: *AllocItem, w: *AllocWalk) SymError!bool {
+        assert(top.sid < self.schemas.nodes.items.len);
+        assert(w.sp > 0);
+        return self.alloc_schema_open(self.schemas.nodes.items[top.sid], top, w);
+    }
+
+    fn close_schema_item(
+        self: *Lowerer,
+        top: AllocItem,
+        kids: []const SymValId,
+    ) SymError!SymValId {
+        assert(top.stage == 1);
+        assert(top.sid < self.schemas.nodes.items.len);
+        return self.alloc_schema_close(self.schemas.nodes.items[top.sid], kids);
+    }
+
+    /// Allocates one fresh symbolic value for schema `sid` (iterative over composite schemas).
+    fn alloc_for_schema(self: *Lowerer, sid: u32) SymError!SymValId {
+        assert(sid < self.schemas.nodes.items.len);
+        assert(self.env.frozen);
+        return self.run_sym_walk(AllocItem, .{ .sid = sid }, open_schema_item, close_schema_item);
     }
 
     fn alloc_fresh_fin_set(self: *Lowerer, keys: []const ValueId) SymError!SymValId {
@@ -4136,25 +3776,21 @@ const Lowerer = struct {
     const ConstItem = struct { val: ValueId, stage: u8 = 0, base: u32 = 0 };
     const ConstWalk = Walk(ConstItem, 128, SymValId);
 
+    fn close_const_item(
+        self: *Lowerer,
+        top: ConstItem,
+        kids: []const SymValId,
+    ) SymError!SymValId {
+        assert(top.stage == 1);
+        assert(top.val != none_val);
+        return self.close_const_val(top.val, kids);
+    }
+
     /// Iterative conversion from a constant `ValueId` to a `SymValId` (supports arbitrary nesting).
     fn sym_from_const_value(self: *Lowerer, root: ValueId) SymError!SymValId {
         assert(root != none_val);
-        var w: ConstWalk = .{ .gpa = self.gpa };
-        defer w.deinit();
-        w.push(.{ .val = root });
-        var steps: u32 = 0;
-        while (w.sp > 0) : (steps += 1) {
-            assert(steps < 4096);
-            const top = &w.stack[w.sp - 1];
-            if (top.stage == 0) {
-                if (try self.open_const_val(top, &w)) w.sp -= 1;
-                continue;
-            }
-            const built = try self.close_const_val(top.val, w.res.items[top.base..]);
-            try w.close_with(top.base, built);
-        }
-        assert(w.res.items.len == 1);
-        return w.res.items[0];
+        assert(self.env.frozen);
+        return self.run_sym_walk(ConstItem, .{ .val = root }, open_const_val, close_const_item);
     }
 
     fn open_const_val(self: *Lowerer, top: *ConstItem, w: *ConstWalk) SymError!bool {
@@ -4593,26 +4229,27 @@ const Lowerer = struct {
     const FreshItem = struct { tmpl: SymValId, stage: u8 = 0, base: u32 = 0 };
     const FreshWalk = Walk(FreshItem, 128, SymValId);
 
+    fn open_fresh_item(self: *Lowerer, top: *FreshItem, w: *FreshWalk) SymError!bool {
+        assert(top.tmpl < self.vals.items.len);
+        assert(w.sp > 0);
+        return self.open_fresh_like(self.vals.items[top.tmpl], top, w);
+    }
+
+    fn close_fresh_item(
+        self: *Lowerer,
+        top: FreshItem,
+        kids: []const SymValId,
+    ) SymError!SymValId {
+        assert(top.stage == 1);
+        assert(top.tmpl < self.vals.items.len);
+        return self.finish_ite_composite(self.vals.items[top.tmpl], kids);
+    }
+
     /// Fresh unconstrained symbolic value matching the shape of `tmpl` (arbitrary nesting).
     fn alloc_fresh_like(self: *Lowerer, root: SymValId) SymError!SymValId {
         assert(root < self.vals.items.len);
-        var w: FreshWalk = .{ .gpa = self.gpa };
-        defer w.deinit();
-        w.push(.{ .tmpl = root });
-        var steps: u32 = 0;
-        while (w.sp > 0) : (steps += 1) {
-            assert(steps < 4096);
-            const top = &w.stack[w.sp - 1];
-            const sv = self.vals.items[top.tmpl];
-            if (top.stage == 0) {
-                if (try self.open_fresh_like(sv, top, &w)) w.sp -= 1;
-                continue;
-            }
-            const built = try self.finish_ite_composite(sv, w.res.items[top.base..]);
-            try w.close_with(top.base, built);
-        }
-        assert(w.res.items.len == 1);
-        return w.res.items[0];
+        assert(self.env.frozen);
+        return self.run_sym_walk(FreshItem, .{ .tmpl = root }, open_fresh_item, close_fresh_item);
     }
 
     fn open_fresh_like(self: *Lowerer, sv: SymVal, top: *FreshItem, w: *FreshWalk) SymError!bool {
@@ -4763,12 +4400,20 @@ const Lowerer = struct {
         return collect_small_set(self.gpa, self.env, sv, max_fcn_dom, out);
     }
 
-    fn find_in_sorted_keys(self: *Lowerer, keys: []const ValueId, target: ValueId) ?usize {
+    fn find_in_sorted_keys(
+        self: *Lowerer,
+        keys: []const ValueId,
+        target: ValueId,
+    ) error{OutOfMemory}!?usize {
         assert(target != none_val);
         assert(keys.len <= max_fcn_dom * 4);
         for (keys, 0..) |k, i| {
             if (k == target) return i;
-            if (self.env.pool.value_eq(k, target) catch false) return i;
+            const eq = self.env.pool.value_eq(k, target) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
+            if (eq) return i;
         }
         return null;
     }
@@ -4877,7 +4522,7 @@ const Lowerer = struct {
                 defer extra.deinit(self.gpa);
                 for (0..r.len) |i| {
                     const el = self.set_elems.items[r.start + i];
-                    if (self.find_in_sorted_keys(univ, el.key)) |idx| {
+                    if (try self.find_in_sorted_keys(univ, el.key)) |idx| {
                         bits_out[idx] = el.lit;
                     } else {
                         try extra.append(self.gpa, smt.neg(el.lit));
@@ -4890,7 +4535,7 @@ const Lowerer = struct {
                 defer elems.deinit(self.gpa);
                 if (!try self.extract_const_domain(id, &elems)) return error.Unsupported;
                 for (elems.items) |kv| {
-                    if (self.find_in_sorted_keys(univ, kv)) |idx| {
+                    if (try self.find_in_sorted_keys(univ, kv)) |idx| {
                         bits_out[idx] = smt.lit_true;
                     } else return smt.lit_false;
                 }
@@ -6795,16 +6440,28 @@ const Lowerer = struct {
         try self.vstack.append(self.gpa, try self.mk_bool_val_def(out, out_def));
     }
 
-    fn step_cmp(self: *Lowerer) SymError!void {
+    fn pop_bin_operands(
+        self: *Lowerer,
+        force_primed: bool,
+    ) SymError!?struct { lhs: SymValId, rhs: SymValId, a: u32 } {
         const f = self.top_frame();
         assert(f.step <= 1);
-        if (try self.begin_operand(f, false)) return;
-        const kind: ast.OpKind = @fromBackingInt(@intCast(f.a));
+        assert(self.frames.items.len > 0);
+        if (try self.begin_operand(f, force_primed)) return null;
+        const a = f.a;
         _ = self.frames.pop();
         const rhs = self.vstack.pop().?;
         const lhs = self.vstack.pop().?;
         assert(lhs < self.vals.items.len);
         assert(rhs < self.vals.items.len);
+        return .{ .lhs = lhs, .rhs = rhs, .a = a };
+    }
+
+    fn step_cmp(self: *Lowerer) SymError!void {
+        const ops = (try self.pop_bin_operands(false)) orelse return;
+        const kind: ast.OpKind = @fromBackingInt(@intCast(ops.a));
+        const lhs = ops.lhs;
+        const rhs = ops.rhs;
         const lit = switch (kind) {
             .eq => try self.encode_eq(lhs, rhs),
             .ne => smt.neg(try self.encode_eq(lhs, rhs)),
@@ -6842,15 +6499,10 @@ const Lowerer = struct {
     }
 
     fn step_arith(self: *Lowerer) SymError!void {
-        const f = self.top_frame();
-        assert(f.step <= 1);
-        if (try self.begin_operand(f, false)) return;
-        const kind: ast.OpKind = @fromBackingInt(@intCast(f.a));
-        _ = self.frames.pop();
-        const rhs = self.vstack.pop().?;
-        const lhs = self.vstack.pop().?;
-        assert(lhs < self.vals.items.len);
-        assert(rhs < self.vals.items.len);
+        const ops = (try self.pop_bin_operands(false)) orelse return;
+        const kind: ast.OpKind = @fromBackingInt(@intCast(ops.a));
+        const lhs = ops.lhs;
+        const rhs = ops.rhs;
         if (self.vals.items[lhs] != .int_v or self.vals.items[rhs] != .int_v) {
             return error.Unsupported;
         }
@@ -6915,16 +6567,10 @@ const Lowerer = struct {
         self: *Lowerer,
         rel: enum { in_set, unchanged, subseteq },
     ) SymError!void {
-        assert(self.frames.items.len > 0);
-        const f = self.top_frame();
-        assert(f.step <= 1);
-        if (try self.begin_operand(f, rel == .unchanged)) return;
-        const negate = rel == .in_set and f.a != 0;
-        _ = self.frames.pop();
-        const rhs = self.vstack.pop().?;
-        const lhs = self.vstack.pop().?;
-        assert(lhs < self.vals.items.len);
-        assert(rhs < self.vals.items.len);
+        const ops = (try self.pop_bin_operands(rel == .unchanged)) orelse return;
+        const negate = rel == .in_set and ops.a != 0;
+        const lhs = ops.lhs;
+        const rhs = ops.rhs;
         const raw = switch (rel) {
             .in_set => try self.encode_in_set(lhs, rhs),
             .unchanged => try self.encode_eq(lhs, rhs),
@@ -7458,7 +7104,7 @@ const Lowerer = struct {
         defer rvals.deinit(self.gpa);
         try self.append_fcn_entries(rhs, &rkeys, &rvals);
         for (rkeys.items, rvals.items) |rk, rv| {
-            if (self.find_in_sorted_keys(keys.items, rk) == null) {
+            if ((try self.find_in_sorted_keys(keys.items, rk)) == null) {
                 try keys.append(self.gpa, rk);
                 try vals.append(self.gpa, rv);
             }
@@ -7471,7 +7117,8 @@ const Lowerer = struct {
         }
         var svals: [max_fcn_dom]SymValId = undefined;
         for (skeys.items, 0..) |sk, i| {
-            const idx = self.find_in_sorted_keys(keys.items, sk) orelse return error.Unsupported;
+            const idx = (try self.find_in_sorted_keys(keys.items, sk)) orelse
+                return error.Unsupported;
             svals[i] = vals.items[idx];
         }
         const combined = try self.mk_fcn_canon(skeys.items, svals[0..skeys.items.len]);
@@ -8055,6 +7702,32 @@ const Lowerer = struct {
         }
     }
 
+    fn enter_quant_domain(
+        self: *Lowerer,
+        f: *Frame,
+    ) SymError!struct { set_id: SymValId, qstart: u32, ok: bool } {
+        assert(f.step == 0);
+        assert(self.quant_vals.items.len == self.quant_bits.items.len);
+        const set_id = self.vstack.pop().?;
+        const sdef = self.get_val_def(set_id);
+        f.def_lit = if (f.def_lit == smt.lit_true)
+            sdef
+        else
+            try self.solver.mk_and(&.{ f.def_lit, sdef });
+        const qstart: u32 = @intCast(self.quant_vals.items.len);
+        const ok = try self.extract_fin_domain(set_id, &self.quant_vals, &self.quant_bits);
+        return .{ .set_id = set_id, .qstart = qstart, .ok = ok };
+    }
+
+    fn begin_quant_finite_iter(self: *Lowerer, f: *Frame, qstart: u32, qlen: u32) void {
+        assert(qstart + qlen <= self.quant_vals.items.len);
+        assert(self.quant_vals.items.len == self.quant_bits.items.len);
+        f.a = qstart;
+        f.b = qlen;
+        f.step = 1;
+        f.c = @intCast(self.vstack.items.len);
+    }
+
     fn step_quant_finite(self: *Lowerer) SymError!void {
         const f = self.top_frame();
         assert(f.kind == .quant_finite_step);
@@ -8063,22 +7736,11 @@ const Lowerer = struct {
         const q = self.env.node(f.node).quant;
         const info = self.quant_slot_info(q.bounds, f.d) orelse return error.Unsupported;
         if (f.step == 0) {
-            const set_id = self.vstack.pop().?;
-            const sdef = self.get_val_def(set_id);
-            f.def_lit = if (f.def_lit == smt.lit_true)
-                sdef
-            else
-                try self.solver.mk_and(&.{ f.def_lit, sdef });
-            const qstart: u32 = @intCast(self.quant_vals.items.len);
-            if (!try self.extract_fin_domain(set_id, &self.quant_vals, &self.quant_bits)) {
-                return error.Unsupported;
-            }
-            const qlen: u32 = @intCast(self.quant_vals.items.len - qstart);
+            const dom = try self.enter_quant_domain(f);
+            if (!dom.ok) return error.Unsupported;
+            const qlen: u32 = @intCast(self.quant_vals.items.len - dom.qstart);
             if (qlen > max_quant_expand) return error.Unsupported;
-            f.a = qstart;
-            f.b = qlen;
-            f.step = 1;
-            f.c = @intCast(self.vstack.items.len);
+            self.begin_quant_finite_iter(f, dom.qstart, qlen);
         }
         const idx = f.step - 1;
         if (idx < f.b) {
@@ -8138,24 +7800,16 @@ const Lowerer = struct {
         const info = self.quant_slot_info(q.bounds, f.d) orelse return error.Unsupported;
         const vname = self.env.str_ids(info.bound.names)[info.name_idx];
         if (f.step == 0) {
-            const set_id = self.vstack.pop().?;
-            const sdef = self.get_val_def(set_id);
-            f.def_lit = if (f.def_lit == smt.lit_true)
-                sdef
-            else
-                try self.solver.mk_and(&.{ f.def_lit, sdef });
-            const qstart: u32 = @intCast(self.quant_vals.items.len);
-            if (try self.extract_fin_domain(set_id, &self.quant_vals, &self.quant_bits)) {
-                const qlen: u32 = @intCast(self.quant_vals.items.len - qstart);
+            const dom = try self.enter_quant_domain(f);
+            const set_id = dom.set_id;
+            if (dom.ok) {
+                const qlen: u32 = @intCast(self.quant_vals.items.len - dom.qstart);
                 if (self.vals.items[set_id] == .fin_set_v or qlen <= 16) {
                     f.kind = .quant_finite_step;
-                    f.a = qstart;
-                    f.b = qlen;
-                    f.step = 1;
-                    f.c = @intCast(self.vstack.items.len);
+                    self.begin_quant_finite_iter(f, dom.qstart, qlen);
                     return;
                 }
-                self.pop_quant_domain(qstart);
+                self.pop_quant_domain(dom.qstart);
             }
             const sk = try self.alloc_skolem_for_set(set_id);
             const dom_lit = try self.encode_in_set(sk, set_id);
@@ -8423,6 +8077,30 @@ const Lowerer = struct {
 
     const Expanded = struct { node: NodeId, env: u32, bind: u32 };
 
+    fn push_param_thunks(
+        self: *Lowerer,
+        params: []const ast.Param,
+        args: []const NodeId,
+        head: u32,
+        env_id: u32,
+        bind_id: u32,
+    ) SymError!u32 {
+        assert(params.len == args.len);
+        assert(env_id < self.env.cells.items.len);
+        var bh = head;
+        for (params, args) |prm, a| {
+            bh = try self.push_bind(.{
+                .kind = .thunk,
+                .name = prm.name,
+                .next = bh,
+                .a = a,
+                .b = env_id,
+                .c = bind_id,
+            });
+        }
+        return bh;
+    }
+
     fn expand_enabled_def(self: *Lowerer, n: NodeId, env_id: u32, bind_id: u32) SymError!?Expanded {
         assert(n != invalid);
         assert(env_id < self.env.cells.items.len);
@@ -8438,17 +8116,7 @@ const Lowerer = struct {
                     const d = self.env.def_of(lb.a);
                     const params = self.env.def_params(lb.a);
                     if (d.is_recursive or d.body == invalid or params.len != args.len) return null;
-                    var bh = lb.c;
-                    for (params, args) |prm, a| {
-                        bh = try self.push_bind(.{
-                            .kind = .thunk,
-                            .name = prm.name,
-                            .next = bh,
-                            .a = a,
-                            .b = env_id,
-                            .c = bind_id,
-                        });
-                    }
+                    const bh = try self.push_param_thunks(params, args, lb.c, env_id, bind_id);
                     return .{ .node = d.body, .env = lb.b, .bind = bh };
                 }
                 return null;
@@ -8462,17 +8130,7 @@ const Lowerer = struct {
         if (d.is_recursive or d.inst_id != invalid or d.body == invalid or params.len != rest.len) {
             return null;
         }
-        var bh: u32 = invalid;
-        for (params, rest) |prm, a| {
-            bh = try self.push_bind(.{
-                .kind = .thunk,
-                .name = prm.name,
-                .next = bh,
-                .a = a,
-                .b = env_id,
-                .c = bind_id,
-            });
-        }
+        const bh = try self.push_param_thunks(params, rest, invalid, env_id, bind_id);
         return .{ .node = d.body, .env = self.env.scopes.items[res.scope].root, .bind = bh };
     }
 
@@ -10611,6 +10269,45 @@ const Prover = struct {
         return first_failing_inv_concrete(self.gpa, self.env, s1_vals);
     }
 
+    const ReachTrace = struct { rows: []ValueId, acts: []i32 };
+
+    fn decode_and_verify_reach(
+        self: *Prover,
+        tlow: *Lowerer,
+        states: []const []SymValId,
+        d: u32,
+        extra_row: ?[]const ValueId,
+        last_act: ?i32,
+    ) SymError!?ReachTrace {
+        const n = self.env.var_count();
+        assert(tlow.solver.has_model and states.len == d + 1);
+        assert((extra_row == null) == (last_act == null));
+        const trace_len: usize = @as(usize, d) + 1 + @intFromBool(extra_row != null);
+        const rows = try self.gpa.alloc(ValueId, trace_len * n);
+        errdefer self.gpa.free(rows);
+        for (0..d + 1) |t| {
+            for (0..n) |v| rows[t * n + v] = try tlow.decode_sym_val(states[t][v]);
+        }
+        if (extra_row) |er| {
+            assert(er.len == n);
+            @memcpy(rows[(d + 1) * n .. (d + 2) * n], er);
+        }
+        const acts = try self.gpa.alloc(i32, trace_len);
+        errdefer self.gpa.free(acts);
+        acts[0] = -1;
+        if (last_act) |la| acts[d + 1] = la;
+        if (self.sym_const_ids.items.len == 0) {
+            if (!try self.verify_reach_prefix(tlow, d, rows, acts)) {
+                self.gpa.free(acts);
+                self.gpa.free(rows);
+                return null;
+            }
+        } else {
+            for (1..d + 1) |t| acts[t] = 0;
+        }
+        return .{ .rows = rows, .acts = acts };
+    }
+
     fn finish_bmc_reachable(
         self: *Prover,
         old_cti: *CtiResult,
@@ -10623,27 +10320,15 @@ const Prover = struct {
         assert(states.len == d + 1);
         assert(inv_lits.len == self.env.invariants.items.len);
         const n = self.env.var_count();
-        const trace_len: usize = d + 1;
-        const rows = try self.gpa.alloc(ValueId, trace_len * n);
-        defer self.gpa.free(rows);
-        for (0..trace_len) |t| {
-            for (0..n) |v| rows[t * n + v] = try tlow.decode_sym_val(states[t][v]);
-        }
-        const acts = try self.gpa.alloc(i32, trace_len);
-        defer self.gpa.free(acts);
-        acts[0] = -1;
-        if (self.sym_const_ids.items.len == 0) {
-            if (!try self.verify_reach_prefix(tlow, d, rows, acts)) {
-                return self.finish_triage_unknown(old_cti, d, .verify_failed);
-            }
-        } else {
-            for (1..trace_len) |t| acts[t] = 0;
-        }
-        const s0_vals = rows[(d - 1) * n .. d * n];
-        const s1_vals = rows[d * n .. (d + 1) * n];
+        const rt = (try self.decode_and_verify_reach(tlow, states, d, null, null)) orelse
+            return self.finish_triage_unknown(old_cti, d, .verify_failed);
+        defer self.gpa.free(rt.rows);
+        defer self.gpa.free(rt.acts);
+        const s0_vals = rt.rows[(d - 1) * n .. d * n];
+        const s1_vals = rt.rows[d * n .. (d + 1) * n];
         const vname = (try self.find_bmc_viol_inv(tlow, s1_vals, inv_lits)) orelse
             return self.finish_triage_unknown(old_cti, d, .verify_failed);
-        const vc: VerifiedCti = .{ .violated_inv = vname, .act_idx = acts[d] };
+        const vc: VerifiedCti = .{ .violated_inv = vname, .act_idx = rt.acts[d] };
         var new_cti = try self.build_cti_two_state(tlow, vc, s0_vals, s1_vals);
         errdefer if (new_cti.violated_invariant.len > 0) new_cti.deinit(self.gpa);
         new_cti.reach_depth = d - 1;
@@ -10652,8 +10337,8 @@ const Prover = struct {
             new_cti.reach_trace_text = try format_trace(
                 self.gpa,
                 self.env,
-                rows,
-                acts,
+                rt.rows,
+                rt.acts,
                 self.opts.diff_trace,
             );
         }
@@ -10713,43 +10398,22 @@ const Prover = struct {
         assert(tlow.solver.has_model);
         assert(states.len == d + 1);
         assert(s1_vals.len == self.env.var_count());
-        const n = self.env.var_count();
-        const trace_len: usize = d + 2;
-        const rows = try self.gpa.alloc(ValueId, trace_len * n);
-        defer self.gpa.free(rows);
-        for (0..d + 1) |t| {
-            for (0..n) |v| rows[t * n + v] = try tlow.decode_sym_val(states[t][v]);
-        }
-        @memcpy(rows[(d + 1) * n .. (d + 2) * n], s1_vals);
-        const acts = try self.gpa.alloc(i32, trace_len);
-        defer self.gpa.free(acts);
-        acts[0] = -1;
-        acts[d + 1] = cti_act;
-
-        if (self.sym_const_ids.items.len == 0) {
-            if (!try self.verify_reach_prefix(tlow, d, rows, acts)) {
-                return self.finish_triage_unknown(cti, d, .verify_failed);
-            }
-        } else {
-            for (1..d + 1) |t| acts[t] = 0;
-        }
+        const rt = (try self.decode_and_verify_reach(tlow, states, d, s1_vals, cti_act)) orelse
+            return self.finish_triage_unknown(cti, d, .verify_failed);
+        defer self.gpa.free(rt.rows);
+        defer self.gpa.free(rt.acts);
         cti.reach_depth = d;
         cti.triage_depth_explored = d;
         if (self.opts.include_reach_trace) {
             cti.reach_trace_text = try format_trace(
                 self.gpa,
                 self.env,
-                rows,
-                acts,
+                rt.rows,
+                rt.acts,
                 self.opts.diff_trace,
             );
         }
-        const msg = try std.fmt.allocPrint(
-            self.gpa,
-            "Consecution failed on {s} and CTI pre-state s0 is REACHABLE in {d} step(s).",
-            .{ cti.violated_invariant, d },
-        );
-        return self.finish_with_msg(.reachable_bug, true, false, msg, cti);
+        return self.wrap_reachable_result(cti, d);
     }
 
     fn verify_reach_prefix(
@@ -10975,7 +10639,10 @@ const Prover = struct {
             list.deinit(self.gpa);
         }
         for (s0_vals, s1_vals, 0..) |v0, v1, i| {
-            const same = v0 == v1 or (self.env.pool.value_eq(v0, v1) catch false);
+            const same = v0 == v1 or (self.env.pool.value_eq(v0, v1) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            });
             if (same) continue;
             const nm = try self.gpa.dupe(u8, pre[i].name);
             errdefer self.gpa.free(nm);

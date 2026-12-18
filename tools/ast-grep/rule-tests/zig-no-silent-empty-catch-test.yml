@@ -1,0 +1,49 @@
+id: zig-no-silent-empty-catch
+valid:
+  - |
+    fn f(io: std.Io, path: []const u8) void {
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+  - |
+    fn f(io: std.Io, dir: []const u8) void {
+        defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    }
+  - |
+    fn f(mem: []u8) void {
+        std.posix.madvise(mem.ptr, mem.len, std.posix.MADV.HUGEPAGE) catch {};
+    }
+  - |
+    fn f() void {
+        bw.print("x", .{}) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+    }
+  - |
+    fn f(io: std.Io, parent: []const u8) !void {
+        ensure_dir_path(io, parent) catch |err| return fail(err);
+    }
+  - |
+    test "tests may ignore cleanup errors" {
+        write() catch {};
+    }
+invalid:
+  - |
+    fn f() void {
+        write() catch {};
+    }
+  - |
+    fn f(io: std.Io, parent: []const u8) void {
+        mem_util.ensure_dir_path(io, parent) catch {};
+    }
+  - |
+    fn f(bw: *std.Io.Writer) void {
+        bw.print("hi", .{}) catch {};
+    }
+  - |
+    fn f(out: *std.Io.Writer) void {
+        out.flush() catch {};
+    }
+  - |
+    fn f(x: []const u8) void {
+        write(get_name(deleteFile(x))) catch {};
+    }

@@ -29,7 +29,6 @@ const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
 const CompiledModel = general_ir.CompiledModel;
 const PackedCode = general_ir.PackedCode;
-const UnitSpan = jc.UnitSpan;
 
 pub const supported: bool = builtin.target.cpu.arch == .aarch64 and
     (builtin.target.os.tag == .macos or builtin.target.os.tag == .linux);
@@ -54,7 +53,11 @@ const r_cbase: a64.Reg = .x28;
 // TOS cache register (the second one is `mac_a64.R.tos[1]`):
 const r_tos0: a64.Reg = mac_a64.R.tos[0];
 
-pub const NativeJit = jc.NativeJit(supported, compile_units, jc.free_a64_exec_mem);
+pub const NativeJit = jc.NativeJit(
+    supported,
+    lc.CompileUnit(JitCompiler).run,
+    jc.free_a64_exec_mem,
+);
 
 const JumpPatch = arch.JumpPatch;
 const ColdStub = arch.ColdStub;
@@ -748,26 +751,33 @@ const JitCompiler = struct {
 
     // ---------------------------------------------------------------- Tier A/B inline call helpers
 
-    pub fn emit_check_u64_err(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and self.exit_epilogue_pos > 0);
-        try self.a.lsr_ri64(.x9, .x0, 32);
-        const j_ok = try self.a.cbz_placeholder(true, .x9);
+    fn emit_check_err(
+        self: *JitCompiler,
+        comptime is_u32: bool,
+        abs_pc: u32,
+    ) error{OutOfMemory}!void {
+        assert(abs_pc < self.code.len);
+        assert(self.exit_epilogue_pos > 0);
+        const j_ok = if (is_u32)
+            try self.a.cbz_placeholder(false, .x0)
+        else blk: {
+            try self.a.lsr_ri64(.x9, .x0, 32);
+            break :blk try self.a.cbz_placeholder(true, .x9);
+        };
         try self.a.mov_ri32(.x9, abs_pc);
         try self.a.str_u32(.x9, r_ctx, jc.off_oval);
         try self.a.b_to(self.exit_epilogue_pos);
         self.a.patch_cond(j_ok);
+        if (is_u32) try self.a.ldr_u64(r_sp, r_ctx, jc.off_sp);
         try self.a.ldp_off(r_pent, r_pids, r_ctx, jc.off_pent);
     }
 
+    pub fn emit_check_u64_err(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
+        return self.emit_check_err(false, abs_pc);
+    }
+
     pub fn emit_check_u32_err(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and self.exit_epilogue_pos > 0);
-        const j_ok = try self.a.cbz_placeholder(false, .x0);
-        try self.a.mov_ri32(.x9, abs_pc);
-        try self.a.str_u32(.x9, r_ctx, jc.off_oval);
-        try self.a.b_to(self.exit_epilogue_pos);
-        self.a.patch_cond(j_ok);
-        try self.a.ldr_u64(r_sp, r_ctx, jc.off_sp);
-        try self.a.ldp_off(r_pent, r_pids, r_ctx, jc.off_pent);
+        return self.emit_check_err(true, abs_pc);
     }
 
     // ---------------------------------------------------------------- ISA-specific cold stubs
@@ -844,18 +854,6 @@ const JitCompiler = struct {
         try self.a.b_to(cs.resume_pos);
     }
 };
-
-fn compile_units(
-    gpa: std.mem.Allocator,
-    model: *const CompiledModel,
-    pool: *const value.ValuePool,
-    pcode: ?*const PackedCode,
-    schema: ?*const PackedSchema,
-    code: []const Inst,
-    units: []const UnitSpan,
-) error{OutOfMemory}!rt.CodeBuf {
-    return lc.compile_units(JitCompiler, gpa, model, pool, pcode, schema, code, units);
-}
 
 comptime {
     arch.conform(JitCompiler);

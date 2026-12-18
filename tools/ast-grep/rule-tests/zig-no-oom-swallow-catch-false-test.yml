@@ -1,0 +1,37 @@
+id: zig-no-oom-swallow-catch-false
+valid:
+  - |
+    fn f(pool: *Pool, a: u32, b: u32) error{OutOfMemory}!bool {
+        return pool.value_eq(a, b) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => false,
+        };
+    }
+  - |
+    fn f(pool: *Pool, a: u32, b: u32) error{OutOfMemory}!bool {
+        return pool.value_eq(a, b) catch |e|
+            if (e == error.OutOfMemory) return error.OutOfMemory else false;
+    }
+  - |
+    fn f(pool: *Pool, a: u32, b: u32) !bool {
+        return try pool.value_eq(a, b);
+    }
+  - |
+    test "tests may use catch false" {
+        const ok = work() catch false;
+        _ = ok;
+    }
+invalid:
+  - |
+    fn f() bool {
+        return work() catch false;
+    }
+  - |
+    fn f(pool: *Pool, a: u32, b: u32) bool {
+        const eq = a == b or (pool.value_eq(a, b) catch false);
+        return eq;
+    }
+  - |
+    fn f(pool: *Pool, a: u32, b: u32) void {
+        if (pool.value_eq(a, b) catch false) return;
+    }

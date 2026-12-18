@@ -7,7 +7,6 @@
 //! All AST traversals and definition reachability walks use explicit bounded worklists (zero
 //! runtime recursion).
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const ast_kids = @import("ast_kids.zig");
@@ -20,6 +19,7 @@ const mem_util = @import("mem_util.zig");
 const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
 const pipeline = @import("pipeline.zig");
+const trf = @import("tool_report_fmt.zig");
 const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -28,14 +28,14 @@ const DefId = ast.DefId;
 const StrId = intern.StrId;
 const invalid_id = ast.invalid_id;
 
-pub const exit_usage: u8 = 1;
-pub const exit_gate_failed: u8 = 24;
+pub const exit_usage = trf.exit_usage;
+pub const exit_gate_failed = trf.exit_gate_failed;
 pub const walk_steps_max: u32 = 1 << 20;
 pub const mutants_hard_cap: u32 = 4096;
 pub const default_max_mutants: u32 = 128;
 pub const cfg_size_max: u32 = 1 << 20;
 const snippet_max: usize = 72;
-pub const workers_max: u32 = 1024;
+pub const workers_max = trf.workers_max;
 /// Expression walks pop a LIFO stack in source order; `Subst` expressions are never mutated.
 const walk_opts: ast_kids.VisitOpts = .{ .include_let_insts = false, .reverse = true };
 
@@ -1553,14 +1553,7 @@ fn emit_arith_mutants(
 
 // ==================================================================== runner
 
-/// Milliseconds since `start` (0 where there is no clock).
-pub fn elapsed_ms_since(io: std.Io, start: std.Io.Timestamp) u64 {
-    if (comptime builtin.target.os.tag == .freestanding) return 0;
-    const ms = start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
-    assert(ms < 1 << 50);
-    assert(start.nanoseconds >= 0);
-    return @intCast(@max(ms, 0));
-}
+pub const elapsed_ms_since = trf.elapsed_ms_since;
 
 /// Where a specification is loaded from.
 pub const SpecSource = union(enum) {
@@ -1843,7 +1836,7 @@ fn evaluate_one_mutant(
     assert(res.killed == res.killed_oracle + res.killed_deadlock + res.killed_assumption);
 }
 
-fn finalize_score(gpa: Allocator, res: *MutateResult, elapsed_ms: u64) !void {
+pub fn finalize_score(gpa: Allocator, res: *MutateResult, elapsed_ms: u64) !void {
     assert(elapsed_ms < 1 << 50);
     assert(res.status == .ok);
     res.elapsed_ms = elapsed_ms;
@@ -1964,12 +1957,7 @@ fn write_surviving_mutants(
 pub fn write_json(w: *std.Io.Writer, res: *const MutateResult) std.Io.Writer.Error!void {
     assert(res.killed + res.survived <= res.reports.items.len);
     assert(res.elapsed_ms < 1 << 50);
-    try w.writeAll("{\"status\":");
-    try json_doc.write_json_string(w, res.status.label());
-    if (res.message) |m| {
-        try w.writeAll(",\"message\":");
-        try json_doc.write_json_string(w, m);
-    }
+    try trf.write_status_header_json(w, res.status.label(), res.message);
     try w.print(
         ",\"baseline\":{{\"status\":\"{s}\",\"distinct\":{d}," ++
             "\"generated\":{d},\"elapsed_ms\":{d}}}",
@@ -2059,174 +2047,19 @@ const mutate_usage =
     \\
 ;
 
-/// Command-line state every `ttla` quality subcommand (`mutate`, `quality`, `suite`) shares.
-pub const CliBase = struct {
-    /// The one positional argument (a spec or a suite manifest).
-    positional: ?[]const u8 = null,
-    help: bool = false,
-    lib_dirs: std.ArrayList([]const u8) = .empty,
-
-    pub fn deinit(self: *CliBase, gpa: Allocator) void {
-        assert(self.lib_dirs.items.len <= 256);
-        assert(self.positional == null or self.positional.?.len > 0);
-        self.lib_dirs.deinit(gpa);
-    }
-};
-
-/// What a subcommand says to the user.
-pub const CliText = struct {
-    usage: []const u8,
-    /// Printed (followed by the usage) when the positional argument is missing.
-    missing: []const u8,
-    /// Printed for an empty positional argument; null: fail without a message.
-    empty_positional: ?[]const u8 = null,
-};
-
-/// Parses `argv` into `cli`, whose type has a `base: CliBase`, `fn parse_flag(*Cli, arg) bool`
-/// for flags without a value and `fn parse_valued(*Cli, gpa, cpu_count, arg, val, w) !bool` for
-/// options with one. Returns the exit code when the command is already decided (help, bad
-/// usage, missing positional), or null when `cli.base.positional` is ready to run.
-pub fn start_cli(
-    comptime Cli: type,
-    gpa: Allocator,
-    cpu_count: u32,
-    env_libs: []const []const u8,
-    argv: []const []const u8,
-    w: *std.Io.Writer,
-    cli: *Cli,
-    text: CliText,
-) !?u8 {
-    assert(cpu_count >= 1);
-    assert(argv.len < std.math.maxInt(u32));
-    for (env_libs) |d| try cli.base.lib_dirs.append(gpa, d);
-    if (!try parse_cli_argv(Cli, gpa, cpu_count, argv, cli, w, text)) return exit_usage;
-    if (cli.base.help) {
-        try w.writeAll(text.usage);
-        return 0;
-    }
-    if (cli.base.positional == null) {
-        try w.writeAll(text.missing);
-        try w.writeAll(text.usage);
-        return exit_usage;
-    }
-    return null;
-}
-
-fn parse_cli_argv(
-    comptime Cli: type,
-    gpa: Allocator,
-    cpu_count: u32,
-    argv: []const []const u8,
-    out: *Cli,
-    w: *std.Io.Writer,
-    text: CliText,
-) !bool {
-    assert(cpu_count >= 1);
-    assert(out.base.positional == null);
-    var i: usize = 0;
-    while (i < argv.len) : (i += 1) {
-        const arg = argv[i];
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-help") or
-            std.mem.eql(u8, arg, "-h"))
-        {
-            out.base.help = true;
-            return true;
-        } else if (std.mem.eql(u8, arg, "-json") or std.mem.eql(u8, arg, "--json")) {
-            out.opts.json_output = true;
-        } else if (std.mem.startsWith(u8, arg, "-DTLA-Library=")) {
-            try append_lib_list(gpa, &out.base.lib_dirs, arg["-DTLA-Library=".len..]);
-        } else if (out.parse_flag(arg)) {
-            continue;
-        } else if (arg.len > 0 and arg[0] == '-') {
-            if (!try parse_valued_cli(Cli, gpa, cpu_count, argv, &i, out, w)) return false;
-        } else if (out.base.positional == null) {
-            if (arg.len == 0) {
-                if (text.empty_positional) |msg| try w.writeAll(msg);
-                return false;
-            }
-            out.base.positional = arg;
-        } else {
-            try w.print("Error: unexpected extra argument {s}\n", .{arg});
-            return false;
-        }
-    }
-    return true;
-}
-
-fn parse_valued_cli(
-    comptime Cli: type,
-    gpa: Allocator,
-    cpu_count: u32,
-    argv: []const []const u8,
-    idx: *usize,
-    out: *Cli,
-    w: *std.Io.Writer,
-) !bool {
-    const arg = argv[idx.*];
-    assert(arg.len > 0 and arg[0] == '-');
-    assert(cpu_count >= 1);
-    if (idx.* + 1 >= argv.len) {
-        try w.print("Error: missing value for option {s}\n", .{arg});
-        return false;
-    }
-    const val = argv[idx.* + 1];
-    if (std.mem.eql(u8, arg, "-DTLA-Library")) {
-        try append_lib_list(gpa, &out.base.lib_dirs, val);
-    } else if (std.mem.eql(u8, arg, "--workers") or std.mem.eql(u8, arg, "-workers")) {
-        out.opts.workers = parse_workers(val, cpu_count) orelse {
-            try w.print("Error: invalid workers value: {s}\n", .{val});
-            return false;
-        };
-    } else if (!try out.parse_valued(gpa, cpu_count, arg, val, w)) {
-        return false;
-    }
-    idx.* += 1;
-    return true;
-}
-
-/// The worker count of `--workers VAL`: `auto` or 1..`workers_max`; null when invalid.
-pub fn parse_workers(val: []const u8, cpu_count: u32) ?u32 {
-    assert(cpu_count >= 1);
-    if (std.mem.eql(u8, val, "auto")) return @min(cpu_count, workers_max);
-    const n = std.fmt.parseUnsigned(u32, val, 10) catch 0;
-    const res: ?u32 = if (n == 0 or n > workers_max) null else n;
-    assert(res == null or res.? >= 1);
-    assert(res == null or res.? <= workers_max);
-    return res;
-}
-
-/// Appends the entries of a `:`-separated (`;` on Windows) directory list.
-pub fn append_lib_list(gpa: Allocator, list: *std.ArrayList([]const u8), raw: []const u8) !void {
-    assert(list.items.len <= 256);
-    assert(raw.len < std.math.maxInt(u32));
-    const sep: u8 = if (comptime builtin.target.os.tag == .windows) ';' else ':';
-    var it = std.mem.splitScalar(u8, raw, sep);
-    while (it.next()) |item| {
-        if (item.len > 0 and list.items.len < 256) try list.append(gpa, item);
-    }
-}
-
-/// `val` as an unsigned integer; null (after reporting `--name`) when it is not one.
-fn parse_uint_option(
-    comptime T: type,
-    name: []const u8,
-    val: []const u8,
-    w: *std.Io.Writer,
-) !?T {
-    assert(name.len > 0);
-    assert(@typeInfo(T).int.signedness == .unsigned);
-    return std.fmt.parseUnsigned(T, val, 10) catch {
-        try w.print("Error: invalid --{s} value: {s}\n", .{ name, val });
-        return null;
-    };
-}
+pub const CliBase = trf.CliBase;
+pub const CliText = trf.CliText;
+pub const start_cli = trf.start_cli;
+pub const parse_workers = trf.parse_workers;
+pub const append_lib_list = trf.append_lib_list;
+pub const write_report = trf.write_report;
 
 const ParsedCli = struct {
     base: CliBase = .{},
     config: ?[]const u8 = null,
     opts: MutateOptions = .{},
 
-    fn deinit(self: *ParsedCli, gpa: Allocator) void {
+    pub fn deinit(self: *ParsedCli, gpa: Allocator) void {
         assert(self.opts.workers >= 1);
         self.base.deinit(gpa);
     }
@@ -2255,10 +2088,8 @@ const ParsedCli = struct {
         _ = gpa;
         assert(arg.len > 0 and arg[0] == '-');
         assert(cpu_count >= 1);
-        if (std.mem.eql(u8, arg, "-config") or std.mem.eql(u8, arg, "--config")) {
-            if (val.len == 0) return false;
-            self.config = val;
-        } else if (std.mem.eql(u8, arg, "--min-score") or std.mem.eql(u8, arg, "-min-score")) {
+        if (trf.parse_config_flag(arg, val, &self.config)) |ok| return ok;
+        if (std.mem.eql(u8, arg, "--min-score") or std.mem.eql(u8, arg, "-min-score")) {
             const f = std.fmt.parseFloat(f64, val) catch -1.0;
             if (!std.math.isFinite(f) or f < 0.0 or f > 100.0) {
                 try w.print("Error: --min-score expects 0..100, got {s}\n", .{val});
@@ -2277,13 +2108,13 @@ const ParsedCli = struct {
         assert(self.opts.workers >= 1);
         const name = if (std.mem.startsWith(u8, arg, "--")) arg[2..] else arg[1..];
         if (std.mem.eql(u8, name, "max-mutants")) {
-            const n = try parse_uint_option(u32, name, val, w);
+            const n = try trf.parse_uint_option(u32, name, val, w);
             self.opts.max_mutants = n orelse return false;
         } else if (std.mem.eql(u8, name, "timeout-ms")) {
-            const n = try parse_uint_option(u64, name, val, w);
+            const n = try trf.parse_uint_option(u64, name, val, w);
             self.opts.timeout_ms = n orelse return false;
         } else if (std.mem.eql(u8, name, "depth-limit")) {
-            const n = try parse_uint_option(u32, name, val, w);
+            const n = try trf.parse_uint_option(u32, name, val, w);
             self.opts.depth_limit = n orelse return false;
         } else {
             try w.print("Error: unsupported mutate option {s}\n", .{arg});
@@ -2293,13 +2124,15 @@ const ParsedCli = struct {
     }
 };
 
-/// Emits `res` using `mod.write_json` or `mod.write_text` and returns `res.exit_code()`.
-pub fn write_report(w: *std.Io.Writer, json: bool, res: anytype, comptime mod: type) !u8 {
-    comptime assert(@hasDecl(mod, "write_json"));
-    comptime assert(@hasDecl(mod, "write_text"));
-    assert(res.elapsed_ms < 1 << 50);
-    if (json) try mod.write_json(w, res) else try mod.write_text(w, res);
-    return res.exit_code();
+fn exec_parsed_cli(parsed: *ParsedCli, gpa: Allocator, io: std.Io, w: *std.Io.Writer) !u8 {
+    assert(parsed.base.positional != null);
+    assert(parsed.opts.workers >= 1);
+    parsed.opts.library_dirs = parsed.base.lib_dirs.items;
+    var paths = try resolve_spec_paths(gpa, parsed.base.positional.?, parsed.config);
+    defer paths.deinit(gpa);
+    var res = try run_file(gpa, io, paths.spec_path, paths.config_path, parsed.opts);
+    defer res.deinit(gpa);
+    return write_report(w, parsed.opts.json_output, &res, @This());
 }
 
 pub fn run_cli(
@@ -2310,344 +2143,26 @@ pub fn run_cli(
     argv: []const []const u8,
     w: *std.Io.Writer,
 ) !u8 {
-    assert(cpu_count >= 1);
-    assert(argv.len < std.math.maxInt(u32));
-    var parsed: ParsedCli = .{};
-    defer parsed.deinit(gpa);
     const text: CliText = .{
         .usage = mutate_usage,
         .missing = "Error: mutate requires a SPEC[.tla] argument.\n",
         .empty_positional = "Error: empty spec path.\n",
     };
-    if (try start_cli(ParsedCli, gpa, cpu_count, env_libs, argv, w, &parsed, text)) |code| {
-        return code;
-    }
-    parsed.opts.library_dirs = parsed.base.lib_dirs.items;
-    var paths = try resolve_spec_paths(gpa, parsed.base.positional.?, parsed.config);
-    defer paths.deinit(gpa);
-    var res = try run_file(gpa, io, paths.spec_path, paths.config_path, parsed.opts);
-    defer res.deinit(gpa);
-    return write_report(w, parsed.opts.json_output, &res, @This());
+    return trf.run_tool_cli(
+        ParsedCli,
+        gpa,
+        io,
+        cpu_count,
+        env_libs,
+        argv,
+        w,
+        text,
+        exec_parsed_cli,
+    );
 }
 
 // ==================================================================== tests
 
-const testing = std.testing;
-const test_support = @import("test_support.zig");
-
-test "LineIndex handles ASCII, tabs, and multi-byte UTF-8 spans" {
-    const gpa = testing.allocator;
-    const src = "  x <= 5\n\ty \xe2\x89\xa4 3\n";
-    var idx = try LineIndex.init(gpa, src);
-    defer idx.deinit(gpa);
-    const s1 = idx.span_of(.{ .line_start = 1, .col_start = 5, .line_end = 1, .col_end = 6 }).?;
-    try testing.expectEqualStrings("<=", src[s1.start..s1.end]);
-    const s2 = idx.span_of(.{ .line_start = 2, .col_start = 11, .line_end = 2, .col_end = 11 }).?;
-    try testing.expectEqualStrings("\xe2\x89\xa4", src[s2.start..s2.end]);
-}
-
-test "mutate distinguishes strong invariants from weak invariants on counter spec" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tla =
-        \\---- MODULE MutCounter ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Inc == /\ x < 3
-        \\       /\ x' = x + 1
-        \\Reset == /\ x = 3
-        \\         /\ x' = 0
-        \\Next == Inc \/ Reset
-        \\WeakInv == x >= 0
-        \\StrongInv == x \in 0..3
-        \\====
-    ;
-    const weak_cfg = "INIT Init\nNEXT Next\nINVARIANT WeakInv\nCHECK_DEADLOCK FALSE\n";
-    const strong_cfg = "INIT Init\nNEXT Next\nINVARIANT StrongInv\nCHECK_DEADLOCK FALSE\n";
-
-    var weak_res = try run_buffers(gpa, io, tla, weak_cfg, .{ .max_mutants = 64 });
-    defer weak_res.deinit(gpa);
-    try testing.expectEqual(MutateStatus.ok, weak_res.status);
-    try testing.expect(weak_res.survived > 0);
-    try testing.expect(weak_res.total_generated >= 6);
-
-    var strong_res = try run_buffers(gpa, io, tla, strong_cfg, .{ .max_mutants = 64 });
-    defer strong_res.deinit(gpa);
-    try testing.expectEqual(MutateStatus.ok, strong_res.status);
-    try testing.expect(strong_res.killed > weak_res.killed);
-    try testing.expect(strong_res.score_pct > weak_res.score_pct);
-
-    var gated = try run_buffers(gpa, io, tla, weak_cfg, .{ .max_mutants = 64, .min_score = 99.0 });
-    defer gated.deinit(gpa);
-    try testing.expectEqual(MutateStatus.below_threshold, gated.status);
-    try testing.expectEqual(exit_gate_failed, gated.exit_code());
-}
-
-test "mutate kills fairness weakening when liveness property depends on fairness" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tla =
-        \\---- MODULE MutFair ----
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Step == x = 0 /\ x' = 1
-        \\Next == Step \/ UNCHANGED x
-        \\Spec == Init /\ [][Next]_x /\ WF_x(Step)
-        \\EventuallyDone == <>(x = 1)
-        \\====
-    ;
-    const cfg = "SPECIFICATION Spec\nPROPERTY EventuallyDone\nCHECK_DEADLOCK FALSE\n";
-    var res = try run_buffers(gpa, io, tla, cfg, .{ .max_mutants = 64 });
-    defer res.deinit(gpa);
-    try testing.expectEqual(MutateStatus.ok, res.status);
-    var saw_fairness_kill = false;
-    for (res.reports.items) |r| {
-        if (r.site.kind == .fairness_weaken and r.outcome == .killed) saw_fairness_kill = true;
-    }
-    try testing.expect(saw_fairness_kill);
-}
-
-test "mutate fast-fails on failing baseline or missing oracles and formats JSON/text" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tla =
-        \\---- MODULE MutFail ----
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == x' = 1
-        \\BadInv == x = 0
-        \\====
-    ;
-    var no_inv = try run_buffers(gpa, io, tla, "INIT Init\nNEXT Next\n", .{});
-    defer no_inv.deinit(gpa);
-    try testing.expectEqual(MutateStatus.no_oracles, no_inv.status);
-    try testing.expectEqual(@as(u8, 151), no_inv.exit_code());
-
-    var bad_base = try run_buffers(gpa, io, tla, "INIT Init\nNEXT Next\nINVARIANT BadInv\n", .{});
-    defer bad_base.deinit(gpa);
-    try testing.expectEqual(MutateStatus.baseline_failed, bad_base.status);
-    try testing.expectEqual(@as(u8, 12), bad_base.exit_code());
-
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try write_json(&aw.writer, &bad_base);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"baseline_failed\"") != null);
-    aw.clearRetainingCapacity();
-    try write_text(&aw.writer, &bad_base);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "aborted") != null);
-}
-
-test "mutate kills SF->WF weakening and supports multi-module EXTENDS" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const sf_tla =
-        \\---- MODULE MutSF ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Flip == x \in {0, 1} /\ x' = 1 - x
-        \\Finish == x = 1 /\ x' = 2
-        \\Next == Flip \/ Finish
-        \\Spec == Init /\ [][Next]_x /\ WF_x(Flip) /\ SF_x(Finish)
-        \\Done == <>(x = 2)
-        \\====
-    ;
-    const sf_cfg = "SPECIFICATION Spec\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n";
-    var sf_res = try run_buffers(gpa, io, sf_tla, sf_cfg, .{ .max_mutants = 64 });
-    defer sf_res.deinit(gpa);
-    try testing.expectEqual(MutateStatus.ok, sf_res.status);
-    var saw_sf_kill = false;
-    for (sf_res.reports.items) |r| {
-        if (r.site.kind == .fairness_weaken and r.outcome == .killed) saw_sf_kill = true;
-    }
-    try testing.expect(saw_sf_kill);
-
-    var tmp = test_support.TmpIo.init(gpa);
-    defer tmp.deinit();
-    try tmp.write_file("Helper.tla",
-        \\---- MODULE Helper ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Step == x < 2 /\ x' = x + 1
-        \\Reset == x = 2 /\ x' = 0
-        \\Next == Step \/ Reset
-        \\====
-    );
-    try tmp.write_file("Root.tla",
-        \\---- MODULE Root ----
-        \\EXTENDS Helper
-        \\Safe == x \in 0..2
-        \\====
-    );
-    try tmp.write_file("Root.cfg", "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n");
-    const path = try tmp.join(gpa, "Root.tla");
-    defer gpa.free(path);
-    var mm_res = try run_file(gpa, io, path, null, .{ .max_mutants = 24 });
-    defer mm_res.deinit(gpa);
-    try testing.expectEqual(MutateStatus.ok, mm_res.status);
-    try testing.expect(mm_res.killed > 0);
-}
-
-test "mutate CLI runs end-to-end on temp files without leaks" {
-    const gpa = testing.allocator;
-    var tmp = test_support.TmpIo.init(gpa);
-    defer tmp.deinit();
-    const io = tmp.io();
-    try tmp.write_file("M.tla",
-        \\---- MODULE M ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 0)
-        \\Inv == x \in 0..2
-        \\====
-    );
-    try tmp.write_file("M.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
-    const path = try tmp.join(gpa, "M.tla");
-    defer gpa.free(path);
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    const args = &.{ "--max-mutants", "20", "-json", path };
-    const code = try run_cli(gpa, io, 2, &.{}, args, &aw.writer);
-    try testing.expectEqual(@as(u8, 0), code);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"score_pct\":") != null);
-}
-
-test "mutate counts errored and timed_out mutants in denominator and distinguishes deadlock kills" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    // 1. Errored mutants (out-of-bounds sequence index on mutation) must reduce score below 100%.
-    const err_tla =
-        \\---- MODULE MutErr ----
-        \\EXTENDS Naturals, Sequences
-        \\VARIABLE idx
-        \\SeqVals == <<10, 20>>
-        \\Init == idx = 1
-        \\Next == (idx = 1 /\ idx' = idx + 1) \/ (idx = 2 /\ idx' = 1)
-        \\Inv == SeqVals[idx] > 0 /\ idx \in 1..2
-        \\====
-    ;
-    const err_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var err_res = try run_buffers(gpa, io, err_tla, err_cfg, .{
-        .max_mutants = 64,
-        .min_score = 100.0,
-    });
-    defer err_res.deinit(gpa);
-    try testing.expect(err_res.errored > 0);
-    try testing.expectEqual(
-        err_res.total_tested(),
-        err_res.killed + err_res.survived + err_res.errored + err_res.timed_out,
-    );
-    try testing.expect(err_res.score_pct < 100.0);
-    try testing.expectEqual(MutateStatus.below_threshold, err_res.status);
-    try testing.expectEqual(exit_gate_failed, err_res.exit_code());
-
-    // 2. Timed-out mutants (and all-errored/timed-out cases) never inflate score to 100%.
-    var synthetic: MutateResult = .{
-        .killed = 2,
-        .killed_oracle = 2,
-        .errored = 1,
-        .timed_out = 1,
-        .equivalent_or_error = 1,
-        .skipped_timeout = 1,
-        .min_score = 80.0,
-    };
-    try synthetic.reports.appendNTimes(gpa, .{
-        .site = .{
-            .id = 0,
-            .kind = .relational_flip,
-            .module_index = 0,
-            .file_name = &.{},
-            .def_name = &.{},
-            .line = 1,
-            .col = 1,
-            .byte_start = 0,
-            .byte_end = 0,
-            .replacement = &.{},
-            .before_snippet = &.{},
-            .after_snippet = &.{},
-        },
-        .outcome = .killed,
-    }, 4);
-    defer synthetic.deinit(gpa);
-    try finalize_score(gpa, &synthetic, 10);
-    try testing.expectEqual(@as(u32, 4), synthetic.total_tested());
-    try testing.expectApproxEqAbs(@as(f64, 50.0), synthetic.score_pct, 0.01);
-    try testing.expectEqual(MutateStatus.below_threshold, synthetic.status);
-
-    var all_bad: MutateResult = .{
-        .errored = 2,
-        .timed_out = 1,
-        .equivalent_or_error = 2,
-        .skipped_timeout = 1,
-    };
-    defer all_bad.deinit(gpa);
-    try finalize_score(gpa, &all_bad, 10);
-    try testing.expectEqual(MutateStatus.inconclusive, all_bad.status);
-    try testing.expectEqual(exit_gate_failed, all_bad.exit_code());
-
-    // 3. Deadlock kills are tracked separately from oracle kills in counts and output.
-    const dl_tla =
-        \\---- MODULE MutDeadlock ----
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Step == x = 0 /\ x' = 1
-        \\Back == x = 1 /\ x' = 0
-        \\Next == Step \/ Back
-        \\TrueInv == x = x
-        \\====
-    ;
-    const dl_cfg = "INIT Init\nNEXT Next\nINVARIANT TrueInv\nCHECK_DEADLOCK TRUE\n";
-    var dl_res = try run_buffers(gpa, io, dl_tla, dl_cfg, .{ .max_mutants = 32 });
-    defer dl_res.deinit(gpa);
-    try testing.expect(dl_res.killed_deadlock > 0);
-    try testing.expectEqual(@as(u32, 0), dl_res.killed_oracle);
-    try testing.expectApproxEqAbs(@as(f64, 0.0), dl_res.oracle_score_pct, 0.01);
-
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try write_text(&aw.writer, &dl_res);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "deadlock=") != null);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "Oracle-only score:") != null);
-    aw.clearRetainingCapacity();
-    try write_json(&aw.writer, &dl_res);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"killed_deadlock\":") != null);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"killed_oracle\":0") != null);
-
-    // 4. --oracle-only rejects deadlock-only kills under --min-score.
-    var oo_res = try run_buffers(gpa, io, dl_tla, dl_cfg, .{
-        .max_mutants = 32,
-        .min_score = 50.0,
-        .oracle_only = true,
-    });
-    defer oo_res.deinit(gpa);
-    try testing.expect(oo_res.killed_deadlock > 0);
-    try testing.expectEqual(@as(u32, 0), oo_res.killed_oracle);
-    try testing.expectEqual(MutateStatus.below_threshold, oo_res.status);
-    try testing.expectEqual(exit_gate_failed, oo_res.exit_code());
-
-    // 5. Boolean/relational operator mutation sites report exact operator (line, col).
-    const pos_tla =
-        \\---- MODULE PosCol ----
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == (x = 0   /\ x = 0) /\ x' = 1
-        \\Inv == x \in {0, 1}
-        \\====
-    ;
-    const pos_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    var pos_res = try run_buffers(gpa, io, pos_tla, pos_cfg, .{ .max_mutants = 32 });
-    defer pos_res.deinit(gpa);
-    var saw_bool = false;
-    for (pos_res.reports.items) |*r| {
-        if (r.site.kind == .boolean_flip) {
-            saw_bool = true;
-            try testing.expectEqual(@as(u32, 4), r.site.line);
-            try testing.expectEqual(@as(u32, 18), r.site.col);
-        }
-    }
-    try testing.expect(saw_bool);
+test {
+    _ = @import("mutate_tests.zig");
 }

@@ -123,11 +123,15 @@ fn push_unique_key(
     keys: *[8]ValueId,
     n_keys: *usize,
     kvid: ValueId,
-) bool {
+) error{OutOfMemory}!bool {
     assert(n_keys.* <= keys.len);
     assert(kvid != value.none);
     for (keys[0..n_keys.*]) |pk| {
-        if (pk == kvid or (pool.value_eq(pk, kvid) catch false)) return true;
+        const eq = pk == kvid or (pool.value_eq(pk, kvid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => false,
+        });
+        if (eq) return true;
     }
     if (n_keys.* >= keys.len) return false;
     keys[n_keys.*] = kvid;
@@ -189,7 +193,8 @@ const Forall1CollectCtx = struct {
     fn call(self: @This(), kvid: ValueId) error{OutOfMemory}!IncCheckOutcome {
         const in_d = (try set_mem_or_null(self.pool, kvid, self.dom1)) orelse return .fallback;
         if (!in_d) return .hold;
-        return if (push_unique_key(self.pool, self.keys, self.n_keys, kvid)) .hold else .fallback;
+        const ok = try push_unique_key(self.pool, self.keys, self.n_keys, kvid);
+        return if (ok) .hold else .fallback;
     }
 };
 

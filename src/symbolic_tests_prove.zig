@@ -91,7 +91,11 @@ const ExplicitOracle = struct {
         self.depths.deinit(gpa);
     }
 
-    fn find_state_depth(self: *const ExplicitOracle, env: *ModelEnv, row: []const ValueId) ?u32 {
+    fn find_state_depth(
+        self: *const ExplicitOracle,
+        env: *ModelEnv,
+        row: []const ValueId,
+    ) error{OutOfMemory}!?u32 {
         assert(row.len == self.var_count);
         assert(self.var_count > 0);
         const n = self.var_count;
@@ -99,7 +103,11 @@ const ExplicitOracle = struct {
             const st = self.states.items[si * n .. (si + 1) * n];
             var eq = true;
             for (st, row) |a, b| {
-                if (a != b and !(env.pool.value_eq(a, b) catch false)) {
+                const same = a == b or (env.pool.value_eq(a, b) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => false,
+                });
+                if (!same) {
                     eq = false;
                     break;
                 }
@@ -150,7 +158,7 @@ fn run_explicit_oracle(gpa: Allocator, env: *ModelEnv, max_states: usize) !Expli
     for (0..init_cnt) |i| {
         const row = try promote_row(gpa, env, init_rows.items[i * n .. (i + 1) * n]);
         defer gpa.free(row);
-        if (out.find_state_depth(env, row) != null) continue;
+        if ((try out.find_state_depth(env, row)) != null) continue;
         try out.states.appendSlice(gpa, row);
         try out.depths.append(gpa, 0);
         if (!try oracle_invs_hold(env, row)) {
@@ -178,7 +186,7 @@ fn run_explicit_oracle(gpa: Allocator, env: *ModelEnv, max_states: usize) !Expli
             const row = try promote_row(gpa, env, succ_rows.items[i * n .. (i + 1) * n]);
             defer gpa.free(row);
             if (!try oracle_invs_hold(env, row)) out.any_violated = true;
-            if (out.find_state_depth(env, row) != null) continue;
+            if ((try out.find_state_depth(env, row)) != null) continue;
             if (out.depths.items.len >= max_states) {
                 env.reset_scratch();
                 return out;

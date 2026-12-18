@@ -49,7 +49,7 @@ pub fn write_vars(
         assert(pr.len == r.len);
         count = 0;
         for (r, pr) |rv, pv| {
-            if (!vals_same(env, rv, pv)) count += 1;
+            if (!(try vals_same(env, rv, pv))) count += 1;
         }
         if (count == 0) {
             try out.appendSlice(gpa, "(unchanged)\n");
@@ -58,7 +58,7 @@ pub fn write_vars(
     }
     for (env.vars.items, 0..) |v, k| {
         if (prev) |pr| {
-            if (vals_same(env, r[k], pr[k])) continue;
+            if (try vals_same(env, r[k], pr[k])) continue;
         }
         if (count > 1) try out.appendSlice(gpa, "/\\ ");
         try out.print(gpa, "{s} = ", .{env.name_text(v)});
@@ -68,11 +68,14 @@ pub fn write_vars(
     assert(out.items.len >= before + count);
 }
 
-fn vals_same(env: *ModelEnv, a: ValueId, b: ValueId) bool {
+fn vals_same(env: *ModelEnv, a: ValueId, b: ValueId) Error!bool {
     assert(a != value.none);
     assert(b != value.none);
     if (a == b) return true;
-    const eq = env.pool.value_eq(a, b) catch return false;
+    const eq = env.pool.value_eq(a, b) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => false,
+    };
     assert(env.pool.consistent());
     return eq;
 }

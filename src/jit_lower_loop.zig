@@ -141,8 +141,9 @@ fn emit_domain_loop_tuple(self: anytype, inst: Inst, is_fa: u8, j_tup: Miss) Err
     return .{ j_empty2, try m.jmp(a) };
 }
 
-fn emit_domain_loop_init(
+fn emit_loop_init_body(
     self: anytype,
+    comptime is_dom: bool,
     inst: Inst,
     abs_pc: u32,
     rel: u32,
@@ -159,14 +160,17 @@ fn emit_domain_loop_init(
     try m.cmpi32(a, w.tos[0], @intCast(general_ir.max_vm_loops));
     const m0 = try m.jcc(a, .hs);
     try m.ld32(a, w.w0, w.sp, -4);
-    try m.mov32(a, w.tos[1], w.w0);
+    try m.mov32(a, w.tos[1], w.w0); // preserve set/domain ValueId
     try self.emit_resolve_entry();
     try m.ld8(a, w.w1, w.entry, jc.entry_off_tag);
-    try m.cmpi32(a, w.w1, jc.tag_tuple);
-    const j_tup = try m.jcc(a, .eq);
-    try m.cmpi32(a, w.w1, jc.tag_fcn);
+    try m.cmpi32(a, w.w1, if (is_dom) jc.tag_tuple else jc.tag_interval);
+    const j_alt = try m.jcc(a, .eq);
+    try m.cmpi32(a, w.w1, if (is_dom) jc.tag_fcn else jc.tag_set_enum);
     const m1 = try m.jcc(a, .ne);
-    const m2 = try m.jz_mem8(a, w.entry, jc.entry_off_deep);
+    const m2 = if (is_dom)
+        try m.jz_mem8(a, w.entry, jc.entry_off_deep)
+    else
+        try m.jnz_mem32(a, w.entry, jc.entry_off_b);
     try m.ld32(a, w.w2, w.entry, jc.entry_off_n);
     const j_empty1 = try m.jz32(a, w.w2);
     try m.subi64(a, w.sp, 4);
@@ -174,16 +178,23 @@ fn emit_domain_loop_init(
     try m.ld32_idx(a, w.w4, w.ids, w.w3, 0);
     try m.st32(a, w.w4, w.loc, @as(i32, inst.a) * 4);
     try emit_push_loop_frame(self, false, inst.a, is_fa);
-    try m.st8_imm(a, w.w3, jc.lf_off_fcn_dom, 1, w.w4);
+    if (is_dom) try m.st8_imm(a, w.w3, jc.lf_off_fcn_dom, 1, w.w4);
     const j_done1 = try m.jmp(a);
 
-    const tup_j = try emit_domain_loop_tuple(self, inst, is_fa, j_tup);
+    const j_empty2: Miss, const j_done2: Miss, const m_extra: ?Miss = if (is_dom) blk: {
+        const tup_j = try emit_domain_loop_tuple(self, inst, is_fa, j_alt);
+        break :blk .{ tup_j[0], tup_j[1], null };
+    } else blk: {
+        const iv = try emit_quant_init_intv(self, inst, is_fa, j_alt);
+        break :blk .{ iv[0], iv[2], iv[1] };
+    };
     m.bind(a, j_empty1);
-    m.bind(a, tup_j[0]);
+    m.bind(a, j_empty2);
     try emit_loop_empty_exit(self, mode, is_fa, inst, abs_pc, rel);
     m.bind(a, j_done1);
-    m.bind(a, tup_j[1]);
+    m.bind(a, j_done2);
     for ([_]Miss{ m0, m1, m2 }) |jp| try self.push_cold_at(.tier_b_loop, jp, abs_pc, rel);
+    if (m_extra) |jp| try self.push_cold_at(.tier_b_loop, jp, abs_pc, rel);
 }
 
 fn emit_quant_init_bitset(
@@ -273,10 +284,6 @@ fn emit_quant_init_intv(self: anytype, inst: Inst, is_fa: u8, j_intv: Miss) Err!
 }
 
 fn emit_quant_init(self: anytype, inst: Inst, abs_pc: u32, rel: u32, mode: LoopMode) Err!void {
-    const C = @TypeOf(self.*);
-    const m = C.mac;
-    const w = C.R;
-    const a = &self.a;
     assert(abs_pc < self.code.len and rel < self.unit_len);
     assert(self.tos_depth == 0);
     const is_dom = (inst.flags & jc.domain_loop_flag) != 0;
@@ -286,35 +293,8 @@ fn emit_quant_init(self: anytype, inst: Inst, abs_pc: u32, rel: u32, mode: LoopM
     if (arity != 0 or (mode != .choose and inst.b >= self.unit_len)) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
     }
-    if (is_dom) return emit_domain_loop_init(self, inst, abs_pc, rel, mode, is_fa);
-    try m.ld32(a, w.tos[0], w.ctx, jc.off_lp);
-    try m.cmpi32(a, w.tos[0], @intCast(general_ir.max_vm_loops));
-    const m0 = try m.jcc(a, .hs);
-    try m.ld32(a, w.w0, w.sp, -4);
-    try m.mov32(a, w.tos[1], w.w0); // preserve set ValueId
-    try self.emit_resolve_entry();
-    try m.ld8(a, w.w1, w.entry, jc.entry_off_tag);
-    try m.cmpi32(a, w.w1, jc.tag_interval);
-    const j_intv = try m.jcc(a, .eq);
-    try m.cmpi32(a, w.w1, jc.tag_set_enum);
-    const m1 = try m.jcc(a, .ne);
-    const m2 = try m.jnz_mem32(a, w.entry, jc.entry_off_b);
-    try m.ld32(a, w.w2, w.entry, jc.entry_off_n);
-    const j_empty1 = try m.jz32(a, w.w2);
-    try m.subi64(a, w.sp, 4);
-    try m.ld32(a, w.w3, w.entry, jc.entry_off_a);
-    try m.ld32_idx(a, w.w4, w.ids, w.w3, 0);
-    try m.st32(a, w.w4, w.loc, @as(i32, inst.a) * 4);
-    try emit_push_loop_frame(self, false, inst.a, is_fa);
-    const j_done1 = try m.jmp(a);
-
-    const iv = try emit_quant_init_intv(self, inst, is_fa, j_intv);
-    m.bind(a, j_empty1);
-    m.bind(a, iv[0]);
-    try emit_loop_empty_exit(self, mode, is_fa, inst, abs_pc, rel);
-    m.bind(a, j_done1);
-    m.bind(a, iv[2]);
-    for ([_]Miss{ m0, m1, m2, iv[1] }) |jp| try self.push_cold_at(.tier_b_loop, jp, abs_pc, rel);
+    if (is_dom) return emit_loop_init_body(self, true, inst, abs_pc, rel, mode, is_fa);
+    return emit_loop_init_body(self, false, inst, abs_pc, rel, mode, is_fa);
 }
 
 fn emit_quant_next(self: anytype, inst: Inst, abs_pc: u32, rel: u32, mode: LoopMode) Err!void {

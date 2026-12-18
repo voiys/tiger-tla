@@ -254,6 +254,23 @@ pub fn Emitter(comptime C: type) type {
     };
 }
 
+/// Binds `compile_units` to backend compiler `C` without repeating a wrapper per ISA file.
+pub fn CompileUnit(comptime C: type) type {
+    return struct {
+        pub fn run(
+            gpa: std.mem.Allocator,
+            model: *const CompiledModel,
+            pool: *const value.ValuePool,
+            pcode: ?*const PackedCode,
+            schema: ?*const PackedSchema,
+            code: []const Inst,
+            units: []const UnitSpan,
+        ) Err!rt.CodeBuf {
+            return compile_units(C, gpa, model, pool, pcode, schema, code, units);
+        }
+    };
+}
+
 /// Shared `compile_units`: builds the backend compiler, emits all units, then maps the bytes
 /// through `C.finalize_exec` (null on mmap failure, which yields an empty `CodeBuf`).
 pub fn compile_units(

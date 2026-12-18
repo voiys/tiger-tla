@@ -513,10 +513,13 @@ fn parse_workspace_v1(
     } };
 }
 
+const CallModeV1 = enum { check, trace };
+
 fn validate_options_v1(
     opt_ptr: ?*const TigerTlaOptionsV1,
-    allowed_flags: u32,
+    mode: CallModeV1,
 ) union(enum) { ok: TigerTlaOptionsV1, err: i32 } {
+    const allowed_flags = if (mode == .check) v1_check_flags_mask else v1_trace_flags_mask;
     assert(allowed_flags != 0);
     const opt = opt_ptr orelse return .{ .ok = .{} };
     if (opt.struct_size != @sizeOf(TigerTlaOptionsV1) or opt.reserved != 0) {
@@ -524,7 +527,10 @@ fn validate_options_v1(
     }
     if ((opt.flags & ~allowed_flags) != 0) return .{ .err = v1_invalid };
     if (opt.max_hidden_steps > trace_hidden_steps_max) return .{ .err = v1_invalid };
+    if (mode == .check and opt.max_hidden_steps != 0) return .{ .err = v1_invalid };
+    if (mode == .trace and opt.max_states != 0) return .{ .err = v1_unsupported };
     assert(opt.reserved == 0);
+    assert(if (mode == .check) opt.max_hidden_steps == 0 else opt.max_states == 0);
     return .{ .ok = opt.* };
 }
 
@@ -560,25 +566,49 @@ fn check_options_v1(
     };
 }
 
-fn publish_check_v1(
+fn begin_ws_call_v1(
     gpa: std.mem.Allocator,
-    res: *const api.CheckResult,
-    out: *?*TigerTlaResultV1,
-) i32 {
-    assert(out.* == null);
-    assert((res.exit_code == 0) == (res.status == .ok));
-    const json_bytes = api.formatCheckJson(gpa, res) catch return v1_oom;
-    return publish_json_handle(gpa, json_bytes, out);
+    workspace: ?*const TigerTlaWorkspaceV1,
+    options: ?*const TigerTlaOptionsV1,
+    mode: CallModeV1,
+) union(enum) { ok: struct { opt: TigerTlaOptionsV1, parsed: ParsedWorkspaceV1 }, err: i32 } {
+    const opt = switch (validate_options_v1(options, mode)) {
+        .ok => |o| o,
+        .err => |code| return .{ .err = code },
+    };
+    const parsed = switch (parse_workspace_v1(gpa, workspace)) {
+        .ok => |p| p,
+        .err => |code| return .{ .err = code },
+    };
+    assert(parsed.ws.root.bytes.len > 0);
+    assert(opt.reserved == 0);
+    return .{ .ok = .{ .opt = opt, .parsed = parsed } };
 }
 
-fn publish_trace_v1(
+fn begin_model_call_v1(
+    model_ptr: ?*TigerTlaModelV1,
+    options: ?*const TigerTlaOptionsV1,
+    mode: CallModeV1,
+) union(enum) { ok: struct { model: *api.Model, opt: TigerTlaOptionsV1 }, err: i32 } {
+    const raw_model = model_ptr orelse return .{ .err = v1_invalid };
+    const opt = switch (validate_options_v1(options, mode)) {
+        .ok => |o| o,
+        .err => |code| return .{ .err = code },
+    };
+    assert(opt.reserved == 0);
+    assert(if (mode == .check) opt.max_hidden_steps == 0 else opt.max_states == 0);
+    return .{ .ok = .{ .model = @ptrCast(raw_model), .opt = opt } };
+}
+
+fn publish_result_v1(
     gpa: std.mem.Allocator,
-    res: *const api.TraceResult,
+    res: anytype,
     out: *?*TigerTlaResultV1,
+    comptime format_fn: anytype,
 ) i32 {
     assert(out.* == null);
     assert((res.exit_code == 0) == (res.status == .ok));
-    const json_bytes = api.formatTraceJson(gpa, res) catch return v1_oom;
+    const json_bytes = format_fn(gpa, res) catch return v1_oom;
     return publish_json_handle(gpa, json_bytes, out);
 }
 
@@ -595,22 +625,17 @@ export fn tiger_tla_check_v1(
 ) i32 {
     const out = out_ptr orelse return v1_invalid;
     out.* = null;
-    const opt = switch (validate_options_v1(options, v1_check_flags_mask)) {
-        .ok => |o| o,
-        .err => |code| return code,
-    };
-    if (opt.max_hidden_steps != 0) return v1_invalid;
     const gpa = c_allocator();
-    var parsed = switch (parse_workspace_v1(gpa, workspace)) {
-        .ok => |p| p,
+    var call = switch (begin_ws_call_v1(gpa, workspace, options, .check)) {
+        .ok => |c| c,
         .err => |code| return code,
     };
-    defer parsed.deinit(gpa);
-    var res = api.check(gpa, parsed.ws, check_options_v1(opt, null)) catch |err| {
+    defer call.parsed.deinit(gpa);
+    var res = api.check(gpa, call.parsed.ws, check_options_v1(call.opt, null)) catch |err| {
         return map_api_error_v1(err);
     };
     defer res.deinit();
-    return publish_check_v1(gpa, &res, out);
+    return publish_result_v1(gpa, &res, out, api.formatCheckJson);
 }
 
 export fn tiger_tla_validate_trace_v1(
@@ -621,24 +646,19 @@ export fn tiger_tla_validate_trace_v1(
 ) i32 {
     const out = out_ptr orelse return v1_invalid;
     out.* = null;
-    const opt = switch (validate_options_v1(options, v1_trace_flags_mask)) {
-        .ok => |o| o,
-        .err => |code| return code,
-    };
-    if (opt.max_states != 0) return v1_unsupported;
     const ndjson_slice = bytes_slice(ndjson, false) orelse return v1_invalid;
     const gpa = c_allocator();
-    var parsed = switch (parse_workspace_v1(gpa, workspace)) {
-        .ok => |p| p,
+    var call = switch (begin_ws_call_v1(gpa, workspace, options, .trace)) {
+        .ok => |c| c,
         .err => |code| return code,
     };
-    defer parsed.deinit(gpa);
-    const trace_opts = trace_options_v1(opt, null);
-    var res = api.validateTrace(gpa, parsed.ws, ndjson_slice, trace_opts) catch |err| {
+    defer call.parsed.deinit(gpa);
+    const trace_opts = trace_options_v1(call.opt, null);
+    var res = api.validateTrace(gpa, call.parsed.ws, ndjson_slice, trace_opts) catch |err| {
         return map_api_error_v1(err);
     };
     defer res.deinit();
-    return publish_trace_v1(gpa, &res, out);
+    return publish_result_v1(gpa, &res, out, api.formatTraceJson);
 }
 
 export fn tiger_tla_result_json_v1(
@@ -714,18 +734,15 @@ export fn tiger_tla_model_check_v1(
 ) i32 {
     const out = out_ptr orelse return v1_invalid;
     out.* = null;
-    const raw_model = model_ptr orelse return v1_invalid;
-    const opt = switch (validate_options_v1(options, v1_check_flags_mask)) {
-        .ok => |o| o,
+    const call = switch (begin_model_call_v1(model_ptr, options, .check)) {
+        .ok => |c| c,
         .err => |code| return code,
     };
-    if (opt.max_hidden_steps != 0) return v1_invalid;
-    const model: *api.Model = @ptrCast(raw_model);
-    var res = model.check(check_options_v1(opt, control)) catch |err| {
+    var res = call.model.check(check_options_v1(call.opt, control)) catch |err| {
         return map_api_error_v1(err);
     };
     defer res.deinit();
-    return publish_check_v1(c_allocator(), &res, out);
+    return publish_result_v1(c_allocator(), &res, out, api.formatCheckJson);
 }
 
 export fn tiger_tla_model_validate_trace_v1(
@@ -737,20 +754,17 @@ export fn tiger_tla_model_validate_trace_v1(
 ) i32 {
     const out = out_ptr orelse return v1_invalid;
     out.* = null;
-    const raw_model = model_ptr orelse return v1_invalid;
-    const opt = switch (validate_options_v1(options, v1_trace_flags_mask)) {
-        .ok => |o| o,
+    const ndjson_slice = bytes_slice(ndjson, false) orelse return v1_invalid;
+    const call = switch (begin_model_call_v1(model_ptr, options, .trace)) {
+        .ok => |c| c,
         .err => |code| return code,
     };
-    if (opt.max_states != 0) return v1_unsupported;
-    const ndjson_slice = bytes_slice(ndjson, false) orelse return v1_invalid;
-    const model: *api.Model = @ptrCast(raw_model);
-    const trace_opts = trace_options_v1(opt, control);
-    var res = model.validateTrace(ndjson_slice, trace_opts) catch |err| {
+    const trace_opts = trace_options_v1(call.opt, control);
+    var res = call.model.validateTrace(ndjson_slice, trace_opts) catch |err| {
         return map_api_error_v1(err);
     };
     defer res.deinit();
-    return publish_trace_v1(c_allocator(), &res, out);
+    return publish_result_v1(c_allocator(), &res, out, api.formatTraceJson);
 }
 
 export fn tiger_tla_model_free_v1(model_ptr: ?*TigerTlaModelV1) void {
@@ -813,14 +827,11 @@ export fn tiger_tla_session_create_v1(
 ) i32 {
     const out_session = out_session_ptr orelse return v1_invalid;
     out_session.* = null;
-    const raw_model = model_ptr orelse return v1_invalid;
-    const opt = switch (validate_options_v1(options, v1_trace_flags_mask)) {
-        .ok => |o| o,
+    const call = switch (begin_model_call_v1(model_ptr, options, .trace)) {
+        .ok => |c| c,
         .err => |code| return code,
     };
-    if (opt.max_states != 0) return v1_unsupported;
-    const model: *api.Model = @ptrCast(raw_model);
-    const sess = model.startTraceSession(trace_options_v1(opt, control)) catch |err| {
+    const sess = call.model.startTraceSession(trace_options_v1(call.opt, control)) catch |err| {
         return map_api_error_v1(err);
     };
     assert(out_session.* == null);
@@ -858,7 +869,7 @@ export fn tiger_tla_session_finish_v1(
     const sess: *api.TraceSession = @ptrCast(raw_sess);
     var res = sess.finish() catch |err| return map_api_error_v1(err);
     defer res.deinit();
-    return publish_trace_v1(c_allocator(), &res, out);
+    return publish_result_v1(c_allocator(), &res, out, api.formatTraceJson);
 }
 
 export fn tiger_tla_session_reset_v1(session_ptr: ?*TigerTlaSessionV1) i32 {

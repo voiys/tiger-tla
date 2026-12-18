@@ -28,7 +28,6 @@ const Asm = a64.Asm;
 const Reg = a64.Reg;
 const Cc = a64.Cc;
 const FinalOffs = common.FinalOffs;
-const PredFlags = common.PredFlags;
 const LoopInfo = common.LoopInfo;
 const Patch = M.Patch;
 
@@ -87,18 +86,7 @@ pub fn deinit_prog(jp: *jrt.JitProg, gpa: Allocator) void {
 }
 
 pub fn program_decline_reason(prog: *const GpuProgram) ?[]const u8 {
-    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(prog.init_states.len <= gpu_ir.max_init_states);
-    if (prog.actions.len == 0 and prog.bit_rules.len == 0 and prog.delta_rules.len == 0) {
-        return "aarch64 JIT: no lowered actions";
-    }
-    if (prog.view != null) return "aarch64 JIT: VIEW not supported";
-    if (prog.symmetry) |sym| {
-        if (!jrt.JitSym.gpu_sym_supported(sym)) {
-            return "aarch64 JIT: SYMMETRY group exceeds |G| <= 24 limit";
-        }
-    }
-    if (prog.except_invs.len > 0) return "aarch64 JIT: except-invariants not supported";
+    if (common.base_program_decline_reason("aarch64 JIT: ", prog)) |why| return why;
     if (rules_decline_reason(prog)) |why| return why;
     if (tapes_decline_reason(prog)) |why| return why;
     return null;
@@ -122,7 +110,6 @@ fn rules_decline_reason(prog: *const GpuProgram) ?[]const u8 {
         }
     }
     for (prog.actions) |act| {
-        if (act.pop_grid != null) return "aarch64 JIT: pop_grid actions not supported";
         if (act.action_id >= (1 << 24)) return "aarch64 JIT: action_id out of range";
     }
     return null;
@@ -263,10 +250,7 @@ pub const Compiler = struct {
     }
 
     pub fn slot_disp(h: u32) i32 {
-        assert(h < max_stack and h <= 63);
-        const disp: i32 = @intCast(h * 8);
-        assert((disp & 7) == 0);
-        return disp;
+        return common.slot_disp(0, h);
     }
 
     pub fn tape_frame_size(_: *const Compiler, t: *const TapeCtx) u32 {
@@ -497,47 +481,40 @@ pub const Compiler = struct {
     ) Error!TapeCtx {
         assert(ops.len > 0);
         assert(entry <= ops.len);
-        const in_h = try self.gpa.alloc(i32, ops.len + 1);
-        errdefer self.gpa.free(in_h);
+        const base = try common.init_tape_base(true, self.gpa, ops, is_action, entry);
+        errdefer {
+            self.gpa.free(base.in_h);
+            self.gpa.free(base.pc_pos);
+            self.gpa.free(base.is_target);
+        }
         const ctx = try self.gpa.alloc(i32, ops.len + 1);
         errdefer self.gpa.free(ctx);
         const bail_at = try self.gpa.alloc(bool, ops.len + 1);
-        errdefer self.gpa.free(bail_at);
-        const pc_pos = try self.gpa.alloc(u32, ops.len + 1);
-        errdefer self.gpa.free(pc_pos);
-        const is_tgt = try common.mark_jump_targets(true, self.gpa, ops);
-        errdefer self.gpa.free(is_tgt);
-        const pflags = if (is_action) PredFlags{} else common.scan_pred_flags(true, ops);
         return .{
             .ops = ops,
-            .in_h = in_h,
+            .in_h = base.in_h,
             .ctx = ctx,
             .bail_at = bail_at,
-            .pc_pos = pc_pos,
-            .is_target = is_tgt,
+            .pc_pos = base.pc_pos,
+            .is_target = base.is_target,
             .use_far = ops.len > far_tape_threshold,
             .is_action = is_action,
             .entry = entry,
-            .first_write_pc = if (is_action) common.compute_first_write_pc(true, ops, entry) else 0,
-            .pred_uses_locals = pflags.uses_locals,
-            .pred_uses_at = pflags.uses_at,
+            .first_write_pc = base.first_write_pc,
+            .pred_uses_locals = base.pflags.uses_locals,
+            .pred_uses_at = base.pflags.uses_at,
             .aid = aid,
             .im = im,
         };
     }
 
     pub fn deinit_tape(self: *Compiler, t: *TapeCtx) void {
-        assert(t.in_h.len == t.ops.len + 1 and t.ctx.len == t.ops.len + 1);
-        assert(t.pc_pos.len == t.ops.len + 1);
-        self.gpa.free(t.in_h);
+        assert(t.ctx.len == t.ops.len + 1);
+        assert(t.bail_at.len == t.ops.len + 1);
         self.gpa.free(t.ctx);
         self.gpa.free(t.bail_at);
-        self.gpa.free(t.pc_pos);
-        self.gpa.free(t.is_target);
         t.loops.deinit(self.gpa);
-        t.bail_patches.deinit(self.gpa);
-        t.done_patches.deinit(self.gpa);
-        t.jmp_patches.deinit(self.gpa);
+        common.deinit_tape_base(self.gpa, t);
     }
 
     // ---------------------------------------------------------------- structured loops

@@ -11685,16 +11685,16 @@ pub const Checker = struct {
             if (elems.len == 0) continue;
             const ord_row = &self.dense_ord_rows[ri];
             if (ord_row.items.len >= n_leaves) continue;
-            const start = ord_row.items.len;
             try ord_row.ensureTotalCapacity(self.gpa, n_leaves);
-            for (start..n_leaves) |lid| {
+            for (ord_row.items.len..n_leaves) |lid| {
                 const lvid = self.packed_leaves.val_of(@intCast(lid));
                 var found: u16 = general_ir.invalid_u16;
                 for (elems, 0..) |ev, j| {
-                    if (lvid == ev or (pool.value_eq(lvid, ev) catch false)) {
-                        found = @intCast(j);
-                        break;
-                    }
+                    const eq = pool.value_eq(lvid, ev) catch |e|
+                        if (e == error.OutOfMemory) return error.OutOfMemory else false;
+                    if (!eq) continue;
+                    found = @intCast(j);
+                    break;
                 }
                 ord_row.appendAssumeCapacity(found);
             }
@@ -16419,19 +16419,18 @@ pub const Checker = struct {
     ) BfsError!void {
         assert(r.len == self.n);
         assert(pr.len == self.n);
-        const env = self.env;
         var changed: usize = 0;
         for (r, pr) |rv, pv| {
-            const same = rv == pv or (env.pool.value_eq(rv, pv) catch false);
-            if (!same) changed += 1;
+            if (rv != pv and !(self.env.pool.value_eq(rv, pv) catch |e|
+                if (e == error.OutOfMemory) return error.OutOfMemory else false)) changed += 1;
         }
         if (changed == 0) {
             try out.appendSlice(self.gpa, "(unchanged)\n");
             return;
         }
-        for (env.vars.items, 0..) |v, k| {
-            const same = r[k] == pr[k] or (env.pool.value_eq(r[k], pr[k]) catch false);
-            if (same) continue;
+        for (self.env.vars.items, 0..) |v, k| {
+            if (r[k] == pr[k] or (self.env.pool.value_eq(r[k], pr[k]) catch |e|
+                if (e == error.OutOfMemory) return error.OutOfMemory else false)) continue;
             try self.emit_trace_var_line(out, v, r[k], changed > 1);
         }
         assert(out.items.len > 0);

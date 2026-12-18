@@ -18,6 +18,7 @@ const lower_tape = @import("gpu_jit_lower_tape.zig");
 const lower_read = @import("gpu_jit_lower_read.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
 const lower_sym = @import("gpu_jit_lower_sym.zig");
+const exec_mem = @import("jit_exec_mem.zig");
 
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
@@ -33,7 +34,6 @@ pub const supported: bool =
 pub const Error = common.Error;
 
 const max_stack = common.max_stack;
-const page_size: usize = jrt.page_size;
 
 pub fn compile(gpa: Allocator, prog: *const GpuProgram) Error!jrt.JitProg {
     assert(prog.vars.len > 0);
@@ -61,22 +61,7 @@ pub fn compile_with_sym(
 }
 
 pub fn program_decline_reason(prog: *const GpuProgram) ?[]const u8 {
-    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(prog.init_states.len <= gpu_ir.max_init_states);
-    if (prog.actions.len == 0 and prog.bit_rules.len == 0 and prog.delta_rules.len == 0) {
-        return "x86_64 JIT: no lowered actions";
-    }
-    if (prog.view != null) return "x86_64 JIT: VIEW not supported";
-    if (prog.symmetry) |sym| {
-        if (!jrt.JitSym.gpu_sym_supported(sym)) {
-            return "x86_64 JIT: SYMMETRY group exceeds |G| <= 24 limit";
-        }
-    }
-    if (prog.except_invs.len > 0) return "x86_64 JIT: except-invariants not supported";
-    for (prog.actions) |act| {
-        if (act.pop_grid != null) return "x86_64 JIT: pop_grid actions not supported";
-    }
-    return null;
+    return common.base_program_decline_reason("x86_64 JIT: ", prog);
 }
 
 /// Driver hook for `common.compile_program`.
@@ -90,23 +75,9 @@ pub fn finalize_code(
 ) Error!jrt.JitProg {
     assert(bytes.len > 0);
     assert(lanes >= 1 and lanes <= 8);
-    const map_len = std.mem.alignForward(usize, bytes.len, page_size);
-    assert(map_len >= bytes.len);
-    const raw = std.os.linux.mmap(
-        null,
-        map_len,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-        -1,
-        0,
-    );
-    if (std.os.linux.errno(raw) != .SUCCESS) return error.Unsupported;
-    const ptr: [*]align(page_size) u8 = @ptrFromInt(raw);
-    errdefer _ = std.os.linux.munmap(ptr, map_len);
-    @memcpy(ptr[0..bytes.len], bytes);
-    const mp = std.os.linux.mprotect(ptr, map_len, .{ .READ = true, .EXEC = true });
-    if (std.os.linux.errno(mp) != .SUCCESS) return error.Unsupported;
-    return common.link_prog(gpa, prog, lanes, ptr[0..map_len], sym_plan, offs);
+    const mem = exec_mem.map_linux_exec(bytes) orelse return error.Unsupported;
+    errdefer exec_mem.free_linux_exec_mem(mem.ptr, mem.len);
+    return common.link_prog(gpa, prog, lanes, mem.ptr[0..mem.len], sym_plan, offs);
 }
 
 pub const JumpPatch = struct {
@@ -224,10 +195,7 @@ pub const Compiler = struct {
     }
 
     pub fn slot_disp(h: u32) i32 {
-        assert(h < max_stack and h <= 63);
-        const disp: i32 = @intCast(16 + h * 8);
-        assert(disp >= 16 and (disp & 7) == 0);
-        return disp;
+        return common.slot_disp(16, h);
     }
 
     pub fn tape_frame_size(_: *const Compiler, t: *const TapeCtx) i32 {
@@ -406,40 +374,24 @@ pub const Compiler = struct {
     ) Error!TapeCtx {
         assert(ops.len > 0);
         assert(entry <= ops.len);
-        const in_h = try self.gpa.alloc(i32, ops.len + 1);
-        errdefer self.gpa.free(in_h);
-        const pc_pos = try self.gpa.alloc(u32, ops.len + 1);
-        errdefer self.gpa.free(pc_pos);
-        const is_tgt = try common.mark_jump_targets(false, self.gpa, ops);
-        errdefer self.gpa.free(is_tgt);
-        const pflags = if (is_action) common.PredFlags{} else common.scan_pred_flags(false, ops);
+        const base = try common.init_tape_base(false, self.gpa, ops, is_action, entry);
         return .{
             .ops = ops,
-            .in_h = in_h,
-            .pc_pos = pc_pos,
-            .is_target = is_tgt,
+            .in_h = base.in_h,
+            .pc_pos = base.pc_pos,
+            .is_target = base.is_target,
             .is_action = is_action,
             .entry = entry,
-            .first_write_pc = if (is_action)
-                common.compute_first_write_pc(false, ops, entry)
-            else
-                0,
-            .pred_uses_locals = pflags.uses_locals,
-            .pred_uses_at = pflags.uses_at,
+            .first_write_pc = base.first_write_pc,
+            .pred_uses_locals = base.pflags.uses_locals,
+            .pred_uses_at = base.pflags.uses_at,
             .aid = aid,
             .im = im,
         };
     }
 
     pub fn deinit_tape(self: *Compiler, t: *TapeCtx) void {
-        assert(t.in_h.len == t.ops.len + 1);
-        assert(t.pc_pos.len == t.ops.len + 1);
-        self.gpa.free(t.in_h);
-        self.gpa.free(t.pc_pos);
-        self.gpa.free(t.is_target);
-        t.bail_patches.deinit(self.gpa);
-        t.done_patches.deinit(self.gpa);
-        t.jmp_patches.deinit(self.gpa);
+        common.deinit_tape_base(self.gpa, t);
     }
 
     pub const analyze_tape = lower_tape.analyze_tape_linear;

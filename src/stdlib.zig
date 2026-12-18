@@ -2064,15 +2064,17 @@ fn log_values(ctx: *Ctx, a: ValueId, b: ValueId) Error!void {
     }
     try ctx.print_log.append(ctx.gpa, '\n');
     assert(ctx.print_log.items.len > start);
-    if (comptime builtin.target.os.tag != .freestanding and !builtin.target.cpu.arch.isWasm()) {
-        if (ctx.echo) {
-            const io = ctx.io orelse std.Io.Threaded.global_single_threaded.io();
-            var wbuf: [1024]u8 = undefined;
-            var out = std.Io.File.stdout().writer(io, &wbuf);
-            out.interface.writeAll(ctx.print_log.items[start..]) catch {};
-            out.interface.flush() catch {};
-        }
-    }
+    if (comptime builtin.target.os.tag == .freestanding or builtin.target.cpu.arch.isWasm()) return;
+    if (!ctx.echo) return;
+    const io = ctx.io orelse std.Io.Threaded.global_single_threaded.io();
+    var wbuf: [1024]u8 = undefined;
+    var out = std.Io.File.stdout().writer(io, &wbuf);
+    out.interface.writeAll(ctx.print_log.items[start..]) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    out.interface.flush() catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
 }
 
 fn assert_builtin(ctx: *Ctx, c: ValueId, msg: ValueId) Error!ValueId {
@@ -2113,11 +2115,8 @@ fn tlc_get(ctx: *Ctx, key: ValueId) Error!ValueId {
             if (ctx.in_const_setup) return p.fail_value("TLCGet(", key, ") was undefined.");
             return tlc_get_stat(ctx, k);
         }
-        if (!std.mem.startsWith(u8, k, "s:")) return p.fail_value(
-            "TLCGet(",
-            key,
-            ") is not supported.",
-        );
+        if (!std.mem.startsWith(u8, k, "s:"))
+            return p.fail_value("TLCGet(", key, ") is not supported.");
     } else _ = try int_arg(p, key, "TLCGet", 0);
     if (try register_index(ctx, key)) |i| return ctx.reg_vals.items[i];
     return p.fail_value("TLCGet(", key, ") was undefined.");

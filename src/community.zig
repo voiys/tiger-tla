@@ -1692,10 +1692,10 @@ fn json_serialize(ctx: *Ctx, id: Fn, path_v: ValueId, v: ValueId) Error!ValueId 
             try text.append(p.gpa, '\n');
         }
     }
-    if (std.fs.path.dirname(path)) |parent| mem_util.ensure_dir_path(io, parent) catch {};
-    write_file(io, path, text.items, .truncate) catch |err| {
+    if (std.fs.path.dirname(path)) |parent| mem_util.ensure_dir_path(io, parent) catch |err|
         return p.fail("{s} failed on {s}: {s}", .{ op, path, @errorName(err) });
-    };
+    write_file(io, path, text.items, .truncate) catch |err|
+        return p.fail("{s} failed on {s}: {s}", .{ op, path, @errorName(err) });
     return p.mk_bool(true);
 }
 
@@ -1799,10 +1799,10 @@ fn cbor_serialize(ctx: *Ctx, path_v: ValueId, v: ValueId) Error!ValueId {
     defer bytes.deinit(p.gpa);
     // Encode the entire value before touching the filesystem so refused values leave files intact.
     try cbor.encode_bytes(p, v, "CBORSerialize", &bytes);
-    if (std.fs.path.dirname(path)) |parent| mem_util.ensure_dir_path(io, parent) catch {};
-    write_file(io, path, bytes.items, .truncate) catch |err| {
+    if (std.fs.path.dirname(path)) |parent| mem_util.ensure_dir_path(io, parent) catch |err|
+        return p.fail("CBORSerialize failed on {s}: {s}", .{ path, @errorName(err) });
+    write_file(io, path, bytes.items, .truncate) catch |err|
         return p.fail("CBORSerialize could not write {s}: {s}.", .{ path, @errorName(err) });
-    };
     return p.mk_bool(true);
 }
 

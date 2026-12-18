@@ -1,0 +1,41 @@
+id: zig-no-silent-empty-catch
+language: zig
+severity: error
+message: "Do not use silent `catch {}` in production code."
+note: "Propagate errors or switch on explicit error variants. Only best-effort OS cleanup (`deleteFile`, `deleteTree`, `madvise`) may use `catch {}`."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: catch_expression
+  all:
+    - has:
+        follows:
+          regex: "^catch$"
+          stopBy: end
+        kind: block
+        regex: "^\\{\\s*\\}$"
+    - not:
+        has:
+          precedes:
+            regex: "^catch$"
+            stopBy: end
+          kind: call_expression
+          has:
+            field: function
+            any:
+              - kind: field_expression
+                has:
+                  field: member
+                  regex: "^(deleteFile|deleteTree|madvise)$"
+              - kind: identifier
+                regex: "^(deleteFile|deleteTree|madvise)$"
+    - not:
+        matches: in-zig-test

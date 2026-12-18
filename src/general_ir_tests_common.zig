@@ -21,6 +21,13 @@ const VmExec = general_ir.VmExec;
 const invalid_pc = general_ir.invalid_pc;
 const invalid_u16 = general_ir.invalid_u16;
 
+fn eval_bool_or_false(res: eval.Error!bool) error{OutOfMemory}!bool {
+    return res catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => false,
+    };
+}
+
 pub fn check_oracle_invs(env: *ModelEnv, vm: *VmExec, s: []const ValueId) !bool {
     assert(s.len == env.var_count());
     assert(env.frozen);
@@ -40,11 +47,11 @@ pub fn check_oracle_invs(env: *ModelEnv, vm: *VmExec, s: []const ValueId) !bool 
                     try testing.expectError(error.EvalFailed, ast_b);
                     parent_inv_ok = false;
                 },
-                .fallback => if (!(ast_b catch false)) {
+                .fallback => if (!(try eval_bool_or_false(ast_b))) {
                     parent_inv_ok = false;
                 },
             }
-        } else if (!(ast_b catch false)) {
+        } else if (!(try eval_bool_or_false(ast_b))) {
             parent_inv_ok = false;
         }
     }

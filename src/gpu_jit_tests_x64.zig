@@ -531,3 +531,23 @@ test "gpu_jit_x64: host-independent lowering smoke covers ops, preds, rules, act
     try testing.expect(act_off < exp_off);
     try testing.expect(c.a.buf.items.len > exp_off);
 }
+
+test "x86_64 jtab_open handles high-bit unsigned min_v without overflow" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var a = Asm.init(gpa);
+    defer a.deinit();
+    const p_hi = try mac.jtab_open(&a, 0x8000_0000_0000_0001, 4);
+    try testing.expect(a.buf.items.len > p_hi);
+    // High-bit min_v must emit `mov rcx, imm64` (48 B9) + `sub rax, rcx` (48 29 C8).
+    const hi_bytes = a.buf.items;
+    try testing.expect(std.mem.indexOf(u8, hi_bytes, &.{ 0x48, 0xB9 }) != null);
+    try testing.expect(std.mem.indexOf(u8, hi_bytes, &.{ 0x48, 0x29, 0xC8 }) != null);
+
+    var a_lo = Asm.init(gpa);
+    defer a_lo.deinit();
+    const p_lo = try mac.jtab_open(&a_lo, 5, 4);
+    try testing.expect(a_lo.buf.items.len > p_lo);
+    // Small min_v must emit `sub rax, imm8` (48 83 E8 05), not `add rax, -5`.
+    try testing.expect(std.mem.indexOf(u8, a_lo.buf.items, &.{ 0x48, 0x83, 0xE8, 0x05 }) != null);
+}

@@ -2977,12 +2977,7 @@ fn write_perf_report(
 ) std.Io.Writer.Error!void {
     assert(env.cpu_count >= 1);
     assert(res.distinct <= res.generated or res.generated == 0);
-    const tier: []const u8 = if (res.used_jit)
-        "jit"
-    else if (res.used_bitpack)
-        "bitpack"
-    else
-        "general";
+    const tier = if (res.used_jit) "jit" else if (res.used_bitpack) "bitpack" else "general";
     var sps_buf: [32]u8 = undefined;
     const sps_text: []const u8 = if (elapsed_ms > 0)
         std.fmt.bufPrint(&sps_buf, "{d}", .{(res.generated * 1000) / elapsed_ms}) catch "0"
@@ -3011,7 +3006,9 @@ fn write_perf_report(
             sps_text,          res.outdegree.min, res.outdegree.avg, res.outdegree.p95,
             res.outdegree.max, jit_fb,            por_fb,            sym_fb,
         },
-    ) catch {};
+    ) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
     const body = bw.buffered();
     assert(body.len > 0);
     try w.writeAll(

@@ -813,26 +813,12 @@ const Sim = struct {
     }
 
     /// A failure for an evaluation error (TLC's Assert reports as an assertion failure).
-    fn eval_failure(
-        self: *Sim,
-        err: value.Error,
-        prefix: []const u8,
-        extra: ?Extra,
-    ) Error!types.CheckResult {
-        assert(prefix.len < std.math.maxInt(u32));
+    fn eval_failure(self: *Sim, err: value.Error, pfx: []const u8, ex: ?Extra) !types.CheckResult {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const env = self.env;
-        var msg: std.ArrayList(u8) = .empty;
-        defer msg.deinit(self.gpa);
-        try msg.appendSlice(self.gpa, prefix);
-        try msg.appendSlice(self.gpa, env.error_text());
-        if (env.err_node != invalid) {
-            try msg.appendSlice(self.gpa, "\n(evaluating the expression at ");
-            env.loc_text(env.err_node, &msg) catch return error.OutOfMemory;
-            try msg.append(self.gpa, ')');
-        }
-        assert(msg.items.len >= prefix.len);
-        return self.trace_failure(.runtime_error, null, msg.items, extra);
+        const msg = try eval_error_msg(self.gpa, self.env, pfx);
+        defer self.gpa.free(msg);
+        assert(msg.len >= pfx.len);
+        return self.trace_failure(.runtime_error, null, msg, ex);
     }
 
     /// A result with the current behaviour (plus `extra`) as its trace.
@@ -943,6 +929,23 @@ const Sim = struct {
 };
 
 // ==================================================================== shared helpers
+
+/// Formats an evaluation error with `pfx` and source location (if known).
+pub fn eval_error_msg(gpa: std.mem.Allocator, env: *const ModelEnv, pfx: []const u8) Error![]u8 {
+    assert(pfx.len < std.math.maxInt(u32));
+    assert(env.frozen);
+    var msg: std.ArrayList(u8) = .empty;
+    errdefer msg.deinit(gpa);
+    try msg.appendSlice(gpa, pfx);
+    try msg.appendSlice(gpa, env.error_text());
+    if (env.err_node != invalid) {
+        try msg.appendSlice(gpa, "\n(evaluating the expression at ");
+        env.loc_text(env.err_node, &msg) catch return error.OutOfMemory;
+        try msg.append(gpa, ')');
+    }
+    assert(msg.items.len >= pfx.len);
+    return msg.toOwnedSlice(gpa);
+}
 
 fn all_hold(
     env: *ModelEnv,

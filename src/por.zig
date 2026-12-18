@@ -511,7 +511,7 @@ const Analyzer = struct {
         is_action: bool,
         discover_only: bool,
         var_domains: *const [max_por_vars]VarDomain,
-    ) ActionMask {
+    ) error{OutOfMemory}!ActionMask {
         assert(root != invalid);
         assert(root_env < env.cells.items.len);
         var a: Analyzer = .{
@@ -538,7 +538,7 @@ const Analyzer = struct {
                 .branch_end => a.step_branch_end(),
                 .unchanged => a.step_unchanged(w.node, w.env),
                 .action => a.step_action(w.node, w.env),
-                .expr => a.step_expr(w.node, w.env, w.primed),
+                .expr => try a.step_expr(w.node, w.env, w.primed),
             }
         }
         if (a.wsp > 0 or a.brsp > 0) a.closed = false;
@@ -975,7 +975,7 @@ const Analyzer = struct {
         return false;
     }
 
-    fn step_expr(self: *Analyzer, n: NodeId, env: u32, primed: bool) void {
+    fn step_expr(self: *Analyzer, n: NodeId, env: u32, primed: bool) error{OutOfMemory}!void {
         assert(n != invalid);
         assert(env < self.env.cells.items.len);
         switch (self.env.node(n)) {
@@ -989,8 +989,10 @@ const Analyzer = struct {
                 self.step_ref(a.op_name, a.module_alias, self.env.node_ids(a.args), env, primed);
             },
             .op => |o| self.step_expr_op(o.kind, self.env.node_ids(o.args), env, primed),
-            .fcn_apply => |fa| self.step_fcn_apply(fa.fcn, self.env.node_ids(fa.args), env, primed),
-            .field_access => |fa| self.step_field_access(fa.rec, fa.field, env, primed),
+            .fcn_apply => |fa| {
+                try self.step_fcn_apply(fa.fcn, self.env.node_ids(fa.args), env, primed);
+            },
+            .field_access => |fa| try self.step_field_access(fa.rec, fa.field, env, primed),
             .if_expr => |i| {
                 self.push(.{ .kind = .expr, .node = i.else_br, .env = env, .primed = primed });
                 self.push(.{ .kind = .expr, .node = i.then_br, .env = env, .primed = primed });
@@ -1034,14 +1036,16 @@ const Analyzer = struct {
         }
     }
 
-    fn is_key_in_var_domain(self: *Analyzer, arg: NodeId, env: u32, key_set: ValueId) bool {
+    const Oom = error{OutOfMemory};
+
+    fn is_key_in_var_domain(self: *Analyzer, arg: NodeId, env: u32, key_set: ValueId) Oom!bool {
         assert(arg != invalid);
         assert(key_set != none);
         if (self.eval_const_key(arg, env)) |kv| {
             return set_contains_val(&self.env.pool, key_set, kv);
         }
         const bdom = self.bound_arg_domain(arg, env);
-        if (bdom != none) return is_set_subset(&self.env.pool, bdom, key_set);
+        if (bdom != none) return try is_set_subset(&self.env.pool, bdom, key_set);
         return false;
     }
 
@@ -1050,7 +1054,7 @@ const Analyzer = struct {
         fcn: NodeId,
         args: []const NodeId,
         env: u32,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(fcn != invalid);
         assert(env < self.env.cells.items.len);
         if (args.len != 1) return false;
@@ -1077,10 +1081,11 @@ const Analyzer = struct {
         rec: NodeId,
         field: StrId,
         env: u32,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(rec != invalid);
         assert(field != invalid);
-        const kv = self.env.pool.mk_str(field) catch return false;
+        const kv = self.env.pool.mk_str(field) catch |e|
+            return if (e == error.OutOfMemory) error.OutOfMemory else false;
         const rec_expr = self.env.node(rec);
         if (rec_expr == .ident) {
             if (self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
@@ -1105,12 +1110,10 @@ const Analyzer = struct {
         args: []const NodeId,
         env: u32,
         primed: bool,
-    ) void {
+    ) error{OutOfMemory}!void {
         assert(fcn != invalid);
         assert(env < self.env.cells.items.len);
-        if (!self.is_fcn_apply_total(fcn, args, env)) {
-            self.has_fallible_op = true;
-        }
+        if (!try self.is_fcn_apply_total(fcn, args, env)) self.has_fallible_op = true;
         if (args.len == 1) {
             const fn_expr = self.env.node(fcn);
             if (fn_expr == .ident) {
@@ -1140,12 +1143,10 @@ const Analyzer = struct {
         field: StrId,
         env: u32,
         primed: bool,
-    ) void {
+    ) error{OutOfMemory}!void {
         assert(rec != invalid);
         assert(field != invalid);
-        if (!self.is_field_access_total(rec, field, env)) {
-            self.has_fallible_op = true;
-        }
+        if (!try self.is_field_access_total(rec, field, env)) self.has_fallible_op = true;
         const rec_expr = self.env.node(rec);
         if (rec_expr == .ident) {
             if (self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
@@ -1577,15 +1578,16 @@ fn eval_fcn_const_domain(env: *ModelEnv, root: NodeId, root_env: u32) ?VarDomain
     return null;
 }
 
-fn set_contains_val(pool: *value.ValuePool, set_v: ValueId, val: ValueId) bool {
+fn set_contains_val(pool: *value.ValuePool, set_v: ValueId, val: ValueId) error{OutOfMemory}!bool {
     assert(set_v != none);
     assert(val != none);
     const err_len = pool.err_msg.items.len;
     defer pool.restore_err_len(err_len);
-    return pool.contains(set_v, val) catch false;
+    return pool.contains(set_v, val) catch |e|
+        if (e == error.OutOfMemory) return error.OutOfMemory else false;
 }
 
-fn is_set_subset(pool: *value.ValuePool, sub_v: ValueId, sup_v: ValueId) bool {
+fn is_set_subset(pool: *value.ValuePool, sub_v: ValueId, sup_v: ValueId) error{OutOfMemory}!bool {
     assert(sub_v != none);
     assert(sup_v != none);
     if (sub_v == sup_v) return true;
@@ -1602,24 +1604,24 @@ fn is_set_subset(pool: *value.ValuePool, sub_v: ValueId, sup_v: ValueId) bool {
         }
     }
     if (!pool.is_set(sub_v) or !sub_e.fin or !pool.is_set(sup_v)) return false;
-    const es = pool.elems(sub_v) catch return false;
+    const es = pool.elems(sub_v) catch |e|
+        return if (e == error.OutOfMemory) error.OutOfMemory else false;
     const cnt = pool.elem_count(es);
     if (cnt > 256) return false;
-    var i: u32 = 0;
-    while (i < cnt) : (i += 1) {
-        const el = pool.elem_at(es, i);
-        if (!(pool.contains(sup_v, el) catch return false)) return false;
+    for (0..cnt) |i| {
+        if (!(try set_contains_val(pool, sup_v, pool.elem_at(es, @intCast(i))))) return false;
     }
     return true;
 }
 
-fn domains_equal(pool: *value.ValuePool, a: VarDomain, b: VarDomain) bool {
+fn domains_equal(pool: *value.ValuePool, a: VarDomain, b: VarDomain) error{OutOfMemory}!bool {
     assert(a.kind != .none and a.keys != none);
     assert(b.kind != .none and b.keys != none);
     if (a.kind != b.kind) return false;
     const err_len = pool.err_msg.items.len;
     defer pool.restore_err_len(err_len);
-    return pool.value_eq(a.keys, b.keys) catch false;
+    return pool.value_eq(a.keys, b.keys) catch |e|
+        if (e == error.OutOfMemory) return error.OutOfMemory else false;
 }
 
 fn resolve_var_no_bound(env: *ModelEnv, node: NodeId, cur_env: u32) ?u32 {
@@ -1687,13 +1689,13 @@ fn merge_init_domain(
     pool: *value.ValuePool,
     vi: u32,
     dom: VarDomain,
-) void {
+) error{OutOfMemory}!void {
     assert(vi < max_por_vars);
     assert(dom.kind != .none and dom.keys != none);
     if (conflicted[vi]) return;
     if (doms[vi].kind == .none) {
         doms[vi] = dom;
-    } else if (!domains_equal(pool, doms[vi], dom)) {
+    } else if (!try domains_equal(pool, doms[vi], dom)) {
         conflicted[vi] = true;
         doms[vi] = .{};
     }
@@ -1706,29 +1708,29 @@ fn infer_init_constraint(
     cur_env: u32,
     doms: *[max_por_vars]VarDomain,
     conflicted: *[max_por_vars]bool,
-) void {
+) error{OutOfMemory}!void {
     assert(cur_env < env.cells.items.len);
     assert(args.len == 2);
     if (kind == .eq) {
         if (resolve_var_no_bound(env, args[0], cur_env)) |vi| {
             if (eval_fcn_const_domain(env, args[1], cur_env)) |d| {
-                merge_init_domain(doms, conflicted, &env.pool, vi, d);
+                try merge_init_domain(doms, conflicted, &env.pool, vi, d);
             }
         } else if (resolve_var_no_bound(env, args[1], cur_env)) |vi| {
             if (eval_fcn_const_domain(env, args[0], cur_env)) |d| {
-                merge_init_domain(doms, conflicted, &env.pool, vi, d);
+                try merge_init_domain(doms, conflicted, &env.pool, vi, d);
             }
         }
     } else if (kind == .in_set) {
         if (resolve_var_no_bound(env, args[0], cur_env)) |vi| {
             if (set_expr_member_domain(env, args[1], cur_env)) |d| {
-                merge_init_domain(doms, conflicted, &env.pool, vi, d);
+                try merge_init_domain(doms, conflicted, &env.pool, vi, d);
             }
         }
     }
 }
 
-fn infer_init_domains(env: *ModelEnv) [max_por_vars]VarDomain {
+fn infer_init_domains(env: *ModelEnv) error{OutOfMemory}![max_por_vars]VarDomain {
     assert(env.frozen);
     assert(env.var_count() <= max_por_vars);
     var doms = empty_var_domains;
@@ -1763,7 +1765,7 @@ fn infer_init_domains(env: *ModelEnv) [max_por_vars]VarDomain {
                         wsp += 1;
                     }
                 },
-                .eq, .in_set => infer_init_constraint(
+                .eq, .in_set => try infer_init_constraint(
                     env,
                     o.kind,
                     env.node_ids(o.args),
@@ -1825,7 +1827,7 @@ fn rhs_preserves_domain(
     dom: VarDomain,
     root: NodeId,
     cur_env: u32,
-) bool {
+) error{OutOfMemory}!bool {
     assert(vi < env.var_count());
     assert(dom.kind != .none and dom.keys != none);
     var cur = root;
@@ -1841,12 +1843,6 @@ fn rhs_preserves_domain(
             .except => |ex| {
                 cur = ex.base;
                 continue;
-            },
-            .ident, .apply => {
-                if (eval_fcn_const_domain(env, cur, ce)) |d| {
-                    return domains_equal(&env.pool, dom, d);
-                }
-                return false;
             },
             else => {
                 if (eval_fcn_const_domain(env, cur, ce)) |d| {
@@ -1866,17 +1862,17 @@ fn leaf_preserves_domain(
     cur_env: u32,
     vi: u32,
     dom: VarDomain,
-) bool {
+) error{OutOfMemory}!bool {
     assert(vi < env.var_count());
     assert(dom.kind != .none and dom.keys != none);
     switch (kind) {
         .unchanged => return unchanged_mentions_var(env, args[0], cur_env, vi),
         .eq => {
             if (as_primed_var_no_bound(env, args[0], cur_env)) |v| {
-                return v == vi and rhs_preserves_domain(env, vi, dom, args[1], cur_env);
+                return v == vi and try rhs_preserves_domain(env, vi, dom, args[1], cur_env);
             }
             if (as_primed_var_no_bound(env, args[1], cur_env)) |v| {
-                return v == vi and rhs_preserves_domain(env, vi, dom, args[0], cur_env);
+                return v == vi and try rhs_preserves_domain(env, vi, dom, args[0], cur_env);
             }
             return false;
         },
@@ -1943,7 +1939,7 @@ fn step_dom_case(
     f: *DomCheckFrame,
     res: *[64]bool,
     rsp: *usize,
-) bool {
+) error{OutOfMemory}!bool {
     assert(wsp.* > 0 and rsp.* < res.len);
     assert(f.env < env.cells.items.len);
     const arms = AstStore.get_slice(ast.CaseArm, &env.store.case_arms, c.arms);
@@ -1997,7 +1993,7 @@ fn step_dom_open(
     wsp: *usize,
     res: *[64]bool,
     rsp: *usize,
-) bool {
+) error{OutOfMemory}!bool {
     assert(wsp.* > 0 and rsp.* < res.len);
     assert(vi < env.var_count());
     const f = &work[wsp.* - 1];
@@ -2046,7 +2042,7 @@ fn step_dom_open(
                 }
             } else {
                 wsp.* -= 1;
-                res[rsp.*] = leaf_preserves_domain(env, o.kind, args, f.env, vi, dom);
+                res[rsp.*] = try leaf_preserves_domain(env, o.kind, args, f.env, vi, dom);
                 rsp.* += 1;
             }
         },
@@ -2065,7 +2061,7 @@ fn action_preserves_domain(
     root_env: u32,
     vi: u32,
     dom: VarDomain,
-) bool {
+) error{OutOfMemory}!bool {
     assert(vi < env.var_count());
     assert(dom.kind != .none and dom.keys != none);
     var work: [64]DomCheckFrame = undefined;
@@ -2082,22 +2078,22 @@ fn action_preserves_domain(
             continue;
         }
         if (rsp >= res.len) return false;
-        if (!step_dom_open(env, vi, dom, &work, &wsp, &res, &rsp)) return false;
+        if (!try step_dom_open(env, vi, dom, &work, &wsp, &res, &rsp)) return false;
     }
     return wsp == 0 and rsp == 1 and res[0];
 }
 
-fn infer_var_domains(env: *ModelEnv) [max_por_vars]VarDomain {
+fn infer_var_domains(env: *ModelEnv) error{OutOfMemory}![max_por_vars]VarDomain {
     assert(env.frozen);
     assert(env.var_count() <= max_por_vars);
     const err_len = env.pool.err_msg.items.len;
     defer env.pool.restore_err_len(err_len);
-    var doms = infer_init_domains(env);
+    var doms = try infer_init_domains(env);
     var vi: u32 = 0;
     while (vi < env.var_count()) : (vi += 1) {
         if (doms[vi].kind == .none) continue;
         for (env.actions.items) |act| {
-            if (!action_preserves_domain(env, act.node, act.env, vi, doms[vi])) {
+            if (!try action_preserves_domain(env, act.node, act.env, vi, doms[vi])) {
                 doms[vi] = .{};
                 break;
             }
@@ -2109,13 +2105,14 @@ fn infer_var_domains(env: *ModelEnv) [max_por_vars]VarDomain {
 fn discover_slots(env: *ModelEnv, slots: *SlotTable) error{OutOfMemory}!?[]const u8 {
     assert(env.frozen);
     assert(slots.n_vars == env.var_count());
+    const ed = &empty_var_domains;
     for (env.invariants.items) |inv| {
-        const res = Analyzer.run(env, slots, inv.node, inv.env, false, true, &empty_var_domains);
+        const res = try Analyzer.run(env, slots, inv.node, inv.env, false, true, ed);
         if (res.has_enabled) return "ENABLED operator present in invariant";
         if (!res.closed) return "invariant masks not statically closed";
     }
     for (env.actions.items) |act| {
-        const res = Analyzer.run(env, slots, act.node, act.env, true, true, &empty_var_domains);
+        const res = try Analyzer.run(env, slots, act.node, act.env, true, true, ed);
         if (res.has_enabled) return "ENABLED operator present in action";
     }
     return null;
@@ -2128,8 +2125,9 @@ fn analyze_invariants(
 ) error{OutOfMemory}!?[]const u8 {
     assert(env.frozen);
     assert(inv_read_mask.* == 0);
+    const ed = &empty_var_domains;
     for (env.invariants.items) |inv| {
-        const res = Analyzer.run(env, slots, inv.node, inv.env, false, false, &empty_var_domains);
+        const res = try Analyzer.run(env, slots, inv.node, inv.env, false, false, ed);
         if (res.has_enabled) return "ENABLED operator present in invariant";
         if (!res.closed) return "invariant masks not statically closed";
         inv_read_mask.* |= res.read;
@@ -2144,10 +2142,10 @@ fn analyze_actions(
 ) error{OutOfMemory}!?[]const u8 {
     assert(out.len == env.actions.items.len);
     assert(out.len >= 2 and out.len <= max_por_actions);
-    const var_domains = infer_var_domains(env);
+    const var_domains = try infer_var_domains(env);
     var closed_count: usize = 0;
     for (env.actions.items, 0..) |act, i| {
-        var m = Analyzer.run(env, slots, act.node, act.env, true, false, &var_domains);
+        var m = try Analyzer.run(env, slots, act.node, act.env, true, false, &var_domains);
         if (m.has_enabled) return "ENABLED operator present in action";
         if (!env.compiled.actions[i].masks_closed) m.closed = false;
         if (m.closed) closed_count += 1;

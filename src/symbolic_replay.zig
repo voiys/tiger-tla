@@ -6,7 +6,7 @@ const intern = @import("intern.zig");
 const ast = @import("ast.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
-const simulate = @import("simulate.zig");
+const spec_load = @import("spec_load.zig");
 const schema_mod = @import("symbolic_schema.zig");
 
 const Allocator = std.mem.Allocator;
@@ -341,7 +341,10 @@ fn verify_witness_domain(
             return false;
         },
     };
-    const in_dom = env.pool.contains(sv, wval) catch false;
+    const in_dom = env.pool.contains(sv, wval) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => false,
+    };
     env.reset_scratch();
     return in_dom;
 }
@@ -363,92 +366,7 @@ pub fn format_trace(
 ) SymError![]u8 {
     const n = env.var_count();
     assert(n > 0 and states.len == acts.len * n);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    for (acts, 0..) |act, i| {
-        const row = states[i * n .. (i + 1) * n];
-        const prev: ?[]const ValueId = if (diff_trace and i > 0)
-            states[(i - 1) * n .. i * n]
-        else
-            null;
-        const nxt: ?[]const ValueId = if (i + 1 < acts.len)
-            states[(i + 1) * n .. (i + 2) * n]
-        else
-            null;
-        try format_trace_state(gpa, env, &out, i + 1, act, row, nxt, prev);
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn format_trace_state(
-    gpa: Allocator,
-    env: *ModelEnv,
-    out: *std.ArrayList(u8),
-    num: usize,
-    act: i32,
-    row: []const ValueId,
-    nxt: ?[]const ValueId,
-    prev: ?[]const ValueId,
-) SymError!void {
-    assert(num >= 1 and row.len == env.var_count());
-    if (num > 1) try out.append(gpa, '\n');
-    try out.print(gpa, "State {d}: ", .{num});
-    if (act < 0) {
-        try out.appendSlice(gpa, "<Initial predicate>\n");
-    } else {
-        const a = env.actions.items[@intCast(act)];
-        try out.print(gpa, "<{s}{s} ", .{ env.name_text(a.name), env.action_params(a) });
-        env.loc_text(a.node, out) catch return error.OutOfMemory;
-        try out.appendSlice(gpa, ">\n");
-    }
-    if (env.alias) |al| {
-        defer env.reset_scratch();
-        const mark = out.items.len;
-        if (simulate.write_alias(gpa, env, out, al, row, nxt)) return else |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            out.shrinkRetainingCapacity(mark);
-        }
-    }
-    if (prev) |pr| return format_diff_vars(gpa, env, out, row, pr);
-    for (env.vars.items, 0..) |v, k| {
-        try append_var_eq(gpa, env, out, row.len > 1, v, row[k]);
-    }
-}
-
-fn append_var_eq(
-    gpa: Allocator,
-    env: *ModelEnv,
-    out: *std.ArrayList(u8),
-    conj: bool,
-    v: StrId,
-    val: ValueId,
-) SymError!void {
-    if (conj) try out.appendSlice(gpa, "/\\ ");
-    try out.print(gpa, "{s} = ", .{env.name_text(v)});
-    env.pool.format_value(val, out) catch return error.EvalFailed;
-    try out.append(gpa, '\n');
-}
-
-fn format_diff_vars(
-    gpa: Allocator,
-    env: *ModelEnv,
-    out: *std.ArrayList(u8),
-    row: []const ValueId,
-    pr: []const ValueId,
-) SymError!void {
-    assert(row.len == pr.len and row.len == env.var_count());
-    var changed: usize = 0;
-    for (row, pr) |rv, pv| {
-        const same = rv == pv or (env.pool.value_eq(rv, pv) catch false);
-        if (!same) changed += 1;
-    }
-    if (changed == 0) {
-        try out.appendSlice(gpa, "(unchanged)\n");
-        return;
-    }
-    for (env.vars.items, 0..) |v, k| {
-        const same = row[k] == pr[k] or (env.pool.value_eq(row[k], pr[k]) catch false);
-        if (same) continue;
-        try append_var_eq(gpa, env, out, changed > 1, v, row[k]);
-    }
+    if (acts.len == 0) return gpa.alloc(u8, 0);
+    defer env.reset_scratch();
+    return spec_load.format_trace_text(gpa, env, states, acts, diff_trace);
 }

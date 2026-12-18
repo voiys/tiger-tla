@@ -390,12 +390,23 @@ pub const SchemaPool = struct {
         return w.res.items[0];
     }
 
-    fn keys_equal(self: *const SchemaPool, env: *ModelEnv, na: SchemaNode, nb: SchemaNode) bool {
+    fn keys_equal(
+        self: *const SchemaPool,
+        env: *ModelEnv,
+        na: SchemaNode,
+        nb: SchemaNode,
+    ) error{OutOfMemory}!bool {
+        assert(na.kind == nb.kind);
+        assert(env.frozen);
         if (na.len != nb.len) return false;
         const ka = self.keys.items[na.start..][0..na.len];
         const kb = self.keys.items[nb.start..][0..nb.len];
         for (ka, kb) |a, b| {
-            if (!(env.pool.value_eq(a, b) catch return false)) return false;
+            const eq = env.pool.value_eq(a, b) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
+            if (!eq) return false;
         }
         return true;
     }
@@ -408,7 +419,7 @@ pub const SchemaPool = struct {
     ) SymError!?bool {
         assert(w.sp > 0 and w.sp <= w.stack.len);
         assert(top.a < self.nodes.items.len and top.b < self.nodes.items.len);
-        if (top.a == top.b or self.eql(env, top.a, top.b)) {
+        if (top.a == top.b or try self.eql(env, top.a, top.b)) {
             try w.res.append(w.gpa, top.a);
             return true;
         }
@@ -421,7 +432,7 @@ pub const SchemaPool = struct {
                 try w.res.append(w.gpa, try self.merge_fin_set(w.gpa, env, top.a, top.b));
                 return true;
             },
-            .tuple, .record, .fcn => return self.push_merge_kids(na, nb, top, w, env),
+            .tuple, .record, .fcn => return try self.push_merge_kids(na, nb, top, w, env),
         }
     }
 
@@ -432,12 +443,12 @@ pub const SchemaPool = struct {
         top: *MergeTask,
         w: *MergeWalk,
         env: *ModelEnv,
-    ) ?bool {
+    ) error{OutOfMemory}!?bool {
         assert(na.kind == nb.kind and w.sp <= w.stack.len);
         assert(na.kind == .tuple or na.kind == .record or na.kind == .fcn);
         if (na.len != nb.len) return null;
         if (na.kind == .fcn) {
-            if (!self.keys_equal(env, na, nb) or w.sp >= w.stack.len) return null;
+            if (!(try self.keys_equal(env, na, nb)) or w.sp >= w.stack.len) return null;
             w.open_stage(top);
             w.push(.{ .a = na.elem, .b = nb.elem });
             return false;
@@ -494,7 +505,13 @@ pub const SchemaPool = struct {
 
     const PairMode = enum { eql, contained };
 
-    fn pair_check(self: *const SchemaPool, env: *ModelEnv, a0: u32, b0: u32, mode: PairMode) bool {
+    fn pair_check(
+        self: *const SchemaPool,
+        env: *ModelEnv,
+        a0: u32,
+        b0: u32,
+        mode: PairMode,
+    ) error{OutOfMemory}!bool {
         assert(a0 < self.nodes.items.len and b0 < self.nodes.items.len);
         if (mode == .contained) assert(env.frozen);
         var stack: [128][2]u32 = undefined;
@@ -511,7 +528,7 @@ pub const SchemaPool = struct {
             const nb = self.nodes.items[b];
             if (na.kind != nb.kind) return false;
             if (mode == .eql and na.len != nb.len) return false;
-            if (!self.step_pair_check(env, na, nb, mode, &stack, &sp)) return false;
+            if (!try self.step_pair_check(env, na, nb, mode, &stack, &sp)) return false;
         }
         return true;
     }
@@ -524,8 +541,9 @@ pub const SchemaPool = struct {
         mode: PairMode,
         stack: *[128][2]u32,
         sp: *usize,
-    ) bool {
-        assert(na.kind == nb.kind and sp.* <= stack.len);
+    ) error{OutOfMemory}!bool {
+        assert(na.kind == nb.kind);
+        assert(sp.* <= stack.len);
         switch (na.kind) {
             .int, .bool_t, .enum_t => return true,
             .fin_set => {
@@ -533,7 +551,11 @@ pub const SchemaPool = struct {
                 for (self.keys.items[na.start..][0..na.len]) |ka| {
                     var found = false;
                     for (self.keys.items[nb.start..][0..nb.len]) |kb| {
-                        if (ka == kb or (env.pool.value_eq(ka, kb) catch false)) {
+                        const eq = ka == kb or (env.pool.value_eq(ka, kb) catch |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => false,
+                        });
+                        if (eq) {
                             found = true;
                             break;
                         }
@@ -559,7 +581,7 @@ pub const SchemaPool = struct {
                 return true;
             },
             .fcn => {
-                if (!self.keys_equal(env, na, nb) or sp.* >= stack.len) return false;
+                if (!(try self.keys_equal(env, na, nb)) or sp.* >= stack.len) return false;
                 stack[sp.*] = .{ na.elem, nb.elem };
                 sp.* += 1;
                 return true;
@@ -568,7 +590,12 @@ pub const SchemaPool = struct {
     }
 
     /// Iterative containment check: true iff every value matching `sub0` also fits `sup0`.
-    pub fn schema_contained_in(self: *const SchemaPool, env: *ModelEnv, sub0: u32, sup0: u32) bool {
+    pub fn schema_contained_in(
+        self: *const SchemaPool,
+        env: *ModelEnv,
+        sub0: u32,
+        sup0: u32,
+    ) error{OutOfMemory}!bool {
         return self.pair_check(env, sub0, sup0, .contained);
     }
 
@@ -580,7 +607,12 @@ pub const SchemaPool = struct {
     }
 
     /// Iterative structural equality check between two schemas.
-    pub fn eql(self: *const SchemaPool, env: *ModelEnv, a0: u32, b0: u32) bool {
+    pub fn eql(
+        self: *const SchemaPool,
+        env: *ModelEnv,
+        a0: u32,
+        b0: u32,
+    ) error{OutOfMemory}!bool {
         return self.pair_check(env, a0, b0, .eql);
     }
 };

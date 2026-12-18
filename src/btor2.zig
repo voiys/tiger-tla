@@ -1736,9 +1736,7 @@ fn append_unique_val(
 ) BtorError!void {
     assert(v != none_val);
     assert(list.items.len <= 512);
-    for (list.items) |existing| {
-        if (pool.value_eq(existing, v) catch false) return;
-    }
+    if ((try find_val_index(pool, list.items, v)) != null) return;
     if (list.items.len >= 512) return error.Unsupported;
     try list.append(arena, v);
 }
@@ -2331,7 +2329,9 @@ const ExprLowerer = struct {
         var acc = self.b.zero1;
         for (a.bv_enum.vals, 0..) |va, ia| {
             for (b.bv_enum.vals, 0..) |vb, ib| {
-                if (self.env.pool.value_eq(va, vb) catch false) {
+                if (self.env.pool.value_eq(va, vb) catch |e|
+                    if (e == error.OutOfMemory) return error.OutOfMemory else false)
+                {
                     const ca = try self.b.cmp_op(.eq, a.bv_enum.nid, try self.b.const_u64(wa, ia));
                     const cb = try self.b.cmp_op(.eq, b.bv_enum.nid, try self.b.const_u64(wb, ib));
                     acc = try self.b.bin_same(.or_op, acc, try self.b.bin_same(.and_op, ca, cb));
@@ -2345,10 +2345,8 @@ const ExprLowerer = struct {
         assert(e == .bv_enum);
         const w = self.b.width_of(e.bv_enum.nid);
         if (self.const_of_sym(other)) |cv| {
-            for (e.bv_enum.vals, 0..) |v, i| {
-                if (self.env.pool.value_eq(v, cv) catch false) {
-                    return self.b.cmp_op(.eq, e.bv_enum.nid, try self.b.const_u64(w, i));
-                }
+            if (try find_val_index(&self.env.pool, e.bv_enum.vals, cv)) |i| {
+                return self.b.cmp_op(.eq, e.bv_enum.nid, try self.b.const_u64(w, i));
             }
             return self.b.zero1;
         }
@@ -2389,7 +2387,7 @@ const ExprLowerer = struct {
             var mask = try self.b.zero(w);
             for (sv.bv_set.vals, 0..) |ev, i| {
                 const bit = try self.b.slice(sv.bv_set.nid, @intCast(i), @intCast(i));
-                const idx = find_val_index(&self.env.pool, universe, ev) orelse return null;
+                const idx = (try find_val_index(&self.env.pool, universe, ev)) orelse return null;
                 var bv_one: Bv256 = .{};
                 bv_one.set_bit(idx);
                 const bit_mask = try self.b.const_bv256(w, bv_one);
@@ -2404,7 +2402,7 @@ const ExprLowerer = struct {
         var k: u32 = 0;
         while (k < cnt) : (k += 1) {
             const elem = self.env.pool.elem_at(en, k);
-            const idx = find_val_index(&self.env.pool, universe, elem) orelse return null;
+            const idx = (try find_val_index(&self.env.pool, universe, elem)) orelse return null;
             bv.set_bit(idx);
         }
         return try self.b.const_bv256(w, bv);
@@ -2455,7 +2453,8 @@ const ExprLowerer = struct {
         if (a.fcn.keys.len != b.fcn.keys.len) return self.b.zero1;
         var acc = self.b.one1;
         for (a.fcn.keys, 0..) |ka, i| {
-            const j = find_val_index(&self.env.pool, b.fcn.keys, ka) orelse return self.b.zero1;
+            const j = (try find_val_index(&self.env.pool, b.fcn.keys, ka)) orelse
+                return self.b.zero1;
             const eq = try self.sym_eq(a.fcn.vals[i], b.fcn.vals[j]);
             acc = try self.b.bin_same(.and_op, acc, eq);
         }
@@ -2499,15 +2498,12 @@ const ExprLowerer = struct {
         assert(universe.len <= max_bv_bits);
         assert(mask_nid >= 1);
         if (universe.len == 0) return self.b.zero1;
-        if (self.const_of_sym(elem)) |cv| {
-            const idx = find_val_index(&self.env.pool, universe, cv) orelse return self.b.zero1;
+        const cv_opt = self.const_of_sym(elem) orelse
+            if (elem == .record) try self.try_const_record(elem.record) else null;
+        if (cv_opt) |cv| {
+            const idx = (try find_val_index(&self.env.pool, universe, cv)) orelse
+                return self.b.zero1;
             return self.b.slice(mask_nid, idx, idx);
-        }
-        if (elem == .record) {
-            if (try self.try_const_record(elem.record)) |rv| {
-                const idx = find_val_index(&self.env.pool, universe, rv) orelse return self.b.zero1;
-                return self.b.slice(mask_nid, idx, idx);
-            }
         }
         var acc = self.b.zero1;
         for (universe, 0..) |uv, i| {
@@ -2654,7 +2650,7 @@ const ExprLowerer = struct {
             var mask = try self.b.zero(w);
             for (sv.bv_set.vals, 0..) |ev, i| {
                 const bit = try self.b.slice(sv.bv_set.nid, @intCast(i), @intCast(i));
-                if (find_val_index(&self.env.pool, universe, ev)) |idx| {
+                if (try find_val_index(&self.env.pool, universe, ev)) |idx| {
                     var bv_one: Bv256 = .{};
                     bv_one.set_bit(idx);
                     const bm = try self.b.const_bv256(w, bv_one);
@@ -2817,7 +2813,8 @@ const ExprLowerer = struct {
             return try self.sym_ite_enum_const(cond, no.bv_enum, yes.const_val, true);
         }
         if (yes == .const_val and no == .const_val) {
-            if (self.env.pool.value_eq(yes.const_val, no.const_val) catch false) return yes;
+            if (self.env.pool.value_eq(yes.const_val, no.const_val) catch |e|
+                if (e == error.OutOfMemory) return error.OutOfMemory else false) return yes;
             const vals = try self.arena.alloc(ValueId, 2);
             vals[0] = no.const_val;
             vals[1] = yes.const_val;
@@ -2843,7 +2840,7 @@ const ExprLowerer = struct {
     ) BtorError!SymVal {
         assert(self.b.width_of(cond) == 1);
         assert(bv.vals.len > 0);
-        const idx = find_val_index(&self.env.pool, bv.vals, cv) orelse
+        const idx = (try find_val_index(&self.env.pool, bv.vals, cv)) orelse
             return error.Unsupported;
         const cn = try self.b.const_u64(self.b.width_of(bv.nid), idx);
         const t_nid = if (flip) cn else bv.nid;
@@ -2887,7 +2884,7 @@ const ExprLowerer = struct {
         if (yes == .fcn and no == .fcn and yes.fcn.keys.len == no.fcn.keys.len) {
             const out = try self.arena.alloc(SymVal, yes.fcn.vals.len);
             for (yes.fcn.keys, 0..) |ky, i| {
-                const j = find_val_index(&self.env.pool, no.fcn.keys, ky) orelse
+                const j = (try find_val_index(&self.env.pool, no.fcn.keys, ky)) orelse
                     return error.Unsupported;
                 out[i] = try self.sym_ite_scalar(cond, yes.fcn.vals[i], no.fcn.vals[j]);
             }
@@ -3157,7 +3154,7 @@ const ExprLowerer = struct {
         if (fcn == .fcn) {
             if (fcn.fcn.keys.len == 0) return error.Unsupported;
             if (self.const_of_sym(key)) |ck| {
-                const idx = find_val_index(&self.env.pool, fcn.fcn.keys, ck) orelse
+                const idx = (try find_val_index(&self.env.pool, fcn.fcn.keys, ck)) orelse
                     return error.Unsupported;
                 return fcn.fcn.vals[idx];
             }
@@ -3321,7 +3318,7 @@ const ExprLowerer = struct {
         if (base == .fcn) {
             const out = try self.arena.dupe(SymVal, base.fcn.vals);
             if (self.const_of_sym(key)) |ck| {
-                if (find_val_index(&self.env.pool, base.fcn.keys, ck)) |idx| {
+                if (try find_val_index(&self.env.pool, base.fcn.keys, ck)) |idx| {
                     out[idx] = val;
                 }
                 return .{ .fcn = .{ .keys = base.fcn.keys, .vals = out } };
@@ -3797,11 +3794,12 @@ const ExprLowerer = struct {
     }
 };
 
-fn find_val_index(pool: *value.ValuePool, slice: []const ValueId, target: ValueId) ?u32 {
+fn find_val_index(pool: *value.ValuePool, slice: []const ValueId, target: ValueId) BtorError!?u32 {
     assert(target != none_val);
     assert(slice.len <= 1024);
     for (slice, 0..) |v, i| {
-        if (pool.value_eq(v, target) catch false) return @intCast(i);
+        if (pool.value_eq(v, target) catch |e|
+            if (e == error.OutOfMemory) return error.OutOfMemory else false) return @intCast(i);
     }
     return null;
 }
@@ -4063,7 +4061,7 @@ const ModelCompiler = struct {
                 break :blk self.b.const_u64(dom.width, @intCast(iv - dom.lo));
             },
             .enumeration => blk: {
-                const idx = find_val_index(&self.env.pool, dom.vals, v) orelse
+                const idx = (try find_val_index(&self.env.pool, dom.vals, v)) orelse
                     return error.Unsupported;
                 break :blk self.b.const_u64(dom.width, idx);
             },
@@ -4075,7 +4073,7 @@ const ModelCompiler = struct {
                 var k: u32 = 0;
                 while (k < cnt) : (k += 1) {
                     const el = self.env.pool.elem_at(en, k);
-                    const idx = find_val_index(&self.env.pool, dom.vals, el) orelse
+                    const idx = (try find_val_index(&self.env.pool, dom.vals, el)) orelse
                         return error.Unsupported;
                     bv.set_bit(idx);
                 }
@@ -4635,7 +4633,7 @@ const ModelCompiler = struct {
                 const vals = try self.arena.alloc(SymVal, vm.fcn_keys.len);
                 var g = self.b.one1;
                 for (vm.fcn_keys, 0..) |k, i| {
-                    const j = find_val_index(&self.env.pool, sv.fcn.keys, k) orelse
+                    const j = (try find_val_index(&self.env.pool, sv.fcn.keys, k)) orelse
                         return error.Unsupported;
                     const c = try self.coerce_scalar(lowerer, vm.scalar, sv.fcn.vals[j]);
                     vals[i] = c.val;
@@ -4709,7 +4707,7 @@ const ModelCompiler = struct {
                     break :blk .{ .val = sv, .guard = self.b.one1 };
                 }
                 if (lowerer.const_of_sym(sv)) |cv| {
-                    const idx = find_val_index(&self.env.pool, dom.vals, cv) orelse
+                    const idx = (try find_val_index(&self.env.pool, dom.vals, cv)) orelse
                         return .{ .val = .{ .bv_enum = .{
                             .nid = try self.b.zero(dom.width),
                             .vals = dom.vals,

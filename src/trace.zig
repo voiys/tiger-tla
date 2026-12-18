@@ -1641,7 +1641,8 @@ const Engine = struct {
         self.next.clearRetainingCapacity();
         self.matched.clearRetainingCapacity();
         if (oi == 0 and o.action == none_u32 and o.args == none_u32) {
-            if (try self.match_initial_obs(oi)) |err_res| return err_res;
+            if (try self.match_initial_states(oi, self.frontier.items, false)) |err_res|
+                return err_res;
         } else {
             if (try self.match_direct_step(oi)) |err_res| return err_res;
         }
@@ -1662,16 +1663,20 @@ const Engine = struct {
         return null;
     }
 
-    fn match_initial_obs(self: *Engine, oi: u32) Error!?TraceResult {
+    fn match_initial_states(self: *Engine, oi: u32, s: []const u32, hid: bool) Error!?TraceResult {
         assert(oi == 0);
-        assert(self.next.items.len == 0);
+        assert(s.len <= self.nodes.items.len);
+        const err_prefix = if (hid)
+            "Hidden initial match error: "
+        else
+            "Value matching error: ";
         const line = self.obs.items[oi].line;
-        for (self.frontier.items) |fid| {
-            const ok = self.obs_match(oi, self.row(fid)) catch |err| {
-                return try self.eval_error(err, line, "Value matching error: ");
+        for (s) |nid| {
+            const ok = self.obs_match(oi, self.row(nid)) catch |err| {
+                return try self.eval_error(err, line, err_prefix);
             };
             if (!ok) continue;
-            if (try self.record_direct_initial_match(fid, oi)) |err_res| return err_res;
+            if (try self.record_direct_initial_match(nid, oi)) |err_res| return err_res;
         }
         return null;
     }
@@ -1919,7 +1924,9 @@ const Engine = struct {
             }
             if (self.layer_b.items.len == 0) break;
             if (oi == 0 and o.action == none_u32 and o.args == none_u32) {
-                if (try self.match_hidden_layer_direct(oi, hidden)) |err_res| return err_res;
+                assert(hidden >= 1);
+                if (try self.match_initial_states(oi, self.layer_b.items, true)) |err_res|
+                    return err_res;
             } else {
                 for (self.layer_b.items) |hid| {
                     if (try self.expand_match_from(hid, oi, 0)) |err_res| return err_res;
@@ -1927,20 +1934,6 @@ const Engine = struct {
                 }
             }
             std.mem.swap(std.ArrayList(u32), &self.layer_a, &self.layer_b);
-        }
-        return null;
-    }
-
-    fn match_hidden_layer_direct(self: *Engine, oi: u32, hidden: u32) Error!?TraceResult {
-        assert(oi == 0);
-        assert(hidden >= 1);
-        const line = self.obs.items[oi].line;
-        for (self.layer_b.items) |hid| {
-            const ok = self.obs_match(oi, self.row(hid)) catch |err| {
-                return try self.eval_error(err, line, "Hidden initial match error: ");
-            };
-            if (!ok) continue;
-            if (try self.record_direct_initial_match(hid, oi)) |err_res| return err_res;
         }
         return null;
     }
@@ -2203,7 +2196,10 @@ const Engine = struct {
         while (k < self.n) : (k += 1) {
             const j = self.obs_val(oi, k);
             if (j == none_u32) continue;
-            const eq = self.matcher.matches(j, r[k]) catch false;
+            const eq = self.matcher.matches(j, r[k]) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => false,
+            };
             if (eq) continue;
             var exp_buf: std.ArrayList(u8) = .empty;
             defer exp_buf.deinit(self.gpa);
@@ -2483,7 +2479,10 @@ const Engine = struct {
         var changed: usize = 0;
         for (self.env.vars.items, 0..) |v, k| {
             if (prev) |pr| {
-                const same = self.env.pool.value_eq(r[k], pr[k]) catch false;
+                const same = self.env.pool.value_eq(r[k], pr[k]) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => false,
+                };
                 if (same) continue;
             }
             changed += 1;

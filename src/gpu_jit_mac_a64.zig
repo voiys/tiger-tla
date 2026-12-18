@@ -3,10 +3,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const gpu_ir = @import("gpu_ir.zig");
 const a64 = @import("a64_asm.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const mc = @import("gpu_jit_mac_common.zig");
 
 pub const Asm = a64.Asm;
 pub const Reg = a64.Reg;
@@ -16,7 +16,6 @@ pub const LogicOp = arch.LogicOp;
 pub const Error = common.Error;
 pub const Patch = struct { pos: u32, is_cond: bool };
 pub const Cb = enum { z, nz };
-const WordVal = gpu_ir.WordVal;
 
 /// Register roles for `gpu_jit_lower_*` (`x18`, the macOS platform register, is never used).
 pub const R = struct {
@@ -273,6 +272,7 @@ fn LogicImm(comptime op: LogicOp) type {
 pub const and_imm64 = LogicImm(.and_).emit;
 pub const or_imm64 = LogicImm(.orr).emit;
 pub const bic_imm64 = LogicImm(.bic).emit;
+pub const sub_imm64 = LogicImm(.sub).emit;
 
 pub fn or_mem64_imm(a: *Asm, base: Reg, disp: i32, scratch: Reg, v: u64) Error!void {
     assert(base != scratch and scratch != .x17 and disp >= 0);
@@ -381,19 +381,8 @@ pub fn cb_far(a: *Asm, comptime k: Cb, is64: bool, reg: Reg) Error!u32 {
     return p;
 }
 
-fn CbFar(comptime k: Cb) type {
-    return struct {
-        pub fn emit(a: *Asm, is64: bool, reg: Reg) Error!u32 {
-            assert(reg != .sp_zr);
-            const p = try cb_far(a, k, is64, reg);
-            assert(p + 4 == a.pos());
-            return p;
-        }
-    };
-}
-
-pub const jz_far = CbFar(.z).emit;
-pub const jnz_far = CbFar(.nz).emit;
+pub const jz_far = mc.CbFar(@This(), .z).emit;
+pub const jnz_far = mc.CbFar(@This(), .nz).emit;
 
 pub fn patch_cb(a: *Asm, use_far: bool, comptime k: Cb, is64: bool, reg: Reg) Error!Patch {
     assert(reg != .sp_zr);
@@ -522,71 +511,19 @@ pub fn setf_os(a: *Asm, off: u16, width: u8, val: Reg) Error!void {
     assert(a.pos() > at);
 }
 
-pub fn mtest_fail(
-    a: *Asm,
-    gpa: std.mem.Allocator,
-    lanes: u8,
-    base: Reg,
-    mask: WordVal,
-    val: WordVal,
-    fails: *std.ArrayList(u32),
-) Error!void {
-    assert(lanes >= 1 and lanes <= 8 and base != .x0 and base != .x17);
-    for (0..lanes) |ln| {
-        const m = mask[ln];
-        const v = val[ln];
-        if (m == 0) {
-            if (v != 0) {
-                try fails.append(gpa, try a.b_placeholder());
-                return;
-            }
-            continue;
-        }
-        try a.ldr_u64(.x0, base, @intCast(ln * 8));
-        if (m != std.math.maxInt(u64)) try logic_imm(a, .and_, .x0, .x0, m);
-        if (v == 0) {
-            try fails.append(gpa, try cb_far(a, .nz, true, .x0));
-        } else {
-            try cmp_u64_imm(a, .x0, v);
-            try fails.append(gpa, try jcc_far(a, .ne));
-        }
-    }
-    assert(a.pos() > 0);
+pub fn jtab_dispatch(a: *Asm) Error!u32 {
+    const adr_pos = try a.adr_placeholder(.x1);
+    try a.ldrsw_reg_lsl2(.x2, .x1, .x0);
+    try a.add_rr64(.x2, .x1, .x2);
+    try a.br(.x2);
+    a.patch_adr_to(adr_pos, a.pos());
+    assert(adr_pos < a.pos());
+    return adr_pos;
 }
 
-pub fn write_lane(
-    a: *Asm,
-    lanes: u8,
-    ln: usize,
-    mask: u64,
-    val_reg: Reg,
-    patch: bool,
-    on_fail: anytype,
-) Error!void {
-    assert(ln < lanes and mask != 0 and val_reg == .x1);
-    const at = a.pos();
-    const d: i32 = @intCast(ln * 8);
-    try a.mov_ri64(.x2, mask);
-    try a.ldr_u64(.x3, R.ctx, arch.off_oa + d);
-    try a.and_rr64(.x4, .x3, .x2);
-    try a.ldr_u64(.x6, R.ctx, arch.off_os + d);
-    if (patch) {
-        try a.cmp_rr64(.x4, .x2);
-        try on_fail.bail_jcc(.ne);
-    } else {
-        try a.and_rr64(.x5, .x4, val_reg);
-        try a.and_rr64(.x4, .x4, .x6);
-        try a.cmp_rr64(.x5, .x4);
-        try on_fail.bail_jcc(.ne);
-    }
-    try a.bic_rr64(.x6, .x6, .x2);
-    try a.and_rr64(.x5, val_reg, .x2);
-    try a.orr_rr64(.x6, .x6, .x5);
-    try a.str_u64(.x6, R.ctx, arch.off_os + d);
-    try a.orr_rr64(.x3, .x3, .x2);
-    try a.str_u64(.x3, R.ctx, arch.off_oa + d);
-    assert(a.pos() > at);
-}
+const shared = mc.Ops(@This());
+pub const mtest_fail = shared.mtest_fail;
+pub const write_lane = shared.write_lane;
 
 pub fn set_host_out(a: *Asm, slot_disp_val: ?i32) Error!void {
     assert(slot_disp_val == null or slot_disp_val.? >= 0);
@@ -603,52 +540,10 @@ pub fn set_host_out(a: *Asm, slot_disp_val: ?i32) Error!void {
     assert(a.pos() == at + 12);
 }
 
-pub fn jtab_open(a: *Asm, min_v: u64, span: u64) Error!u32 {
-    assert(span >= 4 and span <= common.max_jtab_span);
-    assert(min_v <= std.math.maxInt(u64) - (span - 1));
-    try a.mov_rr64(.x0, R.val);
-    if (min_v != 0) try logic_imm(a, .sub, .x0, .x0, min_v);
-    try cmp_u64_imm(a, .x0, span);
-    const j_oob = try jcc_far(a, .hs);
-    const adr_pos = try a.adr_placeholder(.x1);
-    try a.ldrsw_reg_lsl2(.x2, .x1, .x0);
-    try a.add_rr64(.x2, .x1, .x2);
-    try a.br(.x2);
-    a.patch_adr_to(adr_pos, a.pos());
-    assert(j_oob < adr_pos);
-    return j_oob;
-}
-
-pub fn bit_test_skip(a: *Asm, lanes: u8, bt: common.BitTest) Error!u32 {
-    assert(lanes >= 1 and (bt.bit >> 6) < lanes);
-    const ln: i32 = @intCast((bt.bit >> 6) * 8);
-    const sh: u6 = @truncate(bt.bit);
-    try a.ldr_u64(.x0, R.cur, ln);
-    try a.ubfx64(.x0, .x0, sh, 1);
-    const p = if (bt.want == 1) try cb_far(a, .z, false, .x0) else try cb_far(a, .nz, false, .x0);
-    assert(p + 4 == a.pos());
-    return p;
-}
-
-pub fn load_val_masked(a: *Asm, lanes: u8, ln: usize, m: u64) Error!void {
-    assert(ln < lanes and m != 0);
-    const at = a.pos();
-    try a.ldr_u64(R.val, R.cur, @intCast(ln * 8));
-    if (m != std.math.maxInt(u64)) try logic_imm(a, .and_, R.val, R.val, m);
-    assert(a.pos() > at);
-}
-
-pub fn mem_bit_test(a: *Asm, base: Reg, off: u16, width: u8, imm: u64) Error!u32 {
-    assert(width > 0 and width <= 64);
-    try gf(a, base, off, width, .x2, .x4);
-    try a.cmp_ri64(.x2, 64);
-    const j_oob = try jcc_far(a, .hs);
-    try a.mov_ri64(.x0, imm);
-    try a.lsr_rr64(.x0, .x0, .x2);
-    try a.ubfx64(.x0, .x0, 0, 1);
-    assert(j_oob < a.pos());
-    return j_oob;
-}
+pub const jtab_open = shared.jtab_open;
+pub const bit_test_skip = shared.bit_test_skip;
+pub const load_val_masked = shared.load_val_masked;
+pub const mem_bit_test = shared.mem_bit_test;
 
 pub fn test_bit_skip(a: *Asm, bit_reg: Reg) Error!u32 {
     assert(bit_reg == .x0);
@@ -665,13 +560,7 @@ pub fn cmp_mem_zero(a: *Asm, base: Reg, disp: i32) Error!u32 {
     return p;
 }
 
-pub fn clear_out_pair(a: *Asm, base: Reg, off_a: i32, off_b: i32) Error!void {
-    assert(off_a >= 0 and off_b >= 0);
-    const at = a.pos();
-    try a.str_u64(a64.xzr, base, off_a);
-    try a.str_u64(a64.xzr, base, off_b);
-    assert(a.pos() == at + 8);
-}
+pub const clear_out_pair = shared.clear_out_pair;
 
 comptime {
     arch.conform_mac(@This());

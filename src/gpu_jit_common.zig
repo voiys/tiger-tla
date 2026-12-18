@@ -594,6 +594,34 @@ fn sym_leaf_jittable(
     }
 }
 
+fn sym_seq_jittable(
+    sym: *const jrt.JitSym,
+    sq: anytype,
+    lim: u32,
+    est: *u32,
+) bool {
+    assert(lim >= 64 and lim <= 256);
+    assert(sym.perm_count >= 1);
+    if (sq.capacity > 16 or sq.len_width > 64) return false;
+    if (@as(u32, sq.src_len_off) + sq.len_width > lim) return false;
+    if (@as(u32, sq.dst_len_off) + sq.len_width > lim) return false;
+    if (sq.body_start > sym.seq_body.len or
+        sq.body_len > sym.seq_body.len - sq.body_start)
+    {
+        return false;
+    }
+    const body = sym.seq_body[sq.body_start..][0..sq.body_len];
+    est.* +|= 8;
+    for (0..sq.capacity) |idx| {
+        const sh = std.math.cast(u16, idx * @as(usize, sq.stride)) orelse return false;
+        if (sh >= lim) return false;
+        for (body) |bi| {
+            if (!sym_leaf_jittable(sym, bi, sh, lim, est)) return false;
+        }
+    }
+    return true;
+}
+
 pub fn sym_plan_jittable(sym: *const jrt.JitSym, active: usize) bool {
     assert(active >= 1 and active <= 4);
     assert(sym.perm_count >= 1 and sym.perm_count <= jrt.max_sym_perms);
@@ -606,30 +634,11 @@ pub fn sym_plan_jittable(sym: *const jrt.JitSym, active: usize) bool {
         const r = sym.perm_ranges[p];
         if (r.start > sym.instrs.len or r.len > sym.instrs.len - r.start) return false;
         for (sym.instrs[r.start..][0..r.len]) |instr| {
-            if (instr == .map_seq) {
-                const sq = instr.map_seq;
-                if (sq.capacity > 16 or sq.len_width > 64) return false;
-                if (@as(u32, sq.src_len_off) + sq.len_width > lim) return false;
-                if (@as(u32, sq.dst_len_off) + sq.len_width > lim) return false;
-                if (sq.body_start > sym.seq_body.len or
-                    sq.body_len > sym.seq_body.len - sq.body_start)
-                {
-                    return false;
-                }
-                const body = sym.seq_body[sq.body_start..][0..sq.body_len];
-                est +|= 8;
-                for (0..sq.capacity) |idx| {
-                    const sh = std.math.cast(u16, idx * @as(usize, sq.stride)) orelse {
-                        return false;
-                    };
-                    if (sh >= lim) return false;
-                    for (body) |bi| {
-                        if (!sym_leaf_jittable(sym, bi, sh, lim, &est)) return false;
-                    }
-                }
-            } else if (!sym_leaf_jittable(sym, instr, 0, lim, &est)) {
-                return false;
-            }
+            const ok = if (instr == .map_seq)
+                sym_seq_jittable(sym, instr.map_seq, lim, &est)
+            else
+                sym_leaf_jittable(sym, instr, 0, lim, &est);
+            if (!ok) return false;
         }
         est +|= 24;
     }
@@ -701,6 +710,79 @@ pub fn link_prog(
         .sym = sym_plan,
         .sym_fn = if (offs.sym_off) |o| @ptrFromInt(base + o) else null,
     };
+}
+
+// ------------------------------------------------------------ shared backend helpers
+
+pub fn base_program_decline_reason(
+    comptime prefix: []const u8,
+    prog: *const GpuProgram,
+) ?[]const u8 {
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    assert(prog.init_states.len <= gpu_ir.max_init_states);
+    if (prog.actions.len == 0 and prog.bit_rules.len == 0 and prog.delta_rules.len == 0) {
+        return prefix ++ "no lowered actions";
+    }
+    if (prog.view != null) return prefix ++ "VIEW not supported";
+    if (prog.symmetry) |sym| {
+        if (!jrt.JitSym.gpu_sym_supported(sym)) {
+            return prefix ++ "SYMMETRY group exceeds |G| <= 24 limit";
+        }
+    }
+    if (prog.except_invs.len > 0) return prefix ++ "except-invariants not supported";
+    for (prog.actions) |act| {
+        if (act.pop_grid != null) return prefix ++ "pop_grid actions not supported";
+    }
+    return null;
+}
+
+pub fn slot_disp(comptime base: u32, h: u32) i32 {
+    assert(h < max_stack and h <= 63);
+    const disp: i32 = @intCast(base + h * 8);
+    assert(disp >= @as(i32, @intCast(base)) and (disp & 7) == 0);
+    return disp;
+}
+
+pub const BaseTape = struct {
+    in_h: []i32,
+    pc_pos: []u32,
+    is_target: []bool,
+    first_write_pc: u32,
+    pflags: PredFlags,
+};
+
+pub fn init_tape_base(
+    comptime loops: bool,
+    gpa: Allocator,
+    ops: []const GpuOp,
+    is_action: bool,
+    entry: u32,
+) Error!BaseTape {
+    assert(ops.len > 0);
+    assert(entry <= ops.len);
+    const in_h = try gpa.alloc(i32, ops.len + 1);
+    errdefer gpa.free(in_h);
+    const pc_pos = try gpa.alloc(u32, ops.len + 1);
+    errdefer gpa.free(pc_pos);
+    const is_tgt = try mark_jump_targets(loops, gpa, ops);
+    return .{
+        .in_h = in_h,
+        .pc_pos = pc_pos,
+        .is_target = is_tgt,
+        .first_write_pc = if (is_action) compute_first_write_pc(loops, ops, entry) else 0,
+        .pflags = if (is_action) PredFlags{} else scan_pred_flags(loops, ops),
+    };
+}
+
+pub fn deinit_tape_base(gpa: Allocator, t: anytype) void {
+    assert(t.in_h.len == t.ops.len + 1);
+    assert(t.pc_pos.len == t.ops.len + 1);
+    gpa.free(t.in_h);
+    gpa.free(t.pc_pos);
+    gpa.free(t.is_target);
+    t.bail_patches.deinit(gpa);
+    t.done_patches.deinit(gpa);
+    t.jmp_patches.deinit(gpa);
 }
 
 // ------------------------------------------------------------ compile driver

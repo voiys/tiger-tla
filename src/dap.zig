@@ -1171,8 +1171,8 @@ pub const DapSession = struct {
             const cur_v = st.vals[k];
             if (only_changed and prev != null and k < prev.?.vals.len) {
                 const pv = prev.?.vals[k];
-                const same = cur_v == pv or (b.env.pool.value_eq(cur_v, pv) catch false);
-                if (same) continue;
+                if (cur_v == pv or (b.env.pool.value_eq(cur_v, pv) catch |e|
+                    if (e == error.OutOfMemory) return error.OutOfMemory else false)) continue;
             }
             fmt_buf.clearRetainingCapacity();
             try format_or_q(self.gpa, &b.env.pool, cur_v, &fmt_buf);
@@ -1601,7 +1601,7 @@ pub const DapSession = struct {
         const chosen = if (pick_index) |pi|
             (if (pi < count) pi else return false)
         else
-            self.choose_explorer_successor(succ_rows.items, count, n);
+            try self.choose_explorer_successor(succ_rows.items, count, n);
 
         // If branching from an earlier cursor position, drop the undone future branch.
         if (self.cursor + 1 < self.history.items.len) {
@@ -1634,7 +1634,7 @@ pub const DapSession = struct {
         rows: []const ValueId,
         count: usize,
         n: u32,
-    ) usize {
+    ) error{OutOfMemory}!usize {
         assert(count > 0);
         assert(rows.len == count * n);
         const b = self.bundle.?;
@@ -1642,22 +1642,21 @@ pub const DapSession = struct {
         var r: usize = 0;
         while (r < count) : (r += 1) {
             const cand = rows[r * n .. (r + 1) * n];
-            if (!self.row_in_history(cand)) return r;
-            if (first_non_self == null and
-                !rows_equal(&b.env.pool, cand, self.history.items[self.cursor].vals))
-            {
-                first_non_self = r;
+            if (!try self.row_in_history(cand)) return r;
+            if (first_non_self == null) {
+                if (!try rows_equal(&b.env.pool, cand, self.history.items[self.cursor].vals))
+                    first_non_self = r;
             }
         }
         return first_non_self orelse 0;
     }
 
-    fn row_in_history(self: *DapSession, cand: []const ValueId) bool {
+    fn row_in_history(self: *DapSession, cand: []const ValueId) error{OutOfMemory}!bool {
         const b = self.bundle.?;
         assert(b.env_ready);
         assert(cand.len == b.env.var_count());
         for (self.history.items) |st| {
-            if (rows_equal(&b.env.pool, cand, st.vals)) return true;
+            if (try rows_equal(&b.env.pool, cand, st.vals)) return true;
         }
         return false;
     }
@@ -2442,12 +2441,13 @@ fn page_limit(total: u32, start: usize, count: usize) usize {
     return lim;
 }
 
-fn rows_equal(p: *value.ValuePool, a: []const ValueId, b: []const ValueId) bool {
+fn rows_equal(p: *value.ValuePool, a: []const ValueId, b: []const ValueId) error{OutOfMemory}!bool {
     assert(a.len == b.len);
     assert(a.len <= 4096);
     for (a, b) |av, bv| {
         if (av == bv) continue;
-        if (!(p.value_eq(av, bv) catch false)) return false;
+        if (!(p.value_eq(av, bv) catch |e|
+            if (e == error.OutOfMemory) return error.OutOfMemory else false)) return false;
     }
     return true;
 }

@@ -377,8 +377,6 @@ test "invalid: a pinned fn may not get deeper, other fns have no pin" {
 
 /// Functions deeper than `Config.max_depth` when the rule landed.
 pub const legacy_limits = [_]NestingLimit{
-    .{ .path = "src/eval.zig", .fn_name = "ev_def_call_no_over", .max_depth = 7 },
-    .{ .path = "src/eval.zig", .fn_name = "subexpr_search_label", .max_depth = 6 },
     .{ .path = "src/general_bfs.zig", .fn_name = "run_commit_scatter_packed", .max_depth = 6 },
     .{
         .path = "src/general_bfs.zig",
@@ -390,12 +388,9 @@ pub const legacy_limits = [_]NestingLimit{
     .{ .path = "src/general_ir.zig", .fn_name = "mix_state_mask_fp", .max_depth = 6 },
     .{ .path = "src/general_ir.zig", .fn_name = "run", .max_depth = 6 },
     .{ .path = "src/gpu_dom_infer.zig", .fn_name = "observe_seq_len_into", .max_depth = 6 },
-    .{ .path = "src/gpu_jit_common.zig", .fn_name = "sym_plan_jittable", .max_depth = 6 },
     .{ .path = "src/gpu_jit_rt.zig", .fn_name = "canonicalize_lanes", .max_depth = 6 },
     .{ .path = "src/gpu_lower.zig", .fn_name = "scan_term_for_domains", .max_depth = 6 },
-    .{ .path = "src/jit_rt.zig", .fn_name = "jit_op_binary_stdlib", .max_depth = 6 },
     .{ .path = "src/liveness.zig", .fn_name = "streett_edge_pass", .max_depth = 6 },
-    .{ .path = "src/pipeline.zig", .fn_name = "eval_atom_row", .max_depth = 6 },
     .{ .path = "src/por.zig", .fn_name = "step_fcn_apply", .max_depth = 6 },
     .{ .path = "src/symbolic.zig", .fn_name = "expr_uses_var", .max_depth = 6 },
 };
