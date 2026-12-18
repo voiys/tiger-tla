@@ -29,7 +29,6 @@ const allowed_prefixes = [_][]const u8{
     "site/", // Astro documentation & playground website
     "docs/", // Browser playground JS (GitHub Pages)
     "examples/", // Upstream TLA+ example suites
-    "stitch/harness/", // External C++ conformance harness
     "packaging/pypi/src/tiger_tla/", // Published PyPI wheel wrapper (must be Python)
     "packaging/npm/", // Published npm CLI launcher
     "packaging/npm-ttla/", // Published npm `ttla` CLI launcher
@@ -55,18 +54,9 @@ const allowed_exact = [_][]const u8{
 /// Shrink-only legacy scripts slated to be ported to Zig 0.17.1 or deleted.
 /// Strictly sorted. Remove an entry the moment its file is deleted.
 pub const legacy_burndown = [_][]const u8{
-    "bench/bench_competitors.py",
-    "bench/boat_autoresearch.py",
-    "bench/check_harvest_tiger.py",
-    "bench/gpu_bench.py",
-    "bench/harvest_examples.py",
-    "bench/symbolic_bench.py",
     "bench/sync_release_assets.py",
-    "bench/test_bench_gates.py",
-    "tools/corpus_harness.py",
     "tools/fuzztla/run_upstream_check.sh",
     "tools/perf_gate.py",
-    "tools/run_conformance.py",
 };
 
 fn hasGovernedExt(rel: []const u8) bool {
