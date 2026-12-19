@@ -1,0 +1,263 @@
+//! Shared hunter checking: predicate hits, admissibility, and independent trace replay.
+const std = @import("std");
+const assert = std.debug.assert;
+const intern = @import("intern.zig");
+const value = @import("value.zig");
+const eval = @import("eval.zig");
+const types = @import("types.zig");
+const spec_load = @import("spec_load.zig");
+
+const Allocator = std.mem.Allocator;
+const ValueId = value.ValueId;
+const ModelEnv = eval.ModelEnv;
+const invalid = intern.invalid_id;
+
+pub const HitKind = struct {
+    status: types.CheckStatus,
+    pred_idx: u32 = invalid,
+    name: ?[]const u8 = null,
+    msg: []u8,
+};
+
+/// The first of `preds` that is false at (`cur`, `nxt`) as a hit of `status`; null when all
+/// hold (or one cannot be evaluated). `label` heads the message.
+fn first_violated(
+    gpa: Allocator,
+    env: *ModelEnv,
+    preds: []const eval.Pred,
+    status: types.CheckStatus,
+    label: []const u8,
+    cur: []const ValueId,
+    nxt: ?[]const ValueId,
+) error{OutOfMemory}!?HitKind {
+    assert(cur.len == env.var_count());
+    assert(status == .invariant or status == .property or status == .action_property);
+    for (preds, 0..) |p, i| {
+        const ok = env.eval_pred(p, cur, nxt) catch return null;
+        if (ok) continue;
+        const pname = env.name_text(p.name);
+        return .{
+            .status = status,
+            .pred_idx = @intCast(i),
+            .name = pname,
+            .msg = try std.fmt.allocPrint(gpa, "{s} {s} is violated.", .{ label, pname }),
+        };
+    }
+    return null;
+}
+
+pub fn check_init_preds(
+    gpa: Allocator,
+    env: *ModelEnv,
+    row: []const ValueId,
+) error{OutOfMemory}!?HitKind {
+    assert(row.len == env.var_count());
+    assert(env.frozen);
+    const inv = env.invariants.items;
+    if (try first_violated(gpa, env, inv, .invariant, "Invariant", row, null)) |hit| return hit;
+    const imp = env.implied_inits.items;
+    return try first_violated(gpa, env, imp, .property, "Property", row, null);
+}
+
+pub fn check_step_preds(
+    gpa: Allocator,
+    env: *ModelEnv,
+    s: []const ValueId,
+    t: []const ValueId,
+) error{OutOfMemory}!?HitKind {
+    assert(s.len == env.var_count() and t.len == s.len);
+    assert(env.frozen);
+    const inv = env.invariants.items;
+    if (try first_violated(gpa, env, inv, .invariant, "Invariant", t, null)) |hit| return hit;
+    const act = env.implied_actions.items;
+    return try first_violated(gpa, env, act, .action_property, "Action property", s, t);
+}
+
+pub fn state_admissible(
+    env: *ModelEnv,
+    s: ?[]const ValueId,
+    t: []const ValueId,
+) error{OutOfMemory}!bool {
+    assert(t.len == env.var_count());
+    assert(env.frozen);
+    for (env.constraints.items) |c| {
+        const ok = env.eval_pred(c, t, null) catch |err| return oom_or_false(err);
+        if (!ok) return false;
+    }
+    if (s) |prev| {
+        for (env.action_constraints.items) |ac| {
+            const ok = env.eval_pred(ac, prev, t) catch |err| return oom_or_false(err);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+/// Independently replays `[S_0, ..., S_k]` from `Init` -> violation on `env` before publishing.
+pub fn verify_and_build_result(
+    gpa: Allocator,
+    env: *ModelEnv,
+    trace_rows: []const ValueId,
+    trace_acts: []const i32,
+    hit: HitKind,
+    generated: u64,
+    diff_trace: bool,
+) error{OutOfMemory}!?types.CheckResult {
+    const n = env.var_count();
+    assert(trace_acts.len >= 1);
+    assert(trace_rows.len == trace_acts.len * n);
+    const replayed = replay_verify_trace(gpa, env, trace_rows, trace_acts, hit) catch |err| {
+        gpa.free(hit.msg);
+        return err;
+    };
+    if (!replayed) {
+        gpa.free(hit.msg);
+        return null;
+    }
+    const trace_text = try spec_load.format_trace_text(
+        gpa,
+        env,
+        trace_rows,
+        trace_acts,
+        diff_trace,
+    );
+    errdefer gpa.free(trace_text);
+    const vname = if (hit.name) |nm| try gpa.dupe(u8, nm) else null;
+    return .{
+        .status = hit.status,
+        .violated_name = vname,
+        .message = hit.msg,
+        .trace_text = trace_text,
+        .generated = generated,
+        .depth = @intCast(trace_acts.len),
+    };
+}
+
+fn replay_verify_trace(
+    gpa: Allocator,
+    env: *ModelEnv,
+    trace_rows: []const ValueId,
+    trace_acts: []const i32,
+    hit: HitKind,
+) error{OutOfMemory}!bool {
+    const n = env.var_count();
+    assert(trace_acts.len >= 1 and trace_rows.len == trace_acts.len * n);
+    var rows: std.ArrayList(ValueId) = .empty;
+    defer rows.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+
+    const s0 = trace_rows[0..n];
+    env.eval_init(&rows) catch |err| return oom_or_false(err);
+    var init_ok = false;
+    for (0..rows.items.len / n) |k| {
+        if (try rows_eql(env, rows.items[k * n .. (k + 1) * n], s0)) {
+            init_ok = true;
+            break;
+        }
+    }
+    env.reset_scratch();
+    if (!init_ok) return false;
+    if (trace_acts.len > 1 and !try state_admissible(env, null, s0)) return false;
+
+    for (1..trace_acts.len) |step| {
+        const prev = trace_rows[(step - 1) * n .. step * n];
+        const cur = trace_rows[step * n .. (step + 1) * n];
+        rows.clearRetainingCapacity();
+        acts.clearRetainingCapacity();
+        env.eval_next(prev, &rows, &acts) catch |err| return oom_or_false(err);
+        var matched = false;
+        for (acts.items, 0..) |_, k| {
+            if (try rows_eql(env, rows.items[k * n .. (k + 1) * n], cur)) {
+                matched = true;
+                break;
+            }
+        }
+        env.reset_scratch();
+        if (!matched) return false;
+        if (step + 1 < trace_acts.len and !try state_admissible(env, prev, cur)) return false;
+    }
+    return verify_terminal_hit(gpa, env, trace_rows, trace_acts.len, hit);
+}
+
+fn verify_terminal_hit(
+    gpa: Allocator,
+    env: *ModelEnv,
+    trace_rows: []const ValueId,
+    len: usize,
+    hit: HitKind,
+) error{OutOfMemory}!bool {
+    const n = env.var_count();
+    assert(len >= 1 and trace_rows.len == len * n);
+    const last = trace_rows[(len - 1) * n .. len * n];
+    defer env.reset_scratch();
+    return switch (hit.status) {
+        .invariant => blk: {
+            if (hit.pred_idx >= env.invariants.items.len) break :blk false;
+            const preds = env.invariants.items;
+            const ok = env.eval_pred(preds[hit.pred_idx], last, null) catch |err|
+                break :blk try oom_or_false(err);
+            break :blk !ok;
+        },
+        .property => blk: {
+            if (hit.pred_idx >= env.implied_inits.items.len) break :blk false;
+            const preds = env.implied_inits.items;
+            const ok = env.eval_pred(preds[hit.pred_idx], last, null) catch |err|
+                break :blk try oom_or_false(err);
+            break :blk !ok;
+        },
+        .action_property => blk: {
+            if (len < 2 or hit.pred_idx >= env.implied_actions.items.len) break :blk false;
+            const prev = trace_rows[(len - 2) * n .. (len - 1) * n];
+            const preds = env.implied_actions.items;
+            const ok = env.eval_pred(preds[hit.pred_idx], prev, last) catch |err|
+                break :blk try oom_or_false(err);
+            break :blk !ok;
+        },
+        .deadlock => blk: {
+            var rows: std.ArrayList(ValueId) = .empty;
+            defer rows.deinit(gpa);
+            var acts: std.ArrayList(u32) = .empty;
+            defer acts.deinit(gpa);
+            env.eval_next(last, &rows, &acts) catch |err| break :blk try oom_or_false(err);
+            break :blk acts.items.len == 0;
+        },
+        else => false,
+    };
+}
+
+fn rows_eql(env: *ModelEnv, a: []const ValueId, b: []const ValueId) error{OutOfMemory}!bool {
+    assert(a.len == b.len);
+    assert(env.pool.consistent());
+    for (a, b) |va, vb| {
+        if (va == vb) continue;
+        const same = env.pool.value_eq(va, vb) catch |err| return oom_or_false(err);
+        if (!same) return false;
+    }
+    return true;
+}
+
+pub fn promote_row(
+    gpa: Allocator,
+    env: *ModelEnv,
+    dst: *std.ArrayList(ValueId),
+    row: []const ValueId,
+) !void {
+    assert(row.len == env.var_count());
+    const before = dst.items.len;
+    errdefer dst.shrinkRetainingCapacity(before);
+    try dst.ensureUnusedCapacity(gpa, row.len);
+    for (row) |v| {
+        const p = env.pool.promote(v) catch return error.EvalFailed;
+        dst.appendAssumeCapacity(p);
+    }
+    assert(dst.items.len == before + row.len);
+}
+
+/// An evaluation failure other than `OutOfMemory` means "does not hold"; OOM is forwarded.
+fn oom_or_false(err: eval.Error) error{OutOfMemory}!bool {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.EvalFailed => false,
+    };
+}

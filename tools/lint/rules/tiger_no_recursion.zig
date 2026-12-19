@@ -654,8 +654,6 @@ pub const legacy_pins = [_]RecursionPin{
     .{ .path = "src/general_ir.zig", .fn_name = "product_set_upper" },
     .{ .path = "src/general_ir.zig", .fn_name = "set_upper_impl" },
     .{ .path = "src/general_ir.zig", .fn_name = "verify_thunk_slice" },
-    .{ .path = "src/gpu_dom_infer.zig", .fn_name = "collect_set_rhs" },
-    .{ .path = "src/gpu_dom_infer.zig", .fn_name = "resolve_superset" },
     .{ .path = "src/gpu_lower.zig", .fn_name = "compile_apply_node" },
     .{ .path = "src/gpu_lower.zig", .fn_name = "compile_bool_expr" },
     .{ .path = "src/gpu_lower.zig", .fn_name = "compile_choose_narrow" },

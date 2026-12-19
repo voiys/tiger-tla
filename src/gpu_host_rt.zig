@@ -323,7 +323,7 @@ pub const HostRuntime = struct {
         word: WordVal,
         mask: u64,
         out: *[64]Id,
-    ) bool {
+    ) Allocator.Error!bool {
         assert(self.prog.host_var_doms.len <= 64);
         assert(self.lanes >= 1);
         const pool = &hw.env.pool;
@@ -347,8 +347,9 @@ pub const HostRuntime = struct {
                 cache_slot = ce;
             }
             const d = self.prog.host_doms;
-            const dec = decode_dom(pool, d, self.subset_meta, kind, word, vd.dom, vd.offset) catch
-                return false;
+            const sm = self.subset_meta;
+            const dec = decode_dom(pool, d, sm, kind, word, vd.dom, vd.offset) catch |err|
+                return codec_failed(err);
             if (cache_slot) |ce| {
                 ce.* = .{ .epoch = hw.var_cache_epoch, .vi = vi, .bits = cache_raw, .val = dec };
             }
@@ -381,14 +382,14 @@ pub const HostRuntime = struct {
 
         var cur_vals: [64]Id = @splat(none);
         var nxt_vals: [64]Id = @splat(none);
-        if (!self.decode_masked(hw, cur_w, reg.read_vars_mask, &cur_vals)) return false;
+        if (!try self.decode_masked(hw, cur_w, reg.read_vars_mask, &cur_vals)) return false;
         var nxt_slice: ?[]const Id = null;
         if (reg.reads_primed) {
             const os = os_ptr orelse return false;
             var nxt_w: WordVal = gpu_ir.word_zero;
             for (0..self.lanes) |i| nxt_w[i] = os[i];
             const all_m = ir.mask64(@intCast(nvars));
-            if (!self.decode_masked(hw, nxt_w, all_m, &nxt_vals)) return false;
+            if (!try self.decode_masked(hw, nxt_w, all_m, &nxt_vals)) return false;
             nxt_slice = nxt_vals[0..nvars];
         }
         _ = rid;
@@ -411,11 +412,13 @@ pub const HostRuntime = struct {
         }
         const d = self.prog.host_doms;
         if (reg.kind == .eval_scalar) {
-            res_out[0] = encode_scalar(&env.pool, d, reg.target_dom, val) catch return false;
+            res_out[0] = encode_scalar(&env.pool, d, reg.target_dom, val) catch |err|
+                return codec_failed(err);
             return true;
         }
-        encode_dom(&env.pool, d, self.prog.word_kind, reg.target_dom, 0, val, res_out) catch
-            return false;
+        const wk = self.prog.word_kind;
+        encode_dom(&env.pool, d, wk, reg.target_dom, 0, val, res_out) catch |err|
+            return codec_failed(err);
         return true;
     }
 
@@ -620,6 +623,14 @@ fn write_packed_bits(
 // =========================================================================
 
 const CodecErr = error{ Bail, EvalFailed, OutOfMemory };
+
+/// Maps a codec failure to `false` (value not representable) while forwarding OOM.
+fn codec_failed(err: CodecErr) Allocator.Error!bool {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Bail, error.EvalFailed => false,
+    };
+}
 
 fn decode_dom(
     p: *value.ValuePool,
