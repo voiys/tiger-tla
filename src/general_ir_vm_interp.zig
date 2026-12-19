@@ -19,6 +19,7 @@ const max_vm_stack = general_ir.max_vm_stack;
 const ir_common = @import("general_ir_common.zig");
 const max_vm_cps = ir_common.max_vm_cps;
 const ir_vm = @import("general_ir_vm.zig");
+const ir_vm_choice = @import("general_ir_vm_choice.zig");
 const VmExec = ir_vm.VmExec;
 const RunCtx = VmExec.RunCtx;
 const StepStatus = VmExec.StepStatus;
@@ -419,6 +420,7 @@ pub inline fn cleanup_run(
 ) void {
     assert(n_assigned_in <= max_mask_vars);
     assert(rc.pool.empty_set != none);
+    ir_vm_choice.pop_all_ps_marks(self, rc.pool);
     if (rc.packed_ctx) |pctx| {
         pctx.cur_slots = orig_cur_slots;
     } else {

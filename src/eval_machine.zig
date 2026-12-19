@@ -153,15 +153,17 @@ pub fn catch_assert_error(self: *ModelEnv, depth: usize) Error!bool {
             var h = self.hos.pop().?;
             h.deinit(self.gpa);
         }
+        // Drivers first: their CPs own `.exists_cursor` slots and eval marks, and
+        // `pop_cp` requires strict LIFO, so the bulk truncation must come after.
+        while (self.drivers.items.len > af.c) {
+            self.drv_cleanup(@intCast(self.drivers.items.len - 1));
+        }
         const cursor_base: usize = @intCast((af.y >> 1) & 0x7FFF_FFFF);
         while (self.cursors.items.len > cursor_base) {
             var cur = self.cursors.pop().?;
             cur.deinit(self.gpa);
         }
         self.unwind_eval_marks(idx + 1);
-        while (self.drivers.items.len > af.c) {
-            self.drv_cleanup(@intCast(self.drivers.items.len - 1));
-        }
         self.pool.mem_stack.shrinkRetainingCapacity(af.d);
         self.frames.shrinkRetainingCapacity(idx + 1);
         self.vstack.shrinkRetainingCapacity(af.vbase);

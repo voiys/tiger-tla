@@ -180,6 +180,7 @@ pub fn drv_resume_cp(self: *ModelEnv, di: u32, ci: usize, cp: Cp) Error!bool {
                 try self.binders_env(cp.aux_base, cp.binders, cp.env),
             );
         },
+        .exists_cursor => return resume_exists_cursor(self, di, cp),
         .alt_goal => {
             self.pop_cp();
             value.truncate_list(&self.aux, cp.aux_base);
@@ -209,6 +210,20 @@ pub fn drv_resume_cp(self: *ModelEnv, di: u32, ci: usize, cp: Cp) Error!bool {
             try self.drv_prepend(di, .expr, cp.node, cp.env);
         },
     }
+    return true;
+}
+
+/// Binds the next subset of an `exists_cursor` choice point; false when it is exhausted.
+fn resume_exists_cursor(self: *ModelEnv, di: u32, cp: Cp) Error!bool {
+    assert(cp.kind == .exists_cursor);
+    assert(cp.cursor + 1 == self.cursors.items.len);
+    value.truncate_list(&self.aux, cp.aux_base);
+    const next_v = (try self.cursors.items[cp.cursor].next(&self.pool)) orelse {
+        self.pop_cp();
+        return false;
+    };
+    const env1 = try self.bind_val(cp.env, cp.bind_name, next_v);
+    try self.drv_prepend(di, .expr, cp.node, env1);
     return true;
 }
 
@@ -321,14 +336,52 @@ pub fn eval_next_one(
 ) Error!void {
     assert(ai < self.actions.items.len);
     assert(state.len == self.var_count());
+    const stopped = try eval_next_one_stream(self, ai, state, rows, acts, null, null);
+    assert(!stopped);
+}
+
+/// `eval_next_one`, except that a successor emitted while an `exists_cursor` choice point is
+/// live goes to `emit_fn` at once (the driver stays suspended) instead of to `rows`. True when
+/// `emit_fn` asked to stop: the machine is then aborted and the action's other successors are
+/// dropped.
+pub fn eval_next_one_stream(
+    self: *ModelEnv,
+    ai: u32,
+    state: []const ValueId,
+    rows: *std.ArrayList(ValueId),
+    acts: *std.ArrayList(u32),
+    emit_ctx: ?*anyopaque,
+    emit_fn: ?et.EmitFn,
+) Error!bool {
+    assert(ai < self.actions.items.len);
+    assert(state.len == self.var_count());
+    assert((emit_ctx == null) == (emit_fn == null));
     errdefer self.abort();
     const a = self.actions.items[ai];
     self.begin_eval(state, null);
     self.nxt = self.var_count();
     self.load_state(self.nxt, null);
     try self.start_driver(.next, a.node, a.env, ai);
-    try self.collect_solutions(self.nxt, rows, acts, ai);
+    const stopped = try collect_solutions_stream(
+        self,
+        self.nxt,
+        rows,
+        acts,
+        ai,
+        emit_ctx,
+        emit_fn,
+    );
     assert(self.frames.items.len == 0);
+    return stopped;
+}
+
+pub fn has_exists_cursor_cp(self: *const ModelEnv) bool {
+    assert(self.cps.items.len <= std.math.maxInt(u32));
+    for (self.cps.items) |cp| {
+        if (cp.kind == .exists_cursor) return true;
+    }
+    assert(self.cursors.items.len <= std.math.maxInt(u32));
+    return false;
 }
 
 pub fn collect_solutions(
@@ -338,26 +391,78 @@ pub fn collect_solutions(
     acts: ?*std.ArrayList(u32),
     ai: u32,
 ) Error!void {
+    assert(target + self.var_count() <= self.state_mem.items.len);
+    const stopped = try collect_solutions_stream(self, target, rows, acts, ai, null, null);
+    assert(!stopped);
+}
+
+/// Runs the top-level driver to exhaustion. A solution found under a live `exists_cursor`
+/// choice point goes to `emit_fn` (when given) as a stable copy of the row; every other one
+/// is appended to `rows` (and `ai` to `acts`). True when `emit_fn` returned `.stop`.
+pub fn collect_solutions_stream(
+    self: *ModelEnv,
+    target: u32,
+    rows: *std.ArrayList(ValueId),
+    acts: ?*std.ArrayList(u32),
+    ai: u32,
+    emit_ctx: ?*anyopaque,
+    emit_fn: ?et.EmitFn,
+) Error!bool {
     const n = self.var_count();
+    assert(target + n <= self.state_mem.items.len);
+    assert((emit_ctx == null) == (emit_fn == null));
+    // A nested `eval_value` inside `emit_fn` appends to `state_mem` (and may move it), so the
+    // emitted row is copied out first.
+    var stack_buf: [64]ValueId = undefined;
+    const heap_buf: []ValueId = if (emit_fn != null and n > stack_buf.len)
+        try self.gpa.alloc(ValueId, n)
+    else
+        &.{};
+    defer if (heap_buf.len > 0) self.gpa.free(heap_buf);
+    const buf: []ValueId = if (n <= stack_buf.len) stack_buf[0..n] else heap_buf;
     var guard: u64 = 0;
     while (true) : (guard += 1) {
         assert(guard < std.math.maxInt(u64));
         const r = try self.run(0);
         if (r == .done) break;
         const emitted = self.state_mem.items[target .. target + n];
-        try rows.appendSlice(self.gpa, emitted);
-        if (self.init_mode) {
-            for (emitted) |v| {
-                if (value.ValuePool.is_scratch(v)) {
-                    const end = self.pool.local_slot(v) + 1;
-                    if (end > self.init_row_scr_floor) self.init_row_scr_floor = end;
-                }
+        if (emit_fn) |f| if (has_exists_cursor_cp(self)) {
+            assert(buf.len == n);
+            @memcpy(buf, emitted);
+            if (try f(emit_ctx.?, buf, ai) == .stop) {
+                self.abort();
+                return true;
             }
-        }
-        if (acts) |list| try list.append(self.gpa, ai);
+            continue;
+        };
+        try keep_solution_row(self, emitted, rows, acts, ai);
     }
     _ = self.vstack.pop();
     assert(self.vstack.items.len == 0);
+    return false;
+}
+
+/// Appends a batched solution row; under rewind marks its scratch values become the floor
+/// that `maybe_rewind_cp_mark` may not rewind below.
+fn keep_solution_row(
+    self: *ModelEnv,
+    emitted: []const ValueId,
+    rows: *std.ArrayList(ValueId),
+    acts: ?*std.ArrayList(u32),
+    ai: u32,
+) Error!void {
+    assert(emitted.len == self.var_count());
+    try rows.appendSlice(self.gpa, emitted);
+    if (self.init_mode or self.eval_marks.items.len > 0) {
+        for (emitted) |v| {
+            if (value.ValuePool.is_scratch(v)) {
+                const end = self.pool.local_slot(v) + 1;
+                if (end > self.init_row_scr_floor) self.init_row_scr_floor = end;
+            }
+        }
+    }
+    if (acts) |list| try list.append(self.gpa, ai);
+    assert(rows.items.len >= emitted.len);
 }
 
 /// A state (or action) predicate on `cur` (and `nxt`).
@@ -373,18 +478,175 @@ pub fn eval_pred(
     return self.want_bool(v, self.name_text(p.name));
 }
 
+/// `p` on `cur` (and `nxt`). Re-entrant: called while a driver is suspended (from an
+/// `EmitFn`), it evaluates on top of the live machine and leaves it as it found it.
 pub fn eval_value(
     self: *ModelEnv,
     p: Pred,
     cur: ?[]const ValueId,
     nxt: ?[]const ValueId,
 ) Error!ValueId {
+    assert(p.node != invalid);
+    if (self.frames.items.len > 0) return eval_value_nested(self, p, cur, nxt);
     self.begin_eval(cur, nxt);
     errdefer self.abort();
     const v = try self.eval(p.node, p.env);
     assert(self.frames.items.len == 0);
     assert(v != none);
     return v;
+}
+
+/// What `eval_value_nested` saves of the suspended machine.
+const NestedSnap = struct {
+    cur: u32,
+    nxt: u32,
+    has_cur_state: bool,
+    init_mode: bool,
+    prime_depth: u32,
+    ctx_prime_depth: u32,
+    yielded: bool,
+    except_miss: bool,
+    assert_failed: bool,
+    err_node: NodeId,
+    err_nested: bool,
+    state_mem: u32,
+    frames: u32,
+    vstack: u32,
+    aux: u32,
+    hos: u32,
+    cursors: u32,
+    drivers: u32,
+    cdot_bufs: u32,
+    mem_stack: u32,
+    op_memo_pending: u32,
+};
+
+pub fn eval_value_nested(
+    self: *ModelEnv,
+    p: Pred,
+    cur: ?[]const ValueId,
+    nxt: ?[]const ValueId,
+) Error!ValueId {
+    assert(self.frames.items.len > 0);
+    assert(p.node != invalid);
+    const snap = nested_snapshot(self);
+    defer nested_restore(self, snap);
+    errdefer nested_unwind(self, snap);
+    try nested_enter(self, cur, nxt);
+    const v = try self.eval(p.node, p.env);
+    assert(self.frames.items.len == snap.frames);
+    assert(v != none);
+    self.err_node = snap.err_node;
+    self.err_nested = snap.err_nested;
+    self.ctx.assert_failed = snap.assert_failed;
+    return v;
+}
+
+fn nested_snapshot(self: *const ModelEnv) NestedSnap {
+    assert(self.frames.items.len > 0);
+    assert(self.state_mem.items.len >= 2 * @as(usize, self.var_count()));
+    return .{
+        .cur = self.cur,
+        .nxt = self.nxt,
+        .has_cur_state = self.has_cur_state,
+        .init_mode = self.init_mode,
+        .prime_depth = self.prime_depth,
+        .ctx_prime_depth = self.ctx.prime_depth,
+        .yielded = self.yielded,
+        .except_miss = self.except_miss,
+        .assert_failed = self.ctx.assert_failed,
+        .err_node = self.err_node,
+        .err_nested = self.err_nested,
+        .state_mem = @intCast(self.state_mem.items.len),
+        .frames = @intCast(self.frames.items.len),
+        .vstack = @intCast(self.vstack.items.len),
+        .aux = @intCast(self.aux.items.len),
+        .hos = @intCast(self.hos.items.len),
+        .cursors = @intCast(self.cursors.items.len),
+        .drivers = @intCast(self.drivers.items.len),
+        .cdot_bufs = @intCast(self.cdot_bufs.items.len),
+        .mem_stack = @intCast(self.pool.mem_stack.items.len),
+        .op_memo_pending = @intCast(self.op_memo_pending.items.len),
+    };
+}
+
+/// Loads `cur` / `nxt` into fresh slots past the suspended machine's `state_mem`.
+fn nested_enter(self: *ModelEnv, cur: ?[]const ValueId, nxt: ?[]const ValueId) Error!void {
+    const n = self.var_count();
+    assert(cur == null or cur.?.len == n);
+    assert(nxt == null or nxt.?.len == n);
+    const base: u32 = @intCast(self.state_mem.items.len);
+    // growing `state_mem` would move a row that lives inside it
+    assert(!overlaps(self.state_mem.allocatedSlice(), cur));
+    assert(!overlaps(self.state_mem.allocatedSlice(), nxt));
+    try self.state_mem.ensureUnusedCapacity(self.gpa, 2 * @as(usize, n));
+    self.state_mem.items.len += n;
+    self.load_state(base, cur);
+    self.cur = base;
+    self.has_cur_state = cur != null;
+    if (nxt) |x| {
+        self.state_mem.items.len += n;
+        self.load_state(base + n, x);
+        self.nxt = base + n;
+    } else self.nxt = invalid;
+    self.init_mode = false;
+    self.prime_depth = 0;
+    self.ctx.prime_depth = 0;
+    self.ctx.assert_failed = false;
+    self.err_node = invalid;
+    self.except_miss = false;
+    self.bump_epoch();
+    assert(self.state_mem.items.len >= base + n);
+}
+
+fn overlaps(buf: []const ValueId, row: ?[]const ValueId) bool {
+    assert(buf.len <= std.math.maxInt(u32));
+    const r = row orelse return false;
+    assert(r.len <= std.math.maxInt(u32));
+    if (r.len == 0 or buf.len == 0) return false;
+    const b0 = @intFromPtr(buf.ptr);
+    const r0 = @intFromPtr(r.ptr);
+    return r0 < b0 + buf.len * @sizeOf(ValueId) and b0 < r0 + r.len * @sizeOf(ValueId);
+}
+
+/// After a failed nested evaluation: drops what it pushed, keeping `err_node` / `err_nested`
+/// for the caller's report.
+fn nested_unwind(self: *ModelEnv, snap: NestedSnap) void {
+    assert(self.frames.items.len >= snap.frames);
+    assert(self.drivers.items.len >= snap.drivers);
+    while (self.drivers.items.len > snap.drivers) {
+        self.drv_cleanup(@intCast(self.drivers.items.len - 1));
+    }
+    while (self.hos.items.len > snap.hos) {
+        var h = self.hos.pop().?;
+        h.deinit(self.gpa);
+    }
+    while (self.cursors.items.len > snap.cursors) {
+        var c = self.cursors.pop().?;
+        c.deinit(self.gpa);
+    }
+    self.unwind_eval_marks(snap.frames);
+    self.truncate_cdot_bufs(snap.cdot_bufs);
+    value.truncate_list(&self.pool.mem_stack, snap.mem_stack);
+    value.truncate_list(&self.op_memo_pending, snap.op_memo_pending);
+    value.truncate_list(&self.frames, snap.frames);
+    value.truncate_list(&self.vstack, snap.vstack);
+    value.truncate_list(&self.aux, snap.aux);
+}
+
+fn nested_restore(self: *ModelEnv, snap: NestedSnap) void {
+    assert(self.state_mem.items.len >= snap.state_mem);
+    value.truncate_list(&self.state_mem, snap.state_mem);
+    self.cur = snap.cur;
+    self.nxt = snap.nxt;
+    self.has_cur_state = snap.has_cur_state;
+    self.init_mode = snap.init_mode;
+    self.prime_depth = snap.prime_depth;
+    self.ctx.prime_depth = snap.ctx_prime_depth;
+    self.yielded = snap.yielded;
+    self.except_miss = snap.except_miss;
+    self.bump_epoch();
+    assert(self.frames.items.len == snap.frames);
 }
 
 pub fn eval_const_bounded(

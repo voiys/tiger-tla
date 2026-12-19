@@ -17,6 +17,7 @@ const ir_comp = @import("general_ir_comp.zig");
 const Compiler = ir_comp.Compiler;
 const ir_comp_powerset = @import("general_ir_comp_powerset.zig");
 const ActionHoistItem = ir_comp_powerset.ActionHoistItem;
+const ir_comp_quant = @import("general_ir_comp_quant.zig");
 const ir_comp_pure = @import("general_ir_comp_pure.zig");
 const FlatPrep = ir_comp_pure.FlatPrep;
 const ir_mask = @import("general_ir_mask.zig");
@@ -623,6 +624,7 @@ pub fn start_action_quant(
     if (try self.try_unroll_bitset_quant(ti, false, true, bounds, body)) return;
     if (try self.try_unroll_const_dep_quant(ti, false, true, bounds, body)) return;
     if (try self.try_compile_action_quant_filter(ti, bounds, body)) return;
+    if (try ir_comp_quant.try_compile_action_powerset_one_point(self, ti, bounds, body)) return;
     const prep = (try self.prepare_and_bind_flat_bounds(ti, bounds)) orelse return;
     const single_var = bounds.len == 1 and prep.fcount == 1 and
         !bounds[0].is_tuple and bounds[0].names.len == 1;

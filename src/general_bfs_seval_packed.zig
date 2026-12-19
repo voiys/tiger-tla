@@ -303,8 +303,10 @@ pub noinline fn expand_action_packed_fb_core(
     ai: u32,
 ) packed_exp_err(@TypeOf(self) == *Checker)!packed_exp_res(@TypeOf(self) == *Checker) {
     if (@TypeOf(self) == *Checker) {
-        return self.expand_action_packed_master_fb(ex.sid, ai, ex.cur_slots, ex.interner);
+        return self.expand_action_packed_master_fb(ex, ai);
     }
+    assert(ex.stream == null);
+    assert(!ex.defer_stream);
     return self.expand_action_packed_fallback(ex.ck, ai, ex.cur_slots, ex.interner);
 }
 
@@ -315,55 +317,81 @@ pub fn pack_fb_rows_core(
     acts_before: usize,
     interner: packed_row.LeafInterner,
 ) packed_exp_err(@TypeOf(self) == *Checker)!packed_exp_res(@TypeOf(self) == *Checker) {
-    const is_master = @TypeOf(self) == *Checker;
     assert(ck.packed_active);
     assert(self.acts.items.len >= acts_before);
+    return pack_fb_rows_from_core(self, ck, sid, acts_before, 0, interner);
+}
+
+/// Packs the interpreted successors `rows[first..]` (those of `acts[acts_before + first..]`)
+/// onto `packed_rows`.
+pub fn pack_fb_rows_from_core(
+    self: anytype,
+    ck: *const Checker,
+    sid: u32,
+    acts_before: usize,
+    first: usize,
+    interner: packed_row.LeafInterner,
+) packed_exp_err(@TypeOf(self) == *Checker)!packed_exp_res(@TypeOf(self) == *Checker) {
+    const is_master = @TypeOf(self) == *Checker;
+    assert(ck.packed_active);
+    assert(self.acts.items.len >= acts_before + first);
     const added = self.acts.items.len - acts_before;
     const stride: usize = ck.packed_schema.total_slots;
     const n = self.n;
-    var k: usize = 0;
+    var k: usize = first;
     while (k < added) : (k += 1) {
         const dst_start = self.packed_rows.items.len;
         try self.packed_rows.resize(self.gpa, dst_start + stride);
         const dst = self.packed_rows.items[dst_start..][0..stride];
         const r = self.rows.items[k * n .. (k + 1) * n];
-        var vi: u16 = 0;
-        while (vi < n) : (vi += 1) {
-            const st = ck.packed_schema.var_slot_start[vi];
-            const cnt = ck.packed_schema.var_slot_count[vi];
-            packed_row.pack_node(
-                &ck.packed_schema,
-                interner,
-                &self.env.pool,
-                ck.packed_schema.var_roots[vi],
-                r[vi],
-                dst[st..][0..cnt],
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.ShapeMismatch => {
-                    record_packed_mismatch(self, @as(u64, 1) << @intCast(vi));
-                    return packed_exp_mismatch(is_master);
-                },
-                error.LeafTableFull => {
-                    if (!is_master) self.packed_shape_mismatch = true;
-                    return packed_exp_mismatch(is_master);
-                },
-                error.EvalFailed => {
-                    if (is_master) {
-                        return .{
-                            .eval_err = try self.spec_eval_failure(
-                                error.EvalFailed,
-                                "",
-                                sid,
-                                null,
-                                -1,
-                            ),
-                        };
-                    }
-                    return error.EvalFailed;
-                },
-            };
-        }
+        const res = try pack_row_core(self, ck, sid, r, dst, interner);
+        if (if (is_master) res != .ok else !res) return res;
+    }
+    return packed_exp_ok(is_master);
+}
+
+/// Packs one successor row `r` into `dst`.
+pub fn pack_row_core(
+    self: anytype,
+    ck: *const Checker,
+    sid: u32,
+    r: []const ValueId,
+    dst: []packed_row.LeafId,
+    interner: packed_row.LeafInterner,
+) packed_exp_err(@TypeOf(self) == *Checker)!packed_exp_res(@TypeOf(self) == *Checker) {
+    const is_master = @TypeOf(self) == *Checker;
+    assert(r.len == self.n);
+    assert(dst.len == ck.packed_schema.total_slots);
+    var vi: u16 = 0;
+    while (vi < self.n) : (vi += 1) {
+        const st = ck.packed_schema.var_slot_start[vi];
+        const cnt = ck.packed_schema.var_slot_count[vi];
+        packed_row.pack_node(
+            &ck.packed_schema,
+            interner,
+            &self.env.pool,
+            ck.packed_schema.var_roots[vi],
+            r[vi],
+            dst[st..][0..cnt],
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ShapeMismatch => {
+                record_packed_mismatch(self, @as(u64, 1) << @intCast(vi));
+                return packed_exp_mismatch(is_master);
+            },
+            error.LeafTableFull => {
+                if (!is_master) self.packed_shape_mismatch = true;
+                return packed_exp_mismatch(is_master);
+            },
+            error.EvalFailed => {
+                if (is_master) {
+                    return .{
+                        .eval_err = try self.spec_eval_failure(error.EvalFailed, "", sid, null, -1),
+                    };
+                }
+                return error.EvalFailed;
+            },
+        };
     }
     return packed_exp_ok(is_master);
 }

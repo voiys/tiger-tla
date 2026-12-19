@@ -339,7 +339,7 @@ pub const TempExprPool = struct {
         return self.disj2(gpa, act, unchanged);
     }
 
-    /// `<<A>>_v` == `A /\ v' # v`; `unchanged` is the action atom for `v' = v`.
+    /// `<<A>>_v` == `v' # v /\ A`; `unchanged` is the action atom for `v' = v`.
     pub fn angle_action(
         self: *TempExprPool,
         gpa: std.mem.Allocator,
@@ -348,7 +348,7 @@ pub const TempExprPool = struct {
     ) Error!TempId {
         assert(self.level(act) <= level_action);
         assert(self.level(unchanged) <= level_action);
-        return self.conj2(gpa, act, try self.negate(gpa, unchanged));
+        return self.conj2(gpa, try self.negate(gpa, unchanged), act);
     }
 
     fn leaf(

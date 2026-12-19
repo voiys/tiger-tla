@@ -3,6 +3,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
+const eval_types = @import("eval_types.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
@@ -15,6 +16,7 @@ const materialize_row_buf = dispatch_mod.materialize_row_buf;
 const PackedFpKey = dispatch_mod.PackedFpKey;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_ck_packed_batch = @import("general_bfs_ck_packed_batch.zig");
 const gb_pool = @import("general_bfs_pool.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
@@ -23,28 +25,33 @@ const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
 const GeneralWorkerPool = gb_pool.GeneralWorkerPool;
 const SharedEval = gb_shared_eval.SharedEval;
+const PackedStreamCtx = SharedEval.PackedStreamCtx;
 const Failure = gb_sym_util.Failure;
 
 const PackedExpandResult = Checker.PackedExpandResult;
+const MasterExpRes = Checker.MasterExpRes;
 
+/// Checks the batched successors `acts[range.first..]` (`range`: see `Checker.SuccRange`).
 pub fn commit_serial_packed_succs(
     self: *Checker,
     sid: u32,
     lvl: u32,
     cur_slots: []const packed_row.LeafId,
+    range: Checker.SuccRange,
 ) BfsError!PackedExpandResult {
     assert(self.packed_active);
     assert(sid < self.total_distinct);
+    assert(range.first <= self.acts.items.len);
     const stride: usize = self.packed_schema.total_slots;
     const cur_acc: value.Fp128 = if (self.packed_sym.active or self.dense_active)
         .zero
     else
         self.state_acc(sid);
     self.generated += self.env.cdot_extra_generated;
-    var fresh: u32 = 0;
+    var fresh: u32 = range.fresh;
     const env = self.env;
     if (self.dense_active) {
-        if (try self.commit_serial_packed_dense(sid, lvl, cur_slots, &fresh)) |f| {
+        if (try self.commit_serial_packed_dense(sid, lvl, cur_slots, range, &fresh)) |f| {
             return .{ .failure = f };
         }
         if (self.need_restart_unpacked) return .fallback_unpacked;
@@ -55,14 +62,14 @@ pub fn commit_serial_packed_succs(
         env.constraints.items.len == 0 and env.action_constraints.items.len == 0 and
         env.implied_actions.items.len == 0)
     {
-        if (try self.commit_serial_packed_fast(sid, lvl, cur_slots, cur_acc, &fresh)) |f| {
+        if (try self.commit_serial_packed_fast(sid, lvl, cur_slots, cur_acc, range, &fresh)) |f| {
             return .{ .failure = f };
         }
         if (self.need_restart_unpacked) return .fallback_unpacked;
         try self.record_outdegree(fresh);
         return .ok;
     }
-    var k: usize = 0;
+    var k: usize = range.first;
     while (k < self.acts.items.len) : (k += 1) {
         self.generated += 1;
         const t_slots = self.packed_rows.items[k * stride ..][0..stride];
@@ -74,7 +81,7 @@ pub fn commit_serial_packed_succs(
             t_slots,
             cur_acc,
             ai,
-            @intCast(k),
+            @intCast(k + range.ord_off),
             &fresh,
         )) |f| return .{ .failure = f };
         if (self.need_restart_unpacked) return .fallback_unpacked;
@@ -579,4 +586,118 @@ pub fn setup_pool_batch(
         pool.mismatch_var_hi.store(0, .monotonic);
     }
     pool.oom_flag.store(false, .monotonic);
+}
+
+/// `EmitFn` of `Checker.expand_packed`: checks the pending batched successors, then `row`.
+pub fn on_packed_succ(
+    ctx_ptr: *anyopaque,
+    row: []const ValueId,
+    ai: u32,
+) value.Error!eval_types.EmitAction {
+    const sctx: *PackedStreamCtx = @ptrCast(@alignCast(ctx_ptr));
+    assert(row.len == sctx.ck.n);
+    assert(ai < sctx.ck.env.actions.items.len);
+    const go_on = try stream_one_packed(sctx, row, ai);
+    return if (go_on) .keep_going else .stop;
+}
+
+fn stream_one_packed(sctx: *PackedStreamCtx, row: []const ValueId, ai: u32) BfsError!bool {
+    const ck = sctx.ck;
+    assert(row.len == ck.n);
+    assert(ck.packed_schema.total_slots <= packed_row.max_flat_slots);
+    if (!try flush_packed_pending(sctx)) return false;
+    var t_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+    const t_slots = t_buf[0..ck.packed_schema.total_slots];
+    const pr = try SharedEval.pack_row_core(ck, ck, sctx.sid, row, t_slots, sctx.interner);
+    if (!stream_pack_ok(sctx, pr)) return false;
+    const ord = sctx.committed + sctx.emitted;
+    ck.generated += 1;
+    sctx.emitted += 1;
+    return process_packed_succ(sctx, t_slots, @intCast(ai), ord);
+}
+
+/// Packs the interpreted action's batched rows so far, then checks `acts[committed..]`.
+fn flush_packed_pending(sctx: *PackedStreamCtx) BfsError!bool {
+    const ck = sctx.ck;
+    const stride: usize = ck.packed_schema.total_slots;
+    assert(ck.acts.items.len >= sctx.fb_acts_before);
+    const pending = ck.acts.items.len - sctx.fb_acts_before;
+    if (sctx.fb_packed < pending) {
+        const pr = try SharedEval.pack_fb_rows_from_core(
+            ck,
+            ck,
+            sctx.sid,
+            sctx.fb_acts_before,
+            sctx.fb_packed,
+            sctx.interner,
+        );
+        if (!stream_pack_ok(sctx, pr)) return false;
+        sctx.fb_packed = pending;
+    }
+    assert(ck.packed_rows.items.len == ck.acts.items.len * stride);
+    while (sctx.committed < ck.acts.items.len) {
+        const k = sctx.committed;
+        sctx.committed += 1;
+        const t_slots = ck.packed_rows.items[k * stride ..][0..stride];
+        ck.generated += 1;
+        const ai: i32 = @intCast(ck.acts.items[k]);
+        if (!try process_packed_succ(sctx, t_slots, ai, k + sctx.emitted)) return false;
+    }
+    return true;
+}
+
+fn stream_pack_ok(sctx: *PackedStreamCtx, pr: MasterExpRes) bool {
+    assert(sctx.fail == null);
+    assert(!sctx.shape_mismatch);
+    switch (pr) {
+        .ok => return true,
+        .shape_mismatch => sctx.shape_mismatch = true,
+        .eval_err => |f| sctx.fail = f,
+        .stream_fail, .defer_single => unreachable,
+    }
+    return false;
+}
+
+/// Checks one packed successor; false when the stream has to stop.
+fn process_packed_succ(
+    sctx: *PackedStreamCtx,
+    t_slots: []const packed_row.LeafId,
+    ai: i32,
+    ord: u64,
+) BfsError!bool {
+    const ck = sctx.ck;
+    assert(t_slots.len == ck.packed_schema.total_slots);
+    assert(sctx.fail == null);
+    const ordinal: u32 = @intCast(ord);
+    const res = if (ck.dense_active)
+        try gb_ck_packed_batch.process_serial_packed_dense_one(
+            ck,
+            sctx.sid,
+            sctx.lvl,
+            sctx.cur_slots,
+            t_slots,
+            ai,
+            ordinal,
+            &sctx.fresh,
+        )
+    else
+        try ck.process_serial_packed_one(
+            sctx.sid,
+            sctx.lvl,
+            sctx.cur_slots,
+            t_slots,
+            sctx.cur_acc,
+            ai,
+            ordinal,
+            &sctx.fresh,
+        );
+    if (res) |f| {
+        sctx.fail = f;
+        return false;
+    }
+    if (ck.need_restart_unpacked) {
+        sctx.shape_mismatch = true;
+        return false;
+    }
+    return true;
 }

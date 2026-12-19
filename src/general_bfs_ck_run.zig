@@ -158,7 +158,7 @@ pub fn step_serial_state(
         }
     }
     if (try self.expand(sid, lvl, level_end)) |f| return f;
-    if (self.acts.items.len == 0 and deadlock) {
+    if (self.acts.items.len == 0 and self.stream_emitted == 0 and deadlock) {
         return .{
             .status = .deadlock,
             .message = try self.gpa.dupe(u8, "Deadlock reached."),

@@ -646,4 +646,5 @@ test {
     _ = @import("pipeline_cache_tests.zig");
     _ = @import("pipeline_corpus_tests.zig");
     _ = @import("pipeline_tlc18_tests.zig");
+    _ = @import("pipeline_hardening_tests.zig");
 }

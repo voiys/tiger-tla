@@ -363,6 +363,14 @@ pub fn drv_bound_done(self: *ModelEnv, di: u32, d: Driver, s: ValueId) Error!voi
     const bidx = d.pg_a;
     assert(bidx < q.bounds.len);
     assert(d.pending == .bound_set);
+    if (d.pg_c == 0 and q.bounds.len == 1 and bidx == 0) {
+        const b = self.bound_at(q.bounds.start);
+        const tag = self.pool.tag(s);
+        const lazy_subset = tag == .subset or tag == .k_subset;
+        if (!b.is_tuple and b.names.len == 1 and lazy_subset) {
+            return drv_exists_cursor(self, di, d, q.body, b, s);
+        }
+    }
     try self.add_binders(q.bounds.start + bidx, s);
     if (bidx + 1 < q.bounds.len) {
         const dd = self.drv(di);
@@ -384,6 +392,45 @@ pub fn drv_bound_done(self: *ModelEnv, di: u32, d: Driver, s: ValueId) Error!voi
     cp.binders = count;
     try self.new_cp(di, cp);
     try self.drv_prepend(di, .expr, q.body, try self.binders_env(base, count, d.pg_env));
+}
+
+/// `\E x \in SUBSET S : P` (or `kSubset`) in an action: one choice point that streams the
+/// subsets through a `ProductCursor` instead of materializing all of them.
+pub fn drv_exists_cursor(
+    self: *ModelEnv,
+    di: u32,
+    d: Driver,
+    body: NodeId,
+    b: ast.Bound,
+    s: ValueId,
+) Error!void {
+    assert(di < self.drivers.items.len);
+    assert(!b.is_tuple);
+    assert(b.names.len == 1);
+    var first: ValueId = none;
+    const cidx: u32 = cidx: {
+        // `cur` owns its buffers until `push_cursor` moves it into `cursors`.
+        var cur = try value.ProductCursor.init(&self.pool, s, none, .{});
+        errdefer cur.deinit(self.gpa);
+        first = (try cur.next(&self.pool)) orelse {
+            cur.deinit(self.gpa);
+            return self.drv_fail(di);
+        };
+        break :cidx try self.push_cursor(cur);
+    };
+    var cp = self.cp_here(di, .exists_cursor);
+    cp.node = body;
+    cp.env = d.pg_env;
+    cp.cursor = cidx;
+    cp.bind_name = self.str_ids(b.names)[0];
+    {
+        // once the choice point is on `cps`, `pop_cp` owns the cursor
+        errdefer self.pop_cursor(cidx);
+        try self.new_cp(di, cp);
+    }
+    assert(first != none);
+    const env1 = try self.bind_val(d.pg_env, cp.bind_name, first);
+    try self.drv_prepend(di, .expr, body, env1);
 }
 
 /// \A in an action: a conjunction over all bindings, in TLC's order.

@@ -28,11 +28,15 @@ const ir_mask = @import("general_ir_mask.zig");
 const MaskAnalyzer = ir_mask.MaskAnalyzer;
 const str_in_slice = Compiler.str_in_slice;
 
-/// Walks `root` accepting only error-free nodes: the hoistable guard shapes when `guard`, else
-/// the value shapes (`prime` / `tuple` over error-free identifiers and literals).
+/// Node shapes `is_error_free_walk` accepts: hoistable guards, primed values or unprimed values.
+pub const WalkMode = enum { guard, val, unprimed_val };
+
+/// Walks `root` accepting only error-free nodes: the hoistable guard shapes for `.guard`, else the
+/// value shapes (`tuple` / `{}` / `{x}` over error-free identifiers and literals, plus `prime`
+/// for `.val`).
 pub fn is_error_free_walk(
     self: *const Compiler,
-    comptime guard: bool,
+    comptime mode: WalkMode,
     root: NodeId,
     root_env: u32,
     forbid: []const StrId,
@@ -40,6 +44,7 @@ pub fn is_error_free_walk(
 ) error{OutOfMemory}!bool {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
+    const guard = mode == .guard;
     if (guard) switch (self.env.node(root)) {
         .op => |o| switch (o.kind) {
             .eq, .ne, .unchanged, .lt, .le, .gt, .ge, .not_op, .and_op, .conj_list => {},
@@ -71,12 +76,15 @@ pub fn is_error_free_walk(
                 }
             },
             .op => |o| {
-                const safe = if (guard)
-                    is_safe_hoist_op(o.kind)
-                else
-                    o.kind == .prime or o.kind == .tuple;
-                if (!safe) return false;
                 const args = self.env.node_ids(o.args);
+                const safe = switch (mode) {
+                    .guard => is_safe_hoist_op(o.kind),
+                    .val => o.kind == .prime or o.kind == .tuple or
+                        (o.kind == .set_enum and args.len <= 1),
+                    .unprimed_val => o.kind == .tuple or
+                        (o.kind == .set_enum and args.len <= 1),
+                };
+                if (!safe) return false;
                 if (sp + args.len > stk.len) return false;
                 for (args) |a| {
                     stk[sp] = .{ .node = a, .env = fr.env };
@@ -99,7 +107,7 @@ pub fn is_error_free_hoist_guard(
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     assert(bind_limit <= self.binds.items.len);
-    return self.is_error_free_walk(true, root, root_env, forbid, bind_limit);
+    return self.is_error_free_walk(.guard, root, root_env, forbid, bind_limit);
 }
 
 pub fn collect_quant_hoist_guards(
@@ -379,6 +387,7 @@ pub fn is_safe_hoist_op(kind: ast.OpKind) bool {
 
 pub fn is_error_free_val_expr(
     self: *const Compiler,
+    comptime allow_prime: bool,
     root: NodeId,
     root_env: u32,
     forbid: []const StrId,
@@ -387,16 +396,20 @@ pub fn is_error_free_val_expr(
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     assert(bind_limit <= self.binds.items.len);
-    return self.is_error_free_walk(false, root, root_env, forbid, bind_limit);
+    const mode: WalkMode = if (allow_prime) .val else .unprimed_val;
+    return self.is_error_free_walk(mode, root, root_env, forbid, bind_limit);
 }
+
+pub const OnePointEq = struct { node: NodeId, env: u32, bl: u16 };
 
 pub fn find_one_point_eq(
     self: *Compiler,
+    comptime allow_prime: bool,
     root: NodeId,
     root_env: u32,
     bname: StrId,
     bind_limit: u16,
-) error{OutOfMemory}!?struct { node: NodeId, env: u32, bl: u16 } {
+) error{OutOfMemory}!?OnePointEq {
     assert(root != invalid);
     assert(bname != invalid);
     assert(root_env < self.env.cells.items.len);
@@ -440,7 +453,7 @@ pub fn find_one_point_eq(
                 else
                     null;
                 if (rhs) |r| {
-                    if (try self.is_error_free_val_expr(r, cur_env, &forbid, cur_bl)) {
+                    if (try self.is_error_free_val_expr(allow_prime, r, cur_env, &forbid, cur_bl)) {
                         return .{ .node = r, .env = cur_env, .bl = cur_bl };
                     }
                 }
@@ -469,13 +482,52 @@ pub fn try_compile_quant_one_point(
         if (be != .op or be.op.kind != .imp) return false;
         break :blk self.env.node_ids(be.op.args)[0];
     } else body;
-    const eq_hit = (try self.find_one_point_eq(guard_root, t.env, bname, t.bind_limit)) orelse
+    const eq_hit = (try self.find_one_point_eq(true, guard_root, t.env, bname, t.bind_limit)) orelse
         return false;
+    try push_one_point_task(self, ti, is_forall, false, bounds[0], eq_hit, body);
+    return true;
+}
+
+/// Action-level `\E s \in SUBSET base : s = e /\ ...` where `e` is error-free and unprimed:
+/// binds `s` to `e` (checked against `SUBSET base`) instead of enumerating the powerset.
+pub fn try_compile_action_powerset_one_point(
+    self: *Compiler,
+    ti: usize,
+    bounds: []const ast.Bound,
+    body: NodeId,
+) error{OutOfMemory}!bool {
+    assert(ti < self.tasks.items.len);
+    assert(body != invalid);
+    if (bounds.len != 1 or bounds[0].is_tuple or
+        bounds[0].names.len != 1 or bounds[0].set_node == invalid) return false;
+    if (self.unwrap_powerset_base(bounds[0].set_node) == null) return false;
+    const t = self.tasks.items[ti];
+    const bname = self.env.str_ids(bounds[0].names)[0];
+    const eq_hit = (try self.find_one_point_eq(false, body, t.env, bname, t.bind_limit)) orelse
+        return false;
+    try push_one_point_task(self, ti, false, true, bounds[0], eq_hit, body);
+    return true;
+}
+
+/// Records the one-point binding context and rewrites task `ti` into `.quant_one_point`.
+fn push_one_point_task(
+    self: *Compiler,
+    ti: usize,
+    is_forall: bool,
+    is_action: bool,
+    bound: ast.Bound,
+    eq_hit: OnePointEq,
+    body: NodeId,
+) error{OutOfMemory}!void {
+    assert(ti < self.tasks.items.len);
+    assert(!(is_forall and is_action));
+    const t = self.tasks.items[ti];
     const ci: u32 = @intCast(self.op_ctxs.items.len);
     try self.op_ctxs.append(self.gpa, .{
         .is_forall = is_forall,
-        .bound_name = bname,
-        .set_node = bounds[0].set_node,
+        .is_action = is_action,
+        .bound_name = self.env.str_ids(bound.names)[0],
+        .set_node = bound.set_node,
         .eq_node = eq_hit.node,
         .eq_env = eq_hit.env,
         .eq_bind = eq_hit.bl,
@@ -489,7 +541,6 @@ pub fn try_compile_quant_one_point(
         .primed = false,
         .aux1 = ci,
     });
-    return true;
 }
 
 pub fn step_quant_one_point(self: *Compiler, ti: usize) error{OutOfMemory}!void {
@@ -516,8 +567,12 @@ pub fn step_quant_one_point(self: *Compiler, ti: usize) error{OutOfMemory}!void 
             _ = try self.emit(.{ .op = .store_local, .a = ctx.val_slot }, t.node);
             _ = try self.emit(.{ .op = .load_local, .a = ctx.set_slot }, t.node);
             _ = try self.emit(.{ .op = .in_set, .a = 2 }, t.node);
-            const skip_op: Op = if (ctx.is_forall) .imp_check else .jmp_false_keep;
-            ctx.skip_pc = try self.emit(.{ .op = skip_op }, t.node);
+            if (ctx.is_action) {
+                _ = try self.emit(.{ .op = .guard_check }, t.node);
+            } else {
+                const skip_op: Op = if (ctx.is_forall) .imp_check else .jmp_false_keep;
+                ctx.skip_pc = try self.emit(.{ .op = skip_op }, t.node);
+            }
             ctx.bind_base = @intCast(self.binds.items.len);
             const head = (try self.bind_slot(
                 ctx.bound_name,
@@ -525,12 +580,15 @@ pub fn step_quant_one_point(self: *Compiler, ti: usize) error{OutOfMemory}!void 
                 ctx.val_slot,
             )) orelse return;
             self.tasks.items[ti].step = 3;
-            try self.push_at(.expr, ctx.body_node, ctx.body_env, false, head);
+            const body_kind: ir_comp_ctx.TaskKind = if (ctx.is_action) .action else .expr;
+            try self.push_at(body_kind, ctx.body_node, ctx.body_env, false, head);
         },
         else => {
             self.binds.shrinkRetainingCapacity(ctx.bind_base);
-            _ = try self.emit(.{ .op = .to_bool }, t.node);
-            self.code.items[ctx.skip_pc].a = self.rel_pc();
+            if (!ctx.is_action) {
+                _ = try self.emit(.{ .op = .to_bool }, t.node);
+                self.code.items[ctx.skip_pc].a = self.rel_pc();
+            }
             self.release_locals(ctx.saved_local);
             assert(ci + 1 == self.op_ctxs.items.len);
             _ = self.op_ctxs.pop();

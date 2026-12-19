@@ -142,6 +142,7 @@ pub const MapFilterCtx = struct {
 
 pub const OnePointCtx = struct {
     is_forall: bool,
+    is_action: bool = false,
     bound_name: StrId,
     set_node: NodeId,
     eq_node: NodeId,

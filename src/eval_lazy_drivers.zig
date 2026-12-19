@@ -53,9 +53,17 @@ pub fn lazy_check_dom(self: *ModelEnv, abase: u32, arg: ValueId, soft: bool) Err
     const p = &self.pool;
     const n: u32 = @intCast(self.aux.items.len - abase);
     const t = self.top();
-    while (t.c < n) : (t.c += 1) {
+    while (t.c < n) : ({
+        t.c += 1;
+        t.step = 3;
+    }) {
         const x = if (n == 1) arg else p.kid(arg, t.c);
         const dom_s = self.aux.items[abase + t.c];
+        if (t.step != 8 and p.tag(dom_s) == .set_enum and p.has_lazy(dom_s)) {
+            t.step = 7;
+            try self.push_op(.force, false, dom_s, 0);
+            return .wait;
+        }
         if (try p.try_fast_contains(dom_s, x)) |yes| {
             if (!yes) return if (soft) .miss else .oob;
             continue;
@@ -404,7 +412,8 @@ pub fn new_cp(self: *ModelEnv, di: u32, cp: Cp) Error!void {
     assert(cp.trail == self.trail_len(d.mode));
     assert(cp.n_assigned == d.n_assigned);
     var pushed = cp;
-    if (d.mode == .init and self.can_rewind_eval()) {
+    const wants_mark = d.mode == .init or (d.mode == .next and cp.kind == .exists_cursor);
+    if (wants_mark and self.can_rewind_eval()) {
         try self.push_eval_mark(@intCast(self.frames.items.len - 1));
         pushed.has_eval_mark = true;
     }
@@ -417,6 +426,7 @@ pub fn pop_cp(self: *ModelEnv) void {
     const cp = self.cps.pop().?;
     assert(!cp.has_eval_mark or self.eval_marks.items.len > 0);
     if (cp.has_eval_mark) self.pop_eval_mark();
+    if (cp.kind == .exists_cursor) self.pop_cursor(cp.cursor);
 }
 
 pub fn maybe_rewind_cp_mark(self: *ModelEnv, cp: Cp) void {

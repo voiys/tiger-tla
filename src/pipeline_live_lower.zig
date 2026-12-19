@@ -577,13 +577,15 @@ pub const Lowerer = struct {
     ) LowerError!TempId {
         assert(kind == .box_act or kind == .angle_act);
         assert(args.len == 2);
-        var unch_vars: [64]u8 = undefined;
-        const resolved = self.env.resolve_unchanged_vars(
-            args[1],
-            env,
-            &unch_vars,
-        ) catch |err| return self.eval_failed(err);
-        if (resolved == null) return self.atom(.action_pred, .pred, whole_node, env);
+        if (kind == .box_act) {
+            var unch_vars: [64]u8 = undefined;
+            const resolved = self.env.resolve_unchanged_vars(
+                args[1],
+                env,
+                &unch_vars,
+            ) catch |err| return self.eval_failed(err);
+            if (resolved == null) return self.atom(.action_pred, .pred, whole_node, env);
+        }
         const act = try self.atom(.action_pred, .pred, args[0], env);
         const unchanged = try self.atom(.action_pred, .unchanged, args[1], env);
         if (kind == .box_act) return self.pool.box_action(self.gpa, act, unchanged);

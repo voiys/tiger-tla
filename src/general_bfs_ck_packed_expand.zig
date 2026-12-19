@@ -2,6 +2,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const dispatch_mod = @import("general_bfs_dispatch.zig");
+const eval_entry = @import("eval_entry.zig");
+const eval_types = @import("eval_types.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
@@ -16,6 +18,7 @@ const mix128 = fast_fpset_mod.mix128;
 const materialize_row_buf = dispatch_mod.materialize_row_buf;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_ck_packed_serial = @import("general_bfs_ck_packed_serial.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
@@ -28,6 +31,7 @@ const BfsError = general_bfs.BfsError;
 const FpSet128 = general_bfs.FpSet128;
 const PackedSymPlan = gb_psym.PackedSymPlan;
 const SharedEval = gb_shared_eval.SharedEval;
+const PackedStreamCtx = SharedEval.PackedStreamCtx;
 const Failure = gb_sym_util.Failure;
 
 const recent_fp_len = Checker.recent_fp_len;
@@ -37,6 +41,7 @@ const fast_fp_min_states = Checker.fast_fp_min_states;
 const PackedExpandResult = Checker.PackedExpandResult;
 const MasterInternCtx = Checker.MasterInternCtx;
 const MasterExpRes = Checker.MasterExpRes;
+const SuccRange = Checker.SuccRange;
 
 pub fn init_packed_tables(self: *Checker) BfsError!void {
     assert(self.packed_active);
@@ -292,26 +297,30 @@ pub fn expand_packed(
         .intern_fn = intern_leaf_master_cb,
     };
     var stutter_count: u32 = 0;
+    var sctx: PackedStreamCtx = .{
+        .ck = self,
+        .sid = sid,
+        .lvl = lvl,
+        .cur_slots = cur_slots,
+        .cur_acc = if (self.packed_sym.active or self.dense_active) .zero else self.state_acc(sid),
+        .interner = interner,
+    };
+    const streaming = !self.opts.continue_on_error;
     const exp_res = try self.expand_actions_packed_master(
         sid,
         cur_slots,
         interner,
         &stutter_count,
+        if (streaming) &sctx else null,
+        false,
     );
-    switch (exp_res) {
-        .ok => {},
-        .shape_mismatch => {
-            self.env.reset_scratch();
-            self.need_restart_unpacked = true;
-            return .fallback_unpacked;
-        },
-        .eval_err => |f| {
-            const res = self.finish_packed_eval_err(sid, lvl, cur_slots, f);
-            self.env.reset_scratch();
-            return res;
-        },
-    }
-    if (self.acts.items.len + stutter_count == 0 and deadlock) {
+    const range: SuccRange = .{
+        .first = sctx.committed,
+        .ord_off = sctx.emitted,
+        .fresh = sctx.fresh,
+    };
+    if (try packed_exp_early_out(self, sid, lvl, cur_slots, exp_res, range)) |res| return res;
+    if (self.acts.items.len + stutter_count == 0 and sctx.emitted == 0 and deadlock) {
         self.env.reset_scratch();
         return .{ .failure = .{
             .status = .deadlock,
@@ -320,9 +329,40 @@ pub fn expand_packed(
         } };
     }
     self.generated += stutter_count;
-    const cres = try self.commit_serial_packed_succs(sid, lvl, cur_slots);
+    const cres = try self.commit_serial_packed_succs(sid, lvl, cur_slots, range);
     if (cres != .ok) self.env.reset_scratch();
     return cres;
+}
+
+/// What `expand_packed` returns when its expansion did not end `.ok`, else null.
+fn packed_exp_early_out(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    cur_slots: []const packed_row.LeafId,
+    exp_res: MasterExpRes,
+    range: SuccRange,
+) BfsError!?PackedExpandResult {
+    assert(self.packed_active);
+    assert(range.first <= self.acts.items.len);
+    switch (exp_res) {
+        .ok => return null,
+        .shape_mismatch => {
+            self.env.reset_scratch();
+            self.need_restart_unpacked = true;
+            return .fallback_unpacked;
+        },
+        .eval_err => |f| {
+            const res = self.finish_packed_eval_err(sid, lvl, cur_slots, f, range);
+            self.env.reset_scratch();
+            return try res;
+        },
+        .stream_fail => |f| {
+            self.env.reset_scratch();
+            return .{ .failure = f };
+        },
+        .defer_single => unreachable,
+    }
 }
 
 pub inline fn can_fast_stutter(self: *const Checker) bool {
@@ -341,11 +381,12 @@ pub fn finish_packed_eval_err(
     lvl: u32,
     cur_slots: []const packed_row.LeafId,
     f: Failure,
+    range: SuccRange,
 ) BfsError!PackedExpandResult {
     assert(self.packed_active);
     assert(sid < self.total_distinct);
-    if (self.acts.items.len > 0 and !self.opts.continue_on_error) {
-        const partial = try self.commit_serial_packed_succs(sid, lvl, cur_slots);
+    if (self.acts.items.len > range.first and !self.opts.continue_on_error) {
+        const partial = try self.commit_serial_packed_succs(sid, lvl, cur_slots, range);
         switch (partial) {
             .ok => {},
             .failure => |vf| {
@@ -367,9 +408,12 @@ pub fn expand_actions_packed_master(
     cur_slots: []const packed_row.LeafId,
     interner: packed_row.LeafInterner,
     stutter_out: *u32,
+    stream: ?*PackedStreamCtx,
+    defer_stream: bool,
 ) BfsError!MasterExpRes {
     assert(self.packed_active);
     assert(cur_slots.len == self.packed_schema.total_slots);
+    assert(stream == null or !defer_stream);
     const env = self.env;
     const cm = &env.compiled;
     var pctx = self.init_batch_pctx(cur_slots, interner);
@@ -384,6 +428,8 @@ pub fn expand_actions_packed_master(
         interner,
         &pctx,
         stutter_out,
+        stream,
+        defer_stream,
     );
 }
 
@@ -395,7 +441,11 @@ pub inline fn expand_actions_packed_master_dispatch(
     interner: packed_row.LeafInterner,
     pctx: *general_ir.PackedExecCtx,
     stutter_out: *u32,
+    stream: ?*PackedStreamCtx,
+    defer_stream: bool,
 ) BfsError!MasterExpRes {
+    assert(stream == null or !defer_stream);
+    assert(cur_slots.len == self.packed_schema.total_slots);
     return SharedEval.expand_actions_packed_core(self, .{
         .ck = self,
         .cm = cm,
@@ -404,15 +454,15 @@ pub inline fn expand_actions_packed_master_dispatch(
         .interner = interner,
         .pctx = pctx,
         .stutter_out = stutter_out,
+        .stream = stream,
+        .defer_stream = defer_stream,
     });
 }
 
 pub noinline fn expand_action_packed_master_fb(
     self: *Checker,
-    sid: u32,
+    ex: SharedEval.PackedExpCtx,
     ai: u32,
-    cur_slots: []const packed_row.LeafId,
-    interner: packed_row.LeafInterner,
 ) BfsError!MasterExpRes {
     assert(self.packed_active);
     assert(ai < self.env.actions.items.len);
@@ -422,29 +472,103 @@ pub noinline fn expand_action_packed_master_fb(
         &self.packed_leaves,
         null,
         &self.env.pool,
-        cur_slots,
+        ex.cur_slots,
         &cur_buf,
     ) catch return error.OutOfMemory;
     value.truncate_list(&self.rows, 0);
     const acts_before = self.acts.items.len;
+    if (ex.stream) |sctx| {
+        sctx.fb_acts_before = acts_before;
+        sctx.fb_packed = 0;
+    }
     var deferred_err: ?Failure = null;
     errdefer if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
     self.eval_fallbacks += 1;
-    self.env.eval_next_one(ai, cur_row, &self.rows, &self.acts) catch |err| {
-        deferred_err = try self.spec_eval_failure(err, "", sid, null, -1);
+    const stopped = eval_entry.eval_next_one_stream(
+        self.env,
+        ai,
+        cur_row,
+        &self.rows,
+        &self.acts,
+        fb_emit_ctx(self, ex),
+        fb_emit_fn(ex),
+    ) catch |err| blk: {
+        deferred_err = try self.spec_eval_failure(err, "", ex.sid, null, -1);
+        break :blk false;
     };
-    const pack_res = try self.pack_fb_rows(sid, acts_before, interner);
+    if (stopped) return fb_stream_stopped(self, ex, acts_before);
+    const first = if (ex.stream) |sctx| sctx.fb_packed else 0;
+    const pack_res = try SharedEval.pack_fb_rows_from_core(
+        self,
+        self,
+        ex.sid,
+        acts_before,
+        first,
+        ex.interner,
+    );
     if (pack_res != .ok) {
         if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
+        deferred_err = null;
+        const keep = if (ex.stream) |sctx| @max(acts_before, sctx.committed) else acts_before;
+        value.truncate_list(&self.acts, keep);
+        value.truncate_list(&self.packed_rows, keep * @as(usize, self.packed_schema.total_slots));
+        return pack_res;
+    }
+    if (deferred_err) |df| return .{ .eval_err = df };
+    return .ok;
+}
+
+fn fb_emit_ctx(self: *Checker, ex: SharedEval.PackedExpCtx) ?*anyopaque {
+    assert(ex.stream == null or !ex.defer_stream);
+    assert(self.packed_active);
+    if (ex.stream) |sctx| return @ptrCast(sctx);
+    if (ex.defer_stream) return @ptrCast(self);
+    return null;
+}
+
+fn fb_emit_fn(ex: SharedEval.PackedExpCtx) ?eval_types.EmitFn {
+    assert(ex.stream == null or !ex.defer_stream);
+    assert(ex.ck.packed_active);
+    if (ex.stream != null) return gb_ck_packed_serial.on_packed_succ;
+    if (ex.defer_stream) return on_batch_need_stream;
+    return null;
+}
+
+/// The interpreted action stopped streaming: a batch defers the state, a single-state
+/// expansion reports why its stream stopped.
+fn fb_stream_stopped(
+    self: *Checker,
+    ex: SharedEval.PackedExpCtx,
+    acts_before: usize,
+) BfsError!MasterExpRes {
+    assert(self.env.frames.items.len == 0);
+    assert(self.acts.items.len >= acts_before);
+    const sctx = ex.stream orelse {
+        assert(ex.defer_stream);
+        assert(self.has_streaming_subset);
         value.truncate_list(&self.acts, acts_before);
         value.truncate_list(
             &self.packed_rows,
             acts_before * @as(usize, self.packed_schema.total_slots),
         );
-        return pack_res;
-    }
-    if (deferred_err) |df| return .{ .eval_err = df };
-    return .ok;
+        return .defer_single;
+    };
+    if (sctx.shape_mismatch) return .shape_mismatch;
+    return .{ .stream_fail = sctx.fail.? };
+}
+
+/// `EmitFn` of the packed batch path: an action streams, so the state goes to single-state
+/// expansion (and later states skip the batch path).
+pub fn on_batch_need_stream(
+    ctx_ptr: *anyopaque,
+    row: []const ValueId,
+    ai: u32,
+) value.Error!eval_types.EmitAction {
+    const ck: *Checker = @ptrCast(@alignCast(ctx_ptr));
+    assert(row.len == ck.n);
+    assert(ai < ck.env.actions.items.len);
+    ck.has_streaming_subset = true;
+    return .stop;
 }
 
 pub inline fn pack_fb_rows(

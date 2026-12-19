@@ -129,17 +129,54 @@ pub fn proj_powerset_elem(
     return invalid_u16;
 }
 
+fn emitted_count(rc: *const RunCtx) usize {
+    assert(rc.pool.empty_set != none);
+    return if (rc.acts) |a| a.items.len else 0;
+}
+
+/// Pops active powerset scratch marks at cp slots `>= from`, strict LIFO (highest slot first).
+fn pop_ps_marks_from(self: *VmExec, pool: *ValuePool, from: usize) void {
+    assert(from <= max_vm_cps);
+    assert(pool.empty_set != none);
+    var i: usize = max_vm_cps;
+    while (i > from) {
+        i -= 1;
+        if (self.ps_mark_active[i]) {
+            pool.pop_scratch_mark(self.ps_marks[i]);
+            self.ps_mark_active[i] = false;
+        }
+    }
+}
+
+/// Pops every active powerset scratch mark in strict LIFO order.
+pub fn pop_all_ps_marks(self: *VmExec, pool: *ValuePool) void {
+    assert(max_vm_cps > 0);
+    pop_ps_marks_from(self, pool, 0);
+}
+
 pub fn backtrack_powerset_step(
     self: *VmExec,
     rc: *const RunCtx,
     c: *ChoicePoint,
-    cp: *usize,
+    st: *VmState,
     span: NodeId,
 ) error{OutOfMemory}!?ValueId {
     assert(c.kind == .iter_powerset);
-    assert(cp.* > 0);
+    assert(st.cp > 0);
+    const ci = st.cp - 1;
     const mask: u64 = @intCast(c.cur_i);
     const limit: u64 = @intCast(c.hi_i);
+    if (self.ps_mark_active[ci]) {
+        const cur_emitted = emitted_count(rc);
+        if (cur_emitted == self.ps_emitted[ci]) {
+            rc.pool.rewind_scratch(self.ps_marks[ci]);
+            st.call0_mask = 0;
+            st.call0_primed_mask = 0;
+        } else {
+            rc.pool.advance_scratch_mark(&self.ps_marks[ci]);
+            self.ps_emitted[ci] = cur_emitted;
+        }
+    }
     const v = build_subset_from_mask(rc.pool, c.set_c, mask) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => {
@@ -151,11 +188,15 @@ pub fn backtrack_powerset_step(
         &rc.model.ps_filters[c.idx]
     else
         null;
-    const ebits = self.ps_elem_bits[cp.* - 1][0..@min(c.len, 16)];
+    const ebits = self.ps_elem_bits[ci][0..@min(c.len, 16)];
     if (next_ps_mask(mask + 1, limit, pf, ebits)) |nxt| {
         c.cur_i = @intCast(nxt);
     } else {
-        cp.* -= 1;
+        if (self.ps_mark_active[ci]) {
+            rc.pool.pop_scratch_mark(self.ps_marks[ci]);
+            self.ps_mark_active[ci] = false;
+        }
+        st.cp -= 1;
     }
     return v;
 }
@@ -185,8 +226,11 @@ pub noinline fn exec_choice_powerset_init(
     else
         null;
     if (pf != null and n > 16) return .fallback;
+    if (pf == null and n > 20) return .fallback;
     if (n > 62) return .fallback;
     if (st.cp >= max_vm_cps) return .fallback;
+    // Marks at slots >= st.cp belong to choice points already pruned (e.g. emit-time pops).
+    pop_ps_marks_from(self, pool, st.cp);
     var ebits: [16]u16 = @splat(invalid_u16);
     if (pf) |f| {
         var i: u32 = 0;
@@ -205,6 +249,13 @@ pub noinline fn exec_choice_powerset_init(
     if (bs != .ok) return self.fail_outcome(bs, span);
     if (next_ps_mask(first + 1, limit, pf, ebits[0..@min(n, 16)])) |nxt| {
         self.ps_elem_bits[st.cp] = ebits;
+        if (n >= 8 and pool.shared_perm == null and rc.enabled_vars == null and
+            !rc.enabled_plain)
+        {
+            self.ps_marks[st.cp] = pool.push_scratch_mark();
+            self.ps_emitted[st.cp] = emitted_count(rc);
+            self.ps_mark_active[st.cp] = true;
+        }
         var cp = choice_point_at(st, .iter_powerset, inst.a, inst.flags);
         cp.set_c = c;
         cp.idx = inst.b;

@@ -2,6 +2,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
+const eval_entry = @import("eval_entry.zig");
+const eval_types = @import("eval_types.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const general_ir = @import("general_ir.zig");
@@ -183,11 +185,38 @@ pub inline fn expand_action_into(
 ) value.Error!void {
     assert(cur.len == self.n);
     assert(ai < self.env.actions.items.len);
+    const stopped = try expand_action_into_stream(
+        self,
+        ai,
+        cur,
+        rows,
+        acts,
+        count_fallback,
+        null,
+        null,
+    );
+    assert(!stopped);
+}
+
+/// `expand_action_into`; an interpreted action may hand successors to `emit_fn` as it finds
+/// them (`ModelEnv.eval_next_one_stream`). True when `emit_fn` asked to stop.
+pub inline fn expand_action_into_stream(
+    self: anytype,
+    ai: u32,
+    cur: []const ValueId,
+    rows: *std.ArrayList(ValueId),
+    acts: *std.ArrayList(u32),
+    count_fallback: bool,
+    emit_ctx: ?*anyopaque,
+    emit_fn: ?eval_types.EmitFn,
+) value.Error!bool {
+    assert(cur.len == self.n);
+    assert(ai < self.env.actions.items.len);
     const env = self.env;
     const cm = &env.compiled;
     const ca = cm.actions[ai];
     if (ca.index_var != general_ir.invalid_u16) {
-        if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return;
+        if (try general_ir.VmExec.dispatch_skip(ca, &env.pool, cur)) return false;
     }
     var handled = false;
     if (ca.fast_body_entry != general_ir.invalid_pc) {
@@ -204,12 +233,11 @@ pub inline fn expand_action_into(
         handled = ar == .done;
     } else if (ca.guard_entry != general_ir.invalid_pc) {
         const gr = try self.vm.eval_bool(cm, ca.guard_entry, env, cur, null);
-        if (gr == .ok and !gr.ok) return;
+        if (gr == .ok and !gr.ok) return false;
     }
-    if (!handled) {
-        if (count_fallback) self.eval_fallbacks += 1;
-        try env.eval_next_one(ai, cur, rows, acts);
-    }
+    if (handled) return false;
+    if (count_fallback) self.eval_fallbacks += 1;
+    return eval_entry.eval_next_one_stream(env, ai, cur, rows, acts, emit_ctx, emit_fn);
 }
 
 pub fn expand_one_action(
@@ -317,6 +345,32 @@ pub fn expand_actions(self: anytype, cur: []const ValueId) value.Error!void {
     assert(env.compiled.actions.len == env.actions.items.len);
     for (env.actions.items, 0..) |_, ai| {
         try self.expand_one_action(@intCast(ai), cur, false);
+    }
+}
+
+/// `expand_actions` with streaming (see `expand_action_into_stream`); stops at the first
+/// action whose `emit_fn` asked to stop.
+pub fn expand_actions_stream(
+    self: anytype,
+    cur: []const ValueId,
+    emit_ctx: ?*anyopaque,
+    emit_fn: ?eval_types.EmitFn,
+) value.Error!void {
+    assert(cur.len == self.n);
+    const env = self.env;
+    assert(env.compiled.actions.len == env.actions.items.len);
+    for (env.actions.items, 0..) |_, ai| {
+        const stopped = try expand_action_into_stream(
+            self,
+            @intCast(ai),
+            cur,
+            &self.rows,
+            &self.acts,
+            true,
+            emit_ctx,
+            emit_fn,
+        );
+        if (stopped) break;
     }
 }
 

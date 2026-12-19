@@ -3,6 +3,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
+const eval_types = @import("eval_types.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
@@ -15,6 +16,7 @@ const no_parent = fpset_mod.no_parent;
 const tally_outdegree = dispatch_mod.tally_outdegree;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_seval_unpacked = @import("general_bfs_seval_unpacked.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
@@ -155,37 +157,121 @@ pub fn expand(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?Fail
     assert(sid < self.count());
     assert(sid < level_end);
     assert(level_end <= self.count());
+    self.stream_emitted = 0;
     if (self.por_plan.active()) return self.expand_por(sid, lvl, level_end);
-    const n = self.n;
     value.truncate_list(&self.rows, 0);
     value.truncate_list(&self.acts, 0);
     const cur = try self.prepare_expand_cur(sid);
+    var fresh: u32 = 0;
+    var sctx: UnpackedStreamCtx = .{
+        .ck = self,
+        .sid = sid,
+        .lvl = lvl,
+        .cur = cur,
+        .fresh = &fresh,
+    };
+    const streaming = !self.opts.continue_on_error;
     var deferred_err: ?Failure = null;
     errdefer if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
-    self.expand_actions(cur) catch |err| {
+    gb_seval_unpacked.expand_actions_stream(
+        self,
+        cur,
+        if (streaming) @ptrCast(&sctx) else null,
+        if (streaming) on_unpacked_succ else null,
+    ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         deferred_err = try self.spec_eval_failure(err, "", sid, null, -1);
     };
+    if (sctx.fail) |f| {
+        if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
+        deferred_err = null;
+        return f;
+    }
     if (deferred_err != null and self.opts.continue_on_error) return deferred_err.?;
     self.generated += self.env.cdot_extra_generated;
     self.skip_step_hooks = deferred_err != null;
     defer self.skip_step_hooks = false;
-    var fresh: u32 = 0;
-    var k: usize = 0;
-    while (k < self.acts.items.len) : (k += 1) {
-        const t = self.rows.items[k * n .. (k + 1) * n];
-        const ai: i32 = @intCast(self.acts.items[k]);
-        self.generated += 1;
-        const step: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
-        if (try self.successor(step, @intCast(k), &fresh)) |f| {
-            if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
-            return f;
-        }
+    if (try commit_batched_unpacked(&sctx, self.acts.items.len)) |f| {
+        if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
+        return f;
     }
     if (deferred_err) |df| return df;
     try self.record_outdegree(fresh);
     assert(self.outdeg_count == self.head);
     return null;
+}
+
+/// `Checker.expand`'s state while an action streams successors through `on_unpacked_succ`.
+/// Successors keep TLC's order: batched rows (`acts[committed..]`) found before a streamed
+/// one are checked first, so ordinals match a non-streaming replay of the state.
+pub const UnpackedStreamCtx = struct {
+    ck: *Checker,
+    sid: u32,
+    lvl: u32,
+    cur: []const ValueId,
+    fresh: *u32,
+    committed: usize = 0,
+    fail: ?Failure = null,
+};
+
+/// Checks the batched successors `acts[sctx.committed..end]`, in order.
+fn commit_batched_unpacked(sctx: *UnpackedStreamCtx, end: usize) BfsError!?Failure {
+    const ck = sctx.ck;
+    const n = ck.n;
+    assert(end <= ck.acts.items.len);
+    assert(sctx.committed <= end);
+    while (sctx.committed < end) {
+        const k = sctx.committed;
+        sctx.committed += 1;
+        const t = ck.rows.items[k * n .. (k + 1) * n];
+        const ai: i32 = @intCast(ck.acts.items[k]);
+        ck.generated += 1;
+        const step: Succ = .{ .sid = sctx.sid, .lvl = sctx.lvl, .s = sctx.cur, .t = t, .ai = ai };
+        const ord: u32 = @intCast(k + ck.stream_emitted);
+        if (try ck.successor(step, ord, sctx.fresh)) |f| return f;
+    }
+    return null;
+}
+
+/// `EmitFn` of `Checker.expand`: checks the pending batched successors, then `row`.
+pub fn on_unpacked_succ(
+    ctx_ptr: *anyopaque,
+    row: []const ValueId,
+    ai: u32,
+) value.Error!eval_types.EmitAction {
+    const sctx: *UnpackedStreamCtx = @ptrCast(@alignCast(ctx_ptr));
+    const ck = sctx.ck;
+    assert(row.len == ck.n);
+    assert(ai < ck.env.actions.items.len);
+    // the driver may have rewound scratch since the last row: drop ids memoized on it
+    ck.perm_memo.clear();
+    const res = try stream_one_unpacked(sctx, row, ai);
+    var f = res orelse return .keep_going;
+    if (f.extra_row) |x| if (x.ptr == row.ptr) {
+        // `row` lives only for this call: keep the failing successor for the report
+        try ck.rows.appendSlice(ck.gpa, row);
+        f.extra_row = ck.rows.items[ck.rows.items.len - ck.n ..];
+    };
+    sctx.fail = f;
+    return .stop;
+}
+
+fn stream_one_unpacked(sctx: *UnpackedStreamCtx, row: []const ValueId, ai: u32) BfsError!?Failure {
+    const ck = sctx.ck;
+    assert(row.len == ck.n);
+    if (try commit_batched_unpacked(sctx, ck.acts.items.len)) |f| return f;
+    assert(sctx.committed == ck.acts.items.len);
+    const ord: u32 = @intCast(sctx.committed + ck.stream_emitted);
+    ck.generated += 1;
+    ck.stream_emitted += 1;
+    const step: Succ = .{
+        .sid = sctx.sid,
+        .lvl = sctx.lvl,
+        .s = sctx.cur,
+        .t = row,
+        .ai = @intCast(ai),
+    };
+    return ck.successor(step, ord, sctx.fresh);
 }
 
 pub fn check_por_c3(

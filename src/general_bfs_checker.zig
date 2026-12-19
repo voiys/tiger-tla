@@ -192,6 +192,11 @@ pub const Checker = struct {
     dense_slot_rc: [64]u16 = @splat(general_ir.invalid_u16),
     dense_rc_elems: [packed_row.max_range_caches][]ValueId = @splat(&.{}),
     dense_ord_rows: [packed_row.max_range_caches]std.ArrayList(u16) = @splat(.empty),
+    /// Successors of the state being expanded that went through an `EmitFn` (streamed
+    /// `\E s \in SUBSET S`) instead of `rows` / `acts`.
+    stream_emitted: u64 = 0,
+    /// Some action streams subsets: the packed batch path defers to single-state expansion.
+    has_streaming_subset: bool = false,
 
     pub const DedupRef = struct { worker_id: u16, succ_idx: u32 };
     pub const recent_fp_len: usize = 2048;
@@ -298,7 +303,20 @@ pub const Checker = struct {
         ck: *Checker,
     };
 
-    pub const MasterExpRes = union(enum) { ok, shape_mismatch, eval_err: Failure };
+    /// `stream_fail`: a streamed successor failed a check (already reported in full);
+    /// `defer_single`: the batch path met a streaming action and leaves the state to
+    /// single-state expansion.
+    pub const MasterExpRes = union(enum) {
+        ok,
+        shape_mismatch,
+        eval_err: Failure,
+        stream_fail: Failure,
+        defer_single,
+    };
+    /// Which batched successors (`acts[first..]`) a commit still has to process, the ordinal
+    /// offset of the streamed successors that came before them, and the fresh states those
+    /// streamed successors already counted.
+    pub const SuccRange = struct { first: usize = 0, ord_off: u64 = 0, fresh: u32 = 0 };
     pub const BatchStepOut = struct { n_states: usize, keep_going: bool };
     pub const PorC3Result = union(enum) { pass, fail_c3, failure: Failure };
 

@@ -567,7 +567,7 @@ pub noinline fn backtrack(
             break :blk sv;
         },
         .iter_bitset => backtrack_bitset_step(rc.packed_ctx.?, c, &st.cp),
-        .iter_powerset => try self.backtrack_powerset_step(rc, c, &st.cp, span) orelse
+        .iter_powerset => try self.backtrack_powerset_step(rc, c, st, span) orelse
             return .eval_failed,
         .disj => unreachable,
     };

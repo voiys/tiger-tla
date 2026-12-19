@@ -266,7 +266,7 @@ pub const Goal = struct {
     next: u32,
 };
 
-pub const CpKind = enum(u8) { disj, elems, exists, alt_goal, cdot_rhs };
+pub const CpKind = enum(u8) { disj, elems, exists, alt_goal, cdot_rhs, exists_cursor };
 
 pub const Cp = struct {
     kind: CpKind,
@@ -287,6 +287,10 @@ pub const Cp = struct {
     binders: u32 = 0,
     alt_kind: GoalKind = .expr,
     has_eval_mark: bool = false,
+    /// `exists_cursor`: index into `cursors` of the lazy `SUBSET` cursor this point owns.
+    cursor: u32 = invalid,
+    /// `exists_cursor`: the bound name each cursor value is bound to.
+    bind_name: StrId = invalid,
 };
 
 pub const EnabledBind = struct {
@@ -324,6 +328,17 @@ pub const Driver = struct {
 };
 
 pub const RunResult = enum { done, solution };
+
+/// What a streaming successor consumer (`EmitFn`) wants after one row.
+pub const EmitAction = enum(u8) { keep_going, stop };
+
+/// Consumes one successor row of action `ai` while the driver is still live; `row` is only
+/// valid for the duration of the call.
+pub const EmitFn = *const fn (
+    ctx: *anyopaque,
+    row: []const ValueId,
+    ai: u32,
+) value.Error!EmitAction;
 
 pub const op_memo_size: usize = 16384;
 pub const op_memo_mask: usize = op_memo_size - 1;

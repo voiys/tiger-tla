@@ -293,7 +293,7 @@ pub fn lazy_sets(
     var env = lfn.env;
     const rec = self.node(lfn.node).fcn_def.rec_name;
     if (rec != invalid) env = try self.bind_val(env, rec, f.a);
-    try self.push_eval(b.set_node, env, false);
+    try self.push_eval(b.set_node, env, true);
     return false;
 }
 
@@ -418,8 +418,20 @@ pub fn step_force(self: *ModelEnv, f: Frame) Error!void {
         try self.lazy_positions(parts.bounds, self.args_slice(f), &pos);
         const dom = if (pos.items.len == 1) pos.items[0] else try self.pool.mk_cross(pos.items);
         if (f.b == 1) return self.finish(dom);
+        if (self.pool.tag(dom) == .set_enum and self.pool.has_lazy(dom)) {
+            self.vstack.shrinkRetainingCapacity(f.vbase);
+            self.top().step = 2;
+            return self.push_op(.force, false, dom, 0);
+        }
         if (!self.pool.enumerable(dom)) return self.finish(f.a);
         self.vstack.shrinkRetainingCapacity(f.vbase);
+        const t = self.top();
+        t.c = try self.pool.elems(dom);
+        t.d = 0;
+        t.step = 1;
+    } else if (f.step == 2) {
+        const dom = self.take();
+        if (!self.pool.enumerable(dom)) return self.finish(f.a);
         const t = self.top();
         t.c = try self.pool.elems(dom);
         t.d = 0;
@@ -499,6 +511,10 @@ pub fn step_apply_lazy(self: *ModelEnv, f: Frame) Error!void {
         const t = self.top();
         t.c += 1;
         t.step = 3;
+    } else if (f.step == 7) {
+        const t = self.top();
+        self.aux.items[f.abase + t.c] = self.take();
+        t.step = 8;
     }
     const dom_ok = try self.lazy_check_dom(f.abase, f.b, f.d == 2);
     if (dom_ok == .wait) return;

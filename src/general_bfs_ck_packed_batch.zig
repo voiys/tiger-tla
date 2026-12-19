@@ -26,6 +26,7 @@ pub fn commit_serial_packed_fast(
     lvl: u32,
     cur_slots: []const packed_row.LeafId,
     cur_acc: value.Fp128,
+    range: Checker.SuccRange,
     fresh: *u32,
 ) BfsError!?Failure {
     assert(self.packed_active);
@@ -33,6 +34,7 @@ pub fn commit_serial_packed_fast(
     assert(!self.dense_active);
     assert(self.env.implied_actions.items.len == 0);
     const n_succ = self.acts.items.len;
+    assert(range.first <= n_succ);
     if (!try self.sync_packed_batch_leaves(n_succ)) {
         self.need_restart_unpacked = true;
         return null;
@@ -41,7 +43,7 @@ pub fn commit_serial_packed_fast(
     try self.ensure_fast_fps();
     const stride: usize = self.packed_schema.total_slots;
     const inv_mask = self.packed_inv_read_mask;
-    var base: usize = 0;
+    var base: usize = range.first;
     while (base < n_succ) {
         const end = @min(n_succ, base + self.fast_cands.len);
         const n_cands = try self.collect_fast_packed_cands(sid, cur_slots, cur_acc, base, end);
@@ -57,7 +59,7 @@ pub fn commit_serial_packed_fast(
                 t_slots,
                 c.acc,
                 ai,
-                @intCast(c.k),
+                @intCast(c.k + range.ord_off),
             );
             if ((c.changed_mask & inv_mask) != 0) {
                 if (try self.check_serial_packed_preds(
@@ -70,14 +72,14 @@ pub fn commit_serial_packed_fast(
                     true,
                     true,
                 )) |f| {
-                    self.generated += c.k + 1;
+                    self.generated += c.k - range.first + 1;
                     return f;
                 }
             }
         }
         base = end;
     }
-    self.generated += n_succ;
+    self.generated += n_succ - range.first;
     return null;
 }
 
@@ -89,7 +91,8 @@ pub inline fn can_fast_serial_batch(self: *const Checker, level_end: u32) bool {
         self.opts.capture_graph_max == 0 and self.hooks == null and
         self.max_distinct_cap == 0 and self.opts.cancel_flag == null and
         self.env.constraints.items.len == 0 and self.env.action_constraints.items.len == 0 and
-        self.env.implied_actions.items.len == 0 and level_end - self.head >= 2;
+        self.env.implied_actions.items.len == 0 and level_end - self.head >= 2 and
+        !self.has_streaming_subset;
 }
 
 pub fn collect_batch_packed_cands(
@@ -258,7 +261,7 @@ pub inline fn expand_one_in_batch(
     assert(self.packed_active);
     assert(cur_slots.len == self.packed_schema.total_slots);
     const bp = bp_opt orelse {
-        return self.expand_actions_packed_master(sid, cur_slots, interner, stutters);
+        return self.expand_actions_packed_master(sid, cur_slots, interner, stutters, null, true);
     };
     pctx.cur_slots = cur_slots;
     bp.orig_cur_slots = cur_slots;
@@ -272,6 +275,7 @@ pub inline fn expand_one_in_batch(
         .interner = interner,
         .pctx = pctx,
         .stutter_out = stutters,
+        .defer_stream = true,
     };
     return SharedEval.run_native_action_batch_core(self, ex, p_entries, bp, &active);
 }
@@ -375,11 +379,16 @@ pub fn handle_batch_step_res(
 ) BfsError!BatchStepOut {
     assert(self.packed_active);
     assert(stride > 0);
-    if (exp_res == .shape_mismatch) {
-        value.truncate_list(&self.acts, s_start);
-        value.truncate_list(&self.packed_rows, @as(usize, s_start) * stride);
-        self.need_restart_unpacked = true;
-        return .{ .n_states = n_states, .keep_going = false };
+    switch (exp_res) {
+        .ok, .eval_err => {},
+        .stream_fail => unreachable,
+        .shape_mismatch, .defer_single => {
+            value.truncate_list(&self.acts, s_start);
+            value.truncate_list(&self.packed_rows, @as(usize, s_start) * stride);
+            // `defer_single`: the state is expanded again on the single-state path
+            if (exp_res == .shape_mismatch) self.need_restart_unpacked = true;
+            return .{ .n_states = n_states, .keep_going = false };
+        },
     }
     const s_end: u32 = @intCast(self.acts.items.len);
     if (exp_res == .eval_err) {
@@ -531,18 +540,20 @@ pub fn commit_serial_packed_dense(
     sid: u32,
     lvl: u32,
     cur_slots: []const packed_row.LeafId,
+    range: Checker.SuccRange,
     fresh: *u32,
 ) BfsError!?Failure {
     assert(self.packed_active);
     assert(self.dense_active);
     assert(self.env.implied_actions.items.len == 0);
     const n_succ = self.acts.items.len;
+    assert(range.first <= n_succ);
     if (!try self.sync_packed_batch_leaves(n_succ)) {
         self.need_restart_unpacked = true;
         return null;
     }
     const stride: usize = self.packed_schema.total_slots;
-    var base: usize = 0;
+    var base: usize = range.first;
     while (base < n_succ) {
         const end = @min(n_succ, base + self.dense_cands.len);
         const n_cands = self.collect_dense_cands(base, end);
@@ -556,7 +567,7 @@ pub fn commit_serial_packed_dense(
                     cur_slots,
                     t_slots,
                     ai,
-                    c.k,
+                    c.k - range.first,
                     true,
                 )) |f| return f;
                 self.need_restart_unpacked = true;
@@ -567,19 +578,64 @@ pub fn commit_serial_packed_dense(
             if ((w.* & bit) != 0) continue;
             w.* |= bit;
             fresh.* += 1;
-            _ = try self.store_serial_packed_state(sid, lvl, t_slots, .zero, ai, @intCast(c.k));
+            const ord: u32 = @intCast(c.k + range.ord_off);
+            _ = try self.store_serial_packed_state(sid, lvl, t_slots, .zero, ai, ord);
             if (try self.check_dense_cand_preds(
                 sid,
                 lvl,
                 cur_slots,
                 t_slots,
                 ai,
-                c.k,
+                c.k - range.first,
                 false,
             )) |f| return f;
         }
         base = end;
     }
-    self.generated += n_succ;
+    self.generated += n_succ - range.first;
     return null;
+}
+
+/// One streamed successor on the dense-bitmap path (`commit_serial_packed_dense` for a
+/// single row whose `generated` the caller already counted).
+pub fn process_serial_packed_dense_one(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    cur_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    ai: i32,
+    ordinal: u32,
+    fresh: *u32,
+) BfsError!?Failure {
+    assert(self.dense_active);
+    assert(cur_slots.len == t_slots.len);
+    if (!try self.sync_packed_one_leaves(t_slots)) {
+        self.need_restart_unpacked = true;
+        return null;
+    }
+    const cm = self.changed_var_mask_fast(cur_slots, t_slots);
+    const idx = self.encode_dense_state(t_slots) orelse {
+        const bad = try self.check_serial_packed_preds(
+            sid,
+            lvl,
+            cur_slots,
+            t_slots,
+            cm,
+            ai,
+            true,
+            true,
+        );
+        if (bad) |f| return f;
+        self.need_restart_unpacked = true;
+        return null;
+    };
+    const w = &self.dense_bits[idx >> 6];
+    const bit = @as(u64, 1) << @intCast(idx & 63);
+    if ((w.* & bit) != 0) return null;
+    w.* |= bit;
+    fresh.* += 1;
+    _ = try self.store_serial_packed_state(sid, lvl, t_slots, .zero, ai, ordinal);
+    if ((cm & self.packed_inv_read_mask) == 0) return null;
+    return self.check_serial_packed_preds(sid, lvl, cur_slots, t_slots, cm, ai, true, true);
 }

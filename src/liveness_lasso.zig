@@ -12,6 +12,7 @@ const liveness_search = @import("liveness_search.zig");
 
 const TempId = liveness_pool.TempId;
 const invalid_id = liveness_pool.invalid_id;
+const level_state = liveness_pool.level_state;
 const level_action = liveness_pool.level_action;
 const unvisited = liveness_pool.unvisited;
 const path_root = liveness_pool.path_root;
@@ -297,6 +298,20 @@ pub fn counterexample(self: *Search, cid: u32) Error!Counterexample {
     return self.project();
 }
 
+fn action_formula_differs(
+    self: *Search,
+    lit: TempId,
+    state: u32,
+    edge: u32,
+    stutter_e: u32,
+) Error!bool {
+    assert(state < self.chk.live.state_count);
+    assert(self.chk.pool.level(lit) <= level_action);
+    const on_edge = try self.chk.eval_pred(lit, state, edge);
+    const on_stutter = try self.chk.eval_pred(lit, state, stutter_e);
+    return on_edge != on_stutter;
+}
+
 pub fn is_nonstutter_self_loop(self: *Search, state: u32, edge: u32) Error!bool {
     const live = self.chk.live;
     assert(state < live.state_count);
@@ -314,11 +329,25 @@ pub fn is_nonstutter_self_loop(self: *Search, state: u32, edge: u32) Error!bool 
         }
     }
     if (stutter_e == invalid_id) return true;
-    for (self.chk.pool.atoms.items, 0..) |info, idx| {
-        if (info.kind != .action_pred) continue;
-        const act_edge_ok = try self.chk.eval_edge_atom(@intCast(idx), info, state, edge);
-        const act_st_ok = try self.chk.eval_edge_atom(@intCast(idx), info, state, stutter_e);
-        if (act_edge_ok != act_st_ok) return true;
+    for (self.ea_action.items) |lit| {
+        if (try action_formula_differs(self, lit, state, edge, stutter_e)) return true;
+    }
+    for (self.masks.class_ae_a.items) |lit| {
+        if (try action_formula_differs(self, lit, state, edge, stutter_e)) return true;
+    }
+    for (self.class) |pi| {
+        for (self.norm.range_streett(self.norm.pems.items[pi].streett)) |sp| {
+            if (self.chk.pool.level(sp.ea_body) > level_state and
+                try action_formula_differs(self, sp.ea_body, state, edge, stutter_e))
+            {
+                return true;
+            }
+            if (self.chk.pool.level(sp.ae_body) > level_state and
+                try action_formula_differs(self, sp.ae_body, state, edge, stutter_e))
+            {
+                return true;
+            }
+        }
     }
     return false;
 }
