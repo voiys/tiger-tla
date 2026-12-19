@@ -21,7 +21,6 @@ fn consume_digits(line: []const u8, pos: *usize) bool {
     assert(pos.* <= line.len);
     const start = pos.*;
     while (pos.* < line.len and std.ascii.isDigit(line[pos.*])) : (pos.* += 1) {}
-    assert(pos.* >= start);
     return pos.* > start;
 }
 
@@ -46,9 +45,7 @@ fn consume_states_word(line: []const u8, pos: *usize) bool {
 pub fn has_tlc_stats_line(out: []const u8) bool {
     assert(out.len <= 16 * 1024 * 1024);
     var lines = std.mem.splitScalar(u8, out, '\n');
-    var seen_any = false;
     while (lines.next()) |raw| {
-        seen_any = true;
         const line = std.mem.trimEnd(u8, raw, "\r");
         var pos: usize = 0;
         if (!consume_digits(line, &pos)) continue;
@@ -63,7 +60,6 @@ pub fn has_tlc_stats_line(out: []const u8) bool {
         if (!consume_lit(line, &pos, "left on queue.")) continue;
         if (pos == line.len) return true;
     }
-    assert(seen_any or out.len == 0);
     return false;
 }
 

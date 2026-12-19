@@ -32,3 +32,21 @@ invalid:
         _ = pool.value_eq(a, b) catch |_| return false;
         return true;
     }
+  - |
+    fn f() bool {
+        _ = work() catch { return false; };
+        return true;
+    }
+  - |
+    fn f() bool {
+        _ = work() catch |e| { _ = e; return false; };
+        return true;
+    }
+  - |
+    fn f() bool {
+        _ = work() catch {
+            // comment
+            return false;
+        };
+        return true;
+    }

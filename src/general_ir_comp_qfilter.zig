@@ -603,7 +603,7 @@ pub fn is_error_free_ident(
     bind_limit: u16,
     next_node: *NodeId,
     next_env: *u32,
-) bool {
+) error{OutOfMemory}!bool {
     assert(id.name != invalid);
     assert(env_id < self.env.cells.items.len);
     next_node.* = invalid;
@@ -613,8 +613,9 @@ pub fn is_error_free_ident(
             return lb.kind == .slot or lb.kind == .const_val;
         }
     }
-    const res = self.env.resolve_ref(id.name, id.module_alias, env_id, &.{}) catch {
-        return false;
+    const res = self.env.resolve_ref(id.name, id.module_alias, env_id, &.{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
     };
     if (res.kind == .value or
         (res.kind == .sym and (res.sym.kind == .variable or res.sym.kind == .constant)))

@@ -353,3 +353,33 @@ test "IC3 evaluates ASSUME before claiming anything" {
     try std.testing.expectEqual(types.CheckStatus.assumption, res.status);
     try std.testing.expect(!res.symbolic_proved);
 }
+
+test "BTOR2 export: OOM inside a bound-set binder returns OutOfMemory and leaves no state" {
+    const gpa = std.testing.allocator;
+    const tla =
+        \\---- MODULE OomBinder ----
+        \\EXTENDS Naturals
+        \\VARIABLE v
+        \\TypeOK == v \in 0..3
+        \\Init == v = 0
+        \\Next == v < 3 /\ v' = v + 1
+        \\Inv == \E x \in {y \in 0..3 : y > 1} : x # v \/ v < 2
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+    var tm = try simulate.TestModel.create(gpa, tla, cfg);
+    defer tm.destroy(gpa);
+    const max_fail_index: usize = 4096;
+    var fail_index: usize = 0;
+    while (fail_index < max_fail_index) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        if (btor2.export_model(fa.allocator(), &tm.env, .{})) |exp| {
+            var owned = exp;
+            owned.deinit(fa.allocator());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(fail_index > 0);
+}

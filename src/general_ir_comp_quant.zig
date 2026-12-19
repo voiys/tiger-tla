@@ -37,7 +37,7 @@ pub fn is_error_free_walk(
     root_env: u32,
     forbid: []const StrId,
     bind_limit: u16,
-) bool {
+) error{OutOfMemory}!bool {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     if (guard) switch (self.env.node(root)) {
@@ -61,7 +61,7 @@ pub fn is_error_free_walk(
             .ident => |id| {
                 var dn: NodeId = invalid;
                 var de: u32 = 0;
-                if (!self.is_error_free_ident(id, fr.env, forbid, bind_limit, &dn, &de)) {
+                if (!try self.is_error_free_ident(id, fr.env, forbid, bind_limit, &dn, &de)) {
                     return false;
                 }
                 if (dn != invalid) {
@@ -95,7 +95,7 @@ pub fn is_error_free_hoist_guard(
     root_env: u32,
     forbid: []const StrId,
     bind_limit: u16,
-) bool {
+) error{OutOfMemory}!bool {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     assert(bind_limit <= self.binds.items.len);
@@ -158,7 +158,7 @@ pub fn collect_quant_hoist_guards(
             },
             else => {},
         }
-        if (self.is_error_free_hoist_guard(w.node, w.env, forbid[0..nf], w.bl)) {
+        if (try self.is_error_free_hoist_guard(w.node, w.env, forbid[0..nf], w.bl)) {
             out[ng] = .{ .node = w.node, .env = w.env, .bind_limit = w.bl };
             ng += 1;
         } else break;
@@ -383,7 +383,7 @@ pub fn is_error_free_val_expr(
     root_env: u32,
     forbid: []const StrId,
     bind_limit: u16,
-) bool {
+) error{OutOfMemory}!bool {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     assert(bind_limit <= self.binds.items.len);
@@ -396,7 +396,7 @@ pub fn find_one_point_eq(
     root_env: u32,
     bname: StrId,
     bind_limit: u16,
-) ?struct { node: NodeId, env: u32, bl: u16 } {
+) error{OutOfMemory}!?struct { node: NodeId, env: u32, bl: u16 } {
     assert(root != invalid);
     assert(bname != invalid);
     assert(root_env < self.env.cells.items.len);
@@ -440,13 +440,13 @@ pub fn find_one_point_eq(
                 else
                     null;
                 if (rhs) |r| {
-                    if (self.is_error_free_val_expr(r, cur_env, &forbid, cur_bl)) {
+                    if (try self.is_error_free_val_expr(r, cur_env, &forbid, cur_bl)) {
                         return .{ .node = r, .env = cur_env, .bl = cur_bl };
                     }
                 }
             }
         }
-        if (!self.is_error_free_hoist_guard(ca, cur_env, &forbid, cur_bl)) break;
+        if (!try self.is_error_free_hoist_guard(ca, cur_env, &forbid, cur_bl)) break;
     }
     return null;
 }
@@ -469,7 +469,7 @@ pub fn try_compile_quant_one_point(
         if (be != .op or be.op.kind != .imp) return false;
         break :blk self.env.node_ids(be.op.args)[0];
     } else body;
-    const eq_hit = self.find_one_point_eq(guard_root, t.env, bname, t.bind_limit) orelse
+    const eq_hit = (try self.find_one_point_eq(guard_root, t.env, bname, t.bind_limit)) orelse
         return false;
     const ci: u32 = @intCast(self.op_ctxs.items.len);
     try self.op_ctxs.append(self.gpa, .{

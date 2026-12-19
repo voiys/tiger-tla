@@ -472,7 +472,7 @@ pub fn core_cmp_deep(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Or
 pub fn mk_set_sorted(self: *ValuePool, where: Where, items: []const ValueId) Error!ValueId {
     assert(items.len <= std.math.maxInt(u32));
     if (items.len == 0) return self.empty_set;
-    assert(self.get(items[0]).deep and self.get(items[items.len - 1]).deep);
+    assert(self.task_done(.deep, items[0]) and self.task_done(.deep, items[items.len - 1]));
     const e: Entry = .{
         .tag = .set_enum,
         .n = @intCast(items.len),

@@ -30,7 +30,7 @@ fn findRoot(ctx: *const proc.Ctx) ![]const u8 {
     var depth: usize = 0;
     while (depth < max_depth) : (depth += 1) {
         const probe = try std.fs.path.join(ctx.a, &.{ dir, root_marker });
-        if (proc.exists(ctx, probe)) return dir;
+        if (try proc.exists(ctx, probe)) return dir;
         dir = std.fs.path.dirname(dir) orelse break;
     }
     return proc.fatal(ctx, "repo root not found (no {s} above the cwd); set {s}", .{

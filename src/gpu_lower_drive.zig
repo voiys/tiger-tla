@@ -55,6 +55,18 @@ pub fn compile_int_expr(self: *ExtCompiler, root: Term) Err!void {
 pub fn compile_expr_inner(self: *ExtCompiler, root: Term, hint: ?ValKind) Err!ValKind {
     assert(root.node < self.ctx.store.nodes.items.len);
     assert(root.env < self.ctx.env.cells.items.len);
+    const saved_ops = self.ops.items.len;
+    const saved_binds = self.binds.items.len;
+    const saved_local = self.next_local;
+    const saved_prime = self.prime_depth;
+    const saved_at = self.at_place;
+    errdefer {
+        self.ops.shrinkRetainingCapacity(saved_ops);
+        self.binds.shrinkRetainingCapacity(saved_binds);
+        self.next_local = saved_local;
+        self.prime_depth = saved_prime;
+        self.at_place = saved_at;
+    }
     var work: ExprWork = .empty;
     defer work.deinit(self.ctx.gpa);
     try self.push_sub_expr(&work, root, hint);
@@ -99,14 +111,14 @@ pub fn recover_expr_frame(
 ) Err!bool {
     assert(fr.work_len <= work.items.len);
     assert(fr.ops_len <= self.ops.items.len);
-    const hint = fr.hint orelse return false;
-    if (fr.prime_depth != 0) return false;
     work.shrinkRetainingCapacity(fr.work_len);
     self.ops.shrinkRetainingCapacity(fr.ops_len);
     self.binds.shrinkRetainingCapacity(fr.binds_len);
     self.next_local = fr.next_local;
     self.prime_depth = fr.prime_depth;
     self.at_place = fr.at_place;
+    const hint = fr.hint orelse return false;
+    if (fr.prime_depth != 0) return false;
     if (self.has_local_bind()) return false;
     var lk: ValKind = hint;
     if (!try self.try_emit_host_scalar(fr.term, hint, &lk)) return false;
@@ -157,7 +169,8 @@ pub fn new_prog(self: *ExtCompiler) Err!ExprProg {
 pub fn push_prog(self: *ExtCompiler, work: *ExprWork, prog: *const ExprProg) Err!void {
     assert(prog.tasks.items.len > 0);
     assert(self.tape_start <= self.ops.items.len);
-    if (work.items.len + prog.tasks.items.len >= max_work) return error.Bail;
+    const frame_slot: usize = if (self.cur_eval) |ce| @intFromBool(!ce.pushed) else 0;
+    if (work.items.len + prog.tasks.items.len + frame_slot >= max_work) return error.Bail;
     if (self.cur_eval) |*ce| {
         if (!ce.pushed) {
             const fr = try self.ctx.gpa.create(ExprFrame);
@@ -259,9 +272,14 @@ pub fn eval_node_or_host(
     self.compile_node(work, term, hint, last_kind) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => {
+            const snap = self.cur_eval.?;
+            self.ops.shrinkRetainingCapacity(saved_ops);
+            work.shrinkRetainingCapacity(saved_work);
+            self.binds.shrinkRetainingCapacity(snap.binds_len);
+            self.next_local = snap.next_local;
+            self.prime_depth = snap.prime_depth;
+            self.at_place = snap.at_place;
             if (hint != null and !self.has_local_bind() and self.prime_depth == 0) {
-                self.ops.shrinkRetainingCapacity(saved_ops);
-                work.shrinkRetainingCapacity(saved_work);
                 if (try self.try_emit_host_scalar(term, hint.?, last_kind)) return;
             }
             return error.Bail;

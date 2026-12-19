@@ -247,7 +247,7 @@ fn manifestDirs(ctx: *const Ctx, examples_dir: []const u8) ![]const []const u8 {
     while (try nextEntry(ctx, &it, base)) |entry| {
         if (entry.kind != .directory or std.mem.startsWith(u8, entry.name, ".")) continue;
         const manifest = try std.fs.path.join(ctx.a, &.{ base, entry.name, "manifest.json" });
-        if (proc.exists(ctx, manifest)) try names.append(ctx.a, try ctx.a.dupe(u8, entry.name));
+        if (try proc.exists(ctx, manifest)) try names.append(ctx.a, try ctx.a.dupe(u8, entry.name));
     }
     std.mem.sort([]const u8, names.items, {}, lessStr);
     return names.items;
@@ -341,7 +341,7 @@ pub fn ensureGitCheckout(
     dest: []const u8,
     allow_fetch: bool,
 ) ![]const u8 {
-    if (proc.exists(ctx, dest) and try headIs(ctx, dest, sha)) return dest;
+    if (try proc.exists(ctx, dest) and try headIs(ctx, dest, sha)) return dest;
     if (!allow_fetch) {
         return proc.fatal(
             ctx,
@@ -350,7 +350,7 @@ pub fn ensureGitCheckout(
         );
     }
     if (std.fs.path.dirname(dest)) |parent| try proc.ensureDir(ctx, parent);
-    if (!proc.exists(ctx, dest)) {
+    if (!try proc.exists(ctx, dest)) {
         try gitOk(ctx, &.{ "init", "-q", dest });
         try gitOk(ctx, &.{ "-C", dest, "remote", "add", "origin", url });
     }

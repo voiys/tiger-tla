@@ -354,6 +354,7 @@ pub fn sync_worker(
     self.curr_entries = if (curr) |c| @intCast(c.entries.items.len) else 0;
     self.perm_lazy_end = master.perm_lazy_end;
     self.need_serial = false;
+    self.demand = none;
     self.scratch_epoch +%= 1;
     if (master.str_vals.items.len > self.str_vals.items.len) {
         self.str_vals.clearRetainingCapacity();
@@ -386,6 +387,7 @@ pub fn reset_scratch(self: *ValuePool) void {
     assert(self.cmp_stack.items.len == 0);
     assert(self.ens_stack.items.len == 0);
     assert(self.mem_stack.items.len == 0);
+    self.demand = none;
     self.scratch_epoch +%= 1;
     self.scratch_lazy_end = 0;
     self.scratch_rewind_depth = 0;
@@ -569,6 +571,7 @@ pub fn restore_perm_snapshot(self: *ValuePool, snap: *const PermSnapshot) void {
     truncate_list(&self.pro_stack, 0);
     self.pro_map.clear();
     self.err_msg.clearRetainingCapacity();
+    self.demand = none;
     self.reset_scratch();
     const perm = &self.arenas[0];
     truncate_list(&perm.entries, snap.entries.len);

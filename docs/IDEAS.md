@@ -55,6 +55,6 @@ cp /path/to/tiger-tla/tools/fuzztla/ttla.toml generic/ttla.toml
 
 ## 5. Post-Burndown Queue
 
-- Promote `tools/ast-grep/rules/sweep/zig-no-oom-swallow-catch-return-false.yml` (`warning`) to
-  `tools/ast-grep/rules/precommit/` (`error`) once Mega-Swarm B clears the remaining sites.
+- `tools/ast-grep/rules/precommit/zig-no-oom-swallow-catch-return-false.yml` is already promoted
+  to `precommit/` (`error`), and all 4 legacy lint tables are now at `0`.
 - Sync `site/` facts, benchmarks, and docs after the lint burndown settles.

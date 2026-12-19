@@ -384,3 +384,26 @@ test "gpu_lower: high-action host-region budget declines early while pure high-a
     );
     try testing.expect(std.mem.indexOf(u8, diag_h.reason, "budget") != null);
 }
+
+test "gpu_lower: quantifier over empty-exit set filter lowers without tripping quant_end assert" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var diag: LowerDiag = .{};
+    const tla =
+        \\---- MODULE QuantEndEmptyExits ----
+        \\EXTENDS Naturals
+        \\VARIABLES s, c
+        \\Init == s = {1} /\ c = 1
+        \\Next == s' = s /\ c' = c
+        \\TypeOK == s \in SUBSET {1, 2} /\ c \in 1..2
+        \\Inv == \A x \in {y \in s : y = c} : x < 10
+        \\====
+    ;
+    var env: gpu_ir.LoadedEnv = undefined;
+    try env.load_buffers(gpa, io, tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
+    defer env.deinit(gpa);
+    var prog = try try_lower_extended(gpa, &env.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    try testing.expect(prog.action_count() >= 1);
+}

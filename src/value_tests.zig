@@ -504,3 +504,35 @@ test "wave30: has_lazy_above spills cleanly from small stack to deep walk (>8 ne
     try testing.expect(!p.has_lazy_above(deep_lazy, 6));
     try testing.expect(!p.has_lazy_above(deep_plain, 5));
 }
+
+test "fcn_find and fcn_apply on perm functions with lazy keys leave no stale demand" {
+    var t: TestPools = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = &t.pool;
+    const seven = try p.mk_int(7);
+    const perm_iv = try p.promote(try p.mk_fcn_sorted(
+        .scratch,
+        &.{try p.mk_interval(1, 3)},
+        &.{seven},
+    ));
+    const perm_ks = try p.promote(try p.mk_fcn_sorted(
+        .scratch,
+        &.{try p.mk_k_subset(2, try p.mk_interval(1, 5))},
+        &.{seven},
+    ));
+    p.reset_scratch();
+    try testing.expectEqual(none, p.demand);
+
+    const fresh_iv = try p.mk_interval(1, 3);
+    const fresh_ks = try p.mk_k_subset(2, try p.mk_interval(1, 5));
+    try testing.expect(ValuePool.is_scratch(fresh_iv));
+    try testing.expect(ValuePool.is_scratch(fresh_ks));
+    try testing.expectEqual(@as(?u32, 0), try p.fcn_find(perm_iv, fresh_iv));
+    try testing.expectEqual(none, p.demand);
+    try testing.expectEqual(@as(?u32, 0), try p.fcn_find(perm_ks, fresh_ks));
+    try testing.expectEqual(none, p.demand);
+    try t.expect_text(try p.fcn_apply(perm_iv, fresh_iv), "7");
+    try t.expect_text(try p.fcn_apply(perm_ks, fresh_ks), "7");
+    try testing.expectEqual(none, p.demand);
+}

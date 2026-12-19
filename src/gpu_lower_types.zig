@@ -258,7 +258,7 @@ pub const ExprProg = struct {
     /// Ends a quantifier: `emit_quant_finish` over the exits in label `k`, kind `.boolean`.
     pub fn quant_end(p: *ExprProg, k: u8, is_forall: bool) Err!void {
         assert(k < p.lbls.l.len);
-        assert(p.tasks.items.len > 0);
+        assert(p.tasks.items.len + 2 < max_work);
         try p.add(.{ .quant_finish = .{ .at = p.ref(k), .is_forall = is_forall } });
         try p.add(.{ .set_kind = .boolean });
     }

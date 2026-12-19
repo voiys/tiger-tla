@@ -355,7 +355,8 @@ const IdxWalker = struct {
             self.unindexed_mask = std.math.maxInt(u64);
             return;
         }
-        const exp = self.c.env.expand_goal(n, env) catch {
+        const exp = self.c.env.expand_goal(n, env) catch |err| {
+            if (err == error.OutOfMemory) self.oom = true;
             self.unindexed_mask = std.math.maxInt(u64);
             return;
         };

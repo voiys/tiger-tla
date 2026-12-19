@@ -34,7 +34,11 @@ pub fn lower(self: *ExprLowerer, root: NodeId, root_env: u32) BtorError!SymVal {
     const lbase = self.locals.items.len;
     const abase = self.at_stack.items.len;
     const cbase = self.catch_marks.items.len;
+    const saved_depth = self.call_depth;
+    const saved_prime = self.prime_active;
     errdefer {
+        self.call_depth = saved_depth;
+        self.prime_active = saved_prime;
         self.frames.shrinkRetainingCapacity(fbase);
         self.vstack.shrinkRetainingCapacity(vbase);
         self.locals.shrinkRetainingCapacity(lbase);
@@ -43,7 +47,10 @@ pub fn lower(self: *ExprLowerer, root: NodeId, root_env: u32) BtorError!SymVal {
     }
     try self.push_expr(.expr, root, root_env);
     while (self.frames.items.len > fbase) {
-        self.lower_step() catch |err| try self.recover_bound(err, cbase);
+        self.lower_step() catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try self.recover_bound(err, cbase);
+        };
     }
     assert(self.vstack.items.len == vbase + 1);
     assert(self.catch_marks.items.len == cbase);

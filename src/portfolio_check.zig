@@ -33,7 +33,10 @@ fn first_violated(
     assert(cur.len == env.var_count());
     assert(status == .invariant or status == .property or status == .action_property);
     for (preds, 0..) |p, i| {
-        const ok = env.eval_pred(p, cur, nxt) catch return null;
+        const ok = env.eval_pred(p, cur, nxt) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
         if (ok) continue;
         const pname = env.name_text(p.name);
         return .{
@@ -114,6 +117,8 @@ pub fn verify_and_build_result(
         gpa.free(hit.msg);
         return null;
     }
+    // From here `hit.msg` is ours until it moves into the result on success.
+    errdefer gpa.free(hit.msg);
     const trace_text = try spec_load.format_trace_text(
         gpa,
         env,

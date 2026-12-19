@@ -46,13 +46,19 @@ pub fn const_set_elems(self: *ExprLowerer, sv: SymVal) BtorError!?[]const ValueI
     assert(self.env.pool.consistent());
     assert(self.max_quant >= 1);
     if (sv != .const_val or !self.env.pool.is_set(sv.const_val)) return null;
-    const en = self.env.pool.elems(sv.const_val) catch return error.EvalFailed;
+    const en = self.env.pool.elems(sv.const_val) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return error.EvalFailed,
+    };
     const cnt = self.env.pool.elem_count(en);
     if (cnt > self.max_quant) return error.Unsupported;
     const out = try self.arena.alloc(ValueId, cnt);
     for (0..cnt) |k| {
-        out[k] = self.env.pool.promote(self.env.pool.elem_at(en, @intCast(k))) catch
-            return error.EvalFailed;
+        out[k] = self.env.pool.promote(self.env.pool.elem_at(en, @intCast(k))) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return error.EvalFailed,
+            };
     }
     return out;
 }
@@ -66,9 +72,12 @@ pub fn bound_fallback(
     assert(cur_env < self.env.cells.items.len);
     var elems: std.ArrayList(ValueId) = .empty;
     defer elems.deinit(self.env.gpa);
-    self.env.eval_set_elements(set_node, cur_env, &elems) catch {
-        self.env.reset_scratch();
-        return error.Unsupported;
+    self.env.eval_set_elements(set_node, cur_env, &elems) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => {
+            self.env.reset_scratch();
+            return error.Unsupported;
+        },
     };
     if (elems.items.len > self.max_quant) return error.Unsupported;
     return self.arena.dupe(ValueId, elems.items);
@@ -128,15 +137,18 @@ pub fn push_bound(self: *ExprLowerer, proto: LowerFrame, set_node: NodeId) BtorE
     assert(set_node != invalid);
     var fr = proto;
     fr.extra_a = set_node;
+    const frame_idx: u32 = @intCast(self.frames.items.len);
+    try self.frames.append(self.arena, fr);
+    errdefer _ = self.frames.pop();
     try self.catch_marks.append(self.arena, .{
-        .frame = @intCast(self.frames.items.len),
+        .frame = frame_idx,
         .vstack = @intCast(self.vstack.items.len),
         .locals = @intCast(self.locals.items.len),
         .at_stack = @intCast(self.at_stack.items.len),
         .call_depth = self.call_depth,
         .prime_active = self.prime_active,
     });
-    try self.frames.append(self.arena, fr);
+    errdefer _ = self.catch_marks.pop();
     try self.push_expr(.expr, set_node, fr.env);
 }
 
@@ -571,7 +583,10 @@ pub fn eval_cardinality(self: *ExprLowerer, sv: SymVal) BtorError!SymVal {
         return .{ .bv_int = sum };
     }
     if (sv == .const_val and self.env.pool.is_set(sv.const_val)) {
-        const en = self.env.pool.elems(sv.const_val) catch return error.EvalFailed;
+        const en = self.env.pool.elems(sv.const_val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return error.EvalFailed,
+        };
         const n = self.env.pool.elem_count(en);
         return .{ .bv_int = try self.b.const_i64(self.int_width, n) };
     }

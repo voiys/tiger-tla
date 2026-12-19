@@ -456,6 +456,7 @@ pub fn eval_pure_const_node(
 ) error{OutOfMemory}!?ValueId {
     assert(node != invalid);
     assert(env_id < self.env.cells.items.len);
+    if (!self.allow_const_fold) return null;
     const mi = MaskAnalyzer.analyze(self.env, node, env_id, false);
     if (!mi.parallel_safe or !mi.closed or !mi.pure_total or
         mi.read_cur != 0 or mi.read_nxt != 0) return null;

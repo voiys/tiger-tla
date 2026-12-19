@@ -316,8 +316,16 @@ pub fn fcn_find(self: *ValuePool, f: ValueId, arg: ValueId) Error!?u32 {
             return find_name_pos(self.kids_slice(f)[0..e.n], ea.a);
         },
         .fcn => {
-            if (!ea.deep) try self.ensure(.deep, arg);
-            return self.bsearch_kids(f, 0, e.n, arg);
+            if (!self.task_done(.deep, arg)) try self.ensure(.deep, arg);
+            const n = e.n;
+            if (!self.task_done(.deep, f)) {
+                var k: u32 = 0;
+                while (k < n) : (k += 1) {
+                    const dk = self.kid(f, k);
+                    if (!self.task_done(.deep, dk)) try self.ensure(.deep, dk);
+                }
+            }
+            return self.bsearch_kids(f, 0, n, arg);
         },
         else => unreachable,
     }

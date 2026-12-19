@@ -130,13 +130,13 @@ fn findCase(cases: []const models.Case, arena_id: []const u8) ?models.Case {
 /// The Examples checkout used by the canary ring, or null when none is available.
 fn canaryExamples(ctx: *const Ctx, o: Opts) !?[]const u8 {
     if (o.examples_dir) |dir| {
-        if (!proc.exists(ctx, dir)) {
+        if (!try proc.exists(ctx, dir)) {
             return proc.fatal(ctx, "--examples-dir not found: {s}", .{dir});
         }
         return dir;
     }
     const cand = try std.fs.path.join(ctx.a, &.{ try cacheDir(ctx, o), "Examples" });
-    if (!proc.exists(ctx, cand) and !o.allow_fetch) return null;
+    if (!try proc.exists(ctx, cand) and !o.allow_fetch) return null;
     const url = models.examples_url;
     return try models.ensureGitCheckout(ctx, url, models.examples_sha, cand, o.allow_fetch);
 }
@@ -523,7 +523,7 @@ fn runRing(ev: *const Env, baseline_path: []const u8, cases: []const models.Case
 
 fn resolveBin(ctx: *const Ctx, raw: []const u8, what: []const u8) ![]const u8 {
     const path = try proc.absPath(ctx, raw);
-    if (!proc.exists(ctx, path)) {
+    if (!try proc.exists(ctx, path)) {
         return proc.fatal(ctx, "{s} binary not found: {s}", .{ what, path });
     }
     return path;

@@ -208,6 +208,7 @@ pub fn try_step_ho_fold(
                 error.EvalFailed => return false,
                 error.OutOfMemory => {
                     // The analysis cannot finish without memory: its result turns opaque.
+                    self.info.parallel_safe = false;
                     self.mark_opaque();
                     return true;
                 },
